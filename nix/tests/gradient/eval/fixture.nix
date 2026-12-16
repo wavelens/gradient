@@ -32,7 +32,7 @@
         curl = {
           type = "app";
           program = "${check}/bin/check";
-          passthru.gradient = {
+          meta.gradient = {
             network = true;
             devices = [ "gpu:h100:8" ];
             sops = [ ./secrets/train.yaml ];
@@ -47,7 +47,7 @@
         outside = {
           type = "app";
           program = "/bin/sh";
-          passthru.gradient = { };
+          meta.gradient = { };
         };
 
         trainer = {

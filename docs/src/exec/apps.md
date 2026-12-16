@@ -12,26 +12,27 @@ A flake app turned into an exec job, with the hardware and context the program n
 - Exec jobs turned on for the task, see [Turn On Exec Jobs](enable.md)
 - An exec worker, see [Set Up an Exec Worker](worker.md)
 
-## 1. Add `passthru.gradient`
+## 1. Add `meta.gradient`
 
-Apps with `passthru.gradient` turn into exec jobs. An app without a block can build only its own `program`.
+Apps with `meta.gradient` turn into exec jobs. An app without a block can build only its own `program`.
 
 ```nix
 # flake.nix
 apps.x86_64-linux.check = {
   type = "app";
   program = "${pkgs.writeShellScript "check" "curl -f https://example.org"}";
-  passthru.gradient = { network = true; };
+  meta.gradient = { network = true; };
 };
 ```
 
+- Apps keep settings in `meta.gradient`. `passthru.gradient` is the fallback if `meta.gradient` is missing.
 - Workers build the closure of `program` first. Exec jobs can start once the program is in the cache.
 - Field errors fail only the affected app, with a message. Other apps and builds of the evaluation stay unaffected.
 
 ## 2. Ask for Hardware
 
 ```nix
-passthru.gradient = {
+meta.gradient = {
   labels = [ "lab-a" ];
   cpus = 32;
   memoryMb = 131072;
@@ -74,7 +75,7 @@ passthru.gradient = {
 ## 3. Choose the Start { #start }
 
 ```nix
-passthru.gradient = {
+meta.gradient = {
   dependsOn = [ "checks.x86_64-linux.*" "!checks.x86_64-linux.slow" ]; # (1)!
 };
 ```

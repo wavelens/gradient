@@ -74,7 +74,7 @@ impl NixBlock {
 }
 
 pub(crate) fn exec_spec(app: ExecApp) -> Result<ExecSpec, String> {
-    spec_of(app).map_err(|e| format!("passthru.gradient: {e}"))
+    spec_of(app).map_err(|e| format!("meta.gradient: {e}"))
 }
 
 fn spec_of(app: ExecApp) -> Result<ExecSpec, String> {
@@ -325,7 +325,7 @@ mod tests {
         assert!(
             exec_spec(app(r#"{"network":"yes"}"#))
                 .unwrap_err()
-                .starts_with("passthru.gradient: network: ")
+                .starts_with("meta.gradient: network: ")
         );
         assert!(
             exec_spec(app(r#"{"env":{"X":1}}"#))

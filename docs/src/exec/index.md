@@ -9,7 +9,7 @@ Flake apps started on workers after each evaluation, with the hardware they ask 
 
 ```mermaid
 flowchart LR
-    app["App with passthru.gradient"] --> build["Program build"]
+    app["App with meta.gradient"] --> build["Program build"]
     build --> job["Exec job"]
     job --> worker["Exec worker"]
     worker --> results["Phases, outputs, pull requests"]
@@ -27,7 +27,7 @@ flowchart LR
 
 -   :material-application-cog: **[Declare an Exec App](apps.md)**
 
-    `passthru.gradient`, hardware requests and the job context.
+    `meta.gradient`, hardware requests and the job context.
 
 -   :material-key: **[Pass Secrets](secrets.md)**
 

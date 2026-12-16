@@ -37,7 +37,7 @@ gradient run .#packages.x86_64-linux.hello
 
 | Attribute | Program |
 |---|---|
-| Exec app with `passthru.gradient` | As declared, see [Declare an Exec App](apps.md) |
+| Exec app with `meta.gradient` | As declared, see [Declare an Exec App](apps.md) |
 | Other apps with `type = "app"` | The declared `program`, like `nix run` |
 | `devShells.*` | Interactive `bash` inside the shell environment, like `nix develop` |
 | Other derivations | `bin/<name>` of the package, with `meta.mainProgram`, `pname` or the package name as `<name>` |

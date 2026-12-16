@@ -9,7 +9,7 @@ Exec jobs start a flake app on a worker once the program is in the cache. Apps t
 
 ```mermaid
 flowchart LR
-    app["App with passthru.gradient"] --> ep["Entry point"]
+    app["App with meta.gradient"] --> ep["Entry point"]
     ep --> created["Created"]
     created --> queued["Queued"]
     queued --> starting["Starting"]
@@ -37,7 +37,7 @@ flowchart LR
 
 ## Entry Points
 
-- Attribute sets with `type = "app"` are leaves of the traversal. Apps without `passthru.gradient` build the `program` derivation and don't get exec jobs.
+- Attribute sets with `type = "app"` are leaves of the traversal. Apps without `meta.gradient` build the `program` derivation and don't get exec jobs.
 - `EXEC_APP_EXPR` can read the block. Apps without exactly one derivation output in the string context of `program` fail with a message.
 - The eval cache can resolve `image` to `config.system.build.gradientGuest`. Images get a second entry point, `<attr>.passthru.gradient.image`.
 - Specs live as JSON in `entry_point.exec`. Exec entry points reference the program derivation in `entry_point.derivation`.
@@ -374,7 +374,7 @@ Reattach can sort guest units and state files into four groups.
 
 ### Custom Images
 
-Jobs with `passthru.gradient.image` boot a guest image of their own. The image is the `gradientGuest` output of a NixOS system with `nixosModules.guest`. Placement can pick only workers with `ExecAllow.custom_images` (`exec.allow.customImages`).
+Jobs with `meta.gradient.image` boot a guest image of their own. The image is the `gradientGuest` output of a NixOS system with `nixosModules.guest`. Placement can pick only workers with `ExecAllow.custom_images` (`exec.allow.customImages`).
 
 1. `guest_source` in `gradient-worker/src/exec/job.rs` can return `Warm` or `Custom(<image>)`. Workers without custom images fail the job with `custom images are not allowed on this worker`.
 2. `ensure_path` can realise the image on the host. A GC root can keep the image alive until teardown.

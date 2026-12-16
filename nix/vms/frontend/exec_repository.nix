@@ -13,7 +13,7 @@
     apps.x86_64-linux.ticks = {
       type = "app";
       program = "${programs.ticks}";
-      passthru.gradient = { };
+      meta.gradient = { };
     };
   };
 }

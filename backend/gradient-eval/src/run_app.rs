@@ -72,7 +72,7 @@ fn wrapped_app(cursor: &AttrCursor, state: &EvalState, program_expr: &str) -> Re
 fn wrapping_expr(program_expr: &str) -> String {
     format!(
         "let program = ({program_expr}); read = ({EXEC_APP_EXPR}); in \
-         attr: read {{ type = \"app\"; program = program attr; passthru.gradient = {{ }}; }}"
+         attr: read {{ type = \"app\"; program = program attr; meta.gradient = {{ }}; }}"
     )
 }
 

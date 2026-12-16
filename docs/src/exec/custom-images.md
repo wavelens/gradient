@@ -50,7 +50,7 @@ Jobs with `image` wait for a worker with [`exec.allow.customImages`](../referenc
     apps.x86_64-linux.train = {
       type = "app";
       program = "${pkgs.writeShellScript "train" "nvidia-smi && python train.py"}";
-      passthru.gradient = {
+      meta.gradient = {
         image = self.nixosConfigurations.trainer;
         devices = [ "gpu:h100:8" ];
       };
@@ -79,5 +79,5 @@ Jobs with `image` wait for a worker with [`exec.allow.customImages`](../referenc
 ## Next Steps
 
 - [Set Up an Exec Worker](worker.md): the worker image and `exec.allow`
-- [Declare an Exec App](apps.md): every `passthru.gradient` field
+- [Declare an Exec App](apps.md): every `meta.gradient` field
 - [Configuration](../reference/configuration.md): `exec.allow.customImages`
