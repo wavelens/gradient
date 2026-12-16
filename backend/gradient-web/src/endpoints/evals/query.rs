@@ -29,7 +29,8 @@ use super::{EvalAccessContext, live_progress, live_progress_status};
 use crate::endpoints::evals::types::entry_point_brief_from_row_and_build_status;
 use crate::endpoints::evals::types::evaluation_message_response_from_message_row_and_entry_point_ids;
 use crate::endpoints::evals::types::{
-    load_started_by_keys, new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration,
+    load_aborted_by_names, load_started_by_keys,
+    new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration,
 };
 use crate::endpoints::tasks::EvaluationTriggerSummary;
 use gradient_api_types::{ContinuedEvaluation, NixChannelPin};
@@ -126,10 +127,9 @@ pub async fn get_evaluation(
     let started_by_key = load_started_by_keys(&state.web_db, std::slice::from_ref(&evaluation))
         .await?
         .remove(&evaluation.id);
-    let aborted_by = match evaluation.aborted_by {
-        Some(uid) => by_id::<EUser, _>(&state.web_db, uid).await?.map(|u| u.name),
-        None => None,
-    };
+    let aborted_by = load_aborted_by_names(&state.web_db, std::slice::from_ref(&evaluation))
+        .await?
+        .remove(&evaluation.id);
     let expected_duration_ms = match evaluation.task.filter(|_| evaluation.status.is_active()) {
         Some(task) => gradient_db::evaluations::expected_duration::get_median_duration_ms_of_last_ten_completed_evaluations_for_task_on_branch_excluding_retries(
             &state.web_db,

@@ -20,14 +20,20 @@ use sea_orm::{
 use tracing::{debug, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvaluationAborter {
+    User(UserId),
+    ApiKey(ApiId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvaluationAbortReasonWithUserIdAndReplacementId {
     pub reason: AbortReason,
-    pub aborted_by: Option<UserId>,
+    pub aborted_by: Option<EvaluationAborter>,
     pub superseded_by: Option<EvaluationId>,
 }
 
 impl EvaluationAbortReasonWithUserIdAndReplacementId {
-    pub fn by_user(aborted_by: Option<UserId>) -> Self {
+    pub fn by_user(aborted_by: Option<EvaluationAborter>) -> Self {
         Self {
             reason: AbortReason::User,
             aborted_by,
@@ -52,9 +58,15 @@ impl EvaluationAbortReasonWithUserIdAndReplacementId {
     }
 
     pub fn columns(self, update: UpdateMany<EEvaluation>) -> UpdateMany<EEvaluation> {
+        let (user, api_key) = match self.aborted_by {
+            Some(EvaluationAborter::User(user)) => (Some(user), None),
+            Some(EvaluationAborter::ApiKey(key)) => (None, Some(key)),
+            None => (None, None),
+        };
         update
             .col_expr(CEvaluation::AbortReason, Expr::value(self.reason))
-            .col_expr(CEvaluation::AbortedBy, Expr::value(self.aborted_by))
+            .col_expr(CEvaluation::AbortedBy, Expr::value(user))
+            .col_expr(CEvaluation::AbortedByApiKeyId, Expr::value(api_key))
             .col_expr(CEvaluation::SupersededBy, Expr::value(self.superseded_by))
     }
 }

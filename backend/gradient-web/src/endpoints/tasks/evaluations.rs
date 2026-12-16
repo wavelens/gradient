@@ -18,7 +18,8 @@ use crate::api_spec::{Binary, TaskPath};
 use crate::audit::Audit;
 use crate::authorization::{MaybeApiKey, MaybeUser};
 use crate::endpoints::evals::types::{
-    load_started_by_keys, new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration,
+    load_aborted_by_names, load_started_by_keys,
+    new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration,
 };
 use crate::endpoints::evals::{live_progress, live_progress_status};
 use crate::endpoints::tasks::build_task_details_response_from_task_row_queue_summary_last_evaluations_triggers_and_caller_permission_mask;
@@ -89,17 +90,14 @@ pub(super) async fn evaluations_to_summaries(
     let commit_ids: Vec<CommitId> = evaluations.iter().map(|e| e.commit).collect();
     let commits: HashMap<CommitId, MCommit> = by_ids::<ECommit, _>(db, &commit_ids).await?;
 
-    let user_ids: Vec<UserId> = evaluations
-        .iter()
-        .flat_map(|e| [e.started_by, e.aborted_by])
-        .flatten()
-        .collect();
+    let user_ids: Vec<UserId> = evaluations.iter().filter_map(|e| e.started_by).collect();
     let user_names: HashMap<UserId, String> = by_ids::<EUser, _>(db, &user_ids)
         .await?
         .into_iter()
         .map(|(id, u)| (id, u.name))
         .collect();
     let mut started_by_keys = load_started_by_keys(db, &evaluations).await?;
+    let mut aborted_by_names = load_aborted_by_names(db, &evaluations).await?;
 
     let status_counts = gradient_db::task_board::cached_build_status_counts(
         db,
@@ -190,9 +188,7 @@ pub(super) async fn evaluations_to_summaries(
 
         let history = new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration(
             &evaluation,
-            evaluation
-                .aborted_by
-                .and_then(|uid| user_names.get(&uid).cloned()),
+            aborted_by_names.remove(&evaluation.id),
             evaluation.task.and_then(|task| {
                 expected_durations
                     .get(&(task, evaluation.branch.clone()))

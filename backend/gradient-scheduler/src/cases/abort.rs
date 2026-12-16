@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use gradient_db::status::BuildRefusal;
+use gradient_db::status::{BuildRefusal, EvaluationAborter};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::cache_upstream::CacheUpstreamKind;
@@ -1603,7 +1603,9 @@ async fn a21_aborting_an_evaluation_as_a_user_records_the_user_and_reason() {
         .expect("one user");
 
     let row = case.evaluation(e1).await;
-    case.scheduler.abort_evaluation(row, Some(owner.id)).await;
+    case.scheduler
+        .abort_evaluation(row, Some(EvaluationAborter::User(owner.id)))
+        .await;
     case.settled().await;
     let evaluation = case.evaluation(e1).await;
     assert_eq!(
@@ -1618,6 +1620,44 @@ async fn a21_aborting_an_evaluation_as_a_user_records_the_user_and_reason() {
             Some(AbortReason::User),
             Some(owner.id),
             None
+        ),
+        "after 1: evaluation(E1)"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a21_aborting_an_evaluation_with_a_project_key_records_the_key() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let key = gradient_types::ApiId::now_v7();
+    case.db
+        .execute(&format!(
+            "INSERT INTO api (id, owned_by_project, name, key, last_used_at, created_at, managed, permission, cache_permission) \
+             SELECT '{key}', id, 'deploy', 'hash', now(), now(), false, 0, 0 FROM project LIMIT 1"
+        ))
+        .await;
+
+    let row = case.evaluation(e1).await;
+    case.scheduler
+        .abort_evaluation(row, Some(EvaluationAborter::ApiKey(key)))
+        .await;
+    case.settled().await;
+    let evaluation = case.evaluation(e1).await;
+    assert_eq!(
+        (
+            evaluation.status,
+            evaluation.abort_reason,
+            evaluation.aborted_by,
+            evaluation.aborted_by_api_key_id
+        ),
+        (
+            EvaluationStatus::Aborted,
+            Some(AbortReason::User),
+            None,
+            Some(key)
         ),
         "after 1: evaluation(E1)"
     );

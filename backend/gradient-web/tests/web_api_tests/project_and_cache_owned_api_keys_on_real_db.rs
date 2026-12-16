@@ -264,6 +264,42 @@ async fn an_evaluation_started_by_a_project_key_names_the_key() {
 }
 
 #[tokio::test]
+async fn an_evaluation_aborted_by_a_project_key_names_the_key() {
+    let instance = instance_with_project_key().await;
+    let commit = insert(&instance.db, rows::build_request_commit()).await;
+    let evaluation = insert(
+        &instance.db,
+        gradient_entity::evaluation::Model {
+            status: EvaluationStatus::Aborted,
+            abort_reason: Some(gradient_entity::evaluation::AbortReason::User),
+            aborted_by_api_key_id: Some(instance.key.id),
+            ..rows::queued_evaluation(task_id(), commit.id)
+        },
+    )
+    .await;
+
+    let response = get(
+        &instance,
+        &format!("/evals/{}", evaluation.id),
+        &instance.admin,
+    )
+    .await;
+    response.assert_status_ok();
+    assert_eq!(response.json::<Value>()["message"]["aborted_by"], KEY_NAME);
+
+    let response = get(
+        &instance,
+        "/tasks/test-project/test-task/evaluations",
+        &instance.admin,
+    )
+    .await;
+    response.assert_status_ok();
+    let listed = response.json::<Value>();
+    assert_eq!(listed["message"][0]["aborted_by"], KEY_NAME, "{listed}");
+    instance.db.finish().await;
+}
+
+#[tokio::test]
 async fn a_project_key_gets_403_on_user_routes() {
     let instance = instance_with_project_key().await;
 

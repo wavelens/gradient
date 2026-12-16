@@ -13,6 +13,7 @@ use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_core::ServerState;
 use gradient_db::scheduling::assignment_record::shared_build_of_key;
+use gradient_db::status::EvaluationAborter;
 use gradient_entity::dispatched_job::{self, DispatchedJobKind};
 use gradient_scheduler::Scheduler;
 use gradient_types::ids::DispatchedJobId;
@@ -74,7 +75,11 @@ pub async fn post_board_job_abort(
     let evaluation = require::<EEvaluation>(&state.web_db, job.evaluation_id).await?;
     let running = !evaluation.status.is_terminal();
     match job_abort(&job, running) {
-        Some(JobAbort::Evaluation) => scheduler.abort_evaluation(evaluation, Some(user.id)).await,
+        Some(JobAbort::Evaluation) => {
+            scheduler
+                .abort_evaluation(evaluation, Some(EvaluationAborter::User(user.id)))
+                .await
+        }
         Some(JobAbort::Build(shared_build)) => {
             scheduler.abort_build(evaluation.id, shared_build).await??
         }

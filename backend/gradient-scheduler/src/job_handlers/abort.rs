@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gradient_db::status::{
-    BuildRefusal, EvaluationAbortReasonWithUserIdAndReplacementId, EvaluationWarning,
-    mark_evaluation_aborted,
+    BuildRefusal, EvaluationAbortReasonWithUserIdAndReplacementId, EvaluationAborter,
+    EvaluationWarning, mark_evaluation_aborted,
 };
 use gradient_entity::evaluation::AbortReason;
 use gradient_entity::evaluation::EvaluationStatus;
@@ -38,7 +38,7 @@ impl Scheduler {
     pub async fn abort_evaluation(
         self: &Arc<Self>,
         evaluation: MEvaluation,
-        aborted_by: Option<UserId>,
+        aborted_by: Option<EvaluationAborter>,
     ) {
         let evaluation_id = evaluation.id;
         let abort = EvaluationAbortReasonWithUserIdAndReplacementId::by_user(aborted_by);
