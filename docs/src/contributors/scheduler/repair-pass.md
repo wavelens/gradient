@@ -27,7 +27,7 @@ Run `gradient_db::graph::repair::repair_build_graph(ctx, scope)` (`backend/gradi
 | Scope | Sent by | Thaw |
 |---|---|---|
 | `Eval(id)` | `EvalStreamCompleted` | Every `REQUEUEABLE` shared build in the closure, a reproducible builder exit included, minus the `kept_failed` subtree |
-| `Unstick(id)` | A `Building` evaluation judged graph-stuck (`waiting_state::attempt_graph_unstick`), and the `graph-stuck-reheal` pass | Same, minus the `build_failure_repeats` subtree too: builder exit and failed builds with output that did not fit in a writable cache |
+| `Unstick(id)` | A `Building` evaluation judged graph-stuck (`waiting_state::attempt_graph_unstick`), and the `graph-stuck-reheal` pass | Exclude the `build_failure_repeats` subtree too (builder exit, or outputs that did not fit in the writable cache). Also exclude failed builds over the attempt limit (`attempt + 1 >= build.maxAttempts`). Each requeue of a `FailedPermanent` or `FailedTimeout` build is one attempt. |
 | `Retry(id)` | An evaluation retry starting `Building` (`POST /evals/{id}/retry`) | Every `REQUEUEABLE` shared build in the closure, without exception |
 
 - A recorded failure counts only for the evaluation that recorded it. A fresh evaluation rebuilds the shared build once. An unstick of the same evaluation leaves the shared build alone.
@@ -41,7 +41,7 @@ All steps share the transaction of the graph writer. Failures stop the pass at t
 
 | # | Function | Effect |
 |---|---|---|
-| 1 | `promotion::requeue_failed_closure` | Resetting `FailedPermanent`, `Aborted`, `DependencyFailed`, `FailedTimeout` shared builds to `Created`, `attempt = 0` |
+| 1 | `promotion::requeue_failed_closure` | Reset the shared build of `FailedPermanent`, `Aborted`, `DependencyFailed` and `FailedTimeout` to `Created`. `Eval` and `Retry` set `attempt = 0`. `Unstick` added one attempt to the build of `FailedPermanent` and `FailedTimeout`. |
 | 2 | `promotion::repair_cached_shared_builds_for_eval`, then `can_start::advance_fetchable` | Shared builds with every output in the cache turn `Completed`. The counters of the builds needing them advance |
 | 3 | `promotion::repair_dependency_failed` | Failing every non-terminal shared build reachable from a lasting failure |
 | 4 | `reachability::adopt_pending_closure` | Inserting `build_job` rows for open shared builds reachable by the evaluation and named by nobody. Updating and settling the needs-build marks. Bumping `graph_version`. Traversal can stop at a shared build that the evaluation already names, because that build can start its own traversal. |

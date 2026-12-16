@@ -101,7 +101,12 @@ pub async fn next_repair_step(
     let evaluation = scope.evaluation();
     match step {
         RepairStep::RequeueFailedClosureBuilds => {
-            let thawed = crate::graph::promotion::requeue_failed_closure(db, scope).await?;
+            let thawed = crate::graph::promotion::requeue_failed_closure(
+                db,
+                scope,
+                ctx.config.build.max_attempts.get(),
+            )
+            .await?;
             report.thawed = thawed.len() as u64;
             emit_transition_effects(ctx, &thawed).await?;
             let thawed: Vec<_> = thawed.iter().map(|c| c.derivation).collect();
