@@ -1409,7 +1409,7 @@
         type = types.str;
         default = name;
         defaultText = "<attrset key>";
-        description = "Name of the API key.";
+        description = "API key name. Keys for different owners can share the same name. Two keys for the same owner need different names.";
       };
 
       key_file = mkOption {
@@ -1579,7 +1579,7 @@
       api_keys = mkOption {
         type = types.attrsOf apiKeyType;
         default = { };
-        description = "API keys to create, one entry per name.";
+        description = "API keys to create, one entry per attribute.";
       };
 
       teams = mkOption {

@@ -341,39 +341,41 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         );
     }
 
+    let mut exported_api_keys = Vec::new();
     for k in &api_keys {
         let (None, Some(owner)) = (k.revoked_at, k.owner()) else {
             continue;
         };
         let targets = api_key_targets.remove(&k.id).unwrap_or_default();
-        config.api_keys.insert(
-            k.name.clone(),
-            StateApiKey {
-                name: k.name.clone(),
-                key_file: String::new(),
-                owned_by: format_owned_by(owner, &username, &project_name, &cache_name),
-                permissions: permission_wire_names(k.permission),
-                cache_permissions: cache_permission_wire_names(k.cache_permission),
-                projects: targets
-                    .projects
-                    .into_iter()
-                    .filter_map(|(id, mask)| {
-                        Some((project_name.get(&id)?.clone(), permission_wire_names(mask)))
-                    })
-                    .collect(),
-                caches: targets
-                    .caches
-                    .into_iter()
-                    .filter_map(|(id, mask)| {
-                        Some((
-                            cache_name.get(&id)?.clone(),
-                            cache_permission_wire_names(mask),
-                        ))
-                    })
-                    .collect(),
-            },
-        );
+        exported_api_keys.push(StateApiKey {
+            name: k.name.clone(),
+            key_file: String::new(),
+            owned_by: format_owned_by(owner, &username, &project_name, &cache_name),
+            permissions: permission_wire_names(k.permission),
+            cache_permissions: cache_permission_wire_names(k.cache_permission),
+            projects: targets
+                .projects
+                .into_iter()
+                .filter_map(|(id, mask)| {
+                    Some((project_name.get(&id)?.clone(), permission_wire_names(mask)))
+                })
+                .collect(),
+            caches: targets
+                .caches
+                .into_iter()
+                .filter_map(|(id, mask)| {
+                    Some((
+                        cache_name.get(&id)?.clone(),
+                        cache_permission_wire_names(mask),
+                    ))
+                })
+                .collect(),
+        });
     }
+    config.api_keys = exported_api_keys
+        .iter()
+        .map(|key| (unique_api_key_name(key, &exported_api_keys), key.clone()))
+        .collect();
 
     let mut worker_projects: HashMap<String, Vec<String>> = HashMap::new();
     for reg in &registrations {
@@ -864,6 +866,19 @@ fn format_owned_by(
     }
 }
 
+fn unique_api_key_name(key: &StateApiKey, exported_keys: &[StateApiKey]) -> String {
+    let name_is_shared = exported_keys
+        .iter()
+        .filter(|other| other.name == key.name)
+        .nth(1)
+        .is_some();
+    if name_is_shared {
+        format!("{}-{}", key.owned_by.replace(':', "-"), key.name)
+    } else {
+        key.name.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -876,6 +891,32 @@ mod tests {
 
         assert_eq!(owned_by(ApiKeyOwner::Project(project)), "project:acme");
         assert_eq!(owned_by(ApiKeyOwner::Cache(cache)), "cache:main");
+    }
+
+    #[test]
+    fn exported_keys_sharing_a_name_get_their_owner_as_prefix() {
+        let key = |owned_by: &str, name: &str| StateApiKey {
+            name: name.to_string(),
+            key_file: String::new(),
+            owned_by: owned_by.to_string(),
+            permissions: vec![],
+            cache_permissions: vec![],
+            projects: Default::default(),
+            caches: Default::default(),
+        };
+        let keys = vec![
+            key("alice", "deploy"),
+            key("project:acme", "deploy"),
+            key("cache:main", "push"),
+        ];
+
+        let mut attributes: Vec<String> = keys
+            .iter()
+            .map(|k| super::unique_api_key_name(k, &keys))
+            .collect();
+        attributes.sort();
+
+        assert_eq!(attributes, ["alice-deploy", "project-acme-deploy", "push"]);
     }
 
     use super::*;

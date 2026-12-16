@@ -99,7 +99,7 @@
     ) project.git_https_credentials
   ) cfg.state.projects);
   cacheSigningKeyFiles = lib.mapAttrsToList (_: cache: "gradient_cache_${cache.name}_signing_key:${cache.signing_key_file}") cfg.state.caches;
-  apiKeyFiles = lib.mapAttrsToList (_: api_key: "gradient_api_${api_key.name}_key:${api_key.key_file}") cfg.state.api_keys;
+  apiKeyFiles = lib.mapAttrsToList (attribute: api_key: "gradient_api_${attribute}_key:${api_key.key_file}") cfg.state.api_keys;
   upstreamCacheCredentialFiles = lib.concatLists (lib.mapAttrsToList (_: cache:
     lib.concatLists (lib.imap0 (index: upstream:
       lib.optional (upstream.basic_auth_password_file != null)

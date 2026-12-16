@@ -416,7 +416,7 @@ pub struct StateApiKey {
     pub caches: BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ApiKeyOwnerName<'a> {
     User(&'a str),
     Project(&'a str),

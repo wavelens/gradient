@@ -1682,6 +1682,41 @@ fn state_project_and_cache_keys_hold_only_targets_inside_their_owner() {
 }
 
 #[test]
+fn state_api_keys_share_a_name_only_across_owners() {
+    let with_second_key = |second: &str| {
+        let mut cfg: StateConfiguration = serde_json::from_str(WITHOUT_OPTIONAL_FIELDS).unwrap();
+        cfg.api_keys.insert(
+            "alice-deploy".into(),
+            serde_json::from_str(
+                r#"{ "name": "deploy", "key_file": "/dev/null", "owned_by": "alice", "cache_permissions": ["readStore"] }"#,
+            )
+            .unwrap(),
+        );
+        cfg.api_keys
+            .insert("acme-deploy".into(), serde_json::from_str(second).unwrap());
+        cfg.validate()
+    };
+
+    let other_owner = with_second_key(
+        r#"{ "name": "deploy", "key_file": "/dev/null", "owned_by": "project:acme", "projects": { "acme": ["viewProject"] } }"#,
+    );
+    let same_owner = with_second_key(
+        r#"{ "name": "deploy", "key_file": "/dev/null", "owned_by": "alice", "cache_permissions": ["pushEverything"] }"#,
+    );
+
+    assert!(other_owner.is_valid, "errors: {:?}", other_owner.errors);
+    let fields: Vec<&str> = same_owner.errors.iter().map(|e| e.field.as_str()).collect();
+    assert!(
+        fields.contains(&"api_keys.acme-deploy.cache_permissions"),
+        "{fields:?}"
+    );
+    assert!(
+        fields.iter().any(|field| field.ends_with("-deploy.name")),
+        "{fields:?}"
+    );
+}
+
+#[test]
 fn state_api_key_with_the_removed_project_field_does_not_parse() {
     let parsed = serde_json::from_str::<crate::config::StateApiKey>(
         r#"{ "name": "ci", "key_file": "/dev/null", "owned_by": "alice", "project": "web", "permissions": ["viewProject"] }"#,
