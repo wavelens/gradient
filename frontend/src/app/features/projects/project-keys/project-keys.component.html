@@ -1,0 +1,55 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-page-layout width="settings" [breadcrumb]="breadcrumb()" title="API Keys and SSH Keys">
+  <app-project-settings-navigation slot="settings-navigation" [projectUrlName]="projectName" />
+
+  @if (!canManageApiKeys() && !canManageSshKeys()) {
+    <gr-load-state [error]="missingPermission()" />
+  }
+
+  @if (canManageApiKeys()) {
+    <gr-settings-section
+      title="API Keys"
+      data-testid="project-api-keys"
+      description="The API keys for this project belong to no user. These keys reach only this project and the caches in the project's subscription. Evaluations show the key name when they start with this type of key."
+    >
+      @if (apiKeyList.keys().length) {
+        <button slot="actions" grButton label="Create API Key" icon="add" size="small" (click)="apiKeyList.openCreateDialog()"></button>
+      }
+      <app-api-key-list
+        #apiKeyList
+        [requests]="apiKeyRequests"
+        [projects]="projectOptions()"
+        [caches]="linkedCacheOptions()"
+        [allowAllProjectsAndCaches]="false"
+        [fixedProjectNames]="fixedProjectNames"
+      />
+    </gr-settings-section>
+  }
+
+  @if (canManageSshKeys()) {
+    <gr-settings-section
+      title="SSH Keys"
+      data-testid="project-ssh-keys"
+      description="SSH keys for this project log in to the Gradient Nix daemon over ssh-ng without a user. Each key can have its own project permissions. Builds and evaluations that start with such a key show the key name."
+    >
+      @if (sshKeyList()?.keys().length) {
+        <button slot="actions" grButton label="Add SSH Key" icon="add" size="small" (click)="sshKeyList()?.openDialog()"></button>
+      }
+      <gr-load-state
+        [loading]="!projectPermissions() && !projectPermissionsError()"
+        [empty]="!projectPermissions()"
+        [error]="projectPermissionsError()"
+        (retry)="loadProjectPermissions()"
+      >
+        @if (projectPermissions(); as permissions) {
+          <app-ssh-key-list [requests]="sshKeyRequests" [permissions]="permissions" [selectablePermissionIds]="holdablePermissionIds()" />
+        }
+      </gr-load-state>
+    </gr-settings-section>
+  }
+</gr-page-layout>

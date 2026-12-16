@@ -1889,9 +1889,27 @@ describe('EvaluationLogComponent', () => {
   });
 
   it('shows the evaluation and task the route already fetched without fetching them again', () => {
+    const { fixture, getEvaluation, getTask } = renderEvaluationFetchedByRoute();
+    expect(fixture.componentInstance.evaluation()?.id).toBe('eval-1');
+    expect(fixture.componentInstance.access().managed).toBe(true);
+    expect(getEvaluation).not.toHaveBeenCalled();
+    expect(getTask).not.toHaveBeenCalled();
+    expect((fixture.nativeElement as HTMLElement).querySelectorAll('gr-eval-status-badge')).toHaveLength(1);
+    fixture.destroy();
+  });
+
+  it('names the project key that started the evaluation in the header, with its kind', () => {
+    const { fixture } = renderEvaluationFetchedByRoute({ triggered_by: null, started_by_key: { kind: 'ssh_key', name: 'nixpkgs-review-gha' } });
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.textContent).toContain('Manual · started by nixpkgs-review-gha');
+    expect(root.querySelector('[data-testid="started-by-key-kind"]')?.textContent?.trim()).toBe('SSH Key');
+    fixture.destroy();
+  });
+
+  function renderEvaluationFetchedByRoute(fields: Partial<EvaluationResponse> = {}) {
     const evaluation = {
       id: 'eval-1', status: 'Failed', created_at: '2026-01-01T00:00:00', updated_at: '2026-01-01T00:00:00',
-      started_at: null, finished_at: null, trigger: null, task: 't1', task_name: 'nightly',
+      started_at: null, finished_at: null, trigger: null, task: 't1', task_name: 'nightly', ...fields,
     };
     const getEvaluation = vi.fn(() => of(evaluation));
     const getTask = vi.fn(() => of({ id: 't1', permissions: ['abortEvaluation'] }));
@@ -1916,11 +1934,6 @@ describe('EvaluationLogComponent', () => {
     });
     const fixture = TestBed.createComponent(EvaluationLogComponent);
     fixture.detectChanges();
-    expect(fixture.componentInstance.evaluation()?.id).toBe('eval-1');
-    expect(fixture.componentInstance.access().managed).toBe(true);
-    expect(getEvaluation).not.toHaveBeenCalled();
-    expect(getTask).not.toHaveBeenCalled();
-    expect((fixture.nativeElement as HTMLElement).querySelectorAll('gr-eval-status-badge')).toHaveLength(1);
-    fixture.destroy();
-  });
+    return { fixture, getEvaluation, getTask };
+  }
 });

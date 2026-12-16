@@ -16,7 +16,7 @@ Open **Settings** from the header.
 | Page | Content | Actions |
 |---|---|---|
 | Profile | Username, full name, email | Edit fields. Choose a theme under **Appearance**. **Delete Account** |
-| API Keys | The key, its permissions for all projects and caches and the entries of those projects and caches. The projects and caches that the key can access, the base URL for the API and an example of `curl` appear in **Access**. Only a key with no entries for a project or cache can provide **Create projects**. Keys cannot grant permissions that owners do not have on a project or cache. | **New API Key**, **Access**, edit, revoke, delete |
+| API Keys | The key, its permissions for all projects and caches and the entries of those projects and caches. The projects and caches that the key can access, the base URL for the API and an example of `curl` appear in **Access**. Only a key with no entries for a project or cache can provide **Create projects**. Keys cannot grant permissions that owners do not have on a project or cache. | **Create API Key**, **Access**, edit, revoke, delete |
 | Sessions | All devices currently signed in | **Revoke** a single session |
 
 The theme choice (**System**, **Light**, **Dark**) lives in the browser, not in the account.
@@ -32,11 +32,12 @@ Open **Settings** from the project page.
 | Section | Content | Actions |
 |---|---|---|
 | General | Name, display name, description, visibility | Edit. **Hide Build Requests task** removes the task holding `gradient build` evaluations from task lists. The evaluations themselves continue to run |
-| SSH Key | Public key used for cloning the project's repositories | Copy and add it as a deploy key on the Git host |
+| SSH Key | A key pair that Gradient can use to clone the project repository. This key is the identity of Gradient to the Git host, not a login key for Gradient. | Copy and add it as a deploy key on the Git host |
 | HTTPS Credentials for Git | Host, username and last modified timestamp of each credential for Git fetch over HTTPS. The system does not display the password. | **Add Credential** and **Replace** take a host, a user name and either a password or an access token. **Delete** asks for confirmation first. Changes require the `manageSshKey` permission. Projects from a [Nix declaration](../reference/state.md) show a read-only list. |
+| API Keys and SSH Keys | API keys and SSH keys that belong to the project instead of a user. Tools such as a deploy host log in with these keys. API keys can reach this project and the caches linked to the project. SSH keys carry their own project permissions. Build requests and evaluations started with a key show its name. | **Create API Key**, **Add SSH Key**, edit, revoke, delete. Changes to API keys need the `manageProjectApiKeys` permission. Changes to SSH keys need the `manageSshKey` permission and SSH enabled on the server. |
 | Danger Zone | | **Regenerate Key** invalidates the old key immediately. **Delete Project** removes the project |
 
-The project settings pages share a side navigation. Navigation items include General, Members, Workers, Cache Subscriptions, Git host connections, Secrets, Event notifications and Notices. Only pages that a user can open appear in that list.
+The project settings pages share a side navigation. Navigation items include General, Members, Workers, Cache Subscriptions, Git host connections, Secrets, API Keys and SSH Keys, Event notifications and Notices. Only pages that a user can open appear in that list.
 
 The **Notices** page can store a short message to show at the top of the project page. Each notice can carry a level (Info, Warning, Urgent), a title, an optional message and an optional time window. Web addresses in the message become links. Changes need `manageNotices` permission. Cache settings provide the same page for the cache page and need `manageCacheNotices` permission.
 
@@ -57,7 +58,9 @@ Public projects and caches also appear in lists of projects and caches, search, 
 | Visibility | Public caches hand out paths without credentials |
 | Signing Key | Current public keys and their start dates, plus retired keys. Use **Rotate Key** to make a new key pair. See [Signing Key](../concepts/caches.md#signing-key). |
 
-The items in the side navigation for cache settings also include **Members**, **Upstream Caches**, **Subscriptions**, **Webhooks** and **Notices**. The items on the cache page include **NARs**.
+The items in the side navigation for cache settings also include **Members**, **Upstream Caches**, **API Keys**, **Subscriptions**, **Webhooks** and **Notices**. The items on the cache page include **NARs**.
+
+API keys for a cache appear on its **API Keys** page. These keys can access only that cache. Changes need the `manageCacheKeys` permission.
 
 The pin button on the NARs tab can keep a path beyond garbage collection. This works regardless of gc.narTtlHours. A popup can ask whether to pin only this path or all paths that the path can reference. The Pinned column can show which user pinned a path. Filters can show only pinned paths. They can also show only unpinned paths.
 

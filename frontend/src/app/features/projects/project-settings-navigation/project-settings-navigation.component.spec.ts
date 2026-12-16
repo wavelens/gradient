@@ -23,6 +23,7 @@ interface NavigationOptions {
   superuser?: boolean;
   url?: string;
   enableNixChannels?: boolean;
+  sshEnabled?: boolean;
   nixChannelsEnabledOverride?: boolean;
 }
 
@@ -32,7 +33,7 @@ async function configureTestBedNavigateAndRenderProjectSettingsSideNavigation(op
     providers: [
       provideRouter([{ path: '**', component: EmptyRouteTargetComponent }]),
       { provide: AuthService, useValue: { user: signal({ superuser: options.superuser ?? false }) } },
-      { provide: ConfigService, useValue: { execEnabled: options.execEnabled ?? true } },
+      { provide: ConfigService, useValue: { execEnabled: options.execEnabled ?? true, sshEnabled: options.sshEnabled ?? true } },
       {
         provide: ActivatedRoute,
         useValue: projectRouteStub('acme', { managed: false, canEdit: false, canTrigger: false }, { permissions: options.permissions, role: options.role, enable_nix_channels: options.enableNixChannels ?? false }),
@@ -70,6 +71,15 @@ describe('ProjectSettingsNavigationComponent', () => {
   it('leaves out secrets and event notifications for a member who can only view', async () => {
     expect((await linkLabels({ permissions: ['viewProject'], role: 'View' })).map(([label]) => label))
       .toEqual(['General', 'Members', 'Workers', 'Cache subscriptions', 'Git host connections']);
+  });
+
+  it.each([
+    { permissions: ['viewProject', 'manageProjectApiKeys'] as Permission[], sshEnabled: false, shown: true },
+    { permissions: ['viewProject', 'manageSshKey'] as Permission[], sshEnabled: true, shown: true },
+    { permissions: ['viewProject', 'manageSshKey'] as Permission[], sshEnabled: false, shown: false },
+  ])('links API Keys and SSH Keys after Secrets for key managers (%o)', async ({ permissions, sshEnabled, shown }) => {
+    const links = await linkLabels({ permissions, role: 'Write', sshEnabled });
+    expect(links.some(([label, href]) => label === 'API Keys and SSH Keys' && href === '/project/acme/keys')).toBe(shown);
   });
 
   it('leaves out secrets when the server has exec jobs turned off', async () => {

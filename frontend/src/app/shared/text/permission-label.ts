@@ -13,7 +13,7 @@ const LABEL_OVERRIDES: Record<string, string> = {
   manageIntegrations: 'manage git host connections',
 };
 
-const ACRONYMS: ReadonlySet<string> = new Set(['ssh']);
+const ACRONYMS: ReadonlySet<string> = new Set(['ssh', 'api']);
 
 export function permissionLabel(id: string): string {
   return (

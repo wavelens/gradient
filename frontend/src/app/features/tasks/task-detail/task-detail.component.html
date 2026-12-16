@@ -123,7 +123,7 @@
                 <span class="ev-title" [class.mono]="!e.commit_message" [title]="getCommitMessageAndShortHashTooltip(e)">{{ evalTitle(e) }}</span>
               </span>
               <span class="l2">
-                <time [attr.datetime]="e.started_at ?? e.created_at">{{ monthDayClockTime(e.started_at ?? e.created_at) }}</time><span>{{ triggerLabel(e) }}</span><span>{{ evalDuration(e) }}</span>@if (retryOrRerunLabelByEvaluationId().get(e.id); as origin) {<span class="evaluation-origin">{{ origin }}</span>}
+                <time [attr.datetime]="e.started_at ?? e.created_at">{{ monthDayClockTime(e.started_at ?? e.created_at) }}</time><span>{{ triggerLabel(e) }}</span>@if (keyKindLabel(e); as keyKind) {<gr-badge data-testid="started-by-key-kind">{{ keyKind }}</gr-badge>}<span>{{ evalDuration(e) }}</span>@if (retryOrRerunLabelByEvaluationId().get(e.id); as origin) {<span class="evaluation-origin">{{ origin }}</span>}
               </span>
             </button>
           }
@@ -182,7 +182,11 @@
                     <span class="mono" [title]="sel.commit">{{ commitLabel(sel.commit) }}</span> ·
                   }
                 }
-                {{ triggerLabel(sel) }} ·
+                {{ triggerLabel(sel) }}
+                @if (keyKindLabel(sel); as keyKind) {
+                  <gr-badge data-testid="started-by-key-kind">{{ keyKind }}</gr-badge>
+                }
+                ·
                 @if (retryOrRerunLabelByEvaluationId().get(sel.id); as origin) {
                   @if (sel.retry_of) {
                     <a class="evaluation-origin" [routerLink]="links.task(projectName, taskName, sel.retry_of)">{{ origin }}</a> ·

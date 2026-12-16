@@ -8,6 +8,7 @@ import { Injectable, inject } from '@angular/core';
 import { Observable, tap } from 'rxjs';
 import { ApiService } from './api.service';
 import { AuthService } from './auth.service';
+import { ApiKeyRequests, createApiKeyRequests } from './api-key-requests';
 import {
   CachePublicKeyHistory,
   Paginated,
@@ -107,6 +108,10 @@ export class CachesService {
 
   getCacheStats(cache: string, traffic: TrafficKind = 'total'): Observable<CacheStatsResponse> {
     return this.api.get<CacheStatsResponse>(`caches/${cache}/stats?traffic=${traffic}`);
+  }
+
+  getApiKeyRequestsClient(cache: string): ApiKeyRequests {
+    return createApiKeyRequests(this.api, `caches/${cache}/api-keys`);
   }
 
   getUpstreamCaches(cache: string): Observable<UpstreamCacheItem[]> {

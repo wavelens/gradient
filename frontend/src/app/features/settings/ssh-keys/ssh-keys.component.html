@@ -6,8 +6,8 @@
 
 <gr-page-layout width="settings" title="SSH Keys">
   <app-settings-nav slot="banner" />
-  @if (keys().length) {
-    <button slot="actions" grButton label="Add SSH Key" icon="add" (click)="openDialog()"></button>
+  @if (keyList.keys().length) {
+    <button slot="actions" grButton label="Add SSH Key" icon="add" (click)="keyList.openDialog()"></button>
   }
 
   <gr-form-field label="Store address">
@@ -20,64 +20,5 @@
     <gr-copy-field [value]="sshConfig" multiline />
   </gr-form-field>
 
-  <gr-load-state
-    [loading]="loading()"
-    [error]="loadError()"
-    [empty]="keys().length === 0"
-    loadingMessage="Loading SSH keys..."
-    errorTitle="Failed to load SSH keys"
-    emptyIcon="terminal"
-    emptyTitle="No SSH keys"
-    (retry)="loadKeys()"
-  >
-    <button slot="empty-action" grButton label="Add SSH Key" icon="add" (click)="openDialog()"></button>
-      <gr-row-list>
-        @for (key of keys(); track key.id) {
-          <gr-row icon="terminal">
-            {{ key.name }}
-            <div slot="meta">
-              <div>{{ key.fingerprint }}</div>
-              <div>Last used {{ key.last_used_at ? (key.last_used_at | serverDate) : 'never' }}</div>
-            </div>
-            <div slot="actions">
-              <button
-                grButton
-                label="Delete"
-                icon="delete"
-                severity="danger"
-                (click)="deleteKey(key)"
-              ></button>
-            </div>
-          </gr-row>
-        }
-      </gr-row-list>
-  </gr-load-state>
+  <app-ssh-key-list #keyList [requests]="requests" />
 </gr-page-layout>
-
-<gr-dialog [(visible)]="showDialog" width="520px" header="Add SSH Key" [error]="errorMessage()" [busy]="saving()">
-  <gr-form-field label="Name" for="ssh-key-name" [invalid]="!!nameError()" [error]="nameError() ?? ''">
-    <input grInput id="ssh-key-name" [(ngModel)]="formName" placeholder="e.g. Laptop" (keyup.enter)="addKey()" />
-  </gr-form-field>
-
-  <gr-form-field label="Public key" for="ssh-key-public" [invalid]="!!publicKeyError()" [error]="publicKeyError() ?? ''">
-    <textarea
-      grInput
-      id="ssh-key-public"
-      rows="4"
-      [ngModel]="formPublicKey"
-      (ngModelChange)="onPublicKeyChange($event)"
-      placeholder="ssh-ed25519 AAAA... user@host"
-    ></textarea>
-  </gr-form-field>
-
-  <div grDialogFooter>
-    <button grButton label="Cancel" severity="secondary" (click)="showDialog.set(false)" [disabled]="saving()"></button>
-    <button
-      grButton
-      label="Add"
-      icon="add"
-      (click)="addKey()"
-      [loading]="saving()"
-    ></button>
-  </div>
-</gr-dialog>

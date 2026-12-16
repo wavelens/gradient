@@ -34,6 +34,8 @@ import {
   ProjectReadinessResponse,
 } from '@core/models';
 import { asSectionRequest } from '@core/interceptors/request-context';
+import { ApiKeyRequests, createApiKeyRequests } from './api-key-requests';
+import { SshKeyRequests, createSshKeyRequests } from './ssh-key-requests';
 
 @Injectable({ providedIn: 'root' })
 export class ProjectsService {
@@ -177,6 +179,14 @@ export class ProjectsService {
 
   listPublishedChannels(project: string): Observable<TaskChannelSummary[]> {
     return this.api.get<TaskChannelSummary[]>(`projects/${project}/published-channels`, asSectionRequest());
+  }
+
+  getApiKeyRequests(project: string): ApiKeyRequests {
+    return createApiKeyRequests(this.api, `projects/${project}/api-keys`);
+  }
+
+  getSshKeyRequests(project: string): SshKeyRequests {
+    return createSshKeyRequests(this.api, `projects/${project}/ssh-keys`);
   }
 
   getSubscribedCaches(project: string): Observable<CacheSubscriptionItem[]> {

@@ -7,9 +7,9 @@
 import { ActivatedRouteSnapshot, DefaultUrlSerializer, PRIMARY_OUTLET, Params, UrlSegment, UrlSegmentGroup, UrlTree } from '@angular/router';
 import type { GitHostConnectionOwner, TriggerType } from '@core/models';
 
-export type ProjectPage = 'settings' | 'members' | 'connect' | 'workers' | 'git-host-connections' | 'secrets' | 'nix-channels' | 'webhooks' | 'notices' | 'caches';
+export type ProjectPage = 'settings' | 'members' | 'connect' | 'workers' | 'git-host-connections' | 'secrets' | 'keys' | 'nix-channels' | 'webhooks' | 'notices' | 'caches';
 export type TaskPage = 'settings' | 'repository' | 'triggers' | 'actions' | 'flake-inputs' | 'metrics';
-export type CachePage = 'settings' | 'members' | 'upstream-caches' | 'nars' | 'subscriptions' | 'webhooks' | 'notices';
+export type CachePage = 'settings' | 'members' | 'upstream-caches' | 'api-keys' | 'nars' | 'subscriptions' | 'webhooks' | 'notices';
 export type TeamPage = 'settings' | 'members' | 'webhooks' | 'git-host-connections';
 export type SettingsPage = 'profile' | 'keys' | 'ssh-keys' | 'sessions' | 'invites' | 'access';
 export type BoardTab =

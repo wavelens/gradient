@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import type { TriggerType } from '@core/models';
+import type { StartedByKey, TriggerType } from '@core/models';
 
 export function getCiTriggerTypeLabel(type: TriggerType): string {
   switch (type) {
@@ -20,6 +20,7 @@ export function getCiTriggerTypeLabel(type: TriggerType): string {
 export function getEvaluationTriggerLabel(evaluation: {
   trigger?: { type: TriggerType } | null;
   triggered_by?: string | null;
+  started_by_key?: StartedByKey | null;
   pr_number?: number | null;
 }): string {
   const type = evaluation.trigger?.type;
@@ -29,5 +30,14 @@ export function getEvaluationTriggerLabel(evaluation: {
       ? ['PR', evaluation.pr_number && `#${evaluation.pr_number}`].filter(Boolean).join(' ')
       : getCiTriggerTypeLabel(type);
 
+  if (evaluation.started_by_key) return `${kind} · started by ${evaluation.started_by_key.name}`;
   return evaluation.triggered_by ? `${kind} · ${evaluation.triggered_by}` : kind;
+}
+
+export function getKeyKindLabel(evaluation: { started_by_key?: StartedByKey | null }): string | null {
+  switch (evaluation.started_by_key?.kind) {
+    case 'api_key': return 'API Key';
+    case 'ssh_key': return 'SSH Key';
+    default: return null;
+  }
 }

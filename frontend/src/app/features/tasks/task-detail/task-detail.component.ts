@@ -62,7 +62,7 @@ import {
   EvaluateRequest,
   EvaluationStatus,
 } from '@core/models';
-import { abortBuildConfirm, buildStatusNameFromStatusCode, abortedWithoutBuildsTitle, abortEvaluationConfirm, buildAbortTargetLine, evaluationAbortTarget, buildDurationTextForEvaluation, buildStatusToShowInEvaluation, canAbortBuild, canPrioritizeBuild, canRetryBuild, isRetryableBuildStatus, commitLabel, commitWebUrl, evaluationRetryOrRerunLabel, getAbortedEvaluationExplanationWithReplacementId, getArtefactsMenuItemDisabledReason, getClosureMenuItemDisabledReason, getRunningEvaluationProgress, getSbomDownloadMenuItemDisabledReason, showJobMenuItemDisabledReason, entryPointPhase, phaseInFinishedEvaluation, evaluationDuration, evaluationPhase, evaluationTitle, explainWaiting, getEvaluationTriggerLabel, inputFetchPhase, isEvaluationNotStartedStatus, isRunningEvaluationStatus, phaseProgress, removeNixErrorInternalsFromEvaluationMessage, buildTally, getBuildCountTextPieces, repositoryWebUrl, type AbortedEvaluationExplanation, type BuildTally, splitRepository, thunkProgress, waitingAccessFrom, type StatusPhase, nextPollText } from '@shared/evaluation';
+import { abortBuildConfirm, buildStatusNameFromStatusCode, abortedWithoutBuildsTitle, abortEvaluationConfirm, buildAbortTargetLine, evaluationAbortTarget, buildDurationTextForEvaluation, buildStatusToShowInEvaluation, canAbortBuild, canPrioritizeBuild, canRetryBuild, isRetryableBuildStatus, commitLabel, commitWebUrl, evaluationRetryOrRerunLabel, getAbortedEvaluationExplanationWithReplacementId, getArtefactsMenuItemDisabledReason, getClosureMenuItemDisabledReason, getRunningEvaluationProgress, getSbomDownloadMenuItemDisabledReason, showJobMenuItemDisabledReason, entryPointPhase, phaseInFinishedEvaluation, evaluationDuration, evaluationPhase, evaluationTitle, explainWaiting, getEvaluationTriggerLabel, getKeyKindLabel, inputFetchPhase, isEvaluationNotStartedStatus, isRunningEvaluationStatus, phaseProgress, removeNixErrorInternalsFromEvaluationMessage, buildTally, getBuildCountTextPieces, repositoryWebUrl, type AbortedEvaluationExplanation, type BuildTally, splitRepository, thunkProgress, waitingAccessFrom, type StatusPhase, nextPollText } from '@shared/evaluation';
 
 const NO_EVALUATION_SELECTED = 'No evaluation selected.';
 
@@ -752,6 +752,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   }
 
   readonly triggerLabel = getEvaluationTriggerLabel;
+  readonly keyKindLabel = getKeyKindLabel;
 
   getFailedAttributeTooltipText(failure: FailedAttributeSummary): string {
     return `${failure.eval} - ${removeNixErrorInternalsFromEvaluationMessage(removeAnsiEscapeSequences(failure.message))}`;
