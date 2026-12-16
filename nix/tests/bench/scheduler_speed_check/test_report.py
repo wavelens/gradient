@@ -76,6 +76,31 @@ def cache_query_summary(queries, paths, found, failed=0, answered=None):
             "latency_ms": {"median": 4.0, "percentile_95": 12.5, "max_value": 80.0}}
 
 
+def busy_workers_dispatch():
+    return {"derivations": 12_561, "workers": 64, "slots_per_worker": 4, "cpu_percent_per_build": 50.0,
+            "cargo_profile": "test", "simulated_build_duration_ms": 100, "excess_ready_builds": 12_304,
+            "slot_freed_to_assigned_ms": {"median": 3.5, "percentile_95": 21.25, "max_value": 140.0},
+            "slot_freed_to_assigned_count": 12_100,
+            "ready_to_dispatched_percentiles_ms": {"median": 1800.0, "percentile_95": 4200.0, "max_value": 4900.0},
+            "wide_phase_wall_ms": 30_000, "optimal_wide_phase_wall_ms": 4_900,
+            "steady_builds_per_second": 410.5, "optimal_builds_per_second": 2560.0,
+            "max_builds_in_progress": 256,
+            "dispatch_milliseconds_by_step": {"claim write": metric(600.0, max_value=9.5)},
+            "scheduler_message_ms": {"AssignPendingJobs": metric(750.0), "EnqueueMany": metric(250.0)},
+            "step_duration_percentiles": {"upload": {"median": 39.1, "percentile_95": 100.2, "max_value": 236.0}}}
+
+
+def write_report_files(tmp, busy=None):
+    folder = pathlib.Path(tmp)
+    (folder / "measurements.json").write_text(json.dumps(measurements()))
+    (folder / "baseline.json").write_text(json.dumps(baseline()))
+    if busy is not None:
+        (folder / "busy_workers_dispatch.json").write_text(json.dumps(busy))
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = write_report.main([str(folder / "measurements.json"), str(folder / "baseline.json"), tmp])
+    return code, (folder / "summary.txt").read_text(), (folder / "report" / "index.html").read_text()
+
+
 def passing_run(builds):
     run = measurements(wall_ms=100_000, builds=builds)
     run["phases_ms"].update(first_assignment=1_000, first_wide_assignment=21_000)
@@ -246,6 +271,26 @@ class ReportTest(unittest.TestCase):
         run = measurements()
         self.assertIn("upstream cache 900 requests, 9 waited 2 s", format_speed_summary(run, baseline(), []))
         self.assertIn("handled 900 requests", page.render_speed_check_page(run, baseline(), []))
+
+    def test_summary_and_page_show_dispatch_to_busy_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, summary, html = write_report_files(tmp, busy_workers_dispatch())
+        self.assertEqual(code, 0)
+        self.assertIn("dispatch to busy workers: 64x4 slots at 50% CPU per build, 12304 ready builds beyond all slots, "
+                      "slot freed to assigned p50 3.5 p95 21.2 max 140.0 ms (12100 slots), "
+                      "ready to dispatched p50 1800.0 p95 4200.0 max 4900.0 ms, 410.5 of 2560.0 builds/s, "
+                      "wide phase 30000 ms, optimal 4900 ms", summary)
+        for expected in ["Dispatch to Busy Workers", "64 x 4", "50%", "12304", "3.5 / 21.2 / 140.0 (12100 slots)",
+                         "1800.0 / 4200.0 / 4900.0", "410.5 of 2560.0", "30000 of 4900", "256 of 256",
+                         "claim write", "9.5", "1000.0", "upload", "39.1 / 100.2 / 236.0"]:
+            self.assertIn(expected, html)
+
+    def test_a_report_without_the_busy_workers_file_leaves_out_the_section(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, summary, html = write_report_files(tmp)
+        self.assertEqual(code, 0)
+        self.assertNotIn("dispatch to busy workers", summary)
+        self.assertNotIn("Dispatch to Busy Workers", html)
 
 
 class CompareSpeedRunsTest(unittest.TestCase):

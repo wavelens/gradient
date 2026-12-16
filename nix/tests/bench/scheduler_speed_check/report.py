@@ -133,6 +133,22 @@ def upstream_cache_lines(measurements):
         requests=upstream["request_count"], slow=upstream["two_second_delay_count"])]
 
 
+def percentiles_text(latency):
+    return f"p50 {latency['median']:.1f} p95 {latency['percentile_95']:.1f} max {latency['max_value']:.1f} ms"
+
+
+def busy_workers_dispatch_lines(busy):
+    if not busy:
+        return []
+    return [f"dispatch to busy workers: {busy['workers']}x{busy['slots_per_worker']} slots at "
+            f"{busy['cpu_percent_per_build']:.0f}% CPU per build, {busy['excess_ready_builds']} ready builds beyond all slots, "
+            f"slot freed to assigned {percentiles_text(busy['slot_freed_to_assigned_ms'])} "
+            f"({busy['slot_freed_to_assigned_count']} slots), "
+            f"ready to dispatched {percentiles_text(busy['ready_to_dispatched_percentiles_ms'])}, "
+            f"{busy['steady_builds_per_second']:.1f} of {busy['optimal_builds_per_second']:.1f} builds/s, "
+            f"wide phase {busy['wide_phase_wall_ms']} ms, optimal {busy['optimal_wide_phase_wall_ms']} ms"]
+
+
 def speed_check_failures(measurements, baseline):
     per_build = divide_counts_by_builds(measurements)
     limits = baseline["limits_per_build"]
@@ -150,7 +166,7 @@ def speed_check_failures(measurements, baseline):
     return failures
 
 
-def format_speed_summary(measurements, baseline, failures):
+def format_speed_summary(measurements, baseline, failures, busy=None):
     per_build = divide_counts_by_builds(measurements)
     limits = baseline["limits_per_build"]
     lines = [
@@ -168,5 +184,6 @@ def format_speed_summary(measurements, baseline, failures):
     lines += cache_query_lines(measurements)
     lines += heap_memory_lines(measurements)
     lines += upstream_cache_lines(measurements)
+    lines += busy_workers_dispatch_lines(busy)
     lines.append("verdict: " + ("fail: " + "; ".join(failures) if failures else "pass"))
     return "\n".join(lines) + "\n"

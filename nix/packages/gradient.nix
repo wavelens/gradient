@@ -205,7 +205,7 @@ craneLib.buildPackage (commonArgs // rec {
       '' + lib.optionalString (!workerOnly) ''
         psql -U postgres -c 'SELECT pg_stat_statements_reset()'
         SPEED_TEST_JSON_DIR=$TMPDIR/scheduler-speed cargo nextest run --cargo-profile $CARGO_PROFILE \
-          ${commonArgs.cargoExtraArgs} --run-ignored only --retries 0 \
+          ${commonArgs.cargoExtraArgs} --run-ignored only --retries 0 --test-threads 1 \
           -E 'package(gradient-server) & test(/^scheduler_speed_test::/)'
         PYTHONPATH=${../tests/bench/evalbench}:${../tools/evalbench-inspector} \
           python3 ${../tests/bench/scheduler_speed_check}/write_report.py \

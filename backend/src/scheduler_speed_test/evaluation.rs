@@ -22,8 +22,9 @@ use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sea_orm::{ConnectionTrait, DatabaseConnection, SqlxPostgresConnector};
 
 use super::server::{EVAL_WORKER_ID, SpeedTestServer};
-use super::workers::{WorkerFrameCounts, send_heartbeat};
+use super::workers::{SimulatedWorker, WorkerFrameCounts, send_heartbeat};
 use super::workload::SyntheticGraph;
+use tokio::sync::watch;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -135,7 +136,8 @@ pub(crate) async fn report_evaluation(
         wait_until_completion_applied(server, give_up_at).await?;
         anyhow::Ok(reported_at)
     };
-    let worker_liveness_task = send_heartbeat(&peer);
+    let idle_worker = SimulatedWorker::new(String::new(), 0.0, watch::channel(true).1);
+    let worker_liveness_task = send_heartbeat(&peer, &idle_worker);
     let reported_at = tokio::select! {
         reported_at = reported => reported_at?,
         () = worker_liveness_task => anyhow::bail!("the evaluation worker connection closed"),

@@ -18,6 +18,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    use tokio::sync::watch;
+
     use gradient_util::telemetry::metric::{
         GRAPH_SAVEPOINT_COUNT, GRAPH_TRANSACTION_ATTEMPTS, GRAPH_TRANSACTION_MS,
         GRAPH_TRANSACTION_RETRIES, GRAPH_WRITER_MESSAGES_RECEIVED,
@@ -27,21 +29,23 @@ mod tests {
         count_completed_derivation_builds, report_evaluation, wait_for_evaluation_finished,
     };
     use super::measurement::{
-        DatabaseCounters, HeapMeasurement, MostParentsMeasurement, PARENT_STILL_BLOCKED_ROWS_SQL,
-        PhaseBoundarySnapshot, PhaseOffsets, RecordTransactionMeasurements, RunCounts,
-        SpeedTestMeasurements, StageLatencyPercentiles, build_graph_measurement,
-        capture_phase_boundary, chain_completion_gaps, connect_to_stats_database,
-        derivation_with_most_parents, max_concurrent_builds, measure_statement_diffs, p50_p95_max,
-        phase_timings_from_boundaries, read_counters_now, read_database_counters,
-        read_statement_snapshot, record_most_parents_unblock, run_future_watch_phases,
-        server_latency_percentiles, snapshot_deltas_by_label, steady_build_rate, sum_analyze_calls,
-        sum_metrics_by_label_per_minute, sum_sample_count, summarize_cache_queries,
-        test_binary_profile, top_statements_by_time_and_calls, write_measurements_json,
+        BusyWorkersDispatchResult, DatabaseCounters, HeapMeasurement, MostParentsMeasurement,
+        PARENT_STILL_BLOCKED_ROWS_SQL, PhaseBoundarySnapshot, PhaseOffsets,
+        RecordTransactionMeasurements, RunCounts, SpeedTestMeasurements, StageLatencyPercentiles,
+        build_graph_measurement, capture_phase_boundary, chain_completion_gaps,
+        connect_to_stats_database, derivation_with_most_parents, max_concurrent_builds,
+        measure_statement_diffs, p50_p95_max, phase_timings_from_boundaries, read_counters_now,
+        read_database_counters, read_statement_snapshot, record_most_parents_unblock,
+        run_future_watch_phases, server_latency_percentiles, snapshot_deltas_by_label,
+        steady_build_rate, sum_analyze_calls, sum_metrics_by_label_per_minute, sum_sample_count,
+        summarize_cache_queries, test_binary_profile, top_statements_by_time_and_calls,
+        wait_for_all_builds_probed, write_json_to_env_dir,
     };
-    use super::server::{SIMULATED_WORKER_COUNT, SpeedTestServer};
+    use super::server::SpeedTestServer;
     use super::server_heap_allocator::{HeapPeakSampler, net_heap_bytes};
     use super::workers::{
-        BUILD_DURATION, CacheQueryRecorder, QueryPathSet, SimulatedBuildWorkers, output_path_nar,
+        BUILD_DURATION, CPU_REPORT_INTERVAL, CacheQueryRecorder, QueryPathSet,
+        SimulatedBuildWorkers, WorkerTimings, output_path_nar,
     };
     use super::workload::{
         DependencyOutputs, SPEED_CHECK_GRAPH_PARAMETERS, SyntheticGraph, TestGraphShape,
@@ -49,6 +53,66 @@ mod tests {
     };
 
     const DEFAULT_SPEED_TEST_DEADLINE_SECS: u64 = 900;
+    const DEFAULT_SPEED_TEST_WORKERS: usize = 16;
+    const DEFAULT_SLOTS_PER_WORKER: u32 = 128;
+    const DEFAULT_BUSY_WORKER_COUNT: usize = 32;
+    const DEFAULT_BUSY_SLOTS_PER_WORKER: u32 = 4;
+    const BUSY_CPU_PERCENT_PER_BUILD: f32 = 50.0;
+    const MIN_WAITING_BUILDS: usize = 1000;
+    const BUSY_WORKERS_WIDE_PHASE_MIN_CPU_REPORT_INTERVALS: usize = 3;
+
+    struct WorkerSimulation {
+        workers: usize,
+        slots_per_worker: u32,
+        cpu_percent_per_build: f32,
+        hold_builds_until_cache_checked: bool,
+    }
+
+    impl WorkerSimulation {
+        fn total_slots(&self) -> usize {
+            self.workers * usize::try_from(self.slots_per_worker).unwrap()
+        }
+    }
+
+    fn worker_simulation_from_env(
+        default_workers: usize,
+        default_slots_per_worker: u32,
+        default_cpu_percent_per_build: f32,
+    ) -> WorkerSimulation {
+        WorkerSimulation {
+            workers: read_env_number_or_default("SPEED_TEST_WORKERS", default_workers),
+            slots_per_worker: read_env_number_or_default(
+                "SPEED_TEST_SLOTS_PER_WORKER",
+                default_slots_per_worker,
+            ),
+            cpu_percent_per_build: read_env_number_or_default(
+                "SPEED_TEST_CPU_PERCENT_PER_BUILD",
+                default_cpu_percent_per_build,
+            ),
+            hold_builds_until_cache_checked: false,
+        }
+    }
+
+    // The defaults for the derivation count make at least 1,000 ready builds wait for slots
+    // until the end of the steady phase (90% of completions).
+    fn default_derivation_count(total_slots: usize) -> usize {
+        1 + 10 * (MIN_WAITING_BUILDS + total_slots)
+    }
+
+    fn default_busy_workers_derivations(total_slots: usize) -> usize {
+        let builds_per_slot_and_report =
+            usize::try_from(CPU_REPORT_INTERVAL.as_millis() / BUILD_DURATION.as_millis()).unwrap();
+        let at_half_the_optimal_rate = total_slots * builds_per_slot_and_report / 2;
+        default_derivation_count(total_slots)
+            .max(1 + BUSY_WORKERS_WIDE_PHASE_MIN_CPU_REPORT_INTERVALS * at_half_the_optimal_rate)
+    }
+
+    fn speed_test_deadline() -> Duration {
+        Duration::from_secs(read_env_number_or_default(
+            "SPEED_TEST_DEADLINE_SECS",
+            DEFAULT_SPEED_TEST_DEADLINE_SECS,
+        ))
+    }
 
     #[expect(
         clippy::disallowed_methods,
@@ -71,12 +135,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn tiny_graph_speed_run_completes() {
-        let server = SpeedTestServer::start().await.unwrap();
+        let server = SpeedTestServer::start(1).await.unwrap();
         let graph = make_synthetic_derivation_graph(1, &TINY_TEST_GRAPH_SHAPE);
         let workers = SimulatedBuildWorkers::connect(
             &server,
             1,
             4,
+            0.0,
+            &watch::channel(true).1,
             output_path_nar,
             cache_queries_for(&graph),
         )
@@ -148,7 +214,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_run_that_never_finishes_fails_within_its_deadline() {
-        let server = SpeedTestServer::start().await.unwrap();
+        let server = SpeedTestServer::start(1).await.unwrap();
         let graph = make_synthetic_derivation_graph(1, &TINY_TEST_GRAPH_SHAPE);
         let give_up_at = Instant::now() + Duration::from_secs(20);
         let eval = report_evaluation(&server, &graph, give_up_at)
@@ -169,12 +235,19 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_build_job_fails_the_run_at_once_and_names_the_job() {
-        let server = SpeedTestServer::start().await.unwrap();
+        let server = SpeedTestServer::start(1).await.unwrap();
         let graph = make_synthetic_derivation_graph(1, &TINY_TEST_GRAPH_SHAPE);
-        let workers =
-            SimulatedBuildWorkers::connect(&server, 1, 4, |_| None, cache_queries_for(&graph))
-                .await
-                .unwrap();
+        let workers = SimulatedBuildWorkers::connect(
+            &server,
+            1,
+            4,
+            0.0,
+            &watch::channel(true).1,
+            |_| None,
+            cache_queries_for(&graph),
+        )
+        .await
+        .unwrap();
         let give_up_at = Instant::now() + Duration::from_secs(60);
         let eval = report_evaluation(&server, &graph, give_up_at)
             .await
@@ -206,14 +279,45 @@ mod tests {
             ),
             ..SPEED_CHECK_GRAPH_PARAMETERS
         };
-        let deadline = Duration::from_secs(read_env_number_or_default(
-            "SPEED_TEST_DEADLINE_SECS",
-            DEFAULT_SPEED_TEST_DEADLINE_SECS,
-        ));
-        let server = SpeedTestServer::start().await.unwrap();
+        let simulation =
+            worker_simulation_from_env(DEFAULT_SPEED_TEST_WORKERS, DEFAULT_SLOTS_PER_WORKER, 0.0);
+        let server = SpeedTestServer::start(simulation.workers).await.unwrap();
         let graph = make_synthetic_derivation_graph(20261211, &shape);
-        let measurements = run_speed_test(&server, &graph, 128, deadline).await;
-        write_measurements_json(&measurements).unwrap();
+        let (measurements, _) =
+            run_speed_test(&server, &graph, &simulation, speed_test_deadline()).await;
+        write_json_to_env_dir("measurements.json", &measurements).unwrap();
+        server.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore = "scheduler speed check, run by the unittest derivation"]
+    async fn measure_dispatch_to_busy_workers() {
+        let simulation = WorkerSimulation {
+            hold_builds_until_cache_checked: true,
+            ..worker_simulation_from_env(
+                DEFAULT_BUSY_WORKER_COUNT,
+                DEFAULT_BUSY_SLOTS_PER_WORKER,
+                BUSY_CPU_PERCENT_PER_BUILD,
+            )
+        };
+        let shape = TestGraphShape {
+            chain_derivation_count: 1,
+            wide_layer_count: 1,
+            derivation_count: read_env_number_or_default(
+                "SPEED_TEST_BUSY_DERIVATIONS",
+                default_busy_workers_derivations(simulation.total_slots()),
+            ),
+        };
+        let server = SpeedTestServer::start(simulation.workers).await.unwrap();
+        let graph = make_synthetic_derivation_graph(20261216, &shape);
+        let (measurements, worker_timings) =
+            run_speed_test(&server, &graph, &simulation, speed_test_deadline()).await;
+        let result = BusyWorkersDispatchResult::new(
+            measurements,
+            simulation.cpu_percent_per_build,
+            &worker_timings,
+        );
+        write_json_to_env_dir("busy_workers_dispatch.json", &result).unwrap();
         server.stop().await;
     }
 
@@ -227,21 +331,25 @@ mod tests {
     async fn run_speed_test(
         server: &SpeedTestServer,
         graph: &SyntheticGraph,
-        slots_per_worker: u32,
+        simulation: &WorkerSimulation,
         deadline: Duration,
-    ) -> SpeedTestMeasurements {
+    ) -> (SpeedTestMeasurements, WorkerTimings) {
         let dependencies = graph.dependency_indexes();
         let graph_measurement = build_graph_measurement(graph, &dependencies);
         let optimal_wall_ms = optimal_phase_wall_time(
             &dependencies,
             graph.chain_derivation_count,
-            SIMULATED_WORKER_COUNT * usize::try_from(slots_per_worker).unwrap(),
+            simulation.total_slots(),
             BUILD_DURATION,
         );
+        let (cache_check_sender, cache_check_done) =
+            watch::channel(!simulation.hold_builds_until_cache_checked);
         let workers = SimulatedBuildWorkers::connect(
             server,
-            SIMULATED_WORKER_COUNT,
-            slots_per_worker,
+            simulation.workers,
+            simulation.slots_per_worker,
+            simulation.cpu_percent_per_build,
+            &cache_check_done,
             output_path_nar,
             Arc::new(CacheQueryRecorder::new(DependencyOutputs::from_graph(
                 graph,
@@ -273,7 +381,7 @@ mod tests {
             .split_once('-')
             .expect("a store path");
         let run_finished = AtomicBool::new(false);
-        let (watched, unblock_measurements) = tokio::join!(
+        let (watched, unblock_measurements, cache_check) = tokio::join!(
             async {
                 let watched = run_future_watch_phases(
                     &workers,
@@ -302,7 +410,21 @@ mod tests {
                 parent_count,
                 &run_finished,
             ),
+            async {
+                if simulation.hold_builds_until_cache_checked {
+                    wait_for_all_builds_probed(
+                        server,
+                        graph.derivations.len(),
+                        give_up_at,
+                        &cache_check_sender,
+                    )
+                    .await
+                } else {
+                    Ok(())
+                }
+            },
         );
+        cache_check.unwrap();
         let ((eval, finished_at), observation) = watched.unwrap();
         let peak_server_heap_bytes = heap_peak_sampler.stop();
         let metrics_at_evaluation_end = sum_metrics_by_label_per_minute();
@@ -340,6 +462,7 @@ mod tests {
         let last_completion = *completions.iter().max().expect("a build completed");
         let cache_query_records = workers.cache_queries().take_records();
         let max_cache_queries_in_flight = workers.cache_queries().max_in_flight();
+        let worker_timings = workers.worker_timings();
         let frames = workers.stop().await;
 
         let started = PhaseBoundarySnapshot {
@@ -375,11 +498,11 @@ mod tests {
         .unwrap_or_default();
 
         let since_claim = |at: Instant| at.saturating_duration_since(eval.claimed_at).as_millis();
-        SpeedTestMeasurements {
+        let measurements = SpeedTestMeasurements {
             derivations: graph.derivations.len(),
             builds: usize::try_from(builds).unwrap(),
-            workers: SIMULATED_WORKER_COUNT,
-            slots_per_worker,
+            workers: simulation.workers,
+            slots_per_worker: simulation.slots_per_worker,
             cargo_profile: test_binary_profile(&std::env::current_exe().unwrap()),
             wall_ms: since_claim(finished_at),
             simulated_build_duration_ms: BUILD_DURATION.as_millis(),
@@ -436,6 +559,7 @@ mod tests {
                 graph.derivations.len(),
             ),
             upstream_cache: server.upstream_cache.counts(),
-        }
+        };
+        (measurements, worker_timings)
     }
 }

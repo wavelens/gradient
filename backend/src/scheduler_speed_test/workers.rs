@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ use tokio::task::JoinSet;
 use super::server::{SpeedTestServer, build_worker_id};
 use super::workload::DependencyOutputs;
 
-const LIVENESS_FRAME_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const CPU_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 pub(crate) const BUILD_DURATION: Duration = Duration::from_millis(100);
 const LARGE_CACHE_QUERY_EVERY_N_BUILDS: usize = 16;
 const MAX_STORE_PATHS_PER_CLOSURE_QUERY: usize = 1000;
@@ -175,6 +175,76 @@ pub(crate) struct WorkerFrameCounts {
 struct JobTimestamps {
     first_assigned_at_by_drv: Mutex<HashMap<String, Instant>>,
     completions: Mutex<Vec<(String, Instant)>>,
+    unmatched_slot_free_times: Mutex<HashMap<String, VecDeque<Instant>>>,
+    dispatch_latencies_ms: Mutex<Vec<f64>>,
+    step_durations_ms: Mutex<BTreeMap<&'static str, Vec<f64>>>,
+}
+
+pub(crate) struct WorkerTimings {
+    pub slot_freed_to_assigned_ms: Vec<f64>,
+    pub step_durations_ms: BTreeMap<&'static str, Vec<f64>>,
+}
+
+impl JobTimestamps {
+    fn record_step_millis(&self, step: &'static str, started: Instant) {
+        self.step_durations_ms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(step)
+            .or_default()
+            .push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    fn record_free_slot(&self, worker_id: &str) {
+        self.unmatched_slot_free_times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(worker_id.to_owned())
+            .or_default()
+            .push_back(Instant::now());
+    }
+
+    fn record_freed_slot_wait_ms(&self, worker_id: &str) {
+        let freed_at = self
+            .unmatched_slot_free_times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(worker_id)
+            .and_then(VecDeque::pop_front);
+        if let Some(freed_at) = freed_at {
+            self.dispatch_latencies_ms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(freed_at.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+}
+
+pub(crate) struct SimulatedWorker {
+    worker_id: String,
+    pending_jobs: AtomicU32,
+    cpu_percent_per_build: f32,
+    cache_check_done: watch::Receiver<bool>,
+}
+
+impl SimulatedWorker {
+    pub(crate) fn new(
+        worker_id: String,
+        cpu_percent_per_build: f32,
+        cache_check_done: watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            worker_id,
+            pending_jobs: AtomicU32::new(0),
+            cpu_percent_per_build,
+            cache_check_done,
+        }
+    }
+
+    fn cpu_usage_percent(&self) -> f32 {
+        let running = self.pending_jobs.load(Ordering::Relaxed);
+        (running as f32 * self.cpu_percent_per_build).min(100.0)
+    }
 }
 
 type JobWakeSenders = HashMap<String, oneshot::Sender<()>>;
@@ -197,6 +267,8 @@ impl SimulatedBuildWorkers {
         server: &SpeedTestServer,
         workers: usize,
         slots: u32,
+        cpu_percent_per_build: f32,
+        cache_check_done: &watch::Receiver<bool>,
         nar_for_output: NarForOutput,
         cache_queries: Arc<CacheQueryRecorder>,
     ) -> anyhow::Result<Self> {
@@ -223,16 +295,26 @@ impl SimulatedBuildWorkers {
                 limit: slots,
             })
             .await?;
+            let simulated = Arc::new(SimulatedWorker::new(
+                id,
+                cpu_percent_per_build,
+                cache_check_done.clone(),
+            ));
+            send_worker_metrics(&peer, 0.0).await?;
             message_loops.spawn({
                 let peer = Arc::clone(&peer);
-                async move { send_heartbeat(&peer).await }
+                let simulated = Arc::clone(&simulated);
+                async move {
+                    tokio::time::sleep(CPU_REPORT_INTERVAL).await;
+                    send_heartbeat(&peer, &simulated).await;
+                }
             });
             message_loops.spawn(run_worker_message_loop(
                 Arc::clone(&peer),
+                simulated,
                 messages,
                 nar_for_output,
                 Arc::clone(&timestamps),
-                id,
                 Arc::clone(&first_failure),
                 Arc::clone(&cache_queries),
             ));
@@ -283,6 +365,23 @@ impl SimulatedBuildWorkers {
             .clone()
     }
 
+    pub fn worker_timings(&self) -> WorkerTimings {
+        WorkerTimings {
+            slot_freed_to_assigned_ms: self
+                .timestamps
+                .dispatch_latencies_ms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            step_durations_ms: self
+                .timestamps
+                .step_durations_ms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        }
+    }
+
     pub fn first_assignment(&self) -> Option<Instant> {
         self.first_assigned_times().into_values().min()
     }
@@ -315,38 +414,45 @@ impl SimulatedBuildWorkers {
     }
 }
 
-pub(crate) async fn send_heartbeat(peer: &ProtoPeer) {
-    let mut ticks = tokio::time::interval(LIVENESS_FRAME_INTERVAL);
+pub(crate) async fn send_heartbeat(peer: &ProtoPeer, simulated: &SimulatedWorker) {
+    let mut ticks = tokio::time::interval(CPU_REPORT_INTERVAL);
     loop {
         ticks.tick().await;
-        let sent = peer
-            .send(ClientMessage::WorkerMetrics {
-                cpu_usage_pct: 0.0,
-                ram_free_mb: 1_000_000,
-                disk_speed_mbps: None,
-                upload_speed_mbps: None,
-                download_speed_mbps: None,
-                build_peak_ram_mb: None,
-                lifetime_left_secs: None,
-                exec: None,
-                running_build_cpu_ram_samples: None,
-            })
-            .await;
-        if sent.is_err() {
+        if send_worker_metrics(peer, simulated.cpu_usage_percent())
+            .await
+            .is_err()
+        {
             return;
         }
     }
 }
 
+async fn send_worker_metrics(peer: &ProtoPeer, cpu_usage_pct: f32) -> anyhow::Result<()> {
+    peer.send(ClientMessage::WorkerMetrics {
+        cpu_usage_pct,
+        ram_free_mb: 1_000_000,
+        disk_speed_mbps: None,
+        upload_speed_mbps: None,
+        download_speed_mbps: None,
+        build_peak_ram_mb: None,
+        lifetime_left_secs: None,
+        exec: None,
+        running_build_cpu_ram_samples: None,
+    })
+    .await?;
+    Ok(())
+}
+
 async fn run_worker_message_loop(
     peer: Arc<ProtoPeer>,
+    simulated: Arc<SimulatedWorker>,
     mut messages: mpsc::UnboundedReceiver<ServerMessage>,
     nar_for_output: NarForOutput,
     timestamps: Arc<JobTimestamps>,
-    worker_id: String,
     first_failure: Arc<watch::Sender<Option<String>>>,
     cache_queries: Arc<CacheQueryRecorder>,
 ) {
+    let worker_id = simulated.worker_id.clone();
     let mut job_wake_senders_by_id = JobWakeSenders::new();
     let mut jobs = JoinSet::new();
     while let Some(message) = messages.recv().await {
@@ -358,7 +464,9 @@ async fn run_worker_message_loop(
                 uncommitted_input_paths,
                 ..
             } => {
+                simulated.pending_jobs.fetch_add(1, Ordering::Relaxed);
                 if let Job::Build(build) = &job {
+                    timestamps.record_freed_slot_wait_ms(&worker_id);
                     timestamps
                         .first_assigned_at_by_drv
                         .lock()
@@ -376,28 +484,33 @@ async fn run_worker_message_loop(
                     assignment_id,
                     job,
                 };
-                let (peer, timestamps, first_failure, cache_queries) = (
+                let (peer, simulated, timestamps, first_failure, cache_queries, worker_id) = (
                     Arc::clone(&peer),
+                    Arc::clone(&simulated),
                     Arc::clone(&timestamps),
                     Arc::clone(&first_failure),
                     Arc::clone(&cache_queries),
+                    worker_id.clone(),
                 );
                 jobs.spawn(async move {
                     let job_id = assignment.job_id.clone();
-                    if let Err(error) = run_build_job(
+                    let outcome = run_build_job(
                         &peer,
+                        &simulated,
                         assignment,
                         inputs_committed_rx,
                         nar_for_output,
                         &timestamps,
                         &cache_queries,
                     )
-                    .await
-                    {
-                        record_first_failure(
+                    .await;
+                    simulated.pending_jobs.fetch_sub(1, Ordering::Relaxed);
+                    match outcome {
+                        Ok(()) => timestamps.record_free_slot(&worker_id),
+                        Err(error) => record_first_failure(
                             &first_failure,
                             format!("the simulated build job {job_id} failed: {error:#}"),
-                        );
+                        ),
                     }
                 });
             }
@@ -447,6 +560,7 @@ fn record_first_failure(first_failure: &watch::Sender<Option<String>>, failure: 
 
 async fn run_build_job(
     peer: &ProtoPeer,
+    simulated: &SimulatedWorker,
     assignment: Assignment,
     inputs_committed_rx: Option<oneshot::Receiver<()>>,
     nar_for_output: NarForOutput,
@@ -460,6 +574,7 @@ async fn run_build_job(
         );
     };
     let build = &job.build;
+    let job_started = Instant::now();
     peer.send(ClientMessage::AssignJobResponse {
         job_id: assignment.job_id.clone(),
         accepted: true,
@@ -473,6 +588,7 @@ async fn run_build_job(
     {
         return Ok(());
     }
+    timestamps.record_step_millis("inputs committed", job_started);
     let update = |update| ClientMessage::JobUpdate {
         job_id: assignment.job_id.clone(),
         assignment_id: assignment.assignment_id.clone(),
@@ -484,11 +600,18 @@ async fn run_build_job(
     .await?;
     peer.send(update(JobUpdateKind::Stage(BuildStage::Prefetch)))
         .await?;
+    let step_started = Instant::now();
     cache_queries
         .ask_direct_inputs(peer, &assignment.job_id, &build.drv_path)
         .await;
+    timestamps.record_step_millis("direct input cache query", step_started);
     peer.send(update(JobUpdateKind::Stage(BuildStage::Build)))
         .await?;
+    let _ = simulated
+        .cache_check_done
+        .clone()
+        .wait_for(|done| *done)
+        .await;
     tokio::join!(
         tokio::time::sleep(BUILD_DURATION),
         cache_queries.ask_input_closure_on_every_nth_build(
@@ -510,6 +633,7 @@ async fn run_build_job(
     .await?;
     peer.send(update(JobUpdateKind::Stage(BuildStage::Upload)))
         .await?;
+    let step_started = Instant::now();
     let rejected = peer
         .upload_outputs(
             &assignment.job_id,
@@ -520,7 +644,11 @@ async fn run_build_job(
         rejected.is_empty(),
         "the server rejected uploaded outputs: {rejected:?}"
     );
+    timestamps.record_step_millis("upload", step_started);
+    let step_started = Instant::now();
     peer.complete(&assignment).await?;
+    timestamps.record_step_millis("completion report", step_started);
+    timestamps.record_step_millis("whole job", job_started);
     timestamps
         .completions
         .lock()
