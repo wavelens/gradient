@@ -421,6 +421,7 @@ mod tests {
             .append_query_results([Vec::<
                 gradient_entity::api_key_project_cache_permission::Model,
             >::new()])
+            .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
             .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()]);
         let (_events, credential) = credential(db, api_key_token(), None);
         let seen = Arc::new(std::sync::Mutex::new(None));

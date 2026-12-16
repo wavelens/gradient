@@ -388,6 +388,51 @@ async fn a_project_key_holds_only_its_project_and_linked_caches_without_server_w
 }
 
 #[tokio::test]
+async fn a_project_key_gets_no_cache_permission_the_project_lacks_on_that_cache() {
+    let instance = instance_with_project_key().await;
+    let write_only = insert(
+        &instance.db,
+        cache::Model {
+            id: CacheId::now_v7(),
+            name: "write-only-cache".into(),
+            ..rows::cache()
+        },
+    )
+    .await
+    .id;
+    insert(
+        &instance.db,
+        rows::cache_member_in(write_only, gradient_types::consts::BASE_CACHE_ROLE_ADMIN_ID),
+    )
+    .await;
+    insert(
+        &instance.db,
+        rows::project_cache_link(
+            ProjectCacheId::now_v7(),
+            project_id(),
+            write_only,
+            CacheSubscriptionMode::WriteOnly,
+        ),
+    )
+    .await;
+
+    let refused = create_project_key(
+        &instance,
+        json!({ "name": "pull", "caches": [{ "cache": "write-only-cache", "permissions": ["viewCache", "readStore"] }] }),
+    )
+    .await;
+    refused.assert_status_bad_request();
+    assert!(refused.text().contains("write-only-cache"));
+    create_project_key(
+        &instance,
+        json!({ "name": "push", "caches": [{ "cache": "write-only-cache", "permissions": ["viewCache", "writeStore"] }] }),
+    )
+    .await
+    .assert_status_ok();
+    instance.db.finish().await;
+}
+
+#[tokio::test]
 async fn a_cache_key_holds_only_its_cache() {
     let instance = instance_with_project_key().await;
     let create = |body: Value| {
