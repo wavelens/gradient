@@ -45,6 +45,7 @@ use gradient_entity::derivation_build;
 use gradient_entity::ids::DispatchedJobId;
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::shape::Shape;
+use gradient_graph::build_dispatch_writer::BuildDispatchMsg;
 use gradient_graph::writer::GraphMsg;
 use gradient_graph::{Graph, testing};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
@@ -595,7 +596,10 @@ impl SchedulerCase {
         let log = RecordedLog::default();
         let kick = Arc::new(Mutex::new(None));
         let core = lock(&self.core).clone();
-        let writer = lock(&self.writer).clone();
+        let build_dispatch_writer = self
+            .graph
+            .build_dispatch_writer()
+            .expect("the graph writer started the build dispatch writer");
         let (core_forwarder, _) = Actor::spawn(
             None,
             RecordingForwarder,
@@ -612,19 +616,21 @@ impl SchedulerCase {
         let (writer_forwarder, _) = Actor::spawn(
             None,
             ReadyStampRecordingForwarder,
-            (writer.clone(), Arc::clone(&log)),
+            (build_dispatch_writer.clone(), Arc::clone(&log)),
         )
         .await
-        .expect("Start the recording forwarder in front of the graph writer.");
+        .expect("Start the recording forwarder in front of the build dispatch writer.");
         self.scheduler
             .core
             .send_replace(Some(core_forwarder.clone()));
-        self.graph.replace_writer(writer_forwarder.clone());
+        self.graph
+            .replace_build_dispatch_writer(writer_forwarder.clone());
 
         self.admit_startable_moves().await;
 
         self.scheduler.core.send_replace(Some(core));
-        self.graph.replace_writer(writer);
+        self.graph
+            .replace_build_dispatch_writer(build_dispatch_writer);
         for drained in [
             core_forwarder.drain_and_wait(None).await,
             writer_forwarder.drain_and_wait(None).await,
@@ -727,13 +733,13 @@ impl Actor for RecordingForwarder {
 struct ReadyStampRecordingForwarder;
 
 impl Actor for ReadyStampRecordingForwarder {
-    type Msg = GraphMsg;
-    type State = (ActorRef<GraphMsg>, RecordedLog);
-    type Arguments = (ActorRef<GraphMsg>, RecordedLog);
+    type Msg = BuildDispatchMsg;
+    type State = (ActorRef<BuildDispatchMsg>, RecordedLog);
+    type Arguments = (ActorRef<BuildDispatchMsg>, RecordedLog);
 
     async fn pre_start(
         &self,
-        _: ActorRef<GraphMsg>,
+        _: ActorRef<BuildDispatchMsg>,
         forwarder: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         Ok(forwarder)
@@ -741,16 +747,16 @@ impl Actor for ReadyStampRecordingForwarder {
 
     async fn handle(
         &self,
-        _: ActorRef<GraphMsg>,
-        msg: GraphMsg,
+        _: ActorRef<BuildDispatchMsg>,
+        msg: BuildDispatchMsg,
         (writer, log): &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        if let GraphMsg::MarkReadyBuilds { shared_builds, .. } = &msg {
+        if let BuildDispatchMsg::MarkReadyBuilds { shared_builds, .. } = &msg {
             lock(log).push(Recorded::Ready(shared_builds.len()));
         }
         writer
             .send_message(msg)
-            .map_err(|_| ActorProcessingErr::from("the graph writer stopped"))
+            .map_err(|_| ActorProcessingErr::from("the build dispatch writer stopped"))
     }
 }
 
