@@ -10448,6 +10448,114 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/projects/{project}/ssh-keys:
+    get:
+      tags:
+      - projects
+      summary: List project SSH keys
+      description: Return the SSH keys of a project. Each key logs in to the Nix daemon over SSH (`ssh-ng://<project>@<host>`) without a user. It has its own permissions and works only for this project. The caller needs `manageSshKey` permission on the project. The response is `404` if SSH is disabled.
+      operationId: getProjectSshKeys
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: List of project SSH keys
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectSshKey'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    post:
+      tags:
+      - projects
+      summary: Add project SSH key
+      description: Add an OpenSSH public key to a project. The wire names of project permissions go in `permissions`. These names can cover only the permissions of the caller on the project. A fingerprint can belong to one user key or one project key only. Otherwise the response is `409`. Call this endpoint from a browser session with the `manageSshKey` permission.
+      operationId: createProjectSshKey
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProjectSshKeyRequest'
+        required: true
+      responses:
+        '200':
+          description: Key added
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ProjectSshKey'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/ssh-keys/{ssh_key}:
+    delete:
+      tags:
+      - projects
+      summary: Delete project SSH key
+      description: Delete a project SSH key. Open SSH sessions for that key disconnect. A browser session and `manageSshKey` permission allow the request.
+      operationId: deleteProjectSshKey
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: ssh_key
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Key deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/projects/{project}/ssh/host-keys:
     get:
       tags:
@@ -16255,7 +16363,7 @@ paths:
       tags:
       - user
       summary: Add SSH key
-      description: Adds an OpenSSH public key. A key can belong to one user only.
+      description: Add an OpenSSH public key. A fingerprint can belong to only one user key or project key. Otherwise the response is `409`.
       operationId: createUserSshKey
       requestBody:
         content:
@@ -16293,7 +16401,7 @@ paths:
         in: path
         required: true
         schema:
-          $ref: '#/components/schemas/UserSshKeyId'
+          $ref: '#/components/schemas/SshKeyId'
       responses:
         '200':
           description: Key deleted
@@ -20264,6 +20372,21 @@ components:
           type:
           - string
           - 'null'
+    CreateProjectSshKeyRequest:
+      type: object
+      required:
+      - name
+      - public_key
+      - permissions
+      properties:
+        name:
+          type: string
+        public_key:
+          type: string
+        permissions:
+          type: array
+          items:
+            type: string
     CreatePullRequestRequest:
       type: object
       required:
@@ -25556,6 +25679,33 @@ components:
     ProjectSshHostKeyId:
       type: string
       format: uuid
+    ProjectSshKey:
+      type: object
+      required:
+      - id
+      - name
+      - fingerprint
+      - permissions
+      - created_at
+      properties:
+        id:
+          $ref: '#/components/schemas/SshKeyId'
+        name:
+          type: string
+        fingerprint:
+          type: string
+        permissions:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
     ProjectStoredBytes:
       type: object
       required:
@@ -26636,6 +26786,9 @@ components:
           type:
           - string
           - 'null'
+    SshKeyId:
+      type: string
+      format: uuid
     SshKeyInfo:
       type: object
       required:
@@ -26645,7 +26798,7 @@ components:
       - created_at
       properties:
         id:
-          $ref: '#/components/schemas/UserSshKeyId'
+          $ref: '#/components/schemas/SshKeyId'
         name:
           type: string
         fingerprint:
@@ -28477,9 +28630,6 @@ components:
           type: string
         name:
           type: string
-    UserSshKeyId:
-      type: string
-      format: uuid
     UserTeamMembership:
       type: object
       required:
