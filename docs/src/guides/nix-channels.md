@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Build a Repository Without flake.nix
 
-Nix repositories that have `default.nix`, `release.nix` or `shell.nix` build on Gradient without a hand-written `flake.nix`. Lookups such as `<nixpkgs>` come from the project's Nix channels. Evaluations fix the channel version.
+Gradient can build a Nix repository with `default.nix`, `release.nix` or `shell.nix` without a handwritten `flake.nix`. Queries such as `<nixpkgs>` come from the Nix channels of the project. Evaluations pin the channel version.
 
 **Requirements:**
 
