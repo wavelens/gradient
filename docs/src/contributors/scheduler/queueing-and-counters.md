@@ -202,6 +202,7 @@ Rules for retries:
 - Retries wait until the worker confirmed the earlier abort. A late abort report can move a retried build back to `Aborted`.
 - The `Eval` and `Unstick` thaws of the [repair pass](repair-pass.md) skip the aborted build and everything above the build in the closure.
 - Retry thaws skip the block on repeated failures (builder exit and full cache). The user asked for the rebuild.
+- Automatic requeues (`Unstick`, imports, producers of a missing cached output) skip a failed build out of attempts and add one attempt to the rest.
 
 ## Consistency Check
 

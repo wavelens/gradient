@@ -743,7 +743,7 @@ async fn v11_unstick_leaves_a_deterministic_builder_failure_alone_and_retry_thaw
         BuildStatus::Skipped,
         "after 1: sb(T).status, nothing wants T below the failed A (Q17)"
     );
-    assert_eq!(timed_out.attempt, 0, "after 1: sb(T).attempt");
+    assert_eq!(timed_out.attempt, 1, "after 1: sb(T).attempt");
     assert!(timed_out.probed, "after 1: sb(T).probed");
     assert!(!timed_out.wanted, "after 1: sb(T).wanted");
     assert_eq!(
@@ -860,6 +860,60 @@ async fn v11b_unstick_leaves_a_build_refused_by_full_caches_alone() {
     );
     assert_eq!(retried.attempt, 0, "sb(B).attempt");
     case.zero_drift("retry").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn v11c_unstick_stops_requeuing_a_timed_out_build_at_the_attempt_limit() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Failed)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .depends_on(T)
+            .build_status(BuildStatus::DependencyFailed)
+            .derivation(T)
+            .walked()
+            .job()
+            .probed()
+            .drv_cached()
+            .output(T_OUT)
+            .build_status(BuildStatus::FailedTimeout)
+            .attempt(
+                AttemptOutcome::Failed,
+                Some(AttemptFailureReason::WallClockTimeout),
+            ),
+    )
+    .await;
+    let last_attempt = i32::try_from(case.ctx.config.build.max_attempts.get() - 1)
+        .expect("the attempt limit fits in i32");
+    case.override_sb(T, |build| build.attempt = last_attempt)
+        .await;
+
+    case.transition(Transition::Repair {
+        scope: RepairScope::Unstick(e1),
+    })
+    .await;
+
+    let timed_out = case.sb(T).await;
+    assert_eq!(
+        (timed_out.status, timed_out.attempt),
+        (BuildStatus::FailedTimeout, last_attempt),
+        "sb(T) used up its attempts"
+    );
+    assert_eq!(
+        case.status(A).await,
+        BuildStatus::DependencyFailed,
+        "sb(A).status"
+    );
+    case.zero_drift("unstick").await;
     case.finish().await;
 }
 

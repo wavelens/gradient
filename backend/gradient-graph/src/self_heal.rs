@@ -128,8 +128,12 @@ pub(crate) async fn repair_missing_inputs(
     let requeued = if demoted_producers.is_empty() {
         0
     } else {
-        match gradient_db::graph::promotion::requeue_failed_shared_builds(db, &demoted_producers)
-            .await
+        match gradient_db::graph::promotion::requeue_failed_shared_builds(
+            db,
+            &demoted_producers,
+            ctx.config.build.max_attempts.get(),
+        )
+        .await
         {
             Ok(changes) => {
                 let thawed: Vec<_> = changes.iter().map(|c| c.derivation).collect();

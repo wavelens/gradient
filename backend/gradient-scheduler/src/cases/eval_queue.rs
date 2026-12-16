@@ -881,7 +881,7 @@ async fn q16_the_reheal_thaws_a_timed_out_build_and_leaves_a_reproducible_failur
     let (a, b, c) = (case.sb(A).await, case.sb(B).await, case.sb(C).await);
     assert_eq!(
         (b.status, b.attempt),
-        (BuildStatus::Queued, 0),
+        (BuildStatus::Queued, 1),
         "after 1: sb(B) status and attempt"
     );
     assert_eq!(

@@ -676,10 +676,13 @@ async fn requeue_imports(
     derivations: &[DerivationId],
     without_output_paths: &[DerivationId],
 ) -> Result<()> {
-    let mut changes =
-        gradient_db::graph::promotion::requeue_failed_import_closure(&ctx.worker_db, derivations)
-            .await
-            .context("requeue the failed closure of an import")?;
+    let mut changes = gradient_db::graph::promotion::requeue_failed_import_closure(
+        &ctx.worker_db,
+        derivations,
+        ctx.config.build.max_attempts.get(),
+    )
+    .await
+    .context("requeue the failed closure of an import")?;
     changes.extend(
         gradient_db::graph::runtime_can_start::reset_builds_without_output_paths(
             &ctx.worker_db,

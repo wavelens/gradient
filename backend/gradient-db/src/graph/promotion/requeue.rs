@@ -34,12 +34,32 @@ fn build_failure_repeats(alias: &str) -> String {
     )
 }
 
+const FAILED_BY_BUILD_STATUSES: [BuildStatus; 2] =
+    [BuildStatus::FailedPermanent, BuildStatus::FailedTimeout];
+
+fn build_retry_limit_reached(alias: &str, max_attempts: &str) -> String {
+    format!(
+        "({alias}.status IN ({own}) AND {alias}.attempt + 1 >= {max_attempts})",
+        own = crate::sql::status::build_in(&FAILED_BY_BUILD_STATUSES),
+    )
+}
+
+/// Automatic requeues for a failure of the build itself consume one attempt, the same as a transient retry.
+/// The repair pass can rebuild a failing build forever when the requeue does not consume an attempt.
+fn automatic_requeue_attempt_sql() -> String {
+    format!(
+        "CASE WHEN db.status IN ({own}) THEN db.attempt + 1 ELSE db.attempt END",
+        own = crate::sql::status::build_in(&FAILED_BY_BUILD_STATUSES),
+    )
+}
+
 /// This statement must run inside [`crate::graph::walks::begin_walk`].
 /// The plan gate is proving it with that `work_mem`.
 /// A plain connection is planning against the default instead.
 pub async fn requeue_failed_shared_builds<C>(
     db: &C,
     derivations: &[DerivationId],
+    max_attempts: u32,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
     C: ConnectionTrait
@@ -51,7 +71,9 @@ where
         let ids: Vec<uuid::Uuid> = chunk.iter().map(|d| d.into_inner()).collect();
         let walk = crate::graph::walks::begin_walk(db, &REQUEUE_FAILED_SHARED_BUILDS).await?;
         let rows = walk
-            .query_all_raw(REQUEUE_FAILED_SHARED_BUILDS.bind([ids.into()]))
+            .query_all_raw(
+                REQUEUE_FAILED_SHARED_BUILDS.bind([ids.into(), i64::from(max_attempts).into()]),
+            )
             .await?;
         walk.commit().await?;
         changes.extend(returned_transitions(rows));
@@ -60,8 +82,9 @@ where
     Ok(changes)
 }
 
-fn requeue_ctes(closure_seed: &str) -> String {
+fn requeue_ctes(closure_seed: &str, max_attempts: &str) -> String {
     let repeats = build_failure_repeats("dbf");
+    let exhausted = build_retry_limit_reached("dbf", max_attempts);
     format!(
         "WITH RECURSIVE {closure},\n    {blocked}",
         closure =
@@ -70,7 +93,8 @@ fn requeue_ctes(closure_seed: &str) -> String {
             "requeue_skipped_rows",
             &format!(
                 "SELECT dbf.derivation FROM derivation_build dbf \
-                 WHERE dbf.derivation IN (SELECT derivation FROM closure) AND {repeats}"
+                 WHERE dbf.derivation IN (SELECT derivation FROM closure) \
+                 AND ({repeats} OR {exhausted})"
             ),
             ClosureDirection::WantedBy,
             &failure_spreads_predicate("e"),
@@ -80,12 +104,13 @@ fn requeue_ctes(closure_seed: &str) -> String {
 }
 
 pub(super) fn requeue_failed_shared_builds_sql() -> String {
-    let ctes = requeue_ctes("SELECT unnest($1::uuid[])");
+    let ctes = requeue_ctes("SELECT unnest($1::uuid[])", "$2");
+    let attempt = automatic_requeue_attempt_sql();
     format!(
         r#"
         {ctes}
         UPDATE derivation_build db
-        SET status = {created}, attempt = 0{FORGET_STALE_UPSTREAM_MISS},
+        SET status = {created}, attempt = {attempt}{FORGET_STALE_UPSTREAM_MISS},
             updated_at = (now() AT TIME ZONE 'UTC')
         WHERE db.derivation = ANY($1) AND db.status IN ({requeueable}){SKIP_BLOCKED}
         RETURNING db.derivation, old.status AS from_status, db.status AS to_status
@@ -97,7 +122,7 @@ pub(super) fn requeue_failed_shared_builds_sql() -> String {
 
 crate::sql_fn! {
     REQUEUE_FAILED_SHARED_BUILDS = requeue_failed_shared_builds_sql,
-        params = [DerivationIds(64)],
+        params = [DerivationIds(64), Int(3)],
         tier = Walk,
         flags = [Walk],
         status_write = StatusWrite::build(BuildStatus::REQUEUE);
@@ -107,21 +132,24 @@ crate::sql_fn! {
 pub async fn requeue_failed_closure<C>(
     db: &C,
     scope: RepairScope,
+    max_attempts: u32,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
     C: ConnectionTrait
         + TransactionTrait<Transaction = DatabaseTransaction>
         + crate::HasOpenTransaction,
 {
-    let query = match scope {
-        RepairScope::Eval(_) => &REQUEUE_FAILED_CLOSURE_FRESH,
-        RepairScope::Unstick(_) => &REQUEUE_FAILED_CLOSURE_BLOCKED,
-        RepairScope::Retry(_) => &REQUEUE_FAILED_CLOSURE_ALL,
+    let evaluation = Value::Uuid(Some(scope.evaluation().into_inner()));
+    let (query, values) = match scope {
+        RepairScope::Eval(_) => (&REQUEUE_FAILED_CLOSURE_FRESH, vec![evaluation]),
+        RepairScope::Unstick(_) => (
+            &REQUEUE_FAILED_CLOSURE_BLOCKED,
+            vec![evaluation, i64::from(max_attempts).into()],
+        ),
+        RepairScope::Retry(_) => (&REQUEUE_FAILED_CLOSURE_ALL, vec![evaluation]),
     };
     let walk = crate::graph::walks::begin_walk(db, query).await?;
-    let rows = walk
-        .query_all_raw(query.bind([Value::Uuid(Some(scope.evaluation().into_inner()))]))
-        .await?;
+    let rows = walk.query_all_raw(query.bind(values)).await?;
     walk.commit().await?;
 
     Ok(returned_transitions(rows))
@@ -132,11 +160,11 @@ const FORGET_STALE_UPSTREAM_MISS: &str = ", probed = (db.probed AND (db.cache_av
 const FORGET_UPSTREAM_MISS: &str = ", probed = (db.probed AND db.cache_available)";
 
 /// Drive the write from every failed shared build. A probe per closure member is a second walk.
-fn requeue_closure_update(blocked: &str, upstream_answer: &str) -> String {
+fn requeue_closure_update(blocked: &str, upstream_answer: &str, attempt: &str) -> String {
     format!(
         r#"
         UPDATE derivation_build db
-        SET status = {created}, attempt = 0{upstream_answer},
+        SET status = {created}, attempt = {attempt}{upstream_answer},
             updated_at = (now() AT TIME ZONE 'UTC')
         FROM (SELECT f.derivation FROM derivation_build f
               WHERE f.status IN ({requeueable})
@@ -180,7 +208,7 @@ fn requeue_failed_closure_fresh_sql() -> String {
         "{},\n    {}\n{}",
         eval_closure_cte(),
         kept_failed_cte_body(),
-        requeue_closure_update(SKIP_KEPT, FORGET_STALE_UPSTREAM_MISS),
+        requeue_closure_update(SKIP_KEPT, FORGET_STALE_UPSTREAM_MISS, "0"),
     )
 }
 
@@ -188,18 +216,22 @@ fn requeue_failed_closure_all_sql() -> String {
     format!(
         "{}\n{}",
         eval_closure_cte(),
-        requeue_closure_update("", FORGET_UPSTREAM_MISS)
+        requeue_closure_update("", FORGET_UPSTREAM_MISS, "0")
     )
 }
 
 pub(super) fn requeue_failed_closure_blocked_sql() -> String {
     format!(
         "{},\n    {}\n{}",
-        requeue_ctes("SELECT bj.derivation FROM build_job bj WHERE bj.evaluation = $1"),
+        requeue_ctes(
+            "SELECT bj.derivation FROM build_job bj WHERE bj.evaluation = $1",
+            "$2"
+        ),
         kept_failed_cte_body(),
         requeue_closure_update(
             &format!("{SKIP_BLOCKED}{SKIP_KEPT}"),
             FORGET_STALE_UPSTREAM_MISS,
+            &automatic_requeue_attempt_sql(),
         ),
     )
 }
@@ -279,14 +311,19 @@ where
 pub(super) fn requeue_failed_import_closure_sql() -> String {
     format!(
         "{}\n{}",
-        requeue_ctes("SELECT unnest($1::uuid[])"),
-        requeue_closure_update(SKIP_BLOCKED, FORGET_STALE_UPSTREAM_MISS),
+        requeue_ctes("SELECT unnest($1::uuid[])", "$2"),
+        requeue_closure_update(
+            SKIP_BLOCKED,
+            FORGET_STALE_UPSTREAM_MISS,
+            &automatic_requeue_attempt_sql(),
+        ),
     )
 }
 
 pub async fn requeue_failed_import_closure<C>(
     db: &C,
     derivations: &[DerivationId],
+    max_attempts: u32,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
     C: ConnectionTrait
@@ -298,7 +335,9 @@ where
         let ids: Vec<uuid::Uuid> = chunk.iter().map(|d| d.into_inner()).collect();
         let walk = crate::graph::walks::begin_walk(db, &REQUEUE_FAILED_IMPORT_CLOSURE).await?;
         let rows = walk
-            .query_all_raw(REQUEUE_FAILED_IMPORT_CLOSURE.bind([ids.into()]))
+            .query_all_raw(
+                REQUEUE_FAILED_IMPORT_CLOSURE.bind([ids.into(), i64::from(max_attempts).into()]),
+            )
             .await?;
         walk.commit().await?;
         changes.extend(returned_transitions(rows));
@@ -309,7 +348,7 @@ where
 
 crate::sql_fn! {
     REQUEUE_FAILED_IMPORT_CLOSURE = requeue_failed_import_closure_sql,
-        params = [DerivationIds(64)],
+        params = [DerivationIds(64), Int(3)],
         tier = Walk,
         flags = [Walk],
         status_write = StatusWrite::build(BuildStatus::REQUEUE);
@@ -324,7 +363,7 @@ crate::sql_fn! {
         status_write = StatusWrite::build(BuildStatus::REQUEUE);
 
     REQUEUE_FAILED_CLOSURE_BLOCKED = requeue_failed_closure_blocked_sql,
-        params = [EvaluationId],
+        params = [EvaluationId, Int(3)],
         tier = Walk,
         budget = crate::sql::Budget::walk().buffers(500_000)
             .because("the same whole-closure walk PROMOTE_CLOSURE_QUERY pays for, taken only \
@@ -353,7 +392,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn requeue_failed_shared_builds_restores_timed_out_and_dependency_failed_builds_but_keeps_reproducible_failure_and_forgets_stale_cache()
+    async fn requeue_failed_shared_builds_restores_timed_out_and_dependency_failed_builds_but_keeps_reproducible_and_out_of_attempts_failures()
      {
         let path = |c: &str| format!("/nix/store/{}-requeue.drv", c.repeat(32));
         let [
@@ -363,7 +402,8 @@ mod tests {
             above_timed_out,
             fresh_miss,
             stale_hit,
-        ] = ["1", "2", "3", "4", "5", "6"];
+            out_of_attempts,
+        ] = ["1", "2", "3", "4", "5", "6", "7"];
         let db = gradient_fixtures::shape::shape()
             .evaluation(EvaluationId::now_v7())
             .derivation(&path(reproducible))
@@ -405,6 +445,11 @@ mod tests {
             .probed()
             .cache_available()
             .build_status(BuildStatus::Aborted)
+            .derivation(&path(out_of_attempts))
+            .walked()
+            .job()
+            .probed()
+            .build_status(BuildStatus::FailedTimeout)
             .into_database()
             .await;
         let keys = [
@@ -414,20 +459,21 @@ mod tests {
             above_timed_out,
             fresh_miss,
             stale_hit,
+            out_of_attempts,
         ];
         let mut ids = Vec::new();
         for key in keys {
             ids.push(db.id_of(&path(key)).await);
         }
         db.execute(&format!(
-            "UPDATE derivation_build SET attempt = 3; \
+            "UPDATE derivation_build SET attempt = CASE WHEN derivation = '{}' THEN 2 ELSE 1 END; \
              UPDATE derivation_build SET probed_at = (now() AT TIME ZONE 'UTC') - interval '2 hours' \
              WHERE derivation IN ('{}', '{}')",
-            ids[2], ids[5]
+            ids[6], ids[2], ids[5]
         ))
         .await;
 
-        let changes = requeue_failed_shared_builds(&db.connection(), &ids)
+        let changes = requeue_failed_shared_builds(&db.connection(), &ids, 3)
             .await
             .unwrap();
         let mut rows = Vec::new();
@@ -441,12 +487,13 @@ mod tests {
         assert_eq!(
             rows,
             [
-                (BuildStatus::FailedPermanent, 3, true),
-                (BuildStatus::DependencyFailed, 3, false),
-                (BuildStatus::Created, 0, false),
-                (BuildStatus::Created, 0, false),
-                (BuildStatus::Created, 0, true),
-                (BuildStatus::Created, 0, true),
+                (BuildStatus::FailedPermanent, 1, true),
+                (BuildStatus::DependencyFailed, 1, false),
+                (BuildStatus::Created, 2, false),
+                (BuildStatus::Created, 1, false),
+                (BuildStatus::Created, 1, true),
+                (BuildStatus::Created, 1, true),
+                (BuildStatus::FailedTimeout, 2, true),
             ]
         );
     }

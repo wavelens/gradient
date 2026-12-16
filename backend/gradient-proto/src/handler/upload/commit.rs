@@ -858,6 +858,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_commit_refused_by_a_full_cache_marks_its_active_job() {
+        let state = state_with_one_empty_cache_of_one_gib(NarStoreKind::NixStore, true);
+        let uploader = DispatchedJobId::now_v7();
+        let active = ActiveJobs::default();
+        active.insert(
+            "build:1".into(),
+            crate::handler::inbound::ActiveJob {
+                assignment_id: uploader,
+                pending: crate::handler::inbound::fixture::pending_eval(),
+                cluster: None,
+                input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
+            },
+        );
+        let (_session, permit) = granted_permit(&state).await;
+        let (writer_out, mut sent) = ProtoWriter::spy(std::time::Duration::from_secs(5));
+
+        run(Commit {
+            writer: writer_out,
+            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
+            handles: SessionHandles::from_state(&state),
+            peer_id: "w1".into(),
+            request_id: 1,
+            project: ProjectId::nil(),
+            dispatched_job: Some(uploader),
+            active: active.clone(),
+            job_id: "build:1".into(),
+            key: ObjectKey::Nar("c".repeat(32)),
+            segment_cache: None,
+            object: CommittedUpload::Nar {
+                store_path: format!("/nix/store/{}-p", "c".repeat(32)),
+                deriver_decision: Ok(test_build_job_output_deriver_decision()),
+            },
+            transfer: Transfer::Put,
+            metadata: nar_metadata_of_nar_size(1 << 30),
+            server_granted_upload_size_bytes: 3,
+            permit,
+            output_byte_reservation: None,
+        })
+        .await;
+
+        let msg = gradient_wire::codec::from_bytes::<ServerMessage>(
+            sent.try_recv().unwrap(),
+            *gradient_wire::PROTO_VERSIONS.end(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                msg,
+                ServerMessage::UploadCommitted {
+                    request_id: 1,
+                    outcome: UploadOutcome::CacheFull { .. }
+                }
+            ),
+            "{msg:?}"
+        );
+        assert!(
+            active
+                .remove("build:1")
+                .is_some_and(|job| job.cache_full_refusal)
+        );
+    }
+
+    #[tokio::test]
     async fn file_kind_commit_does_not_check_nar_size_against_free_storage() {
         let state = state_with_one_empty_cache_of_one_gib(NarStoreKind::File, false);
 
