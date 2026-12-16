@@ -139,6 +139,7 @@ impl WireMessage for ClientMessage {
                     finished: Some(_),
                     ..
                 }
+                | ClientMessage::ImportRequest { .. }
         )
     }
 }
@@ -1054,6 +1055,18 @@ mod tests {
                 have_source: true,
                 finished: None,
                 held: Vec::new(),
+            }
+            .is_bulk()
+        );
+    }
+
+    #[test]
+    fn ifd_import_request_follows_eval_result_on_bulk_lane() {
+        assert!(
+            ClientMessage::ImportRequest {
+                job_id: "eval:1".into(),
+                request_id: "import-1".into(),
+                drv_paths: Vec::new(),
             }
             .is_bulk()
         );
