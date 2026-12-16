@@ -51,6 +51,7 @@ pub fn write_mask() -> PermissionMask {
         ManageWorkers,
         ManageSubscriptions,
         ManageSshKey,
+        ManageProjectApiKeys,
         CreateTask,
         EditTask,
         TriggerEvaluation,

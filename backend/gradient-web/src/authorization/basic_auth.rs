@@ -25,7 +25,7 @@ pub(crate) async fn try_authenticate_basic(
     last_used_stamps: &Debounce<Uuid>,
     headers: &HeaderMap,
     client_ip: IpAddr,
-) -> WebResult<Option<(MUser, DecodedRequest)>> {
+) -> WebResult<Option<(Option<MUser>, DecodedRequest)>> {
     let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) else {
         return Ok(None);
     };
@@ -55,8 +55,11 @@ pub(crate) async fn try_authenticate_basic(
     {
         return Err(SharedRefusal::SourceIpNotAllowed.into());
     }
-    Ok(by_id::<EUser, _>(db, decoded.user_id())
+    let Some(user_id) = decoded.user_id() else {
+        return Ok(Some((None, decoded)));
+    };
+    Ok(by_id::<EUser, _>(db, user_id)
         .await?
         .filter(|user| user.active)
-        .map(|user| (user, decoded)))
+        .map(|user| (Some(user), decoded)))
 }

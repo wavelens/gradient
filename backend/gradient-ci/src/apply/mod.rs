@@ -63,7 +63,7 @@ pub struct ApplyInput {
     pub repository_override: Option<RepositoryUrl>,
     pub wildcard_override: Option<String>,
     pub source_comment: Option<serde_json::Value>,
-    pub started_by: Option<UserId>,
+    pub started_by: Option<crate::trigger::StartedBy>,
     pub walk_mode: WalkMode,
 }
 

@@ -55,7 +55,7 @@ pub async fn cache_proto(
     let db = state.db();
     let cache_id = load_cache_for_downloading_and_refuse_if_disabled(
         &db,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         cache.clone(),
     )
@@ -66,7 +66,7 @@ pub async fn cache_proto(
         async move {
             load_cache_for_downloading_and_refuse_if_disabled(
                 &db,
-                Caller::from(&user),
+                Caller::from_user_and_api_key(&user, api_key.as_ref()),
                 api_key.as_ref(),
                 cache,
             )

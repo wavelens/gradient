@@ -12,7 +12,9 @@ use axum_test::multipart::{MultipartForm, Part};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::store_path_content_producer::StoredContentVariantProducerKind;
-use gradient_entity::{api, cache_user, session, store_path_content_producer, user};
+use gradient_entity::{
+    api, api_key_project_cache_permission, cache_user, session, store_path_content_producer, user,
+};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::rows;
 use gradient_fixtures::shape::shape;
@@ -133,6 +135,15 @@ async fn upload_compressed_dependency_output_nar_with_authorization_and_check_cr
     setup: &NarUploadTestDatabaseServerUserSessionCacheAndDirectoriesSetup,
     authorization: String,
 ) {
+    upload_compressed_dependency_output_nar_with_authorization(setup, authorization)
+        .await
+        .assert_status(StatusCode::CREATED);
+}
+
+async fn upload_compressed_dependency_output_nar_with_authorization(
+    setup: &NarUploadTestDatabaseServerUserSessionCacheAndDirectoriesSetup,
+    authorization: String,
+) -> axum_test::TestResponse {
     let nar = b"nar of the dependency output".to_vec();
     let compressed = zstd::encode_all(nar.as_slice(), 3).expect("the NAR compresses");
     let narinfo = serde_json::json!({
@@ -143,7 +154,7 @@ async fn upload_compressed_dependency_output_nar_with_authorization_and_check_cr
         "nar_hash": format!("sha256:{}", hex::encode(sha2::Sha256::digest(&nar))),
         "references": [],
     });
-    let response = setup
+    setup
         .server
         .post(&format!(
             "/api/v1/caches/cache-{}/nars",
@@ -155,8 +166,7 @@ async fn upload_compressed_dependency_output_nar_with_authorization_and_check_cr
                 .add_part("narinfo", Part::text(narinfo.to_string()))
                 .add_part("nar", Part::bytes(compressed)),
         )
-        .await;
-    response.assert_status(StatusCode::CREATED);
+        .await
 }
 
 async fn read_user_and_api_key_of_upload_producer_row_for_stored_copy(
@@ -265,6 +275,95 @@ async fn api_key_upload_records_key_and_owning_user_as_uploader() {
         read_user_and_api_key_of_upload_producer_row_for_stored_copy(&setup).await,
         (Some(setup.uploader.id), Some(key.id)),
         "uploaded_by_user, uploaded_by_api_key"
+    );
+    let NarUploadTestDatabaseServerUserSessionCacheAndDirectoriesSetup { db, server, .. } = setup;
+    drop(server);
+    db.finish().await;
+}
+
+async fn insert_cache_owned_upload_key(
+    setup: &NarUploadTestDatabaseServerUserSessionCacheAndDirectoriesSetup,
+    owner: CacheId,
+) -> (api::Model, String) {
+    let raw = "c".repeat(64);
+    let now = chrono::Utc::now().naive_utc();
+    let key = api::Model {
+        id: ApiId::now_v7(),
+        owned_by: None,
+        cache_id: Some(owner),
+        name: "cache-uploader".into(),
+        key: hash_api_key(&raw),
+        last_used_at: now,
+        created_at: now,
+        ..Default::default()
+    }
+    .into_active_model()
+    .insert(&setup.db.connection())
+    .await
+    .expect("The API key is written");
+    api_key_project_cache_permission::Model {
+        id: ApiKeyProjectCachePermissionId::now_v7(),
+        api: key.id,
+        project: None,
+        cache: Some(owner),
+        permission: cache_mask_from(&[
+            CachePermission::ViewCache,
+            CachePermission::ReadStore,
+            CachePermission::WriteStore,
+        ]),
+    }
+    .into_active_model()
+    .insert(&setup.db.connection())
+    .await
+    .expect("The key permission is written");
+    (key, format!("Bearer GRAD{raw}"))
+}
+
+#[tokio::test]
+async fn cache_key_upload_records_key_without_user_as_uploader() {
+    let setup =
+        seed_waiting_parent_build_on_completed_dependency_with_cache_admin_and_start_test_server()
+            .await;
+    let (key, authorization) = insert_cache_owned_upload_key(&setup, setup.cache).await;
+
+    upload_compressed_dependency_output_nar_with_authorization_and_check_created_status(
+        &setup,
+        authorization,
+    )
+    .await;
+
+    assert_eq!(
+        read_user_and_api_key_of_upload_producer_row_for_stored_copy(&setup).await,
+        (None, Some(key.id)),
+        "uploaded_by_user, uploaded_by_api_key"
+    );
+    let NarUploadTestDatabaseServerUserSessionCacheAndDirectoriesSetup { db, server, .. } = setup;
+    drop(server);
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn cache_key_of_another_cache_cannot_upload() {
+    let setup =
+        seed_waiting_parent_build_on_completed_dependency_with_cache_admin_and_start_test_server()
+            .await;
+    let other = rows::cache_with_id(CacheId::now_v7(), "other-cache", setup.uploader.id)
+        .into_active_model()
+        .insert(&setup.db.connection())
+        .await
+        .expect("The other cache is written");
+    let (_, authorization) = insert_cache_owned_upload_key(&setup, other.id).await;
+
+    let response =
+        upload_compressed_dependency_output_nar_with_authorization(&setup, authorization).await;
+
+    assert!(
+        matches!(
+            response.status_code(),
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
+        "{}",
+        response.status_code()
     );
     let NarUploadTestDatabaseServerUserSessionCacheAndDirectoriesSetup { db, server, .. } = setup;
     drop(server);

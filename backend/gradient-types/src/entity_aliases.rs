@@ -11,6 +11,7 @@ use gradient_entity::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use gradient_entity::api::ApiKeyOwner;
 pub use gradient_entity::git_host_connection_repository_grant::RepositoryGrantSource;
 pub use gradient_entity::team_project::TeamGrantSource;
 pub use gradient_entity::team_user::{TeamMemberSource, TeamRole};

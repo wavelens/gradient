@@ -104,6 +104,12 @@ pub(super) fn fork_repository_url_if_same_host_and_port(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartedBy {
+    User(gradient_types::ids::UserId),
+    ApiKey(gradient_types::ids::ApiId),
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "arg-heavy; refactor tracked in #503"
@@ -121,7 +127,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
     repository_override: Option<RepositoryUrl>,
     wildcard_override: Option<String>,
     source_comment: Option<serde_json::Value>,
-    started_by: Option<gradient_types::ids::UserId>,
+    started_by: Option<StartedBy>,
     walk_mode: WalkMode,
     commit_was_branch_head: bool,
     code_trust: &EvaluationCodeTrust,
@@ -141,6 +147,11 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
     };
 
     let now = gradient_types::now();
+    let (started_by, started_by_api_key_id) = match started_by {
+        Some(StartedBy::User(user)) => (Some(user), None),
+        Some(StartedBy::ApiKey(key)) => (None, Some(key)),
+        None => (None, None),
+    };
 
     let message = commit_message.unwrap_or_default();
     let commit =
@@ -177,6 +188,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
         branch,
         source_comment,
         started_by,
+        started_by_api_key_id,
         walk_mode,
         only_evaluate: task.only_evaluate,
         commit_was_branch_head,

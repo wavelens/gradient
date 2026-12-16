@@ -597,7 +597,7 @@ pub enum FireOutcome {
 }
 
 pub(super) struct FireRequest {
-    pub started_by: Option<UserId>,
+    pub started_by: Option<gradient_ci::StartedBy>,
     pub walk_mode: WalkMode,
     pub wildcard_override: Option<String>,
     pub counts_as_trigger_run: bool,
@@ -634,7 +634,7 @@ pub async fn fire_now(
     }
 
     let request = FireRequest {
-        started_by: Some(user.id),
+        started_by: Some(gradient_ci::StartedBy::User(user.id)),
         walk_mode: WalkMode::Pruned,
         wildcard_override: None,
         counts_as_trigger_run: true,

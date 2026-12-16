@@ -211,6 +211,7 @@ mod summary_tests {
             wildcard: String::new(),
             trigger: None,
             triggered_by: None,
+            started_by_key: None,
             pr_number: None,
             total_builds: 0,
             builds: BuildStatusCounts::default(),

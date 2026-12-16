@@ -35,6 +35,10 @@ pub(crate) enum AccessRefusal {
     KeyLimitedToProjectsOnAllProjectsEndpoint,
     #[error("This API key has no permission on this cache.")]
     NotPermittedOnCache,
+    #[error(
+        "This API key is for a project or cache, not a user. The key can access only endpoints for its own project or cache."
+    )]
+    KeyHasNoUser,
     #[error("Requests to this project need the \"{}\" permission.", .0.permission_label())]
     MissingProjectPermission(Permission),
     #[error("Requests to this endpoint need the \"{}\" permission.", .0.permission_label())]
@@ -77,7 +81,8 @@ impl Refusal for AccessRefusal {
             }
             Self::CacheOnlyKeyOnProject
             | Self::KeyLimitedToProjectsOnAllProjectsEndpoint
-            | Self::NotPermittedOnCache => Vec::new(),
+            | Self::NotPermittedOnCache
+            | Self::KeyHasNoUser => Vec::new(),
         }
     }
 }
@@ -86,22 +91,25 @@ impl Refusal for AccessRefusal {
 pub enum Caller<'a> {
     Anon,
     User(&'a MUser),
-}
-
-impl<'a> From<&'a Option<MUser>> for Caller<'a> {
-    fn from(maybe: &'a Option<MUser>) -> Self {
-        match maybe {
-            Some(u) => Caller::User(u),
-            None => Caller::Anon,
-        }
-    }
+    ApiKey(&'a ApiKeyContext),
 }
 
 impl<'a> Caller<'a> {
+    pub fn from_user_and_api_key(
+        user: &'a Option<MUser>,
+        api_key: Option<&'a ApiKeyContext>,
+    ) -> Self {
+        match (user, api_key) {
+            (Some(user), _) => Caller::User(user),
+            (None, Some(key)) if key.project_or_cache_key_id.is_some() => Caller::ApiKey(key),
+            (None, _) => Caller::Anon,
+        }
+    }
+
     pub fn user_id(&self) -> Option<UserId> {
         match self {
             Caller::User(u) => Some(u.id),
-            Caller::Anon => None,
+            Caller::Anon | Caller::ApiKey(_) => None,
         }
     }
 }
@@ -314,10 +322,13 @@ pub async fn can_access_project_resource(
         _ => {}
     }
 
-    let Some(user_id) = caller.user_id() else {
-        return Err(WebError::not_found(label));
+    let mask = match caller {
+        Caller::Anon => return Err(WebError::not_found(label)),
+        Caller::ApiKey(key) => Some(key.project_mask(project.id)),
+        Caller::User(user) => {
+            load_membership_with_permissions(db, user.id, project.id, api_key).await?
+        }
     };
-    let mask = load_membership_with_permissions(db, user_id, project.id, api_key).await?;
     let can_view = mask.is_some_and(|mask| mask_grants(mask, Permission::ViewProject));
     let permission = match requirement {
         PublicProjectOrCanViewProject | ProjectMemberOnlyViewProject => {
@@ -358,25 +369,22 @@ pub async fn load_cache(
 
     match access {
         CacheAccess::ReadStoreAllowed => {
-            if !cache.public {
-                let allowed = match caller.user_id() {
-                    Some(uid) => can_read_store(&db.web_db, uid, cache.id, api_key).await?,
-                    None => false,
-                };
-                if !allowed {
-                    return Err(WebError::not_found(label));
-                }
+            if !cache.public && !can_read_store(&db.web_db, caller, cache.id, api_key).await? {
+                return Err(WebError::not_found(label));
             }
         }
         CacheAccess::Readable => {
             if !cache.public {
-                let visible = match caller.user_id() {
-                    Some(uid) => {
-                        can_view_cache(&db.web_db, uid, cache.id, api_key).await?
-                            || is_cache_project_subscriber(&db.web_db, uid, cache.id, api_key)
+                let visible = match caller {
+                    Caller::Anon => false,
+                    Caller::ApiKey(key) => {
+                        cache_mask_grants(key.cache_mask(cache.id), CachePermission::ViewCache)
+                    }
+                    Caller::User(user) => {
+                        can_view_cache(&db.web_db, user.id, cache.id, api_key).await?
+                            || is_cache_project_subscriber(&db.web_db, user.id, cache.id, api_key)
                                 .await?
                     }
-                    None => false,
                 };
                 if !visible {
                     return Err(WebError::not_found(label));
@@ -384,8 +392,8 @@ pub async fn load_cache(
             }
         }
         CacheAccess::Member { reject_managed } => {
-            let uid = caller.user_id().ok_or_else(|| WebError::not_found(label))?;
-            if !can_view_cache(&db.web_db, uid, cache.id, api_key).await? {
+            let mask = caller_cache_mask(&db.web_db, caller, cache.id, api_key).await?;
+            if !cache_mask_grants(mask, CachePermission::ViewCache) {
                 return Err(WebError::not_found(label));
             }
             if reject_managed {
@@ -396,8 +404,13 @@ pub async fn load_cache(
             permission,
             reject_managed,
         } => {
-            let uid = caller.user_id().ok_or_else(|| WebError::not_found(label))?;
-            require_cache_permission(&db.web_db, uid, cache.id, permission, label, api_key).await?;
+            let mask = caller_cache_mask(&db.web_db, caller, cache.id, api_key).await?;
+            if mask == 0 {
+                return Err(WebError::not_found(label));
+            }
+            if !cache_mask_grants(mask, permission) {
+                return Err(AccessRefusal::MissingCachePermission(permission).into());
+            }
             if reject_managed {
                 reject_managed_cache(&cache)?;
             }
@@ -501,14 +514,13 @@ pub async fn caller_project_mask(
     project_id: ProjectId,
     api_key: Option<&ApiKeyContext>,
 ) -> WebResult<PermissionMask> {
-    let Some(user_id) = caller.user_id() else {
-        return Ok(0);
-    };
-    Ok(
-        load_membership_with_permissions(db, user_id, project_id, api_key)
+    Ok(match caller {
+        Caller::Anon => 0,
+        Caller::ApiKey(key) => key.project_mask(project_id),
+        Caller::User(user) => load_membership_with_permissions(db, user.id, project_id, api_key)
             .await?
             .unwrap_or(0),
-    )
+    })
 }
 
 fn reject_managed_project(project: &MProject) -> WebResult<()> {
@@ -632,23 +644,27 @@ pub async fn caller_cache_mask(
     cache_id: CacheId,
     api_key: Option<&ApiKeyContext>,
 ) -> WebResult<PermissionMask> {
-    let Some(user_id) = caller.user_id() else {
-        return Ok(0);
-    };
-    Ok(cache_role_mask(db, user_id, cache_id, api_key)
-        .await?
-        .unwrap_or(0))
+    Ok(match caller {
+        Caller::Anon => 0,
+        Caller::ApiKey(key) => key.cache_mask(cache_id),
+        Caller::User(user) => cache_role_mask(db, user.id, cache_id, api_key)
+            .await?
+            .unwrap_or(0),
+    })
 }
 
 pub(crate) async fn can_read_store(
     db: &WebDb,
-    user_id: UserId,
+    caller: Caller<'_>,
     cache_id: CacheId,
     api_key: Option<&ApiKeyContext>,
 ) -> WebResult<bool> {
-    Ok(effective_cache_mask(db, user_id, cache_id, api_key)
-        .await?
-        .is_some_and(|mask| cache_mask_grants(mask, CachePermission::ReadStore)))
+    let mask = match caller {
+        Caller::Anon => None,
+        Caller::ApiKey(key) => Some(key.cache_mask(cache_id)),
+        Caller::User(user) => effective_cache_mask(db, user.id, cache_id, api_key).await?,
+    };
+    Ok(mask.is_some_and(|mask| cache_mask_grants(mask, CachePermission::ReadStore)))
 }
 
 pub async fn has_cache_permission(
@@ -661,25 +677,6 @@ pub async fn has_cache_permission(
     Ok(cache_role_mask(db, user_id, cache_id, api_key)
         .await?
         .is_some_and(|mask| cache_mask_grants(mask, permission)))
-}
-
-async fn require_cache_permission(
-    db: &WebDb,
-    user_id: UserId,
-    cache_id: CacheId,
-    permission: CachePermission,
-    label: Resource,
-    api_key: Option<&ApiKeyContext>,
-) -> WebResult<()> {
-    let mask = cache_role_mask(db, user_id, cache_id, api_key)
-        .await?
-        .ok_or_else(|| WebError::not_found(label))?;
-
-    if !cache_mask_grants(mask, permission) {
-        return Err(AccessRefusal::MissingCachePermission(permission).into());
-    }
-
-    Ok(())
 }
 
 pub async fn load_caller_project_permissions_and_require_can_grant(
@@ -1313,6 +1310,7 @@ mod tests {
             all_caches_mask: 0,
             targets,
             allowed_ips: Vec::new(),
+            project_or_cache_key_id: None,
             job_binding: None,
         }
     }

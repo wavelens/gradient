@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum_test::TestServer;
 use chrono::{Duration, Utc};
-use gradient_entity::ids::{ApiId, ApiKeyProjectCachePermissionId, CacheId, ProjectId, SessionId, UserId};
+use gradient_entity::ids::{
+    ApiId, ApiKeyProjectCachePermissionId, CacheId, ProjectId, SessionId, UserId,
+};
 use gradient_entity::{api, api_key_project_cache_permission, user};
 use gradient_fixtures::ids::user_id;
 use gradient_fixtures::mock::{exec_ok, mock_db};

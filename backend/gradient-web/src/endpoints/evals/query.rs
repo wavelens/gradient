@@ -28,7 +28,9 @@ use super::types::{
 use super::{EvalAccessContext, live_progress, live_progress_status};
 use crate::endpoints::evals::types::entry_point_brief_from_row_and_build_status;
 use crate::endpoints::evals::types::evaluation_message_response_from_message_row_and_entry_point_ids;
-use crate::endpoints::evals::types::new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration;
+use crate::endpoints::evals::types::{
+    load_started_by_keys, new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration,
+};
 use crate::endpoints::tasks::EvaluationTriggerSummary;
 use gradient_api_types::{ContinuedEvaluation, NixChannelPin};
 use gradient_db::evaluation_channel_pins;
@@ -53,7 +55,7 @@ pub async fn get_evaluation(
     let ctx = EvalAccessContext::load(
         &state.web_db,
         evaluation_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
@@ -121,6 +123,9 @@ pub async fn get_evaluation(
         Some(uid) => by_id::<EUser, _>(&state.web_db, uid).await?.map(|u| u.name),
         None => None,
     };
+    let started_by_key = load_started_by_keys(&state.web_db, std::slice::from_ref(&evaluation))
+        .await?
+        .remove(&evaluation.id);
     let aborted_by = match evaluation.aborted_by {
         Some(uid) => by_id::<EUser, _>(&state.web_db, uid).await?.map(|u| u.name),
         None => None,
@@ -208,6 +213,7 @@ pub async fn get_evaluation(
             prioritized,
             trigger,
             triggered_by,
+            started_by_key,
             waiting_reason,
             progress,
             expected_thunks,
@@ -286,7 +292,7 @@ pub async fn get_evaluation_builds(
     let ctx = EvalAccessContext::load(
         &state.web_db,
         evaluation_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
@@ -423,7 +429,7 @@ pub async fn get_evaluation_builds(
     .await?;
     let continued_evaluations = continued_evaluations_visible_to_caller(
         &state.web_db,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         continued_in.values().map(|job| job.evaluation).collect(),
     )
@@ -499,7 +505,7 @@ pub async fn get_evaluation_messages(
     let ctx = EvalAccessContext::load(
         &state.web_db,
         evaluation_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )

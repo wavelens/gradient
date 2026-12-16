@@ -5,7 +5,7 @@
  */
 
 use super::refusal::CacheRefusal;
-use crate::access::can_read_store;
+use crate::access::{Caller, can_read_store};
 use crate::authorization::try_authenticate_basic;
 use crate::client_ip::resolve_client_ip;
 use crate::error::{WebError, WebResult};
@@ -49,7 +49,8 @@ async fn require_cache_auth(
     };
     let cache = cache.or_not_found(Resource::Cache)?;
     let api_key = decoded.api_key_context();
-    if can_read_store(db, user.id, cache.id, api_key).await? {
+    let caller = Caller::from_user_and_api_key(&user, api_key);
+    if can_read_store(db, caller, cache.id, api_key).await? {
         return Ok(cache);
     }
     Err(CacheRefusal::ReadCachePermissionRequired.into())

@@ -294,14 +294,20 @@ async fn decode_api_key(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
+    let owner = api_key.owner().ok_or(StatusCode::UNAUTHORIZED)?;
     let targets = gradient_db::api_keys::target_masks(db, api_key.id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let context = ApiKeyContext::from_stored_key(&api_key, targets);
-
-    let Some(user_id) = api_key.owned_by else {
-        return Err(StatusCode::UNAUTHORIZED);
-    };
+    let mut context = ApiKeyContext::from_stored_key(&api_key, targets);
+    if let Some(allowed) = gradient_db::api_keys::get_owner_projects_and_caches(db, owner)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        context.all_projects_mask = 0;
+        context.all_caches_mask = 0;
+        context.targets.retain_project_and_cache_ids(&allowed);
+        context.project_or_cache_key_id = Some(api_key.id);
+    }
     let key = api_key.id;
 
     if last_used_stamps.due(api_key.id.into_inner(), Instant::now())
@@ -311,7 +317,7 @@ async fn decode_api_key(
     }
 
     Ok(DecodedRequest::ApiKey {
-        user_id,
+        owner,
         key,
         context,
     })
@@ -336,6 +342,7 @@ async fn decode_job_token(db: &WebDb, raw: &str) -> Result<DecodedRequest, Statu
             task: job.task,
             exec_job: job.job,
         }),
+        project_or_cache_key_id: None,
     };
 
     Ok(DecodedRequest::Job {

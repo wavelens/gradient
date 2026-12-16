@@ -26,7 +26,10 @@ pub async fn by_name<C: ConnectionTrait>(db: &C, name: &str) -> Result<Option<MP
         .await
 }
 
-pub fn reachable_by_user(user: UserId, api_key_projects: Option<Vec<ProjectId>>) -> Select<EProject> {
+pub fn reachable_by_user(
+    user: UserId,
+    api_key_projects: Option<Vec<ProjectId>>,
+) -> Select<EProject> {
     let reachable = Query::select()
         .column(CProjectAccess::Project)
         .from(gradient_entity::project_access::Entity)

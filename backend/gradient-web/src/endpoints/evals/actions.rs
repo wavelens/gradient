@@ -6,7 +6,7 @@
 
 use super::refusal::EvaluationRefusal;
 use crate::access::{Caller, ProjectItemAccessRequirement};
-use crate::authorization::MaybeApiKey;
+use crate::authorization::{MaybeApiKey, MaybeUser};
 use crate::error::{WebError, WebResult, require_superuser};
 use crate::extractors::{JsonBody, Path};
 use crate::helpers::ok_json;
@@ -37,7 +37,7 @@ use super::types::{EvaluationAction, MakeEvaluationRequest};
 )]
 pub async fn post_evaluation(
     state: State<Arc<ServerState>>,
-    Extension(user): Extension<MUser>,
+    Extension(MaybeUser(user)): Extension<MaybeUser>,
     Extension(api_key): Extension<MaybeApiKey>,
     Extension(scheduler): Extension<Arc<gradient_scheduler::Scheduler>>,
     Path(evaluation_id): Path<EvaluationId>,
@@ -46,7 +46,7 @@ pub async fn post_evaluation(
     let ctx = EvalAccessContext::load(
         &state.web_db,
         evaluation_id,
-        Caller::User(&user),
+        Caller::from_user_and_api_key(&user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::CanAbortRunningWork,
     )
@@ -55,12 +55,12 @@ pub async fn post_evaluation(
     match body.method {
         EvaluationAction::Abort => {
             scheduler
-                .abort_evaluation(ctx.evaluation, Some(user.id))
+                .abort_evaluation(ctx.evaluation, user.as_ref().map(|user| user.id))
                 .await
         }
         EvaluationAction::ForceAbort => {
             scheduler
-                .abort_evaluation(ctx.evaluation, Some(user.id))
+                .abort_evaluation(ctx.evaluation, user.as_ref().map(|user| user.id))
                 .await;
             scheduler
                 .force_abort_evaluation_exec_jobs(evaluation_id)

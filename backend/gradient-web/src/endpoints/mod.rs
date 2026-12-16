@@ -7,6 +7,7 @@
 pub(crate) mod accept_header_parsing;
 pub mod access;
 pub mod admin;
+pub mod api_key;
 pub mod auth;
 pub mod badges;
 pub mod board;

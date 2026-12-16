@@ -426,6 +426,8 @@ pub(crate) fn account_api() -> OpenApiRouter<Arc<ServerState>> {
         enveloped(
             OpenApiRouter::new()
                 .routes(routes!(user::get_keys))
+                .routes(routes!(projects::api_keys::list_project_keys))
+                .routes(routes!(caches::api_keys::list_cache_keys))
                 .routes(routes!(
                     user::get_key_visible_projects_and_caches_with_permissions
                 ))
@@ -452,6 +454,20 @@ pub(crate) fn browser_session_account_api() -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(user::patch_key))
                 .routes(routes!(user::post_key_revoke))
                 .routes(routes!(user::post_key_regenerate))
+                .routes(routes!(projects::api_keys::create_project_api_key))
+                .routes(routes!(
+                    projects::api_keys::update_api_key,
+                    projects::api_keys::delete_project_api_key
+                ))
+                .routes(routes!(projects::api_keys::revoke_api_key))
+                .routes(routes!(projects::api_keys::regenerate_key))
+                .routes(routes!(caches::api_keys::create_cache_key))
+                .routes(routes!(
+                    caches::api_keys::update_api_key,
+                    caches::api_keys::delete_api_key
+                ))
+                .routes(routes!(caches::api_keys::revoke_api_key))
+                .routes(routes!(caches::api_keys::regenerate_api_key))
                 .routes(routes!(user_ssh_keys::post_ssh_key))
                 .routes(routes!(user_ssh_keys::delete_ssh_key))
                 .routes(routes!(user::patch_settings))

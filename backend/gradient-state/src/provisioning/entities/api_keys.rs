@@ -9,14 +9,14 @@ use super::super::StateApplicator;
 use super::super::{parse_api_key_hash, read_credential};
 use crate::config::*;
 use anyhow::Result;
+use gradient_db::api_keys::ApiKeyTargetMasks;
 use gradient_entity::*;
 use gradient_types::permissions::{
     CachePermission, Permission, PermissionMask, cache_mask_from, mask_from,
     mask_with_view_project_permission, superuser_permissions_mask,
 };
-use gradient_db::api_keys::ApiKeyTargetMasks;
 use gradient_types::*;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
 use std::collections::HashMap;
 
 impl<'a> StateApplicator<'a> {
@@ -30,16 +30,32 @@ impl<'a> StateApplicator<'a> {
         let now = now();
 
         for state_api_key in state_api_keys.values() {
-            let Some(owned_by_id) = state_users.resolve_username_to_user_id(
-                &state_api_key.owned_by,
-                &format!("API key '{}' owner", state_api_key.name),
+            let Some(owner) = api_key_owner_from_names(
+                state_api_key,
+                &state_users,
+                &project_lookup,
+                &cache_lookup,
             ) else {
                 continue;
             };
 
-            let mask = project_permission_bitmask_from_wire_names(state_api_key, &state_api_key.permissions)?;
-            let cache_mask = parse_cache_permission_names_to_bitmask(state_api_key, &state_api_key.cache_permissions)?;
+            let mask = project_permission_bitmask_from_wire_names(
+                state_api_key,
+                &state_api_key.permissions,
+            )?;
+            let cache_mask = parse_cache_permission_names_to_bitmask(
+                state_api_key,
+                &state_api_key.cache_permissions,
+            )?;
             let targets = target_masks_from_entries(state_api_key, &project_lookup, &cache_lookup)?;
+            self.check_permissions_within_owner(
+                state_api_key,
+                owner,
+                mask | cache_mask,
+                &project_lookup,
+                &cache_lookup,
+            )
+            .await?;
             if mask == 0 && cache_mask == 0 && targets.is_empty() {
                 return Err(format!(
                     "Declare at least one permission or cache permission for API key '{}'.",
@@ -57,11 +73,9 @@ impl<'a> StateApplicator<'a> {
             )?;
             let key_hash = parse_api_key_hash(&key_value, &key_path)?;
 
-            let existing_api_key = api::Entity::find()
-                .filter(api::Column::Name.eq(&state_api_key.name))
-                .filter(api::Column::OwnedBy.eq(owned_by_id))
-                .one(self.db)
-                .await?;
+            let existing_api_key =
+                gradient_db::api_keys::by_owner_and_name(self.db, owner, &state_api_key.name)
+                    .await?;
 
             if let Some(api_key_model) = existing_api_key {
                 warn_if_declared_permissions_remove_use_superuser_rights(
@@ -80,7 +94,6 @@ impl<'a> StateApplicator<'a> {
             } else {
                 let api_key_model = api::Model {
                     id: ApiId::now_v7(),
-                    owned_by: Some(owned_by_id),
                     name: state_api_key.name.clone(),
                     key: key_hash,
                     last_used_at: now,
@@ -90,6 +103,7 @@ impl<'a> StateApplicator<'a> {
                     cache_permission: cache_mask,
                     ..Default::default()
                 }
+                .set_owner_columns(owner)
                 .into_active_model();
 
                 let api_key = api_key_model.insert(self.db).await?;
@@ -100,6 +114,78 @@ impl<'a> StateApplicator<'a> {
 
         Ok(())
     }
+
+    async fn check_permissions_within_owner(
+        &self,
+        state_api_key: &StateApiKey,
+        owner: ApiKeyOwner,
+        all_scope_mask: PermissionMask,
+        project_lookup: &HashMap<String, ProjectId>,
+        cache_lookup: &HashMap<String, CacheId>,
+    ) -> Result<(), DynError> {
+        let Some(allowed) =
+            gradient_db::api_keys::get_owner_projects_and_caches(self.db, owner).await?
+        else {
+            return Ok(());
+        };
+        if all_scope_mask != 0 {
+            return Err(format!(
+                "API key \"{}\" is for a project or cache. The key cannot include `permissions` or `cache_permissions`.",
+                state_api_key.name
+            )
+            .into());
+        }
+        let outside = state_api_key
+            .projects
+            .keys()
+            .find(|name| {
+                project_lookup
+                    .get(*name)
+                    .is_none_or(|id| !allowed.projects.contains(id))
+            })
+            .or_else(|| {
+                state_api_key.caches.keys().find(|name| {
+                    cache_lookup
+                        .get(*name)
+                        .is_none_or(|id| !allowed.caches.contains(id))
+                })
+            });
+        match outside {
+            Some(name) => Err(format!(
+                "API key '{}' can reach only its own project, the caches linked to that project, or its own cache. Remove '{}' from the key.",
+                state_api_key.name, name
+            )
+            .into()),
+            None => Ok(()),
+        }
+    }
+}
+
+fn api_key_owner_from_names(
+    state_api_key: &StateApiKey,
+    state_users: &crate::provisioning::lookups::StateFileManagedUserIdsByUsername,
+    project_lookup: &HashMap<String, ProjectId>,
+    cache_lookup: &HashMap<String, CacheId>,
+) -> Option<ApiKeyOwner> {
+    let owner = match state_api_key.parse_owner() {
+        ApiKeyOwnerName::User(user) => {
+            return state_users
+                .resolve_username_to_user_id(
+                    user,
+                    &format!("API key '{}' owner", state_api_key.name),
+                )
+                .map(ApiKeyOwner::User);
+        }
+        ApiKeyOwnerName::Project(project) => project_lookup
+            .get(project)
+            .copied()
+            .map(ApiKeyOwner::Project),
+        ApiKeyOwnerName::Cache(cache) => cache_lookup.get(cache).copied().map(ApiKeyOwner::Cache),
+    };
+    if owner.is_none() {
+        tracing::warn!(name = %state_api_key.name, owned_by = %state_api_key.owned_by, "API key owner not found");
+    }
+    owner
 }
 
 fn warn_if_declared_permissions_remove_use_superuser_rights(
@@ -323,7 +409,10 @@ mod tests {
         assert_eq!((key.permission, key.cache_permission), (0, 0));
         assert_eq!(
             targets.projects.get(&project.id).copied(),
-            Some(mask_from(&[Permission::ViewProject, Permission::TriggerEvaluation]))
+            Some(mask_from(&[
+                Permission::ViewProject,
+                Permission::TriggerEvaluation
+            ]))
         );
         assert_eq!(
             targets.caches.get(&cache.id).copied(),

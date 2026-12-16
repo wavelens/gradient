@@ -104,7 +104,7 @@ async fn authenticate_channel_task(
     let credentials =
         try_authenticate_basic(&db.web_db, jwt_secret, last_used_stamps, headers, client_ip)
             .await?;
-    let Some((user, decoded)) = credentials else {
+    let Some((Some(user), decoded)) = credentials else {
         return Err(ChannelDownloadRefusal::AuthenticationRequired.into());
     };
     load_task(

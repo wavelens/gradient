@@ -12,6 +12,7 @@ use super::{
     StateUpstream, StateUser, StateWorker,
 };
 use gradient_db::git_host_connections::GitHostConnectionOwnerByDatabaseId;
+use gradient_entity::api::ApiKeyOwner;
 use gradient_entity::cache_upstream::CacheUpstreamKind;
 use gradient_entity::ids::*;
 use gradient_entity::team_project::TeamGrantSource;
@@ -341,7 +342,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
     }
 
     for k in &api_keys {
-        let (None, Some(owner)) = (k.revoked_at, k.owned_by) else {
+        let (None, Some(owner)) = (k.revoked_at, k.owner()) else {
             continue;
         };
         let targets = api_key_targets.remove(&k.id).unwrap_or_default();
@@ -350,7 +351,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
             StateApiKey {
                 name: k.name.clone(),
                 key_file: String::new(),
-                owned_by: name_or_blank(&username, owner),
+                owned_by: format_owned_by(owner, &username, &project_name, &cache_name),
                 permissions: permission_wire_names(k.permission),
                 cache_permissions: cache_permission_wire_names(k.cache_permission),
                 projects: targets
@@ -364,7 +365,10 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                     .caches
                     .into_iter()
                     .filter_map(|(id, mask)| {
-                        Some((cache_name.get(&id)?.clone(), cache_permission_wire_names(mask)))
+                        Some((
+                            cache_name.get(&id)?.clone(),
+                            cache_permission_wire_names(mask),
+                        ))
                     })
                     .collect(),
             },
@@ -845,8 +849,35 @@ fn nix_key(key: &str) -> String {
     }
 }
 
+fn format_owned_by(
+    owner: ApiKeyOwner,
+    username: &HashMap<UserId, String>,
+    project_name: &HashMap<ProjectId, String>,
+    cache_name: &HashMap<CacheId, String>,
+) -> String {
+    match owner {
+        ApiKeyOwner::User(user) => name_or_blank(username, user),
+        ApiKeyOwner::Project(project) => {
+            format!("project:{}", name_or_blank(project_name, project))
+        }
+        ApiKeyOwner::Cache(cache) => format!("cache:{}", name_or_blank(cache_name, cache)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keys_without_user_export_their_project_or_cache_as_owner() {
+        let (project, cache) = (ProjectId::now_v7(), CacheId::now_v7());
+        let project_name = HashMap::from([(project, "acme".to_string())]);
+        let cache_name = HashMap::from([(cache, "main".to_string())]);
+        let owned_by =
+            |owner| super::format_owned_by(owner, &HashMap::new(), &project_name, &cache_name);
+
+        assert_eq!(owned_by(ApiKeyOwner::Project(project)), "project:acme");
+        assert_eq!(owned_by(ApiKeyOwner::Cache(cache)), "cache:main");
+    }
+
     use super::*;
     use gradient_types::triggers::TriggerType;
     use serde_json::json;

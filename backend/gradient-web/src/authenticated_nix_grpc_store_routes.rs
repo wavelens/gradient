@@ -101,6 +101,9 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
             })?;
         reject_job_token_without_project_credentials_or_privileged_actions(&decoded)
             .map_err(|refusal| Status::permission_denied(refusal.to_string()))?;
+        let user_id = decoded.user_id().ok_or_else(|| {
+            Status::permission_denied(crate::access::AccessRefusal::KeyHasNoUser.to_string())
+        })?;
 
         let peer = extensions
             .get::<ConnectInfo<SocketAddr>>()
@@ -119,7 +122,7 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
 
         let project_nix_store_backend = open_project_store_backend_for_api_key(
             self.handles.clone(),
-            decoded.user_id(),
+            user_id,
             project,
             context.project_mask(project),
         )
@@ -135,7 +138,7 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
                 dependencies.clone(),
                 token.to_owned(),
                 client_ip,
-                decoded.user_id(),
+                user_id,
                 Method::POST,
                 move |user, api_key| {
                     let project_store_backend_for_access_recheck =

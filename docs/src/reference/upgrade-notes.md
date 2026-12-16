@@ -15,6 +15,9 @@ The sections for each release cover only the work that admins do after an upgrad
 - Use `projects.<name> = [ <permissions> ];` in place of `project = "<name>";` in `services.gradient.state.api_keys`. Add `caches.<name> = [ <cache permissions> ];` for caches. Option `project` is absent.
 - CLI flags `--api-key-project` and `--cache` for `gradient logged-in-user api-keys create` and `gradient logged-in-user api-keys edit` no longer exist. Use `--project-permission <NAME:PERMISSIONS>` and `--named-cache-permission <NAME:PERMISSIONS>` instead.
 - The REST API replaced the fields `project` and `cache` of an API key with the lists `projects` and `caches`. Each entry can hold a name and its own permissions. Requests that still send `project` or `cache` fail with status 400.
+- API keys can belong to a project or a cache. These keys have no user.
+- Database migrations give the new project permission `manageProjectApiKeys` to every role with `manageSshKey`.
+- `owned_by` can accept `project:<name>` and `cache:<name>` in `services.gradient.state.api_keys`. Gradient can export keys without a user in that format.
 
 ### Multiple Server Instances
 
