@@ -14,19 +14,20 @@ use gradient_db::planner_statistics::SELECT_STALE_STATISTICS_TABLES;
 use gradient_types::ids::EvaluationId;
 use gradient_util::telemetry::STATS;
 use gradient_util::telemetry::metric::{
-    ADMITTED_BUILDS, DISPATCH_MS, GRAPH_TRANSACTION_MS, SCHEDULER_DISPATCH_PASS_MS,
+    ADMITTED_BUILDS, CACHE_QUERY_MS, DISPATCH_MS, GRAPH_TRANSACTION_MS, SCHEDULER_DISPATCH_PASS_MS,
     SCHEDULER_FILL_PART_MS, SCHEDULER_MESSAGE_MS,
 };
 use gradient_wire::types::DiscoveredDerivation;
 use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sea_orm::{ConnectionTrait, DatabaseConnection, SqlxPostgresConnector};
 use serde::Serialize;
+use tokio::sync::watch;
 
 use super::evaluation::{
     EVALUATION_STATUS_SQL, PARENTS_BLOCKED_SQL, TransactionCountingConnection,
 };
 use super::server::SpeedTestServer;
-use super::workers::{CacheQueryRecord, QueryPathSet, SimulatedBuildWorkers};
+use super::workers::{CacheQueryRecord, QueryPathSet, SimulatedBuildWorkers, WorkerTimings};
 use super::workload::{
     ClosureSizeSummary, SyntheticGraph, compute_derivation_levels, summarize_input_closure_sizes,
 };
@@ -54,6 +55,11 @@ gradient_db::sql! {
         FROM pg_stat_statements s JOIN pg_database d ON d.oid = s.dbid \
         WHERE d.datname = $1",
         params = [Text("test")];
+}
+
+gradient_db::sql! {
+    pub(crate) PROBED_BUILDS_SQL = "SELECT count(*) AS n FROM derivation_build WHERE probed",
+        params = [];
 }
 
 gradient_db::sql! {
@@ -159,6 +165,7 @@ pub(crate) struct PhaseMeasurement {
     pub pass_ms_by_part: BTreeMap<String, SampleCountSumMax>,
     pub fill_ms_by_part: BTreeMap<String, SampleCountSumMax>,
     pub dispatch_milliseconds_by_step: BTreeMap<String, SampleCountSumMax>,
+    pub cache_query_milliseconds_by_step: BTreeMap<String, SampleCountSumMax>,
     pub report_lane: ReportKindQueueWait,
     pub queued_builds: u64,
     pub statement_execution_ms: f64,
@@ -324,6 +331,70 @@ pub(crate) struct SpeedTestMeasurements {
     pub max_cache_queries_in_flight: usize,
     pub heap_memory: HeapMeasurement,
     pub upstream_cache: FakeUpstreamCacheCounts,
+}
+
+#[derive(Serialize)]
+pub(crate) struct BusyWorkersDispatchResult {
+    pub derivations: usize,
+    pub workers: usize,
+    pub slots_per_worker: u32,
+    pub cpu_percent_per_build: f32,
+    pub cargo_profile: String,
+    pub simulated_build_duration_ms: u128,
+    pub excess_ready_builds: usize,
+    pub slot_freed_to_assigned_ms: LatencyPercentiles,
+    pub slot_freed_to_assigned_count: usize,
+    pub ready_to_dispatched_percentiles_ms: LatencyPercentiles,
+    pub wide_phase_wall_ms: u128,
+    pub optimal_wide_phase_wall_ms: u128,
+    pub steady_builds_per_second: f64,
+    pub optimal_builds_per_second: f64,
+    pub max_builds_in_progress: u32,
+    pub dispatch_milliseconds_by_step: BTreeMap<String, SampleCountSumMax>,
+    pub scheduler_message_ms: BTreeMap<String, SampleCountSumMax>,
+    pub step_duration_percentiles: BTreeMap<&'static str, LatencyPercentiles>,
+}
+
+impl BusyWorkersDispatchResult {
+    pub fn new(
+        run: SpeedTestMeasurements,
+        cpu_percent_per_build: f32,
+        worker_timings: &WorkerTimings,
+    ) -> Self {
+        let dispatch_latencies_ms = &worker_timings.slot_freed_to_assigned_ms;
+        let total_slots = run.workers * usize::try_from(run.slots_per_worker).unwrap_or(usize::MAX);
+        let wide = run.phase_measurements.wide;
+        Self {
+            derivations: run.derivations,
+            workers: run.workers,
+            slots_per_worker: run.slots_per_worker,
+            cpu_percent_per_build,
+            cargo_profile: run.cargo_profile,
+            simulated_build_duration_ms: run.simulated_build_duration_ms,
+            excess_ready_builds: run
+                .graph_measurement
+                .wide_phase_derivation_count
+                .saturating_sub(total_slots),
+            slot_freed_to_assigned_ms: p50_p95_max(dispatch_latencies_ms),
+            slot_freed_to_assigned_count: dispatch_latencies_ms.len(),
+            ready_to_dispatched_percentiles_ms: run
+                .latency_percentiles
+                .ready_to_dispatched_percentiles_ms,
+            wide_phase_wall_ms: wide.phase_wall_time_ms,
+            optimal_wide_phase_wall_ms: run.optimal_wall_ms.wide,
+            steady_builds_per_second: run.steady_builds_per_second,
+            optimal_builds_per_second: total_slots as f64 * 1000.0
+                / (run.simulated_build_duration_ms as f64).max(1.0),
+            max_builds_in_progress: run.max_builds_in_progress,
+            dispatch_milliseconds_by_step: wide.dispatch_milliseconds_by_step,
+            scheduler_message_ms: wide.scheduler_message_ms,
+            step_duration_percentiles: worker_timings
+                .step_durations_ms
+                .iter()
+                .map(|(step, durations)| (*step, p50_p95_max(durations)))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Serialize, Default, Debug, PartialEq)]
@@ -598,6 +669,25 @@ fn unblock_parents_totals() -> SampleCountSumMax {
         .unwrap_or_default()
 }
 
+pub(crate) async fn wait_for_all_builds_probed(
+    server: &SpeedTestServer,
+    derivation_count: usize,
+    give_up_at: Instant,
+    cache_check_done: &watch::Sender<bool>,
+) -> anyhow::Result<()> {
+    while Instant::now() < give_up_at {
+        let probed: i64 = PROBED_BUILDS_SQL
+            .scalar(&server.db.connection(), [], "n")
+            .await?;
+        if usize::try_from(probed)? >= derivation_count {
+            break;
+        }
+        tokio::time::sleep(PARENTS_BLOCKED_POLL_INTERVAL).await;
+    }
+    cache_check_done.send_replace(true);
+    Ok(())
+}
+
 pub(crate) async fn record_most_parents_unblock(
     connection: &TransactionCountingConnection,
     hash: &str,
@@ -726,6 +816,7 @@ fn phase_measurement_from_bounds(
         pass_ms_by_part: deltas(SCHEDULER_DISPATCH_PASS_MS),
         fill_ms_by_part: deltas(SCHEDULER_FILL_PART_MS),
         dispatch_milliseconds_by_step: deltas(DISPATCH_MS),
+        cache_query_milliseconds_by_step: deltas(CACHE_QUERY_MS),
         report_lane: ReportKindQueueWait {
             queue_wait_ms: deltas(REPORT_LANE_WAIT_MS),
         },
@@ -844,19 +935,16 @@ pub(crate) fn steady_build_rate(completions: &[Instant]) -> f64 {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "Read the directory for measurements.json from a variable of the test harness. Server options don't set that directory."
+    reason = "Read the output directory for the JSON files from a variable of the test harness. Server options don't set that directory."
 )]
-pub(crate) fn write_measurements_json(measurements: &SpeedTestMeasurements) -> anyhow::Result<()> {
+pub(crate) fn write_json_to_env_dir(file_name: &str, value: &impl Serialize) -> anyhow::Result<()> {
     let directory = std::env::var("SPEED_TEST_JSON_DIR")
         .map(PathBuf::from)
-        .context(
-            "SPEED_TEST_JSON_DIR has no value. The test has nowhere to write measurements.json.",
-        )?;
+        .with_context(|| {
+            format!("SPEED_TEST_JSON_DIR has no value. The test has nowhere to write {file_name}.")
+        })?;
     std::fs::create_dir_all(&directory)?;
-    std::fs::write(
-        directory.join("measurements.json"),
-        serde_json::to_vec_pretty(measurements)?,
-    )?;
+    std::fs::write(directory.join(file_name), serde_json::to_vec_pretty(value)?)?;
     Ok(())
 }
 
@@ -1187,6 +1275,7 @@ mod tests {
             "pass_ms_by_part",
             "fill_ms_by_part",
             "dispatch_milliseconds_by_step",
+            "cache_query_milliseconds_by_step",
             "report_lane",
             "queued_builds",
             "statement_execution_ms",
@@ -1249,6 +1338,29 @@ mod tests {
             snapshot_deltas_by_label(&before, &after, GRAPH_TRANSACTION_MS),
             BTreeMap::from([("commit_nar".to_owned(), total(3, 30.0, 9.0))])
         );
+    }
+
+    #[test]
+    fn busy_workers_result_counts_builds_beyond_all_slots() {
+        let mut run = SpeedTestMeasurements {
+            workers: 64,
+            slots_per_worker: 4,
+            simulated_build_duration_ms: 100,
+            ..SpeedTestMeasurements::default()
+        };
+        run.graph_measurement.wide_phase_derivation_count = 1256;
+        run.phase_measurements.wide.phase_wall_time_ms = 900;
+        let timings = WorkerTimings {
+            slot_freed_to_assigned_ms: (1..=100).map(f64::from).collect(),
+            step_durations_ms: BTreeMap::from([("upload", vec![4.0, 2.0])]),
+        };
+        let result = BusyWorkersDispatchResult::new(run, 100.0, &timings);
+        assert_eq!(result.excess_ready_builds, 1000);
+        assert_eq!(result.slot_freed_to_assigned_count, 100);
+        assert_eq!(result.slot_freed_to_assigned_ms.percentile_95, 95.0);
+        assert_eq!(result.wide_phase_wall_ms, 900);
+        assert!((result.optimal_builds_per_second - 2560.0).abs() < f64::EPSILON);
+        assert_eq!(result.step_duration_percentiles["upload"].max_value, 4.0);
     }
 
     #[test]

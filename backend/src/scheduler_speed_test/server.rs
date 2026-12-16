@@ -33,7 +33,6 @@ use super::evaluation::TransactionCountingConnection;
 use super::fake_binary_cache::FakeCacheServer;
 use super::server_heap_allocator::{ServerRuntime, build_counted_runtime};
 
-pub(crate) const SIMULATED_WORKER_COUNT: usize = 16;
 const TEST_WORKER_TOKEN: &str = "scheduler-speed-test-worker-token";
 pub(crate) const EVAL_WORKER_ID: &str = "speed-test-eval-worker";
 
@@ -55,22 +54,34 @@ pub(crate) struct SpeedTestServer {
 }
 
 impl SpeedTestServer {
-    pub async fn start() -> anyhow::Result<Self> {
+    pub async fn start(build_worker_count: usize) -> anyhow::Result<Self> {
         let upstream_cache = FakeCacheServer::start().await?;
         let runtime = build_counted_runtime()?;
         let mut server = runtime
             .handle()
-            .spawn(Self::start_on_current_runtime(upstream_cache))
+            .spawn(Self::start_on_current_runtime(
+                upstream_cache,
+                build_worker_count,
+            ))
             .await??;
         server.runtime = runtime;
         Ok(server)
     }
 
-    async fn start_on_current_runtime(upstream_cache: FakeCacheServer) -> anyhow::Result<Self> {
+    async fn start_on_current_runtime(
+        upstream_cache: FakeCacheServer,
+        build_worker_count: usize,
+    ) -> anyhow::Result<Self> {
         let (cache_signing_key_secret_file, secret_path) = testing::secret_file();
         let evaluation = EvaluationId::now_v7();
-        let db =
-            seed_scheduler_test_database(evaluation, &secret_path, &upstream_cache.url).await?;
+        let db = seed_scheduler_test_database(
+            evaluation,
+            &secret_path,
+            &upstream_cache.url,
+            build_worker_count,
+        )
+        .await?;
+        let connection_limit = NonZeroUsize::new(4 * build_worker_count.max(1)).expect("non-zero");
         let project = db.project_of(evaluation).await;
         let nar_upload_dir = TempDir::new()?;
         let state = TestState::new()
@@ -79,8 +90,8 @@ impl SpeedTestServer {
             .cache_db(db.connection())
             .cli(|cli| {
                 cli.secrets.crypt_file = secret_path;
-                cli.proto.max_connections =
-                    NonZeroUsize::new(4 * SIMULATED_WORKER_COUNT).expect("non-zero");
+                cli.proto.max_connections_per_ip = connection_limit;
+                cli.proto.max_connections = connection_limit;
             })
             .config(|config| {
                 config.proto.discoverable = true;
@@ -139,6 +150,7 @@ async fn seed_scheduler_test_database(
     evaluation: EvaluationId,
     secret_path: &str,
     upstream_cache_url: &str,
+    build_worker_count: usize,
 ) -> anyhow::Result<TestDatabase> {
     let mut seeded = shape()
         .evaluation(evaluation)
@@ -155,7 +167,7 @@ async fn seed_scheduler_test_database(
             true,
         )
         .worker_registration(EVAL_WORKER_ID);
-    for index in 0..SIMULATED_WORKER_COUNT {
+    for index in 0..build_worker_count {
         seeded = seeded.worker_registration(&build_worker_id(index));
     }
     let db = seeded.into_database().await;

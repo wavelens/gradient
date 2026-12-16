@@ -133,7 +133,50 @@ def upstream_cache_paragraph(measurements):
     return f"<p>{escape(text)}</p>"
 
 
-def render_speed_check_page(measurements, baseline, failures):
+def percentile_cells(latency):
+    return f"{latency['median']:.1f} / {latency['percentile_95']:.1f} / {latency['max_value']:.1f}"
+
+
+def busy_workers_dispatch_section(busy):
+    if not busy:
+        return ""
+    total_slots = busy["workers"] * busy["slots_per_worker"]
+    scheduler_busy_ms = report.total_sample_sum(busy["scheduler_message_ms"])
+    rows = [
+        ["Workers x slots", f"{busy['workers']} x {busy['slots_per_worker']}"],
+        ["CPU per build", f"{busy['cpu_percent_per_build']:.0f}%"],
+        ["Ready builds beyond all slots", busy["excess_ready_builds"]],
+        ["Slot freed to next assignment p50 / p95 / max ms",
+         f"{percentile_cells(busy['slot_freed_to_assigned_ms'])} ({busy['slot_freed_to_assigned_count']} slots)"],
+        ["Ready to dispatched p50 / p95 / max ms", percentile_cells(busy["ready_to_dispatched_percentiles_ms"])],
+        ["Steady builds/s of optimal",
+         f"{busy['steady_builds_per_second']:.1f} of {busy['optimal_builds_per_second']:.1f}"],
+        ["Wide phase wall ms of optimal", f"{busy['wide_phase_wall_ms']} of {busy['optimal_wide_phase_wall_ms']}"],
+        ["Most builds in progress", f"{busy['max_builds_in_progress']} of {total_slots}"],
+        ["Scheduler busy ms", f"{scheduler_busy_ms:.1f}"],
+    ]
+    steps = [[step, entry["sample_count"], f"{entry['sample_sum']:.1f}",
+              f"{entry['sample_sum'] / entry['sample_count'] if entry['sample_count'] else 0.0:.2f}",
+              f"{entry['max_value']:.1f}"]
+             for step, entry in busy["dispatch_milliseconds_by_step"].items()]
+    job_steps = [[step, percentile_cells(latency)]
+                 for step, latency in busy.get("step_duration_percentiles", {}).items()]
+    note = ("Simulated workers report CPU usage every 10 seconds, same as real workers. Each running job adds the "
+            "CPU share from this table to the report. A report can be up to 10 seconds stale. All wide builds become "
+            "ready at once after the single chain build. The server must check all builds against the upstream cache "
+            "first. Builds can start after that check and not before. The numbers in this table track dispatch, not "
+            "cache checks. The delay from slot release to the next dispatch is the time from build completion on a "
+            "worker to the next assignment on that worker. The test results exclude slots that become free after the "
+            "last waiting build. Those slots have no corresponding dispatch. The job steps on each worker show where "
+            "simulated jobs spend wall time.")
+    return ('<h2>Dispatch to Busy Workers</h2><div class="card">'
+            + table(["Measure", "Value"], rows)
+            + table(["Dispatch step", "Calls", "Total ms", "Mean ms", "Max ms"], steps)
+            + table(["Worker job step", "p50 / p95 / max ms"], job_steps)
+            + f"<p>{escape(note)}</p></div>")
+
+
+def render_speed_check_page(measurements, baseline, failures, busy=None):
     verdict = "Failed: " + escape("; ".join(failures)) if failures else "Passed"
     top = measurements["top_statements"]
     return (
@@ -148,6 +191,7 @@ def render_speed_check_page(measurements, baseline, failures):
         f"{upstream_cache_paragraph(measurements)}"
         f'<h2>Distance from optimal</h2><div class="card">{phase_speed_distance_table(measurements)}</div>'
         f'<h2>Counts</h2><div class="card">{counts_table(measurements, baseline)}</div>'
+        f"{busy_workers_dispatch_section(busy)}"
         f"{cache_query_section(measurements)}"
         f"{render_timer_parts_table(measurements)}"
         f'<h2>Phases</h2><div class="card">{phase_timeline(measurements["phases_ms"])}</div>'
