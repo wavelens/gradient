@@ -75,7 +75,7 @@ pub fn mock_db_and_auth_header_for_api_key_owned_by_user(
     let now = Utc::now().naive_utc();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: actor.id,
+        owned_by: Some(actor.id),
         name: "key".into(),
         key: hash_api_key(raw),
         last_used_at: now,

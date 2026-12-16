@@ -157,7 +157,7 @@ async fn create_unpinned_api_key_with_project_and_cache_permissions_stores_both_
     let cache_mask = cache_mask_from(&[CachePermission::ViewCache, CachePermission::ReadStore]);
     let row = api::Model {
         id: ApiId::now_v7(),
-        owned_by: gradient_fixtures::ids::user_id(),
+        owned_by: Some(gradient_fixtures::ids::user_id()),
         name: "deploy".into(),
         permission: project_mask,
         cache_permission: cache_mask,
@@ -272,7 +272,7 @@ async fn unpinned_key_reach_lists_caches_with_owner_role_permissions_capped_by_k
     let session_id = SessionId::now_v7();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: gradient_fixtures::ids::user_id(),
+        owned_by: Some(gradient_fixtures::ids::user_id()),
         permission: mask_from(&[Permission::ViewProject]),
         cache_permission: cache_write_mask(),
         ..Default::default()
@@ -317,7 +317,7 @@ async fn key_reach_lists_projects_with_permissions_shared_by_key_and_owner() {
     let session_id = SessionId::now_v7();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: gradient_fixtures::ids::user_id(),
+        owned_by: Some(gradient_fixtures::ids::user_id()),
         permission: mask_from(&[
             Permission::ViewProject,
             Permission::TriggerEvaluation,
@@ -360,7 +360,7 @@ async fn key_reach_of_another_users_key_is_not_found() {
     let session_id = SessionId::now_v7();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: UserId::now_v7(),
+        owned_by: Some(UserId::now_v7()),
         ..Default::default()
     };
     let db = with_auth(mock_db(), session_id).append_query_results([vec![key.clone()]]);
@@ -481,7 +481,7 @@ async fn key_permission_catalogue_hides_use_superuser_rights_from_non_superuser_
 fn api_key_of_test_user(id: ApiId) -> api::Model {
     api::Model {
         id,
-        owned_by: gradient_fixtures::ids::user_id(),
+        owned_by: Some(gradient_fixtures::ids::user_id()),
         name: "deploy".into(),
         key: "old-hash".into(),
         ..Default::default()

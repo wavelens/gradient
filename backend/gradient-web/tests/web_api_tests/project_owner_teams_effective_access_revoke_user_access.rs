@@ -166,7 +166,7 @@ async fn project_admin_api_key_with_only_view_project_and_manage_project_setting
         &instance.db,
         api::Model {
             id: ApiId::now_v7(),
-            owned_by: rows::user().id,
+            owned_by: Some(rows::user().id),
             name: "settings".into(),
             key: hash_api_key(&raw),
             permission: mask_from(&[Permission::ViewProject, Permission::ManageProjectSettings]),

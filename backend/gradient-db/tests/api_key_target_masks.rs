@@ -20,7 +20,7 @@ async fn replacing_target_masks_overwrites_previous_rows_and_reads_back() {
     let cache = cache().into_active_model().insert(&connection).await.unwrap();
     let key = MApi {
         id: ApiId::now_v7(),
-        owned_by: owner.id,
+        owned_by: Some(owner.id),
         name: "deploy".into(),
         key: "hash".into(),
         last_used_at: gradient_types::now(),

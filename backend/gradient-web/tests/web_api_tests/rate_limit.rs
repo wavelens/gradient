@@ -255,7 +255,7 @@ fn api_key_of_the_same_user(raw: &str) -> api::Model {
     let now = chrono::Utc::now().naive_utc();
     api::Model {
         id: ApiId::now_v7(),
-        owned_by: user_id(),
+        owned_by: Some(user_id()),
         name: raw[..1].into(),
         key: hash_api_key(raw),
         last_used_at: now,

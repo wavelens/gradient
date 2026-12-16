@@ -9,7 +9,9 @@ use num_enum::{IntoPrimitive, TryFromPrimitive};
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{CommitId, EvaluationId, ExecJobId, TaskId, TaskTriggerId, UserId};
+use crate::ids::{
+    ApiId, CommitId, EvaluationId, ExecJobId, ProjectSshKeyId, TaskId, TaskTriggerId, UserId,
+};
 
 pub use gradient_api_types::{AbortReason, EvaluationStatus, RunOptions};
 
@@ -213,6 +215,8 @@ pub struct Model {
     pub waiting_reason: Option<Json>,
     pub trigger: Option<TaskTriggerId>,
     pub started_by: Option<UserId>,
+    pub started_by_api_key_id: Option<ApiId>,
+    pub started_by_ssh_key_id: Option<ProjectSshKeyId>,
     pub concurrent: bool,
     #[sea_orm(column_type = "Text")]
     pub branch: String,

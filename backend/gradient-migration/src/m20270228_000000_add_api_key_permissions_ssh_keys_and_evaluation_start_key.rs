@@ -35,10 +35,41 @@ const UP_STATEMENTS: &[&str] = &[
             ALTER TABLE public.api DROP COLUMN project, DROP COLUMN cache;
         END IF;
     END $$",
+    "ALTER TABLE public.api
+        ALTER COLUMN owned_by DROP NOT NULL,
+        ADD COLUMN IF NOT EXISTS owned_by_project uuid REFERENCES public.project(id) ON UPDATE CASCADE ON DELETE CASCADE,
+        ADD COLUMN IF NOT EXISTS cache_id uuid REFERENCES public.cache(id) ON UPDATE CASCADE ON DELETE CASCADE",
+    "ALTER TABLE public.api DROP CONSTRAINT IF EXISTS api_one_owner",
+    "ALTER TABLE public.api ADD CONSTRAINT api_one_owner CHECK (num_nonnulls(owned_by, owned_by_project, cache_id) = 1)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_api_owned_by_project_name ON public.api (owned_by_project, name) WHERE owned_by_project IS NOT NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_api_cache_id_name ON public.api (cache_id, name) WHERE cache_id IS NOT NULL",
+    "ALTER TABLE public.evaluation ADD COLUMN IF NOT EXISTS started_by_api_key_id uuid REFERENCES public.api(id) ON UPDATE CASCADE ON DELETE SET NULL",
+    "CREATE INDEX IF NOT EXISTS idx_evaluation_started_by_api_key_id ON public.evaluation (started_by_api_key_id) WHERE started_by_api_key_id IS NOT NULL",
+    "CREATE TABLE IF NOT EXISTS public.project_ssh_key (
+        id uuid NOT NULL PRIMARY KEY,
+        project uuid NOT NULL REFERENCES public.project(id) ON UPDATE CASCADE ON DELETE CASCADE,
+        name text NOT NULL,
+        public_key text NOT NULL,
+        fingerprint text NOT NULL UNIQUE,
+        permission bigint NOT NULL,
+        created_at timestamp without time zone NOT NULL,
+        last_used_at timestamp without time zone
+    )",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_project_ssh_key_project_name ON public.project_ssh_key (project, name)",
+    "ALTER TABLE public.evaluation ADD COLUMN IF NOT EXISTS started_by_ssh_key_id uuid REFERENCES public.project_ssh_key(id) ON UPDATE CASCADE ON DELETE SET NULL",
+    "CREATE INDEX IF NOT EXISTS idx_evaluation_started_by_ssh_key_id ON public.evaluation (started_by_ssh_key_id) WHERE started_by_ssh_key_id IS NOT NULL",
 ];
 
 const DOWN_STATEMENTS: &[&str] = &[
     "SET LOCAL lock_timeout = '5s'",
+    "ALTER TABLE public.evaluation DROP COLUMN started_by_api_key_id, DROP COLUMN started_by_ssh_key_id",
+    "DROP TABLE public.project_ssh_key",
+    "DELETE FROM public.api WHERE owned_by IS NULL",
+    "ALTER TABLE public.api
+        DROP CONSTRAINT api_one_owner,
+        DROP COLUMN owned_by_project,
+        DROP COLUMN cache_id,
+        ALTER COLUMN owned_by SET NOT NULL",
     "ALTER TABLE public.api
         ADD COLUMN project uuid REFERENCES public.project(id) ON UPDATE CASCADE ON DELETE SET NULL,
         ADD COLUMN cache uuid REFERENCES public.cache(id) ON UPDATE CASCADE ON DELETE CASCADE",

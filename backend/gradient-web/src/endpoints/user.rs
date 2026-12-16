@@ -732,7 +732,7 @@ pub async fn get_key_visible_projects_and_caches_with_permissions(
     Path(api_id): Path<ApiId>,
 ) -> WebResult<Json<BaseResponse<ApiKeyVisibleProjectsAndCachesWithPermissionsResponse>>> {
     let api_key = require::<EApi>(&state.web_db, api_id).await?;
-    if api_key.owned_by != user.id {
+    if api_key.owned_by != Some(user.id) {
         return Err(WebError::not_found(Resource::ApiKey));
     }
 
@@ -856,7 +856,7 @@ pub async fn post_keys(
     let raw_key = generate_api_key();
     let api_key = MApi {
         id: ApiId::now_v7(),
-        owned_by: user.id,
+        owned_by: Some(user.id),
         name: body.name.clone(),
         key: hash_api_key(&raw_key),
         last_used_at: *NULL_TIME,
@@ -919,7 +919,7 @@ pub async fn patch_key(
 ) -> WebResult<Json<BaseResponse<ApiKeyInfo>>> {
     let db = state.db();
     let api_key = require::<EApi>(&state.web_db, api_id).await?;
-    if api_key.owned_by != user.id {
+    if api_key.owned_by != Some(user.id) {
         return Err(WebError::not_found(Resource::ApiKey));
     }
     if api_key.managed {
@@ -1059,7 +1059,7 @@ pub async fn post_key_revoke(
 ) -> WebResult<Json<BaseResponse<String>>> {
     let api_key = require::<EApi>(&state.web_db, api_id).await?;
 
-    if api_key.owned_by != user.id {
+    if api_key.owned_by != Some(user.id) {
         return Err(WebError::not_found(Resource::ApiKey));
     }
     if api_key.managed {
@@ -1100,7 +1100,7 @@ pub async fn post_key_regenerate(
     Path(api_id): Path<ApiId>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let api_key = require::<EApi>(&state.web_db, api_id).await?;
-    if api_key.owned_by != user.id {
+    if api_key.owned_by != Some(user.id) {
         return Err(WebError::not_found(Resource::ApiKey));
     }
     if api_key.managed {

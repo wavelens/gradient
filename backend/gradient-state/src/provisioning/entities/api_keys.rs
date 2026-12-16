@@ -80,7 +80,7 @@ impl<'a> StateApplicator<'a> {
             } else {
                 let api_key_model = api::Model {
                     id: ApiId::now_v7(),
-                    owned_by: owned_by_id,
+                    owned_by: Some(owned_by_id),
                     name: state_api_key.name.clone(),
                     key: key_hash,
                     last_used_at: now,

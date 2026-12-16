@@ -27,7 +27,7 @@ fn superuser_key(permission: PermissionMask, project: Option<ProjectId>) -> KeyW
     let now = chrono::Utc::now().naive_utc();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: user_id(),
+        owned_by: Some(user_id()),
         name: "key".into(),
         key: hash_api_key(RAW_KEY),
         last_used_at: now,

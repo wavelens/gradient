@@ -238,7 +238,7 @@ async fn api_key_upload_records_key_and_owning_user_as_uploader() {
     let now = chrono::Utc::now().naive_utc();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: setup.uploader.id,
+        owned_by: Some(setup.uploader.id),
         name: "uploader-key".into(),
         key: hash_api_key(&raw),
         last_used_at: now,

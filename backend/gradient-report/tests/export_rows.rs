@@ -386,7 +386,7 @@ async fn seed_credential_rows(db: &TestDatabase) -> Vec<String> {
 
     api::Model {
         id: ApiId::now_v7(),
-        owned_by: owner,
+        owned_by: Some(owner),
         name: "credential-api".into(),
         key: "credential-api-key".into(),
         last_used_at: now,
