@@ -318,13 +318,14 @@ pub async fn fetch_from_upstream_caches(
         if !breakers().allows(source.id) {
             continue;
         }
+        let sent_at = Instant::now();
         let url = source.url.append_api_path_to_base_url(path);
         let protocol =
             HttpProtocolSelection::select_http_protocol_from_cache_row(source.http1_only);
         let Ok(request) =
             http.download_get_request_builder(&url, protocol, source.credential.as_deref())
         else {
-            breakers().record(source.id, SampleKind::Error);
+            breakers().record(source.id, SampleKind::Error, sent_at);
             continue;
         };
         let response = match timeout {
@@ -338,7 +339,7 @@ pub async fn fetch_from_upstream_caches(
             Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => SampleKind::Miss,
             Ok(_) | Err(_) => SampleKind::Error,
         };
-        breakers().record(source.id, kind);
+        breakers().record(source.id, kind, sent_at);
         if kind == SampleKind::Hit {
             let response = response.ok()?;
             return Some(UpstreamObject {
@@ -694,6 +695,7 @@ mod tests {
             breakers().record(
                 CacheUpstreamId::new(uuid::Uuid::from_u128(id)),
                 SampleKind::Error,
+                Instant::now(),
             );
         }
 

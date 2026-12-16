@@ -61,12 +61,15 @@ const BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
 struct Breaker {
     consecutive_errors: u32,
     open_until: Option<Instant>,
+    last_answer_at: Option<Instant>,
     last_warned_outbound_address_refusal: Option<String>,
 }
 
-/// Only transport failures are counting toward a trip. A 404 is a healthy answer for a missing path
-/// and must never take a cache out of rotation. A cache accepting connections and never answering
-/// is the expensive case.
+/// Only transport failures count toward a trip. A 404 is a normal answer when the path doesn't
+/// exist. Never take the cache out of rotation for a 404. A cache can accept connections but never
+/// send an answer. That's the costly case. Failures count only for requests that were sent after
+/// the last answer came in. Slow requests on a healthy cache complete last, one after another.
+/// Don't let them cause a trip.
 #[derive(Debug, Default)]
 pub struct UpstreamBreakers {
     inner: Mutex<HashMap<CacheUpstreamId, Breaker>>,
@@ -81,8 +84,8 @@ impl UpstreamBreakers {
         self.allows_at(id, Instant::now())
     }
 
-    pub fn record(&self, id: CacheUpstreamId, kind: SampleKind) {
-        self.record_at(id, kind, Instant::now());
+    pub fn record(&self, id: CacheUpstreamId, kind: SampleKind, sent_at: Instant) {
+        self.record_at(id, kind, sent_at, Instant::now());
     }
 
     pub fn allows_at(&self, id: CacheUpstreamId, now: Instant) -> bool {
@@ -100,15 +103,17 @@ impl UpstreamBreakers {
         }
     }
 
-    pub fn record_at(&self, id: CacheUpstreamId, kind: SampleKind, now: Instant) {
+    pub fn record_at(&self, id: CacheUpstreamId, kind: SampleKind, sent_at: Instant, now: Instant) {
         let mut guard = self.inner.lock();
         let b = guard.entry(id).or_default();
         match kind {
             SampleKind::Hit | SampleKind::Miss => {
                 b.consecutive_errors = 0;
                 b.open_until = None;
+                b.last_answer_at = Some(now);
                 b.last_warned_outbound_address_refusal = None;
             }
+            SampleKind::Error if b.last_answer_at.is_some_and(|answered| sent_at < answered) => {}
             SampleKind::Error => {
                 b.consecutive_errors = b.consecutive_errors.saturating_add(1);
                 if b.consecutive_errors >= TRIP_AFTER {
@@ -420,7 +425,7 @@ async fn fetch_and_verify_upstream_narinfo(
             hit: None,
         },
     };
-    breakers().record(ep.id, outcome.kind);
+    breakers().record(ep.id, outcome.kind, started);
     outcome
 }
 
@@ -564,6 +569,7 @@ pub async fn find_first_signed_upstream_narinfo<C: ConnectionTrait>(
             let url = u
                 .url
                 .append_api_path_to_base_url(&format!("{path_hash}.narinfo"));
+            let sent_at = Instant::now();
             let resp = match http.download_get_request_builder(
                 &url,
                 HttpProtocolSelection::select_http_protocol_from_cache_row(u.http1_only),
@@ -586,7 +592,7 @@ pub async fn find_first_signed_upstream_narinfo<C: ConnectionTrait>(
                 Some(r) if r.status() == reqwest::StatusCode::NOT_FOUND => SampleKind::Miss,
                 Some(_) | None => SampleKind::Error,
             };
-            breakers().record(u.id, kind);
+            breakers().record(u.id, kind, sent_at);
             match kind {
                 SampleKind::Hit => Some((u, Some(read_upstream_narinfo_body(resp?).await?))),
                 SampleKind::Miss => Some((u, None)),
@@ -1133,7 +1139,7 @@ mod tests {
 
         for _ in 0..TRIP_AFTER {
             assert!(b.allows_at(id, t0), "must keep trying up to the threshold");
-            b.record_at(id, SampleKind::Error, t0);
+            b.record_at(id, SampleKind::Error, t0, t0);
         }
 
         assert!(!b.allows_at(id, t0), "the upstream should be tripped");
@@ -1146,7 +1152,7 @@ mod tests {
         let t0 = Instant::now();
 
         for _ in 0..(TRIP_AFTER * 3) {
-            b.record_at(id, SampleKind::Miss, t0);
+            b.record_at(id, SampleKind::Miss, t0, t0);
         }
 
         assert!(b.allows_at(id, t0));
@@ -1158,12 +1164,38 @@ mod tests {
         let id = upstream(3);
         let t0 = Instant::now();
 
-        b.record_at(id, SampleKind::Error, t0);
-        b.record_at(id, SampleKind::Error, t0);
-        b.record_at(id, SampleKind::Hit, t0);
-        b.record_at(id, SampleKind::Error, t0);
+        b.record_at(id, SampleKind::Error, t0, t0);
+        b.record_at(id, SampleKind::Error, t0, t0);
+        b.record_at(id, SampleKind::Hit, t0, t0);
+        b.record_at(id, SampleKind::Error, t0, t0);
 
         assert!(b.allows_at(id, t0), "two strikes short of the threshold");
+    }
+
+    #[test]
+    fn slow_requests_sent_before_the_last_answer_do_not_trip_the_upstream() {
+        let b = UpstreamBreakers::new();
+        let id = upstream(6);
+        let sent = Instant::now();
+        let answered = sent + Duration::from_millis(150);
+        let timed_out = sent + Duration::from_secs(2);
+
+        b.record_at(id, SampleKind::Miss, answered, answered);
+        for _ in 0..TRIP_AFTER {
+            b.record_at(id, SampleKind::Error, sent, timed_out);
+        }
+        assert!(
+            b.allows_at(id, timed_out),
+            "the upstream answered meanwhile"
+        );
+
+        for _ in 0..TRIP_AFTER {
+            b.record_at(id, SampleKind::Error, timed_out, timed_out);
+        }
+        assert!(
+            !b.allows_at(id, timed_out),
+            "requests sent after the last answer still trip"
+        );
     }
 
     #[test]
@@ -1173,7 +1205,7 @@ mod tests {
         let t0 = Instant::now();
 
         for _ in 0..TRIP_AFTER {
-            b.record_at(id, SampleKind::Error, t0);
+            b.record_at(id, SampleKind::Error, t0, t0);
         }
         assert!(!b.allows_at(id, t0));
 
@@ -1191,12 +1223,12 @@ mod tests {
         let t0 = Instant::now();
 
         for _ in 0..TRIP_AFTER {
-            b.record_at(id, SampleKind::Error, t0);
+            b.record_at(id, SampleKind::Error, t0, t0);
         }
         let later = t0 + BREAKER_COOLDOWN + Duration::from_secs(1);
         assert!(b.allows_at(id, later));
 
-        b.record_at(id, SampleKind::Error, later);
+        b.record_at(id, SampleKind::Error, later, later);
         assert!(
             !b.allows_at(id, later),
             "one failure re-trips a half-open upstream"
@@ -1244,7 +1276,7 @@ mod tests {
         let (url, _listener) = black_hole().await;
         let id = upstream(11);
         for _ in 0..TRIP_AFTER {
-            breakers().record(id, SampleKind::Error);
+            breakers().record(id, SampleKind::Error, Instant::now());
         }
         let probes = vec![super::UpstreamProbe {
             id,
@@ -1331,7 +1363,7 @@ mod tests {
             ..ep(None, None)
         };
         for _ in 0..TRIP_AFTER {
-            breakers().record(tripped.id, SampleKind::Error);
+            breakers().record(tripped.id, SampleKind::Error, Instant::now());
         }
         let tripped_id = tripped.id;
 
