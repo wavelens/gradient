@@ -107,7 +107,7 @@ Test runs write `measurements.json` to `SPEED_TEST_JSON_DIR`. These groups also 
 | `cache_queries` | The fields for each query type (`direct_inputs`, `input_closure`) are query count, path count, paths in answered queries, detected paths, failed queries and latency percentiles. Simulated builds send these cache queries during a scheduler run. A build can request outputs of direct inputs. One build in 16 can also request outputs for the whole input closure, up to 1,000 paths. Failed queries appear in the report, but they don't fail the check. Missed paths in answered queries cause the check to fail. |
 | `max_cache_queries_in_flight` | Peak count of cache queries that waited for an answer at the same time |
 | `heap_memory` | Heap bytes of the server before the run, sampled peak during the run and the increase per derivation. The count allocator can count allocations on server threads only, so simulated workers and the test harness fall outside that number |
-| `upstream_cache` | Requests to the fake upstream cache and the number that waited 2 seconds. All paths receive a 404 after 100-200 ms. About 1 in 100 requests receive a response after 2 seconds |
+| `upstream_cache` | Number of requests to the fake upstream cache, and the number that waited 2 seconds. The fake cache and cache.nixos.org both advertise `WantMassQuery: 1`. All paths receive a 404 after 100-200 ms. About 1 in 100 requests receive a response after 2 seconds |
 
 ### Size Comparison
 

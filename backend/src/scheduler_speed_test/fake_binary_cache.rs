@@ -15,6 +15,7 @@ use super::measurement::FakeUpstreamCacheCounts;
 use super::workload::SeededRandom;
 
 const ONE_IN_N_REQUESTS_WAITS_TWO_SECONDS: usize = 100;
+const CACHE_INFO: &str = "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n";
 
 #[derive(Default)]
 struct RequestCounts {
@@ -33,14 +34,19 @@ impl FakeCacheServer {
         let counts = Arc::new(RequestCounts::default());
         let random = Arc::new(Mutex::new(SeededRandom::new(20261215)));
         let handler_counts = Arc::clone(&counts);
-        let router = axum::Router::new().fallback(move || {
-            let counts = Arc::clone(&handler_counts);
-            let delay = answer_delay(&random, &counts);
-            async move {
-                tokio::time::sleep(delay).await;
-                StatusCode::NOT_FOUND
-            }
-        });
+        let router = axum::Router::new()
+            .route(
+                "/nix-cache-info",
+                axum::routing::get(|| async { CACHE_INFO }),
+            )
+            .fallback(move || {
+                let counts = Arc::clone(&handler_counts);
+                let delay = answer_delay(&random, &counts);
+                async move {
+                    tokio::time::sleep(delay).await;
+                    StatusCode::NOT_FOUND
+                }
+            });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let task = tokio::runtime::Handle::current().spawn(async move {
@@ -79,16 +85,13 @@ fn answer_delay(random: &Mutex<SeededRandom>, counts: &RequestCounts) -> Duratio
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn every_path_is_missing_after_a_delay() {
-        let cache = FakeCacheServer::start().await.unwrap();
-        let started = std::time::Instant::now();
+    async fn get(cache: &FakeCacheServer, path: &str) -> String {
         let mut stream = tokio::net::TcpStream::connect(cache.url.trim_start_matches("http://"))
             .await
             .unwrap();
         tokio::io::AsyncWriteExt::write_all(
             &mut stream,
-            b"GET /abc.narinfo HTTP/1.1\r\nhost: cache\r\nconnection: close\r\n\r\n",
+            format!("GET {path} HTTP/1.1\r\nhost: cache\r\nconnection: close\r\n\r\n").as_bytes(),
         )
         .await
         .unwrap();
@@ -96,6 +99,27 @@ mod tests {
         tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut response)
             .await
             .unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn cache_info_answered_at_once_and_not_counted_as_narinfo() {
+        let cache = FakeCacheServer::start().await.unwrap();
+        let started = std::time::Instant::now();
+
+        let response = get(&cache, "/nix-cache-info").await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("WantMassQuery: 1"), "{response}");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(cache.counts().request_count, 0);
+    }
+
+    #[tokio::test]
+    async fn every_path_is_missing_after_a_delay() {
+        let cache = FakeCacheServer::start().await.unwrap();
+        let started = std::time::Instant::now();
+        let response = get(&cache, "/abc.narinfo").await;
 
         assert!(response.starts_with("HTTP/1.1 404"), "{response}");
         assert!(started.elapsed() >= Duration::from_millis(100));
