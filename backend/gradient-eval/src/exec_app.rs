@@ -13,7 +13,7 @@ use crate::ipc::{ExecApp, ExecAppFile};
 use crate::strip_nix_store_prefix;
 
 pub const EXEC_APP_EXPR: &str = r#"app: let
-  g = app.passthru.gradient;
+  g = app.meta.gradient or app.passthru.gradient;
   ctx = builtins.getContext app.program;
   problem =
     if !builtins.isAttrs g then "must be an attribute set, not a ${builtins.typeOf g}"
@@ -71,12 +71,7 @@ pub fn app_kind(cursor: &AttrCursor) -> Result<Option<AppKind>> {
         return Ok(None);
     }
 
-    let has_gradient_block = cursor
-        .maybe_get_attr("passthru")?
-        .map(|passthru| passthru.maybe_get_attr("gradient"))
-        .transpose()?
-        .flatten()
-        .is_some();
+    let has_gradient_block = gradient_settings(cursor)?.is_some();
     Ok(Some(match has_gradient_block {
         true => AppKind::Exec,
         false => AppKind::Plain,
@@ -84,10 +79,24 @@ pub fn app_kind(cursor: &AttrCursor) -> Result<Option<AppKind>> {
 }
 
 pub fn read_exec_app(cursor: &AttrCursor, state: &EvalState) -> Result<ExecApp> {
-    let json = app_json(cursor, state).map_err(|e| anyhow!("passthru.gradient: {e}"))?;
+    let json = app_json(cursor, state).map_err(|e| anyhow!("meta.gradient: {e}"))?;
     let app = parse_app(&json).map_err(|e| anyhow!(e))?;
-    let image = image_drv(cursor, state).map_err(|e| anyhow!("passthru.gradient: image: {e}"))?;
+    let image = image_drv(cursor, state).map_err(|e| anyhow!("meta.gradient: image: {e}"))?;
     exec_app(app, image.as_deref()).map_err(|e| anyhow!(e))
+}
+
+fn gradient_settings(cursor: &AttrCursor) -> Result<Option<AttrCursor>> {
+    for parent in ["meta", "passthru"] {
+        if let Some(settings) = cursor
+            .maybe_get_attr(parent)?
+            .map(|parent| parent.maybe_get_attr("gradient"))
+            .transpose()?
+            .flatten()
+        {
+            return Ok(Some(settings));
+        }
+    }
+    Ok(None)
 }
 
 fn app_json(cursor: &AttrCursor, state: &EvalState) -> Result<String> {
@@ -96,11 +105,7 @@ fn app_json(cursor: &AttrCursor, state: &EvalState) -> Result<String> {
 }
 
 fn image_drv(cursor: &AttrCursor, state: &EvalState) -> Result<Option<String>> {
-    let Some(mut at) = cursor
-        .maybe_get_attr("passthru")?
-        .map(|passthru| passthru.maybe_get_attr("gradient"))
-        .transpose()?
-        .flatten()
+    let Some(mut at) = gradient_settings(cursor)?
         .map(|gradient| gradient.maybe_get_attr("image"))
         .transpose()?
         .flatten()
@@ -119,22 +124,22 @@ fn image_drv(cursor: &AttrCursor, state: &EvalState) -> Result<Option<String>> {
 pub(crate) fn parse_app(json: &str) -> Result<ReadApp, String> {
     match serde_json::from_str(json) {
         Ok(AppJson::Read(app)) => Ok(app),
-        Ok(AppJson::Refused { problem }) => Err(format!("passthru.gradient: {problem}")),
-        Err(e) => Err(format!("passthru.gradient: unreadable app: {e}")),
+        Ok(AppJson::Refused { problem }) => Err(format!("meta.gradient: {problem}")),
+        Err(e) => Err(format!("meta.gradient: unreadable app: {e}")),
     }
 }
 
 pub(crate) fn exec_app(app: ReadApp, image_drv: Option<&str>) -> Result<ExecApp, String> {
     if !app.program.starts_with("/nix/store/") {
         return Err(format!(
-            "passthru.gradient: program {:?} is not a store path",
+            "meta.gradient: program {:?} is not a store path",
             app.program
         ));
     }
 
     let [program_drv] = app.program_drvs.as_slice() else {
         return Err(format!(
-            "passthru.gradient: program {:?} must come from exactly one derivation, found {}",
+            "meta.gradient: program {:?} must come from exactly one derivation, found {}",
             app.program,
             app.program_drvs.len()
         ));
@@ -156,17 +161,15 @@ pub(crate) fn exec_app(app: ReadApp, image_drv: Option<&str>) -> Result<ExecApp,
 }
 
 fn sops_file(file: ReadSopsFile) -> Result<ExecAppFile, String> {
-    let stored = file
-        .path
-        .ok_or("passthru.gradient: sops entry is not a path")?;
+    let stored = file.path.ok_or("meta.gradient: sops entry is not a path")?;
     let path = stored
         .strip_prefix("/nix/store/")
         .and_then(|rest| rest.split_once('/'))
         .map(|(_, relative)| relative.to_owned())
-        .ok_or_else(|| format!("passthru.gradient: sops file {stored} is not in the repository"))?;
+        .ok_or_else(|| format!("meta.gradient: sops file {stored} is not in the repository"))?;
     if file.content.len() > MAX_SOPS_FILE_BYTES {
         return Err(format!(
-            "passthru.gradient: sops file {path} is larger than 1 MiB"
+            "meta.gradient: sops file {path} is larger than 1 MiB"
         ));
     }
 
@@ -189,7 +192,7 @@ mod tests {
         let json = r#"{"problem":"must be an attribute set, not a string"}"#;
         assert_eq!(
             exec_app_from_json(json, None).unwrap_err(),
-            "passthru.gradient: must be an attribute set, not a string"
+            "meta.gradient: must be an attribute set, not a string"
         );
     }
 
@@ -198,7 +201,7 @@ mod tests {
         let json = r#"{"block":{},"program":"/bin/sh","programDrvs":[]}"#;
         assert_eq!(
             exec_app_from_json(json, None).unwrap_err(),
-            "passthru.gradient: program \"/bin/sh\" is not a store path"
+            "meta.gradient: program \"/bin/sh\" is not a store path"
         );
     }
 
@@ -238,7 +241,7 @@ mod tests {
         let json = r#"{"block":{},"program":"/nix/store/aaaa-x/bin/x","programDrvs":["/nix/store/aaaa-x.drv"],"image":null,"sops":[{"path":null,"content":""}]}"#;
         assert_eq!(
             exec_app_from_json(json, None).unwrap_err(),
-            "passthru.gradient: sops entry is not a path"
+            "meta.gradient: sops entry is not a path"
         );
     }
 }

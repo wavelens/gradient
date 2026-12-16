@@ -18,7 +18,7 @@ Jobs list secret names in `secrets`. Each name needs exactly one source.
 
 ```nix
 # flake.nix
-passthru.gradient = {
+meta.gradient = {
   secrets = [ "wandb-token" "hf-token" "lab-key" ];
   sops = [ ./secrets/train.yaml ]; # (1)!
   args = [ "--token" "@gradient.secret.hf-token@" ];

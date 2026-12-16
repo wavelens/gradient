@@ -180,7 +180,7 @@
           </gr-form-field>
           @if (config.execEnabled) {
             <gr-form-field>
-              <gr-checkbox inputId="connect-exec-enabled" [binary]="true" label="Run exec jobs (flake apps with passthru.gradient) after each evaluation" [(ngModel)]="form.exec_enabled" />
+              <gr-checkbox inputId="connect-exec-enabled" [binary]="true" label="Run exec jobs (flake apps with meta.gradient) after each evaluation" [(ngModel)]="form.exec_enabled" />
             </gr-form-field>
           }
           <div class="gr-form-actions gr-form-actions--end">

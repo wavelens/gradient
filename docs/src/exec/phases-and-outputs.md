@@ -29,7 +29,7 @@ apps.x86_64-linux.train = {
       gradient-phase "epoch-$epoch" state.json # (2)!
     done
   ''}";
-  passthru.gradient = { devices = [ "gpu:h100" ]; retries = 2; };
+  meta.gradient = { devices = [ "gpu:h100" ]; retries = 2; };
 };
 ```
 

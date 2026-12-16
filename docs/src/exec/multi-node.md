@@ -16,7 +16,7 @@ One exec job with a guest per node, each on its own worker of one zone. All node
 
 ```nix
 # flake.nix
-passthru.gradient = {
+meta.gradient = {
   nodes = 4;
   devices = [ "gpu:h100:8" ];
   args = [ "--master" "@gradient.cluster.master_addr@:@gradient.cluster.master_port@" ]; # (1)!

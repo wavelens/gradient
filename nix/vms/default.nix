@@ -20,7 +20,7 @@ in builtins.listToAttrs (map (vm: {
   in {
     type = "app";
     program = "${driver}/bin/nixos-test-driver";
-    passthru.gradient = {
+    meta.gradient = {
       ssh = true;
       network = true;
       memoryMb = 8192;

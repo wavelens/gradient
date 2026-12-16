@@ -59,6 +59,6 @@ A finished job can start again with `runExecJob` from the [API reference](https:
 ## Next Steps
 
 - [Set Up an Exec Worker](worker.md): guest image, devices and limits
-- [Declare an Exec App](apps.md): `passthru.gradient` and hardware requests
+- [Declare an Exec App](apps.md): `meta.gradient` and hardware requests
 - [Declarative State](../reference/state.md): the task `exec_enabled` flag and `enable_exec`
 - [Configuration](../reference/configuration.md): the `exec.enable` setting

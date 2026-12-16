@@ -21,7 +21,7 @@ Jobs with `ssh = true` accept terminal sessions from the browser and over SSH.
 apps.x86_64-linux.notebook = {
   type = "app";
   program = "${pkgs.bashInteractive}/bin/bash";
-  passthru.gradient = { ssh = true; ports = [ 8888 ]; };
+  meta.gradient = { ssh = true; ports = [ 8888 ]; };
 };
 ```
 

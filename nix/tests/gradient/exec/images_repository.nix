@@ -34,7 +34,7 @@
     app = name: gradient: {
       type = "app";
       program = "${programs.${name}}";
-      passthru = { inherit gradient; };
+      meta = { inherit gradient; };
     };
   in {
     nixosConfigurations = {

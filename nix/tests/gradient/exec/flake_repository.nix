@@ -14,7 +14,7 @@
     app = name: gradient: {
       type = "app";
       program = "${programs.${name}}";
-      passthru.gradient = warmGuestSize // gradient;
+      meta.gradient = warmGuestSize // gradient;
     };
   in {
     apps.x86_64-linux = {

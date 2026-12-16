@@ -89,7 +89,7 @@ apps.x86_64-linux.update = {
     gradient build 'nixosConfigurations.*.config.system.build.toplevel' # (1)!
     gradient pr open --title "flake: update inputs" --branch update/flake flake.lock
   ''}";
-  passthru.gradient = { network = true; };
+  meta.gradient = { network = true; };
 };
 ```
 
