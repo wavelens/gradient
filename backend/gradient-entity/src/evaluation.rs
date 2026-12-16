@@ -235,6 +235,7 @@ pub struct Model {
     pub run_options: Option<RunOptions>,
     pub abort_reason: Option<AbortReason>,
     pub aborted_by: Option<UserId>,
+    pub aborted_by_api_key_id: Option<ApiId>,
     pub superseded_by: Option<EvaluationId>,
     pub allows_project_credentials_and_privileged_actions: bool,
     pub base_repository: Option<String>,

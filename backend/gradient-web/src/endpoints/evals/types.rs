@@ -13,7 +13,7 @@ pub use gradient_api_types::{
 use gradient_db::lookup::by_ids;
 use gradient_entity::evaluation::EvaluationKind;
 use gradient_types::ids::*;
-use gradient_types::{EApi, ESshKey, MEntryPoint, MEvaluation, MEvaluationMessage};
+use gradient_types::{EApi, ESshKey, EUser, MEntryPoint, MEvaluation, MEvaluationMessage};
 use sea_orm::{ConnectionTrait, DbErr};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -64,6 +64,33 @@ pub async fn load_started_by_keys<C: ConnectionTrait>(
                     name: name.clone(),
                 },
             ))
+        })
+        .collect())
+}
+
+pub async fn load_aborted_by_names<C: ConnectionTrait>(
+    db: &C,
+    evaluations: &[MEvaluation],
+) -> Result<HashMap<EvaluationId, String>, DbErr> {
+    let user_ids: Vec<UserId> = evaluations
+        .iter()
+        .filter_map(|evaluation| evaluation.aborted_by)
+        .collect();
+    let api_key_ids: Vec<ApiId> = evaluations
+        .iter()
+        .filter_map(|evaluation| evaluation.aborted_by_api_key_id)
+        .collect();
+    let users = by_ids::<EUser, _>(db, &user_ids).await?;
+    let api_keys = by_ids::<EApi, _>(db, &api_key_ids).await?;
+    Ok(evaluations
+        .iter()
+        .filter_map(|evaluation| {
+            let name = match (evaluation.aborted_by, evaluation.aborted_by_api_key_id) {
+                (Some(user), _) => &users.get(&user)?.name,
+                (None, Some(key)) => &api_keys.get(&key)?.name,
+                (None, None) => return None,
+            };
+            Some((evaluation.id, name.clone()))
         })
         .collect())
 }

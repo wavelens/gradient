@@ -17,6 +17,7 @@ use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_core::ServerState;
 use gradient_db::lookup::by_id;
+use gradient_db::status::EvaluationAborter;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
 use std::sync::Arc;
@@ -51,17 +52,16 @@ pub async fn post_evaluation(
         ProjectItemAccessRequirement::CanAbortRunningWork,
     )
     .await?;
+    let aborter = match (&user, api_key.as_ref()) {
+        (Some(user), _) => Some(EvaluationAborter::User(user.id)),
+        (None, Some(key)) => key.project_or_cache_key_id.map(EvaluationAborter::ApiKey),
+        (None, None) => None,
+    };
 
     match body.method {
-        EvaluationAction::Abort => {
-            scheduler
-                .abort_evaluation(ctx.evaluation, user.as_ref().map(|user| user.id))
-                .await
-        }
+        EvaluationAction::Abort => scheduler.abort_evaluation(ctx.evaluation, aborter).await,
         EvaluationAction::ForceAbort => {
-            scheduler
-                .abort_evaluation(ctx.evaluation, user.as_ref().map(|user| user.id))
-                .await;
+            scheduler.abort_evaluation(ctx.evaluation, aborter).await;
             scheduler
                 .force_abort_evaluation_exec_jobs(evaluation_id)
                 .await;
