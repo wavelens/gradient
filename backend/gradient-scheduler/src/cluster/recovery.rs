@@ -221,7 +221,7 @@ impl Scheduler {
             .await?;
         match report.refusal {
             None => Ok(()),
-            Some(BuildRefusal::NeededByOtherEvaluation) => {
+            Some(BuildRefusal::NeededByOtherEvaluation | BuildRefusal::DependentCannotFail) => {
                 requeue.push(job);
                 Ok(())
             }

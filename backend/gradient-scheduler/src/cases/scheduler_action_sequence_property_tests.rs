@@ -717,3 +717,66 @@ fn replay_saved_failing_six_derivation_action_list_ending_with_admin_abort_after
         panic!("{failure}");
     }
 }
+
+#[test]
+fn replay_saved_failing_three_derivation_action_list_ending_with_admin_abort_after_retry_check_consistency_after_each_action_and_evaluation_finish()
+ {
+    use GeneratedSchedulerAction::*;
+    use InitialDerivationState::*;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("The tokio runtime can start.");
+    let input = GeneratedDerivationDependencyAndActionTestInput {
+        derivation_dependency_indices: vec![vec![], vec![2], vec![]],
+        runtime_output_reference_derivation_dependency_indices: vec![vec![1], vec![], vec![]],
+        generated_starting_states_by_derivation_index: vec![
+            DerivationNotBuiltAndAlreadyProbed,
+            DerivationNotBuiltAndAlreadyProbed,
+            DerivationNotBuiltAndAlreadyProbed,
+        ],
+        actions_to_run: vec![
+            WorkerAtSlotConnectsWithOneOrTwoBuildSlots {
+                worker: 2,
+                slots: 2,
+            },
+            WorkerReportsBuildStarted { assignment: 4 },
+            WorkerAsksSchedulerForBuildJob { worker: 0 },
+            WorkerReportedBuildFailed {
+                assignment: 6,
+                permanent: false,
+            },
+            WorkerDisconnected { worker: 1 },
+            RequeueTransientlyFailedBuilds,
+            WorkerReportsBuildStarted { assignment: 6 },
+            WorkerAtSlotConnectsWithOneOrTwoBuildSlots {
+                worker: 0,
+                slots: 2,
+            },
+            WorkerAsksSchedulerForBuildJob { worker: 2 },
+            UploadOutputAndReportBuildCompleted { assignment: 0 },
+            WorkerReportedBuildFailed {
+                assignment: 6,
+                permanent: false,
+            },
+            RequeueTransientlyFailedBuilds,
+            UploadOutputAndReportBuildCompleted { assignment: 3 },
+            AdminAbortsBuildOfOneDerivation { derivation: 1 },
+            WorkerReportedBuildFailed {
+                assignment: 1,
+                permanent: true,
+            },
+            WorkerAsksSchedulerForBuildJob { worker: 0 },
+            UploadOutputAndReportBuildCompleted { assignment: 4 },
+            RequeueTransientlyFailedBuilds,
+            AdminRetriesDerivationBuild { derivation: 4 },
+            WorkerReportsBuildStarted { assignment: 2 },
+            WorkerAsksSchedulerForBuildJob { worker: 0 },
+        ],
+    };
+    if let Err(failure) = runtime.block_on(
+        run_generated_input_catch_panic_and_delete_test_database(input),
+    ) {
+        panic!("{failure}");
+    }
+}
