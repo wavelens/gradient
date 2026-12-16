@@ -5,7 +5,7 @@
 -->
 
 <div class="closure-page">
-  @if (loading()) {
+  @if (loading() && !hasLoadedOnce()) {
     <div class="full-loading">
       <gr-loading-spinner message="Loading closure…" />
     </div>
@@ -29,6 +29,8 @@
               <span class="sep">·</span>
               <span>{{ totalLabel() }}</span>
               <span class="sep">·</span>
+              <span>{{ closureType() === 'build' ? 'Everything needed to build, including compilers and sources' : 'Store paths the outputs need to run' }}</span>
+              <span class="sep">·</span>
               <span>Sizes include all dependencies</span>
               @if (truncated()) {
                 <span class="sep">·</span>
@@ -47,8 +49,9 @@
         </div>
       </div>
 
-      @if (nodeCount() > 0) {
-        <div class="header-controls">
+      <div class="header-controls">
+        <gr-tab-switch ariaLabel="Closure type" [options]="closureTypeOptions" [ngModel]="closureType()" (ngModelChange)="selectClosureType($event)" />
+        @if (nodeCount() > 0) {
           <button class="ctrl-btn" (click)="zoomIn()" title="Zoom in">
             <gr-icon name="add" size="sm" />
           </button>
@@ -58,8 +61,8 @@
           <button class="ctrl-btn" (click)="fitToScreen()" title="Fit to screen">
             <gr-icon name="fit_screen" size="sm" />
           </button>
-        </div>
-      }
+        }
+      </div>
     </div>
 
     @if (nodeCount() > 0) {

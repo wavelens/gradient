@@ -41,7 +41,7 @@ describe('getFailureBannerForDisplayedAttempt', () => {
   it('Describe the latest attempt while waiting for the job to start again.', () => {
     expect(getFailureBannerForDisplayedAttempt({ status: 'queued' }, [ended(1, 'lost')], null)).toEqual({
       failedAttemptNumber: 1,
-      attemptEndReasonDisplayText: 'worker lost',
+      attemptEndReasonDisplayText: 'lost its worker',
       endedAttemptMessageText: null,
       consecutiveLostWorkerAttemptCount: 1,
     });
@@ -69,6 +69,12 @@ describe('getFailureBannerForDisplayedAttempt', () => {
     const attempts = [ended(1, 'failed', 'the program exited with 1')];
     expect(getFailureBannerForDisplayedAttempt({ status: 'failed', message: 'the program exited with 1' }, attempts, 1)).toBeNull();
     expect(getFailureBannerForDisplayedAttempt({ status: 'failed' }, [ended(1, 'failed')], 1)).toBeNull();
+  });
+
+  it('Return nothing for the last attempt of an aborted job, whose stop shows as an exit code.', () => {
+    const attempts = [ended(1, 'failed', 'boom'), ended(2, 'failed', 'program exited with code 143')];
+    expect(getFailureBannerForDisplayedAttempt({ status: 'aborted' }, attempts, 2)).toBeNull();
+    expect(getFailureBannerForDisplayedAttempt({ status: 'aborted' }, attempts, 1)?.failedAttemptNumber).toBe(1);
   });
 
   it('Keep attempt message when job messages differ', () => {

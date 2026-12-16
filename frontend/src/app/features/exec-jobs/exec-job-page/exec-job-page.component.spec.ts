@@ -584,8 +584,20 @@ describe('ExecJobPageComponent', () => {
   it('Warn that the attempt immediately before the running attempt lost a worker, with the reported message and consecutive losses', () => {
     const { fixture } = setup('running', SSH, {}, restartedAfterWorkerLosses());
     expect(getAttemptFailedWarningText(fixture.nativeElement)).toBe(
-      `Attempt 2 ended, worker lost: ${GUEST_AGENT_GONE} The job lost its worker 2 times in a row. Restarts after a lost worker don't use up a retry.`,
+      `Attempt 2 lost its worker: ${GUEST_AGENT_GONE} The job lost its worker 2 times in a row. Restarts after a lost worker don't use up a retry. Show attempt 2`,
     );
+  });
+
+  it('notes an earlier failed attempt calmly above the running log, with a way to open its log', () => {
+    const { fixture } = setup('running', SSH, {}, restartedAfterWorkerLosses());
+    const root = fixture.nativeElement as HTMLElement;
+    const note = root.querySelector('[data-testid="exec-job-previous-attempt-ended-warning"] .message-banner')!;
+    expect(note.classList).toContain('message-banner--info');
+    expect(note.classList).toContain('message-banner--compact');
+    note.querySelector<HTMLButtonElement>('button')!.click();
+    fixture.detectChanges();
+    expect(fixture.componentInstance.pickedOrHighestNumberedAttemptForSelectedNode()?.number).toBe(2);
+    expect(root.querySelector('[data-testid="exec-job-previous-attempt-ended-warning"] .message-banner')!.classList).toContain('message-banner--warning');
   });
 
   it('no warning banner during execution of the first attempt', () => {
@@ -598,7 +610,7 @@ describe('ExecJobPageComponent', () => {
       ...retried(),
       attempts: [{ ...retried().attempts[0], end_reason: 'failed', message: 'the program exited with 1' }, retried().attempts[1]],
     });
-    expect(getAttemptFailedWarningText(fixture.nativeElement)).toBe('Attempt 1 ended, failed: the program exited with 1');
+    expect(getAttemptFailedWarningText(fixture.nativeElement)).toBe('Attempt 1 failed: the program exited with 1');
   });
 
   it('Read the attempts of the selected node', () => {
@@ -609,7 +621,7 @@ describe('ExecJobPageComponent', () => {
     };
     const { fixture } = setup('queued', SSH, { node: '1' }, secondNodeLostItsWorker);
     expect(getAttemptFailedWarningText(fixture.nativeElement)).toBe(
-      `Attempt 1 ended, worker lost: ${GUEST_AGENT_GONE} Restarts after a lost worker don't use up a retry.`,
+      `Attempt 1 lost its worker: ${GUEST_AGENT_GONE} Restarts after a lost worker don't use up a retry.`,
     );
   });
 

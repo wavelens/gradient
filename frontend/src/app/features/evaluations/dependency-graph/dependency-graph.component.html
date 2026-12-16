@@ -5,7 +5,7 @@
 -->
 
 <div class="graph-page">
-  @if (loading()) {
+  @if (loading() && !hasLoadedOnce()) {
     <div class="full-loading">
       <gr-loading-spinner message="Loading dependency graph…" />
     </div>
@@ -29,6 +29,14 @@
             <span>{{ plural(nodeCount(), 'build') }}</span>
             <span class="sep">·</span>
             <span>{{ plural(edgeCount(), 'link') }}</span>
+            @if (truncated()) {
+              <span class="sep">·</span>
+              <span>Large graph - only the {{ nodeCount() }} closest builds shown</span>
+            }
+            @if (direction() === 'same_evaluation_dependents' && nodeCount() <= 1) {
+              <span class="sep">·</span>
+              <span>No other build of this evaluation needs this build</span>
+            }
             @if (!showLabels()) {
               <span class="sep">·</span>
               <span class="zoom-hint-inline">Zoom in for names</span>
@@ -38,6 +46,7 @@
       </div>
 
       <div class="header-controls">
+        <gr-tab-switch ariaLabel="Graph direction" [options]="directionOptions" [ngModel]="direction()" (ngModelChange)="selectDirection($event)" />
         <button class="ctrl-btn" (click)="zoomIn()" title="Zoom in">
           <gr-icon name="add" size="sm" />
         </button>

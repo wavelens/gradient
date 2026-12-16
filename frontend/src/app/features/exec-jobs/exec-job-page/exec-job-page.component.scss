@@ -59,13 +59,19 @@ a.sidebar-item { text-decoration: none; }
   color: var(--gr-text-secondary);
 }
 
-.log-area gr-message-banner {
+.log-area gr-message-banner,
+.log-area gr-waiting-notice {
   flex-shrink: 0;
-  margin: $spacing-sm $spacing-md 0;
   overflow-wrap: anywhere;
 }
 
-.kept-vm button { margin-left: $spacing-sm; }
+.kept-vm button,
+.ended-attempt button { margin-left: $spacing-sm; }
+
+.ended-attempt__note {
+  display: block;
+  color: var(--gr-text-secondary);
+}
 
 .timeline {
   flex: 1;

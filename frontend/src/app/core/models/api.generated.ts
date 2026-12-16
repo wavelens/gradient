@@ -385,6 +385,7 @@ export interface BuildGraph {
   root: DerivationId;
   nodes: DependencyGraphNode[];
   edges: DependencyEdge[];
+  truncated: boolean;
 }
 
 export interface BuildItem {
@@ -1738,6 +1739,8 @@ export interface GrantProjectRequest {
   users?: boolean;
   workers?: boolean;
 }
+
+export type GraphDirection = "build_dependencies" | "same_evaluation_dependents";
 
 export interface GroupMember {
   value: string;

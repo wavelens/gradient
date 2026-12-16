@@ -6,6 +6,7 @@
 
 use crate::endpoints::badges::BadgeStyle;
 use crate::endpoints::board_cache::BoardCacheSnapshot;
+use crate::endpoints::builds::graph::GraphDirection;
 use crate::endpoints::stats::TrafficKind;
 use crate::error::{ErrorResponseBody, WebError};
 use crate::routes::{self, BodyLimits};
@@ -30,7 +31,7 @@ const JSON: &str = "application/json";
 #[derive(OpenApi)]
 #[openapi(
     info(title = "Gradient API", description = include_str!("api.md")),
-    components(schemas(ErrorResponseBody, ScimErrorBody, ApiId, SessionId, BadgeStyle, TrafficKind, BoardCacheSnapshot)),
+    components(schemas(ErrorResponseBody, ScimErrorBody, ApiId, SessionId, BadgeStyle, TrafficKind, BoardCacheSnapshot, GraphDirection)),
     tags(
         (name = "general", description = "Health check and server configuration"),
         (name = "board", description = "Job Board - metric queries, live assigned jobs, workers, scoring, and expensive builds"),

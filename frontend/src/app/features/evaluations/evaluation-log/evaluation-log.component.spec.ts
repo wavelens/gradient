@@ -821,6 +821,7 @@ describe('EvaluationLogComponent', () => {
           { id: 'd-ok', build: 'b-ok', name: 'ok', path: '', status: 'Completed', created_at: '', updated_at: '' },
         ],
         edges: [],
+        truncated: false,
       }));
       const app = build('b-app', 'app', 'DependencyFailed');
       const lib = build('b-lib', 'lib', 'FailedPermanent');

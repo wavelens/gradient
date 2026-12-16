@@ -5,7 +5,6 @@
  */
 
 import type { AttemptEndReason, ExecJobAttemptView, ExecJobResponse } from '@core/models';
-import { buildAttemptEndReasonLabel } from '@shared/evaluation';
 import { isOpenExecJob } from './exec-job-status';
 
 export interface FailedAttemptWarningBannerContent {
@@ -16,6 +15,12 @@ export interface FailedAttemptWarningBannerContent {
 }
 
 export const failedAttemptEndReasons: ReadonlySet<AttemptEndReason> = new Set<AttemptEndReason>(['failed', 'timeout', 'lost']);
+
+const ATTEMPT_END_PHRASES: Partial<Record<AttemptEndReason, string>> = {
+  failed: 'failed',
+  timeout: 'timed out',
+  lost: 'lost its worker',
+};
 
 function endedAttemptsOldestFirst(attempts: readonly ExecJobAttemptView[]): ExecJobAttemptView[] {
   return attempts.filter((attempt) => attempt.end_reason).sort((a, b) => a.number - b.number);
@@ -52,9 +57,10 @@ export function getFailureBannerForDisplayedAttempt(
   const message = attempt.message ?? null;
   const jobMessageBannerSaysTheSame = isNewestEndedAttempt && message === job.message;
   if (!jobIsOpen && (!message || jobMessageBannerSaysTheSame)) return null;
+  if (job.status === 'aborted' && isNewestEndedAttempt) return null;
   return {
     failedAttemptNumber: attempt.number,
-    attemptEndReasonDisplayText: buildAttemptEndReasonLabel(attempt.end_reason).toLowerCase(),
+    attemptEndReasonDisplayText: ATTEMPT_END_PHRASES[attempt.end_reason] ?? attempt.end_reason,
     endedAttemptMessageText: message,
     consecutiveLostWorkerAttemptCount:
       jobIsOpen && isNewestEndedAttempt && attempt.end_reason === 'lost' ? countNewestConsecutiveLostAttempts(attempts) : 0,

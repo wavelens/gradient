@@ -244,6 +244,7 @@ mod tests {
                 { "source": LIB, "target": ROOT },
                 { "source": LIBC, "target": LIB },
             ],
+            "truncated": false,
         }))
         .unwrap();
         let mut t = GraphTree::from_build_graph(&graph);
