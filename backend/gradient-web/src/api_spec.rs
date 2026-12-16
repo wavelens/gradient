@@ -11,7 +11,7 @@ use crate::error::{ErrorResponseBody, WebError};
 use crate::routes::{self, BodyLimits};
 use crate::scim::ScimErrorBody;
 use axum::extract::DefaultBodyLimit;
-use gradient_types::{ApiId, SessionId};
+use gradient_types::{ApiId, SessionId, SshKeyId};
 use std::collections::{BTreeMap, BTreeSet};
 use utoipa::openapi::path::{Operation, PathItem};
 use utoipa::openapi::response::{Response, ResponseBuilder};
@@ -162,7 +162,7 @@ pub struct ProjectSshHostKeyPathParameters {
 #[into_params(parameter_in = Path)]
 pub struct ProjectSshKeyPathParameters {
     pub project: String,
-    pub ssh_key: String,
+    pub ssh_key: SshKeyId,
 }
 
 #[derive(IntoParams)]

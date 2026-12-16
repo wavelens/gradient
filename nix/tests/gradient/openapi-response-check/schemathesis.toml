@@ -29,13 +29,16 @@ validate-formats = false
 [[operations]]
 include-operation-id = [
   "createCache",
+  "createCacheKey",
   "createCacheNotice",
   "createCacheWebhook",
   "createGithubAppManifest",
   "createInstanceGitHostConnection",
   "createInstanceWebhook",
   "createProject",
+  "createProjectKey",
   "createProjectNotice",
+  "createProjectSshKey",
   "createProjectWebhook",
   "createServerNotice",
   "createTask",
