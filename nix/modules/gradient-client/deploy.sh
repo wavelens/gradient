@@ -12,13 +12,29 @@ deploys() {
   [[ " ${GRADIENT_DEPLOY_TYPES} " == *" $1 "* ]]
 }
 
+declare -A skipped_microvms=()
+
+skip_microvm() {
+  echo "Error: $2"
+  skipped_microvms[$1]=1
+}
+
+finish_deploy() {
+  if (( ${#skipped_microvms[@]} )); then
+    echo "Error: MicroVMs not deployed: ${!skipped_microvms[*]}"
+    exit "$GRADIENT_NO_RESTART_EXIT_STATUS"
+  fi
+  exit 0
+}
+
 if deploys microvm; then
   while IFS= read -r name; do
     vm_dir="${GRADIENT_MICROVM_STATE_DIR}/${name}"
     if [[ -e "${vm_dir}/toplevel" || -L "${vm_dir}/toplevel" ]]; then
-      die "MicroVM ${name} is declarative and cannot be deployed imperatively"
+      skip_microvm "$name" "MicroVM ${name} is declarative and cannot be deployed imperatively"
+    elif [[ ! -d "$vm_dir" ]]; then
+      skip_microvm "$name" "MicroVM ${name} is not deployed: state directory $vm_dir does not exist"
     fi
-    [[ -d "$vm_dir" ]] || die "MicroVM ${name} is not deployed: state directory $vm_dir does not exist"
   done < <(jq -r '.[]' <<< "$GRADIENT_MICROVM_HOSTNAMES")
 fi
 
@@ -41,6 +57,7 @@ resolve_microvms() {
   local name entry_point path status vm_dir current booted
 
   while IFS= read -r name; do
+    [[ -v "skipped_microvms[$name]" ]] && continue
     entry_point="nixosConfigurations.${name}.config.microvm.declaredRunner"
     path=""
     status=""
@@ -178,7 +195,10 @@ deploy_microvm() {
   local temporary old_target
 
   nix-store --realize "$runner" || die "cannot fetch $runner from a substituter"
-  [[ -x "${runner}/bin/microvm-run" ]] || die "MicroVM runner $runner has no executable bin/microvm-run"
+  if [[ ! -x "${runner}/bin/microvm-run" ]]; then
+    echo "Error: MicroVM runner $runner has no executable bin/microvm-run"
+    exit "$GRADIENT_NO_RESTART_EXIT_STATUS"
+  fi
 
   old_target=$(readlink -f "$current" 2>/dev/null || true)
   if [[ -n "$old_target" && "$old_target" != "$runner" ]]; then
@@ -203,6 +223,24 @@ deploy_microvm() {
   echo "Deployment of MicroVM ${name} to $runner completed successfully"
 }
 
+retry_deploy_microvm() {
+  local name="$1" runner="$2" retry=0 status
+
+  until ( deploy_microvm "$name" "$runner" ); do
+    status=$?
+    if (( status == GRADIENT_NO_RESTART_EXIT_STATUS )); then
+      skipped_microvms[$name]=1
+      return
+    fi
+    if (( ++retry > GRADIENT_MICROVM_DEPLOY_RETRIES )); then
+      skip_microvm "$name" "deployment of MicroVM ${name} failed after ${GRADIENT_MICROVM_DEPLOY_RETRIES} retries"
+      return
+    fi
+    echo "Retrying deployment of MicroVM ${name} in ${GRADIENT_MICROVM_RETRY_DELAY_SEC}s (retry ${retry} of ${GRADIENT_MICROVM_DEPLOY_RETRIES})"
+    sleep "$GRADIENT_MICROVM_RETRY_DELAY_SEC"
+  done
+}
+
 settle() {
   local verdict action target path pending=0
   verdict=$(resolve)
@@ -214,7 +252,7 @@ settle() {
         ;;
       deploy-microvm)
         echo "New deployment found for MicroVM $target: $path"
-        deploy_microvm "$target" "$path"
+        retry_deploy_microvm "$target" "$path"
         ;;
       done)
         echo "$target"
@@ -229,12 +267,12 @@ settle() {
 }
 
 if settle; then
-  exit 0
+  finish_deploy
 fi
 
 if [[ "${GRADIENT_WAIT_FOR_BUILD}" != 1 ]]; then
   echo "Nothing deployable yet for task ${GRADIENT_TASK}; not waiting"
-  exit 0
+  finish_deploy
 fi
 
 if [[ "${GRADIENT_WEBSOCKETS}" == 1 ]]; then
@@ -248,12 +286,12 @@ if [[ "${GRADIENT_WEBSOCKETS}" == 1 ]]; then
     # The socket only reports transitions after the connect. A reconnect gap replays
     # nothing, and every connect must settle again.
     if settle; then
-      exit 0
+      finish_deploy
     fi
 
     while read -r _event <&3; do
       if settle; then
-        exit 0
+        finish_deploy
       fi
     done
 
@@ -269,7 +307,7 @@ else
     sleep "${GRADIENT_POLL_INTERVAL_SEC}"
 
     if settle; then
-      exit 0
+      finish_deploy
     fi
   done
 fi

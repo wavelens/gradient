@@ -88,6 +88,14 @@ def await_deploy_failure_from_journal(node, message):
     return log
 
 
+def await_skipped_microvms(node, message, names):
+    log = await_deploy_failure_from_journal(node, message)
+    assert f"Error: MicroVMs not deployed: {names}" in log, log
+    status = node.succeed("systemctl show gradient-deploy.service -p ExecMainStatus --value")
+    assert status.strip() == "3", f"skipped MicroVMs must stop systemd restarts, got {status}"
+    return log
+
+
 def await_connected(node):
     node.wait_until_succeeds(f"curl -sSf {API}/control/stats | jq -e '.connections == 1'")
 
@@ -205,21 +213,19 @@ banner("MicroVM deployment installs the exact selected runner and restarts it")
 microvm.wait_for_unit("gradient-stub-api.service")
 microvm.wait_until_succeeds(f"curl -sSf {API}/api/v1/health")
 
-# A configured VM missing from the host must fail before querying Gradient and
-# must not be recreated by the deployer.
-banner("An undeployed MicroVM exits early without creating state")
+banner("An undeployed MicroVM is skipped while the other MicroVMs deploy")
 microvm.succeed(
     "mv /var/lib/microvms/second-guest /var/lib/microvms/second-guest.not-deployed"
 )
 post(microvm, "/control/reset")
 set_state(microvm, "Building", [
-    microvm_entry_point("guest", MICROVM_NEW_RUNNER, "Completed"),
+    microvm_entry_point("guest", MICROVM_OLD_RUNNER, "Completed"),
     microvm_entry_point("second-guest", MICROVM_NEWER_RUNNER, "Completed"),
 ])
 start_deploy(microvm)
-log = await_deploy_failure_from_journal(microvm, "MicroVM second-guest is not deployed")
-assert stats(microvm)["evaluations"] == 0
-assert stats(microvm)["entry_points"] == 0
+log = await_skipped_microvms(microvm, "MicroVM second-guest is not deployed", "second-guest")
+assert f"Deployment of MicroVM guest to {MICROVM_OLD_RUNNER} completed successfully" in log, log
+assert "New deployment found for MicroVM second-guest" not in log, log
 microvm.succeed("test ! -e /var/lib/microvms/second-guest")
 microvm.succeed(
     "mv /var/lib/microvms/second-guest.not-deployed /var/lib/microvms/second-guest"
@@ -300,9 +306,10 @@ set_state(microvm, "Building", [
     microvm_entry_point("second-guest", MICROVM_NEWER_RUNNER, "Completed"),
 ])
 start_deploy(microvm)
-log = await_deploy_failure_from_journal(
-    microvm, f"cannot fetch {unfetchable_runner} from a substituter"
+log = await_skipped_microvms(
+    microvm, f"cannot fetch {unfetchable_runner} from a substituter", "guest"
 )
+assert log.count("Retrying deployment of MicroVM guest") == 3, log
 assert microvm_runner(microvm, "guest") == MICROVM_NEW_RUNNER
 assert microvm_runner(microvm, "guest", "booted") == MICROVM_NEW_RUNNER
 
@@ -315,9 +322,10 @@ set_state(microvm, "Building", [
     microvm_entry_point("second-guest", MICROVM_NEWER_RUNNER, "Completed"),
 ])
 start_deploy(microvm)
-log = await_deploy_failure_from_journal(
-    microvm, "MicroVM runner .* has no executable bin/microvm-run"
+log = await_skipped_microvms(
+    microvm, "MicroVM runner .* has no executable bin/microvm-run", "guest"
 )
+assert "Retrying deployment of MicroVM guest" not in log, log
 assert microvm_runner(microvm, "guest") == MICROVM_NEW_RUNNER
 assert microvm_runner(microvm, "guest", "booted") == MICROVM_NEW_RUNNER
 
@@ -326,11 +334,12 @@ banner("A declarative MicroVM is rejected")
 microvm.succeed("touch /var/lib/microvms/second-guest/toplevel")
 post(microvm, "/control/reset")
 set_state(microvm, "Building", [
-    microvm_entry_point("guest", MICROVM_OLD_RUNNER, "Completed"),
-    microvm_entry_point("second-guest", MICROVM_NEWER_RUNNER, "Completed"),
+    microvm_entry_point("guest", MICROVM_NEW_RUNNER, "Completed"),
+    microvm_entry_point("second-guest", MICROVM_OLD_RUNNER, "Completed"),
 ])
 start_deploy(microvm)
-log = await_deploy_failure_from_journal(microvm, "MicroVM second-guest is declarative")
+log = await_skipped_microvms(microvm, "MicroVM second-guest is declarative", "second-guest")
+assert "MicroVM guest is already up-to-date" in log, log
 assert microvm_runner(microvm, "guest") == MICROVM_NEW_RUNNER
 assert microvm_runner(microvm, "second-guest") == MICROVM_NEWER_RUNNER
 microvm.succeed("rm /var/lib/microvms/second-guest/toplevel")
@@ -344,7 +353,8 @@ set_state(microvm, "Building", [
     microvm_entry_point("second-guest", MICROVM_NEWER_RUNNER, "Completed"),
 ])
 start_deploy(microvm)
-log = await_deploy_failure_from_journal(microvm, "restarting MicroVM guest failed")
+log = await_skipped_microvms(microvm, "restarting MicroVM guest failed", "guest")
+assert log.count("Retrying deployment of MicroVM guest") == 3, log
 assert microvm_runner(microvm, "guest") == MICROVM_OLD_RUNNER
 assert microvm_runner(microvm, "guest", "old") == MICROVM_NEW_RUNNER
 assert microvm_runner(microvm, "guest", "booted") == MICROVM_NEW_RUNNER
@@ -355,7 +365,7 @@ microvm.succeed(
 # A second failed restart must not replace the last known-good runner.
 banner("A repeated MicroVM restart failure preserves the previous runner")
 start_deploy(microvm)
-log = await_deploy_failure_from_journal(microvm, "restarting MicroVM guest failed")
+log = await_skipped_microvms(microvm, "restarting MicroVM guest failed", "guest")
 assert microvm_runner(microvm, "guest") == MICROVM_OLD_RUNNER
 assert microvm_runner(microvm, "guest", "old") == MICROVM_NEW_RUNNER
 assert microvm_runner(microvm, "guest", "booted") == MICROVM_NEW_RUNNER
@@ -376,8 +386,25 @@ microvm.succeed(
     f"test \"$(readlink -f /nix/var/nix/gcroots/microvm/old-guest)\" = {MICROVM_NEW_RUNNER}"
 )
 
-banner("System and MicroVMs deploy from the same evaluation")
+banner("A MicroVM restart that fails once succeeds on its retry")
+microvm.succeed("touch /run/fail-microvm-restart-once")
+post(microvm, "/control/reset")
+set_state(microvm, "Building", [
+    microvm_entry_point("guest", MICROVM_NEW_RUNNER, "Completed"),
+    microvm_entry_point("second-guest", MICROVM_NEWER_RUNNER, "Completed"),
+])
+start_deploy(microvm)
+log = await_deploy(microvm)
+assert log.count("Retrying deployment of MicroVM guest") == 1, log
+assert f"Deployment of MicroVM guest to {MICROVM_NEW_RUNNER} completed successfully" in log, log
+assert microvm_runner(microvm, "guest", "booted") == MICROVM_NEW_RUNNER
+microvm.succeed("test ! -e /run/fail-microvm-restart-once")
+
+banner("System and MicroVMs deploy from the same evaluation past an undeployed MicroVM")
 COMBINED_BASE, COMBINED_DEPLOY = boot(combined)
+combined.succeed(
+    "mv /var/lib/microvms/second-guest /var/lib/microvms/second-guest.not-deployed"
+)
 combined_vms = [
     microvm_entry_point("guest", MICROVM_NEW_RUNNER, "Completed"),
     microvm_entry_point("second-guest", MICROVM_NEWER_RUNNER, "Completed"),
@@ -387,14 +414,13 @@ set_state(combined, "Building", [entry_point(COMBINED_DEPLOY, "Queued"), *combin
 start_deploy(combined)
 await_connected(combined)
 combined.wait_until_succeeds(
-    f"test \"$(readlink -f /var/lib/microvms/second-guest/booted)\" = {MICROVM_NEWER_RUNNER}"
+    f"test \"$(readlink -f /var/lib/microvms/guest/booted)\" = {MICROVM_NEW_RUNNER}"
 )
-assert microvm_runner(combined, "guest", "booted") == MICROVM_NEW_RUNNER
 assert deploy_state(combined) == "activating", "must keep waiting for the system build"
 assert current_system(combined) == COMBINED_BASE
 
 set_state(combined, "Building", [entry_point(COMBINED_DEPLOY, "Completed"), *combined_vms])
-log = await_deploy(combined)
+log = await_skipped_microvms(combined, "MicroVM second-guest is not deployed", "second-guest")
 assert f"Deployment to {COMBINED_DEPLOY} completed successfully" in log, log
 assert "MicroVM guest is already up-to-date" in log, log
 assert current_system(combined) == COMBINED_DEPLOY
