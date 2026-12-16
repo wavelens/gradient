@@ -1,0 +1,34 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<div class="wildcard-pattern-editor">
+  @for (row of rows(); track row.id; let index = $index) {
+    <div class="wildcard-pattern-editor__row" [class.wildcard-pattern-editor__row--excluded]="row.excluded"
+         [class.wildcard-pattern-editor__row--invalid]="invalid(row)">
+      <button type="button" class="wildcard-pattern-editor__mode" [disabled]="isDisabled()"
+              [attr.aria-pressed]="row.excluded" [attr.aria-label]="(row.excluded ? 'Skips' : 'Builds') + ' pattern ' + (index + 1)"
+              (click)="toggleExcluded(index)">
+        <gr-icon [name]="row.excluded ? 'remove' : 'add'" size="sm" />{{ row.excluded ? 'Skip' : 'Build' }}
+      </button>
+      <input #pathInput grInput class="wildcard-pattern-editor__path" spellcheck="false" autocomplete="off" placeholder="packages.x86_64-linux.*"
+             [attr.id]="index === inputIdRowIndex() ? inputId() || null : null" [attr.aria-label]="index === inputIdRowIndex() && inputId() ? null : 'Pattern ' + (index + 1)"
+             [attr.aria-invalid]="invalid(row)" [value]="row.path" [disabled]="isDisabled()"
+             (input)="onPathInput(index, $event)" (blur)="onTouched()" (keyup.enter)="patternInputEnter.emit()" />
+      @if (!isDisabled()) {
+        <button type="button" class="wildcard-pattern-editor__remove"
+                [attr.aria-label]="'Remove pattern ' + (index + 1)" (click)="remove(index)">
+          <gr-icon name="close" size="sm" />
+        </button>
+      }
+    </div>
+  }
+  @if (patternListHint(); as hint) {
+    <p class="wildcard-pattern-editor__hint" role="status">{{ hint }}</p>
+  }
+  @if (!isDisabled()) {
+    <button grButton type="button" text size="small" icon="add" label="Add pattern" (click)="add()"></button>
+  }
+</div>

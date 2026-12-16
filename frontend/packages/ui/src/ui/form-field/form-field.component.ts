@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Component, DestroyRef, ElementRef, effect, inject, input, computed, signal, ChangeDetectionStrategy, booleanAttribute } from '@angular/core';
+import { Component, DestroyRef, ElementRef, afterRenderEffect, effect, inject, input, computed, signal, ChangeDetectionStrategy, booleanAttribute } from '@angular/core';
 import { AbstractControl, NgControl } from '@angular/forms';
 import { FormErrors } from './form-errors';
 import { NgTemplateOutlet } from '@angular/common';
@@ -72,12 +72,14 @@ export class FormFieldComponent {
       const subscription = events.subscribe(() => this.controlChanges.update((n) => n + 1));
       onCleanup(() => subscription.unsubscribe());
     });
-    effect(() => {
-      const control = (this.hostRef.nativeElement as HTMLElement).querySelector<HTMLElement>(
-        'input, textarea, select, [role=combobox]',
-      );
-      if (!control) return;
+    afterRenderEffect(() => {
       const invalid = this.showError();
+      const host = this.hostRef.nativeElement as HTMLElement;
+      const id = this.for();
+      const control =
+        (id ? host.querySelector<HTMLElement>(`[id="${id}"]`) : null) ??
+        host.querySelector<HTMLElement>('input, textarea, select, [role=combobox]');
+      if (!control) return;
       control.setAttribute('aria-invalid', String(invalid));
       control.setAttribute('aria-describedby', this.hint() ? `${this.hintTextId()} ${this.messageId()}` : this.messageId());
       if (this.required()) control.setAttribute('aria-required', 'true');

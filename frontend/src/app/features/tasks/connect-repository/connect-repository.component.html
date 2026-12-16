@@ -51,7 +51,7 @@
             @if (project()?.enable_nix_channels) {
               <span slot="hint" data-testid="legacy-packages-wildcard-hint">Repositories without flake.nix expose default.nix as legacyPackages.&lt;system&gt; and release.nix as hydraJobs.&lt;system&gt;. Use legacyPackages.x86_64-linux.* or hydraJobs.x86_64-linux.** for them.</span>
             }
-            <input grInput id="connect-wildcard" [(ngModel)]="form.wildcard" (keyup.enter)="continueFromRepository()" />
+            <app-wildcard-pattern-editor inputId="connect-wildcard" [(ngModel)]="form.wildcard" (patternInputEnter)="continueFromRepository()" />
           </gr-form-field>
           @if (showsTaskKindChoice()) {
             <gr-form-field label="Kind" hint="Channel tasks publish the source of the latest fully successful evaluation of the channel branch as a Nix channel.">

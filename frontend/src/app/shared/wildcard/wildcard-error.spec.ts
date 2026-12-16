@@ -20,10 +20,10 @@ describe('wildcardError', () => {
     expect(wildcardError('a,')).toBe('Remove the empty pattern between two commas.');
     expect(wildcardError('a b')).toBe('Remove the spaces inside the pattern.');
     expect(wildcardError('.a')).toBe("A pattern can't start with a period.");
-    expect(wildcardError('!')).toContain('`!`');
-    expect(wildcardError('a."*"')).toContain('`!`');
-    expect(wildcardError('a.!b')).toContain('`!`');
-    expect(wildcardError('!a.*')).toContain('Exclusion patterns');
-    expect(wildcardError('a.#')).toContain('`#`');
+    expect(wildcardError('!')).toContain('A ! can only start');
+    expect(wildcardError('a."*"')).toContain('A ! can only start');
+    expect(wildcardError('a.!b')).toContain('A ! can only start');
+    expect(wildcardError('!a.*')).toContain('Skip patterns');
+    expect(wildcardError('a.#')).toContain("can't use #");
   });
 });

@@ -15,6 +15,15 @@
   color: var(--gr-text-primary);
   font-size: $font-size-md;
   box-shadow: var(--gr-shadow-overlay);
+
+  &:focus {
+    outline: none;
+  }
+
+  &--wide {
+    width: min(36rem, calc(100vw - 4 * #{$spacing-md}));
+    max-width: none;
+  }
 }
 
 :host {

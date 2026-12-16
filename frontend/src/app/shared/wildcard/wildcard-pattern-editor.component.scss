@@ -1,0 +1,94 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+
+:host {
+  display: block;
+  width: 100%;
+}
+
+.wildcard-pattern-editor {
+  display: grid;
+  gap: $spacing-xs;
+  justify-items: start;
+
+  &__row {
+    display: grid;
+    grid-template-columns: 5.5rem 1fr auto;
+    align-items: stretch;
+    width: 100%;
+  }
+
+  &__mode {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: $spacing-xs;
+    border: 1px solid var(--gr-border);
+    border-right: 0;
+    border-radius: $border-radius-sm 0 0 $border-radius-sm;
+    background: var(--gr-surface-sunken);
+    color: var(--gr-status-success-text);
+    font-size: $font-size-sm;
+    font-weight: 600;
+    cursor: pointer;
+
+    &:hover:not(:disabled) {
+      background: var(--gr-surface-hover);
+    }
+
+    &:disabled {
+      cursor: default;
+      opacity: 0.6;
+    }
+  }
+
+  &__row--excluded &__mode {
+    color: var(--gr-status-danger-text);
+  }
+
+  &__path {
+    border-radius: 0;
+    font-family: $font-family-mono;
+    font-size: $font-size-sm;
+
+    &:last-child {
+      border-radius: 0 $border-radius-sm $border-radius-sm 0;
+    }
+  }
+
+  &__row:not(.wildcard-pattern-editor__row--invalid) &__path {
+    border-color: var(--gr-border);
+  }
+
+  &__row--invalid &__path {
+    border-color: var(--gr-status-danger);
+  }
+
+  &__hint {
+    margin: 0;
+    color: var(--gr-status-warning-text);
+    font-size: $font-size-sm;
+  }
+
+  &__remove {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 $spacing-sm;
+    border: 1px solid var(--gr-border);
+    border-left: 0;
+    border-radius: 0 $border-radius-sm $border-radius-sm 0;
+    background: transparent;
+    color: var(--gr-text-muted);
+    cursor: pointer;
+
+    &:hover:not(:disabled) {
+      color: var(--gr-text-primary);
+      background: var(--gr-surface-hover);
+    }
+  }
+}
