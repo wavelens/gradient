@@ -652,7 +652,12 @@ async fn an_abort_never_restarts() {
         .await;
     let exec_job = job(&case, e1).await.id;
 
-    let report = case.transition(Transition::AbortExecJob { exec_job }).await;
+    let report = case
+        .transition(Transition::AbortExecJob {
+            exec_job,
+            force: true,
+        })
+        .await;
 
     assert_eq!(
         report.aborted_exec_jobs,
@@ -677,7 +682,11 @@ async fn a_report_for_a_closed_attempt_changes_nothing() {
     let (case, e1) = queued_case(with_retries(3)).await;
     let attempt = assign(&case, e1, 1, 5).await;
     let exec_job = job(&case, e1).await.id;
-    case.transition(Transition::AbortExecJob { exec_job }).await;
+    case.transition(Transition::AbortExecJob {
+        exec_job,
+        force: false,
+    })
+    .await;
     let events = exec_events(&case).await;
 
     end_attempt(&case, attempt, AttemptEndReason::Aborted).await;
@@ -692,6 +701,130 @@ async fn a_report_for_a_closed_attempt_changes_nothing() {
     case.finish().await;
 }
 
+async fn running_in_phase(
+    retries: u32,
+    finish_on_abort: bool,
+) -> (Case, EvaluationId, ExecJobAttemptId, ExecJobId) {
+    let (case, e1) = queued_case(with_retries(retries)).await;
+    let attempt = assign(&case, e1, 1, 5).await;
+    case.transition(Transition::ExecProgramStarted { attempt })
+        .await;
+    case.transition(Transition::ExecPhase {
+        attempt,
+        name: "migrate".into(),
+        payload: Vec::new(),
+        finish_on_abort,
+    })
+    .await;
+    let exec_job = job(&case, e1).await.id;
+    (case, e1, attempt, exec_job)
+}
+
+#[tokio::test]
+async fn abort_waits_for_attempt_end() {
+    let (case, e1, attempt, exec_job) = running_in_phase(3, false).await;
+
+    let report = case
+        .transition(Transition::AbortExecJob {
+            exec_job,
+            force: false,
+        })
+        .await;
+
+    assert_eq!(
+        (report.aborted_exec_jobs, report.deferred_abort_exec_jobs),
+        (Vec::new(), vec![exec_job]),
+        "after 1: the report"
+    );
+    let waiting = job(&case, e1).await;
+    assert_eq!(
+        (waiting.status, waiting.abort_requested_at.is_some()),
+        (ExecJobStatus::Running, true),
+        "after 1: the job"
+    );
+    assert_eq!(
+        attempt_row(&case, attempt).await.ended_at,
+        None,
+        "after 1: the attempt stays open"
+    );
+
+    end_attempt(&case, attempt, AttemptEndReason::Failed).await;
+
+    let ended = job(&case, e1).await;
+    assert_eq!(
+        (ended.status, ended.abort_requested_at, ended.message),
+        (ExecJobStatus::Aborted, None, None),
+        "after 2: the job is aborted and never restarts"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn abort_exec_job_before_program_start_ends_aborted() {
+    let (case, e1) = queued_case(with_retries(3)).await;
+    let attempt = assign(&case, e1, 1, 5).await;
+    let exec_job = job(&case, e1).await.id;
+
+    let report = case
+        .transition(Transition::AbortExecJob {
+            exec_job,
+            force: false,
+        })
+        .await;
+
+    assert_eq!(
+        (report.aborted_exec_jobs, report.deferred_abort_exec_jobs),
+        (vec![exec_job], Vec::new()),
+        "after 1: the report"
+    );
+    assert_eq!(
+        job(&case, e1).await.status,
+        ExecJobStatus::Aborted,
+        "after 1: the job"
+    );
+    assert_eq!(
+        attempt_row(&case, attempt).await.end_reason,
+        Some(AttemptEndReason::Aborted),
+        "after 1: the attempt"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_force_abort_stops_a_job_that_waits_for_its_phase() {
+    let (case, e1, attempt, exec_job) = running_in_phase(3, true).await;
+    case.transition(Transition::AbortExecJob {
+        exec_job,
+        force: false,
+    })
+    .await;
+
+    let report = case
+        .transition(Transition::AbortExecJob {
+            exec_job,
+            force: true,
+        })
+        .await;
+
+    assert_eq!(
+        (report.aborted_exec_jobs, report.deferred_abort_exec_jobs),
+        (vec![exec_job], Vec::new()),
+        "after 2: the report"
+    );
+    let ended = job(&case, e1).await;
+    assert_eq!(
+        (ended.status, ended.abort_requested_at),
+        (ExecJobStatus::Aborted, None),
+        "after 2: the job"
+    );
+    assert_eq!(
+        attempt_row(&case, attempt).await.end_reason,
+        Some(AttemptEndReason::Aborted),
+        "after 2: the attempt"
+    );
+    case.finish().await;
+}
+
 #[tokio::test]
 async fn a_phase_is_recorded_and_announced() {
     let (case, e1) = queued_case(spec()).await;
@@ -701,6 +834,7 @@ async fn a_phase_is_recorded_and_announced() {
         attempt,
         name: "epoch-3".into(),
         payload: vec![1, 2],
+        finish_on_abort: false,
     })
     .await;
 
@@ -1354,6 +1488,7 @@ async fn aborting_the_job_aborts_every_node() {
     let report = case
         .transition(Transition::AbortExecJob {
             exec_job: rows[0].id,
+            force: false,
         })
         .await;
 
@@ -1387,6 +1522,7 @@ async fn phases_of_every_node_are_announced_with_their_node() {
         attempt: attempts[1],
         name: "epoch-1".into(),
         payload: Vec::new(),
+        finish_on_abort: false,
     })
     .await;
 

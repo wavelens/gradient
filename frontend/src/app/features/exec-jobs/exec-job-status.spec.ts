@@ -6,12 +6,27 @@
 
 import { EMPTY } from 'rxjs';
 import {
-  abortExecJobConfirm, deviceLabel, getExecJobStatusBadgeLabel, guestSizeLabel, isOpenExecJob,
+  abortExecJobConfirm, deviceLabel, getAbortLabel, getExecJobStatusBadgeLabel, guestSizeLabel, isOpenExecJob,
 } from './exec-job-status';
 
 describe('abortExecJobConfirm', () => {
   it('names the consequence for the program', () => {
-    expect(abortExecJobConfirm('deploy', () => EMPTY).consequence).toBe('The program stops and its VM is removed.');
+    expect(abortExecJobConfirm('deploy', () => EMPTY).consequence).toBe(
+      'A stop of the program and deletion of its VM follow. Phases marked to finish on abort run to completion first.',
+    );
+  });
+
+  it('asks for a force abort that stops a phase marked to finish on abort', () => {
+    const request = abortExecJobConfirm('deploy', () => EMPTY, true);
+    expect(request.title).toBe('Force Abort Exec Job');
+    expect(request.confirmLabel).toBe('Force Abort');
+  });
+});
+
+describe('getAbortLabel', () => {
+  it('offers a force abort once an abort waits for the phase end', () => {
+    expect(getAbortLabel({ abort_requested_at: null })).toBe('Abort');
+    expect(getAbortLabel({ abort_requested_at: '2026-12-16T10:00:00' })).toBe('Force Abort');
   });
 });
 

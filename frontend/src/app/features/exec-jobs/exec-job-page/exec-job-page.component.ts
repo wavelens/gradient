@@ -41,7 +41,7 @@ import { ConfirmService } from '@shared/confirm';
 import { links } from '@shared/routing';
 import type { ExecJobAttemptView, ExecJobLog, ExecJobPullRequestView, ExecJobResponse } from '@core/models';
 import {
-  abortExecJobConfirm, getExecJobStatusBadgeLabel, hasExecTerminal, isExecJobWaitingToStart, isOpenExecJob,
+  abortExecJobConfirm, getAbortLabel, getExecJobStatusBadgeLabel, hasExecTerminal, isExecJobWaitingToStart, isOpenExecJob,
 } from '../exec-job-status';
 import { getFailureBannerForDisplayedAttempt } from '../exec-job-failed-attempt-warning';
 import { phaseMarker } from '../phase-markers';
@@ -382,10 +382,14 @@ export class ExecJobPageComponent implements OnInit {
     this.terminal.set(terminalSocket(`/exec/${this.jobId}/${TERMINAL_PATHS[mode](this.node())}`));
   }
 
+  protected readonly getAbortLabel = getAbortLabel;
+
   abort(): void {
-    const target = this.job()?.entry_point ?? this.jobId;
-    this.confirm.confirm(abortExecJobConfirm(target, () => this.execJobs.abort(this.jobId))).subscribe(() => {
-      this.notify.success('Exec job aborted');
+    const job = this.job();
+    const target = job?.entry_point ?? this.jobId;
+    const force = job?.abort_requested_at != null;
+    this.confirm.confirm(abortExecJobConfirm(target, () => this.execJobs.abort(this.jobId, force), force)).subscribe(() => {
+      this.notify.success(force ? 'Exec job aborted' : 'Abort requested');
       this.watch();
     });
   }

@@ -242,7 +242,7 @@ async fn one_failed_node_restarts_both_from_their_last_phase() {
     for node in &started {
         let name = format!("epoch-{}", node.node);
         case.scheduler
-            .handle_exec_phase(node.worker, &node.key, name, vec![1])
+            .handle_exec_phase(node.worker, &node.key, name, vec![1], false)
             .await;
     }
     case.signals(started[0].worker);
@@ -364,7 +364,7 @@ async fn aborting_a_running_cluster_aborts_both_nodes() {
 
     let aborted = case
         .scheduler
-        .abort_exec_job(node_rows(&case).await[0].id)
+        .abort_exec_job(node_rows(&case).await[0].id, false)
         .await
         .expect("the abort runs");
 
@@ -417,7 +417,7 @@ async fn an_aborted_pair_runs_again_in_a_fresh_cluster_job() {
     let first = node_rows(&case).await;
     let aborted = case
         .scheduler
-        .abort_exec_job(first[0].id)
+        .abort_exec_job(first[0].id, false)
         .await
         .expect("the abort runs");
     assert!(aborted, "after 1: aborted before placement");

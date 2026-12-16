@@ -67,7 +67,7 @@ export class ExecJobListComponent implements OnChanges {
     if (changes['evaluation']) {
       this.jobs.set([]);
       this.watch();
-    } else if (this.poll?.closed) {
+    } else if (this.poll?.closed || changes['evaluationStatus']) {
       this.watch();
     }
   }
@@ -114,8 +114,9 @@ export class ExecJobListComponent implements OnChanges {
   }
 
   private abort(job: ExecJobSummary): void {
-    this.confirm.confirm(abortExecJobConfirm(job.entry_point, () => this.execJobs.abort(job.id))).subscribe(() => {
-      this.notify.success('Exec job aborted');
+    const force = job.abort_requested_at != null;
+    this.confirm.confirm(abortExecJobConfirm(job.entry_point, () => this.execJobs.abort(job.id, force), force)).subscribe(() => {
+      this.notify.success(force ? 'Exec job aborted' : 'Abort requested');
       this.watch();
     });
   }

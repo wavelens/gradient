@@ -92,7 +92,7 @@ pub async fn handle_run(args: RunArgs, out: Output) {
     if !args.forwards.is_empty() {
         if jobs.len() > 1 {
             for job in &jobs {
-                let _ = client.exec_jobs().abort(&job.id.to_string()).await;
+                let _ = client.exec_jobs().abort(&job.id.to_string(), true).await;
             }
             out.err(
                 ExitKind::Api,

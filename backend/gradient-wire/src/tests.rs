@@ -233,6 +233,7 @@ fn an_exec_job_and_a_phase_round_trip() {
         job_id: "exec:x".into(),
         name: "epoch-3".into(),
         payload: vec![1, 2],
+        finish_on_abort: false,
     };
     assert_eq!(phase.job_id(), Some("exec:x"));
     assert_eq!(phase.variant_name(), "JobPhase");
@@ -906,6 +907,43 @@ fn a_resource_usage_window_needs_the_twelfth_guest_version() {
         message
     );
     assert!(to_bytes(&message, since - 1).is_err());
+}
+
+#[test]
+fn stop_after_phase_needs_the_thirteenth_guest_version_and_older_phases_never_finish_on_abort() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::guest::{
+        AgentToWorker, GUEST_PROTO_VERSIONS, GUEST_STOP_AFTER_PHASE_SINCE, WorkerToAgent,
+    };
+
+    let since = GUEST_STOP_AFTER_PHASE_SINCE;
+    assert_eq!(since, 13);
+    assert!(GUEST_PROTO_VERSIONS.contains(&since));
+    let stop = WorkerToAgent::StopAfterPhase;
+    assert_eq!(
+        from_bytes::<WorkerToAgent>(to_bytes(&stop, since).unwrap(), since).unwrap(),
+        stop
+    );
+    assert!(to_bytes(&stop, since - 1).is_err());
+
+    let phase = AgentToWorker::Phase {
+        name: "migrate".into(),
+        payload: Vec::new(),
+        finish_on_abort: true,
+    };
+    assert_eq!(
+        from_bytes::<AgentToWorker>(to_bytes(&phase, since).unwrap(), since).unwrap(),
+        phase
+    );
+    let older = from_bytes::<AgentToWorker>(to_bytes(&phase, since - 1).unwrap(), since - 1);
+    assert_eq!(
+        older.unwrap(),
+        AgentToWorker::Phase {
+            name: "migrate".into(),
+            payload: Vec::new(),
+            finish_on_abort: false,
+        }
+    );
 }
 
 #[test]

@@ -27,7 +27,7 @@ impl EvalsApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn abort(&self, id: &str) -> Result<String, ConnectorError> {
+    pub async fn abort(&self, id: &str, force: bool) -> Result<String, ConnectorError> {
         let req = http::request(
             self.0.http(),
             self.0.base_url(),
@@ -37,7 +37,11 @@ impl EvalsApi<'_> {
             true,
         )?
         .json(&MakeEvaluationRequest {
-            method: EvaluationAction::Abort,
+            method: if force {
+                EvaluationAction::ForceAbort
+            } else {
+                EvaluationAction::Abort
+            },
         });
         http::decode(req.send().await?).await
     }

@@ -61,7 +61,10 @@ async fn abort_posts_the_abort_method() {
         .token("t")
         .build()
         .unwrap();
-    assert_eq!(client.evals().abort("eval-1").await.unwrap(), "Success");
+    assert_eq!(
+        client.evals().abort("eval-1", false).await.unwrap(),
+        "Success"
+    );
 }
 
 #[tokio::test]

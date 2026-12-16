@@ -37,11 +37,17 @@ async fn request_abort<C: ConnectionTrait>(
     scope: Condition,
     server_instance: ServerInstanceId,
 ) -> Result<u64, DbErr> {
+    request_on_other_instances(db, CDispatchedJob::AbortRequestedAt, scope, server_instance).await
+}
+
+async fn request_on_other_instances<C: ConnectionTrait>(
+    db: &C,
+    request: CDispatchedJob,
+    scope: Condition,
+    server_instance: ServerInstanceId,
+) -> Result<u64, DbErr> {
     Ok(EDispatchedJob::update_many()
-        .col_expr(
-            CDispatchedJob::AbortRequestedAt,
-            Expr::value(gradient_types::now()),
-        )
+        .col_expr(request, Expr::value(gradient_types::now()))
         .filter(
             CDispatchedJob::Id.in_subquery(lock_open_jobs_in_id_order(
                 Condition::all()
@@ -79,7 +85,7 @@ pub async fn request_abort_on_other_instance_dispatches<C: ConnectionTrait>(
     server_instance: ServerInstanceId,
 ) -> Result<u64, DbErr> {
     let own_jobs = Condition::all()
-        .add(CDispatchedJob::Kind.ne(DispatchedJobKind::Build))
+        .add(CDispatchedJob::Kind.eq(DispatchedJobKind::Eval))
         .add(CDispatchedJob::EvaluationId.eq(evaluation));
     let scope = Condition::any()
         .add(own_jobs)
@@ -118,6 +124,59 @@ pub async fn clear_abort_request_if_time_matches<C: ConnectionTrait>(
         )
         .filter(CDispatchedJob::Id.eq(dispatch))
         .filter(CDispatchedJob::AbortRequestedAt.eq(requested_at))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn request_stop_after_phase_on_other_instances<C: ConnectionTrait>(
+    db: &C,
+    job_keys: &[String],
+    server_instance: ServerInstanceId,
+) -> Result<u64, DbErr> {
+    if job_keys.is_empty() {
+        return Ok(0);
+    }
+    request_on_other_instances(
+        db,
+        CDispatchedJob::StopAfterPhaseRequestedAt,
+        Condition::all().add(CDispatchedJob::JobId.is_in(job_keys.iter().cloned())),
+        server_instance,
+    )
+    .await
+}
+
+pub async fn list_local_dispatches_with_stop_after_phase_requested<C: ConnectionTrait>(
+    db: &C,
+    server_instance: ServerInstanceId,
+) -> Result<Vec<(DispatchedJobId, Option<String>, NaiveDateTime)>, DbErr> {
+    EDispatchedJob::find()
+        .select_only()
+        .columns([
+            CDispatchedJob::Id,
+            CDispatchedJob::JobId,
+            CDispatchedJob::StopAfterPhaseRequestedAt,
+        ])
+        .filter(CDispatchedJob::StopAfterPhaseRequestedAt.is_not_null())
+        .filter(CDispatchedJob::FinishedAt.is_null())
+        .filter(on_open_connection_of(server_instance))
+        .into_tuple()
+        .all(db)
+        .await
+}
+
+pub async fn clear_stop_after_phase_request_if_time_matches<C: ConnectionTrait>(
+    db: &C,
+    dispatch: DispatchedJobId,
+    requested_at: NaiveDateTime,
+) -> Result<(), DbErr> {
+    EDispatchedJob::update_many()
+        .col_expr(
+            CDispatchedJob::StopAfterPhaseRequestedAt,
+            Expr::value(Option::<NaiveDateTime>::None),
+        )
+        .filter(CDispatchedJob::Id.eq(dispatch))
+        .filter(CDispatchedJob::StopAfterPhaseRequestedAt.eq(requested_at))
         .exec(db)
         .await?;
     Ok(())

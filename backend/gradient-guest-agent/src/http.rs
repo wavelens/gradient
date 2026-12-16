@@ -26,19 +26,21 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
 use crate::exec_agent_location::ExecAgentLocation;
 use crate::output::OutputLog;
-use crate::phase::{PhaseRefusal, check_phase, phase_marker};
+use crate::phase::{PhaseRefusal, ProgramStopState, check_phase, phase_marker};
 use crate::upload::{UploadFailure, UploadSender, WorkerLink, output_refusal};
 
 const LOCAL_ADDRESS: &str = "127.0.0.1:7777";
 pub const AGENT_HTTP_SOCKET_ENV_VAR: &str = "GRADIENT_AGENT_HTTP_SOCKET";
 pub const AGENT_HTTP_SOCKET_PATH: &str = "/run/gradient/agent-http.sock";
 const NO_JOB: &str = "no job runs in this guest yet";
+const ABORTED_AT_PHASE_END: &str = "job aborted, so new phase does not start";
 const WORKER_TOO_OLD_FOR_SHUTDOWN: &str = "the worker does not end the job on a guest shutdown";
 
 pub struct HttpState {
     pub link: WorkerLink,
     pub uploads: UploadSender,
     pub output: tokio::sync::Mutex<OutputLog>,
+    pub program_stop: ProgramStopState,
     redactor: Mutex<Option<SecretRedactor>>,
 }
 
@@ -48,6 +50,7 @@ impl HttpState {
             link: WorkerLink::default(),
             uploads: UploadSender::default(),
             output: tokio::sync::Mutex::new(output),
+            program_stop: ProgramStopState::default(),
             redactor: Mutex::new(None),
         }
     }
@@ -94,11 +97,16 @@ fn router(state: Arc<HttpState>) -> Router {
 #[derive(Deserialize)]
 struct PhaseQuery {
     name: String,
+    #[serde(default)]
+    finish_on_abort: bool,
 }
 
 async fn post_phase(
     State(state): State<Arc<HttpState>>,
-    Query(PhaseQuery { name }): Query<PhaseQuery>,
+    Query(PhaseQuery {
+        name,
+        finish_on_abort,
+    }): Query<PhaseQuery>,
     payload: Bytes,
 ) -> Response {
     match check_phase(&name, &payload) {
@@ -114,6 +122,9 @@ async fn post_phase(
     let Some(worker) = state.link.current() else {
         return refusal(StatusCode::SERVICE_UNAVAILABLE, UploadFailure::Lost);
     };
+    if !state.program_stop.record_program_phase(finish_on_abort) {
+        return refusal(StatusCode::CONFLICT, ABORTED_AT_PHASE_END);
+    }
     let payload = redactor.redact(&payload);
     if let Err(e) = state
         .output
@@ -126,7 +137,11 @@ async fn post_phase(
     }
     match worker
         .outgoing
-        .send(AgentToWorker::Phase { name, payload })
+        .send(AgentToWorker::Phase {
+            name,
+            payload,
+            finish_on_abort,
+        })
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -280,8 +295,11 @@ where
     answer
 }
 
-pub fn phase_route(name: &str) -> String {
-    format!("/phases?name={}", percent_encode(name, b""))
+pub fn phase_route(name: &str, finish_on_abort: bool) -> String {
+    format!(
+        "/phases?name={}&finish_on_abort={finish_on_abort}",
+        percent_encode(name, b"")
+    )
 }
 
 pub fn output_route(path: &str) -> String {
@@ -352,12 +370,38 @@ mod tests {
             Some(AgentToWorker::Phase {
                 name: "epoch-3".into(),
                 payload: b"ckpt [secret:wandb-token]".to_vec(),
+                finish_on_abort: false,
             })
         );
         let log = tokio::fs::read(dir.path().join("output.log"))
             .await
             .unwrap();
         assert!(log.ends_with(b"::gradient-phase:: epoch-3\n"));
+    }
+
+    #[tokio::test]
+    async fn the_phase_after_a_finished_phase_is_refused_once_a_stop_was_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = job_state(&dir).await;
+        let (outgoing, mut sent) = mpsc::channel(4);
+        state.link.connect(outgoing, *GUEST_PROTO_VERSIONS.end());
+
+        let (status, _) = answer(Arc::clone(&state), &phase_route("migrate", true), b"").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(matches!(
+            sent.recv().await,
+            Some(AgentToWorker::Phase {
+                finish_on_abort: true,
+                ..
+            })
+        ));
+
+        state.program_stop.request_stop_after_phase();
+        assert!(!state.program_stop.token().is_cancelled());
+        let (status, _) = answer(Arc::clone(&state), &phase_route("serve", false), b"").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(state.program_stop.token().is_cancelled());
+        assert!(sent.try_recv().is_err());
     }
 
     #[tokio::test]

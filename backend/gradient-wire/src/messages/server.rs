@@ -275,6 +275,11 @@ pub enum ServerMessage {
         request_id: u64,
         rejected: Vec<(String, String)>,
     },
+
+    #[proto(76)]
+    StopJobAtPhaseEnd {
+        job_id: String,
+    },
 }
 
 impl ServerMessage {
@@ -295,7 +300,8 @@ impl ServerMessage {
             | ServerMessage::InputProgress { job_id, .. }
             | ServerMessage::EvalShardReply { job_id, .. }
             | ServerMessage::OpenGuestChannel { job_id, .. }
-            | ServerMessage::ExecKeepVmRunning { job_id, .. } => Some(job_id),
+            | ServerMessage::ExecKeepVmRunning { job_id, .. }
+            | ServerMessage::StopJobAtPhaseEnd { job_id } => Some(job_id),
             _ => None,
         }
     }
@@ -338,6 +344,7 @@ impl ServerMessage {
             ServerMessage::CloseGuestChannel { .. } => "CloseGuestChannel",
             ServerMessage::GuestChannelResize { .. } => "GuestChannelResize",
             ServerMessage::ExecKeepVmRunning { .. } => "ExecKeepVmRunning",
+            ServerMessage::StopJobAtPhaseEnd { .. } => "StopJobAtPhaseEnd",
             ServerMessage::GuestChannelTotalOutputBytesRead { .. } => {
                 "GuestChannelTotalOutputBytesRead"
             }

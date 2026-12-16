@@ -190,6 +190,7 @@ async fn seed_evaluation_with_dependencies_clusters_and_secrets() -> Seeded {
             attempt,
             name: "run".into(),
             payload: b"phase-payload-secret".to_vec(),
+            finish_on_abort: false,
             created_at: test_date(),
         },
         cluster_member::Model {

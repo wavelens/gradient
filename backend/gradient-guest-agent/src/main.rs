@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use gradient_util::shutdown::Shutdown;
 
 use http::HttpState;
@@ -46,17 +46,32 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    Phase { name: String, file: Option<PathBuf> },
-    Upload { file: PathBuf, path: Option<String> },
+    Phase {
+        name: String,
+        file: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = PhaseAbortTiming::Stop)]
+        abort: PhaseAbortTiming,
+    },
+    Upload {
+        file: PathBuf,
+        path: Option<String>,
+    },
     Shutdown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PhaseAbortTiming {
+    Stop,
+    Finish,
 }
 
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
     match Cli::parse().command {
         None => serve().await.map(|()| ExitCode::SUCCESS),
-        Some(Command::Phase { name, file }) => {
-            post(&http::phase_route(&name), file.as_deref()).await
+        Some(Command::Phase { name, file, abort }) => {
+            let finish_on_abort = abort == PhaseAbortTiming::Finish;
+            post(&http::phase_route(&name, finish_on_abort), file.as_deref()).await
         }
         Some(Command::Upload { file, path }) => {
             let path = path.unwrap_or_else(|| file_name(&file));

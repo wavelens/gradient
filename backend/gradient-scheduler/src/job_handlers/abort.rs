@@ -235,6 +235,14 @@ impl Scheduler {
         .await
     }
 
+    pub async fn force_abort_evaluation_exec_jobs(&self, evaluation: EvaluationId) {
+        self.send_abort_transition_and_cancel_jobs(
+            evaluation,
+            Transition::ForceAbortEvaluationExecJobs { evaluation },
+        )
+        .await;
+    }
+
     async fn send_abort_transition_and_cancel_jobs(
         &self,
         evaluation: EvaluationId,
@@ -242,6 +250,9 @@ impl Scheduler {
     ) -> Vec<DerivationBuildId> {
         match self.graph.transition(abort).await {
             Ok(report) => {
+                if let Err(e) = self.stop_exec_jobs(&report.deferred_abort_exec_jobs).await {
+                    warn!(error = %e, evaluation_id = %evaluation, "asking exec jobs to stop at their phase end failed");
+                }
                 let keys: Vec<String> = report
                     .aborted_exec_jobs
                     .iter()

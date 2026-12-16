@@ -9,10 +9,13 @@ use std::time::Duration;
 
 use gradient_db::cross_instance_worker_commands::{
     clear_abort_request_if_time_matches, clear_access_recheck_if_requested_time_matches,
+    clear_stop_after_phase_request_if_time_matches,
+    list_local_dispatches_with_stop_after_phase_requested,
     list_open_abort_requests_for_local_dispatches, list_open_access_recheck_requests,
     load_drained_worker_ids,
 };
 use gradient_db::notifications::{NotifyChannel, notify_channel};
+use gradient_db::scheduling::assignment_record::exec_job_of_key;
 use gradient_pool::session_port::SessionSignal;
 use gradient_util::supervision::{Pass, PassError};
 use tokio::sync::Notify;
@@ -58,6 +61,7 @@ impl Scheduler {
     pub async fn apply_worker_commands(&self) -> anyhow::Result<()> {
         let results = [
             self.apply_abort_requests().await,
+            self.apply_stop_after_phase_requests().await,
             self.apply_access_recheck_requests().await,
             self.sync_worker_drain_state().await,
         ];
@@ -90,6 +94,25 @@ impl Scheduler {
             }
         }
         Ok(outcome?)
+    }
+
+    async fn apply_stop_after_phase_requests(&self) -> anyhow::Result<()> {
+        let db = &self.db.worker_db;
+        let mut outcome = Ok(());
+        for (dispatch, job_key, requested_at) in
+            list_local_dispatches_with_stop_after_phase_requested(db, self.db.server_instance_id)
+                .await?
+        {
+            if let Some(job) = job_key.as_deref().and_then(exec_job_of_key) {
+                outcome = outcome.and(self.stop_exec_jobs(&[job]).await);
+            }
+            outcome = outcome.and(
+                clear_stop_after_phase_request_if_time_matches(db, dispatch, requested_at)
+                    .await
+                    .map_err(Into::into),
+            );
+        }
+        outcome
     }
 
     async fn apply_access_recheck_requests(&self) -> anyhow::Result<()> {

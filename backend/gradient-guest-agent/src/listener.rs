@@ -21,7 +21,6 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener};
 
@@ -58,7 +57,6 @@ struct Agent {
     readers: OutputReaders,
     job_claimed: AtomicBool,
     progress: watch::Sender<Progress>,
-    kill: CancellationToken,
     shell: Mutex<Option<ShellContext>>,
     job_secrets: Mutex<Option<JobSecrets>>,
     next_resource_usage_window_sequence_number: Arc<AtomicU32>,
@@ -115,7 +113,6 @@ pub async fn listen(
         readers,
         job_claimed: AtomicBool::new(restarted),
         progress: watch::Sender::new(initial_progress(restarted)),
-        kill: CancellationToken::new(),
         shell: Mutex::new(None),
         job_secrets: Mutex::new(None),
         next_resource_usage_window_sequence_number: Arc::new(AtomicU32::new(0)),
@@ -201,7 +198,7 @@ fn initial_progress(restarted: bool) -> Progress {
 async fn prepare_until_stopped(job: &RunJob, agent: &Agent) -> Result<PreparedJob, String> {
     tokio::select! {
         prepared = prepare(job, &agent.tasks) => prepared,
-        () = agent.kill.cancelled() => Err("killed during setup".to_owned()),
+        () = agent.http.program_stop.stopped() => Err("killed during setup".to_owned()),
         () = tokio::time::sleep(SETUP_TIMEOUT) => Err(format!(
             "setup did not finish within {} s",
             SETUP_TIMEOUT.as_secs()
@@ -244,7 +241,8 @@ where
                     outgoing.send(refused).await?;
                 }
             }
-            WorkerToAgent::Kill => agent.kill.cancel(),
+            WorkerToAgent::Kill => agent.http.program_stop.kill(),
+            WorkerToAgent::StopAfterPhase => agent.http.program_stop.request_stop_after_phase(),
             WorkerToAgent::OpenChannel {
                 channel_id,
                 kind,
@@ -341,7 +339,12 @@ fn start_job(agent: &Arc<Agent>, job: Box<RunJob>) -> Option<AgentToWorker> {
                     }
                 };
                 let (code, ()) = tokio::join!(
-                    run(prepared, &agent.http, started, agent.kill.clone()),
+                    run(
+                        prepared,
+                        &agent.http,
+                        started,
+                        agent.http.program_stop.token()
+                    ),
                     mark_started
                 );
                 Outcome::Exited(code)

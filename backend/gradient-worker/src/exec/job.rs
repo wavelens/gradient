@@ -44,6 +44,7 @@ use super::job_channels::JobChannels;
 use super::keep_vm::{KeepVmRunning, marker_file};
 use super::sops::WorkerSecrets;
 use super::state::StoredJob;
+use super::stop_at_phase::StopAtPhaseRequest;
 use super::uploads::{
     GuestUploads, OutputUpload, guest_upload_staging_bytes_from_requested_disk_mb,
 };
@@ -76,7 +77,7 @@ pub trait ExecReport: Send {
     async fn abort_requested(&mut self) -> Result<()>;
     async fn output(&mut self, data: Vec<u8>) -> Result<()>;
     async fn output_dropped(&mut self, bytes: u64) -> Result<()>;
-    async fn phase(&mut self, name: String, payload: Vec<u8>) -> Result<()>;
+    async fn phase(&mut self, name: String, payload: Vec<u8>, finish_on_abort: bool) -> Result<()>;
     async fn note(&mut self, line: &str) -> Result<()>;
     async fn send_usage_window(&mut self, metrics: ExecMetrics);
     async fn channel_data(&mut self, channel_id: u64, data: Vec<u8>);
@@ -125,8 +126,8 @@ impl ExecReport for JobUpdater {
             .await
     }
 
-    async fn phase(&mut self, name: String, payload: Vec<u8>) -> Result<()> {
-        self.send_job_phase(name, payload).await
+    async fn phase(&mut self, name: String, payload: Vec<u8>, finish_on_abort: bool) -> Result<()> {
+        self.send_job_phase(name, payload, finish_on_abort).await
     }
 
     async fn note(&mut self, line: &str) -> Result<()> {
@@ -414,6 +415,7 @@ pub struct GuestJob {
     pub channels: JobChannels,
     pub uploads: GuestUploads,
     pub keep_vm_running: KeepVmRunning,
+    pub stop_at_phase_end: StopAtPhaseRequest,
     pub out_of_memory: OutOfMemoryDetection,
 }
 
@@ -472,6 +474,7 @@ pub async fn follow<R: ExecReport>(
         channels,
         uploads,
         keep_vm_running,
+        stop_at_phase_end,
         out_of_memory,
     } = job;
     let mut exited = None;
@@ -487,6 +490,12 @@ pub async fn follow<R: ExecReport>(
             biased;
             () = leave_running.cancelled() => return Followed::LeftRunning,
             () = keep_vm_running.changed() => continue,
+            () = stop_at_phase_end.arrived() => {
+                if let Err(e) = StopAtPhaseRequest::forward(agent).await {
+                    warn!(error = %e, "could not ask the guest agent to stop after the phase");
+                }
+                continue;
+            }
             event = channels.next_event() => {
                 channels.handle(event, agent, reporter).await;
                 continue;
@@ -692,10 +701,14 @@ async fn forward<R: ExecReport>(
         AgentToWorker::ProgramStarted => reporter.program_started().await?,
         AgentToWorker::Output { data } => reporter.output(data).await?,
         AgentToWorker::OutputDropped { bytes } => reporter.output_dropped(bytes).await?,
-        AgentToWorker::Phase { name, payload } if payload.len() > MAX_PHASE_PAYLOAD => {
+        AgentToWorker::Phase { name, payload, .. } if payload.len() > MAX_PHASE_PAYLOAD => {
             warn!(%name, bytes = payload.len(), "phase payload above the limit dropped");
         }
-        AgentToWorker::Phase { name, payload } => reporter.phase(name, payload).await?,
+        AgentToWorker::Phase {
+            name,
+            payload,
+            finish_on_abort,
+        } => reporter.phase(name, payload, finish_on_abort).await?,
         AgentToWorker::SetupFailed { message } => {
             return Ok(Some(Followed::Ended(BuildError::permanent(anyhow!(
                 message
@@ -869,6 +882,7 @@ impl ExecRun<'_> {
                 self.job.keep_vm_running,
                 Some(marker_file(guest.dir())),
             ),
+            stop_at_phase_end: StopAtPhaseRequest::new(inbox.stop_at_phase_end),
             out_of_memory: OutOfMemoryDetection::ScanKernelConsoleLog(
                 GuestKernelOutOfMemoryKillLogScanner::new(
                     &gradient_vm::guest_supervisor_directory_path(guest.id()),
@@ -1192,7 +1206,12 @@ mod tests {
             Ok(())
         }
 
-        async fn phase(&mut self, name: String, _payload: Vec<u8>) -> Result<()> {
+        async fn phase(
+            &mut self,
+            name: String,
+            _payload: Vec<u8>,
+            _finish_on_abort: bool,
+        ) -> Result<()> {
             self.0.push(Reported::Phase(name));
             Ok(())
         }
@@ -1238,6 +1257,7 @@ mod tests {
             channels: job_channels(false).1,
             uploads: GuestUploads::new(PathBuf::new(), 1024),
             keep_vm_running: KeepVmRunning::new(watch::channel(false).1, false, None),
+            stop_at_phase_end: StopAtPhaseRequest::never(),
             out_of_memory: OutOfMemoryDetection::ScanKernelConsoleLog(
                 GuestKernelOutOfMemoryKillLogScanner::new(Path::new(""), 500),
             ),
@@ -1322,6 +1342,32 @@ mod tests {
             agent_version: "test".into(),
         });
         (client, agent.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_stop_at_the_phase_end_reaches_the_guest_once_and_the_program_exit_ends_the_job() {
+        let (mut agent, mut guest) = connected().await;
+        let (switch, updates) = watch::channel(false);
+        let mut job = GuestJob {
+            stop_at_phase_end: StopAtPhaseRequest::new(updates),
+            ..unwatched_job()
+        };
+        let fake_agent = async move {
+            switch.send_replace(true);
+            let asked = guest.recv::<WorkerToAgent>().await.unwrap();
+            guest
+                .send(&AgentToWorker::Exited { code: 0 })
+                .await
+                .unwrap();
+            (asked, switch)
+        };
+
+        let mut recorder = Recorder::default();
+        let (followed, (asked, _switch)) =
+            tokio::join!(follow(&mut agent, &mut recorder, &mut job), fake_agent);
+
+        assert_eq!(asked, Some(WorkerToAgent::StopAfterPhase));
+        assert!(matches!(followed, Followed::Exited(0)), "{followed:?}");
     }
 
     async fn followed_in(
@@ -1954,10 +2000,12 @@ mod tests {
             AgentToWorker::Phase {
                 name: "big".into(),
                 payload: vec![0; MAX_PHASE_PAYLOAD + 1],
+                finish_on_abort: false,
             },
             AgentToWorker::Phase {
                 name: "small".into(),
                 payload: vec![0; MAX_PHASE_PAYLOAD],
+                finish_on_abort: false,
             },
             AgentToWorker::Exited { code: 0 },
         ])

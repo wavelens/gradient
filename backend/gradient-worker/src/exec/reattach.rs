@@ -22,6 +22,7 @@ use super::job::{GuestJob, finish, unix_now, unless_aborted};
 use super::job_channels::JobChannels;
 use super::keep_vm::KeepVmRunning;
 use super::state::StoredJob;
+use super::stop_at_phase::StopAtPhaseRequest;
 use super::uploads::{GuestUploads, guest_upload_staging_bytes_from_requested_disk_mb};
 use crate::executor::AbortSignal;
 use crate::executor::failure::BuildError;
@@ -122,6 +123,7 @@ async fn follow_again(
             guest_upload_staging_bytes_from_requested_disk_mb(stored.disk_mb),
         ),
         keep_vm_running: KeepVmRunning::resumed(inbox.keep_vm_running, guest.dir()),
+        stop_at_phase_end: StopAtPhaseRequest::new(inbox.stop_at_phase_end),
         out_of_memory: OutOfMemoryDetection::ScanKernelConsoleLog(
             GuestKernelOutOfMemoryKillLogScanner::new(
                 &gradient_vm::guest_supervisor_directory_path(guest.id()),

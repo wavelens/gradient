@@ -11,12 +11,14 @@ import type { Observable } from 'rxjs';
 import { links } from '@shared/routing';
 import { buildAttemptEndReasonLabel } from '@shared/evaluation';
 
-export function abortExecJobConfirm<T>(target: string, action: () => Observable<T>): ConfirmRequest<T> {
+export function abortExecJobConfirm<T>(target: string, action: () => Observable<T>, force = false): ConfirmRequest<T> {
   return {
-    title: 'Abort Exec Job',
+    title: force ? 'Force Abort Exec Job' : 'Abort Exec Job',
     target,
-    consequence: 'The program stops and its VM is removed.',
-    confirmLabel: 'Abort',
+    consequence: force
+      ? 'Exec jobs in a phase marked to finish on abort stop at once, in the middle of that phase.'
+      : 'A stop of the program and deletion of its VM follow. Phases marked to finish on abort run to completion first.',
+    confirmLabel: force ? 'Force Abort' : 'Abort',
     failure: 'Failed to abort the exec job.',
     severity: 'danger',
     action,
@@ -56,13 +58,17 @@ export function hasExecTerminal(status: ExecJobStatus): boolean {
   return status === 'starting' || status === 'running';
 }
 
+export function getAbortLabel(job: Pick<ExecJobSummary, 'abort_requested_at'>): string {
+  return job.abort_requested_at == null ? 'Abort' : 'Force Abort';
+}
+
 export interface ExecJobMenuActions {
   terminal: Pick<MenuItem, 'routerLink' | 'command'>;
   abort: () => void;
 }
 
 export function execJobMenu(
-  job: Pick<ExecJobSummary, 'status' | 'dispatched_job' | 'cluster_job'>,
+  job: Pick<ExecJobSummary, 'status' | 'dispatched_job' | 'cluster_job' | 'abort_requested_at'>,
   canTrigger: boolean,
   actions: ExecJobMenuActions,
 ): MenuItem[] {
@@ -71,7 +77,7 @@ export function execJobMenu(
   return [
     ...(jobLink ? [{ label: 'Show job', icon: 'work', routerLink: jobLink }] : []),
     ...(hasExecTerminal(status) ? [{ label: 'Terminal', icon: 'terminal', ...actions.terminal }] : []),
-    ...(isOpenExecJob(status) && canTrigger ? [{ label: 'Abort', icon: 'stop_circle', command: actions.abort }] : []),
+    ...(isOpenExecJob(status) && canTrigger ? [{ label: getAbortLabel(job), icon: 'stop_circle', command: actions.abort }] : []),
   ];
 }
 

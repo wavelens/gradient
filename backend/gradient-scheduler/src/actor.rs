@@ -2961,7 +2961,10 @@ impl CoreActor {
                     evaluation: evaluation_id,
                     shared_builds: aborted_shared_builds.into_iter().collect(),
                 };
-                aborted_worker_jobs.extend(core.abort_running(|_, job| aborted.contains(job)));
+                aborted_worker_jobs.extend(core.abort_running(|_, job| {
+                    aborted.contains(job)
+                        && !matches!(job, PendingJob::Exec(exec) if exec.spec.nodes <= 1)
+                }));
                 let canceled = CanceledJobs {
                     aborted_worker_jobs,
                     removed_member_dispatches: core.tracker.remove_disconnected_worker_nodes(

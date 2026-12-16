@@ -464,7 +464,7 @@ impl GradientMcp {
             self.renew_session_token_and_get_api_client()
                 .await
                 .evals()
-                .abort(&args.evaluation)
+                .abort(&args.evaluation, false)
                 .await,
         )
     }

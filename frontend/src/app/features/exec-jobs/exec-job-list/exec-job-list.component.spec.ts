@@ -155,6 +155,30 @@ describe('ExecJobListComponent', () => {
     }
   });
 
+  it('reads the exec jobs again at once when the evaluation status changes', () => {
+    vi.useFakeTimers();
+    try {
+      const forEvaluation = vi.fn(() => of([queuedJob()]));
+      TestBed.configureTestingModule({
+        imports: [ExecJobListComponent],
+        providers: [provideRouter([]), { provide: ExecJobsService, useValue: { forEvaluation } }],
+      });
+      const fixture = TestBed.createComponent(ExecJobListComponent);
+      fixture.componentRef.setInput('evaluation', 'e1');
+      fixture.componentRef.setInput('evaluationStatus', 'Building');
+      fixture.componentRef.setInput('project', 'acme');
+      fixture.componentRef.setInput('task', 'demo');
+      fixture.detectChanges();
+
+      fixture.componentRef.setInput('evaluationStatus', 'Aborted');
+      fixture.detectChanges();
+
+      expect(forEvaluation).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('stops polling a building evaluation that has no exec jobs', () => {
     vi.useFakeTimers();
     try {
@@ -294,8 +318,8 @@ describe('ExecJobListComponent', () => {
       const success = vi.spyOn(TestBed.inject(NotifyService), 'success');
       openMenu(fixture, 'kebab').find((item) => item.textContent?.includes('Abort'))!.click();
       expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ target: 'apps.x86_64-linux.train' }));
-      expect(abort).toHaveBeenCalledWith('j1');
-      expect(success).toHaveBeenCalledWith('Exec job aborted');
+      expect(abort).toHaveBeenCalledWith('j1', false);
+      expect(success).toHaveBeenCalledWith('Abort requested');
     });
 
     it('sends nothing when the abort is cancelled', () => {

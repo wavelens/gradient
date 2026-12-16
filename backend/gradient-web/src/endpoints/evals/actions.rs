@@ -30,7 +30,7 @@ use super::types::{EvaluationAction, MakeEvaluationRequest};
     operation_id = "postEvaluation",
     tag = "evals",
     summary = "Evaluation action",
-    description = "Performs an action on the evaluation. Currently the only supported action is\n`\"abort\"`, which cancels all in-progress and queued builds. Callers need the `triggerEvaluation` permission on the project, or superuser access.",
+    description = "Run actions on an evaluation. `\"abort\"` can cancel all in-progress and queued builds and exec jobs. Exec jobs in a phase that starts with `gradient-phase --abort finish` continue to run until that phase ends. With `\"force_abort\"`, those jobs stop immediately as well. Callers need the `triggerEvaluation` permission on the project, or superuser access.",
     params(("evaluation" = EvaluationId, Path)),
     request_body = MakeEvaluationRequest,
     responses((status = OK, description = "Success", body = String, content_type = "application/json"), WebError)
@@ -57,6 +57,14 @@ pub async fn post_evaluation(
             scheduler
                 .abort_evaluation(ctx.evaluation, Some(user.id))
                 .await
+        }
+        EvaluationAction::ForceAbort => {
+            scheduler
+                .abort_evaluation(ctx.evaluation, Some(user.id))
+                .await;
+            scheduler
+                .force_abort_evaluation_exec_jobs(evaluation_id)
+                .await;
         }
     }
 

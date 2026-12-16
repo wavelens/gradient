@@ -111,6 +111,7 @@ impl Scheduler {
             warn!(error = %e, %worker_id, %job_id, "recording an exec program start failed");
         }
         self.resend_keep_vm_running(worker_id, job_id).await;
+        self.resend_stop_at_phase_end(worker_id, job_id).await;
     }
 
     pub async fn handle_exec_program_exited(&self, worker_id: &str, job_id: &str, code: i32) {
@@ -132,7 +133,7 @@ impl Scheduler {
             return;
         };
         info!(%worker_id, %job_id, "the guest shut down; the exec job is aborted");
-        if let Err(e) = self.abort_exec_job(exec_job).await {
+        if let Err(e) = self.abort_exec_job(exec_job, true).await {
             warn!(error = %e, %worker_id, %job_id, "aborting an exec job on a guest shutdown failed");
         }
     }
@@ -143,6 +144,7 @@ impl Scheduler {
         job_id: &str,
         name: String,
         payload: Vec<u8>,
+        finish_on_abort: bool,
     ) {
         let Some(attempt) = self.active_exec_attempt(worker_id, job_id).await else {
             return;
@@ -153,6 +155,7 @@ impl Scheduler {
                 attempt,
                 name,
                 payload,
+                finish_on_abort,
             })
             .await
         {
@@ -177,17 +180,22 @@ impl Scheduler {
         }
     }
 
-    pub async fn abort_exec_job(&self, job: ExecJobId) -> Result<bool> {
+    pub async fn abort_exec_job(&self, job: ExecJobId, force: bool) -> Result<bool> {
         let Some(row): Option<MExecJob> = EExecJob::find_by_id(job).one(&self.db.worker_db).await?
         else {
             return Ok(false);
         };
         let report = self
             .graph
-            .transition(Transition::AbortExecJob { exec_job: job })
+            .transition(Transition::AbortExecJob {
+                exec_job: job,
+                force,
+            })
+            .await?;
+        self.stop_exec_jobs(&report.deferred_abort_exec_jobs)
             .await?;
         if report.aborted_exec_jobs.is_empty() {
-            return Ok(false);
+            return Ok(!report.deferred_abort_exec_jobs.is_empty());
         }
 
         let keys = report

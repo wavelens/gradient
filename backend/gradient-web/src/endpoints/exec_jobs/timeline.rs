@@ -116,6 +116,7 @@ mod tests {
         ExecJobPhaseRow {
             attempt: ExecJobAttemptId::now_v7(),
             name: name.into(),
+            finish_on_abort: false,
             created_at,
         }
     }

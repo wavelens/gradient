@@ -270,8 +270,9 @@ pub(crate) async fn apply(ctx: &DbContext, transition: Transition) -> Result<Tra
             attempt,
             name,
             payload,
+            finish_on_abort,
         } => {
-            exec::phase(ctx, attempt, name, payload).await?;
+            exec::phase(ctx, attempt, name, payload, finish_on_abort).await?;
             Ok(TransitionReport::default())
         }
         Transition::ExecAttemptEnded {
@@ -286,8 +287,16 @@ pub(crate) async fn apply(ctx: &DbContext, transition: Transition) -> Result<Tra
             exec_run_refusal: exec::run_again(ctx, exec_job).await?,
             ..Default::default()
         }),
-        Transition::AbortExecJob { exec_job } => Ok(TransitionReport {
-            aborted_exec_jobs: exec::abort(ctx, exec_job).await?,
+        Transition::AbortExecJob { exec_job, force } => {
+            let aborts = exec::abort(ctx, exec_job, force).await?;
+            Ok(TransitionReport {
+                aborted_exec_jobs: aborts.aborted,
+                deferred_abort_exec_jobs: aborts.deferred,
+                ..Default::default()
+            })
+        }
+        Transition::ForceAbortEvaluationExecJobs { evaluation } => Ok(TransitionReport {
+            aborted_exec_jobs: exec::abort_evaluation(ctx, evaluation, true).await?.aborted,
             ..Default::default()
         }),
         Transition::FailExecJob { exec_job, message } => {
@@ -458,9 +467,11 @@ async fn abort_evaluation_shared_builds(
         Vec::new()
     };
     gradient_db::status::release_evaluation_need(ctx, eval.id).await?;
+    let exec_aborts = exec::abort_evaluation(ctx, eval.id, false).await?;
     Ok(TransitionReport {
         aborted_shared_builds,
-        aborted_exec_jobs: exec::abort_evaluation(ctx, eval.id).await?,
+        aborted_exec_jobs: exec_aborts.aborted,
+        deferred_abort_exec_jobs: exec_aborts.deferred,
         aborted_continuations: gradient_db::exec_jobs::continuations::fail_open_of_evaluation(
             &ctx.worker_db,
             eval.id,
