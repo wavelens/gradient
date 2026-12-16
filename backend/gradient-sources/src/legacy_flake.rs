@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! This module can write `flake.nix` and `flake.lock` for repositories without a `flake.nix`. The `default.nix` file is `legacyPackages.<system>`. The `shell.nix` file is `devShells.<system>.default`. All files pass through `builtins.scopedImport`. Lookups of `<name>` resolve to the project's Nix channels (the locked tarball inputs of the flake). `builtins.currentSystem` is present for each system even in pure evaluation.
+//! This module can write `flake.nix` and `flake.lock` to repositories that don't have `flake.nix`. The `default.nix` file is `legacyPackages.<system>`. The `release.nix` file is `hydraJobs.<system>`. The `shell.nix` file is `devShells.<system>.default`. All files go through `builtins.scopedImport`. Lookups for `<name>` resolve to the project's Nix channels (locked tarball inputs of the flake). `builtins.currentSystem` is present on each system, even in pure evaluation. Files that evaluate to a function get `system` and `supportedSystems = [ system ]` when they declare those arguments.
 
 use std::collections::BTreeMap;
 
@@ -12,14 +12,22 @@ use gradient_util::nix_literal::nix_string;
 use gradient_wire::types::NixChannelInputPinned;
 use serde_json::{Value, json};
 
-pub fn applies(enabled: bool, has_flake_nix: bool, has_default: bool, has_shell: bool) -> bool {
-    enabled && !has_flake_nix && (has_default || has_shell)
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExistingNixFiles {
+    pub has_flake_nix: bool,
+    pub has_default_nix: bool,
+    pub has_shell_nix: bool,
+    pub has_release_nix: bool,
+}
+
+pub fn applies(existing: &ExistingNixFiles) -> bool {
+    !existing.has_flake_nix
+        && (existing.has_default_nix || existing.has_shell_nix || existing.has_release_nix)
 }
 
 pub fn generate_flake_nix(
     channels: &[NixChannelInputPinned],
-    has_default: bool,
-    has_shell: bool,
+    existing: &ExistingNixFiles,
 ) -> String {
     let mut inputs = String::new();
     let mut lookup_path = String::new();
@@ -34,12 +42,17 @@ pub fn generate_flake_nix(
         ));
     }
     let mut outputs = String::new();
-    if has_default {
+    if existing.has_default_nix {
         outputs.push_str(
             "      legacyPackages = perSystem (system: normalise (load system ./default.nix));\n",
         );
     }
-    if has_shell {
+    if existing.has_release_nix {
+        outputs.push_str(
+            "      hydraJobs = perSystem (system: normalise (load system ./release.nix));\n",
+        );
+    }
+    if existing.has_shell_nix {
         outputs.push_str(
             "      devShells = perSystem (system: { default = load system ./shell.nix; });\n",
         );
@@ -61,7 +74,9 @@ pub fn generate_flake_nix(
         }}; in scope;
       load = system: file:
         let value = builtins.scopedImport (scopeFor system) file;
-        in if builtins.isFunction value then value {{ }} else value;
+        in if builtins.isFunction value
+          then value (builtins.intersectAttrs (builtins.functionArgs value) {{ inherit system; supportedSystems = [ system ]; }})
+          else value;
       normalise = value:
         if builtins.isList value then
           builtins.listToAttrs (builtins.genList (index: {{ name = toString index; value = builtins.elemAt value index; }}) (builtins.length value))

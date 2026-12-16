@@ -84,7 +84,7 @@ pub enum EvaluationFailure<'a> {
     #[error("{0}")]
     GraphInsert(&'a str),
     #[error(
-        "The generated flake.nix has no attributes that match the wildcard. Packages from default.nix sit under legacyPackages.<system>, for example legacyPackages.x86_64-linux.*. The shell from shell.nix is devShells.<system>.default."
+        "The generated flake.nix has no attributes that match the wildcard. Packages from default.nix sit under legacyPackages.<system>, for example legacyPackages.x86_64-linux.*. Jobs from release.nix sit under hydraJobs.<system>, for example hydraJobs.x86_64-linux.**. The shell from shell.nix is devShells.<system>.default."
     )]
     WildcardMatchedNoAttribute,
 }

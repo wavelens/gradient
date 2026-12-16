@@ -107,7 +107,7 @@ pub(crate) async fn submit_build_request(
     if params.run.is_some() && !attr_spec::has_flake_nix(&workdir) {
         out.err(
             ExitKind::Usage,
-            "This repository has no flake.nix, so it has no apps to run. Run gradient build to build legacyPackages.<system>.<name> from default.nix.",
+            "This repository has no flake.nix, so it has no apps to run. Run gradient build to build legacyPackages.<system>.<name> from default.nix or hydraJobs.<system>.<name> from release.nix.",
         );
     }
 

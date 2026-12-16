@@ -30,9 +30,10 @@ use super::capped_regular_file_below_trusted_root_reader::{
 };
 use super::dependencies::{InputSource, NoProgress};
 use super::progress_report::ChangeReporter;
-use super::source::{AddedFile, ExistingNixFiles};
+use super::source::AddedFile;
 use crate::error::WorkerError;
 use crate::proto::credentials::JobCredentials;
+use gradient_sources::legacy_flake::ExistingNixFiles;
 
 pub struct FetchOutcome {
     pub source_path: String,
@@ -320,8 +321,9 @@ async fn find_existing_flake_files_in_local_store_path(
     };
     Ok(ExistingNixFiles {
         has_flake_nix: exists("flake.nix").await?,
-        has_default: exists("default.nix").await?,
-        has_shell: exists("shell.nix").await?,
+        has_default_nix: exists("default.nix").await?,
+        has_shell_nix: exists("shell.nix").await?,
+        has_release_nix: exists("release.nix").await?,
     })
 }
 
@@ -331,7 +333,7 @@ fn require_flake_nix_for_nix_channels(job: &FlakeJob, existing: &ExistingNixFile
     }
     let flake_nix = Path::new(job.flake_dir.as_deref().unwrap_or("")).join("flake.nix");
     anyhow::bail!(
-        "{flake_nix} does not exist. To evaluate default.nix or shell.nix without a flake.nix, turn on the project setting \"Nix channels\".",
+        "{flake_nix} does not exist. To evaluate default.nix, shell.nix or release.nix without a flake.nix, turn on the project setting \"Nix channels\".",
         flake_nix = flake_nix.display()
     )
 }
@@ -345,12 +347,7 @@ async fn lock_channels_and_generate_flake(
     let Some(channels) = &job.nix_channels else {
         return Ok(None);
     };
-    if !gradient_sources::legacy_flake::applies(
-        true,
-        existing.has_flake_nix,
-        existing.has_default,
-        existing.has_shell,
-    ) {
+    if !gradient_sources::legacy_flake::applies(&existing) {
         return Ok(None);
     }
     if job.input_update.is_some() {
@@ -360,11 +357,7 @@ async fn lock_channels_and_generate_flake(
     }
     let pinned = lock_channels(channels, &InputSource::new(updater)).await?;
     let dir = Path::new(job.flake_dir.as_deref().unwrap_or(""));
-    let flake_nix = gradient_sources::legacy_flake::generate_flake_nix(
-        &pinned,
-        existing.has_default,
-        existing.has_shell,
-    );
+    let flake_nix = gradient_sources::legacy_flake::generate_flake_nix(&pinned, &existing);
     let added = vec![
         AddedFile {
             path: dir.join("flake.nix"),
@@ -2053,8 +2046,14 @@ mod tests {
         let generated = [
             AddedFile {
                 path: "sub/flake.nix".into(),
-                contents: gradient_sources::legacy_flake::generate_flake_nix(&pinned, true, false)
-                    .into_bytes(),
+                contents: gradient_sources::legacy_flake::generate_flake_nix(
+                    &pinned,
+                    &ExistingNixFiles {
+                        has_default_nix: true,
+                        ..ExistingNixFiles::default()
+                    },
+                )
+                .into_bytes(),
             },
             AddedFile {
                 path: "sub/flake.lock".into(),

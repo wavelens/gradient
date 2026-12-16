@@ -143,7 +143,7 @@ describe('ConnectRepositoryComponent', () => {
     const kindOption = (el: HTMLElement, label: string) =>
       Array.from(el.querySelectorAll<HTMLButtonElement>('[data-testid="connect-task-kind"] [role="radio"]')).find((b) => b.textContent?.trim() === label);
 
-    it('preselects Build only and offers the legacyPackages wildcard hint with Nix channels on', async () => {
+    it('preselects Build only and offers the legacyPackages and hydraJobs wildcard hint with Nix channels on', async () => {
       const { fixture, el } = renderWithNixChannels(true);
       await fixture.whenStable();
       fixture.detectChanges();
@@ -151,7 +151,9 @@ describe('ConnectRepositoryComponent', () => {
       const selected = el.querySelector('[data-testid="connect-task-kind"] [aria-checked="true"]');
       expect(selected?.textContent?.trim()).toBe('Build only');
       expect(el.querySelector('#connect-channel-branch')).toBeNull();
-      expect(el.querySelector('[data-testid="legacy-packages-wildcard-hint"]')?.textContent).toContain('legacyPackages.x86_64-linux.*');
+      const hint = el.querySelector('[data-testid="legacy-packages-wildcard-hint"]')?.textContent;
+      expect(hint).toContain('legacyPackages.x86_64-linux.*');
+      expect(hint).toContain('hydraJobs.x86_64-linux.**');
     });
 
     it('asks for the channel branch of a channel task and sends kind and branch', async () => {

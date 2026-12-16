@@ -85,7 +85,7 @@ pub fn run(args: EvalArgs) -> std::io::Result<()> {
     if Path::new(&flake_ref).is_dir() && !attr_spec::has_flake_nix(Path::new(&flake_ref)) {
         Output::new(false).err(
             ExitKind::Usage,
-            "No flake.nix in this directory. Use `gradient eval` for flakes only. Run `gradient build` to evaluate `default.nix` on the server with the project's Nix channels.",
+            "No flake.nix in this directory. Use `gradient eval` for flakes only. Run `gradient build` to evaluate `default.nix` or `release.nix` on the server with the project's Nix channels.",
         );
     }
     let flake_ref = resolve_flake_ref(&flake_ref);

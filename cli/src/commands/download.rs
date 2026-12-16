@@ -67,9 +67,10 @@ pub async fn handle_download(
         let attrs = match flake_root {
             Some(dir) if !attr_spec::has_flake_nix(&dir) => {
                 let system = attr_spec::default_nix_system();
+                let category = attr_spec::flake_output_category(&dir);
                 attrs
                     .iter()
-                    .map(|attr| attr_spec::qualify_attr(attr, &system, "legacyPackages"))
+                    .map(|attr| attr_spec::qualify_attr(attr, &system, category))
                     .collect()
             }
             _ => attrs,
