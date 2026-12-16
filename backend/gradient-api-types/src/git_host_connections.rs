@@ -274,7 +274,7 @@ pub struct CreateGitHostConnectionRequest {
     pub git_host_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
-    /// Additional hostnames that repository URLs of tasks can use on this connection, besides the host of the base URL. Set this field if the git service can serve repositories from a host other than the API host, for example SSH on ssh.example.com or ssh.github.com. Gradient ignores the port in repository URLs.
+    /// Additional hostnames that repository URLs of tasks can use on this connection, besides the host of the base URL. Set this field if the git service can serve repositories from a host other than the API host, for example SSH on ssh.example.com. GitHub connections accept ssh.github.com without this setting. Gradient ignores the port in repository URLs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_repository_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

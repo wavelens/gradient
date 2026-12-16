@@ -12,6 +12,7 @@ describe('git host helpers', () => {
     ['git@Gitea.example.com:acme/app.git', 'gitea.example.com'],
     ['https://gitlab.com/acme/app?dir=nix', 'gitlab.com'],
     ['git+https://codeberg.org/acme/app', 'codeberg.org'],
+    ['git+ssh://git@ssh.github.com:443/acme/app.git', 'github.com'],
     ['not a url', null],
   ])('reads the host of %s', (url, host) => {
     expect(repositoryHost(url)).toBe(host);

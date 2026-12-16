@@ -26,7 +26,7 @@ pub(crate) enum GitHostConnectionRefusal {
     #[error("GitHub cannot find the installation of this app: {reason}")]
     InvalidInstallationId { reason: String },
     #[error(
-        "Installations manage connections to GitHub Apps. A request can change only auto_add_project, auto_add_task_defaults and allowed_repository_hosts for this connection."
+        "Installations manage connections to GitHub Apps. A request can change only auto_add_project and auto_add_task_defaults for this connection."
     )]
     GitHubConnectionNotEditable,
     #[error(

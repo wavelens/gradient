@@ -386,25 +386,6 @@ describe('GitHostConnectionListComponent', () => {
       expect(notify.success).toHaveBeenCalledTimes(2);
     });
 
-    it('saves allowed repository hosts of a GitHub App connection and restores the field on invalid text or a refused save', () => {
-      const patch = vi.fn(() => of({ ...full, allowed_repository_hosts: ['ssh.github.com'] }));
-      const { component, notify } = render(writable, [installation], { patch }, {}, projectSummaries);
-      const input = document.createElement('input');
-      input.value = 'ssh://ssh.github.com';
-      component.setAllowedRepositoryHosts(installation, input);
-      expect(patch).not.toHaveBeenCalled();
-      expect(input.value).toBe('');
-      input.value = 'ssh.github.com';
-      component.setAllowedRepositoryHosts(installation, input);
-      expect(patch).toHaveBeenCalledWith(project, 'c3', { allowed_repository_hosts: ['ssh.github.com'] });
-      expect(component.connections()[0].allowed_repository_hosts).toEqual(['ssh.github.com']);
-      patch.mockReturnValueOnce(throwError(() => new Error('refused')));
-      input.value = 'ssh.github.com, git.example.com';
-      component.setAllowedRepositoryHosts(component.connections()[0], input);
-      expect(input.value).toBe('ssh.github.com');
-      expect(notify.failure).toHaveBeenCalledTimes(2);
-    });
-
     describe('settings of added tasks', () => {
       const defaults: AutoAddedTaskDefaults = {
         wildcard: ['packages.*.*', 'checks.*.*'],
