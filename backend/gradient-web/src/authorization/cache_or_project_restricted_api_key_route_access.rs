@@ -6,7 +6,6 @@
 
 use crate::access::AccessRefusal;
 use axum::extract::MatchedPath;
-use axum::http::Method;
 use axum::http::request::Parts;
 
 use super::api_key::ApiKeyContext;
@@ -22,28 +21,9 @@ const ALL_PROJECTS_ROUTE_PREFIXES: &[&str] = &[
     "/metrics/events",
 ];
 
-/// API keys that belong to a project or a cache have no user. These keys can call only the routes below. List entries record each route as an HTTP method and a route path without the `/api/v1` prefix.
-const ALLOWED_ROUTES: &[(Method, &str)] = &[
-    (Method::GET, "/projects/{project}"),
-    (Method::GET, "/tasks/{project}/{task}"),
-    (Method::GET, "/tasks/{project}/{task}/evaluations"),
-    (Method::POST, "/tasks/{project}/{task}/evaluate"),
-    (Method::GET, "/evals/{evaluation}"),
-    (Method::POST, "/evals/{evaluation}"),
-    (Method::GET, "/evals/{evaluation}/builds"),
-    (Method::GET, "/evals/{evaluation}/messages"),
-    (Method::GET, "/builds/{build}"),
-    (Method::POST, "/builds/{build}/abort"),
-    (Method::GET, "/builds/{build}/log"),
-    (Method::GET, "/builds/{build}/log/chunks"),
-    (Method::GET, "/builds/{build}/log/chunk/{index}"),
-    (Method::GET, "/builds/{build}/log/lines"),
-    (Method::GET, "/builds/{build}/log/search"),
-    (Method::GET, "/caches/{cache}"),
-    (Method::POST, "/caches/{cache}/nars"),
-    (Method::PUT, "/caches/{cache}/nars/{hash}/chunk"),
-    (Method::POST, "/caches/{cache}/nars/{hash}/finalize"),
-];
+/// Routes that carry this marker accept API keys for a project or a cache. These keys have no user. All other routes reject them.
+#[derive(Clone, Copy)]
+pub struct AllowProjectOrCacheKey;
 
 fn api_route(matched_path: &str) -> &str {
     matched_path.strip_prefix("/api/v1").unwrap_or(matched_path)
@@ -78,21 +58,6 @@ pub(crate) fn reject_api_key_for_route_reading_all_projects(
     }
 }
 
-pub(crate) fn refuse_project_or_cache_key_on_disallowed_route(
-    method: &Method,
-    matched_path: &str,
-) -> Result<(), AccessRefusal> {
-    let route = api_route(matched_path);
-    if ALLOWED_ROUTES
-        .iter()
-        .any(|(allowed_method, allowed_route)| allowed_method == method && *allowed_route == route)
-    {
-        Ok(())
-    } else {
-        Err(AccessRefusal::KeyHasNoUser)
-    }
-}
-
 pub(crate) fn refuse_request_outside_api_key_scope(
     parts: &Parts,
     api_key: Option<&ApiKeyContext>,
@@ -104,11 +69,10 @@ pub(crate) fn refuse_request_outside_api_key_scope(
         .extensions
         .get::<MatchedPath>()
         .map(MatchedPath::as_str);
-    if key.project_or_cache_key_id.is_some() {
-        refuse_project_or_cache_key_on_disallowed_route(
-            &parts.method,
-            matched_path.ok_or(AccessRefusal::KeyHasNoUser)?,
-        )?;
+    if key.project_or_cache_key_id.is_some()
+        && parts.extensions.get::<AllowProjectOrCacheKey>().is_none()
+    {
+        return Err(AccessRefusal::KeyHasNoUser);
     }
     if key.only_cache_permissions() {
         api_key_cache_scope_allows_route(
@@ -179,34 +143,6 @@ mod tests {
                     Err(AccessRefusal::KeyLimitedToProjectsOnAllProjectsEndpoint)
                 ),
                 "{path}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_key_without_user_reaches_only_allowed_routes() {
-        for (method, path) in [
-            (Method::GET, "/api/v1/projects/{project}"),
-            (Method::POST, "/api/v1/tasks/{project}/{task}/evaluate"),
-            (Method::PUT, "/api/v1/caches/{cache}/nars/{hash}/chunk"),
-        ] {
-            assert!(
-                refuse_project_or_cache_key_on_disallowed_route(&method, path).is_ok(),
-                "{method} {path}"
-            );
-        }
-        for (method, path) in [
-            (Method::DELETE, "/api/v1/projects/{project}"),
-            (Method::GET, "/api/v1/user"),
-            (Method::GET, "/api/v1/projects"),
-            (Method::PATCH, "/api/v1/caches/{cache}"),
-        ] {
-            assert!(
-                matches!(
-                    refuse_project_or_cache_key_on_disallowed_route(&method, path),
-                    Err(AccessRefusal::KeyHasNoUser)
-                ),
-                "{method} {path}"
             );
         }
     }

@@ -274,6 +274,34 @@ async fn a_project_key_gets_403_on_user_routes() {
 }
 
 #[tokio::test]
+async fn a_project_key_gets_403_on_every_method_its_routes_leave_out() {
+    let instance = instance_with_project_key().await;
+    let build = gradient_types::DerivationBuildId::now_v7();
+    let refused = [
+        instance.server.delete("/api/v1/projects/test-project"),
+        instance.server.patch("/api/v1/caches/test-cache"),
+        instance.server.post(&format!("/api/v1/builds/{build}/log")),
+    ];
+    for request in refused {
+        let response = request
+            .add_header("authorization", instance.secret.clone())
+            .json(&json!({}))
+            .await;
+        response.assert_status(StatusCode::FORBIDDEN);
+        assert!(
+            response.text().contains("not a user"),
+            "{}",
+            response.text()
+        );
+    }
+
+    get(&instance, &format!("/builds/{build}/log"), &instance.secret)
+        .await
+        .assert_status_not_found();
+    instance.db.finish().await;
+}
+
+#[tokio::test]
 async fn a_project_key_reaches_only_its_project_and_linked_caches() {
     let instance = instance_with_project_key().await;
 

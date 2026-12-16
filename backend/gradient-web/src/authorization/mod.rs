@@ -22,6 +22,7 @@ pub use self::api_key::{
     MaybeApiKey, Principal, RateLimitBucketOwner,
 };
 pub(crate) use self::basic_auth::try_authenticate_basic;
+pub use self::cache_or_project_restricted_api_key_route_access::AllowProjectOrCacheKey;
 pub use self::external_login::{PasswordLogin, sign_in_external};
 pub use self::identity_connect::{ConnectRefusal, can_disconnect, connect_identity};
 pub(crate) use self::job_scope::reject_job_token_without_project_credentials_or_privileged_actions;

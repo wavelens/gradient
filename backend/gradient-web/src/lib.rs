@@ -394,6 +394,26 @@ pub fn create_router_with_scheduler(
             authorization::authorize_optional,
         ));
 
+    let (optional_sign_in_read_routes, _) =
+        routes::optional_sign_in_read_routes().split_for_parts();
+    let optional_sign_in_read_routes = optional_sign_in_read_routes
+        .route_layer(GovernorLayer::new(Arc::clone(&caller_limit)))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            authorization::authorize_optional,
+        ))
+        .route_layer(axum::Extension(authorization::AllowProjectOrCacheKey));
+
+    let (required_signin_action_api_routes, _) =
+        routes::required_signin_action_api_routes().split_for_parts();
+    let required_signin_action_api_routes = required_signin_action_api_routes
+        .route_layer(GovernorLayer::new(Arc::clone(&caller_limit)))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            authorization::authorize,
+        ))
+        .route_layer(axum::Extension(authorization::AllowProjectOrCacheKey));
+
     let (token_query_api, _) =
         routes::router_of_routes_accepting_token_query_credential().split_for_parts();
     let token_query_api = token_query_api
@@ -433,6 +453,8 @@ pub fn create_router_with_scheduler(
         .merge(account_api)
         .merge(browser_session_account_api)
         .merge(optional_api)
+        .merge(optional_sign_in_read_routes)
+        .merge(required_signin_action_api_routes)
         .merge(token_query_api)
         .merge(auth_sensitive)
         .merge(cli_device_poll_routes)
@@ -456,7 +478,8 @@ pub fn create_router_with_scheduler(
         .route_layer(GovernorLayer::new(rate_limit(
             Duration::from_millis(2),
             10_000,
-        )?));
+        )?))
+        .route_layer(axum::Extension(authorization::AllowProjectOrCacheKey));
 
     let api = api
         .route_layer(GovernorLayer::new(rate_limit(
