@@ -54,6 +54,7 @@ mod m20270221_000000_add_cpu_ram_phases_to_derivation_metric;
 mod m20270222_000000_add_transient_failed_updated_at_index_to_derivation_build;
 mod m20270223_000000_add_not_probed_derivation_index_to_derivation_build;
 mod m20270224_000000_add_git_host_connection_allowed_repository_hosts;
+mod m20270225_000000_add_sign_outputs_to_task;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -179,6 +180,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270222_000000_add_transient_failed_updated_at_index_to_derivation_build::Migration),
             Box::new(m20270223_000000_add_not_probed_derivation_index_to_derivation_build::Migration),
             Box::new(m20270224_000000_add_git_host_connection_allowed_repository_hosts::Migration),
+            Box::new(m20270225_000000_add_sign_outputs_to_task::Migration),
         ]
     }
 }

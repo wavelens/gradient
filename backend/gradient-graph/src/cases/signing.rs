@@ -4229,3 +4229,83 @@ async fn batch_commit_of_mixed_producers_and_a_path_held_by_other_content_signs_
     batched.zero_drift("batch commit").await;
     batched.finish().await;
 }
+
+async fn set_task_sign_outputs(case: &Case, evaluation: EvaluationId, sign_outputs: bool) {
+    case.db
+        .execute(&format!(
+            "UPDATE task SET sign_outputs = {sign_outputs} \
+             WHERE id = (SELECT task FROM evaluation WHERE id = '{evaluation}')"
+        ))
+        .await;
+}
+
+#[tokio::test]
+async fn k21_worker_commit_for_task_with_sign_outputs_off_writes_null_row_in_signing_cache() {
+    let (e1, c1) = (EvaluationId::now_v7(), CacheId::now_v7());
+    let case = Case::start(chain(e1).into_cache(c1).keyed(Case::key())).await;
+    set_task_sign_outputs(&case, e1, false).await;
+
+    case.commit_nar(commit_of_b(
+        case.make_worker_producer_for_evaluation_project(e1).await,
+    ))
+    .await;
+
+    null_row(
+        &case,
+        B_OUT,
+        c1,
+        "after 1: C1 null for a task with sign_outputs off",
+    )
+    .await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn k22_batch_claims_cached_outputs_only_after_task_turns_sign_outputs_on() {
+    let (e1, c1) = (EvaluationId::now_v7(), CacheId::now_v7());
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .into_cache(c1)
+            .keyed(Case::key())
+            .derivation(B)
+            .walked()
+            .probed()
+            .drv_cached()
+            .output(B_OUT)
+            .build_status(BuildStatus::Completed)
+            .cached_output(B),
+    )
+    .await;
+    set_task_sign_outputs(&case, e1, false).await;
+
+    walk_above_b(&case, e1, A, A_OUT, "pkg.a").await;
+    gradient_db::store_path_content_variant_trust::insert_unsigned_signature_placeholders_for_trusted_store_path_content_variants(
+        &case.db.connection(),
+        case.db.project_of(e1).await,
+        c1,
+    )
+    .await
+    .expect("the backfill runs");
+
+    no_row(
+        &case,
+        B_OUT,
+        c1,
+        "after 1: no row in C1 from the walk or the backfill while sign_outputs is off",
+    )
+    .await;
+
+    set_task_sign_outputs(&case, e1, true).await;
+    walk_above_b(&case, e1, A2, A2_OUT, "pkg.a2").await;
+
+    signed(
+        &case,
+        B_OUT,
+        c1,
+        "after 2: C1 non-null once sign_outputs is on",
+    )
+    .await;
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}

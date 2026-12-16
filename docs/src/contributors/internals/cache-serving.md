@@ -34,7 +34,7 @@ sequenceDiagram
     - To get the public key as `<host>-<name>:<base64>`, call `format_cache_public_key`.
 - **Signer:** Only the server can sign; the worker cannot. Most signatures come from the graph writer's transaction, which covers worker and REST uploads alike.
 - **Signatures:** Caches of projects that require a path receive a `cached_path_signature` row for that path.
-    - Projects need a path once any of their jobs run on the path's derivation. Commits to a cache with subscription `sign_outputs` off write that row without a signature.
+    - Projects need a path once any of their jobs run on the path's derivation. Commits to a cache with subscription `sign_outputs` off write the row without a signature. Jobs for a task with `task.sign_outputs` off don't sign either. That path can only get a signature from a job for another task with the switch on.
     - Each NAR commit can sign into the caches of the upload (`sign_into_caches` in `gradient-graph/src/nar.rs`).
     - Projects with a job on a committed path then receive its signature in their caches (`gradient-graph/src/claims.rs`).
     - Claims also cover the store paths that a claimed path can reference. All caches track the count of deleted `cached_path_signature` rows in `binary_cache_deleted_path_signature_count`.

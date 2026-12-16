@@ -140,6 +140,7 @@ impl<'a> StateApplicator<'a> {
                 proj.concurrency = Set(state_task.concurrency);
                 proj.wait_for_workers = Set(state_task.wait_for_workers);
                 proj.retry_failed_builds = Set(state_task.retry_failed_builds);
+                proj.sign_outputs = Set(state_task.sign_outputs);
                 proj.multi_node_evaluation = Set(state_task.multi_node_evaluation);
                 proj.exec_enabled = Set(state_task.exec_enabled);
                 proj.only_evaluate = Set(state_task.only_evaluate);
@@ -174,6 +175,7 @@ impl<'a> StateApplicator<'a> {
                     concurrency: state_task.concurrency,
                     wait_for_workers: state_task.wait_for_workers,
                     retry_failed_builds: state_task.retry_failed_builds,
+                    sign_outputs: state_task.sign_outputs,
                     multi_node_evaluation: state_task.multi_node_evaluation,
                     exec_enabled: state_task.exec_enabled,
                     only_evaluate: state_task.only_evaluate,

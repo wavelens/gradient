@@ -134,6 +134,7 @@ pub fn build_task_response_from_task_row_latest_evaluation_recent_evaluation_bar
         concurrency: task.concurrency,
         wait_for_workers: task.wait_for_workers,
         retry_failed_builds: task.retry_failed_builds,
+        sign_outputs: task.sign_outputs,
         multi_node_evaluation: task.multi_node_evaluation,
         exec_enabled: task.exec_enabled,
         only_evaluate: task.only_evaluate,

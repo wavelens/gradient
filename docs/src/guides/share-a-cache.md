@@ -67,6 +67,8 @@ A subscribed project both pushes build outputs to the cache and pulls packages f
 
     All subscription rows show a switch **Sign pushed paths with the cache key**. Paths from a project to a cache receive a signature from the server while the switch is on. Existing signatures stay in place with the switch off. The cache can serve those paths as before. New paths from this project stay unsigned unless another subscription can sign them, from the same cache and with the switch on. In the CLI, choose the mode with `gradient project cache add <CACHE> --mode ReadOnly`.
 
+    Each task also has the switch **Sign build outputs with the cache key** in its settings. Turn the switch off for tasks that build untrusted code, such as pull requests from forks. Their outputs then stay unsigned, unless a signing task built the same path. Signatures made before turning the switch off stay unchanged.
+
 === "Declarative"
 
     ```nix

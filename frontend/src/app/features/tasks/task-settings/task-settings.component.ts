@@ -6,7 +6,7 @@
 
 import { Component, ElementRef, Injector, OnInit, afterNextRender, computed, inject, signal, viewChild, ChangeDetectionStrategy } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { ActivatedRoute, Router } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { Observable } from 'rxjs';
 import { TasksService } from '@core/services/tasks.service';
@@ -52,6 +52,7 @@ interface TaskForm {
   concurrency: ConcurrencyPolicy;
   wait_for_workers: boolean;
   retry_failed_builds: boolean;
+  sign_outputs: boolean;
   multi_node_evaluation: boolean;
   exec_enabled: boolean;
   only_evaluate: boolean;
@@ -88,6 +89,7 @@ interface TaskForm {
     SubmitDirective,
     NameFieldsComponent,
     RenameUrlNameComponent,
+    RouterLink,
   ],
   templateUrl: './task-settings.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -95,6 +97,7 @@ interface TaskForm {
 })
 export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
   protected readonly maxDisplayNameCharacterCount = maxDisplayNameCharacterCount;
+  protected readonly links = links;
   private route = inject(ActivatedRoute);
   private router = inject(Router);
   private tasksService = inject(TasksService);
@@ -153,6 +156,7 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
     concurrency: 'auto',
     wait_for_workers: false,
     retry_failed_builds: true,
+    sign_outputs: true,
     multi_node_evaluation: false,
     exec_enabled: false,
     only_evaluate: false,
@@ -247,6 +251,7 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
           concurrency: task.concurrency,
           wait_for_workers: task.wait_for_workers,
           retry_failed_builds: task.retry_failed_builds,
+          sign_outputs: task.sign_outputs,
           multi_node_evaluation: task.multi_node_evaluation,
           exec_enabled: task.exec_enabled,
           only_evaluate: task.only_evaluate,

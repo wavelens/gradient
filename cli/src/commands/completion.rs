@@ -281,7 +281,7 @@ mod tests {
                         "created_at": "2026-05-21T08:53:21", "created_by": "00000000-0000-0000-0000-000000000009",
                         "force_evaluation": false, "keep_evaluations": 0, "managed": true,
                         "project": "00000000-0000-0000-0000-000000000010", "repository": "https://example.com/repo.git",
-                        "retry_failed_builds": false, "multi_node_evaluation": false, "exec_enabled": false, "only_evaluate": false, "restrict_evaluation_fetches": false, "extra_allowed_uri_prefixes": [], "branches": [],
+                        "retry_failed_builds": false, "sign_outputs": true, "multi_node_evaluation": false, "exec_enabled": false, "only_evaluate": false, "restrict_evaluation_fetches": false, "extra_allowed_uri_prefixes": [], "branches": [],
                         "wait_for_workers": false, "wildcard": "*", "recent_evaluations": []
                     }],
                     "total": 1, "page": 1, "per_page": 50

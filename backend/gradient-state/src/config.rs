@@ -106,6 +106,8 @@ pub struct StateTask {
     pub wait_for_workers: bool,
     #[serde(default = "default_true")]
     pub retry_failed_builds: bool,
+    #[serde(default = "default_true")]
+    pub sign_outputs: bool,
     #[serde(default)]
     pub multi_node_evaluation: bool,
     #[serde(default)]

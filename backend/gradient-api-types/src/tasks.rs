@@ -189,6 +189,8 @@ pub struct MakeTaskRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_failed_builds: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_outputs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_node_evaluation: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_enabled: Option<bool>,
@@ -235,6 +237,8 @@ pub struct PatchTaskRequest {
     pub wait_for_workers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_failed_builds: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_outputs: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multi_node_evaluation: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -315,6 +319,7 @@ pub struct TaskResponse {
     pub concurrency: ConcurrencyPolicy,
     pub wait_for_workers: bool,
     pub retry_failed_builds: bool,
+    pub sign_outputs: bool,
     pub multi_node_evaluation: bool,
     pub exec_enabled: bool,
     pub only_evaluate: bool,

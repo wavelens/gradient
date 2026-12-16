@@ -23280,6 +23280,10 @@ components:
           type:
           - boolean
           - 'null'
+        sign_outputs:
+          type:
+          - boolean
+          - 'null'
         multi_node_evaluation:
           type:
           - boolean
@@ -24465,6 +24469,10 @@ components:
           - boolean
           - 'null'
         retry_failed_builds:
+          type:
+          - boolean
+          - 'null'
+        sign_outputs:
           type:
           - boolean
           - 'null'
@@ -26816,6 +26824,7 @@ components:
       - concurrency
       - wait_for_workers
       - retry_failed_builds
+      - sign_outputs
       - multi_node_evaluation
       - exec_enabled
       - only_evaluate
@@ -26873,6 +26882,8 @@ components:
         wait_for_workers:
           type: boolean
         retry_failed_builds:
+          type: boolean
+        sign_outputs:
           type: boolean
         multi_node_evaluation:
           type: boolean

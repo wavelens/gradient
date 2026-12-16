@@ -167,8 +167,8 @@ fn sql_condition_for_hash_without_signing_build_job(hash: &str) -> String {
              JOIN build_job b ON b.derivation = s.derivation \
              JOIN evaluation e ON e.id = b.evaluation \
              JOIN task t ON t.id = e.task \
-             WHERE s.hash = {hash} AND (t.name = 'build-request' OR t.project IN (SELECT pc.project \
-                 FROM project_cache pc WHERE {signing})))",
+             WHERE s.hash = {hash} AND (t.name = 'build-request' OR (t.sign_outputs AND t.project IN (SELECT pc.project \
+                 FROM project_cache pc WHERE {signing}))))",
         signing = crate::store_path_content_variant_trust::signing_subscription("pc"),
     )
 }
@@ -285,6 +285,41 @@ mod tests {
             private,
             HashSet::from([BUILT.to_owned(), SHARED.to_owned()])
         );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn outputs_of_a_task_with_sign_outputs_off_stay_private_unless_a_signing_task_built_them()
+    {
+        let untrusted = EvaluationId::now_v7();
+        let trusted = EvaluationId::now_v7();
+        let db = shape()
+            .evaluation(untrusted)
+            .into_cache(CacheId::now_v7())
+            .derivation("b5c0yypb27mfgrhnbhwfq75n9mpmn5ir-untrusted.drv")
+            .output(BUILT)
+            .job()
+            .derivation("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-shared.drv")
+            .output(SHARED)
+            .job()
+            .evaluation(trusted)
+            .into_cache(CacheId::now_v7())
+            .derivation("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-shared.drv")
+            .job()
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "UPDATE task SET sign_outputs = false \
+             WHERE id = (SELECT task FROM evaluation WHERE id = '{untrusted}')"
+        ))
+        .await;
+        let hashes = [BUILT, SHARED].map(String::from);
+
+        let private = private_output_hashes(&db.connection(), &hashes)
+            .await
+            .expect("private hashes");
+
+        assert_eq!(private, HashSet::from([BUILT.to_owned()]));
         db.finish().await;
     }
 }

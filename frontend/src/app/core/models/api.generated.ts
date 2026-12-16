@@ -2005,6 +2005,7 @@ export interface MakeTaskRequest {
   concurrency?: ConcurrencyPolicy | null;
   wait_for_workers?: boolean | null;
   retry_failed_builds?: boolean | null;
+  sign_outputs?: boolean | null;
   multi_node_evaluation?: boolean | null;
   exec_enabled?: boolean | null;
   restrict_evaluation_fetches?: boolean | null;
@@ -2401,6 +2402,7 @@ export interface PatchTaskRequest {
   concurrency?: ConcurrencyPolicy | null;
   wait_for_workers?: boolean | null;
   retry_failed_builds?: boolean | null;
+  sign_outputs?: boolean | null;
   multi_node_evaluation?: boolean | null;
   exec_enabled?: boolean | null;
   only_evaluate?: boolean | null;
@@ -3240,6 +3242,7 @@ export interface TaskResponse {
   concurrency: ConcurrencyPolicy;
   wait_for_workers: boolean;
   retry_failed_builds: boolean;
+  sign_outputs: boolean;
   multi_node_evaluation: boolean;
   exec_enabled: boolean;
   only_evaluate: boolean;
