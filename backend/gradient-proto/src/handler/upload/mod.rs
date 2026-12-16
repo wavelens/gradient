@@ -519,6 +519,8 @@ impl InboundContext<'_> {
             request_id,
             project: granted.project,
             dispatched_job: self.active.assignment_id(&granted.job_id),
+            active: self.active.clone(),
+            job_id: granted.job_id.clone(),
             key: granted.key,
             segment_cache: granted.segment_cache,
             object: match granted.object {
@@ -610,7 +612,12 @@ impl InboundContext<'_> {
             )
             .await;
         match admitted {
-            Ok(refusal) => refusal.map(|reason| UploadOutcome::CacheFull { reason }),
+            Ok(refusal) => refusal.map(|reason| {
+                if let Some(assignment_id) = self.active.assignment_id(job_id) {
+                    self.active.mark_cache_full(job_id, assignment_id);
+                }
+                UploadOutcome::CacheFull { reason }
+            }),
             Err(e) => {
                 warn!(peer_id = %self.peer_id, %project, error = %e, "Storage limit check failed");
                 Some(UploadOutcome::Retry {
@@ -833,6 +840,12 @@ mod tests {
         };
         assert!(reason.contains(&full.name), "{reason}");
         assert_eq!(state.memory.upload_admission.in_flight(), 1);
+        assert!(
+            ctx.active
+                .remove(JOB)
+                .is_some_and(|job| job.cache_full_refusal),
+            "the job keeps the full-cache refusal for its failure report"
+        );
         let log = db.into_transaction_log();
         assert_eq!(log.len(), 3, "{log:?}");
     }
@@ -1012,6 +1025,7 @@ mod tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1045,6 +1059,7 @@ mod tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1173,6 +1188,7 @@ mod tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1304,6 +1320,7 @@ mod tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1379,6 +1396,7 @@ mod tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         );
         (key, job)
@@ -1616,6 +1634,7 @@ mod tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         );
         let (mut ctx, uploads) = session.split();

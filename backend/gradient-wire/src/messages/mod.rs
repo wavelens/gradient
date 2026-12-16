@@ -58,6 +58,8 @@ pub const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 pub const SMALL_UPLOAD_BYTES: u64 = 1024 * 1024;
 
+pub const CACHE_FULL_REPORT_SINCE: u16 = 74;
+
 pub const JOB_LIMITS_SINCE: u16 = 75;
 
 pub const STOP_JOB_AT_PHASE_END_SINCE: u16 = 76;

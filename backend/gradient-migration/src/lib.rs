@@ -56,6 +56,7 @@ mod m20270223_000000_add_not_probed_derivation_index_to_derivation_build;
 mod m20270224_000000_add_git_host_connection_allowed_repository_hosts;
 mod m20270225_000000_add_sign_outputs_to_task;
 mod m20270226_000000_add_exec_job_abort_after_phase;
+mod m20270227_000000_add_full_cache_to_build_failure_index;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -183,6 +184,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270224_000000_add_git_host_connection_allowed_repository_hosts::Migration),
             Box::new(m20270225_000000_add_sign_outputs_to_task::Migration),
             Box::new(m20270226_000000_add_exec_job_abort_after_phase::Migration),
+            Box::new(m20270227_000000_add_full_cache_to_build_failure_index::Migration),
         ]
     }
 }

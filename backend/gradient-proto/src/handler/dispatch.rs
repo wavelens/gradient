@@ -253,6 +253,7 @@ async fn send_assign_job_with_capabilities(
             cluster: cluster.as_ref().and_then(|m| m.attempt.parse().ok()),
             input_closure_set: Default::default(),
             drv_probe_words,
+            cache_full_refusal: false,
         },
     );
     let assignment_id = assignment.assignment_id().to_string();
@@ -415,6 +416,7 @@ mod tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         )]));
         let (session, mut sent) = make_dispatch_session(TestState::new(), active).await;

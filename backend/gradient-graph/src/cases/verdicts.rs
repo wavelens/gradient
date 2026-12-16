@@ -804,6 +804,66 @@ async fn v11_unstick_leaves_a_deterministic_builder_failure_alone_and_retry_thaw
 }
 
 #[tokio::test]
+async fn v11b_unstick_leaves_a_build_refused_by_full_caches_alone() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Failed)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .depends_on(B)
+            .build_status(BuildStatus::DependencyFailed)
+            .derivation(B)
+            .walked()
+            .job()
+            .probed()
+            .drv_cached()
+            .output(B_OUT)
+            .build_status(BuildStatus::FailedPermanent)
+            .attempt(AttemptOutcome::Failed, Some(AttemptFailureReason::DiskFull)),
+    )
+    .await;
+
+    case.transition(Transition::Repair {
+        scope: RepairScope::Unstick(e1),
+    })
+    .await;
+
+    assert_eq!(
+        case.status(B).await,
+        BuildStatus::FailedPermanent,
+        "sb(B).status"
+    );
+    assert_eq!(
+        case.status(A).await,
+        BuildStatus::DependencyFailed,
+        "sb(A).status"
+    );
+    case.zero_drift("unstick").await;
+
+    case.transition(Transition::Repair {
+        scope: RepairScope::Retry(e1),
+    })
+    .await;
+
+    let retried = case.sb(B).await;
+    assert_ne!(
+        retried.status,
+        BuildStatus::FailedPermanent,
+        "a user retry still rebuilds B"
+    );
+    assert_eq!(retried.attempt, 0, "sb(B).attempt");
+    case.zero_drift("retry").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn v12_stream_completion_leaves_a_user_aborted_build_and_everything_above_it_failed() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(

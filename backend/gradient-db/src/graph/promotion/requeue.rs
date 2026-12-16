@@ -21,14 +21,16 @@ use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_types::{DerivationId, EvaluationId};
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, TransactionTrait, Value};
 
-/// A reproducible builder exit must not be thawed by a fresh evaluation.
-/// The fleet would otherwise loop through re-queue -> rebuild -> same exit.
-fn deterministic_build_failure(alias: &str) -> String {
+/// Automatic repair must not requeue an unchanged failure. The builder exited non-zero,
+/// or the writable cache had no room for outputs. Otherwise the fleet members requeue,
+/// rebuild and repeat the same failure.
+fn build_failure_repeats(alias: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM build_attempt ba WHERE ba.derivation_build = {alias}.id \
-         AND ba.outcome = {outcome} AND ba.reason = {reason})",
+         AND ba.outcome = {outcome} AND ba.reason IN ({builder_exit}, {cache_full}))",
         outcome = crate::sql::status::attempt_outcome(AttemptOutcome::Failed),
-        reason = crate::sql::status::attempt_reason(AttemptFailureReason::BuilderNonzero),
+        builder_exit = crate::sql::status::attempt_reason(AttemptFailureReason::BuilderNonzero),
+        cache_full = crate::sql::status::attempt_reason(AttemptFailureReason::DiskFull),
     )
 }
 
@@ -59,16 +61,16 @@ where
 }
 
 fn requeue_ctes(closure_seed: &str) -> String {
-    let deterministic = deterministic_build_failure("dbf");
+    let repeats = build_failure_repeats("dbf");
     format!(
         "WITH RECURSIVE {closure},\n    {blocked}",
         closure =
             dependency_closure_cte_body("closure", closure_seed, ClosureDirection::Dependencies,),
         blocked = bounded_dependency_closure_cte_body(
-            "deterministic_blocked",
+            "requeue_skipped_rows",
             &format!(
                 "SELECT dbf.derivation FROM derivation_build dbf \
-                 WHERE dbf.derivation IN (SELECT derivation FROM closure) AND {deterministic}"
+                 WHERE dbf.derivation IN (SELECT derivation FROM closure) AND {repeats}"
             ),
             ClosureDirection::WantedBy,
             &failure_spreads_predicate("e"),
@@ -171,7 +173,7 @@ fn kept_failed_cte_body() -> String {
 const SKIP_KEPT: &str =
     "\n          AND NOT EXISTS (SELECT 1 FROM kept_failed x WHERE x.derivation = db.derivation)";
 const SKIP_BLOCKED: &str = "\n          AND NOT EXISTS \
-     (SELECT 1 FROM deterministic_blocked x WHERE x.derivation = db.derivation)";
+     (SELECT 1 FROM requeue_skipped_rows x WHERE x.derivation = db.derivation)";
 
 fn requeue_failed_closure_fresh_sql() -> String {
     format!(
@@ -202,7 +204,7 @@ pub(super) fn requeue_failed_closure_blocked_sql() -> String {
     )
 }
 
-/// Bypass the deterministic-failure block: the user asked for the rebuild.
+/// Bypass the `build_failure_repeats` block: the user asked for the rebuild.
 fn retry_build_closure_sql() -> String {
     let dependency_failed = crate::sql::status::build(BuildStatus::DependencyFailed);
     let retryable = crate::sql::status::build_in(&BuildStatus::RETRYABLE);

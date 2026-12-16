@@ -37,6 +37,7 @@ use sea_orm::EntityTrait;
 use tracing::warn;
 
 use super::super::SessionHandles;
+use super::super::inbound::ActiveJobs;
 use super::super::nar::{NarUploadRecord, NarUploadWorkerSession, mark_nar_stored};
 use super::super::socket::{ProtoWriter, send_server_msg};
 use super::super::store_paths::{check_nar_upload_metadata, unmapped_project};
@@ -52,6 +53,8 @@ pub(super) struct Commit {
     pub request_id: u64,
     pub project: ProjectId,
     pub dispatched_job: Option<DispatchedJobId>,
+    pub active: ActiveJobs,
+    pub job_id: String,
     pub key: ObjectKey,
     pub segment_cache: Option<CacheId>,
     pub object: CommittedUpload,
@@ -124,6 +127,9 @@ pub(super) async fn run(c: Commit) {
         }
     };
     drop(c.output_byte_reservation);
+    if let (UploadOutcome::CacheFull { .. }, Some(assignment_id)) = (&outcome, c.dispatched_job) {
+        c.active.mark_cache_full(&c.job_id, assignment_id);
+    }
     if !matches!(outcome, UploadOutcome::Ok) {
         warn!(peer_id = %c.peer_id, request_id = c.request_id, ?outcome, "upload commit did not land");
     }
@@ -902,6 +908,8 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: None,
+            active: ActiveJobs::default(),
+            job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),
             segment_cache: None,
             object: CommittedUpload::Nar {
@@ -975,6 +983,8 @@ mod tests {
             request_id: 1,
             project,
             dispatched_job: None,
+            active: ActiveJobs::default(),
+            job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),
             segment_cache: None,
             object: CommittedUpload::Nar {
@@ -1026,6 +1036,8 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: None,
+            active: ActiveJobs::default(),
+            job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),
             segment_cache: None,
             object: CommittedUpload::Nar {
@@ -1515,6 +1527,8 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: None,
+            active: ActiveJobs::default(),
+            job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),
             segment_cache: None,
             object: CommittedUpload::Nar {
@@ -1577,6 +1591,8 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: None,
+            active: ActiveJobs::default(),
+            job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),
             segment_cache: None,
             object: CommittedUpload::Nar {
@@ -1703,6 +1719,8 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: None,
+            active: ActiveJobs::default(),
+            job_id: "build:1".into(),
             key: ObjectKey::Rest(gradient_storage::exec_output_key(
                 job.into_inner(),
                 "model/w.bin",
@@ -2079,6 +2097,8 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: None,
+            active: ActiveJobs::default(),
+            job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),
             segment_cache: None,
             object: CommittedUpload::Nar {

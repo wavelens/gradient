@@ -668,6 +668,7 @@ mod serve_nar_tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         )]));
         let reader = active
@@ -892,6 +893,7 @@ mod serve_nar_tests {
                             cluster: None,
                             input_closure_set: Default::default(),
                             drv_probe_words: Vec::new(),
+                            cache_full_refusal: false,
                         },
                     )
                 })
@@ -1099,6 +1101,7 @@ mod serve_nar_tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         )]));
         let reader = running_jobs_by_job_id
