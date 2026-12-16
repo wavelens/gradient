@@ -59,6 +59,7 @@ A shared build with `probed = false` do not count as a real build yet. Nothing b
 A miss count as final only after every upstream cache answered with `404` or with an unsigned narinfo. A timeout, an error status, a tripped breaker or an unreadable upstream list do not count as an answer.
 
 - The shared build keep `probed = false` and stay unbuildable.
+- The probe can query that shared build again after 5 seconds. Further errors double the delay, up to 60 seconds. Shared builds that wait only for a tripped upstream cache get a new query at the end of the earliest breaker cooldown.
 - The recovery check ask again within one `PROBE_SWEEP` interval.
 - The server log one warning per silent upstream cache and chunk.
 - The evaluation show that warning once per upstream cache, with `upstream-probe` as the source.

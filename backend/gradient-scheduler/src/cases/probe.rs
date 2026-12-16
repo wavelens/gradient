@@ -18,7 +18,7 @@ use gradient_entity::ids::{CacheId, CacheUpstreamId, EvaluationId};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::{Shape, shape};
 
-use crate::probe::{PROBE_IN_FLIGHT, PROBE_RETRY_DELAY};
+use crate::probe::{PROBE_IN_FLIGHT, PROBE_RETRY_BASE_DELAY};
 
 use super::{
     A, A_DEV, A_OUT, A1, A1_OUT, A2, A2_OUT, A3, A3_OUT, B, B_OUT, C, C_OUT, CacheRequestCounts, D,
@@ -1102,7 +1102,7 @@ async fn p21b_an_unanswered_build_is_asked_again_after_the_retry_delay_without_a
     assert!(!case.sb(A).await.probed, "after 1: sb(A).probed");
     case.check("step 1").await;
 
-    tokio::time::sleep(PROBE_RETRY_DELAY).await;
+    tokio::time::sleep(PROBE_RETRY_BASE_DELAY).await;
     case.probe.probe_pass().await.expect("the probe pass runs");
     assert_eq!(
         u1.tally().await.narinfo_lookups,
