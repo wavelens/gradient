@@ -58,6 +58,7 @@ pub mod metric {
     pub const SCHEDULER_FILL_PART_MS: &str = "scheduler.fill_part_ms";
     pub const ADMITTED_BUILDS: &str = "scheduler.admitted_builds";
     pub const DISPATCH_MS: &str = "proto.dispatch_ms";
+    pub const CACHE_QUERY_MS: &str = "proto.cache_query_ms";
     pub const PROTO_DISPATCH_PICKED_ASSIGNMENTS: &str = "proto.dispatch_builds";
     pub const ABANDONED_DISPATCH_CLAIMS: &str = "scheduler.abandoned_dispatch_claims";
 }
