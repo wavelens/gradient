@@ -24,6 +24,47 @@ pub enum BuildRefusal {
     WorkerStillStopping,
     #[error("No failed dependency of this build is retryable")]
     NoFailedDependency,
+    #[error("A dependent build that is already running or finished still needs this build")]
+    DependentCannotFail,
+}
+
+fn dependent_exists_sql() -> String {
+    format!(
+        "SELECT EXISTS (SELECT 1 FROM derivation_dependency k \
+         JOIN derivation_build pb ON pb.derivation = k.derivation \
+         JOIN derivation pw ON pw.id = pb.derivation \
+         WHERE k.dependency = $1 AND pb.wanted AND {open} \
+           AND (({builder}) OR k.kind IN (1, 2)) AND {spreads} \
+           AND NOT (pb.status IN ({cascade_target}) AND {not_in_flight})) AS found",
+        open = crate::graph::predicates::open_predicate("pb"),
+        builder = crate::graph::predicates::builds_once_wanted_predicate("pb", "pw"),
+        spreads = crate::graph::predicates::failure_spreads_predicate("k"),
+        cascade_target = crate::sql::status::from(BuildStatus::CASCADE_DEPENDENCY_FAILED),
+        not_in_flight = crate::scheduling::assignment_record::no_open_assignment_predicate(
+            &crate::scheduling::assignment_record::build_job_key_sql("pb.id"),
+        ),
+    )
+}
+
+crate::sql_fn! {
+    DEPENDENT_EXISTS = dependent_exists_sql,
+        params = [DerivationId];
+}
+
+/// The need walk can leave an aborted build wanted along every edge where a failure spreads.
+/// Only the dependency-failure cascade can end that want.
+/// That cascade can't fail a dependent build that's already running or finished.
+async fn has_surviving_dependent(
+    ctx: &DbContext,
+    shared_build: &MDerivationBuild,
+) -> Result<bool, DbErr> {
+    DEPENDENT_EXISTS
+        .scalar(
+            &ctx.worker_db,
+            [shared_build.derivation.into_inner().into()],
+            "found",
+        )
+        .await
 }
 
 pub async fn abort_evaluation_build(
@@ -41,6 +82,10 @@ pub async fn abort_evaluation_build(
         .is_empty()
     {
         return Ok(Err(BuildRefusal::NeededByOtherEvaluation));
+    }
+
+    if has_surviving_dependent(ctx, shared_build).await? {
+        return Ok(Err(BuildRefusal::DependentCannotFail));
     }
 
     abort_build_for(ctx, evaluation, &[evaluation.id], shared_build).await?;
@@ -61,6 +106,10 @@ pub async fn abort_build_for_all_evaluations(
     let wanting = wanting_evaluations(ctx, &[shared_build.id]).await?;
     if wanting.iter().any(|w| !w.status.is_terminal()) {
         return Ok(Err(BuildRefusal::NeededByOtherEvaluation));
+    }
+
+    if has_surviving_dependent(ctx, shared_build).await? {
+        return Ok(Err(BuildRefusal::DependentCannotFail));
     }
 
     let evaluations: Vec<EvaluationId> = wanting
