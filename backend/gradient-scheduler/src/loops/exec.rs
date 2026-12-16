@@ -458,6 +458,7 @@ mod tests {
                 finished_at: None,
                 node_index: 0,
                 keep_vm_running: false,
+                abort_requested_at: None,
                 program_exit_code: None,
                 waits_for_manual_start: false,
                 waits_for_entry_points: Vec::new(),

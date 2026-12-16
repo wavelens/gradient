@@ -6583,9 +6583,7 @@ paths:
       tags:
       - evals
       summary: Evaluation action
-      description: |-
-        Performs an action on the evaluation. Currently the only supported action is
-        `"abort"`, which cancels all in-progress and queued builds. Callers need the `triggerEvaluation` permission on the project, or superuser access.
+      description: Run actions on an evaluation. `"abort"` can cancel all in-progress and queued builds and exec jobs. Exec jobs in a phase that starts with `gradient-phase --abort finish` continue to run until that phase ends. With `"force_abort"`, those jobs stop immediately as well. Callers need the `triggerEvaluation` permission on the project, or superuser access.
       operationId: postEvaluation
       parameters:
       - name: evaluation
@@ -7221,7 +7219,7 @@ paths:
       tags:
       - exec-jobs
       summary: Abort exec job
-      description: Stops an exec job that has not finished. The job becomes `Aborted`, its worker gets an abort for the running attempt and the job never restarts. Grant the `TriggerEvaluation` permission on the project or use a superuser account. Answers 409 when the job has already finished.
+      description: 'Stop an unfinished exec job. Jobs stop at once and become `Aborted` by default. They do not restart. If `gradient-phase --abort finish` is at the start of the last phase that the program reported, the job can run until the end of that phase or exit of the program. The server can record the wait in `abort_requested_at`. To stop immediately in every case, send `{"force": true}`. Multi-node jobs always stop immediately. Grant the `TriggerEvaluation` permission on the project or use a superuser account. Answers 409 when the job has already finished.'
       operationId: abortExecJob
       parameters:
       - name: job
@@ -7229,6 +7227,13 @@ paths:
         required: true
         schema:
           $ref: '#/components/schemas/ExecJobId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              oneOf:
+              - $ref: '#/components/schemas/AbortJobRequest'
+              - type: 'null'
       responses:
         '200':
           description: Success
@@ -17299,6 +17304,11 @@ paths:
       - scimBearer: []
 components:
   schemas:
+    AbortJobRequest:
+      type: object
+      properties:
+        force:
+          type: boolean
     AbortReason:
       type: string
       enum:
@@ -20760,6 +20770,7 @@ components:
       type: string
       enum:
       - abort
+      - force_abort
     EvaluationFailureSummary:
       type: object
       required:
@@ -21300,6 +21311,8 @@ components:
         attempt:
           type: integer
           format: int32
+        finish_on_abort:
+          type: boolean
         created_at:
           type: string
           format: date-time
@@ -21441,6 +21454,11 @@ components:
             type: string
         keep_vm_running:
           type: boolean
+        abort_requested_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
         program_exit_code:
           type:
           - integer
@@ -21565,6 +21583,11 @@ components:
             type: string
         keep_vm_running:
           type: boolean
+        abort_requested_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
         program_exit_code:
           type:
           - integer

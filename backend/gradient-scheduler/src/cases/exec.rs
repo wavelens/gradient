@@ -452,7 +452,7 @@ async fn an_abort_sends_abort_job_and_ends_aborted() {
 
     let aborted = case
         .scheduler
-        .abort_exec_job(the_job(&case).await.id)
+        .abort_exec_job(the_job(&case).await.id, false)
         .await
         .expect("the abort runs");
 
@@ -467,6 +467,181 @@ async fn an_abort_sends_abort_job_and_ends_aborted() {
             .iter()
             .any(|s| matches!(s, SessionSignal::Abort { job_id, .. } if *job_id == key)),
         "after 1: the worker was told to abort {key}"
+    );
+    case.finish().await;
+}
+
+fn stops_at_phase_end(signals: &[SessionSignal], key: &str) -> bool {
+    signals
+        .iter()
+        .any(|s| matches!(s, SessionSignal::StopJobAtPhaseEnd { job_id } if job_id == key))
+}
+
+fn aborts(signals: &[SessionSignal], key: &str) -> bool {
+    signals
+        .iter()
+        .any(|s| matches!(s, SessionSignal::Abort { job_id, .. } if job_id == key))
+}
+
+async fn dispatched_in_a_finishing_phase(e1: EvaluationId) -> (SchedulerCase, String) {
+    let case = with_queued_job(e1, spec()).await;
+    let (key, _) = dispatched(&case).await;
+    case.scheduler.handle_exec_started(W1, &key).await;
+    case.scheduler
+        .handle_exec_phase(W1, &key, "migrate".into(), Vec::new(), true)
+        .await;
+    case.signals(W1);
+    (case, key)
+}
+
+#[tokio::test]
+async fn an_abort_in_a_finishing_phase_stops_the_job_at_the_phase_end() {
+    let e1 = EvaluationId::now_v7();
+    let (case, key) = dispatched_in_a_finishing_phase(e1).await;
+    let id = the_job(&case).await.id;
+
+    let accepted = case
+        .scheduler
+        .abort_exec_job(id, false)
+        .await
+        .expect("the abort runs");
+
+    assert!(accepted, "after 1: the open job takes the abort");
+    let job = the_job(&case).await;
+    assert!(
+        !job.status.is_terminal() && job.abort_requested_at.is_some(),
+        "after 1: the job waits for its phase: {job:?}"
+    );
+    let signals = case.signals(W1);
+    assert!(
+        stops_at_phase_end(&signals, &key) && !aborts(&signals, &key),
+        "after 1: the worker stops {key} at the phase end: {signals:?}"
+    );
+
+    case.scheduler.handle_exec_started(W1, &key).await;
+    assert!(
+        stops_at_phase_end(&case.signals(W1), &key),
+        "after 2: a started program hears the stop again"
+    );
+
+    case.scheduler
+        .abort_exec_job(id, true)
+        .await
+        .expect("the force abort runs");
+
+    assert_eq!(
+        the_job(&case).await.status,
+        ExecJobStatus::Aborted,
+        "after 3: the job"
+    );
+    assert!(
+        aborts(&case.signals(W1), &key),
+        "after 3: the worker was told to abort {key}"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn reattached_worker_still_gets_abort_at_phase_end() {
+    let case = with_queued_job(EvaluationId::now_v7(), spec()).await;
+    case.connect_reclaiming(W1, w_exec(inventory())).await;
+    case.assign_exec_jobs().await;
+    let assignment = case
+        .request_job(W1, JobKind::Exec)
+        .await
+        .expect("an exec job");
+    let key = assignment.job_id().to_owned();
+    case.scheduler.handle_exec_started(W1, &key).await;
+    case.scheduler
+        .handle_exec_phase(W1, &key, "migrate".into(), Vec::new(), true)
+        .await;
+    case.scheduler
+        .abort_exec_job(the_job(&case).await.id, false)
+        .await
+        .expect("the abort runs");
+
+    case.disconnect(W1).await;
+    case.connect_reclaiming(W1, w_exec(inventory())).await;
+    case.signals(W1);
+    case.reclaim(W1, &[assignment.assignment_id()]).await;
+
+    let signals = case.signals(W1);
+    assert!(
+        stops_at_phase_end(&signals, &key) && !aborts(&signals, &key),
+        "the reattached worker stops {key} at the phase end: {signals:?}"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_abort_on_another_instance_stops_the_job_at_the_phase_end() {
+    let case = with_queued_job(EvaluationId::now_v7(), spec()).await;
+    let second = case.second_instance().await;
+    second.connect(W2, w_exec(inventory())).await;
+    second.assign_exec_jobs().await;
+    let key = second
+        .request_job(W2, JobKind::Exec)
+        .await
+        .expect("W2 gets the exec job")
+        .job_id()
+        .to_owned();
+    second.scheduler.handle_exec_started(W2, &key).await;
+    second
+        .scheduler
+        .handle_exec_phase(W2, &key, "migrate".into(), Vec::new(), true)
+        .await;
+    second.signals(W2);
+
+    case.scheduler
+        .abort_exec_job(the_job(&case).await.id, false)
+        .await
+        .expect("the abort runs");
+    second
+        .scheduler
+        .apply_worker_commands()
+        .await
+        .expect("the requests are applied");
+
+    let signals = second.signals(W2);
+    assert!(
+        stops_at_phase_end(&signals, &key) && !aborts(&signals, &key),
+        "the instance of W2 stops {key} at the phase end: {signals:?}"
+    );
+    let dispatch = case.db.rows::<dispatched_job::Entity>().await;
+    assert!(
+        dispatch
+            .iter()
+            .all(|row| row.stop_after_phase_requested_at.is_none()),
+        "the applied request is cleared: {dispatch:?}"
+    );
+
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_evaluation_abort_lets_a_finishing_phase_end_until_a_force_abort() {
+    let e1 = EvaluationId::now_v7();
+    let (case, key) = dispatched_in_a_finishing_phase(e1).await;
+
+    case.abort_evaluation(e1).await;
+
+    let signals = case.signals(W1);
+    assert!(
+        stops_at_phase_end(&signals, &key) && !aborts(&signals, &key),
+        "after 1: the worker stops {key} at the phase end: {signals:?}"
+    );
+
+    case.scheduler.force_abort_evaluation_exec_jobs(e1).await;
+
+    assert_eq!(
+        the_job(&case).await.status,
+        ExecJobStatus::Aborted,
+        "after 2: the job"
+    );
+    assert!(
+        aborts(&case.signals(W1), &key),
+        "after 2: the worker was told to abort {key}"
     );
     case.finish().await;
 }
@@ -539,7 +714,7 @@ async fn the_keep_vm_running_switch_reaches_the_worker_until_the_job_ends() {
     );
 
     case.scheduler
-        .abort_exec_job(id)
+        .abort_exec_job(id, false)
         .await
         .expect("the abort runs");
     let refused = !case
@@ -692,7 +867,11 @@ async fn a_completed_job_run_again_and_aborted_ends_its_evaluation_aborted() {
         "after 2: the evaluation reopens"
     );
 
-    let aborted = case.scheduler.abort_exec_job(job.id).await.expect("abort");
+    let aborted = case
+        .scheduler
+        .abort_exec_job(job.id, false)
+        .await
+        .expect("abort");
     assert!(aborted, "after 3: the job is aborted");
     assert_eq!(
         evaluation_statuses().await,
@@ -1057,7 +1236,7 @@ async fn a_requeued_job_carries_its_last_phase_to_the_next_attempt() {
     let case = with_queued_job(e1, spec()).await;
     let (key, _) = dispatched(&case).await;
     case.scheduler
-        .handle_exec_phase(W1, &key, "epoch-3".into(), b"ckpt".to_vec())
+        .handle_exec_phase(W1, &key, "epoch-3".into(), b"ckpt".to_vec(), false)
         .await;
 
     case.disconnect(W1).await;

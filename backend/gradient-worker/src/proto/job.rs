@@ -737,12 +737,18 @@ impl JobUpdater {
     }
 
     #[cfg(feature = "exec")]
-    pub async fn send_job_phase(&self, name: String, payload: Vec<u8>) -> Result<()> {
+    pub async fn send_job_phase(
+        &self,
+        name: String,
+        payload: Vec<u8>,
+        finish_on_abort: bool,
+    ) -> Result<()> {
         self.writer
             .send(ClientMessage::JobPhase {
                 job_id: self.job_id.clone(),
                 name,
                 payload,
+                finish_on_abort,
             })
             .await
     }

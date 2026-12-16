@@ -628,6 +628,12 @@ impl MessageLoopState {
                     debug!(%job_id, "the keep VM running switch for no running exec job was dropped");
                 }
             }
+            ServerMessage::StopJobAtPhaseEnd { job_id } => {
+                let registry = self.jobs.registry.lock();
+                if !registry.stop_at_phase_end(&job_id) {
+                    debug!(%job_id, "the stop at the phase end for no running exec job was dropped");
+                }
+            }
         }
         Ok(())
     }

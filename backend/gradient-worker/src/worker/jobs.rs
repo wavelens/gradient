@@ -55,6 +55,7 @@ pub(super) struct ActiveJob {
     guest_channels: Option<mpsc::Sender<GuestChannelCommand>>,
     read_bytes_by_guest_channel_sender: watch::Sender<GuestChannelReadBytesByChannelId>,
     keep_vm_running: watch::Sender<bool>,
+    stop_at_phase_end: watch::Sender<bool>,
     work_finished: bool,
     pub(super) awaiting_inputs_commit: bool,
     committed_inputs_sender: Option<oneshot::Sender<Vec<CachedPath>>>,
@@ -128,6 +129,7 @@ impl JobRegistry {
         let timeline = JobTimeline::new();
         let (commands, inbox) = mpsc::channel(GUEST_CHANNEL_INBOX);
         let (keep_vm_running, keep_vm_running_updates) = watch::channel(false);
+        let (stop_at_phase_end, stop_at_phase_end_updates) = watch::channel(false);
         let (read_bytes_by_guest_channel_sender, channel_read_totals_watch) =
             watch::channel(GuestChannelReadBytesByChannelId::new());
         let (committed_inputs_sender, committed_inputs) = match awaiting_inputs_commit {
@@ -143,6 +145,7 @@ impl JobRegistry {
                 guest_channels: (kind == JobKind::Exec).then_some(commands),
                 read_bytes_by_guest_channel_sender,
                 keep_vm_running,
+                stop_at_phase_end,
                 work_finished: false,
                 awaiting_inputs_commit,
                 committed_inputs_sender,
@@ -164,6 +167,7 @@ impl JobRegistry {
                 channels: inbox,
                 channel_read_totals_watch,
                 keep_vm_running: keep_vm_running_updates,
+                stop_at_phase_end: stop_at_phase_end_updates,
             },
             committed_inputs,
         }
@@ -184,6 +188,17 @@ impl JobRegistry {
         match self.running.get(job_id) {
             Some(job) if job.kind == JobKind::Exec => {
                 job.keep_vm_running.send_replace(keep);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn stop_at_phase_end(&self, job_id: &str) -> bool {
+        match self.running.get(job_id) {
+            Some(job) if job.kind == JobKind::Exec => {
+                job.keep_vm_running.send_replace(false);
+                job.stop_at_phase_end.send_replace(true);
                 true
             }
             _ => false,
@@ -833,6 +848,25 @@ mod tests {
         jobs.finish("build:x");
         assert!(jobs.is_idle_for_stop(true));
         assert!(!jobs.is_idle_for_stop(false));
+    }
+
+    #[test]
+    fn phase_end_stop_clears_keep_vm() {
+        let (mut jobs, _done_rx) = registry();
+        let exec = jobs.register(
+            "exec:y".to_owned(),
+            JobKind::Exec,
+            "dispatch-1".to_owned(),
+            None,
+            log(),
+            false,
+        );
+        assert!(jobs.keep_vm_running("exec:y", true));
+
+        assert!(jobs.stop_at_phase_end("exec:y"));
+
+        assert!(!*exec.exec_inbox.keep_vm_running.borrow());
+        assert!(*exec.exec_inbox.stop_at_phase_end.borrow());
     }
 
     #[test]

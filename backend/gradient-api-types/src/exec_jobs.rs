@@ -297,6 +297,8 @@ pub struct ExecJobNode {
 pub struct ExecJobPhaseView {
     pub name: String,
     pub attempt: i32,
+    #[serde(default)]
+    pub finish_on_abort: bool,
     pub created_at: NaiveDateTime,
 }
 
@@ -314,6 +316,12 @@ pub struct StartedEvaluationView {
     pub task: String,
     pub status: EvaluationStatus,
     pub created_at: NaiveDateTime,
+}
+
+#[derive(Deserialize, Serialize, Debug, Default, utoipa::ToSchema)]
+pub struct AbortJobRequest {
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
@@ -343,6 +351,7 @@ pub struct ExecJobResponse {
     pub retries_left: i32,
     pub depends_on: Option<Vec<String>>,
     pub keep_vm_running: bool,
+    pub abort_requested_at: Option<NaiveDateTime>,
     pub program_exit_code: Option<i32>,
     pub created_at: NaiveDateTime,
     pub started_at: Option<NaiveDateTime>,
@@ -374,6 +383,7 @@ pub struct ExecJobSummary {
     pub devices: Vec<DeviceRequest>,
     pub depends_on: Option<Vec<String>>,
     pub keep_vm_running: bool,
+    pub abort_requested_at: Option<NaiveDateTime>,
     pub program_exit_code: Option<i32>,
     pub started_at: Option<NaiveDateTime>,
     pub last_phase: Option<String>,

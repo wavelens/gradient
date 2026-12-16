@@ -197,6 +197,17 @@ The single-job rules above don't apply to multi-node jobs. `exec_verdict` can de
 - Names hold 1 to 128 printable characters. Payloads cap at 65536 bytes. A call to `SecretRedactor::redact` can process each payload.
 - The scheduler can put the last phase into `JobContext.last_phase` of the next attempt.
 
+### Abort at the End of a Phase
+
+- `gradient-phase --abort finish` posts `/phases?name=<name>&finish_on_abort=true`. The flag lands in `exec_job_phase.finish_on_abort`.
+- Aborts without `force` on running single-node programs leave the attempt open. These aborts make the server set `exec_job.abort_requested_at`. The server doesn't read the phase flag. The guest agent can kill the program immediately unless the current phase started with `--abort finish`. Jobs with a program that never started, or already finished, abort right away.
+- Schedulers send `ServerMessage::StopJobAtPhaseEnd` and repeat it after `ProgramStarted`. Workers on a protocol older than 76 get `AbortJob` instead. Workers forward `StopAfterPhase` to the agent. Agents on a guest protocol older than 13 receive `Kill`.
+- Workers on another server instance get the stop through `dispatched_job.stop_after_phase_requested_at`.
+- Waiting aborts turn off `keep_vm_running`. Exited programs never leave the VM running. Workers that reattach jobs after a reconnect receive the stop again.
+- The agent can kill the program on the next phase call and return 409. Attempts that end with `abort_requested_at` still set put the job in `Aborted` with no retry.
+- Three cases skip the wait and abort at once: a request with `force: true`, any multi-node job and a guest shutdown.
+- The same rules cover cancellation of an evaluation. The evaluation action `force_abort` can stop jobs that wait for the phase to end.
+
 ### Outputs
 
 ```mermaid
@@ -385,6 +396,7 @@ The agent `gradient-guest-agent` can accept the worker on vsock port 7000. Frame
 | `Attach { output_offset }` | Output replay from the offset, then `ProgramStarted` and `Exited` once known |
 | `RunJob` | The job, accepted once per agent life |
 | `Kill` | SIGTERM to the program group, SIGKILL after 10 s |
+| `StopAfterPhase` | `Kill` at the next phase call, at once outside a phase with `--abort finish` |
 | `UploadSettled { upload_id, error }` | Answer of the server to one output upload |
 
 | Agent to worker | Worker result |
@@ -414,7 +426,7 @@ The agent `gradient-guest-agent` can accept the worker on vsock port 7000. Frame
 
 - `GRADIENT_*` variables win over app `env` of the same name.
 - Output from programs can land in `/run/gradient/output.log`. Only the last 64 MiB stay.
-- `127.0.0.1:7777` handles `POST /phases?name=<name>`, `POST /outputs/{*path}` and `POST /redact`. `gradient-phase`, `gradient-upload` and `gradient pr open` hit those routes.
+- `127.0.0.1:7777` handles `POST /phases?name=<name>&finish_on_abort=<bool>`, `POST /outputs/{*path}` and `POST /redact`. `gradient-phase`, `gradient-upload` and `gradient pr open` hit those routes.
 - Timeouts belong to the worker watchdog. Workers send `Kill` and log the timeout line.
 
 ### Guest Channels

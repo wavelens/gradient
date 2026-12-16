@@ -20,6 +20,7 @@ pub struct Model {
     pub name: String,
     pub payload: Vec<u8>,
     pub created_at: NaiveDateTime,
+    pub finish_on_abort: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

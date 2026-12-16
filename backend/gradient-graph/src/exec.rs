@@ -156,8 +156,17 @@ pub(crate) async fn phase(
     attempt: ExecJobAttemptId,
     name: String,
     payload: Vec<u8>,
+    finish_on_abort: bool,
 ) -> Result<()> {
-    if let Some(job) = phases::record(&ctx.worker_db, attempt, name.clone(), payload).await? {
+    if let Some(job) = phases::record(
+        &ctx.worker_db,
+        attempt,
+        name.clone(),
+        payload,
+        finish_on_abort,
+    )
+    .await?
+    {
         announce(ctx, &job, Some(attempt), Some(name)).await?;
     }
 
@@ -192,6 +201,10 @@ pub(crate) async fn attempt_ended(
             losses: 0,
             shared_loss_failure_text: None,
         },
+    };
+    let (reason, message) = match job.abort_requested_at {
+        Some(_) => (AttemptEndReason::Aborted, None),
+        None => (reason, message),
     };
     match after_attempt(reason, job.retries_left, losses.losses) {
         AfterAttempt::Requeue { consume_retry } => requeue(ctx, &job, &closed, consume_retry).await,
@@ -313,23 +326,43 @@ async fn queue_continuation(ctx: &DbContext, exec_job: ExecJobId) -> Result<()> 
     Ok(())
 }
 
-pub(crate) async fn abort(ctx: &DbContext, exec_job: ExecJobId) -> Result<Vec<ExecJobId>> {
-    let mut aborted = Vec::new();
-    for row in nodes::nodes_of(&ctx.worker_db, exec_job)
-        .await?
-        .iter()
-        .rev()
-    {
-        if abort_node(ctx, row.id).await? {
-            aborted.push(row.id);
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExecAborts {
+    pub aborted: Vec<ExecJobId>,
+    pub deferred: Vec<ExecJobId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbortOutcome {
+    Aborted,
+    Deferred,
+    Finished,
+}
+
+pub(crate) async fn abort(ctx: &DbContext, exec_job: ExecJobId, force: bool) -> Result<ExecAborts> {
+    let rows = nodes::nodes_of(&ctx.worker_db, exec_job).await?;
+    let single_node = rows.len() == 1;
+    let mut aborts = ExecAborts::default();
+    for row in rows.iter().rev() {
+        match abort_job_node(ctx, row.id, force || !single_node).await? {
+            AbortOutcome::Aborted => aborts.aborted.push(row.id),
+            AbortOutcome::Deferred => aborts.deferred.push(row.id),
+            AbortOutcome::Finished => {}
         }
     }
 
-    aborted.reverse();
-    Ok(aborted)
+    aborts.aborted.reverse();
+    Ok(aborts)
 }
 
-async fn abort_node(ctx: &DbContext, exec_job: ExecJobId) -> Result<bool> {
+async fn abort_job_node(ctx: &DbContext, exec_job: ExecJobId, force: bool) -> Result<AbortOutcome> {
+    if !force
+        && attempts::request_abort_if_running(&ctx.worker_db, exec_job)
+            .await?
+            .is_some()
+    {
+        return Ok(AbortOutcome::Deferred);
+    }
     let open = attempts::open_of_job(&ctx.worker_db, exec_job).await?;
     let attempt = match open {
         Some(open) => attempts::close(&ctx.worker_db, open.id, AttemptEndReason::Aborted, None)
@@ -338,7 +371,12 @@ async fn abort_node(ctx: &DbContext, exec_job: ExecJobId) -> Result<bool> {
         None => None,
     };
 
-    end(ctx, exec_job, ExecJobStatus::Aborted, None, attempt).await
+    Ok(
+        match end(ctx, exec_job, ExecJobStatus::Aborted, None, attempt).await? {
+            true => AbortOutcome::Aborted,
+            false => AbortOutcome::Finished,
+        },
+    )
 }
 
 pub(crate) async fn run_again(ctx: &DbContext, exec_job: ExecJobId) -> Result<Option<RunRefusal>> {
@@ -407,13 +445,16 @@ pub(crate) async fn fail_before_start(
 pub(crate) async fn abort_evaluation(
     ctx: &DbContext,
     evaluation: EvaluationId,
-) -> Result<Vec<ExecJobId>> {
-    let mut aborted = Vec::new();
+    force: bool,
+) -> Result<ExecAborts> {
+    let mut aborts = ExecAborts::default();
     for job in reads::open_of_evaluation(&ctx.worker_db, evaluation).await? {
-        aborted.extend(abort(ctx, job).await?);
+        let job_aborts = abort(ctx, job, force).await?;
+        aborts.aborted.extend(job_aborts.aborted);
+        aborts.deferred.extend(job_aborts.deferred);
     }
 
-    Ok(aborted)
+    Ok(aborts)
 }
 
 async fn requeue(

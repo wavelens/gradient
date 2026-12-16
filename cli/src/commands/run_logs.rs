@@ -70,7 +70,7 @@ pub(crate) async fn follow(
 async fn abort_unfinished(client: &connector::Client, followed: &[FollowedJob], out: Output) -> ! {
     out.progress("Aborting unfinished jobs...");
     for job in followed.iter().filter(|job| !job.finished) {
-        if let Err(e) = client.exec_jobs().abort(&job.id).await {
+        if let Err(e) = client.exec_jobs().abort(&job.id, false).await {
             out.progress(format!("Failed to abort job {}: {e}", job.id));
         }
     }

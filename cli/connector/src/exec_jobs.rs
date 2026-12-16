@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{
-    ExecJobLog, ExecJobOutputView, ExecJobPullRequestView, ExecJobResponse, ExecJobSummary,
+    AbortJobRequest, ExecJobLog, ExecJobOutputView, ExecJobPullRequestView, ExecJobResponse,
+    ExecJobSummary,
 };
 use crate::http::encode_url_component;
 use crate::http::io_error;
@@ -39,7 +40,7 @@ impl ExecJobsApi<'_> {
         .await
     }
 
-    pub async fn abort(&self, job: &str) -> Result<String, ConnectorError> {
+    pub async fn abort(&self, job: &str, force: bool) -> Result<String, ConnectorError> {
         let req = http::request(
             self.0.http(),
             self.0.base_url(),
@@ -47,7 +48,8 @@ impl ExecJobsApi<'_> {
             Method::POST,
             &format!("exec/{}/abort", encode_url_component(job)),
             true,
-        )?;
+        )?
+        .json(&AbortJobRequest { force });
         http::decode(req.send().await?).await
     }
 

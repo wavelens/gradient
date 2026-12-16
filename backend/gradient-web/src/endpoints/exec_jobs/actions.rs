@@ -12,6 +12,7 @@ use crate::helpers::ok_json;
 use crate::permissions::Permission;
 use axum::extract::State;
 use axum::{Extension, Json};
+use gradient_api_types::exec_jobs::AbortJobRequest;
 use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_types::*;
@@ -25,8 +26,9 @@ use super::{ExecJobAccessContext, ExecJobRefusal};
     operation_id = "abortExecJob",
     tag = "exec-jobs",
     summary = "Abort exec job",
-    description = "Stops an exec job that has not finished. The job becomes `Aborted`, its worker gets an abort for the running attempt and the job never restarts. Grant the `TriggerEvaluation` permission on the project or use a superuser account. Answers 409 when the job has already finished.",
+    description = "Stop an unfinished exec job. Jobs stop at once and become `Aborted` by default. They do not restart. If `gradient-phase --abort finish` is at the start of the last phase that the program reported, the job can run until the end of that phase or exit of the program. The server can record the wait in `abort_requested_at`. To stop immediately in every case, send `{\"force\": true}`. Multi-node jobs always stop immediately. Grant the `TriggerEvaluation` permission on the project or use a superuser account. Answers 409 when the job has already finished.",
     params(("job" = ExecJobId, Path)),
+    request_body = Option<AbortJobRequest>,
     responses((status = OK, description = "Success", body = String, content_type = "application/json"), WebError)
 )]
 pub async fn post_exec_job_abort(
@@ -35,7 +37,9 @@ pub async fn post_exec_job_abort(
     Extension(api_key): Extension<MaybeApiKey>,
     Extension(scheduler): Extension<Arc<gradient_scheduler::Scheduler>>,
     Path(job): Path<ExecJobId>,
+    body: Option<Json<Option<AbortJobRequest>>>,
 ) -> WebResult<Json<BaseResponse<String>>> {
+    let force = body.and_then(|Json(b)| b).unwrap_or_default().force;
     let ctx = ExecJobAccessContext::load(
         &state.web_db,
         job,
@@ -44,7 +48,9 @@ pub async fn post_exec_job_abort(
         ProjectItemAccessRequirement::CanAbortRunningWork,
     )
     .await?;
-    if ctx.detail.status.is_terminal() || !scheduler.abort_exec_job(ctx.detail.job.id).await? {
+    if ctx.detail.status.is_terminal()
+        || !scheduler.abort_exec_job(ctx.detail.job.id, force).await?
+    {
         return Err(ExecJobRefusal::Finished.into());
     }
 

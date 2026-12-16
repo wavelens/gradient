@@ -44,6 +44,9 @@ pub enum Commands {
     Cancel {
         /// ID of the execution job
         job: String,
+        /// Stop at once, also a job in a phase started with `gradient-phase --abort finish`
+        #[arg(long)]
+        force: bool,
     },
     /// List or download output files of an exec job
     Artifact {
@@ -153,7 +156,7 @@ pub async fn handle(cmd: Commands, out: Output) {
             }
             Err(e) => out.fail(e),
         },
-        Commands::Cancel { job } => match jobs.abort(&job).await {
+        Commands::Cancel { job, force } => match jobs.abort(&job, force).await {
             Ok(_) => {
                 out.ok(&serde_json::json!({"aborted": true}));
                 out.human("Exec job canceled.");

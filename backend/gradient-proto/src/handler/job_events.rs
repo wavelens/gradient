@@ -77,6 +77,7 @@ pub(super) enum JobEvent {
         job_id: String,
         name: String,
         payload: Vec<u8>,
+        finish_on_abort: bool,
     },
     ExecUsageWindow {
         job_id: String,
@@ -608,9 +609,10 @@ impl ApplyJobEvent for SchedulerJobEvents {
                 job_id,
                 name,
                 payload,
+                finish_on_abort,
             } => {
                 self.scheduler
-                    .handle_exec_phase(&self.peer_id, &job_id, name, payload)
+                    .handle_exec_phase(&self.peer_id, &job_id, name, payload, finish_on_abort)
                     .await;
             }
             JobEvent::ExecUsageWindow { job_id, metrics } => {

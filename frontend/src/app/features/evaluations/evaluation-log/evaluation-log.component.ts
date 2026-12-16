@@ -35,6 +35,7 @@ import { ApiError } from '@core/services/api.service';
 import { NotifyService } from '@core/services/notify.service';
 import { ExecJobsService } from '@core/services/exec-jobs.service';
 import { ExecJobListComponent } from '@features/exec-jobs/exec-job-list/exec-job-list.component';
+import { isOpenExecJob } from '@features/exec-jobs/exec-job-status';
 import { ConfirmService } from '@shared/confirm';
 import { AccessService, WritableDirective } from '@shared/access';
 import { BuildOrigin, CopyMenuService, links } from '@shared/routing';
@@ -159,6 +160,9 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
   pendingJobLink = computed(() => (this.authService.isAuthenticated() ? links.boardPendingJob({ evaluation_id: this.evaluationId }) : null));
   activeBuildsCount = signal(0);
   execJobsWaitingWithReason = signal<ExecJobSummary[]>([]);
+  allExecJobs = signal<ExecJobSummary[]>([]);
+  canForceAbort = computed(() => !this.isRunning()
+    && this.allExecJobs().some((job) => job.abort_requested_at != null && isOpenExecJob(job.status)));
   execJobStartingId = signal<string | null>(null);
 
   projectName = '';
@@ -1257,7 +1261,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     }
     const ev = this.evaluation();
     const target = evaluationAbortTarget(ev?.task_display_name || ev?.task_name || this.projectName, ev?.commit);
-    this.confirm.confirm(abortEvaluationConfirm(target, () => this.abortRequest()))
+    this.confirm.confirm(abortEvaluationConfirm(target, () => this.abortRequest(), this.canForceAbort()))
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe(() => this.evaluationAborted());
   }
@@ -1278,7 +1282,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
   }
 
   private abortRequest(): Observable<string> {
-    return this.evalService.abortEvaluation(this.evaluationId);
+    return this.evalService.abortEvaluation(this.evaluationId, this.canForceAbort());
   }
 
   private evaluationAborted(): void {

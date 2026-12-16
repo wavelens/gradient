@@ -43,4 +43,5 @@ pub struct ExecInbox {
     pub channels: GuestChannelInbox,
     pub channel_read_totals_watch: watch::Receiver<GuestChannelReadBytesByChannelId>,
     pub keep_vm_running: watch::Receiver<bool>,
+    pub stop_at_phase_end: watch::Receiver<bool>,
 }

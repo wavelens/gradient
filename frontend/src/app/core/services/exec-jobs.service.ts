@@ -48,8 +48,8 @@ export class ExecJobsService {
     return this.api.get<ExecJobPullRequestView[]>(`exec/${job}/pull-requests`);
   }
 
-  abort(job: string): Observable<string> {
-    return this.api.post<string>(`exec/${job}/abort`);
+  abort(job: string, force = false): Observable<string> {
+    return this.api.post<string>(`exec/${job}/abort`, { force });
   }
 
   run(job: string): Observable<string> {

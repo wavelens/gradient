@@ -20,6 +20,7 @@ pub async fn record<C: ConnectionTrait>(
     attempt: ExecJobAttemptId,
     name: String,
     payload: Vec<u8>,
+    finish_on_abort: bool,
 ) -> Result<Option<MExecJob>, DbErr> {
     let Some(open) = EExecJobAttempt::find_by_id(attempt)
         .filter(CExecJobAttempt::EndedAt.is_null())
@@ -37,6 +38,7 @@ pub async fn record<C: ConnectionTrait>(
             name,
             payload,
             created_at: gradient_types::now(),
+            finish_on_abort,
         },
     )
     .await?;
@@ -51,6 +53,7 @@ pub async fn of_attempt<C: ConnectionTrait>(
         .select_only()
         .column(CExecJobPhase::Attempt)
         .column(CExecJobPhase::Name)
+        .column(CExecJobPhase::FinishOnAbort)
         .column(CExecJobPhase::CreatedAt)
         .filter(CExecJobPhase::Attempt.eq(attempt))
         .order_by_asc(CExecJobPhase::CreatedAt)

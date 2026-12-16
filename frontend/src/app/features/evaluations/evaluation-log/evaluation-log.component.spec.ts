@@ -1705,8 +1705,21 @@ describe('EvaluationLogComponent', () => {
       const success = vi.spyOn(TestBed.inject(NotifyService), 'success');
       cmp.requestAbort(new MouseEvent('click'));
       expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Abort Evaluation', target: 'CI · abc1234d' }));
-      expect(abort).toHaveBeenCalledWith('eval-1');
+      expect(abort).toHaveBeenCalledWith('eval-1', false);
       expect(success).toHaveBeenCalledWith('Evaluation aborted');
+    });
+
+    it('offers a force abort once the evaluation ended while an exec job waits for its phase end', () => {
+      const { cmp, confirm } = setup();
+      cmp.evaluationId = 'eval-1';
+      cmp.evaluation.set({ id: 'eval-1', status: 'Aborted', commit: 'abc1234def5678', task_name: 'ci' } as EvaluationResponse);
+      expect(cmp.canForceAbort()).toBe(false);
+      cmp.allExecJobs.set([{ status: 'running', abort_requested_at: '2026-12-16T10:00:00' } as ExecJobSummary]);
+      expect(cmp.canForceAbort()).toBe(true);
+      const abort = vi.spyOn(TestBed.inject(EvaluationsService), 'abortEvaluation').mockReturnValue(of('ok'));
+      cmp.requestAbort(new MouseEvent('click'));
+      expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Force Abort Evaluation', confirmLabel: 'Force Abort' }));
+      expect(abort).toHaveBeenCalledWith('eval-1', true);
     });
 
     it('sends nothing when the abort is cancelled', () => {

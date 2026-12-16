@@ -41,6 +41,7 @@ pub struct ExecNodeDetail {
 pub struct ExecJobPhaseRow {
     pub attempt: ExecJobAttemptId,
     pub name: String,
+    pub finish_on_abort: bool,
     pub created_at: NaiveDateTime,
 }
 
@@ -216,6 +217,7 @@ pub async fn one<C: ConnectionTrait>(
         .select_only()
         .column(CExecJobPhase::Attempt)
         .column(CExecJobPhase::Name)
+        .column(CExecJobPhase::FinishOnAbort)
         .column(CExecJobPhase::CreatedAt)
         .filter(CExecJobPhase::ExecJob.eq(job.id))
         .order_by_asc(CExecJobPhase::CreatedAt)

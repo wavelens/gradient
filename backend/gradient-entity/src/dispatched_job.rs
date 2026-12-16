@@ -102,6 +102,7 @@ pub struct Model {
     pub worker_elapsed_ms: Option<i64>,
     pub worker_connection: Option<WorkerConnectionId>,
     pub abort_requested_at: Option<NaiveDateTime>,
+    pub stop_after_phase_requested_at: Option<NaiveDateTime>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

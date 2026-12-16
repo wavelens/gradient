@@ -156,6 +156,7 @@ fn response(
         .map(|phase| ExecJobPhaseView {
             attempt: number_of(phase.attempt),
             name: phase.name,
+            finish_on_abort: phase.finish_on_abort,
             created_at: phase.created_at,
         })
         .collect();
@@ -187,6 +188,7 @@ fn response(
         retries_left: job.retries_left,
         depends_on: (!spec.manual_start).then_some(spec.depends_on),
         keep_vm_running: job.keep_vm_running,
+        abort_requested_at: job.abort_requested_at,
         program_exit_code: job.program_exit_code,
         created_at: job.created_at,
         started_at: job.started_at,
@@ -227,6 +229,7 @@ fn summary(row: ExecJobRow, clusters: &HashMap<DispatchedJobId, ClusterJobId>) -
         devices: spec.devices,
         depends_on: (!spec.manual_start).then_some(spec.depends_on),
         keep_vm_running: row.job.keep_vm_running,
+        abort_requested_at: row.job.abort_requested_at,
         program_exit_code: row.job.program_exit_code,
         started_at: row.job.started_at,
         last_phase: row.last_phase,

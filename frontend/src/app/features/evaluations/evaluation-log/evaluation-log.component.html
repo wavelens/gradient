@@ -56,7 +56,8 @@
 
       @if (ev.task_name; as task) {
         <app-exec-job-list isCompact [evaluation]="ev.id" [evaluationStatus]="ev.status" [project]="projectName" [task]="task" [canTrigger]="triggerAccess().canEdit"
-                           (openExecJobsWaitingWithReason)="execJobsWaitingWithReason.set($event)" />
+                           (openExecJobsWaitingWithReason)="execJobsWaitingWithReason.set($event)"
+                           (allExecJobsLoadedOrPolled)="allExecJobs.set($event)" />
       }
 
       <gr-menu #buildMenu [model]="buildMenuModel()" />
@@ -205,8 +206,8 @@
           @if (isRunning() && liveConnectionOpen() !== null) { <gr-live-status [connected]="!!liveConnectionOpen()" /> }
           <a grButton size="small" label="Summary" icon="summarize" severity="secondary"
              [routerLink]="links.evaluationSummary(projectName, evaluationId)"></a>
-          @if (isRunning()) {
-            <button *appWritable="triggerAccess()" grButton label="Abort" icon="close"
+          @if (isRunning() || canForceAbort()) {
+            <button *appWritable="triggerAccess()" grButton [label]="canForceAbort() ? 'Force Abort' : 'Abort'" icon="close"
               severity="danger" size="small"
               (click)="requestAbort($event)" [loading]="aborting()" [disabled]="aborting()"></button>
           }

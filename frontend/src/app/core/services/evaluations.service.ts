@@ -41,8 +41,8 @@ export class EvaluationsService {
     return this.api.get<EvaluationMessageResponse[]>(`evals/${evalId}/messages`);
   }
 
-  abortEvaluation(id: string): Observable<string> {
-    return this.api.post<string>(`evals/${id}`, { method: 'abort' });
+  abortEvaluation(id: string, force = false): Observable<string> {
+    return this.api.post<string>(`evals/${id}`, { method: force ? 'force_abort' : 'abort' });
   }
 
   prioritizeEvaluation(id: string): Observable<string> {

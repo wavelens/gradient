@@ -124,6 +124,9 @@ impl Scheduler {
                 .retain(|waiting| !own.iter().any(|job| job.job_id == waiting.job_id));
             reattached.extend(own);
         }
+        for job in &reattached {
+            self.resend_stop_at_phase_end(worker_id, &job.job_id).await;
+        }
         Reclaimed {
             reattached,
             unknown,

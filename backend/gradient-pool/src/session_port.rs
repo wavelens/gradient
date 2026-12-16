@@ -76,6 +76,9 @@ pub enum SessionSignal {
         job_id: String,
         keep_vm_running: bool,
     },
+    StopJobAtPhaseEnd {
+        job_id: String,
+    },
     SendJobDemand {
         kind: JobKind,
         ready: u32,

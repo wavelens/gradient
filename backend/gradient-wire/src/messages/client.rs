@@ -250,6 +250,8 @@ pub enum ClientMessage {
         job_id: String,
         name: String,
         payload: Vec<u8>,
+        #[proto(76, default)]
+        finish_on_abort: bool,
     },
 
     #[proto(44)]

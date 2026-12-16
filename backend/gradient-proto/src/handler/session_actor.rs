@@ -527,6 +527,18 @@ impl Actor for SessionActor {
                     myself.stop(Some("write failed".into()));
                 }
             }
+            SessionMsg::Signal(SessionSignal::StopJobAtPhaseEnd { job_id }) => {
+                if st.writer.version() < gradient_wire::STOP_JOB_AT_PHASE_END_SINCE {
+                    let reason = "exec job aborted".to_owned();
+                    let _ = myself
+                        .send_message(SessionMsg::Signal(SessionSignal::Abort { job_id, reason }));
+                    return Ok(());
+                }
+                let msg = ServerMessage::StopJobAtPhaseEnd { job_id };
+                if send_server_msg(&st.writer, &msg).await.is_err() {
+                    myself.stop(Some("write failed".into()));
+                }
+            }
             SessionMsg::Signal(SessionSignal::ClusterAssign { job_id }) => {
                 let Some(prepared) = st.scheduler.cluster.prepared.take(&job_id).await else {
                     return Ok(());

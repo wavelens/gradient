@@ -33,7 +33,7 @@ client
 31:EvalShardsPlanned{job_id:str,shards:seq<{pattern:str,set:seq<str>,children:opt<seq<str>>}>}
 32:EvalShardRequest{job_id:str,have_source:bool,finished:opt<{id:str,deferred:seq<{pattern:str,set:seq<str>,children:opt<seq<str>>}>}>,held:seq<str>}
 33:RunningJobs{assignments:seq<{assignment_id:str,kind:[0:Flake{},1:Build{},2:Exec{}]}>}
-34:JobPhase{job_id:str,name:str,payload:bytes}
+34:JobPhase{job_id:str,name:str,payload:bytes,finish_on_abort:bool}
 35:GuestChannelData{channel_id:u64,data:bytes}
 36:CloseGuestChannel{channel_id:u64,exit_code:opt<i32>,message:opt<str>}
 37:VmState{vm:str,state:[0:Warm{},1:Running{},2:Stopped{}],job_id:opt<str>}
@@ -85,3 +85,4 @@ server
 38:NarBatch{job_id:str,nars:seq<{store_path:str,data:bytes}>}
 39:InputsCommitted{job_id:str,paths:seq<{path:str,cached:bool,file_size:opt<u64>,nar_size:opt<u64>,url:opt<str>,nar_hash:opt<str>,file_hash:opt<str>,references:opt<seq<str>>,signatures:opt<seq<str>>,deriver:opt<str>,ca:opt<str>}>}
 40:UploadPathResults{request_id:u64,rejected:seq<(str,str)>}
+41:StopJobAtPhaseEnd{job_id:str}

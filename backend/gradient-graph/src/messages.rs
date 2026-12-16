@@ -310,6 +310,7 @@ pub enum Transition {
         attempt: ExecJobAttemptId,
         name: String,
         payload: Vec<u8>,
+        finish_on_abort: bool,
     },
     ExecAttemptEnded {
         attempt: ExecJobAttemptId,
@@ -321,6 +322,10 @@ pub enum Transition {
     },
     AbortExecJob {
         exec_job: ExecJobId,
+        force: bool,
+    },
+    ForceAbortEvaluationExecJobs {
+        evaluation: EvaluationId,
     },
     FailExecJob {
         exec_job: ExecJobId,
@@ -347,6 +352,7 @@ pub struct TransitionReport {
     pub prioritized_shared_builds: Vec<DerivationBuildId>,
     pub already_aborted: bool,
     pub aborted_exec_jobs: Vec<ExecJobId>,
+    pub deferred_abort_exec_jobs: Vec<ExecJobId>,
     pub aborted_continuations: Vec<ExecJobId>,
     pub substitute_log: Option<SubstituteLog>,
     pub refusal: Option<BuildRefusal>,

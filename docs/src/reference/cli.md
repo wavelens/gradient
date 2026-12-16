@@ -222,7 +222,7 @@ gradient account switch work
 | `gradient builds sbom <ID>` | `--output-file <PATH>` | Save the CycloneDX SBOM of the build, with its runtime and build-time dependencies. Default file: the name from the server in the current directory. |
 | `gradient builds follow <ID>` | - | Print live status and progress events for a build. With `--json`, each event is one line of JSON. |
 | `gradient evaluation retry <EVALUATION>` | - | Start a new evaluation of the same commit. If the previous evaluation did not finish listing its entry points, evaluate from the start. Otherwise keep the entry points and rebuild only the failed builds. Print the UUID of the new evaluation. |
-| `gradient evaluation abort <EVALUATION>` | - | Abort a running evaluation |
+| `gradient evaluation abort <EVALUATION>` | `--force` | Abort a running evaluation. `--force`: Stop at once, also a job in a phase started with `gradient-phase --abort finish` |
 | `gradient evaluation prioritize <EVALUATION>` | - | Distribute all builds of the running evaluation ahead of other jobs. Superuser only. |
 | `gradient evaluation summary <EVALUATION>` | - | Show failed builds with the packages that they block, the attributes that failed evaluation and the packages that were fixed since the last evaluation. |
 | `gradient evaluation report <EVALUATION>` | `--output-file <PATH>`, `--keep-real-identities`, `--anonymize-package-names`, `--exclude-failed-build-logs`, `--include-worker-fleet`, `--include-exec-jobs` | Save an SQLite diagnostic report for a bug report. Default settings anonymize identifying information and include failed build logs. Only a user with permission to manage workers can use the `--include-worker-fleet` flag. |
@@ -292,7 +292,7 @@ Exec jobs are programs that `gradient run` can launch on exec workers. These com
 | Command | Options | Description |
 |---|---|---|
 | `gradient exec-job list <EVALUATION>` | - | List the exec jobs for an evaluation |
-| `gradient exec-job show\|logs\|cancel <JOB>` | - | Show details of an exec job, output logs, or cancel the job. |
+| `gradient exec-job show\|logs\|cancel <JOB>` | `--force` (cancel) | Show details of an exec job, output logs, or cancel the job. |
 | `gradient exec-job artifact list <JOB>`, `gradient exec-job artifact download <JOB> <PATH>` | `--node-index <N>`, `--output-file-path <FILE>` | List the output files of a job, or download one of them. Keep a path with `/` as one argument. |
 | `gradient exec-job keep-vm-running <JOB> on\|off` | - | Specify whether to leave the VM running after program exit, or to stop it. |
 | `gradient exec-job console <JOB>` | `--node-index <N>` | Connect the terminal to the VM serial console. Use `~.` at the start of a line to detach without stopping the job. The console can reject `--json`. |

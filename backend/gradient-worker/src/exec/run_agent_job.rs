@@ -24,6 +24,7 @@ use super::job::{
 };
 use super::job_channels::JobChannels;
 use super::keep_vm::KeepVmRunning;
+use super::stop_at_phase::StopAtPhaseRequest;
 use super::uploads::{GuestUploads, guest_upload_staging_bytes_from_requested_disk_mb};
 use crate::executor::failure::BuildError;
 use crate::executor::watchdog::Watchdog;
@@ -165,6 +166,7 @@ impl ExecRun<'_> {
                 ),
             ),
             keep_vm_running: KeepVmRunning::new(inbox.keep_vm_running, false, None),
+            stop_at_phase_end: StopAtPhaseRequest::new(inbox.stop_at_phase_end),
             out_of_memory: OutOfMemoryDetection::OomKillInMemoryEvents(memory_events),
         };
         finish(&mut agent, &mut *self.updater, &mut job).await

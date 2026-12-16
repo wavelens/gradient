@@ -33,6 +33,9 @@ pub enum Commands {
     #[command(add = McpToolMayRunCommand)]
     Abort {
         evaluation: TaskOrEvaluationReference,
+        /// Stop at once, also a job in a phase started with `gradient-phase --abort finish`
+        #[arg(long)]
+        force: bool,
     },
     /// Assign all builds of the running evaluation ahead of other work. Superuser access only.
     #[command(add = McpToolMayRunCommand)]
@@ -114,9 +117,9 @@ pub async fn handle(cmd: Commands, out: Output) {
             out.ok(&id);
             out.human(format!("Started evaluation {id}"));
         }
-        Commands::Abort { evaluation } => {
+        Commands::Abort { evaluation, force } => {
             let evaluation = evaluation_uuid_from_reference(&client, &evaluation, out).await;
-            print_server_action_message_or_exit(evals.abort(&evaluation).await, out)
+            print_server_action_message_or_exit(evals.abort(&evaluation, force).await, out)
         }
         Commands::Prioritize { evaluation } => {
             let evaluation = evaluation_uuid_from_reference(&client, &evaluation, out).await;

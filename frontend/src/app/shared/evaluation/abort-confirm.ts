@@ -16,12 +16,14 @@ export function buildAbortTargetLine(build: string, task: string): string {
   return `${build} · ${task}`;
 }
 
-export function abortEvaluationConfirm<T>(target: string, action: () => Observable<T>): ConfirmRequest<T> {
+export function abortEvaluationConfirm<T>(target: string, action: () => Observable<T>, force = false): ConfirmRequest<T> {
   return {
-    title: 'Abort Evaluation',
+    title: force ? 'Force Abort Evaluation' : 'Abort Evaluation',
     target,
-    consequence: 'Running builds that no other evaluation needs get canceled.',
-    confirmLabel: 'Abort',
+    consequence: force
+      ? 'Exec jobs in a phase marked to finish on abort stop at once, in the middle of that phase.'
+      : 'Running builds that no other evaluation needs get canceled.',
+    confirmLabel: force ? 'Force Abort' : 'Abort',
     failure: 'Evaluation abort failed.',
     severity: 'danger',
     action,

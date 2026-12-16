@@ -21,24 +21,42 @@ apps.x86_64-linux.train = {
   type = "app";
   program = "${pkgs.writeShellScript "train" ''
     start=1
-    [ -n "$GRADIENT_PHASE" ] && start=$(cat "$GRADIENT_PHASE_PAYLOAD_FILE") # (1)!
+    [ -n "$GRADIENT_PHASE" ] && start=$(${pkgs.jq}/bin/jq .next_epoch "$GRADIENT_PHASE_PAYLOAD_FILE") # (1)!
     for epoch in $(seq "$start" 10); do
-      python train.py --epoch "$epoch"
-      echo $((epoch + 1)) > next-epoch
-      gradient-phase "epoch-$epoch" next-epoch # (2)!
+      checkpoint="s3://models/train/epoch-$epoch.pt"
+      python train.py --epoch "$epoch" --save "$checkpoint"
+      printf '{"next_epoch": %d, "checkpoint": "%s"}' $((epoch + 1)) "$checkpoint" > state.json
+      gradient-phase "epoch-$epoch" state.json # (2)!
     done
   ''}";
   passthru.gradient = { devices = [ "gpu:h100" ]; retries = 2; };
 };
 ```
 
-1. Restarted attempts read the last phase name from `GRADIENT_PHASE`. Those attempts read the payload from `GRADIENT_PHASE_PAYLOAD_FILE`.
-2. The command form is `gradient-phase <name> [payload-file]`. A payload file is optional.
+1. Restarted attempts read the last phase name from `GRADIENT_PHASE` and its state file from `GRADIENT_PHASE_PAYLOAD_FILE`.
+2. The command form is `gradient-phase <name> [state-file] [--abort stop|finish]`. The state file is optional.
 
+- State files hold a small JSON state, such as the next step and the location of a checkpoint in fast file storage like S3. Large files belong in that storage or in the job outputs, never in a phase.
 - Job logs include a boundary for each phase. Raw logs contain line `::gradient-phase:: <name>`.
 - Phases trigger event `exec_job.phase`. Details appear in [Events and Webhooks](../reference/events.md).
-- Names contain 1 to 128 printable characters. Payloads contain up to 64 KiB.
-- Larger payloads fail with `phase payload is <n> bytes, the limit is 65536` and exit with code 1.
+- Names contain 1 to 128 printable characters. State files contain up to 64 KiB.
+- Larger state files fail with `phase payload is <n> bytes, the limit is 65536` and exit with code 1.
+
+### Finish a Phase on Abort { #finish-on-abort }
+
+Phases that start with `--abort finish` run to completion after **Abort**. One example is a database migration that can't stop halfway.
+
+```sh
+gradient-phase migrate --abort finish
+psql -f migrate.sql
+gradient-phase deploy
+```
+
+- The program can stop at the next `gradient-phase` call, or exit on its own. The job can then finish as `aborted` and get no automatic retry.
+- Phases with `--abort stop`, the default, stop at once on an **Abort**.
+- The **Abort** button can change to **Force Abort** on the job page and the evaluation page. The change can happen during the wait for the phase to end. **Force Abort** can stop the job immediately. The CLI flag `--force` can do the same.
+- Multi-node jobs ignore the flag and always stop at once.
+- Retry attempts start without the flag. Programs that resume a phase midway must call `gradient-phase <name> --abort finish` again.
 
 ## 2. Upload Outputs
 
@@ -77,6 +95,7 @@ The job page has a **Metrics** view with CPU, RAM and disk use of the guest over
 
 - Job logs show the phase boundaries.
 - Phases appear in the **Timeline** of the job page, each one lasting until the next.
+- After **Abort**, jobs in a phase with `--abort finish` display **Force Abort** and a notification until the end of the phase.
 - Outputs appear on the job page with their size.
 
 ## Next Steps

@@ -284,6 +284,16 @@ describe('ExecJobPageComponent', () => {
     expect(toasts()).toContainEqual(expect.objectContaining({ severity: 'success', summary: 'Exec job added to queue' }));
   });
 
+  it('offers a force abort while an abort waits for the end of the current phase', () => {
+    const { fixture, abort } = setup('running', SSH, {}, { ...job('running'), abort_requested_at: '2026-12-16T10:00:00' });
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('gr-message-banner')?.textContent).toContain('end of the current phase');
+    const button = abortButton(root);
+    expect(button?.textContent).toContain('Force Abort');
+    button?.click();
+    expect(abort).toHaveBeenCalledWith('j1', true);
+  });
+
   it('puts abort at the end of the info bar', () => {
     const { fixture } = setup('running');
     const actions = (fixture.nativeElement as HTMLElement).querySelector('.info-bar-right');
@@ -612,8 +622,8 @@ describe('ExecJobPageComponent', () => {
     const { fixture, abort, confirm } = setup('running');
     abortButton(fixture.nativeElement)?.click();
     expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Abort Exec Job', target: 'apps.x86_64-linux.train' }));
-    expect(abort).toHaveBeenCalledWith('j1');
-    expect(toasts()).toContainEqual(expect.objectContaining({ severity: 'success', summary: 'Exec job aborted' }));
+    expect(abort).toHaveBeenCalledWith('j1', false);
+    expect(toasts()).toContainEqual(expect.objectContaining({ severity: 'success', summary: 'Abort requested' }));
   });
 
   it('sends nothing and shows no toast when the abort is cancelled', () => {

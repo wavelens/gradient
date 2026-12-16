@@ -96,12 +96,26 @@ static REQUEUE_NODES_SQL: LazyLock<String> = LazyLock::new(|| {
 fn finish_sql(status: ExecJobStatus) -> String {
     format!(
         "UPDATE exec_job SET status = {to}, message = $2, waiting_reason = NULL, \
-         keep_vm_running = false, finished_at = (now() AT TIME ZONE 'UTC') \
+         keep_vm_running = false, abort_requested_at = NULL, \
+         finished_at = (now() AT TIME ZONE 'UTC') \
          WHERE id = $1 AND status IN ({open}) RETURNING *",
         to = exec(status),
         open = exec_in(&ExecJobStatus::OPEN),
     )
 }
+
+static REQUEST_ABORT_IF_RUNNING_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE exec_job j \
+         SET abort_requested_at = COALESCE(j.abort_requested_at, (now() AT TIME ZONE 'UTC')), \
+         keep_vm_running = false \
+         WHERE j.id = $1 AND j.status = {running} AND j.program_exit_code IS NULL \
+         AND EXISTS (SELECT 1 FROM exec_job_attempt a \
+              WHERE a.exec_job = $1 AND a.ended_at IS NULL) \
+         RETURNING j.*",
+        running = exec(ExecJobStatus::Running),
+    )
+});
 
 static COMPLETE_SQL: LazyLock<String> = LazyLock::new(|| finish_sql(ExecJobStatus::Completed));
 static FAIL_SQL: LazyLock<String> = LazyLock::new(|| finish_sql(ExecJobStatus::Failed));
@@ -133,6 +147,8 @@ crate::sql_lazy! {
         params = [NewUuid];
     EXEC_PROGRAM_EXITED = || PROGRAM_EXITED_SQL.as_str(),
         params = [NewUuid, Int(3)];
+    REQUEST_EXEC_JOB_ABORT_IF_RUNNING = || REQUEST_ABORT_IF_RUNNING_SQL.as_str(),
+        params = [NewUuid];
 }
 
 crate::sql! {
@@ -285,6 +301,17 @@ pub async fn finish<C: ConnectionTrait>(
     };
     MExecJob::find_by_statement(
         statement.bind([Value::Uuid(Some(job.into_inner())), Value::String(message)]),
+    )
+    .one(db)
+    .await
+}
+
+pub async fn request_abort_if_running<C: ConnectionTrait>(
+    db: &C,
+    job: ExecJobId,
+) -> Result<Option<MExecJob>, DbErr> {
+    MExecJob::find_by_statement(
+        REQUEST_EXEC_JOB_ABORT_IF_RUNNING.bind([Value::Uuid(Some(job.into_inner()))]),
     )
     .one(db)
     .await

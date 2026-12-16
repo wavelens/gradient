@@ -139,7 +139,7 @@ async fn finish(client: &connector::Client, job: &str, end: TerminalEnd, out: Ou
             message.unwrap_or_else(|| "Program exited without an exit code.".to_owned()),
         ),
         TerminalEnd::EscapeRequested => {
-            match client.exec_jobs().abort(job).await {
+            match client.exec_jobs().abort(job, false).await {
                 Ok(_) => out.progress("Job aborted."),
                 Err(e) => out.progress(format!("Failed to abort job: {e}")),
             }

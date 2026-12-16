@@ -1,5 +1,9 @@
 // Generated from docs/gradient-api.yaml by gradient-api-spec. Do not edit.
 
+export interface AbortJobRequest {
+  force?: boolean;
+}
+
 export type AbortReason = "user" | "superseded" | "no_connected_worker_can_build_required_systems";
 
 export type AccessReason = "direct" | "team" | "owner" | "superuser";
@@ -1189,7 +1193,7 @@ export interface EvaluationAbortReplacementRetryPhaseStartsAndExpectedDuration {
   expected_duration_ms?: number | null;
 }
 
-export type EvaluationAction = "abort";
+export type EvaluationAction = "abort" | "force_abort";
 
 export interface EvaluationFailureSummary {
   compared_with?: ComparedEvaluation | null;
@@ -1349,6 +1353,7 @@ export interface ExecJobOutputView {
 export interface ExecJobPhaseView {
   name: string;
   attempt: number;
+  finish_on_abort?: boolean;
   created_at: string;
 }
 
@@ -1386,6 +1391,7 @@ export interface ExecJobResponse {
   retries_left: number;
   depends_on?: string[] | null;
   keep_vm_running: boolean;
+  abort_requested_at?: string | null;
   program_exit_code?: number | null;
   created_at: string;
   started_at?: string | null;
@@ -1418,6 +1424,7 @@ export interface ExecJobSummary {
   devices: DeviceRequest[];
   depends_on?: string[] | null;
   keep_vm_running: boolean;
+  abort_requested_at?: string | null;
   program_exit_code?: number | null;
   started_at?: string | null;
   last_phase?: string | null;

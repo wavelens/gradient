@@ -870,8 +870,10 @@ impl<'a> InboundContext<'a> {
                 job_id,
                 name,
                 payload,
+                finish_on_abort,
             } => {
-                self.on_job_phase(job_id, name, payload).await;
+                self.on_job_phase(job_id, name, payload, finish_on_abort)
+                    .await;
                 true
             }
             ClientMessage::GuestChannelData { channel_id, data } => {
@@ -965,7 +967,13 @@ impl<'a> InboundContext<'a> {
         }
     }
 
-    async fn on_job_phase(&self, job_id: String, name: String, payload: Vec<u8>) {
+    async fn on_job_phase(
+        &self,
+        job_id: String,
+        name: String,
+        payload: Vec<u8>,
+        finish_on_abort: bool,
+    ) {
         if payload.len() > MAX_PHASE_PAYLOAD {
             warn!(peer_id = %self.peer_id, %job_id, %name, bytes = payload.len(), "phase payload over {MAX_PHASE_PAYLOAD} bytes; dropped");
             return;
@@ -980,6 +988,7 @@ impl<'a> InboundContext<'a> {
                 job_id,
                 name,
                 payload,
+                finish_on_abort,
             })
             .await;
     }
@@ -3469,6 +3478,7 @@ mod exec_report_tests {
             job_id: job_id.into(),
             name: name.into(),
             payload,
+            finish_on_abort: false,
         }
     }
 

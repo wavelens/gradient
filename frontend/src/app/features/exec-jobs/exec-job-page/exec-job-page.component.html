@@ -160,7 +160,7 @@
                     [loading]="switchingKeep()" [disabled]="switchingKeep()" (click)="toggleKeepVmRunning()"></button>
           }
           @if (open()) {
-            <button *appWritable="triggerAccess()" grButton label="Abort" icon="close" severity="danger" size="small"
+            <button *appWritable="triggerAccess()" grButton [label]="getAbortLabel(job)" icon="close" severity="danger" size="small"
                     (click)="abort()"></button>
           } @else {
             <button *appWritable="triggerAccess()" grButton label="Run again" icon="refresh" size="small"
@@ -183,6 +183,9 @@
             <button *appWritable="triggerAccess()" grButton label="Let VM stop" size="small" severity="secondary"
                     [loading]="switchingKeep()" [disabled]="switchingKeep()" (click)="letVmStop()"></button>
           </gr-message-banner>
+        }
+        @if (open() && job.abort_requested_at) {
+          <gr-message-banner>Abort requested. The job can stop at the end of the current phase.</gr-message-banner>
         }
         @if (job.message) {
           <gr-message-banner [type]="phase(job.status) === 'failure' ? 'error' : 'info'">{{ job.message }}</gr-message-banner>
