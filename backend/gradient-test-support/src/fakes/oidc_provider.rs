@@ -33,18 +33,16 @@ async fn discovery(State(base): State<String>) -> Json<Value> {
         "authorization_endpoint": format!("{base}/authorize"),
         "token_endpoint": format!("{base}/token"),
         "jwks_uri": format!("{base}/jwks"),
-        "id_token_signing_alg_values_supported": ["EdDSA"],
+        "id_token_signing_alg_values_supported": ["RS256", "RS384", "PS256", "ES256", "EdDSA"],
     }))
 }
 
-async fn token(State(base): State<String>) -> Json<Value> {
+pub fn sign_id_token(header: &Header, issuer: &str) -> String {
     let now = chrono::Utc::now().timestamp();
-    let mut header = Header::new(Algorithm::EdDSA);
-    header.kid = Some("test-key".into());
-    let id_token = encode(
-        &header,
+    encode(
+        header,
         &json!({
-            "iss": base,
+            "iss": issuer,
             "sub": FAKE_ID_TOKEN_SUBJECT,
             "aud": CLIENT_ID,
             "iat": now,
@@ -54,21 +52,29 @@ async fn token(State(base): State<String>) -> Json<Value> {
         }),
         &EncodingKey::from_ed_pem(ED25519_PRIVATE_KEY_PEM.as_bytes()).unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+pub fn public_key_jwk() -> Value {
+    json!({
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": ED25519_PUBLIC_KEY_BASE64URL,
+        "kid": "test-key",
+        "alg": "EdDSA",
+        "use": "sig",
+    })
+}
+
+async fn token(State(base): State<String>) -> Json<Value> {
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.kid = Some("test-key".into());
+    let id_token = sign_id_token(&header, &base);
     Json(json!({ "access_token": "access", "token_type": "Bearer", "id_token": id_token }))
 }
 
 async fn jwks() -> Json<Value> {
-    Json(json!({
-        "keys": [{
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": ED25519_PUBLIC_KEY_BASE64URL,
-            "kid": "test-key",
-            "alg": "EdDSA",
-            "use": "sig",
-        }]
-    }))
+    Json(json!({ "keys": [public_key_jwk()] }))
 }
 
 #[expect(clippy::disallowed_methods, reason = "test harness server")]
