@@ -264,7 +264,6 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(
                     tasks::triggers::get_project_repository_trigger_suggestions
                 ))
-                .routes(routes!(tasks::evaluations::post_task_evaluate))
                 .routes(routes!(
                     tasks::evaluations::delete_finished_evaluations_before_date
                 ))
@@ -276,13 +275,11 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                     tasks::management::post_task_active,
                     tasks::management::delete_task_active
                 ))
-                .routes(routes!(evals::actions::post_evaluation))
                 .routes(routes!(evals::log::post_evaluation_builds))
                 .routes(routes!(evals::report::get_evaluation_report))
                 .routes(routes!(evals::actions::post_evaluation_prioritize))
                 .routes(routes!(evals::actions::post_evaluation_retry))
                 .routes(routes!(builds::actions::post_build_prioritize))
-                .routes(routes!(builds::actions::post_build_abort))
                 .routes(routes!(builds::actions::post_build_retry))
                 .routes(routes!(exec_jobs::actions::post_exec_job_abort))
                 .routes(routes!(exec_jobs::actions::post_exec_job_run))
@@ -489,12 +486,9 @@ pub(crate) fn optional_api() -> OpenApiRouter<Arc<ServerState>> {
         enveloped(wildcard(
             OpenApiRouter::new()
                 .routes(routes!(user::get))
-                .routes(routes!(projects::management::get_project))
                 .routes(routes!(notices::handlers::list_visible_project_notices))
                 .routes(routes!(membership::endpoints::project::list_members))
                 .routes(routes!(tasks::management::get))
-                .routes(routes!(tasks::management::get_task))
-                .routes(routes!(tasks::evaluations::get_task_evaluations))
                 .routes(routes!(tasks::evaluations::get_task_details))
                 .routes(routes!(tasks::channel::get_task_channel))
                 .routes(routes!(
@@ -503,24 +497,13 @@ pub(crate) fn optional_api() -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(tasks::evaluations::get_task_entry_points))
                 .routes(routes!(tasks::metrics::get_task_metrics))
                 .routes(routes!(tasks::metrics::get_entry_point_metrics))
-                .routes(routes!(evals::query::get_evaluation))
-                .routes(routes!(evals::query::get_evaluation_messages))
-                .routes(routes!(evals::query::get_evaluation_builds))
                 .routes(routes!(evals::summary::get_evaluation_summary))
                 .routes(routes!(evals::artefacts::get_artefacts))
                 .routes(routes!(builds::closure::get_eval_closure))
                 .routes(routes!(board::get_eval_flake_graph))
                 .routes(routes!(builds::closure::get_eval_runtime_closure))
-                .routes(routes!(builds::query::get_build))
-                .routes(routes!(
-                    builds::log::get_build_log,
-                    builds::log::post_build_log
-                ))
+                .routes(routes!(builds::log::post_build_log))
                 .routes(routes!(builds::attempts::list_build_attempts))
-                .routes(routes!(builds::log_chunks::get_build_log_chunks))
-                .routes(routes!(builds::log_chunks::get_build_log_chunk))
-                .routes(routes!(builds::log_chunks::get_build_log_lines))
-                .routes(routes!(builds::log_chunks::get_build_log_search))
                 .routes(routes!(builds::graph::get_build_graph))
                 .routes(routes!(builds::closure::get_build_closure))
                 .routes(routes!(builds::closure::get_build_runtime_closure))
@@ -536,7 +519,6 @@ pub(crate) fn optional_api() -> OpenApiRouter<Arc<ServerState>> {
                 ))
                 .routes(routes!(exec_jobs::query::list_evaluation_exec_jobs))
                 .routes(routes!(commits::get_commit))
-                .routes(routes!(caches::management::get_cache))
                 .routes(routes!(notices::handlers::list_visible_cache_notices))
                 .routes(routes!(caches::keys::get_cache_public_key))
                 .routes(routes!(
@@ -579,6 +561,40 @@ pub(crate) fn optional_api() -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(live::build_live_ws)),
             routes!(exec_jobs::outputs::get_exec_job_output),
         )),
+        BEARER,
+    )
+}
+
+pub(crate) fn optional_sign_in_read_routes() -> OpenApiRouter<Arc<ServerState>> {
+    optionally_secured(
+        enveloped(
+            OpenApiRouter::new()
+                .routes(routes!(projects::management::get_project))
+                .routes(routes!(tasks::management::get_task))
+                .routes(routes!(tasks::evaluations::get_task_evaluations))
+                .routes(routes!(evals::query::get_evaluation))
+                .routes(routes!(evals::query::get_evaluation_messages))
+                .routes(routes!(evals::query::get_evaluation_builds))
+                .routes(routes!(builds::query::get_build))
+                .routes(routes!(builds::log::get_build_log))
+                .routes(routes!(builds::log_chunks::get_build_log_chunks))
+                .routes(routes!(builds::log_chunks::get_build_log_chunk))
+                .routes(routes!(builds::log_chunks::get_build_log_lines))
+                .routes(routes!(builds::log_chunks::get_build_log_search))
+                .routes(routes!(caches::management::get_cache)),
+        ),
+        BEARER,
+    )
+}
+
+pub(crate) fn required_signin_action_api_routes() -> OpenApiRouter<Arc<ServerState>> {
+    secured(
+        enveloped(
+            OpenApiRouter::new()
+                .routes(routes!(tasks::evaluations::post_task_evaluate))
+                .routes(routes!(evals::actions::post_evaluation))
+                .routes(routes!(builds::actions::post_build_abort)),
+        ),
         BEARER,
     )
 }
