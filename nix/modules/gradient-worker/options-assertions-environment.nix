@@ -124,7 +124,7 @@ in {
       example = { GRADIENT_WORKER_BUILD_MAX_CONCURRENT = 8; };
       description = ''
         Environment variables of the Gradient worker.
-        The [configuration reference](https://wavelens.github.io/gradient/reference/configuration) lists every variable and its default.
+        The [configuration reference](https://gradient.ci/docs/reference/configuration) lists every variable and its default.
         Set a variable to `null` to unset it.
       '';
     };

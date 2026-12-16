@@ -18,7 +18,7 @@ describe('gr-label-help', () => {
 
   it('links the docs page safely in a new tab', async () => {
     const a = await render({ doc: 'reference/wildcards/' });
-    expect(a.getAttribute('href')).toBe('https://wavelens.github.io/gradient/reference/wildcards/');
+    expect(a.getAttribute('href')).toBe('https://gradient.ci/docs/reference/wildcards/');
     expect(a.getAttribute('target')).toBe('_blank');
     expect(a.getAttribute('rel')).toContain('noopener');
   });

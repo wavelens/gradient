@@ -8,7 +8,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Generate the report on the evaluation panel: three-dot menu -> **Diagnostic report** -> **Generate**. See [Report a Bug with a Diagnostic Report](https://wavelens.github.io/gradient/guides/diagnostic-report/).
+        Generate the report on the evaluation panel: three-dot menu -> **Diagnostic report** -> **Generate**. See [Report a Bug with a Diagnostic Report](https://gradient.ci/docs/guides/diagnostic-report/).
 
   - type: textarea
     id: description

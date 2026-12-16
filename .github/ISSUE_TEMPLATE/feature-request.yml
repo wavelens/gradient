@@ -8,7 +8,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Check the [Roadmap](https://wavelens.github.io/gradient/roadmap/) first. Open questions fit better in [GitHub Discussions](https://github.com/wavelens/gradient/discussions).
+        Check the [Roadmap](https://gradient.ci/docs/roadmap/) first. Open questions fit better in [GitHub Discussions](https://github.com/wavelens/gradient/discussions).
 
   - type: dropdown
     id: area

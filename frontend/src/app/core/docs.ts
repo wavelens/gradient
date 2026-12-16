@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-export const DOCS_URL = 'https://wavelens.github.io/gradient/';
+export const DOCS_URL = 'https://gradient.ci/docs/';
 
 /** Every docs page the UI links to; a moved page or heading is renamed here once. */
 export type DocLink =

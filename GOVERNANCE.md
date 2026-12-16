@@ -28,7 +28,7 @@ Gradient is an open source project under the AGPL, stewarded by Wavelens GmbH.
 - Every pull request needs the approval of one maintainer other than the author.
 - Larger changes start as an issue or discussion before any code.
 - The lead maintainer can settle a disagreement among maintainers.
-- Planned direction in the [Roadmap](https://wavelens.github.io/gradient/roadmap/).
+- Planned direction in the [Roadmap](https://gradient.ci/docs/roadmap/).
 
 ## Becoming a Maintainer
 

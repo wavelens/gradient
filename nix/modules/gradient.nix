@@ -176,7 +176,7 @@ in {
         example = { GRADIENT_GC_INTERVAL_SECS = 600; };
         description = ''
           Environment variables of the Gradient server.
-          The [configuration reference](https://wavelens.github.io/gradient/reference/configuration) lists every variable and its default.
+          The [configuration reference](https://gradient.ci/docs/reference/configuration) lists every variable and its default.
           Set a variable to `null` to unset it.
           Secrets belong into {option}`services.gradient.secrets`.
         '';

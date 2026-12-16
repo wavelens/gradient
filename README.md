@@ -11,9 +11,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 <p align="center">
   <a href="https://gradient.ci">🏠 gradient.ci</a>
   •
-  <a href="https://wavelens.github.io/gradient/get-started/quick-start/">🚀 Quick Start</a>
+  <a href="https://gradient.ci/docs/get-started/quick-start/">🚀 Quick Start</a>
   •
-  <a href="https://wavelens.github.io/gradient">📖 Documentation</a>
+  <a href="https://gradient.ci/docs">📖 Documentation</a>
   •
   <a href="https://public.gradient.ci">🌐 Public Instance</a>
   •
@@ -39,21 +39,21 @@ Gradient evaluates and builds Nix flakes on a pool of workers, starts builds whi
 
 | | |
 |---|---|
-| **[Git Host Integration](https://wavelens.github.io/gradient/guides/github/)** | GitHub, Gitea / Forgejo and GitLab: builds on push and pull request. Sends status checks back |
-| **[Build Before Pushing](https://wavelens.github.io/gradient/guides/build-before-push/)** | Uncommitted changes built on the CI workers with `gradient build` |
-| **[Built-in Binary Cache](https://wavelens.github.io/gradient/concepts/caches/)** | Per-project caches with S3 storage, signing and sharing between projects |
-| **[Scales With Workers](https://wavelens.github.io/gradient/concepts/workers/)** | Evaluation and builds both run on workers; each added machine adds capacity |
-| **[MCP Server](https://wavelens.github.io/gradient/guides/mcp/)** | Failed builds, logs and evaluations, readable by any AI assistant |
-| **[Pull Deployment](https://wavelens.github.io/gradient/guides/pull-deployment/)** | Machines fetch and switch to their latest built NixOS configuration on their own |
-| **[Declarative Setup](https://wavelens.github.io/gradient/reference/state/)** | Users, projects, caches and workers as NixOS options, validated at build time |
-| **[SSO and Teams](https://wavelens.github.io/gradient/guides/sso/)** | OIDC login, SCIM provisioning, roles and invites per project and cache |
+| **[Git Host Integration](https://gradient.ci/docs/guides/github/)** | GitHub, Gitea / Forgejo and GitLab: builds on push and pull request. Sends status checks back |
+| **[Build Before Pushing](https://gradient.ci/docs/guides/build-before-push/)** | Uncommitted changes built on the CI workers with `gradient build` |
+| **[Built-in Binary Cache](https://gradient.ci/docs/concepts/caches/)** | Per-project caches with S3 storage, signing and sharing between projects |
+| **[Scales With Workers](https://gradient.ci/docs/concepts/workers/)** | Evaluation and builds both run on workers; each added machine adds capacity |
+| **[MCP Server](https://gradient.ci/docs/guides/mcp/)** | Failed builds, logs and evaluations, readable by any AI assistant |
+| **[Pull Deployment](https://gradient.ci/docs/guides/pull-deployment/)** | Machines fetch and switch to their latest built NixOS configuration on their own |
+| **[Declarative Setup](https://gradient.ci/docs/reference/state/)** | Users, projects, caches and workers as NixOS options, validated at build time |
+| **[SSO and Teams](https://gradient.ci/docs/guides/sso/)** | OIDC login, SCIM provisioning, roles and invites per project and cache |
 
 ## Ways to Use Gradient
 
 | | For | Status |
 |---|---|---|
 | **[Free Instance](https://public.gradient.ci)** | Public repositories. Sign-in with GitHub, 10 GiB cache, builds run on runners for GitHub Actions that join as workers. | Live |
-| **[Self-Hosted](https://wavelens.github.io/gradient/get-started/quick-start/)** | Any repository on an own NixOS server. Free under AGPL-3.0. | Live |
+| **[Self-Hosted](https://gradient.ci/docs/get-started/quick-start/)** | Any repository on an own NixOS server. Free under AGPL-3.0. | Live |
 | **[Managed Nix CI](https://gradient.ci/hosted/)** | Private repositories on a GDPR (DSGVO) compliant hosted instance in Germany. No own server needed. | Waitlist. Closed beta from February 2027. |
 
 ## Support and Migration
@@ -80,7 +80,7 @@ gradient login https://gradient.example.com
 gradient build .#hello
 ```
 
-All commands: [CLI Reference](https://wavelens.github.io/gradient/reference/cli/).
+All commands: [CLI Reference](https://gradient.ci/docs/reference/cli/).
 
 ## Compared to Hydra and GitHub Actions
 
@@ -91,24 +91,24 @@ All commands: [CLI Reference](https://wavelens.github.io/gradient/reference/cli/
 | Evaluation speed | Fast | Slow | Fastest available |
 | Building Order | Round Robin | single Worker | Maximum CPU Load, Minimal Network Traffic, Memory / OOM aware |
 | Import from derivation (IFD) | Not activly supported | Built by the runner inside the job | Built on the workers as shared builds, cached and logged like any build |
-| [Wildcard Support](https://wavelens.github.io/gradient/reference/wildcards/) | No | No | Yes |
+| [Wildcard Support](https://gradient.ci/docs/reference/wildcards/) | No | No | Yes |
 | Nix store | Kept on the server and builders | Empty on every job; each job downloads its closure again | Kept on the workers between builds |
 | Build outputs | Everything through the server | Pushed from the runner to Cachix | Large outputs go from worker straight to S3 |
 | Server host | Needs a writable Nix store | Hosted by GitHub | Needs no Nix store, Micro-VM ready |
 | Heavy builds | Static machine list with speed factors | Fixed runner sizes | Scoring system places them by predicted memory, learned from past builds |
-| Remote building over SSH | Not available | Not available | [`ssh-ng://` store](https://wavelens.github.io/gradient/guides/build-over-ssh/) for `nixos-rebuild --build-host` and `nix copy` straight to the CI workers |
+| Remote building over SSH | Not available | Not available | [`ssh-ng://` store](https://gradient.ci/docs/guides/build-over-ssh/) for `nixos-rebuild --build-host` and `nix copy` straight to the CI workers |
 | Private caches | One store for the whole instance | Free plan: 5 GB, filled quickly by full closures | Per-project caches with access control, on own S3 or disk storage |
-| Sign-in | Local accounts, LDAP, OIDC with roles for the whole instance | GitHub accounts | [OIDC](https://wavelens.github.io/gradient/guides/sso/) with provider groups mapped to roles per project, SCIM provisioning |
+| Sign-in | Local accounts, LDAP, OIDC with roles for the whole instance | GitHub accounts | [OIDC](https://gradient.ci/docs/guides/sso/) with provider groups mapped to roles per project, SCIM provisioning |
 | Integrations | Minimal JSON API | GitHub only | REST API, webhooks, Git Integrations and MCP server |
 | Web UI | Server-rendered pages | GitHub job logs | Responsive UI with live log streaming |
-| Exec jobs | Not available | builtin | [Gradient Exec](https://wavelens.github.io/gradient/exec/) |
+| Exec jobs | Not available | builtin | [Gradient Exec](https://gradient.ci/docs/exec/) |
 | Stars | ![](https://img.shields.io/github/stars/NixOS/hydra?style=for-the-badge&labelColor=rgba(225%2C227%2C232%2C0.82)&color=rgba(30%2C34%2C42%2C1)&label=high) | - | ![](https://img.shields.io/github/stars/wavelens/gradient?style=for-the-badge&labelColor=rgba(225%2C227%2C232%2C0.82)&color=rgba(30%2C34%2C42%2C1)&label=low) |
 
 ## Installation
 
-A NixOS module sets up the server, a local worker, PostgreSQL and the reverse proxy. The [Quick Start](https://wavelens.github.io/gradient/get-started/quick-start/) walks through the setup in three steps.
+A NixOS module sets up the server, a local worker, PostgreSQL and the reverse proxy. The [Quick Start](https://gradient.ci/docs/get-started/quick-start/) walks through the setup in three steps.
 
-For a first try on a personal repository, the [Standalone](https://wavelens.github.io/gradient/get-started/standalone/) instance is running everything in one container or VM:
+For a first try on a personal repository, the [Standalone](https://gradient.ci/docs/get-started/standalone/) instance is running everything in one container or VM:
 
 ```sh
 docker run -dt --name gradient --privileged --cgroupns=host -p 127.0.0.1:8080:80 -v gradient:/var/lib ghcr.io/wavelens/gradient-standalone
@@ -129,11 +129,11 @@ A REST API backs the web UI and the CLI: [OpenAPI spec](./docs/gradient-api.yaml
 
 ## Roadmap
 
-Planned releases in the [Roadmap](https://wavelens.github.io/gradient/roadmap/). Feedback in [GitHub Discussions](https://github.com/wavelens/gradient/discussions) or on [Matrix](https://matrix.to/#/#gradient-ci:matrix.org).
+Planned releases in the [Roadmap](https://gradient.ci/docs/roadmap/). Feedback in [GitHub Discussions](https://github.com/wavelens/gradient/discussions) or on [Matrix](https://matrix.to/#/#gradient-ci:matrix.org).
 
 ## Contributing
 
-Contributions are welcome: see the [Contributing Guidelines](CONTRIBUTING.md) and the [Contributor Docs](https://wavelens.github.io/gradient/contributors/).
+Contributions are welcome: see the [Contributing Guidelines](CONTRIBUTING.md) and the [Contributor Docs](https://gradient.ci/docs/contributors/).
 
 ## Project
 

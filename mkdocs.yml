@@ -3,7 +3,7 @@
 
 site_name: Gradient
 site_description: Nix-CI for Teams
-site_url: https://wavelens.github.io/gradient
+site_url: https://gradient.ci/docs
 repo_url: https://github.com/wavelens/gradient
 repo_name: wavelens/gradient
 copyright: Copyright &copy; 2026 Wavelens GmbH

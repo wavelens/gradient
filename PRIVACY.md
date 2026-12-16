@@ -30,4 +30,4 @@ Gradient can only reach services the operator configured.
 
 ## Diagnostic Reports
 
-A [diagnostic report](https://wavelens.github.io/gradient/guides/diagnostic-report/) can leave the instance only as an attachment a user uploaded. Identities stay anonymized without an explicit opt-in. Credentials are never part of the file.
+A [diagnostic report](https://gradient.ci/docs/guides/diagnostic-report/) can leave the instance only as an attachment a user uploaded. Identities stay anonymized without an explicit opt-in. Credentials are never part of the file.
