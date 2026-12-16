@@ -965,11 +965,12 @@
     "flag": "scheduler-scoring-policy",
     "env": "GRADIENT_SCHEDULER_SCORING_POLICY",
     "type": "ScoringPolicy",
-    "description": "Policy ranking queued jobs for a requesting worker. Factors of `simple`: path\navailability, NAR size, dependency count, waiting time, builtins and fetch worker\nreservation. Factors of `resource-aware`: the same plus memory fit, worker saturation,\nCPU, disk and network affinity and `preferLocalBuild`.",
+    "description": "Policy to rank queued jobs for the requesting worker. `simple` can rank by availability of\nthe path, NAR size, dependency count, wait time, builtins and reservation of fetch\nworkers. `resource-aware` can rank by those factors plus memory fit, worker saturation,\nCPU, disk and network affinity and `preferLocalBuild`. `round-robin` can give the oldest\nqueued job to every worker with a free slot and skip resource checks.",
     "default": "resource-aware",
     "values": [
       "simple",
-      "resource-aware"
+      "resource-aware",
+      "round-robin"
     ]
   },
   {

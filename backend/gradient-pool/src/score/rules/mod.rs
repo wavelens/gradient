@@ -14,7 +14,7 @@ pub mod recent_rejection;
 pub mod resource;
 pub mod transfer_limit;
 
-pub use builtin::{ReserveFetchWorkersRule, WaitTimeRule};
+pub use builtin::{ReadySecondsRule, ReserveFetchWorkersRule, WaitTimeRule};
 pub use core_saturation::{
     CoreSaturationRule, chain_step_skips_throughput_limit, worker_can_take_chain_step_past_limit,
 };

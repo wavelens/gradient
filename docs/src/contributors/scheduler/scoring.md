@@ -28,9 +28,9 @@ flowchart LR
 | `ScoreBreakdown` | `breakdown.rs` | `rules`, `total`, `vetoes`, stored in `dispatched_job.score_breakdown` |
 | Weights | `weights.rs` | Every rule magnitude and `ASSIGN_FLOOR` in one file |
 
-- `policy_by_name` maps `scheduler.scoringPolicy` to a `RulePolicy` value. An unknown name logs a warning and falls back to the `resource-aware` policy.
-- Policies are declarative tables (`simple_table`, `resource_aware_table`) of `spec(enabled, rule)` rows. `FairShareRule` is present there with `enabled = false`.
-- The enabled rules determine `uses_project_work_share`. `uses_history` is a constructor flag of `RulePolicy::new`.
+- Calls to `policy_for` map `scheduler.scoringPolicy` to `RulePolicy` values.
+- Policies are declarative tables (`simple_table`, `resource_aware_table`, `round_robin_table`) of `spec(enabled, rule)` rows. `FairShareRule` is present there with `enabled = false`.
+- The enabled rules determine `uses_project_work_share`. `uses_history` is a constructor flag of `RulePolicy::new`. `RulePolicy::without_free_cpu_cap` can disable the limit on build slots by free CPU cores (`uses_free_cpu_cap`).
 
 ## Contexts
 
@@ -276,10 +276,10 @@ Every `metrics.instanceIntervalSecs` (30 s), `instance_metrics_pass` can run and
 1. Add the magnitudes in `weights.rs`.
 2. Implement `ScoreRule` in `rules/<area>.rs`. Give the rule a stable `name` and a `description`. Override `veto` to place a hold, and `uses_project_work_share` when the rule reads that share.
 3. Re-export the rule from `rules/mod.rs`. Add a `spec(true, ...)` row to a policy table in `policy.rs`.
-4. For new policies, add a `policy_by_name` arm and the enum value in `nix/modules/gradient.nix`. Set `uses_history = true` when the rule reads history.
+4. Add the `ScoringPolicy` variant of a new policy to `backend/gradient-types/src/cli/scheduler.rs`. Add the `policy_for` arm. Regenerate `backend/gradient-types/options.json`. Set `uses_history = true` when a rule can read history.
 5. Keep unit tests in a `#[cfg(test)] mod tests` block next to the rule.
 
-`rule_catalog` (`GET /board/scoring/rules`) can list every rule in the `resource-aware` table, including disabled ones. The board can use this list to explain any rule named in a recorded breakdown.
+`rule_catalog` (`GET /board/scoring/rules`) can list every rule in the `resource-aware` and `round-robin` tables, including disabled ones. The board can use this list to explain any rule named in a recorded breakdown.
 
 ## Related
 

@@ -13,15 +13,17 @@ use gradient_derive::config_group;
 pub enum ScoringPolicy {
     Simple,
     ResourceAware,
+    RoundRobin,
 }
 
 #[config_group("scheduler")]
 #[derive(Args, Debug, Clone)]
 pub struct SchedulerArgs {
-    /// Policy ranking queued jobs for a requesting worker. Factors of `simple`: path
-    /// availability, NAR size, dependency count, waiting time, builtins and fetch worker
-    /// reservation. Factors of `resource-aware`: the same plus memory fit, worker saturation,
-    /// CPU, disk and network affinity and `preferLocalBuild`.
+    /// Policy to rank queued jobs for the requesting worker. `simple` can rank by availability of
+    /// the path, NAR size, dependency count, wait time, builtins and reservation of fetch
+    /// workers. `resource-aware` can rank by those factors plus memory fit, worker saturation,
+    /// CPU, disk and network affinity and `preferLocalBuild`. `round-robin` can give the oldest
+    /// queued job to every worker with a free slot and skip resource checks.
     #[arg(value_enum, default_value_t = ScoringPolicy::ResourceAware)]
     pub scoring_policy: ScoringPolicy,
 
