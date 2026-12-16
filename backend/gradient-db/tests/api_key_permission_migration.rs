@@ -80,3 +80,47 @@ async fn pinned_api_keys_become_per_target_permission_rows_with_identical_reach(
     );
     db.finish().await;
 }
+
+#[tokio::test]
+async fn a_user_ssh_key_keeps_its_owner_and_fingerprint_in_the_ssh_key_table() {
+    let db = TestDatabase::create().await;
+    let owner = user()
+        .into_active_model()
+        .insert(&db.connection())
+        .await
+        .unwrap();
+    let project = project()
+        .into_active_model()
+        .insert(&db.connection())
+        .await
+        .unwrap();
+    db.execute(&format!(
+        "INSERT INTO ssh_key (id, owned_by_project, name, public_key, fingerprint, permission, created_at) \
+         VALUES ('{}', '{}', 'deploy', 'ssh-ed25519 B', 'SHA256:deploy', 1, now())",
+        Uuid::now_v7(),
+        project.id,
+    ))
+    .await;
+    roll_back_to_before_migration(&db).await;
+    let key = Uuid::now_v7();
+    db.execute(&format!(
+        "INSERT INTO user_ssh_key (id, \"user\", name, public_key, fingerprint, created_at) \
+         VALUES ('{key}', '{}', 'laptop', 'ssh-ed25519 A', 'SHA256:laptop', now())",
+        owner.id,
+    ))
+    .await;
+
+    Migrator::up(&db.connection(), None)
+        .await
+        .expect("the migrations apply");
+
+    assert_eq!(
+        db.texts(
+            "SELECT concat_ws(' ', id, owned_by, coalesce(owned_by_project::text, '-'), \
+             coalesce(permission::text, '-'), fingerprint) FROM ssh_key"
+        )
+        .await,
+        vec![format!("{key} {} - - SHA256:laptop", owner.id)],
+    );
+    db.finish().await;
+}

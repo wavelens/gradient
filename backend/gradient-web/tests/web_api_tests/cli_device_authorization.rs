@@ -627,9 +627,7 @@ async fn session_from_cli_device_approval_cannot_create_api_keys_add_ssh_keys_ch
     let snapshot = || async {
         (
             test_db.rows::<gradient_entity::api::Entity>().await,
-            test_db
-                .rows::<gradient_entity::user_ssh_key::Entity>()
-                .await,
+            test_db.rows::<gradient_entity::ssh_key::Entity>().await,
             test_db.rows::<gradient_entity::user::Entity>().await,
             test_db.rows::<cli_device_authorization::Entity>().await,
             test_db

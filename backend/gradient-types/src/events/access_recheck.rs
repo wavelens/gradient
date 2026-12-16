@@ -26,6 +26,7 @@ const AUDIT_ACTIONS_ON_OWN_ACCOUNT_THAT_CHANGE_ACCESS: &[Action] = &[
 const AUDIT_ACTIONS_THAT_CHANGE_SHARED_RESOURCE_ACCESS: &[Action] = &[
     Action::ProjectUpdate,
     Action::ProjectDelete,
+    Action::ProjectSshAccessKeyDelete,
     Action::ProjectMemberRemove,
     Action::ProjectMemberRoleChange,
     Action::ProjectRoleUpdate,

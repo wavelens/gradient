@@ -114,7 +114,7 @@ pub enum StoredContentProducer {
     },
     ProjectUserContentUpload {
         project: ProjectId,
-        user: UserId,
+        user: Option<UserId>,
         channel: CacheUploadChannel,
     },
 }

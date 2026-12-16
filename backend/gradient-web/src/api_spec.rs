@@ -160,6 +160,13 @@ pub struct ProjectSshHostKeyPathParameters {
 
 #[derive(IntoParams)]
 #[into_params(parameter_in = Path)]
+pub struct ProjectSshKeyPathParameters {
+    pub project: String,
+    pub ssh_key: String,
+}
+
+#[derive(IntoParams)]
+#[into_params(parameter_in = Path)]
 pub struct ProjectGitHttpsCredentialPathParameters {
     pub project: String,
     pub credential: String,

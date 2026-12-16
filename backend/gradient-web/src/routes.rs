@@ -139,6 +139,7 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                     projects::ssh::get_project_ssh,
                     projects::ssh::post_project_ssh
                 ))
+                .routes(routes!(projects::project_ssh_keys::get_project_ssh_keys))
                 .routes(routes!(
                     projects::project_git_ssh_host_keys::list_project_git_ssh_host_keys,
                     projects::project_git_ssh_host_keys::save_project_ssh_host_key_and_clear_changed_flag
@@ -470,6 +471,8 @@ pub(crate) fn browser_session_account_api() -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(caches::api_keys::regenerate_api_key))
                 .routes(routes!(user_ssh_keys::post_ssh_key))
                 .routes(routes!(user_ssh_keys::delete_ssh_key))
+                .routes(routes!(projects::project_ssh_keys::add_project_ssh_key))
+                .routes(routes!(projects::project_ssh_keys::delete_project_ssh_key))
                 .routes(routes!(user::patch_settings))
                 .routes(routes!(login_providers::get_provider_connect))
                 .routes(routes!(login_providers::delete_provider_identity))

@@ -114,6 +114,7 @@ mod router_construction;
 mod scim;
 mod session_renewal;
 mod sign_in_routes_create_no_session_when_authorization_is_gone_under_user_row_lock_on_real_db;
+mod ssh_key_endpoints_and_fingerprint_on_real_db;
 mod stars;
 mod task_evaluate_response;
 mod task_list_last_five_evaluation_runs;

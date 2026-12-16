@@ -206,7 +206,7 @@ pub async fn commit(
 fn get_ssh_nar_upload_stored_content_producer(session: &Session) -> StoredContentProducer {
     StoredContentProducer::ProjectUserContentUpload {
         project: session.project.id,
-        user: session.user.id,
+        user: session.owner.user_id(),
         channel: CacheUploadChannel::SshNixStoreUpload,
     }
 }

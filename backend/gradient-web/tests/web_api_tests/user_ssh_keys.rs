@@ -9,7 +9,7 @@ use gradient_fixtures::rows::{live_session, user};
 use gradient_test_support::state::TestState;
 use gradient_test_support::web::make_test_server;
 use gradient_test_support::web::signed_in;
-use gradient_types::{MUserSshKey, SessionId, UserId, UserSshKeyId};
+use gradient_types::{MSshKey, SessionId, SshKeyId, UserId};
 use serde_json::{Value, json};
 
 const ED25519: &str =
@@ -26,10 +26,10 @@ const RSA_2048_FINGERPRINT: &str = "SHA256:dOlO2j/l/WNPjdDusxHrpgV13TVM/kyTKkY1Q
 const RSA_1024: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQDOEMBO6fopKht6WW+NdD8mxX6RZNA+0ngdNkOZ/DcA2iFY2D6ujXMfRtOUT//m62FAPcgfA+p/KqopPBCkBR8DA2v5E1lNE+W4arVknbwfUstxor8Xnhm/qG+gNLqIlWoRkXKFWjku0iM7ydsmELFpbxzz9+w96qIgHdgjPljRKQ== test-rsa1024";
 const DSA: &str = "ssh-dss AAAAB3NzaC1kc3MAAACBAP test-dsa";
 
-fn stored_key(owner: UserId) -> MUserSshKey {
-    MUserSshKey {
-        id: UserSshKeyId::now_v7(),
-        user: owner,
+fn stored_key(owner: UserId) -> MSshKey {
+    MSshKey {
+        id: SshKeyId::now_v7(),
+        owned_by: Some(owner),
         name: "laptop".into(),
         public_key: ED25519.into(),
         fingerprint: ED25519_FINGERPRINT.into(),
@@ -49,10 +49,9 @@ async fn supported_keys_are_stored_and_unsafe_or_malformed_ones_are_refused() {
     for (public_key, key_fingerprint) in supported {
         let (db, auth) = signed_in();
         let db = db
-            .append_query_results([Vec::<MUserSshKey>::new()])
             .append_query_results([vec![user()]])
             .append_query_results([vec![live_session(SessionId::now_v7())]])
-            .append_query_results([vec![MUserSshKey {
+            .append_query_results([vec![MSshKey {
                 public_key: public_key.into(),
                 fingerprint: key_fingerprint.into(),
                 ..stored_key(user().id)
@@ -108,26 +107,6 @@ async fn supported_keys_are_stored_and_unsafe_or_malformed_ones_are_refused() {
         res.assert_status(StatusCode::BAD_REQUEST);
         assert_eq!(res.json::<Value>()["message"], message, "{public_key}");
     }
-}
-
-#[tokio::test]
-async fn a_known_fingerprint_is_a_conflict() {
-    let (db, auth) = signed_in();
-    let db = db
-        .append_query_results([vec![stored_key(UserId::now_v7())]])
-        .into_connection();
-    let server = TestState::new()
-        .web_db(db)
-        .cli(|cli| cli.ssh.enable = true)
-        .server();
-
-    let res = server
-        .post("/api/v1/user/ssh-keys")
-        .add_header("Authorization", auth)
-        .json(&json!({ "name": "laptop", "public_key": ED25519 }))
-        .await;
-
-    res.assert_status(StatusCode::CONFLICT);
 }
 
 #[tokio::test]

@@ -7,20 +7,21 @@
 use gradient_types::*;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
 
-pub async fn of_user<C: ConnectionTrait>(db: &C, user: UserId) -> Result<Vec<MUserSshKey>, DbErr> {
-    EUserSshKey::find()
-        .filter(CUserSshKey::User.eq(user))
-        .order_by_desc(CUserSshKey::CreatedAt)
+pub async fn of_user<C: ConnectionTrait>(db: &C, user: UserId) -> Result<Vec<MSshKey>, DbErr> {
+    ESshKey::find()
+        .filter(CSshKey::OwnedBy.eq(user))
+        .order_by_desc(CSshKey::CreatedAt)
         .all(db)
         .await
 }
 
-pub async fn by_fingerprint<C: ConnectionTrait>(
+pub async fn of_project<C: ConnectionTrait>(
     db: &C,
-    fingerprint: &str,
-) -> Result<Option<MUserSshKey>, DbErr> {
-    EUserSshKey::find()
-        .filter(CUserSshKey::Fingerprint.eq(fingerprint))
-        .one(db)
+    project: ProjectId,
+) -> Result<Vec<MSshKey>, DbErr> {
+    ESshKey::find()
+        .filter(CSshKey::OwnedByProject.eq(project))
+        .order_by_desc(CSshKey::CreatedAt)
+        .all(db)
         .await
 }

@@ -509,9 +509,9 @@ async fn insert_session_api_key_identity_link_and_ssh_key_for_account(
     gradient_db::user_identities::insert(db, user.id, "https://idp.example.com", "subject-1")
         .await
         .unwrap();
-    MUserSshKey {
-        id: UserSshKeyId::now_v7(),
-        user: user.id,
+    MSshKey {
+        id: SshKeyId::now_v7(),
+        owned_by: Some(user.id),
         name: "laptop".into(),
         public_key: "ssh-ed25519 AAAA laptop".into(),
         fingerprint: "SHA256:laptop".into(),
@@ -530,7 +530,7 @@ async fn take_over_by_existing_account_id_and_assert_previous_holder_lost_access
     let db = test_db.connection();
     insert_session_api_key_identity_link_and_ssh_key_for_account(&db, previous).await;
     assert!(reload(test_db, previous).await.password.is_some());
-    assert_eq!(test_db.rows::<EUserSshKey>().await.len(), 1);
+    assert_eq!(test_db.rows::<ESshKey>().await.len(), 1);
     let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
     let state_json = format!(
         r#"{{ "users": {{ "robert": {{
@@ -549,7 +549,7 @@ async fn take_over_by_existing_account_id_and_assert_previous_holder_lost_access
     assert!(test_db.rows::<ESession>().await.is_empty());
     assert!(test_db.rows::<EApi>().await.is_empty());
     assert!(test_db.rows::<EUserIdentity>().await.is_empty());
-    assert!(test_db.rows::<EUserSshKey>().await.is_empty());
+    assert!(test_db.rows::<ESshKey>().await.is_empty());
 }
 
 #[tokio::test]
@@ -762,7 +762,7 @@ async fn reapplying_state_file_to_owned_account_keeps_sessions_api_keys_login_li
     assert_eq!(test_db.rows::<ESession>().await.len(), 1);
     assert_eq!(test_db.rows::<EApi>().await.len(), 1);
     assert_eq!(test_db.rows::<EUserIdentity>().await.len(), 1);
-    assert_eq!(test_db.rows::<EUserSshKey>().await.len(), 1);
+    assert_eq!(test_db.rows::<ESshKey>().await.len(), 1);
     test_db.finish().await;
 }
 

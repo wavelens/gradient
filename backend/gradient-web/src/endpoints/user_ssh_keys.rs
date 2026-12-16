@@ -22,7 +22,7 @@ use gradient_types::*;
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
-enum SshKeyRefusal {
+pub(crate) enum SshKeyRefusal {
     #[error("SSH not found")]
     SshDisabled,
     #[error("Not an OpenSSH public key.")]
@@ -46,7 +46,7 @@ impl Refusal for SshKeyRefusal {
 
 const MIN_RSA_BITS: usize = 2048;
 
-fn fingerprint(public_key: &str) -> Result<String, SshKeyRefusal> {
+pub(crate) fn fingerprint(public_key: &str) -> Result<String, SshKeyRefusal> {
     let public_key = public_key.trim();
 
     if public_key
@@ -79,7 +79,7 @@ fn rsa_bits(modulus: &ssh_key::Mpint) -> usize {
     (significant.len() - 1) * 8 + (8 - significant[0].leading_zeros() as usize)
 }
 
-fn require_ssh(config: &RuntimeConfig) -> WebResult<()> {
+pub(crate) fn require_ssh(config: &RuntimeConfig) -> WebResult<()> {
     if config.ssh.enable {
         Ok(())
     } else {
@@ -112,7 +112,7 @@ pub async fn get_ssh_keys(
     operation_id = "createUserSshKey",
     tag = "user",
     summary = "Add SSH key",
-    description = "Adds an OpenSSH public key. A key can belong to one user only.",
+    description = "Add an OpenSSH public key. A fingerprint can belong to only one user key or project key. Otherwise the response is `409`.",
     request_body = CreateSshKeyRequest,
     responses((status = OK, description = "Key added", body = SshKeyInfo), WebError)
 )]
@@ -130,17 +130,9 @@ pub async fn post_ssh_key(
     }
 
     let fingerprint = fingerprint(&body.public_key)?;
-
-    if gradient_db::ssh_keys::by_fingerprint(&state.web_db, &fingerprint)
-        .await?
-        .is_some()
-    {
-        return Err(WebError::already_exists(Resource::SshKey));
-    }
-
-    let ssh_key = MUserSshKey {
-        id: UserSshKeyId::now_v7(),
-        user: user.id,
+    let ssh_key = MSshKey {
+        id: SshKeyId::now_v7(),
+        owned_by: Some(user.id),
         name: name.to_string(),
         public_key: body.public_key.trim().to_string(),
         fingerprint,
@@ -155,9 +147,7 @@ pub async fn post_ssh_key(
                 session.id,
             ),
             |tx| {
-                Box::pin(
-                    async move { gradient_db::rows::insert::<EUserSshKey, _>(tx, ssh_key).await },
-                )
+                Box::pin(async move { gradient_db::rows::insert::<ESshKey, _>(tx, ssh_key).await })
             },
         )
         .await
@@ -177,23 +167,23 @@ pub async fn post_ssh_key(
     operation_id = "deleteUserSshKey",
     tag = "user",
     summary = "Delete SSH key",
-    params(("ssh_key_id" = UserSshKeyId, Path)),
+    params(("ssh_key_id" = SshKeyId, Path)),
     responses((status = OK, description = "Key deleted", body = String, content_type = "application/json"), WebError)
 )]
 pub async fn delete_ssh_key(
     state: State<Arc<ServerState>>,
     audit: Audit,
     Extension(user): Extension<MUser>,
-    Path(ssh_key_id): Path<UserSshKeyId>,
+    Path(ssh_key_id): Path<SshKeyId>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     require_ssh(&state.config)?;
-    let key = by_id::<EUserSshKey, _>(&state.web_db, ssh_key_id)
+    let key = by_id::<ESshKey, _>(&state.web_db, ssh_key_id)
         .await?
-        .filter(|k| k.user == user.id)
+        .filter(|k| k.owned_by == Some(user.id))
         .or_not_found(Resource::SshKey)?;
 
     let key_id = key.id;
-    gradient_db::rows::delete::<EUserSshKey, _>(&state.web_db, key).await?;
+    gradient_db::rows::delete::<ESshKey, _>(&state.web_db, key).await?;
     audit
         .write(
             Action::SshKeyDelete,

@@ -875,12 +875,12 @@ fn store_path_content_producer_rows_for_variant(
                 sign_output_caches
                     .get(project)
                     .map_or(&[][..], Vec::as_slice),
-                Some(*user),
+                *user,
                 None,
                 *channel,
             );
             rows.push(store_path_content_producer::Model {
-                uploaded_by_user: Some(*user),
+                uploaded_by_user: *user,
                 upload_channel: Some(*channel),
                 uploading_member_project_id: Some(*project),
                 ..row(StoredContentVariantProducerKind::UploadedByProjectMember)

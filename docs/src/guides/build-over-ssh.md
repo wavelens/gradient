@@ -35,8 +35,19 @@ ssh-keygen -t ed25519 -f ~/.ssh/gradient -C laptop
 cat ~/.ssh/gradient.pub
 ```
 
-- Each key has a single owner.
-- The SSH user name and the project name share one value. A key can open every project of its user.
+- A key has one owner.
+- The user name for SSH is the same as the project name. A user key can open all projects of that user.
+
+### Project SSH Keys
+
+Machines without a user account, such as a deploy host, use a project SSH key. The key belongs to one project and logs in only to that project.
+
+- Manage project keys at [REST API](../reference/api.md) under `/projects/{project}/ssh-keys`.
+- Members with the `ManageSshKey` project permission can list, add and delete project keys. Adding and deleting require a sign-in in a browser.
+- Project keys have their own project permissions. Those permissions cannot exceed the permissions of the member who added the key.
+- Fingerprints belong to one user key or one project key. Two registrations of the same fingerprint produce `409`.
+- Build requests from a project key record the key, not a user.
+- SSH sessions that are open for a key end after deletion of the key or the project.
 
 ## 3. Add the Client Module
 
@@ -80,8 +91,8 @@ nix.gradient-ssh = {
 
 - Read requests can be answered from the caches the project subscribed to.
 - Copied paths enter the project cache in the same way as build outputs. Only caches with signing enabled in the subscription add signatures to those paths.
-- All build requests from a user share one evaluation in the project's **Build Requests** task, even across several SSH connections.
-- Each new request adds its entry points to the evaluation already running for that user.
+- All build requests from a user or project key share one evaluation in the project's **Build Requests** task. Multiple SSH connections use the same evaluation.
+- New requests add their entry points to the evaluation already running for that user or key.
 - Once the evaluation has finished, further requests start a new one.
 - Builds continue after a disconnect. Evaluations finish together with their last build.
 - The Nix output lists missing systems as long as no connected worker can build them.

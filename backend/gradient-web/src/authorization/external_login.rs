@@ -532,11 +532,11 @@ mod sign_in_against_database_tests {
             "victim@corp.io",
         )
         .await;
-        gradient_db::rows::insert::<EUserSshKey, _>(
+        gradient_db::rows::insert::<ESshKey, _>(
             &db,
-            MUserSshKey {
-                id: UserSshKeyId::now_v7(),
-                user: squatter.id,
+            MSshKey {
+                id: SshKeyId::now_v7(),
+                owned_by: Some(squatter.id),
                 name: "laptop".into(),
                 public_key: "ssh-ed25519 AAAA laptop".into(),
                 fingerprint: "SHA256:laptop".into(),
@@ -545,7 +545,7 @@ mod sign_in_against_database_tests {
         )
         .await
         .unwrap();
-        assert_eq!(test_db.rows::<EUserSshKey>().await.len(), 1);
+        assert_eq!(test_db.rows::<ESshKey>().await.len(), 1);
 
         let user = sign_in_external(
             &WebDb::new(db.clone()),
@@ -562,7 +562,7 @@ mod sign_in_against_database_tests {
         );
         assert!(test_db.rows::<ESession>().await.is_empty());
         assert!(test_db.rows::<EApi>().await.is_empty());
-        assert!(test_db.rows::<EUserSshKey>().await.is_empty());
+        assert!(test_db.rows::<ESshKey>().await.is_empty());
         assert_eq!(test_db.rows::<EUserIdentity>().await.len(), 1);
         test_db.finish().await;
     }

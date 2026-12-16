@@ -40,9 +40,65 @@ impl SshHandles {
     }
 }
 
+pub enum SessionOwner {
+    User(MUser),
+    ProjectSshKey(MSshKey),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SessionIdentity {
+    User(UserId),
+    ProjectSshKey(SshKeyId),
+}
+
+impl SessionOwner {
+    pub fn identity(&self) -> SessionIdentity {
+        match self {
+            Self::User(user) => SessionIdentity::User(user.id),
+            Self::ProjectSshKey(key) => SessionIdentity::ProjectSshKey(key.id),
+        }
+    }
+
+    pub fn user_id(&self) -> Option<UserId> {
+        match self {
+            Self::User(user) => Some(user.id),
+            Self::ProjectSshKey(_) => None,
+        }
+    }
+
+    pub fn project_ssh_key_id(&self) -> Option<SshKeyId> {
+        match self {
+            Self::User(_) => None,
+            Self::ProjectSshKey(key) => Some(key.id),
+        }
+    }
+
+    pub fn author_name(&self) -> &str {
+        match self {
+            Self::User(user) => &user.name,
+            Self::ProjectSshKey(key) => &key.name,
+        }
+    }
+}
+
+impl From<MUser> for SessionOwner {
+    fn from(user: MUser) -> Self {
+        Self::User(user)
+    }
+}
+
+impl SessionIdentity {
+    pub fn uuid(self) -> uuid::Uuid {
+        match self {
+            Self::User(user) => user.into_inner(),
+            Self::ProjectSshKey(key) => key.into_inner(),
+        }
+    }
+}
+
 pub struct Session {
     pub handles: SshHandles,
-    pub user: MUser,
+    pub owner: SessionOwner,
     pub project: MProject,
     pub permissions: PermissionMask,
     caches: Vec<CacheId>,
@@ -56,7 +112,7 @@ pub struct Session {
 impl Session {
     pub async fn open(
         handles: SshHandles,
-        user: MUser,
+        owner: impl Into<SessionOwner>,
         project: MProject,
         permissions: PermissionMask,
         caches: Vec<CacheId>,
@@ -66,7 +122,7 @@ impl Session {
         Ok(Self {
             closed: handles.db.shutdown.child_token(),
             handles,
-            user,
+            owner: owner.into(),
             project,
             permissions,
             caches,
@@ -88,14 +144,14 @@ impl Session {
         Ok(&self.caches)
     }
 
-    pub fn matches_user_project_permissions_and_readable_cache_ids_if_not_closed(
+    pub fn still_matches_access(
         &self,
-        user: UserId,
+        identity: SessionIdentity,
         project: ProjectId,
         permissions: PermissionMask,
         caches: &[CacheId],
     ) -> bool {
-        user == self.user.id
+        identity == self.owner.identity()
             && project == self.project.id
             && permissions == self.permissions
             && self

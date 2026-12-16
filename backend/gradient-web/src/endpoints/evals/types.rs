@@ -13,7 +13,7 @@ pub use gradient_api_types::{
 use gradient_db::lookup::by_ids;
 use gradient_entity::evaluation::EvaluationKind;
 use gradient_types::ids::*;
-use gradient_types::{EApi, EProjectSshKey, MEntryPoint, MEvaluation, MEvaluationMessage};
+use gradient_types::{EApi, ESshKey, MEntryPoint, MEvaluation, MEvaluationMessage};
 use sea_orm::{ConnectionTrait, DbErr};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -34,12 +34,12 @@ pub async fn load_started_by_keys<C: ConnectionTrait>(
         .iter()
         .filter_map(|evaluation| evaluation.started_by_api_key_id)
         .collect();
-    let ssh_key_ids: Vec<ProjectSshKeyId> = evaluations
+    let ssh_key_ids: Vec<SshKeyId> = evaluations
         .iter()
         .filter_map(|evaluation| evaluation.started_by_ssh_key_id)
         .collect();
     let api_keys = by_ids::<EApi, _>(db, &api_key_ids).await?;
-    let ssh_keys = by_ids::<EProjectSshKey, _>(db, &ssh_key_ids).await?;
+    let ssh_keys = by_ids::<ESshKey, _>(db, &ssh_key_ids).await?;
     Ok(evaluations
         .iter()
         .filter_map(|evaluation| {

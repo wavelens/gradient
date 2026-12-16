@@ -727,7 +727,7 @@ mod tests {
 
         let log = db.into_transaction_log();
         assert_eq!(log.len(), 1, "{log:?}");
-        assert!(format!("{log:?}").contains("user_ssh_key"), "{log:?}");
+        assert!(format!("{log:?}").contains("ssh_key"), "{log:?}");
     }
 
     #[test]

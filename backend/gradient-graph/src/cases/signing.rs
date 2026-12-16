@@ -1029,7 +1029,7 @@ async fn k20_project_member_ssh_store_rest_build_request_upload_writes_signed_ro
         .expect("A subscription can stop signing outputs.");
     let commit = commit_of_b(StoredContentProducer::ProjectUserContentUpload {
         project: case.db.project_of(e1).await,
-        user: gradient_fixtures::rows::user().id,
+        user: Some(gradient_fixtures::rows::user().id),
         channel: CacheUploadChannel::SshNixStoreUpload,
     });
 
@@ -1099,7 +1099,7 @@ async fn test_project_member_ssh_store_rest_build_request_upload_to_write_cache_
     case.commit_nar(commit_of_b(
         StoredContentProducer::ProjectUserContentUpload {
             project: b_out_uploader_project_id,
-            user: gradient_fixtures::rows::user().id,
+            user: Some(gradient_fixtures::rows::user().id),
             channel: CacheUploadChannel::RestHttpApiUpload,
         },
     ))
@@ -1205,7 +1205,7 @@ async fn start_ssh_output_upload_test_case_with_unsigned_cache_subscription_and_
     case.commit_nar(commit_of_b(
         StoredContentProducer::ProjectUserContentUpload {
             project: case.db.project_of(e1).await,
-            user: gradient_fixtures::rows::user().id,
+            user: Some(gradient_fixtures::rows::user().id),
             channel: CacheUploadChannel::SshNixStoreUpload,
         },
     ))
@@ -4148,7 +4148,7 @@ async fn mixed_project_commits(
         NarCommit {
             producer: StoredContentProducer::ProjectUserContentUpload {
                 project: case.db.project_of(e1).await,
-                user: gradient_fixtures::rows::user().id,
+                user: Some(gradient_fixtures::rows::user().id),
                 channel: CacheUploadChannel::SshNixStoreUpload,
             },
             ..nar(F_OUT, "f")
