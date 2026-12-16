@@ -41,8 +41,10 @@ async fn project_pinned_key_cannot_grant_a_permission_the_owner_lacks() {
         .add_header("authorization", bearer(session_id))
         .json(&json!({
             "name": "deploy",
-            "permissions": ["viewProject", "deleteProject"],
-            "project": "test-project",
+            "projects": [{
+                "project": "test-project",
+                "permissions": ["viewProject", "deleteProject"],
+            }],
         }))
         .await;
 
@@ -63,12 +65,33 @@ async fn project_pinned_key_cannot_hold_create_project() {
         .add_header("authorization", bearer(session_id))
         .json(&json!({
             "name": "deploy",
-            "permissions": ["viewProject", "createProject"],
-            "project": "test-project",
+            "projects": [{
+                "project": "test-project",
+                "permissions": ["viewProject", "createProject"],
+            }],
         }))
         .await;
 
     res.assert_status(StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn create_api_key_request_with_removed_project_field_is_refused() {
+    let session_id = SessionId::now_v7();
+    let db = with_auth(mock_db(), session_id);
+
+    let res = make_test_server(db.into_connection())
+        .post("/api/v1/user/keys")
+        .add_header("authorization", bearer(session_id))
+        .json(&json!({ "name": "deploy", "project": "test-project" }))
+        .await;
+
+    res.assert_status(StatusCode::BAD_REQUEST);
+    assert!(
+        res.json::<Value>()["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("unknown field `project`"))
+    );
 }
 
 #[tokio::test]
@@ -173,7 +196,11 @@ async fn create_unpinned_api_key_with_project_and_cache_permissions_stores_both_
     );
 
     let list_session = SessionId::now_v7();
-    let db = with_auth(mock_db(), list_session).append_query_results([vec![row]]);
+    let db = with_auth(mock_db(), list_session)
+        .append_query_results([vec![row]])
+        .append_query_results([Vec::<
+            gradient_entity::api_key_project_cache_permission::Model,
+        >::new()]);
     let res = make_test_server(db.into_connection())
         .get("/api/v1/user/keys")
         .add_header("authorization", bearer(list_session))
@@ -192,22 +219,52 @@ async fn create_unpinned_api_key_with_project_and_cache_permissions_stores_both_
 }
 
 #[tokio::test]
-async fn api_key_pinned_to_project_with_cache_permissions_returns_400() {
+async fn test_create_api_key_with_project_stores_project_row_and_cache_mask() {
     let (db, session_id) = signed_in_owner_without_key_named_like_request();
     let db = view_member_of_test_project(db.append_query_results([vec![project()]]));
+    let cache_mask = cache_mask_from(&[CachePermission::ReadStore]);
+    let conn = view_member_of_test_project(db)
+        .append_query_results([vec![user()]])
+        .append_query_results([vec![live_session(session_id)]])
+        .append_query_results([vec![api::Model {
+            cache_permission: cache_mask,
+            ..Default::default()
+        }]])
+        .append_query_results([vec![
+            gradient_entity::api_key_project_cache_permission::Model::default(),
+        ]])
+        .append_exec_results([exec_ok()])
+        .into_connection();
 
-    let res = make_test_server(db.into_connection())
+    let res = make_test_server(conn.clone())
         .post("/api/v1/user/keys")
         .add_header("authorization", bearer(session_id))
         .json(&json!({
             "name": "deploy",
-            "permissions": ["viewProject"],
             "cache_permissions": ["readStore"],
-            "project": "test-project",
+            "projects": [{ "project": "test-project", "permissions": ["viewProject"] }],
         }))
         .await;
 
-    res.assert_status(StatusCode::BAD_REQUEST);
+    res.assert_status_ok();
+    let statements = all_statements(conn.into_transaction_log());
+    let stored = |table: &str| {
+        let insert = format!("INSERT INTO \"{table}\" ");
+        statements
+            .iter()
+            .find(|statement| statement.sql.starts_with(&insert))
+            .and_then(|statement| statement.values.clone())
+            .expect("the row is inserted")
+            .0
+    };
+    assert!(stored("api").contains(&SqlValue::BigInt(Some(cache_mask))));
+    let project_row = stored("api_key_project_cache_permission");
+    assert!(
+        project_row.contains(&SqlValue::BigInt(Some(mask_from(&[
+            Permission::ViewProject
+        ])))),
+        "{project_row:?}"
+    );
 }
 
 #[tokio::test]
@@ -222,6 +279,9 @@ async fn unpinned_key_reach_lists_caches_with_owner_role_permissions_capped_by_k
     };
     let db = with_auth(mock_db(), session_id)
         .append_query_results([vec![key.clone()]])
+        .append_query_results([Vec::<
+            gradient_entity::api_key_project_cache_permission::Model,
+        >::new()])
         .append_query_results([vec![project()]]);
     let db = view_member_of_test_project(db)
         .append_query_results([vec![cache_member(BASE_CACHE_ROLE_VIEW_ID)]])
@@ -267,8 +327,12 @@ async fn key_reach_lists_projects_with_permissions_shared_by_key_and_owner() {
     };
     let db = with_auth(mock_db(), session_id)
         .append_query_results([vec![key.clone()]])
+        .append_query_results([Vec::<
+            gradient_entity::api_key_project_cache_permission::Model,
+        >::new()])
         .append_query_results([vec![project()]]);
-    let db = view_member_of_test_project(db);
+    let db = view_member_of_test_project(db)
+        .append_query_results([Vec::<gradient_entity::cache_user::Model>::new()]);
 
     let res = make_test_server(db.into_connection())
         .get(&format!("/api/v1/user/keys/{}/reach", key.id))
@@ -370,8 +434,10 @@ async fn api_key_pinned_to_project_cannot_have_superuser_rights() {
         .add_header("authorization", bearer(session_id))
         .json(&json!({
             "name": "deploy",
-            "permissions": ["viewProject", "writeSuperuser"],
-            "project": "test-project",
+            "projects": [{
+                "project": "test-project",
+                "permissions": ["viewProject", "writeSuperuser"],
+            }],
         }))
         .await;
 

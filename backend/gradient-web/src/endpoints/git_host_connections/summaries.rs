@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! API keys that are restricted to one project see only the tasks of that project. Such keys see only webhook deliveries for that project's repositories on a shared connection.
+//! A project-scoped API key can reference only tasks in those projects. The same key can reference only webhook deliveries for repositories in those projects on shared connections.
 
 use super::{GitHostConnectionSummary, IncomingWebhookDeliveryResponse, name_owner, webhook_url};
 use crate::authorization::ApiKeyContext;
@@ -24,21 +24,23 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) struct GitHostConnectionReaderScope<'a> {
     pub(crate) user: &'a MUser,
-    pub(crate) pinned_project: Option<ProjectId>,
+    pub(crate) visible_project_ids: Option<Vec<ProjectId>>,
 }
 
 impl<'a> GitHostConnectionReaderScope<'a> {
     pub(crate) fn new(user: &'a MUser, api_key: Option<&ApiKeyContext>) -> Self {
         Self {
             user,
-            pinned_project: api_key.and_then(|key| key.project),
+            visible_project_ids: api_key.and_then(ApiKeyContext::visible_project_ids),
         }
     }
 
     fn sees_every_delivery_of(&self, connection: &MGitHostConnection) -> bool {
-        self.pinned_project.is_none_or(|pinned| {
-            GitHostConnectionOwnerByDatabaseId::of(connection)
-                == GitHostConnectionOwnerByDatabaseId::Project(pinned)
+        self.visible_project_ids.as_ref().is_none_or(|visible| {
+            matches!(
+                GitHostConnectionOwnerByDatabaseId::of(connection),
+                GitHostConnectionOwnerByDatabaseId::Project(owner) if visible.contains(&owner)
+            )
         })
     }
 }
@@ -54,8 +56,9 @@ pub(crate) async fn project_names_visible_to_reader(
         .into_iter()
         .filter(|project| {
             reader
-                .pinned_project
-                .is_none_or(|pinned| pinned == *project)
+                .visible_project_ids
+                .as_ref()
+                .is_none_or(|visible| visible.contains(project))
         })
         .collect();
     if candidates.is_empty() {
@@ -96,18 +99,20 @@ impl VisibleWebhookDeliveryRepositoryUrlsByGitHostConnection {
             .filter(|connection| !reader.sees_every_delivery_of(connection))
             .map(|connection| (connection.id, HashSet::new()))
             .collect();
-        if let Some(pinned) = reader.pinned_project
+        if let Some(visible) = &reader.visible_project_ids
             && !limits.is_empty()
         {
             let limited: Vec<GitHostConnectionId> = limits.keys().copied().collect();
-            for (connection, repository) in
-                connections::repositories_of_project_tasks_by_connection(db, pinned, &limited)
-                    .await?
-            {
-                if let (Some(repositories), Some(identity)) =
-                    (limits.get_mut(&connection), repo_identity(&repository))
+            for project in visible {
+                for (connection, repository) in
+                    connections::repositories_of_project_tasks_by_connection(db, *project, &limited)
+                        .await?
                 {
-                    repositories.insert(identity);
+                    if let (Some(repositories), Some(identity)) =
+                        (limits.get_mut(&connection), repo_identity(&repository))
+                    {
+                        repositories.insert(identity);
+                    }
                 }
             }
         }

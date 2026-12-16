@@ -6,21 +6,21 @@
 
 use crate::access::ProjectItemLocation;
 use crate::permissions::{
-    Permission, PermissionMask, mask_grants, superuser_permission_for_http_method,
+    Permission, PermissionMask, mask_grants, server_wide_mask, superuser_permission_for_http_method,
 };
 use axum::http::Method;
+pub use gradient_db::api_keys::ApiKeyTargetMasks;
 use gradient_db::exec_jobs::tokens::ResolvedJobToken;
 use gradient_types::ids::CacheId;
 use gradient_types::{
-    ApiId, ExecJobAttemptId, ExecJobId, MSession, MUser, ProjectId, TaskId, UserId,
+    ApiId, ExecJobAttemptId, ExecJobId, MApi, MSession, MUser, ProjectId, TaskId, UserId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiKeyContext {
-    pub mask: PermissionMask,
-    pub cache_permission_mask: PermissionMask,
-    pub project: Option<ProjectId>,
-    pub cache_pin: Option<CacheId>,
+    pub all_projects_mask: PermissionMask,
+    pub all_caches_mask: PermissionMask,
+    pub targets: ApiKeyTargetMasks,
     pub allowed_ips: Vec<String>,
     pub job_binding: Option<JobTokenTaskAndExecJobIds>,
 }
@@ -44,18 +44,65 @@ impl JobTokenTaskAndExecJobIds {
 }
 
 impl ApiKeyContext {
-    pub fn may_use_owner_superuser_rights_for_method(&self, method: &Method) -> bool {
-        self.unpinned_key_has_superuser_permission(superuser_permission_for_http_method(method))
+    pub fn from_stored_key(key: &MApi, targets: ApiKeyTargetMasks) -> Self {
+        Self {
+            all_projects_mask: key.permission,
+            all_caches_mask: key.cache_permission,
+            targets,
+            allowed_ips: key.allowed_ips.clone().unwrap_or_default(),
+            job_binding: None,
+        }
     }
 
-    pub fn unpinned_key_has_superuser_permission(&self, permission: Permission) -> bool {
-        self.project.is_none() && self.cache_pin.is_none() && mask_grants(self.mask, permission)
+    pub fn project_mask(&self, project: ProjectId) -> PermissionMask {
+        (self.all_projects_mask & !server_wide_mask())
+            | self.targets.projects.get(&project).copied().unwrap_or(0)
+    }
+
+    pub fn cache_mask(&self, cache: CacheId) -> PermissionMask {
+        self.all_caches_mask | self.targets.caches.get(&cache).copied().unwrap_or(0)
+    }
+
+    pub fn reaches_all_projects(&self) -> bool {
+        self.all_projects_mask & !server_wide_mask() != 0
+    }
+
+    pub fn reaches_any_project(&self) -> bool {
+        self.reaches_all_projects() || self.targets.projects.values().any(|mask| *mask != 0)
+    }
+
+    pub fn only_cache_permissions(&self) -> bool {
+        !self.reaches_any_project() && !self.targets.caches.is_empty()
+    }
+
+    pub fn single_project(&self) -> Option<ProjectId> {
+        match self.targets.projects.keys().collect::<Vec<_>>().as_slice() {
+            [project] if !self.reaches_all_projects() => Some(**project),
+            _ => None,
+        }
+    }
+
+    pub fn visible_project_ids(&self) -> Option<Vec<ProjectId>> {
+        (!mask_grants(self.all_projects_mask, Permission::ViewProject)).then(|| {
+            self.targets
+                .projects
+                .iter()
+                .filter(|(_, mask)| mask_grants(**mask, Permission::ViewProject))
+                .map(|(project, _)| *project)
+                .collect()
+        })
+    }
+
+    pub fn may_use_owner_superuser_rights_for_method(&self, method: &Method) -> bool {
+        self.grants_server_wide(superuser_permission_for_http_method(method))
     }
 
     pub fn may_create_projects(&self) -> bool {
-        self.project.is_none()
-            && self.cache_pin.is_none()
-            && mask_grants(self.mask, Permission::CreateProject)
+        self.grants_server_wide(Permission::CreateProject)
+    }
+
+    fn grants_server_wide(&self, permission: Permission) -> bool {
+        self.targets.is_empty() && mask_grants(self.all_projects_mask, permission)
     }
 }
 
@@ -198,7 +245,7 @@ impl DecodedRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::permissions::{admin_mask, mask_from};
+    use crate::permissions::{CachePermission, admin_mask, mask_from};
 
     fn superuser() -> MUser {
         MUser {
@@ -209,10 +256,9 @@ mod tests {
 
     fn full_key() -> ApiKeyContext {
         ApiKeyContext {
-            mask: mask_from(Permission::ALL),
-            cache_permission_mask: 0,
-            project: None,
-            cache_pin: None,
+            all_projects_mask: mask_from(Permission::ALL),
+            all_caches_mask: 0,
+            targets: ApiKeyTargetMasks::default(),
             allowed_ips: Vec::new(),
             job_binding: None,
         }
@@ -255,7 +301,7 @@ mod tests {
 
     fn key_with(permission: Permission) -> ApiKeyContext {
         ApiKeyContext {
-            mask: permission.bit() | Permission::ViewProject.bit(),
+            all_projects_mask: permission.bit() | Permission::ViewProject.bit(),
             ..full_key()
         }
     }
@@ -282,7 +328,7 @@ mod tests {
     #[test]
     fn api_key_with_all_project_permissions_without_superuser_rights_loses_owner_superuser_flag() {
         let key = ApiKeyContext {
-            mask: admin_mask() | Permission::CreateProject.bit(),
+            all_projects_mask: admin_mask() | Permission::CreateProject.bit(),
             ..full_key()
         };
         assert!(!keeps_superuser(key.clone(), Method::GET));
@@ -290,22 +336,107 @@ mod tests {
     }
 
     #[test]
-    fn pinned_api_key_loses_superuser_even_with_use_superuser_rights() {
+    fn key_with_project_or_cache_rows_loses_superuser_even_with_use_superuser_rights() {
         for method in [Method::GET, Method::POST] {
-            assert!(!keeps_superuser(
-                ApiKeyContext {
-                    cache_pin: Some(CacheId::now_v7()),
-                    ..full_key()
-                },
-                method.clone(),
-            ));
-            assert!(!keeps_superuser(
-                ApiKeyContext {
-                    project: Some(ProjectId::now_v7()),
-                    ..full_key()
-                },
-                method,
-            ));
+            let mut with_cache_row = full_key();
+            with_cache_row
+                .targets
+                .caches
+                .insert(CacheId::now_v7(), CachePermission::ViewCache.bit());
+            assert!(!keeps_superuser(with_cache_row, method.clone()));
+            let mut with_project_row = full_key();
+            with_project_row
+                .targets
+                .projects
+                .insert(ProjectId::now_v7(), Permission::ViewProject.bit());
+            assert!(!keeps_superuser(with_project_row, method));
         }
+    }
+
+    fn key_with_project_rows(rows: &[(ProjectId, PermissionMask)]) -> ApiKeyContext {
+        ApiKeyContext {
+            all_projects_mask: 0,
+            targets: ApiKeyTargetMasks {
+                projects: rows.iter().copied().collect(),
+                caches: Default::default(),
+            },
+            ..full_key()
+        }
+    }
+
+    #[test]
+    fn a_key_with_two_project_rows_has_each_mask_only_on_its_project() {
+        let (first, second, other) = (
+            ProjectId::now_v7(),
+            ProjectId::now_v7(),
+            ProjectId::now_v7(),
+        );
+        let key = key_with_project_rows(&[
+            (first, Permission::ViewProject.bit()),
+            (second, admin_mask()),
+        ]);
+        assert_eq!(key.project_mask(first), Permission::ViewProject.bit());
+        assert_eq!(key.project_mask(second), admin_mask());
+        assert_eq!(key.project_mask(other), 0);
+        assert!(key.reaches_any_project());
+        assert!(!key.reaches_all_projects());
+        assert_eq!(key.visible_project_ids(), Some(vec![first, second]));
+    }
+
+    #[test]
+    fn a_key_with_all_projects_and_one_row_unions_masks() {
+        let (pinned, other) = (ProjectId::now_v7(), ProjectId::now_v7());
+        let key = ApiKeyContext {
+            all_projects_mask: Permission::ViewProject.bit() | Permission::CreateProject.bit(),
+            ..key_with_project_rows(&[(pinned, Permission::ManageProjectSettings.bit())])
+        };
+        assert_eq!(
+            key.project_mask(pinned),
+            Permission::ViewProject.bit() | Permission::ManageProjectSettings.bit()
+        );
+        assert_eq!(key.project_mask(other), Permission::ViewProject.bit());
+        assert!(key.reaches_all_projects());
+        assert_eq!(key.visible_project_ids(), None);
+        assert_eq!(key.single_project(), None);
+    }
+
+    #[test]
+    fn a_key_with_two_project_rows_has_no_single_project() {
+        let only = ProjectId::now_v7();
+        let single = key_with_project_rows(&[(only, Permission::ViewProject.bit())]);
+        assert_eq!(single.single_project(), Some(only));
+        let two = key_with_project_rows(&[
+            (only, Permission::ViewProject.bit()),
+            (ProjectId::now_v7(), Permission::ViewProject.bit()),
+        ]);
+        assert_eq!(two.single_project(), None);
+    }
+
+    #[test]
+    fn a_key_with_only_cache_rows_has_only_cache_permissions() {
+        let cache = CacheId::now_v7();
+        let key = ApiKeyContext {
+            all_projects_mask: 0,
+            all_caches_mask: 0,
+            targets: ApiKeyTargetMasks {
+                projects: Default::default(),
+                caches: [(cache, CachePermission::ViewCache.bit())].into(),
+            },
+            ..full_key()
+        };
+        assert!(key.only_cache_permissions());
+        assert_eq!(key.cache_mask(cache), CachePermission::ViewCache.bit());
+        assert_eq!(key.cache_mask(CacheId::now_v7()), 0);
+        assert!(!full_key().only_cache_permissions());
+    }
+
+    #[test]
+    fn a_key_with_only_server_wide_bits_reaches_no_project() {
+        let key = ApiKeyContext {
+            all_projects_mask: Permission::CreateProject.bit(),
+            ..full_key()
+        };
+        assert!(!key.reaches_any_project());
+        assert_eq!(key.project_mask(ProjectId::now_v7()), 0);
     }
 }

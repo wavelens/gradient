@@ -10,6 +10,7 @@ use gradient_fixtures::ids::user_id;
 use gradient_fixtures::mock::{exec_ok, mock_db};
 use gradient_fixtures::rows::{project_with_id, user, view_role};
 use gradient_fixtures::test_date;
+use gradient_test_support::web::api_key_project_permission_rows;
 use gradient_test_support::web::make_test_server;
 use gradient_types::consts::BASE_ROLE_VIEW_ID;
 use gradient_types::permissions::{Permission, mask_from};
@@ -99,12 +100,13 @@ async fn a_project_pinned_key_does_not_name_the_other_private_subscribers() {
         key: hash_api_key(&raw),
         last_used_at: now,
         created_at: now,
-        permission: mask_from(Permission::ALL),
-        project: Some(pinned.id),
+        permission: 0,
         ..Default::default()
     };
+    let rows = api_key_project_permission_rows(key.id, Some(pinned.id), mask_from(Permission::ALL));
     let db = mock_db()
         .append_query_results([vec![key.clone()]])
+        .append_query_results([rows])
         .append_exec_results([exec_ok()])
         .append_query_results([vec![key]])
         .append_query_results([vec![user()]])

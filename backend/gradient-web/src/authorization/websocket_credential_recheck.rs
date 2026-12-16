@@ -665,10 +665,9 @@ mod tests {
         .await
         .expect("upgrade under the cap");
         let api_key = ApiKeyContext {
-            mask: 0,
-            cache_permission_mask: 0,
-            project: None,
-            cache_pin: None,
+            all_projects_mask: 0,
+            all_caches_mask: 0,
+            targets: Default::default(),
             allowed_ips: Vec::new(),
             job_binding: None,
         };

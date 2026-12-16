@@ -401,6 +401,7 @@ fn default_upstream_mode() -> CacheSubscriptionMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StateApiKey {
     pub name: String,
     pub key_file: String,
@@ -410,7 +411,9 @@ pub struct StateApiKey {
     #[serde(default)]
     pub cache_permissions: Vec<String>,
     #[serde(default)]
-    pub project: Option<String>,
+    pub projects: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub caches: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

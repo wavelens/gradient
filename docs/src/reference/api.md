@@ -29,14 +29,14 @@ Responses use the envelope `{ "error": false, "message": <payload> }`. Set `erro
 ## API Keys
 
 - Each key acts with its own permission set. These permissions intersect with the owner's role in each project.
-- A key pinned to a project returns `404` for every other project.
-- A key pinned to a cache can operate on that cache only.
+- Keys limited to listed projects return `404` for all other projects.
+- Keys with only cache entries can operate on listed caches only.
 - The `allowed_ips` field can limit a key to a list of CIDR blocks. Requests from other sources receive `403 forbidden_source_ip`.
 - The server reads `X-Forwarded-For` only from proxies listed in `http.trustedProxies`.
 - API keys cannot create, edit or delete other API keys. Only a session can do this.
-- No key can exceed the permissions of its owner. A key pinned to a project can only grant permissions the owner holds in that project.
+- No key can exceed the permissions of the owner. Project entries grant only permissions of the owner for that project.
 - Every project key includes `viewProject`.
-- `createProject` is valid only on a key without a pin. A key with it can call `PUT /projects` when its owner can create projects.
+- Only a key with no project entries and no cache entries can use `createProject`. A key with this value can call `PUT /projects` if the owner can create projects.
 - Add `openJobTerminal` to the key to use shell, console and port forwarding for exec jobs. A key with only `viewProject` and `triggerEvaluation` cannot open shell, console or port forwarding.
 - `GET /user/keys/{id}/reach` lists the projects and caches a key can reach, with its permissions on each.
 - Use `POST /user/keys/{id}/regenerate` to assign a new secret to the key. The name, permissions, pins and expiry stay the same. Requests that use the old secret fail from that moment. The response can return the new key one time only.

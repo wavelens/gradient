@@ -9,7 +9,7 @@ use gradient_entity::api;
 use gradient_fixtures::ids::{project_id, user_id};
 use gradient_fixtures::mock::{exec_ok, mock_db};
 use gradient_fixtures::rows::{live_session, superuser, user};
-use gradient_test_support::web::{make_test_server, make_token};
+use gradient_test_support::web::{api_key_project_permission_rows, make_test_server, make_token};
 use gradient_types::permissions::{Permission, PermissionMask, mask_from};
 use gradient_types::{ApiId, ProjectId, SessionId};
 use gradient_web::authorization::hash_api_key;
@@ -18,29 +18,36 @@ use serde_json::Value;
 
 const RAW_KEY: &str = "superuser-key";
 
-fn superuser_key(permission: PermissionMask, project: Option<ProjectId>) -> api::Model {
+type KeyWithRows = (
+    api::Model,
+    Vec<gradient_entity::api_key_project_cache_permission::Model>,
+);
+
+fn superuser_key(permission: PermissionMask, project: Option<ProjectId>) -> KeyWithRows {
     let now = chrono::Utc::now().naive_utc();
-    api::Model {
+    let key = api::Model {
         id: ApiId::now_v7(),
         owned_by: user_id(),
         name: "key".into(),
         key: hash_api_key(RAW_KEY),
         last_used_at: now,
         created_at: now,
-        permission,
-        project,
+        permission: if project.is_some() { 0 } else { permission },
         ..Default::default()
-    }
+    };
+    let rows = api_key_project_permission_rows(key.id, project, permission);
+    (key, rows)
 }
 
-fn with_superuser_key(db: MockDatabase, key: api::Model) -> MockDatabase {
+fn with_superuser_key(db: MockDatabase, (key, rows): KeyWithRows) -> MockDatabase {
     db.append_query_results([vec![key.clone()]])
+        .append_query_results([rows])
         .append_exec_results([exec_ok()])
         .append_query_results([vec![key]])
         .append_query_results([vec![superuser()]])
 }
 
-async fn export_state_status_with_key(key: api::Model) -> StatusCode {
+async fn export_state_status_with_key(key: KeyWithRows) -> StatusCode {
     let db = with_empty_export(with_superuser_key(mock_db(), key));
     make_test_server(db.into_connection())
         .get("/api/v1/admin/state?format=json")
@@ -90,6 +97,9 @@ fn with_empty_export(db: MockDatabase) -> MockDatabase {
         .append_query_results([Vec::<gradient_entity::role::Model>::new()])
         .append_query_results([Vec::<gradient_entity::cache_role::Model>::new()])
         .append_query_results([Vec::<gradient_entity::api::Model>::new()])
+        .append_query_results([Vec::<
+            gradient_entity::api_key_project_cache_permission::Model,
+        >::new()])
         .append_query_results([Vec::<gradient_entity::worker_registration::Model>::new()])
         .append_query_results([Vec::<gradient_entity::team::Model>::new()])
         .append_query_results([Vec::<gradient_entity::team_user::Model>::new()])

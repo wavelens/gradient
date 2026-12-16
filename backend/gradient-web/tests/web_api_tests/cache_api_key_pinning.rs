@@ -9,12 +9,12 @@
     reason = "test scaffolding: a fixture helper that cannot build its value should fail the test loudly"
 )]
 
-use gradient_entity::{api, cache, ids::*};
+use gradient_entity::{api, api_key_project_cache_permission as key_permission, cache, ids::*};
 use gradient_fixtures::ids::{project_id, user_id};
 use gradient_fixtures::mock::{all_statements, mock_db};
 use gradient_fixtures::rows::{cache_member_in, cache_view_role, project_member, user};
 use gradient_fixtures::test_date;
-use gradient_test_support::web::make_test_server;
+use gradient_test_support::web::{make_test_server, mock_api_key_cache_permission_rows};
 use gradient_types::consts::{BASE_CACHE_ROLE_VIEW_ID, BASE_ROLE_VIEW_ID};
 use gradient_types::permissions::{CachePermission, cache_admin_mask, cache_mask_from};
 use sea_orm::{MockDatabase, MockExecResult, Value as SqlValue};
@@ -63,23 +63,31 @@ fn private_cache_row() -> cache::Model {
     }
 }
 
-fn pinned_api_key(raw: &str, pin: CacheId, permission: i64) -> api::Model {
+fn pinned_api_key(
+    raw: &str,
+    pin: CacheId,
+    permission: i64,
+) -> (api::Model, Vec<key_permission::Model>) {
     let now = chrono::Utc::now().naive_utc();
-    api::Model {
+    let key = api::Model {
         id: ApiId::now_v7(),
         owned_by: user_id(),
         name: "pinned-key".into(),
         key: hash_api_key(raw),
         last_used_at: now,
         created_at: now,
-        cache_permission: permission,
-        cache: Some(pin),
         ..Default::default()
-    }
+    };
+    let rows = mock_api_key_cache_permission_rows(key.id, pin, permission);
+    (key, rows)
 }
 
-fn api_key_db(db: MockDatabase, key: &api::Model) -> MockDatabase {
+fn api_key_db(
+    db: MockDatabase,
+    (key, rows): &(api::Model, Vec<key_permission::Model>),
+) -> MockDatabase {
     db.append_query_results([vec![key.clone()]])
+        .append_query_results([rows.clone()])
         .append_exec_results([MockExecResult {
             last_insert_id: 0,
             rows_affected: 1,
@@ -142,16 +150,27 @@ async fn cache_pinned_key_rejected_on_project_endpoint() {
 }
 
 #[tokio::test]
-async fn create_key_rejects_both_project_and_cache_pin() {
-    // A session JWT is used because API keys cannot create API keys.
+async fn create_api_key_with_duplicate_cache_rejected() {
     let session_id = gradient_types::SessionId::now_v7();
     let token = gradient_test_support::web::make_token(session_id);
     let session = gradient_fixtures::rows::live_session(session_id);
+    let member = || cache_member_in(cache_id(), BASE_CACHE_ROLE_VIEW_ID);
 
     let db = mock_db()
         .append_query_results([vec![session.clone()]])
         .append_query_results([vec![session]])
-        .append_query_results([vec![user()]]);
+        .append_query_results([vec![user()]])
+        .append_query_results([Vec::<api::Model>::new()])
+        .append_query_results([vec![private_cache_row()]])
+        .append_query_results([vec![member()]])
+        .append_query_results([vec![cache_view_role()]])
+        .append_query_results([vec![member()]])
+        .append_query_results([vec![cache_view_role()]])
+        .append_query_results([vec![private_cache_row()]])
+        .append_query_results([vec![member()]])
+        .append_query_results([vec![cache_view_role()]])
+        .append_query_results([vec![member()]])
+        .append_query_results([vec![cache_view_role()]]);
 
     let server = make_test_server(db.into_connection());
     let res = server
@@ -159,9 +178,10 @@ async fn create_key_rejects_both_project_and_cache_pin() {
         .add_header("authorization", format!("Bearer {}", token))
         .json(&serde_json::json!({
             "name": "bad-key",
-            "cache_permissions": ["viewCache"],
-            "project": "test-project",
-            "cache": "test-cache",
+            "caches": [
+                { "cache": "test-cache", "permissions": ["viewCache"] },
+                { "cache": "test-cache", "permissions": ["readStore"] },
+            ],
         }))
         .await;
 
@@ -193,8 +213,7 @@ async fn create_cache_pinned_key_cannot_exceed_member_mask() {
         .add_header("authorization", format!("Bearer {}", token))
         .json(&serde_json::json!({
             "name": "my-cache-key",
-            "cache_permissions": ["writeStore"],
-            "cache": "test-cache",
+            "caches": [{ "cache": "test-cache", "permissions": ["writeStore"] }],
         }))
         .await;
 
@@ -231,8 +250,7 @@ async fn subscribed_project_member_cannot_create_a_key_pinned_to_the_cache() {
         .add_header("authorization", format!("Bearer {}", token))
         .json(&serde_json::json!({
             "name": "subscriber-key",
-            "cache_permissions": ["readStore"],
-            "cache": "test-cache",
+            "caches": [{ "cache": "test-cache", "permissions": ["readStore"] }],
         }))
         .await;
 
@@ -240,7 +258,7 @@ async fn subscribed_project_member_cannot_create_a_key_pinned_to_the_cache() {
 }
 
 #[tokio::test]
-async fn create_cache_pinned_key_rejects_project_permissions() {
+async fn server_permission_with_cache_entry_is_rejected() {
     let session_id = gradient_types::SessionId::now_v7();
     let token = gradient_test_support::web::make_token(session_id);
     let session = gradient_fixtures::rows::live_session(session_id);
@@ -252,6 +270,8 @@ async fn create_cache_pinned_key_rejects_project_permissions() {
         .append_query_results([Vec::<api::Model>::new()])
         .append_query_results([vec![private_cache_row()]])
         .append_query_results([vec![cache_member_in(cache_id(), BASE_CACHE_ROLE_VIEW_ID)]])
+        .append_query_results([vec![cache_view_role()]])
+        .append_query_results([vec![cache_member_in(cache_id(), BASE_CACHE_ROLE_VIEW_ID)]])
         .append_query_results([vec![cache_view_role()]]);
 
     let server = make_test_server(db.into_connection());
@@ -260,9 +280,8 @@ async fn create_cache_pinned_key_rejects_project_permissions() {
         .add_header("authorization", format!("Bearer {}", token))
         .json(&serde_json::json!({
             "name": "my-cache-key",
-            "permissions": ["viewProject"],
-            "cache_permissions": ["viewCache"],
-            "cache": "test-cache",
+            "permissions": ["createProject"],
+            "caches": [{ "cache": "test-cache", "permissions": ["viewCache"] }],
         }))
         .await;
 
@@ -270,12 +289,11 @@ async fn create_cache_pinned_key_rejects_project_permissions() {
 }
 
 #[tokio::test]
-async fn patch_permissions_of_cache_pinned_api_key_writes_cache_permission_column_and_keeps_project_permission_zero()
- {
+async fn patch_one_cache_permission_keeps_masks_zero() {
     let session_id = gradient_types::SessionId::now_v7();
     let token = gradient_test_support::web::make_token(session_id);
     let session = gradient_fixtures::rows::live_session(session_id);
-    let key = pinned_api_key(
+    let (key, rows) = pinned_api_key(
         &"p".repeat(64),
         cache_id(),
         cache_mask_from(&[CachePermission::ViewCache]),
@@ -286,12 +304,25 @@ async fn patch_permissions_of_cache_pinned_api_key_writes_cache_permission_colum
         .append_query_results([vec![session]])
         .append_query_results([vec![user()]])
         .append_query_results([vec![key.clone()]])
+        .append_query_results([rows.clone()])
+        .append_query_results([vec![private_cache_row()]])
+        .append_query_results([vec![private_cache_row()]])
         .append_query_results([vec![cache_member_in(cache_id(), BASE_CACHE_ROLE_VIEW_ID)]])
         .append_query_results([vec![cache_view_role()]])
-        .append_query_results([vec![api::Model {
-            cache_permission: edited,
-            ..key.clone()
-        }]])
+        .append_query_results([vec![cache_member_in(cache_id(), BASE_CACHE_ROLE_VIEW_ID)]])
+        .append_query_results([vec![cache_view_role()]])
+        .append_query_results([vec![key.clone()]])
+        .append_exec_results([
+            MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            },
+            MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            },
+        ])
+        .append_query_results([rows])
         .append_query_results([Vec::<gradient_entity::audit_log::Model>::new()])
         .append_query_results([vec![private_cache_row()]])
         .into_connection();
@@ -299,12 +330,28 @@ async fn patch_permissions_of_cache_pinned_api_key_writes_cache_permission_colum
     let res = make_test_server(conn.clone())
         .patch(&format!("/api/v1/user/keys/{}", key.id))
         .add_header("authorization", format!("Bearer {}", token))
-        .json(&serde_json::json!({ "cache_permissions": ["viewCache", "readStore"] }))
+        .json(&serde_json::json!({
+            "caches": [{ "cache": "test-cache", "permissions": ["viewCache", "readStore"] }],
+        }))
         .await;
 
     res.assert_status_ok();
-    let update = all_statements(conn.into_transaction_log())
-        .into_iter()
+    let statements = all_statements(conn.into_transaction_log());
+    let insert = statements
+        .iter()
+        .find(|statement| {
+            statement
+                .sql
+                .starts_with("INSERT INTO \"api_key_project_cache_permission\"")
+        })
+        .expect("the cache row is rewritten");
+    let inserted = &insert.values.as_ref().unwrap().0;
+    assert!(
+        inserted.contains(&SqlValue::BigInt(Some(edited))),
+        "{inserted:?}"
+    );
+    let update = statements
+        .iter()
         .find(|statement| statement.sql.starts_with("UPDATE \"api\""))
         .expect("the key row is updated");
     let column_value = |column: &str| {
@@ -318,9 +365,6 @@ async fn patch_permissions_of_cache_pinned_api_key_writes_cache_permission_colum
             .unwrap();
         update.values.as_ref().unwrap().0[index - 1].clone()
     };
-    assert_eq!(
-        column_value("cache_permission"),
-        SqlValue::BigInt(Some(edited))
-    );
+    assert_eq!(column_value("cache_permission"), SqlValue::BigInt(Some(0)));
     assert_eq!(column_value("permission"), SqlValue::BigInt(Some(0)));
 }

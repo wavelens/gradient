@@ -11,14 +11,19 @@
 
 use axum::http::StatusCode;
 use base64::Engine;
-use gradient_entity::{api, cache, ids::*, task};
+use gradient_entity::{
+    api, api_key_project_cache_permission as key_permission, cache, ids::*, task,
+};
 use gradient_fixtures::ids::{cache_id, project_id, user_id};
 use gradient_fixtures::mock::{exec_ok, mock_db};
 use gradient_fixtures::rows::{
     cache_member, cache_member_in, cache_view_role, cache_with_id, project_with_id, user,
 };
 use gradient_test_support::state::TestState;
-use gradient_test_support::web::{make_test_server, make_token, with_auth};
+use gradient_test_support::web::{
+    api_key_project_permission_rows, make_test_server, make_token,
+    mock_api_key_cache_permission_rows, with_auth,
+};
 use gradient_types::consts::{BASE_CACHE_ROLE_VIEW_ID, BASE_ROLE_ADMIN_ID};
 use gradient_types::permissions::{
     CachePermission, Permission, admin_mask, cache_mask_from, mask_from,
@@ -38,7 +43,7 @@ fn hash_api_key(raw: &str) -> String {
     out
 }
 
-fn key_row(raw: &str, permission: i64, cache: Option<CacheId>) -> api::Model {
+fn key_row(raw: &str, permission: i64) -> api::Model {
     let now = chrono::Utc::now().naive_utc();
     api::Model {
         id: ApiId::now_v7(),
@@ -48,31 +53,45 @@ fn key_row(raw: &str, permission: i64, cache: Option<CacheId>) -> api::Model {
         last_used_at: now,
         created_at: now,
         permission,
-        cache,
         ..Default::default()
     }
 }
 
-fn cache_permission_key_row(
-    raw: &str,
-    cache_permission: i64,
-    cache: Option<CacheId>,
-) -> api::Model {
+fn cache_permission_key_row(raw: &str, cache_permission: i64) -> api::Model {
     api::Model {
         cache_permission,
-        ..key_row(raw, 0, cache)
+        ..key_row(raw, 0)
     }
 }
 
-fn view_project_key(raw: &str) -> api::Model {
-    key_row(raw, mask_from(&[Permission::ViewProject]), None)
+type KeyWithRows = (api::Model, Vec<key_permission::Model>);
+
+fn api_key_with_one_cache_permission_row(raw: &str, mask: i64) -> KeyWithRows {
+    let key = key_row(raw, 0);
+    let rows = mock_api_key_cache_permission_rows(key.id, cache_id(), mask);
+    (key, rows)
 }
 
-fn with_key(db: MockDatabase, key: &api::Model) -> MockDatabase {
+fn project_key_row(raw: &str, mask: i64) -> KeyWithRows {
+    let key = key_row(raw, 0);
+    let rows = api_key_project_permission_rows(key.id, Some(project_id()), mask);
+    (key, rows)
+}
+
+fn view_project_key(raw: &str) -> api::Model {
+    key_row(raw, mask_from(&[Permission::ViewProject]))
+}
+
+fn with_key_scope(db: MockDatabase, (key, rows): &KeyWithRows) -> MockDatabase {
     db.append_query_results([vec![key.clone()]])
+        .append_query_results([rows.clone()])
         .append_exec_results([exec_ok()])
         .append_query_results([vec![key.clone()]])
         .append_query_results([vec![user()]])
+}
+
+fn with_key(db: MockDatabase, key: &api::Model) -> MockDatabase {
+    with_key_scope(db, &(key.clone(), Vec::new()))
 }
 
 fn private_cache() -> cache::Model {
@@ -120,7 +139,7 @@ async fn any_project_key_cannot_create_a_cache() {
 async fn any_project_key_cannot_change_or_delete_a_member_cache() {
     for method in ["PATCH", "DELETE"] {
         let raw = "b".repeat(64);
-        let db = with_key(mock_db(), &key_row(&raw, i64::MAX, None))
+        let db = with_key(mock_db(), &key_row(&raw, i64::MAX))
             .append_query_results([vec![private_cache()]]);
         let status = refused_with_key(db, &raw, |s| match method {
             "PATCH" => s
@@ -138,19 +157,15 @@ async fn api_keys_cannot_create_list_change_or_delete_teams() {
     let any_project = "d".repeat(64);
     let cache_scope = "e".repeat(64);
     let keys = [
-        (any_project.clone(), key_row(&any_project, i64::MAX, None)),
         (
-            cache_scope.clone(),
-            cache_permission_key_row(
-                &cache_scope,
-                cache_mask_from(CachePermission::ALL),
-                Some(cache_id()),
-            ),
+            any_project.clone(),
+            (key_row(&any_project, i64::MAX), Vec::new()),
         ),
+        (cache_scope.clone(), cache_scope_key(&cache_scope)),
     ];
     for (raw, key) in keys {
         for method in ["PUT", "GET", "PATCH", "DELETE"] {
-            let db = with_key(mock_db(), &key);
+            let db = with_key_scope(mock_db(), &key);
             let status = refused_with_key(db, &raw, |s| match method {
                 "PUT" => s
                     .put("/api/v1/teams")
@@ -162,18 +177,13 @@ async fn api_keys_cannot_create_list_change_or_delete_teams() {
                 _ => s.delete("/api/v1/teams/platform"),
             })
             .await;
-            assert_eq!(
-                status,
-                StatusCode::FORBIDDEN,
-                "{method} with {:?}",
-                key.cache
-            );
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} with {:?}", key.1);
         }
     }
 }
 
-fn cache_scope_key(raw: &str) -> api::Model {
-    cache_permission_key_row(raw, cache_mask_from(CachePermission::ALL), Some(cache_id()))
+fn cache_scope_key(raw: &str) -> KeyWithRows {
+    api_key_with_one_cache_permission_row(raw, cache_mask_from(CachePermission::ALL))
 }
 
 #[tokio::test]
@@ -185,18 +195,15 @@ async fn api_key_without_create_project_permission_cache_pinned_key_and_project_
     for (raw, key) in [
         (
             without_permission.clone(),
-            key_row(&without_permission, admin_mask(), None),
+            (key_row(&without_permission, admin_mask()), Vec::new()),
         ),
         (cache_scope.clone(), cache_scope_key(&cache_scope)),
         (
             project_scope.clone(),
-            api::Model {
-                project: Some(project_id()),
-                ..key_row(&project_scope, mask_from(Permission::ALL), None)
-            },
+            project_key_row(&project_scope, mask_from(Permission::ALL)),
         ),
     ] {
-        let db = with_key(mock_db(), &key);
+        let db = with_key_scope(mock_db(), &key);
         let status = refused_with_key(db, &raw, |s| {
             s.put("/api/v1/projects").json(&json!({
                 "name": "new-project",
@@ -205,13 +212,7 @@ async fn api_key_without_create_project_permission_cache_pinned_key_and_project_
             }))
         })
         .await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "{:?} {:?}",
-            key.cache,
-            key.project
-        );
+        assert_eq!(status, StatusCode::FORBIDDEN, "{:?}", key.1);
     }
 }
 
@@ -219,7 +220,7 @@ async fn api_key_without_create_project_permission_cache_pinned_key_and_project_
 async fn unpinned_api_key_without_create_project_permission_cannot_create_project_and_403_body_lists_create_project_missing_permission()
  {
     let raw = "m".repeat(64);
-    let db = with_key(mock_db(), &key_row(&raw, admin_mask(), None));
+    let db = with_key(mock_db(), &key_row(&raw, admin_mask()));
     let res = make_test_server(db.into_connection())
         .put("/api/v1/projects")
         .add_header("authorization", bearer_key(&raw))
@@ -244,7 +245,6 @@ async fn unpinned_api_key_with_create_project_permission_creates_project() {
     let key = key_row(
         &raw,
         mask_from(&[Permission::ViewProject, Permission::CreateProject]),
-        None,
     );
     let inserted = gradient_fixtures::rows::project_named("fresh");
     let membership = gradient_entity::project_user::Model {
@@ -300,7 +300,6 @@ async fn api_key_needs_task_subscription_and_evaluation_permissions_to_create_pr
             Permission::CreateTask,
             Permission::TriggerEvaluation,
         ]),
-        None,
     );
     let res = make_test_server(with_key(mock_db(), &key).into_connection())
         .put("/api/v1/projects")
@@ -327,7 +326,7 @@ async fn cache_scope_key_is_refused_outside_cache_routes() {
         "/api/v1/projects/test-project",
         "/api/v1/user/stars",
     ] {
-        let db = with_key(mock_db(), &key);
+        let db = with_key_scope(mock_db(), &key);
         let status = refused_with_key(db, &raw, |s| s.get(path)).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
@@ -336,17 +335,14 @@ async fn cache_scope_key_is_refused_outside_cache_routes() {
 #[tokio::test]
 async fn project_scope_key_is_refused_on_routes_reading_all_projects() {
     let raw = "q".repeat(64);
-    let key = api::Model {
-        project: Some(project_id()),
-        ..key_row(&raw, mask_from(Permission::ALL), None)
-    };
+    let key = project_key_row(&raw, mask_from(Permission::ALL));
     for path in [
         "/api/v1/dashboard/tasks",
         "/api/v1/search?q=nightly",
         "/api/v1/board/jobs/pending",
         "/api/v1/metrics/catalog",
     ] {
-        let db = with_key(mock_db(), &key);
+        let db = with_key_scope(mock_db(), &key);
         let status = refused_with_key(db, &raw, |s| s.get(path)).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
@@ -367,7 +363,6 @@ fn api_key_row_without_project_or_cache_pin_and_with_view_cache_and_read_store_p
     cache_permission_key_row(
         raw,
         cache_mask_from(&[CachePermission::ViewCache, CachePermission::ReadStore]),
-        None,
     )
 }
 
@@ -447,12 +442,11 @@ async fn unpinned_api_key_without_cache_permissions_downloads_from_public_cache(
 #[tokio::test]
 async fn cache_scope_key_pulls_from_its_cache() {
     let raw = "g".repeat(64);
-    let key = cache_permission_key_row(
+    let key = api_key_with_one_cache_permission_row(
         &raw,
         cache_mask_from(&[CachePermission::ViewCache, CachePermission::ReadStore]),
-        Some(cache_id()),
     );
-    let db = with_key(
+    let db = with_key_scope(
         mock_db().append_query_results([vec![private_cache()]]),
         &key,
     )
@@ -480,12 +474,11 @@ async fn session_token_pulls_from_a_member_cache() {
 async fn api_key_without_read_cache_permission_is_refused_download_from_cache_with_401_and_missing_read_store()
  {
     let raw = "s".repeat(64);
-    let key = cache_permission_key_row(
+    let key = api_key_with_one_cache_permission_row(
         &raw,
         cache_mask_from(&[CachePermission::ViewCache, CachePermission::WriteStore]),
-        Some(cache_id()),
     );
-    let db = with_key(
+    let db = with_key_scope(
         mock_db().append_query_results([vec![private_cache()]]),
         &key,
     )
@@ -515,9 +508,12 @@ async fn anonymous_private_cache_request_returns_401_without_missing_permission_
 }
 
 fn server_for_superuser_key(raw: &str, permission: i64) -> axum_test::TestServer {
-    let key = key_row(raw, permission, None);
+    let key = key_row(raw, permission);
     let db = mock_db()
         .append_query_results([vec![key.clone()]])
+        .append_query_results([Vec::<
+            gradient_entity::api_key_project_cache_permission::Model,
+        >::new()])
         .append_exec_results([exec_ok()])
         .append_query_results([vec![key]])
         .append_query_results([vec![gradient_fixtures::rows::superuser()]]);
@@ -570,17 +566,14 @@ async fn superuser_api_key_with_read_only_permission_allows_get_and_denies_post_
 #[tokio::test]
 async fn project_pinned_api_key_in_token_query_is_refused_on_another_private_project() {
     let raw = "v".repeat(64);
-    let key = api::Model {
-        project: Some(project_id()),
-        ..view_project_key(&raw)
-    };
+    let key = project_key_row(&raw, mask_from(&[Permission::ViewProject]));
     let other_project = project_with_id(ProjectId::now_v7(), "other-project");
     for path in [
         "/api/v1/tasks/other-project/nightly/badge",
         "/api/v1/tasks/other-project/nightly/entry-point-downloads?eval=hello&filename=out",
     ] {
         let separator = if path.contains('?') { '&' } else { '?' };
-        let db = with_key(mock_db(), &key)
+        let db = with_key_scope(mock_db(), &key)
             .append_query_results([vec![other_project.clone()]])
             .append_query_results([vec![task::Model {
                 project: other_project.id,
@@ -618,17 +611,20 @@ async fn anonymous_request_for_private_project_badge_or_entry_point_download_ret
 #[tokio::test]
 async fn project_pinned_api_key_in_token_query_is_refused_from_source_ip_outside_allow_list() {
     let raw = "w".repeat(64);
-    let key = api::Model {
-        project: Some(project_id()),
-        allowed_ips: Some(vec!["203.0.113.7/32".into()]),
-        ..view_project_key(&raw)
-    };
+    let (key, rows) = project_key_row(&raw, mask_from(&[Permission::ViewProject]));
+    let key = (
+        api::Model {
+            allowed_ips: Some(vec!["203.0.113.7/32".into()]),
+            ..key
+        },
+        rows,
+    );
     for path in [
         "/api/v1/tasks/test-project/nightly/badge",
         "/api/v1/tasks/test-project/nightly/entry-point-downloads?eval=hello&filename=out",
     ] {
         let separator = if path.contains('?') { '&' } else { '?' };
-        let res = make_test_server(with_key(mock_db(), &key).into_connection())
+        let res = make_test_server(with_key_scope(mock_db(), &key).into_connection())
             .get(&format!("{path}{separator}token=GRAD{raw}"))
             .await;
         res.assert_status(StatusCode::FORBIDDEN);
@@ -648,14 +644,14 @@ async fn cache_pinned_key_in_token_query_is_refused_on_badge_and_entry_point_dow
         "/api/v1/tasks/test-project/nightly/entry-point-downloads?eval=hello&filename=out",
     ] {
         let separator = if path.contains('?') { '&' } else { '?' };
-        let db = with_key(mock_db(), &cache_scope_key(&raw));
+        let db = with_key_scope(mock_db(), &cache_scope_key(&raw));
         let res = make_test_server(db.into_connection())
             .get(&format!("{path}{separator}token=GRAD{raw}"))
             .await;
         res.assert_status(StatusCode::FORBIDDEN);
         assert_eq!(
             res.json::<serde_json::Value>()["message"],
-            "Cache-pinned API key cannot be used on this endpoint.",
+            "This API key has only cache permissions and cannot use project endpoints.",
             "{path}"
         );
     }

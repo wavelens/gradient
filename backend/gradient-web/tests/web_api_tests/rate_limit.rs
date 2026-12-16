@@ -268,11 +268,17 @@ fn api_key_of_the_same_user(raw: &str) -> api::Model {
 fn with_requests_of_key(db: MockDatabase, key: &api::Model, requests: usize) -> MockDatabase {
     let first = db
         .append_query_results([vec![key.clone()]])
+        .append_query_results([Vec::<
+            gradient_entity::api_key_project_cache_permission::Model,
+        >::new()])
         .append_exec_results([exec_ok()])
         .append_query_results([vec![key.clone()]])
         .append_query_results([vec![user()]]);
     (1..requests).fold(first, |db, _| {
         db.append_query_results([vec![key.clone()]])
+            .append_query_results([Vec::<
+                gradient_entity::api_key_project_cache_permission::Model,
+            >::new()])
             .append_query_results([vec![user()]])
     })
 }

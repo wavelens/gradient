@@ -668,7 +668,6 @@ mod tests {
             user.id,
             project.id,
             mask_from(&[Permission::ViewProject]),
-            None,
         )
         .await
         .unwrap()

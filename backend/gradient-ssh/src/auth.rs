@@ -8,9 +8,7 @@ use crate::gateway_user::parse_login;
 use crate::session::{Session, SshHandles};
 use crate::store::SshBackend;
 use gradient_db::lookup::by_id;
-use gradient_types::permissions::{
-    PermissionMask, api_key_without_cache_pin_can_read_project_caches,
-};
+use gradient_types::permissions::{Permission, PermissionMask, mask_grants};
 use gradient_types::*;
 use russh::keys::{HashAlg, PublicKey};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
@@ -150,11 +148,10 @@ pub async fn open_project_store_backend_for_api_key(
     handles: SshHandles,
     user: UserId,
     project: ProjectId,
-    key_mask: PermissionMask,
-    cache_pin: Option<CacheId>,
+    key_project_mask: PermissionMask,
 ) -> anyhow::Result<Option<Arc<SshBackend>>> {
     let Some(access) =
-        load_project_store_backend_record_for_api_key(&handles, user, project, key_mask, cache_pin)
+        load_project_store_backend_record_for_api_key(&handles, user, project, key_project_mask)
             .await?
     else {
         return Ok(None);
@@ -173,16 +170,14 @@ pub async fn open_project_store_backend_for_api_key(
 
 pub async fn check_session_access_still_matches_api_key(
     backend: &SshBackend,
-    key_mask: PermissionMask,
-    cache_pin: Option<CacheId>,
+    key_project_mask: PermissionMask,
 ) -> anyhow::Result<bool> {
     let session = backend.session();
     let access = load_project_store_backend_record_for_api_key(
         &session.handles,
         session.user.id,
         session.project.id,
-        key_mask,
-        cache_pin,
+        key_project_mask,
     )
     .await?;
     Ok(access.is_some_and(|access| {
@@ -206,8 +201,7 @@ async fn load_project_store_backend_record_for_api_key(
     handles: &SshHandles,
     user: UserId,
     project: ProjectId,
-    key_mask: PermissionMask,
-    cache_pin: Option<CacheId>,
+    key_project_mask: PermissionMask,
 ) -> anyhow::Result<Option<ApiKeyUserProjectAccessRecord>> {
     let Some(user) = by_id::<EUser, _>(&handles.db.web_db, user)
         .await?
@@ -226,8 +220,8 @@ async fn load_project_store_backend_record_for_api_key(
     else {
         return Ok(None);
     };
-    let permissions = permissions & key_mask;
-    if !api_key_without_cache_pin_can_read_project_caches(permissions, cache_pin) {
+    let permissions = permissions & key_project_mask;
+    if !mask_grants(permissions, Permission::ViewProject) {
         return Ok(None);
     }
 
@@ -371,19 +365,18 @@ mod tests {
             user.id,
             project.id,
             PermissionMask::MAX,
-            None,
         )
         .await
         .unwrap()
         .expect("store backend opens");
 
         assert!(
-            check_session_access_still_matches_api_key(&backend, PermissionMask::MAX, None)
+            check_session_access_still_matches_api_key(&backend, PermissionMask::MAX)
                 .await
                 .unwrap()
         );
         assert!(
-            !check_session_access_still_matches_api_key(&backend, PermissionMask::MAX, None)
+            !check_session_access_still_matches_api_key(&backend, PermissionMask::MAX)
                 .await
                 .unwrap()
         );
@@ -391,7 +384,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_project_store_for_api_key_returns_no_store_without_project_view_permission() {
-        use gradient_types::permissions::{Permission, mask_from};
+        use gradient_types::permissions::mask_from;
         let user = gradient_fixtures::rows::user();
         let project = gradient_fixtures::rows::project();
         let role = MRole {
@@ -406,11 +399,7 @@ mod tests {
             ..Default::default()
         };
         let cache = CacheId::now_v7();
-        for (key_mask, cache_pin) in [
-            (mask_from(&[Permission::TriggerEvaluation]), None),
-            (0, None),
-            (PermissionMask::MAX, Some(cache)),
-        ] {
+        for key_mask in [mask_from(&[Permission::TriggerEvaluation]), 0] {
             let db = mock_db()
                 .append_query_results([vec![user.clone()]])
                 .append_query_results([vec![project.clone()]])
@@ -428,12 +417,11 @@ mod tests {
                 user.id,
                 project.id,
                 key_mask,
-                cache_pin,
             )
             .await
             .unwrap();
 
-            assert!(backend.is_none(), "{key_mask:#x} {cache_pin:?}");
+            assert!(backend.is_none(), "{key_mask:#x}");
         }
     }
 

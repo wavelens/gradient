@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::api_key::{ApiKeyContext, DecodedRequest, JobTokenTaskAndExecJobIds};
+use super::api_key::{ApiKeyContext, ApiKeyTargetMasks, DecodedRequest, JobTokenTaskAndExecJobIds};
 use super::job_scope::job_mask;
 use super::middleware::credential_insert_error_to_http_error;
 use crate::error::WebError;
@@ -294,14 +294,10 @@ async fn decode_api_key(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let context = ApiKeyContext {
-        mask: api_key.permission,
-        cache_permission_mask: api_key.cache_permission,
-        project: api_key.project,
-        cache_pin: api_key.cache,
-        allowed_ips: api_key.allowed_ips.clone().unwrap_or_default(),
-        job_binding: None,
-    };
+    let targets = gradient_db::api_keys::target_masks(db, api_key.id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let context = ApiKeyContext::from_stored_key(&api_key, targets);
 
     let user_id = api_key.owned_by;
     let key = api_key.id;
@@ -327,10 +323,12 @@ async fn decode_job_token(db: &WebDb, raw: &str) -> Result<DecodedRequest, Statu
             .ok_or(StatusCode::UNAUTHORIZED)?;
 
     let context = ApiKeyContext {
-        mask: job_mask(),
-        cache_permission_mask: 0,
-        project: Some(job.project),
-        cache_pin: None,
+        all_projects_mask: 0,
+        all_caches_mask: 0,
+        targets: ApiKeyTargetMasks {
+            projects: [(job.project, job_mask())].into(),
+            caches: Default::default(),
+        },
         allowed_ips: Vec::new(),
         job_binding: Some(JobTokenTaskAndExecJobIds {
             task: job.task,

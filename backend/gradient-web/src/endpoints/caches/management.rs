@@ -16,9 +16,7 @@ use crate::error::{WebError, WebResult, require_create_permission};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::{CreatedEntityResponse, ok_json};
 use crate::names::{CacheDisplayName, CacheName};
-use crate::permissions::{
-    CachePermission, Permission, cache_mask_grants, cache_mask_to_vec, mask_grants,
-};
+use crate::permissions::{CachePermission, cache_mask_grants, cache_mask_to_vec};
 use crate::resource::Resource;
 use crate::scope::{CacheScope, Readable, Requires, RequiresUnmanaged, can};
 use anyhow::Context;
@@ -120,13 +118,7 @@ pub async fn get(
 ) -> WebResult<Json<BaseResponse<PaginatedCache>>> {
     let condition = match api_key {
         None => gradient_db::caches::visible_to_user(user.id),
-        Some(ApiKeyContext {
-            cache_pin: Some(pin),
-            ..
-        }) => Condition::all()
-            .add(gradient_db::caches::binary_caches_with_direct_cache_role_for_user(user.id))
-            .add(CCache::Id.eq(pin)),
-        Some(key) => sql_condition_for_caches_api_key_without_cache_pin_can_list(user.id, &key),
+        Some(key) => sql_condition_for_caches_api_key_can_list(user.id, &key),
     };
     let listing = crate::helpers::paginate(
         gradient_db::caches::ordered_by_name(condition),
@@ -138,22 +130,31 @@ pub async fn get(
     Ok(ok_json(listing.map(gradient_api_types::Cache::from)))
 }
 
-fn sql_condition_for_caches_api_key_without_cache_pin_can_list(
-    user_id: UserId,
-    key: &ApiKeyContext,
-) -> Condition {
+fn sql_condition_for_caches_api_key_can_list(user_id: UserId, key: &ApiKeyContext) -> Condition {
     let mut condition = Condition::any().add(Expr::val(false));
-    if mask_grants(key.mask, Permission::ViewProject) {
+    let visible_projects = key.visible_project_ids();
+    if visible_projects
+        .as_ref()
+        .is_none_or(|projects| !projects.is_empty())
+    {
         condition = condition.add(
             gradient_db::caches::subscribed_binary_caches_of_projects_visible_to_user(
                 user_id,
-                key.project,
+                visible_projects,
             ),
         );
     }
-    if key.cache_permission_mask != 0 {
-        condition = condition
-            .add(gradient_db::caches::binary_caches_with_direct_cache_role_for_user(user_id));
+    let direct_role = gradient_db::caches::binary_caches_with_direct_cache_role_for_user(user_id);
+    if key.all_caches_mask != 0 {
+        condition = condition.add(direct_role);
+    } else {
+        let caches = key
+            .targets
+            .caches
+            .iter()
+            .filter(|(_, mask)| **mask != 0)
+            .map(|(cache, _)| *cache);
+        condition = condition.add(direct_role.add(CCache::Id.is_in(caches)));
     }
     condition
 }

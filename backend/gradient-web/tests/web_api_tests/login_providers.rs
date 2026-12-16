@@ -172,6 +172,9 @@ fn api_key_db(raw: &str) -> MockDatabase {
     };
     mock_db()
         .append_query_results([vec![key.clone()]])
+        .append_query_results([Vec::<
+            gradient_entity::api_key_project_cache_permission::Model,
+        >::new()])
         .append_exec_results([MockExecResult {
             last_insert_id: 0,
             rows_affected: 1,

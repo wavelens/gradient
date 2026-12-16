@@ -25,6 +25,7 @@ pub struct ApiKeyRequest {
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateApiKeyRequest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,15 +35,28 @@ pub struct CreateApiKeyRequest {
     pub permissions: Vec<String>,
     #[serde(default)]
     pub cache_permissions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectPermissions>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caches: Vec<ApiKeyCachePermission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_ips: Option<Vec<String>>,
 }
 
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ProjectPermissions {
+    pub project: String,
+    pub permissions: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ApiKeyCachePermission {
+    pub cache: String,
+    pub permissions: Vec<String>,
+}
+
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PatchApiKeyRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -50,19 +64,10 @@ pub struct PatchApiKeyRequest {
     pub permissions: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_permissions: Option<Vec<String>>,
-    /// An omitted field leaves the pin unchanged. A name pins the key and JSON null unpins it.
-    #[serde(
-        default,
-        deserialize_with = "crate::deserialize_optional_field",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub project: Option<Option<String>>,
-    #[serde(
-        default,
-        deserialize_with = "crate::deserialize_optional_field",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub cache: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<ProjectPermissions>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caches: Option<Vec<ApiKeyCachePermission>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_ips: Option<Vec<String>>,
 }
@@ -74,8 +79,8 @@ pub struct ApiKeyInfo {
     pub managed: bool,
     pub permissions: Vec<String>,
     pub cache_permissions: Vec<String>,
-    pub project: Option<String>,
-    pub cache: Option<String>,
+    pub projects: Vec<ProjectPermissions>,
+    pub caches: Vec<ApiKeyCachePermission>,
     pub created_at: String,
     pub last_used_at: Option<String>,
     pub expires_at: Option<String>,

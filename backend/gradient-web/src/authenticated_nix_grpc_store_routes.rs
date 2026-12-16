@@ -93,10 +93,10 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
         })?;
         let (context, project) = decoded
             .api_key_context()
-            .and_then(|context| Some((context, context.project?)))
+            .and_then(|context| Some((context, context.single_project()?)))
             .ok_or_else(|| {
                 Status::unauthenticated(
-                    "Use an API key that is restricted to one project for access to the gRPC store.",
+                    "Use an API key with permissions on exactly one project, and no permissions on all projects, for access to the gRPC store.",
                 )
             })?;
         reject_job_token_without_project_credentials_or_privileged_actions(&decoded)
@@ -121,8 +121,7 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
             self.handles.clone(),
             decoded.user_id(),
             project,
-            context.mask,
-            context.cache_pin,
+            context.project_mask(project),
         )
         .await
         .map_err(|error| {
@@ -145,13 +144,12 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
                         let (Some(_), Some(key)) = (user, api_key) else {
                             return Err(WebError::invalid_credentials());
                         };
-                        if key.project != Some(project) {
+                        if key.single_project() != Some(project) {
                             return Err(WebError::invalid_credentials());
                         }
                         match check_session_access_still_matches_api_key(
                             &project_store_backend_for_access_recheck,
-                            key.mask,
-                            key.cache_pin,
+                            key.project_mask(project),
                         )
                         .await
                         {
@@ -222,14 +220,14 @@ where
 mod tests {
     use super::*;
     use axum::extract::FromRef;
-    use gradient_entity::api;
+    use gradient_entity::{api, api_key_project_cache_permission};
     use gradient_fixtures::ids::{project_id, task_id, user_id};
     use gradient_fixtures::mock::mock_db;
     use gradient_fixtures::rows::{project, user};
     use gradient_scheduler::Scheduler;
     use gradient_test_support::state::TestState;
     use gradient_types::ids::RoleId;
-    use gradient_types::{ApiId, ProjectId};
+    use gradient_types::{ApiId, ApiKeyProjectCachePermissionId, ProjectId};
     use sea_orm::{DatabaseConnection, MockDatabase, Value};
     use std::collections::BTreeMap;
     use std::time::Duration;
@@ -459,12 +457,26 @@ mod tests {
         );
     }
 
+    fn one_project_row(api: ApiId) -> Vec<api_key_project_cache_permission::Model> {
+        vec![api_key_project_cache_permission::Model {
+            id: ApiKeyProjectCachePermissionId::now_v7(),
+            api,
+            project: Some(ProjectId::now_v7()),
+            cache: None,
+            permission: i64::MAX,
+        }]
+    }
+
     async fn check_bearer_token_from_client_ip_against_api_key_rows_and_return_status_error(
         api_keys: Vec<api::Model>,
+        targets: Vec<api_key_project_cache_permission::Model>,
         token: Option<&str>,
         client_ip: &str,
     ) -> Status {
-        let db = mock_db().append_query_results([api_keys]).into_connection();
+        let db = mock_db()
+            .append_query_results([api_keys])
+            .append_query_results([targets])
+            .into_connection();
         let authenticator = grpc_caller_authenticator_from_test_state(TestState::new().web_db(db));
         check_bearer_token_from_client_ip_with_authenticator_and_return_status_error(
             &authenticator,
@@ -478,11 +490,11 @@ mod tests {
     async fn api_key_with_too_many_open_grpc_calls_gets_resource_exhausted() {
         let key = api::Model {
             id: ApiId::now_v7(),
-            project: Some(ProjectId::now_v7()),
             ..Default::default()
         };
         let db = mock_db()
             .append_query_results([vec![key.clone()]])
+            .append_query_results([one_project_row(key.id)])
             .into_connection();
         let authenticator = grpc_caller_authenticator_from_test_state(TestState::new().web_db(db));
         let _open_calls: Vec<_> = (0..MAX_CONCURRENT_GRPC_STORE_CALLS_PER_API_KEY)
@@ -543,6 +555,7 @@ mod tests {
         let status =
             check_bearer_token_from_client_ip_against_api_key_rows_and_return_status_error(
                 Vec::new(),
+                Vec::new(),
                 None,
                 "192.0.2.1",
             )
@@ -554,6 +567,7 @@ mod tests {
     async fn reject_unknown_api_key_as_unauthenticated() {
         let status =
             check_bearer_token_from_client_ip_against_api_key_rows_and_return_status_error(
+                Vec::new(),
                 Vec::new(),
                 Some(&format!("GRAD{}", "k".repeat(64))),
                 "192.0.2.1",
@@ -567,6 +581,7 @@ mod tests {
         let status =
             check_bearer_token_from_client_ip_against_api_key_rows_and_return_status_error(
                 vec![api::Model::default()],
+                Vec::new(),
                 Some(&format!("GRAD{}", "k".repeat(64))),
                 "192.0.2.1",
             )
@@ -578,13 +593,14 @@ mod tests {
     async fn project_api_key_used_from_ip_outside_allowed_list_is_rejected_with_permission_denied()
     {
         let key = api::Model {
-            project: Some(ProjectId::now_v7()),
             allowed_ips: Some(vec!["10.0.0.0/8".into()]),
             ..Default::default()
         };
+        let targets = one_project_row(key.id);
         let status =
             check_bearer_token_from_client_ip_against_api_key_rows_and_return_status_error(
                 vec![key],
+                targets,
                 Some(&format!("GRAD{}", "k".repeat(64))),
                 "192.0.2.1",
             )

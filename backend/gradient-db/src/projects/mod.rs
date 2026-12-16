@@ -26,7 +26,7 @@ pub async fn by_name<C: ConnectionTrait>(db: &C, name: &str) -> Result<Option<MP
         .await
 }
 
-pub fn reachable_by_user(user: UserId, api_key_project_id: Option<ProjectId>) -> Select<EProject> {
+pub fn reachable_by_user(user: UserId, api_key_projects: Option<Vec<ProjectId>>) -> Select<EProject> {
     let reachable = Query::select()
         .column(CProjectAccess::Project)
         .from(gradient_entity::project_access::Entity)
@@ -34,8 +34,8 @@ pub fn reachable_by_user(user: UserId, api_key_project_id: Option<ProjectId>) ->
         .to_owned();
     EProject::find()
         .filter(CProject::Id.in_subquery(reachable))
-        .apply_if(api_key_project_id, |query, project| {
-            query.filter(CProject::Id.eq(project))
+        .apply_if(api_key_projects, |query, projects| {
+            query.filter(CProject::Id.is_in(projects))
         })
         .order_by_asc(CProject::DisplayName)
         .order_by_asc(CProject::Name)
@@ -45,9 +45,9 @@ pub fn reachable_by_user(user: UserId, api_key_project_id: Option<ProjectId>) ->
 pub async fn all_reachable_by_user(
     db: &impl ConnectionTrait,
     user: UserId,
-    api_key_project_id: Option<ProjectId>,
+    api_key_projects: Option<Vec<ProjectId>>,
 ) -> Result<Vec<MProject>, DbErr> {
-    reachable_by_user(user, api_key_project_id).all(db).await
+    reachable_by_user(user, api_key_projects).all(db).await
 }
 
 pub fn all_public() -> Select<EProject> {

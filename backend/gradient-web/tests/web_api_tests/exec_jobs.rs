@@ -273,6 +273,9 @@ async fn a_superuser_api_key_with_only_read_permission_cannot_open_a_shell_in_an
     };
     let db = mock_db()
         .append_query_results([vec![key.clone()]])
+        .append_query_results([Vec::<
+            gradient_entity::api_key_project_cache_permission::Model,
+        >::new()])
         .append_exec_results([gradient_fixtures::mock::exec_ok()])
         .append_query_results([vec![key]])
         .append_query_results([vec![superuser()]]);

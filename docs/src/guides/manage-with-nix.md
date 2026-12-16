@@ -10,7 +10,7 @@ A Nix setup can declare users, projects, tasks and caches under `services.gradie
 **Requirements:**
 
 - A running instance, see [Quick Start](../get-started/quick-start.md)
-- A superuser's API key from **Settings -> API Keys** with every permission, including `readSuperuser` and `writeSuperuser`, and no pin to a project or cache.
+- A superuser's API key from **Settings -> API Keys** with every permission, including `readSuperuser` and `writeSuperuser`, and no project or cache entries.
 
 ## 1. Export the Running State
 
@@ -19,7 +19,7 @@ curl -H "Authorization: Bearer $TOKEN" \
   https://gradient.example.com/api/v1/admin/state > state.nix
 ```
 
-File `state.nix` holds the users on record in the state file. This file also holds projects, tasks, caches, custom roles, API keys, workers and all connections to Git hosts. The format is the same as `services.gradient.state`. Accounts from registration, SCIM, or external sign-in don't appear in the export. References to those accounts stay blank. Blank `created_by` values retain the creator that the database already saved at apply time for that project, task, cache, or connection to a Git host. Those accounts don't carry over after import of this file. Built-in roles and internal `build-request` tasks don't appear in the export. API keys that pin a cache don't appear either. The state format doesn't save cache pins for keys.
+File `state.nix` holds the users on record in the state file. This file also holds projects, tasks, caches, custom roles, API keys, workers and all connections to Git hosts. The format is the same as `services.gradient.state`. Accounts from registration, SCIM, or external sign-in don't appear in the export. References to those accounts stay blank. Blank `created_by` values retain the creator that the database already saved at apply time for that project, task, cache, or connection to a Git host. Those accounts don't carry over after import of this file. Built-in roles and internal `build-request` tasks don't appear in the export.
 
 ## 2. Fill In the Secrets
 
