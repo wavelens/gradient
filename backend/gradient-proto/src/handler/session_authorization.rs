@@ -787,6 +787,12 @@ mod tests {
             use tracing_subscriber::layer::SubscriberExt;
 
             let entry = Arc::new(SchedulerEntryWhenRejectionIsSent::default());
+            // Log call sites share a process-wide on/off cache in tracing. One registered dispatcher can make
+            // tracing read that state from the default of the first thread to log. A parallel test without a
+            // subscriber can then turn off the send message event for this layer, while two registered
+            // dispatchers make tracing query all of them instead.
+            let _second_registered_dispatcher =
+                tracing::Dispatch::new(tracing_subscriber::Registry::default());
             let dispatch = tracing::Dispatch::new(
                 tracing_subscriber::Registry::default()
                     .with(RecordSchedulerEntryWhenRejectionIsSent(Arc::clone(&entry))),
