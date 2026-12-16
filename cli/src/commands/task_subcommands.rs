@@ -147,6 +147,9 @@ fn status_check_fix_action_to_cli_command(
         TaskGitHostChainStepAction::InstallGithubApp { account } => format!(
             "An instance admin can install the GitHub App on {account} under Administration -> Git host connections"
         ),
+        TaskGitHostChainStepAction::AddAllowedRepositoryHost { host, .. } => format!(
+            "gradient project git-host-connection edit {connection} --allowed-repository-hosts <current hosts>,{host}"
+        ),
         TaskGitHostChainStepAction::InstallWebhook => {
             "gradient task repository install-webhook".to_owned()
         }
