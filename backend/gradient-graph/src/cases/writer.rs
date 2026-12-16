@@ -354,8 +354,11 @@ async fn m03_a_malformed_nar_among_queued_commits_fails_alone_and_the_good_paths
     case.finish().await;
 }
 
+static CLUSTER_CLAIM_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn m04_cluster_claim_commits_without_record_group_before_nar_commit() {
+    let _claims = CLUSTER_CLAIM_TEST_LOCK.lock().await;
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;
     let walk = case.tasked(e1, vec![entry_point(A, A_OUT, "pkg.a")]).await;
@@ -2389,6 +2392,7 @@ fn received_claim_cluster_messages() -> i64 {
 
 #[tokio::test]
 async fn every_received_graph_message_is_counted_once() {
+    let _claims = CLUSTER_CLAIM_TEST_LOCK.lock().await;
     let case = Case::start(shape().evaluation(EvaluationId::now_v7())).await;
     let before = received_claim_cluster_messages();
 
