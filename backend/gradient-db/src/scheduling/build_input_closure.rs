@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use gradient_entity::ids::DerivationId;
-use sea_orm::{ConnectionTrait, DbErr, QueryResult};
+use sea_orm::{ConnectionTrait, DbErr};
 use uuid::Uuid;
 
 use crate::scheduling::dependency_graph::DependencyGraph;
@@ -36,7 +36,7 @@ SELECT build, derivation, hash, name FROM drv_closure LIMIT $2
 
 
     INPUT_CLOSURE_STORE_PATHS_SQL = r#"
-WITH RECURSIVE path_closure(derivation, is_dependency_output, hash, name) AS (
+WITH RECURSIVE input_path_closure(derivation, is_dependency_output, hash, name) AS (
     SELECT e.derivation, true, o.hash, o.package
     FROM derivation_dependency e
     JOIN derivation_output o ON o.derivation = e.dependency
@@ -46,14 +46,24 @@ WITH RECURSIVE path_closure(derivation, is_dependency_output, hash, name) AS (
     SELECT m.derivation, false, s.hash, substr(regexp_replace(s.store_path, '^.*/', ''), 34)
     FROM unnest($2::uuid[]) AS m(derivation)
     CROSS JOIN LATERAL (SELECT s.hash, s.store_path FROM derivation_input_source s WHERE s.derivation = m.derivation OFFSET 0) s
+),
+path_closure(hash) AS (
+    SELECT hash FROM input_path_closure
   UNION
-    SELECT p.derivation, p.is_dependency_output, left(r.entry, 32), substr(r.entry, 34)
+    SELECT left(r.entry, 32)
     FROM path_closure p
     CROSS JOIN LATERAL (SELECT cp."references" AS refs FROM cached_path cp WHERE cp.hash = p.hash OFFSET 0) c
-    CROSS JOIN LATERAL regexp_split_to_table(c.refs, ' ') AS r(entry)
+    CROSS JOIN LATERAL unnest(string_to_array(c.refs, ' ')) AS r(entry)
     WHERE r.entry <> ''
 )
-SELECT derivation, is_dependency_output, hash, name FROM path_closure LIMIT $3
+SELECT derivation, is_dependency_output, hash, name, NULL::text AS referrer_hash FROM input_path_closure
+UNION ALL
+SELECT NULL, NULL, left(r.entry, 32), substr(r.entry, 34), p.hash
+FROM path_closure p
+CROSS JOIN LATERAL (SELECT cp."references" AS refs FROM cached_path cp WHERE cp.hash = p.hash OFFSET 0) c
+CROSS JOIN LATERAL unnest(string_to_array(c.refs, ' ')) AS r(entry)
+WHERE r.entry <> ''
+LIMIT $3
 "#,
         params = [DerivationIds(64), DerivationIds(64), Int(16_384)],
         tier = Walk;
@@ -73,6 +83,85 @@ struct DerivationStorePathRow {
     is_dependency_output: bool,
     hash: String,
     name: String,
+}
+
+struct StorePathReferenceRow {
+    referrer_hash: String,
+    hash: String,
+    name: String,
+}
+
+#[derive(Default)]
+struct StorePathClosure {
+    starting_store_paths: Vec<DerivationStorePathRow>,
+    references: Vec<StorePathReferenceRow>,
+}
+
+#[derive(Default)]
+struct ReferenceClosureIndex<'a> {
+    node_id_by_store_path_hash: HashMap<&'a str, usize>,
+    entry_id_by_path_hash_name: HashMap<(&'a str, &'a str), usize>,
+    entry_hash_node_name: Vec<(usize, &'a str, &'a str)>,
+    referenced_entry_ids: Vec<Vec<usize>>,
+    starting_entry_ids: Vec<usize>,
+}
+
+impl<'a> ReferenceClosureIndex<'a> {
+    fn new(closure: &'a StorePathClosure) -> Self {
+        let mut index = Self::default();
+        for path in &closure.starting_store_paths {
+            let entry = index.intern_store_path(&path.hash, &path.name);
+            index.starting_entry_ids.push(entry);
+        }
+        for reference in &closure.references {
+            let entry = index.intern_store_path(&reference.hash, &reference.name);
+            let referrer = index.get_or_create_hash_node_id(&reference.referrer_hash);
+            index.referenced_entry_ids[referrer].push(entry);
+        }
+        index
+    }
+
+    fn get_or_create_hash_node_id(&mut self, hash: &'a str) -> usize {
+        *self
+            .node_id_by_store_path_hash
+            .entry(hash)
+            .or_insert_with(|| {
+                self.referenced_entry_ids.push(Vec::new());
+                self.referenced_entry_ids.len() - 1
+            })
+    }
+
+    fn intern_store_path(&mut self, hash: &'a str, name: &'a str) -> usize {
+        let node = self.get_or_create_hash_node_id(hash);
+        *self
+            .entry_id_by_path_hash_name
+            .entry((hash, name))
+            .or_insert_with(|| {
+                self.entry_hash_node_name.push((node, hash, name));
+                self.entry_hash_node_name.len() - 1
+            })
+    }
+
+    fn reachable_entry_ids(
+        &self,
+        starting_entry_ids: impl IntoIterator<Item = usize>,
+    ) -> Vec<usize> {
+        let mut emitted = vec![false; self.entry_hash_node_name.len()];
+        let mut expanded = vec![false; self.referenced_entry_ids.len()];
+        let mut pending: VecDeque<usize> = starting_entry_ids.into_iter().collect();
+        let mut reachable = Vec::new();
+        while let Some(entry) = pending.pop_front() {
+            if std::mem::replace(&mut emitted[entry], true) {
+                continue;
+            }
+            reachable.push(entry);
+            let node = self.entry_hash_node_name[entry].0;
+            if !std::mem::replace(&mut expanded[node], true) {
+                pending.extend(&self.referenced_entry_ids[node]);
+            }
+        }
+        reachable
+    }
 }
 
 pub async fn input_closure_rows_after_commit(
@@ -175,17 +264,34 @@ async fn query_input_store_paths(
     builds: &[DerivationId],
     drv_rows: &[ClosureQueryRow],
     lacking: &HashSet<DerivationId>,
-) -> Result<Vec<DerivationStorePathRow>, DbErr> {
+) -> Result<StorePathClosure, DbErr> {
     let ids: Vec<Uuid> = builds.iter().map(|build| build.into_inner()).collect();
-    db.query_all_raw(INPUT_CLOSURE_STORE_PATHS_SQL.bind([
-        ids.into(),
-        derivation_ids_with_source_reads(builds, drv_rows, lacking).into(),
-        MAX_ROWS_PER_BATCH.into(),
-    ]))
-    .await?
-    .iter()
-    .map(derivation_store_path_row)
-    .collect()
+    let mut closure = StorePathClosure::default();
+    for row in db
+        .query_all_raw(INPUT_CLOSURE_STORE_PATHS_SQL.bind([
+            ids.into(),
+            derivation_ids_with_source_reads(builds, drv_rows, lacking).into(),
+            MAX_ROWS_PER_BATCH.into(),
+        ]))
+        .await?
+    {
+        let hash: String = row.try_get("", "hash")?;
+        let name: String = row.try_get("", "name")?;
+        match row.try_get::<Option<String>>("", "referrer_hash")? {
+            Some(referrer_hash) => closure.references.push(StorePathReferenceRow {
+                referrer_hash,
+                hash,
+                name,
+            }),
+            None => closure.starting_store_paths.push(DerivationStorePathRow {
+                producer_derivation_id: DerivationId::new(row.try_get("", "derivation")?),
+                is_dependency_output: row.try_get("", "is_dependency_output")?,
+                hash,
+                name,
+            }),
+        }
+    }
+    Ok(closure)
 }
 
 fn derivation_ids_with_source_reads(
@@ -208,28 +314,23 @@ fn derivation_ids_with_source_reads(
         .collect()
 }
 
-fn derivation_store_path_row(row: &QueryResult) -> Result<DerivationStorePathRow, DbErr> {
-    Ok(DerivationStorePathRow {
-        producer_derivation_id: DerivationId::new(row.try_get("", "derivation")?),
-        is_dependency_output: row.try_get("", "is_dependency_output")?,
-        hash: row.try_get("", "hash")?,
-        name: row.try_get("", "name")?,
-    })
-}
-
 fn copy_input_rows_to_builds(
     builds: &[DerivationId],
     drv_rows: &[ClosureQueryRow],
-    paths: &[DerivationStorePathRow],
+    paths: &StorePathClosure,
     lacking: &HashSet<DerivationId>,
 ) -> Vec<ClosureQueryRow> {
-    let mut paths_by_derivation: HashMap<DerivationId, Vec<&DerivationStorePathRow>> =
-        HashMap::new();
-    for path in paths {
+    let index = ReferenceClosureIndex::new(paths);
+    let mut paths_by_derivation: HashMap<DerivationId, Vec<(bool, usize)>> = HashMap::new();
+    for (path, &entry) in paths
+        .starting_store_paths
+        .iter()
+        .zip(&index.starting_entry_ids)
+    {
         paths_by_derivation
             .entry(path.producer_derivation_id)
             .or_default()
-            .push(path);
+            .push((path.is_dependency_output, entry));
     }
     let mut closure_by_build: HashMap<DerivationId, Vec<DerivationId>> = HashMap::new();
     for row in drv_rows {
@@ -244,22 +345,34 @@ fn copy_input_rows_to_builds(
     }
     let mut rows = Vec::new();
     for &build in builds {
-        let mut copied = HashSet::new();
         let closure = closure_by_build.get(&build).into_iter().flatten();
-        for derivation in std::iter::once(&build).chain(closure) {
-            for path in paths_by_derivation.get(derivation).into_iter().flatten() {
-                let belongs_to_build = !path.is_dependency_output || *derivation == build;
-                if belongs_to_build && copied.insert((&path.hash, &path.name)) {
-                    rows.push(ClosureQueryRow {
+        let starting_entry_ids = std::iter::once(&build)
+            .chain(closure)
+            .flat_map(|derivation| {
+                paths_by_derivation
+                    .get(derivation)
+                    .into_iter()
+                    .flatten()
+                    .filter(move |(is_dependency_output, _)| {
+                        !is_dependency_output || *derivation == build
+                    })
+                    .map(|&(_, entry)| entry)
+            });
+        rows.extend(
+            index
+                .reachable_entry_ids(starting_entry_ids)
+                .into_iter()
+                .map(|entry| {
+                    let (_, hash, name) = index.entry_hash_node_name[entry];
+                    ClosureQueryRow {
                         build,
-                        hash: path.hash.clone(),
-                        name: path.name.clone(),
+                        hash: hash.to_owned(),
+                        name: name.to_owned(),
                         derivation: None,
                         bloom_probe_words: None,
-                    });
-                }
-            }
-        }
+                    }
+                }),
+        );
     }
     rows
 }
@@ -535,6 +648,135 @@ mod tests {
         a_closure.insert(hash('s'));
         assert_eq!(hashes_of(&together, a_id), a_closure);
         assert_eq!(row_set(&together), row_set(&alone));
+        db.finish().await;
+    }
+
+    fn store_paths_of(rows: &[ClosureQueryRow], build: DerivationId) -> Vec<(String, String)> {
+        let mut paths: Vec<(String, String)> = rows
+            .iter()
+            .filter(|row| row.build == build && row.derivation.is_none())
+            .map(|row| (row.hash.clone(), row.name.clone()))
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn sorted_paths(paths: &[(char, &str)]) -> Vec<(String, String)> {
+        let mut paths: Vec<(String, String)> = paths
+            .iter()
+            .map(|&(c, name)| (hash(c), name.to_owned()))
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[tokio::test]
+    async fn builds_sharing_a_reference_closure_walk_each_store_path_once_and_keep_their_rows() {
+        let (a, b, x, y) = (drv('a', "a"), drv('b', "b"), drv('x', "x"), drv('y', "y"));
+        let shared_source = format!("/nix/store/{}-src", hash('s'));
+        let db = shape()
+            .derivation(&x)
+            .output(&hash('X'))
+            .cached_path(&hash('X'), "x")
+            .references(&[(&hash('X'), "x"), (&hash('M'), "m")])
+            .cached_path(&hash('M'), "m")
+            .references(&[(&hash('L'), "l"), (&hash('K'), "k")])
+            .cached_path(&hash('L'), "l")
+            .references(&[(&hash('K'), "k"), (&hash('M'), "m")])
+            .cached_path(&hash('s'), "src")
+            .references(&[(&hash('L'), "l")])
+            .derivation(&y)
+            .output(&hash('Y'))
+            .cached_path(&hash('Y'), "y")
+            .references(&[(&hash('M'), "m")])
+            .derivation(&a)
+            .depends_on(&x)
+            .input_source(&shared_source)
+            .derivation(&b)
+            .depends_on(&y)
+            .input_source(&shared_source)
+            .into_database()
+            .await;
+        let (a_id, b_id) = (db.id_of(&a).await, db.id_of(&b).await);
+        let connection = db.connection();
+        let graph = graph_of_every_derivation(&db).await;
+
+        let together = input_closure_rows_after_commit(&connection, &graph, &[a_id, b_id])
+            .await
+            .unwrap();
+        let mut alone = Vec::new();
+        for build in [a_id, b_id] {
+            alone.extend(
+                input_closure_rows_after_commit(&connection, &graph, &[build])
+                    .await
+                    .unwrap(),
+            );
+        }
+        let drv_rows = read_derivation_closure_rows_for_builds(&connection, &graph, &[a_id, b_id])
+            .await
+            .unwrap();
+        let lacking: HashSet<DerivationId> =
+            drv_rows.iter().filter_map(|row| row.derivation).collect();
+        let walked = query_input_store_paths(&connection, &[a_id, b_id], &drv_rows, &lacking)
+            .await
+            .unwrap();
+
+        let shared = [('M', "m"), ('L', "l"), ('K', "k"), ('s', "src")];
+        let mut a_paths = shared.to_vec();
+        a_paths.push(('X', "x"));
+        let mut b_paths = shared.to_vec();
+        b_paths.push(('Y', "y"));
+        assert_eq!(store_paths_of(&together, a_id), sorted_paths(&a_paths));
+        assert_eq!(store_paths_of(&together, b_id), sorted_paths(&b_paths));
+        assert_eq!(row_set(&together), row_set(&alone));
+        for referrer in [hash('M'), hash('L')] {
+            assert_eq!(
+                walked
+                    .references
+                    .iter()
+                    .filter(|reference| reference.referrer_hash == referrer)
+                    .count(),
+                2
+            );
+        }
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_build_in_the_closure_of_another_build_lends_its_sources_but_not_its_dependency_outputs()
+     {
+        let (b, c, e) = (drv('b', "b"), drv('c', "c"), drv('f', "e"));
+        let db = shape()
+            .derivation(&e)
+            .output(&hash('E'))
+            .cached_path(&hash('E'), "e")
+            .references(&[(&hash('Q'), "q")])
+            .derivation(&c)
+            .depends_on(&e)
+            .input_source(&format!("/nix/store/{}-psrc", hash('p')))
+            .output(&hash('C'))
+            .cached_path(&hash('p'), "psrc")
+            .references(&[(&hash('Q'), "q")])
+            .derivation(&b)
+            .depends_on(&c)
+            .into_database()
+            .await;
+        let (b_id, c_id) = (db.id_of(&b).await, db.id_of(&c).await);
+        let connection = db.connection();
+        let graph = graph_of_every_derivation(&db).await;
+
+        let rows = input_closure_rows_after_commit(&connection, &graph, &[b_id, c_id])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store_paths_of(&rows, b_id),
+            sorted_paths(&[('C', "c"), ('p', "psrc"), ('Q', "q")])
+        );
+        assert_eq!(
+            store_paths_of(&rows, c_id),
+            sorted_paths(&[('E', "e"), ('p', "psrc"), ('Q', "q")])
+        );
         db.finish().await;
     }
 
