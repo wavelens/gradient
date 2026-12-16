@@ -31,6 +31,7 @@ services.gradient.state.tasks.web.wildcard = [
 | `packages.x86_64-linux.*,!packages.x86_64-linux.broken` | All packages except `broken` |
 | `legacyPackages.x86_64-linux.**` | All packages, nested sets like `python3Packages` included |
 | `legacyPackages.x86_64-linux.*` | Packages of a `default.nix` in a repository without `flake.nix`, see [Build a Repository Without flake.nix](../guides/nix-channels.md) |
+| `hydraJobs.x86_64-linux.**` | Jobs of a `release.nix` in a repository without `flake.nix`, see [Build a Repository Without flake.nix](../guides/nix-channels.md) |
 | `packages.x86_64-*.*` | All packages on `x86_64` systems |
 | `my."python3.12".**` | Attribute names that contain dots, in quotes |
 | `**` | All outputs beneath the listed roots |

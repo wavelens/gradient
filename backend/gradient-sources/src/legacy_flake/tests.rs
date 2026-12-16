@@ -13,9 +13,19 @@ use gradient_types::fetch_source_allowlist_and_request_validation::ValidatedFlak
 use gradient_wire::types::{NixChannelInputPinned, NixChannelPin};
 use serde_json::{Value, json};
 
-use super::{applies, generate_flake_lock, generate_flake_nix};
+use super::{ExistingNixFiles, applies, generate_flake_lock, generate_flake_nix};
 
 const NIX_FEATURES: [&str; 2] = ["--extra-experimental-features", "nix-command flakes"];
+
+fn make_existing_nix_files_from_names(names: &[&str]) -> ExistingNixFiles {
+    let has = |file: &str| names.contains(&file);
+    ExistingNixFiles {
+        has_flake_nix: has("flake.nix"),
+        has_default_nix: has("default.nix"),
+        has_shell_nix: has("shell.nix"),
+        has_release_nix: has("release.nix"),
+    }
+}
 
 fn make_pinned_channel(name: &str, url: &str) -> NixChannelInputPinned {
     NixChannelInputPinned {
@@ -30,24 +40,32 @@ fn make_pinned_channel(name: &str, url: &str) -> NixChannelInputPinned {
 }
 
 #[test]
-fn applies_only_with_the_setting_on_no_flake_nix_and_a_default_or_shell_file() {
-    assert!(applies(true, false, true, false));
-    assert!(applies(true, false, false, true));
-    assert!(applies(true, false, true, true));
-    assert!(!applies(false, false, true, true));
-    assert!(!applies(true, true, true, true));
-    assert!(!applies(true, false, false, false));
+fn applies_only_without_flake_nix_and_with_a_default_shell_or_release_file() {
+    let files = make_existing_nix_files_from_names;
+    assert!(applies(&files(&["default.nix"])));
+    assert!(applies(&files(&["shell.nix"])));
+    assert!(applies(&files(&["release.nix"])));
+    assert!(applies(&files(&["default.nix", "shell.nix"])));
+    assert!(!applies(&files(&[
+        "flake.nix",
+        "default.nix",
+        "release.nix"
+    ])));
+    assert!(!applies(&files(&[])));
 }
 
 #[test]
-fn flake_nix_for_default_and_shell_matches_the_spec_template() {
+fn flake_nix_for_default_shell_and_release_matches_the_spec_template() {
     let channels = [make_pinned_channel(
         "nixpkgs",
         "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz",
     )];
 
     assert_eq!(
-        generate_flake_nix(&channels, true, true),
+        generate_flake_nix(
+            &channels,
+            &make_existing_nix_files_from_names(&["default.nix", "shell.nix", "release.nix"])
+        ),
         r#"{
   inputs."nixpkgs" = { type = "tarball"; url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz"; flake = false; };
 
@@ -65,7 +83,9 @@ fn flake_nix_for_default_and_shell_matches_the_spec_template() {
         }; in scope;
       load = system: file:
         let value = builtins.scopedImport (scopeFor system) file;
-        in if builtins.isFunction value then value { } else value;
+        in if builtins.isFunction value
+          then value (builtins.intersectAttrs (builtins.functionArgs value) { inherit system; supportedSystems = [ system ]; })
+          else value;
       normalise = value:
         if builtins.isList value then
           builtins.listToAttrs (builtins.genList (index: { name = toString index; value = builtins.elemAt value index; }) (builtins.length value))
@@ -74,6 +94,7 @@ fn flake_nix_for_default_and_shell_matches_the_spec_template() {
       perSystem = f: builtins.listToAttrs (map (system: { name = system; value = f system; }) systems);
     in {
       legacyPackages = perSystem (system: normalise (load system ./default.nix));
+      hydraJobs = perSystem (system: normalise (load system ./release.nix));
       devShells = perSystem (system: { default = load system ./shell.nix; });
     };
 }
@@ -83,13 +104,22 @@ fn flake_nix_for_default_and_shell_matches_the_spec_template() {
 
 #[test]
 fn an_output_exists_only_when_its_file_exists() {
-    let only_shell = generate_flake_nix(&[], false, true);
+    let only_shell = generate_flake_nix(&[], &make_existing_nix_files_from_names(&["shell.nix"]));
     assert!(!only_shell.contains("legacyPackages"), "{only_shell}");
+    assert!(!only_shell.contains("hydraJobs"), "{only_shell}");
     assert!(only_shell.contains("devShells = "), "{only_shell}");
 
-    let only_default = generate_flake_nix(&[], true, false);
+    let only_default =
+        generate_flake_nix(&[], &make_existing_nix_files_from_names(&["default.nix"]));
     assert!(only_default.contains("legacyPackages = "), "{only_default}");
+    assert!(!only_default.contains("hydraJobs"), "{only_default}");
     assert!(!only_default.contains("devShells"), "{only_default}");
+
+    let only_release =
+        generate_flake_nix(&[], &make_existing_nix_files_from_names(&["release.nix"]));
+    assert!(only_release.contains("hydraJobs = "), "{only_release}");
+    assert!(!only_release.contains("legacyPackages"), "{only_release}");
+    assert!(!only_release.contains("devShells"), "{only_release}");
 }
 
 #[test]
@@ -99,8 +129,7 @@ fn channel_names_and_urls_are_escaped_as_nix_strings() {
             "foo-bar",
             "https://example.com/a\"b${c}.tar.xz",
         )],
-        true,
-        false,
+        &make_existing_nix_files_from_names(&["default.nix"]),
     );
 
     assert!(
@@ -261,10 +290,10 @@ fn create_repo_dir_with_flake(
     for (file, content) in files {
         std::fs::write(repo.join(file), content).unwrap();
     }
-    let has = |file: &str| files.iter().any(|(name, _)| *name == file);
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
     std::fs::write(
         repo.join("flake.nix"),
-        generate_flake_nix(channels, has("default.nix"), has("shell.nix")),
+        generate_flake_nix(channels, &make_existing_nix_files_from_names(&names)),
     )
     .unwrap();
     std::fs::write(repo.join("flake.lock"), generate_flake_lock(channels)).unwrap();
@@ -428,6 +457,43 @@ fn generated_flake_evaluates_with_nix_under_pure_and_restricted_evaluation() {
         json!({ "0": 1, "1": "two" })
     );
 
+    let release = create_repo_dir_with_flake(
+        dir.path(),
+        "release",
+        &channels,
+        &[
+            (
+                "release.nix",
+                "{ channel ? <foo-bar>, supportedSystems ? [ \"x86_64-linux\" ] }:\n\
+                 let lib = import ./release-lib.nix { inherit supportedSystems; }; in\n\
+                 { hello = lib.forAll (system: \"hello-${system}\"); channel = (import channel { }).value; }\n",
+            ),
+            (
+                "release-lib.nix",
+                "{ supportedSystems }:\n\
+                 { forAll = f: builtins.listToAttrs (map (s: { name = s; value = f s; }) supportedSystems); }\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        eval(&release, "hydraJobs.aarch64-linux", None),
+        json!({
+            "channel": "from channel",
+            "hello": { "aarch64-linux": "hello-aarch64-linux" },
+        })
+    );
+
+    let required_system = create_repo_dir_with_flake(
+        dir.path(),
+        "release-required-system",
+        &[],
+        &[("release.nix", "{ system }: { inherit system; }\n")],
+    );
+    assert_eq!(
+        eval(&required_system, "hydraJobs.x86_64-darwin.system", None),
+        json!("x86_64-darwin")
+    );
+
     let missing = create_repo_dir_with_flake(
         dir.path(),
         "missing-channel",
@@ -451,7 +517,10 @@ fn escaped_channel_name_and_url_read_back_unchanged_in_nix() {
     let flake = dir.path().join("flake.nix");
     std::fs::write(
         &flake,
-        generate_flake_nix(&[make_pinned_channel("foo-bar", url)], true, true),
+        generate_flake_nix(
+            &[make_pinned_channel("foo-bar", url)],
+            &make_existing_nix_files_from_names(&["default.nix", "shell.nix"]),
+        ),
     )
     .unwrap();
 

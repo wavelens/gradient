@@ -52,6 +52,8 @@ pub fn has_flake_nix(dir: &Path) -> bool {
 pub fn flake_output_category(dir: &Path) -> &'static str {
     if has_flake_nix(dir) {
         "packages"
+    } else if !dir.join("default.nix").is_file() && dir.join("release.nix").is_file() {
+        "hydraJobs"
     } else {
         "legacyPackages"
     }
@@ -168,6 +170,16 @@ mod tests {
     #[test]
     fn bare_attr_to_package_path() {
         let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            qualify_attr("hello", "x86_64-linux", flake_output_category(dir.path())),
+            "legacyPackages.x86_64-linux.hello"
+        );
+        std::fs::write(dir.path().join("release.nix"), "{ }").unwrap();
+        assert_eq!(
+            qualify_attr("hello", "x86_64-linux", flake_output_category(dir.path())),
+            "hydraJobs.x86_64-linux.hello"
+        );
+        std::fs::write(dir.path().join("default.nix"), "{ }").unwrap();
         assert_eq!(
             qualify_attr("hello", "x86_64-linux", flake_output_category(dir.path())),
             "legacyPackages.x86_64-linux.hello"

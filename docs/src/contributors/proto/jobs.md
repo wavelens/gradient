@@ -50,7 +50,7 @@ Flake jobs fetch and evaluate a flake. The server can pick the steps at queue ti
 
 #### Generated Flake
 
-- **Condition**: A job with `nix_channels` and a repository without `flake.nix` but with `default.nix` or `shell.nix`.
+- **Condition**: A job with `nix_channels` and a repository without `flake.nix` but with `default.nix`, `shell.nix` or `release.nix`.
 - Unpinned channels use the `fetchTree` input hook to get a lock. Workers that download the tarball read the `Link: <...>; rel="immutable"` header and lock its URL.
 - `gradient_sources::legacy_flake` can write `flake.nix` and `flake.lock` to the source path in place of steps 2 and 5. Those files stay out of the Git checkout.
 - Jobs with `input_update` fail.

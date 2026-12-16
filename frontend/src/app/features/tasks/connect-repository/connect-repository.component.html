@@ -49,7 +49,7 @@
             [invalid]="!!wildcardError" [error]="wildcardError ?? ''">
             <gr-label-help slot="label" doc="reference/wildcards/" title="Learn about evaluation wildcards" explanationText="Output pattern to evaluate" />
             @if (project()?.enable_nix_channels) {
-              <span slot="hint" data-testid="legacy-packages-wildcard-hint">Repositories without flake.nix expose default.nix as legacyPackages.&lt;system&gt;. Use legacyPackages.x86_64-linux.* for them.</span>
+              <span slot="hint" data-testid="legacy-packages-wildcard-hint">Repositories without flake.nix expose default.nix as legacyPackages.&lt;system&gt; and release.nix as hydraJobs.&lt;system&gt;. Use legacyPackages.x86_64-linux.* or hydraJobs.x86_64-linux.** for them.</span>
             }
             <input grInput id="connect-wildcard" [(ngModel)]="form.wildcard" (keyup.enter)="continueFromRepository()" />
           </gr-form-field>

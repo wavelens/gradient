@@ -13,19 +13,13 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use git2::{ObjectType, Oid, Repository, Tree};
+use gradient_sources::legacy_flake::ExistingNixFiles;
 use gradient_wire::traits::WorkerStore;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AddedFile {
     pub(crate) path: PathBuf,
     pub(crate) contents: Vec<u8>,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExistingNixFiles {
-    pub(crate) has_flake_nix: bool,
-    pub(crate) has_default: bool,
-    pub(crate) has_shell: bool,
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -113,8 +107,9 @@ pub(crate) fn find_flake_files_in_commit_tree(
     };
     Ok(ExistingNixFiles {
         has_flake_nix: exists("flake.nix")?,
-        has_default: exists("default.nix")?,
-        has_shell: exists("shell.nix")?,
+        has_default_nix: exists("default.nix")?,
+        has_shell_nix: exists("shell.nix")?,
+        has_release_nix: exists("release.nix")?,
     })
 }
 
@@ -500,6 +495,7 @@ mod tests {
         let repo = dir.path();
         std::fs::create_dir_all(repo.join("legacy")).unwrap();
         std::fs::write(repo.join("legacy/default.nix"), "{}\n").unwrap();
+        std::fs::write(repo.join("legacy/release.nix"), "{}\n").unwrap();
         git(repo, &["add", "-A"]);
         git(repo, &["commit", "-q", "-m", "legacy"]);
         let opened = Repository::open(repo).unwrap();
@@ -509,16 +505,15 @@ mod tests {
             find_flake_files_in_commit_tree(&tree, None).unwrap(),
             ExistingNixFiles {
                 has_flake_nix: true,
-                has_default: false,
-                has_shell: false,
+                ..ExistingNixFiles::default()
             }
         );
         assert_eq!(
             find_flake_files_in_commit_tree(&tree, Some("legacy")).unwrap(),
             ExistingNixFiles {
-                has_flake_nix: false,
-                has_default: true,
-                has_shell: false,
+                has_default_nix: true,
+                has_release_nix: true,
+                ..ExistingNixFiles::default()
             }
         );
     }

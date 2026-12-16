@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Build a Repository Without flake.nix
 
-Nix repositories that have `default.nix` or `shell.nix` build on Gradient without a hand-written `flake.nix`. Lookups such as `<nixpkgs>` come from the project's Nix channels. Evaluations fix the channel version.
+Nix repositories that have `default.nix`, `release.nix` or `shell.nix` build on Gradient without a hand-written `flake.nix`. Lookups such as `<nixpkgs>` come from the project's Nix channels. Evaluations fix the channel version.
 
 **Requirements:**
 
@@ -60,16 +60,19 @@ A name and a URL make up each channel. The name is the reference name in Nix. Th
 - **Private Hosts**: Hosts on a private network need an entry in `outbound.allowedNonPublicNetworkTargets`. See [Configuration](../reference/configuration.md).
 - **Credentials**: Gradient does not support channels that need a login.
 
-## 3. Point the Task at legacyPackages
+## 3. Point the Task at the Generated Outputs
 
 Some commits have no `flake.nix`. Generated `flake.nix` and `flake.lock` files take their place. Project channels turn into locked tarball inputs. Task wildcards then select outputs from the generated flake.
 
 | File | Flake output | Wildcard |
 |---|---|---|
 | `default.nix` | `legacyPackages.<system>` | `legacyPackages.x86_64-linux.*` |
+| `release.nix` | `hydraJobs.<system>` | `hydraJobs.x86_64-linux.**` |
 | `shell.nix` | `devShells.<system>.default` | `devShells.x86_64-linux.default` |
 
-- Files that evaluate to a function get an empty attribute set `{ }` as argument, like `nix-build`. Functions with required arguments can fail with a Nix error.
+- Files that evaluate to a function get the arguments `system` and `supportedSystems = [ system ]` if declared in the function. Other arguments keep their default. Functions with other required arguments can fail with a Nix error.
+- Jobs of a `release.nix` built on `release-lib.nix` appear once per system, for example `hydraJobs.x86_64-linux.hello.x86_64-linux`.
+- A `release.nix` with its own pinned nixpkgs still needs **Enable Nix channels**, but no channel.
 - Single derivations turn into `default`. Lists turn into attribute sets whose names are the positions `0`, `1`, ...
 - All outputs exist in `x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, `aarch64-darwin`. Outputs read their system from `builtins.currentSystem`.
 - `<name>` with no project channels can fail with the usual error from a Nix lookup.
@@ -77,7 +80,7 @@ Some commits have no `flake.nix`. Generated `flake.nix` and `flake.lock` files t
 
 === "UI"
 
-    The wildcard field of **Connect repository** shows the legacyPackages hint for projects with Nix channels.
+    The wildcard field of **Connect repository** shows the legacyPackages and hydraJobs hint for projects with Nix channels.
 
 === "CLI"
 
@@ -134,12 +137,12 @@ A trigger for a Nix channel can start an evaluation of an unchanged commit on a 
 
 - Exec jobs check out the real commit without generated files. A job can't use `nix run .#app` in these repositories.
 - Pull requests that update `flake.lock` need a real `flake.nix` in the repository.
-- `gradient eval` and `gradient build --run` need `flake.nix`. `gradient build` and `gradient download` in a directory without `flake.nix` turn bare attribute names into `legacyPackages.<system>.<name>`.
+- `gradient eval` and `gradient build --run` need `flake.nix`. `gradient build` and `gradient download` in a directory without `flake.nix` turn bare attribute names into `legacyPackages.<system>.<name>`. Directories with `release.nix` but no `default.nix` use `hydraJobs.<system>.<name>`.
 - Overrides of a flake input by channel name replace that channel for that task. Builds that use `gradient build --override-input nixpkgs github:NixOS/nixpkgs` use that flake reference instead of the channel.
 
 ## Verify Deployment
 
-Evaluation pages show a banner **Evaluated through a generated flake.nix**. The banner rows list each channel with the lookup name, locked URL, NAR hash and date. Wildcards with no match fail the evaluation and add a hint to `legacyPackages.<system>`.
+Evaluation pages show a banner **Evaluated through a generated flake.nix**. The banner rows list each channel with the lookup name, locked URL, NAR hash and date. Wildcards with no match fail the evaluation and add a hint to `legacyPackages.<system>` and `hydraJobs.<system>`.
 
 ## Next Steps
 
