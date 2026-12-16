@@ -30,9 +30,10 @@ import { observeElementResizeUntilDestroyed } from '../observe-element-resize-un
 import { buildClosureSankey, contributesTo, SankeyNode, SankeyLink } from './closure-aggregate';
 import { ClosureGraph } from '@core/models';
 
-const TOP_N = 500;
+const TOP_N = 60;
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const ACCENT = 'var(--gr-chart-orange)';
+const BRANCH_COLORS = ['orange', 'cyan', 'pink', 'purple', 'teal'].map((hue) => `var(--gr-chart-${hue})`);
+const ROOT_FILL = 'var(--gr-text-secondary)';
 const OTHERS_FILL = 'var(--gr-text-muted)';
 const MIN_SCALE = 0.02;
 const MAX_SCALE = 4;
@@ -102,7 +103,8 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
   kind = '';
   id = '';
   closureType = signal<ClosureType>('runtime');
-  typeLabel = computed(() => (this.closureType() === 'build' ? 'Build closure' : 'Runtime closure'));
+  drawnClosureType = signal<ClosureType>('runtime');
+  typeLabel = computed(() => (this.drawnClosureType() === 'build' ? 'Build closure' : 'Runtime closure'));
   readonly closureTypeOptions: { label: string; value: ClosureType }[] = [
     { label: 'Runtime', value: 'runtime' },
     { label: 'Build time', value: 'build' },
@@ -163,6 +165,7 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
     }
     req.subscribe({
       next: (g) => {
+        this.drawnClosureType.set(this.closureType());
         this.nodeCount.set(g.node_count);
         this.truncated.set(g.truncated);
         this.totalLabel.set(formatBytes(g.total_size_bytes ?? 0));
@@ -233,7 +236,7 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
     this.fitToScreen();
     if (svg === this.resizeObservedSvg) return;
     this.resizeObservedSvg = svg;
-        observeElementResizeUntilDestroyed(svg, this.destroyRef, () => this.fitToScreen());
+    observeElementResizeUntilDestroyed(svg, this.destroyRef, () => this.fitToScreen());
   }
 
   private build(
@@ -318,7 +321,9 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
   }
 
   private fill(n: SankeyNode): string {
-    return n.bucketedCount ? OTHERS_FILL : ACCENT;
+    if (n.bucketedCount) return OTHERS_FILL;
+    if (n.groupIndex === undefined) return ROOT_FILL;
+    return BRANCH_COLORS[n.groupIndex] ?? OTHERS_FILL;
   }
 
   private nodeTooltip(n: SankeyNode): string {

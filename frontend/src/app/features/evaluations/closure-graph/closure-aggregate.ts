@@ -20,6 +20,7 @@ export type SankeyNode = {
   ownSize: number;
   /** For bucket nodes: how many packages were collapsed here. */
   bucketedCount?: number;
+  groupIndex?: number;
 };
 
 export type SankeyLink = {
@@ -99,12 +100,19 @@ export function buildClosureSankey(graph: ClosureGraph, topN: number): ClosureSa
   const ranked = [...ids].sort((a, b) => value.get(b)! - value.get(a)!);
   const kept = new Set(ranked.slice(0, topN));
   for (const r of graph.roots) if (ids.has(r)) kept.add(r);
+  const groupIndex = assignColorGroups(order, parent, children, value, kept);
 
   const nodes: SankeyNode[] = [];
   const links: SankeyLink[] = [];
 
   for (const id of kept) {
-    nodes.push({ id, name: name.get(id) ?? id, subtreeSizeBytes: value.get(id)!, ownSize: own.get(id) ?? 0 });
+    nodes.push({
+      id,
+      name: name.get(id) ?? id,
+      subtreeSizeBytes: value.get(id)!,
+      ownSize: own.get(id) ?? 0,
+      groupIndex: groupIndex.get(id),
+    });
     const p = parent.get(id);
     if (p !== undefined) links.push({ source: id, target: p, value: value.get(id)! });
 
@@ -119,7 +127,7 @@ export function buildClosureSankey(graph: ClosureGraph, topN: number): ClosureSa
       const bucketId = othersIdFor(id);
       nodes.push({
         id: bucketId,
-        name: `others (${bucketCount} packages)`,
+        name: `others (${bucketCount} ${bucketCount === 1 ? 'package' : 'packages'})`,
         subtreeSizeBytes: bucketValue,
         ownSize: bucketValue,
         bucketedCount: bucketCount,
@@ -130,6 +138,31 @@ export function buildClosureSankey(graph: ClosureGraph, topN: number): ClosureSa
 
   const totalSize = graph.total_size_bytes ?? [...own.values()].reduce((acc, s) => acc + s, 0);
   return { nodes, links, totalSize };
+}
+
+function assignColorGroups(
+  order: string[],
+  parent: Map<string, string>,
+  children: Map<string, string[]>,
+  value: Map<string, number>,
+  kept: Set<string>,
+): Map<string, number> {
+  const keptChildren = (id: string) => (children.get(id) ?? []).filter((c) => kept.has(c));
+  const bySize = (a: string, b: string) => value.get(b)! - value.get(a)!;
+  let groups = order.filter((id) => !parent.has(id)).flatMap(keptChildren).sort(bySize);
+  const total = groups.reduce((acc, id) => acc + value.get(id)!, 0);
+  while (groups.length > 0 && value.get(groups[0])! * 2 > total) {
+    const split = keptChildren(groups[0]);
+    if (split.length === 0) break;
+    groups = [...split, ...groups.slice(1)].sort(bySize);
+  }
+
+  const groupIndex = new Map(groups.map((id, index) => [id, index]));
+  for (const id of order) {
+    const p = parent.get(id);
+    if (p !== undefined && !groupIndex.has(id) && groupIndex.has(p)) groupIndex.set(id, groupIndex.get(p)!);
+  }
+  return groupIndex;
 }
 
 export function contributesTo(graph: ClosureGraph, id: string): Set<string> {
