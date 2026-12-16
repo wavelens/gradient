@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ChangeDetectionStrategy, Component, booleanAttribute, computed, input, model } from '@angular/core';
+import { ChangeDetectionStrategy, Component, booleanAttribute, computed, input, model, signal } from '@angular/core';
+import { InputDirective } from '@gradient/ui/ui';
 import { permissionLabelWithCapitalizedFirstLetter } from '@shared/text';
 import { getLowestBuiltInRoleForPermissionWireName } from '@shared/access';
 import { PermissionEntry } from '@core/models';
@@ -15,8 +16,28 @@ const viewPermissionIds = new Set(['viewProject', 'viewCache']);
 @Component({
   selector: 'app-permission-picker',
   standalone: true,
-  imports: [CheckGroupsComponent],
-  template: `<app-check-groups [groups]="groups()" [selected]="selected()" (selectedChange)="select($event)" />`,
+  imports: [CheckGroupsComponent, InputDirective],
+  template: `
+    <input
+      grInput
+      type="search"
+      class="permission-search"
+      placeholder="Search Permissions"
+      aria-label="Search permissions"
+      [value]="query()"
+      (input)="query.set($any($event.target).value)"
+    />
+    @if (visibleGroups().length) {
+      <app-check-groups [groups]="visibleGroups()" [selected]="selected()" (selectedChange)="select($event)" />
+    } @else {
+      <p class="permission-search-empty">No Matching Permissions</p>
+    }
+  `,
+  styles: `
+    @use '@gradient/ui/styles/variables' as *;
+    :host { display: flex; flex-direction: column; gap: $spacing-sm; }
+    .permission-search-empty { margin: 0; color: var(--gr-text-muted); }
+  `,
   changeDetection: ChangeDetectionStrategy.Eager,
 })
 export class PermissionPickerComponent {
@@ -25,6 +46,7 @@ export class PermissionPickerComponent {
   selection = model<Record<string, boolean>>({});
   selectablePermissionIds = input<readonly string[] | null>(null);
   viewPermissionIsRequired = input(false, { transform: booleanAttribute });
+  protected query = signal('');
 
   private allPermissions = computed(() => [...this.permissions(), ...this.serverWidePermissions()]);
 
@@ -36,7 +58,7 @@ export class PermissionPickerComponent {
     return this.viewPermissionIsRequired() && viewPermissionIds.has(id);
   }
 
-  protected groups = computed<CheckGroup[]>(() => {
+  private groups = computed<CheckGroup[]>(() => {
     const item = (p: PermissionEntry) => ({
       value: p.id,
       label: permissionLabelWithCapitalizedFirstLetter(p.id),
@@ -53,6 +75,14 @@ export class PermissionPickerComponent {
       group('Admin', 'Admin'),
       { label: 'Whole Server', items: this.serverWidePermissions().map(item) },
     ].filter((g) => g.items.length > 0);
+  });
+  protected visibleGroups = computed<CheckGroup[]>(() => {
+    const query = this.query().trim().toLowerCase();
+    if (!query) return this.groups();
+    const matches = (...texts: (string | undefined)[]) => texts.some((text) => text?.toLowerCase().includes(query));
+    return this.groups()
+      .map((g) => (matches(g.label) ? g : { ...g, items: g.items.filter((i) => matches(i.label, i.description)) }))
+      .filter((g) => g.items.length > 0);
   });
   protected selected = computed(() =>
     this.allPermissions()

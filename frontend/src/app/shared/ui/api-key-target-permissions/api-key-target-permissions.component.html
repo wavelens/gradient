@@ -1,0 +1,73 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@if (!lockedTargets().length) {
+  <gr-select-button
+    [options]="modeOptions()"
+    [ngModel]="selection().mode"
+    (ngModelChange)="setMode($event)"
+    [allowEmpty]="false"
+    [ariaLabel]="label() + ' Access'"
+  />
+}
+
+@if (selection().mode === 'all') {
+  <app-permission-picker [permissions]="permissions()" [selection]="allSelection()" (selectionChange)="setAll($event)" />
+}
+
+@if (selection().mode === 'specific') {
+  @if (selection().all.length) {
+    <div class="target-row">
+      <div class="target-row__header">
+        <span class="target-name">All {{ label() }}</span>
+        <button
+          grButton
+          icon="close"
+          severity="secondary"
+          size="small"
+          grTooltip="Remove"
+          [attr.aria-label]="'Remove All ' + label()"
+          (click)="clearAll()"
+        ></button>
+      </div>
+      <app-permission-picker [permissions]="permissions()" [selection]="allSelection()" (selectionChange)="setAll($event)" />
+    </div>
+  }
+  @for (row of rows(); track row.name) {
+    <div class="target-row">
+      <div class="target-row__header">
+        <span class="target-name">{{ row.label }}</span>
+        @if (!row.locked) {
+          <button
+            grButton
+            icon="close"
+            severity="secondary"
+            size="small"
+            grTooltip="Remove"
+            [attr.aria-label]="'Remove ' + row.label"
+            (click)="remove(row.name)"
+          ></button>
+        }
+      </div>
+      <app-permission-picker
+        [permissions]="permissions()"
+        [selectablePermissionIds]="row.grantable"
+        [selection]="row.selection"
+        (selectionChange)="setTarget(row.name, $event)"
+      />
+    </div>
+  }
+  @if (canAdd()) {
+    <gr-autocomplete
+      [ngModel]="''"
+      (ngModelChange)="add($event)"
+      [suggestions]="suggestions()"
+      (completeMethod)="search($event.query)"
+      forceSelection
+      [placeholder]="'Add ' + label()"
+    />
+  }
+}

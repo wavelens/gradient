@@ -1,0 +1,247 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-load-state
+  [loading]="loading()"
+  [error]="loadError()"
+  [empty]="keys().length === 0"
+  loadingMessage="Loading API keys..."
+  errorTitle="Failed to load API keys"
+  emptyIcon="key"
+  emptyTitle="No API keys"
+  (retry)="loadKeys()"
+>
+  <button slot="empty-action" grButton label="Create API Key" icon="add" (click)="openCreateDialog()"></button>
+  <gr-row-list>
+    @for (key of keys(); track key.id) {
+      @let expired = !key.revoked_at && isApiKeyExpired(key);
+      <gr-row icon="key" [muted]="!!key.revoked_at || expired">
+        {{ key.name }}
+        @for (badge of accessBadgesByKeyId().get(key.id) ?? []; track badge.text) {
+          <gr-badge [title]="badge.title">{{ badge.text }}</gr-badge>
+        }
+        @if (key.managed) {
+          <app-server-configuration-managed-lock-button />
+        }
+        @if (key.revoked_at) {
+          <gr-badge severity="danger">Revoked</gr-badge>
+        } @else if (expired) {
+          <gr-badge severity="danger">Expired</gr-badge>
+        }
+        <div slot="meta" class="api-key-meta">
+          <div [title]="describePermissions(key)">{{ describePermissions(key, 3) }}</div>
+          <div>
+            Last used {{ key.last_used_at ? (key.last_used_at | serverDate) : 'never' }}
+            @if (key.expires_at && !key.revoked_at && !expired) {
+              · Expires {{ key.expires_at | serverDate }}
+            }
+          </div>
+        </div>
+        <div slot="actions" class="phone-icon-buttons">
+          @if (!key.revoked_at && !expired) {
+            <button
+              grButton
+              icon="info"
+              severity="secondary"
+              size="small"
+              grTooltip="Access and usage"
+              [attr.aria-label]="'Access and usage of ' + key.name"
+              (click)="openApiKeyAccessDialog(key)"
+            ></button>
+            <app-item-settings-button
+              [access]="{ managed: key.managed, canEdit: true, canTrigger: true }"
+              size="small"
+              (editOrViewClick)="openEditDialog(key)"
+            />
+          } @else if (!key.managed) {
+            <button grButton label="Delete" icon="delete" severity="danger" size="small" (click)="deleteKey(key)"></button>
+          }
+          <gr-menu-button [items]="rowActionMenus().get(key.id) ?? []" [label]="'More actions for ' + key.name" />
+        </div>
+      </gr-row>
+    }
+  </gr-row-list>
+</gr-load-state>
+
+<gr-dialog
+  #keyDialog
+  [(visible)]="showDialog"
+  width="880px"
+  [header]="!editingKey() ? 'Create API Key' : editingKey()?.managed ? 'View API Key' : 'Edit API Key'"
+  [readOnly]="!!editingKey()?.managed"
+  [error]="errorMessage()"
+  [busy]="creating() || saving()"
+  [confirmDiscard]="formChanges.changed()"
+>
+  <div #keyForm>
+    <div class="two-column-dialog-body">
+      <gr-form-field label="Name" for="key-name" [invalid]="!!nameError()" [error]="nameError() ?? ''">
+        <input grInput id="key-name" [(ngModel)]="formName" placeholder="e.g. CI/CD Pipeline" (keyup.enter)="saveKey()" />
+      </gr-form-field>
+
+      @if (!editingKey()) {
+        <gr-form-field label="Expires in (days)" for="key-expires" [invalid]="!!expiryError()" [error]="expiryError() ?? ''">
+          <input
+            grInput
+            id="key-expires"
+            type="number"
+            min="1"
+            step="1"
+            [(ngModel)]="formExpiresInDays"
+            placeholder="Leave blank for no expiry"
+            (keyup.enter)="saveKey()"
+          />
+        </gr-form-field>
+      }
+
+      <gr-form-field class="two-column-dialog-body__wide" label="Allowed source IPs / CIDRs" for="key-allowed-ips" hint="One per line. Blank allows any source."
+                     [invalid]="!!allowedIpsError()" [error]="allowedIpsError() ?? ''">
+        <textarea
+          id="key-allowed-ips"
+          grInput
+          rows="3"
+          [(ngModel)]="formAllowedIps"
+          (blur)="allowedIpsTouched.set(true)"
+          placeholder="10.0.0.0/8&#10;203.0.113.5"
+        ></textarea>
+      </gr-form-field>
+    </div>
+    <gr-divider />
+    @let keyCannotExceedOwnerPermissionsHint = "A key can never have more permissions than its owner's account.";
+    @let projectsShown = !!projects();
+    <div class="key-access">
+      @if (projectsShown) {
+        <gr-form-field
+          label="Projects"
+          data-testid="key-projects"
+          [hint]="keyCannotExceedOwnerPermissionsHint"
+          [invalid]="!!(projectsError() ?? permissionsError())"
+          [error]="projectsError() ?? permissionsError() ?? ''"
+        >
+          <app-api-key-target-permissions
+            id="key-projects-field"
+            label="Projects"
+            [permissions]="availablePermissions()"
+            [options]="projects() ?? []"
+            [allowAll]="allowAllProjectsAndCaches()"
+            [lockedTargets]="fixedProjectNames()"
+            [checkedPermissionIds]="['viewProject']"
+            [(selection)]="formProjects"
+          />
+        </gr-form-field>
+      }
+      @if (caches()) {
+        <gr-form-field
+          label="Caches"
+          data-testid="key-caches"
+          [invalid]="!!(cachesError() ?? (projectsShown ? null : permissionsError()))"
+          [error]="cachesError() ?? (projectsShown ? null : permissionsError()) ?? ''"
+        >
+          <app-api-key-target-permissions
+            id="key-caches-field"
+            label="Caches"
+            [permissions]="availableCachePermissions()"
+            [options]="caches() ?? []"
+            [allowAll]="allowAllProjectsAndCaches()"
+            [lockedTargets]="fixedCacheNames()"
+            [checkedPermissionIds]="['viewCache', 'readStore']"
+            [(selection)]="formCaches"
+          />
+        </gr-form-field>
+        @if (showCreateCacheButton() && canCreateCache() && formCaches().mode === 'specific' && !fixedCacheNames().length) {
+          <p class="gr-form-aside">
+            Can't find a cache?
+            <button grButton label="Create New Cache" icon="add" severity="secondary" size="small" (click)="createCacheInsteadOfPick()"></button>
+          </p>
+        }
+      }
+      @if (serverWidePermissions().length && !isSpecificModeSelected()) {
+        <gr-form-field
+          label="Whole Server"
+          data-testid="key-server-permissions"
+          hint="Whole-server permissions apply only to keys without specific projects or caches."
+        >
+          <app-permission-picker [permissions]="[]" [serverWidePermissions]="serverWidePermissions()" [(selection)]="formServerPermissions" />
+        </gr-form-field>
+      }
+    </div>
+  </div>
+
+  <div grDialogFooter>
+    <button grButton label="Cancel" severity="secondary" (click)="keyDialog.close()" [disabled]="creating() || saving()"></button>
+    <button
+      grButton
+      [label]="editingKey() ? 'Save' : 'Create'"
+      [icon]="editingKey() ? 'check' : 'add'"
+      (click)="saveKey()"
+      [loading]="creating() || saving()"
+    ></button>
+  </div>
+</gr-dialog>
+
+<gr-dialog header="New API Key" [(visible)]="showKeyDialog" [closable]="false" width="500px">
+  <p>Copy the new API key now. The key doesn't appear again.</p>
+  <gr-copy-field label="New API key" [value]="createdKeyValue()" />
+  @if (cacheClientSetupTexts(); as setup) {
+    <gr-divider />
+    <p>Add the netrc entry to `/etc/nix/netrc`. Add the nix.conf line to `/etc/nix/nix.conf`. The install command does the netrc steps. Run it as root.</p>
+    <gr-copy-field label="Netrc Entry" [value]="setup.netrcCredentialsLine" data-testid="created-key-netrc" />
+    <gr-copy-field label="nix.conf snippet" multiline [value]="setup.nixConfExtraSubstitutersAndTrustedPublicKeysLines" />
+    <gr-copy-field label="Install netrc" multiline [value]="setup.installNetrcCommand" />
+  }
+  <div grDialogFooter>
+    <button grButton label="Done" (click)="showKeyDialog.set(false)"></button>
+  </div>
+</gr-dialog>
+
+<gr-dialog header="Access and Usage" [(visible)]="isApiKeyAccessDialogVisible" width="560px">
+  @let reach = apiKeyVisibleProjectsAndCachesWithPermissionsResponse();
+  <gr-load-state
+    [loading]="!reach && !apiKeyReachLoadError()"
+    [error]="apiKeyReachLoadError()"
+    loadingMessage="Loading key access..."
+    errorTitle="Failed to load key access"
+    (retry)="openApiKeyAccessDialog(apiKeyWithOpenReachDialog()!)"
+  >
+    @if (reach) {
+      @if (!reach.projects.length && !reach.caches.length && !reach.create_project) {
+        <p>This key cannot access private projects or caches. Any key can read public projects and caches.</p>
+      }
+      @if (reach.create_project) {
+        <p>This key can create projects.</p>
+      }
+      @if (reach.projects.length) {
+        <h3>Projects</h3>
+        <gr-row-list data-testid="key-reach-projects">
+          @for (project of reach.projects; track project.name) {
+            <gr-row icon="account_tree">
+              {{ project.display_name || project.name }}
+              <div slot="meta">{{ summarizePermissions(project.permissions) }}</div>
+            </gr-row>
+          }
+        </gr-row-list>
+      }
+      @if (reach.caches.length) {
+        <h3>Caches</h3>
+        <gr-row-list data-testid="key-reach-caches">
+          @for (cache of reach.caches; track cache.name) {
+            <gr-row icon="database">
+              {{ cache.display_name || cache.name }}
+              <div slot="meta">{{ summarizePermissions(cache.permissions) }}</div>
+            </gr-row>
+          }
+        </gr-row-list>
+      }
+      <gr-divider />
+      <gr-copy-field label="Base URL for the API" [value]="config.apiBaseUrl" />
+      <gr-form-field label="Example request" for="key-reach-curl" hint="Set GRADIENT_TOKEN to the value of the key before command execution.">
+        <gr-copy-field inputId="key-reach-curl" [value]="buildCurlCommandExampleForKeyScope(apiKeyWithOpenReachDialog()!)" />
+      </gr-form-field>
+    }
+  </gr-load-state>
+</gr-dialog>
+
+<app-create-cache-dialog [(visible)]="showCreateCache" (visibleChange)="createCacheClosed($event)" (created)="cacheCreatedForKey($event)" />
