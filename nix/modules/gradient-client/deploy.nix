@@ -7,6 +7,7 @@
 { lib, pkgs, config, ... }: let
   cfg = config.system.gradient-deploy;
   deploysMicrovms = builtins.elem "microvm" cfg.type;
+  noRestartExitStatus = 3;
 
   apiUrl = "${cfg.server}/api/v1";
 
@@ -53,6 +54,26 @@ in {
           default = "/var/lib/microvms";
           example = "/var/lib/microvms";
           description = "Host-side microvm.nix state directory.";
+        };
+
+        deployRetries = lib.mkOption {
+          type = lib.types.ints.unsigned;
+          default = 3;
+          description = ''
+            Retry count for a failed MicroVM deployment. The service can skip MicroVMs that still
+            fail after the last retry. The service can then deploy the remaining targets and fail at
+            the end without a restart.
+          '';
+        };
+
+        retryDelaySec = lib.mkOption {
+          type = lib.types.ints.unsigned;
+          default = 120;
+          description = ''
+            Number of seconds to wait before each retry of a failed MicroVM deployment. This pause
+            can give recovery time. A just-restarted MicroVM can need that time to recover. An
+            example is a MicroVM with the substituter or network for the next deployment.
+          '';
         };
       };
 
@@ -193,8 +214,11 @@ in {
           GRADIENT_DEPLOY_FOR = cfg.deployFor;
           GRADIENT_DEPLOY_TYPES = lib.concatStringsSep " " (lib.unique cfg.type);
           GRADIENT_LIVE_URL = liveUrl;
+          GRADIENT_MICROVM_DEPLOY_RETRIES = toString cfg.microvm.deployRetries;
           GRADIENT_MICROVM_HOSTNAMES = builtins.toJSON (lib.unique cfg.microvm.hostnames);
+          GRADIENT_MICROVM_RETRY_DELAY_SEC = toString cfg.microvm.retryDelaySec;
           GRADIENT_MICROVM_STATE_DIR = cfg.microvm.stateDir;
+          GRADIENT_NO_RESTART_EXIT_STATUS = toString noRestartExitStatus;
           GRADIENT_POLL_INTERVAL_SEC = toString cfg.pollIntervalSec;
           GRADIENT_SYSTEM_PATH_REGEX = systemPathRegex;
           GRADIENT_TASK = cfg.task;
@@ -218,6 +242,7 @@ in {
           Type = "oneshot";
           Restart = "on-failure";
           RestartSec = 10;
+          RestartPreventExitStatus = noRestartExitStatus;
           User = "root";
           Group = "root";
           LoadCredential = [ "gradient_api_key:${cfg.apiKeyFile}" ];

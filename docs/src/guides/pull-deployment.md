@@ -116,7 +116,9 @@ Each round evaluates the task's latest evaluation and reacts to the result.
 | Built | Fetch from cache and activate |
 | Still building | Wait for the build, then activate |
 | Failed, or evaluation failed | Stop, report in the journal |
-| Not fetchable, or activation failed | `Error:` in the journal; retry after 10 seconds |
+| Host system not fetchable, or activation failed | `Error:` in the journal. Retry after 10 seconds |
+| MicroVM deployment failed | `Error:` in the journal. Retry `microvm.deployRetries` times with a pause of `microvm.retryDelaySec` between retries |
+| MicroVM missing, declarative, not a runner, or still failing after the last retry | Skip the MicroVM. Deploy the host system and the remaining MicroVMs, then fail the unit without a restart |
 
 The waiting outcomes keep the unit in a successful state. The waiting service can track the task's live WebSocket. A finished build can turn into an immediate switch.
 
@@ -126,6 +128,8 @@ The waiting outcomes keep the unit in a successful state. The waiting service ca
 | `deployFor` | host name | System output name when `type` contains `"system"` |
 | `microvm.hostnames` | `[]` | NixOS configuration and host-side MicroVM names to deploy |
 | `microvm.stateDir` | `"/var/lib/microvms"` | Host-side MicroVM state directory |
+| `microvm.deployRetries` | `3` | Retries of a failed MicroVM deployment |
+| `microvm.retryDelaySec` | `120` | Pause before each retry, for a MicroVM that was just restarted to recover |
 | `waitForBuild` | `true` | `false` stops at once if a selected output has not been built yet |
 | `websockets` | `true` | `false` checks every `pollIntervalSec` instead, for networks that block WebSocket upgrades |
 | `pollIntervalSec` | `60` | Check interval without WebSockets |

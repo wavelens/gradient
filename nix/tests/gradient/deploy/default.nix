@@ -80,7 +80,10 @@
 
     system.gradient-deploy = {
       type = [ "microvm" ];
-      microvm.hostnames = [ "guest" "second-guest" ];
+      microvm = {
+        hostnames = [ "guest" "second-guest" ];
+        retryDelaySec = 1;
+      };
     };
 
     systemd = {
@@ -100,7 +103,7 @@
         description = "Mock MicroVM service for the deployment test";
         scriptArgs = "%i";
         script = ''
-          if [[ -e /run/fail-microvm-restart ]]; then
+          if [[ -e /run/fail-microvm-restart ]] || rm /run/fail-microvm-restart-once 2>/dev/null; then
             exit 1
           fi
           runner=$(readlink -f "/var/lib/microvms/$1/current")
