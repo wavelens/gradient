@@ -5,7 +5,7 @@
  */
 
 use crate::gateway_user::parse_login;
-use crate::session::{Session, SessionIdentity, SessionOwner, SshHandles};
+use crate::session::{ProjectAccess, Session, SessionIdentity, SessionOwner, SshHandles};
 use crate::store::SshBackend;
 use gradient_db::lookup::by_id;
 use gradient_types::permissions::{Permission, PermissionMask, mask_grants};
@@ -39,13 +39,6 @@ pub async fn authorize(
     }
 }
 
-struct SshKeyProjectLoginRecord {
-    owner: SessionOwner,
-    project: MProject,
-    permissions: PermissionMask,
-    caches: Vec<CacheId>,
-}
-
 async fn load_session(
     handles: &SshHandles,
     project_name: &str,
@@ -75,14 +68,7 @@ pub async fn check_session_access_still_matches_login(
 ) -> anyhow::Result<bool> {
     let login =
         find_ssh_key_project_login(&session.handles, &session.project.name, fingerprint).await?;
-    Ok(login.is_some_and(|login| {
-        session.still_matches_access(
-            login.owner.identity(),
-            login.project.id,
-            login.permissions,
-            &login.caches,
-        )
-    }))
+    Ok(login.is_some_and(|login| session.still_matches_access(&login)))
 }
 
 async fn set_key_last_used_at(handles: &SshHandles, fingerprint: &str) -> Result<(), DbErr> {
@@ -98,7 +84,7 @@ async fn find_ssh_key_project_login(
     handles: &SshHandles,
     project_name: &str,
     fingerprint: &str,
-) -> anyhow::Result<Option<SshKeyProjectLoginRecord>> {
+) -> anyhow::Result<Option<ProjectAccess>> {
     let Some(key) = ESshKey::find()
         .filter(CSshKey::Fingerprint.eq(fingerprint))
         .one(&handles.db.web_db)
@@ -119,7 +105,7 @@ async fn find_ssh_key_user_login(
     handles: &SshHandles,
     user: UserId,
     project_name: &str,
-) -> anyhow::Result<Option<SshKeyProjectLoginRecord>> {
+) -> anyhow::Result<Option<ProjectAccess>> {
     let Some(user) = by_id::<EUser, _>(&handles.db.web_db, user)
         .await?
         .filter(|u| u.active)
@@ -143,7 +129,7 @@ async fn find_ssh_key_user_login(
 
     let caches =
         gradient_db::cache_paths::project_read_caches(&handles.db.web_db, project.id).await?;
-    Ok(Some(SshKeyProjectLoginRecord {
+    Ok(Some(ProjectAccess {
         owner: SessionOwner::User(user),
         project,
         permissions,
@@ -157,7 +143,7 @@ async fn find_project_ssh_key_login(
     project: ProjectId,
     permission: PermissionMask,
     project_name: &str,
-) -> anyhow::Result<Option<SshKeyProjectLoginRecord>> {
+) -> anyhow::Result<Option<ProjectAccess>> {
     let db = &handles.db.web_db;
     let Some(project) = by_id::<EProject, _>(db, project)
         .await?
@@ -167,7 +153,7 @@ async fn find_project_ssh_key_login(
     };
 
     let caches = gradient_db::cache_paths::project_read_caches(db, project.id).await?;
-    Ok(Some(SshKeyProjectLoginRecord {
+    Ok(Some(ProjectAccess {
         permissions: permission,
         owner: SessionOwner::ProjectSshKey(key),
         project,
@@ -178,19 +164,23 @@ async fn find_project_ssh_key_login(
 /// Reject job tokens for evaluations without project credentials first. Every session opened here can use those credentials.
 pub async fn open_project_store_backend_for_api_key(
     handles: SshHandles,
-    user: UserId,
+    identity: SessionIdentity,
     project: ProjectId,
     key_project_mask: PermissionMask,
 ) -> anyhow::Result<Option<Arc<SshBackend>>> {
-    let Some(access) =
-        load_project_store_backend_record_for_api_key(&handles, user, project, key_project_mask)
-            .await?
+    let Some(access) = load_project_store_backend_record_for_api_key(
+        &handles,
+        identity,
+        project,
+        key_project_mask,
+    )
+    .await?
     else {
         return Ok(None);
     };
     let session = Session::open(
         handles,
-        access.user,
+        access.owner,
         access.project,
         access.permissions,
         access.caches,
@@ -202,68 +192,67 @@ pub async fn open_project_store_backend_for_api_key(
 
 pub async fn check_session_access_still_matches_api_key(
     backend: &SshBackend,
+    identity: SessionIdentity,
     key_project_mask: PermissionMask,
 ) -> anyhow::Result<bool> {
     let session = backend.session();
-    let Some(user) = session.owner.user_id() else {
-        return Ok(false);
-    };
     let access = load_project_store_backend_record_for_api_key(
         &session.handles,
-        user,
+        identity,
         session.project.id,
         key_project_mask,
     )
     .await?;
-    Ok(access.is_some_and(|access| {
-        session.still_matches_access(
-            SessionIdentity::User(access.user.id),
-            access.project.id,
-            access.permissions,
-            &access.caches,
-        )
-    }))
-}
-
-struct ApiKeyUserProjectAccessRecord {
-    user: MUser,
-    project: MProject,
-    permissions: PermissionMask,
-    caches: Vec<CacheId>,
+    Ok(access.is_some_and(|access| session.still_matches_access(&access)))
 }
 
 async fn load_project_store_backend_record_for_api_key(
     handles: &SshHandles,
-    user: UserId,
+    identity: SessionIdentity,
     project: ProjectId,
     key_project_mask: PermissionMask,
-) -> anyhow::Result<Option<ApiKeyUserProjectAccessRecord>> {
-    let Some(user) = by_id::<EUser, _>(&handles.db.web_db, user)
-        .await?
-        .filter(|u| u.active)
-    else {
-        return Ok(None);
-    };
-
-    let Some(project) = by_id::<EProject, _>(&handles.db.web_db, project).await? else {
-        return Ok(None);
-    };
-
-    let Some(permissions) =
-        gradient_db::access::project_permission_mask(&handles.db.web_db, project.id, user.id)
+) -> anyhow::Result<Option<ProjectAccess>> {
+    let db = &handles.db.web_db;
+    let owner = match identity {
+        SessionIdentity::User(user) => by_id::<EUser, _>(db, user)
             .await?
-    else {
+            .filter(|user| user.active)
+            .map(SessionOwner::User),
+        SessionIdentity::ProjectApiKey(key) => by_id::<EApi, _>(db, key)
+            .await?
+            .filter(|key| key.is_usable_at(now()))
+            .map(SessionOwner::ProjectApiKey),
+        SessionIdentity::ProjectSshKey(_) => None,
+    };
+    let Some(owner) = owner else {
         return Ok(None);
     };
-    let permissions = permissions & key_project_mask;
+
+    let Some(project) = by_id::<EProject, _>(db, project).await? else {
+        return Ok(None);
+    };
+
+    let permissions = match &owner {
+        SessionOwner::User(user) => {
+            let Some(member_permissions) =
+                gradient_db::access::project_permission_mask(db, project.id, user.id).await?
+            else {
+                return Ok(None);
+            };
+            member_permissions & key_project_mask
+        }
+        SessionOwner::ProjectApiKey(key) if key.owned_by_project == Some(project.id) => {
+            key_project_mask
+        }
+        SessionOwner::ProjectApiKey(_) | SessionOwner::ProjectSshKey(_) => return Ok(None),
+    };
     if !mask_grants(permissions, Permission::ViewProject) {
         return Ok(None);
     }
 
-    let caches =
-        gradient_db::cache_paths::project_read_caches(&handles.db.web_db, project.id).await?;
-    Ok(Some(ApiKeyUserProjectAccessRecord {
-        user,
+    let caches = gradient_db::cache_paths::project_read_caches(db, project.id).await?;
+    Ok(Some(ProjectAccess {
+        owner,
         project,
         permissions,
         caches,
@@ -397,7 +386,7 @@ mod tests {
         let state = TestState::new().web_db(db.into_connection()).build();
         let backend = open_project_store_backend_for_api_key(
             SshHandles::for_tests(&state),
-            user.id,
+            SessionIdentity::User(user.id),
             project.id,
             PermissionMask::MAX,
         )
@@ -406,14 +395,22 @@ mod tests {
         .expect("store backend opens");
 
         assert!(
-            check_session_access_still_matches_api_key(&backend, PermissionMask::MAX)
-                .await
-                .unwrap()
+            check_session_access_still_matches_api_key(
+                &backend,
+                SessionIdentity::User(user.id),
+                PermissionMask::MAX
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !check_session_access_still_matches_api_key(&backend, PermissionMask::MAX)
-                .await
-                .unwrap()
+            !check_session_access_still_matches_api_key(
+                &backend,
+                SessionIdentity::User(user.id),
+                PermissionMask::MAX
+            )
+            .await
+            .unwrap()
         );
     }
 
@@ -449,7 +446,7 @@ mod tests {
 
             let backend = open_project_store_backend_for_api_key(
                 SshHandles::for_tests(&state),
-                user.id,
+                SessionIdentity::User(user.id),
                 project.id,
                 key_mask,
             )
@@ -539,6 +536,102 @@ mod tests {
         assert!(refused.is_err());
         let stamped = test_db.find::<ESshKey>(key.id).await.expect("key row");
         assert!(stamped.last_used_at.is_some());
+        test_db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_project_api_key_opens_only_its_own_project_store_with_its_stored_mask() {
+        use gradient_types::permissions::mask_from;
+
+        let test_db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .into_database()
+            .await;
+        let db = test_db.connection();
+        let project = test_db.rows::<EProject>().await.remove(0);
+        let other = gradient_db::rows::insert::<EProject, _>(
+            &db,
+            MProject {
+                id: ProjectId::now_v7(),
+                name: "other-project".into(),
+                ..project.clone()
+            },
+        )
+        .await
+        .expect("other project");
+        let cache = gradient_db::rows::insert::<ECache, _>(
+            &db,
+            gradient_fixtures::rows::cache_with_id(
+                CacheId::now_v7(),
+                "key-cache",
+                project.created_by,
+            ),
+        )
+        .await
+        .expect("cache");
+        let insert_key = |owner: ApiKeyOwner| {
+            let id = ApiId::now_v7();
+            gradient_db::rows::insert::<EApi, _>(
+                &db,
+                MApi {
+                    id,
+                    name: "release-bot".into(),
+                    key: id.to_string(),
+                    created_at: now(),
+                    last_used_at: now(),
+                    ..Default::default()
+                }
+                .set_owner_columns(owner),
+            )
+        };
+        let project_key = insert_key(ApiKeyOwner::Project(project.id))
+            .await
+            .expect("project key");
+        let cache_key = insert_key(ApiKeyOwner::Cache(cache.id))
+            .await
+            .expect("cache key");
+        let mask = mask_from(&[Permission::ViewProject, Permission::TriggerEvaluation]);
+        let handles = SshHandles::for_tests(
+            &TestState::new()
+                .web_db(db.clone())
+                .worker_db(db.clone())
+                .build(),
+        );
+        let open = |key: ApiId, project: ProjectId| {
+            open_project_store_backend_for_api_key(
+                handles.clone(),
+                SessionIdentity::ProjectApiKey(key),
+                project,
+                mask,
+            )
+        };
+
+        let backend = open(project_key.id, project.id)
+            .await
+            .unwrap()
+            .expect("own project");
+        let identity = SessionIdentity::ProjectApiKey(project_key.id);
+
+        assert_eq!(backend.session().owner.identity(), identity);
+        assert_eq!(backend.session().permissions, mask);
+        assert!(open(project_key.id, other.id).await.unwrap().is_none());
+        assert!(open(cache_key.id, project.id).await.unwrap().is_none());
+        assert!(
+            check_session_access_still_matches_api_key(&backend, identity, mask)
+                .await
+                .unwrap()
+        );
+        EApi::update_many()
+            .col_expr(CApi::RevokedAt, Expr::value(now()))
+            .filter(CApi::Id.eq(project_key.id))
+            .exec(&db)
+            .await
+            .expect("revoke");
+        assert!(
+            !check_session_access_still_matches_api_key(&backend, identity, mask)
+                .await
+                .unwrap()
+        );
         test_db.finish().await;
     }
 }

@@ -43,12 +43,14 @@ impl SshHandles {
 pub enum SessionOwner {
     User(MUser),
     ProjectSshKey(MSshKey),
+    ProjectApiKey(MApi),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionIdentity {
     User(UserId),
     ProjectSshKey(SshKeyId),
+    ProjectApiKey(ApiId),
 }
 
 impl SessionOwner {
@@ -56,20 +58,28 @@ impl SessionOwner {
         match self {
             Self::User(user) => SessionIdentity::User(user.id),
             Self::ProjectSshKey(key) => SessionIdentity::ProjectSshKey(key.id),
+            Self::ProjectApiKey(key) => SessionIdentity::ProjectApiKey(key.id),
         }
     }
 
     pub fn user_id(&self) -> Option<UserId> {
         match self {
             Self::User(user) => Some(user.id),
-            Self::ProjectSshKey(_) => None,
+            Self::ProjectSshKey(_) | Self::ProjectApiKey(_) => None,
         }
     }
 
     pub fn project_ssh_key_id(&self) -> Option<SshKeyId> {
         match self {
-            Self::User(_) => None,
             Self::ProjectSshKey(key) => Some(key.id),
+            Self::User(_) | Self::ProjectApiKey(_) => None,
+        }
+    }
+
+    pub fn api_key_id(&self) -> Option<ApiId> {
+        match self {
+            Self::ProjectApiKey(key) => Some(key.id),
+            Self::User(_) | Self::ProjectSshKey(_) => None,
         }
     }
 
@@ -77,6 +87,7 @@ impl SessionOwner {
         match self {
             Self::User(user) => &user.name,
             Self::ProjectSshKey(key) => &key.name,
+            Self::ProjectApiKey(key) => &key.name,
         }
     }
 }
@@ -92,8 +103,16 @@ impl SessionIdentity {
         match self {
             Self::User(user) => user.into_inner(),
             Self::ProjectSshKey(key) => key.into_inner(),
+            Self::ProjectApiKey(key) => key.into_inner(),
         }
     }
+}
+
+pub(crate) struct ProjectAccess {
+    pub(crate) owner: SessionOwner,
+    pub(crate) project: MProject,
+    pub(crate) permissions: PermissionMask,
+    pub(crate) caches: Vec<CacheId>,
 }
 
 pub struct Session {
@@ -144,19 +163,13 @@ impl Session {
         Ok(&self.caches)
     }
 
-    pub fn still_matches_access(
-        &self,
-        identity: SessionIdentity,
-        project: ProjectId,
-        permissions: PermissionMask,
-        caches: &[CacheId],
-    ) -> bool {
-        identity == self.owner.identity()
-            && project == self.project.id
-            && permissions == self.permissions
+    pub(crate) fn still_matches_access(&self, access: &ProjectAccess) -> bool {
+        access.owner.identity() == self.owner.identity()
+            && access.project.id == self.project.id
+            && access.permissions == self.permissions
             && self
                 .readable_cache_ids_or_closed_error()
-                .is_ok_and(|readable| readable == caches)
+                .is_ok_and(|readable| readable == access.caches)
     }
 
     pub fn may(&self, permission: Permission) -> bool {

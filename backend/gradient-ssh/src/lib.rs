@@ -30,7 +30,7 @@ pub use auth::{
 use gradient_core::ServerState;
 use gradient_scheduler::Scheduler;
 use russh::server::Server as _;
-pub use session::SshHandles;
+pub use session::{SessionIdentity, SshHandles};
 use std::sync::Arc;
 use std::time::Duration;
 pub use store::SshBackend;

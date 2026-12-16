@@ -58,11 +58,12 @@ impl EventKind for MissedEventsNotice {
 
 /// Access checks run every 60 seconds. Access checks also run right after audit events that can
 /// change caller access. A caller can stop waiting at the first no-access result. Events about
-/// shared resources such as projects or caches trigger a recheck of all callers. Events about user
-/// accounts trigger a recheck only for callers that sign in as that user. These events never
-/// trigger a recheck for callers without an account (`None`). The server can publish
-/// `MissedEventsNotice` after events from other server instances go missing. Those notices recheck
-/// all callers.
+/// shared resources such as projects or caches trigger a recheck of all callers. Events about API
+/// keys of a project or a cache also trigger a recheck of all callers, because those keys have no
+/// user account. Other events about user accounts trigger a recheck only for callers that sign in
+/// as that user. These events never trigger a recheck for callers without an account (`None`). The
+/// server can publish `MissedEventsNotice` after events from other server instances go missing.
+/// Those notices recheck all callers.
 pub async fn wait_until_access_check_fails<AccessCheck>(
     mut audit_events: EventRx,
     caller: Option<UserId>,
@@ -104,8 +105,11 @@ fn audit_event_can_change_stream_access(event: &Event, caller: Option<UserId>) -
     if AUDIT_ACTIONS_THAT_CHANGE_SHARED_RESOURCE_ACCESS.contains(&audited.action) {
         return true;
     }
+    let owner_is_project_or_cache =
+        audited.owner.project.is_some() || audited.owner.cache.is_some();
     AUDIT_ACTIONS_ON_OWN_ACCOUNT_THAT_CHANGE_ACCESS.contains(&audited.action)
-        && caller.is_some_and(|caller| audited.user.is_none_or(|account| account == caller))
+        && (owner_is_project_or_cache
+            || caller.is_some_and(|caller| audited.user.is_none_or(|account| account == caller)))
 }
 
 fn drain_pending_audit_events(audit_events: &mut EventRx) -> bool {
@@ -147,6 +151,19 @@ mod tests {
         assert!(timeout(Duration::from_millis(50), &mut wait).await.is_err());
 
         bus.publish(api_key_revoked_by(caller));
+        assert!(timeout(Duration::from_secs(5), &mut wait).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn revoking_a_project_api_key_rechecks_a_caller_without_user_account() {
+        let bus = EventBus::default();
+        let wait = wait_until_access_check_fails(bus.subscribe(), None, || async { false });
+        tokio::pin!(wait);
+
+        bus.publish(Audited {
+            owner: crate::events::EventOwner::project(crate::ids::ProjectId::now_v7()),
+            ..api_key_revoked_by(UserId::now_v7())
+        });
         assert!(timeout(Duration::from_secs(5), &mut wait).await.is_ok());
     }
 
