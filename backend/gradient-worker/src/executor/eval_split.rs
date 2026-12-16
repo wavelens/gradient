@@ -370,8 +370,13 @@ impl<'a> PoolShardWork<'a> {
             return;
         }
 
-        let pulled =
-            crate::proto::prefetch::pull_cached(self.context.store, drv_paths, reporter).await;
+        let pulled = crate::proto::prefetch::pull_cached(
+            self.context.store,
+            drv_paths,
+            reporter,
+            &mut crate::proto::progress::Progress::silent(),
+        )
+        .await;
         if let Err(e) = pulled {
             warn!(error = %e, "pulling the derivations of a returned shard failed");
         }

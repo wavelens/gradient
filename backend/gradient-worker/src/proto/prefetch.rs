@@ -1108,6 +1108,7 @@ pub async fn pull_cached(
     store: &LocalNixStore,
     paths: Vec<String>,
     updater: &JobUpdater,
+    progress: &mut Progress<impl ProgressSink>,
 ) -> Result<()> {
     let mut prefetcher = InputPrefetcher::for_path(store, "cached paths".to_owned(), updater);
     let missing = prefetcher
@@ -1130,9 +1131,8 @@ pub async fn pull_cached(
         .collect();
     let uncached: Vec<&String> = missing.iter().filter(|p| !cached.contains(p)).collect();
     if !cached.is_empty() {
-        prefetcher
-            .fetch_closure(cached, &mut Progress::silent())
-            .await?;
+        prefetcher.fetch_closure(cached, progress).await?;
+        progress.finish().await;
     }
     anyhow::ensure!(
         uncached.is_empty(),
@@ -2104,7 +2104,9 @@ pub(crate) mod multi_nar_tests {
         } = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, entries).await;
         let wanted = [A_OUT, B_OUT, C_OUT, BIG_OUT].map(str::to_owned).to_vec();
 
-        pull_cached(&store, wanted.clone(), &updater).await.unwrap();
+        pull_cached(&store, wanted.clone(), &updater, &mut Progress::silent())
+            .await
+            .unwrap();
 
         assert_eq!(server.count("NarBatchRequest"), 1);
         assert_eq!(server.nar_batch_request_paths().len(), 3);
@@ -2112,6 +2114,44 @@ pub(crate) mod multi_nar_tests {
         for path in &wanted {
             assert!(store.has_path(path).await.unwrap(), "{path} imported");
         }
+    }
+
+    #[derive(Default)]
+    struct RecordedInputTransfers(Mutex<Vec<(u64, Option<u64>)>>);
+
+    impl gradient_wire::traits::InputProgressSink for RecordedInputTransfers {
+        fn transfer(&self, bytes_done: u64, bytes_total: Option<u64>) {
+            self.0.lock().push((bytes_done, bytes_total));
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_input_pull_reports_its_bytes_to_the_input_row() {
+        let entries = vec![
+            make_nar_with_cache_metadata(A_OUT, SMALL),
+            make_nar_with_cache_metadata(BIG_OUT, BIG),
+        ];
+        let PrefetchTestFixture {
+            _dir,
+            store,
+            updater,
+            ..
+        } = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, entries).await;
+        let recorded = Arc::new(RecordedInputTransfers::default());
+        let sink: Arc<dyn gradient_wire::traits::InputProgressSink> = recorded.clone();
+
+        pull_cached(
+            &store,
+            vec![A_OUT.to_owned(), BIG_OUT.to_owned()],
+            &updater,
+            &mut Progress::new(sink),
+        )
+        .await
+        .unwrap();
+
+        let (bytes_done, bytes_total) = *recorded.0.lock().last().expect("a progress report");
+        assert!(bytes_done > 0);
+        assert_eq!(bytes_total, Some(bytes_done));
     }
 
     #[tokio::test]
@@ -2180,9 +2220,14 @@ pub(crate) mod multi_nar_tests {
         } = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![(b, b_data), (c, c_data)]).await;
         server.corrupt(B_OUT);
 
-        pull_cached(&store, vec![B_OUT.to_owned(), C_OUT.to_owned()], &updater)
-            .await
-            .unwrap();
+        pull_cached(
+            &store,
+            vec![B_OUT.to_owned(), C_OUT.to_owned()],
+            &updater,
+            &mut Progress::silent(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(server.single_nar_transfers(), vec![B_OUT.to_owned()]);
         assert!(store.has_path(C_OUT).await.unwrap());
@@ -2203,9 +2248,14 @@ pub(crate) mod multi_nar_tests {
             ..
         } = start_fake_daemon_and_updater(JOB_LIMITS_SINCE - 1, entries).await;
 
-        pull_cached(&store, vec![A_OUT.to_owned(), B_OUT.to_owned()], &updater)
-            .await
-            .unwrap();
+        pull_cached(
+            &store,
+            vec![A_OUT.to_owned(), B_OUT.to_owned()],
+            &updater,
+            &mut Progress::silent(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(server.count("NarBatchRequest"), 0);
         assert_eq!(
