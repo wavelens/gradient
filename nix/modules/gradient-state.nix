@@ -711,9 +711,9 @@
       allowed_repository_hosts = mkOption {
         type = types.listOf types.str;
         default = [ ];
-        example = [ "ssh.github.com" ];
+        example = [ "ssh.example.com" ];
         description = ''
-          Hostnames that URLs of task repositories can use besides the base_url host. Examples include ssh.example.com for a Git host that can serve SSH on another host and ssh.github.com for SSH over port 443. Specify the hostname only. Don't include the scheme, user, port, or path.
+          Hostnames that URLs of task repositories can use besides the base_url host. An example is ssh.example.com for a Git host that can serve SSH on another host. GitHub connections accept ssh.github.com without this setting. Specify the hostname only. Don't include the scheme, user, port, or path.
         '';
       };
 

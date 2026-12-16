@@ -107,7 +107,10 @@ pub fn repository_host(repository: &str) -> Option<String> {
     } else if lower.starts_with("gitlab:") {
         Some("gitlab.com".to_owned())
     } else {
-        url_host(repository)
+        url_host(repository).map(|host| match host.as_str() {
+            "ssh.github.com" => "github.com".to_owned(),
+            _ => host,
+        })
     }
 }
 
@@ -291,18 +294,18 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_on_an_allowed_repository_host_fits() {
-        let github = MGitHostConnection {
-            allowed_repository_hosts: vec!["ssh.github.com".to_owned()],
-            ..connection(GitHostType::GitHub, None)
-        };
+    fn a_github_repository_over_ssh_on_port_443_fits_a_github_connection() {
         assert_eq!(
             check_task_repository_url_can_use_git_host_connection(
                 "git+ssh://git@ssh.github.com:443/example/repo.git",
-                &github,
+                &connection(GitHostType::GitHub, None),
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn a_repository_on_an_allowed_repository_host_fits() {
         let gitea = MGitHostConnection {
             allowed_repository_hosts: vec!["ssh.example.com".to_owned()],
             ..connection(GitHostType::Gitea, Some("https://git.example.com"))

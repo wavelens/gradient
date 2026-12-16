@@ -43,7 +43,6 @@ import { links } from '@shared/routing';
 import { CurrentTimeSignal, RelativeTimePipe } from '@shared/text';
 import { formatEntityLabel } from '@shared/ui';
 import { GitHostConnectionDialogComponent } from './git-host-connection-dialog.component';
-import { getInvalidHostNames, splitAllowedRepositoryHosts } from './git-host-connection-form';
 import { accessTokenState, gitHostConnectionHost, refusedSignatureNewerThanLastDelivery } from './git-host-connection-health';
 import { GitHostOAuthReturnBannerComponent } from './git-host-oauth-return-banner.component';
 import { RepositoryGrantsComponent } from './repository-grants.component';
@@ -154,7 +153,7 @@ export class GitHostConnectionListComponent implements OnInit {
         this.connections.set(list);
         this.loading.set(false);
         this.scrollToLinkedConnection();
-        if (list.some((connection) => this.canManageGitHubAppConnection(connection))) this.loadProjectSelectOptions();
+        if (list.some((connection) => this.canChooseProjectForNewRepos(connection))) this.loadProjectSelectOptions();
       },
       error: (error: unknown) => {
         this.loadError.set(error);
@@ -181,7 +180,7 @@ export class GitHostConnectionListComponent implements OnInit {
     return { managed: connection.managed ?? false, canEdit: this.writable(), canTrigger: false };
   }
 
-  canManageGitHubAppConnection(connection: GitHostConnectionSummary): boolean {
+  canChooseProjectForNewRepos(connection: GitHostConnectionSummary): boolean {
     return connection.git_host_type === 'github' && this.canManageRow(connection);
   }
 
@@ -204,35 +203,6 @@ export class GitHostConnectionListComponent implements OnInit {
       error: (error: unknown) => {
         this.updatingConnectionId.set(null);
         this.notify.failure("Couldn't change the project for new repositories", error);
-        this.load();
-      },
-    });
-  }
-
-  setAllowedRepositoryHosts(connection: GitHostConnectionSummary, input: HTMLInputElement): void {
-    const saved = connection.allowed_repository_hosts ?? [];
-    const restoreSavedHosts = () => (input.value = saved.join(', '));
-    const hosts = splitAllowedRepositoryHosts(input.value);
-    if (hosts.join('\n') === saved.join('\n') || this.updatingConnectionId()) return;
-    const invalidHosts = getInvalidHostNames(hosts);
-    if (invalidHosts.length > 0) {
-      this.notify.failure('Not a hostname: ' + invalidHosts.join(', '), undefined);
-      restoreSavedHosts();
-      return;
-    }
-    this.updatingConnectionId.set(connection.id);
-    this.api.patch(this.gitHostConnectionOwner(), connection.id, { allowed_repository_hosts: hosts }).subscribe({
-      next: (response) => {
-        this.updatingConnectionId.set(null);
-        this.connections.update((list) =>
-          list.map((c) => (c.id === connection.id ? { ...c, allowed_repository_hosts: response.allowed_repository_hosts ?? [] } : c)),
-        );
-        this.notify.success('Saved the allowed repository hosts');
-      },
-      error: (error: unknown) => {
-        this.updatingConnectionId.set(null);
-        this.notify.failure("Couldn't save the allowed repository hosts", error);
-        restoreSavedHosts();
         this.load();
       },
     });

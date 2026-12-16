@@ -176,11 +176,6 @@ fn connection_step(
             format!("{} matching connections, none selected", fitting.len()),
             select,
         ),
-        [] if repository.host == "ssh.github.com" => step(
-            TaskGitHostChainStepState::Attention,
-            "Connections to a GitHub App don't list ssh.github.com as an allowed repository host - instance admin can add it",
-            None,
-        ),
         [] if repository.host == "github.com" && !input.github_app_configured => step(
             TaskGitHostChainStepState::Attention,
             "No GitHub App, instance admin can configure",
@@ -619,15 +614,18 @@ mod tests {
     }
 
     #[test]
-    fn github_ssh_repository_without_fitting_connection_asks_for_an_allowed_repository_host() {
+    fn github_repository_over_ssh_on_port_443_without_installation_asks_to_install_the_app() {
         let chain = check_task_repository_readable_git_host_webhook_and_commit_status(&input(
             "git+ssh://git@ssh.github.com:443/acme/app.git",
             None,
             &[],
         ));
-        assert_eq!(chain.connection.state, Attention);
-        assert_eq!(chain.connection.action, None);
-        assert!(chain.connection.detail.contains("allowed repository host"));
+        assert_eq!(
+            chain.connection.action,
+            Some(TaskGitHostChainStepAction::InstallGithubApp {
+                account: "acme".to_owned()
+            })
+        );
     }
 
     #[test]

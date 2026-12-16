@@ -24,7 +24,11 @@ export function gitHostLabel(gitHost: string): string {
 }
 
 export function repositoryHost(repository: string): string | null {
-  const { cloneUrl } = splitRepository(repository.trim());
+  const host = urlHost(splitRepository(repository.trim()).cloneUrl);
+  return host === 'ssh.github.com' ? 'github.com' : host;
+}
+
+function urlHost(cloneUrl: string): string | null {
   const scp = SCP_HOST.exec(cloneUrl);
   if (scp) return scp[1].toLowerCase();
   try {
