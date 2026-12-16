@@ -9,6 +9,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 <p align="center"><b>Nix-CI for Teams.</b> Every flake built once, on any machine, cached for everyone.</p>
 
 <p align="center">
+  <a href="https://gradient.ci">🏠 gradient.ci</a>
+  •
   <a href="https://wavelens.github.io/gradient/get-started/quick-start/">🚀 Quick Start</a>
   •
   <a href="https://wavelens.github.io/gradient">📖 Documentation</a>
@@ -45,6 +47,24 @@ Gradient evaluates and builds Nix flakes on a pool of workers, starts builds whi
 | **[Pull Deployment](https://wavelens.github.io/gradient/guides/pull-deployment/)** | Machines fetch and switch to their latest built NixOS configuration on their own |
 | **[Declarative Setup](https://wavelens.github.io/gradient/reference/state/)** | Users, projects, caches and workers as NixOS options, validated at build time |
 | **[SSO and Teams](https://wavelens.github.io/gradient/guides/sso/)** | OIDC login, SCIM provisioning, roles and invites per project and cache |
+
+## Ways to Use Gradient
+
+| | For | Status |
+|---|---|---|
+| **[Free Instance](https://public.gradient.ci)** | Public repositories. Sign-in with GitHub, 10 GiB cache, builds run on runners for GitHub Actions that join as workers. | Live |
+| **[Self-Hosted](https://wavelens.github.io/gradient/get-started/quick-start/)** | Any repository on an own NixOS server. Free under AGPL-3.0. | Live |
+| **[Managed Nix CI](https://gradient.ci/hosted/)** | Private repositories on a GDPR (DSGVO) compliant hosted instance in Germany. No own server needed. | Waitlist. Closed beta from February 2027. |
+
+## Support and Migration
+
+Wavelens GmbH develops Gradient and offers paid services for businesses.
+
+- **[Support Plans](https://gradient.ci/support/)**: Guaranteed response times, long-term support for a release line and a commercial license as an alternative to the AGPL.
+- **[Hydra Migration](https://gradient.ci/migrate/hydra/)**: Hydra jobsets moved to a self-hosted Gradient server, with both running side by side before the switch.
+- Migration from buildbot-nix and other CI systems on request.
+
+Requests through the [contact form](https://gradient.ci/contact/) or info@wavelens.io. Prices on [gradient.ci/pricing](https://gradient.ci/pricing/).
 
 ## CLI
 
@@ -117,7 +137,7 @@ Contributions are welcome: see the [Contributing Guidelines](CONTRIBUTING.md) an
 
 ## Project
 
-- **[Support](SUPPORT.md)**: community help, long-term and commercial support.
+- **[Support](SUPPORT.md)**: community help, long-term and commercial support, also on [gradient.ci/support](https://gradient.ci/support/).
 - **[Security Policy](SECURITY.md)**: private vulnerability reports.
 - **[Privacy](PRIVACY.md)**: no telemetry, all data self-hosted.
 - **[Governance](GOVERNANCE.md)**: roles, maintainers and decisions.

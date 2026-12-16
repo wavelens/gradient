@@ -31,4 +31,4 @@ Wavelens GmbH can provide paid support for companies running Gradient.
 - Help with deployment, upgrades and scaling.
 - A commercial license as an alternative to the AGPL.
 
-Contact info@wavelens.io.
+Contact info@wavelens.io or the [contact form](https://gradient.ci/contact/). Plans and prices on [gradient.ci/support](https://gradient.ci/support/).
