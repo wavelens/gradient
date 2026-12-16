@@ -856,6 +856,12 @@ export interface CreateProjectResponse {
   repository_task_name?: string | null;
 }
 
+export interface CreateProjectSshKeyRequest {
+  name: string;
+  public_key: string;
+  permissions: string[];
+}
+
 export interface CreatePullRequestRequest {
   title: string;
   body?: string | null;
@@ -2608,6 +2614,15 @@ export interface ProjectSecretSummary {
 
 export type ProjectSshHostKeyId = string;
 
+export interface ProjectSshKey {
+  id: SshKeyId;
+  name: string;
+  fingerprint: string;
+  permissions: string[];
+  created_at: string;
+  last_used_at?: string | null;
+}
+
 export interface ProjectStoredBytes {
   project: BoardProject;
   packages: number;
@@ -3007,8 +3022,10 @@ export interface SourceUploadForm {
   target?: string | null;
 }
 
+export type SshKeyId = string;
+
 export interface SshKeyInfo {
-  id: UserSshKeyId;
+  id: SshKeyId;
   name: string;
   fingerprint: string;
   created_at: string;
@@ -3644,8 +3661,6 @@ export interface UserSearchResult {
   username: string;
   name: string;
 }
-
-export type UserSshKeyId = string;
 
 export interface UserTeamMembership {
   name: string;
