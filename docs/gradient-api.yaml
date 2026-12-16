@@ -10536,7 +10536,7 @@ paths:
         in: path
         required: true
         schema:
-          type: string
+          $ref: '#/components/schemas/SshKeyId'
       responses:
         '200':
           description: Key deleted
