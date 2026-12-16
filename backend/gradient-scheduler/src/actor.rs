@@ -27,7 +27,8 @@ use crate::jobs::{
     AssignDecision, Assignment, AssignmentMessage, AssignmentRecord, AwaitingReclaim,
     BoardActiveJob, CandidateDetail, DispatchAction, HeldReclaim, HigherScoringWorker, JobTracker,
     PendingBuildJob, PendingJob, PendingJobInfo, Reattached, RefusedAndRevokedReattachedJobs,
-    WorkerJobScore, visible_to, worker_capability_flags_allow_job,
+    WorkerJobScore, score_worker_job_by_missing_inputs, visible_to,
+    worker_capability_flags_allow_job,
 };
 use crate::storage_backlog::{AssignedJobTransfers, BuildTransfer, TransferLoadSnapshot};
 use crate::uncommitted_job_assignments::{UncommittedJobAssignment, UncommittedJobAssignments};
@@ -1499,7 +1500,8 @@ impl SchedulerCore {
     ) -> Option<(String, AssignmentRecord, WorkerJobScore)> {
         let instance = Arc::clone(&self.latest_instance_snapshot);
         let build_slot_kind = crate::cluster::SlotKind::from(&JobKind::Build);
-        let free_workers: Vec<String> = self
+        let no_project_access = ProjectAccess::no_project_access();
+        let mut visible_free_workers: Vec<(String, WorkerJobScore)> = self
             .pool
             .all_workers()
             .into_iter()
@@ -1512,42 +1514,49 @@ impl SchedulerCore {
                         .reservation
                         .as_ref()
                         .is_some_and(|held| held.holds(&worker.id, build_slot_kind))
+                    && visible_to(
+                        job,
+                        self.pool
+                            .project_access_for_worker_id(&worker.id)
+                            .unwrap_or(&no_project_access),
+                        self.pool
+                            .capabilities_without_timelines(&worker.id)
+                            .as_ref(),
+                    )
             })
-            .map(|worker| worker.id)
+            .map(|worker| {
+                let local_store = self.pool.worker_local_store_bloom_filter(&worker.id);
+                (
+                    worker.id,
+                    score_worker_job_by_missing_inputs(local_store, job),
+                )
+            })
             .collect();
-        let score_on = |worker: &String| {
-            let (authorized, caps) = self.auth_and_caps(worker);
-            if !visible_to(job, &authorized, caps.as_ref())
-                || !self
-                    .worker_can_take_build_ignoring_own_reservation(worker, job_id, job, &instance)
-            {
-                return None;
-            }
-            let (record, score) = self.tracker.score_job_without_reservation(
-                worker,
-                caps.as_ref(),
-                self.pool.worker_local_store_bloom_filter(worker),
-                job_id,
-                job,
-                &*self.policy,
-                &instance,
-            )?;
-            Some((worker.clone(), record, score))
-        };
-        if let Some(reporting) = free_workers
-            .iter()
-            .find(|worker| *worker == reporting_worker)
-            && let Some(picked) = score_on(reporting)
-        {
-            return Some(picked);
-        }
-        free_workers
-            .iter()
-            .filter(|worker| *worker != reporting_worker)
-            .filter_map(score_on)
-            .min_by_key(|(worker, _, score)| {
-                (score.missing_nar_size, score.missing_count, worker.clone())
-            })
+        visible_free_workers.sort_unstable_by(|(a, a_score), (b, b_score)| {
+            (
+                a != reporting_worker,
+                a_score.missing_nar_size,
+                a_score.missing_count,
+                a,
+            )
+                .cmp(&(
+                    b != reporting_worker,
+                    b_score.missing_nar_size,
+                    b_score.missing_count,
+                    b,
+                ))
+        });
+        self.tracker.pick_worker_without_reservation(
+            visible_free_workers,
+            job_id,
+            job,
+            &*self.policy,
+            &instance,
+            |worker| self.pool.worker_caps(worker),
+            |worker| {
+                self.worker_can_take_build_ignoring_own_reservation(worker, job_id, job, &instance)
+            },
+        )
     }
 
     fn send_assignment_to_worker(&mut self, worker: &str, assignment: Assignment) {
@@ -1655,24 +1664,27 @@ impl SchedulerCore {
             return Err(PROJECT_ACCESS_LOST_REASON);
         }
         let instance = Arc::clone(&self.latest_instance_snapshot);
-        if !self.worker_can_take_build_ignoring_own_reservation(
-            worker,
-            &waiting.job_id,
+        let missing_inputs = score_worker_job_by_missing_inputs(
+            self.pool.worker_local_store_bloom_filter(worker),
             job,
-            &instance,
-        ) {
-            return Err(INSUFFICIENT_CAPACITY_REASON);
-        }
-        let (mut record, score) = self
+        );
+        let (_, mut record, score) = self
             .tracker
-            .score_job_without_reservation(
-                worker,
-                caps.as_ref(),
-                self.pool.worker_local_store_bloom_filter(worker),
+            .pick_worker_without_reservation(
+                [(worker.to_owned(), missing_inputs)],
                 &waiting.job_id,
                 job,
                 &*self.policy,
                 &instance,
+                |_| caps.clone(),
+                |_| {
+                    self.worker_can_take_build_ignoring_own_reservation(
+                        worker,
+                        &waiting.job_id,
+                        job,
+                        &instance,
+                    )
+                },
             )
             .ok_or(INSUFFICIENT_CAPACITY_REASON)?;
         record.assignment_id = waiting.assignment_id;
@@ -4259,6 +4271,62 @@ mod tests {
             received(&mut receiver),
             vec![crate::jobs::build_job_key(first)]
         );
+    }
+
+    #[test]
+    fn an_upload_pick_prefers_the_reporting_worker_then_the_fewest_missing_inputs_that_fit() {
+        let mut core = core_with_a_128_gb_worker();
+        core.pool.unregister("w1");
+        let workers = ["w1", "w2", "w3", "w4"];
+        let _receivers: Vec<_> = workers
+            .iter()
+            .map(|worker| {
+                let signals = worker_with_signals(
+                    &mut core,
+                    worker,
+                    build_capabilities(),
+                    ProjectAccess::AllProjects,
+                    x86_profile(),
+                );
+                core.pool
+                    .update_metrics(worker, 0.0, 118_000, None, None, None);
+                (signals, assignment_channel(&mut core, worker))
+            })
+            .collect();
+        let hashes = crate::test_jobs::store_path_hashes(10);
+        core.pool.replace_worker_local_store_bloom_filter(
+            "w3",
+            WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
+        );
+        let job_id = pending_build(&mut core, 50_000, |job| {
+            job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = hashes
+                .iter()
+                .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
+                    store_path_bloom_filter_probe_words:
+                        gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash),
+                    nar_size: 33_000_000,
+                })
+                .collect::<Vec<_>>()
+                .into();
+        });
+        let job = core.tracker.pending_job(&job_id).expect("pending").clone();
+        let picked = |core: &SchedulerCore| {
+            core.pick_worker_for_uploading_input("w4", &job_id, &job)
+                .map(|(worker, _, _)| worker)
+        };
+        let fill_ram = |core: &mut SchedulerCore, worker: &str| {
+            core.pool
+                .assign_job(worker, "build:running", JobKind::Build, 100_000, 0, None);
+        };
+
+        assert_eq!(picked(&core).as_deref(), Some("w4"));
+        fill_ram(&mut core, "w4");
+        assert_eq!(picked(&core).as_deref(), Some("w3"));
+        fill_ram(&mut core, "w3");
+        assert_eq!(picked(&core).as_deref(), Some("w1"));
+        fill_ram(&mut core, "w1");
+        fill_ram(&mut core, "w2");
+        assert_eq!(picked(&core), None);
     }
 
     fn fill(core: &mut SchedulerCore) -> bool {
