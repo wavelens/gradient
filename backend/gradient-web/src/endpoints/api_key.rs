@@ -25,7 +25,6 @@ use chrono::Duration;
 use gradient_api_types::{
     ApiKeyCachePermission, ApiKeyInfo, CreateApiKeyRequest, PatchApiKeyRequest, ProjectPermissions,
 };
-use gradient_core::ServerState;
 use gradient_db::api_keys::AllowedProjectCachePermissions;
 use gradient_db::lookup::{by_ids, get_any_project_by_name};
 use gradient_db::{DbContext, WebDb};
@@ -354,7 +353,7 @@ async fn reject_api_key_permissions_not_held_by_owner(
 }
 
 async fn check_key_permissions(
-    state: &ServerState,
+    db: &DbContext,
     editor: &MUser,
     owner: ApiKeyOwner,
     permissions: &[String],
@@ -362,8 +361,7 @@ async fn check_key_permissions(
     projects: &[ProjectPermissions],
     caches: &[ApiKeyCachePermission],
 ) -> WebResult<ApiKeyPermissionMasks> {
-    let db = state.db();
-    let create_project = state.config.permissions.create_project;
+    let create_project = db.config.permissions.create_project;
     let owner_targets = resolve_project_and_cache_ids(&db.web_db, owner).await?;
     if owner_targets.is_some() && !(permissions.is_empty() && cache_permissions.is_empty()) {
         return Err(ApiKeyRequestRefusal::AllScopePermissionsNotAllowed.into());
@@ -480,7 +478,7 @@ pub(crate) async fn list_keys_for_owner(
 }
 
 pub(crate) async fn create_key_for_owner(
-    state: &ServerState,
+    db: &DbContext,
     audit: &Audit,
     owner: ApiKeyOwner,
     editor: &MUser,
@@ -493,7 +491,7 @@ pub(crate) async fn create_key_for_owner(
     if body.name.trim().is_empty() {
         return Err(SharedRefusal::EmptyField("name").into());
     }
-    if gradient_db::api_keys::by_owner_and_name(&state.web_db, owner, &body.name)
+    if gradient_db::api_keys::by_owner_and_name(&db.web_db, owner, &body.name)
         .await?
         .is_some()
     {
@@ -501,7 +499,7 @@ pub(crate) async fn create_key_for_owner(
     }
 
     let masks = check_key_permissions(
-        state,
+        db,
         editor,
         owner,
         &body.permissions,
@@ -531,7 +529,7 @@ pub(crate) async fn create_key_for_owner(
 
     let inserted =
         gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
-            state.web_db.inner(),
+            db.web_db.inner(),
             editor.id,
             gradient_db::users::VerifiedFactForSessionOrCredentialCreation::ExistingSignInSession(
                 session.id,
@@ -558,21 +556,21 @@ pub(crate) async fn create_key_for_owner(
 }
 
 pub(crate) async fn update_api_key(
-    state: &ServerState,
+    db: &DbContext,
     audit: &Audit,
     owner: ApiKeyOwner,
     editor: &MUser,
     api_id: ApiId,
     body: PatchApiKeyRequest,
 ) -> WebResult<ApiKeyInfo> {
-    let api_key = load_owned_api_key(&state.web_db, owner, api_id).await?;
+    let api_key = load_owned_api_key(&db.web_db, owner, api_id).await?;
     if api_key.managed {
         return Err(SharedRefusal::StateManaged(Change::Modify, Resource::ApiKey).into());
     }
 
     let previous_mask = api_key.permission;
     let previous_cache_mask = api_key.cache_permission;
-    let previous_targets = gradient_db::api_keys::target_masks(&state.web_db, api_id).await?;
+    let previous_targets = gradient_db::api_keys::target_masks(&db.web_db, api_id).await?;
     let previous_name = api_key.name.clone();
     let mut active: AApi = api_key.into_active_model();
 
@@ -581,7 +579,7 @@ pub(crate) async fn update_api_key(
             return Err(SharedRefusal::EmptyField("name").into());
         }
         if name != previous_name
-            && gradient_db::api_keys::other_with_name(&state.web_db, owner, &name, api_id)
+            && gradient_db::api_keys::other_with_name(&db.web_db, owner, &name, api_id)
                 .await?
                 .is_some()
         {
@@ -598,9 +596,9 @@ pub(crate) async fn update_api_key(
         || body.caches.is_some()
     {
         let names =
-            ApiKeyProjectCacheNames::of(&state.web_db, std::iter::once(&previous_targets)).await?;
+            ApiKeyProjectCacheNames::of(&db.web_db, std::iter::once(&previous_targets)).await?;
         let masks = check_key_permissions(
-            state,
+            db,
             editor,
             owner,
             &body.permissions.unwrap_or_else(|| {
@@ -627,7 +625,7 @@ pub(crate) async fn update_api_key(
         active.allowed_ips = Set(if canon.is_empty() { None } else { Some(canon) });
     }
 
-    let tx = state.web_db.inner().begin().await?;
+    let tx = db.web_db.inner().begin().await?;
     let updated = gradient_db::rows::update::<EApi, _>(&tx, active)
         .await
         .map_err(|e| WebError::from_db_err(e, Resource::ApiKeyName))?;
@@ -637,7 +635,7 @@ pub(crate) async fn update_api_key(
     audit.write(Action::ApiKeyUpdate, audit_owner(owner), serde_json::json!({ "api_key_id": api_id.to_string(), "previous_name": previous_name, "new_name": updated.name, "previous_permissions_mask": previous_mask, "new_permissions_mask": new_mask, "previous_cache_permissions_mask": previous_cache_mask, "new_cache_permissions_mask": new_cache_mask, "previous_targets": audit_target_masks(&previous_targets), "new_targets": audit_target_masks(&new_targets), }))
     .await;
 
-    let names = ApiKeyProjectCacheNames::of(&state.web_db, std::iter::once(&new_targets)).await?;
+    let names = ApiKeyProjectCacheNames::of(&db.web_db, std::iter::once(&new_targets)).await?;
     Ok(build_api_key_info(updated, &new_targets, &names))
 }
 
@@ -683,7 +681,7 @@ pub(crate) async fn revoke_api_key(
 }
 
 async fn ensure_editor_holds_key_permissions(
-    state: &ServerState,
+    db: &DbContext,
     editor: &MUser,
     owner: ApiKeyOwner,
     api_key: &MApi,
@@ -691,10 +689,10 @@ async fn ensure_editor_holds_key_permissions(
     if owner.user().is_some() {
         return Ok(());
     }
-    let targets = gradient_db::api_keys::target_masks(&state.web_db, api_key.id).await?;
-    let names = ApiKeyProjectCacheNames::of(&state.web_db, std::iter::once(&targets)).await?;
+    let targets = gradient_db::api_keys::target_masks(&db.web_db, api_key.id).await?;
+    let names = ApiKeyProjectCacheNames::of(&db.web_db, std::iter::once(&targets)).await?;
     check_key_permissions(
-        state,
+        db,
         editor,
         owner,
         &wire_names(project_permission_mask_to_wire_names(api_key.permission)),
@@ -707,26 +705,26 @@ async fn ensure_editor_holds_key_permissions(
 }
 
 pub(crate) async fn replace_api_key_secret(
-    state: &ServerState,
+    db: &DbContext,
     audit: &Audit,
     owner: ApiKeyOwner,
     editor: &MUser,
     session: &MSession,
     api_id: ApiId,
 ) -> WebResult<String> {
-    let api_key = load_owned_api_key(&state.web_db, owner, api_id).await?;
+    let api_key = load_owned_api_key(&db.web_db, owner, api_id).await?;
     if api_key.managed {
         return Err(SharedRefusal::StateManaged(Change::Modify, Resource::ApiKey).into());
     }
     if !api_key.is_usable_at(gradient_types::now()) {
         return Err(ApiKeyRequestRefusal::ApiKeySecretRegenerationForRevokedOrExpiredKey.into());
     }
-    ensure_editor_holds_key_permissions(state, editor, owner, &api_key).await?;
+    ensure_editor_holds_key_permissions(db, editor, owner, &api_key).await?;
 
     let raw_key = generate_api_key();
     let key_hash = hash_api_key(&raw_key);
     gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
-        state.web_db.inner(),
+        db.web_db.inner(),
         editor.id,
         gradient_db::users::VerifiedFactForSessionOrCredentialCreation::ExistingSignInSession(
             session.id,

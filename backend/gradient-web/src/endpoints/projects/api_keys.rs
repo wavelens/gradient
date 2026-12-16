@@ -54,7 +54,7 @@ pub async fn create_project_api_key(
     JsonBody(body): JsonBody<CreateApiKeyRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let secret = api_key::create_key_for_owner(
-        &state,
+        &state.db(),
         &audit,
         ApiKeyOwner::Project(project.id),
         &user,
@@ -88,7 +88,7 @@ pub async fn update_api_key(
     JsonBody(body): JsonBody<PatchApiKeyRequest>,
 ) -> WebResult<Json<BaseResponse<ApiKeyInfo>>> {
     let info = api_key::update_api_key(
-        &state,
+        &state.db(),
         &audit,
         ApiKeyOwner::Project(project.id),
         &user,
@@ -180,7 +180,7 @@ pub async fn regenerate_key(
     Extension(session): Extension<MSession>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let secret = api_key::replace_api_key_secret(
-        &state,
+        &state.db(),
         &audit,
         ApiKeyOwner::Project(project.id),
         &user,
