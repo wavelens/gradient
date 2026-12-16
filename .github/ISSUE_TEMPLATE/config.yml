@@ -3,6 +3,9 @@
 
 blank_issues_enabled: true
 contact_links:
+  - name: Matrix chat
+    url: https://matrix.to/#/#gradient-ci:matrix.org
+    about: Questions and help from the community and maintainers in the Matrix chat.
   - name: Security vulnerability
     url: https://github.com/wavelens/gradient/security/advisories/new
     about: Report vulnerabilities privately, never in a public issue.
