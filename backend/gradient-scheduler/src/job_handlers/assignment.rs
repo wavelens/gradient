@@ -785,17 +785,17 @@ fn closure_query_bloom_words(
     project_ids_by_derivation: &HashMap<DerivationId, ProjectId>,
     mappers: &HashMap<ProjectId, Option<StorePathMapper>>,
 ) -> Option<[u64; 2]> {
-    let mapper = project_ids_by_derivation
+    let hash_rewriting_mapper = project_ids_by_derivation
         .get(&row.build)
-        .and_then(|project| mappers.get(project)?.as_ref());
-    row.bloom_probe_words
-        .filter(|_| mapper.is_none())
-        .or_else(|| {
-            stored_store_path_to_bloom_filter_probe_words(
-                mapper,
-                &format!("{}-{}", row.hash, row.name),
-            )
-        })
+        .and_then(|project| mappers.get(project)?.as_ref())
+        .filter(|mapper| !mapper.preserves_hashes());
+    match hash_rewriting_mapper {
+        Some(mapper) => stored_store_path_to_bloom_filter_probe_words(
+            Some(mapper),
+            &format!("{}-{}", row.hash, row.name),
+        ),
+        None => row.bloom_probe_words,
+    }
 }
 
 fn assign_won_build_inputs(kept: &mut [(usize, Assignment)], rows: Vec<ClosureQueryRow>) {
