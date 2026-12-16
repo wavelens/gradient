@@ -37,6 +37,7 @@ Responses use the envelope `{ "error": false, "message": <payload> }`. Set `erro
 - A key without a user can use only the project page, evaluations, build jobs, logs and cache uploads. Other endpoints return `403`.
 - A member with `manageProjectApiKeys` can manage project keys. A member with `manageCacheKeys` can manage cache keys.
 - Evaluations that use a project key record that key in `started_by_key`.
+- A project key can use the gRPC store of its project with exactly the permissions on the key. Build requests over that store record the key, not a user. Cache keys cannot use the gRPC store.
 
 ### Key Permissions
 

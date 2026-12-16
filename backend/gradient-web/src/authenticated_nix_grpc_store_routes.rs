@@ -5,8 +5,9 @@
  */
 
 use crate::authorization::{
-    RateLimitBucketOwner, WebSocketAuthorizationRecheck, WebSocketCredentialRecheckDependencies,
-    bearer_token, decode_jwt, reject_job_token_without_project_credentials_or_privileged_actions,
+    ApiKeyContext, RateLimitBucketOwner, WebSocketAuthorizationRecheck,
+    WebSocketCredentialRecheckDependencies, bearer_token, decode_jwt,
+    reject_job_token_without_project_credentials_or_privileged_actions,
 };
 use crate::client_ip::resolve_client_ip;
 use crate::error::WebError;
@@ -22,9 +23,10 @@ use gradient_daemon::grpc_store_server::{
     GrpcCallCredentialChecker,
 };
 use gradient_ssh::{
-    SshBackend, SshHandles, check_session_access_still_matches_api_key,
+    SessionIdentity, SshBackend, SshHandles, check_session_access_still_matches_api_key,
     open_project_store_backend_for_api_key,
 };
+use gradient_types::UserId;
 use ipnet::IpNet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -91,19 +93,22 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
             }
             _ => Status::internal("API key lookup failed"),
         })?;
-        let (context, project) = decoded
+        let (context, project, identity) = decoded
             .api_key_context()
-            .and_then(|context| Some((context, context.single_project()?)))
+            .and_then(|context| {
+                Some((
+                    context,
+                    context.single_project()?,
+                    project_store_identity(decoded.user_id(), context)?,
+                ))
+            })
             .ok_or_else(|| {
                 Status::unauthenticated(
-                    "Use an API key with permissions on exactly one project, and no permissions on all projects, for access to the gRPC store.",
+                    "Use a user or project API key with permissions on exactly one project and no permissions on all projects, for access to the gRPC store. Cache API keys have no access to the gRPC store.",
                 )
             })?;
         reject_job_token_without_project_credentials_or_privileged_actions(&decoded)
             .map_err(|refusal| Status::permission_denied(refusal.to_string()))?;
-        let user_id = decoded.user_id().ok_or_else(|| {
-            Status::permission_denied(crate::access::AccessRefusal::KeyHasNoUser.to_string())
-        })?;
 
         let peer = extensions
             .get::<ConnectInfo<SocketAddr>>()
@@ -122,7 +127,7 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
 
         let project_nix_store_backend = open_project_store_backend_for_api_key(
             self.handles.clone(),
-            user_id,
+            identity,
             project,
             context.project_mask(project),
         )
@@ -138,20 +143,23 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
                 dependencies.clone(),
                 token.to_owned(),
                 client_ip,
-                user_id,
+                decoded.user_id(),
                 Method::POST,
                 move |user, api_key| {
                     let project_store_backend_for_access_recheck =
                         Arc::clone(&project_store_backend_for_access_recheck);
                     async move {
-                        let (Some(_), Some(key)) = (user, api_key) else {
+                        let Some(key) = api_key.filter(|key| key.single_project() == Some(project))
+                        else {
                             return Err(WebError::invalid_credentials());
                         };
-                        if key.single_project() != Some(project) {
+                        let Some(identity) = project_store_identity(user.map(|user| user.id), &key)
+                        else {
                             return Err(WebError::invalid_credentials());
-                        }
+                        };
                         match check_session_access_still_matches_api_key(
                             &project_store_backend_for_access_recheck,
+                            identity,
                             key.project_mask(project),
                         )
                         .await
@@ -177,6 +185,14 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
                     .cancel();
             }),
         })
+    }
+}
+
+fn project_store_identity(user: Option<UserId>, key: &ApiKeyContext) -> Option<SessionIdentity> {
+    match (user, key.project_or_cache_key_id) {
+        (Some(user), None) => Some(SessionIdentity::User(user)),
+        (None, Some(key)) => Some(SessionIdentity::ProjectApiKey(key)),
+        _ => None,
     }
 }
 
@@ -256,6 +272,18 @@ mod tests {
         token: Option<&str>,
         client_ip: &str,
     ) -> Status {
+        check_bearer_token_from_client_ip_with_authenticator(authenticator, token, client_ip)
+            .await
+            .err()
+            .expect("rejected")
+    }
+
+    async fn check_bearer_token_from_client_ip_with_authenticator(
+        authenticator: &GrpcCallerAuthenticator,
+        token: Option<&str>,
+        client_ip: &str,
+    ) -> Result<AuthenticatedGrpcCallWithOpenCallSlotGuard<SshBackend, OwnedSemaphorePermit>, Status>
+    {
         let mut headers = HeaderMap::new();
         if let Some(token) = token {
             headers.insert(
@@ -271,8 +299,6 @@ mod tests {
         authenticator
             .check_call_credentials_and_return_store_backend(&headers, &extensions)
             .await
-            .err()
-            .expect("rejected")
     }
 
     fn mocked_job_token_resolving_database_row(
@@ -348,22 +374,12 @@ mod tests {
         db: DatabaseConnection,
     ) -> Result<AuthenticatedGrpcCallWithOpenCallSlotGuard<SshBackend, OwnedSemaphorePermit>, Status>
     {
-        let authenticator = grpc_caller_authenticator_from_test_state(TestState::new().web_db(db));
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "authorization",
-            format!("Bearer GRJ_{}", "j".repeat(64))
-                .parse()
-                .expect("header value"),
-        );
-        let mut extensions = Extensions::new();
-        extensions.insert(ConnectInfo(SocketAddr::new(
-            "192.0.2.1".parse().expect("client ip"),
-            443,
-        )));
-        authenticator
-            .check_call_credentials_and_return_store_backend(&headers, &extensions)
-            .await
+        check_bearer_token_from_client_ip_with_authenticator(
+            &grpc_caller_authenticator_from_test_state(TestState::new().web_db(db)),
+            Some(&format!("GRJ_{}", "j".repeat(64))),
+            "192.0.2.1",
+        )
+        .await
     }
 
     #[tokio::test]
@@ -690,5 +706,123 @@ mod tests {
             store_info_status(channel).await.code(),
             Code::ResourceExhausted
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_project_api_key_with_a_row_for_its_own_project_opens_that_project_store_with_its_stored_mask()
+     {
+        use gradient_db::rows::insert;
+        use gradient_types::ids::CacheId;
+        use gradient_types::permissions::{CachePermission, Permission, mask_from};
+        use gradient_types::{ApiKeyOwner, EApi, EApiKeyProjectCachePermission};
+
+        let test_db = gradient_fixtures::database::TestDatabase::create().await;
+        let db = test_db.connection();
+        insert::<gradient_types::EUser, _>(&db, user())
+            .await
+            .expect("user");
+        let own_project = insert::<gradient_types::EProject, _>(&db, project())
+            .await
+            .expect("project");
+        let other_project = insert::<gradient_types::EProject, _>(
+            &db,
+            gradient_entity::project::Model {
+                id: ProjectId::now_v7(),
+                name: "other-project".into(),
+                ..project()
+            },
+        )
+        .await
+        .expect("other project");
+        let cache = insert::<gradient_types::ECache, _>(&db, gradient_fixtures::rows::cache())
+            .await
+            .expect("cache");
+        let mask = mask_from(&[Permission::ViewProject, Permission::TriggerEvaluation]);
+        let insert_key =
+            async |owner: ApiKeyOwner,
+                   secret: &str,
+                   target: Option<(Option<ProjectId>, Option<CacheId>, i64)>| {
+                let now = gradient_types::now();
+                let key = insert::<EApi, _>(
+                    &db,
+                    api::Model {
+                        id: ApiId::now_v7(),
+                        name: secret.to_owned(),
+                        key: crate::authorization::hash_api_key(secret),
+                        created_at: now,
+                        last_used_at: now,
+                        ..Default::default()
+                    }
+                    .set_owner_columns(owner),
+                )
+                .await
+                .expect("api key");
+                if let Some((project, cache, permission)) = target {
+                    insert::<EApiKeyProjectCachePermission, _>(
+                        &db,
+                        api_key_project_cache_permission::Model {
+                            id: ApiKeyProjectCachePermissionId::now_v7(),
+                            api: key.id,
+                            project,
+                            cache,
+                            permission,
+                        },
+                    )
+                    .await
+                    .expect("api key target");
+                }
+                key
+            };
+        let own_key = insert_key(
+            ApiKeyOwner::Project(own_project.id),
+            &"a".repeat(64),
+            Some((Some(own_project.id), None, mask)),
+        )
+        .await;
+        insert_key(ApiKeyOwner::Project(own_project.id), &"b".repeat(64), None).await;
+        insert_key(
+            ApiKeyOwner::Project(own_project.id),
+            &"c".repeat(64),
+            Some((Some(other_project.id), None, mask)),
+        )
+        .await;
+        insert_key(
+            ApiKeyOwner::Cache(cache.id),
+            &"d".repeat(64),
+            Some((None, Some(cache.id), CachePermission::ViewCache.bit())),
+        )
+        .await;
+        let authenticator = grpc_caller_authenticator_from_test_state(
+            TestState::new().web_db(db.clone()).worker_db(db.clone()),
+        );
+        let authenticate = |secret: char| {
+            let token = format!("GRAD{}", secret.to_string().repeat(64));
+            let authenticator = &authenticator;
+            async move {
+                check_bearer_token_from_client_ip_with_authenticator(
+                    authenticator,
+                    Some(&token),
+                    "192.0.2.1",
+                )
+                .await
+            }
+        };
+
+        let call = authenticate('a').await.expect("own project");
+        let session = call.project_nix_store_backend.session();
+
+        assert_eq!(
+            session.owner.identity(),
+            SessionIdentity::ProjectApiKey(own_key.id)
+        );
+        assert_eq!(session.project.id, own_project.id);
+        assert_eq!(session.permissions, mask);
+        for refused_secret in ['b', 'c', 'd'] {
+            let status = authenticate(refused_secret).await.err().expect("refused");
+            assert_eq!(status.code(), Code::Unauthenticated, "{refused_secret}");
+            assert!(status.message().contains("Cache API keys"), "{status:?}");
+        }
+        drop(call);
+        test_db.finish().await;
     }
 }

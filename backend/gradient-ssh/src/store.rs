@@ -665,7 +665,7 @@ mod tests {
         let state = TestState::new().web_db(db).build();
         let backend = crate::auth::open_project_store_backend_for_api_key(
             SshHandles::for_tests(&state),
-            user.id,
+            crate::session::SessionIdentity::User(user.id),
             project.id,
             mask_from(&[Permission::ViewProject]),
         )

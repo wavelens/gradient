@@ -167,7 +167,7 @@ impl WebSocketAuthorizationRecheck {
         dependencies: WebSocketCredentialRecheckDependencies,
         token: String,
         client_ip: IpAddr,
-        caller_user_id: UserId,
+        caller_user_id: Option<UserId>,
         superuser_permission_check_http_method: Method,
         recheck: F,
     ) -> Self
@@ -180,7 +180,7 @@ impl WebSocketAuthorizationRecheck {
             dependencies,
             token: Some(token),
             client_ip,
-            caller_user_id: Some(caller_user_id),
+            caller_user_id,
             anonymous_caller_websocket_slot_permit: None,
         }
         .watch_caller_access_with_recheck(superuser_permission_check_http_method, recheck)
@@ -220,7 +220,7 @@ impl AlreadyOpenConnectionCredentialAndHandlerAccessRecheckInputs {
             return false;
         }
         let Some(user_id) = decoded.user_id() else {
-            return false;
+            return (self.recheck)(None, api_key).await.is_ok();
         };
         let Ok(Some(user)) = by_id::<EUser, _>(&dependencies.web_db, user_id).await else {
             return false;
@@ -407,6 +407,40 @@ mod tests {
 
     fn api_key_token() -> Option<String> {
         Some(format!("GRAD{}", "k".repeat(64)))
+    }
+
+    #[tokio::test]
+    async fn a_project_api_key_is_rechecked_as_the_key_without_a_user() {
+        let key = api::Model {
+            id: ApiId::now_v7(),
+            owned_by_project: Some(ProjectId::now_v7()),
+            ..Default::default()
+        };
+        let db = mock_db()
+            .append_query_results([vec![key.clone()]])
+            .append_query_results([Vec::<
+                gradient_entity::api_key_project_cache_permission::Model,
+            >::new()])
+            .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()]);
+        let (_events, credential) = credential(db, api_key_token(), None);
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let recorded = Arc::clone(&seen);
+        let guard =
+            credential.watch_caller_access_with_recheck(Method::POST, move |user, api_key| {
+                *recorded.lock().expect("lock") = Some((
+                    user.map(|user| user.id),
+                    api_key.and_then(|key| key.project_or_cache_key_id),
+                ));
+                async { Ok(()) }
+            });
+
+        assert!(
+            guard
+                .credential_and_handler_access_check
+                .is_credential_and_access_still_allowed()
+                .await
+        );
+        assert_eq!(*seen.lock().expect("lock"), Some((None, Some(key.id))));
     }
 
     #[tokio::test]

@@ -237,6 +237,7 @@ fn running_evaluation(
     let started_by = match identity {
         SessionIdentity::User(user) => CEvaluation::StartedBy.eq(user),
         SessionIdentity::ProjectSshKey(key) => CEvaluation::StartedBySshKeyId.eq(key),
+        SessionIdentity::ProjectApiKey(key) => CEvaluation::StartedByApiKeyId.eq(key),
     };
     EEvaluation::find()
         .filter(CEvaluation::Task.eq(task))
@@ -280,6 +281,7 @@ async fn create_evaluation(
         kind: EvaluationKind::Ssh,
         started_by: session.owner.user_id(),
         started_by_ssh_key_id: session.owner.project_ssh_key_id(),
+        started_by_api_key_id: session.owner.api_key_id(),
         concurrent: true,
         branch: gradient_types::branch_key::NO_BRANCH.to_owned(),
         created_at: created,
@@ -1289,33 +1291,15 @@ mod tests {
         test_db.finish().await;
     }
 
-    #[tokio::test]
-    async fn a_build_request_by_a_project_ssh_key_records_the_key_and_no_user() {
-        let test_db = gradient_fixtures::shape::shape()
-            .evaluation(EvaluationId::now_v7())
-            .into_database()
-            .await;
+    async fn two_builds_join_one_evaluation(
+        test_db: &gradient_fixtures::database::TestDatabase,
+        owner: crate::session::SessionOwner,
+        project: MProject,
+    ) -> (MEvaluation, MCommit) {
         let db = test_db.connection();
-        let project = test_db.rows::<gradient_types::EProject>().await.remove(0);
-        let key = gradient_db::rows::insert::<ESshKey, _>(
-            &db,
-            MSshKey {
-                id: SshKeyId::now_v7(),
-                owned_by: None,
-                owned_by_project: Some(project.id),
-                name: "deploy".into(),
-                public_key: "ssh-ed25519 AAAA deploy".into(),
-                fingerprint: "SHA256:deploy".into(),
-                permission: Some(i64::MAX),
-                created_at: now(),
-                last_used_at: None,
-            },
-        )
-        .await
-        .expect("project ssh key");
         let session = Session::open(
             SshHandles::for_tests(&TestState::new().web_db(db.clone()).worker_db(db).build()),
-            crate::session::SessionOwner::ProjectSshKey(key.clone()),
+            owner,
             project,
             i64::MAX,
             vec![],
@@ -1336,15 +1320,86 @@ mod tests {
             .find::<EEvaluation>(target.evaluation)
             .await
             .expect("evaluation row");
-        assert_eq!(evaluation.started_by, None);
-        assert_eq!(evaluation.started_by_ssh_key_id, Some(key.id));
         let commit = test_db
             .find::<ECommit>(evaluation.commit)
             .await
             .expect("commit row");
+        (evaluation, commit)
+    }
+
+    #[tokio::test]
+    async fn a_build_request_by_a_project_ssh_key_records_the_key_and_no_user() {
+        let test_db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .into_database()
+            .await;
+        let project = test_db.rows::<gradient_types::EProject>().await.remove(0);
+        let key = gradient_db::rows::insert::<ESshKey, _>(
+            &test_db.connection(),
+            MSshKey {
+                id: SshKeyId::now_v7(),
+                owned_by: None,
+                owned_by_project: Some(project.id),
+                name: "deploy".into(),
+                public_key: "ssh-ed25519 AAAA deploy".into(),
+                fingerprint: "SHA256:deploy".into(),
+                permission: Some(i64::MAX),
+                created_at: now(),
+                last_used_at: None,
+            },
+        )
+        .await
+        .expect("project ssh key");
+
+        let (evaluation, commit) = two_builds_join_one_evaluation(
+            &test_db,
+            crate::session::SessionOwner::ProjectSshKey(key.clone()),
+            project,
+        )
+        .await;
+
+        assert_eq!(evaluation.started_by, None);
+        assert_eq!(evaluation.started_by_ssh_key_id, Some(key.id));
+        assert_eq!(evaluation.started_by_api_key_id, None);
         assert_eq!(commit.author, None);
         assert_eq!(commit.author_name, key.name);
-        drop((target, joined));
+        test_db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_build_request_by_a_project_api_key_records_the_key_and_no_user() {
+        let test_db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .into_database()
+            .await;
+        let project = test_db.rows::<gradient_types::EProject>().await.remove(0);
+        let key = gradient_db::rows::insert::<EApi, _>(
+            &test_db.connection(),
+            MApi {
+                id: ApiId::now_v7(),
+                name: "release-bot".into(),
+                key: "release-bot-hash".into(),
+                created_at: now(),
+                last_used_at: now(),
+                ..Default::default()
+            }
+            .set_owner_columns(ApiKeyOwner::Project(project.id)),
+        )
+        .await
+        .expect("project api key");
+
+        let (evaluation, commit) = two_builds_join_one_evaluation(
+            &test_db,
+            crate::session::SessionOwner::ProjectApiKey(key.clone()),
+            project,
+        )
+        .await;
+
+        assert_eq!(evaluation.started_by, None);
+        assert_eq!(evaluation.started_by_ssh_key_id, None);
+        assert_eq!(evaluation.started_by_api_key_id, Some(key.id));
+        assert_eq!(commit.author, None);
+        assert_eq!(commit.author_name, key.name);
         test_db.finish().await;
     }
 
