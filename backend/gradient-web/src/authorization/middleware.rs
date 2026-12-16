@@ -185,22 +185,26 @@ async fn deny(
     denial: impl Refusal,
 ) -> WebError {
     let reason = denial.to_string();
-    match user_id {
-        Some(user_id) => {
-            audit
-                .write_as(
-                    Some(user_id),
-                    Action::AuthDeny,
-                    EventOwner::default(),
-                    serde_json::json!({
-                        "reason": reason,
-                        "method": method,
-                        "path": path,
-                    }),
-                )
-                .await;
-        }
-        None => tracing::debug!(reason, method, path, "Rejected request with no known user"),
+    if audit.has_known_caller(user_id) {
+        audit
+            .write_as(
+                user_id,
+                Action::AuthDeny,
+                EventOwner::default(),
+                serde_json::json!({
+                    "reason": reason,
+                    "method": method,
+                    "path": path,
+                }),
+            )
+            .await;
+    } else {
+        tracing::debug!(
+            reason,
+            method,
+            path,
+            "Rejected request with no known caller"
+        );
     }
 
     denial.into()
@@ -244,6 +248,9 @@ pub async fn authorize(
     let user_id = decoded.user_id();
     let client_ip = resolve_client_ip(req.headers(), peer, &state.config.network.trusted_proxies);
     let api_key_context = decoded.api_key_context();
+    let audit = audit.with_project_or_cache_key_id(
+        api_key_context.and_then(|context| context.project_or_cache_key_id),
+    );
     if api_key_context.is_some_and(|context| !ip_allowed(client_ip, &context.allowed_ips)) {
         let denial = SharedRefusal::SourceIpNotAllowed;
         return Err(deny(&audit, user_id, method, path, denial).await);
@@ -421,13 +428,30 @@ pub async fn authorize_optional(
     let mut renewed_session_cookie = None;
     match caller {
         Some((user, decoded)) => {
+            let info = RequestInfo::from_request(
+                &parts.headers,
+                peer,
+                &state.config.network.trusted_proxies,
+            );
+            let audit = Audit::new(state.db(), info).with_project_or_cache_key_id(
+                decoded
+                    .api_key_context()
+                    .and_then(|context| context.project_or_cache_key_id),
+            );
+            let method = parts.method.as_str().to_string();
+            let path = parts.uri.path().to_string();
+            let user_id = decoded.user_id();
             if let Err(refusal) = job_scope_of_caller(&mut parts, &decoded, &state.web_db).await {
-                return WebError::from(refusal).into_response();
+                return deny(&audit, user_id, method, path, refusal)
+                    .await
+                    .into_response();
             }
             if let Err(refusal) =
                 refuse_request_outside_api_key_scope(&parts, decoded.api_key_context())
             {
-                return WebError::from(refusal).into_response();
+                return deny(&audit, user_id, method, path, refusal)
+                    .await
+                    .into_response();
             }
             renewed_session_cookie = extend_session_and_return_set_cookie_if_due(
                 &state.web_db,
