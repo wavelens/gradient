@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use gradient_wire::messages::{ClientMessage, PROGRESS_INTERVAL};
-use gradient_wire::traits::EvalProgressSink;
+use gradient_wire::traits::{EvalProgressSink, InputProgressSink};
 use gradient_wire::types::{BuildProgressPhase, EvalProgress};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -36,6 +36,12 @@ pub(crate) trait ProgressSink {
 
 impl ProgressSink for () {
     async fn report(&mut self, _: Transferred) {}
+}
+
+impl ProgressSink for Arc<dyn InputProgressSink + '_> {
+    async fn report(&mut self, transferred: Transferred) {
+        self.transfer(transferred.bytes_done, transferred.bytes_total);
+    }
 }
 
 pub(crate) struct BuildProgressSink {

@@ -946,12 +946,16 @@ impl JobReporter for JobUpdater {
         crate::executor::push_paths(paths, self, &store).await
     }
 
-    async fn pull_paths(&self, paths: Vec<String>) -> Result<()> {
+    async fn pull_paths(
+        &self,
+        paths: Vec<String>,
+        progress: Arc<dyn InputProgressSink>,
+    ) -> Result<()> {
         let Some(store) = self.store.clone() else {
             return Ok(());
         };
 
-        crate::proto::prefetch::pull_cached(&store, paths, self).await
+        crate::proto::prefetch::pull_cached(&store, paths, self, &mut Progress::new(progress)).await
     }
 
     async fn register_realisations(&self, realisations: Vec<Realisation>) -> Result<()> {

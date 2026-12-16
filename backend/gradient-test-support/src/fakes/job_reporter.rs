@@ -358,7 +358,11 @@ impl JobReporter for RecordingJobReporter {
         Ok(())
     }
 
-    async fn pull_paths(&self, paths: Vec<String>) -> Result<()> {
+    async fn pull_paths(
+        &self,
+        paths: Vec<String>,
+        _progress: Arc<dyn InputProgressSink>,
+    ) -> Result<()> {
         self.record(ReportedEvent::PathsPulled { paths });
         Ok(())
     }

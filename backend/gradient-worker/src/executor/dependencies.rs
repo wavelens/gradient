@@ -203,13 +203,16 @@ async fn fetch_input(
 ) -> Result<String, String> {
     if let Some(path) = store_path
         && in_cache(reporter, &path).await
-        && reporter.pull_paths(vec![path.clone()]).await.is_ok()
+        && reporter
+            .pull_paths(vec![path.clone()], Arc::clone(&progress))
+            .await
+            .is_ok()
     {
         return Ok(serde_json::json!({ "storePath": path }).to_string());
     }
 
     let outcome = reporter
-        .request_input(request, progress)
+        .request_input(request, Arc::clone(&progress))
         .await
         .map_err(|e| format!("input request failed: {e:#}"))?;
     match outcome {
@@ -217,7 +220,7 @@ async fn fetch_input(
             let fetched = store_path_of(&response)?
                 .ok_or_else(|| "the fetch answer names no store path".to_owned())?;
             reporter
-                .pull_paths(vec![fetched.clone()])
+                .pull_paths(vec![fetched.clone()], progress)
                 .await
                 .map_err(|e| format!("pulling the fetched input {fetched} failed: {e:#}"))?;
             Ok(response)
@@ -292,6 +295,7 @@ async fn pull_outputs(
                 .chain(&realisations)
                 .map(|o| o.path.clone())
                 .collect(),
+            Arc::new(NoProgress),
         )
         .await
         .map_err(|e| format!("pulling the outputs of import '{drv_path}' failed: {e:#}"))?;

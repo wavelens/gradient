@@ -89,7 +89,11 @@ pub trait JobReporter: Send + Sync {
 
     async fn push_paths(&self, paths: &[(String, Option<u64>)]) -> Result<()>;
 
-    async fn pull_paths(&self, paths: Vec<String>) -> Result<()>;
+    async fn pull_paths(
+        &self,
+        paths: Vec<String>,
+        progress: std::sync::Arc<dyn InputProgressSink>,
+    ) -> Result<()>;
 
     async fn register_realisations(
         &self,
