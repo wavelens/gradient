@@ -9,7 +9,7 @@ import { ApiService } from './api.service';
 import { CreateProjectSshKeyRequest, ProjectSshKey, SshKeyInfo } from '@core/models';
 
 export type SshKeyListRow = SshKeyInfo & Partial<Pick<ProjectSshKey, 'permissions'>>;
-export type AddSshKeyRequest = Pick<CreateProjectSshKeyRequest, 'name' | 'public_key'> & Partial<Pick<CreateProjectSshKeyRequest, 'permissions'>>;
+export type AddSshKeyRequest = CreateProjectSshKeyRequest;
 
 export interface SshKeyRequests {
   list(): Observable<SshKeyListRow[]>;

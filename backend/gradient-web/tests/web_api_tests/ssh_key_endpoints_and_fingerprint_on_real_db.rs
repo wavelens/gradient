@@ -77,12 +77,12 @@ async fn start_with_caller_project_permissions(permissions: &[Permission]) -> In
     }
 }
 
-async fn add_project_key(instance: &Instance, permissions: &[&str]) -> axum_test::TestResponse {
+async fn add_project_key(instance: &Instance) -> axum_test::TestResponse {
     instance
         .server
         .post(PROJECT_KEYS)
         .add_header("authorization", instance.auth.clone())
-        .json(&json!({ "name": "deploy", "public_key": ED25519, "permissions": permissions }))
+        .json(&json!({ "name": "deploy", "public_key": ED25519 }))
         .await
 }
 
@@ -108,7 +108,7 @@ async fn a_member_without_login_key_permission_gets_403_on_project_login_keys() 
         .get(PROJECT_KEYS)
         .add_header("authorization", instance.auth.clone())
         .await;
-    let added = add_project_key(&instance, &["triggerEvaluation"]).await;
+    let added = add_project_key(&instance).await;
 
     listed.assert_status(StatusCode::FORBIDDEN);
     added.assert_status(StatusCode::FORBIDDEN);
@@ -117,27 +117,22 @@ async fn a_member_without_login_key_permission_gets_403_on_project_login_keys() 
 }
 
 #[tokio::test]
-async fn a_project_ssh_key_holds_only_permissions_of_its_creator_and_is_listed() {
+async fn a_project_ssh_key_gets_the_ssh_permissions_its_creator_holds_and_is_listed() {
     let instance = start_with_caller_project_permissions(&[
         Permission::ViewProject,
         Permission::ManageProjectApiAndLoginKeys,
+        Permission::ManageMembers,
         Permission::TriggerEvaluation,
     ])
     .await;
 
-    let refused = add_project_key(&instance, &["openJobTerminal"]).await;
-    let unchecked_over_ssh = add_project_key(&instance, &["manageProjectApiAndLoginKeys"]).await;
-    let server_wide = add_project_key(&instance, &["createProject"]).await;
-    let added = add_project_key(&instance, &["triggerEvaluation"]).await;
+    let added = add_project_key(&instance).await;
     let listed = instance
         .server
         .get(PROJECT_KEYS)
         .add_header("authorization", instance.auth.clone())
         .await;
 
-    refused.assert_status(StatusCode::FORBIDDEN);
-    server_wide.assert_status(StatusCode::BAD_REQUEST);
-    unchecked_over_ssh.assert_status(StatusCode::BAD_REQUEST);
     added.assert_status_ok();
     let keys = listed.json::<Value>()["message"].clone();
     assert_eq!(keys[0]["fingerprint"], ED25519_FINGERPRINT);
@@ -172,7 +167,7 @@ async fn a_fingerprint_of_a_user_key_is_refused_for_a_project_key_and_the_revers
         .add_header("authorization", instance.auth.clone())
         .json(&json!({ "name": "laptop", "public_key": ED25519 }))
         .await;
-    let project_key = add_project_key(&instance, &["triggerEvaluation"]).await;
+    let project_key = add_project_key(&instance).await;
 
     user_key.assert_status_ok();
     project_key.assert_status(StatusCode::CONFLICT);
@@ -184,9 +179,7 @@ async fn a_fingerprint_of_a_user_key_is_refused_for_a_project_key_and_the_revers
         .exec(&conn)
         .await
         .expect("the test step works");
-    add_project_key(&instance, &["triggerEvaluation"])
-        .await
-        .assert_status_ok();
+    add_project_key(&instance).await.assert_status_ok();
     let user_key = instance
         .server
         .post("/api/v1/user/ssh-keys")
@@ -214,7 +207,7 @@ async fn deleting_a_project_ssh_key_or_its_project_removes_the_key() {
         Permission::TriggerEvaluation,
     ])
     .await;
-    let added = add_project_key(&instance, &["triggerEvaluation"]).await;
+    let added = add_project_key(&instance).await;
     let id = added.json::<Value>()["message"]["id"]
         .as_str()
         .expect("the test step works")
@@ -228,9 +221,7 @@ async fn deleting_a_project_ssh_key_or_its_project_removes_the_key() {
         .assert_status_ok();
     assert!(project_keys(&instance).await.is_empty());
 
-    add_project_key(&instance, &["triggerEvaluation"])
-        .await
-        .assert_status_ok();
+    add_project_key(&instance).await.assert_status_ok();
     let conn = instance.db.connection();
     project::Entity::find_by_id(project_id())
         .one(&conn)
