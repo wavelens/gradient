@@ -121,6 +121,22 @@ describe('DependencyGraphComponent', () => {
     fixture.destroy();
   });
 
+  it('moves focus to the search with Ctrl+F and leaves a second Ctrl+F to the browser', () => {
+    const { el, fixture } = setup({ root: 'b1', nodes: [node('b1', 'Completed')], edges: [] });
+    document.body.appendChild(el);
+    const press = () => {
+      const find = new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, cancelable: true, bubbles: true });
+      document.body.dispatchEvent(find);
+      return find.defaultPrevented;
+    };
+
+    expect(press()).toBe(true);
+    expect(document.activeElement).toBe(el.querySelector('input[type=search]'));
+    expect(press()).toBe(false);
+    fixture.destroy();
+    el.remove();
+  });
+
   it('loads the new build when the route moves to another build', () => {
     const { params, getBuildGraph, fixture } = setup({ root: 'b1', nodes: [node('b1', 'Completed')], edges: [] });
 
