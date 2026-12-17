@@ -13,6 +13,7 @@
 
   @if (canManageApiKeys()) {
     <gr-settings-section
+      [card]="false"
       title="API Keys"
       data-testid="project-api-keys"
       description="The API keys for this project belong to no user. These keys reach only this project and the caches in the project's subscription. Evaluations show the key name when they start with this type of key."
@@ -33,9 +34,10 @@
 
   @if (canManageSshKeys()) {
     <gr-settings-section
+      [card]="false"
       title="SSH Keys"
       data-testid="project-ssh-keys"
-      description="SSH keys for this project log in to the Gradient Nix daemon over ssh-ng without a user. Each key can have its own project permissions. Builds and evaluations that start with such a key show the key name."
+      description="SSH keys for this project log in to the Gradient Nix daemon over ssh-ng without a user. Permissions allow a key to upload paths, request builds or open the terminal of an exec job. Builds and evaluations that start with these keys show the key name."
     >
       @if (sshKeyList()?.keys().length) {
         <button slot="actions" grButton label="Add SSH Key" icon="add" size="small" (click)="sshKeyList()?.openDialog()"></button>

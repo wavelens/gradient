@@ -100,6 +100,15 @@ describe('ProjectKeysComponent', () => {
     });
   });
 
+  it('offers project SSH keys only the permissions an SSH session checks', () => {
+    const manageMembers = { id: 'manageMembers', mutating: true, permission_explanation: '' };
+    const { fixture } = setup(['viewProject', 'manageProjectApiAndLoginKeys', 'triggerEvaluation'], {
+      roles: of({ roles: [], available_permissions: [...projectPermissions, manageMembers] }),
+    });
+    const list = fixture.debugElement.query(By.directive(SshKeyListComponent)).componentInstance as SshKeyListComponent;
+    expect(list.permissions()).toEqual(projectPermissions);
+  });
+
   it('hides project SSH keys while the server has SSH turned off', () => {
     const { fixture } = setup(['viewProject', 'manageProjectApiAndLoginKeys'], { sshEnabled: false });
     expect(fixture.debugElement.query(By.directive(SshKeyListComponent))).toBeNull();
