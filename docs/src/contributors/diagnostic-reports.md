@@ -76,8 +76,9 @@ The start counters count edges. The far end of every edge is in the file. An abs
 | Table | Contents |
 |---|---|
 | `derivation`, `derivation_build`, `derivation_output` | The evaluation's derivations **and their direct dependencies** |
-| `derivation_dependency` | The evaluation's own edges with `kind`, both ends exported |
-| `cached_path` | Those derivations' outputs **and every path they reference** |
+| `derivation_dependency` | The evaluation's own edges with `kind`, both ends exported. Direct dependencies without a shared build add their own edges |
+| `derivation_input_source` | Input sources of the exported derivations |
+| `cached_path` | Those derivations' outputs, `.drv` files and input sources **and every path they reference** |
 | `build_job` | The evaluation's jobs **and every job an exported attempt was running under** |
 
 - One hop is enough. The `blocking_deps` counter will count one per build edge and read the dependency's own shared build, outputs and cached paths.
@@ -166,25 +167,26 @@ The `nix develop` shell has `gradient-report` on `PATH`. Outside the shell, run 
 
 Start with **`why-stuck`** on a hung evaluation. The command covers every shared build driven by the evaluation that never finished.
 
-- The output names the holding condition (`walked`, `wanted`, `probed`, `blocking_deps`).
+- The output lines show each closed queue condition (`inputs_recorded`, `wanted`, `probed`, `blocking_deps`, the `.drv` file and the input sources in the cache).
+- A passthrough with `cache_available` and a known output can skip every condition except `wanted`.
 - The output lists every dependency below that is not `fetchable` yet.
-- A complete `.drv` closure appears as the only condition left when that closure is absent from the report.
 
 ```text
-vendor-registry: Queued, waiting on walked, blocking_deps = 1
-    dep openssl-3.6.3 is a stub: never walked
-    dep curl-8.21.0 walked over 2 unwalked inputs
+vendor-registry: Queued, waiting on inputs_recorded, blocking_deps = 1
+    dep openssl-3.6.3 has no recorded inputs; twin d8309f5d-a2e2-4002-9de8-218630e1195f has the same output hashes and recorded inputs
+    dep curl-8.21.0 has 2 build inputs without recorded inputs in its closure
 ```
 
 | Dependency line | Meaning |
 |---|---|
 | `not in this report` | The row is absent from the file. A closed export has none, reports before schema 12 many |
-| `is a stub: never walked` | A walk named the derivation but never read the derivation |
-| `walked over N unwalked inputs` | `derivation.unwalked_inputs`: a subtree below was never recorded, as after a walk abandoned between batches |
+| `has no recorded inputs` | `derivation.inputs_recorded` is false. No walk recorded the inputs of the derivation. `(output unknown)` marks a derivation without `derivation_output` rows |
+| `has N build inputs without recorded inputs in its closure` | `derivation.unrecorded_input_closure_count`: a subtree below was never recorded, as after a walk abandoned between batches |
 
-- The `wanted` condition is outside the `(cache_available OR blocking_deps = 0)` arm. The `wanted` marking stops at passthroughs and finished builds.
+- The `wanted` marking stops at passthroughs and finished builds.
 - The line `ed-1.22.5: Created, waiting on wanted` describes a shared build nothing will ever fetch.
-- A stub or unwalked line can point at the walk, not the build.
+- A dependency line about a missing recorded input can point to a walk, not a build.
+- The twin hint can name another derivation with the same output hash and recorded inputs. The graph-stuck heal can move a runtime dependency to that twin.
 
 **`estimate-accuracy`** compares the time estimate of each finished job with the phases the worker recorded.
 

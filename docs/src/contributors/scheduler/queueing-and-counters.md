@@ -41,12 +41,15 @@ All on `derivation_build`, moved by transitions and never derived by a per-row w
 
 | Condition | Build | Passthrough (`cache_available`) |
 |---|---|---|
-| `derivation.walked` | Required | Required |
+| `derivation.inputs_recorded` | Required | - |
 | A `build_job` naming the derivation | Required | Required |
 | `wanted` | Required | Required |
 | `probed` (upstream probe answered) | Required | - |
 | `blocking_deps = 0` | Required | - |
 | Own `.drv` NAR in the cache (`drv_present_predicate`) | Required | - |
+| A `derivation_output` row | - | Required |
+
+Passthroughs need no recorded inputs. No job can build their input closure. A known output row is enough for the substitute job. A stale twin without recorded inputs can therefore still queue as a passthrough.
 
 ### Queueing Events
 
@@ -71,7 +74,7 @@ Queue every touched shared build through `can_start::promote`. The call embeds t
 
 A shared build is **open** (`graph_sql::open_predicate`) when `fetchable` is false and its status is not `BuildStatus::TERMINAL_FAILURE`. Builders, `Skipped`, `Aborted`, and `Completed` shared builds with a missing dependency in the closure all qualify as open.
 
-- `graph_sql::open_closure_cte_body` defines one walk behind both the needs-build mark and its naming. Seeds step over runtime dependencies. A **builder** (`builder_predicate`: walked, probed, absent from a cache, in `BUILDER_STATUSES`) can step over build dependencies too. The need walk alone (`need_closure_cte_body_until`) can also step through `Skipped` and `Aborted` builds (`BUILDS_ONCE_WANTED`). One walk can reach everything a thaw would build. Naming walks stop at them until the thaw. The need walk can enter an `Aborted` build only over an edge where a failure can spread (``failure_spreads_predicate``). The build can stay aborted on other edges. Only an admin retry can start it again.
+- `graph_sql::open_closure_cte_body` defines one walk behind both the needs-build mark and its naming. Seeds step over runtime dependencies. A **builder** (`builder_predicate`: inputs recorded, probed, absent from a cache, in `BUILDER_STATUSES`) can step over build dependencies too. The need walk alone (`need_closure_cte_body_until`) can also step through `Skipped` and `Aborted` builds (`BUILDS_ONCE_WANTED`). One walk can reach everything a thaw would build. Naming walks stop at them until the thaw. The need walk can enter an `Aborted` build only over an edge where a failure can spread (``failure_spreads_predicate``). The build can stay aborted on other edges. Only an admin retry can start it again.
 - Only open shared builds are reachable. A `fetchable` or failed shared build ends the walk.
 - The walk can reach a passthrough but cannot step through it on a build dependency. No job ever builds the input closure of a passthrough output.
 - The needs-build mark lives in a column. The mark flows down from the entry points, while the can-start counters flow up from the leaves. A one-hop predicate cannot carry the downward direction.
@@ -157,16 +160,16 @@ The `evaluation` table holds five counter columns. They cover the shared builds 
 
 ## Naming and Adoption
 
-- Always name every walked derivation plus the direct inputs in a batch. Stop descending at `walked AND unwalked_inputs = 0`. Only the evaluation that walked a cut-off subtree names its interior.
+- Always name every walked derivation plus the direct inputs in a batch. Stop descending at `inputs_recorded AND unrecorded_input_closure_count = 0`. Only the evaluation that walked a cut-off subtree names its interior.
 - Deleting that evaluation cascades those names away. `reachability::adopt_pending_closures` can start one step below every `build_job` of a live evaluation. The walk can cover the whole open closure from there, down to derivations the evaluation already names. It inserts the missing `(evaluation, derivation)` rows with `ON CONFLICT DO NOTHING`.
 - Name a build with `reachability::adopt_below_named` at the moment it gains the needs-build mark. Every live evaluation naming a wanted open parent then names the build and the open closure below it. A build below a cut-off subtree can therefore queue during the evaluation.
 - Further callers: the per-task GC, the [repair pass](repair-pass.md) and the consistency check. The GC can call through `settle_after_delete`, but only when a cascaded name belonged to an open shared build. The repair pass can call `adopt_pending_closure` for one evaluation. The consistency check can scan unfinished shared builds in windows of 20,000. The consistency check can also name each build with no `build_job` row under an unfinished parent that running evaluations already name.
 
 ## Walk Completeness
 
-- `derivation.walked`: the derivation carries its own walk record, covering outputs, all edges and the sources of every input. The inserting transaction must add unknown inputs as stubs in the same transaction. The queue never picks up a stub and workers never receive one.
-- `derivation.unwalked_inputs`: direct build inputs, matched by `kind IN (0, 2)`, with no recorded subtree. The import step seeds these rows. As inputs finish, the SQL function `ripple_unwalked_inputs` spreads updates. The consistency check (`walk_drift`) recounts the set.
-- Two events can clear `walked`: the missing-input self-heal and the demote path (`can_start::unwalk_derivations`). The orphan derivation GC also clears `walked` for derivations that survive a deleted dependency they require. `unpromote_ungated` runs afterwards.
+- `derivation.inputs_recorded`: the derivation carries its own walk record, covering outputs, all edges and the sources of every input. The inserting transaction must add unknown inputs as stubs in the same transaction. The queue never picks up a stub and workers never receive one.
+- `derivation.unrecorded_input_closure_count`: direct build inputs, matched by `kind IN (0, 2)`, with no recorded subtree. The import step seeds these rows. As inputs finish, the SQL function `adjust_unrecorded_input_counts` spreads updates. The consistency check (`walk_drift`) recounts the set.
+- Two events can clear `inputs_recorded`: the missing-input self-heal and the demote path (`can_start::clear_inputs_recorded_of_derivations`). The orphan derivation GC also clears `inputs_recorded` for derivations that survive a deleted dependency they require. `unpromote_ungated` runs afterwards.
 
 ## Dependency Failure
 
@@ -210,7 +213,7 @@ The `consistency::graph_consistency_report` gets built through a sequence of rec
 
 | Step | Reports |
 |---|---|
-| `unwalked_inputs` | `walk_drift` |
+| `unrecorded_input_closure_count` | `walk_drift` |
 | `missing_runtime_deps` | `runtime_drift` |
 | `fetchable` (`repair_fetchable`) | `counter_drift` (with `blocking_deps`) |
 | `wanted` (`recount_wanted`) | `need_drift` |

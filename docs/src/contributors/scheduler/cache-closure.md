@@ -49,6 +49,18 @@ Runtime dependencies live in `derivation_dependency` alongside build dependencie
 - **Transitions only:** Start the spread only from rows with a state change reported by the seed. Spreading from a state can drive a counter below zero, and a negative counter can never read `= 0` again.
 - **Deadlocks:** the graph writer can retry a transaction that hits `40P01`, `40001`, `25P02` or `55P03` up to `GRAPH_TX_ATTEMPTS` (5) times (`gradient-graph/src/writer.rs`).
 
+## Twins
+
+The repair pass can also move runtime dependencies to a twin. A twin is a separate derivation with the same output hash.
+
+- Runtime dependencies to a twin without recorded inputs remain incomplete forever.
+- Only derivations with recorded inputs can build.
+- The graph-stuck heal can move such edges to a twin with recorded inputs.
+- This pass can set the needs-build mark and a complete closure for affected builds.
+- New runtime dependencies skip a twin without recorded inputs while recorded inputs exist on another twin.
+- Twins count only when they have every output hash of their derivation. Twins with only some outputs leave the edge untouched.
+- Twins whose build did not fail come first in the heal.
+
 ## Retire
 
 `retire_outputs` in `gradient-db/src/graph/runtime_can_start.rs` is the only path that removes `cached_path` rows. The steps:
@@ -86,8 +98,8 @@ When a build reports `InputsUnavailable`, the error names the missing paths. `re
 |---|---|
 | Reported missing, object gone | `demote_cached_output`: retire the row, delete the object, clear `cache_available`. Builds that need the path block again until the producer can push anew |
 | Reported missing, object present | Kept. Storage acts as the judge, and a worker with an outdated view of the cache deletes nothing. The failed build retries |
-| Producer without a `build_job` (orphan) | Also `unwalk_parents_of`: the parents keep their cached outputs, the next evaluation walks them again and names the orphan |
-| No producer (`.drv` or source) | Purged only when the object is truly gone. The failed derivation gets unwalked, so the next evaluation walks it again and pushes its sources |
+| Producer without a `build_job` (orphan) | Also `clear_inputs_recorded_of_parents`: the parents keep their cached outputs, the next evaluation walks them again and names the orphan |
+| No producer (`.drv` or source) | A purge can only happen after the object is truly gone. A failed derivation can lose the recorded inputs. A later evaluation can walk those inputs again and push the sources. |
 
 - **Corrupt NAR:** Always check every fetched input against its `nar_size` and `nar_hash` (`verify_nar`, `gradient-worker/src/proto/nar_daemon_import.rs`). A mismatch is a `CorruptCachedNar`, classified `InputsUnavailable` in prefetch and Substitute alike. The same self-heal can rebuild the producer with consistent metadata.
 - **Requeue:** `requeue_failed_shared_builds` can thaw demoted producers in a terminal failure all at once.

@@ -67,7 +67,7 @@ Every edge index covers its query, so walks read from indexes alone. For the GC 
 
 ## Counter Updates
 
-The functions `ripple_missing_runtime_deps` and `ripple_unwalked_inputs` carry changes to `missing_runtime_deps` (or `derivation.unwalked_inputs`) one level up the graph. A single SQL function call handles one level. Each level runs three steps.
+The functions `ripple_missing_runtime_deps` and `adjust_unrecorded_input_counts` carry changes to `missing_runtime_deps` (or `derivation.unrecorded_input_closure_count`) one level up the graph. A single SQL function call handles one level. Each level runs three steps.
 
 ```mermaid
 flowchart LR
