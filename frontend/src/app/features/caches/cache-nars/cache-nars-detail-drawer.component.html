@@ -45,6 +45,27 @@
         }
       </gr-field-row>
       <div class="references-row">
+        <span class="references-label">
+          Kept by ({{ d.retaining_project_tasks.length }}{{ d.retaining_project_tasks_truncated ? '+' : '' }})
+        </span>
+        @if (d.retaining_project_tasks.length === 0) {
+          <span class="text-secondary">no visible task</span>
+        } @else {
+          <ul class="references-list" data-testid="retaining-project-tasks">
+            @for (holder of d.retaining_project_tasks; track holder.project + '/' + holder.task) {
+              <li>
+                <a [routerLink]="links.task(holder.project, holder.task)">
+                  {{ holder.project_display_name || holder.project }} / {{ holder.task_display_name || holder.task }}
+                </a>
+              </li>
+            }
+            @if (d.retaining_project_tasks_truncated) {
+              <li class="text-secondary" data-testid="retaining-project-tasks-truncated">and possibly more</li>
+            }
+          </ul>
+        }
+      </div>
+      <div class="references-row">
         <span class="references-label">References ({{ d.references.length }})</span>
         @if (d.references.length === 0) {
           <span class="text-secondary">none</span>

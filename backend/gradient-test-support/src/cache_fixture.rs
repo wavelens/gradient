@@ -359,6 +359,8 @@ pub async fn public_cache_with_one_nar() -> Arc<ServerState> {
         .append_query_results([vec![cached_path_row_fixture()]])
         .append_query_results([vec![cached_path_sig_row_fixture()]])
         .append_query_results([Vec::<gradient_entity::cached_path::Model>::new()])
+        .append_exec_results([gradient_fixtures::mock::exec_ok()])
+        .append_query_results([Vec::<gradient_entity::task::Model>::new()])
         .into_connection();
     make_state(db, Arc::new(NoopLogStorage))
 }

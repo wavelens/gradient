@@ -124,6 +124,18 @@ pub struct NarDetail {
     pub signed: bool,
     pub pinned_at: Option<NaiveDateTime>,
     pub pinned_by_username: Option<String>,
+    /// Projects and tasks with evaluations that build or use this package, directly or through a dependent package. Lists only projects the caller can view.
+    pub retaining_project_tasks: Vec<ProjectTaskKeepingPath>,
+    /// True when a size limit stopped the search early. `retaining_project_tasks` can miss some tasks.
+    pub retaining_project_tasks_truncated: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct ProjectTaskKeepingPath {
+    pub project: String,
+    pub project_display_name: String,
+    pub task: String,
+    pub task_display_name: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]

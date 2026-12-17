@@ -26,13 +26,15 @@ import {
   IconComponent,
   LoadingSpinnerComponent,
 } from '@gradient/ui/ui';
+import { RouterLink } from '@angular/router';
 import { formatBytes, ServerTimestampToLocalDateTimePipe } from '@shared/text';
+import { links } from '@shared/routing';
 import { NarSummary, NarDetail } from '@core/models';
 
 @Component({
   selector: 'app-cache-nars-detail-drawer',
   standalone: true,
-  imports: [CommonModule, DialogComponent, ButtonComponent, LoadingSpinnerComponent, IconComponent, FieldRowComponent, BadgeComponent, ServerTimestampToLocalDateTimePipe],
+  imports: [CommonModule, RouterLink, DialogComponent, ButtonComponent, LoadingSpinnerComponent, IconComponent, FieldRowComponent, BadgeComponent, ServerTimestampToLocalDateTimePipe],
   templateUrl: './cache-nars-detail-drawer.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './cache-nars-detail-drawer.component.scss',
@@ -85,4 +87,5 @@ export class CacheNarsDetailDrawerComponent implements OnChanges {
   }
 
   readonly formatBytes = formatBytes;
+  readonly links = links;
 }

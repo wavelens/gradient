@@ -2144,6 +2144,8 @@ export interface NarDetail {
   signed: boolean;
   pinned_at?: string | null;
   pinned_by_username?: string | null;
+  retaining_project_tasks: ProjectTaskKeepingPath[];
+  retaining_project_tasks_truncated: boolean;
 }
 
 export interface NarList {
@@ -2655,6 +2657,13 @@ export interface ProjectSummary {
   waiting_evaluations: number;
   role?: string | null;
   permissions: Permission[];
+}
+
+export interface ProjectTaskKeepingPath {
+  project: string;
+  project_display_name: string;
+  task: string;
+  task_display_name: string;
 }
 
 export interface ProjectTaskReadinessEntry {
