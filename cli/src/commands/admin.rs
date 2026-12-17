@@ -5,7 +5,7 @@
  */
 
 use crate::commands::webhook::{
-    NoWebhookOwnerArguments, WebhookSubcommands, run_webhook_subcommand,
+    NoOwnerArguments, WebhookSubcommands, run_webhook_subcommand,
 };
 use crate::input::{OnOffSetting, client_from_config};
 use crate::output::Output;
@@ -36,7 +36,7 @@ pub enum Commands {
     /// Manage webhooks for the whole instance
     Webhook {
         #[command(subcommand)]
-        cmd: WebhookSubcommands<NoWebhookOwnerArguments>,
+        cmd: WebhookSubcommands<NoOwnerArguments>,
     },
     /// Manage the workers that are registered on this server.
     Worker {

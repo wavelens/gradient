@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::commands::api_key_commands::{ApiKeySubcommands, run_api_key_subcommand};
 use crate::commands::completion;
 use crate::commands::git_host_connection::{
     GitHostConnectionSubcommands, run_git_host_connection_subcommand,
@@ -14,7 +15,7 @@ use crate::commands::mcp_command_run_decisions::{
 };
 use crate::commands::user_access::access_reasons_to_comma_separated_text;
 use crate::commands::webhook::{
-    NoWebhookOwnerArguments, WebhookSubcommands, run_webhook_subcommand,
+    NoOwnerArguments, WebhookSubcommands, run_webhook_subcommand,
 };
 use crate::config::*;
 use crate::error::CliError;
@@ -26,12 +27,13 @@ use crate::output::{ExitKind, Output};
 use clap::Subcommand;
 use clap_complete::engine::ArgValueCompleter;
 use connector::api::{
-    AddMemberRequest, AddNixChannelRequest, CacheSubscriptionMode, GrantProjectRequest,
-    MakeProjectRequest, PatchProjectGrantRequest, PatchProjectNixChannelRequest,
-    PatchProjectRequest, ProjectDisplayName, ProjectName, PutProjectSecretRequest,
-    RemoveMemberRequest, RevokeInvitationRequest, SubscribeCacheRequest, SubscriptionStatus,
-    TaskRepositoryFetchStatus, TeamRole,
+    AddMemberRequest, AddNixChannelRequest, CacheSubscriptionMode, CreateProjectSshKeyRequest,
+    GrantProjectRequest, MakeProjectRequest, PatchProjectGrantRequest,
+    PatchProjectNixChannelRequest, PatchProjectRequest, ProjectDisplayName, ProjectName,
+    PutProjectSecretRequest, RemoveMemberRequest, RevokeInvitationRequest, SubscribeCacheRequest,
+    SubscriptionStatus, TaskRepositoryFetchStatus, TeamRole,
 };
+use connector::api_keys::ProjectOrCacheOwner;
 use connector::git_host_connections::GitHostConnectionSetOwner;
 use connector::webhooks::WebhookResource;
 use connector::{Client, ConnectorError};
@@ -104,6 +106,16 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: SshCommands,
     },
+    /// Manage the API keys of the selected project. These keys belong to the project, not to a user.
+    ApiKeys {
+        #[command(subcommand)]
+        cmd: ApiKeySubcommands<NoOwnerArguments>,
+    },
+    /// Manage the SSH keys that can log in for remote builds of the selected project
+    LoginSshKeys {
+        #[command(subcommand)]
+        cmd: ProjectSshKeyCommands,
+    },
     /// Manage the caches the selected project is pushing to
     Cache {
         #[command(subcommand)]
@@ -141,7 +153,7 @@ pub enum Commands {
     /// Manage webhooks for the selected project.
     Webhook {
         #[command(subcommand)]
-        cmd: WebhookSubcommands<NoWebhookOwnerArguments>,
+        cmd: WebhookSubcommands<NoOwnerArguments>,
     },
     /// Manage connections to Git hosts for the selected project, its team, or the instance.
     GitHostConnection {
@@ -186,6 +198,30 @@ pub enum SshCommands {
     /// Replace the SSH key pair and print the new public key
     #[command(add = McpToolMayRunCommand)]
     Recreate,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProjectSshKeyCommands {
+    /// List the SSH keys
+    #[command(add = McpToolMayRunCommand)]
+    List,
+    /// Add an SSH public key
+    #[command(add = UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES)]
+    Add {
+        /// Key name
+        name: String,
+        /// OpenSSH public key (such as the contents of ~/.ssh/id_ed25519.pub)
+        public_key: String,
+        /// Permission of the key on the project, such as triggerEvaluation. Repeat the flag to grant more.
+        #[arg(long = "permission", required = true)]
+        permissions: Vec<String>,
+    },
+    /// Delete an SSH key
+    #[command(add = UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES)]
+    Delete {
+        /// SSH key ID from `list`
+        id: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -632,6 +668,73 @@ pub async fn handle(cmd: Commands, out: Output) {
                     }
                     Err(e) => out.fail(e),
                 },
+            }
+        }
+
+        Commands::ApiKeys { cmd } => {
+            run_api_key_subcommand(
+                cmd,
+                |_| ProjectOrCacheOwner::Project(selected_project(out)),
+                out,
+            )
+            .await
+        }
+
+        Commands::LoginSshKeys { cmd } => {
+            let project = selected_project(out);
+            let client = client_from_config(out);
+            let projects = client.projects();
+            match cmd {
+                ProjectSshKeyCommands::List => match projects.login_ssh_keys(&project).await {
+                    Ok(keys) => {
+                        out.ok(&keys);
+                        if keys.is_empty() {
+                            out.human("No SSH key found.");
+                        }
+                        for key in keys {
+                            out.human(format!(
+                                "{}: {} {} ({})",
+                                key.id,
+                                key.name,
+                                key.fingerprint,
+                                key.permissions.join(", ")
+                            ));
+                        }
+                    }
+                    Err(e) => out.fail(e),
+                },
+                ProjectSshKeyCommands::Add {
+                    name,
+                    public_key,
+                    permissions,
+                } => match projects
+                    .add_login_ssh_key(
+                        &project,
+                        CreateProjectSshKeyRequest {
+                            name,
+                            public_key,
+                            permissions,
+                        },
+                    )
+                    .await
+                {
+                    Ok(key) => {
+                        out.ok(&key);
+                        out.human(format!("Added SSH key {}: {}", key.id, key.fingerprint));
+                    }
+                    Err(e) => out.fail(e),
+                },
+                ProjectSshKeyCommands::Delete { id } => {
+                    match projects.delete_login_ssh_key(&project, &id).await {
+                        Ok(message) => {
+                            out.ok(
+                                &serde_json::json!({"deleted": true, "id": id, "message": message}),
+                            );
+                            out.human(format!("{message}."));
+                        }
+                        Err(e) => out.fail(e),
+                    }
+                }
             }
         }
 

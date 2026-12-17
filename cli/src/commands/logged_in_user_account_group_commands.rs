@@ -250,43 +250,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                 LoggedInUserApiKeyCommands::List => match user.keys().await {
                     Ok(keys) => {
                         out.ok(&keys);
-                        if keys.is_empty() {
-                            out.human("No API key found.");
-                        }
-                        for key in keys {
-                            let revoked = if key.revoked_at.is_some() {
-                                " (revoked)"
-                            } else {
-                                ""
-                            };
-                            out.human(format!("{}: {}{revoked}", key.id, key.name));
-                            if !key.permissions.is_empty() {
-                                out.human(format!(
-                                    "  Project permissions: {}",
-                                    key.permissions.join(", ")
-                                ));
-                            }
-                            if !key.cache_permissions.is_empty() {
-                                out.human(format!(
-                                    "  Cache permissions: {}",
-                                    key.cache_permissions.join(", ")
-                                ));
-                            }
-                            for entry in &key.projects {
-                                out.human(format!(
-                                    "  Project {}: {}",
-                                    entry.project,
-                                    entry.permissions.join(", ")
-                                ));
-                            }
-                            for entry in &key.caches {
-                                out.human(format!(
-                                    "  Cache {}: {}",
-                                    entry.cache,
-                                    entry.permissions.join(", ")
-                                ));
-                            }
-                        }
+                        print_api_key_list_for_humans(out, &keys);
                     }
                     Err(e) => out.fail(e),
                 },
@@ -547,6 +511,46 @@ async fn find_user_api_key_by_id_or_name(client: &Client, key: &str, out: Output
         })
 }
 
+pub(crate) fn print_api_key_list_for_humans(out: Output, keys: &[ApiKeyInfo]) {
+    if keys.is_empty() {
+        out.human("No API key found.");
+    }
+    for key in keys {
+        let revoked = if key.revoked_at.is_some() {
+            " (revoked)"
+        } else {
+            ""
+        };
+        out.human(format!("{}: {}{revoked}", key.id, key.name));
+        if !key.permissions.is_empty() {
+            out.human(format!(
+                "  Project permissions: {}",
+                key.permissions.join(", ")
+            ));
+        }
+        if !key.cache_permissions.is_empty() {
+            out.human(format!(
+                "  Cache permissions: {}",
+                key.cache_permissions.join(", ")
+            ));
+        }
+        for entry in &key.projects {
+            out.human(format!(
+                "  Project {}: {}",
+                entry.project,
+                entry.permissions.join(", ")
+            ));
+        }
+        for entry in &key.caches {
+            out.human(format!(
+                "  Cache {}: {}",
+                entry.cache,
+                entry.permissions.join(", ")
+            ));
+        }
+    }
+}
+
 fn print_api_key_permission_catalogue_for_humans(
     out: Output,
     catalogue: &ApiKeyPermissionsResponse,
@@ -573,7 +577,7 @@ fn print_api_key_permission_catalogue_for_humans(
     }
 }
 
-fn parse_name_and_permissions(value: &str) -> Result<(String, Vec<String>), String> {
+pub(crate) fn parse_name_and_permissions(value: &str) -> Result<(String, Vec<String>), String> {
     let malformed = || "Write the value as NAME:permission,permission.".to_string();
     let (name, permissions) = value.split_once(':').ok_or_else(malformed)?;
     let permissions: Vec<String> = permissions
@@ -598,7 +602,9 @@ fn to_project_permissions(entries: Vec<(String, Vec<String>)>) -> Vec<ProjectPer
         .collect()
 }
 
-fn to_cache_permissions(entries: Vec<(String, Vec<String>)>) -> Vec<ApiKeyCachePermission> {
+pub(crate) fn to_cache_permissions(
+    entries: Vec<(String, Vec<String>)>,
+) -> Vec<ApiKeyCachePermission> {
     entries
         .into_iter()
         .map(|(cache, permissions)| ApiKeyCachePermission { cache, permissions })

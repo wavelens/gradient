@@ -134,6 +134,15 @@ gradient account switch work
 | `gradient project cache list` | - | Show all caches the project subscribes to |
 | `gradient project cache add <CACHE>` | `--mode <MODE>` | Subscribe the project to a cache. Use `--mode` to choose ReadWrite, ReadOnly or WriteOnly. |
 | `gradient project cache remove <CACHE>` | - | End the project's subscription to a cache |
+| `gradient project api-keys list` | - | List the API keys |
+| `gradient project api-keys create <NAME>` | `--permission <PERMISSION>`, `--named-cache-permission <NAME:PERMISSIONS>`, `--expires-in-days <DAYS>`, `--allowed-ip <IP>` | Create an API key and print it once. The API can't show the key again. |
+| `gradient project api-keys edit <KEY>` | `--name <NAME>`, `--permission <PERMISSION>`, `--named-cache-permission <NAME:PERMISSIONS>`, `--allowed-ip <IP>` | Edit the API key. The given permissions, cache entries or IP addresses replace the current ones. |
+| `gradient project api-keys revoke <KEY>` | - | Revoke the API key. Revoked keys remain in the list for the audit trail. |
+| `gradient project api-keys regenerate <KEY>` | - | Replace the API key with a new one and print it once. The old key stops working. |
+| `gradient project api-keys delete <KEY>` | - | Delete the API key |
+| `gradient project login-ssh-keys list` | - | List the SSH keys |
+| `gradient project login-ssh-keys add <NAME> <PUBLIC_KEY>` | `--permission <PERMISSION>` | Add an SSH public key |
+| `gradient project login-ssh-keys delete <ID>` | - | Delete an SSH key |
 | `gradient project secret list` | - | List secret names for the selected project. No values appear. |
 | `gradient project secret show <NAME>` | - | Show who last set a secret and when. |
 | `gradient project secret set <NAME>` | `--value <VALUE>` | Create or replace a secret. The command can read from piped stdin or a hidden prompt when `--value` is absent. |
@@ -255,6 +264,12 @@ gradient account switch work
 | `gradient cache delete <NAME>` | `--yes` | Remove a cache |
 | `gradient cache show <NAME>` | - | Print the public key of a cache |
 | `gradient cache rotate-key <NAME>` | - | Replace the cache signing key and print the new public key. Store paths keep the old signature until the next rotation. |
+| `gradient cache api-keys <CACHE> list` | - | List the API keys |
+| `gradient cache api-keys <CACHE> create <NAME>` | `--permission <PERMISSION>`, `--named-cache-permission <NAME:PERMISSIONS>`, `--expires-in-days <DAYS>`, `--allowed-ip <IP>` | Create an API key and print it once. The API can't show the key again. |
+| `gradient cache api-keys <CACHE> edit <KEY>` | `--name <NAME>`, `--permission <PERMISSION>`, `--named-cache-permission <NAME:PERMISSIONS>`, `--allowed-ip <IP>` | Edit the API key. The given permissions, cache entries or IP addresses replace the current ones. |
+| `gradient cache api-keys <CACHE> revoke <KEY>` | - | Revoke the API key. Revoked keys remain in the list for the audit trail. |
+| `gradient cache api-keys <CACHE> regenerate <KEY>` | - | Replace the API key with a new one and print it once. The old key stops working. |
+| `gradient cache api-keys <CACHE> delete <KEY>` | - | Delete the API key |
 | `gradient cache install-netrc --server <SERVER> --cache <CACHE>` | `--server <SERVER>`, `--token <TOKEN>`, `--cache <CACHE>`, `--netrc-file <NETRC_FILE>` | Write a netrc entry for a cache from an existing API key. The server is not contacted. Run as root to write `/etc/nix/netrc` |
 | `gradient cache nar list <CACHE>` | `--hash <HASH>`, `--package <PACKAGE>`, `--sort <SORT>`, `--order <ORDER>`, `--pinned <PINNED>`, `--page <PAGE>`, `--per-page <PER_PAGE>`, `--interactive` | List the NARs stored in a cache |
 | `gradient cache nar show <CACHE> <HASH>` | - | Print the full metadata of one NAR |
