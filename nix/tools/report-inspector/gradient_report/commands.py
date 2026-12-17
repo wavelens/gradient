@@ -50,18 +50,24 @@ ATTEMPT_REASON = {
 # evaluation sitting on one of these is waiting rather than finished.
 NON_TERMINAL_BUILD_STATUS = (0, 1, 2, 8)
 
-# What `why_stuck` needs to weigh the promotion gates. `walked` is a boolean on the
-# derivation and `blocking_deps` a count on its shared build, and they cannot share one
-# truthiness test - `not 0` is True, so folding the count into a boolean list would
-# report a startable build as blocked and a blocked one as fine. `cache_available` is not
-# a gate of its own: it is one arm of `(cache_available OR drv_complete)`, and the report
-# carries no `.drv` completeness, so it decides whether that gate is knowable here.
-# `wanted` sits OUTSIDE that arm, so a passthrough that passes every other gate is still
-# never promoted while it is false. The last gate, a `build_job` referencing the
-# derivation, is open for every shared build this walk visits: it selects them by one.
-# `probed` gates no shared build of its own: it is why the ones BELOW it are unwanted,
-# which is the one reading of a false `wanted` the columns above cannot explain.
-GATE_COLUMNS = ("d.walked", "db.blocking_deps", "db.cache_available", "db.wanted", "db.probed")
+# These columns give `why_stuck` the data to reproduce the queue gate. A build with
+# build_job can enter the queue with wanted set and one of two paths open.
+# cache_available and at least one output row form the cache path. inputs recorded,
+# probed with the answer still valid, no blocking deps and the .drv file plus all input
+# sources in the cache form the source build path.
+GATE_COLUMNS = (
+    "d.inputs_recorded",
+    "db.blocking_deps",
+    "db.cache_available",
+    "db.wanted",
+    "db.probed",
+    "db.probed_at",
+    "EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = db.derivation) AS has_output",
+    "EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = d.hash) AS drv_in_cache",
+    "(SELECT count(*) FROM derivation_input_source s WHERE s.derivation = db.derivation"
+    "   AND NOT EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = s.hash))"
+    " AS uncached_input_source_count",
+)
 
 
 def _lines(rows: list[str]) -> str:
@@ -226,10 +232,8 @@ def timeline(conn: sqlite3.Connection) -> str:
 
 
 def why_stuck(conn: sqlite3.Connection) -> str:
-    """For each shared build this evaluation drove that never reached a terminal state,
-    name the gate that is false and the dependency holding it there, and say
-    plainly when the only remaining candidate is the one gate the report does not
-    carry."""
+    """List the closed gates and the dependencies that keep those gates closed for each
+    shared build that this evaluation drove and that did not reach a terminal state."""
     placeholders = ", ".join("?" for _ in NON_TERMINAL_BUILD_STATUS)
     # Shared builds with a `build_job` of this evaluation's. The rest of the export is
     # their dependency boundary: evidence about this evaluation's work, not work
@@ -248,27 +252,37 @@ def why_stuck(conn: sqlite3.Connection) -> str:
 
     out = []
     for a in shared_builds:
-        blocked = []
-        if not a["walked"]:
-            blocked.append("walked")
-        if not a["wanted"]:
-            blocked.append("wanted")
+        build_from_source_closed_reasons = []
+        if not a["inputs_recorded"]:
+            build_from_source_closed_reasons.append("inputs_recorded")
         if not a["probed"]:
-            blocked.append("probed: the upstream probe has not answered, so nothing below is wanted")
+            build_from_source_closed_reasons.append(
+                "probed: the upstream probe has not answered, so nothing below is wanted"
+            )
+        elif a["probed_at"] is None:
+            build_from_source_closed_reasons.append(
+                "probed_at: a later evaluation withdrew the probe answer"
+            )
         if a["blocking_deps"]:
-            blocked.append(f"blocking_deps = {a['blocking_deps']}")
+            build_from_source_closed_reasons.append(f"blocking_deps = {a['blocking_deps']}")
+        if not a["drv_in_cache"]:
+            build_from_source_closed_reasons.append(".drv file not in the cache")
+        if a["uncached_input_source_count"]:
+            build_from_source_closed_reasons.append(
+                f"{a['uncached_input_source_count']} input sources not in the cache"
+            )
+
+        can_use_cached_output = a["cache_available"] and a["has_output"]
+        blocked = [] if a["wanted"] else ["wanted"]
+        if not can_use_cached_output:
+            blocked += build_from_source_closed_reasons
 
         label = a["name"] or a["derivation"]
         status = BUILD_STATUS.get(a["status"], a["status"])
         if blocked:
             out.append(f"{label}: {status}, waiting on {', '.join(blocked)}")
-        elif a["cache_available"]:
-            out.append(f"{label}: {status}, every gate open")
         else:
-            out.append(
-                f"{label}: {status}, every gate the report carries is open; "
-                f"the one it cannot see is whether this build's own .drv is complete"
-            )
+            out.append(f"{label}: {status}, every gate open")
 
         # A dependency that is not fetchable is exactly what holds `blocking_deps`
         # above zero, terminal-success or not, so it is listed alongside the
@@ -276,8 +290,10 @@ def why_stuck(conn: sqlite3.Connection) -> str:
         # drops an edge whose far end the file does not carry, which turns "this
         # export is too narrow to answer you" into a count with nothing under it.
         for dep in conn.execute(
-            "SELECT dd.dependency AS id, d.id AS derivation_row, d.name, d.walked, "
-            "       d.unwalked_inputs, b.derivation AS build_row, b.status, b.fetchable "
+            "SELECT dd.dependency AS id, d.id AS derivation_row, d.name, d.inputs_recorded, "
+            "       d.unrecorded_input_closure_count, b.derivation AS build_row, b.status, "
+            "       b.fetchable, EXISTS (SELECT 1 FROM derivation_output o "
+            "                            WHERE o.derivation = dd.dependency) AS has_output "
             "FROM derivation_dependency dd "
             "LEFT JOIN derivation d ON d.id = dd.dependency "
             "LEFT JOIN derivation_build b ON b.derivation = dd.dependency "
@@ -288,11 +304,22 @@ def why_stuck(conn: sqlite3.Connection) -> str:
             label = dep["name"] or dep["id"]
             if dep["derivation_row"] is None and dep["build_row"] is None:
                 out.append(f"    dep {label} not in this report")
-            elif dep["derivation_row"] is not None and not dep["walked"]:
-                out.append(f"    dep {label} is a stub: never walked")
-            elif dep["unwalked_inputs"]:
+            elif dep["derivation_row"] is not None and not dep["inputs_recorded"]:
+                twin_with_recorded_inputs_id = _find_twin_with_recorded_inputs(conn, dep["id"])
                 out.append(
-                    f"    dep {label} walked over {dep['unwalked_inputs']} unwalked inputs"
+                    f"    dep {label} has no recorded inputs"
+                    + ("" if dep["has_output"] else " (output unknown)")
+                    + (
+                        f"; twin {twin_with_recorded_inputs_id} has the same output hashes "
+                        f"and recorded inputs"
+                        if twin_with_recorded_inputs_id
+                        else ""
+                    )
+                )
+            elif dep["unrecorded_input_closure_count"]:
+                out.append(
+                    f"    dep {label} has {dep['unrecorded_input_closure_count']} build inputs "
+                    f"without recorded inputs in its closure"
                 )
             elif dep["build_row"] is None:
                 out.append(f"    dep {label} no build row")
@@ -304,6 +331,19 @@ def why_stuck(conn: sqlite3.Connection) -> str:
                 )
 
     return _lines(out)
+
+
+def _find_twin_with_recorded_inputs(conn: sqlite3.Connection, derivation: str) -> str | None:
+    row = conn.execute(
+        "SELECT twin.id FROM derivation_output own "
+        "JOIN derivation_output other ON other.hash = own.hash "
+        "  AND other.derivation <> own.derivation "
+        "JOIN derivation twin ON twin.id = other.derivation "
+        "WHERE own.derivation = ? AND twin.inputs_recorded "
+        "ORDER BY twin.id LIMIT 1",
+        (derivation,),
+    ).fetchone()
+    return row["id"] if row else None
 
 
 def failed(conn: sqlite3.Connection, log_for: str | None = None) -> str:

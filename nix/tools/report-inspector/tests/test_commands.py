@@ -28,8 +28,11 @@ def build_report(path, *, schema_version: int = SUPPORTED_SCHEMA, with_instance:
         CREATE TABLE evaluation (id TEXT, status INTEGER, created_at TEXT,
             fetch_started_at TEXT, eval_flake_started_at TEXT, eval_drv_started_at TEXT,
             building_started_at TEXT, finished_at TEXT);
-        CREATE TABLE derivation (id TEXT, name TEXT, walked INTEGER,
-            unwalked_inputs INTEGER);
+        CREATE TABLE derivation (id TEXT, name TEXT, inputs_recorded INTEGER,
+            unrecorded_input_closure_count INTEGER);
+        CREATE TABLE derivation_output (derivation TEXT, hash TEXT);
+        CREATE TABLE derivation_input_source (derivation TEXT, hash TEXT);
+        CREATE TABLE cached_path (hash TEXT);
         CREATE TABLE derivation_build (id TEXT, derivation TEXT, status INTEGER,
             cache_available INTEGER, probed INTEGER, fetchable INTEGER, blocking_deps INTEGER,
             wanted INTEGER, missing_runtime_deps INTEGER);
@@ -63,11 +66,10 @@ def build_report(path, *, schema_version: int = SUPPORTED_SCHEMA, with_instance:
     conn.execute("INSERT INTO derivation VALUES ('d5', 'zlib-1.3.2', 1, 0)")
     conn.execute("INSERT INTO derivation VALUES ('d6', 'boundary-dep', 1, 0)")
     conn.execute("INSERT INTO derivation VALUES ('d7', 'libidn2-2.3.8', 1, 0)")
-    # b1 is blocked on both gates the report carries, b3 only on the count, so the
-    # two are proven separately and neither is named while it is open. b4 and b5 both
-    # have every visible gate open; only b5 is cache_available, so only b5's `.drv`
-    # gate is knowable from the report. b7 is a passthrough nothing wants: the one gate
-    # that used to be missing from the export entirely.
+    # `inputs_recorded` and `blocking_deps` leave b1 blocked. A count alone can block b3.
+    # Separate checks cover each gate, so open gates stay unnamed in the report. The
+    # build-from-source path is open at b4. The cache path is open at b5. b7 is a
+    # passthrough that nobody needs.
     conn.execute("INSERT INTO derivation_build VALUES ('b1', 'd1', 1, 0, 1, 0, 1, 1, 0)")
     conn.execute("INSERT INTO derivation_build VALUES ('b2', 'd2', 4, 0, 1, 0, 0, 1, 0)")
     conn.execute("INSERT INTO derivation_build VALUES ('b3', 'd3', 1, 0, 1, 0, 2, 1, 0)")
@@ -81,15 +83,41 @@ def build_report(path, *, schema_version: int = SUPPORTED_SCHEMA, with_instance:
     # for it: nothing below it is wanted yet, and the columns above cannot say so.
     conn.execute("INSERT INTO derivation VALUES ('d10', 'gzip-1.14', 1, 0)")
     conn.execute("INSERT INTO derivation_build VALUES ('b10', 'd10', 0, 0, 0, 0, 0, 1, 0)")
-    # A stub d1 names but no walk ever read: `walked` is false and its subtree is
-    # not recorded. d9 is the other half, a walked parent still counting inputs it
-    # only named, which is what an abandoned walk leaves above the stubs.
+    # d1 named d8. No recorded inputs and no outputs appear for d8. Recorded inputs exist
+    # for d9. The closure can still count two build inputs without them. No recorded
+    # inputs exist for d13. The same output hash and recorded inputs belong to its twin d14.
     conn.execute("INSERT INTO derivation VALUES ('d8', 'openssl-3.6.3', 0, 0)")
     conn.execute("INSERT INTO derivation VALUES ('d9', 'curl-8.21.0', 1, 2)")
+    conn.execute("INSERT INTO derivation VALUES ('d13', 'libffi-3.5.2', 0, 0)")
+    conn.execute("INSERT INTO derivation VALUES ('d14', 'libffi-3.5.2', 1, 0)")
     conn.execute("INSERT INTO derivation_build VALUES ('b8', 'd8', 0, 0, 1, 0, 1, 1, 0)")
     conn.execute("INSERT INTO derivation_build VALUES ('b9', 'd9', 0, 0, 1, 0, 1, 1, 0)")
+    conn.execute("INSERT INTO derivation_build VALUES ('b13', 'd13', 0, 0, 1, 0, 0, 1, 0)")
+    # d11 has `cache_available`, but no output row. Only the build path from source
+    # applies. Its `.drv` file and input sources are absent from the cache. A later
+    # evaluation withdrew the probe answer for d12.
+    conn.execute("INSERT INTO derivation VALUES ('d11', 'bash-5.3', 1, 0)")
+    conn.execute("INSERT INTO derivation VALUES ('d12', 'xz-5.8.1', 1, 0)")
+    conn.execute("INSERT INTO derivation_build VALUES ('b11', 'd11', 0, 1, 1, 0, 0, 1, 0)")
+    conn.execute("INSERT INTO derivation_build VALUES ('b12', 'd12', 0, 0, 1, 0, 0, 1, 0)")
+    conn.execute("INSERT INTO derivation_input_source VALUES ('d11', 'src-bash-patch')")
+    conn.executemany(
+        "INSERT INTO derivation_output VALUES (?, ?)",
+        [("d5", "out-zlib"), ("d13", "out-libffi"), ("d14", "out-libffi")],
+    )
+    conn.executescript(
+        """
+        ALTER TABLE derivation ADD COLUMN hash TEXT;
+        UPDATE derivation SET hash = 'drv-' || id;
+        INSERT INTO cached_path SELECT hash FROM derivation WHERE id <> 'd11';
+        ALTER TABLE derivation_build ADD COLUMN probed_at TEXT;
+        UPDATE derivation_build SET probed_at = '2026-08-31T23:48:00'
+            WHERE probed AND id <> 'b12';
+        """
+    )
     for build, drv in (("b1", "d1"), ("b2", "d2"), ("b3", "d3"), ("b4", "d4"),
-                        ("b5", "d5"), ("b7", "d7"), ("b10", "d10")):
+                        ("b5", "d5"), ("b7", "d7"), ("b10", "d10"), ("b11", "d11"),
+                        ("b12", "d12")):
         conn.execute(
             "INSERT INTO build_job VALUES (?, ?, ?, ?)", (f"j-{build}", EVAL_ID, drv, build)
         )
@@ -99,6 +127,7 @@ def build_report(path, *, schema_version: int = SUPPORTED_SCHEMA, with_instance:
     conn.execute("INSERT INTO derivation_dependency VALUES ('dd4', 'd1', 'd6', 0)")
     conn.execute("INSERT INTO derivation_dependency VALUES ('dd6', 'd1', 'd8', 0)")
     conn.execute("INSERT INTO derivation_dependency VALUES ('dd7', 'd1', 'd9', 0)")
+    conn.execute("INSERT INTO derivation_dependency VALUES ('dd8', 'd1', 'd13', 0)")
     # An edge whose far end the file does not carry. A closed export has none;
     # an older report is full of them and must not read as a clean graph.
     conn.execute("INSERT INTO derivation_dependency VALUES ('dd5', 'd3', 'd-elsewhere', 0)")
@@ -154,8 +183,9 @@ def test_refuses_a_report_newer_than_the_schema_it_reads(tmp_path):
         open_report(path)
 
 
-# A dropped column is as fatal as an added one: schema 6 has no
-# `derivation.walked`, so opening it would only defer the crash to a command.
+# Deleted columns are as fatal as added columns. Schema 24 doesn't have
+# `derivation.inputs_recorded`, so opening the report can only postpone the crash to the
+# command.
 def test_refuses_a_report_older_than_the_schema_it_reads(tmp_path):
     path = tmp_path / "past.db"
     build_report(path, schema_version=SUPPORTED_SCHEMA - 1)
@@ -253,30 +283,40 @@ def test_why_stuck_names_the_gate_and_the_blocking_dependency(report):
     stuck = next(line for line in lines if line.startswith("vendor-registry"))
     counted = next(line for line in lines if line.startswith("nixos-system-builder-1"))
 
-    assert "walked" in stuck
+    assert "inputs_recorded" in stuck
     assert "blocking_deps = 1" in stuck
     # `fetchable` says whether this build can serve the builds that WANT it, so it is
-    # never a gate on the build itself, and `walked` is open on b3.
+    # never a gate on the build itself and `inputs_recorded` is open on b3.
     assert "fetchable" not in stuck
     assert "blocking_deps = 2" in counted
-    assert "walked" not in counted
+    assert "inputs_recorded" not in counted
 
     assert "    dep cargo-package-clap_complete-4.6.9 status FailedPermanent not fetchable" in lines
 
 
-def test_why_stuck_only_claims_the_gates_the_report_can_see(report):
+def test_why_stuck_opens_a_build_on_either_path(report):
     lines = commands.why_stuck(report).splitlines()
-    not_cached = next(
-        line for line in lines if line.startswith("openssl-3.7.2")
-    )
-    cache_available = next(line for line in lines if line.startswith("zlib-1.3.2"))
+    from_source = next(line for line in lines if line.startswith("openssl-3.7.2"))
+    from_cache = next(line for line in lines if line.startswith("zlib-1.3.2"))
 
-    # The `build_job` gate is open for every exported build by construction, so the
-    # only gate the report cannot weigh is a non-cache_available build's own `.drv`.
-    assert "every gate open" not in not_cached
-    assert "own .drv is complete" in not_cached
-    assert "build_job" not in not_cached
-    assert cache_available.endswith("every gate open")
+    assert from_source.endswith("every gate open")
+    assert from_cache.endswith("every gate open")
+
+
+def test_why_stuck_names_a_missing_drv_file_and_input_source_without_an_output_row(report):
+    lines = commands.why_stuck(report).splitlines()
+    no_output = next(line for line in lines if line.startswith("bash-5.3"))
+
+    assert ".drv file not in the cache" in no_output
+    assert "1 input sources not in the cache" in no_output
+    assert "every gate open" not in no_output
+
+
+def test_why_stuck_names_a_withdrawn_probe_answer(report):
+    lines = commands.why_stuck(report).splitlines()
+    withdrawn = next(line for line in lines if line.startswith("xz-5.8.1"))
+
+    assert "probed_at: a later evaluation withdrew the probe answer" in withdrawn
 
 
 def test_why_stuck_names_the_wanted_gate(report):
@@ -310,18 +350,25 @@ def test_why_stuck_reports_only_the_builds_this_evaluation_drove(report):
     assert "    dep boundary-dep status Created not fetchable" in lines
 
 
-def test_why_stuck_names_a_stub_dependency(report):
-    """A dependency a walk named but never read is the shape the prune bit used to
-    hide: the build counts it as blocking and nothing in the file said why."""
+def test_why_stuck_names_a_dependency_without_recorded_inputs(report):
     lines = commands.why_stuck(report).splitlines()
 
-    assert "    dep openssl-3.6.3 is a stub: never walked" in lines
+    assert "    dep openssl-3.6.3 has no recorded inputs (output unknown)" in lines
+
+
+def test_why_stuck_points_at_a_twin_with_recorded_inputs(report):
+    lines = commands.why_stuck(report).splitlines()
+
+    assert (
+        "    dep libffi-3.5.2 has no recorded inputs; "
+        "twin d14 has the same output hashes and recorded inputs"
+    ) in lines
 
 
 def test_why_stuck_names_an_incomplete_subtree(report):
     lines = commands.why_stuck(report).splitlines()
 
-    assert "    dep curl-8.21.0 walked over 2 unwalked inputs" in lines
+    assert "    dep curl-8.21.0 has 2 build inputs without recorded inputs in its closure" in lines
 
 
 def test_why_stuck_says_when_a_dependency_is_not_in_the_report(report):

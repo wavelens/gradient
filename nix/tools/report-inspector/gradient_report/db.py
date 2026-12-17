@@ -8,7 +8,7 @@ import sqlite3
 from pathlib import Path
 
 # Must track SCHEMA_VERSION in backend/gradient-report/src/schema.rs.
-SUPPORTED_SCHEMA = 24
+SUPPORTED_SCHEMA = 25
 
 
 class UnsupportedSchema(Exception):
