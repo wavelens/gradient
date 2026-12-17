@@ -36,6 +36,7 @@ use crate::vsock::{VSOCK_SOCKET, send_vsock_connect_line_and_wait_for_ok};
 const SYSFS_USB_DEVICES: &str = "/sys/bus/usb/devices";
 const SYSFS_NET: &str = "/sys/class/net";
 pub const GUEST_USER_ID: u32 = 1000;
+const GUEST_NOBODY_ID: u32 = 65534;
 pub const TAP_PREFIX: &str = "gr-tap-";
 const MAX_INTERFACE_NAME: usize = 15;
 const USBIPD: &str = "127.0.0.1:3240";
@@ -219,11 +220,11 @@ impl Host {
             Path::new(CONFIGURED_HOST_DIRECTORY_WALK_START_PATH),
             REQUIRED_ANCESTOR_OWNER_USER_ID,
         )?;
+        let owner = rustix::fs::fstat(&shared)
+            .with_context(|| format!("Read the owner of the directory for mount {tag:?}"))?;
+        reject_root_owned_writable_share(tag, owner.st_uid, owner.st_gid, read_only)?;
         let socket = guest_supervisor_directory_path(&self.guest_id).join(format!("{tag}.sock"));
-        let ids = owner_translation(
-            self.worker_guest_directory.guest_directory_owner_user_id(),
-            self.worker_guest_directory.worker_group_id(),
-        );
+        let ids = virtiofsd_translate_uid_gid_args(owner.st_uid, owner.st_gid);
         let child = spawn_virtiofsd(
             &self.config.virtiofsd_bin,
             &socket,
@@ -1433,14 +1434,44 @@ fn usb_device_is_bound_to_usbip_host_driver(sysfs_usb_devices: &Path, bus_id: &s
         .is_ok_and(|driver| driver.file_name().is_some_and(|name| name == "usbip-host"))
 }
 
-fn owner_translation(worker_uid: u32, worker_gid: u32) -> [String; 4] {
+fn reject_root_owned_writable_share(
+    tag: &str,
+    owner_user_id: u32,
+    owner_group_id: u32,
+    read_only: bool,
+) -> Result<(), GuestSupervisorHostConfigurationError> {
+    match (owner_user_id == 0 || owner_group_id == 0) && !read_only {
+        true => Err(GuestSupervisorHostConfigurationError(format!(
+            "Reject the mount. Root is the owner or group for the directory of mount {tag:?}. Guest writes run as root on the host. Assign the directory to another user and group, or set readOnly on the mount."
+        ))),
+        false => Ok(()),
+    }
+}
+
+fn virtiofsd_translate_uid_gid_args(owner_uid: u32, owner_gid: u32) -> Vec<String> {
     let all = u32::MAX;
     [
-        format!("--translate-uid=squash-guest:0:{worker_uid}:{all}"),
-        format!("--translate-uid=host:{worker_uid}:{GUEST_USER_ID}:1"),
-        format!("--translate-gid=squash-guest:0:{worker_gid}:{all}"),
-        format!("--translate-gid=host:{worker_gid}:{GUEST_USER_ID}:1"),
+        format!("--translate-uid=squash-guest:0:{owner_uid}:{all}"),
+        format!("--translate-uid=host:{owner_uid}:{GUEST_USER_ID}:1"),
+        format!("--translate-gid=squash-guest:0:{owner_gid}:{all}"),
+        format!("--translate-gid=host:{owner_gid}:{GUEST_USER_ID}:1"),
     ]
+    .into_iter()
+    .chain(host_id_range_to_nobody_args("uid", owner_uid))
+    .chain(host_id_range_to_nobody_args("gid", owner_gid))
+    .collect()
+}
+
+fn host_id_range_to_nobody_args(kind: &'static str, owner: u32) -> impl Iterator<Item = String> {
+    [(0, owner), (owner.saturating_add(1), u32::MAX)]
+        .into_iter()
+        .filter(|(start, end)| start < end)
+        .map(move |(start, end)| {
+            format!(
+                "--translate-{kind}=squash-host:{start}:{GUEST_NOBODY_ID}:{}",
+                end - start
+            )
+        })
 }
 
 fn spawn_virtiofsd(
@@ -1848,7 +1879,7 @@ mod tests {
         )
         .unwrap();
         let socket = temp.path().join("scratch.sock");
-        let ids = owner_translation(
+        let ids = virtiofsd_translate_uid_gid_args(
             rustix::process::getuid().as_raw(),
             rustix::process::getgid().as_raw(),
         );
@@ -1868,6 +1899,37 @@ mod tests {
             exited = child.wait() => panic!("virtiofsd exited before the socket appeared: {exited:?}"),
         }
         assert!(child.try_wait().unwrap().is_none());
+    }
+
+    #[test]
+    fn virtiofsd_uid_gid_mapping_test() {
+        let all = u32::MAX;
+        assert_eq!(
+            virtiofsd_translate_uid_gid_args(1000, 100),
+            [
+                format!("--translate-uid=squash-guest:0:1000:{all}"),
+                "--translate-uid=host:1000:1000:1".to_owned(),
+                format!("--translate-gid=squash-guest:0:100:{all}"),
+                "--translate-gid=host:100:1000:1".to_owned(),
+                "--translate-uid=squash-host:0:65534:1000".to_owned(),
+                format!("--translate-uid=squash-host:1001:65534:{}", all - 1001),
+                "--translate-gid=squash-host:0:65534:100".to_owned(),
+                format!("--translate-gid=squash-host:101:65534:{}", all - 101),
+            ]
+        );
+        assert!(
+            !virtiofsd_translate_uid_gid_args(0, 0)
+                .iter()
+                .any(|arg| arg.contains("squash-host:0:"))
+        );
+    }
+
+    #[test]
+    fn rejects_root_owned_writable_mount() {
+        assert!(reject_root_owned_writable_share("repos", 0, 100, false).is_err());
+        assert!(reject_root_owned_writable_share("repos", 1000, 0, false).is_err());
+        assert!(reject_root_owned_writable_share("repos", 0, 0, true).is_ok());
+        assert!(reject_root_owned_writable_share("repos", 1000, 100, false).is_ok());
     }
 
     #[test]
