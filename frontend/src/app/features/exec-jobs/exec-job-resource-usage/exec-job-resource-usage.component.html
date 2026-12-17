@@ -16,50 +16,52 @@
   flat
   (retry)="retryLoadResourceUsageMetrics()"
 >
-  <div class="peak-summary-tiles-row">
-    @for (tile of resourceUsageSummaryTiles(); track tile.resourcePeakTitle) {
-      <div class="resource-peak-summary-tile">
-        <span class="tile-title">{{ tile.resourcePeakTitle }}</span>
-        <span class="tile-big-value">{{ tile.peakAgainstSizeText }}</span>
-        <span class="tile-part-secondary-line">{{ tile.peakPercentOfUsableCapacityText }}</span>
-        @if (tile.averageUsageText; as average) {
-          <span class="tile-part-secondary-line">{{ average }}</span>
-        }
-      </div>
-    }
+  <div class="resource-usage-stack">
+    <div class="peak-summary-tiles-row">
+      @for (tile of resourceUsageSummaryTiles(); track tile.resourcePeakTitle) {
+        <div class="resource-peak-summary-tile">
+          <span class="tile-title">{{ tile.resourcePeakTitle }}</span>
+          <span class="tile-big-value">{{ tile.peakAgainstSizeText }}</span>
+          <span class="tile-part-secondary-line">{{ tile.peakPercentOfUsableCapacityText }}</span>
+          @if (tile.averageUsageText; as average) {
+            <span class="tile-part-secondary-line">{{ average }}</span>
+          }
+        </div>
+      }
+    </div>
+
+    <gr-metric-chart
+      title="CPU in use"
+      type="line"
+      [height]="200"
+      [series]="cpuInUseChartSeries()"
+      [categories]="elapsedTimeAxisLabels()"
+      [colors]="averagePeakUsableSizeSeriesColors"
+      [inset]="sharedChartMargins"
+      [valueFormatter]="formatCpuCountToOneDecimal"
+    />
+
+    <gr-metric-chart
+      title="RAM in use"
+      explanationText="Memory that the guest uses (page cache excluded). The kernel can free that cache at any time."
+      type="line"
+      [height]="200"
+      [series]="ramUsedBytesAveragePeakAndUsableMemoryChartSeries()"
+      [categories]="elapsedTimeAxisLabels()"
+      [colors]="averagePeakUsableSizeSeriesColors"
+      [inset]="sharedChartMargins"
+      [valueFormatter]="formatBytes"
+    />
+
+    <gr-metric-chart
+      title="Disk usage for /work"
+      type="line"
+      [height]="200"
+      [series]="workDiskUsedBytesChartSeries()"
+      [categories]="elapsedTimeAxisLabels()"
+      [colors]="diskChartPeakAndUsableSizeColors"
+      [inset]="sharedChartMargins"
+      [valueFormatter]="formatBytes"
+    />
   </div>
-
-  <gr-metric-chart
-    title="CPU in use"
-    type="line"
-    [height]="200"
-    [series]="cpuInUseChartSeries()"
-    [categories]="elapsedTimeAxisLabels()"
-    [colors]="averagePeakUsableSizeSeriesColors"
-    [inset]="sharedChartMargins"
-    [valueFormatter]="formatCpuCountToOneDecimal"
-  />
-
-  <gr-metric-chart
-    title="RAM in use"
-    explanationText="Memory that the guest uses (page cache excluded). The kernel can free that cache at any time."
-    type="line"
-    [height]="200"
-    [series]="ramUsedBytesAveragePeakAndUsableMemoryChartSeries()"
-    [categories]="elapsedTimeAxisLabels()"
-    [colors]="averagePeakUsableSizeSeriesColors"
-    [inset]="sharedChartMargins"
-    [valueFormatter]="formatBytes"
-  />
-
-  <gr-metric-chart
-    title="Disk usage for /work"
-    type="line"
-    [height]="200"
-    [series]="workDiskUsedBytesChartSeries()"
-    [categories]="elapsedTimeAxisLabels()"
-    [colors]="diskChartPeakAndUsableSizeColors"
-    [inset]="sharedChartMargins"
-    [valueFormatter]="formatBytes"
-  />
 </gr-load-state>
