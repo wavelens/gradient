@@ -756,6 +756,12 @@ async fn abort_waits_for_attempt_end() {
         (ExecJobStatus::Aborted, None, None),
         "after 2: the job is aborted and never restarts"
     );
+    let closed = attempt_row(&case, attempt).await;
+    assert_eq!(
+        (closed.end_reason, closed.message),
+        (Some(AttemptEndReason::Aborted), None),
+        "after 2: the attempt"
+    );
     case.finish().await;
 }
 

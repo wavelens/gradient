@@ -182,12 +182,12 @@ pub(crate) async fn attempt_ended(
     let message = message
         .as_deref()
         .map(strip_url_credentials_and_truncate_failure_message);
-    let Some((job, closed)) =
-        attempts::close(&ctx.worker_db, attempt, reason, message.clone()).await?
+    let Some((job, closed)) = attempts::close(&ctx.worker_db, attempt, reason, message).await?
     else {
         info!(%attempt, ?reason, "report for a closed exec attempt; ignored");
         return Ok(());
     };
+    let (reason, message) = (closed.end_reason.unwrap_or(reason), closed.message.clone());
 
     let losses = match reason {
         AttemptEndReason::Lost => {
@@ -201,10 +201,6 @@ pub(crate) async fn attempt_ended(
             losses: 0,
             shared_loss_failure_text: None,
         },
-    };
-    let (reason, message) = match job.abort_requested_at {
-        Some(_) => (AttemptEndReason::Aborted, None),
-        None => (reason, message),
     };
     match after_attempt(reason, job.retries_left, losses.losses) {
         AfterAttempt::Requeue { consume_retry } => requeue(ctx, &job, &closed, consume_retry).await,
