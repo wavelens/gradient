@@ -15,87 +15,119 @@
     </div>
     <gr-load-state class="error-state" [error]="loadError()" errorTitle="Failed to load dependency graph" (retry)="loadGraph()" />
   } @else {
-
-    <!-- Header -->
     <div class="graph-header">
-      <div class="header-left">
-        <div class="header-info">
-          <gr-breadcrumb [trail]="breadcrumb()" />
-          <div class="header-title">
-            <h1 class="header-name">{{ rootName() }}</h1>
-            <gr-badge [severity]="statusSeverity(rootStatus())">{{ statusLabel(rootStatus()) }}</gr-badge>
-          </div>
-          <div class="header-meta">
-            <span>{{ plural(nodeCount(), 'build') }}</span>
-            <span class="sep">·</span>
-            <span>{{ plural(edgeCount(), 'link') }}</span>
-            @if (truncated()) {
-              <span class="sep">·</span>
-              <span>Large graph - only the {{ nodeCount() }} closest builds shown</span>
-            }
-            @if (direction() === 'same_evaluation_dependents' && nodeCount() <= 1) {
-              <span class="sep">·</span>
-              <span>No other build of this evaluation needs this build</span>
-            }
-            @if (!showLabels()) {
-              <span class="sep">·</span>
-              <span class="zoom-hint-inline">Zoom in for names</span>
-            }
-          </div>
-        </div>
-      </div>
-
-      <div class="header-controls">
-        <gr-tab-switch ariaLabel="Graph direction" [options]="directionOptions" [ngModel]="direction()" (ngModelChange)="selectDirection($event)" />
-        <button class="ctrl-btn" (click)="zoomIn()" title="Zoom in" aria-label="Zoom in">
-          <gr-icon name="add" size="sm" />
-        </button>
-        <button class="ctrl-btn" (click)="zoomOut()" title="Zoom out" aria-label="Zoom out">
-          <gr-icon name="remove" size="sm" />
-        </button>
-        <button class="ctrl-btn" (click)="fitToScreen()" title="Fit to screen" aria-label="Fit to screen">
-          <gr-icon name="fit_screen" size="sm" />
-        </button>
+      <gr-breadcrumb [trail]="breadcrumb()" />
+      <div class="header-title">
+        <h1 class="header-name">{{ focused()?.name }}</h1>
+        <gr-badge [severity]="statusSeverity(focused()?.status)">{{ statusLabel(focused()?.status) }}</gr-badge>
       </div>
     </div>
 
-    <!-- Graph canvas -->
-    <svg #svgEl class="graph-svg" role="group" aria-label="Dependency graph"
-      (wheel)="onWheel($event)"
-      (mousedown)="onSvgMousedown($event)"
-      (mousemove)="onMousemove($event)"
-      (mouseup)="onMouseup()"
-      (mouseleave)="onMouseup()"
-    >
-      <defs>
-        <marker id="arrowhead" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-          <polygon points="0 0, 8 3, 0 6" style="fill: var(--gr-border)" />
-        </marker>
-      </defs>
-      <g #graphEl [attr.transform]="transform()"></g>
-    </svg>
+    <form class="graph-filters" role="search" (submit)="$event.preventDefault()">
+      <input grInput type="search" name="search" aria-label="Search builds by name" placeholder="Search all dependencies and dependents"
+        [ngModel]="buildSearchText()" (ngModelChange)="buildSearchText.set($event)" />
+      <gr-checkbox inputId="graph-hide-built" name="hide-built" label="Hide built"
+        [ngModel]="unfinishedOnly()" (ngModelChange)="unfinishedOnly.set($event)" />
+    </form>
 
-    <!-- Legend -->
-    <div #legendEl class="legend">
-      @for (entry of legend; track entry.color) {
-        <div class="legend-item">
-          <span class="dot" [style.background]="entry.color"></span>{{ entry.label }}
-        </div>
+    <div class="graph-columns" [class.is-loading]="loading()" [attr.aria-busy]="loading()">
+      @for (column of sideColumns(); track column.side + buildId()) {
+        <section class="side-column" [class]="'side-column--' + column.side" [attr.aria-labelledby]="column.side + '-heading'">
+          <div class="column-head">
+            <h2 class="column-heading" [id]="column.side + '-heading'">
+              {{ column.heading }}
+              <span class="column-count">{{ column.direct }}</span>
+            </h2>
+            <span class="column-total">{{ column.total }}{{ column.truncated ? '+' : '' }} in total</span>
+          </div>
+          @if (column.truncated) {
+            <p class="column-hint">Large graph: totals and search cover only the closest builds.</p>
+          }
+          @if (column.rows.length) {
+            <ul class="build-rows">
+              @for (row of column.rows; track row.kind === 'build' ? row.node.id : row.label) {
+                @if (row.kind === 'build') {
+                  <li><ng-container [ngTemplateOutlet]="buildRow" [ngTemplateOutletContext]="{ $implicit: row.node }" /></li>
+                } @else {
+                  @let key = groupKey(column.side, row);
+                  @let open = expandedGroupKeys().has(key);
+                  <li>
+                    <button type="button" class="build-row group-row" [attr.aria-expanded]="open" (click)="toggleGroup(key)">
+                      <gr-icon [name]="open ? 'expand_more' : 'chevron_right'" size="sm" />
+                      <span class="group-label">{{ row.label }}</span>
+                      <span class="build-status">{{ plural(row.nodes.length, 'build') }}</span>
+                    </button>
+                    @if (open) {
+                      <ul class="build-rows nested-rows">
+                        @for (node of row.nodes; track node.id) {
+                          <li><ng-container [ngTemplateOutlet]="buildRow" [ngTemplateOutletContext]="{ $implicit: node }" /></li>
+                        }
+                      </ul>
+                    }
+                  </li>
+                }
+              }
+            </ul>
+          } @else {
+            <p class="column-empty">{{ column.emptyText }}</p>
+          }
+        </section>
       }
-    </div>
 
-    <!-- Node tooltip -->
-    @if (hoveredNode()) {
-      <div class="node-tooltip"
-        [style.left.px]="tooltipX()"
-        [style.top.px]="tooltipY()">
-        <div class="tt-name">{{ hoveredNode()!.name }}</div>
-        <div class="tt-status" [style.color]="nodeColor(hoveredNode()!.status)">
-          {{ statusLabel(hoveredNode()!.status) }}
+      <section class="focus-column" aria-labelledby="focus-heading">
+        <div class="column-head">
+          <h2 class="column-heading" id="focus-heading">This build</h2>
         </div>
-        <div class="tt-path">{{ hoveredNode()!.path }}</div>
-      </div>
-    }
-
+        @if (focused(); as node) {
+          <div class="focus-card">
+            <div class="focus-status">
+              <gr-status-icon [phase]="phase(node.status)" />
+              <span>{{ statusLabel(node.status) }}</span>
+              @if (duration(node)) {
+                <span class="focus-duration">{{ duration(node) }}</span>
+              }
+            </div>
+            <p class="focus-path">{{ node.path }}</p>
+            <div class="focus-actions">
+              @if (focusedLogLink(); as logLink) {
+                <a grButton label="Open log" icon="article" size="small" [routerLink]="logLink"></a>
+              }
+              <a grButton label="Closure" icon="hub" severity="secondary" size="small" [routerLink]="focusedClosureLink()"></a>
+            </div>
+            @for (column of sideColumns(); track column.side) {
+              @if (column.summary.length) {
+                <div class="focus-summary">
+                  <h3>{{ column.heading }}</h3>
+                  <ul>
+                    @for (entry of column.summary; track entry.phase) {
+                      <li><gr-status-icon size="sm" [phase]="entry.phase" />{{ entry.text }}</li>
+                    }
+                  </ul>
+                </div>
+              }
+            }
+          </div>
+        }
+      </section>
+    </div>
   }
 </div>
+
+<ng-template #buildRow let-node>
+  @if (focusLink(node); as link) {
+    <a class="build-row" [routerLink]="link" [attr.aria-label]="node.name + ', ' + statusLabel(node.status)">
+      <ng-container [ngTemplateOutlet]="buildRowContent" [ngTemplateOutletContext]="{ $implicit: node }" />
+    </a>
+  } @else {
+    <div class="build-row">
+      <ng-container [ngTemplateOutlet]="buildRowContent" [ngTemplateOutletContext]="{ $implicit: node }" />
+    </div>
+  }
+</ng-template>
+
+<ng-template #buildRowContent let-node>
+  <gr-status-icon size="sm" [phase]="phase(node.status)" />
+  <span class="build-name" [title]="node.path">{{ node.name }}@if (duplicatePackageNames().has(node.name)) {<span class="build-hash"> {{ shortHash(node) }}</span>}</span>
+  <span class="build-status">{{ statusLabel(node.status) }}</span>
+  <span class="build-duration">{{ duration(node) }}</span>
+</ng-template>
