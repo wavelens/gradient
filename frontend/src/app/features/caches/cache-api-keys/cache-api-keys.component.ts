@@ -26,6 +26,7 @@ import { BinaryCacheSettingsNavigationComponent } from '../cache-settings-naviga
         <gr-load-state [error]="missingPermission()" />
       } @else {
         <gr-settings-section
+          [card]="false"
           title="API Keys"
           data-testid="cache-api-keys"
           description="API keys of this cache belong to no user. They reach only this cache, for example to push build outputs from another CI system or to read the cache from deployment hosts."
