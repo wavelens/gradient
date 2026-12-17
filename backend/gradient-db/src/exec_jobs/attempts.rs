@@ -117,6 +117,17 @@ static REQUEST_ABORT_IF_RUNNING_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+static CLOSE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE exec_job_attempt a SET ended_at = (now() AT TIME ZONE 'UTC'), \
+         end_reason = CASE WHEN j.abort_requested_at IS NULL THEN $2 ELSE {aborted} END, \
+         message = CASE WHEN j.abort_requested_at IS NULL THEN $3 END \
+         FROM exec_job j \
+         WHERE a.id = $1 AND a.ended_at IS NULL AND j.id = a.exec_job RETURNING a.*",
+        aborted = i16::from(AttemptEndReason::Aborted),
+    )
+});
+
 static COMPLETE_SQL: LazyLock<String> = LazyLock::new(|| finish_sql(ExecJobStatus::Completed));
 static FAIL_SQL: LazyLock<String> = LazyLock::new(|| finish_sql(ExecJobStatus::Failed));
 static ABORT_SQL: LazyLock<String> = LazyLock::new(|| finish_sql(ExecJobStatus::Aborted));
@@ -149,13 +160,11 @@ crate::sql_lazy! {
         params = [NewUuid, Int(3)];
     REQUEST_EXEC_JOB_ABORT_IF_RUNNING = || REQUEST_ABORT_IF_RUNNING_SQL.as_str(),
         params = [NewUuid];
+    CLOSE_EXEC_JOB_ATTEMPT = || CLOSE_SQL.as_str(),
+        params = [NewUuid, Int(3), Text("lost")];
 }
 
 crate::sql! {
-    CLOSE_EXEC_JOB_ATTEMPT = "UPDATE exec_job_attempt \
-         SET ended_at = (now() AT TIME ZONE 'UTC'), end_reason = $2, message = $3 \
-         WHERE id = $1 AND ended_at IS NULL RETURNING *",
-        params = [NewUuid, Int(3), Text("lost")];
     REVOKE_EXEC_JOB_TOKENS_OF_ATTEMPT = "UPDATE exec_job_token SET revoked = true \
          WHERE attempt = $1 AND NOT revoked",
         params = [NewUuid];
