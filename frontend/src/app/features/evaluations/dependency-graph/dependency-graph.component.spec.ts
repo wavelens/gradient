@@ -6,37 +6,41 @@
 
 import { TestBed } from '@angular/core/testing';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
-import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
-import { Observable, Subject, of, throwError } from 'rxjs';
+import { ActivatedRoute, ParamMap, convertToParamMap, provideRouter } from '@angular/router';
+import { BehaviorSubject, Observable, Subject, of, throwError } from 'rxjs';
 import { EvaluationsService } from '@core/services/evaluations.service';
 import { LiveEvent, LiveService } from '@core/services/live.service';
 import { DependencyGraphComponent } from './dependency-graph.component';
-import { BuildGraph } from '@core/models';
+import { BuildGraph, GraphDirection } from '@core/models';
 
 const node = (id: string, status: string | null) => ({
-  id, build: id, name: id, path: `/nix/store/hash-${id}.drv`, status,
+  id, build: status == null ? null : id, name: id, path: `/nix/store/hash-${id}.drv`, status,
   build_time_ms: null, build_started_at: null,
 });
 
-describe('DependencyGraphComponent live updates', () => {
+type Shown = Omit<BuildGraph, 'truncated'> & Partial<BuildGraph>;
+
+describe('DependencyGraphComponent', () => {
   afterEach(() => vi.useRealTimers());
 
-  function setup(shown: Omit<BuildGraph, 'truncated'> & Partial<BuildGraph>, query: Record<string, string> = {}, firstLoad?: Observable<BuildGraph>) {
-    const graph: BuildGraph = { truncated: false, ...shown };
+  function setup(dependencies: Shown, dependents: Shown = { root: dependencies.root, nodes: [dependencies.nodes[0]], edges: [] }, firstLoad?: Observable<BuildGraph>) {
     vi.useFakeTimers();
     const frames = new Subject<LiveEvent>();
-    const getBuildGraph = vi.fn(() => of(graph));
+    const params = new BehaviorSubject<ParamMap>(convertToParamMap({ project: 'proj', buildId: 'b1' }));
+    const graphs: Record<GraphDirection, BuildGraph> = {
+      build_dependencies: { truncated: false, ...dependencies },
+      same_evaluation_dependents: { truncated: false, ...dependents },
+    };
+    const getBuildGraph = vi.fn((_: string, direction: GraphDirection) => of(graphs[direction]));
     if (firstLoad) getBuildGraph.mockReturnValueOnce(firstLoad);
     TestBed.configureTestingModule({
       imports: [DependencyGraphComponent],
       providers: [
         provideRouter([]),
-      { provide: BreadcrumbsService, useValue: { buildPage: () => [] } },
+        { provide: BreadcrumbsService, useValue: { buildPage: () => [] } },
         { provide: ActivatedRoute, useValue: {
-          snapshot: {
-            paramMap: convertToParamMap({ project: 'proj', buildId: 'b1' }),
-            queryParamMap: convertToParamMap(query),
-          },
+          paramMap: params,
+          snapshot: { queryParamMap: convertToParamMap({ eval: 'e1' }) },
         } },
         { provide: EvaluationsService, useValue: { getBuildGraph, getBuild: () => of({ id: 'b1', evaluation: 'e9' }) } },
         { provide: LiveService, useValue: { connect: () => frames } },
@@ -44,153 +48,124 @@ describe('DependencyGraphComponent live updates', () => {
     });
     const fixture = TestBed.createComponent(DependencyGraphComponent);
     fixture.detectChanges();
-    vi.advanceTimersByTime(0);
+    const el = fixture.nativeElement as HTMLElement;
+    const column = (side: string) => el.querySelector<HTMLElement>(`.side-column--${side}`)!;
     const send = (event: string) => {
       frames.next({ event, at: '', content: {} });
       vi.advanceTimersByTime(300);
+      fixture.detectChanges();
     };
-    return { fixture, getBuildGraph, send };
+    return { fixture, el, column, params, getBuildGraph, send };
   }
 
-  it('reloads the graph on a status change but not on transfer progress', () => {
-    const { fixture, getBuildGraph, send } = setup({ root: 'root', nodes: [node('root', 'Building')], edges: [] });
+  it('lists what the build needs on the left and what needs it on the right', () => {
+    const { el, column, fixture } = setup(
+      { root: 'b1', nodes: [node('b1', 'Building'), node('lib', 'Completed'), node('libc', 'Completed')], edges: [{ source: 'lib', target: 'b1' }, { source: 'libc', target: 'lib' }] },
+      { root: 'b1', nodes: [node('b1', 'Building'), node('app', 'Queued')], edges: [{ source: 'b1', target: 'app' }] },
+    );
 
-    expect(getBuildGraph).toHaveBeenCalledTimes(1);
+    expect(column('needs').querySelector('.column-count')?.textContent?.trim()).toBe('1');
+    expect(column('needs').textContent).toContain('2 in total');
+    expect(column('needs').textContent).toContain('lib');
+    expect(column('needs').textContent).not.toContain('libc');
+    expect(column('needed-by').textContent).toContain('app');
+    expect(el.querySelector('.header-name')?.textContent).toContain('b1');
+    expect(el.querySelector('svg.graph-svg')).toBeNull();
+    fixture.destroy();
+  });
+
+  it('puts failed builds first and folds cached builds into one row that opens on click', () => {
+    const { column, fixture } = setup({
+      root: 'b1',
+      nodes: [node('b1', 'DependencyFailed'), node('a-cached', 'Substituted'), node('b-cached', 'Substituted'), node('z-broken', 'FailedPermanent')],
+      edges: ['a-cached', 'b-cached', 'z-broken'].map((source) => ({ source, target: 'b1' })),
+    });
+    const rows = () => [...column('needs').querySelectorAll<HTMLElement>('.build-row')];
+
+    expect(rows().map((row) => row.querySelector('.build-name, .group-label')?.textContent)).toEqual(['z-broken', 'From cache']);
+    expect(rows()[0].getAttribute('aria-label')).toBe('z-broken, Failed');
+    const group = rows()[1] as HTMLButtonElement;
+    expect(group.getAttribute('aria-expanded')).toBe('false');
+    group.click();
+    fixture.detectChanges();
+    expect(rows().map((row) => row.querySelector('.build-name, .group-label')?.textContent)).toEqual(['z-broken', 'From cache', 'a-cached', 'b-cached']);
+    fixture.destroy();
+  });
+
+  it('searches the whole closure and hides built builds on request', () => {
+    const { el, column, fixture } = setup({
+      root: 'b1',
+      nodes: [node('b1', 'Queued'), node('lib', 'Completed'), node('openssl', 'Building')],
+      edges: [{ source: 'lib', target: 'b1' }, { source: 'openssl', target: 'lib' }],
+    });
+    const cmp = fixture.componentInstance;
+
+    cmp.buildSearchText.set('ssl');
+    fixture.detectChanges();
+    expect(column('needs').textContent).toContain('openssl');
+    expect(column('needs').textContent).not.toContain('lib ');
+
+    cmp.buildSearchText.set('');
+    cmp.unfinishedOnly.set(true);
+    fixture.detectChanges();
+    expect(column('needs').textContent).toContain('Every build in this column completed.');
+    expect(el.textContent).toContain('1 building');
+    fixture.destroy();
+  });
+
+  it('links each build row to its own graph and the focused build to its log', () => {
+    const { column, el, fixture } = setup({ root: 'b1', nodes: [node('b1', 'Completed'), node('lib', 'Completed')], edges: [{ source: 'lib', target: 'b1' }] });
+
+    expect(column('needs').querySelector('a.build-row')?.getAttribute('href')).toBe('/project/proj/graph/lib?eval=e1');
+    expect([...el.querySelectorAll('a')].find((a) => a.textContent?.includes('Open log'))?.getAttribute('href')).toBe('/project/proj/log/e9?build=b1');
+    fixture.destroy();
+  });
+
+  it('loads the new build when the route moves to another build', () => {
+    const { params, getBuildGraph, fixture } = setup({ root: 'b1', nodes: [node('b1', 'Completed')], edges: [] });
+
+    params.next(convertToParamMap({ project: 'proj', buildId: 'lib' }));
+    expect(getBuildGraph).toHaveBeenLastCalledWith('lib', 'same_evaluation_dependents');
+    expect(getBuildGraph).toHaveBeenCalledWith('lib', 'build_dependencies');
+    fixture.destroy();
+  });
+
+  it('reloads both directions on a status change but not on transfer progress', () => {
+    const { getBuildGraph, send, fixture } = setup({ root: 'b1', nodes: [node('b1', 'Building')], edges: [] });
+
+    expect(getBuildGraph).toHaveBeenCalledTimes(2);
     send('build.progress');
-    expect(getBuildGraph).toHaveBeenCalledTimes(1);
+    expect(getBuildGraph).toHaveBeenCalledTimes(2);
+    send('build.status_changed');
+    expect(getBuildGraph).toHaveBeenCalledTimes(4);
+    fixture.destroy();
+  });
+
+  it('does not follow live updates once nothing is left to build', () => {
+    const { getBuildGraph, send, el, fixture } = setup({
+      root: 'b1',
+      nodes: [node('b1', 'Completed'), node('input', null)],
+      edges: [{ source: 'input', target: 'b1' }],
+    });
+
     send('build.status_changed');
     expect(getBuildGraph).toHaveBeenCalledTimes(2);
-    fixture.destroy();
-  });
-
-  it('stops following once only derivations without a build are left unfinished', () => {
-    const { fixture, getBuildGraph, send } = setup({
-      root: 'root',
-      nodes: [node('root', 'Completed'), node('input', null)],
-      edges: [{ source: 'input', target: 'root' }],
-    });
-
-    send('build.status_changed');
-    expect(getBuildGraph).toHaveBeenCalledTimes(1);
-    expect(fixture.nativeElement.textContent).toContain('No build');
-    fixture.destroy();
-  });
-
-  it('counts in the singular and names statuses with readable labels', () => {
-    const { fixture } = setup({
-      root: 'root',
-      nodes: [node('root', 'FailedPermanent'), node('lib', 'DependencyFailed')],
-      edges: [{ source: 'lib', target: 'root' }],
-    });
-    fixture.detectChanges();
-    const header = (fixture.nativeElement as HTMLElement).querySelector('.header-meta')?.textContent ?? '';
-    const text = (fixture.nativeElement as HTMLElement).textContent ?? '';
-
-    expect(header).toContain('2 builds');
-    expect(header).toContain('1 link');
-    expect(header).not.toContain('links');
-    expect(text).toContain('Blocked');
-    expect(text).not.toContain('FailedPermanent');
+    expect(el.textContent).toContain('No build');
     fixture.destroy();
   });
 
   it('keeps the breadcrumb on a failed load and loads again on Try Again', () => {
-    const { fixture, getBuildGraph } = setup(
-      { root: 'root', nodes: [node('root', 'Completed')], edges: [] }, {},
+    const { el, getBuildGraph, fixture } = setup(
+      { root: 'b1', nodes: [node('b1', 'Completed')], edges: [] }, undefined,
       throwError(() => ({ status: 500, message: 'database unavailable' })),
     );
-    const root = fixture.nativeElement as HTMLElement;
-    expect(root.querySelector('gr-breadcrumb')).not.toBeNull();
-    expect(root.textContent).toContain('database unavailable');
+    expect(el.querySelector('gr-breadcrumb')).not.toBeNull();
+    expect(el.textContent).toContain('database unavailable');
 
-    [...root.querySelectorAll('button')].find((b) => b.textContent?.includes('Try Again'))!.click();
+    [...el.querySelectorAll('button')].find((b) => b.textContent?.includes('Try Again'))!.click();
     fixture.detectChanges();
-    expect(getBuildGraph).toHaveBeenCalledTimes(2);
-    expect(root.querySelector('.header-meta')?.textContent).toContain('1 build');
-    fixture.destroy();
-  });
-
-  it('A click on a node can open the build log. A drag of the graph does not open the build log.', () => {
-    const { fixture } = setup({ root: 'root', nodes: [node('root', 'Completed')], edges: [] }, { eval: 'e1' });
-    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
-    const cmp = fixture.componentInstance;
-    const card = (fixture.nativeElement as HTMLElement).querySelector('svg g g') as SVGGElement;
-    const at = (x: number) => ({ button: 0, clientX: x, clientY: 0 }) as MouseEvent;
-
-    cmp.onSvgMousedown(at(0));
-    cmp.onMousemove(at(40));
-    cmp.onMouseup();
-    card.dispatchEvent(new MouseEvent('click'));
-    expect(navigate).not.toHaveBeenCalled();
-
-    cmp.onSvgMousedown(at(0));
-    cmp.onMouseup();
-    card.dispatchEvent(new MouseEvent('click'));
-    expect(navigate).toHaveBeenCalledTimes(1);
-    fixture.destroy();
-  });
-
-  it('opens a wide graph at a readable zoom centred on the root instead of shrinking every card', () => {
-    const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 800, 600));
-    const leaves = Array.from({ length: 12 }, (_, i) => node(`lib${i}`, 'Completed'));
-    const wide = setup({
-      root: 'root',
-      nodes: [node('root', 'Completed'), ...leaves],
-      edges: leaves.map((leaf) => ({ source: leaf.id, target: 'root' })),
-    });
-    expect(wide.fixture.componentInstance.scale()).toBe(0.6);
-    wide.fixture.destroy();
-
-    TestBed.resetTestingModule();
-    const single = setup({ root: 'root', nodes: [node('root', 'Completed')], edges: [] });
-    expect(single.fixture.componentInstance.scale()).toBeGreaterThan(0.6);
-    single.fixture.destroy();
-    rect.mockRestore();
-  });
-
-  it('loads the builds that need the root from the direction tabs and draws them above the root', () => {
-    const { fixture, getBuildGraph } = setup({
-      root: 'root',
-      nodes: [node('root', 'Completed'), node('app', 'Queued')],
-      edges: [{ source: 'root', target: 'app' }],
-    });
-    const el = fixture.nativeElement as HTMLElement;
-    const neededBy = [...el.querySelectorAll<HTMLElement>('[role=tab]')].find((tab) => tab.textContent?.includes('Needed by'));
-    neededBy!.click();
-    fixture.detectChanges();
-    vi.advanceTimersByTime(0);
-
-    expect(getBuildGraph).toHaveBeenLastCalledWith('b1', 'same_evaluation_dependents');
-    const y = (id: string) => Number(el.querySelector(`svg g[data-id="${id}"]`)!.getAttribute('transform')!.match(/,(-?[\d.]+)\)/)![1]);
-    expect(y('app')).toBeLessThan(y('root'));
-    fixture.destroy();
-  });
-
-  it('keeps the direction tabs and their focus on screen while the other direction loads', () => {
-    const { fixture, getBuildGraph } = setup({ root: 'root', nodes: [node('root', 'Completed')], edges: [] });
-    getBuildGraph.mockReturnValueOnce(new Subject<BuildGraph>());
-    const el = fixture.nativeElement as HTMLElement;
-    const neededBy = [...el.querySelectorAll<HTMLElement>('[role=tab]')].find((tab) => tab.textContent?.includes('Needed by'))!;
-    neededBy.focus();
-    neededBy.click();
-    fixture.detectChanges();
-
-    expect(neededBy.isConnected).toBe(true);
-    expect(document.activeElement).toBe(neededBy);
-    expect(el.querySelector('gr-loading-spinner')).toBeNull();
-    fixture.destroy();
-  });
-
-  it('opens the log from a focused node with Enter, also when the link carries no evaluation', () => {
-    const { fixture } = setup({ root: 'root', nodes: [node('root', 'FailedPermanent')], edges: [] });
-    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
-    const card = (fixture.nativeElement as HTMLElement).querySelector('svg g g') as SVGGElement;
-
-    expect(card.getAttribute('tabindex')).toBe('0');
-    expect(card.getAttribute('aria-label')).toBe('root, Failed');
-    expect([...card.querySelectorAll('text')].map((text) => text.textContent)).toEqual(['root', 'Failed', '']);
-    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
-    expect(String(navigate.mock.calls[0][0])).toBe('/project/proj/log/e9?build=root');
+    expect(getBuildGraph).toHaveBeenCalledTimes(4);
+    expect(el.querySelector('.side-column--needs')?.textContent).toContain('This build needs no other build.');
     fixture.destroy();
   });
 });
