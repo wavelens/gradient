@@ -59,6 +59,7 @@ mod m20270226_000000_add_exec_job_abort_after_phase;
 mod m20270227_000000_add_full_cache_to_build_failure_index;
 mod m20270228_000000_add_api_key_permissions_ssh_keys_and_evaluation_start_key;
 mod m20270228_000001_add_evaluation_aborted_by_api_key;
+mod m20270301_000000_add_run_exec_job_permission_to_trigger_evaluation_roles_and_api_keys;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -189,6 +190,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20270227_000000_add_full_cache_to_build_failure_index::Migration),
             Box::new(m20270228_000000_add_api_key_permissions_ssh_keys_and_evaluation_start_key::Migration),
             Box::new(m20270228_000001_add_evaluation_aborted_by_api_key::Migration),
+            Box::new(
+                m20270301_000000_add_run_exec_job_permission_to_trigger_evaluation_roles_and_api_keys::Migration,
+            ),
         ]
     }
 }

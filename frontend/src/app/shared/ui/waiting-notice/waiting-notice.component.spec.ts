@@ -14,8 +14,8 @@ import { NotifyService } from '@core/services/notify.service';
 import { type WaitingAccess, waitingAccessFrom } from '@shared/evaluation';
 import { WaitingNoticeComponent } from './waiting-notice.component';
 
-const OUTSIDER: WaitingAccess = waitingAccessFrom([], false, false);
-const ADMIN: WaitingAccess = waitingAccessFrom(['viewProject', 'manageWorkers', 'manageSubscriptions'], true, false);
+const OUTSIDER: WaitingAccess = waitingAccessFrom([], false);
+const ADMIN: WaitingAccess = waitingAccessFrom(['viewProject', 'manageWorkers', 'manageSubscriptions', 'runExecJob'], false, { canStartExecJob: true });
 
 const MISSING_CACHE_AND_WORKERS: ProjectReadinessResponse = {
   ready: false,
@@ -83,10 +83,16 @@ describe('WaitingNoticeComponent', () => {
   });
 
   it('starts a manual exec job from its button', () => {
-    const { fixture, root } = render({ kind: 'manual_start' }, waitingAccessFrom([], true, false));
+    const { fixture, root } = render({ kind: 'manual_start' }, waitingAccessFrom(['runExecJob'], false, { canStartExecJob: true }));
     const started = vi.fn();
     fixture.componentInstance.start.subscribe(started);
     root.querySelector<HTMLButtonElement>('button[grButton]')?.click();
     expect(started).toHaveBeenCalledOnce();
+  });
+
+  it('shows a hint instead of a Run button on a page that cannot start the exec job', () => {
+    const { root } = render({ kind: 'manual_start' }, waitingAccessFrom(['runExecJob'], false));
+    expect(root.querySelector('button[grButton]')).toBeNull();
+    expect(root.textContent).toContain('permission to start runs');
   });
 });

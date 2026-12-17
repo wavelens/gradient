@@ -107,6 +107,7 @@ Apps with `dependsOn = null` get a job without a start after the build.
 
 - Jobs with no start stay in `created` and show the wait reason "waits for a manual start".
 - Click **Run** on the job page to start the job. Clicks during the program build wait for the build, then start the job.
+- Clicks on **Run** need the `runExecJob` project permission.
 - Waiting jobs hold no evaluation in `Building`. An evaluation can complete without waiting jobs.
 - Git hosts get no status check for a job without a start.
 - One click can start every node of a multi-node job.

@@ -86,6 +86,7 @@ Click **Keep VM running** on the job page to hold the guest up after the program
 | **Abort** | End as `aborted` |
 | Guest shutdown | End by the recorded exit code |
 
+- Clicks on **Keep VM running**, **Let VM stop** and **Run again** need the `runExecJob` project permission.
 - New shells, SSH logins and the console remain usable on a held guest.
 - Held guests pause `maxSilent` for the whole time of the hold. Release a guest to restart the maxSilent clock. The job `timeout` is active.
 - All nodes of a multi-node job follow the switch.

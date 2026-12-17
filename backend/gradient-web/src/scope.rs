@@ -201,6 +201,7 @@ pub mod can {
             ManageTriggers,
             ManageWebhooks,
             OpenJobTerminal,
+            RunExecJob,
             ManageNotices,
             ManageProjectApiAndLoginKeys,
             CreateProject,

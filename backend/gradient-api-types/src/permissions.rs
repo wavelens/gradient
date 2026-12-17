@@ -46,6 +46,7 @@ pub enum Permission {
     ManageTriggers,
     ManageWebhooks,
     OpenJobTerminal,
+    RunExecJob,
     ManageNotices,
     ManageProjectApiAndLoginKeys,
 
@@ -74,6 +75,7 @@ impl Permission {
         Permission::ManageTriggers,
         Permission::ManageWebhooks,
         Permission::OpenJobTerminal,
+        Permission::RunExecJob,
         Permission::ManageNotices,
         Permission::ManageProjectApiAndLoginKeys,
         Permission::CreateProject,
@@ -112,6 +114,7 @@ impl Permission {
             Permission::OpenJobTerminal => 18,
             Permission::ManageNotices => 19,
             Permission::ManageProjectApiAndLoginKeys => 20,
+            Permission::RunExecJob => 21,
         };
         1_i64 << pos
     }
@@ -134,6 +137,7 @@ impl Permission {
             Permission::ManageTriggers => "manageTriggers",
             Permission::ManageWebhooks => "manageWebhooks",
             Permission::OpenJobTerminal => "openJobTerminal",
+            Permission::RunExecJob => "runExecJob",
             Permission::ManageNotices => "manageNotices",
             Permission::ManageProjectApiAndLoginKeys => "manageProjectApiAndLoginKeys",
             Permission::CreateProject => "createProject",
@@ -173,6 +177,7 @@ impl Permission {
             Permission::OpenJobTerminal => {
                 "Open a shell, console, or port forward in a running job."
             }
+            Permission::RunExecJob => "Start an exec job manually and keep its VM running.",
             Permission::ManageNotices => "Post notices at the top of the project page.",
             Permission::ManageProjectApiAndLoginKeys => {
                 "Manage a project's API keys and SSH keys for login."
@@ -203,6 +208,7 @@ impl Permission {
             Permission::ManageTriggers => "triggers",
             Permission::ManageWebhooks => "webhooks",
             Permission::OpenJobTerminal => "open job terminal",
+            Permission::RunExecJob => "run exec job",
             Permission::ManageNotices => "manage notices",
             Permission::ManageProjectApiAndLoginKeys => "project api and login keys",
             Permission::CreateProject => "create project",

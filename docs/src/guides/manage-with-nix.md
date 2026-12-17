@@ -55,6 +55,9 @@ The NixOS build runs `state.validate` on the state. This check is on by default.
 !!! note
     Upgrade from a release without `openJobTerminal`. The server applies the declared `permissions` for roles and API keys as described on every start. Declared roles and keys with `triggerEvaluation` lose job terminals and SSH logins to jobs. Add `openJobTerminal` to their `permissions` to keep that access.
 
+!!! note
+    Upgrade from a release without `runExecJob`. Declared roles and keys with `triggerEvaluation` lose the manual start of exec jobs, **Run again** and **Keep VM running**. Add `runExecJob` to their `permissions` to keep that access.
+
 ## Verify Deployment
 
 - `journalctl -u gradient-server` shows `State configuration validated successfully` after the new state loads.

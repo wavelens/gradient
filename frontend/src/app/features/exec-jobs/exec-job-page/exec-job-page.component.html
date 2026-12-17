@@ -154,7 +154,7 @@
             <a grButton label="Show job" icon="work" severity="secondary" size="small" [routerLink]="jobLink"></a>
           }
           @if (keepVmRunningToggleIsApplicable()) {
-            <button *appWritable="triggerAccess()" grButton icon="push_pin" size="small"
+            <button *appWritable="runExecJobAccess()" grButton icon="push_pin" size="small"
                     [label]="keepVmRunning() ? 'VM left running' : 'Keep VM running'"
                     [severity]="keepVmRunning() ? 'primary' : 'secondary'" [attr.aria-pressed]="keepVmRunning()"
                     [loading]="switchingKeep()" [disabled]="switchingKeep()" (click)="toggleKeepVmRunning()"></button>
@@ -163,7 +163,7 @@
             <button *appWritable="triggerAccess()" grButton [label]="getAbortLabel(job)" icon="close" severity="danger" size="small"
                     (click)="abort()"></button>
           } @else {
-            <button *appWritable="triggerAccess()" grButton label="Run again" icon="refresh" size="small"
+            <button *appWritable="runExecJobAccess()" grButton label="Run again" icon="refresh" size="small"
                     [loading]="starting()" [disabled]="starting()" (click)="run()"></button>
           }
         </div>
@@ -180,7 +180,7 @@
         @if (keptExitCode() !== null) {
           <gr-message-banner compact class="kept-vm">
             Program exited with code {{ keptExitCode() }}. The VM keeps running.
-            <button *appWritable="triggerAccess()" grButton label="Let VM stop" size="small" severity="secondary"
+            <button *appWritable="runExecJobAccess()" grButton label="Let VM stop" size="small" severity="secondary"
                     [loading]="switchingKeep()" [disabled]="switchingKeep()" (click)="letVmStop()"></button>
           </gr-message-banner>
         }

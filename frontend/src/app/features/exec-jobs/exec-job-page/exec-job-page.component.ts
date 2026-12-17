@@ -39,7 +39,7 @@ import { ExecJobsService } from '@core/services/exec-jobs.service';
 import { NotifyService } from '@core/services/notify.service';
 import { ConfirmService } from '@shared/confirm';
 import { links } from '@shared/routing';
-import type { ExecJobAttemptView, ExecJobLog, ExecJobPullRequestView, ExecJobResponse } from '@core/models';
+import { accessTo, type ExecJobAttemptView, type ExecJobLog, type ExecJobPullRequestView, type ExecJobResponse } from '@core/models';
 import {
   abortExecJobConfirm, getAbortLabel, getExecJobStatusBadgeLabel, hasExecTerminal, isExecJobWaitingToStart, isOpenExecJob,
 } from '../exec-job-status';
@@ -116,6 +116,7 @@ export class ExecJobPageComponent implements OnInit {
 
   access = injectTaskAccess();
   triggerAccess = computed(() => this.accessService.triggerAccess(this.access()));
+  runExecJobAccess = computed(() => this.accessService.triggerAccess(accessTo(this.taskData()?.task, 'runExecJob')));
 
   projectName = '';
   taskName = '';
@@ -175,7 +176,7 @@ export class ExecJobPageComponent implements OnInit {
   });
   private taskData = injectTaskAccessData();
   waitingAccess = computed(() =>
-    waitingAccessFrom(this.taskData()?.task.permissions ?? [], this.triggerAccess().canEdit, this.auth.user()?.superuser === true),
+    waitingAccessFrom(this.taskData()?.task.permissions ?? [], this.auth.user()?.superuser === true, { canStartExecJob: true }),
   );
   jobBoardEntryRouterLink = computed(() => {
     const job = this.job();

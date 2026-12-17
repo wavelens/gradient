@@ -55,7 +55,7 @@ Each project has three roles. The table below shows what each role allows.
 | Role | Can |
 |---|---|
 | Admin | Everything: settings, members, roles, project deletion |
-| Write | Tasks, triggers, actions, evaluation, job terminals, connections to Git hosts, workers, webhooks, cache subscriptions |
+| Write | Tasks, triggers, actions, evaluation, exec jobs, job terminals, connections to Git hosts, workers, webhooks, cache subscriptions |
 | View | View the project |
 
 Roles map to individual permissions. Each permission covers one area of the project.
@@ -72,6 +72,7 @@ Roles map to individual permissions. Each permission covers one area of the proj
 | `manageTriggers`, `manageActions` | Triggers and actions on tasks |
 | `triggerEvaluation` | Starting and aborting evaluations |
 | `openJobTerminal` | Shell, console, port forwarding, SSH login inside a running [exec job](../exec/terminals.md) |
+| `runExecJob` | Starting an exec job by hand, running an exec job again, keeping the VM of an exec job running |
 | `manageNotices` | Notices at the top of the project page |
 | `manageProjectApiAndLoginKeys` | Creating, editing, revoking and deleting API keys and SSH keys for login to the project |
 

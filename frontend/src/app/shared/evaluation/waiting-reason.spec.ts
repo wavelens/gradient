@@ -7,9 +7,9 @@
 import type { WaitingReason } from '@core/models';
 import { type WaitingAccess, explainWaiting, waitingReasonText } from './waiting-reason';
 
-const ADMIN: WaitingAccess = { projectPermissions: ['viewProject', 'manageWorkers', 'manageSubscriptions'], manageWorkers: true, manageSubscriptions: true, trigger: true, superuser: false };
-const VIEWER: WaitingAccess = { projectPermissions: ['viewProject'], manageWorkers: false, manageSubscriptions: false, trigger: false, superuser: false };
-const SUPERUSER: WaitingAccess = { projectPermissions: [], manageWorkers: false, manageSubscriptions: false, trigger: true, superuser: true };
+const ADMIN: WaitingAccess = { projectPermissions: ['viewProject', 'manageWorkers', 'manageSubscriptions'], manageWorkers: true, manageSubscriptions: true, canRunExecJob: true, superuser: false };
+const VIEWER: WaitingAccess = { projectPermissions: ['viewProject'], manageWorkers: false, manageSubscriptions: false, canRunExecJob: false, superuser: false };
+const SUPERUSER: WaitingAccess = { projectPermissions: [], manageWorkers: false, manageSubscriptions: false, canRunExecJob: true, superuser: true };
 
 function linkOf(reason: WaitingReason | null, access: WaitingAccess): string | null {
   const action = explainWaiting(reason, 'acme', access).action;

@@ -112,7 +112,7 @@ export class PatternsComponent {
     { label: 'Components', link: ['/styleguide', 'components'] },
     { label: 'Patterns', link: ['/styleguide', 'patterns'] },
   ];
-  viewerProjectPermissions: Permission[] = ['viewProject', 'manageWorkers', 'manageSubscriptions', 'editTask'];
-  projectAdminWaitingAccess = waitingAccessFrom(this.viewerProjectPermissions, true, false);
-  outsideVisitorWaitingAccess = waitingAccessFrom([], false, false);
+  viewerProjectPermissions: Permission[] = ['viewProject', 'manageWorkers', 'manageSubscriptions', 'editTask', 'runExecJob'];
+  projectAdminWaitingAccess = waitingAccessFrom(this.viewerProjectPermissions, false);
+  outsideVisitorWaitingAccess = waitingAccessFrom([], false);
 }
