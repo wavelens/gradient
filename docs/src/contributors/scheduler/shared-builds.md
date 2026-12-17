@@ -49,7 +49,7 @@ flowchart LR
 | `GraphMsg` | Written |
 |---|---|
 | `Record` | One worker batch: derivations, stubs, edges, outputs, input sources, shared builds, `build_job` rows, features, messages, entry points, the can-start counters and the needs-build marks |
-| `UpstreamHits` | Probe results: narinfo on `derivation_output`, the runtime dependencies named in the narinfo, `cache_available`, the needs-build marks moved |
+| `UpstreamHits` | Probe results: narinfo on `derivation_output`, the narinfo references as `store_path_reference` rows, `cache_available`, the needs-build marks moved |
 | `UpstreamProbed` | `probed = true` on answered shared builds, and the needs-build marks set below them by a miss |
 | `CommitNar` | The `cached_path` row, its references, signed `cached_path_signature` rows, the backed outputs |
 | `Transition` | Evaluation and shared build state: stream completed, eval failed, build started/output/completed/failed, assigned, orphaned, can start, repair, abort, prioritize |
@@ -155,6 +155,7 @@ The counters stay correct even without serialisation by the graph writer. Multip
 - Two transactions of this kind can collide: a seed and a concurrent state change. The second one waits for the first to commit and then reads its rows.
 - Writers that add stored outputs take the producers' keys before the read of the previous state. A NAR commit must take them before its `cached_path` read. A substitution must take them before `FLIP_CACHE_AVAILABLE`.
 - Only a shared build without a complete closure before that write can pass its new state to the builds that want it. A second server instance with the same store path must wait for the first commit and can then find the path already stored.
+- New references take a share lock on the row for the path they point to after the seed keys. Concurrent changes wait for the commit. Later walks over paths that refer to that path then find the new reference. Two new references to one path never wait for each other.
 - Shared keys never block each other. A dependency referenced by every `.drv` (`source-stdenv.sh`) therefore causes no queueing.
 - A dependency with many parents can unblock those parents in stages. One transaction can unblock up to 250 parent edges (`MAX_PARENT_EDGES_PER_UNBLOCK`). The order is dependency, then parent ID. One step can complete a small dependency entirely. That step can continue a wide dependency from its position. The `last_unblocked_parent_id` value is the ID of the last unblocked parent. Use a nil UUID for a dependency with no unblocked parents yet. Use NULL for a dependency with all parents unblocked.
 - Dependencies still count toward `blocking_deps` for every parent with an ID above `last_unblocked_parent_id`. Only the parent ID can affect the rule. Record time cannot. A parent with an ID above the position can mark the dependency as blocked until a later step reaches that parent. A parent with a lower ID can mark the dependency as fetchable right away.

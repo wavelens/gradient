@@ -23,7 +23,7 @@ All shared walks live in `gradient-db/src/graph/walks.rs` in the backend. Each c
 | Walk | Generator | Fenced |
 |---|---|---|
 | Build closure, failure cascade | `dependency_closure_cte` | Yes |
-| Runtime closure (`kind IN (1, 2)`) | `runtime_closure_cte` | Yes |
+| Runtime closure (`store_path_reference`, per store path hash) | `runtime_closure_cte` | Yes |
 | GC reachability check from candidates | `build_gc_root_reachability_cte_bodies` | Yes |
 | Walk completeness | `graph/walk_completeness.rs` (hand-written) | Yes |
 | Runtime recount | `graph/runtime_can_start.rs`, `recount_sql` | No |
@@ -60,14 +60,15 @@ WITH RECURSIVE closure(derivation) AS (
 |---|---|---|
 | `idx-derivation_dependency-pair` | `(derivation, dependency)` | Downward walks. The pair serves as the key, with no surrogate column |
 | `idx-derivation_dependency-reverse-pair` | `(dependency, derivation)` | Upward walks |
-| `idx-derivation_dependency-runtime` | `(dependency) INCLUDE (derivation) WHERE kind IN (1, 2)` | The complete-closure counter update. It goes from a dependency to the shared builds that count it |
+| `idx-derivation_runtime_dependency-dependency` | `(dependency) INCLUDE (derivation)` | Follow runtime dependencies upward to find derivations that reference a derivation |
+| `idx-store_path_reference-referenced` | `(referenced) INCLUDE (referrer)` | The path row update. The update can go from a path to the paths referencing it |
 | `idx-build_job-created_at`, `idx-entry_point-created_at` | `created_at INCLUDE (derivation)` | The GC freshness seed |
 
 Every edge index covers its query, so walks read from indexes alone. For the GC freshness seed, the cutoff matches the start of the candidate scan. Almost no row can match the seed, and the engine must detect this without a scan.
 
 ## Counter Updates
 
-The functions `ripple_missing_runtime_deps` and `adjust_unrecorded_input_counts` carry changes to `missing_runtime_deps` (or `derivation.unrecorded_input_closure_count`) one level up the graph. A single SQL function call handles one level. Each level runs three steps.
+The SQL functions `recompute_missing_runtime_deps` and `adjust_unrecorded_input_counts` carry counter changes one level up the graph per step. The first one can move along `store_path_reference`, from a path to the paths referencing it. The second one can move `derivation.unrecorded_input_closure_count` along `derivation_dependency`. Each level has three steps.
 
 ```mermaid
 flowchart LR
@@ -99,7 +100,7 @@ The endpoint `GET /builds/{build}/graph` lives in `gradient-web/src/endpoints/bu
 | Nodes | Derivation id, the status of the shared build or null when none exists, and `build`: the `build_job` of the same evaluation, or null |
 | Cap | 500 nodes. The walk still reads the edges of every kept node |
 | Cost | One query per wave, plus three for the nodes |
-| Edges | No `kind` filter, so runtime dependencies appear as well. `DependencyEdge { source, target }`: `source` come first in build order, `target` second |
+| Edges | Build dependencies from `derivation_dependency` only. Runtime dependencies live in `store_path_reference` and stay out. `DependencyEdge { source, target }`: `source` come first in build order, `target` second |
 
 ## SQL/PGQ
 

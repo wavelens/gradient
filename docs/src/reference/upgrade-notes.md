@@ -25,6 +25,14 @@ The sections for each release cover only the work that admins do after an upgrad
 - Hand-written SQL queries and dashboards that read the old column names need the new names.
 - The new report inspector can't open diagnostic reports from older releases.
 
+### Runtime Dependencies per Store Path
+
+- The database migration moved runtime dependencies into the new table `store_path_reference`, with one row per reference between two store paths.
+- Rows of the new table `path_closure_completeness` keep the count of missing references per store path.
+- The migration dropped column `derivation_dependency.kind`. The rows left in `derivation_dependency` are build dependencies only.
+- Hand-written SQL queries and dashboards that read `kind` fail and need a rewrite against the new tables.
+- The whole migration is one transaction. A failed migration can leave the database unchanged.
+
 ### Exec Mount Owner
 
 - The job can write to the mount as the `path` owner of the mount. It can't write as the `gradient-worker` user. virtiofsd on the host can show that owner to the guest as the `gradient` user and show other owners as `nobody`.

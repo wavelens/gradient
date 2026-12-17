@@ -169,7 +169,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
 | `metrics.cacheFlushIntervalSecs` | positive int | `10` | `GRADIENT_METRICS_CACHE_FLUSH_INTERVAL_SECS` | Seconds between flushes of cache traffic counters to the database. |
-| `metrics.graphConsistencyIntervalSecs` | unsigned int | `300` | `GRADIENT_METRICS_GRAPH_CONSISTENCY_INTERVAL_SECS` | Seconds between build graph consistency checks. These checks also repair the NAR reference counter. Set it to `0` to disable both. |
+| `metrics.graphConsistencyIntervalSecs` | unsigned int | `300` | `GRADIENT_METRICS_GRAPH_CONSISTENCY_INTERVAL_SECS` | Seconds between build graph consistency checks. These checks also repair the NAR reference counter and the runtime dependency pairs of derivations. Set it to `0` to disable all three. Without the checks, a pair that two concurrent writes missed stays missing and can delay a build. |
 | `metrics.instanceIntervalSecs` | positive int | `30` | `GRADIENT_METRICS_INSTANCE_INTERVAL_SECS` | Seconds between updates of the instance-wide metric window. |
 | `metrics.labelTopn` | unsigned int | `20` | `GRADIENT_METRICS_LABEL_TOPN` | Maximum distinct label values per rollup dimension, by activity. |
 | `metrics.otlp.endpoint` | null or string | `null` | `GRADIENT_METRICS_OTLP_ENDPOINT` | OTLP collector endpoint to push metrics to. Set it to `null` to disable OTLP export. |
