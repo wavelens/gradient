@@ -515,4 +515,41 @@ pub(super) mod tests {
         );
         db.finish().await;
     }
+
+    #[tokio::test]
+    async fn closing_an_attempt_after_an_abort_request_records_it_as_aborted() {
+        let (db, first, _) = two_queued_jobs().await;
+        let conn = db.connection();
+        let attempt = ExecJobAttemptId::now_v7();
+        open(
+            &conn,
+            first,
+            attempt,
+            1,
+            DispatchedJobId::now_v7(),
+            "w1",
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+        db.execute("UPDATE exec_job SET abort_requested_at = now() AT TIME ZONE 'UTC'")
+            .await;
+
+        let (_, closed) = close(
+            &conn,
+            attempt,
+            AttemptEndReason::Failed,
+            Some("program exited with code 143".into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            (closed.end_reason, closed.message),
+            (Some(AttemptEndReason::Aborted), None)
+        );
+        db.finish().await;
+    }
 }
