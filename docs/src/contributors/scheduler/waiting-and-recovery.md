@@ -61,8 +61,9 @@ A `workers` verdict with an empty `unmet` set triggers the heal. `attempt_graph_
 1. `requeue_failed_closure`: thaw failed shared builds in the closure back to `Created`. Under `Unstick`, a deterministic build failure and its subtree stay untouched.
 2. `repair_cached_shared_builds_for_eval`: complete shared builds whose outputs all sit in the cache, then run `advance_fetchable` for the builds that need it.
 3. `repair_dependency_failed`: mark builds as failed when they depend on a build with a lasting failure.
-4. `adopt_pending_closure`: name orphaned pending shared builds for the evaluation, then update their needs-build marks.
-5. `promote_closure`: queue every build that now meets the queue conditions.
+4. `move_runtime_deps_to_recorded_twin`: move runtime dependencies from a twin without recorded inputs to its twin with recorded inputs.
+5. `adopt_pending_closure`: name orphaned pending shared builds for the evaluation, then update their needs-build marks.
+6. `promote_closure`: queue every build that now meets the queue conditions.
 
 | Driver | When |
 |---|---|
@@ -70,7 +71,7 @@ A `workers` verdict with an empty `unmet` set triggers the heal. `attempt_graph_
 | `graph-stuck-reheal` pass | Every `metrics.graphConsistencyIntervalSecs` (300 s) for each `graph_stuck` evaluation |
 | Counters | Queueing the set the moment its queue conditions hold |
 
-- **Lost `.drv`:** `recover_drv_stuck_evals` checks evaluations stuck in `graph_stuck` for over 120 s. The target is a walked shared build that needs a build and is not available in a cache. Such a build has every dependency done and no `.drv` NAR. `trigger_drv_recovery` starts a `DrvRecovery` evaluation of the same commit for it. A `DrvRecovery` evaluation stuck the same way fails.
+- **Lost `.drv`:** `recover_drv_stuck_evals` checks evaluations stuck in `graph_stuck` for over 120 s. The target is a shared build with recorded inputs that needs a build and is not available in a cache. Such a build has every dependency done and no `.drv` NAR. `trigger_drv_recovery` starts a `DrvRecovery` evaluation of the same commit for it. A `DrvRecovery` evaluation stuck the same way fails.
 
 ## Returned Jobs
 

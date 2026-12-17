@@ -22,7 +22,7 @@ flowchart LR
 
 | Table | Key | Role |
 |---|---|---|
-| `derivation` | UNIQUE `(hash, name)` | A node in the global graph. `walked` and `unwalked_inputs` track whether the subtree has been explored |
+| `derivation` | UNIQUE `(hash, name)` | A node in the global graph. `inputs_recorded` and `unrecorded_input_closure_count` track whether the subtree has been explored |
 | `derivation_build` | UNIQUE `derivation` | The shared build itself: `status`, `attempt`, `cache_available`, `probed`, `fetchable`, `wanted`, `blocking_deps`, `last_unblocked_parent_id`, `missing_runtime_deps` and limits |
 | `build_job` | `evaluation`, `derivation_build` | Ties a single evaluation to a shared build and stores the assignment `score` |
 | `build_attempt` | `derivation_build`, `dispatched_job` | A single execution, with `outcome`, `reason`, timings, and `build_context` |
@@ -73,7 +73,7 @@ All other messages of the graph writer first write queued build work. Three type
 
 `Gc`, `Demote`, `Requeue`, and the consistency check steps wait in the maintenance queue behind foreground messages. The writer can run one maintenance transaction per mailbox turn. Callers keep each `Gc` request small. Cache expiry and shard repair send at most 64 cached path hashes per request.
 
-`Graph::known_derivations` bypass the message path. The call read straight from the pool to find which `drv_hashes` hold a recorded subtree (`walked` and `unwalked_inputs = 0`). The next wave of a walk can then start before the writer record the previous batch. A recorded subtree only ever gain its record. A read that skip a queued write skip less, never wrongly.
+`Graph::known_derivations` bypass the message path. The call read straight from the pool to find which `drv_hashes` hold a recorded subtree (`inputs_recorded` and `unrecorded_input_closure_count = 0`). The next wave of a walk can then start before the writer record the previous batch. A recorded subtree only ever gain its record. A read that skip a queued write skip less, never wrongly.
 
 ## Multiple Server Instances
 

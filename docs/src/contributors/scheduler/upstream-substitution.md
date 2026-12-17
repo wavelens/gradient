@@ -35,7 +35,7 @@ Probe work happens over HTTP, in `gradient-scheduler/src/probe.rs`. The loop is 
 - **Descent:** a pass can walk the closure top-down. The loop can read the unanswered dependencies of each chunk before an answer can arrive. Those dependencies join the queue as later chunks. Up to `PROBE_IN_FLIGHT` chunks can wait for an answer at the same time.
 - **Hits:** a shared build with every output in an upstream cache can stop the descent below it. The queue can drop a dependency once every parent above it hit. Parents that missed while the hit was still in flight count as covered by that hit. Requested shared builds always stay in the queue.
 - **Carry-Over:** the next pass can start with the shared builds still queued when `PROBE_DESCENT` ended and with the shared builds of a failed chunk.
-- **Recovery check:** every walked shared build needing a build, with `probed = false` set. The check must cover a process stopped between a commit and the channel send.
+- **Recovery check:** every shared build with recorded inputs left to build, with `probed = false` set. The check must cover a process stopped between a commit and the channel send.
 - **Retry:** `probed` and `probed_at` hold the answer. A user retry of a build and evaluation retries that keep the entry points clear the flag on every requeued shared build with no output in any cache. The probe can then ask again. Evaluation retries that did not finish listing entry points evaluate again from the start. All other evaluation retries inherit the entry points. Evaluation retries that evaluate from the start clear only an upstream miss older than one hour.
 - **Stale Miss:** an upstream cache can gain a missed path later. Every other requeue can clear the flag on a miss older than one hour.
 

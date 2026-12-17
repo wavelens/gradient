@@ -44,8 +44,9 @@ All steps share the transaction of the graph writer. Failures stop the pass at t
 | 1 | `promotion::requeue_failed_closure` | Reset the shared build of `FailedPermanent`, `Aborted`, `DependencyFailed` and `FailedTimeout` to `Created`. `Eval` and `Retry` set `attempt = 0`. `Unstick` added one attempt to the build of `FailedPermanent` and `FailedTimeout`. |
 | 2 | `promotion::repair_cached_shared_builds_for_eval`, then `can_start::advance_fetchable` | Shared builds with every output in the cache turn `Completed`. The counters of the builds needing them advance |
 | 3 | `promotion::repair_dependency_failed` | Failing every non-terminal shared build reachable from a lasting failure |
-| 4 | `reachability::adopt_pending_closure` | Inserting `build_job` rows for open shared builds reachable by the evaluation and named by nobody. Updating and settling the needs-build marks. Bumping `graph_version`. Traversal can stop at a shared build that the evaluation already names, because that build can start its own traversal. |
-| 5 | `can_start::promote_closure` | Moving the closure to `Queued` |
+| 4 | `runtime_dependencies::move_runtime_deps_to_recorded_twin`, then `can_start::advance_fetchable` | `Unstick` only. Move runtime dependencies from a twin without recorded inputs to its twin with recorded inputs. Twins are derivations with identical output hashes. Delete the old edge only after the new edge is in place. Update the needs-build marks of both twins, recount the complete closure of the moved builds, and mark the builds that became fetchable. |
+| 5 | `reachability::adopt_pending_closure` | Inserting `build_job` rows for open shared builds reachable by the evaluation and named by nobody. Updating and settling the needs-build marks. Bumping `graph_version`. Traversal can stop at a shared build that the evaluation already names, because that build can start its own traversal. |
+| 6 | `can_start::promote_closure` | Moving the closure to `Queued` |
 
 - Cache presence is the ground truth for "built" in step 2.
 - All steps feed their `TransitionChange` values to `emit_transition_effects`.
@@ -91,7 +92,7 @@ Changes to `evaluation.graph_version` can invalidate the per-entry-point status 
 
 | # | Step | Report field |
 |---|---|---|
-| 1 | Recount `unwalked_inputs` | `walk_drift` |
+| 1 | Recount `unrecorded_input_closure_count` | `walk_drift` |
 | 2 | Recheck `missing_runtime_deps` for shared builds that enter the queue through `derivation_build_pending_missing_runtime_deps_recheck` and their runtime dependents. Re-aggregate the whole table on drift | `runtime_drift` |
 | 3 | Correct `fetchable` over the repair scope, moving each parent's `blocking_deps` along | `counter_drift` |
 | 4 | Recount `wanted`, table-wide | `need_drift` |
@@ -152,7 +153,7 @@ A build that reports `InputsUnavailable` must call `self_heal::repair_missing_in
 
 1. `demote_cached_output`: clear `external_url`, clear `cache_available`, retire the `cached_path` row, and delete the NAR.
 2. Producerless path (`.drv`, source): the path can stay while its NAR exists. Call `demote_parents_of` to demote the rebuildable outputs that reference it.
-3. Unreachable producer: demote the outputs that reference the path and un-walk them. When no such output exists, call `demote_output_only_cached_deps` to demote the output-only-cached direct deps of the failing build.
+3. Unreachable producer: demote the outputs that reference the path and clear their recorded inputs. When no such output exists, call `demote_output_only_cached_deps` to demote the output-only-cached direct deps of the failing build.
 4. Terminal-failed producer: re-queue it on the spot with `requeue_failed_shared_builds`.
 
 - The failed build itself retries in-eval as `FailedTransient` with the transient backoff. A raised `blocking_deps` counter keeps it out of the queue until the input returns.

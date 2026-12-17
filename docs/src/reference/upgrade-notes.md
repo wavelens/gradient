@@ -19,6 +19,12 @@ The sections for each release cover only the work that admins do after an upgrad
 - Database migrations give every role with `manageSshKey` the new project permission `manageProjectApiAndLoginKeys`. Project SSH login keys need `manageProjectApiAndLoginKeys`. Only SSH keys for repository clones by Gradient are in scope for `manageSshKey`.
 - `owned_by` can accept `project:<name>` and `cache:<name>` in `services.gradient.state.api_keys`. Gradient can export keys without a user in that format.
 
+### Derivation Column Renames
+
+- The database migration renamed column `derivation.walked` to `derivation.inputs_recorded` and column `derivation.unwalked_inputs` to `derivation.unrecorded_input_closure_count`.
+- Hand-written SQL queries and dashboards that read the old column names need the new names.
+- The new report inspector can't open diagnostic reports from older releases.
+
 ### Exec Mount Owner
 
 - The job can write to the mount as the `path` owner of the mount. It can't write as the `gradient-worker` user. virtiofsd on the host can show that owner to the guest as the `gradient` user and show other owners as `nobody`.
