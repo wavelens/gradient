@@ -140,7 +140,7 @@ impl Scheduler {
             evaluation_id,
             continuation: None,
             ..
-        })) = self.active_job(job_id).await
+        })) = self.active_or_held_job(job_id).await
         else {
             return;
         };
@@ -174,7 +174,7 @@ impl Scheduler {
             continuation: None,
             job,
             ..
-        })) = self.active_job(job_id).await
+        })) = self.active_or_held_job(job_id).await
         else {
             return;
         };
@@ -224,7 +224,7 @@ impl Scheduler {
             ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set,
         };
 
-        let Some(PendingJob::Eval(j)) = self.active_job(job_id).await else {
+        let Some(PendingJob::Eval(j)) = self.active_or_held_job(job_id).await else {
             return;
         };
         let evaluation_id = j.evaluation_id;
@@ -268,7 +268,7 @@ impl Scheduler {
     pub async fn persist_input_update_expansion(&self, job_id: &str, matched: Vec<String>) {
         use sea_orm::{ColumnTrait, QueryFilter};
 
-        let Some(PendingJob::Eval(j)) = self.active_job(job_id).await else {
+        let Some(PendingJob::Eval(j)) = self.active_or_held_job(job_id).await else {
             return;
         };
         let evaluation_id = j.evaluation_id;
@@ -327,7 +327,7 @@ impl Scheduler {
         warnings: Vec<String>,
         errors: Vec<String>,
     ) -> Result<()> {
-        let job = match self.active_job(job_id).await {
+        let job = match self.active_or_held_job(job_id).await {
             Some(PendingJob::Eval(j)) => j,
             Some(_) => anyhow::bail!("job {} is not an eval job", job_id),
             None => {
@@ -543,7 +543,7 @@ impl Scheduler {
         project: ProjectId,
     ) -> Result<StoredContentProducer> {
         let (worker, dispatched_job) = self
-            .dispatched_job(job_id)
+            .job_dispatch_ids(job_id)
             .await
             .with_context(|| format!("job {job_id} has no assigned worker"))?;
         let credentials =
@@ -787,7 +787,11 @@ impl Scheduler {
         source: String,
         message: String,
     ) -> Result<()> {
-        let Some(evaluation_id) = self.active_job(job_id).await.map(|j| j.evaluation_id()) else {
+        let Some(evaluation_id) = self
+            .active_or_held_job(job_id)
+            .await
+            .map(|j| j.evaluation_id())
+        else {
             debug!(%job_id, "EvalMessage dropped: no active job");
             return Ok(());
         };

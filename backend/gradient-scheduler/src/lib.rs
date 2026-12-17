@@ -356,20 +356,20 @@ impl Scheduler {
 
     /// Return the job held for reclaim too. The worker can still run the job and reattach the job
     /// on reconnect. Reports that the worker sent before disconnect still apply.
-    pub async fn active_job(&self, job_id: &str) -> Option<jobs::PendingJob> {
+    pub async fn active_or_held_job(&self, job_id: &str) -> Option<jobs::PendingJob> {
         let job_id = job_id.to_owned();
-        self.call(|reply| SchedulerMsg::ActiveJob { job_id, reply })
+        self.call(|reply| SchedulerMsg::GetJobById { job_id, reply })
             .await
             .ok()
             .flatten()
     }
 
-    pub async fn dispatched_job(
+    pub async fn job_dispatch_ids(
         &self,
         job_id: &str,
     ) -> Option<(String, gradient_types::ids::DispatchedJobId)> {
         let job_id = job_id.to_owned();
-        self.call(|reply| SchedulerMsg::ActiveJobWorker { job_id, reply })
+        self.call(|reply| SchedulerMsg::RunningOrHeldJobWorkerIds { job_id, reply })
             .await
             .ok()
             .flatten()

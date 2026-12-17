@@ -2600,12 +2600,12 @@ impl JobTracker {
             .map(|a| (a.worker.clone(), a.assignment_id))
     }
 
-    pub fn job_on_worker(&self, job_id: &str) -> Option<&PendingJob> {
+    pub fn running_or_reclaim_job(&self, job_id: &str) -> Option<&PendingJob> {
         self.active_job(job_id)
             .or_else(|| self.awaiting_reclaim.get(job_id)?.job.as_ref())
     }
 
-    pub fn worker_and_dispatch_for_active_or_reclaim(
+    pub fn worker_and_dispatch_for_running_or_reclaim(
         &self,
         job_id: &str,
     ) -> Option<(String, DispatchedJobId)> {
