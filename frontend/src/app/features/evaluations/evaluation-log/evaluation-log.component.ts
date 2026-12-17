@@ -232,9 +232,9 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     const job = build.dispatched_job;
     return [
       {
-        label: 'Dependency graph',
+        label: 'Dependency tree',
         icon: 'account_tree',
-        routerLink: links.dependencyGraph(this.projectName, build.id, from),
+        routerLink: links.dependencyTreeLink(this.projectName, build.id, from),
       },
       {
         label: 'Closure',
@@ -526,7 +526,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     }
 
     // The API's order: status, then dependency layer, then name within a layer
-    // (#614), so each section reads like the dependency graph page. Re-applied
+    // (#614), so each section reads like the dependency tree page. Re-applied
     // rather than taken as given because builds also arrive from live updates
     // and deep links, out of the paged order.
     return [...byKey.values()].sort((a, b) => {

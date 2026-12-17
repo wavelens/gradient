@@ -55,7 +55,7 @@ const every: UrlTree[] = [
   links.buildLine('p', 'e', 'b', 2, 5),
   links.evaluationSummary('p', 'e'),
   links.artefacts('p', 'b', { task: 't', evaluation: 'e' }),
-  links.dependencyGraph('p', 'b'),
+  links.dependencyTreeLink('p', 'b'),
   links.closure('p', 'build', 'b'),
   links.caches(),
   links.cache('c'),

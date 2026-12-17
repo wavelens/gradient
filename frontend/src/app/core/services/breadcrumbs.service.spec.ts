@@ -163,7 +163,7 @@ describe('BreadcrumbsService', () => {
 
     expect(labels(crumbs.buildPage('acme', { evaluation: 'e1' }, 'b1', 'Closure'))).toEqual(['Projects', 'MyProject', 'Evaluation', 'Closure']);
     evaluation.next({ task_name: 'build' });
-    crumbs.buildPage('acme', { evaluation: 'e1' }, 'b2', 'Dependency graph');
+    crumbs.buildPage('acme', { evaluation: 'e1' }, 'b2', 'Dependency tree');
 
     expect(labels(crumbs.buildPage('acme', { evaluation: 'e1' }, 'b1', 'Closure'))).toEqual(['Projects', 'MyProject', 'MyTask', 'Evaluation', 'Closure']);
     expect(getEvaluation).toHaveBeenCalledTimes(1);

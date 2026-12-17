@@ -324,8 +324,8 @@
                   <button grButton severity="secondary" size="small" icon="article" [label]="dep.name" (click)="selectBuild(failed, true)"></button>
                 }
               }
-              <a grButton severity="secondary" size="small" icon="account_tree" label="Dependency graph"
-                [routerLink]="links.dependencyGraph(projectName, selectedBuild()!.id, evaluationLogBuildOrigin())"></a>
+              <a grButton severity="secondary" size="small" icon="account_tree" label="Dependency tree"
+                [routerLink]="links.dependencyTreeLink(projectName, selectedBuild()!.id, evaluationLogBuildOrigin())"></a>
             </div>
           </div>
         } @else if (downloadProgress(); as p) {

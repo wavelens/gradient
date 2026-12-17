@@ -186,7 +186,7 @@ describe('MenuComponent', () => {
     const graph = vi.fn();
     fixture.componentInstance.model.set([
       { label: 'Artefacts', disabledReason: 'Needs a finished build' },
-      { label: 'Dependency graph', command: graph },
+      { label: 'Dependency tree', command: graph },
     ]);
     anchor().click();
     fixture.detectChanges();

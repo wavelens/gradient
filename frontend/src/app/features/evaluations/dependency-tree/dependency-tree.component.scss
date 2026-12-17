@@ -15,7 +15,7 @@
   min-height: 0;
 }
 
-.graph-page {
+.tree-page {
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -38,7 +38,7 @@
   justify-content: center;
 }
 
-.graph-header {
+.tree-header {
   padding: $spacing-sm $spacing-lg;
   background: var(--gr-surface-raised);
   border-bottom: 1px solid var(--gr-border-subtle);
@@ -65,7 +65,7 @@
   }
 }
 
-.graph-filters {
+.tree-filters {
   display: flex;
   align-items: center;
   gap: $spacing-md;
@@ -79,7 +79,7 @@
   }
 }
 
-.graph-columns {
+.tree-columns {
   flex: 1;
   min-height: 0;
   display: grid;
@@ -282,11 +282,11 @@
 }
 
 @media (max-width: $breakpoint-md) {
-  .graph-page {
+  .tree-page {
     overflow-y: auto;
   }
 
-  .graph-columns {
+  .tree-columns {
     flex: none;
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas: 'focus' 'needs' 'needed-by';
@@ -303,7 +303,7 @@
     border-bottom: 1px solid var(--gr-border-subtle);
   }
 
-  .graph-filters {
+  .tree-filters {
     flex-wrap: wrap;
 
     input[type='search'] {
