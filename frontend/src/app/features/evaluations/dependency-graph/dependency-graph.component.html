@@ -24,7 +24,7 @@
     </div>
 
     <form class="graph-filters" role="search" (submit)="$event.preventDefault()">
-      <input grInput type="search" name="search" aria-label="Search builds by name" placeholder="Search all dependencies and dependents"
+      <input #buildSearchInput grInput type="search" name="search" aria-label="Search builds by name" placeholder="Search all dependencies and dependents"
         [ngModel]="buildSearchText()" (ngModelChange)="buildSearchText.set($event)" />
       <gr-checkbox inputId="graph-hide-built" name="hide-built" label="Hide built"
         [ngModel]="unfinishedOnly()" (ngModelChange)="unfinishedOnly.set($event)" />

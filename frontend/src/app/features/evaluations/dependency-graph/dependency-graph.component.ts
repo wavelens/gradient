@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ChangeDetectionStrategy, Component, DestroyRef, OnDestroy, computed, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, OnDestroy, computed, inject, signal, viewChild } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { NgTemplateOutlet } from '@angular/common';
 import { FormsModule } from '@angular/forms';
@@ -27,6 +27,7 @@ import {
   LoadingSpinnerComponent,
 } from '@gradient/ui/ui';
 import { StatusIconComponent } from '@shared/ui';
+import { isFindShortcut } from '@shared/log';
 import { formatDuration, plural } from '@shared/text';
 import { PHASE_SEVERITY, buildDuration, buildPhase, buildOutcomeLabel, type StatusPhase } from '@shared/evaluation';
 import { BuildGraph, BuildStatus, DependencyGraphNode } from '@core/models';
@@ -65,6 +66,7 @@ const SIDE_TEXT: Record<DependencySide, { heading: string; empty: string }> = {
     InputDirective,
     StatusIconComponent,
   ],
+  host: { '(document:keydown)': 'focusBuildSearchOnFind($event)' },
   templateUrl: './dependency-graph.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './dependency-graph.component.scss',
@@ -91,6 +93,7 @@ export class DependencyGraphComponent implements OnDestroy {
   focused = computed(() => this.dependencies()?.nodes.find((node) => node.id === this.dependencies()!.root) ?? null);
 
   buildSearchText = signal('');
+  private buildSearchInput = viewChild<ElementRef<HTMLInputElement>>('buildSearchInput');
   unfinishedOnly = signal(false);
   expandedGroupKeys = signal<ReadonlySet<string>>(new Set());
   currentTimeMs = signal(Date.now());
@@ -175,6 +178,14 @@ export class DependencyGraphComponent implements OnDestroy {
         this.loadError.set(error);
       },
     });
+  }
+
+  focusBuildSearchOnFind(event: KeyboardEvent): void {
+    const search = this.buildSearchInput()?.nativeElement;
+    if (!search || event.altKey || !isFindShortcut(event) || document.activeElement === search) return;
+    event.preventDefault();
+    search.focus();
+    search.select();
   }
 
   focusLink(node: DependencyGraphNode) {
