@@ -26,6 +26,7 @@ use sea_orm::{
 use tracing::{debug, error, info, warn};
 
 const DRV_RECOVERY_GRACE_SECS: i64 = 120;
+const MISSING_INPUTS_RECHECK_SECS: i64 = 600;
 
 const WAITING_REFRESH_DATABASE_POOL_CONNECTION_COUNT: u32 = 2;
 const WAITING_REFRESH_SESSION_SETTINGS: [(&str, &str); 2] =
@@ -48,6 +49,7 @@ pub(crate) struct WaitingRefreshStateBetweenPasses {
     last_refreshed_evaluation_id: Option<EvaluationId>,
     warned_errors_by_evaluation: WaitingRefreshWarningRecord,
     previous_refresh_pass_hit_budget: bool,
+    last_unrecorded_inputs_check_at: HashMap<EvaluationId, chrono::NaiveDateTime>,
 }
 
 impl Default for WaitingRefreshStateBetweenPasses {
@@ -57,6 +59,7 @@ impl Default for WaitingRefreshStateBetweenPasses {
             last_refreshed_evaluation_id: None,
             warned_errors_by_evaluation: WaitingRefreshWarningRecord::default(),
             previous_refresh_pass_hit_budget: false,
+            last_unrecorded_inputs_check_at: HashMap::new(),
         }
     }
 }
@@ -867,9 +870,11 @@ pub async fn reheal_graph_stuck_evals(db: &WorkerDb, graph: &Graph) -> Result<()
     Ok(())
 }
 
-/// A build target's own `.drv` is producerless, and the daemon-free server cannot reproduce one. A
-/// fresh evaluation of the same commit is the sole recovery. A `DrvRecovery` run stalling the same
-/// way is failed, not retried, to avoid a loop.
+/// Recovery cannot proceed without a producer for the build target's own `.drv` or recorded inputs for the wanted build.
+/// The daemon-free server cannot reproduce `.drv`. Only evaluation walks record inputs.
+/// A fresh evaluation of the same commit is the only recovery.
+/// Check build targets without recorded inputs at most once per `MISSING_INPUTS_RECHECK_SECS`.
+/// Fail a `DrvRecovery` run with the same stall without a retry to avoid a loop.
 pub async fn recover_drv_stuck_evals(scheduler: &crate::Scheduler) -> Result<()> {
     let db = &scheduler.db;
     let waiting = EEvaluation::find()
@@ -879,21 +884,45 @@ pub async fn recover_drv_stuck_evals(scheduler: &crate::Scheduler) -> Result<()>
         .context("fetch waiting evaluations")?;
 
     let now = gradient_types::now();
+    let mut stalled = HashSet::new();
     for eval in waiting {
-        let graph_stuck = eval
+        let graph_stuck = match eval
             .waiting_reason
             .as_ref()
             .and_then(WaitingReason::from_json)
-            .is_some_and(|r| matches!(r, WaitingReason::GraphStuck { .. }));
-        if !graph_stuck || (now - eval.updated_at).num_seconds() < DRV_RECOVERY_GRACE_SECS {
+        {
+            Some(WaitingReason::GraphStuck { .. }) => true,
+            Some(WaitingReason::UpstreamCaches { .. } | WaitingReason::Workers { .. }) => false,
+            _ => continue,
+        };
+        stalled.insert(eval.id);
+        if (now - eval.updated_at).num_seconds() < DRV_RECOVERY_GRACE_SECS {
             continue;
         }
-        if !eval_blocked_on_unproducible_drv(&db.worker_db, eval.id).await? {
-            continue;
+        let drv_lost =
+            graph_stuck && eval_blocked_on_unproducible_drv(&db.worker_db, eval.id).await?;
+        if !drv_lost {
+            let recently_checked = scheduler
+                .waiting_refresh_state_between_passes
+                .lock()
+                .last_unrecorded_inputs_check_at
+                .get(&eval.id)
+                .is_some_and(|at| (now - *at).num_seconds() < MISSING_INPUTS_RECHECK_SECS);
+            if recently_checked {
+                continue;
+            }
+            scheduler
+                .waiting_refresh_state_between_passes
+                .lock()
+                .last_unrecorded_inputs_check_at
+                .insert(eval.id, now);
+            if !is_eval_blocked_on_unrecorded_inputs(&db.worker_db, eval.id).await? {
+                continue;
+            }
         }
 
         if eval.kind == EvaluationKind::DrvRecovery {
-            warn!(evaluation_id = %eval.id, "drv-recovery re-eval still blocked on its own missing .drv; failing (unrecoverable)");
+            warn!(evaluation_id = %eval.id, "The drv-recovery re-evaluation still waits on its own missing `.drv` or on a build without recorded inputs. Mark it as failed (unrecoverable).");
             update_evaluation_status(db, eval, EvaluationStatus::Failed).await?;
             continue;
         }
@@ -923,6 +952,11 @@ pub async fn recover_drv_stuck_evals(scheduler: &crate::Scheduler) -> Result<()>
             }
         }
     }
+    scheduler
+        .waiting_refresh_state_between_passes
+        .lock()
+        .last_unrecorded_inputs_check_at
+        .retain(|evaluation_id, _| stalled.contains(evaluation_id));
 
     Ok(())
 }
@@ -977,6 +1011,68 @@ fn unproducible_drv_block_sql() -> String {
         "#,
         created = BuildStatus::Created as i32,
         queued = BuildStatus::Queued as i32,
+    )
+}
+
+async fn is_eval_blocked_on_unrecorded_inputs(
+    db: &WorkerDb,
+    evaluation_id: EvaluationId,
+) -> Result<bool> {
+    let row = db
+        .query_one_raw(
+            EVAL_BLOCKED_ON_UNRECORDED_INPUTS.bind([Value::Uuid(Some(evaluation_id.into_inner()))]),
+        )
+        .await
+        .context("detect a block on builds without recorded inputs")?;
+
+    Ok(row
+        .and_then(|r| r.try_get::<bool>("", "blocked").ok())
+        .unwrap_or(false))
+}
+
+gradient_db::sql_fn! {
+    EVAL_BLOCKED_ON_UNRECORDED_INPUTS = eval_blocked_on_unrecorded_inputs_sql,
+        params = [EvaluationId],
+        tier = Walk;
+}
+
+fn eval_blocked_on_unrecorded_inputs_sql() -> String {
+    use gradient_db::graph::predicates::{gates_predicate, open_predicate};
+    use gradient_db::scheduling::assignment_record::{
+        eval_job_key_sql, no_open_assignment_predicate,
+    };
+    format!(
+        r#"
+        SELECT {walk_finished} AND (
+            EXISTS (
+                SELECT 1
+                FROM build_job bj
+                JOIN derivation_build db ON db.derivation = bj.derivation AND {stuck}
+                JOIN derivation d ON d.id = db.derivation AND NOT d.inputs_recorded
+                WHERE bj.evaluation = $1
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM build_job bj
+                JOIN derivation_build referrer
+                  ON referrer.derivation = bj.derivation
+                 AND {referrer_open}
+                 AND referrer.missing_runtime_deps > 0
+                JOIN derivation_dependency e ON e.derivation = referrer.derivation AND e.kind = 1
+                JOIN derivation_build db ON db.derivation = e.dependency AND {stuck}
+                JOIN derivation d ON d.id = db.derivation AND NOT d.inputs_recorded
+                WHERE bj.evaluation = $1
+            )
+        ) AS blocked
+        "#,
+        walk_finished = no_open_assignment_predicate(&eval_job_key_sql("$1::uuid")),
+        referrer_open = open_predicate("referrer"),
+        stuck = format!(
+            "db.status = {created} AND db.wanted AND {db_open} AND NOT {gates}",
+            created = BuildStatus::Created as i32,
+            db_open = open_predicate("db"),
+            gates = gates_predicate("db"),
+        ),
     )
 }
 

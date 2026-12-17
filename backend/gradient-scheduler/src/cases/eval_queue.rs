@@ -1119,6 +1119,117 @@ async fn q24_blocked_unproducible_drv_does_not_spawn_recovery_when_cache_availab
     }
 }
 
+#[tokio::test]
+async fn q32_stuck_runtime_dependency_without_inputs_spawns_one_recovery() {
+    let variants = [
+        (
+            (|shape: Shape| {
+                shape
+                    .runtime_depends_on(B)
+                    .derivation(B)
+                    .output(B_OUT)
+                    .job()
+            }) as fn(Shape) -> Shape,
+            1,
+        ),
+        (
+            |shape| shape.runtime_depends_on(B).derivation(B).output(B_OUT),
+            1,
+        ),
+        (
+            |shape| {
+                shape
+                    .runtime_depends_on(B)
+                    .derivation(B)
+                    .output(B_OUT)
+                    .job()
+                    .cache_available()
+                    .build_status(BuildStatus::Queued)
+            },
+            0,
+        ),
+        (
+            |shape| {
+                shape
+                    .runtime_depends_on(B)
+                    .derivation(B)
+                    .inputs_recorded()
+                    .probed()
+                    .output(B_OUT)
+                    .drv_cached()
+                    .build_status(BuildStatus::Queued)
+            },
+            0,
+        ),
+    ];
+    for (variant, (apply, recoveries)) in variants.into_iter().enumerate() {
+        let e1 = EvaluationId::now_v7();
+        let case = SchedulerCase::start(apply(
+            shape()
+                .evaluation(e1)
+                .evaluation_status(EvaluationStatus::Waiting)
+                .waiting_reason(WaitingReason::graph_stuck(1).to_json())
+                .derivation(A)
+                .inputs_recorded()
+                .probed()
+                .entry_point(&attr_of(A))
+                .job()
+                .output(A_OUT)
+                .drv_cached()
+                .build_status(BuildStatus::Queued),
+        ))
+        .await;
+        case.backdate_evaluation(e1, ago(121)).await;
+
+        case.recover_drv_stuck_evals().await;
+        case.recover_drv_stuck_evals().await;
+
+        assert_eq!(
+            recoveries_of(&case, e1).await.len(),
+            recoveries,
+            "variant {variant}"
+        );
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn q33_unrecorded_build_inputs_wait_on_upstream_then_one_recovery() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(A)
+            .entry_point(&attr_of(A))
+            .job()
+            .output(A_OUT),
+    )
+    .await;
+    case.connect(W1, w_all()).await;
+
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (
+            EvaluationStatus::Waiting,
+            Some(WaitingReason::upstream_caches(1, Vec::new())),
+        ),
+        "after 1: evaluation(E1)"
+    );
+
+    case.backdate_evaluation(e1, ago(121)).await;
+    case.recover_drv_stuck_evals().await;
+    case.recover_drv_stuck_evals().await;
+    assert_eq!(
+        recoveries_of(&case, e1).await.len(),
+        1,
+        "after 2: recoveries"
+    );
+
+    case.finish().await;
+}
+
 async fn recoveries_of(
     case: &SchedulerCase,
     evaluation: EvaluationId,
