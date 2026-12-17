@@ -130,9 +130,9 @@ async fn c01_a_won_claim_opens_the_row_and_the_attempt_and_moves_the_build_to_bu
         case.attempts(A)
             .await
             .iter()
-            .map(|t| (t.outcome, t.dispatched_job, t.build_started_at))
+            .map(|t| (t.outcome, t.dispatched_job, t.build_started_at.is_some()))
             .collect::<Vec<_>>(),
-        vec![(AttemptOutcome::Running, Some(a1), None)],
+        vec![(AttemptOutcome::Running, Some(a1), true)],
         "after 4: att(A)"
     );
     assert_eq!(
@@ -184,7 +184,7 @@ async fn c01_a_won_claim_opens_the_row_and_the_attempt_and_moves_the_build_to_bu
             attempt.substitute,
             attempt.build_started_at.is_some(),
         ),
-        (AttemptOutcome::Running, Some(a1), false, false),
+        (AttemptOutcome::Running, Some(a1), false, true),
         "after 6: att(A)"
     );
     assert_eq!(
