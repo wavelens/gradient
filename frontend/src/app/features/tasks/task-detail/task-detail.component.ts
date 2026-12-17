@@ -993,8 +993,8 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
         routerLink: links.artefacts(this.projectName, ep.build_id, from),
       },
       {
-        label: 'Dependency graph', icon: 'account_tree',
-        routerLink: links.dependencyGraph(this.projectName, ep.build_id, from),
+        label: 'Dependency tree', icon: 'account_tree',
+        routerLink: links.dependencyTreeLink(this.projectName, ep.build_id, from),
       },
       {
         label: 'View closure', icon: 'hub', disabledReason: getClosureMenuItemDisabledReason(ep.build_status),

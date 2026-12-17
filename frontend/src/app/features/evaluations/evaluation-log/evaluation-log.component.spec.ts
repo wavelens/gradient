@@ -82,7 +82,7 @@ describe('EvaluationLogComponent', () => {
 
   // #341: sidebar search filters the build list by name without disturbing the
   // status-sorted indices used for keyboard navigation.
-  // #614: inside a status section the sidebar reads like the dependency graph -
+  // #614: inside a status section the sidebar reads like the dependency tree -
   // the entry point on top, then each dependency layer, alphabetical within one.
   describe('build order', () => {
     it('sorts by dependency layer, then by display name, within a status', () => {
@@ -368,7 +368,7 @@ describe('EvaluationLogComponent', () => {
       const { cmp } = setup();
       cmp.evaluation.set({ id: 'eval-1', task_name: 'ci' } as EvaluationResponse);
       const items = open(cmp, target({ dispatched_job: 'job-1', has_artefacts: true }));
-      expect(String(items.get('Dependency graph')!.routerLink)).toBe('/project/proj/graph/b1?task=ci&eval=eval-1');
+      expect(String(items.get('Dependency tree')!.routerLink)).toBe('/project/proj/dependency-tree/b1?task=ci&eval=eval-1');
       expect(String(items.get('Closure')!.routerLink)).toBe('/project/proj/closure/build/b1?task=ci&eval=eval-1');
       expect(String(items.get('Artefacts')!.routerLink)).toBe('/project/proj/artefacts/b1?task=ci&eval=eval-1');
     });
@@ -388,8 +388,8 @@ describe('EvaluationLogComponent', () => {
       const { cmp } = setup();
       vi.spyOn(TestBed.inject(AuthService), 'isAuthenticated').mockReturnValue(true);
       const items = open(cmp, target({ dispatched_job: 'job-1', has_artefacts: true }));
-      expect([...items.keys()]).toEqual(['Dependency graph', 'Closure', 'Show job', 'Artefacts', 'Download Log', 'SBOM', 'Copy']);
-      expect(String(items.get('Dependency graph')!.routerLink)).toBe('/project/proj/graph/b1?eval=eval-1');
+      expect([...items.keys()]).toEqual(['Dependency tree', 'Closure', 'Show job', 'Artefacts', 'Download Log', 'SBOM', 'Copy']);
+      expect(String(items.get('Dependency tree')!.routerLink)).toBe('/project/proj/dependency-tree/b1?eval=eval-1');
       expect(String(items.get('Closure')!.routerLink)).toBe('/project/proj/closure/build/b1?eval=eval-1');
       expect(String(items.get('Show job')!.routerLink)).toBe('/board/jobs/job-1');
       expect(String(items.get('Artefacts')!.routerLink)).toBe('/project/proj/artefacts/b1?eval=eval-1');
@@ -470,7 +470,7 @@ describe('EvaluationLogComponent', () => {
 
       expect(cmp.contextBuild()!.id).toBe('b2');
       const labels = Array.from(document.querySelectorAll('.gr-menu__item span:not(.gr-menu__icon)')).map((e) => e.textContent);
-      expect(labels).toEqual(['Dependency graph', 'Closure', 'Show job', 'Artefacts', 'Download Log', 'SBOM', 'Copy']);
+      expect(labels).toEqual(['Dependency tree', 'Closure', 'Show job', 'Artefacts', 'Download Log', 'SBOM', 'Copy']);
     });
 
     it('opens the same menu from the row\'s three dots, without selecting the row', () => {

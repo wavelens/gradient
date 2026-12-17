@@ -107,8 +107,8 @@ export const links = {
   evaluationSummary: (project: string, evaluation: string) => url(['project', project, 'summary', evaluation]),
   artefacts: (project: string, build: string, from: BuildOrigin = {}) =>
     url(['project', project, 'artefacts', build], origin(from)),
-  dependencyGraph: (project: string, build: string, from: BuildOrigin = {}) =>
-    url(['project', project, 'graph', build], origin(from)),
+  dependencyTreeLink: (project: string, build: string, from: BuildOrigin = {}) =>
+    url(['project', project, 'dependency-tree', build], origin(from)),
   closure: (project: string, kind: ClosureKind, id: string, from: BuildOrigin = {}) =>
     url(['project', project, 'closure', kind, id], origin(from)),
 

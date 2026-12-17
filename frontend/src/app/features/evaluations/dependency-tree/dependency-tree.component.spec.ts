@@ -10,7 +10,7 @@ import { ActivatedRoute, ParamMap, convertToParamMap, provideRouter } from '@ang
 import { BehaviorSubject, Observable, Subject, of, throwError } from 'rxjs';
 import { EvaluationsService } from '@core/services/evaluations.service';
 import { LiveEvent, LiveService } from '@core/services/live.service';
-import { DependencyGraphComponent } from './dependency-graph.component';
+import { DependencyTreeComponent } from './dependency-tree.component';
 import { BuildGraph, GraphDirection } from '@core/models';
 
 const node = (id: string, status: string | null) => ({
@@ -20,7 +20,7 @@ const node = (id: string, status: string | null) => ({
 
 type Shown = Omit<BuildGraph, 'truncated'> & Partial<BuildGraph>;
 
-describe('DependencyGraphComponent', () => {
+describe('DependencyTreeComponent', () => {
   afterEach(() => vi.useRealTimers());
 
   function setup(dependencies: Shown, dependents: Shown = { root: dependencies.root, nodes: [dependencies.nodes[0]], edges: [] }, firstLoad?: Observable<BuildGraph>) {
@@ -34,7 +34,7 @@ describe('DependencyGraphComponent', () => {
     const getBuildGraph = vi.fn((_: string, direction: GraphDirection) => of(graphs[direction]));
     if (firstLoad) getBuildGraph.mockReturnValueOnce(firstLoad);
     TestBed.configureTestingModule({
-      imports: [DependencyGraphComponent],
+      imports: [DependencyTreeComponent],
       providers: [
         provideRouter([]),
         { provide: BreadcrumbsService, useValue: { buildPage: () => [] } },
@@ -46,7 +46,7 @@ describe('DependencyGraphComponent', () => {
         { provide: LiveService, useValue: { connect: () => frames } },
       ],
     });
-    const fixture = TestBed.createComponent(DependencyGraphComponent);
+    const fixture = TestBed.createComponent(DependencyTreeComponent);
     fixture.detectChanges();
     const el = fixture.nativeElement as HTMLElement;
     const column = (side: string) => el.querySelector<HTMLElement>(`.side-column--${side}`)!;
@@ -70,7 +70,6 @@ describe('DependencyGraphComponent', () => {
     expect(column('needs').textContent).not.toContain('libc');
     expect(column('needed-by').textContent).toContain('app');
     expect(el.querySelector('.header-name')?.textContent).toContain('b1');
-    expect(el.querySelector('svg.graph-svg')).toBeNull();
     fixture.destroy();
   });
 
@@ -113,10 +112,10 @@ describe('DependencyGraphComponent', () => {
     fixture.destroy();
   });
 
-  it('links each build row to its own graph and the focused build to its log', () => {
+  it('links each build row to its own tree and the focused build to its log', () => {
     const { column, el, fixture } = setup({ root: 'b1', nodes: [node('b1', 'Completed'), node('lib', 'Completed')], edges: [{ source: 'lib', target: 'b1' }] });
 
-    expect(column('needs').querySelector('a.build-row')?.getAttribute('href')).toBe('/project/proj/graph/lib?eval=e1');
+    expect(column('needs').querySelector('a.build-row')?.getAttribute('href')).toBe('/project/proj/dependency-tree/lib?eval=e1');
     expect([...el.querySelectorAll('a')].find((a) => a.textContent?.includes('Open log'))?.getAttribute('href')).toBe('/project/proj/log/e9?build=b1');
     fixture.destroy();
   });

@@ -213,12 +213,16 @@ export const routes: Routes = [
       },
       {
         path: 'graph/:buildId',
+        redirectTo: 'dependency-tree/:buildId',
+      },
+      {
+        path: 'dependency-tree/:buildId',
         canActivate: [buildOrEvaluationAccessGuard],
-        title: 'Dependency Graph',
+        title: 'Dependency Tree',
         data: { hideFooter: true },
         loadComponent: () =>
-          import('./features/evaluations/dependency-graph/dependency-graph.component').then(
-            (m) => m.DependencyGraphComponent
+          import('./features/evaluations/dependency-tree/dependency-tree.component').then(
+            (m) => m.DependencyTreeComponent
           ),
       },
       {

@@ -4,18 +4,18 @@
   SPDX-License-Identifier: AGPL-3.0-only
 -->
 
-<div class="graph-page">
+<div class="tree-page">
   @if (loading() && !hasLoadedOnce()) {
     <div class="full-loading">
-      <gr-loading-spinner message="Loading dependency graph…" />
+      <gr-loading-spinner message="Loading dependency tree…" />
     </div>
   } @else if (loadError()) {
-    <div class="graph-header">
+    <div class="tree-header">
       <gr-breadcrumb [trail]="breadcrumb()" />
     </div>
-    <gr-load-state class="error-state" [error]="loadError()" errorTitle="Failed to load dependency graph" (retry)="loadGraph()" />
+    <gr-load-state class="error-state" [error]="loadError()" errorTitle="Failed to load dependency tree" (retry)="loadGraph()" />
   } @else {
-    <div class="graph-header">
+    <div class="tree-header">
       <gr-breadcrumb [trail]="breadcrumb()" />
       <div class="header-title">
         <h1 class="header-name">{{ focused()?.name }}</h1>
@@ -23,14 +23,14 @@
       </div>
     </div>
 
-    <form class="graph-filters" role="search" (submit)="$event.preventDefault()">
+    <form class="tree-filters" role="search" (submit)="$event.preventDefault()">
       <input #buildSearchInput grInput type="search" name="search" aria-label="Search builds by name" placeholder="Search all dependencies and dependents"
         [ngModel]="buildSearchText()" (ngModelChange)="buildSearchText.set($event)" />
-      <gr-checkbox inputId="graph-hide-built" name="hide-built" label="Hide built"
+      <gr-checkbox inputId="tree-hide-built" name="hide-built" label="Hide built"
         [ngModel]="unfinishedOnly()" (ngModelChange)="unfinishedOnly.set($event)" />
     </form>
 
-    <div class="graph-columns" [class.is-loading]="loading()" [attr.aria-busy]="loading()">
+    <div class="tree-columns" [class.is-loading]="loading()" [attr.aria-busy]="loading()">
       @for (column of sideColumns(); track column.side + buildId()) {
         <section class="side-column" [class]="'side-column--' + column.side" [attr.aria-labelledby]="column.side + '-heading'">
           <div class="column-head">

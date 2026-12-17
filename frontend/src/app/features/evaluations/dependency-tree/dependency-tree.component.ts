@@ -31,7 +31,7 @@ import { isFindShortcut } from '@shared/log';
 import { formatDuration, plural } from '@shared/text';
 import { PHASE_SEVERITY, buildDuration, buildPhase, buildOutcomeLabel, type StatusPhase } from '@shared/evaluation';
 import { BuildGraph, BuildStatus, DependencyGraphNode } from '@core/models';
-import { type BuildColumnRow, type DependencySide, buildSideColumnRows, countBuildsByPhaseExcludingFocused, directNeighbours } from './dependency-graph-rows';
+import { type BuildColumnRow, type DependencySide, buildSideColumnRows, countBuildsByPhaseExcludingFocused, directNeighbours } from './dependency-tree-rows';
 
 const ACTIVE_STATUSES = ['Building', 'Queued', 'Created'];
 
@@ -50,7 +50,7 @@ const SIDE_TEXT: Record<DependencySide, { heading: string; empty: string }> = {
 };
 
 @Component({
-  selector: 'app-dependency-graph',
+  selector: 'app-dependency-tree',
   standalone: true,
   imports: [
     NgTemplateOutlet,
@@ -67,11 +67,11 @@ const SIDE_TEXT: Record<DependencySide, { heading: string; empty: string }> = {
     StatusIconComponent,
   ],
   host: { '(document:keydown)': 'focusBuildSearchOnFind($event)' },
-  templateUrl: './dependency-graph.component.html',
+  templateUrl: './dependency-tree.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
-  styleUrl: './dependency-graph.component.scss',
+  styleUrl: './dependency-tree.component.scss',
 })
-export class DependencyGraphComponent implements OnDestroy {
+export class DependencyTreeComponent implements OnDestroy {
   private route = inject(ActivatedRoute);
   private evalService = inject(EvaluationsService);
   private live = inject(LiveService);
@@ -86,7 +86,7 @@ export class DependencyGraphComponent implements OnDestroy {
   buildId = signal('');
   private from = signal<BuildOrigin>({});
   private focusedEvaluation = signal<string | null>(null);
-  breadcrumb = computed(() => this.crumbs.buildPage(this.projectName, this.from(), this.buildId(), 'Dependency graph'));
+  breadcrumb = computed(() => this.crumbs.buildPage(this.projectName, this.from(), this.buildId(), 'Dependency tree'));
 
   private dependencies = signal<BuildGraph | null>(null);
   private dependents = signal<BuildGraph | null>(null);
@@ -189,7 +189,7 @@ export class DependencyGraphComponent implements OnDestroy {
   }
 
   focusLink(node: DependencyGraphNode) {
-    return node.build ? links.dependencyGraph(this.projectName, node.build, this.from()) : null;
+    return node.build ? links.dependencyTreeLink(this.projectName, node.build, this.from()) : null;
   }
 
   groupKey(side: DependencySide, row: Extract<BuildColumnRow, { kind: 'group' }>): string {
