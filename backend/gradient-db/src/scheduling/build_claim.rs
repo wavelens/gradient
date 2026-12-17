@@ -75,8 +75,8 @@ RETURNING derivation
         params = [NewUuids(64), EvaluationIds(64), SharedBuildIds(64), Now];
 
     CLAIM_BUILD_BATCH_OPEN_ATTEMPTS = r#"
-INSERT INTO build_attempt (id, build_job, derivation_build, dispatched_job, substitute, outcome, build_context, created_at)
-SELECT v.id, bj.id, v.derivation_build, v.dispatched_job, v.substitute, 0, v.build_context, $6
+INSERT INTO build_attempt (id, build_job, derivation_build, dispatched_job, substitute, outcome, build_context, build_started_at, created_at)
+SELECT v.id, bj.id, v.derivation_build, v.dispatched_job, v.substitute, 0, v.build_context, $6, $6
 FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::bool[], $5::jsonb[])
      AS v(id, derivation_build, dispatched_job, substitute, build_context)
 JOIN derivation_build db ON db.id = v.derivation_build
@@ -674,7 +674,7 @@ mod tests {
         assert_eq!(
             count(
                 &conn,
-                "SELECT count(*) FROM build_attempt WHERE outcome = 0 AND build_started_at IS NULL AND dispatched_job IS NOT NULL"
+                "SELECT count(*) FROM build_attempt WHERE outcome = 0 AND build_started_at IS NOT NULL AND dispatched_job IS NOT NULL"
             )
             .await,
             8
@@ -1015,7 +1015,7 @@ mod tests {
         row: &ClaimComparisonRow,
         claim: &BuildClaim,
         connection: WorkerConnectionId,
-    ) -> bool {
+    ) -> Option<String> {
         in_rolled_back_transaction(&db.connection(), async |_, transaction| {
             write_extra_case_state(transaction, row.state, claim, connection).await;
             let dispatch_row = MDispatchedJob {
@@ -1026,9 +1026,43 @@ mod tests {
                 shared_build: claim.derivation_build,
                 output_names_to_substitute: claim.output_names_to_substitute.clone(),
             };
-            claim_assignment(transaction, dispatch_row, gate)
+            let claimed = claim_assignment(transaction, dispatch_row, gate)
                 .await
-                .expect("Run the single claim.")
+                .expect("Run the single claim.");
+            if !claimed {
+                return None;
+            }
+            insert_claimed_build_jobs(transaction, &[claim], gradient_types::now())
+                .await
+                .expect("Write the build job.");
+            let derivation =
+                gradient_entity::derivation_build::Entity::find_by_id(claim.derivation_build)
+                    .one(transaction)
+                    .await
+                    .expect("Read the shared build.")
+                    .expect("The shared build exists.")
+                    .derivation;
+            let build_job = gradient_entity::build_job::Entity::find()
+                .filter(
+                    gradient_entity::build_job::Column::Evaluation
+                        .eq(claim.dispatch_row.evaluation_id),
+                )
+                .filter(gradient_entity::build_job::Column::Derivation.eq(derivation))
+                .one(transaction)
+                .await
+                .expect("Read the build job.")
+                .expect("The build job exists.");
+            crate::scheduling::build_attempt::open_attempt(
+                transaction,
+                build_job.id,
+                claim.derivation_build,
+                claim.dispatch_row.id,
+                claim.output_names_to_substitute.is_some(),
+                claim.build_context.clone(),
+            )
+            .await
+            .expect("Open the attempt.");
+            Some(build_attempt_column_presence(transaction).await)
         })
         .await
     }
@@ -1038,13 +1072,34 @@ mod tests {
         row: &ClaimComparisonRow,
         claim: &BuildClaim,
         connection: WorkerConnectionId,
-    ) -> bool {
+    ) -> Option<String> {
         in_rolled_back_transaction(&db.connection(), async |ctx, transaction| {
             write_extra_case_state(transaction, row.state, claim, connection).await;
-            claim_builds_for_w1(ctx, connection, std::slice::from_ref(claim)).await
-                == [BuildClaimResult::Claimed]
+            match claim_builds_for_w1(ctx, connection, std::slice::from_ref(claim)).await[..] {
+                [BuildClaimResult::Claimed] => {
+                    Some(build_attempt_column_presence(transaction).await)
+                }
+                _ => None,
+            }
         })
         .await
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The test reads every column of the row without listing the columns."
+    )]
+    async fn build_attempt_column_presence(transaction: &DatabaseTransaction) -> String {
+        transaction
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT jsonb_object_agg(c.key, c.value <> 'null'::jsonb)::text AS row FROM build_attempt ba, jsonb_each(to_jsonb(ba)) c",
+            ))
+            .await
+            .expect("Read the attempt.")
+            .expect("One attempt row.")
+            .try_get::<String>("", "row")
+            .expect("A text row.")
     }
 
     #[tokio::test]
@@ -1156,7 +1211,13 @@ mod tests {
             let claim = claim_for(&db, evaluation, row.path, names).await;
             let single = run_single_build_claim(&db, row, &claim, connection).await;
             let batch = batch_claim_in_rollback(&db, row, &claim, connection).await;
-            assert_eq!((single, batch), (row.claimed, row.claimed), "{}", row.name);
+            assert_eq!(
+                (single.is_some(), batch.is_some()),
+                (row.claimed, row.claimed),
+                "{}",
+                row.name
+            );
+            assert_eq!(single, batch, "{}: filled attempt columns", row.name);
         }
         db.finish().await;
     }

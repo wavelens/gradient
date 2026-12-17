@@ -66,7 +66,7 @@ async fn r01_the_claim_moves_queued_to_building_and_opens_the_attempt() {
     );
     assert_eq!(
         started(&case, A).await,
-        vec![(AttemptOutcome::Running, false)],
+        vec![(AttemptOutcome::Running, true)],
         "after 1: att(A)"
     );
     case.signals(W1);
@@ -81,7 +81,7 @@ async fn r01_the_claim_moves_queued_to_building_and_opens_the_attempt() {
     );
     assert_eq!(
         started(&case, A).await,
-        vec![(AttemptOutcome::Running, false)],
+        vec![(AttemptOutcome::Running, true)],
         "after 2: att(A)"
     );
     assert_eq!(
@@ -130,7 +130,7 @@ async fn r02_a_completion_without_a_building_report_leaves_no_second_running_att
     );
     assert_eq!(
         started(&case, A).await,
-        vec![(AttemptOutcome::Built, false)],
+        vec![(AttemptOutcome::Built, true)],
         "after 2: att(A)"
     );
     case.check("step 2").await;
