@@ -2718,6 +2718,57 @@ async fn q28b_a_worker_that_returns_within_the_hold_reclaims_its_evaluation() {
     case.finish().await;
 }
 
+#[tokio::test]
+async fn eval_result_of_a_job_held_for_reclaim_is_applied() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start_with(shape().evalq(e1).worker_registration(W1), |c| {
+        c.proto.assignment_reclaim_grace_secs = 60
+    })
+    .await;
+    case.connect_reclaiming(W1, w_all()).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let assignment = case.assignments(&key).await[0].id;
+    let (held, after_reclaim) = (drv_file(A, A_OUT), drv_file(B, B_OUT));
+    let (held, after_reclaim) = (
+        with_inline_bytes(&held, &held.text),
+        with_inline_bytes(&after_reclaim, &after_reclaim.text),
+    );
+    case.disconnect(W1).await;
+    case.scheduler
+        .handle_eval_result(&key, vec![held.clone()], Vec::new(), Vec::new())
+        .await
+        .unwrap();
+    case.check("step 1").await;
+
+    case.connect_reclaiming(W1, w_all()).await;
+    let reclaimed = case.reclaim(W1, &[assignment]).await;
+    assert_eq!(
+        reclaimed.reattached.len(),
+        1,
+        "after 2: W1 reclaims the eval job"
+    );
+    case.eval_result(&key, vec![after_reclaim.clone()])
+        .await
+        .unwrap();
+    case.complete(W1, &key, assignment, Vec::new(), 5).await;
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::Building,
+        "after 2: evaluation(E1).status"
+    );
+    for reported in [&held, &after_reclaim] {
+        let (base, _) = base_and_hash(reported);
+        assert_eq!(
+            case.sb(&base).await.status,
+            BuildStatus::Queued,
+            "after 2: sb({base}).status"
+        );
+    }
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
 async fn evaluating_derivations_on(
     case: &SchedulerCase,
     worker: &str,

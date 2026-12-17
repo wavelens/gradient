@@ -2600,6 +2600,23 @@ impl JobTracker {
             .map(|a| (a.worker.clone(), a.assignment_id))
     }
 
+    pub fn job_on_worker(&self, job_id: &str) -> Option<&PendingJob> {
+        self.active_job(job_id)
+            .or_else(|| self.awaiting_reclaim.get(job_id)?.job.as_ref())
+    }
+
+    pub fn worker_and_dispatch_for_active_or_reclaim(
+        &self,
+        job_id: &str,
+    ) -> Option<(String, DispatchedJobId)> {
+        self.active_worker_and_dispatch(job_id).or_else(|| {
+            self.awaiting_reclaim
+                .get(job_id)
+                .filter(|held| held.job.is_some())
+                .map(|held| (held.worker.clone(), held.assignment_id))
+        })
+    }
+
     pub fn active_job_missing_nar_size(&self, job_id: &str) -> Option<u64> {
         self.active.get(job_id).and_then(|a| a.missing_nar_size)
     }
