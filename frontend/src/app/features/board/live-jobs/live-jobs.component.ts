@@ -308,7 +308,7 @@ export class BoardLiveJobsComponent implements OnInit {
 
   waitingFor(p: PendingJobSummary): WaitingExplanation | null {
     if (!p.waiting_reason || !p.project_name) return null;
-    return explainWaiting(p.waiting_reason, p.project_name, waitingAccessFrom(p.permissions ?? [], false, this.superuser()));
+    return explainWaiting(p.waiting_reason, p.project_name, waitingAccessFrom(p.permissions ?? [], this.superuser()));
   }
 
   pendingKey(p: PendingJobSummary): string {

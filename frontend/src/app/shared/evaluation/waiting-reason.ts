@@ -14,16 +14,16 @@ export interface WaitingAccess {
   projectPermissions: readonly Permission[];
   manageWorkers: boolean;
   manageSubscriptions: boolean;
-  trigger: boolean;
+  canRunExecJob: boolean;
   superuser: boolean;
 }
 
-export function waitingAccessFrom(permissions: readonly Permission[], trigger: boolean, superuser: boolean): WaitingAccess {
+export function waitingAccessFrom(permissions: readonly Permission[], superuser: boolean, { canStartExecJob = false } = {}): WaitingAccess {
   return {
     projectPermissions: permissions,
     manageWorkers: permissions.includes('manageWorkers'),
     manageSubscriptions: permissions.includes('manageSubscriptions'),
-    trigger,
+    canRunExecJob: canStartExecJob && permissions.includes('runExecJob'),
     superuser,
   };
 }
@@ -196,7 +196,7 @@ export function explainWaiting(reason: WaitingReason | null | undefined, project
         title: MANUAL_START_WAIT_TITLE,
         detail: 'A person can start an exec job manually.',
         requirements: [],
-        ...step(access.trigger, { kind: 'start', label: 'Run', icon: 'play_arrow' },
+        ...step(access.canRunExecJob, { kind: 'start', label: 'Run', icon: 'play_arrow' },
           'Ask a project member with permission to start runs to start the job.'),
       };
     case 'exec_jobs':

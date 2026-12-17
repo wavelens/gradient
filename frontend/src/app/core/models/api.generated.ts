@@ -860,7 +860,6 @@ export interface CreateProjectResponse {
 export interface CreateProjectSshKeyRequest {
   name: string;
   public_key: string;
-  permissions: string[];
 }
 
 export interface CreatePullRequestRequest {
@@ -2511,7 +2510,7 @@ export interface PendingUserDecisionsResponse {
   team_requests: TeamGrantRequestInboxEntry[];
 }
 
-export type Permission = "viewProject" | "manageProjectSettings" | "deleteProject" | "manageMembers" | "manageRoles" | "manageIntegrations" | "manageActions" | "manageWorkers" | "manageSubscriptions" | "manageSshKey" | "createTask" | "editTask" | "triggerEvaluation" | "manageTriggers" | "manageWebhooks" | "openJobTerminal" | "manageNotices" | "manageProjectApiAndLoginKeys" | "createProject" | "readSuperuser" | "writeSuperuser";
+export type Permission = "viewProject" | "manageProjectSettings" | "deleteProject" | "manageMembers" | "manageRoles" | "manageIntegrations" | "manageActions" | "manageWorkers" | "manageSubscriptions" | "manageSshKey" | "createTask" | "editTask" | "triggerEvaluation" | "manageTriggers" | "manageWebhooks" | "openJobTerminal" | "runExecJob" | "manageNotices" | "manageProjectApiAndLoginKeys" | "createProject" | "readSuperuser" | "writeSuperuser";
 
 export interface PermissionEntry {
   id: string;

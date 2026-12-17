@@ -26,6 +26,7 @@ export const EVERY_PERMISSION: Permission[] = [
   'manageWebhooks',
   'manageNotices',
   'openJobTerminal',
+  'runExecJob',
   'manageProjectApiAndLoginKeys',
 ];
 
@@ -59,8 +60,8 @@ export function projectRouteStub(
 
 export function taskAccessData(access: AccessState, task: Partial<TaskDetailsResponse> = {}) {
   const permissions: Permission[] = [
-    ...(access.canEdit ? EVERY_PERMISSION.filter((p) => p !== 'triggerEvaluation') : ['viewProject' as const]),
-    ...(access.canTrigger ? ['triggerEvaluation' as const] : []),
+    ...(access.canEdit ? EVERY_PERMISSION.filter((p) => p !== 'triggerEvaluation' && p !== 'runExecJob') : ['viewProject' as const]),
+    ...(access.canTrigger ? (['triggerEvaluation', 'runExecJob'] as const) : []),
   ];
   return { taskAccess: { task: { managed: access.managed, permissions, ...task } as TaskDetailsResponse, access } };
 }

@@ -25,6 +25,12 @@ async fn roll_back_to_before_migration(db: &TestDatabase) {
         .expect("the migrations roll back");
 }
 
+async fn apply_migration_under_test(db: &TestDatabase) {
+    Migrator::up(&db.connection(), Some(1))
+        .await
+        .expect("the migration applies");
+}
+
 #[tokio::test]
 async fn pinned_api_keys_become_per_target_permission_rows_with_identical_reach() {
     let db = TestDatabase::create().await;
@@ -56,9 +62,7 @@ async fn pinned_api_keys_become_per_target_permission_rows_with_identical_reach(
     ))
     .await;
 
-    Migrator::up(&db.connection(), None)
-        .await
-        .expect("the migrations apply");
+    apply_migration_under_test(&db).await;
 
     assert_eq!(
         db.texts(
@@ -110,9 +114,7 @@ async fn a_user_ssh_key_keeps_its_owner_and_fingerprint_in_the_ssh_key_table() {
     ))
     .await;
 
-    Migrator::up(&db.connection(), None)
-        .await
-        .expect("the migrations apply");
+    apply_migration_under_test(&db).await;
 
     assert_eq!(
         db.texts(

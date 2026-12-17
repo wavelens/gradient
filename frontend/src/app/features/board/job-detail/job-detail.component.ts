@@ -612,7 +612,7 @@ export class BoardJobDetailComponent implements OnInit {
   protected superuser = computed(() => this.auth.user()?.superuser === true);
 
   pendingAccess = computed(() =>
-    waitingAccessFrom(this.pending()?.permissions ?? [], false, this.superuser()));
+    waitingAccessFrom(this.pending()?.permissions ?? [], this.superuser()));
 
   canAbort = computed(() => {
     const j = this.job();

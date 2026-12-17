@@ -19,7 +19,6 @@ import type {
 } from '@core/models';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { AuthService } from '@core/services/auth.service';
-import { accessFromEntity } from '@core/models/access.model';
 import { links } from '@shared/routing';
 import { EvaluationsService } from '@core/services/evaluations.service';
 import {
@@ -102,7 +101,7 @@ export class EvaluationSummaryComponent implements OnInit {
 
   waitingAccess = computed(() => {
     const task = this.taskWithUserPermissionsSignal();
-    return waitingAccessFrom(task?.permissions ?? [], !!task && accessFromEntity(task).canTrigger, this.auth.user()?.superuser === true);
+    return waitingAccessFrom(task?.permissions ?? [], this.auth.user()?.superuser === true);
   });
   pendingJobLink = computed(() => (this.auth.isAuthenticated() ? links.boardPendingJob({ evaluation_id: this.evaluationId }) : null));
 

@@ -12,7 +12,7 @@ import { taskAccessData } from '@core/resolvers/access-route.testing';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
 import { EMPTY, type Observable, of, throwError } from 'rxjs';
 import { vi } from 'vitest';
-import type { ExecJobLog, ExecJobResponse, ExecJobStatus } from '@core/models';
+import type { ExecJobLog, ExecJobResponse, ExecJobStatus, Permission } from '@core/models';
 import { ExecJobsService } from '@core/services/exec-jobs.service';
 import { ApiError } from '@core/services/api.service';
 import { MessageService } from '@gradient/ui/ui';
@@ -127,6 +127,7 @@ function setup(
   query: Record<string, string> = {},
   response?: ExecJobResponse,
   canTrigger = true,
+  taskPermissions?: Permission[],
 ): Setup {
   const abort = vi.fn(() => of('Success'));
   const confirm = vi.fn((request: ConfirmRequest): Observable<unknown> => request.action());
@@ -140,7 +141,7 @@ function setup(
       paramMap: convertToParamMap({ project: 'acme', task: 'demo', job: 'j1' }),
       queryParamMap: convertToParamMap(query),
     },
-    parent: { data: of(taskAccessData({ managed: false, canEdit: canTrigger, canTrigger })) },
+    parent: { data: of(taskAccessData({ managed: false, canEdit: canTrigger, canTrigger }, taskPermissions ? { permissions: taskPermissions } : {})) },
   } as unknown as ActivatedRoute;
   TestBed.configureTestingModule({
     imports: [ExecJobPageComponent],
@@ -313,6 +314,18 @@ describe('ExecJobPageComponent', () => {
       summary: 'Failed to start exec job',
       detail: 'exec jobs are disabled for this task',
     }));
+  });
+
+  it('offers abort but neither run again nor keep VM running without the runExecJob permission', () => {
+    const buttonLabels = (status: ExecJobStatus) => {
+      TestBed.resetTestingModule();
+      const { fixture } = setup(status, SSH, {}, undefined, true, ['viewProject', 'triggerEvaluation']);
+      return Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('.info-bar-right button')).map((b) => (b.textContent ?? '').trim());
+    };
+    const running = buttonLabels('running');
+    expect(running.some((label) => label.includes('Abort'))).toBe(true);
+    expect(running.some((label) => label.includes('Keep VM running'))).toBe(false);
+    expect(buttonLabels('failed').some((label) => label.includes('Run again'))).toBe(false);
   });
 
   it('drops the log of the previous run while the job waits in the queue again', () => {

@@ -194,7 +194,7 @@ export class DashboardTaskTableComponent implements OnInit {
 
   newestEvaluationWaitingReasonTitle(project: string, latest: Latest | null | undefined): string | null {
     if (!latest || (!latest.waiting_reason && latest.status !== 'Waiting')) return null;
-    return explainWaiting(latest.waiting_reason, project, waitingAccessFrom([], false, false)).title;
+    return explainWaiting(latest.waiting_reason, project, waitingAccessFrom([], false)).title;
   }
 
   load(): void {

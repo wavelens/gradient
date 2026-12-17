@@ -1431,7 +1431,7 @@
         default = [ ];
         example = [ "viewProject" "triggerEvaluation" ];
         description = ''
-          Set the permissions for the key on all projects where the owner is a member. Use camelCase identifiers such as `viewProject`, `triggerEvaluation`, `editTask` and `manageMembers`. All of them appear in `GET /user/keys/permissions`. Non-empty lists always receive `viewProject` from Gradient. Keys need at least one entry in one of `permissions`, `cache_permissions`, `projects`, or `caches`. Server-wide permissions belong only here. Only keys without `projects` and `caches` entries can have server-wide permissions. A key with `createProject` can create projects. A key with `readSuperuser` can use the owner's superuser rights on GET, HEAD and OPTIONS requests. The same key with `writeSuperuser` can use those rights on all other requests. Superuser rights also need `superuser = true` on the owner. A shell, console and port forward for an exec job need `openJobTerminal`.
+          Set the permissions for the key on all projects where the owner is a member. Use camelCase identifiers such as `viewProject`, `triggerEvaluation`, `editTask` and `manageMembers`. All of them appear in `GET /user/keys/permissions`. Non-empty lists always receive `viewProject` from Gradient. Keys need at least one entry in one of `permissions`, `cache_permissions`, `projects`, or `caches`. Server-wide permissions belong only here. Only keys without `projects` and `caches` entries can have server-wide permissions. A key with `createProject` can create projects. A key with `readSuperuser` can use the owner's superuser rights on GET, HEAD and OPTIONS requests. The same key with `writeSuperuser` can use those rights on all other requests. Superuser rights also need `superuser = true` on the owner. A shell, console and port forward for an exec job need `openJobTerminal`. Starting an exec job by hand, Run again and Keep VM running need `runExecJob`.
         '';
       };
 
@@ -1485,7 +1485,7 @@
         type = types.listOf types.str;
         example = [ "viewProject" "triggerEvaluation" ];
         description = ''
-          Permissions granted by the role, as camelCase identifiers. It must not be empty. Shell, console, port forwarding and SSH logins in exec jobs need `openJobTerminal`.
+          Permissions granted by the role, as camelCase identifiers. It must not be empty. Shell, console, port forwarding and SSH logins in exec jobs need `openJobTerminal`. Starting an exec job by hand, Run again and Keep VM running need `runExecJob`.
         '';
       };
     };

@@ -109,7 +109,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   access = injectTaskAccess();
   triggerAccess = computed(() => this.accessService.triggerAccess(this.access()));
   waitingAccess = computed(() =>
-    waitingAccessFrom(this.resolved()?.task.permissions ?? [], this.canTrigger(), this.isSuperuser()),
+    waitingAccessFrom(this.resolved()?.task.permissions ?? [], this.isSuperuser()),
   );
 
   private resolved = injectTaskAccessData();

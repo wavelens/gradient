@@ -350,6 +350,47 @@ async fn a_member_without_trigger_permission_cannot_control_an_exec_job() {
 }
 
 #[tokio::test]
+async fn a_member_with_trigger_evaluation_but_without_run_exec_job_cannot_run_or_keep_an_exec_job()
+{
+    let trigger_role = role::Model {
+        permission: mask_from(&[Permission::ViewProject, Permission::TriggerEvaluation]),
+        ..view_role()
+    };
+    for (delete, action) in [
+        (false, "run"),
+        (false, "keep-vm-running"),
+        (true, "keep-vm-running"),
+    ] {
+        let (db, auth) = signed_in_as(user());
+        let db = with_job(db, ExecJobStatus::Running)
+            .append_query_results([vec![project()]])
+            .append_query_results([vec![project_access::Model {
+                team: None,
+                project: project().id,
+                user: user().id,
+                role: trigger_role.id,
+            }]])
+            .append_query_results([vec![trigger_role.clone()]]);
+        let server = make_test_server(db.into_connection());
+        let url = format!("/api/v1/exec/{}/{action}", job_id());
+
+        let res = if delete {
+            server.delete(&url)
+        } else {
+            server.post(&url)
+        }
+        .add_header("authorization", auth)
+        .await;
+
+        assert_eq!(
+            res.status_code(),
+            StatusCode::FORBIDDEN,
+            "delete={delete} {action}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_outsider_cannot_open_a_console() {
     let (db, auth) = signed_in_as(user());
     let db = with_job(db, ExecJobStatus::Running)

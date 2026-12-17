@@ -317,6 +317,21 @@ The shell, console, and port forwarding of running jobs require the new project 
 - Admins remove `openJobTerminal` from custom roles for a project so that those roles can start evaluations without terminal access.
 - One schema migration. No configuration change.
 
+### Run Exec Jobs
+
+The manual start of an exec job, **Run again** and **Keep VM running** need the new project permission `runExecJob` ("run exec job").
+
+- The built-in Admin and Write roles get the new permission.
+- Custom roles and API keys with `triggerEvaluation` get `runExecJob` from the upgrade migration.
+- Roles and API keys from `services.gradient.state` get their declared `permissions` list back at every start. Admins add `runExecJob` to the declared roles and keys that need to start exec jobs.
+- Aborts of exec jobs still need only `triggerEvaluation`. Exec jobs that start on their own after a build need no permission.
+- One schema migration. No configuration change.
+
+### SSH Keys for Projects
+
+- Permission pickers no longer appear in the dialog for adding a project SSH key. New keys receive `viewProject`, `triggerEvaluation` and `openJobTerminal`. The permissions of new keys stay within the permissions of the member who created the key.
+- REST API calls to `POST /projects/{project}/ssh-keys` ignore the `permissions` field. Existing keys keep their permissions.
+
 ### Owner Team
 
 - Only Team Admins and superusers can set a team as owner of a project or cache. The same group can do this at creation and at owner change.

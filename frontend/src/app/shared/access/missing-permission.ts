@@ -29,6 +29,7 @@ const minimumBuiltInRoleByPermissionWireName: Record<Permission | CachePermissio
   manageWebhooks: 'Write',
   manageNotices: 'Admin',
   openJobTerminal: 'Write',
+  runExecJob: 'Write',
   createProject: 'Admin',
   readSuperuser: 'Admin',
   writeSuperuser: 'Admin',

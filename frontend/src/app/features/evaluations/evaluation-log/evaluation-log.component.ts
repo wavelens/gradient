@@ -150,7 +150,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
   triggerAccess = computed(() => this.accessService.triggerAccess(this.access()));
   private taskPermissions = signal<readonly Permission[]>([]);
   waitingAccess = computed(() =>
-    waitingAccessFrom(this.taskPermissions(), this.access().canTrigger, this.authService.user()?.superuser === true),
+    waitingAccessFrom(this.taskPermissions(), this.authService.user()?.superuser === true, { canStartExecJob: true }),
   );
   private clock = inject(CurrentTimeSignal);
   duration = computed(() => {
