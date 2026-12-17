@@ -23,7 +23,11 @@ impl Scheduler {
         job_id: &str,
         mut report: EvalStatsReport,
     ) -> anyhow::Result<()> {
-        let Some(evaluation_id) = self.active_job(job_id).await.map(|j| j.evaluation_id()) else {
+        let Some(evaluation_id) = self
+            .active_or_held_job(job_id)
+            .await
+            .map(|j| j.evaluation_id())
+        else {
             debug!(%job_id, "EvalStats dropped: no active job");
             return Ok(());
         };

@@ -762,7 +762,7 @@ impl SchedulerCase {
         key: &str,
         reported: &DiscoveredDerivation,
     ) -> DiscoveredDerivation {
-        match self.scheduler.active_job(key).await {
+        match self.scheduler.active_or_held_job(key).await {
             Some(PendingJob::Eval(job)) => {
                 self.upload_reported_derivation_as_evaluation_project_worker(
                     job.project_id,
@@ -779,7 +779,7 @@ impl SchedulerCase {
         key: &str,
         derivations: Vec<DiscoveredDerivation>,
     ) -> anyhow::Result<()> {
-        let Some(PendingJob::Eval(job)) = self.scheduler.active_job(key).await else {
+        let Some(PendingJob::Eval(job)) = self.scheduler.active_or_held_job(key).await else {
             anyhow::bail!("{key} is no active evaluation job");
         };
         self.scheduler

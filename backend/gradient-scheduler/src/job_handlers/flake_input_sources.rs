@@ -25,7 +25,7 @@ impl Scheduler {
         let Some(PendingJob::Eval(PendingEvalJob {
             task_id: Some(task),
             ..
-        })) = self.active_job(job_id).await
+        })) = self.active_or_held_job(job_id).await
         else {
             return;
         };

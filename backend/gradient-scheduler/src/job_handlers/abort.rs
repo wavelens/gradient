@@ -173,7 +173,7 @@ impl Scheduler {
         shared_build: DerivationBuildId,
     ) -> anyhow::Result<Result<(), BuildRefusal>> {
         if self
-            .active_job(&crate::jobs::build_job_key(shared_build))
+            .active_or_held_job(&crate::jobs::build_job_key(shared_build))
             .await
             .is_some()
         {

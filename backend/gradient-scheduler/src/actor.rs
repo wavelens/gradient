@@ -400,11 +400,11 @@ pub enum SchedulerMsg {
         job_ids: Vec<String>,
         reply: RpcReplyPort<CanceledJobs>,
     },
-    ActiveJob {
+    GetJobById {
         job_id: String,
         reply: RpcReplyPort<Option<PendingJob>>,
     },
-    ActiveJobWorker {
+    RunningOrHeldJobWorkerIds {
         job_id: String,
         reply: RpcReplyPort<Option<(String, DispatchedJobId)>>,
     },
@@ -659,8 +659,8 @@ impl SchedulerMsg {
             Self::AbortEvaluation { .. } => "AbortEvaluation",
             Self::Prioritize { .. } => "Prioritize",
             Self::CancelJobs { .. } => "CancelJobs",
-            Self::ActiveJob { .. } => "ActiveJob",
-            Self::ActiveJobWorker { .. } => "ActiveJobWorker",
+            Self::GetJobById { .. } => "GetJobById",
+            Self::RunningOrHeldJobWorkerIds { .. } => "RunningOrHeldJobWorkerIds",
             Self::MarkEvaluationJobReportBatchLost { .. } => "MarkEvaluationJobReportBatchLost",
             Self::ActiveBuildDispatch { .. } => "ActiveBuildDispatch",
             Self::AcceptFirstActiveBuildOutputReport { .. } => "AcceptFirstActiveBuildOutputReport",
@@ -3008,13 +3008,13 @@ impl CoreActor {
                 }
                 let _ = reply.send(canceled);
             }
-            SchedulerMsg::ActiveJob { job_id, reply } => {
-                let _ = reply.send(core.tracker.job_on_worker(&job_id).cloned());
+            SchedulerMsg::GetJobById { job_id, reply } => {
+                let _ = reply.send(core.tracker.running_or_reclaim_job(&job_id).cloned());
             }
-            SchedulerMsg::ActiveJobWorker { job_id, reply } => {
+            SchedulerMsg::RunningOrHeldJobWorkerIds { job_id, reply } => {
                 let _ = reply.send(
                     core.tracker
-                        .worker_and_dispatch_for_active_or_reclaim(&job_id),
+                        .worker_and_dispatch_for_running_or_reclaim(&job_id),
                 );
             }
             SchedulerMsg::MarkEvaluationJobReportBatchLost {

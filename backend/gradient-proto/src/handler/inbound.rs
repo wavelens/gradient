@@ -1960,7 +1960,7 @@ impl RpcContext {
             .into_iter()
             .collect();
         let lookup = async {
-            match self.scheduler.active_job(&job_id).await {
+            match self.scheduler.active_or_held_job(&job_id).await {
                 Some(job) if job.prunes_walk() => {
                     match self.handles.graph.known_derivations(hashes).await {
                         Ok(known) => known,

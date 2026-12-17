@@ -690,7 +690,9 @@ impl Scheduler {
     }
 
     pub async fn project_for_job(&self, job_id: &str) -> Option<ProjectId> {
-        self.active_job(job_id).await.map(|j| j.project_id())
+        self.active_or_held_job(job_id)
+            .await
+            .map(|j| j.project_id())
     }
 
     pub(crate) fn announce_assignment(&self, worker_id: &str, record: &AssignmentRecord) {

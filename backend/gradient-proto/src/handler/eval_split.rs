@@ -45,7 +45,7 @@ async fn active_job_project_store_path_mapper(
     scheduler: &Scheduler,
     job_id: &str,
 ) -> Option<StorePathMapper> {
-    let project = scheduler.active_job(job_id).await?.project_id();
+    let project = scheduler.active_or_held_job(job_id).await?.project_id();
     project_mapper(&scheduler.db, project).await
 }
 
