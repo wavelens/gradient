@@ -35,6 +35,10 @@ impl StopAtPhaseRequest {
         self.forwarded = true;
     }
 
+    pub fn requested(&self) -> bool {
+        *self.updates.borrow()
+    }
+
     pub async fn forward(agent: &mut AgentClient) -> Result<()> {
         match agent.version() >= GUEST_STOP_AFTER_PHASE_SINCE {
             true => agent.send(&WorkerToAgent::StopAfterPhase).await,

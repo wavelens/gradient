@@ -440,6 +440,9 @@ pub async fn finish<R: ExecReport>(
         job.channels.end(exit_code, agent, reporter).await;
     }
     let stop = match followed {
+        Followed::Exited(code) if code != 0 && job.stop_at_phase_end.requested() => {
+            return Err(Stop::Aborted.into_error());
+        }
         Followed::Exited(code) => return exit_result(code).map_err(anyhow::Error::from),
         Followed::Ended(e) => return Err(e.into()),
         Followed::LeftRunning => {
@@ -1368,6 +1371,32 @@ mod tests {
 
         assert_eq!(asked, Some(WorkerToAgent::StopAfterPhase));
         assert!(matches!(followed, Followed::Exited(0)), "{followed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_program_killed_after_an_abort_request_ends_the_job_as_aborted() {
+        let (mut agent, mut guest) = connected().await;
+        let (switch, updates) = watch::channel(false);
+        let mut job = GuestJob {
+            stop_at_phase_end: StopAtPhaseRequest::new(updates),
+            ..unwatched_job()
+        };
+        let fake_agent = async move {
+            switch.send_replace(true);
+            guest.recv::<WorkerToAgent>().await.unwrap();
+            guest
+                .send(&AgentToWorker::Exited { code: 143 })
+                .await
+                .unwrap();
+            (guest, switch)
+        };
+
+        let mut recorder = Recorder::default();
+        let (finished, _guest) =
+            tokio::join!(finish(&mut agent, &mut recorder, &mut job), fake_agent);
+
+        let error = finished.unwrap_err();
+        assert!(error.downcast_ref::<JobAborted>().is_some(), "{error:?}");
     }
 
     async fn followed_in(
