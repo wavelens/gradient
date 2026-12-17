@@ -24,7 +24,7 @@ function service(graph: ClosureGraph) {
     getBuildRuntimeClosure: vi.fn(() => of(graph)),
     getEvalRuntimeClosure: vi.fn(() => of(graph)),
     getEvaluation: vi.fn(() => of({ commit: 'abcdef1234567890', task_name: 'ci', task_display_name: 'CI checks' })),
-    getBuild: vi.fn(() => of({ id: 'x1', evaluation: 'e9' })),
+    getBuild: vi.fn(() => of({ id: 'x1', evaluation: 'e9', derivation_path: '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-2.12.drv' })),
   };
 }
 
@@ -158,13 +158,19 @@ describe('ClosureGraphComponent - diagram', () => {
     [...root.querySelectorAll('button')].find((b) => b.textContent?.includes('Try Again'))!.click();
     fixture.detectChanges();
     expect(svc.getBuildRuntimeClosure).toHaveBeenCalledTimes(2);
-    expect(root.querySelector('gr-empty-state')?.textContent).toContain('No outputs to measure');
+    expect(root.querySelector('gr-empty-state')?.textContent).toContain('No packages in this closure');
   });
 
   it('explains an empty closure instead of drawing an empty canvas', () => {
     const root = setup('build').fixture.nativeElement as HTMLElement;
     expect(root.querySelector('svg.sankey-svg')).toBeNull();
-    expect(root.querySelector('gr-empty-state')?.textContent).toContain('No outputs to measure');
+    expect(root.querySelector('gr-empty-state')?.textContent).toContain('No packages in this closure');
     expect(root.textContent).not.toContain('0 packages in closure');
+  });
+
+  it('keeps the build name above an empty closure', () => {
+    const root = setup('build').fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('h1')?.textContent).toContain('hello-2.12');
+    expect(root.querySelector('gr-badge')?.textContent).toContain('Runtime closure');
   });
 });

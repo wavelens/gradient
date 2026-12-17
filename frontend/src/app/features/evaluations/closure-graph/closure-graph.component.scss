@@ -70,7 +70,7 @@
     flex-wrap: wrap;
     margin-top: 2px;
 
-    span { white-space: nowrap; }
+    span:not(.header-description) { white-space: nowrap; }
     .sep { opacity: 0.4; }
   }
 

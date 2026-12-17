@@ -136,6 +136,7 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
   private didDrag = false;
 
   private liveSub?: Subscription;
+  private loadSub?: Subscription;
   private timerInterval?: ReturnType<typeof setInterval>;
 
   ngOnInit(): void {
@@ -166,6 +167,7 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
     document.documentElement.style.overflow = '';
     document.body.style.overflow = '';
     this.liveSub?.unsubscribe();
+    this.loadSub?.unsubscribe();
     if (this.timerInterval) clearInterval(this.timerInterval);
   }
 
@@ -174,7 +176,8 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
     this.loadError.set(null);
     this.liveSub?.unsubscribe();
     if (this.timerInterval) clearInterval(this.timerInterval);
-    this.evalService.getBuildGraph(this.buildId, this.direction()).subscribe({
+    this.loadSub?.unsubscribe();
+    this.loadSub = this.evalService.getBuildGraph(this.buildId, this.direction()).subscribe({
       next: (graph) => {
         this.rootId.set(graph.root);
         this.nodeCount.set(graph.nodes.length);
@@ -396,6 +399,7 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
     if (node.build) {
       g.setAttribute('tabindex', '0');
       g.setAttribute('role', 'link');
+      g.setAttribute('aria-label', `${node.name}, ${this.statusLabel(node.status)}`);
       g.addEventListener('click', () => {
         if (!this.didDrag) this.navigateToEvaluationLogForNode(node);
       });
@@ -427,6 +431,7 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
       const color = this.nodeColor(node.status);
       const stripe = el.querySelectorAll('rect')[2];
       if (stripe) paint(stripe, 'fill', color);
+      if (el.hasAttribute('aria-label')) el.setAttribute('aria-label', `${node.name}, ${this.statusLabel(node.status)}`);
 
       if (node.id === this.rootId()) {
         const bg = el.querySelectorAll('rect')[1];
