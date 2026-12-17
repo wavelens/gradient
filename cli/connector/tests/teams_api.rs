@@ -169,7 +169,9 @@ async fn add_user_posts_member_request() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/v1/teams/ops/members"))
-        .and(body_json(json!({"user": "bob", "role": "member"})))
+        .and(body_json(
+            json!({"user": "bob", "role": "member", "add_as_member_immediately": false}),
+        ))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(json!({"error": false, "message": "Invitation sent"})),

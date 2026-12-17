@@ -172,7 +172,7 @@ async fn invite_cache_member_posts_user_and_role_as_json() {
     Mock::given(method("POST"))
         .and(path("/api/v1/caches/mycache/members"))
         .and(body_json(
-            serde_json::json!({"user": "bob", "role": "View"}),
+            serde_json::json!({"user": "bob", "role": "View", "add_as_member_immediately": false}),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(ok("invited")))
         .expect(1)
@@ -357,7 +357,8 @@ async fn create_cache_webhook_returns_secret() {
         .and(body_json(serde_json::json!({
             "name": "hook",
             "url": "https://example.com/hook",
-            "events": ["cache.*"]
+            "events": ["cache.*"],
+            "active": true
         })))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(ok(serde_json::json!({

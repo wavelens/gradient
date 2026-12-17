@@ -95,7 +95,8 @@ async fn create_returns_webhook_and_secret() {
         .and(body_json(json!({
             "name": "notify",
             "url": "https://example.com/hook",
-            "events": ["build.*"]
+            "events": ["build.*"],
+            "active": true
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "error": false,
