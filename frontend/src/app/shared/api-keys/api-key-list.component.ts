@@ -536,7 +536,7 @@ export class ApiKeyListComponent implements OnInit {
       .confirm({
         title: 'Delete API key',
         target: key.name,
-        consequence: 'It stops working and the list no longer shows it. Scripts and pipelines that use this key lose access.',
+        consequence: 'It will stop working immediately. Scripts and pipelines that use this key lose access.',
         confirmLabel: 'Delete',
         failure: 'Deleting the API key failed.',
         action: () => this.requests().delete(key),
