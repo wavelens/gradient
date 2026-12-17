@@ -142,6 +142,7 @@ async fn admin_storage_decodes_disk_and_cache_usage() {
         .and(path("/api/v1/admin/storage"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(ok(serde_json::json!({
+                "backend": "file",
                 "disk_total_bytes": 1000,
                 "disk_free_bytes": 400,
                 "caches": [{
