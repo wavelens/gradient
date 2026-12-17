@@ -5,8 +5,12 @@
 
 use super::helpers::{content_variant_served_by_cache, delete_nar_from_cache};
 use super::refusal::CacheRefusal;
+use crate::access::{
+    Caller, ProjectItemAccessRequirement, ProjectItemLocation, can_access_project_resource,
+};
 use crate::api_spec::CachePath;
 use crate::audit::Audit;
+use crate::authorization::ApiKeyContext;
 use crate::error::{WebError, WebResult};
 use crate::extractors::Query;
 use crate::helpers::{OptionExt, ok_json};
@@ -18,7 +22,9 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-pub use gradient_api_types::{CachedPathPinStateChangeCount, NarDetail, NarStats};
+pub use gradient_api_types::{
+    CachedPathPinStateChangeCount, NarDetail, NarStats, ProjectTaskKeepingPath,
+};
 use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_db::cached_paths::{NarFilter, NarOrder, NarSummary};
@@ -55,6 +61,8 @@ fn build_nar_detail_from_cached_path_row_with_signature_references_pinning_user_
     signature: MCachedPathSignature,
     references: Vec<String>,
     pinned_by_username: Option<String>,
+    retaining_project_tasks: Vec<ProjectTaskKeepingPath>,
+    retaining_project_tasks_truncated: bool,
     mapper: &StorePathMapper,
 ) -> NarDetail {
     NarDetail {
@@ -77,6 +85,68 @@ fn build_nar_detail_from_cached_path_row_with_signature_references_pinning_user_
         signed: signature.signature.is_some(),
         pinned_at: signature.pinned_at,
         pinned_by_username,
+        retaining_project_tasks,
+        retaining_project_tasks_truncated,
+    }
+}
+
+async fn viewable_project_tasks(
+    db: &DbContext,
+    caller: Caller<'_>,
+    api_key: Option<&ApiKeyContext>,
+    pairs: Vec<(MProject, MTask)>,
+) -> WebResult<Vec<ProjectTaskKeepingPath>> {
+    let bound_job = api_key.and_then(|key| key.job_binding);
+    let mut can_view_by_project = std::collections::HashMap::<ProjectId, bool>::new();
+    let mut viewable = Vec::with_capacity(pairs.len());
+    for (project, task) in pairs {
+        let location = ProjectItemLocation::ItemInTask {
+            task: task.id,
+            parent_exec_job: None,
+        };
+        if bound_job.is_some_and(|binding| !binding.allows_resource(location)) {
+            continue;
+        }
+        let can_view = match can_view_by_project.get(&project.id) {
+            Some(can_view) => *can_view,
+            None => {
+                let can_view = can_view_project(db, caller, api_key, &project).await?;
+                can_view_by_project.insert(project.id, can_view);
+                can_view
+            }
+        };
+        if can_view {
+            viewable.push(ProjectTaskKeepingPath {
+                project: project.name,
+                project_display_name: project.display_name,
+                task: task.name,
+                task_display_name: task.display_name,
+            });
+        }
+    }
+    Ok(viewable)
+}
+
+async fn can_view_project(
+    db: &DbContext,
+    caller: Caller<'_>,
+    api_key: Option<&ApiKeyContext>,
+    project: &MProject,
+) -> WebResult<bool> {
+    match can_access_project_resource(
+        &db.web_db,
+        caller,
+        api_key,
+        project,
+        ProjectItemLocation::ProjectAsWhole,
+        ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
+        Resource::Project,
+    )
+    .await
+    {
+        Ok(()) => Ok(true),
+        Err(error) if error.status() == StatusCode::NOT_FOUND => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -176,7 +246,12 @@ pub async fn list(
 )]
 pub async fn show(
     CacheScope {
-        cache, db, params, ..
+        cache,
+        db,
+        params,
+        user,
+        api_key,
+        ..
     }: CacheScope<Readable>,
 ) -> WebResult<Json<BaseResponse<NarDetail>>> {
     let hash: String = params.param("hash")?;
@@ -202,11 +277,22 @@ pub async fn show(
             .map(|user| user.username),
         None => None,
     };
+    let holders =
+        gradient_db::cached_paths::projects_and_tasks_for_store_path(&db.web_db, &hash).await?;
+    let retaining_project_tasks = viewable_project_tasks(
+        &db,
+        Caller::from_user_and_api_key(&user, api_key.as_ref()),
+        api_key.as_ref(),
+        holders.pairs,
+    )
+    .await?;
     Ok(ok_json(build_nar_detail_from_cached_path_row_with_signature_references_pinning_user_and_store_path_mapper(
         cp,
         sig,
         references,
         pinned_by_username,
+        retaining_project_tasks,
+        holders.truncated,
         &mapper,
     )))
 }
@@ -386,6 +472,107 @@ pub async fn delete(
     audit.write(Action::CacheNarDelete, EventOwner::cache(cache.id), serde_json::json!({ "cache_id": cache.id.to_string(), "cache_name": cache.name, "hash": hash, "store_path": original_text(&mapper, cp.store_path()), "ref_counted_others": outcome.ref_counted_others, }))
     .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod viewable_project_tasks_tests {
+    use super::*;
+    use crate::permissions::{CachePermission, Permission, cache_mask_from, mask_from};
+    use gradient_test_support::state::TestState;
+
+    fn project_and_task(name: &str, public: bool) -> (MProject, MTask) {
+        let project = gradient_entity::project::Model {
+            id: ProjectId::now_v7(),
+            name: name.into(),
+            display_name: name.to_uppercase(),
+            public,
+            ..Default::default()
+        };
+        let task = gradient_entity::task::Model {
+            id: TaskId::now_v7(),
+            project: project.id,
+            name: "main".into(),
+            display_name: "Main".into(),
+            ..Default::default()
+        };
+        (project, task)
+    }
+
+    fn cache_only_key() -> ApiKeyContext {
+        ApiKeyContext {
+            all_projects_mask: 0,
+            all_caches_mask: cache_mask_from(&[CachePermission::ViewCache]),
+            targets: Default::default(),
+            allowed_ips: Vec::new(),
+            job_binding: None,
+            project_or_cache_key_id: None,
+        }
+    }
+
+    async fn viewable_names(
+        caller: Caller<'_>,
+        api_key: Option<&ApiKeyContext>,
+        pairs: Vec<(MProject, MTask)>,
+    ) -> Vec<(String, String)> {
+        let state = TestState::new().build();
+        viewable_project_tasks(&state.db(), caller, api_key, pairs)
+            .await
+            .expect("Access check")
+            .into_iter()
+            .map(|holder| (holder.project, holder.task))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn anonymous_caller_sees_public_project_task_and_not_private_one() {
+        let pairs = vec![
+            project_and_task("open", true),
+            project_and_task("secret", false),
+        ];
+
+        assert_eq!(
+            viewable_names(Caller::Anon, None, pairs).await,
+            vec![("open".to_owned(), "main".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_only_api_key_sees_public_project_task_and_not_private_one() {
+        let key = cache_only_key();
+        let pairs = vec![
+            project_and_task("open", true),
+            project_and_task("secret", false),
+        ];
+
+        assert_eq!(
+            viewable_names(Caller::ApiKey(&key), Some(&key), pairs).await,
+            vec![("open".to_owned(), "main".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn job_bound_api_key_sees_only_its_own_task() {
+        let (project, bound_task) = project_and_task("open", true);
+        let other_task = gradient_entity::task::Model {
+            id: TaskId::now_v7(),
+            name: "other".into(),
+            ..bound_task.clone()
+        };
+        let key = ApiKeyContext {
+            all_projects_mask: mask_from(&[Permission::ViewProject]),
+            job_binding: Some(crate::authorization::JobTokenTaskAndExecJobIds {
+                task: bound_task.id,
+                exec_job: ExecJobId::now_v7(),
+            }),
+            ..cache_only_key()
+        };
+        let pairs = vec![(project.clone(), bound_task), (project, other_task)];
+
+        assert_eq!(
+            viewable_names(Caller::ApiKey(&key), Some(&key), pairs).await,
+            vec![("open".to_owned(), "main".to_owned())]
+        );
+    }
 }
 
 #[cfg(test)]

@@ -10498,7 +10498,7 @@ paths:
       tags:
       - projects
       summary: Add project SSH key
-      description: Add an OpenSSH public key to a project. The wire names of project permissions go in `permissions`. These names can cover only the permissions of the caller on the project. A fingerprint can belong to one user key or one project key only. Otherwise the response is `409`. Call this endpoint from a browser session with the `manageProjectApiAndLoginKeys` permission.
+      description: Add an OpenSSH public key to a project. Put the wire name of the project permission in `permissions`. Only `viewProject`, `triggerEvaluation`, and `openJobTerminal` can appear. SSH sessions don't check other permissions. These names can only refer to the caller's permissions on the project. A fingerprint can belong to only one user key or one project key. Otherwise, the response is `409`. Call this endpoint from a browser session with `manageProjectApiAndLoginKeys` permission.
       operationId: createProjectSshKey
       parameters:
       - name: project
@@ -24195,6 +24195,8 @@ components:
       - created_at
       - fetch_count
       - signed
+      - retaining_project_tasks
+      - retaining_project_tasks_truncated
       properties:
         hash:
           type: string
@@ -24254,6 +24256,14 @@ components:
           type:
           - string
           - 'null'
+        retaining_project_tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProjectTaskKeepingPath'
+          description: Projects and tasks with evaluations that build or use this package, directly or through a dependent package. Lists only projects the caller can view.
+        retaining_project_tasks_truncated:
+          type: boolean
+          description: True when a size limit stopped the search early. `retaining_project_tasks` can miss some tasks.
     NarList:
       type: object
       required:
@@ -25816,6 +25826,22 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Permission'
+    ProjectTaskKeepingPath:
+      type: object
+      required:
+      - project
+      - project_display_name
+      - task
+      - task_display_name
+      properties:
+        project:
+          type: string
+        project_display_name:
+          type: string
+        task:
+          type: string
+        task_display_name:
+          type: string
     ProjectTaskReadinessEntry:
       type: object
       required:

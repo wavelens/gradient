@@ -74,6 +74,94 @@ crate::sql! {
         tier = Bulk;
 }
 
+const MAX_DEPENDENT_DERIVATIONS_VISITED: usize = 5_000;
+
+fn projects_and_tasks_for_store_path_sql() -> String {
+    format!(
+        "WITH RECURSIVE {dependents}, \
+         visited AS MATERIALIZED ( \
+             SELECT a.derivation, row_number() OVER () AS n \
+             FROM dependents a LIMIT {limit_plus_one}), \
+         holders AS ( \
+             SELECT ev.task FROM visited v \
+             JOIN build_job bj ON bj.derivation = v.derivation \
+             JOIN evaluation ev ON ev.id = bj.evaluation \
+             WHERE v.n <= {limit} AND ev.task IS NOT NULL \
+             UNION \
+             SELECT ep.task FROM visited v \
+             JOIN entry_point ep ON ep.derivation = v.derivation \
+             WHERE v.n <= {limit}) \
+         SELECT h.task, (SELECT count(*) > {limit} FROM visited) AS truncated \
+         FROM (SELECT 1) one LEFT JOIN holders h ON true",
+        dependents = crate::graph::walks::dependency_closure_cte_body(
+            "dependents",
+            "SELECT seed.derivation FROM ( \
+                 SELECT o.derivation FROM derivation_output o WHERE o.hash = $1 \
+                 UNION SELECT d.id FROM derivation d WHERE d.hash = $1 \
+                 UNION SELECT s.derivation FROM derivation_input_source s WHERE s.hash = $1 \
+             ) seed",
+            crate::graph::walks::ClosureDirection::WantedBy,
+        ),
+        limit = MAX_DEPENDENT_DERIVATIONS_VISITED,
+        limit_plus_one = MAX_DEPENDENT_DERIVATIONS_VISITED + 1,
+    )
+}
+
+crate::sql_fn! {
+    PROJECTS_AND_TASKS_FOR_STORE_PATH = projects_and_tasks_for_store_path_sql,
+        params = [CachedPathHash],
+        tier = Walk,
+        flags = [Walk];
+}
+
+pub struct CappedProjectTaskPairs {
+    pub pairs: Vec<(MProject, MTask)>,
+    pub truncated: bool,
+}
+
+/// A fixed cap on the number of derivations can end the walk. This cap can leave an incomplete
+/// list for a path with many dependents in the graph.
+pub async fn projects_and_tasks_for_store_path<C>(
+    db: &C,
+    hash: &str,
+) -> Result<CappedProjectTaskPairs, DbErr>
+where
+    C: ConnectionTrait
+        + sea_orm::TransactionTrait<Transaction = sea_orm::DatabaseTransaction>
+        + crate::HasOpenTransaction
+        + Sync,
+{
+    let walk = crate::graph::walks::begin_walk(db, &PROJECTS_AND_TASKS_FOR_STORE_PATH).await?;
+    let rows = walk
+        .query_all_raw(PROJECTS_AND_TASKS_FOR_STORE_PATH.bind([hash.into()]))
+        .await?;
+    walk.commit().await?;
+    let truncated = match rows.first() {
+        Some(row) => row.try_get::<bool>("", "truncated")?,
+        None => false,
+    };
+    let tasks = rows
+        .iter()
+        .filter_map(|row| {
+            row.try_get::<Option<uuid::Uuid>>("", "task")
+                .map(|task| task.map(TaskId::new))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let tasks = crate::lookup::by_ids::<ETask, _>(db, &tasks).await?;
+    let project_ids: Vec<ProjectId> = tasks.values().map(|task| task.project).collect();
+    let projects = crate::lookup::by_ids::<EProject, _>(db, &project_ids).await?;
+    let mut pairs: Vec<(MProject, MTask)> = tasks
+        .into_values()
+        .filter_map(|task| Some((projects.get(&task.project)?.clone(), task)))
+        .collect();
+    pairs.sort_by(|(a_project, a_task), (b_project, b_task)| {
+        (&a_project.name, &a_task.name).cmp(&(&b_project.name, &b_task.name))
+    });
+    Ok(CappedProjectTaskPairs { pairs, truncated })
+}
+
 pub async fn build_attempt_that_produced_derivation_output_served_by_cache<C: ConnectionTrait>(
     db: &C,
     cache: CacheId,
@@ -942,5 +1030,60 @@ mod tests {
             "Cache C1 has the output signature. Cache C1 doesn't trust the only variant, so the cache serves neither that derivation nor its build log."
         );
         readers.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn store_path_lists_every_task_naming_a_dependent_derivation_and_not_unrelated_tasks() {
+        const BUNDLE: &str = "j1j1j1j1j1j1j1j1j1j1j1j1j1j1j1j1-bundle-1.0.drv";
+        const LIB: &str = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1-lib-1.0.drv";
+        const LIB_OUT: &str = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
+        const APP: &str = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1-app-1.0.drv";
+        const TOOL: &str = "g1g1g1g1g1g1g1g1g1g1g1g1g1g1g1g1-tool-1.0.drv";
+        const UNRELATED: &str = "h1h1h1h1h1h1h1h1h1h1h1h1h1h1h1h1-unrelated-1.0.drv";
+        let (building, exporting, bundling, unrelated) = (
+            EvaluationId::now_v7(),
+            EvaluationId::now_v7(),
+            EvaluationId::now_v7(),
+            EvaluationId::now_v7(),
+        );
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(building)
+            .derivation(LIB)
+            .output(LIB_OUT)
+            .derivation(APP)
+            .depends_on(LIB)
+            .job()
+            .evaluation(exporting)
+            .derivation(TOOL)
+            .depends_on(LIB)
+            .entry_point("packages.x86_64-linux.tool")
+            .evaluation(bundling)
+            .derivation(BUNDLE)
+            .depends_on(APP)
+            .job()
+            .evaluation(unrelated)
+            .derivation(UNRELATED)
+            .job()
+            .into_database()
+            .await;
+
+        let found = projects_and_tasks_for_store_path(&db.connection(), LIB_OUT)
+            .await
+            .expect("the lookup runs");
+        let mut found_tasks: Vec<TaskId> = found.pairs.iter().map(|(_, task)| task.id).collect();
+        let mut expected = vec![
+            db.task_of(building).await,
+            db.task_of(exporting).await,
+            db.task_of(bundling).await,
+        ];
+        expected.sort_unstable();
+        found_tasks.sort_unstable();
+
+        assert_eq!(
+            (found_tasks, found.truncated),
+            (expected, false),
+            "APP, TOOL and BUNDLE above APP hold LIB_OUT; UNRELATED does not."
+        );
+        db.finish().await;
     }
 }
