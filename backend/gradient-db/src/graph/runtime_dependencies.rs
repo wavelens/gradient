@@ -272,7 +272,9 @@ crate::sql_fn! {
 WITH unrecorded AS MATERIALIZED (
     SELECT DISTINCT e.dependency AS derivation
     FROM build_job bj
-    JOIN derivation_dependency e ON e.derivation = bj.derivation AND e.kind = 1
+    JOIN derivation_build referrer
+      ON referrer.derivation = bj.derivation AND {open} AND referrer.missing_runtime_deps > 0
+    JOIN derivation_dependency e ON e.derivation = referrer.derivation AND e.kind = 1
     WHERE bj.evaluation = $1
       AND (SELECT NOT d.inputs_recorded FROM derivation d WHERE d.id = e.dependency)
       AND (SELECT NOT db.fetchable FROM derivation_build db WHERE db.derivation = e.dependency)
@@ -286,6 +288,7 @@ WHERE m.twin IS NOT NULL
 ORDER BY e.derivation, m.unrecorded
 "#,
         twin = twin_derivation_id_subquery("u.derivation"),
+        open = super::predicates::open_predicate("referrer"),
     ),
         params = [EvaluationId],
         tier = Walk;
