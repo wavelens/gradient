@@ -50,7 +50,7 @@ services.gradient.worker = {
 2.  Guests booted and paused ahead, waiting for a job. `0` by default.
 3.  Upper bound for warm guests for upcoming exec jobs on the server. `3` by default. Set `0` for a fixed `preWarm`.
 4.  Set exactly `vfio`, `dev` or `usb` per device. Bind each VFIO device to `vfio-pci` first. Each device entry can take `projects`, a string `"all"`, or a list of project UUIDs. Jobs for projects that don't appear in the list count as missing the device class.
-5.  Guests find a mount at `/mnt/<name>`. `perJob` mounts give every job a fresh directory below `path`. Mounts take `projects`, same as devices. Mount names consist of 1 to 64 ASCII letters, digits, `-`, or `_`. The names `work`, `control`, and `console` belong to the worker. Names outside these rules make the system evaluation fail.
+5.  Guests find a mount at `/mnt/<name>`. `perJob` mounts give every job a fresh directory below `path`. Mounts take `projects`, same as devices. Mount names consist of 1 to 64 ASCII letters, digits, `-`, or `_`. The names `work`, `control`, and `console` belong to the worker. Names outside these rules make the system evaluation fail. Jobs write as the owner of `path`. The guest can show that owner as the guest's own `gradient` user. Other owners show as `nobody`. Neither the owner nor the group of `path` can become root without `readOnly`.
 6.  Workers send `allow` and `defaults` to the server. The server can apply both at placement.
 
 !!! warning

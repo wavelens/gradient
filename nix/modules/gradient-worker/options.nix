@@ -141,7 +141,7 @@ in {
               type = lib.types.path;
               apply = toString;
               example = "/srv/datasets";
-              description = "Host directory for the guest, shared over virtiofs.";
+              description = "A host directory for the guest. A guest can mount this host directory through virtiofs. The host records writes from the guest under the owner and group of this directory. Neither can be root unless readOnly is true.";
             };
 
             readOnly = lib.mkOption {

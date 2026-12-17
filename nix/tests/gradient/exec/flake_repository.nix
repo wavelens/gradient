@@ -36,7 +36,7 @@
       clash = app "clash" { labels = [ "stop" ]; secrets = [ "clash-key" ]; };
       outputs = app "outputs" { labels = [ "stop" ]; network = true; };
       sized = app "sized" { labels = [ "stop" ]; cpus = 2; memoryMb = 768; diskMb = 256; };
-      shared = app "shared" { labels = [ "stop" ]; mounts = [ "scratch" ]; };
+      shared = app "shared" { labels = [ "stop" ]; mounts = [ "scratch" "repos" ]; };
       toolarge = app "toolarge" { labels = [ "stop" ]; cpus = 64; };
       manual = app "manual" { labels = [ "stop" ]; dependsOn = null; };
       after-manual = app "manual" { labels = [ "stop" ]; dependsOn = [ "apps.x86_64-linux.manual" ]; };

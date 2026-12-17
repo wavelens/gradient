@@ -110,6 +110,10 @@ in {
     set -eu
     echo written > "$GRADIENT_MOUNT_SCRATCH/probe"
     echo "read $(${pkgs.coreutils}/bin/cat "$GRADIENT_MOUNT_SCRATCH/probe")"
+    echo written > "$GRADIENT_MOUNT_REPOS/probe"
+    if ${pkgs.coreutils}/bin/chmod u+s "$GRADIENT_MOUNT_REPOS/probe"; then echo "setuid allowed"; else echo "setuid refused"; fi
+    echo "repos owner $(${pkgs.coreutils}/bin/stat -c %U "$GRADIENT_MOUNT_REPOS")"
+    echo "root file owner $(${pkgs.coreutils}/bin/stat -c %U "$GRADIENT_MOUNT_REPOS/root-file")"
   '';
 
   hello = pkgs.writeText "exec-hello" "hello\n";

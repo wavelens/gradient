@@ -514,10 +514,14 @@ wait_status("manual", "completed")
 assert "started by hand" in job_log("manual"), job_log("manual")
 wait_status("after-manual", "completed")
 
-banner("Phase 7g: a job can write a file to the per-job mount and read the file back")
+banner("Phase 7g: a job can write to the per-job mount and as the owner of a shared mount")
 shared = wait_status("shared", "completed")
 assert end_reasons(shared) == ["completed"], json.dumps(shared)
 assert "read written" in job_log("shared"), f"The `shared` job failed to use the `scratch` mount.\n{job_log('shared')}"
+assert "repos owner gradient" in job_log("shared"), job_log("shared")
+assert "root file owner nobody" in job_log("shared"), job_log("shared")
+assert "setuid refused" in job_log("shared"), job_log("shared")
+stopper.succeed("test \"$(stat -c %U /srv/repos/probe)\" = repo-owner")
 
 banner("Phase 8: a silent program times out")
 silent = wait_status("silent", "failed")

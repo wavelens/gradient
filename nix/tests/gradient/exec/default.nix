@@ -123,6 +123,14 @@
       }];
     };
     nix.settings.substituters = lib.mkForce [ ];
+    users.users.repo-owner = {
+      isNormalUser = true;
+      uid = 1000;
+    };
+    systemd.tmpfiles.rules = [
+      "d /srv/repos 0755 repo-owner users"
+      "f /srv/repos/root-file 0644 root root"
+    ];
     environment = {
       systemPackages = [ pkgs.curl pkgs.jq pkgs.socat ];
 
@@ -156,13 +164,16 @@
         guestCpus = 32;
         guestDiskMb = 131072;
         inherit maxPreWarm stopGuestsWithWorker sops;
-        mounts = [{ name = "scratch"; path = "/srv/scratch"; projects = "all"; perJob = true; }];
+        mounts = [
+          { name = "scratch"; path = "/srv/scratch"; projects = "all"; perJob = true; }
+          { name = "repos"; path = "/srv/repos"; projects = "all"; }
+        ];
         allow = {
           network = true;
           ssh = true;
           retries = 1;
           nodes = 2;
-          mounts = [ "scratch" ];
+          mounts = [ "scratch" "repos" ];
           inherit customImages;
           blockedGlobalIPv6Networks = lib.mkIf (guestIpv6SubnetsByWorkerNode ? ${name}) [ "2001:db8:1::/64" ];
           allowedPrivateNetworks = [

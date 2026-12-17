@@ -463,7 +463,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `worker.exec.maxPreWarm` | unsigned int | `3` | `GRADIENT_WORKER_EXEC_MAX_PRE_WARM` | Most guests kept warm for upcoming exec jobs the server reports. The worker keeps the larger of `worker.exec.preWarm` and the reported count, capped at this value. `0` ignores the server count. |
 | `worker.exec.mounts` | list of (submodule) | `[ ]` | `GRADIENT_WORKER_EXEC_MOUNTS` | Host directories that exec jobs can ask for. |
 | `worker.exec.mounts.*.name` | string | - | - | Mount name that exec jobs ask for. Guests find the mount at `/mnt/<name>`. |
-| `worker.exec.mounts.*.path` | path | - | - | Host directory for the guest, shared over virtiofs. |
+| `worker.exec.mounts.*.path` | path | - | - | A host directory for the guest. A guest can mount this host directory through virtiofs. The host records writes from the guest under the owner and group of this directory. Neither can be root unless readOnly is true. |
 | `worker.exec.mounts.*.perJob` | bool | `false` | - | Whether to give each job a fresh directory below `path`, deleted after the job. |
 | `worker.exec.mounts.*.projects` | value "all" (singular enum) or list of string matching the pattern [0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12} | - | - | Projects with jobs that can use this entry: `"all"`, or a list of project UUIDs. This entry is not present for jobs in projects outside the list. |
 | `worker.exec.mounts.*.readOnly` | bool | `false` | - | Whether to share the directory read-only. |
