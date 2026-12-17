@@ -41,7 +41,6 @@ Starting instances prepare the schema one at a time. Instances that prepare the 
 
 ## Policy
 
-- **Additive Changes:** Migrations in a release only add new tables, nullable columns or columns with a default value, and new indexes. Drop a column or table one release after the last code to read it.
 - **Indexes on Existing Tables:** Put `DROP INDEX CONCURRENTLY IF EXISTS` first. Use `CREATE INDEX CONCURRENTLY` with `use_transaction()` and return `Some(false)`.
 - **Lock Wait:** DDL migrations on an existing table wait up to 5 seconds for a lock.
     - Transaction migrations start with `SET LOCAL lock_timeout = '5s'`.
