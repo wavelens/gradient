@@ -1109,7 +1109,7 @@
     "flag": "metrics-graph-consistency-interval-secs",
     "env": "GRADIENT_METRICS_GRAPH_CONSISTENCY_INTERVAL_SECS",
     "type": "u64",
-    "description": "Seconds between build graph consistency checks. These checks also repair the NAR\nreference counter. Set it to `0` to disable both.",
+    "description": "Seconds between build graph consistency checks. These checks also repair the NAR\nreference counter and the runtime dependency pairs of derivations. Set it to `0` to\ndisable all three. Without the checks, a pair that two concurrent writes missed stays\nmissing and can delay a build.",
     "default": "300",
     "values": []
   },

@@ -7,15 +7,17 @@
 use gradient_db::graph::repair::RepairScope;
 use gradient_db::scheduling::dependency_graph::EvaluationDerivation;
 use gradient_entity::build::BuildStatus;
-use gradient_entity::derivation_dependency::EdgeKind;
+use gradient_entity::cache_upstream::CacheUpstreamKind;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::EvaluationId;
+use gradient_entity::ids::{CacheId, CacheUpstreamId, EvaluationId};
+use gradient_entity::project_cache::CacheSubscriptionMode;
+use gradient_fixtures::database::TestDependencyLink;
 use gradient_fixtures::shape::shape;
 use gradient_wire::types::BuildFailureKind;
 
 use super::{
-    A, A_OUT, B, B_OUT, B_OUT2, BD, BD_OUT, Case, R, R_OUT, S, S_OUT, T, X, X_OUT, drv_nar, nar,
-    pass, with_references,
+    A, A_OUT, B, B_OUT, B_OUT2, BD, BD_OUT, Case, P, P_OUT, R, R_OUT, S, S_OUT, T, X, X_OUT,
+    drv_nar, nar, pass, with_references,
 };
 use crate::messages::Transition;
 
@@ -231,6 +233,84 @@ async fn exhausted_substitute_misses_drop_the_cached_output_size() {
 }
 
 #[tokio::test]
+async fn u07_giving_up_a_passthrough_held_by_a_never_copy_upstream_makes_its_path_missing_for_a_referrer()
+ {
+    let (e1, never_copy) = (EvaluationId::now_v7(), CacheUpstreamId::now_v7());
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .into_cache(CacheId::now_v7())
+            .upstream(
+                never_copy,
+                "https://never-copy.example",
+                "never-copy-1:key",
+                CacheUpstreamKind::Http,
+                CacheSubscriptionMode::ReadOnly,
+                true,
+            )
+            .never_copy_to_cache()
+            .derivation(P)
+            .inputs_recorded()
+            .entry_point("pkg.p")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(P_OUT)
+            .build_status(BuildStatus::Completed)
+            .cached_output(P)
+            .runtime_depends_on(A)
+            .derivation(A)
+            .inputs_recorded()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .output(A_OUT)
+            .cache_available()
+            .verified_by(never_copy)
+            .depends_on(B)
+            .build_status(BuildStatus::Queued)
+            .derivation(B)
+            .inputs_recorded()
+            .job()
+            .probed()
+            .drv_cached()
+            .output(B_OUT)
+            .build_status(BuildStatus::Skipped),
+    )
+    .await;
+    let missing_a_out = format!(
+        "SELECT count(*) FROM path_closure_completeness WHERE hash = '{A_OUT}' AND is_missing"
+    );
+    assert_eq!(case.closure_state(P).await, (true, 0), "before: sb(P)");
+    assert_eq!(case.count(&missing_a_out).await, 0, "before: A_OUT is held");
+
+    substitute_miss(&case, e1).await;
+    substitute_miss(&case, e1).await;
+
+    let a = case.sb(A).await;
+    assert_eq!(
+        (a.status, a.cache_available),
+        (BuildStatus::Created, false),
+        "after 2: sb(A) status, cache_available"
+    );
+    let out = case.output_of(A, "out").await;
+    assert_eq!(
+        (out.external_url, out.verified_by_upstream),
+        (None, None),
+        "after 2: output(A,out) url, verified_by_upstream"
+    );
+    assert_eq!(
+        case.count(&missing_a_out).await,
+        1,
+        "after 2: A_OUT is missing"
+    );
+    assert_eq!(case.closure_state(P).await, (false, 1), "after 2: sb(P)");
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn u03_substitute_misses_in_two_evaluations_do_not_add_up() {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = Case::start(
@@ -336,7 +416,7 @@ fn substituted_parent_with_runtime_dependency_on_unrecorded_twin(
         .probed()
         .output(A_OUT)
         .cached_output(A)
-        .runtime_depends_on(S)
+        .runtime_depends_on_output(S, "out")
         .build_status(BuildStatus::Substituted)
         .derivation(S)
         .job()
@@ -345,6 +425,8 @@ fn substituted_parent_with_runtime_dependency_on_unrecorded_twin(
         .named_output(B_OUT2, "man");
     let shape = if twin_cache_available {
         shape.cache_available().build_status(BuildStatus::Queued)
+    } else if recorded_twin {
+        shape.build_status(BuildStatus::Skipped)
     } else {
         shape
     };
@@ -360,52 +442,35 @@ fn substituted_parent_with_runtime_dependency_on_unrecorded_twin(
         .unneeded_output(B_OUT2, "man")
         .cached_output(T)
         .build_status(BuildStatus::Substituted)
+        .derivation(X)
+        .build_status(BuildStatus::Queued)
 }
 
 #[tokio::test]
-async fn u04_unstick_moves_a_runtime_dependency_from_an_unrecorded_twin_to_its_recorded_twin() {
+async fn u04_parent_closure_complete_from_start() {
     let e1 = EvaluationId::now_v7();
     let case =
         Case::start(substituted_parent_with_runtime_dependency_on_unrecorded_twin(e1, true, false))
             .await;
+
+    assert_eq!(case.closure_state(A).await, (true, 0), "seed: A complete");
+    assert!(!case.sb(S).await.wanted, "seed: sb(S).wanted");
     assert_eq!(
-        case.closure_state(A).await,
-        (false, 1),
-        "seed: A waits on S"
+        case.dependency_link(A, T).await,
+        Some(TestDependencyLink::Runtime),
+        "seed: edge(A, T)"
     );
-    assert!(case.sb(S).await.wanted, "seed: sb(S).wanted");
-    assert_eq!(
-        case.status(S).await,
-        BuildStatus::Created,
-        "seed: S never queues"
-    );
-    assert_eq!(
-        case.status(X).await,
-        BuildStatus::Created,
-        "seed: X is blocked"
-    );
+    assert_eq!(case.status(X).await, BuildStatus::Queued, "seed: X queues");
 
     case.transition(Transition::Repair {
         scope: RepairScope::Unstick(e1),
     })
     .await;
 
-    assert_eq!(case.edge_kind(A, S).await, None, "after 1: edge(A, S)");
-    assert_eq!(
-        case.edge_kind(A, T).await,
-        Some(EdgeKind::Runtime),
-        "after 1: edge(A, T)"
-    );
     assert_eq!(
         case.closure_state(A).await,
         (true, 0),
         "after 1: A complete"
-    );
-    assert!(!case.sb(S).await.wanted, "after 1: sb(S).wanted");
-    assert_eq!(
-        case.status(X).await,
-        BuildStatus::Queued,
-        "after 1: X queues"
     );
     case.zero_drift("step 1").await;
     case.finish().await;
@@ -435,9 +500,62 @@ async fn u05_a_cache_available_build_without_recorded_inputs_queues_as_a_passthr
         "after 1: S stays queued"
     );
     assert_eq!(
-        case.edge_kind(A, S).await,
-        Some(EdgeKind::Runtime),
+        case.dependency_link(A, S).await,
+        Some(TestDependencyLink::Runtime),
         "after 1: edge(A, S), no recorded twin to move it to"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn u06_a_stale_twin_reached_only_by_a_reference_is_substituted_and_the_top_queues() {
+    let e1 = EvaluationId::now_v7();
+    let case =
+        Case::start(substituted_parent_with_runtime_dependency_on_unrecorded_twin(e1, false, true))
+            .await;
+
+    let a = case.sb(A).await;
+    assert_eq!(
+        (a.fetchable, a.missing_runtime_deps),
+        (false, 1),
+        "seed: sb(A) fetchable, missing_runtime_deps"
+    );
+    let s = case.sb(S).await;
+    assert_eq!(
+        (s.status, s.wanted, s.cache_available),
+        (BuildStatus::Queued, true, true),
+        "seed: sb(S) status, wanted, cache_available"
+    );
+    case.zero_drift("seed").await;
+
+    case.assigned(e1, S, true)
+        .await
+        .expect("step 1: a worker claims the passthrough S");
+    case.build_started(S).await;
+    case.commit_nar(with_references(nar(S_OUT, "s"), &[(S_OUT, "s")]))
+        .await;
+    case.commit_nar(with_references(nar(B_OUT2, "s-man"), &[(B_OUT2, "s-man")]))
+        .await;
+    case.build_output(S, true).await;
+    case.build_completed(S).await;
+
+    let s = case.sb(S).await;
+    assert_eq!(
+        (s.status, s.fetchable),
+        (BuildStatus::Substituted, true),
+        "after 1: sb(S) status, fetchable"
+    );
+    let a = case.sb(A).await;
+    assert_eq!(
+        (a.fetchable, a.missing_runtime_deps),
+        (true, 0),
+        "after 1: sb(A) fetchable, missing_runtime_deps"
+    );
+    assert_eq!(
+        case.queue_state(X).await,
+        (BuildStatus::Queued, 0),
+        "after 1: sb(X) status, blocking_deps"
     );
     case.zero_drift("step 1").await;
     case.finish().await;

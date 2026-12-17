@@ -35,7 +35,6 @@ use gradient_db::evaluations::counters::eval_counters;
 use gradient_db::graph::consistency::ConsistencyReport;
 use gradient_entity::StorePathMapping;
 use gradient_entity::build::BuildStatus;
-use gradient_entity::derivation_dependency::EdgeKind;
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{
@@ -49,6 +48,7 @@ use gradient_entity::{
     evaluation, store_path_content_producer,
 };
 use gradient_fixtures::database::TestDatabase;
+use gradient_fixtures::database::TestDependencyLink;
 use gradient_fixtures::shape::{Shape, build_assignment, build_job_key};
 use gradient_fixtures::test_date;
 use gradient_types::RuntimeConfig;
@@ -419,8 +419,8 @@ impl Case {
         (build.fetchable, build.missing_runtime_deps)
     }
 
-    pub async fn edge_kind(&self, from: &str, to: &str) -> Option<EdgeKind> {
-        self.db.edge(from, to).await.map(|edge| edge.kind)
+    pub async fn dependency_link(&self, from: &str, to: &str) -> Option<TestDependencyLink> {
+        self.db.dependency_link(from, to).await
     }
 
     pub async fn evaluation_status(&self, id: EvaluationId) -> EvaluationStatus {

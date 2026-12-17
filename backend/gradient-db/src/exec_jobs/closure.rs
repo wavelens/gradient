@@ -24,15 +24,15 @@ struct ClosurePath {
 fn program_closure_sql() -> String {
     format!(
         "{cte} \
-         SELECT o.hash, o.package, cp.nar_size, cp.file_size \
-         FROM derivation_output o JOIN closure t ON t.derivation = o.derivation \
+         SELECT DISTINCT ON (o.hash) o.hash, o.package, cp.nar_size, cp.file_size \
+         FROM closure t JOIN derivation_output o ON o.hash = t.hash \
          LEFT JOIN LATERAL (SELECT c.nar_size, coalesce(c.file_size, c.nar_size) AS file_size FROM cached_path c \
               WHERE c.hash = o.hash ORDER BY {rank} LIMIT 1) cp ON true \
          WHERE o.hash IS NOT NULL AND o.package IS NOT NULL",
         rank = variant_rank("c", "NULL::uuid"),
         cte = runtime_closure_cte(
             "closure",
-            "SELECT o.derivation FROM derivation_output o WHERE o.hash = ANY($1::text[])",
+            "SELECT u.hash FROM unnest($1::text[]) AS u(hash)",
         ),
     )
 }
@@ -41,6 +41,9 @@ crate::sql_fn! {
     EXEC_PROGRAM_CLOSURE = program_closure_sql,
         params = [CachedPathHashes(1)],
         tier = Walk,
+        budget = crate::sql::Budget::walk().amplification(10_000).because(
+            "A single store path can bind a runtime closure of hundreds of paths. The scan can visit every path in that closure, including paths with no derivation output, and can return only outputs that have a package."
+        ),
         flags = [Walk];
 }
 

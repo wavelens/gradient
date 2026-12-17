@@ -13,9 +13,9 @@ use gradient_fixtures::shape::{Shape, shape};
 use gradient_wire::types::BuildFailureKind;
 
 use super::{
-    A, A_OUT, A1, A1_OUT, A2, A2_OUT, B, B_OUT, B_OUT2, BUILDER_EXIT, C, C_OUT, Case, D, D_OUT, G,
-    G_OUT, H, H_OUT, P, P_OUT, Q, Q_OUT, R, R_OUT, S, S_OUT, X, X_OUT, Y, Y_OUT, chain, diamond,
-    nar, with_references,
+    A, A_OUT, A1, A1_OUT, A2, A2_OUT, B, B_OUT, B_OUT2, BUILDER_EXIT, C, C_OUT, Case, D, D_OUT,
+    F_OUT, F1, F2, G, G_OUT, H, H_OUT, P, P_OUT, Q, Q_OUT, R, R_OUT, S, S_OUT, X, X_OUT, Y, Y_OUT,
+    chain, diamond, nar, with_references,
 };
 
 #[tokio::test]
@@ -867,7 +867,6 @@ fn passthrough_referencing(e1: EvaluationId, referenced: &str) -> Shape {
         .output(A_OUT)
         .cache_available()
         .output_option(A_OUT, |o| o.references = Some(referenced.to_owned()))
-        .runtime_depends_on(B)
         .build_status(BuildStatus::Queued)
         .derivation(B)
         .inputs_recorded()
@@ -919,5 +918,82 @@ async fn f13_a_failure_spreads_into_a_passthrough_referencing_an_unavailable_out
         "after 1: sb(A)"
     );
     case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+fn twin_derivation_with_runtime_dependency(e1: EvaluationId) -> Shape {
+    shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building)
+        .derivation(A)
+        .inputs_recorded()
+        .entry_point("pkg.a")
+        .job()
+        .probed()
+        .output(A_OUT)
+        .cache_available()
+        .output_option(A_OUT, |o| o.references = Some(format!("{F_OUT}-f")))
+        .build_status(BuildStatus::Queued)
+        .derivation(F1)
+        .inputs_recorded()
+        .job()
+        .probed()
+        .drv_cached()
+        .output(F_OUT)
+        .build_status(BuildStatus::Building)
+        .attempt(AttemptOutcome::Running, None)
+        .open_assignment()
+        .derivation(F2)
+        .inputs_recorded()
+        .job()
+        .probed()
+        .drv_cached()
+        .output(F_OUT)
+        .build_status(BuildStatus::Skipped)
+}
+
+#[tokio::test]
+async fn f14_a_twin_takes_over_a_failed_producer_and_the_last_failure_spreads_through_the_reference()
+ {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(twin_derivation_with_runtime_dependency(e1)).await;
+
+    let (f1, f2) = (case.sb(F1).await, case.sb(F2).await);
+    assert_eq!(
+        (f1.wanted, f2.wanted),
+        (true, false),
+        "seed: sb(F1).wanted, sb(F2).wanted"
+    );
+    case.zero_drift("seed").await;
+
+    case.build_failed(F1, BuildFailureKind::Permanent, &[])
+        .await;
+
+    let f2 = case.sb(F2).await;
+    assert_eq!(
+        (f2.status, f2.wanted),
+        (BuildStatus::Queued, true),
+        "after 1: sb(F2) status, wanted"
+    );
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::Queued,
+        "after 1: sb(A), a twin can still produce F_OUT"
+    );
+    case.zero_drift("step 1").await;
+
+    case.assigned(e1, F2, false)
+        .await
+        .expect("step 2: a worker claims F2");
+    case.build_started(F2).await;
+    case.build_failed(F2, BuildFailureKind::Permanent, &[])
+        .await;
+
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::DependencyFailed,
+        "after 2: sb(A), no producer of F_OUT is left"
+    );
+    case.zero_drift("step 2").await;
     case.finish().await;
 }

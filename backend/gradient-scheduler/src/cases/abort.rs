@@ -1677,6 +1677,7 @@ async fn a22_aborted_build_whose_output_is_referenced_by_cached_build_stays_abor
             .derivation(B)
             .inputs_recorded()
             .drv_cached()
+            .entry_point(&attr_of(B))
             .job()
             .output(B_OUT)
             .cached_output(B)
@@ -1809,6 +1810,7 @@ async fn a24_admin_abort_of_build_with_output_not_in_cache_and_unrecorded_runtim
             .derivation(B)
             .inputs_recorded()
             .drv_cached()
+            .entry_point(&attr_of(B))
             .job()
             .output(B_OUT)
             .derivation(A)
@@ -1817,7 +1819,6 @@ async fn a24_admin_abort_of_build_with_output_not_in_cache_and_unrecorded_runtim
             .entry_point(&attr_of(A))
             .job()
             .output(A_OUT)
-            .runtime_depends_on(B)
             .cached_output(A)
             .references(&[(A_OUT, "a")]),
     )

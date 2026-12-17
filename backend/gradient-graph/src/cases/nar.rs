@@ -12,10 +12,10 @@ use gradient_db::scheduling::dependency_graph::{DependencyGraph, EvaluationDeriv
 use gradient_entity::build::BuildStatus::{Building, Completed, Created, Queued, Skipped};
 use gradient_entity::build_attempt::AttemptOutcome;
 use gradient_entity::cached_path;
-use gradient_entity::derivation_dependency::EdgeKind;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::EvaluationId;
 use gradient_entity::store_path_content_producer::CacheUploadChannel;
+use gradient_fixtures::database::TestDependencyLink;
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_storage::UploadedStorePathAndContentAddress;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
@@ -130,7 +130,7 @@ async fn end_state_of_the_runtime_chain(case: &Case, evaluation: EvaluationId) -
     }
 
     for (from, to) in [(X, A), (A, B), (B, C)] {
-        let kind = case.edge_kind(from, to).await;
+        let kind = case.dependency_link(from, to).await;
         state.push(format!("{from} to {to}: {kind:?}"));
     }
 
@@ -376,8 +376,12 @@ async fn n06_a_reference_to_a_missing_path_leaves_the_producer_incomplete() {
     case.commit_nar(commit_of(B_OUT, "b", &[(B_OUT, "b"), (D_OUT, "d")]))
         .await;
 
-    let edge = case.edge_kind(B, D).await;
-    assert_eq!(edge, Some(EdgeKind::Runtime), "after 1: edge(B,D).kind");
+    let edge = case.dependency_link(B, D).await;
+    assert_eq!(
+        edge,
+        Some(TestDependencyLink::Runtime),
+        "after 1: edge(B,D).kind"
+    );
     let b = case.sb(B).await;
     let b = (b.status, b.missing_runtime_deps, b.fetchable);
     assert_eq!(b, (Building, 1, false), "after 1: sb(B)");
@@ -450,10 +454,14 @@ async fn commit_stores_references_sorted_and_without_duplicates_and_a_self_refer
     let references = case.cached_path(B_OUT).await.references;
     let given = Some(format!("{B_OUT}-b {C_OUT}-c"));
     assert_eq!(references, given, "after 1: references of B_OUT");
-    let own = case.edge_kind(B, B).await;
+    let own = case.dependency_link(B, B).await;
     assert_eq!(own, None, "after 1: no edge(B,B)");
-    let edge = case.edge_kind(B, C).await;
-    assert_eq!(edge, Some(EdgeKind::Runtime), "after 1: edge(B,C).kind");
+    let edge = case.dependency_link(B, C).await;
+    assert_eq!(
+        edge,
+        Some(TestDependencyLink::Runtime),
+        "after 1: edge(B,C).kind"
+    );
     let b = case.closure_state(B).await;
     assert_eq!(b, (true, 0), "after 1: sb(B) fetchable, missing 0");
     let status = case.evaluation(e1).await.status;
@@ -599,9 +607,9 @@ async fn n11_a_reference_onto_a_buildtime_edge_makes_it_both_and_a_runtime_depen
     case.commit_nar(commit_of(P_OUT, "p", &references)).await;
 
     for dependency in [D, M] {
-        let edge = case.edge_kind(P, dependency).await;
+        let edge = case.dependency_link(P, dependency).await;
         let line = format!("after 1: edge(P,{dependency}).kind");
-        assert_eq!(edge, Some(EdgeKind::Both), "{line}");
+        assert_eq!(edge, Some(TestDependencyLink::Both), "{line}");
     }
 
     let p = case.queue_state(P).await;
@@ -770,7 +778,7 @@ async fn n14_committing_nar_of_unneeded_output_keeps_missing_runtime_dep_count_o
             .output(D_OUT)
             .cached_output(D)
             .build_status(Completed)
-            .runtime_depends_on(B)
+            .runtime_depends_on_output(B, "out")
             .derivation(B)
             .inputs_recorded()
             .job()
@@ -1300,7 +1308,7 @@ async fn push_query_runtime_reference_breaks_fetchability() {
         "after 1: the narinfo of B is recorded"
     );
     assert!(
-        case.edge_kind(B, C).await.is_some(),
+        case.dependency_link(B, C).await.is_some(),
         "after 1: B runtime-depends on C"
     );
     let (a, b) = (case.sb(A).await, case.sb(B).await);

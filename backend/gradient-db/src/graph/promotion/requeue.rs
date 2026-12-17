@@ -6,7 +6,10 @@
 
 use crate::graph::repair::RepairScope;
 use crate::graph::{
-    predicates::{aborted_in_evaluation, failure_spreads_predicate, settled_incomplete_predicate},
+    predicates::{
+        aborted_in_evaluation, failure_spreads_predicate, failure_spreads_via_reference_predicate,
+        settled_incomplete_predicate,
+    },
     walks::{
         ClosureDirection, bounded_dependency_closure_cte_body, dependency_closure_cte_body,
         eval_closure_cte, eval_closure_cte_body,
@@ -98,6 +101,7 @@ fn requeue_ctes(closure_seed: &str, max_attempts: &str) -> String {
             ),
             ClosureDirection::WantedBy,
             &failure_spreads_predicate("e"),
+            Some(&failure_spreads_via_reference_predicate("e")),
             Some("closure"),
         ),
     )
@@ -194,6 +198,7 @@ fn kept_failed_cte_body() -> String {
         ),
         ClosureDirection::WantedBy,
         &failure_spreads_predicate("e"),
+        Some(&failure_spreads_via_reference_predicate("e")),
         Some("closure"),
     )
 }
@@ -240,26 +245,41 @@ pub(super) fn requeue_failed_closure_blocked_sql() -> String {
 fn retry_build_closure_sql() -> String {
     let dependency_failed = crate::sql::status::build(BuildStatus::DependencyFailed);
     let retryable = crate::sql::status::build_in(&BuildStatus::RETRYABLE);
-    let failed_step = |side: &str, statuses: &str| {
+    let failed_step = |spreads: &str, side: &str, statuses: &str| {
         format!(
             "{spreads} AND EXISTS (SELECT 1 FROM derivation_build p \
              WHERE p.derivation = {side} AND (p.status IN ({statuses}) OR {incomplete}))",
-            spreads = failure_spreads_predicate("e"),
             incomplete = settled_incomplete_predicate("p"),
         )
     };
+    let (build_spreads, reference_spreads) = (
+        failure_spreads_predicate("e"),
+        failure_spreads_via_reference_predicate("e"),
+    );
+    let causes_statuses = format!("{dependency_failed}, {retryable}");
+    let dependents_statuses = dependency_failed.to_string();
     let causes = bounded_dependency_closure_cte_body(
         "causes",
         "SELECT $2::uuid",
         ClosureDirection::Dependencies,
-        &failed_step("e.dependency", &format!("{dependency_failed}, {retryable}")),
+        &failed_step(&build_spreads, "e.dependency", &causes_statuses),
+        Some(&failed_step(
+            &reference_spreads,
+            "e.dependency",
+            &causes_statuses,
+        )),
         Some("closure"),
     );
     let dependents = bounded_dependency_closure_cte_body(
         "dependents",
         "SELECT derivation FROM retried",
         ClosureDirection::WantedBy,
-        &failed_step("e.derivation", &dependency_failed.to_string()),
+        &failed_step(&build_spreads, "e.derivation", &dependents_statuses),
+        Some(&failed_step(
+            &reference_spreads,
+            "e.derivation",
+            &dependents_statuses,
+        )),
         Some("closure"),
     );
     format!(
@@ -356,7 +376,7 @@ crate::sql_fn! {
     REQUEUE_FAILED_CLOSURE_FRESH = requeue_failed_closure_fresh_sql,
         params = [EvaluationId],
         tier = Walk,
-        budget = crate::sql::Budget::walk().buffers(500_000)
+        budget = crate::sql::Budget::walk().buffers(900_000)
             .because("the same whole-closure walk PROMOTE_CLOSURE_QUERY pays for, taken only \
                       while the closure holds a failed shared build"),
         flags = [Walk],
@@ -365,7 +385,7 @@ crate::sql_fn! {
     REQUEUE_FAILED_CLOSURE_BLOCKED = requeue_failed_closure_blocked_sql,
         params = [EvaluationId, Int(3)],
         tier = Walk,
-        budget = crate::sql::Budget::walk().buffers(500_000)
+        budget = crate::sql::Budget::walk().buffers(900_000)
             .because("the same whole-closure walk PROMOTE_CLOSURE_QUERY pays for, taken only \
                       while the closure holds a failed shared build"),
         flags = [Walk],
@@ -374,7 +394,7 @@ crate::sql_fn! {
     REQUEUE_FAILED_CLOSURE_ALL = requeue_failed_closure_all_sql,
         params = [EvaluationId],
         tier = Walk,
-        budget = crate::sql::Budget::walk().buffers(500_000)
+        budget = crate::sql::Budget::walk().buffers(900_000)
             .because("the same whole-closure walk PROMOTE_CLOSURE_QUERY pays for, taken only \
                       while the closure holds a failed shared build"),
         flags = [Walk],

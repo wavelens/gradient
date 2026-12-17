@@ -98,7 +98,10 @@ pub fn map_stored_value_to_original_form(
         | ("cached_path", "hash")
         | ("cached_path", "deriver")
         | ("derivation_input_source", "hash")
-        | ("derivation_input_source", "store_path") => mapper.outbound_text(&v).unwrap_or(v),
+        | ("derivation_input_source", "store_path")
+        | ("store_path_reference", "referrer")
+        | ("store_path_reference", "referenced")
+        | ("path_closure_completeness", "hash") => mapper.outbound_text(&v).unwrap_or(v),
         ("derivation_output", "references_list") | ("cached_path", "references") => {
             convert_stored_store_path_list_to_original_form(mapper, &v)
         }
@@ -619,16 +622,40 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
         ),
         spec!(
             "derivation_dependency",
-            "CREATE TABLE derivation_dependency (derivation TEXT, dependency TEXT, kind INTEGER)",
+            "CREATE TABLE derivation_dependency (derivation TEXT, dependency TEXT)",
             concat!(
-                "SELECT dd.derivation::text, dd.dependency::text, dd.kind::text FROM derivation_dependency dd WHERE dd.derivation IN (",
+                "SELECT dd.derivation::text, dd.dependency::text FROM derivation_dependency dd WHERE dd.derivation IN (",
                 own_derivations!(),
                 ") OR dd.derivation IN (",
                 own_unnamed_dependencies!(),
                 ")"
             ),
             "both ends of every edge exported, plus the evaluation's own derivations and direct dependency edges with no shared build",
-            ["derivation", "dependency", "kind"]
+            ["derivation", "dependency"]
+        ),
+        spec!(
+            "store_path_reference",
+            "CREATE TABLE store_path_reference (referrer TEXT, referenced TEXT)",
+            concat!(
+                "SELECT r.referrer::text, r.referenced::text FROM store_path_reference r WHERE r.referrer IN (",
+                needed_cache_path_hashes!(),
+                ")"
+            ),
+            "the references of every exported store path",
+            ["referrer", "referenced"]
+        ),
+        spec!(
+            "path_closure_completeness",
+            "CREATE TABLE path_closure_completeness (hash TEXT, missing_references INTEGER, is_missing INTEGER)",
+            concat!(
+                "SELECT p.hash::text, p.missing_references::text, p.is_missing::int::text FROM path_closure_completeness p WHERE p.hash IN (",
+                needed_cache_path_hashes!(),
+                ") OR p.hash IN (SELECT r.referenced FROM store_path_reference r WHERE r.referrer IN (",
+                needed_cache_path_hashes!(),
+                "))"
+            ),
+            "every exported store path and every path such a store path references",
+            ["hash", "missing_references", "is_missing"]
         ),
         spec!(
             "cached_path",

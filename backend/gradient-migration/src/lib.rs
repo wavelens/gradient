@@ -61,6 +61,7 @@ mod m20270228_000000_add_api_key_permissions_ssh_keys_and_evaluation_start_key;
 mod m20270228_000001_add_evaluation_aborted_by_api_key;
 mod m20270301_000000_add_run_exec_job_permission_to_trigger_evaluation_roles_and_api_keys;
 mod m20270302_000000_rename_derivation_input_names;
+mod m20270303_000000_store_path_closure;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -84,7 +85,9 @@ const BASELINE_MIGRATION_SQL: &str = include_str!("m20270113_000000_baseline.sql
 /// The function SQL is the text that the latest migration left after it created or replaced the function. Tests compare it to SQL built in Rust.
 pub fn function_sql(name: &str) -> &'static str {
     [
+        m20270303_000000_store_path_closure::ADJUST_UNRECORDED_INPUT_COUNTS_SQL,
         m20270302_000000_rename_derivation_input_names::ADJUST_UNRECORDED_INPUT_COUNTS_SQL,
+        m20270303_000000_store_path_closure::RECOMPUTE_MISSING_RUNTIME_DEPS_SQL,
         m20270123_000000_add_never_copy_to_cache_and_upstream_narinfo::RIPPLE_MISSING_RUNTIME_DEPS_SQL,
         BASELINE_MIGRATION_SQL,
     ]
@@ -125,6 +128,11 @@ pub const COPY_DERIVATION_TRAITS_TO_OLD_DERIVATION_METRICS_SQL: &str =
 
 pub const COPY_OPEN_PR_CONNECTION_TO_TASKS_SQL: &str =
     m20270121_000000_move_open_pr_git_host_connection_to_task::MOVE_SQL;
+
+pub use m20270303_000000_store_path_closure::{
+    FILL_REFERENCES_FROM_STORED_REFERENCES_SQL, INSERT_MISSING_PATH_CLOSURE_ROWS_SQL,
+    RECOUNT_PATH_CLOSURE_COMPLETENESS_SQL,
+};
 
 pub struct Migrator;
 
@@ -196,6 +204,7 @@ impl MigratorTrait for Migrator {
                 m20270301_000000_add_run_exec_job_permission_to_trigger_evaluation_roles_and_api_keys::Migration,
             ),
             Box::new(m20270302_000000_rename_derivation_input_names::Migration),
+            Box::new(m20270303_000000_store_path_closure::Migration),
         ]
     }
 }

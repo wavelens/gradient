@@ -12,6 +12,9 @@
 //! grow exponential in depth on these diamond-heavy graphs.
 
 use super::predicates::{builder_predicate, open_predicate};
+use super::store_path_references::{
+    derivation_references, exact_derivation_references, select_runtime_needed_derivations,
+};
 use crate::sql::{Flag, Query};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, TransactionTrait};
 use std::ops::Deref;
@@ -145,7 +148,23 @@ pub fn dependency_closure_cte_body(
     seed_select: &str,
     direction: ClosureDirection,
 ) -> String {
-    bounded_dependency_closure_cte_body(name, seed_select, direction, "", None)
+    bounded_dependency_closure_cte_body(name, seed_select, direction, "", Some(""), None)
+}
+
+pub fn live_store_path_closure_cte_body(
+    name: &str,
+    seed_select: &str,
+    direction: ClosureDirection,
+) -> String {
+    bounded_dependency_closure_cte_body_from_runtime_reference_select(
+        exact_derivation_references(),
+        name,
+        seed_select,
+        direction,
+        "",
+        Some(""),
+        None,
+    )
 }
 
 pub fn bounded_dependency_closure_cte_body(
@@ -153,27 +172,57 @@ pub fn bounded_dependency_closure_cte_body(
     seed_select: &str,
     direction: ClosureDirection,
     bound: &str,
+    runtime_reference_condition: Option<&str>,
+    within: Option<&str>,
+) -> String {
+    bounded_dependency_closure_cte_body_from_runtime_reference_select(
+        derivation_references(),
+        name,
+        seed_select,
+        direction,
+        bound,
+        runtime_reference_condition,
+        within,
+    )
+}
+
+fn bounded_dependency_closure_cte_body_from_runtime_reference_select(
+    references: &str,
+    name: &str,
+    seed_select: &str,
+    direction: ClosureDirection,
+    bound: &str,
+    runtime_reference_condition: Option<&str>,
     within: Option<&str>,
 ) -> String {
     let (probe, project) = match direction {
         ClosureDirection::Dependencies => ("e.derivation", "e.dependency"),
         ClosureDirection::WantedBy => ("e.dependency", "e.derivation"),
     };
-    let restrict = if bound.is_empty() {
-        String::new()
-    } else {
-        format!(" AND {bound}")
-    };
-    let step = lateral_step(
-        name,
-        "s.next",
-        &format!(
-            "SELECT {project} AS next FROM derivation_dependency e \
-             WHERE {probe} = c.derivation{restrict}"
-        ),
+    let build_step = format!(
+        "SELECT {project} AS next FROM derivation_dependency e \
+         WHERE {probe} = c.derivation{}",
+        and_condition(bound)
     );
+    let probe_select = match runtime_reference_condition {
+        None => build_step,
+        Some(condition) => format!(
+            "{build_step} UNION SELECT {project} FROM ({references}) e \
+             WHERE {probe} = c.derivation{}",
+            and_condition(condition),
+        ),
+    };
+    let step = lateral_step(name, "s.next", &probe_select);
     let step = within_step(step, "t.next", within);
     format!("{name}(derivation) AS ({seed_select} UNION {step})")
+}
+
+fn and_condition(condition: &str) -> String {
+    if condition.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {condition}")
+    }
 }
 
 fn within_step(step: String, project: &str, within: Option<&str>) -> String {
@@ -198,13 +247,12 @@ pub fn runtime_closure_cte(name: &str, seed_select: &str) -> String {
 }
 
 pub fn runtime_closure_cte_body(name: &str, seed_select: &str) -> String {
-    bounded_dependency_closure_cte_body(
+    let step = lateral_step(
         name,
-        seed_select,
-        ClosureDirection::Dependencies,
-        "e.kind IN (1, 2)",
-        None,
-    )
+        "s.next",
+        "SELECT r.referenced AS next FROM store_path_reference r WHERE r.referrer = c.hash",
+    );
+    format!("{name}(hash) AS ({seed_select} UNION {step})")
 }
 
 pub fn eval_closure_cte() -> String {
@@ -234,16 +282,21 @@ pub fn build_gc_root_reachability_cte_bodies(name: &str, seed_select: &str) -> S
         &upward_name,
         "CASE WHEN s.is_root THEN c.derivation ELSE s.next END, s.is_root",
         &format!(
-            "SELECT e.derivation AS next, {root} AS is_root FROM derivation_dependency e \
+            "SELECT e.derivation AS next, {root} AS is_root \
+             FROM (SELECT derivation, dependency FROM derivation_dependency \
+                   UNION {references}) e \
              WHERE e.dependency = c.derivation",
             root = derivation_is_garbage_collection_root_predicate("e.derivation"),
+            references = exact_derivation_references(),
         ),
     );
-    let downward = bounded_dependency_closure_cte_body(
+    let downward = bounded_dependency_closure_cte_body_from_runtime_reference_select(
+        exact_derivation_references(),
         name,
         &format!("SELECT derivation FROM {upward_name} WHERE has_direct_root_dependent"),
         ClosureDirection::Dependencies,
         "",
+        Some(""),
         Some(&upward_name),
     );
     format!(
@@ -362,7 +415,8 @@ fn closure_step(
     let (step_columns, step_stop) = match render_stop_condition {
         None => (String::new(), String::new()),
         Some(render) => (
-            ", e.derivation, e.dependency, e.kind, dep.status, dep.fetchable".to_owned(),
+            ", c.derivation AS derivation, x.next AS dependency, dep.status, dep.fetchable"
+                .to_owned(),
             format!(" WHERE NOT ({})", render("s")),
         ),
     };
@@ -370,13 +424,15 @@ fn closure_step(
         source,
         "c.evaluation, s.next, s.builder",
         &format!(
-            "SELECT e.dependency AS next, ({builder}) AS builder{step_columns} \
-             FROM derivation_dependency e \
-             JOIN derivation_build dep ON dep.derivation = e.dependency \
+            "SELECT x.next, ({builder}) AS builder{step_columns} \
+             FROM (SELECT e.dependency AS next FROM derivation_dependency e \
+                   WHERE c.builder AND e.derivation = c.derivation \
+                   UNION SELECT rt.dependency FROM ({runtime}) rt) x \
+             JOIN derivation_build dep ON dep.derivation = x.next \
              JOIN derivation w ON w.id = dep.derivation \
-             WHERE e.derivation = c.derivation AND (c.builder OR e.kind IN (1, 2)) \
-               AND {open}{stop}",
+             WHERE {open}{stop}",
             open = open_predicate("dep"),
+            runtime = select_runtime_needed_derivations("c.derivation"),
         ),
     ) + &step_stop;
     within_step(step, "t.evaluation, t.next, t.builder", within)
@@ -400,10 +456,11 @@ mod tests {
         let upward = "reachable_non_root_derivations_upward_dependent_walk";
 
         assert!(
-            cte.contains(
-                "FROM derivation_dependency e WHERE e.dependency = c.derivation OFFSET 0) s \
-                 WHERE NOT c.has_direct_root_dependent)"
-            ),
+            cte.contains(&format!(
+                "UNION {}) e WHERE e.dependency = c.derivation OFFSET 0) s \
+                 WHERE NOT c.has_direct_root_dependent)",
+                norm(exact_derivation_references())
+            )),
             "{cte}"
         );
         assert!(
@@ -584,16 +641,33 @@ mod tests {
             "wanted_by",
             "SELECT $1::uuid",
             ClosureDirection::WantedBy,
-            "e.kind IN (1, 2)",
+            "e.build_bound",
+            Some("e.reference_bound"),
             None,
         ));
 
-        let probe = "WHERE e.dependency = c.derivation AND e.kind IN (1, 2) OFFSET 0) s";
-
         assert!(
-            cte.contains(probe),
-            "the bound belongs inside the fenced probe: {cte}"
+            cte.contains("FROM derivation_dependency e WHERE e.dependency = c.derivation AND e.build_bound UNION"),
+            "the build bound belongs inside the fenced probe: {cte}"
         );
+        assert!(
+            cte.contains("WHERE e.dependency = c.derivation AND e.reference_bound OFFSET 0) s"),
+            "the reference bound belongs inside the fenced probe: {cte}"
+        );
+    }
+
+    #[test]
+    fn a_walk_without_a_reference_bound_follows_build_edges_only() {
+        let cte = norm(&bounded_dependency_closure_cte_body(
+            "wanted_by",
+            "SELECT $1::uuid",
+            ClosureDirection::WantedBy,
+            "e.build_bound",
+            None,
+            None,
+        ));
+
+        assert!(!cte.contains("store_path_reference"), "{cte}");
     }
 
     #[test]
@@ -602,13 +676,14 @@ mod tests {
             "wanted_by",
             "SELECT $1::uuid",
             ClosureDirection::WantedBy,
-            "e.kind IN (1, 2)",
+            "e.build_bound",
+            None,
             Some("closure"),
         ));
 
         assert!(
             cte.contains(
-                "AND e.kind IN (1, 2) OFFSET 0) s OFFSET 0) t \
+                "AND e.build_bound OFFSET 0) s OFFSET 0) t \
                  WHERE EXISTS (SELECT 1 FROM closure x WHERE x.derivation = t.next))"
             ),
             "the closure test sits outside the fenced probe: {cte}"
@@ -620,17 +695,17 @@ mod tests {
     }
 
     #[test]
-    fn the_runtime_closure_walks_runtime_dependencies_only() {
-        let cte = norm(&runtime_closure_cte("eval_paths", "SELECT $1::uuid"));
+    fn the_runtime_closure_walks_store_path_references() {
+        let cte = norm(&runtime_closure_cte("eval_paths", "SELECT $1::text"));
 
         assert!(
-            cte.starts_with("WITH RECURSIVE eval_paths(derivation) AS"),
+            cte.starts_with("WITH RECURSIVE eval_paths(hash) AS"),
             "{cte}"
         );
         assert!(
             cte.contains(
-                "SELECT e.dependency AS next FROM derivation_dependency e \
-                 WHERE e.derivation = c.derivation AND e.kind IN (1, 2) OFFSET 0) s"
+                "SELECT r.referenced AS next FROM store_path_reference r \
+                 WHERE r.referrer = c.hash OFFSET 0) s"
             ),
             "{cte}"
         );
@@ -647,7 +722,10 @@ mod tests {
             "a name is what adoption writes for what the walk reaches: {cte}"
         );
         assert!(
-            cte.contains(&format!("AND {} OFFSET 0) s", norm(&open_predicate("dep")))),
+            cte.contains(&format!(
+                "WHERE {} OFFSET 0) s",
+                norm(&open_predicate("dep"))
+            )),
             "reach is open, never a status list: {cte}"
         );
         assert!(
@@ -665,7 +743,7 @@ mod tests {
         ));
         assert!(
             cte.contains(&format!(
-                "AND {} OFFSET 0) s OFFSET 0) t \
+                "WHERE {} OFFSET 0) s OFFSET 0) t \
                  WHERE EXISTS (SELECT 1 FROM region x WHERE x.derivation = t.next))",
                 norm(&open_predicate("dep"))
             )),
@@ -673,7 +751,7 @@ mod tests {
         );
         assert!(
             norm(&open_closure_cte_body("x", "SELECT 1", None)).ends_with(&format!(
-                "AND {} OFFSET 0) s)",
+                "WHERE {} OFFSET 0) s)",
                 norm(&open_predicate("dep"))
             )),
             "no set is the unrestricted walk"
@@ -690,7 +768,7 @@ mod tests {
         ));
         assert!(
             cte.ends_with(&format!(
-                "AND {} AND NOT (dep.wanted) OFFSET 0) s)",
+                "WHERE {} AND NOT (dep.wanted) OFFSET 0) s)",
                 norm(&open_predicate("dep"))
             )),
             "{cte}"
@@ -715,14 +793,14 @@ mod tests {
         );
         assert!(
             cte.ends_with(&format!(
-                "AND {} OFFSET 0) s WHERE NOT (s.status = 5))",
+                "WHERE {} OFFSET 0) s WHERE NOT (s.status = 5))",
                 norm(&open_predicate("dep"))
             )),
             "Checks for the stop condition run on dependency rows fetched after the subquery fence. Dependency lookups keep the index join of the walk without a stop. {cte}"
         );
         assert_eq!(
             cte.replacen(
-                ", e.derivation, e.dependency, e.kind, dep.status, dep.fetchable",
+                ", c.derivation AS derivation, x.next AS dependency, dep.status, dep.fetchable",
                 "",
                 1
             )

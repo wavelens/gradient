@@ -9,6 +9,9 @@ use crate::graph::predicates::{
     open_predicate,
 };
 use crate::graph::promotion::{returned_derivations, returned_transitions};
+use crate::graph::store_path_references::{
+    select_referencing_derivations, select_runtime_needed_derivations,
+};
 use crate::sql::StatusWrite;
 use crate::status::TransitionChange;
 
@@ -213,30 +216,48 @@ fn need_sql(stop_region_at: &str) -> String {
         None,
         stop_region_at,
     );
+    let wanted_open_parent = |parent: &str| {
+        format!(
+            "CROSS JOIN LATERAL (SELECT 1 FROM derivation_build p \
+             WHERE p.derivation = {parent} AND p.wanted AND {open} OFFSET 0) wanted_open_parent",
+            open = open_predicate("p"),
+        )
+    };
+    let outside_region = |parent: &str| {
+        format!(
+            "{parent} NOT IN (SELECT unnest(region_derivation_ids) FROM region_derivation_id_array)"
+        )
+    };
     let entered = format!(
         "region_derivation_id_array(region_derivation_ids) AS MATERIALIZED \
          (SELECT array_agg(DISTINCT derivation) FROM region), \
          entered(derivation) AS (SELECT r.derivation \
          FROM (SELECT DISTINCT derivation FROM region) r \
          CROSS JOIN LATERAL (SELECT 1 FROM \
-          (SELECT e.derivation AS parent FROM derivation_dependency e \
-           CROSS JOIN LATERAL (SELECT 1 FROM derivation_build p \
-                               WHERE p.derivation = e.derivation AND p.wanted AND {open} \
-                               OFFSET 0) wanted_open_parent \
-           WHERE e.dependency = r.derivation \
-             AND e.derivation NOT IN (SELECT unnest(region_derivation_ids) \
-                                      FROM region_derivation_id_array) \
+          (SELECT e.derivation AS parent FROM derivation_dependency e {build_parent_open} \
+           WHERE e.dependency = r.derivation AND {build_parent_outside} \
+           UNION ALL \
+           SELECT rr.derivation FROM ({referencing}) rr {referrer_open} \
+           WHERE {referrer_outside} \
            OFFSET 0) wanted_open_outside_region_parent_derivations \
-          CROSS JOIN LATERAL (SELECT 1 FROM derivation_dependency k \
+          CROSS JOIN LATERAL (SELECT 1 \
+                              FROM (SELECT wanted_open_outside_region_parent_derivations.parent \
+                                           AS derivation, r.derivation AS dependency) k \
                               JOIN derivation_build pb ON pb.derivation = k.derivation \
                               JOIN derivation pw ON pw.id = pb.derivation \
-                              WHERE (k.derivation, k.dependency) \
-                                    = (wanted_open_outside_region_parent_derivations.parent, r.derivation) \
-                                AND (({builder}) OR k.kind IN (1, 2)) \
+                              WHERE ((({builder}) AND EXISTS (SELECT 1 FROM derivation_dependency b \
+                                       WHERE (b.derivation, b.dependency) = (k.derivation, k.dependency))) \
+                                     OR EXISTS (SELECT 1 FROM ({runtime_needed}) rt \
+                                                WHERE rt.dependency = k.dependency)) \
                                 AND {walk_may_enter_dependency_sql} OFFSET 0) outside_parent_wanted_region_derivation_edge \
           LIMIT 1) wanting)",
-        open = open_predicate("p"),
+        build_parent_open = wanted_open_parent("e.derivation"),
+        build_parent_outside = outside_region("e.derivation"),
+        referencing = select_referencing_derivations("r.derivation"),
+        referrer_open = wanted_open_parent("rr.derivation"),
+        referrer_outside = outside_region("rr.derivation"),
         builder = builds_once_wanted_predicate("pb", "pw"),
+        runtime_needed = select_runtime_needed_derivations("k.derivation"),
         walk_may_enter_dependency_sql = walk_may_enter_dependency_sql(),
     );
     let seeds = format!(
@@ -287,10 +308,16 @@ fn roots_with_open_dependency_sql() -> String {
         "SELECT root.derivation, {root_open} AS root_build_is_open, \
          EXISTS (SELECT 1 FROM derivation_dependency e \
                  JOIN derivation_build dep ON dep.derivation = e.dependency \
-                 WHERE e.derivation = root.derivation AND {dependency_open}) AS has_open_build_dependency \
+                 WHERE e.derivation = root.derivation AND {dependency_open}) \
+         OR EXISTS (SELECT 1 FROM ({runtime_needed}) needed \
+                    JOIN derivation_build dep ON dep.derivation = needed.dependency \
+                    WHERE {dependency_open}) AS has_open_dependency \
          FROM derivation_build root WHERE root.derivation = ANY($1::uuid[])",
         root_open = open_predicate("root"),
         dependency_open = open_predicate("dep"),
+        runtime_needed = crate::graph::store_path_references::select_runtime_needed_derivations(
+            "root.derivation"
+        ),
     )
 }
 
@@ -349,7 +376,7 @@ async fn write_need(
 struct RootWithOpenDependency {
     derivation: DerivationId,
     root_build_is_open: bool,
-    has_open_build_dependency: bool,
+    has_open_dependency: bool,
 }
 
 async fn load_roots_with_open_dependency(
@@ -365,7 +392,7 @@ async fn load_roots_with_open_dependency(
             Some(RootWithOpenDependency {
                 derivation: DerivationId::new(row.try_get("", "derivation").ok()?),
                 root_build_is_open: row.try_get("", "root_build_is_open").ok()?,
-                has_open_build_dependency: row.try_get("", "has_open_build_dependency").ok()?,
+                has_open_dependency: row.try_get("", "has_open_dependency").ok()?,
             })
         })
         .collect())
@@ -409,7 +436,7 @@ where
     let (walked, unwalked): (Vec<_>, Vec<_>) = load_roots_with_open_dependency(&txn, roots)
         .await?
         .into_iter()
-        .partition(|root| root.root_build_is_open || root.has_open_build_dependency);
+        .partition(|root| root.root_build_is_open || root.has_open_dependency);
     let walked: Vec<DerivationId> = walked.iter().map(|root| root.derivation).collect();
     let unwalked: Vec<DerivationId> = unwalked.iter().map(|root| root.derivation).collect();
     let rows = walk_need_and_mark_wanted(&txn, walk, &walked, &unwalked).await?;
@@ -638,7 +665,7 @@ pub async fn settle_need_with_open_dependency(
     let with_open_dependency: Vec<DerivationId> = load_roots_with_open_dependency(txn, roots)
         .await?
         .into_iter()
-        .filter(|root| root.has_open_build_dependency)
+        .filter(|root| root.has_open_dependency)
         .map(|root| root.derivation)
         .collect();
     if with_open_dependency.is_empty() {
@@ -757,7 +784,7 @@ mod tests {
             ("derivation".to_owned(), Value::from(id.into_inner())),
             ("root_build_is_open".to_owned(), Value::from(open)),
             (
-                "has_open_build_dependency".to_owned(),
+                "has_open_dependency".to_owned(),
                 Value::from(open_dependency),
             ),
         ])
@@ -785,7 +812,7 @@ mod tests {
         assert!(
             statements
                 .iter()
-                .any(|sql| sql.contains("has_open_build_dependency"))
+                .any(|sql| sql.contains("has_open_dependency"))
         );
         assert!(
             statements
@@ -826,7 +853,7 @@ mod tests {
             .map(|s| s.sql.clone())
             .collect();
         let count = |needle: &str| statements.iter().filter(|sql| sql.contains(needle)).count();
-        assert_eq!(count("has_open_build_dependency"), 1);
+        assert_eq!(count("has_open_dependency"), 1);
         assert_eq!(count("WITH RECURSIVE region"), 1);
     }
 

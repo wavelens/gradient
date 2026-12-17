@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use gradient_entity::derivation_dependency::EdgeKind;
 use gradient_types::*;
 use sea_orm::sea_query::Query;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
@@ -27,7 +26,6 @@ pub async fn build_inputs_of<C: ConnectionTrait>(
 ) -> Result<Vec<MDerivationDependency>, DbErr> {
     EDerivationDependency::find()
         .filter(CDerivationDependency::Derivation.is_in(derivations))
-        .filter(CDerivationDependency::Kind.is_in([EdgeKind::Buildtime, EdgeKind::Both]))
         .all(db)
         .await
 }
@@ -44,7 +42,6 @@ pub async fn build_dependents_of<C: ConnectionTrait>(
         .to_owned();
     EDerivationDependency::find()
         .filter(CDerivationDependency::Dependency.is_in(derivations))
-        .filter(CDerivationDependency::Kind.is_in([EdgeKind::Buildtime, EdgeKind::Both]))
         .filter(CDerivationDependency::Derivation.in_subquery(evaluation_derivations))
         .all(db)
         .await
@@ -57,7 +54,7 @@ SELECT
               FROM (SELECT DISTINCT coalesce(nullif(d.pname, ''),
                                              regexp_replace(d.name, '-[0-9][^-]*$', '')) COLLATE "C" AS pname
                     FROM derivation_dependency e JOIN derivation d ON d.id = e.dependency
-                    WHERE e.derivation = $1 AND e.kind IN (0, 2)) input),
+                    WHERE e.derivation = $1) input),
              '{}') AS input_pnames,
     coalesce((SELECT array_agg(s.name::text ORDER BY s.name COLLATE "C")
               FROM derivation_feature f JOIN system_requirement s ON s.id = f.feature

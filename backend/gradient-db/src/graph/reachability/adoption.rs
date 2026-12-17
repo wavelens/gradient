@@ -6,6 +6,7 @@
 
 use crate::graph::{
     predicates::{builder_predicate, open_predicate},
+    store_path_references::{select_referencing_derivations, select_runtime_needed_derivations},
     walks::{open_closure_below_seed_cte_until, open_closure_cte},
 };
 
@@ -69,8 +70,8 @@ fn adopt_insert() -> &'static str {
 
 fn evaluation_names_derivation(evaluation: &str, derivation: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM build_job x WHERE x.evaluation = {evaluation} \
-         AND x.derivation = {derivation} OFFSET 0)"
+        "EXISTS (SELECT 1 FROM build_job naming_job WHERE naming_job.evaluation = {evaluation} \
+         AND naming_job.derivation = {derivation} OFFSET 0)"
     )
 }
 
@@ -81,7 +82,7 @@ fn adopt_below_seed_sql(seed_select: &str, unnamed_start_select: Option<&str>) -
             "pending",
             seed_select,
             unnamed_start_select,
-            &evaluation_names_derivation("c.evaluation", "e.dependency"),
+            &evaluation_names_derivation("c.evaluation", "dep.derivation"),
         ),
         insert = adopt_insert(),
     )
@@ -106,15 +107,22 @@ fn below_named_parents(parent_build_is_wanted: bool) -> String {
          FROM unnest($1::uuid[]) AS g(derivation) \
          JOIN derivation_build db ON db.derivation = g.derivation \
          JOIN derivation w ON w.id = db.derivation \
-         JOIN derivation_dependency e ON e.dependency = db.derivation \
+         CROSS JOIN LATERAL (SELECT e.derivation AS parent FROM derivation_dependency e \
+                             WHERE e.dependency = db.derivation \
+                             UNION SELECT rr.derivation FROM ({referencing}) rr) e \
          CROSS JOIN LATERAL (SELECT pj.evaluation FROM derivation_build p \
                              JOIN derivation pw ON pw.id = p.derivation \
                              JOIN build_job pj ON pj.derivation = p.derivation \
                              JOIN evaluation ev ON ev.id = pj.evaluation \
-                             WHERE p.derivation = e.derivation{wanted} AND {parent_open} \
-                               AND (({parent_builder}) OR e.kind IN (1, 2)) \
+                             WHERE p.derivation = e.parent{wanted} AND {parent_open} \
+                               AND ((({parent_builder}) AND EXISTS (SELECT 1 FROM derivation_dependency b \
+                                      WHERE (b.derivation, b.dependency) = (p.derivation, db.derivation))) \
+                                    OR EXISTS (SELECT 1 FROM ({runtime_needed}) rt \
+                                               WHERE rt.dependency = db.derivation)) \
                                AND ev.status IN ({live}) OFFSET 0) parent \
          WHERE {open}",
+        referencing = select_referencing_derivations("db.derivation"),
+        runtime_needed = select_runtime_needed_derivations("p.derivation"),
         builder = builder_predicate("db", "w"),
         open = open_predicate("db"),
         wanted = if parent_build_is_wanted {

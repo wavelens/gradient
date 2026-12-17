@@ -7,7 +7,6 @@
 use gradient_db::status::BuildRefusal;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
-use gradient_entity::derivation_dependency::EdgeKind;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DerivationBuildId, DerivationId, EvaluationId};
 use gradient_entity::{
@@ -1255,7 +1254,6 @@ async fn insert_many_unwanted_parent_derivations_with_unwanted_shared_build(
             derivation_dependency::Model {
                 derivation: *id,
                 dependency: dependency_derivation_row.id,
-                kind: EdgeKind::Buildtime,
                 dependency_outputs: None,
             }
             .into_active_model()

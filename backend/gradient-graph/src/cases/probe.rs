@@ -9,15 +9,16 @@ use std::collections::BTreeSet;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::cache_upstream::CacheUpstreamKind;
-use gradient_entity::derivation_dependency::{self, EdgeKind};
+use gradient_entity::derivation_dependency;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{CacheId, CacheUpstreamId, DerivationId, EvaluationId};
 use gradient_entity::project_cache::CacheSubscriptionMode;
+use gradient_fixtures::database::TestDependencyLink;
 use gradient_fixtures::shape::{Shape, shape};
 
 use super::{
-    A, A_OUT, A_OUT2, B, B_OUT, C, C_OUT, Case, D, D_OUT, F_OUT, F1, F2, R, R_OUT, UNKNOWN_OUT, X,
-    X_OUT, as_set, drv, narinfo, with_attr, with_output,
+    A, A_OUT, A_OUT2, B, B_OUT, B_OUT2, C, C_OUT, Case, D, D_OUT, F_OUT, F1, F2, R, R_OUT,
+    UNKNOWN_OUT, X, X_OUT, as_set, drv, narinfo, with_attr, with_output,
 };
 use crate::messages::UpstreamHit;
 use crate::test_ctx::Batch;
@@ -213,8 +214,12 @@ async fn p01_a_hit_stores_the_narinfo_adds_runtime_edges_and_queues_the_passthro
 
     let references = format!("{A_OUT}-a {B_OUT}-b");
     assert_eq!(out.references, Some(references), "after 1: references_list");
-    let kind = case.edge(A, B).await.map(|edge| edge.kind);
-    assert_eq!(kind, Some(EdgeKind::Both), "after 1: edge(A,B).kind");
+    let kind = case.dependency_link(A, B).await;
+    assert_eq!(
+        kind,
+        Some(TestDependencyLink::Both),
+        "after 1: edge(A,B).kind"
+    );
     let a = case.sb(A).await;
     assert_eq!(
         (a.status, a.cache_available, a.probed, a.wanted),
@@ -280,7 +285,7 @@ async fn p02_cache_available_needs_every_output_and_the_second_hit_supplies_it()
     let a = case.sb(A).await;
     assert_eq!(
         (a.status, a.cache_available, a.missing_runtime_deps),
-        (BuildStatus::Queued, true, 0),
+        (BuildStatus::Queued, true, 1),
         "after 2: sb(A) status, cache_available, missing_runtime_deps (answers Q5)"
     );
 
@@ -604,7 +609,7 @@ async fn p08_a_probe_answer_leaves_a_stub_unprobed_until_its_walk_is_answered() 
 }
 
 #[tokio::test]
-async fn p09_a_hit_reference_adds_an_edge_to_each_known_producer_and_none_for_an_unknown_path() {
+async fn p09_cache_hit_twin_refs_missing_output() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(
         shape()
@@ -632,34 +637,44 @@ async fn p09_a_hit_reference_adds_an_edge_to_each_known_producer_and_none_for_an
     let gained = case.upstream_hits(&[(A_OUT, narinfo(&references))]).await;
 
     for producer in [F1, F2] {
-        let kind = case.edge(A, producer).await.map(|edge| edge.kind);
+        let kind = case.dependency_link(A, producer).await;
         assert_eq!(
             kind,
-            Some(EdgeKind::Runtime),
+            Some(TestDependencyLink::Runtime),
             "after 1: edge(A,{producer}).kind"
         );
     }
 
     let edges = case.db.rows::<derivation_dependency::Entity>().await.len();
-    assert_eq!(edges, 2, "after 1: no edge for UNKNOWN_OUT");
+    assert_eq!(edges, 0, "after 1: no build edge");
     let a = case.sb(A).await;
     assert_eq!(
         (a.status, a.cache_available, a.missing_runtime_deps),
-        (BuildStatus::Queued, true, 2),
+        (BuildStatus::Queued, true, 1),
         "after 1: sb(A) status, cache_available, missing_runtime_deps (answers Q7)"
     );
 
+    let mut producers = Vec::new();
     for producer in [F1, F2] {
         let build = case.sb(producer).await;
-        assert_eq!(
-            (build.status, build.wanted, build.attempt),
-            (BuildStatus::Created, true, 0),
-            "after 1: sb({producer}) status, wanted, attempt"
-        );
+        producers.push((build.status, build.wanted, build.attempt));
     }
-
-    let wanted = case.ids(&[F1, F2]).await;
-    assert!(gained.is_superset(&wanted), "after 1: result: {gained:?}");
+    producers.sort_by_key(|(_, wanted, _)| !wanted);
+    assert_eq!(
+        producers,
+        [
+            (BuildStatus::Created, true, 0),
+            (BuildStatus::Skipped, false, 0)
+        ],
+        "after 1: one producer of F_OUT is wanted"
+    );
+    let wanted: Vec<_> = case
+        .ids(&[F1, F2])
+        .await
+        .into_iter()
+        .filter(|id| gained.contains(id))
+        .collect();
+    assert_eq!(wanted.len(), 1, "after 1: result: {gained:?}");
     case.zero_drift("step 1").await;
 
     case.upstream_probed(&[A]).await;
@@ -860,6 +875,85 @@ async fn p13_upstream_binary_cache_miss_for_entry_build_then_middle_build_gains_
 
     assert!(case.sb(C).await.wanted, "After 2: sb(C) requested");
     case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn p14_a_reference_to_a_path_nobody_produces_or_stores_is_not_missing() {
+    let case = Case::start(
+        shape()
+            .evaluation(EvaluationId::now_v7())
+            .derivation(A)
+            .inputs_recorded()
+            .entry_point("pkg.a")
+            .job()
+            .output(A_OUT),
+    )
+    .await;
+
+    case.upstream_hits(&[(A_OUT, narinfo(&[(A_OUT, "a"), (UNKNOWN_OUT, "unknown")]))])
+        .await;
+
+    let a = case.sb(A).await;
+    assert_eq!(
+        (a.cache_available, a.missing_runtime_deps),
+        (true, 0),
+        "sb(A) cache_available, missing_runtime_deps"
+    );
+    let references = case
+        .count(&format!(
+            "SELECT count(*) FROM store_path_reference WHERE referenced = '{UNKNOWN_OUT}'"
+        ))
+        .await;
+    assert_eq!(references, 1, "the reference to the unknown path is kept");
+    let missing = case
+        .count(&format!(
+            "SELECT count(*) FROM path_closure_completeness \
+             WHERE hash = '{UNKNOWN_OUT}' AND is_missing"
+        ))
+        .await;
+    assert_eq!(missing, 0, "the unknown path is not missing");
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn p15_a_reference_into_a_stub_with_an_unstored_unneeded_output_completes_without_wanting_the_stub()
+ {
+    let case = Case::start(
+        shape()
+            .evaluation(EvaluationId::now_v7())
+            .derivation(A)
+            .inputs_recorded()
+            .entry_point("pkg.a")
+            .job()
+            .output(A_OUT)
+            .derivation(B)
+            .job()
+            .output(B_OUT)
+            .cached_output(B)
+            .unneeded_output(B_OUT2, "dev")
+            .build_status(BuildStatus::Skipped),
+    )
+    .await;
+
+    case.upstream_hits(&[(A_OUT, narinfo(&[(A_OUT, "a"), (B_OUT, "b")]))])
+        .await;
+
+    assert!(!case.derivation(B).await.inputs_recorded, "B is a stub");
+    let a = case.sb(A).await;
+    assert_eq!(
+        (a.cache_available, a.missing_runtime_deps),
+        (true, 0),
+        "sb(A) cache_available, missing_runtime_deps"
+    );
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.wanted, b.missing_runtime_deps),
+        (false, 0),
+        "sb(B) wanted, missing_runtime_deps"
+    );
+    case.zero_drift("step 1").await;
     case.finish().await;
 }
 

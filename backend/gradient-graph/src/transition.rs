@@ -31,7 +31,7 @@ use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildProduct};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel,
-    QueryFilter,
+    QueryFilter, QuerySelect,
 };
 use tracing::{error, info, warn};
 
@@ -650,6 +650,18 @@ pub(crate) async fn fail_builds_with_missing_outputs(
 ) -> Result<()> {
     let mut missing: Vec<_> = missing.into_iter().collect();
     missing.sort_unstable_by_key(|(build, _)| *build);
+    let builds: Vec<uuid::Uuid> = missing
+        .iter()
+        .map(|(build, _)| build.into_inner())
+        .collect();
+    let producers: Vec<DerivationId> = EDerivationBuild::find()
+        .select_only()
+        .column(CDerivationBuild::Derivation)
+        .filter(CDerivationBuild::Id.is_in(builds))
+        .into_tuple()
+        .all(&ctx.worker_db)
+        .await?;
+    crate::build_output::recompute_runtime_closure_completeness(ctx, &producers, &[]).await?;
     for (derivation_build, paths) in missing {
         let error = policy::strip_url_credentials_and_truncate_failure_message(&format!(
             "The build reported completion. These required outputs have no stored copy: {}",
@@ -1127,6 +1139,12 @@ async fn exhaust_substitution(
     ctx.memory
         .derivation_dependencies
         .clear_output_sizes(&[shared_build.derivation]);
+    crate::build_output::recompute_runtime_closure_completeness(
+        ctx,
+        &[shared_build.derivation],
+        &[],
+    )
+    .await?;
 
     let mut changes = vec![gradient_db::status::TransitionChange {
         derivation: shared_build.derivation,

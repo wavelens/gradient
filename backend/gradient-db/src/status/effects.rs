@@ -99,7 +99,11 @@ fn need_moves(changes: &[TransitionChange]) -> Vec<DerivationId> {
 async fn move_need(ctx: &DbContext, changes: &[TransitionChange]) -> Result<Moved, DbErr> {
     let db = &ctx.worker_db;
     let mut moved_out = Moved::default();
-    for chunk in need_moves(changes).chunks(crate::IN_CHUNK_SIZE) {
+    let mut roots = need_moves(changes);
+    roots.extend(find_derivations_referencing_failed_outputs(db, changes).await?);
+    roots.sort_unstable();
+    roots.dedup();
+    for chunk in roots.chunks(crate::IN_CHUNK_SIZE) {
         let moved = crate::graph::can_start::update_need(db, chunk).await?;
         moved_out
             .regated
@@ -109,6 +113,27 @@ async fn move_need(ctx: &DbContext, changes: &[TransitionChange]) -> Result<Move
     }
 
     Ok(moved_out)
+}
+
+/// Producers that enter or leave terminal failure can change which twin to use for that output path.
+/// Derivations that reference those paths must walk their need again to want the new choice.
+async fn find_derivations_referencing_failed_outputs(
+    db: &crate::WorkerDb,
+    changes: &[TransitionChange],
+) -> Result<Vec<DerivationId>, DbErr> {
+    let failed = |status: BuildStatus| BuildStatus::TERMINAL_FAILURE.contains(&status);
+    let crossed: Vec<DerivationId> = changes
+        .iter()
+        .filter(|c| failed(c.from) != failed(c.to))
+        .map(|c| c.derivation)
+        .collect();
+    if crossed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let hashes =
+        crate::graph::store_path_references::fetch_derivation_output_hashes(db, &crossed).await?;
+    crate::graph::store_path_references::select_derivations_referencing_hashes(db, &hashes).await
 }
 
 #[derive(Debug, Default)]
@@ -487,10 +512,7 @@ mod tests {
                     sea_orm::Value::from(crossed.into_inner()),
                 ),
                 ("root_build_is_open".to_owned(), sea_orm::Value::from(false)),
-                (
-                    "has_open_build_dependency".to_owned(),
-                    sea_orm::Value::from(true),
-                ),
+                ("has_open_dependency".to_owned(), sea_orm::Value::from(true)),
             ])]])
             .append_query_results(std::iter::repeat_n(
                 vec![std::collections::BTreeMap::from([
@@ -549,10 +571,7 @@ mod tests {
                     sea_orm::Value::from(crossed.into_inner()),
                 ),
                 ("root_build_is_open".to_owned(), sea_orm::Value::from(false)),
-                (
-                    "has_open_build_dependency".to_owned(),
-                    sea_orm::Value::from(true),
-                ),
+                ("has_open_dependency".to_owned(), sea_orm::Value::from(true)),
             ])]])
             .append_query_results(std::iter::repeat_n(
                 vec![std::collections::BTreeMap::from([

@@ -36,7 +36,7 @@ LIMIT $3
     BUILD_TIME_DEPENDENCY_EDGES_QUERY = r#"
 SELECT derivation, dependency
 FROM derivation_dependency
-WHERE derivation = ANY($1::uuid[]) AND kind IN (0, 2)
+WHERE derivation = ANY($1::uuid[])
 "#,
         params = [DerivationIds(64)],
         tier = Bulk;

@@ -88,6 +88,7 @@ fn log_periodic_graph_consistency_report(
     if report.total() > 0 {
         warn!(
             counter_drift = report.counter_drift,
+            reference_edge_changes = report.reference_edge_changes,
             walk_drift = report.walk_drift,
             runtime_drift = report.runtime_drift,
             need_drift = report.need_drift,

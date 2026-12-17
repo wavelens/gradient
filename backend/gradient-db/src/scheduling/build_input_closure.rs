@@ -21,14 +21,14 @@ WITH RECURSIVE drv_closure(build, derivation, hash, name) AS (
     SELECT e.derivation, d.id, d.hash, d.name || '.drv'
     FROM derivation_dependency e
     JOIN derivation d ON d.id = e.dependency
-    WHERE e.derivation = ANY($1::uuid[]) AND e.kind IN (0, 2)
+    WHERE e.derivation = ANY($1::uuid[])
   UNION
     SELECT c.build, s.id, s.hash, s.name
     FROM drv_closure c,
     LATERAL (SELECT d.id, d.hash, d.name || '.drv' AS name
              FROM derivation_dependency e
              JOIN derivation d ON d.id = e.dependency
-             WHERE e.derivation = c.derivation AND e.kind IN (0, 2) OFFSET 0) s
+             WHERE e.derivation = c.derivation OFFSET 0) s
 )
 SELECT build, derivation, hash, name FROM drv_closure LIMIT $2
 "#,
@@ -42,7 +42,7 @@ WITH RECURSIVE input_path_closure(derivation, is_dependency_output, hash, name) 
     FROM derivation_dependency e
     JOIN derivation_output o ON o.derivation = e.dependency
         AND (e.dependency_outputs IS NULL OR o.name = ANY(e.dependency_outputs))
-    WHERE e.derivation = ANY($1::uuid[]) AND e.kind IN (0, 2) AND o.hash IS NOT NULL AND o.package IS NOT NULL
+    WHERE e.derivation = ANY($1::uuid[]) AND o.hash IS NOT NULL AND o.package IS NOT NULL
   UNION
     SELECT m.derivation, false, s.hash, substr(regexp_replace(s.store_path, '^.*/', ''), 34)
     FROM unnest($2::uuid[]) AS m(derivation)
@@ -439,7 +439,7 @@ mod tests {
         for edge in db
             .texts(
                 "SELECT derivation::text || ' ' || dependency::text \
-                 FROM derivation_dependency WHERE kind IN (0, 2)",
+                 FROM derivation_dependency",
             )
             .await
         {

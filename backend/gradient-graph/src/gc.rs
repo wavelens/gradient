@@ -11,7 +11,7 @@ use chrono::NaiveDateTime;
 use futures::StreamExt;
 use gradient_db::DbContext;
 use gradient_db::graph::runtime_can_start::{StoreContentToRetire, retire_outputs};
-use gradient_db::graph::walks::{ClosureDirection, dependency_closure_cte_body};
+use gradient_db::graph::walks::{ClosureDirection, live_store_path_closure_cte_body};
 use gradient_entity::build::BuildStatus;
 use gradient_types::ids::{BuildAttemptId, CachedPathId, DerivationId, EvaluationId};
 use gradient_types::*;
@@ -27,16 +27,26 @@ const MAX_CONCURRENT_NAR_OBJECT_DELETES: usize = 16;
 
 const MAX_DEPENDENT_DERIVATION_UPWARD_WALK_STEPS: usize = 5_000;
 
-const DELETE_DERIVATIONS_SQL: &str = "WITH RECURSIVE kept(derivation) AS ( \
-         SELECT c.id FROM unnest($1::uuid[]) AS c(id) \
+const DELETE_DERIVATIONS_SQL: &str = "WITH RECURSIVE candidate AS MATERIALIZED ( \
+         SELECT DISTINCT c.id FROM unnest($1::uuid[]) AS c(id)), \
+     candidate_references AS MATERIALIZED ( \
+         SELECT e.derivation, e.dependency FROM derivation_dependency e \
+         JOIN candidate c ON c.id = e.dependency \
+         UNION ALL \
+         SELECT ro.derivation, po.derivation FROM candidate c \
+         JOIN derivation_output po ON po.derivation = c.id \
+         JOIN store_path_reference r ON r.referenced = po.hash \
+         JOIN derivation_output ro ON ro.hash = r.referrer \
+         WHERE ro.derivation <> po.derivation), \
+     kept(derivation) AS ( \
+         SELECT c.id FROM candidate c \
          WHERE EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = c.id) \
             OR EXISTS (SELECT 1 FROM entry_point ep WHERE ep.derivation = c.id) \
-            OR EXISTS (SELECT 1 FROM derivation_dependency e \
-                       WHERE e.dependency = c.id AND NOT e.derivation = ANY($1::uuid[])) \
          UNION \
-         SELECT e.dependency FROM kept k \
-         JOIN derivation_dependency e ON e.derivation = k.derivation \
-         WHERE e.dependency = ANY($1::uuid[])) \
+         SELECT i.dependency FROM candidate_references i \
+         WHERE NOT EXISTS (SELECT 1 FROM candidate o WHERE o.id = i.derivation) \
+         UNION \
+         SELECT i.dependency FROM kept k JOIN candidate_references i ON i.derivation = k.derivation) \
      DELETE FROM derivation d WHERE d.id = ANY($1::uuid[]) \
        AND NOT EXISTS (SELECT 1 FROM kept k WHERE k.derivation = d.id) \
      RETURNING d.id";
@@ -59,7 +69,7 @@ fn candidate_store_path_hashes_still_safe_to_delete_query() -> String {
                      WHERE d.id = a.derivation AND d.created_at >= $2 \
                  UNION ALL SELECT 1 FROM derivation_output o \
                      WHERE o.derivation = a.derivation AND o.created_at >= $2))",
-        above = dependency_closure_cte_body(
+        above = live_store_path_closure_cte_body(
             "above",
             "SELECT o.derivation FROM derivation_output o WHERE o.hash = candidate.hash",
             ClosureDirection::WantedBy,
@@ -72,7 +82,11 @@ fn candidate_store_path_hashes_still_safe_to_delete_query() -> String {
 gradient_db::sql! {
     GC_DELETE_DERIVATIONS = DELETE_DERIVATIONS_SQL,
         params = [OrphanDerivationIds(64)],
-        tier = Walk;
+        tier = Walk,
+        budget = gradient_db::sql::Budget::walk().unfenced()
+            .because("Garbage collection scans combine two materialized sets, candidates and the edges that point to them. \
+                      The recursive step of the scan can use a hash join. A nested loop with an array filter in the \
+                      generic plan took 80 seconds for 30,000 candidates. The hash join took 2-3 seconds.");
 }
 
 gradient_db::sql_fn! {
@@ -256,6 +270,11 @@ async fn delete_derivations(ctx: &DbContext, candidates: &[DerivationId]) -> Res
         .await
         .context("GC: snapshot the candidates' build attempts")?;
 
+    let output_hashes =
+        gradient_db::graph::store_path_references::fetch_derivation_output_hashes(db, candidates)
+            .await
+            .context("GC: snapshot the candidates' output hashes")?;
+
     let deleted: HashSet<DerivationId> = db
         .query_all_raw(GC_DELETE_DERIVATIONS.bind([ids(candidates)]))
         .await
@@ -269,6 +288,9 @@ async fn delete_derivations(ctx: &DbContext, candidates: &[DerivationId]) -> Res
         return Ok(GcReport::default());
     }
 
+    remove_unowned_output_paths(ctx, output_hashes)
+        .await
+        .context("GC: settle the paths left without an owner")?;
     info!(deleted = deleted.len(), "Orphan derivation GC done");
 
     let deleted_derivations: Vec<DerivationId> = deleted.iter().copied().collect();
@@ -284,6 +306,30 @@ async fn delete_derivations(ctx: &DbContext, candidates: &[DerivationId]) -> Res
         deleted_derivations,
         ..Default::default()
     })
+}
+
+async fn remove_unowned_output_paths(ctx: &DbContext, mut hashes: Vec<String>) -> Result<()> {
+    use gradient_db::graph::store_path_references as references;
+
+    let txn = ctx
+        .worker_db
+        .as_transaction()
+        .context("the GC must run inside the graph writer transaction")?;
+    let released = references::delete_unowned_referrer_references(txn, &hashes).await?;
+    let lock = gradient_db::graph::can_start::lock_seed_shared_builds(txn, &[]).await?;
+    let seeded =
+        gradient_db::graph::runtime_can_start::seed_runtime_deps(&lock, &[], &hashes).await?;
+    gradient_db::status::emit_transition_effects(ctx, &seeded.build_status_transitions).await?;
+    crate::nar::advance_shared_builds(ctx, txn, &seeded.complete, &[]).await?;
+    if !seeded.incomplete.is_empty() {
+        crate::nar::retract_shared_builds(ctx, txn, &seeded.incomplete).await?;
+    }
+    hashes.extend(released);
+    hashes.sort_unstable();
+    hashes.dedup();
+    references::delete_unreferenced_closure_completeness(txn, &hashes).await?;
+
+    Ok(())
 }
 
 async fn retire_stale_paths(

@@ -32,7 +32,7 @@ crate::sql_fn! {
          FROM derivation_dependency e \
          JOIN derivation_build dep ON dep.derivation = e.dependency \
          JOIN derivation_build p ON p.derivation = e.derivation \
-         WHERE e.dependency = ANY($1::uuid[]) AND e.kind IN (0, 2) \
+         WHERE e.dependency = ANY($1::uuid[]) \
            AND NOT dep.fetchable \
            AND NOT {unneeded_output} \
            AND p.status = {created} AND p.blocking_deps = 1 \

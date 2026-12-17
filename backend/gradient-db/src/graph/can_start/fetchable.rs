@@ -24,7 +24,7 @@ pub(super) fn blocking_dependency_count(alias: &str) -> String {
     format!(
         "(SELECT count(*) FROM derivation_dependency e \
          LEFT JOIN derivation_build dep ON dep.derivation = e.dependency \
-         WHERE e.derivation = {alias}.derivation AND e.kind IN (0, 2) \
+         WHERE e.derivation = {alias}.derivation \
            AND (dep.derivation IS NULL OR NOT dep.fetchable OR {unneeded} \
                 OR (dep.last_unblocked_parent_id IS NOT NULL \
                     AND e.derivation > dep.last_unblocked_parent_id)))",
@@ -97,7 +97,7 @@ fn build_blocking_deps_subtraction_sql(ctes_that_define_taken: &str) -> String {
 fn unblock_parents_sql() -> String {
     build_blocking_deps_subtraction_sql(&format!(
         "taken AS MATERIALIZED (\
-           SELECT e.dependency, e.derivation, e.kind IN (0, 2) AND NOT {unneeded} AS blocks \
+           SELECT e.dependency, e.derivation, NOT {unneeded} AS blocks \
            FROM derivation_dependency e JOIN derivation_build dep ON dep.derivation = e.dependency \
            WHERE e.dependency = ANY($1::uuid[]) \
            ORDER BY e.dependency, e.derivation LIMIT $2)",
@@ -133,9 +133,9 @@ fn subtract_dependencies_from_parent_counters_sql() -> String {
              AND fetchable \
            ORDER BY derivation), \
          taken AS MATERIALIZED (\
-           SELECT e.dependency, e.derivation, e.kind IN (0, 2) AND NOT {unneeded} AS blocks \
+           SELECT e.dependency, e.derivation, NOT {unneeded} AS blocks \
            FROM dep CROSS JOIN LATERAL (\
-             SELECT x.dependency, x.derivation, x.kind, x.dependency_outputs \
+             SELECT x.dependency, x.derivation, x.dependency_outputs \
              FROM derivation_dependency x \
              WHERE x.dependency = dep.derivation AND x.derivation > dep.last_unblocked_parent_id \
              ORDER BY x.derivation LIMIT $2) e \
@@ -177,7 +177,7 @@ fn parent_build_blocking_dep_count_recount_subquery(alias: &str) -> String {
     format!(
         "(SELECT p.derivation, {count} AS n FROM derivation_build p \
          WHERE p.derivation IN (SELECT e.derivation FROM derivation_dependency e \
-                                WHERE e.dependency = ANY($1::uuid[]) AND e.kind IN (0, 2))) {alias}",
+                                WHERE e.dependency = ANY($1::uuid[]))) {alias}",
         count = blocking_dependency_count("p"),
     )
 }
@@ -186,7 +186,7 @@ crate::sql! {
     LOCK_PARENT_BUILDS_OF_UNFETCHABLE_DEPENDENCIES_IN_DERIVATION_ID_ORDER =
         "SELECT 1 FROM derivation_build p \
          WHERE p.derivation IN (SELECT e.derivation FROM derivation_dependency e \
-                                WHERE e.dependency = ANY($1::uuid[]) AND e.kind IN (0, 2)) \
+                                WHERE e.dependency = ANY($1::uuid[])) \
          ORDER BY p.derivation FOR NO KEY UPDATE",
         params = [DerivationIds(64)],
         tier = Bulk;
@@ -592,18 +592,16 @@ pub(crate) mod tests {
         dependency: DerivationId,
         prefix: &str,
         [first, last, step]: [usize; 3],
-        kind: i16,
     ) -> Vec<DerivationId> {
-        let blocking_deps = i32::from(kind != 1);
         db.execute(&format!(
             "WITH p AS (SELECT ('{prefix}-0000-0000-0000-' || lpad(to_hex(g), 12, '0'))::uuid AS id \
                         FROM generate_series({first}, {last}, {step}) g), \
              d AS (INSERT INTO derivation (id, created_at, hash, name) \
                    SELECT id, now(), replace(id::text, '-', ''), 'parent' FROM p), \
              b AS (INSERT INTO derivation_build (id, derivation, created_at, updated_at, blocking_deps) \
-                   SELECT gen_random_uuid(), id, now(), now(), {blocking_deps} FROM p) \
-             INSERT INTO derivation_dependency (derivation, dependency, kind) \
-             SELECT id, '{dependency}', {kind} FROM p"
+                   SELECT gen_random_uuid(), id, now(), now(), 1 FROM p) \
+             INSERT INTO derivation_dependency (derivation, dependency) \
+             SELECT id, '{dependency}' FROM p"
         ))
         .await;
         (first..=last)
@@ -685,8 +683,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_dependency_with_more_parents_than_the_limit_unblocks_them_in_parent_id_order() {
         let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
-        let parents =
-            insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 7, 1], 0).await;
+        let parents = insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 7, 1]).await;
         let connection = db.connection();
 
         let first = mark_dependency_fetchable_once(&connection, &[dependency], 3).await;
@@ -719,8 +716,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_dependency_below_the_limit_writes_no_position() {
         let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
-        let parents =
-            insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 2, 1], 0).await;
+        let parents = insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 2, 1]).await;
         let connection = db.connection();
         let marked = mark_dependency_fetchable_once(&connection, &[dependency], 3).await;
         let after = (
@@ -760,8 +756,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_dependency_with_exactly_the_limit_finishes_with_an_empty_step() {
         let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
-        let parents =
-            insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 3, 1], 0).await;
+        let parents = insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 3, 1]).await;
         let connection = db.connection();
         let marked = mark_dependency_fetchable_once(&connection, &[dependency], 3).await;
         let after_mark = (
@@ -785,9 +780,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn dependencies_of_one_call_share_the_limit() {
         let (db, [d1, d2, d3]) = db_with_unfetchable_cached_derivation(["1", "2", "3"]).await;
-        insert_dependent_parent_builds(&db, d1, "a1000000", [1, 2, 1], 0).await;
-        let d2_parents = insert_dependent_parent_builds(&db, d2, "a2000000", [1, 5, 1], 0).await;
-        insert_dependent_parent_builds(&db, d3, "a3000000", [1, 2, 1], 0).await;
+        insert_dependent_parent_builds(&db, d1, "a1000000", [1, 2, 1]).await;
+        let d2_parents = insert_dependent_parent_builds(&db, d2, "a2000000", [1, 5, 1]).await;
+        insert_dependent_parent_builds(&db, d3, "a3000000", [1, 2, 1]).await;
         let shared = d2_parents[4];
         db.execute(&format!(
             "INSERT INTO derivation_dependency (derivation, dependency) VALUES ('{shared}', '{d3}'); \
@@ -831,14 +826,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_parent_seeded_between_two_steps_counts_the_dependency_only_above_the_position() {
         let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
-        insert_dependent_parent_builds(&db, dependency, "a0000000", [16, 112, 16], 0).await;
+        insert_dependent_parent_builds(&db, dependency, "a0000000", [16, 112, 16]).await;
         let connection = db.connection();
         mark_dependency_fetchable_once(&connection, &[dependency], 3).await;
-        let [below] = insert_dependent_parent_builds(&db, dependency, "a0000000", [40, 40, 1], 0)
+        let [below] = insert_dependent_parent_builds(&db, dependency, "a0000000", [40, 40, 1])
             .await
             .try_into()
             .unwrap();
-        let [above] = insert_dependent_parent_builds(&db, dependency, "a0000000", [200, 200, 1], 0)
+        let [above] = insert_dependent_parent_builds(&db, dependency, "a0000000", [200, 200, 1])
             .await
             .try_into()
             .unwrap();
@@ -873,8 +868,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_recount_between_two_steps_changes_no_row() {
         let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
-        let parents =
-            insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 7, 1], 0).await;
+        let parents = insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 7, 1]).await;
         let connection = db.connection();
         mark_dependency_fetchable_once(&connection, &[dependency], 3).await;
         let recounted = crate::graph::can_start::recount_blocking_deps_for_derivation_ids(
@@ -891,7 +885,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_dependency_that_loses_fetchability_between_two_steps_blocks_every_parent_once() {
         let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
-        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 7, 1], 0).await;
+        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 7, 1]).await;
         let connection = db.connection();
         mark_dependency_fetchable_once(&connection, &[dependency], 3).await;
 
@@ -927,8 +921,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_step_for_a_finished_dependency_moves_no_count() {
         let (db, [finished, unfetchable]) = db_with_unfetchable_cached_derivation(["1", "2"]).await;
-        insert_dependent_parent_builds(&db, finished, "a1000000", [1, 2, 1], 0).await;
-        insert_dependent_parent_builds(&db, unfetchable, "a2000000", [1, 2, 1], 0).await;
+        insert_dependent_parent_builds(&db, finished, "a1000000", [1, 2, 1]).await;
+        insert_dependent_parent_builds(&db, unfetchable, "a2000000", [1, 2, 1]).await;
         let connection = db.connection();
         mark_dependency_fetchable_once(&connection, &[finished], 3).await;
         let row_versions =
@@ -949,7 +943,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_later_step_reads_no_more_rows_than_the_first() {
         let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
-        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 10_000, 1], 0).await;
+        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 10_000, 1]).await;
         db.execute("ANALYZE derivation_dependency, derivation_build")
             .await;
         let connection = db.connection();
@@ -968,56 +962,12 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_step_stops_at_the_limit_over_edges_that_do_not_count() {
-        let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
-        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 1000, 1], 1).await;
-        let build_time =
-            insert_dependent_parent_builds(&db, dependency, "b0000000", [1, 10, 1], 0).await;
-        let connection = db.connection();
-        let mut positions = vec![Some(DerivationId::nil())];
-        let mut still_blocked = mark_dependency_fetchable_once(&connection, &[dependency], 250)
-            .await
-            .parents_still_blocked;
-        positions.push(dependency_last_unblocked_parent_id(&db, dependency).await);
-        while still_blocked {
-            still_blocked = unblock_dependency(&connection, dependency, 250)
-                .await
-                .parents_still_blocked;
-            positions.push(dependency_last_unblocked_parent_id(&db, dependency).await);
-        }
-        let mut edges_per_transaction = Vec::new();
-        for pair in positions.windows(2) {
-            let below = pair[1].map_or(String::new(), |to| format!("AND derivation <= '{to}'"));
-            edges_per_transaction.push(
-                crate::test_ctx::count(&connection, &format!(
-                    "SELECT count(*) FROM derivation_dependency WHERE dependency = '{dependency}' \
-                     AND derivation > '{}' {below}",
-                    pair[0].expect("a step starts after a position"),
-                ))
-                .await,
-            );
-        }
-        let counts = parent_blocking_deps(&db, dependency).await;
-        db.finish().await;
-
-        assert_eq!(edges_per_transaction, [250, 250, 250, 250, 10]);
-        assert_eq!(counts[1000..], vec![0; build_time.len()]);
-        assert!(counts[..1000].iter().all(|n| *n == 0));
-    }
-
-    #[tokio::test]
     async fn small_dependencies_flipped_together_share_each_step_up_to_the_limit() {
         let keys = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
         let (db, dependencies) = db_with_unfetchable_cached_derivation(keys).await;
         for (index, dependency) in dependencies.iter().enumerate() {
-            insert_dependent_parent_builds(
-                &db,
-                *dependency,
-                &format!("a{index}000000"),
-                [1, 3, 1],
-                0,
-            )
-            .await;
+            insert_dependent_parent_builds(&db, *dependency, &format!("a{index}000000"), [1, 3, 1])
+                .await;
         }
         let connection = db.connection();
         let mut transactions = 1;
@@ -1053,10 +1003,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn parent_and_dependent_unblocked_together_move_counters_and_markers_once() {
         let (db, [d1, d2]) = db_with_unfetchable_cached_derivation(["1", "2"]).await;
-        let d1_parents = insert_dependent_parent_builds(&db, d1, "a1000000", [1, 2, 1], 0).await;
-        let d2_parents = insert_dependent_parent_builds(&db, d2, "a2000000", [1, 3, 1], 0).await;
+        let d1_parents = insert_dependent_parent_builds(&db, d1, "a1000000", [1, 2, 1]).await;
+        let d2_parents = insert_dependent_parent_builds(&db, d2, "a2000000", [1, 3, 1]).await;
         db.execute(&format!(
-            "INSERT INTO derivation_dependency (derivation, dependency, kind) VALUES ('{d2}', '{d1}', 0); \
+            "INSERT INTO derivation_dependency (derivation, dependency) VALUES ('{d2}', '{d1}'); \
              UPDATE derivation_build SET blocking_deps = 1 WHERE derivation = '{d2}'; \
              UPDATE derivation_build SET fetchable = true, last_unblocked_parent_id = '{}' \
              WHERE derivation IN ('{d1}', '{d2}')",
@@ -1123,7 +1073,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_position_left_on_an_unfetchable_dependency_is_never_selected() {
         let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
-        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 7, 1], 0).await;
+        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 7, 1]).await;
         let connection = db.connection();
         mark_dependency_fetchable_once(&connection, &[dependency], 3).await;
         let selected_while_fetchable = find_unblock_dependency_ids_with_edge_limit(&connection, 3)

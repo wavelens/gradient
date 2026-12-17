@@ -84,7 +84,7 @@ crate::sql! {
         params = [DerivationIds(64)];
 
     BUILD_PARENTS = "SELECT DISTINCT e.derivation FROM derivation_dependency e \
-         WHERE e.dependency = ANY($1::uuid[]) AND e.kind IN (0, 2) ORDER BY e.derivation",
+         WHERE e.dependency = ANY($1::uuid[]) ORDER BY e.derivation",
         params = [DerivationIds(64)];
 }
 
@@ -187,14 +187,15 @@ async fn settle_forgotten(
     forgotten: &[DerivationId],
     was_complete: &BTreeSet<DerivationId>,
 ) -> Result<Vec<TransitionChange>, DbErr> {
-    let incomplete = lost_completeness(txn, forgotten, was_complete).await?;
+    let lost = lost_completeness(txn, forgotten, was_complete).await?;
     let mut scope = forgotten.to_vec();
-    scope.extend(incomplete);
+    scope.extend(lost.incomplete);
     scope.sort_unstable();
     scope.dedup();
 
     let lock = lock_shared_builds(txn, &scope).await?;
-    let mut changes = lost_fetchability(&lock).await?;
+    let mut changes = lost.build_status_transitions;
+    changes.extend(lost_fetchability(&lock).await?);
     changes.extend(reset_uncached_producers(txn, forgotten).await?);
     changes.extend(unpromote_ungated(txn, forgotten).await?);
     changes.extend(recount_build_parents(txn, forgotten).await?);

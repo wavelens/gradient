@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_entity::ids::DerivationId;
 use gradient_entity::{
     build_attempt, build_job, cache, cache_upstream, cached_path, cached_path_signature,
     cluster_attempt, cluster_job, cluster_member, commit, derivation, derivation_build,
@@ -139,4 +140,40 @@ pub(super) async fn all(shape: Shape, db: &DatabaseConnection) {
     }
     insert!(db, evaluation_metric::Entity, shape.evaluation_metrics);
     insert!(db, eval_cache_store::Entity, shape.eval_caches);
+    insert_store_path_references(db, &shape.runtime_references).await;
+}
+
+async fn insert_store_path_references(
+    db: &DatabaseConnection,
+    runtime_references: &[(DerivationId, DerivationId, Option<String>)],
+) {
+    let mut statements =
+        vec![gradient_migration::FILL_REFERENCES_FROM_STORED_REFERENCES_SQL.to_owned()];
+    if !runtime_references.is_empty() {
+        let pairs = runtime_references
+            .iter()
+            .map(|(referrer, referenced, output_name)| {
+                let output_name = output_name
+                    .as_deref()
+                    .map_or("NULL".to_owned(), |name| format!("'{name}'"));
+                format!("('{referrer}'::uuid, '{referenced}'::uuid, {output_name}::text)")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        statements.push(format!(
+            "INSERT INTO store_path_reference (referrer, referenced) \
+             SELECT DISTINCT ro.hash, po.hash FROM (VALUES {pairs}) AS p(referrer, referenced, output_name) \
+             JOIN derivation_output ro ON ro.derivation = p.referrer AND ro.hash IS NOT NULL \
+             JOIN derivation_output po ON po.derivation = p.referenced AND po.hash IS NOT NULL \
+              AND (p.output_name IS NULL OR po.name = p.output_name) \
+             WHERE ro.hash <> po.hash ON CONFLICT DO NOTHING"
+        ));
+    }
+    statements.push(gradient_migration::INSERT_MISSING_PATH_CLOSURE_ROWS_SQL.to_owned());
+    statements.push(gradient_migration::RECOUNT_PATH_CLOSURE_COMPLETENESS_SQL.to_owned());
+    for statement in statements {
+        db.execute_unprepared(&statement)
+            .await
+            .unwrap_or_else(|error| panic!("store_path_reference: {error}"));
+    }
 }

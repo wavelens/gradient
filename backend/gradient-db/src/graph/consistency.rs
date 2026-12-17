@@ -35,11 +35,13 @@ pub struct ConsistencyReport {
     pub wedged_building_evals: i64,
     pub eval_counter_drift: i64,
     pub repair_scope: i64,
+    pub reference_edge_changes: i64,
 }
 
 impl ConsistencyReport {
     pub fn total(&self) -> i64 {
         self.counter_drift
+            + self.reference_edge_changes
             + self.walk_drift
             + self.runtime_drift
             + self.need_drift
@@ -96,6 +98,7 @@ async fn count<C: ConnectionTrait>(db: &C, stmt: Statement) -> Result<i64, DbErr
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildGraphConsistencyCheckStep {
+    RepairDerivationReferenceEdges,
     RecountUnrecordedInputClosureCounts,
     RecountMissingRuntimeDeps,
     ReadRepairScope,
@@ -109,7 +112,8 @@ pub enum BuildGraphConsistencyCheckStep {
 }
 
 impl BuildGraphConsistencyCheckStep {
-    const ALL_CONSISTENCY_CHECK_STEPS_IN_RUN_ORDER: [Self; 10] = [
+    const ALL_CONSISTENCY_CHECK_STEPS_IN_RUN_ORDER: [Self; 11] = [
+        Self::RepairDerivationReferenceEdges,
         Self::RecountUnrecordedInputClosureCounts,
         Self::RecountMissingRuntimeDeps,
         Self::ReadRepairScope,
@@ -124,6 +128,7 @@ impl BuildGraphConsistencyCheckStep {
 
     pub const fn step_name(self) -> &'static str {
         match self {
+            Self::RepairDerivationReferenceEdges => "repair_derivation_reference_edges",
             Self::RecountUnrecordedInputClosureCounts => "recount_unrecorded_input_closure_counts",
             Self::RecountMissingRuntimeDeps => "recount_missing_runtime_deps",
             Self::ReadRepairScope => "read_repair_scope",
@@ -171,6 +176,7 @@ pub struct ConsistencyCheckRepairScopeChunkProgress {
     derivation_ids_pending_forgotten_probe_rewalk: Vec<DerivationId>,
     derivation_ids_waiting_for_promotion_after_rewalks: Vec<DerivationId>,
     next_transaction_start_index: usize,
+    repair_derivation_pairs_again: bool,
     report_so_far: ConsistencyReport,
 }
 
@@ -191,6 +197,7 @@ impl ConsistencyCheckRepairScopeChunkProgress {
             derivation_ids_pending_forgotten_probe_rewalk: Vec::new(),
             derivation_ids_waiting_for_promotion_after_rewalks: Vec::new(),
             next_transaction_start_index: 0,
+            repair_derivation_pairs_again: false,
             report_so_far: ConsistencyReport::default(),
         }
     }
@@ -211,6 +218,7 @@ impl ConsistencyCheckRepairScopeChunkProgress {
         failed: BuildGraphConsistencyCheckStep,
     ) -> Option<BuildGraphConsistencyCheckStep> {
         self.next_transaction_start_index = 0;
+        self.repair_derivation_pairs_again = false;
         failed.next_step_in_run_order()
     }
 
@@ -218,6 +226,7 @@ impl ConsistencyCheckRepairScopeChunkProgress {
         use BuildGraphConsistencyCheckStep as Step;
 
         match step {
+            Step::RepairDerivationReferenceEdges => self.repair_derivation_pairs_again,
             Step::RepairFetchable | Step::RecountBlockingDeps => {
                 self.next_transaction_start_index != 0
             }
@@ -297,6 +306,12 @@ pub async fn run_one_consistency_check_step(
     let db = &ctx.worker_db;
     let report = &mut progress.report_so_far;
     match step {
+        Step::RepairDerivationReferenceEdges => {
+            let batch =
+                crate::graph::store_path_references::repair_derivation_reference_edges(db).await?;
+            report.reference_edge_changes += batch.derivation_pair_count as i64;
+            progress.repair_derivation_pairs_again = batch.batch_was_full;
+        }
         Step::RecountUnrecordedInputClosureCounts => {
             report.walk_drift =
                 crate::graph::walk_completeness::recount_walk_completeness(db).await? as i64;
@@ -545,6 +560,10 @@ mod tests {
             )])]
         };
         let mut db = mock_db()
+            .append_exec_results([exec(0)])
+            .append_query_results([[true, true, true, false]
+                .map(|changed| BTreeMap::from([("changed".to_owned(), Value::from(changed))]))
+                .to_vec()])
             .append_exec_results([exec(0), exec(7), exec(0), exec(6)])
             .append_query_results([drift(), drift()])
             .append_query_results([vec![BTreeMap::from([(
@@ -589,7 +608,7 @@ mod tests {
                 vec![BTreeMap::from([
                     ("derivation".to_owned(), Value::from(unnamed)),
                     ("root_build_is_open".to_owned(), Value::from(true)),
-                    ("has_open_build_dependency".to_owned(), Value::from(false)),
+                    ("has_open_dependency".to_owned(), Value::from(false)),
                 ])],
                 empty.clone(),
                 empty.clone(),
@@ -649,72 +668,78 @@ mod tests {
         );
 
         let log = statements(pool.into_transaction_log());
+        assert_eq!(report.reference_edge_changes, 3);
         assert!(
             log[0].contains("SET LOCAL work_mem")
-                && log[1].contains("FROM marked_incomplete i FULL JOIN counts c")
-                && log[2].contains("SET unrecorded_input_closure_count = coalesce(c.n, 0)"),
+                && log[1].contains("INSERT INTO derivation_runtime_dependency"),
+            "the derivation pairs are repaired before the walks that read them: {log:?}"
+        );
+        assert!(
+            log[2].contains("SET LOCAL work_mem")
+                && log[3].contains("FROM marked_incomplete i FULL JOIN counts c")
+                && log[4].contains("SET unrecorded_input_closure_count = coalesce(c.n, 0)"),
             "the walk recount runs under its own raise, first of all: {log:?}"
         );
         assert!(
-            log[3].contains("SET LOCAL work_mem")
-                && log[4]
+            log[5].contains("SET LOCAL work_mem")
+                && log[6]
                     .contains("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
-                && log[5].contains("SET missing_runtime_deps = coalesce(c.n, 0)"),
+                && log[7].contains("INSERT INTO path_closure_completeness"),
             "the complete closure is recounted before anything that reads it: {log:?}"
         );
         assert!(
-            log[6].contains("SELECT q.derivation FROM derivation_build q")
-                && log[6].contains("q.fetchable AND q.missing_runtime_deps > 0"),
+            log[8].contains("SELECT q.derivation FROM derivation_build q")
+                && log[8].contains("q.fetchable AND q.missing_runtime_deps > 0"),
             "the repair scope is read once, contradicting flags included: {log:?}"
         );
         assert!(
-            log[7].contains("FOR NO KEY UPDATE")
-                && log[8].contains("SET fetchable = true")
-                && log[9].contains("blocking_deps - c.n")
-                && log[10].contains("SET fetchable = false")
-                && log[11].contains("last_unblocked_parent_id IS NOT NULL"),
+            log[9].contains("FOR NO KEY UPDATE")
+                && log[10].contains("SET fetchable = true")
+                && log[11].contains("blocking_deps - c.n")
+                && log[12].contains("SET fetchable = false")
+                && log[13].contains("last_unblocked_parent_id IS NOT NULL"),
             "the flag is repaired under its own ordered lock, before the need walk \
              that stops at a fetchable shared build: {log:?}"
         );
         assert!(
-            log[12].contains("SET LOCAL work_mem") && log[13].contains("SET wanted ="),
+            log[14].contains("SET LOCAL work_mem") && log[15].contains("SET wanted ="),
             "the table-wide need walk takes place under its own raise, on a repaired flag: {log:?}"
         );
         assert!(
-            log[14].contains("db.status IN (5, 10) AND db.wanted")
-                && log[15].contains("db.status = 0 AND NOT db.wanted"),
+            log[16].contains("db.status IN (5, 10) AND db.wanted")
+                && log[17].contains("db.status = 0 AND NOT db.wanted"),
             "both Skipped directions read the need this pass corrected: {log:?}"
         );
         assert!(
-            log[16].contains("FOR NO KEY UPDATE") && log[17].contains("SET blocking_deps"),
+            log[18].contains("FOR NO KEY UPDATE") && log[19].contains("SET blocking_deps"),
             "the counter recount follows the need recount, in a second locked pass \
              over the same scope: {log:?}"
         );
         assert!(
-            log[18].contains("SET status = 0") && log[19].contains("SET status = 1"),
+            log[20].contains("SET status = 0") && log[21].contains("SET status = 1"),
             "the queue is settled against the repaired counters and the corrected need: {log:?}"
         );
         assert!(
-            log[20].contains(
+            log[22].contains(
                 "NOT EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = s.derivation)"
-            ) && log[20].contains("ORDER BY db.derivation LIMIT $2"),
+            ) && log[22].contains("ORDER BY db.derivation LIMIT $2"),
             "naming backstop scanned the open build window for builds without a build job: {log:?}"
         );
         assert!(
-            log[21].contains("SELECT DISTINCT o.hash"),
+            log[23].contains("SELECT DISTINCT o.hash"),
             "the unbacked alarm follows the repairs: {log:?}"
         );
         assert!(
-            log[22].contains("SELECT id FROM evaluation WHERE status IN")
-                && log[23].contains("pg_advisory_xact_lock")
-                && log[24].contains("DELETE FROM evaluation_shared_build_delta"),
+            log[24].contains("SELECT id FROM evaluation WHERE status IN")
+                && log[25].contains("pg_advisory_xact_lock")
+                && log[26].contains("DELETE FROM evaluation_shared_build_delta"),
             "the evaluation counters are recounted under the fold's lock: {log:?}"
         );
         assert!(
-            log[25].contains("active_shared_builds = 0"),
+            log[27].contains("active_shared_builds = 0"),
             "the wedged alarm reads the counters the recount just corrected: {log:?}"
         );
-        assert_eq!(log.len(), 26, "{log:?}");
+        assert_eq!(log.len(), 28, "{log:?}");
     }
 
     #[tokio::test]
@@ -724,8 +749,7 @@ mod tests {
             mark_dependency_fetchable_once, parent_blocking_deps,
         };
         let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
-        let parents =
-            insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 7, 1], 0).await;
+        let parents = insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 7, 1]).await;
         let connection = db.connection();
         mark_dependency_fetchable_once(&connection, &[dependency], 3).await;
         let tmp = tempfile::tempdir().unwrap();
@@ -751,7 +775,7 @@ mod tests {
             insert_dependent_parent_builds,
         };
         let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
-        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, parents, 1], 0).await;
+        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, parents, 1]).await;
         let tmp = tempfile::tempdir().unwrap();
         let (ctx, _pool) = crate::test_ctx::ctx_at(db.connection(), tmp.path()).await;
 
@@ -789,7 +813,7 @@ mod tests {
             db_with_unfetchable_cached_derivation, insert_dependent_parent_builds,
         };
         let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
-        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 3, 1], 0).await;
+        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 3, 1]).await;
         db.execute(&format!(
             "UPDATE derivation_build SET fetchable = true, last_unblocked_parent_id = '{}' \
              WHERE derivation = '{dependency}'",
@@ -822,26 +846,26 @@ mod tests {
         assert_eq!(report.adopted, 1);
         let log = statements(pool.into_transaction_log());
         assert!(
-            log[20].contains("ORDER BY db.derivation LIMIT $2")
-                && log[21].contains("SET LOCAL work_mem")
-                && log[22].contains("INSERT INTO build_job")
-                && log[23].contains("graph_version = e.graph_version + 1"),
+            log[22].contains("ORDER BY db.derivation LIMIT $2")
+                && log[23].contains("SET LOCAL work_mem")
+                && log[24].contains("INSERT INTO build_job")
+                && log[25].contains("graph_version = e.graph_version + 1"),
             "window scan found an unnamed build, walk named it and the naming evaluation updated the graph version in the same transaction: {log:?}"
         );
         assert!(
-            log[24].contains("ORDER BY derivation FOR NO KEY UPDATE")
-                && log[25].contains("has_open_build_dependency")
-                && log[26].contains("SET LOCAL work_mem")
-                && log[27].contains("ON d.derivation = r.derivation ORDER BY r.derivation"),
+            log[26].contains("ORDER BY derivation FOR NO KEY UPDATE")
+                && log[27].contains("has_open_dependency")
+                && log[28].contains("SET LOCAL work_mem")
+                && log[29].contains("ON d.derivation = r.derivation ORDER BY r.derivation"),
             "a later transaction in the same run of the consistency check can give the named closure its need flag: {log:?}"
         );
         assert!(
-            log[28].contains("SET status = 1"),
+            log[30].contains("SET status = 1"),
             "next, add the named build to the queue: {log:?}"
         );
         assert!(
-            log[29].contains("SELECT DISTINCT o.hash")
-                && log[33].contains("active_shared_builds = 0"),
+            log[31].contains("SELECT DISTINCT o.hash")
+                && log[35].contains("active_shared_builds = 0"),
             "the alarms still come last: {log:?}"
         );
     }
@@ -860,8 +884,9 @@ mod tests {
             eval_counter_drift: 6,
             repair_scope: 2000,
             adopted: 2,
+            reference_edge_changes: 7,
         };
-        assert_eq!(r.total(), 59);
+        assert_eq!(r.total(), 66);
         assert_eq!(ConsistencyReport::default().total(), 0);
     }
 

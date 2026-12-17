@@ -49,6 +49,7 @@ async fn w01_unwalked_inputs_reads_build_inputs_only_and_ignores_a_runtime_stub(
             .depends_on(C)
             .derivation(B)
             .job()
+            .output(B_OUT)
             .derivation(C)
             .job(),
     )

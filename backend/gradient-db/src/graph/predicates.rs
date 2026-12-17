@@ -168,19 +168,27 @@ pub fn aborted_dependency_without_failure_spread_predicate(
     )
 }
 
+pub fn failure_spreads_via_reference_predicate(edge: &str) -> String {
+    format!(
+        "({referenced_unavailable} \
+         AND NOT EXISTS (SELECT 1 FROM derivation_build fb \
+         WHERE fb.derivation = {edge}.dependency AND fb.fetchable))",
+        referenced_unavailable = references_unavailable_output(edge, &format!("{edge}.derivation")),
+    )
+}
+
 fn references_unavailable_output(edge: &str, parent: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM derivation_output o \
+         JOIN store_path_reference r ON r.referenced = o.hash \
+         JOIN derivation_output po ON po.hash = r.referrer AND po.derivation = {parent} \
          WHERE o.derivation = {edge}.dependency AND {unavailable} \
-           AND EXISTS (SELECT 1 FROM derivation_output po \
-                       LEFT JOIN cached_path pcp ON pcp.hash = po.hash \
-                       WHERE po.derivation = {parent} \
-                         AND CASE WHEN {refs} IS NULL THEN {edge}.kind IN (1, 2) \
-                                  ELSE string_to_array({refs}, ' ') \
-                                       && {tokens} END))",
+           AND NOT EXISTS (SELECT 1 FROM derivation_output alt \
+                           JOIN derivation_build ab ON ab.derivation = alt.derivation \
+                           WHERE alt.hash = o.hash AND alt.derivation <> o.derivation \
+                             AND ab.status NOT IN ({failed})))",
         unavailable = sql_condition_for_derivation_output_without_cached_path_and_external_url("o"),
-        refs = PARENT_REFERENCES,
-        tokens = store_path_tokens("o"),
+        failed = crate::sql::status::build_in(&BuildStatus::TERMINAL_FAILURE),
     )
 }
 
@@ -212,38 +220,24 @@ pub fn sql_condition_for_external_output_from_never_copy_upstream(output: &str) 
     )
 }
 
-const PARENT_REFERENCES: &str = "coalesce(pcp.\"references\", po.references_list)";
-
-fn store_path_tokens(output: &str) -> String {
-    format!(
-        "ARRAY[{output}.hash || '-' || {output}.package, \
-               '/nix/store/' || {output}.hash || '-' || {output}.package]"
-    )
-}
-
 pub fn output_needed_predicate(output: &str) -> String {
     format!(
-        "({direct} OR EXISTS (WITH RECURSIVE referrer(id, hash, package) AS ( \
-             SELECT s.id, s.hash, s.package FROM derivation_output s \
-             LEFT JOIN cached_path scp ON scp.hash = s.hash \
-             WHERE s.derivation = {output}.derivation AND s.id <> {output}.id \
-               AND string_to_array({sibling_refs}, ' ') && {tokens} \
+        "({direct} OR EXISTS (WITH RECURSIVE referrer(id, hash) AS ( \
+             SELECT s.id, s.hash FROM store_path_reference r \
+             JOIN derivation_output s ON s.hash = r.referrer \
+             WHERE r.referenced = {output}.hash \
+               AND s.derivation = {output}.derivation AND s.id <> {output}.id \
              UNION \
-             SELECT s.id, s.hash, s.package FROM referrer referenced \
-             JOIN derivation_output s ON s.derivation = {output}.derivation AND s.id <> referenced.id \
-             LEFT JOIN cached_path scp ON scp.hash = s.hash \
-             WHERE string_to_array({sibling_refs}, ' ') && {referenced_tokens}) \
+             SELECT s.id, s.hash FROM referrer referenced \
+             JOIN store_path_reference r ON r.referenced = referenced.hash \
+             JOIN derivation_output s ON s.hash = r.referrer \
+             WHERE s.derivation = {output}.derivation AND s.id <> referenced.id) \
            SELECT 1 FROM referrer JOIN derivation_output s ON s.id = referrer.id \
            WHERE {sibling_direct}))",
         direct = directly_needed_predicate(output),
-        sibling_refs = SIBLING_REFERENCES,
-        tokens = store_path_tokens(output),
-        referenced_tokens = store_path_tokens("referenced"),
         sibling_direct = directly_needed_predicate("s"),
     )
 }
-
-const SIBLING_REFERENCES: &str = "coalesce(scp.\"references\", s.references_list)";
 
 fn directly_needed_predicate(output: &str) -> String {
     format!(
@@ -254,25 +248,22 @@ fn directly_needed_predicate(output: &str) -> String {
                                         WHERE p.derivation = e.derivation \
                                           AND p.wanted AND {open} AND ({builder}) \
                                         OFFSET 0) wanted_open_parent_build \
-                    WHERE e.dependency = {output}.derivation AND e.kind IN (0, 2) \
+                    WHERE e.dependency = {output}.derivation \
                       AND (e.dependency_outputs IS NULL \
                            OR {output}.name = ANY(e.dependency_outputs))) \
-         OR EXISTS (SELECT 1 FROM derivation_dependency e \
+         OR EXISTS (SELECT 1 FROM store_path_reference r \
+                    JOIN derivation_output ro ON ro.hash = r.referrer \
                     CROSS JOIN LATERAL (SELECT 1 FROM derivation_build p \
-                                        WHERE p.derivation = e.derivation AND p.wanted AND {open} \
-                                        OFFSET 0) wanted_open_parent, \
-                    LATERAL (SELECT {refs} AS refs FROM derivation_output po \
-                             LEFT JOIN cached_path pcp ON pcp.hash = po.hash \
-                             WHERE po.derivation = e.derivation \
-                               AND (pcp.hash IS NOT NULL OR po.references_list IS NOT NULL) \
-                             OFFSET 0) r \
-                    WHERE e.dependency = {output}.derivation AND e.kind IN (1, 2) \
-                      AND (r.refs IS NULL OR string_to_array(r.refs, ' ') && {tokens})))",
+                                        WHERE p.derivation = ro.derivation AND p.wanted AND {open} \
+                                        OFFSET 0) wanted_open_referrer \
+                    WHERE r.referenced = {output}.hash AND ro.derivation <> {output}.derivation \
+                      AND ({chosen}) = {output}.derivation))",
         live = crate::graph::can_start::wanted_by_its_evaluation("ep"),
         open = open_predicate("p"),
         builder = builds_once_wanted_predicate("p", "pw"),
-        refs = PARENT_REFERENCES,
-        tokens = store_path_tokens(output),
+        chosen = crate::graph::store_path_references::pick_derivation_for_output_hash(&format!(
+            "{output}.hash"
+        )),
     )
 }
 
@@ -303,77 +294,13 @@ pub fn fetchable_predicate(alias: &str) -> String {
 
 /// The presence predicate must count every content variant of each output hash. A check in `store_path_content_variant_reader_choice` at read time tells whether a reader can consume that variant.
 pub fn present_predicate(alias: &str) -> String {
-    let [has_output, no_needed_output_without_cached_path] =
-        shared_build_complete_conditions(alias).presence;
     format!(
-        "({} AND {})",
-        has_output.when_complete, no_needed_output_without_cached_path.when_complete
-    )
-}
-
-struct SharedBuildCompletenessConditions {
-    no_missing_runtime_dependency: CompletenessCondition,
-    presence: [CompletenessCondition; 2],
-}
-
-struct CompletenessCondition {
-    when_complete: String,
-    when_incomplete: String,
-}
-
-fn shared_build_complete_conditions(alias: &str) -> SharedBuildCompletenessConditions {
-    let has_output = format!(
-        "EXISTS (SELECT 1 FROM derivation_output o2 WHERE o2.derivation = {alias}.derivation)"
-    );
-    let has_needed_output_without_cached_path = format!(
-        "EXISTS (SELECT 1 FROM derivation_output o \
-         WHERE o.derivation = {alias}.derivation AND {needed_without_cached_path})",
+        "(EXISTS (SELECT 1 FROM derivation_output o2 WHERE o2.derivation = {alias}.derivation) \
+         AND NOT EXISTS (SELECT 1 FROM derivation_output o \
+         WHERE o.derivation = {alias}.derivation AND {needed_without_cached_path}))",
         needed_without_cached_path =
             sql_condition_for_needed_output_without_cached_path("o", alias),
-    );
-    SharedBuildCompletenessConditions {
-        no_missing_runtime_dependency: CompletenessCondition {
-            when_complete: format!("{alias}.missing_runtime_deps = 0"),
-            when_incomplete: format!("{alias}.missing_runtime_deps <> 0"),
-        },
-        presence: [
-            CompletenessCondition {
-                when_incomplete: format!("NOT {has_output}"),
-                when_complete: has_output,
-            },
-            CompletenessCondition {
-                when_complete: format!("NOT {has_needed_output_without_cached_path}"),
-                when_incomplete: has_needed_output_without_cached_path,
-            },
-        ],
-    }
-}
-
-fn shared_builds_where_any_holds_sql<'a>(
-    conditions: impl IntoIterator<Item = &'a CompletenessCondition>,
-) -> String {
-    conditions
-        .into_iter()
-        .map(|condition| {
-            format!(
-                "SELECT db.derivation FROM derivation_build db WHERE {}",
-                condition.when_incomplete
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" UNION ")
-}
-
-/// One `UNION` branch per violated condition, so Postgres can plan each one as a set-wise anti or semi join.
-pub fn incomplete_shared_builds_sql() -> String {
-    let conditions = shared_build_complete_conditions("db");
-    shared_builds_where_any_holds_sql(
-        std::iter::once(&conditions.no_missing_runtime_dependency).chain(&conditions.presence),
     )
-}
-
-pub fn shared_builds_not_present_sql() -> String {
-    shared_builds_where_any_holds_sql(&shared_build_complete_conditions("db").presence)
 }
 
 pub fn sql_condition_for_needed_output_without_cached_path(output: &str, build: &str) -> String {
@@ -401,10 +328,7 @@ pub fn present_value(alias: &str) -> String {
 
 pub fn shared_build_complete_predicate(alias: &str) -> String {
     format!(
-        "({} AND {present})",
-        shared_build_complete_conditions(alias)
-            .no_missing_runtime_dependency
-            .when_complete,
+        "({alias}.missing_runtime_deps = 0 AND {present})",
         present = present_predicate(alias),
     )
 }
@@ -1301,25 +1225,13 @@ mod tests {
         .await;
         let negated_present =
             derivation_ids_matching(&db, &format!("NOT {}", present_predicate("db"))).await;
-        let mut sets = Vec::new();
-        for set_sql in [
-            incomplete_shared_builds_sql(),
-            shared_builds_not_present_sql(),
-        ] {
-            let set: std::collections::BTreeSet<String> = db
-                .texts(&format!("SELECT derivation::text FROM ({set_sql}) set"))
-                .await
-                .into_iter()
-                .collect();
-            sets.push(set);
-        }
         let (missing_runtime_dep, uncached_output, no_outputs) = (path("2"), path("4"), path("5"));
         let incomplete = ids_of(&db, &[&missing_runtime_dep, &uncached_output, &no_outputs]).await;
         let not_present = ids_of(&db, &[&uncached_output, &no_outputs]).await;
         db.finish().await;
 
-        assert_eq!((&sets[0], &negated), (&incomplete, &incomplete));
-        assert_eq!((&sets[1], &negated_present), (&not_present, &not_present));
+        assert_eq!(negated, incomplete);
+        assert_eq!(negated_present, not_present);
     }
 
     #[tokio::test]
@@ -1362,11 +1274,8 @@ mod tests {
 
         let present = derivation_ids_matching(&db, &present_predicate("db")).await;
         let present_by_value = derivation_ids_matching(&db, &present_value("db")).await;
-        let not_present = derivation_ids_matching(
-            &db,
-            &format!("db.derivation IN ({})", shared_builds_not_present_sql()),
-        )
-        .await;
+        let not_present =
+            derivation_ids_matching(&db, &format!("NOT {}", present_predicate("db"))).await;
         let (held, normal_hit) = (
             ids_of(&db, &[&path("1")]).await,
             ids_of(&db, &[&path("2")]).await,

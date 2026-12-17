@@ -114,15 +114,17 @@ fn import_lifted_shared_builds_sql() -> String {
          WHERE root.id = ANY($1::uuid[]) AND {}",
         open("root"),
     );
+    let open_dependency = format!(
+        "EXISTS (SELECT 1 FROM derivation_build dep \
+         WHERE dep.derivation = e.dependency AND {})",
+        open("dep")
+    );
     let closure = crate::graph::walks::bounded_dependency_closure_cte_body(
         "imported",
         &seed,
         crate::graph::walks::ClosureDirection::Dependencies,
-        &format!(
-            "EXISTS (SELECT 1 FROM derivation_build dep \
-             WHERE dep.derivation = e.dependency AND {})",
-            open("dep")
-        ),
+        &open_dependency,
+        Some(&open_dependency),
         None,
     );
     format!(

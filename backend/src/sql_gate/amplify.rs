@@ -117,6 +117,19 @@ const TARGETS: &[Target] = &[
         ],
     },
     Target {
+        table: "store_path_reference",
+        scale: Scale::With("derivation"),
+        rewrite: &[
+            ("referrer", Rewrite::Rehash),
+            ("referenced", Rewrite::Rehash),
+        ],
+    },
+    Target {
+        table: "path_closure_completeness",
+        scale: Scale::With("derivation"),
+        rewrite: &[("hash", Rewrite::Rehash)],
+    },
+    Target {
         table: "derivation_dependency",
         scale: Scale::With("derivation"),
         rewrite: &[
@@ -165,41 +178,48 @@ const TARGETS: &[Target] = &[
     },
 ];
 
+const QUEUE_TABLES_DROPPED_AFTER_AMPLIFY: [&str; 2] = [
+    "derivation_build_pending_missing_runtime_deps_recheck",
+    "store_path_pending_runtime_dependency_recheck",
+];
+
 pub async fn run(db: &DatabaseConnection, scale: u32) -> Result<()> {
-    let last_pending_recheck = last_pending_missing_runtime_deps_recheck_id(db).await?;
+    let mut last_ids = Vec::new();
+    for table in QUEUE_TABLES_DROPPED_AFTER_AMPLIFY {
+        last_ids.push((table, max_queue_id(db, table).await?));
+    }
     clone_targets(db, scale).await?;
-    delete_pending_missing_runtime_deps_rechecks_after(db, last_pending_recheck).await
+    for (table, last) in last_ids {
+        delete_queue_rows_above_id(db, table, last).await?;
+    }
+    Ok(())
 }
 
-async fn last_pending_missing_runtime_deps_recheck_id(db: &DatabaseConnection) -> Result<i64> {
-    const SQL: &str = "SELECT coalesce(max(id), 0) AS id FROM derivation_build_pending_missing_runtime_deps_recheck";
+async fn max_queue_id(db: &DatabaseConnection, table: &str) -> Result<i64> {
+    let sql = format!("SELECT coalesce(max(id), 0) AS id FROM {table}");
 
-    db.query_one_raw(Statement::from_string(DatabaseBackend::Postgres, SQL))
+    db.query_one_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
         .await?
         .context("max() returned no row")?
         .try_get("", "id")
-        .context("read the last pending recheck id")
+        .with_context(|| format!("read the last id of {table}"))
 }
 
-async fn delete_pending_missing_runtime_deps_rechecks_after(
-    db: &DatabaseConnection,
-    last: i64,
-) -> Result<()> {
-    const SQL: &str =
-        "DELETE FROM derivation_build_pending_missing_runtime_deps_recheck WHERE id > $1";
+async fn delete_queue_rows_above_id(db: &DatabaseConnection, table: &str, last: i64) -> Result<()> {
+    let sql = format!("DELETE FROM {table} WHERE id > $1");
 
     let deleted = db
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            SQL,
+            sql,
             [Value::from(last)],
         ))
         .await
-        .context("delete the rechecks queued by the clones")?
+        .with_context(|| format!("delete the rows the clones queued in {table}"))?
         .rows_affected();
-    analyze(db, "derivation_build_pending_missing_runtime_deps_recheck").await?;
+    analyze(db, table).await?;
 
-    println!("amplify: dropped {deleted} rechecks queued by the clones");
+    println!("amplify: dropped {deleted} rows the clones queued in {table}");
     Ok(())
 }
 

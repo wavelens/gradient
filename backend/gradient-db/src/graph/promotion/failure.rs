@@ -5,7 +5,9 @@
  */
 
 use crate::graph::{
-    predicates::{aborted_in_evaluation, failure_spreads_predicate},
+    predicates::{
+        aborted_in_evaluation, failure_spreads_predicate, failure_spreads_via_reference_predicate,
+    },
     walks::{ClosureDirection, bounded_dependency_closure_cte_body, eval_closure_cte_body},
 };
 use crate::sql::StatusWrite;
@@ -24,6 +26,7 @@ fn cascade_dependency_failed_sql() -> String {
             "SELECT $1::uuid",
             ClosureDirection::WantedBy,
             &failure_spreads_predicate("e"),
+            Some(&failure_spreads_via_reference_predicate("e")),
             None,
         )
     );
@@ -117,6 +120,7 @@ fn dependency_failed_repair_sql() -> String {
             ),
             ClosureDirection::WantedBy,
             &failure_spreads_predicate("e"),
+            Some(&failure_spreads_via_reference_predicate("e")),
             Some("closure"),
         ),
     );

@@ -2229,7 +2229,7 @@ async fn move_build_attempt_times_inside_demotion_window(case: &SchedulerCase, d
 fn seed_created_build_a_depends_on_completed_build_b_with_copied_output_referencing_completed_build_c_without_stored_copy(
     evaluation: EvaluationId,
 ) -> Shape {
-    dependent_a_on_completed_b(shape(), evaluation, BuildStatus::Queued)
+    dependent_a_on_completed_b(shape(), evaluation, BuildStatus::Created)
         .attempt(AttemptOutcome::Built, None)
         .attempt(AttemptOutcome::Built, None)
         .depends_on(C)

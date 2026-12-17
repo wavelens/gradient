@@ -461,7 +461,7 @@ mod tests {
             .append_query_results([vec![BTreeMap::from([
                 ("derivation".to_owned(), Value::from(orphan.into_inner())),
                 ("root_build_is_open".to_owned(), Value::from(true)),
-                ("has_open_build_dependency".to_owned(), Value::from(false)),
+                ("has_open_dependency".to_owned(), Value::from(false)),
             ])]])
             .append_query_results([empty.clone(), empty.clone(), empty])
             .append_exec_results([exec(1)])
@@ -487,7 +487,7 @@ mod tests {
         );
         assert!(
             log[3].contains("ORDER BY derivation FOR NO KEY UPDATE")
-                && log[4].contains("has_open_build_dependency")
+                && log[4].contains("has_open_dependency")
                 && log[5].contains("SET LOCAL work_mem")
                 && log[6].contains("ON d.derivation = r.derivation ORDER BY r.derivation"),
             "what lost a name and what gained one are updated together, locked and raised: {log:?}"
@@ -529,7 +529,7 @@ mod tests {
         assert!(
             log[0].contains("LIMIT 1")
                 && !log.iter().any(|s| s.contains("INSERT INTO build_job"))
-                && log[2].contains("has_open_build_dependency")
+                && log[2].contains("has_open_dependency")
                 && !log.iter().any(|s| s.contains("WITH RECURSIVE region"))
                 && !log.iter().any(|s| s.contains("SET wanted ="))
                 && log[3].contains("SET status = 0"),
@@ -579,8 +579,7 @@ mod tests {
     }
 
     use CachedStorePathClaimState::*;
-    use gradient_entity::derivation_dependency::EdgeKind;
-    use gradient_fixtures::database::TestDatabase;
+    use gradient_fixtures::database::{TestDatabase, TestDependencyLink};
     use gradient_fixtures::test_date;
     use proptest::prelude::*;
     use proptest::test_runner::TestRunner;
@@ -590,7 +589,11 @@ mod tests {
         LEGACY_ORPHAN_DERIVATION_SCAN_SQL = "WITH RECURSIVE reachable(derivation) AS ( \
                  SELECT derivation FROM entry_point UNION SELECT derivation FROM build_job \
                  UNION SELECT e.dependency FROM reachable r \
-                 JOIN derivation_dependency e ON e.derivation = r.derivation) \
+                 JOIN (SELECT derivation, dependency FROM derivation_dependency \
+                       UNION ALL SELECT ro.derivation, po.derivation FROM derivation_output ro \
+                       JOIN store_path_reference sr ON sr.referrer = ro.hash \
+                       JOIN derivation_output po ON po.hash = sr.referenced \
+                       WHERE po.derivation <> ro.derivation) e ON e.derivation = r.derivation) \
              SELECT d.id FROM derivation d WHERE d.created_at < $1 \
                AND NOT EXISTS (SELECT 1 FROM reachable rc WHERE rc.derivation = d.id)",
             params = [Now],
@@ -599,14 +602,13 @@ mod tests {
         OLD_DELETABLE_CACHED_PATH_SCAN_SQL = "WITH RECURSIVE reachable(derivation) AS ( \
                  SELECT derivation FROM entry_point UNION SELECT derivation FROM build_job \
                  UNION SELECT e.dependency FROM reachable r \
-                 JOIN derivation_dependency e ON e.derivation = r.derivation), \
-             runtime(derivation) AS ( \
-                 SELECT derivation FROM reachable \
-                 UNION SELECT e.dependency FROM runtime t \
-                 JOIN derivation_dependency e ON e.derivation = t.derivation \
-                 WHERE e.kind IN (1, 2)), \
+                 JOIN (SELECT derivation, dependency FROM derivation_dependency \
+                       UNION ALL SELECT ro.derivation, po.derivation FROM derivation_output ro \
+                       JOIN store_path_reference sr ON sr.referrer = ro.hash \
+                       JOIN derivation_output po ON po.hash = sr.referenced \
+                       WHERE po.derivation <> ro.derivation) e ON e.derivation = r.derivation), \
              live(hash) AS ( \
-                 SELECT o.hash FROM derivation_output o JOIN runtime t ON t.derivation = o.derivation \
+                 SELECT o.hash FROM derivation_output o JOIN reachable t ON t.derivation = o.derivation \
                  UNION SELECT d.hash FROM derivation d \
                  UNION SELECT s.hash FROM derivation_input_source s) \
              SELECT cp.hash FROM cached_path cp \
@@ -651,7 +653,7 @@ mod tests {
     #[derive(Clone, Debug)]
     struct GarbageCollectionTestDerivationGraph {
         test_derivations_by_index: Vec<DerivationGarbageCollectionTestInput>,
-        dependency_edges: Vec<(usize, usize, EdgeKind)>,
+        dependency_edges: Vec<(usize, usize, TestDependencyLink)>,
     }
 
     fn make_store_hash(kind: char, index: usize) -> String {
@@ -716,9 +718,9 @@ mod tests {
             let dependency = derivation_path(dependency);
             shape = shape.derivation(&derivation_path(dependent));
             shape = match kind {
-                EdgeKind::Buildtime => shape.depends_on(&dependency),
-                EdgeKind::Runtime => shape.runtime_depends_on(&dependency),
-                EdgeKind::Both => shape.both_depends_on(&dependency),
+                TestDependencyLink::Build => shape.depends_on(&dependency),
+                TestDependencyLink::Runtime => shape.runtime_depends_on(&dependency),
+                TestDependencyLink::Both => shape.both_depends_on(&dependency),
             };
         }
         let mut seen = HashSet::new();
@@ -897,16 +899,16 @@ mod tests {
                 old(Some(ClaimUnusedBeforeCutoff)),
             ],
             dependency_edges: vec![
-                (2, 0, EdgeKind::Runtime),
-                (2, 1, EdgeKind::Buildtime),
-                (3, 0, EdgeKind::Both),
-                (4, 3, EdgeKind::Buildtime),
-                (5, 6, EdgeKind::Runtime),
-                (6, 7, EdgeKind::Buildtime),
-                (9, 8, EdgeKind::Runtime),
-                (11, 0, EdgeKind::Runtime),
-                (12, 4, EdgeKind::Buildtime),
-                (13, 14, EdgeKind::Buildtime),
+                (2, 0, TestDependencyLink::Runtime),
+                (2, 1, TestDependencyLink::Build),
+                (3, 0, TestDependencyLink::Both),
+                (4, 3, TestDependencyLink::Build),
+                (5, 6, TestDependencyLink::Runtime),
+                (6, 7, TestDependencyLink::Build),
+                (9, 8, TestDependencyLink::Runtime),
+                (11, 0, TestDependencyLink::Runtime),
+                (12, 4, TestDependencyLink::Build),
+                (13, 14, TestDependencyLink::Build),
             ],
         };
         let db = insert_test_graph_into_fresh_database(&graph).await;
@@ -967,17 +969,17 @@ mod tests {
                     }
                 },
             );
-        let edge_kind = prop_oneof![
-            Just(EdgeKind::Buildtime),
-            Just(EdgeKind::Runtime),
-            Just(EdgeKind::Both)
+        let dependency_link = prop_oneof![
+            Just(TestDependencyLink::Build),
+            Just(TestDependencyLink::Runtime),
+            Just(TestDependencyLink::Both)
         ];
         (1usize..=9)
             .prop_flat_map(move |count| {
                 (
                     proptest::collection::vec(derivation.clone(), count),
                     proptest::collection::vec(
-                        (0..count, 0..count, edge_kind.clone()),
+                        (0..count, 0..count, dependency_link.clone()),
                         0..=2 * count,
                     ),
                 )

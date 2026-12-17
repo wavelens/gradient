@@ -450,7 +450,6 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         return sql(
             f"SELECT d.name || ' [' || db.status::text || ']  needs  ' || dn.name"
             f"    || ' [' || coalesce(dep.status::text, 'no build row')"
-            f"    || ' kind=' || e.kind::text"
             f"    || ' complete=' || coalesce((dep.missing_runtime_deps = 0)::int::text, '-')"
             f"    || ' present=' || coalesce(({present})::int::text, '-') || ']'"
             f" FROM derivation_build db"
@@ -855,13 +854,13 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
       printf '%s;' "$s"
     }
 
-    LOCK_SHARED_BUILDS=$(stmt LOCK_SHARED_BUILDS) || exit 1
-    LOCK_SEED=$(stmt LOCK_SEED_SHARED_BUILDS) || exit 1
-    CLOSURE_COMPLETE_AMONG=$(stmt CLOSURE_COMPLETE_AMONG) || exit 1
     LOCK_PATHS=$(stmt LOCK_CACHED_PATHS) || exit 1
-    SEED=$(stmt SEED_MISSING_RUNTIME_DEPS) || exit 1
-    RIPPLE=$(stmt RIPPLE_MISSING_RUNTIME_DEPS) || exit 1
+    CLOSURE_COMPLETE_AMONG=$(stmt CLOSURE_COMPLETE_AMONG) || exit 1
+    SETTLE=$(stmt RECOMPUTE_MISSING_RUNTIME_DEPS_SQL) || exit 1
     RECOUNT=$(stmt RECOUNT_MISSING_RUNTIME_DEPS) || exit 1
+    REFERENCE=$(stmt INSERT_REFERENCES_FROM_ARRAYS) || exit 1
+    SHARE_PATH=$(stmt LOCK_PATH_CLOSURE_COMPLETENESS_ROWS) || exit 1
+    SEED=$(stmt LOCK_SEED_SHARED_BUILDS) || exit 1
 
     send_a() { printf '%s\n' "$1" >&3; }
     send_b() { printf '%s\n' "$1" >&4; }
@@ -869,25 +868,28 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     idle() { wait_state "application_name = 'lockguard_$1' AND state = 'idle'" "$2"; }
     blocked() { wait_state "application_name = 'lockguard_$1' AND wait_event_type = 'Lock'" "$2"; }
 
+    store() { printf '%s' "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_size, nar_hash, created_at) VALUES (uuidv7(), '$1', '$1', '$1', 'sha256:$1', 1, 'sha256:$1', now());"; }
+    reference() { bind "$REFERENCE" "'{$1}'" "'{$2}'"; bind "$SHARE_PATH" "'{$2}'"; }
+
     reset() {
-      q "TRUNCATE derivation_build, derivation_dependency, derivation_output, cached_path;
+      q "TRUNCATE derivation_build, derivation_dependency, derivation_output, cached_path, store_path_reference, path_closure_completeness;
          INSERT INTO derivation_build (id, derivation, created_at, updated_at)
            SELECT uuidv7(), d, now(), now() FROM unnest(ARRAY['$P', '$DEP', '$Q']::uuid[]) d;
          INSERT INTO derivation_output (id, derivation, name, hash, package, created_at)
            VALUES (uuidv7(), '$P', 'out', 'lgp', 'p', now()),
                   (uuidv7(), '$DEP', 'out', 'lgd', 'd', now()),
                   (uuidv7(), '$Q', 'out', 'lgq', 'q', now());
-         INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_size, nar_hash, created_at)
-           VALUES (uuidv7(), 'lgp', 'lgp', 'p', 'sha256:p', 1, 'sha256:p', now()), (uuidv7(), 'lgq', 'lgq', 'q', 'sha256:q', 1, 'sha256:q', now());" >/dev/null
+         $(store lgp) $(store lgq)" >/dev/null
       if [ "$1" = present ]; then
-        q "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_size, nar_hash, created_at) VALUES (uuidv7(), 'lgd', 'lgd', 'd', 'sha256:d', 1, 'sha256:d', now());" >/dev/null
+        q "$(store lgd)" >/dev/null
       fi
+      q "$(bind "$SETTLE" "'{lgp,lgd,lgq}'")" >/dev/null
       : > $D/a.out
       : > $D/b.out
     }
 
     recount() {
-      n=$(printf '%s\n' "SET search_path = lockguard, public;" "$RECOUNT;" | pg | grep '^UPDATE' | awk '{print $2}')
+      n=$(printf '%s\n' "SET search_path = lockguard, public;" "$RECOUNT;" | pg | grep -c '^1$')
       if grep -q ERROR $D/a.out $D/b.out; then fail "$1: a session reported an error"; fi
       echo "lockguard $1: recount wrote $n"
     }
@@ -898,7 +900,9 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
        CREATE TABLE lockguard.derivation_build (LIKE public.derivation_build INCLUDING DEFAULTS INCLUDING INDEXES);
        CREATE TABLE lockguard.derivation_dependency (LIKE public.derivation_dependency INCLUDING DEFAULTS INCLUDING INDEXES);
        CREATE TABLE lockguard.derivation_output (LIKE public.derivation_output INCLUDING DEFAULTS INCLUDING INDEXES);
-       CREATE TABLE lockguard.cached_path (LIKE public.cached_path INCLUDING DEFAULTS INCLUDING INDEXES);" >/dev/null
+       CREATE TABLE lockguard.cached_path (LIKE public.cached_path INCLUDING DEFAULTS INCLUDING INDEXES);
+       CREATE TABLE lockguard.store_path_reference (LIKE public.store_path_reference INCLUDING DEFAULTS INCLUDING INDEXES);
+       CREATE TABLE lockguard.path_closure_completeness (LIKE public.path_closure_completeness INCLUDING DEFAULTS INCLUDING INDEXES);" >/dev/null
     mkfifo $D/a.in
     mkfifo $D/b.in
     reset absent
@@ -912,87 +916,64 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     send_b "SET application_name = 'lockguard_b'; SET search_path = lockguard, public;"
 
     send_b "BEGIN;"
-    send_b "$(bind "$LOCK_SHARED_BUILDS" "'{$DEP}'")"
-    send_b "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_size, nar_hash, created_at) VALUES (uuidv7(), 'lgd', 'lgd', 'd', 'sha256:d', 1, 'sha256:d', now());"
+    send_b "$(store lgd)"
+    send_b "$(bind "$SETTLE" "'{lgd}'")"
     idle_tx b "flip-first: the flip never held D"
     send_a "BEGIN;"
-    send_a "INSERT INTO derivation_dependency (derivation, dependency, kind) VALUES ('$P', '$DEP', 1);"
-    send_a "$(bind "$LOCK_SEED" "'{$P}'")"
-    blocked a "flip-first: the seed of P did not wait on D's key"
-    send_b "$(bind "$SEED" "'{$DEP}'" "'{t}'")"
-    send_b "$(bind "$RIPPLE" "'{$DEP}'" "true")"
+    send_a "$(reference lgp lgd)"
+    send_a "$(bind "$SETTLE" "'{lgp}'")"
+    blocked a "flip-first: the new reference of P did not wait on D"
     send_b "COMMIT;"
     idle b "flip-first: the flip never committed"
-    idle_tx a "flip-first: the seed never resumed"
-    send_a "$(bind "$SEED" "'{$P}'" "'{f}'")"
+    idle_tx a "flip-first: the new reference never resumed"
     send_a "COMMIT;"
-    idle a "flip-first: the seed never committed"
+    idle a "flip-first: the new reference never committed"
     recount flip-first
 
     reset absent
-    send_b "BEGIN;"
-    send_b "$(bind "$LOCK_SHARED_BUILDS" "'{$DEP}'")"
-    send_b "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_size, nar_hash, created_at) VALUES (uuidv7(), 'lgd', 'lgd', 'd', 'sha256:d', 1, 'sha256:d', now());"
-    idle_tx b "unguarded: the flip never held D"
     send_a "BEGIN;"
-    send_a "INSERT INTO derivation_dependency (derivation, dependency, kind) VALUES ('$P', '$DEP', 1);"
-    send_a "$(bind "$LOCK_SHARED_BUILDS" "'{$P}'")"
-    send_a "$(bind "$SEED" "'{$P}'" "'{f}'")"
-    idle_tx a "unguarded: the seed blocked without the shared keys"
-    send_b "$(bind "$SEED" "'{$DEP}'" "'{t}'")"
-    send_b "$(bind "$RIPPLE" "'{$DEP}'" "true")"
-    send_b "COMMIT;"
-    idle b "unguarded: the flip never committed"
-    send_a "COMMIT;"
-    idle a "unguarded: the seed never committed"
-    recount unguarded
-
-    reset absent
-    send_a "BEGIN;"
-    send_a "INSERT INTO derivation_dependency (derivation, dependency, kind) VALUES ('$P', '$DEP', 1);"
-    send_a "$(bind "$LOCK_SEED" "'{$P}'")"
-    send_a "$(bind "$SEED" "'{$P}'" "'{f}'")"
-    idle_tx a "seed-first: the seed never held D's key"
+    send_a "$(reference lgp lgd)"
+    send_a "$(bind "$SETTLE" "'{lgp}'")"
+    idle_tx a "seed-first: the new reference never held D"
     send_b "BEGIN;"
-    send_b "$(bind "$LOCK_SHARED_BUILDS" "'{$DEP}'")"
-    blocked b "seed-first: the flip did not wait on the seed"
+    send_b "$(store lgd)"
+    send_b "$(bind "$SETTLE" "'{lgd}'")"
+    blocked b "seed-first: the flip did not wait on the new reference"
     send_a "COMMIT;"
-    idle a "seed-first: the seed never committed"
+    idle a "seed-first: the new reference never committed"
     idle_tx b "seed-first: the flip never resumed"
-    send_b "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_size, nar_hash, created_at) VALUES (uuidv7(), 'lgd', 'lgd', 'd', 'sha256:d', 1, 'sha256:d', now());"
-    send_b "$(bind "$SEED" "'{$DEP}'" "'{t}'")"
-    send_b "$(bind "$RIPPLE" "'{$DEP}'" "true")"
     send_b "COMMIT;"
     idle b "seed-first: the flip never committed"
-    grep -q "^$P$" $D/b.out || fail "seed-first: the ripple did not see P's edge"
+    grep -q "^$P|" $D/b.out || fail "seed-first: the flip did not see the reference of P"
     recount seed-first
 
     reset present
-    q "INSERT INTO derivation_dependency (derivation, dependency, kind) VALUES ('$P', '$DEP', 1);" >/dev/null
+    q "$(reference lgp lgd)" >/dev/null
+    q "$(bind "$SETTLE" "'{lgp}'")" >/dev/null
     send_a "BEGIN;"
-    send_a "INSERT INTO derivation_dependency (derivation, dependency, kind) VALUES ('$Q', '$DEP', 1);"
-    send_a "$(bind "$LOCK_SEED" "'{$Q}'")"
-    send_a "$(bind "$SEED" "'{$Q}'" "'{f}'")"
-    idle_tx a "incomplete: the seed of Q never held D's key"
+    send_a "$(reference lgq lgd)"
+    send_a "$(bind "$SETTLE" "'{lgq}'")"
+    idle_tx a "incomplete: the new reference of Q never held D"
     send_b "BEGIN;"
     send_b "$(bind "$LOCK_PATHS" "'{lgd}'")"
-    blocked b "incomplete: the retire did not wait on the seed"
-    send_a "COMMIT;"
-    idle a "incomplete: the seed never committed"
-    idle_tx b "incomplete: the retire never resumed"
     send_b "$(bind "$CLOSURE_COMPLETE_AMONG" "'{$DEP}'")"
     send_b "DELETE FROM cached_path WHERE hash = 'lgd';"
-    send_b "$(bind "$RIPPLE" "'{$DEP}'" "false")"
+    send_b "$(bind "$SETTLE" "'{lgd}'")"
+    blocked b "incomplete: the retire did not wait on the new reference"
+    send_a "COMMIT;"
+    idle a "incomplete: the new reference never committed"
+    idle_tx b "incomplete: the retire never resumed"
     send_b "COMMIT;"
     idle b "incomplete: the retire never committed"
-    grep -q "^$Q$" $D/b.out || fail "incomplete: the ripple did not see Q's edge"
+    grep -q "^$Q|" $D/b.out || fail "incomplete: the retire did not see the reference of Q"
     recount incomplete
 
     reset present
-    q "UPDATE derivation_build SET missing_runtime_deps = 1 WHERE derivation = '$DEP';
-       INSERT INTO derivation_dependency (derivation, dependency, kind) VALUES ('$DEP', '$Q', 1);" >/dev/null
+    q "DELETE FROM cached_path WHERE hash = 'lgq'; $(reference lgd lgq)" >/dev/null
+    q "$(bind "$SETTLE" "'{lgq,lgd}'")" >/dev/null
     send_a "BEGIN;"
-    send_a "$(bind "$RIPPLE" "'{$Q}'" "true")"
+    send_a "$(store lgq)"
+    send_a "$(bind "$SETTLE" "'{lgq}'")"
     idle_tx a "retire-reads: the flip never held D"
     send_b "BEGIN;"
     send_b "$(bind "$LOCK_PATHS" "'{lgd}'")"
@@ -1008,20 +989,38 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
 
     reset present
     send_a "BEGIN;"
-    send_a "INSERT INTO derivation_dependency (derivation, dependency, kind) VALUES ('$P', '$DEP', 1);"
-    send_a "$(bind "$LOCK_SEED" "'{$P}'")"
-    idle_tx a "shared: the first seed never held D's key"
+    send_a "$(reference lgp lgd)"
+    send_a "$(bind "$SETTLE" "'{lgp}'")"
+    idle_tx a "shared: the first new reference never held D"
     send_b "BEGIN;"
-    send_b "INSERT INTO derivation_dependency (derivation, dependency, kind) VALUES ('$Q', '$DEP', 1);"
-    send_b "$(bind "$LOCK_SEED" "'{$Q}'")"
-    idle_tx b "shared: the second seed waited on the first"
-    send_a "$(bind "$SEED" "'{$P}'" "'{f}'")"
-    send_b "$(bind "$SEED" "'{$Q}'" "'{f}'")"
+    send_b "$(reference lgq lgd)"
+    send_b "$(bind "$SETTLE" "'{lgq}'")"
+    idle_tx b "shared: the second new reference waited on the first"
     send_a "COMMIT;"
     send_b "COMMIT;"
-    idle a "shared: the first seed never committed"
-    idle b "shared: the second seed never committed"
+    idle a "shared: the first new reference never committed"
+    idle b "shared: the second new reference never committed"
     recount shared
+
+    reset present
+    q "INSERT INTO derivation_dependency (derivation, dependency) VALUES ('$P', '$DEP');" >/dev/null
+    send_a "BEGIN;"
+    send_a "$(bind "$SEED" "'{$P}'")"
+    send_a "$(reference lgp lgd)"
+    send_a "$(bind "$SETTLE" "'{lgp}'")"
+    idle_tx a "seed-order: the commit never held D"
+    send_b "BEGIN;"
+    send_b "$(bind "$LOCK_PATHS" "'{lgd}'")"
+    blocked b "seed-order: the retire did not wait on the seed keys"
+    send_a "COMMIT;"
+    idle a "seed-order: the commit never finished"
+    idle_tx b "seed-order: the retire never resumed"
+    send_b "DELETE FROM cached_path WHERE hash = 'lgd';"
+    send_b "$(bind "$SETTLE" "'{lgd}'")"
+    send_b "COMMIT;"
+    idle b "seed-order: the retire never committed"
+    grep -q "^$P|" $D/b.out || fail "seed-order: the retire did not see the reference of P"
+    recount seed-order
 
     q "DROP SCHEMA lockguard CASCADE;" >/dev/null
     """
@@ -1304,11 +1303,11 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "WHERE indexname = 'idx-derivation_dependency-reverse-pair';"
     ))
     assert have_reverse_index == 1, "the reverse walk lost its covering index"
-    have_runtime_index = int(sql(
+    have_reference_index = int(sql(
         "SELECT count(*) FROM pg_indexes "
-        "WHERE indexname = 'idx-derivation_dependency-runtime';"
+        "WHERE indexname = 'idx-store_path_reference-referenced';"
     ))
-    assert have_runtime_index == 1, "the runtime walk lost its covering index"
+    assert have_reference_index == 1, "the reference walk lost its covering index"
     leftover_keys = int(sql(
         "SELECT count(*) FROM information_schema.columns "
         "WHERE column_name = 'id' AND table_name = 'derivation_dependency';"
@@ -1445,7 +1444,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     ).strip())
     recorded = int(sql(
         f"SELECT count(*) FROM derivation_dependency e JOIN derivation d ON d.id = e.derivation "
-        f"WHERE d.hash = '{drv_hash}' AND e.kind IN (0, 2);"
+        f"WHERE d.hash = '{drv_hash}';"
     ))
     assert declared > 0, f"{store_path_drv} declares no input drv; the check would pass on nothing"
     assert declared == recorded, f"hello declares {declared} input drvs, the graph records {recorded}"
@@ -1597,7 +1596,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             "SELECT count(*) FROM derivation_build db WHERE db.blocking_deps <> ("
             "  SELECT count(*) FROM derivation_dependency e "
             "  LEFT JOIN derivation_build dep ON dep.derivation = e.dependency "
-            "  WHERE e.derivation = db.derivation AND e.kind IN (0, 2) "
+            "  WHERE e.derivation = db.derivation "
             "    AND (dep.derivation IS NULL OR NOT dep.fetchable)) "
             "OR db.fetchable <> (db.status IN (3, 7) AND db.missing_runtime_deps = 0 "
             "AND EXISTS ("
@@ -1609,19 +1608,28 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
 
     def runtime_drift():
         return int(sql(
-            "WITH RECURSIVE incomplete(derivation) AS ("
-            "  SELECT db.derivation FROM derivation_build db WHERE NOT ("
-            "    EXISTS (SELECT 1 FROM derivation_output o2 WHERE o2.derivation = db.derivation) "
-            "    AND NOT EXISTS (SELECT 1 FROM derivation_output o "
-            "                    LEFT JOIN cached_path cp ON cp.hash = o.hash "
-            "                    WHERE o.derivation = db.derivation AND cp.file_hash IS NULL)) "
-            "  UNION "
-            "  SELECT e.derivation FROM derivation_dependency e "
-            "  JOIN incomplete u ON u.derivation = e.dependency WHERE e.kind IN (1, 2)) "
-            "SELECT count(*) FROM derivation_build db WHERE db.missing_runtime_deps <> ("
-            "  SELECT count(*) FROM derivation_dependency e "
-            "  JOIN incomplete u ON u.derivation = e.dependency "
-            "  WHERE e.derivation = db.derivation AND e.kind IN (1, 2));"
+            "WITH RECURSIVE stored(hash) AS MATERIALIZED ("
+            "  SELECT cp.hash FROM cached_path cp "
+            "  UNION SELECT ho.hash FROM derivation_output ho "
+            "  JOIN cache_upstream cu ON cu.id = ho.verified_by_upstream "
+            "  WHERE ho.hash IS NOT NULL AND ho.external_url IS NOT NULL "
+            "    AND cu.never_copy_to_cache AND cu.active), "
+            "missing(hash) AS ("
+            "  SELECT o.hash FROM derivation_output o WHERE o.hash IS NOT NULL "
+            "    AND NOT EXISTS (SELECT 1 FROM stored s WHERE s.hash = o.hash) "
+            "  UNION SELECT r.referrer FROM missing m "
+            "  JOIN store_path_reference r ON r.referenced = m.hash "
+            "  WHERE EXISTS (SELECT 1 FROM stored s WHERE s.hash = r.referrer)), "
+            "counts AS ("
+            "  SELECT r.referrer AS hash, count(*) AS n FROM store_path_reference r "
+            "  JOIN missing m ON m.hash = r.referenced GROUP BY r.referrer) "
+            "SELECT (SELECT count(*) FROM path_closure_completeness pc "
+            "        LEFT JOIN counts c ON c.hash = pc.hash LEFT JOIN missing m ON m.hash = pc.hash "
+            "        WHERE pc.missing_references <> coalesce(c.n, 0) "
+            "           OR pc.is_missing <> (m.hash IS NOT NULL)) "
+            "     + (SELECT count(*) FROM derivation_build db WHERE db.missing_runtime_deps <> ("
+            "        SELECT count(*) FROM derivation_output o JOIN counts c ON c.hash = o.hash "
+            "        WHERE o.derivation = db.derivation AND o.name <> ALL(db.unneeded_outputs)));"
         ))
 
     def shared_build_complete(drv):
@@ -1636,6 +1644,23 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             return f"NOT {a}.fetchable AND {a}.status NOT IN (4, 6, 9)"
         def is_builder(a):
             return f"w.inputs_recorded AND {a}.probed AND NOT {a}.cache_available AND {a}.status IN (0, 1, 2, 8)"
+        picked = (
+            "SELECT po.derivation FROM derivation_output po "
+            "JOIN derivation pd ON pd.id = po.derivation "
+            "LEFT JOIN derivation_build pb ON pb.derivation = po.derivation "
+            "WHERE po.hash = r.referenced "
+            "ORDER BY coalesce(pb.fetchable, false) DESC, coalesce(pb.cache_available, false) DESC, "
+            "(pd.inputs_recorded AND coalesce(pb.status NOT IN (4, 6, 9), true)) DESC, po.derivation LIMIT 1"
+        )
+        runtime_needed = (
+            "SELECT k.derivation FROM derivation_output ro "
+            "JOIN derivation_build rb ON rb.derivation = ro.derivation "
+            "JOIN store_path_reference r ON r.referrer = ro.hash "
+            "JOIN path_closure_completeness pc ON pc.hash = r.referenced AND pc.is_missing "
+            f"CROSS JOIN LATERAL ({picked}) k "
+            "WHERE ro.derivation = c.derivation AND ro.name <> ALL(rb.unneeded_outputs) "
+            "AND k.derivation <> c.derivation"
+        )
         return int(sql(
             "WITH RECURSIVE wanted(derivation, builder) AS ("
             f"  SELECT db.derivation, ({is_builder('db')}) FROM entry_point ep "
@@ -1645,11 +1670,13 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             "  JOIN derivation_build db ON db.derivation = ep.derivation "
             f"  JOIN derivation w ON w.id = db.derivation WHERE {is_open('db')} "
             "  UNION "
-            f"  SELECT e.dependency, ({is_builder('dep')}) FROM wanted c "
-            "  JOIN derivation_dependency e ON e.derivation = c.derivation "
-            "  JOIN derivation_build dep ON dep.derivation = e.dependency "
+            f"  SELECT x.dependency, ({is_builder('dep')}) FROM wanted c, LATERAL ("
+            "    SELECT e.dependency FROM derivation_dependency e "
+            "    WHERE c.builder AND e.derivation = c.derivation "
+            f"    UNION {runtime_needed}) x "
+            "  JOIN derivation_build dep ON dep.derivation = x.dependency "
             "  JOIN derivation w ON w.id = dep.derivation "
-            f"  WHERE (c.builder OR e.kind IN (1, 2)) AND {is_open('dep')}) "
+            f"  WHERE {is_open('dep')}) "
             f"SELECT count(*) FROM derivation_build db WHERE {is_open('db')} "
             "AND db.wanted <> (db.derivation IN (SELECT derivation FROM wanted));"
         ))
@@ -1745,7 +1772,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         f"|| h.fetchable::int::text || ' ' || h.missing_runtime_deps::text || ' ' "
         f"|| h.blocking_deps::text || ' ' || (SELECT count(*) FROM derivation_dependency e "
         f"  LEFT JOIN derivation_build dep ON dep.derivation = e.dependency "
-        f"  WHERE e.derivation = h.derivation AND e.kind IN (0, 2) "
+        f"  WHERE e.derivation = h.derivation "
         f"  AND (dep.derivation IS NULL OR NOT dep.fetchable))::text "
         f"FROM derivation_build p JOIN derivation_output o ON o.derivation = p.derivation "
         f"JOIN derivation_build h ON true JOIN derivation d ON d.id = h.derivation "
@@ -1932,7 +1959,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
                 f"JOIN derivation_build dep ON dep.derivation = e.dependency "
                 f"JOIN derivation d ON d.id = e.dependency "
                 f"WHERE e.derivation = (SELECT id FROM derivation WHERE hash = '{drv_hash}') "
-                f"  AND e.kind IN (0, 2) AND NOT dep.fetchable;"
+                f"  AND NOT dep.fetchable;"
             )
         )
     unsettled = int(sql(
@@ -2566,11 +2593,8 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "LG_GATE=${pkgs.gradient.gate}/bin/gradient-sql-gate bash /tmp/lockguard.sh 2>&1"
     )
     print(out)
-    for arm in ("flip-first", "seed-first", "incomplete", "retire-reads", "shared"):
+    for arm in ("flip-first", "seed-first", "incomplete", "retire-reads", "shared", "seed-order"):
         assert f"lockguard {arm}: recount wrote 0" in out, f"arm {arm} drifted:\n{out}"
-    assert "lockguard unguarded: recount wrote 1" in out, (
-        f"the unguarded arm did not drift, so the keys are not what the others prove:\n{out}"
-    )
 
     if requires("Phase 10n", "distinct-upstream-workers"):
         banner("Phase 10n: an input in no cache arrives through the worker with network")
