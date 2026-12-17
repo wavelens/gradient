@@ -24,7 +24,8 @@ import {
   LoadingSpinnerComponent,
   TabSwitchComponent,
 } from '@gradient/ui/ui';
-import { formatBytes, plural } from '@shared/text';
+import { Subscription } from 'rxjs';
+import { formatBytes, packageNameFromDerivationPath, plural } from '@shared/text';
 import { evaluationTitle } from '@shared/evaluation';
 import { observeElementResizeUntilDestroyed } from '../observe-element-resize-until-destroyed';
 import { buildClosureSankey, contributesTo, SankeyNode, SankeyLink } from './closure-aggregate';
@@ -84,6 +85,7 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
   private zone = inject(NgZone);
   private cdr = inject(ChangeDetectorRef);
   private destroyRef = inject(DestroyRef);
+  private graphLoadSub?: Subscription;
 
   @ViewChild('svgEl') svgRef!: ElementRef<SVGSVGElement>;
   @ViewChild('graphEl') graphRef!: ElementRef<SVGGElement>;
@@ -143,6 +145,7 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     document.documentElement.style.overflow = '';
     document.body.style.overflow = '';
+    this.graphLoadSub?.unsubscribe();
   }
 
   selectClosureType(type: ClosureType): void {
@@ -166,19 +169,24 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
       : (isEval ? this.evalService.getEvalRuntimeClosure(this.id) : this.evalService.getBuildRuntimeClosure(this.id));
     if (isEval) {
       this.evalService.getEvaluation(this.id).subscribe({ next: (evaluation) => this.rootName.set(evaluation.task_display_name || evaluation.task_name || evaluationTitle(evaluation)) });
-    } else if (!this.from().evaluation) {
+    } else {
       this.evalService.getBuild(this.id).subscribe({
-        next: (build) => this.from.update((from) => ({ ...from, evaluation: build.evaluation })),
+        next: (build) => {
+          this.rootName.set(packageNameFromDerivationPath(build.derivation_path));
+          if (!this.from().evaluation) this.from.update((from) => ({ ...from, evaluation: build.evaluation }));
+        },
         error: () => {},
       });
     }
-    req.subscribe({
+    this.graphLoadSub?.unsubscribe();
+    this.graphLoadSub = req.subscribe({
       next: (g) => {
         this.drawnClosureType.set(this.closureType());
         this.nodeCount.set(g.node_count);
         this.truncated.set(g.truncated);
         this.totalLabel.set(formatBytes(g.total_size_bytes ?? 0));
-        if (!isEval) this.rootName.set(g.nodes.find((n) => g.roots.includes(n.id))?.name ?? '');
+        const root = g.nodes.find((n) => g.roots.includes(n.id));
+        if (!isEval && root) this.rootName.set(root.name);
         this.loading.set(false);
         this.hasLoadedOnce.set(true);
         this.cdr.detectChanges();
@@ -228,10 +236,10 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
         // Probe pass derives the column layout; size the canvas to the densest
         // column so every band gets room, and widen columns to stay legible.
         const probe = layout(probeWidth, 1000);
-        const perDepth = new Map<number, number>();
-        for (const n of probe.nodes) perDepth.set(n.depth ?? 0, (perDepth.get(n.depth ?? 0) ?? 0) + 1);
-        const columns = Math.max(...perDepth.keys()) + 1;
-        const densest = Math.max(...perDepth.values());
+        const perLayer = new Map<number, number>();
+        for (const n of probe.nodes as { layer?: number }[]) perLayer.set(n.layer ?? 0, (perLayer.get(n.layer ?? 0) ?? 0) + 1);
+        const columns = Math.max(...perLayer.keys()) + 1;
+        const densest = Math.max(...perLayer.values());
         const width = Math.max(probeWidth, columns * COLUMN_WIDTH);
         const height = Math.max(480, densest * ROW_HEIGHT);
         const { nodes, links } = layout(width, height);

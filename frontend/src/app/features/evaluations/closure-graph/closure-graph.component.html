@@ -29,7 +29,7 @@
               <span class="sep">·</span>
               <span>{{ totalLabel() }}</span>
               <span class="sep">·</span>
-              <span>{{ drawnClosureType() === 'build' ? 'Everything needed to build, including compilers and sources' : 'Store paths the outputs need to run' }}</span>
+              <span class="header-description">{{ drawnClosureType() === 'build' ? 'Everything needed to build, including compilers and sources' : 'Store paths the outputs need to run' }}</span>
               <span class="sep">·</span>
               <span>Sizes include all dependencies</span>
               @if (truncated()) {
@@ -43,7 +43,10 @@
             </div>
           } @else {
             <div class="header-title">
-              <h1 class="header-name">{{ typeLabel() }}</h1>
+              <h1 class="header-name">{{ rootName() || typeLabel() }}</h1>
+              @if (rootName()) {
+                <gr-badge severity="info">{{ typeLabel() }}</gr-badge>
+              }
             </div>
           }
         </div>
@@ -52,13 +55,13 @@
       <div class="header-controls">
         <gr-tab-switch ariaLabel="Closure type" [options]="closureTypeOptions" [ngModel]="closureType()" (ngModelChange)="selectClosureType($event)" />
         @if (nodeCount() > 0) {
-          <button class="ctrl-btn" (click)="zoomIn()" title="Zoom in">
+          <button class="ctrl-btn" (click)="zoomIn()" title="Zoom in" aria-label="Zoom in">
             <gr-icon name="add" size="sm" />
           </button>
-          <button class="ctrl-btn" (click)="zoomOut()" title="Zoom out">
+          <button class="ctrl-btn" (click)="zoomOut()" title="Zoom out" aria-label="Zoom out">
             <gr-icon name="remove" size="sm" />
           </button>
-          <button class="ctrl-btn" (click)="fitToScreen()" title="Fit to screen">
+          <button class="ctrl-btn" (click)="fitToScreen()" title="Fit to screen" aria-label="Fit to screen">
             <gr-icon name="fit_screen" size="sm" />
           </button>
         }
@@ -66,7 +69,7 @@
     </div>
 
     @if (nodeCount() > 0) {
-      <svg #svgEl class="sankey-svg"
+      <svg #svgEl class="sankey-svg" role="group" [attr.aria-label]="typeLabel()"
         (wheel)="onWheel($event)"
         (pointerdown)="onSvgPointerDown($event)"
         (pointermove)="moveClosureDiagramDuringPointerDrag($event)"
@@ -76,8 +79,10 @@
         <g #graphEl [attr.transform]="transform()"></g>
       </svg>
     } @else {
-      <gr-empty-state icon="inventory_2" title="No outputs to measure"
-        message="Closures list the packages that build outputs depend on. Failed, aborted, and skipped builds produce no outputs, so their closures are empty." />
+      <gr-empty-state icon="inventory_2" title="No packages in this closure"
+        [message]="drawnClosureType() === 'build'
+          ? 'This build has no recorded build dependencies yet. They appear once evaluation records the build\'s derivation.'
+          : 'No store paths for the runtime appear in the record. The outputs need nothing else at runtime, or the build has not generated them.'" />
     }
   }
 </div>

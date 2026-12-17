@@ -47,20 +47,20 @@
 
       <div class="header-controls">
         <gr-tab-switch ariaLabel="Graph direction" [options]="directionOptions" [ngModel]="direction()" (ngModelChange)="selectDirection($event)" />
-        <button class="ctrl-btn" (click)="zoomIn()" title="Zoom in">
+        <button class="ctrl-btn" (click)="zoomIn()" title="Zoom in" aria-label="Zoom in">
           <gr-icon name="add" size="sm" />
         </button>
-        <button class="ctrl-btn" (click)="zoomOut()" title="Zoom out">
+        <button class="ctrl-btn" (click)="zoomOut()" title="Zoom out" aria-label="Zoom out">
           <gr-icon name="remove" size="sm" />
         </button>
-        <button class="ctrl-btn" (click)="fitToScreen()" title="Fit to screen">
+        <button class="ctrl-btn" (click)="fitToScreen()" title="Fit to screen" aria-label="Fit to screen">
           <gr-icon name="fit_screen" size="sm" />
         </button>
       </div>
     </div>
 
     <!-- Graph canvas -->
-    <svg #svgEl class="graph-svg"
+    <svg #svgEl class="graph-svg" role="group" aria-label="Dependency graph"
       (wheel)="onWheel($event)"
       (mousedown)="onSvgMousedown($event)"
       (mousemove)="onMousemove($event)"
