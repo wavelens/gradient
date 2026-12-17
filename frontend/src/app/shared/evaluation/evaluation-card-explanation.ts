@@ -32,7 +32,7 @@ export function getAbortedEvaluationExplanationWithReplacementId(
   if (reason === 'no_connected_worker_can_build_required_systems') {
     return { text: "Aborted: connected workers can't build the required system", replacementId: null };
   }
-  return { text: 'Aborted', replacementId: null };
+  return null;
 }
 
 export function evaluationRetryOrRerunLabel(evaluation: OriginFields, olderEvaluations: readonly Pick<EvaluationSummary, 'commit'>[]): string | null {

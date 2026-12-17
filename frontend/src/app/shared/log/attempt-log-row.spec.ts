@@ -54,6 +54,8 @@ describe('buildExecJobAttemptViewToAttemptLogRow', () => {
     expect(buildExecJobAttemptViewToAttemptLogRow({ ...started, ended_at: '2026-01-01T00:00:05', end_reason: 'completed' }, null))
       .toMatchObject({ status: 'completed', statusPhase: 'success', attemptWorkerMachineDisplayName: null });
     expect(buildExecJobAttemptViewToAttemptLogRow(started, null)).toMatchObject({ status: 'running', statusPhase: 'running', attemptEndedAt: null });
+    expect(buildExecJobAttemptViewToAttemptLogRow({ ...started, ended_at: '2026-01-01T00:00:05', end_reason: 'aborted' }, null))
+      .toMatchObject({ status: 'aborted', statusPhase: 'aborted' });
   });
 });
 

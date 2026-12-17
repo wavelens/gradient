@@ -12,7 +12,7 @@ import {
 describe('abortExecJobConfirm', () => {
   it('names the consequence for the program', () => {
     expect(abortExecJobConfirm('deploy', () => EMPTY).consequence).toBe(
-      'A stop of the program and deletion of its VM follow. Phases marked to finish on abort run to completion first.',
+      'Abort requests stop the program and delete the VM. Phases set to finish on abort run to completion first.',
     );
   });
 

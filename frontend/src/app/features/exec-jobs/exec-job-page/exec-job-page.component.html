@@ -240,15 +240,21 @@
           <div class="log-header">
             <span class="log-header-title">Requested</span>
           </div>
-          <app-exec-job-info [job]="job" />
+          <app-exec-job-info [job]="job" [attemptNumber]="pickedOrHighestNumberedAttemptForSelectedNode()?.number ?? null" />
         } @else if (view() === 'timeline') {
           <div class="log-header">
             <span class="log-header-title">Worker timeline</span>
             <gr-label-help doc="ui/job-board/#job-inspection" title="About the worker timeline" />
           </div>
-          <div class="timeline">
-            <gr-job-timeline [phases]="job.timeline" [jobFinished]="!open()" />
-          </div>
+          @if (pickedOrHighestNumberedAttemptForSelectedNode() && !isTimelineForShownAttempt()) {
+            <gr-empty-state flat icon="schedule" data-testid="exec-job-timeline-unavailable"
+                            [title]="'No timeline for attempt ' + pickedOrHighestNumberedAttemptForSelectedNode()?.number"
+                            message="Worker timelines exist only for the latest attempt of node 0." />
+          } @else {
+            <div class="timeline">
+              <gr-job-timeline [phases]="job.timeline" [jobFinished]="!open()" />
+            </div>
+          }
         } @else if (view() === 'metrics') {
           <div class="log-header">
             <span class="log-header-title">Metrics</span>

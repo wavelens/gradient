@@ -559,6 +559,30 @@ describe('ExecJobPageComponent', () => {
     expect(fixture.componentInstance.formattedProgramRunTime()).toBe('50 s');
   });
 
+  it('shows the Timeline and Info of the attempt from the URL, not the newest attempt', () => {
+    const { fixture } = setup('completed', SSH, { attempt: '1', view: 'timeline' }, retried());
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('gr-job-timeline')).toBeNull();
+    expect(root.querySelector('[data-testid="exec-job-timeline-unavailable"]')?.textContent).toContain('No timeline for attempt 1');
+    fixture.componentInstance.showView('info');
+    fixture.detectChanges();
+    expect(root.querySelector('app-exec-job-info')?.textContent).toContain('1 of 2');
+  });
+
+  it('shows an aborted attempt in neutral grey beside an earlier failure', () => {
+    const aborted: ExecJobResponse = {
+      ...job('aborted'),
+      attempts: [
+        { ...retried().attempts[0], end_reason: 'failed', message: 'program exited with code 1' },
+        { ...retried().attempts[1], end_reason: 'aborted', message: null },
+      ],
+    };
+    const { fixture } = setup('aborted', SSH, {}, aborted);
+    const root = fixture.nativeElement as HTMLElement;
+    expect(getSidebarAttemptRowTexts(root)).toEqual(['Attempt 2 · aborted', 'Attempt 1 · failed']);
+    expect(fixture.componentInstance.selectedNodeAttemptRowsWhenMoreThanOneAttempt().map((row) => row.statusPhase)).toEqual(['failure', 'aborted']);
+  });
+
   it("name attempt workers from the job despite no name on the same worker's node entry", () => {
     const { fixture } = setup('completed', SSH, {}, { ...retried(), worker_name: 'gpu-box' });
     const attemptRows = fixture.componentInstance.selectedNodeAttemptRowsWhenMoreThanOneAttempt();
@@ -682,6 +706,7 @@ describe('ExecJobPageComponent', () => {
   it('Stop polling after a job rejection from the server.', async () => {
     vi.useFakeTimers();
     try {
+      Element.prototype.scrollTo = vi.fn() as unknown as typeof Element.prototype.scrollTo;
       const { fixture } = setup('running');
       const service = TestBed.inject(ExecJobsService) as unknown as { get: () => Observable<ExecJobResponse> };
       const get = vi.fn(() => throwError(() => new ApiError('Exec job not found.', 404)));
