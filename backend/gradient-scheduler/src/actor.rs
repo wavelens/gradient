@@ -3009,10 +3009,13 @@ impl CoreActor {
                 let _ = reply.send(canceled);
             }
             SchedulerMsg::ActiveJob { job_id, reply } => {
-                let _ = reply.send(core.tracker.active_job(&job_id).cloned());
+                let _ = reply.send(core.tracker.job_on_worker(&job_id).cloned());
             }
             SchedulerMsg::ActiveJobWorker { job_id, reply } => {
-                let _ = reply.send(core.tracker.active_worker_and_dispatch(&job_id));
+                let _ = reply.send(
+                    core.tracker
+                        .worker_and_dispatch_for_active_or_reclaim(&job_id),
+                );
             }
             SchedulerMsg::MarkEvaluationJobReportBatchLost {
                 job_id,
