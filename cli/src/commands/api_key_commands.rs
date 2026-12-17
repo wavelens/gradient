@@ -96,8 +96,8 @@ pub enum ApiKeySubcommands<OwnerArgs: Args> {
 }
 
 struct OwnTargetPermissions {
-    projects: Vec<ProjectPermissions>,
-    caches: Vec<ApiKeyCachePermission>,
+    projects: Option<Vec<ProjectPermissions>>,
+    caches: Option<Vec<ApiKeyCachePermission>>,
 }
 
 fn own_target_permissions(
@@ -105,24 +105,33 @@ fn own_target_permissions(
     permissions: Vec<String>,
     named_cache_permission: Vec<(String, Vec<String>)>,
 ) -> OwnTargetPermissions {
-    let mut caches = to_cache_permissions(named_cache_permission);
-    let mut projects = Vec::new();
-    if !permissions.is_empty() {
-        match owner {
-            ProjectOrCacheOwner::Project(project) => projects.push(ProjectPermissions {
-                project: project.clone(),
-                permissions,
-            }),
-            ProjectOrCacheOwner::Cache(cache) => caches.insert(
-                0,
-                ApiKeyCachePermission {
-                    cache: cache.clone(),
+    let named_caches =
+        (!named_cache_permission.is_empty()).then(|| to_cache_permissions(named_cache_permission));
+    match owner {
+        ProjectOrCacheOwner::Project(project) => OwnTargetPermissions {
+            projects: (!permissions.is_empty()).then(|| {
+                vec![ProjectPermissions {
+                    project: project.clone(),
                     permissions,
-                },
-            ),
+                }]
+            }),
+            caches: named_caches,
+        },
+        ProjectOrCacheOwner::Cache(cache) => {
+            let own = (!permissions.is_empty()).then(|| ApiKeyCachePermission {
+                cache: cache.clone(),
+                permissions,
+            });
+            let caches: Vec<_> = own
+                .into_iter()
+                .chain(named_caches.into_iter().flatten())
+                .collect();
+            OwnTargetPermissions {
+                projects: None,
+                caches: (!caches.is_empty()).then_some(caches),
+            }
         }
     }
-    OwnTargetPermissions { projects, caches }
 }
 
 async fn find_api_key_by_id_or_name(
@@ -184,8 +193,8 @@ pub async fn run_api_key_subcommand<OwnerArgs: Args>(
                 permissions: Vec::new(),
                 cache_permissions: Vec::new(),
                 expires_in_days: expires_in_days.map(NonZeroU32::get),
-                projects: targets.projects,
-                caches: targets.caches,
+                projects: targets.projects.unwrap_or_default(),
+                caches: targets.caches.unwrap_or_default(),
                 allowed_ips: (!allowed_ips.is_empty()).then_some(allowed_ips),
             };
             match keys.create(&owner, request).await {
@@ -203,14 +212,13 @@ pub async fn run_api_key_subcommand<OwnerArgs: Args>(
         } => {
             let owner = owner_of(&owner);
             let key = find_api_key_by_id_or_name(&client, &owner, &key, out).await;
-            let replaces_targets = !permissions.is_empty() || !named_cache_permission.is_empty();
             let targets = own_target_permissions(&owner, permissions, named_cache_permission);
             let request = PatchApiKeyRequest {
                 name,
                 permissions: None,
                 cache_permissions: None,
-                projects: replaces_targets.then_some(targets.projects),
-                caches: replaces_targets.then_some(targets.caches),
+                projects: targets.projects,
+                caches: targets.caches,
                 allowed_ips: (!allowed_ips.is_empty()).then_some(allowed_ips),
             };
             match keys.edit(&owner, &key.id, request).await {
@@ -266,11 +274,13 @@ mod tests {
             vec![("main".into(), vec!["readStore".into()])],
         );
 
-        assert_eq!(targets.projects.len(), 1);
-        assert_eq!(targets.projects[0].project, "web");
-        assert_eq!(targets.projects[0].permissions, ["triggerEvaluation"]);
-        assert_eq!(targets.caches.len(), 1);
-        assert_eq!(targets.caches[0].cache, "main");
+        let projects = targets.projects.expect("project entries");
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].project, "web");
+        assert_eq!(projects[0].permissions, ["triggerEvaluation"]);
+        let caches = targets.caches.expect("cache entries");
+        assert_eq!(caches.len(), 1);
+        assert_eq!(caches[0].cache, "main");
     }
 
     #[test]
@@ -281,9 +291,34 @@ mod tests {
             Vec::new(),
         );
 
-        assert!(targets.projects.is_empty());
-        assert_eq!(targets.caches.len(), 1);
-        assert_eq!(targets.caches[0].cache, "main");
-        assert_eq!(targets.caches[0].permissions, ["writeStore"]);
+        assert!(targets.projects.is_none());
+        let caches = targets.caches.expect("cache entries");
+        assert_eq!(caches.len(), 1);
+        assert_eq!(caches[0].cache, "main");
+        assert_eq!(caches[0].permissions, ["writeStore"]);
+    }
+
+    #[test]
+    fn project_key_with_only_named_caches_keeps_its_project_permissions() {
+        let targets = own_target_permissions(
+            &ProjectOrCacheOwner::Project("web".into()),
+            Vec::new(),
+            vec![("main".into(), vec!["readStore".into()])],
+        );
+
+        assert!(targets.projects.is_none());
+        assert_eq!(targets.caches.expect("cache entries")[0].cache, "main");
+    }
+
+    #[test]
+    fn project_key_with_only_project_permissions_keeps_its_cache_entries() {
+        let targets = own_target_permissions(
+            &ProjectOrCacheOwner::Project("web".into()),
+            vec!["triggerEvaluation".into()],
+            Vec::new(),
+        );
+
+        assert_eq!(targets.projects.expect("project entries")[0].project, "web");
+        assert!(targets.caches.is_none());
     }
 }

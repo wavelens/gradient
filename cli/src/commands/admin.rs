@@ -4,9 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::commands::webhook::{
-    NoOwnerArguments, WebhookSubcommands, run_webhook_subcommand,
-};
+use crate::commands::NoOwnerArguments;
+use crate::commands::webhook::{WebhookSubcommands, run_webhook_subcommand};
 use crate::input::{OnOffSetting, client_from_config};
 use crate::output::Output;
 use clap::Subcommand;

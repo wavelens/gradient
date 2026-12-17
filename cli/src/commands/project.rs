@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::commands::NoOwnerArguments;
 use crate::commands::api_key_commands::{ApiKeySubcommands, run_api_key_subcommand};
 use crate::commands::completion;
 use crate::commands::git_host_connection::{
@@ -14,9 +15,7 @@ use crate::commands::mcp_command_run_decisions::{
     UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES,
 };
 use crate::commands::user_access::access_reasons_to_comma_separated_text;
-use crate::commands::webhook::{
-    NoOwnerArguments, WebhookSubcommands, run_webhook_subcommand,
-};
+use crate::commands::webhook::{WebhookSubcommands, run_webhook_subcommand};
 use crate::config::*;
 use crate::error::CliError;
 use crate::input::{
