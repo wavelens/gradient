@@ -463,7 +463,7 @@ fn store_path_hashes_of_needed_outputs_without_stored_copy_oldest_first_limit_sq
     SELECT o.derivation, o.name, o.hash
     FROM derivation_build p
     JOIN derivation pw ON pw.id = p.derivation
-    JOIN derivation_dependency e ON e.derivation = p.derivation AND e.kind IN (0, 2)
+    JOIN derivation_dependency e ON e.derivation = p.derivation
     JOIN derivation_output o ON o.derivation = e.dependency
      AND (e.dependency_outputs IS NULL OR o.name = ANY(e.dependency_outputs))
     WHERE p.wanted AND {open} AND ({builder}) AND {live}
@@ -627,10 +627,10 @@ pub async fn demote_completed_builds_missing_needed_stored_output_copies(
 }
 
 crate::sql! {
-    OUTPUT_PARENTS_SELECT = "SELECT DISTINCT e.derivation AS parent \
-     FROM derivation_dependency e \
-     WHERE e.kind IN (1, 2) \
-       AND e.dependency IN (SELECT p.derivation FROM derivation_output p WHERE p.hash = $1)",
+    OUTPUT_PARENTS_SELECT = "SELECT DISTINCT ro.derivation AS parent \
+     FROM store_path_reference r JOIN derivation_output ro ON ro.hash = r.referrer \
+     WHERE r.referenced = $1 \
+       AND ro.derivation NOT IN (SELECT p.derivation FROM derivation_output p WHERE p.hash = $1)",
         params = [CachedPathHash];
 }
 
@@ -870,6 +870,7 @@ mod tests {
             .derivation(&dependency)
             .output(DEPENDENCY_BUILD_OUTPUT_STORE_PATH_HASH)
             .derivation(&runtime)
+            .output(&"9".repeat(32))
             .runtime_depends_on(&dependency)
             .derivation(&buildtime)
             .depends_on(&dependency)
@@ -1222,7 +1223,7 @@ mod tests {
            OR EXISTS (SELECT 1 FROM derivation_dependency e
                       JOIN derivation_build p ON p.derivation = e.derivation
                       JOIN derivation pw ON pw.id = p.derivation
-                      WHERE e.dependency = o.derivation AND e.kind IN (0, 2)
+                      WHERE e.dependency = o.derivation
                         AND p.wanted AND (NOT p.fetchable AND p.status NOT IN (4, 6, 9)) AND (pw.inputs_recorded AND p.probed AND NOT p.cache_available AND p.status IN (0, 1, 2, 8)) AND EXISTS (SELECT 1 FROM build_job live_job JOIN evaluation live_evaluation ON live_evaluation.id = live_job.evaluation JOIN task live_task ON live_task.id = live_evaluation.task WHERE live_job.derivation_build = p.id AND NOT live_job.aborted AND live_evaluation.status NOT IN (5, 6, 7))
                         AND (e.dependency_outputs IS NULL OR o.name = ANY(e.dependency_outputs))))
     GROUP BY o.hash

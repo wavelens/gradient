@@ -12,7 +12,6 @@ pub use scheduling::{eval_assignment, eval_job_key};
 use chrono::{Duration, NaiveDateTime};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
-use gradient_entity::derivation_dependency::EdgeKind;
 use gradient_entity::dispatched_job::DispatchedJobKind;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{
@@ -54,6 +53,7 @@ pub struct Shape {
     pub(super) derivations: Vec<derivation::Model>,
     pub(super) shared_builds: Vec<derivation_build::Model>,
     pub(super) edges: Vec<derivation_dependency::Model>,
+    pub(super) runtime_references: Vec<(DerivationId, DerivationId, Option<String>)>,
     pub(super) outputs: Vec<derivation_output::Model>,
     pub(super) derivation_input_sources: Vec<derivation_input_source::Model>,
     pub(super) jobs: Vec<build_job::Model>,
@@ -197,14 +197,14 @@ impl Shape {
     }
 
     pub fn depends_on(self, path: &str) -> Self {
-        self.edge(path, EdgeKind::Buildtime)
+        self.edge(path)
     }
 
     pub fn depends_on_outputs(mut self, path: &str, outputs: &[&str]) -> Self {
         let derivation = self.derivations[self.current_derivation()].id;
         let to = self.derivation_at(path);
         let dependency = self.derivations[to].id;
-        self = self.edge(path, EdgeKind::Buildtime);
+        self = self.edge(path);
         let edge = self
             .edges
             .iter_mut()
@@ -215,11 +215,25 @@ impl Shape {
     }
 
     pub fn runtime_depends_on(self, path: &str) -> Self {
-        self.edge(path, EdgeKind::Runtime)
+        self.push_runtime_reference(path, None)
+    }
+
+    pub fn runtime_depends_on_output(self, path: &str, output_name: &str) -> Self {
+        self.push_runtime_reference(path, Some(output_name.to_owned()))
+    }
+
+    fn push_runtime_reference(mut self, path: &str, output_name: Option<String>) -> Self {
+        let derivation = self.derivations[self.current_derivation()].id;
+        let to = self.derivation_at(path);
+        let reference = (derivation, self.derivations[to].id, output_name);
+        if !self.runtime_references.contains(&reference) {
+            self.runtime_references.push(reference);
+        }
+        self
     }
 
     pub fn both_depends_on(self, path: &str) -> Self {
-        self.edge(path, EdgeKind::Both)
+        self.edge(path).runtime_depends_on(path)
     }
 
     pub fn ifd(mut self) -> Self {
@@ -792,22 +806,20 @@ impl Shape {
         self.caches.len() - 1
     }
 
-    fn edge(mut self, path: &str, kind: EdgeKind) -> Self {
+    fn edge(mut self, path: &str) -> Self {
         let derivation = self.derivations[self.current_derivation()].id;
         let to = self.derivation_at(path);
         let dependency = self.derivations[to].id;
-        match self
+        if !self
             .edges
-            .iter_mut()
-            .find(|e| e.derivation == derivation && e.dependency == dependency)
+            .iter()
+            .any(|e| e.derivation == derivation && e.dependency == dependency)
         {
-            Some(declared) => declared.kind = kind,
-            None => self.edges.push(derivation_dependency::Model {
+            self.edges.push(derivation_dependency::Model {
                 derivation,
                 dependency,
-                kind,
                 dependency_outputs: None,
-            }),
+            });
         }
         self
     }
@@ -974,10 +986,7 @@ mod tests {
 
         assert!(db.derivation(A).await.inputs_recorded);
         assert!(!db.derivation(B).await.inputs_recorded);
-        assert_eq!(
-            db.edge(A, B).await.expect("the edge").kind,
-            EdgeKind::Buildtime
-        );
+        assert!(db.edge(A, B).await.is_some());
         let stored = db.cached_path(B_OUT).await;
         assert!(stored.is_some(), "{stored:?}");
         let caches = db.rows::<cache::Entity>().await;
@@ -1026,10 +1035,7 @@ mod tests {
 
         assert_eq!(db.rows::<derivation_output::Entity>().await.len(), 1);
         let edges = db.rows::<derivation_dependency::Entity>().await;
-        assert!(
-            matches!(edges.as_slice(), [edge] if edge.kind == EdgeKind::Runtime),
-            "{edges:?}"
-        );
+        assert_eq!(edges.len(), 1, "{edges:?}");
         db.finish().await;
     }
 

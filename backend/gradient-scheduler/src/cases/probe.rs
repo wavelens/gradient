@@ -22,8 +22,8 @@ use crate::probe::{PROBE_IN_FLIGHT, PROBE_RETRY_BASE_DELAY};
 
 use super::{
     A, A_DEV, A_OUT, A1, A1_OUT, A2, A2_OUT, A3, A3_OUT, B, B_OUT, C, C_OUT, CacheRequestCounts, D,
-    D_OUT, N, N_OUT, S, SchedulerCase, UpstreamServer, UpstreamTally, attr_of, planned_targets,
-    w_build,
+    D_OUT, N, N_OUT, S, S_OUT, SchedulerCase, UpstreamServer, UpstreamTally, attr_of,
+    planned_targets, w_build,
 };
 
 const W1: &str = "w1";
@@ -400,13 +400,14 @@ async fn p09_write_only_inactive_and_non_http_upstreams_are_not_asked() {
 async fn p10_the_sweep_asks_every_walked_unprobed_builder_and_leaves_stubs_alone() {
     let e1 = EvaluationId::now_v7();
     let u1 = UpstreamServer::start().await;
-    u1.hit(A_OUT, "a", &[]).await;
+    u1.hit(A_OUT, "a", &[(S_OUT, "s")]).await;
     let given = shape()
         .evaluation(e1)
         .evaluation_status(EvaluationStatus::Building)
         .unprobed(A, A_OUT)
         .runtime_depends_on(S)
         .derivation(S)
+        .output(S_OUT)
         .into_cache(CacheId::now_v7())
         .http_upstream(&u1, CacheSubscriptionMode::ReadWrite, true);
     let case = SchedulerCase::start(given).await;

@@ -13,7 +13,6 @@ from datetime import datetime
 
 from .commands import BUILD_STATUS, EVALUATION_STATUS
 
-BUILDTIME = 0
 BUILD_COMPLETED = next(k for k, v in BUILD_STATUS.items() if v == "Completed")
 LEAF_SIZE = 64
 FAIL_STATUS = {
@@ -187,7 +186,7 @@ def from_report(
     graph = Graph(nodes, {o[2]: (keys[o[0]], o[1]) for o in outputs if o[0] in keys}, max_size, anonymize)
 
     edges = conn.execute(
-        "SELECT derivation, dependency FROM derivation_dependency WHERE kind = ?", (BUILDTIME,)
+        "SELECT derivation, dependency FROM derivation_dependency"
     )
     for drv_id, dep_id in edges:
         if drv_id not in keys:

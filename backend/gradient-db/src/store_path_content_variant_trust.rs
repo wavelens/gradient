@@ -687,7 +687,7 @@ fn build_shared_build_derivation_direct_build_time_dependency_output_store_path_
      AND (direct_dependencies_of_shared_build_derivation.dependency_outputs IS NULL
           OR direct_dependency_outputs_used_as_inputs.name = ANY(direct_dependencies_of_shared_build_derivation.dependency_outputs))
     WHERE shared_build_derivation.id = ANY({shared_build_ids_sql})
-      AND direct_dependencies_of_shared_build_derivation.kind IN (0, 2)
+     
       AND direct_dependency_outputs_used_as_inputs.hash IS NOT NULL"#
     )
 }
@@ -780,7 +780,7 @@ fn seed_missing_signed_dependency_output_cache_rows_for_project_with_live_parent
     format!(
         "SELECT DISTINCT output_blocked_by_untrusted_variant.hash, project_with_live_build_job.project, parent.derivation AS parent \
          FROM derivation_build parent \
-         JOIN derivation_dependency e ON e.derivation = parent.derivation AND e.kind IN (0, 2) \
+         JOIN derivation_dependency e ON e.derivation = parent.derivation \
          JOIN derivation_build dep ON dep.derivation = e.dependency \
          JOIN derivation_output output_blocked_by_untrusted_variant ON output_blocked_by_untrusted_variant.derivation = e.dependency \
           AND output_blocked_by_untrusted_variant.hash IS NOT NULL \
@@ -917,7 +917,7 @@ crate::sql_fn! {
 
     PARENT_DERIVATION_IDS_BY_DEPENDENCY_DERIVATION_IDS_SQL = || {
         "SELECT DISTINCT e.derivation FROM derivation_dependency e \
-         WHERE e.dependency = ANY($1::uuid[]) AND e.kind IN (0, 2)"
+         WHERE e.dependency = ANY($1::uuid[])"
             .to_owned()
     },
         params = [DerivationIds(500)],
@@ -2412,7 +2412,7 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
         format!(
             "SELECT DISTINCT output_blocked_by_untrusted_variant.hash, project_with_live_build_job.project, parent.derivation AS parent \
              FROM derivation_build parent \
-             JOIN derivation_dependency e ON e.derivation = parent.derivation AND e.kind IN (0, 2) \
+             JOIN derivation_dependency e ON e.derivation = parent.derivation \
              JOIN derivation_build dep ON dep.derivation = e.dependency \
              JOIN derivation_output output_blocked_by_untrusted_variant ON output_blocked_by_untrusted_variant.derivation = e.dependency \
               AND output_blocked_by_untrusted_variant.hash IS NOT NULL \

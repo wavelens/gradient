@@ -26,7 +26,7 @@ use sea_orm::{ConnectionTrait, EntityTrait};
 
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, Case, D, F, F_OUT, N, N_OUT, O, O_OUT, O2, O2_OUT, X, X_OUT, Y,
-    Y_OUT, as_set, chain, chain_done, diamond, drv, nar, t0, with_attr, with_output,
+    Y_OUT, as_set, chain, chain_done, diamond, drv, nar, narinfo, t0, with_attr, with_output,
     with_references,
 };
 use crate::messages::{GcReport, GcRequest};
@@ -1035,5 +1035,134 @@ async fn gc_removes_deleted_derivations_from_memory() {
     assert_eq!(graph.closure_member_ids(o), None, "O left memory");
     assert_eq!(graph.closure_member_ids(a), Some(vec![a]), "A stays");
     assert_eq!(graph.len(), 1);
+    case.finish().await;
+}
+
+async fn path_closure_completeness_row(case: &Case, hash: &str) -> Option<String> {
+    case.db
+        .texts(&format!(
+            "SELECT missing_references || '/' || is_missing FROM path_closure_completeness \
+             WHERE hash = '{hash}'"
+        ))
+        .await
+        .into_iter()
+        .next()
+}
+
+async fn count_references_by_referrer(case: &Case, hash: &str) -> i64 {
+    case.count(&format!(
+        "SELECT count(*) FROM store_path_reference WHERE referrer = '{hash}'"
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn c16_derivation_gc_of_the_last_owner_drops_the_references_of_its_path_and_settles_the_path_while_still_referenced()
+ {
+    let case = Case::start(
+        shape()
+            .evaluation(EvaluationId::now_v7())
+            .derivation(O)
+            .inputs_recorded()
+            .probed()
+            .drv_cached()
+            .output(O_OUT)
+            .build_status(BuildStatus::Skipped)
+            .created_at(older_than_the_scan())
+            .cached_path(X_OUT, "x")
+            .references(&[(O_OUT, "o")]),
+    )
+    .await;
+    case.upstream_hits(&[(O_OUT, narinfo(&[(O_OUT, "o"), (N_OUT, "n")]))])
+        .await;
+    assert_eq!(
+        count_references_by_referrer(&case, O_OUT).await,
+        1,
+        "before: O_OUT -> N_OUT"
+    );
+    assert!(
+        path_closure_completeness_row(&case, N_OUT).await.is_some(),
+        "before: row of N_OUT"
+    );
+    case.zero_drift("step 1").await;
+
+    let report = gc_derivations(&case, &[O]).await;
+
+    assert_eq!(report.deleted_derivations.len(), 1, "after 2: O is deleted");
+    assert_eq!(
+        count_references_by_referrer(&case, O_OUT).await,
+        0,
+        "after 2: references of O_OUT"
+    );
+    assert_eq!(
+        path_closure_completeness_row(&case, N_OUT).await,
+        None,
+        "after 2: row of N_OUT"
+    );
+    assert_eq!(
+        path_closure_completeness_row(&case, O_OUT).await.as_deref(),
+        Some("0/false"),
+        "after 2: row of O_OUT"
+    );
+    assert_eq!(
+        path_closure_completeness_row(&case, X_OUT).await.as_deref(),
+        Some("0/false"),
+        "after 2: row of X_OUT"
+    );
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn c17_retiring_a_cached_path_without_a_producer_drops_its_references_and_settles_it_while_still_referenced()
+ {
+    let case = Case::start(
+        shape()
+            .evaluation(EvaluationId::now_v7())
+            .cached_path(Y_OUT, "y")
+            .references(&[(N_OUT, "n")])
+            .cached_path(X_OUT, "x")
+            .references(&[(Y_OUT, "y")]),
+    )
+    .await;
+    assert_eq!(
+        count_references_by_referrer(&case, Y_OUT).await,
+        1,
+        "before: Y_OUT -> N_OUT"
+    );
+    assert!(
+        path_closure_completeness_row(&case, N_OUT).await.is_some(),
+        "before: row of N_OUT"
+    );
+
+    let id = case.cached_path(Y_OUT).await.id;
+    case.gc(GcRequest::RetireCachedPathsWithMissingNarFiles { ids: vec![id] })
+        .await;
+
+    assert!(
+        !stored(&case, Y_OUT).await,
+        "after 1: cached_path(Y_OUT) gone"
+    );
+    assert_eq!(
+        count_references_by_referrer(&case, Y_OUT).await,
+        0,
+        "after 1: references of Y_OUT"
+    );
+    assert_eq!(
+        path_closure_completeness_row(&case, N_OUT).await,
+        None,
+        "after 1: row of N_OUT"
+    );
+    assert_eq!(
+        path_closure_completeness_row(&case, Y_OUT).await.as_deref(),
+        Some("0/false"),
+        "after 1: row of Y_OUT"
+    );
+    assert_eq!(
+        path_closure_completeness_row(&case, X_OUT).await.as_deref(),
+        Some("0/false"),
+        "after 1: row of X_OUT"
+    );
+    case.zero_drift("step 1").await;
     case.finish().await;
 }

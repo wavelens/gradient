@@ -26,6 +26,13 @@ use uuid::Uuid;
 
 use crate::shape::build_job_key;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestDependencyLink {
+    Build,
+    Runtime,
+    Both,
+}
+
 const TEMPLATE: &str = "gradient_template";
 const TEMPLATE_DRAFT: &str = "gradient_template_draft";
 const TEMPLATE_LOCK: i64 = 7_203_114;
@@ -190,6 +197,26 @@ impl TestDatabase {
             .one(&self.connection)
             .await
             .expect("the edge reads")
+    }
+
+    pub async fn dependency_link(&self, from: &str, to: &str) -> Option<TestDependencyLink> {
+        let build = self.edge(from, to).await.is_some();
+        let (from, to) = (self.id_of(from).await, self.id_of(to).await);
+        let runtime = !self
+            .texts(&format!(
+                "SELECT 'reference'::text FROM derivation_output ro \
+                 JOIN store_path_reference r ON r.referrer = ro.hash \
+                 JOIN derivation_output po ON po.hash = r.referenced \
+                 WHERE ro.derivation = '{from}' AND po.derivation = '{to}' LIMIT 1"
+            ))
+            .await
+            .is_empty();
+        match (build, runtime) {
+            (true, true) => Some(TestDependencyLink::Both),
+            (true, false) => Some(TestDependencyLink::Build),
+            (false, true) => Some(TestDependencyLink::Runtime),
+            (false, false) => None,
+        }
     }
 
     pub async fn output(&self, hash: &str) -> derivation_output::Model {

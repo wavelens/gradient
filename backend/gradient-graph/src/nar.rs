@@ -68,22 +68,6 @@ pub(crate) async fn commit(
     let (created, was_backed) = (upserted.created, upserted.was_backed);
     let references = upserted.committed_store_path_references();
 
-    let referenced =
-        gradient_db::graph::runtime_dependencies::producers_of_tokens(txn, &references).await?;
-    if !referenced.is_empty() {
-        gradient_db::graph::runtime_dependencies::insert_runtime_dependencies(
-            txn,
-            &producers,
-            &referenced,
-        )
-        .await?;
-
-        let settled =
-            gradient_db::graph::can_start::settle_need_with_open_dependency(txn, &producers)
-                .await?;
-        gradient_db::status::emit_transition_effects(ctx, &settled.changes).await?;
-    }
-
     let freshly_present = if was_backed {
         Vec::new()
     } else {
@@ -98,9 +82,16 @@ pub(crate) async fn commit(
         &union(&producers, &freshly_present),
     )
     .await?;
-    let seeded =
-        gradient_db::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &freshly_present)
-            .await?;
+    let touched =
+        commit_runtime_dependencies(txn, from_ref(&references), &[sp.hash().to_owned()]).await?;
+    let seeded = gradient_db::graph::runtime_can_start::seed_runtime_deps(
+        &seed_lock,
+        &freshly_present,
+        &touched,
+    )
+    .await?;
+    gradient_db::status::emit_transition_effects(ctx, &seeded.build_status_transitions).await?;
+    update_referrer_need(ctx, txn, from_ref(&references), &[sp.hash().to_owned()]).await?;
     let owners = if was_backed {
         Vec::new()
     } else {
@@ -122,9 +113,6 @@ pub(crate) async fn commit(
         producers.iter().copied(),
         false,
     );
-    if !referenced.is_empty() {
-        ctx.request_signature_sweep_to_check_parent_build_derivations(producers);
-    }
     trace!(store_path = %c.store_path, created, "cached path committed");
 
     Ok(NarCommitted {
@@ -186,8 +174,6 @@ pub(crate) async fn commit_batch(
         .map(|(h, _)| h.clone())
         .collect();
 
-    commit_runtime_dependencies(ctx, txn, &references, &hashes).await?;
-
     let freshly_present =
         gradient_db::graph::reachability::producers_of_hashes_with_output_not_in_shared_build_unneeded_outputs(
             txn, &fresh,
@@ -198,9 +184,15 @@ pub(crate) async fn commit_batch(
         &union(&recounted, &freshly_present),
     )
     .await?;
-    let seeded =
-        gradient_db::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &freshly_present)
-            .await?;
+    let touched = commit_runtime_dependencies(txn, &references, &hashes).await?;
+    let seeded = gradient_db::graph::runtime_can_start::seed_runtime_deps(
+        &seed_lock,
+        &freshly_present,
+        &touched,
+    )
+    .await?;
+    gradient_db::status::emit_transition_effects(ctx, &seeded.build_status_transitions).await?;
+    update_referrer_need(ctx, txn, &references, &hashes).await?;
     let owners = gradient_db::graph::reachability::derivations_with_hashes(txn, &fresh).await?;
     advance_shared_builds(ctx, txn, &seeded.complete, &owners).await?;
     if !seeded.incomplete.is_empty() {
@@ -359,81 +351,53 @@ async fn upsert_cached_paths(
 }
 
 async fn commit_runtime_dependencies(
+    txn: &sea_orm::DatabaseTransaction,
+    references: &[Vec<String>],
+    hashes: &[String],
+) -> anyhow::Result<Vec<String>> {
+    let references_by_referrer: Vec<(String, Vec<String>)> = hashes
+        .iter()
+        .cloned()
+        .zip(references.iter().cloned())
+        .collect();
+    let touched = gradient_db::graph::store_path_references::insert_path_references(
+        txn,
+        &references_by_referrer,
+    )
+    .await?;
+
+    Ok(touched)
+}
+
+async fn update_referrer_need(
     ctx: &DbContext,
     txn: &sea_orm::DatabaseTransaction,
     references: &[Vec<String>],
     hashes: &[String],
 ) -> anyhow::Result<()> {
-    let referenced_hashes = |tokens: &[String]| -> Vec<String> {
-        tokens
-            .iter()
-            .filter_map(|t| gradient_db::graph::runtime_dependencies::hash_of_token(t))
-            .collect()
-    };
-    let mut lookup: Vec<String> = references
+    let referrers: Vec<String> = hashes
         .iter()
-        .zip(hashes)
-        .filter(|(tokens, _)| !tokens.is_empty())
-        .flat_map(|(tokens, hash)| referenced_hashes(tokens).into_iter().chain([hash.clone()]))
+        .zip(references)
+        .filter(|(_, tokens)| !tokens.is_empty())
+        .map(|(hash, _)| hash.clone())
         .collect();
-    lookup.sort_unstable();
-    lookup.dedup();
-    if lookup.is_empty() {
+    if referrers.is_empty() {
         return Ok(());
     }
-    let derivations_by_output_hash =
-        gradient_db::graph::runtime_dependencies::derivations_for_output_hashes(txn, lookup)
-            .await?;
-    let producers_of = |hashes: &[String]| -> Vec<DerivationId> {
-        let mut producers: Vec<DerivationId> = hashes
-            .iter()
-            .filter_map(|hash| derivations_by_output_hash.get(hash))
-            .flatten()
-            .copied()
-            .collect();
-        producers.sort_unstable();
-        producers.dedup();
-        producers
-    };
 
-    let mut runtime_dependency_edges = Vec::new();
-    let mut need_recount_derivations = Vec::new();
-    for (tokens, hash) in references.iter().zip(hashes) {
-        let referrers = producers_of(from_ref(hash));
-        let referenced = producers_of(&referenced_hashes(tokens));
-        if referrers.is_empty() || referenced.is_empty() {
-            continue;
-        }
-        runtime_dependency_edges.extend(referrers.iter().flat_map(|referrer| {
-            referenced
-                .iter()
-                .map(move |producer| (*referrer, *producer))
-        }));
-        need_recount_derivations.extend(referrers);
+    let producers = gradient_db::graph::reachability::producers_of_hashes(txn, &referrers).await?;
+    if !producers.is_empty() {
+        let settled =
+            gradient_db::graph::can_start::settle_need_with_open_dependency(txn, &producers)
+                .await?;
+        gradient_db::status::emit_transition_effects(ctx, &settled.changes).await?;
+        ctx.request_signature_sweep_to_check_parent_build_derivations(producers);
     }
-    if runtime_dependency_edges.is_empty() {
-        return Ok(());
-    }
-    need_recount_derivations.sort_unstable();
-    need_recount_derivations.dedup();
-
-    gradient_db::graph::runtime_dependencies::insert_referrer_and_producer_pairs(
-        txn,
-        &runtime_dependency_edges,
-    )
-    .await?;
-    let settled = gradient_db::graph::can_start::settle_need_with_open_dependency(
-        txn,
-        &need_recount_derivations,
-    )
-    .await?;
-    gradient_db::status::emit_transition_effects(ctx, &settled.changes).await?;
-    ctx.request_signature_sweep_to_check_parent_build_derivations(need_recount_derivations);
 
     Ok(())
 }
 
-async fn advance_shared_builds(
+pub(crate) async fn advance_shared_builds(
     ctx: &DbContext,
     txn: &sea_orm::DatabaseTransaction,
     complete: &[DerivationId],
@@ -455,7 +419,7 @@ async fn advance_shared_builds(
 
 /// A commit reporting a reference we lack is taking shared builds out of complete closure.
 /// A shared build left fetchable against one would dispatch a build with an unprovidable input.
-async fn retract_shared_builds(
+pub(crate) async fn retract_shared_builds(
     ctx: &DbContext,
     txn: &sea_orm::DatabaseTransaction,
     incomplete: &[DerivationId],

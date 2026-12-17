@@ -13,7 +13,7 @@ use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMap
 use gradient_fixtures::shape::shape;
 use gradient_wire::types::{BuildOutput, BuildProduct, DerivationOutput};
 
-use super::{A, A_OUT, B_OUT, Case, drv, nar, store_path, with_attr};
+use super::{A, A_OUT, B_OUT, Case, X, X_OUT, drv, nar, narinfo, store_path, with_attr};
 
 fn content_addressed(path: &str) -> gradient_wire::types::DiscoveredDerivation {
     let mut derivation = with_attr(drv(path, &[]), "pkg.a");
@@ -84,6 +84,48 @@ async fn r02_completed_build_after_upload_of_content_addressed_output_with_path_
         (BuildStatus::Completed, true),
         "after 3: sb(A)"
     );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn r03_a_content_addressed_path_realised_after_a_reference_to_it_counts_as_missing_until_its_nar_is_stored()
+ {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .derivation(X)
+            .inputs_recorded()
+            .entry_point("pkg.x")
+            .job()
+            .output(X_OUT),
+    )
+    .await;
+    case.walk(case.tasked(e1, vec![content_addressed(A)]).await)
+        .await;
+    case.upstream_hits(&[(X_OUT, narinfo(&[(X_OUT, "x"), (A_OUT, "a")]))])
+        .await;
+
+    let x = case.sb(X).await;
+    assert_eq!(
+        (x.cache_available, x.missing_runtime_deps),
+        (true, 0),
+        "after 1: sb(X) cache_available, missing_runtime_deps"
+    );
+    case.zero_drift("step 1").await;
+
+    case.built_outputs(A, vec![realised(A_OUT, "a")], false)
+        .await;
+
+    let x = case.sb(X).await.missing_runtime_deps;
+    assert_eq!(x, 1, "after 2: sb(X).missing_runtime_deps");
+    case.zero_drift("step 2").await;
+
+    case.commit_nar(nar(A_OUT, "a")).await;
+
+    let x = case.sb(X).await.missing_runtime_deps;
+    assert_eq!(x, 0, "after 3: sb(X).missing_runtime_deps");
+    case.zero_drift("step 3").await;
     case.finish().await;
 }
 

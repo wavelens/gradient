@@ -10,10 +10,10 @@ use gradient_db::scheduling::build_input_closure::input_closure_rows_after_commi
 use gradient_db::scheduling::dependency_graph::DependencyGraph;
 use gradient_db::scheduling::dependency_graph_load::load_evaluation_derivations;
 use gradient_entity::build::BuildStatus::{self, Completed, Created, Queued, Skipped, Substituted};
-use gradient_entity::derivation_dependency::EdgeKind;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DerivationId, EvaluationId};
 use gradient_entity::{derivation_feature, derivation_input_source, derivation_output, feature};
+use gradient_fixtures::database::TestDependencyLink;
 use gradient_fixtures::shape::shape;
 use gradient_wire::types::{DerivationOutput, DiscoveredDerivation};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -104,8 +104,12 @@ async fn b01_a_first_batch_writes_its_graph_rows_and_leaves_the_unwanted_stub_sk
         (false, 0),
         "after 1: B"
     );
-    let kind = case.edge_kind(A, B).await;
-    assert_eq!(kind, Some(EdgeKind::Buildtime), "after 1: edge(A,B).kind");
+    let kind = case.dependency_link(A, B).await;
+    assert_eq!(
+        kind,
+        Some(TestDependencyLink::Build),
+        "after 1: edge(A,B).kind"
+    );
     let output = case.output_of(A, "out").await;
     assert_eq!(
         output.hash.as_deref(),
@@ -296,8 +300,10 @@ async fn b05_a_build_edge_onto_a_runtime_edge_becomes_both_and_the_counters_incl
             .depends_on(D)
             .derivation(B)
             .job()
+            .output(B_OUT)
             .derivation(C)
             .job()
+            .output(C_OUT)
             .derivation(D)
             .job(),
     )
@@ -308,12 +314,24 @@ async fn b05_a_build_edge_onto_a_runtime_edge_becomes_both_and_the_counters_incl
 
     let report = walk(&case, e1, vec![a]).await;
 
-    let to_b = case.edge_kind(A, B).await;
-    assert_eq!(to_b, Some(EdgeKind::Both), "after 1: edge(A,B).kind");
-    let to_c = case.edge_kind(A, C).await;
-    assert_eq!(to_c, Some(EdgeKind::Both), "after 1: edge(A,C).kind");
-    let to_d = case.edge_kind(A, D).await;
-    assert_eq!(to_d, Some(EdgeKind::Buildtime), "after 1: edge(A,D).kind");
+    let to_b = case.dependency_link(A, B).await;
+    assert_eq!(
+        to_b,
+        Some(TestDependencyLink::Both),
+        "after 1: edge(A,B).kind"
+    );
+    let to_c = case.dependency_link(A, C).await;
+    assert_eq!(
+        to_c,
+        Some(TestDependencyLink::Both),
+        "after 1: edge(A,C).kind"
+    );
+    let to_d = case.dependency_link(A, D).await;
+    assert_eq!(
+        to_d,
+        Some(TestDependencyLink::Build),
+        "after 1: edge(A,D).kind"
+    );
     let inputs = read_unrecorded_input_closure_count(&case, A).await;
     assert_eq!(
         inputs, 3,
@@ -321,7 +339,7 @@ async fn b05_a_build_edge_onto_a_runtime_edge_becomes_both_and_the_counters_incl
     );
     let a = case.sb(A).await;
     let columns = (a.blocking_deps, a.missing_runtime_deps, a.status);
-    assert_eq!(columns, (3, 2, Created), "after 1: sb(A)");
+    assert_eq!(columns, (3, 1, Created), "after 1: sb(A)");
     assert_eq!(report.walked, 0, "after 1: report.walked");
     assert!(case.gv(e1).await > gv, "after 1: gv(E1) rose");
     let counters = case.counters(e1).await;
@@ -385,8 +403,12 @@ async fn b06_a_grown_edge_set_raises_graph_version_of_every_naming_evaluation_on
     let columns = (a.inputs_recorded, a.unrecorded_input_closure_count);
     assert_eq!(columns, (true, 2), "after 1: derivation(A)");
     for stub in [B, C] {
-        let kind = case.edge_kind(A, stub).await;
-        assert_eq!(kind, Some(EdgeKind::Buildtime), "after 1: edge(A, {stub})");
+        let kind = case.dependency_link(A, stub).await;
+        assert_eq!(
+            kind,
+            Some(TestDependencyLink::Build),
+            "after 1: edge(A, {stub})"
+        );
         let derivation = case.derivation(stub).await;
         assert!(!derivation.inputs_recorded, "after 1: {stub} is a stub");
         assert!(named(&case, e1, stub).await, "after 1: E1 job on {stub}");
@@ -728,8 +750,12 @@ async fn b14_walking_a_referenced_derivation_gives_its_referrer_a_runtime_edge()
 
     let report = walk(&case, e1, vec![walked(B, B_OUT, &[])]).await;
 
-    let kind = case.edge_kind(A, B).await;
-    assert_eq!(kind, Some(EdgeKind::Runtime), "after 1: edge(A,B).kind");
+    let kind = case.dependency_link(A, B).await;
+    assert_eq!(
+        kind,
+        Some(TestDependencyLink::Runtime),
+        "after 1: edge(A,B).kind"
+    );
     let a = case.sb(A).await;
     let columns = (a.status, a.missing_runtime_deps, a.fetchable, a.wanted);
     assert_eq!(columns, (Completed, 1, false, true), "after 1: sb(A)");
@@ -903,8 +929,12 @@ async fn b19_a_kind_upgrade_to_both_is_a_grown_edge_set_for_the_other_naming_eva
 
     walk(&case, e2, vec![a_above_b()]).await;
 
-    let kind = case.edge_kind(A, B).await;
-    assert_eq!(kind, Some(EdgeKind::Both), "after 1: edge(A,B).kind");
+    let kind = case.dependency_link(A, B).await;
+    assert_eq!(
+        kind,
+        Some(TestDependencyLink::Both),
+        "after 1: edge(A,B).kind"
+    );
     let inputs = read_unrecorded_input_closure_count(&case, A).await;
     assert_eq!(
         inputs, 0,
@@ -1097,7 +1127,7 @@ async fn read_comparable_graph_summary_for_derivation_paths(
     paths: &[&str],
 ) -> (
     Vec<(SharedBuild, bool, i32)>,
-    Vec<Option<EdgeKind>>,
+    Vec<Option<TestDependencyLink>>,
     BTreeSet<String>,
     [i64; 5],
 ) {
@@ -1111,7 +1141,7 @@ async fn read_comparable_graph_summary_for_derivation_paths(
     }
     let mut edges = Vec::new();
     for pair in paths.windows(2) {
-        edges.push(case.edge_kind(pair[0], pair[1]).await);
+        edges.push(case.dependency_link(pair[0], pair[1]).await);
     }
     let entry_points = case
         .entry_points(evaluation)
@@ -1296,7 +1326,7 @@ async fn the_first_evaluation_on_an_empty_database_is_analysed_before_its_second
 
 const RECORDED_ROWS_BY_DERIVATION_HASH_SQL: [&str; 4] = [
     "SELECT concat_ws(' ', hash, name, inputs_recorded, unrecorded_input_closure_count, closure_size) FROM derivation ORDER BY 1",
-    "SELECT concat_ws(' ', d.hash, p.hash, e.kind, e.dependency_outputs::text) FROM derivation_dependency e \
+    "SELECT concat_ws(' ', d.hash, p.hash, e.dependency_outputs::text) FROM derivation_dependency e \
      JOIN derivation d ON d.id = e.derivation JOIN derivation p ON p.id = e.dependency ORDER BY 1",
     "SELECT concat_ws(' ', d.hash, b.status, b.wanted, b.blocking_deps) FROM derivation_build b \
      JOIN derivation d ON d.id = b.derivation ORDER BY 1",
@@ -1405,7 +1435,8 @@ async fn a_recorded_edge_that_was_runtime_only_joins_the_closure() {
             .runtime_depends_on(B)
             .derivation(B)
             .inputs_recorded()
-            .job(),
+            .job()
+            .output(B_OUT),
     )
     .await;
     let graph = &case.ctx.memory.derivation_dependencies;

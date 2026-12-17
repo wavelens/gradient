@@ -200,9 +200,7 @@ pub async fn get_build_graph(
 mod tests {
     use super::*;
     use gradient_entity::build::BuildStatus;
-    use gradient_entity::{
-        build_attempt, build_job, derivation, derivation_build, derivation_dependency,
-    };
+    use gradient_entity::{build_attempt, build_job, derivation_build, derivation_dependency};
     use gradient_fixtures::mock::mock_db;
     use gradient_fixtures::rows::{derivation_dependency, derivation_named};
 
@@ -369,31 +367,5 @@ mod tests {
             "{}",
             walk.sql
         );
-    }
-
-    #[tokio::test]
-    async fn the_walk_follows_build_inputs_only() {
-        let root_job = build_job::Model {
-            derivation: DerivationId::now_v7(),
-            ..Default::default()
-        };
-
-        let db = mock_db()
-            .append_query_results([Vec::<derivation_dependency::Model>::new()])
-            .append_query_results([Vec::<build_job::Model>::new()])
-            .append_query_results([Vec::<derivation_build::Model>::new()])
-            .append_query_results([Vec::<derivation::Model>::new()])
-            .into_connection();
-
-        dependency_graph(&db, &root_job, GraphDirection::BuildDependencies)
-            .await
-            .unwrap();
-
-        let log = db.into_transaction_log();
-        let walk = &log[0].statements()[0];
-        let values = &walk.values.as_ref().unwrap().0;
-        assert!(values.contains(&sea_orm::Value::SmallInt(Some(0))));
-        assert!(values.contains(&sea_orm::Value::SmallInt(Some(2))));
-        assert!(!values.contains(&sea_orm::Value::SmallInt(Some(1))));
     }
 }

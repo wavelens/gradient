@@ -8,9 +8,9 @@ use std::collections::BTreeSet;
 
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_job;
-use gradient_entity::derivation_dependency::EdgeKind;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::EvaluationId;
+use gradient_fixtures::database::TestDependencyLink;
 use gradient_fixtures::shape::shape;
 use gradient_wire::types::DiscoveredDerivation;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -120,8 +120,8 @@ async fn x02_a_second_walk_with_an_extra_dependency_makes_the_first_evaluation_w
     case.walk(case.tasked(e2, walk_of_a(&[B, N])).await).await;
 
     assert_eq!(
-        case.edge(A, N).await.map(|edge| edge.kind),
-        Some(EdgeKind::Buildtime),
+        case.dependency_link(A, N).await,
+        Some(TestDependencyLink::Build),
         "after 1: edge(A,N)"
     );
     assert!(

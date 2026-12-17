@@ -4,13 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! The seed cannot read the transition off the row it is writing.
-//! The commit making an output present wrote `cached_path` one statement earlier.
-//! `freshly_present` is the caller's record of that transition, read under the shared build key taken before its write.
-//! A freshly present dependency still counts as missing for a referrer in the same seed, since its own ripple subtracts it.
-//! A re-push of an already backed path must not count as fresh.
+//! The seed can't read presence changes from rows of the same write. The commit that made outputs present wrote `cached_path` in the previous statement. Callers record that change as `freshly_present`. The seed can read `freshly_present` under the shared build key from before the write. Newly present builds count as incomplete before the seed. Don't count an already stored path as new on another push.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use gradient_entity::build::BuildStatus;
 use gradient_types::{CachedPathId, DerivationId, EvaluationId};
@@ -19,28 +15,48 @@ use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, QueryResult, Transact
 use crate::graph::can_start::{SeedLock, ids, lock_shared_builds};
 use crate::graph::predicates::{
     content_variant_trusted_by_all_projects_with_live_job_on_shared_build,
-    incomplete_shared_builds_sql, shared_build_complete_predicate, shared_builds_not_present_sql,
+    shared_build_complete_predicate,
 };
+use crate::graph::store_path_references::fetch_derivation_output_hashes;
 use crate::sql::StatusWrite;
 use crate::store_path_content_variant_trust::project_trusts_content_variant_exists_sql;
 
-fn seed_sql() -> String {
+fn needed_outputs_with_missing_references(build: &str) -> String {
     format!(
-        "WITH s(derivation, fresh) AS (SELECT * FROM unnest($1::uuid[], $2::bool[])) \
-         UPDATE derivation_build db SET missing_runtime_deps = x.n \
-         FROM (SELECT b.id, ({was_complete} AND NOT s.fresh) AS was_complete, \
-                      (SELECT count(*) FROM derivation_dependency e \
-                         JOIN derivation_build dep ON dep.derivation = e.dependency \
-                         LEFT JOIN s landed ON landed.derivation = e.dependency AND landed.fresh \
-                        WHERE e.derivation = b.derivation AND e.kind IN (1, 2) \
-                          AND NOT ({dep_complete} AND landed.derivation IS NULL))::int AS n, \
-                      s.fresh \
-               FROM s JOIN derivation_build b ON b.derivation = s.derivation) x \
-         WHERE db.id = x.id AND (db.missing_runtime_deps <> x.n OR x.fresh) \
-         RETURNING db.derivation, x.was_complete, {complete} AS complete",
-        was_complete = shared_build_complete_predicate("b"),
-        dep_complete = shared_build_complete_predicate("dep"),
-        complete = shared_build_complete_predicate("db"),
+        "(SELECT count(*)::int FROM derivation_output o \
+          JOIN path_closure_completeness pc ON pc.hash = o.hash AND pc.missing_references > 0 \
+          WHERE o.derivation = {build}.derivation AND o.name <> ALL({build}.unneeded_outputs))"
+    )
+}
+
+fn cached_path_exists(hash: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = {hash})")
+}
+
+fn verified_external_output_sql(hash: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM derivation_output ho \
+                 JOIN cache_upstream cu ON cu.id = ho.verified_by_upstream \
+                 WHERE ho.hash = {hash} AND ho.external_url IS NOT NULL \
+                   AND cu.never_copy_to_cache AND cu.active)"
+    )
+}
+
+fn stored_path(hash: &str) -> String {
+    format!(
+        "({} OR {})",
+        cached_path_exists(hash),
+        verified_external_output_sql(hash)
+    )
+}
+
+fn recount_for_derivation_ids_sql() -> String {
+    format!(
+        "UPDATE derivation_build db SET missing_runtime_deps = x.n \
+         FROM (SELECT b.id, {n} AS n FROM derivation_build b \
+               WHERE b.derivation = ANY($1::uuid[])) x \
+         WHERE db.id = x.id AND db.missing_runtime_deps <> x.n",
+        n = needed_outputs_with_missing_references("b"),
     )
 }
 
@@ -53,30 +69,57 @@ fn complete_among_sql() -> String {
     )
 }
 
-fn runtime_dependents_counted(set: &str) -> String {
-    format!(
-        "counts AS (\
-             SELECT s.derivation, count(*)::int AS n FROM {set} u, \
-             LATERAL (SELECT e.derivation FROM derivation_dependency e \
-                      WHERE e.dependency = u.derivation AND e.kind IN (1, 2) OFFSET 0) s \
-             GROUP BY s.derivation)"
-    )
-}
-
 fn recount_sql() -> String {
     format!(
-        "WITH RECURSIVE {incomplete}, {counts} \
-         UPDATE derivation_build db SET missing_runtime_deps = coalesce(c.n, 0) \
-         FROM derivation_build b LEFT JOIN counts c ON c.derivation = b.derivation \
-         WHERE db.id = b.id AND b.missing_runtime_deps <> coalesce(c.n, 0)",
-        incomplete = crate::graph::walks::bounded_dependency_closure_cte_body(
-            "incomplete",
-            &shared_builds_not_present_sql(),
-            crate::graph::walks::ClosureDirection::WantedBy,
-            "e.kind IN (1, 2)",
-            None,
-        ),
-        counts = runtime_dependents_counted("incomplete"),
+        "WITH RECURSIVE missing(hash) AS (\
+             SELECT o.hash FROM derivation_output o \
+             WHERE o.hash IS NOT NULL AND NOT {cached} AND NOT {external} \
+             UNION \
+             SELECT s.referrer FROM missing m, \
+             LATERAL (SELECT r.referrer FROM store_path_reference r \
+                      WHERE r.referenced = m.hash OFFSET 0) s \
+             WHERE {stored}), \
+         counts AS (\
+             SELECT r.referrer AS hash, count(*)::int AS n \
+             FROM store_path_reference r JOIN missing m ON m.hash = r.referenced \
+             GROUP BY r.referrer), \
+         computed AS MATERIALIZED (\
+             SELECT coalesce(c.hash, m.hash) AS hash, coalesce(c.n, 0) AS n, m.hash IS NOT NULL AS is_missing \
+             FROM counts c FULL JOIN missing m ON m.hash = c.hash), \
+         paths AS (\
+             INSERT INTO path_closure_completeness AS pc (hash, missing_references, is_missing) \
+             SELECT hash, n, is_missing FROM (\
+                 SELECT c.hash, c.n, c.is_missing FROM computed c \
+                 LEFT JOIN path_closure_completeness old ON old.hash = c.hash \
+                 WHERE (old.missing_references, old.is_missing) IS DISTINCT FROM (c.n, c.is_missing) \
+                 UNION ALL \
+                 SELECT old.hash, 0, false FROM path_closure_completeness old \
+                 WHERE (old.missing_references <> 0 OR old.is_missing) \
+                   AND NOT EXISTS (SELECT 1 FROM computed c WHERE c.hash = old.hash)) changed \
+             ORDER BY hash \
+             ON CONFLICT (hash) DO UPDATE \
+                SET missing_references = excluded.missing_references, is_missing = excluded.is_missing \
+              WHERE (pc.missing_references, pc.is_missing) \
+                    IS DISTINCT FROM (excluded.missing_references, excluded.is_missing) \
+             RETURNING 1), \
+         needed AS MATERIALIZED (\
+             SELECT b.id, count(*)::int AS n FROM computed c \
+             JOIN derivation_output o ON o.hash = c.hash \
+             JOIN derivation_build b ON b.derivation = o.derivation AND o.name <> ALL(b.unneeded_outputs) \
+             WHERE c.n > 0 GROUP BY b.id), \
+         builds AS (\
+             UPDATE derivation_build db SET missing_runtime_deps = x.n \
+             FROM (SELECT id, n FROM needed \
+                   UNION ALL \
+                   SELECT b.id, 0 FROM derivation_build b \
+                   WHERE b.missing_runtime_deps <> 0 \
+                     AND NOT EXISTS (SELECT 1 FROM needed nd WHERE nd.id = b.id)) x \
+             WHERE db.id = x.id AND db.missing_runtime_deps <> x.n \
+             RETURNING 1) \
+         SELECT 1 FROM paths UNION ALL SELECT 1 FROM builds",
+        cached = cached_path_exists("o.hash"),
+        external = verified_external_output_sql("o.hash"),
+        stored = stored_path("s.referrer"),
     )
 }
 
@@ -84,28 +127,42 @@ fn recheck_missing_runtime_deps_counter_drift_sql() -> String {
     format!(
         "WITH queued AS (\
              DELETE FROM derivation_build_pending_missing_runtime_deps_recheck RETURNING derivation), \
-         rechecked AS MATERIALIZED (\
-             SELECT db.derivation, db.missing_runtime_deps FROM (\
-                 SELECT derivation FROM queued \
-                 UNION \
-                 SELECT s.derivation FROM (SELECT DISTINCT derivation FROM queued) q, \
-                 LATERAL (SELECT e.derivation FROM derivation_dependency e \
-                          WHERE e.dependency = q.derivation AND e.kind IN (1, 2) OFFSET 0) s) r \
-             JOIN derivation_build db ON db.derivation = r.derivation), \
-         incomplete AS MATERIALIZED ({incomplete}), \
-         {counts} \
-         SELECT 1 FROM rechecked r \
-         LEFT JOIN counts c ON c.derivation = r.derivation \
-         WHERE r.missing_runtime_deps <> coalesce(c.n, 0) \
+         rechecked_builds AS MATERIALIZED (SELECT DISTINCT derivation FROM queued), \
+         own_paths AS MATERIALIZED (\
+             SELECT DISTINCT o.hash FROM rechecked_builds q \
+             JOIN derivation_output o ON o.derivation = q.derivation WHERE o.hash IS NOT NULL), \
+         rechecked_paths AS MATERIALIZED (\
+             SELECT hash FROM own_paths \
+             UNION SELECT r.referrer FROM own_paths p \
+             JOIN store_path_reference r ON r.referenced = p.hash), \
+         computed AS MATERIALIZED (\
+             SELECT p.hash, \
+                    (SELECT count(*)::int FROM store_path_reference r \
+                     JOIN path_closure_completeness rc ON rc.hash = r.referenced AND rc.is_missing \
+                     WHERE r.referrer = p.hash) AS n, \
+                    {stored} AS stored, \
+                    EXISTS (SELECT 1 FROM derivation_output po WHERE po.hash = p.hash) AS produced \
+             FROM rechecked_paths p) \
+         SELECT 1 FROM computed c \
+         LEFT JOIN path_closure_completeness pc ON pc.hash = c.hash \
+         WHERE coalesce(pc.missing_references, 0) <> c.n \
+            OR coalesce(pc.is_missing, false) \
+               <> ((c.stored OR c.produced) AND NOT (c.stored AND c.n = 0)) \
+         UNION ALL \
+         SELECT 1 FROM (SELECT derivation FROM rechecked_builds \
+                        UNION SELECT o.derivation FROM rechecked_paths p \
+                        JOIN derivation_output o ON o.hash = p.hash) x \
+         JOIN derivation_build b ON b.derivation = x.derivation \
+         WHERE b.missing_runtime_deps <> {n} \
          LIMIT 1",
-        incomplete = incomplete_shared_builds_sql(),
-        counts = runtime_dependents_counted("incomplete"),
+        stored = stored_path("p.hash"),
+        n = needed_outputs_with_missing_references("b"),
     )
 }
 
 crate::sql_fn! {
-    SEED_MISSING_RUNTIME_DEPS = seed_sql,
-        params = [DerivationIds(64), Bools(false, 64)],
+    RECOUNT_MISSING_RUNTIME_DEPS_FOR_DERIVATION_IDS = recount_for_derivation_ids_sql,
+        params = [DerivationIds(64)],
         tier = Bulk;
 
     CLOSURE_COMPLETE_AMONG = complete_among_sql,
@@ -220,8 +277,9 @@ crate::sql! {
          FROM cached_path cp WHERE cp.id = ANY($1::uuid[]) ORDER BY cp.hash",
         params = [CachedPathIds(64)];
 
-    RIPPLE_MISSING_RUNTIME_DEPS = "SELECT derivation FROM ripple_missing_runtime_deps($1::uuid[], $2::bool) AS r(derivation)",
-        params = [DerivationIds(64), Bool(true)],
+
+    RECOMPUTE_MISSING_RUNTIME_DEPS_SQL = "SELECT derivation, complete FROM recompute_missing_runtime_deps($1::text[])",
+        params = [CachedPathHashes(64)],
         tier = Bulk;
 
     DELETE_ALL_ROWS_FROM_DERIVATION_BUILD_PENDING_MISSING_RUNTIME_DEPS_RECHECK = "DELETE FROM derivation_build_pending_missing_runtime_deps_recheck",
@@ -244,6 +302,7 @@ pub async fn delete_all_pending_missing_runtime_deps_recheck_rows<C: ConnectionT
 pub struct Seeded {
     pub complete: Vec<DerivationId>,
     pub incomplete: Vec<DerivationId>,
+    pub build_status_transitions: Vec<crate::status::TransitionChange>,
 }
 
 fn derivation_ids(rows: &[QueryResult]) -> Vec<DerivationId> {
@@ -256,79 +315,109 @@ fn derivation_ids(rows: &[QueryResult]) -> Vec<DerivationId> {
 pub async fn seed_runtime_deps(
     lock: &SeedLock<'_>,
     freshly_present: &[DerivationId],
+    touched_store_path_hashes: &[String],
 ) -> Result<Seeded, DbErr> {
     let txn = lock.txn;
-    let mut seed: BTreeMap<DerivationId, bool> =
-        lock.derivations.iter().map(|d| (*d, false)).collect();
-    seed.extend(freshly_present.iter().map(|d| (*d, true)));
-    if seed.is_empty() {
-        return Ok(Seeded::default());
+    let mut seeded: Vec<DerivationId> = lock
+        .derivations
+        .iter()
+        .chain(freshly_present)
+        .copied()
+        .collect();
+    seeded.sort_unstable();
+    seeded.dedup();
+    let fresh: BTreeSet<DerivationId> = freshly_present.iter().copied().collect();
+    let was_complete: BTreeSet<DerivationId> = complete_among(txn, &seeded)
+        .await?
+        .into_iter()
+        .filter(|d| !fresh.contains(d))
+        .collect();
+
+    recompute_completeness_changes(txn, &seeded, &was_complete, touched_store_path_hashes).await
+}
+
+async fn recompute_completeness_changes(
+    txn: &DatabaseTransaction,
+    derivations: &[DerivationId],
+    was_complete: &BTreeSet<DerivationId>,
+    touched_store_path_hashes: &[String],
+) -> Result<Seeded, DbErr> {
+    let mut hashes = fetch_derivation_output_hashes(txn, derivations).await?;
+    hashes.extend_from_slice(touched_store_path_hashes);
+    hashes.sort_unstable();
+    hashes.dedup();
+
+    let own: BTreeSet<DerivationId> = derivations.iter().copied().collect();
+    let mut moved = settle_store_paths(txn, &hashes).await?;
+    moved.complete.retain(|d| !own.contains(d));
+    moved.incomplete.retain(|d| !own.contains(d));
+    if own.is_empty() {
+        return Ok(moved);
     }
 
-    let sorted: Vec<DerivationId> = seed.keys().copied().collect();
-    let fresh: Vec<bool> = seed.values().copied().collect();
-    let rows = txn
-        .query_all_raw(SEED_MISSING_RUNTIME_DEPS.bind([ids(&sorted), fresh.into()]))
+    txn.execute_raw(RECOUNT_MISSING_RUNTIME_DEPS_FOR_DERIVATION_IDS.bind([ids(derivations)]))
         .await?;
-
-    let mut moved = Seeded::default();
-    for row in &rows {
-        let (Ok(derivation), Ok(was_complete), Ok(complete)) = (
-            row.try_get::<uuid::Uuid>("", "derivation"),
-            row.try_get::<bool>("", "was_complete"),
-            row.try_get::<bool>("", "complete"),
-        ) else {
-            continue;
-        };
-
-        match (was_complete, complete) {
-            (false, true) => moved.complete.push(DerivationId::new(derivation)),
-            (true, false) => moved.incomplete.push(DerivationId::new(derivation)),
+    let now: BTreeSet<DerivationId> = complete_among(txn, derivations)
+        .await?
+        .into_iter()
+        .collect();
+    for derivation in own {
+        match (
+            was_complete.contains(&derivation),
+            now.contains(&derivation),
+        ) {
+            (false, true) => moved.complete.push(derivation),
+            (true, false) => moved.incomplete.push(derivation),
             _ => {}
         }
     }
 
-    let gained = moved.complete.clone();
-    let lost = moved.incomplete.clone();
-    moved
-        .complete
-        .extend(ripple_shared_builds_complete(txn, gained).await?);
-    moved
-        .incomplete
-        .extend(ripple_shared_builds_incomplete(txn, lost).await?);
-
     Ok(moved)
 }
 
-pub async fn ripple_shared_builds_complete(
+pub async fn settle_store_paths(
     txn: &DatabaseTransaction,
-    frontier: Vec<DerivationId>,
-) -> Result<Vec<DerivationId>, DbErr> {
-    ripple(txn, frontier, true).await
-}
-
-pub async fn ripple_shared_builds_incomplete(
-    txn: &DatabaseTransaction,
-    frontier: Vec<DerivationId>,
-) -> Result<Vec<DerivationId>, DbErr> {
-    ripple(txn, frontier, false).await
-}
-
-async fn ripple(
-    txn: &DatabaseTransaction,
-    mut frontier: Vec<DerivationId>,
-    down: bool,
-) -> Result<Vec<DerivationId>, DbErr> {
-    if frontier.is_empty() {
-        return Ok(Vec::new());
+    hashes: &[String],
+) -> Result<Seeded, DbErr> {
+    if hashes.is_empty() {
+        return Ok(Seeded::default());
     }
-    frontier.sort_unstable();
-    frontier.dedup();
 
-    Ok(derivation_ids(
-        &txn.query_all_raw(RIPPLE_MISSING_RUNTIME_DEPS.bind([ids(&frontier), down.into()]))
-            .await?,
-    ))
+    let mut first_and_last: std::collections::BTreeMap<DerivationId, (bool, bool)> =
+        std::collections::BTreeMap::new();
+    let mut need_roots: BTreeSet<DerivationId> = BTreeSet::new();
+    for row in txn
+        .query_all_raw(RECOMPUTE_MISSING_RUNTIME_DEPS_SQL.bind([hashes.to_vec().into()]))
+        .await?
+    {
+        let derivation = DerivationId::new(row.try_get::<uuid::Uuid>("", "derivation")?);
+        let Some(complete) = row.try_get::<Option<bool>>("", "complete")? else {
+            need_roots.insert(derivation);
+            continue;
+        };
+        first_and_last
+            .entry(derivation)
+            .and_modify(|(_, last)| *last = complete)
+            .or_insert((complete, complete));
+    }
+
+    let mut settled = Seeded::default();
+    for (derivation, (first, last)) in first_and_last {
+        match (!first, last) {
+            (false, true) => settled.complete.push(derivation),
+            (true, false) => settled.incomplete.push(derivation),
+            _ => {}
+        }
+    }
+    if !need_roots.is_empty() {
+        let need_roots: Vec<DerivationId> = need_roots.into_iter().collect();
+        settled.build_status_transitions =
+            crate::graph::can_start::update_and_settle_need(txn, &need_roots)
+                .await?
+                .changes;
+    }
+
+    Ok(settled)
 }
 
 /// A transaction writing `derivation_build` before a retire must take these locks first.
@@ -461,6 +550,7 @@ pub async fn retire_outputs(
 
 pub struct RetireOutputs {
     cached_path_ids: Vec<CachedPathId>,
+    removed_path_hashes: Vec<String>,
     owners: Vec<DerivationId>,
     gone: Vec<DerivationId>,
     was_complete: BTreeSet<DerivationId>,
@@ -487,6 +577,7 @@ pub async fn read_output_completeness(
 
     Ok(Some(RetireOutputs {
         cached_path_ids,
+        removed_path_hashes: hashes,
         ..read_output_completeness_without_cached_paths(txn, &graph_hashes).await?
     }))
 }
@@ -506,6 +597,7 @@ pub async fn read_output_completeness_without_cached_paths(
 
     Ok(RetireOutputs {
         cached_path_ids: Vec::new(),
+        removed_path_hashes: Vec::new(),
         owners,
         gone,
         was_complete,
@@ -527,13 +619,33 @@ impl RetireOutputs {
                 .filter_map(|r| r.try_get::<String>("", "nar_object_storage_key").ok())
                 .collect()
             };
+        let mut released = crate::graph::store_path_references::delete_unowned_referrer_references(
+            txn,
+            &self.removed_path_hashes,
+        )
+        .await?;
 
-        let incomplete = lost_completeness(txn, &self.gone, &self.was_complete).await?;
-        let transitions = retire_shared_builds(txn, &self.gone, &incomplete, &self.owners).await?;
+        let lost = recompute_completeness_changes(
+            txn,
+            &self.gone,
+            &self.was_complete,
+            &self.removed_path_hashes,
+        )
+        .await?;
+        released.extend(self.removed_path_hashes);
+        released.sort_unstable();
+        released.dedup();
+        crate::graph::store_path_references::delete_unreferenced_closure_completeness(
+            txn, &released,
+        )
+        .await?;
+        let mut transitions =
+            retire_shared_builds(txn, &self.gone, &lost.incomplete, &self.owners).await?;
+        transitions.extend(lost.build_status_transitions);
 
         Ok(Retired {
             unreferenced_cached_path_object_storage_keys,
-            incomplete,
+            incomplete: lost.incomplete,
             transitions,
         })
     }
@@ -543,25 +655,9 @@ pub(crate) async fn lost_completeness(
     txn: &DatabaseTransaction,
     changed_shared_build_derivation_ids: &[DerivationId],
     was_complete: &BTreeSet<DerivationId>,
-) -> Result<Vec<DerivationId>, DbErr> {
-    let candidates: Vec<DerivationId> = changed_shared_build_derivation_ids
-        .iter()
-        .copied()
-        .filter(|d| was_complete.contains(d))
-        .collect();
-    let still: BTreeSet<DerivationId> = complete_among(txn, &candidates)
-        .await?
-        .into_iter()
-        .collect();
-    let lost: Vec<DerivationId> = candidates
-        .into_iter()
-        .filter(|d| !still.contains(d))
-        .collect();
-
-    let mut incomplete = lost.clone();
-    incomplete.extend(ripple_shared_builds_incomplete(txn, lost).await?);
-
-    Ok(incomplete)
+) -> Result<Seeded, DbErr> {
+    recompute_completeness_changes(txn, changed_shared_build_derivation_ids, was_complete, &[])
+        .await
 }
 
 async fn retire_shared_builds(
@@ -641,8 +737,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_fixtures::mock::{mock_db, raw_statements};
-    use sea_orm::Value;
 
     #[tokio::test]
     async fn complete_output_hashes_drop_hash_also_produced_by_incomplete_build_of_other_derivation()
@@ -698,8 +792,10 @@ mod tests {
             .evaluation(EvaluationId::now_v7())
             .derivation(&dependency)
             .inputs_recorded()
+            .output(&"7".repeat(32))
             .derivation(&parent)
             .inputs_recorded()
+            .output(&"8".repeat(32))
             .runtime_depends_on(&dependency)
             .derivation(&landed)
             .inputs_recorded()
@@ -726,7 +822,7 @@ mod tests {
             let lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &[parent_id])
                 .await
                 .unwrap();
-            seed_runtime_deps(&lock, &[]).await.unwrap();
+            seed_runtime_deps(&lock, &[], &[]).await.unwrap();
             txn.commit().await.unwrap();
             counts.push(db.shared_build(&parent).await.missing_runtime_deps);
             versions.extend(db.texts(&row_version).await);
@@ -735,155 +831,13 @@ mod tests {
         let lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &[landed_id])
             .await
             .unwrap();
-        let fresh = seed_runtime_deps(&lock, &[landed_id]).await.unwrap();
+        let fresh = seed_runtime_deps(&lock, &[landed_id], &[]).await.unwrap();
         txn.commit().await.unwrap();
         db.finish().await;
 
         assert_eq!(counts, [1, 1]);
         assert_eq!(versions[0], versions[1]);
         assert_eq!(fresh.complete, vec![landed_id]);
-    }
-
-    fn seed_row(id: DerivationId, was_complete: bool, complete: bool) -> BTreeMap<String, Value> {
-        BTreeMap::from([
-            ("derivation".to_owned(), Value::from(id.into_inner())),
-            ("was_complete".to_owned(), Value::from(was_complete)),
-            ("complete".to_owned(), Value::from(complete)),
-        ])
-    }
-
-    fn flag_row(id: DerivationId, flag: &str, value: bool) -> BTreeMap<String, Value> {
-        BTreeMap::from([
-            ("derivation".to_owned(), Value::from(id.into_inner())),
-            (flag.to_owned(), Value::from(value)),
-        ])
-    }
-
-    fn none() -> Vec<BTreeMap<String, Value>> {
-        Vec::new()
-    }
-
-    fn ripple_fn() -> &'static str {
-        gradient_migration::function_sql("ripple_missing_runtime_deps")
-    }
-
-    #[tokio::test]
-    async fn only_a_shared_build_the_seed_flipped_ripples() {
-        let settled = DerivationId::now_v7();
-        let flipped = DerivationId::now_v7();
-        let parent = DerivationId::now_v7();
-        let db = mock_db()
-            .append_exec_results([sea_orm::MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 0,
-            }])
-            .append_query_results([vec![
-                seed_row(settled, true, true),
-                seed_row(flipped, false, true),
-            ]])
-            .append_query_results([vec![flag_row(parent, "complete", true)]])
-            .into_connection();
-
-        let txn = db.begin().await.unwrap();
-        let lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &[settled, flipped])
-            .await
-            .unwrap();
-        let moved = seed_runtime_deps(&lock, &[]).await.unwrap();
-        txn.commit().await.unwrap();
-
-        assert_eq!(moved.complete, vec![flipped, parent]);
-        assert!(moved.incomplete.is_empty());
-        let log = raw_statements(db.into_transaction_log());
-        let ripples: Vec<String> = log
-            .iter()
-            .filter(|s| {
-                s.sql
-                    .contains("FROM ripple_missing_runtime_deps($1::uuid[], $2::bool)")
-            })
-            .map(|s| format!("{:?}", s.values))
-            .collect();
-        assert!(
-            ripples[0].contains(&flipped.into_inner().to_string())
-                && !ripples[0].contains(&settled.into_inner().to_string())
-                && ripples[0].contains("Bool(Some(true))"),
-            "the settled row must not ripple, and a seed ripples down: {}",
-            ripples[0]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_freshly_present_shared_build_ripples_though_the_row_reads_complete_throughout() {
-        let landed = DerivationId::now_v7();
-        let db = mock_db()
-            .append_exec_results([sea_orm::MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 0,
-            }])
-            .append_query_results([vec![seed_row(landed, false, true)]])
-            .append_query_results([none()])
-            .into_connection();
-
-        let txn = db.begin().await.unwrap();
-        let lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &[landed])
-            .await
-            .unwrap();
-        let moved = seed_runtime_deps(&lock, &[landed]).await.unwrap();
-        txn.commit().await.unwrap();
-
-        assert_eq!(moved.complete, vec![landed]);
-    }
-
-    #[test]
-    fn the_ripple_flips_on_the_module_predicates() {
-        assert!(
-            ripple_fn().contains(&format!(
-                "CASE WHEN down THEN {}",
-                shared_build_complete_predicate("db")
-            )),
-            "{}",
-            ripple_fn()
-        );
-        assert!(
-            ripple_fn().contains(&format!(
-                "ELSE (db.missing_runtime_deps = c.n AND {})",
-                crate::graph::predicates::present_value("db")
-            )),
-            "{}",
-            ripple_fn()
-        );
-        assert_eq!(
-            ripple_fn().matches("derivation_dependency").count(),
-            ripple_fn().matches("kind IN (1, 2)").count(),
-            "every edge the ripple counts is a runtime dependency: {}",
-            ripple_fn()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_retire_ripples_incompleteness_up_from_what_was_complete() {
-        let gone = DerivationId::now_v7();
-        let parent = DerivationId::now_v7();
-        let db = mock_db()
-            .append_query_results([vec![flag_row(parent, "was_complete", true)]])
-            .into_connection();
-
-        let txn = db.begin().await.unwrap();
-        let reached = ripple_shared_builds_incomplete(&txn, vec![gone])
-            .await
-            .unwrap();
-        txn.commit().await.unwrap();
-
-        assert_eq!(reached, vec![parent]);
-        let log = raw_statements(db.into_transaction_log());
-        let up = log
-            .iter()
-            .find(|s| s.sql.contains("FROM ripple_missing_runtime_deps("))
-            .expect("the retire ripples up");
-        let values = format!("{:?}", up.values);
-        assert!(
-            values.contains(&gone.into_inner().to_string()) && values.contains("Bool(Some(false))"),
-            "{values}"
-        );
     }
 
     const NOT_PRESENT: &str = "1";
@@ -1019,7 +973,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drift_check_with_consistent_counters_and_empty_recheck_queue_repairs_corrupted_counter_for_runtime_dependents_when_dependency_cached_path_deleted_then_queues_dependent_after_new_runtime_dependency_edge_and_repairs_counter_to_two()
+    async fn drift_check_with_consistent_counters_and_empty_recheck_queue_repairs_corrupted_counter_for_runtime_dependents_when_dependency_cached_path_deleted_then_queues_dependent_after_new_store_path_reference_and_recounts_the_referrer_path()
      {
         let db = runtime_chain_over_a_missing_dependency().await;
         recount_missing_runtime_deps(&db.connection())
@@ -1050,9 +1004,7 @@ mod tests {
         db.execute("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
             .await;
         db.execute(&format!(
-            "INSERT INTO derivation_dependency (derivation, dependency, kind) \
-             SELECT parent.id, dependency.id, 1 FROM derivation parent, derivation dependency \
-             WHERE parent.hash = '{}' AND dependency.hash = '{}'",
+            "INSERT INTO store_path_reference (referrer, referenced) VALUES ('{}', '{}')",
             GRANDPARENT.repeat(32),
             NOT_PRESENT.repeat(32)
         ))
@@ -1070,50 +1022,7 @@ mod tests {
                 rewritten_after_edge_insert,
                 repaired_after_edge_insert
             ),
-            (2, 1, 1, 2)
-        );
-    }
-
-    #[tokio::test]
-    async fn drift_check_counts_a_runtime_dependency_without_outputs_as_incomplete() {
-        let db = runtime_chain_over_a_missing_dependency().await;
-        recount_missing_runtime_deps(&db.connection())
-            .await
-            .unwrap();
-        let queue_waiting_parent = format!(
-            "DELETE FROM derivation_build_pending_missing_runtime_deps_recheck; \
-             INSERT INTO derivation_build_pending_missing_runtime_deps_recheck (derivation) \
-             SELECT id FROM derivation WHERE hash = '{}'",
-            WAITING_PARENT.repeat(32)
-        );
-        let drifted = async || {
-            db.connection()
-                .query_one_raw(RECHECK_MISSING_RUNTIME_DEPS_COUNTER_DRIFT.stmt())
-                .await
-                .unwrap()
-                .is_some()
-        };
-
-        db.execute(&format!(
-            "DELETE FROM derivation_output WHERE hash = '{}'",
-            NOT_PRESENT.repeat(32)
-        ))
-        .await;
-        db.execute(&queue_waiting_parent).await;
-        let drifted_with_outputless_dependency = drifted().await;
-        db.execute(&format!(
-            "UPDATE derivation_build SET missing_runtime_deps = 0 \
-             WHERE derivation = (SELECT id FROM derivation WHERE hash = '{}')",
-            WAITING_PARENT.repeat(32)
-        ))
-        .await;
-        db.execute(&queue_waiting_parent).await;
-        let drifted_after_corruption = drifted().await;
-        db.finish().await;
-
-        assert_eq!(
-            (drifted_with_outputless_dependency, drifted_after_corruption),
-            (false, true)
+            (2, 1, 1, 1)
         );
     }
 }

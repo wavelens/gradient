@@ -1058,7 +1058,7 @@ fn eval_blocked_on_unrecorded_inputs_sql() -> String {
                   ON referrer.derivation = bj.derivation
                  AND {referrer_open}
                  AND referrer.missing_runtime_deps > 0
-                JOIN derivation_dependency e ON e.derivation = referrer.derivation AND e.kind = 1
+                CROSS JOIN LATERAL ({runtime_needed}) e
                 JOIN derivation_build db ON db.derivation = e.dependency AND {stuck}
                 JOIN derivation d ON d.id = db.derivation AND NOT d.inputs_recorded
                 WHERE bj.evaluation = $1
@@ -1067,6 +1067,10 @@ fn eval_blocked_on_unrecorded_inputs_sql() -> String {
         "#,
         walk_finished = no_open_assignment_predicate(&eval_job_key_sql("$1::uuid")),
         referrer_open = open_predicate("referrer"),
+        runtime_needed =
+            gradient_db::graph::store_path_references::select_runtime_needed_derivations(
+                "referrer.derivation"
+            ),
         stuck = format!(
             "db.status = {created} AND db.wanted AND {db_open} AND NOT {gates}",
             created = BuildStatus::Created as i32,

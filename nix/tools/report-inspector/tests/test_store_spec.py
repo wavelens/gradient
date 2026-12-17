@@ -40,7 +40,7 @@ def graph_db(
         CREATE TABLE evaluation (id TEXT, status INTEGER);
         CREATE TABLE derivation (id TEXT, architecture TEXT, hash TEXT, name TEXT,
             prefer_local_build INTEGER, allow_substitutes INTEGER, is_fixed_output INTEGER);
-        CREATE TABLE derivation_dependency (id TEXT, derivation TEXT, dependency TEXT, kind INTEGER);
+        CREATE TABLE derivation_dependency (id TEXT, derivation TEXT, dependency TEXT);
         CREATE TABLE derivation_output (id TEXT, derivation TEXT, name TEXT, hash TEXT,
             nar_size INTEGER, references_list TEXT);
         CREATE TABLE derivation_build (id TEXT, derivation TEXT, status INTEGER);
@@ -69,9 +69,9 @@ def graph_db(
             (f"a{node}", f"b{node}"),
         )
 
-    conn.execute("INSERT INTO derivation_dependency VALUES ('e1', 'db', 'da', 0)")
-    conn.execute("INSERT INTO derivation_dependency VALUES ('e2', 'dc', 'db', 0)")
-    conn.execute("INSERT INTO derivation_dependency VALUES ('e3', 'dc', 'dx', 0)")
+    conn.execute("INSERT INTO derivation_dependency VALUES ('e1', 'db', 'da')")
+    conn.execute("INSERT INTO derivation_dependency VALUES ('e2', 'dc', 'db')")
+    conn.execute("INSERT INTO derivation_dependency VALUES ('e3', 'dc', 'dx')")
     references = {"a": path("c") if cyclic else "", "b": path("a"), "c": f"{path('x')} {path('c')}"}
     for node in "abc":
         conn.execute(

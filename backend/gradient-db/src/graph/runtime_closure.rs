@@ -76,12 +76,10 @@ pub async fn runtime_references_by_store_path_hash_for_trusted_content_variant<
 fn runtime_closure_reachable_sql() -> String {
     format!(
         "{cte} \
-         SELECT o.hash FROM derivation_output o JOIN runtime t ON t.derivation = o.derivation \
-         WHERE o.hash IS NOT NULL \
-         UNION SELECT u.h FROM unnest($1::text[]) AS u(h)",
+         SELECT t.hash FROM runtime t",
         cte = crate::graph::walks::runtime_closure_cte(
             "runtime",
-            "SELECT o.derivation FROM derivation_output o WHERE o.hash = ANY($1::text[])",
+            "SELECT u.hash FROM unnest($1::text[]) AS u(hash)",
         ),
     )
 }
@@ -267,7 +265,7 @@ mod tests {
             log[0].contains(crate::graph::walks::WALK_WORK_MEM),
             "{log:?}"
         );
-        assert!(log[1].contains("derivation_dependency"), "{log:?}");
+        assert!(log[1].contains("store_path_reference"), "{log:?}");
     }
 
     fn path(hash: &str, references: &str) -> gradient_entity::cached_path::Model {
@@ -316,10 +314,7 @@ mod tests {
     #[test]
     fn closure_expansion_walks_fenced_and_dedupes_on_the_node_alone() {
         let cte = crate::graph::walks::runtime_closure_cte("refs", "SELECT $1::uuid");
-        assert!(
-            cte.contains("refs(derivation)"),
-            "dedup key is the node: {cte}"
-        );
+        assert!(cte.contains("refs(hash)"), "dedup key is the node: {cte}");
         assert!(
             cte.contains("OFFSET 0) s"),
             "recursive term stays fenced: {cte}"

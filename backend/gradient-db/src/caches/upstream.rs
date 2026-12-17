@@ -448,10 +448,7 @@ pub async fn write_never_copy_outputs(
     producers.sort_unstable();
     producers.dedup();
 
-    let locked_output_producers =
-        crate::graph::runtime_dependencies::derivations_for_output_hashes(&txn, hashes.clone())
-            .await?;
-    let references_by_referrer: Vec<(DerivationId, Vec<String>)> = hits
+    let references_by_referrer: Vec<(String, Vec<String>)> = hits
         .iter()
         .filter_map(|hit| {
             let tokens: Vec<String> = hit
@@ -460,35 +457,25 @@ pub async fn write_never_copy_outputs(
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect();
-            Some((locked_output_producers.get(&hit.hash)?, tokens))
-        })
-        .flat_map(|(referrers, tokens)| {
-            referrers
-                .iter()
-                .filter(|referrer| producers.binary_search(referrer).is_ok())
-                .map(move |referrer| (*referrer, tokens.clone()))
+            Some((hit.hash.clone(), tokens))
         })
         .collect();
+    let seed_lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &producers).await?;
+    let mut touched =
+        crate::graph::store_path_references::insert_path_references(&txn, &references_by_referrer)
+            .await?;
     let mut changes = Vec::new();
-    if crate::graph::runtime_dependencies::insert_runtime_dependencies_from_references(
-        &txn,
-        &references_by_referrer,
-    )
-    .await?
-        > 0
+    if references_by_referrer
+        .iter()
+        .any(|(_, tokens)| !tokens.is_empty())
     {
-        let mut referrers: Vec<DerivationId> =
-            references_by_referrer.iter().map(|(d, _)| *d).collect();
-        referrers.sort_unstable();
-        referrers.dedup();
         changes.extend(
-            crate::graph::can_start::update_and_settle_need(&txn, &referrers)
+            crate::graph::can_start::update_and_settle_need(&txn, &producers)
                 .await?
                 .changes,
         );
     }
 
-    let seed_lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &producers).await?;
     let complete_before: std::collections::HashSet<DerivationId> =
         crate::graph::runtime_can_start::complete_locked_builds(&seed_lock)
             .await?
@@ -513,9 +500,15 @@ pub async fn write_never_copy_outputs(
     held.sort_unstable();
     held.dedup();
 
-    let seeded =
-        crate::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &incomplete_build_ids)
-            .await?;
+    touched.extend(held.iter().cloned());
+    touched.sort_unstable();
+    touched.dedup();
+    let seeded = crate::graph::runtime_can_start::seed_runtime_deps(
+        &seed_lock,
+        &incomplete_build_ids,
+        &touched,
+    )
+    .await?;
     let (mut marked, mut parents_still_blocked) = (Vec::new(), false);
     if !seeded.complete.is_empty() {
         let lock = crate::graph::can_start::lock_shared_builds(&txn, &seeded.complete).await?;
@@ -528,6 +521,7 @@ pub async fn write_never_copy_outputs(
         let lock = crate::graph::can_start::lock_shared_builds(&txn, &seeded.incomplete).await?;
         changes.extend(crate::graph::can_start::lost_fetchability(&lock).await?);
     }
+    changes.extend(seeded.build_status_transitions);
     txn.commit().await?;
 
     ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(

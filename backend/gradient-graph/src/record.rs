@@ -75,8 +75,7 @@ ON CONFLICT (hash, name) DO NOTHING
 INSERT INTO derivation_dependency (derivation, dependency, dependency_outputs)
 SELECT e.derivation, e.dependency, string_to_array(NULLIF(e.outputs, ''), ' ')
 FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS e(derivation, dependency, outputs)
-ON CONFLICT (derivation, dependency) DO UPDATE
-SET kind = 2, dependency_outputs = EXCLUDED.dependency_outputs WHERE derivation_dependency.kind = 1
+ON CONFLICT (derivation, dependency) DO NOTHING
 RETURNING derivation
 "#,
         params = [DerivationIds(64), DerivationIds(64), Texts("out", 64)];
@@ -266,7 +265,7 @@ fn waiting_inputs_sql() -> String {
     format!(
         "WITH batch_dependency AS MATERIALIZED ( \
            SELECT DISTINCT e.dependency FROM derivation_dependency e \
-           WHERE e.derivation = ANY($1::uuid[]) AND e.kind IN (0, 2)) \
+           WHERE e.derivation = ANY($1::uuid[])) \
          SELECT bd.dependency AS derivation FROM batch_dependency bd \
          JOIN derivation_build db ON db.derivation = bd.dependency \
          WHERE {predicate} \
@@ -967,25 +966,31 @@ impl BatchWriter<'_> {
         }
 
         let txn = self.txn()?;
+        let produced =
+            gradient_db::graph::store_path_references::fetch_derivation_output_hashes(txn, &walked)
+                .await?;
         let wanted_by =
-            gradient_db::graph::runtime_dependencies::adopt_referenced_outputs(txn, &walked)
-                .await
-                .context("adopt the runtime references recorded before either end was walked")?;
-        if wanted_by.is_empty() {
-            return Ok(wanted_by);
+            gradient_db::graph::store_path_references::select_derivations_referencing_hashes(
+                txn, &produced,
+            )
+            .await
+            .context("find the derivations that reference outputs of newly recorded derivations")?;
+        let mut changes = Vec::new();
+        if !wanted_by.is_empty() {
+            debug!(
+                wanted_by = wanted_by.len(),
+                "newly recorded derivations produce paths that other derivations reference"
+            );
+            changes = gradient_db::graph::can_start::update_and_settle_need(txn, &wanted_by)
+                .await?
+                .changes;
         }
-
-        debug!(
-            wanted_by = wanted_by.len(),
-            "adopted runtime dependencies recorded before either end was walked"
-        );
-        let mut changes = gradient_db::graph::can_start::update_and_settle_need(txn, &wanted_by)
-            .await?
-            .changes;
         let seed_lock =
             gradient_db::graph::can_start::lock_seed_shared_builds(txn, &wanted_by).await?;
         let seeded =
-            gradient_db::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &[]).await?;
+            gradient_db::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &[], &produced)
+                .await?;
+        changes.extend(seeded.build_status_transitions);
         if !seeded.incomplete.is_empty() {
             let lock =
                 gradient_db::graph::can_start::lock_shared_builds(txn, &seeded.incomplete).await?;
@@ -1548,6 +1553,7 @@ enum Found<'a> {
     UpstreamHits {
         hits: &'a HashMap<String, UpstreamHit>,
         incomplete_build_ids: &'a [DerivationId],
+        touched_store_path_hashes: &'a [String],
     },
     HeldBeforeTheProbe,
 }
@@ -1677,7 +1683,7 @@ pub(crate) async fn apply_upstream_hits(
         .copied()
         .filter(|d| !complete_before.contains(d))
         .collect();
-    persist_narinfo(db, &hit_rows, hits).await?;
+    let touched_store_path_hashes = persist_narinfo(db, &hit_rows, hits).await?;
 
     let newly_cache_available = substitute_with_inputs(
         ctx,
@@ -1685,6 +1691,7 @@ pub(crate) async fn apply_upstream_hits(
         Found::UpstreamHits {
             hits,
             incomplete_build_ids: &incomplete_build_ids,
+            touched_store_path_hashes: &touched_store_path_hashes,
         },
     )
     .await?;
@@ -1793,11 +1800,14 @@ async fn substitute_available(
         gradient_db::graph::can_start::lock_seed_shared_builds(txn, shared_builds).await?;
     let flipped = flip_cache_available(db, substitutable(&outputs, available, &needed)).await?;
     let mut freshly_present = flipped.freshly_present;
+    let mut touched: &[String] = &[];
     let mut changes = match found {
         Found::UpstreamHits {
             incomplete_build_ids,
+            touched_store_path_hashes,
             ..
         } => {
+            touched = touched_store_path_hashes;
             freshly_present.extend_from_slice(incomplete_build_ids);
             let trusted_cached_outputs: Vec<(DerivationId, String)> = outputs
                 .iter()
@@ -1815,9 +1825,13 @@ async fn substitute_available(
         Found::HeldBeforeTheProbe => Vec::new(),
     };
 
-    let seeded =
-        gradient_db::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &freshly_present)
-            .await?;
+    let seeded = gradient_db::graph::runtime_can_start::seed_runtime_deps(
+        &seed_lock,
+        &freshly_present,
+        touched,
+    )
+    .await?;
+    changes.extend(seeded.build_status_transitions);
     let mut newly_fetchable_build_ids = seeded.complete;
     newly_fetchable_build_ids.extend(changes.iter().map(|change| change.derivation));
     newly_fetchable_build_ids.sort_unstable();
@@ -1917,7 +1931,7 @@ async fn persist_narinfo(
     db: &WorkerDb,
     rows: &[MDerivationOutput],
     hits: &HashMap<String, UpstreamHit>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let hit_rows: Vec<(&MDerivationOutput, &UpstreamHit)> = rows
         .iter()
         .filter_map(|o| Some((o, hits.get(o.hash.as_ref()?)?)))
@@ -1948,7 +1962,7 @@ async fn persist_narinfo(
         .context("persist the narinfo of the outputs an upstream cache holds")?;
     }
 
-    let references_by_referrer: Vec<(DerivationId, Vec<String>)> = hit_rows
+    let mut references_by_referrer: Vec<(String, Vec<String>)> = hit_rows
         .iter()
         .filter_map(|(o, hit)| {
             let tokens: Vec<String> = hit
@@ -1957,16 +1971,19 @@ async fn persist_narinfo(
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect();
-            (!tokens.is_empty()).then_some((o.derivation, tokens))
+            Some((o.hash.clone()?, tokens))
         })
         .collect();
-    gradient_db::graph::runtime_dependencies::insert_runtime_dependencies_from_references(
-        db,
-        &references_by_referrer,
-    )
-    .await?;
+    references_by_referrer.sort_unstable();
+    references_by_referrer.dedup();
 
-    Ok(())
+    Ok(
+        gradient_db::graph::store_path_references::insert_path_references(
+            db,
+            &references_by_referrer,
+        )
+        .await?,
+    )
 }
 
 #[tracing::instrument(level = "debug", skip_all)]

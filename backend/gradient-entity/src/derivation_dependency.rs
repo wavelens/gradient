@@ -9,30 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::DerivationId;
 
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, EnumIter, DeriveActiveEnum, Deserialize, Serialize,
-)]
-#[sea_orm(rs_type = "i16", db_type = "SmallInteger")]
-pub enum EdgeKind {
-    #[default]
-    #[sea_orm(num_value = 0)]
-    Buildtime = 0,
-    #[sea_orm(num_value = 1)]
-    Runtime = 1,
-    #[sea_orm(num_value = 2)]
-    Both = 2,
-}
-
-impl EdgeKind {
-    pub const fn is_buildtime(self) -> bool {
-        matches!(self, Self::Buildtime | Self::Both)
-    }
-
-    pub const fn is_runtime(self) -> bool {
-        matches!(self, Self::Runtime | Self::Both)
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "derivation_dependency")]
 pub struct Model {
@@ -40,7 +16,6 @@ pub struct Model {
     pub derivation: DerivationId,
     #[sea_orm(primary_key, auto_increment = false)]
     pub dependency: DerivationId,
-    pub kind: EdgeKind,
     pub dependency_outputs: Option<Vec<String>>,
 }
 

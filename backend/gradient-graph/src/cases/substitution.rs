@@ -841,8 +841,7 @@ async fn s14_a_worker_claim_for_the_old_job_that_downloads_only_the_old_output_i
 }
 
 #[tokio::test]
-async fn s15_probe_answer_completes_runtime_input_makes_waiting_build_fetchable_and_parent_queued()
-{
+async fn s15_cached_reference_completes_runtime_closure() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(
         shape()
@@ -850,6 +849,7 @@ async fn s15_probe_answer_completes_runtime_input_makes_waiting_build_fetchable_
             .evaluation_status(EvaluationStatus::Building)
             .derivation(A)
             .inputs_recorded()
+            .build_status(BuildStatus::Queued)
             .entry_point("pkg.a")
             .job()
             .probed()
@@ -863,46 +863,27 @@ async fn s15_probe_answer_completes_runtime_input_makes_waiting_build_fetchable_
             .cached_output(D)
             .references(&[(B_OUT, "b")])
             .build_status(BuildStatus::Completed)
-            .runtime_depends_on(B)
             .derivation(B)
             .inputs_recorded()
             .job()
             .drv_cached()
             .output(B_OUT)
             .named_output(B_OUT2, "dev")
-            .cached_output(B),
+            .cached_output(B)
+            .build_status(BuildStatus::Skipped),
     )
     .await;
     assert_eq!(
         case.closure_state(D).await,
-        (false, 1),
+        (true, 0),
         "after the seed: sb(D) fetchable, missing_runtime_deps"
     );
     assert_eq!(
         case.queue_state(A).await,
-        (BuildStatus::Created, 1),
+        (BuildStatus::Queued, 0),
         "after the seed: sb(A) status, blocking_deps"
     );
-
-    case.upstream_probed(&[B]).await;
-
-    let b = case.sb(B).await;
-    assert_eq!(
-        (b.cache_available, b.unneeded_outputs),
-        (true, vec!["dev".to_owned()]),
-        "after 1: sb(B) cache_available, unneeded_outputs"
-    );
-    assert_eq!(
-        case.closure_state(D).await,
-        (true, 0),
-        "after 1: sb(D) fetchable, missing_runtime_deps"
-    );
-    assert_eq!(
-        case.queue_state(A).await,
-        (BuildStatus::Queued, 0),
-        "after 1: sb(A) status, blocking_deps"
-    );
-    case.zero_drift("step 1").await;
+    case.zero_drift("seed").await;
     case.finish().await;
 }
 

@@ -36,8 +36,7 @@ def build_report(path, *, schema_version: int = SUPPORTED_SCHEMA, with_instance:
         CREATE TABLE derivation_build (id TEXT, derivation TEXT, status INTEGER,
             cache_available INTEGER, probed INTEGER, fetchable INTEGER, blocking_deps INTEGER,
             wanted INTEGER, missing_runtime_deps INTEGER);
-        CREATE TABLE derivation_dependency (id TEXT, derivation TEXT, dependency TEXT,
-            kind INTEGER);
+        CREATE TABLE derivation_dependency (id TEXT, derivation TEXT, dependency TEXT);
         CREATE TABLE build_job (id TEXT, evaluation TEXT, derivation TEXT,
             derivation_build TEXT);
         CREATE TABLE build_attempt (id TEXT, outcome INTEGER, reason INTEGER,
@@ -121,16 +120,16 @@ def build_report(path, *, schema_version: int = SUPPORTED_SCHEMA, with_instance:
         conn.execute(
             "INSERT INTO build_job VALUES (?, ?, ?, ?)", (f"j-{build}", EVAL_ID, drv, build)
         )
-    conn.execute("INSERT INTO derivation_dependency VALUES ('dd1', 'd1', 'd2', 0)")
-    conn.execute("INSERT INTO derivation_dependency VALUES ('dd2', 'd3', 'd1', 0)")
-    conn.execute("INSERT INTO derivation_dependency VALUES ('dd3', 'd3', 'd2', 0)")
-    conn.execute("INSERT INTO derivation_dependency VALUES ('dd4', 'd1', 'd6', 0)")
-    conn.execute("INSERT INTO derivation_dependency VALUES ('dd6', 'd1', 'd8', 0)")
-    conn.execute("INSERT INTO derivation_dependency VALUES ('dd7', 'd1', 'd9', 0)")
-    conn.execute("INSERT INTO derivation_dependency VALUES ('dd8', 'd1', 'd13', 0)")
+    conn.execute("INSERT INTO derivation_dependency VALUES ('dd1', 'd1', 'd2')")
+    conn.execute("INSERT INTO derivation_dependency VALUES ('dd2', 'd3', 'd1')")
+    conn.execute("INSERT INTO derivation_dependency VALUES ('dd3', 'd3', 'd2')")
+    conn.execute("INSERT INTO derivation_dependency VALUES ('dd4', 'd1', 'd6')")
+    conn.execute("INSERT INTO derivation_dependency VALUES ('dd6', 'd1', 'd8')")
+    conn.execute("INSERT INTO derivation_dependency VALUES ('dd7', 'd1', 'd9')")
+    conn.execute("INSERT INTO derivation_dependency VALUES ('dd8', 'd1', 'd13')")
     # An edge whose far end the file does not carry. A closed export has none;
     # an older report is full of them and must not read as a clean graph.
-    conn.execute("INSERT INTO derivation_dependency VALUES ('dd5', 'd3', 'd-elsewhere', 0)")
+    conn.execute("INSERT INTO derivation_dependency VALUES ('dd5', 'd3', 'd-elsewhere')")
     conn.execute(
         "INSERT INTO build_attempt VALUES ('a1', 3, 8, 'input prefetch failed', "
         "'2026-08-31T23:47:30', '2026-08-31T23:47:50')"

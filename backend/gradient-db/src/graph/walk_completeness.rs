@@ -7,9 +7,6 @@
 //! `fresh` is overriding both sides of the seed.
 //! A parent and its inputs can share a batch, and the upsert already wrote those inputs complete.
 //! Counting them as read would drive the parent below zero, where `= 0` is never true again.
-//!
-//! Every read is `kind IN (0, 2)`, because a runtime dependency is not a walk input.
-//! A runtime edge is landing without a seed of its own and would break the counter the same way.
 
 use std::collections::BTreeMap;
 
@@ -23,10 +20,10 @@ WITH RECURSIVE incomplete(id) AS (
     SELECT id FROM derivation WHERE NOT inputs_recorded
     UNION
     SELECT s.id FROM incomplete i, LATERAL (SELECT e.derivation AS id FROM derivation_dependency e
-     WHERE e.dependency = i.id AND e.kind IN (0, 2) OFFSET 0) s),
+     WHERE e.dependency = i.id OFFSET 0) s),
 counts AS (
     SELECT s.id, count(*)::int AS n FROM incomplete i, LATERAL (SELECT e.derivation AS id FROM derivation_dependency e
-     WHERE e.dependency = i.id AND e.kind IN (0, 2) OFFSET 0) s GROUP BY s.id)
+     WHERE e.dependency = i.id OFFSET 0) s GROUP BY s.id)
 UPDATE derivation d SET unrecorded_input_closure_count = coalesce(c.n, 0)
 FROM derivation w LEFT JOIN counts c ON c.id = w.id
 WHERE d.id = w.id AND w.inputs_recorded AND w.unrecorded_input_closure_count <> coalesce(c.n, 0)
@@ -37,7 +34,7 @@ WITH marked_incomplete AS MATERIALIZED (
     SELECT id, inputs_recorded, unrecorded_input_closure_count FROM derivation WHERE NOT inputs_recorded OR unrecorded_input_closure_count <> 0),
 counts AS (
     SELECT s.id, count(*)::int AS n FROM marked_incomplete i, LATERAL (SELECT e.derivation AS id FROM derivation_dependency e
-     WHERE e.dependency = i.id AND e.kind IN (0, 2) OFFSET 0) s GROUP BY s.id)
+     WHERE e.dependency = i.id OFFSET 0) s GROUP BY s.id)
 SELECT 1 FROM marked_incomplete i FULL JOIN counts c ON c.id = i.id
 WHERE i.id IS NULL OR (i.inputs_recorded AND i.unrecorded_input_closure_count <> coalesce(c.n, 0))
 LIMIT 1
@@ -53,7 +50,7 @@ WITH seed AS MATERIALIZED (
 incomplete_input_counts AS (
     SELECT e.derivation AS id, count(*)::int AS n
     FROM seed s
-    JOIN derivation_dependency e ON e.derivation = s.id AND e.kind IN (0, 2)
+    JOIN derivation_dependency e ON e.derivation = s.id
     JOIN derivation dep ON dep.id = e.dependency
     LEFT JOIN seed f ON f.id = e.dependency
     WHERE NOT (dep.inputs_recorded AND dep.unrecorded_input_closure_count = 0 AND NOT coalesce(f.fresh, false))
@@ -243,34 +240,6 @@ mod tests {
             assert_eq!(counted, expected, "batch freshly walked: {fresh}");
         }
         db.finish().await;
-    }
-
-    #[test]
-    fn every_edge_this_module_counts_is_a_build_edge() {
-        let statements = crate::sql::registry()
-            .filter(|q| q.file.ends_with("walk_completeness.rs"))
-            .map(|q| (q.name, q.text()))
-            .chain([(
-                "ADJUST_UNRECORDED_INPUT_COUNTS_FN",
-                adjust_unrecorded_input_counts_sql().into(),
-            )]);
-        let mut edges = 0;
-        for (name, sql) in statements {
-            assert_eq!(
-                sql.matches("derivation_dependency").count(),
-                sql.matches("kind IN (0, 2)").count(),
-                "{name} reads an edge with no build-edge filter: {sql}",
-            );
-            edges += sql.matches("derivation_dependency").count();
-        }
-        assert!(
-            edges > 1,
-            "the registry did not reach this module's statements"
-        );
-    }
-
-    fn adjust_unrecorded_input_counts_sql() -> &'static str {
-        gradient_migration::function_sql("adjust_unrecorded_input_counts")
     }
 
     fn id_row(id: DerivationId, flags: &[(&str, bool)]) -> BTreeMap<String, Value> {

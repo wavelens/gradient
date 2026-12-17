@@ -30,15 +30,26 @@ pub enum BuildRefusal {
 
 fn dependent_exists_sql() -> String {
     format!(
-        "SELECT EXISTS (SELECT 1 FROM derivation_dependency k \
+        "SELECT EXISTS (SELECT 1 FROM \
+         (SELECT e.derivation, e.dependency, true AS build_edge FROM derivation_dependency e \
+          WHERE e.dependency = $1 \
+          UNION ALL SELECT rr.derivation, $1::uuid, false FROM ({referencing}) rr) k \
          JOIN derivation_build pb ON pb.derivation = k.derivation \
          JOIN derivation pw ON pw.id = pb.derivation \
-         WHERE k.dependency = $1 AND pb.wanted AND {open} \
-           AND (({builder}) OR k.kind IN (1, 2)) AND {spreads} \
+         WHERE pb.wanted AND {open} \
+           AND ((k.build_edge AND ({builder}) AND {spreads}) \
+                OR (NOT k.build_edge AND {spreads_via_reference} \
+                    AND EXISTS (SELECT 1 FROM ({runtime_needed}) rt WHERE rt.dependency = k.dependency))) \
            AND NOT (pb.status IN ({cascade_target}) AND {not_in_flight})) AS found",
         open = crate::graph::predicates::open_predicate("pb"),
         builder = crate::graph::predicates::builds_once_wanted_predicate("pb", "pw"),
         spreads = crate::graph::predicates::failure_spreads_predicate("k"),
+        spreads_via_reference =
+            crate::graph::predicates::failure_spreads_via_reference_predicate("k"),
+        referencing =
+            crate::graph::store_path_references::select_referencing_derivations("$1::uuid"),
+        runtime_needed =
+            crate::graph::store_path_references::select_runtime_needed_derivations("k.derivation"),
         cascade_target = crate::sql::status::from(BuildStatus::CASCADE_DEPENDENCY_FAILED),
         not_in_flight = crate::scheduling::assignment_record::no_open_assignment_predicate(
             &crate::scheduling::assignment_record::build_job_key_sql("pb.id"),

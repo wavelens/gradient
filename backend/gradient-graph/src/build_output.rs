@@ -36,7 +36,8 @@ SET hash     = coalesce(o.hash, NULLIF(v.hash, '')),
     nar_size = coalesce(NULLIF(v.nar_size, -1), o.nar_size)
 FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::bigint[]) AS v(derivation, name, hash, package, nar_size)
 WHERE o.derivation = v.derivation AND o.name = v.name
-RETURNING o.id, o.derivation, o.name
+RETURNING o.id, o.derivation, o.name,
+          CASE WHEN old.hash IS NULL THEN o.hash END AS filled_path_hash
 "#,
         params = [DerivationIds(64), Texts("out", 64), Texts("", 64), Texts("", 64), Ints(-1, 64)];
 
@@ -79,7 +80,11 @@ pub(crate) async fn write_build_outputs(
         return Ok(Vec::new());
     }
 
-    let output_rows = write_derivation_outputs(scoped, &open).await?;
+    let (output_rows, filled_path_hashes) = write_derivation_outputs(scoped, &open).await?;
+    if !filled_path_hashes.is_empty() {
+        let producers: Vec<DerivationId> = open.iter().map(|(_, b)| b.derivation).collect();
+        recompute_runtime_closure_completeness(scoped, &producers, &filled_path_hashes).await?;
+    }
     replace_build_products_with_size(scoped, &open, &output_rows).await?;
     mark_outputs_substituted(scoped, &open).await?;
     mark_outputs_reported(scoped, &open).await?;
@@ -149,13 +154,16 @@ async fn load_open_report_builds<'a>(
 async fn write_derivation_outputs(
     scoped: &DbContext,
     open: &[(&QueuedBuildOutput, MDerivationBuild)],
-) -> Result<HashMap<(DerivationId, String), DerivationOutputId>> {
+) -> Result<(
+    HashMap<(DerivationId, String), DerivationOutputId>,
+    Vec<String>,
+)> {
     let reported: Vec<(DerivationId, &BuildOutput)> = open
         .iter()
         .flat_map(|(report, b)| report.outputs.iter().map(|o| (b.derivation, o)))
         .collect();
     if reported.is_empty() {
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), Vec::new()));
     }
 
     let (hashes, packages): (Vec<String>, Vec<String>) = reported
@@ -177,7 +185,16 @@ async fn write_derivation_outputs(
         .await
         .context("update derivation_output")?;
 
-    rows.iter()
+    let filled_path_hashes = rows
+        .iter()
+        .filter_map(|row| {
+            row.try_get::<Option<String>>("", "filled_path_hash")
+                .ok()
+                .flatten()
+        })
+        .collect();
+    let output_ids = rows
+        .iter()
         .map(|row| {
             Ok((
                 (
@@ -187,7 +204,37 @@ async fn write_derivation_outputs(
                 DerivationOutputId::new(row.try_get::<Uuid>("", "id")?),
             ))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+
+    Ok((output_ids, filled_path_hashes))
+}
+
+pub(crate) async fn recompute_runtime_closure_completeness(
+    scoped: &DbContext,
+    producers: &[DerivationId],
+    path_hashes: &[String],
+) -> Result<()> {
+    if producers.is_empty() {
+        return Ok(());
+    }
+
+    let txn = scoped
+        .worker_db
+        .as_transaction()
+        .context("a build output report must run inside the graph writer transaction")?;
+    let seed_lock = gradient_db::graph::can_start::lock_seed_shared_builds(txn, producers).await?;
+    let seeded =
+        gradient_db::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &[], path_hashes)
+            .await?;
+    let mut changes = seeded.build_status_transitions;
+    if !seeded.incomplete.is_empty() {
+        let lock =
+            gradient_db::graph::can_start::lock_shared_builds(txn, &seeded.incomplete).await?;
+        changes.extend(gradient_db::graph::can_start::lost_fetchability(&lock).await?);
+    }
+    gradient_db::status::emit_transition_effects(scoped, &changes).await?;
+
+    Ok(())
 }
 
 fn parse_store_path_hash_and_name(output: &BuildOutput) -> (String, String) {
