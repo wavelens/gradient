@@ -70,7 +70,7 @@ A miss count as final only after every upstream cache answered with `404` or wit
 `apply_upstream_hits` in `gradient-graph/src/record.rs` does the following.
 
 - **Persist:** write `external_url`, `nar_hash`, `file_hash`, `file_size`, `references_list` and `deriver` to every `derivation_output` row with the same hash and no cache entry. Also write `nar_size` and `ca` where unset. All hits of a chunk share one statement.
-- **Runtime dependencies:** record the narinfo `References:` line as runtime dependencies on the referenced producers.
+- **Runtime dependencies:** record the narinfo `References:` line as `store_path_reference` rows of the hit path.
 - **Passthrough:** set `cache_available = true` only if every output of the shared build is available upstream. A terminal-success shared build with this flag can skip its build. A failed one can become a passthrough.
 - **Needs build:** update the mark for touched shared builds and for builds newly available in a cache. Send the newly needed set back to the probe.
 
@@ -106,7 +106,7 @@ Misses follow the gain walk (`gain_need`). Builds that are newly available in th
 HTTP upstream caches with `cache_upstream.never_copy_to_cache` keep their paths outside the Gradient cache. Database checks allow the flag only when `kind = Http` is present and `encrypted_credential` is absent. Workers never receive upstream cache credentials.
 
 - **Hold:** Treat an output with `external_url` and an active never-copy upstream cache in `verified_by_upstream` as held. A probe hit in `apply_upstream_hits` and `write_never_copy_outputs` are the two writers that create that record. `invalidate_upstream_narinfo` can delete old records for an upstream cache after admins turn on its flag. Never respond with `cached = true` for such a path before that write.
-- **Presence:** Held outputs act as `cached_path` rows (`sql_condition_for_output_without_cache_or_upstream_hold`) in the graph. Database functions for missing runtime dependencies use the same condition.
+- **Presence:** Held outputs act as `cached_path` rows (`sql_condition_for_output_without_cache_or_upstream_hold`) in the graph. `recompute_missing_runtime_deps` can treat held outputs as stored paths too.
 - **No Job:** Passthroughs that have all required outputs go from `Created` or `Skipped` to `Substituted` without a job (`substitute_cache_available_shared_builds`). Queued and running builds keep the job. Workers on those jobs receive the answer `cached = true` and upload nothing.
 - **Pull:** Pull `CacheQuery` can provide NAR URLs of upstream caches in `verified_by_upstream` for held inputs. Any project can use holds. The job policy for workers (`AllowedUpstreams`) can still filter. Rejected workers receive `MissingInputs`.
 - **Push:** Push `CacheQuery` requests query the never-copy upstream cache of the producer project. Hits first take the hold. Those hits then get the answer `cached = true`. Workers then upload none of those paths and follow none of their references.

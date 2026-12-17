@@ -61,9 +61,8 @@ A `workers` verdict with an empty `unmet` set triggers the heal. `attempt_graph_
 1. `requeue_failed_closure`: thaw failed shared builds in the closure back to `Created`. Under `Unstick`, a deterministic build failure and its subtree stay untouched.
 2. `repair_cached_shared_builds_for_eval`: complete shared builds whose outputs all sit in the cache, then run `advance_fetchable` for the builds that need it.
 3. `repair_dependency_failed`: mark builds as failed when they depend on a build with a lasting failure.
-4. `move_runtime_deps_to_recorded_twin`: move runtime dependencies from a twin without recorded inputs to its twin with recorded inputs.
-5. `adopt_pending_closure`: name orphaned pending shared builds for the evaluation, then update their needs-build marks.
-6. `promote_closure`: queue every build that now meets the queue conditions.
+4. `adopt_pending_closure`: name orphaned pending shared builds for the evaluation, then update their needs-build marks.
+5. `promote_closure`: queue every build that now meets the queue conditions.
 
 | Driver | When |
 |---|---|

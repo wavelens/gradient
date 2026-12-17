@@ -23,9 +23,9 @@ All on `derivation_build`, moved by transitions and never derived by a per-row w
 
 | Column | Meaning | Moved by |
 |---|---|---|
-| `missing_runtime_deps` | Runtime dependencies (`kind IN (1, 2)`) leading to a shared build without a complete closure | `runtime_can_start`: seeded on a NAR landing, spread up and down through the SQL function `ripple_missing_runtime_deps` |
+| `missing_runtime_deps` | Outputs outside `unneeded_outputs` with a store path referencing a missing path ([Complete Closure](cache-closure.md#complete-closure)) | `runtime_can_start`: seeded on a NAR commit, then updated through the SQL function `recompute_missing_runtime_deps` |
 | `fetchable` | Terminal success (`Completed`, `Substituted`) with a complete closure | `can_start::became_fetchable`, `can_start::lost_fetchability` |
-| `blocking_deps` | Direct build dependencies (edges of kind `Buildtime` or `Both` in `derivation_dependency`) that are not `fetchable` or whose `unneeded_outputs` include an output the edge names. A stored copy in any cache counts, with no trust or subscription term ([Trusted Build Outputs](../../reference/upgrade-notes.md#trusted-build-outputs)). Later steps still count the `fetchable` dependency for parents with an ID above its `last_unblocked_parent_id` until those later steps reach them. | One-hop spread from the shared builds a `fetchable` change returned |
+| `blocking_deps` | Direct build dependencies (rows of `derivation_dependency`) that are not `fetchable` or whose `unneeded_outputs` include an output the edge names. A stored copy in any cache counts, with no trust or subscription term ([Trusted Build Outputs](../../reference/upgrade-notes.md#trusted-build-outputs)). Later steps still count the `fetchable` dependency for parents with an ID above its `last_unblocked_parent_id` until those later steps reach them. | One-hop spread from the shared builds a `fetchable` change returned |
 | `wanted` | Shared build still wanted by some open entry point, unless its evaluation or the build was aborted there. An aborted build on an edge where failure doesn't spread can stay unwanted until an admin starts a retry | `can_start::update_need` |
 
 - **Complete closure** (`graph_sql::shared_build_complete_predicate`): a shared build counts as complete when every output outside `unneeded_outputs` is present in the cache and `missing_runtime_deps = 0`. The `EXISTS` over `derivation_output` must stay readable for shared builds without output rows.
@@ -74,7 +74,7 @@ Queue every touched shared build through `can_start::promote`. The call embeds t
 
 A shared build is **open** (`graph_sql::open_predicate`) when `fetchable` is false and its status is not `BuildStatus::TERMINAL_FAILURE`. Builders, `Skipped`, `Aborted`, and `Completed` shared builds with a missing dependency in the closure all qualify as open.
 
-- `graph_sql::open_closure_cte_body` defines one walk behind both the needs-build mark and its naming. Seeds step over runtime dependencies. A **builder** (`builder_predicate`: inputs recorded, probed, absent from a cache, in `BUILDER_STATUSES`) can step over build dependencies too. The need walk alone (`need_closure_cte_body_until`) can also step through `Skipped` and `Aborted` builds (`BUILDS_ONCE_WANTED`). One walk can reach everything a thaw would build. Naming walks stop at them until the thaw. The need walk can enter an `Aborted` build only over an edge where a failure can spread (``failure_spreads_predicate``). The build can stay aborted on other edges. Only an admin retry can start it again.
+- `graph_sql::open_closure_cte_body` defines one walk behind both the needs-build mark and its naming. Seeds step over references to missing paths, to the chosen producer of each path. A **builder** (`builder_predicate`: inputs recorded, probed, absent from a cache, in `BUILDER_STATUSES`) can step over build dependencies too. The need walk alone (`need_closure_cte_body_until`) can also step through `Skipped` and `Aborted` builds (`BUILDS_ONCE_WANTED`). One walk can reach everything a thaw would build. Naming walks stop at them until the thaw. The need walk can enter an `Aborted` build only over an edge where a failure can spread (``failure_spreads_predicate``). The build can stay aborted on other edges. Only an admin retry can start it again.
 - Only open shared builds are reachable. A `fetchable` or failed shared build ends the walk.
 - The walk can reach a passthrough but cannot step through it on a build dependency. No job ever builds the input closure of a passthrough output.
 - The needs-build mark lives in a column. The mark flows down from the entry points, while the can-start counters flow up from the leaves. A one-hop predicate cannot carry the downward direction.
@@ -88,7 +88,7 @@ An upstream cache filled with `nix copy` can hold just the outputs referenced by
 | Parent | Needed outputs of the dependency |
 |---|---|
 | Builder | The names in `derivation_dependency.dependency_outputs` (the `inputDrvs` outputs), every output when unknown |
-| Passthrough | The outputs referenced by its own outputs over a runtime dependency |
+| Passthrough | The outputs that its own outputs reference in `store_path_reference` |
 | Entry point of a live evaluation | Every output |
 
 - `apply_upstream_hits` can set `cache_available` when caches contain every needed output. Outputs absent from every cache land in `derivation_build.unneeded_outputs`.
@@ -103,10 +103,10 @@ Follow each call with a `settle_need` call.
 
 - **Status transitions:** each entry into and exit from `BUILDS_ONCE_WANTED`, plus every move into `Aborted`, trigger the transition-effects emitter (`status/effects.rs`). An aborted job mark can change what an entry point wants. Retries leave `Aborted` inside `BUILDS_ONCE_WANTED` and call `update_and_settle_need` directly.
 - **Unchanged status:** `update_and_settle_need`, for events that move the needs-build mark without a status change.
-    - Batch import (new builder, new entry point, adopted runtime dependencies, upstream hit)
+    - Batch import (new builder, new entry point, adopted references, upstream hit)
     - `demote_cached_output` and `lost_fetchability`
     - An exhausted substitution
-    - New runtime dependencies from a NAR
+    - Store paths with a changed missing state (`settle_store_paths`)
     - The per-task evaluation GC and every adoption
 
 ## Skipped and Thaw
@@ -168,7 +168,7 @@ The `evaluation` table holds five counter columns. They cover the shared builds 
 ## Walk Completeness
 
 - `derivation.inputs_recorded`: the derivation carries its own walk record, covering outputs, all edges and the sources of every input. The inserting transaction must add unknown inputs as stubs in the same transaction. The queue never picks up a stub and workers never receive one.
-- `derivation.unrecorded_input_closure_count`: direct build inputs, matched by `kind IN (0, 2)`, with no recorded subtree. The import step seeds these rows. As inputs finish, the SQL function `adjust_unrecorded_input_counts` spreads updates. The consistency check (`walk_drift`) recounts the set.
+- `derivation.unrecorded_input_closure_count`: direct build inputs in `derivation_dependency` with no recorded subtree. The import step seeds these rows. As inputs finish, the SQL function `adjust_unrecorded_input_counts` spreads updates. The consistency check (`walk_drift`) recounts the set.
 - Two events can clear `inputs_recorded`: the missing-input self-heal and the demote path (`can_start::clear_inputs_recorded_of_derivations`). The orphan derivation GC also clears `inputs_recorded` for derivations that survive a deleted dependency they require. `unpromote_ungated` runs afterwards.
 
 ## Dependency Failure
@@ -177,8 +177,9 @@ The `evaluation` table holds five counter columns. They cover the shared builds 
 - `repair_dependency_failed` can repeat that walk inside the closure of an evaluation, at stream completion and during the graph-stuck heal. A shared build thawed after its dependency failed gets caught by this repeat.
 - The repeat can also take each shared build the evaluation aborted (`build_job.aborted`) as a starting point. Derivations wanting such a build end as `DependencyFailed`.
 - Both walks share one edge rule (`failure_spreads_predicate`). A shared build built here can fail with any dependency.
-- A passthrough can fail only on a dependency output its own outputs reference. That output must also be missing from our cache and from every upstream cache.
-- Unknown references of a passthrough output fall back to the edge kind. Runtime dependencies then fail the passthrough.
+- A passthrough can fail only on a dependency output its own outputs reference. That output must also be missing from our cache and from every upstream cache. Every other producer of the same hash must have a terminal failure.
+- A passthrough without known references can't fail through a dependency.
+- Failure can also spread over a reference outside the build dependencies (`failure_spreads_via_reference_predicate`). The same rule for the referenced output must hold. The dependency must not be `fetchable`.
 - Both walks skip a shared build with an open dispatch. The worker report of that dispatch must settle the status, as with an unqueue.
 
 ## Build Abort and Retry

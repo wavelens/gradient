@@ -76,14 +76,16 @@ The start counters count edges. The far end of every edge is in the file. An abs
 | Table | Contents |
 |---|---|
 | `derivation`, `derivation_build`, `derivation_output` | The evaluation's derivations **and their direct dependencies** |
-| `derivation_dependency` | The evaluation's own edges with `kind`, both ends exported. Direct dependencies without a shared build add their own edges |
+| `derivation_dependency` | The evaluation's own build edges, both ends exported. Direct dependencies without a shared build add their own edges |
+| `store_path_reference` | The references of every exported store path |
+| `path_closure_completeness` | Every exported store path and every path such a store path references. `is_missing` is an integer |
 | `derivation_input_source` | Input sources of the exported derivations |
 | `cached_path` | Those derivations' outputs, `.drv` files and input sources **and every path they reference** |
 | `build_job` | The evaluation's jobs **and every job an exported attempt was running under** |
 
 - One hop is enough. The `blocking_deps` counter will count one per build edge and read the dependency's own shared build, outputs and cached paths.
 - Deeper levels are summarised in the dependency's stored `blocking_deps`.
-- `missing_runtime_deps` is the same count over the runtime dependencies (`derivation_dependency.kind IN (1, 2)`).
+- `missing_runtime_deps` is the count of outputs with a path referencing a missing path. `store_path_reference` and `path_closure_completeness` hold the inputs of that count ([Complete Closure](scheduler/cache-closure.md#complete-closure)).
 - `last_unblocked_parent_id` marks the last parent whose counter a `fetchable` dependency already lowered. A value other than NULL means parents above that id still wait for the next unblock step.
 - A dependency row without a `build_job` row is evidence, not work of its own. The `why-stuck` command can tell the two apart this way.
 - The `build_job` table can reach past the evaluation. The substitute-miss budget is scoped per `(shared build, evaluation)` through `build_attempt.build_job`.
@@ -186,7 +188,7 @@ vendor-registry: Queued, waiting on inputs_recorded, blocking_deps = 1
 - The `wanted` marking stops at passthroughs and finished builds.
 - The line `ed-1.22.5: Created, waiting on wanted` describes a shared build nothing will ever fetch.
 - A dependency line about a missing recorded input can point to a walk, not a build.
-- The twin hint can name another derivation with the same output hash and recorded inputs. The graph-stuck heal can move a runtime dependency to that twin.
+- The twin hint can name another derivation with the same output hash and recorded inputs. The need walk can pick such a twin as the producer of a missing path ([Shared Output Paths](scheduler/cache-closure.md#shared-output-paths)).
 
 **`estimate-accuracy`** compares the time estimate of each finished job with the phases the worker recorded.
 
