@@ -136,7 +136,7 @@ async fn create_key_returns_the_token_string() {
     Mock::given(method("POST"))
         .and(path("/api/v1/user/keys"))
         .and(body_json(
-            json!({"name": "ci", "permissions": ["viewProject"]}),
+            json!({"name": "ci", "permissions": ["viewProject"], "cache_permissions": []}),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(ok("GRADabc")))
         .mount(&server)

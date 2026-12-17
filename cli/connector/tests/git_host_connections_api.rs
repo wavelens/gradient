@@ -105,7 +105,8 @@ async fn test_create_puts_body_and_returns_generated_secret() {
         .and(path("/api/v1/projects/web/git-host-connections"))
         .and(body_json(serde_json::json!({
             "name": "forgejo", "git_host_type": "forgejo",
-            "base_url": "https://git.example.com", "receives_events": true
+            "base_url": "https://git.example.com", "receives_events": true,
+            "reports_status": false
         })))
         .respond_with(ok(connection_response(Some("generated"))))
         .expect(1)
