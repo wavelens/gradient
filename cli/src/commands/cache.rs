@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::commands::api_key_commands::{ApiKeySubcommands, run_api_key_subcommand};
 use crate::commands::cache_nar;
 use crate::commands::cache_sharing;
 use crate::commands::cache_upload;
@@ -21,6 +22,7 @@ use crate::output::{ExitKind, Output};
 use clap::{Args, Subcommand};
 use clap_complete::engine::ArgValueCompleter;
 use connector::api::{CacheDisplayName, CacheName, MakeCacheRequest, PatchCacheRequest};
+use connector::api_keys::ProjectOrCacheOwner;
 use connector::webhooks::WebhookResource;
 
 #[derive(Subcommand, Debug)]
@@ -185,6 +187,11 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: cache_upstream::CacheUpstreamCommands,
     },
+    /// Manage the API keys of a cache. These keys belong to the cache, not to a user.
+    ApiKeys {
+        #[command(subcommand)]
+        cmd: ApiKeySubcommands<CacheApiKeyArguments>,
+    },
     /// Manage cache webhooks
     Webhook {
         #[command(subcommand)]
@@ -194,6 +201,13 @@ pub enum Commands {
 
 #[derive(Args, Debug)]
 pub struct CacheWebhookListArguments {
+    /// Cache Name
+    #[arg(add = ArgValueCompleter::new(completion::complete_caches))]
+    cache: String,
+}
+
+#[derive(Args, Debug)]
+pub struct CacheApiKeyArguments {
     /// Cache Name
     #[arg(add = ArgValueCompleter::new(completion::complete_caches))]
     cache: String,
@@ -487,6 +501,14 @@ pub async fn handle(cmd: Commands, out: Output) {
             cache_sharing::respond_to_subscription_cache_requests(cmd, out).await
         }
         Commands::Upstream { cmd } => cache_upstream::handle(cmd, out).await,
+        Commands::ApiKeys { cmd } => {
+            run_api_key_subcommand(
+                cmd,
+                |owner| ProjectOrCacheOwner::Cache(owner.cache.clone()),
+                out,
+            )
+            .await
+        }
         Commands::Webhook { cmd } => {
             run_webhook_subcommand(
                 cmd,

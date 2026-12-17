@@ -3,13 +3,13 @@
 
 use crate::api::{
     AddMemberRequest, AddNixChannelRequest, CacheSubscriptionItem, ChangeMemberRoleRequest,
-    CreateProjectResponse, CreateRoleRequest, GrantProjectRequest, MakeProjectRequest, MemberItem,
-    Paginated, PatchProjectGrantRequest, PatchProjectNixChannelRequest, PatchProjectRequest,
-    PatchRoleRequest, PendingInvitationItem, PersonWithAccessToProjectOrCache,
-    ProjectNixChannelSummary, ProjectReadinessResponse, ProjectResponse, ProjectRoleOwner,
-    ProjectSecretSummary, ProjectSummary, PutProjectSecretRequest, RemoveMemberRequest,
-    RevokeInvitationRequest, RoleResponse, SopsRecipientResponse, SubscribeCacheRequest,
-    TeamGrantEntry,
+    CreateProjectResponse, CreateProjectSshKeyRequest, CreateRoleRequest, GrantProjectRequest,
+    MakeProjectRequest, MemberItem, Paginated, PatchProjectGrantRequest,
+    PatchProjectNixChannelRequest, PatchProjectRequest, PatchRoleRequest, PendingInvitationItem,
+    PersonWithAccessToProjectOrCache, ProjectNixChannelSummary, ProjectReadinessResponse,
+    ProjectResponse, ProjectRoleOwner, ProjectSecretSummary, ProjectSshKey, ProjectSummary,
+    PutProjectSecretRequest, RemoveMemberRequest, RevokeInvitationRequest, RoleResponse,
+    SopsRecipientResponse, SubscribeCacheRequest, TeamGrantEntry,
 };
 use crate::http::encode_url_component;
 use crate::{Client, ConnectorError, http};
@@ -289,6 +289,58 @@ impl ProjectsApi<'_> {
             self.0.token(),
             Method::POST,
             &format!("projects/{}/ssh", encode_url_component(project)),
+            true,
+        )?;
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn login_ssh_keys(
+        &self,
+        project: &str,
+    ) -> Result<Vec<ProjectSshKey>, ConnectorError> {
+        let req = http::request(
+            self.0.http(),
+            self.0.base_url(),
+            self.0.token(),
+            Method::GET,
+            &format!("projects/{}/ssh-keys", encode_url_component(project)),
+            true,
+        )?;
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn add_login_ssh_key(
+        &self,
+        project: &str,
+        body: CreateProjectSshKeyRequest,
+    ) -> Result<ProjectSshKey, ConnectorError> {
+        let req = http::request(
+            self.0.http(),
+            self.0.base_url(),
+            self.0.token(),
+            Method::POST,
+            &format!("projects/{}/ssh-keys", encode_url_component(project)),
+            true,
+        )?
+        .json(&body);
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn delete_login_ssh_key(
+        &self,
+        project: &str,
+        ssh_key_id: &str,
+    ) -> Result<String, ConnectorError> {
+        let req = http::request(
+            self.0.http(),
+            self.0.base_url(),
+            self.0.token(),
+            Method::DELETE,
+            &format!(
+                "projects/{}/ssh-keys/{}",
+                encode_url_component(project),
+                encode_url_component(ssh_key_id)
+            ),
             true,
         )?;
         http::decode(req.send().await?).await

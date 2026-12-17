@@ -5,6 +5,7 @@ pub mod error;
 pub use error::ConnectorError;
 
 pub mod admin;
+pub mod api_keys;
 pub mod auth;
 pub mod build_requests;
 pub mod builds;
@@ -95,6 +96,9 @@ impl Client {
     }
     pub fn git_host_connections(&self) -> git_host_connections::GitHostConnections<'_> {
         git_host_connections::GitHostConnections(self)
+    }
+    pub fn owned_api_keys(&self) -> api_keys::OwnedApiKeysApi<'_> {
+        api_keys::OwnedApiKeysApi(self)
     }
     pub fn projects(&self) -> projects::ProjectsApi<'_> {
         projects::ProjectsApi(self)

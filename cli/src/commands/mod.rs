@@ -5,6 +5,7 @@
  */
 
 pub mod admin;
+pub mod api_key_commands;
 pub mod attr_spec;
 pub mod base;
 pub mod build;
