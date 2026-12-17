@@ -24,7 +24,9 @@ use gradient_core::ServerState;
 use gradient_db::lookup::by_id;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
-use gradient_types::permissions::mask_with_view_project_permission;
+use gradient_types::permissions::{
+    Permission, mask_from, mask_to_vec, mask_with_view_project_permission,
+};
 use gradient_types::*;
 use std::sync::Arc;
 
@@ -32,6 +34,13 @@ use std::sync::Arc;
 enum ProjectSshKeyRefusal {
     #[error("Project SSH keys need at least one permission.")]
     NoPermissionsSelected,
+    #[error(
+        "A project SSH key cannot hold the {permission} permission. SSH sessions only check {allowed}."
+    )]
+    PermissionNotChecked {
+        permission: &'static str,
+        allowed: String,
+    },
 }
 
 impl Refusal for ProjectSshKeyRefusal {
@@ -80,7 +89,7 @@ pub async fn get_project_ssh_keys(
     operation_id = "createProjectSshKey",
     tag = "projects",
     summary = "Add project SSH key",
-    description = "Add an OpenSSH public key to a project. The wire names of project permissions go in `permissions`. These names can cover only the permissions of the caller on the project. A fingerprint can belong to one user key or one project key only. Otherwise the response is `409`. Call this endpoint from a browser session with the `manageProjectApiAndLoginKeys` permission.",
+    description = "Add an OpenSSH public key to a project. Put the wire name of the project permission in `permissions`. Only `viewProject`, `triggerEvaluation`, and `openJobTerminal` can appear. SSH sessions don't check other permissions. These names can only refer to the caller's permissions on the project. A fingerprint can belong to only one user key or one project key. Otherwise, the response is `409`. Call this endpoint from a browser session with `manageProjectApiAndLoginKeys` permission.",
     params(ProjectPath),
     request_body = CreateProjectSshKeyRequest,
     responses((status = OK, description = "Key added", body = ProjectSshKey), WebError)
@@ -108,6 +117,19 @@ pub async fn add_project_ssh_key(
         parse_permission_list_for_project_role(&body.permissions, "GET /projects/{project}/roles")?;
     if requested == 0 {
         return Err(ProjectSshKeyRefusal::NoPermissionsSelected.into());
+    }
+    if let Some(unchecked) =
+        mask_to_vec(requested & !mask_from(Permission::SSH_KEY_PERMISSIONS)).first()
+    {
+        return Err(ProjectSshKeyRefusal::PermissionNotChecked {
+            permission: unchecked.as_wire_name(),
+            allowed: Permission::SSH_KEY_PERMISSIONS
+                .iter()
+                .map(|permission| permission.as_wire_name())
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
+        .into());
     }
     let permission = mask_with_view_project_permission(requested);
     load_caller_project_permissions_and_require_can_grant(

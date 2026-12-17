@@ -81,6 +81,12 @@ impl Permission {
         Permission::WriteSuperuser,
     ];
 
+    pub const SSH_KEY_PERMISSIONS: &'static [Permission] = &[
+        Permission::ViewProject,
+        Permission::TriggerEvaluation,
+        Permission::OpenJobTerminal,
+    ];
+
     /// New permissions must be appended, and an existing one must never be renumbered.
     /// Persisted role bitmasks are depending on these positions.
     pub const fn bit(self) -> PermissionMask {

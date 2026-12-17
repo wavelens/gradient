@@ -44,7 +44,7 @@ Machines without a user account, such as a deploy host, use a project SSH key. T
 
 - Manage project keys in **Settings** -> **API Keys and SSH Keys** of the project, or with the [REST API](../reference/api.md) under `/projects/{project}/ssh-keys`.
 - Members with the `manageProjectApiAndLoginKeys` project permission can list, add and delete project keys. Adding and deleting require a sign-in in a browser.
-- Project keys have their own project permissions. Those permissions cannot exceed the permissions of the member who added the key.
+- Project keys have their own project permissions. The SSH session does not check other permissions, so the key grants only `viewProject`, `triggerEvaluation` and `openJobTerminal`. These permissions cannot exceed the permissions of the member who added the key.
 - Fingerprints belong to one user key or one project key. Two registrations of the same fingerprint produce `409`.
 - Build requests from a project key record the key, not a user.
 - SSH sessions that are open for a key end after deletion of the key or the project.

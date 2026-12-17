@@ -125,7 +125,8 @@ async fn a_project_ssh_key_holds_only_permissions_of_its_creator_and_is_listed()
     ])
     .await;
 
-    let refused = add_project_key(&instance, &["manageMembers"]).await;
+    let refused = add_project_key(&instance, &["openJobTerminal"]).await;
+    let unchecked_over_ssh = add_project_key(&instance, &["manageProjectApiAndLoginKeys"]).await;
     let server_wide = add_project_key(&instance, &["createProject"]).await;
     let added = add_project_key(&instance, &["triggerEvaluation"]).await;
     let listed = instance
@@ -136,6 +137,7 @@ async fn a_project_ssh_key_holds_only_permissions_of_its_creator_and_is_listed()
 
     refused.assert_status(StatusCode::FORBIDDEN);
     server_wide.assert_status(StatusCode::BAD_REQUEST);
+    unchecked_over_ssh.assert_status(StatusCode::BAD_REQUEST);
     added.assert_status_ok();
     let keys = listed.json::<Value>()["message"].clone();
     assert_eq!(keys[0]["fingerprint"], ED25519_FINGERPRINT);

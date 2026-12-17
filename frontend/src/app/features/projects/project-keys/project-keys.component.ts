@@ -18,6 +18,8 @@ import { SshKeyListComponent } from '@shared/ssh-keys/ssh-key-list.component';
 import { type PermissionTargetOption } from '@shared/ui';
 import { ProjectSettingsNavigationComponent } from '../project-settings-navigation/project-settings-navigation.component';
 
+const sshKeyPermissionIds = ['viewProject', 'triggerEvaluation', 'openJobTerminal'];
+
 const cacheModePermissionIds: Record<CacheSubscriptionMode, string[]> = {
   ReadWrite: ['viewCache', 'readStore', 'writeStore'],
   ReadOnly: ['viewCache', 'readStore'],
@@ -88,7 +90,8 @@ export class ProjectKeysComponent implements OnInit {
   loadProjectPermissions(): void {
     this.projectPermissionsError.set(null);
     this.projectsService.getRoles(this.projectName).subscribe({
-      next: (roles) => this.projectPermissions.set(roles.available_permissions),
+      next: (roles) =>
+        this.projectPermissions.set(roles.available_permissions.filter((permission) => sshKeyPermissionIds.includes(permission.id))),
       error: (error: unknown) => this.projectPermissionsError.set(error),
     });
   }
