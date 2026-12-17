@@ -45,7 +45,9 @@ pub use need::{
     update_and_settle_need_with_advisory_key_limit,
 };
 pub(crate) use need::{settle_need, update_need, wanted_by_its_evaluation};
-pub use queue::{promote, promote_closure, unpromote_ungated, unwalk_derivations};
+pub use queue::{
+    clear_inputs_recorded_of_derivations, promote, promote_closure, unpromote_ungated,
+};
 pub use repair::{
     RepairedFetchable, SWEEP_CHUNKS_PER_TRANSACTION, SWEEP_LOCK_CHUNK,
     UnpromotedAndPromotedStatusTransitions, can_start_scope,

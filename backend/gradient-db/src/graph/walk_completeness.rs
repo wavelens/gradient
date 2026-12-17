@@ -20,26 +20,26 @@ use crate::graph::can_start::ids;
 
 pub(crate) const RECOUNT_WALK_COMPLETENESS_SQL: &str = r#"
 WITH RECURSIVE incomplete(id) AS (
-    SELECT id FROM derivation WHERE NOT walked
+    SELECT id FROM derivation WHERE NOT inputs_recorded
     UNION
     SELECT s.id FROM incomplete i, LATERAL (SELECT e.derivation AS id FROM derivation_dependency e
      WHERE e.dependency = i.id AND e.kind IN (0, 2) OFFSET 0) s),
 counts AS (
     SELECT s.id, count(*)::int AS n FROM incomplete i, LATERAL (SELECT e.derivation AS id FROM derivation_dependency e
      WHERE e.dependency = i.id AND e.kind IN (0, 2) OFFSET 0) s GROUP BY s.id)
-UPDATE derivation d SET unwalked_inputs = coalesce(c.n, 0)
+UPDATE derivation d SET unrecorded_input_closure_count = coalesce(c.n, 0)
 FROM derivation w LEFT JOIN counts c ON c.id = w.id
-WHERE d.id = w.id AND w.walked AND w.unwalked_inputs <> coalesce(c.n, 0)
+WHERE d.id = w.id AND w.inputs_recorded AND w.unrecorded_input_closure_count <> coalesce(c.n, 0)
 "#;
 
-const UNWALKED_INPUTS_DRIFTED_SQL: &str = r#"
+const UNRECORDED_INPUT_CLOSURE_COUNT_DRIFTED_SQL: &str = r#"
 WITH marked_incomplete AS MATERIALIZED (
-    SELECT id, walked, unwalked_inputs FROM derivation WHERE NOT walked OR unwalked_inputs <> 0),
+    SELECT id, inputs_recorded, unrecorded_input_closure_count FROM derivation WHERE NOT inputs_recorded OR unrecorded_input_closure_count <> 0),
 counts AS (
     SELECT s.id, count(*)::int AS n FROM marked_incomplete i, LATERAL (SELECT e.derivation AS id FROM derivation_dependency e
      WHERE e.dependency = i.id AND e.kind IN (0, 2) OFFSET 0) s GROUP BY s.id)
 SELECT 1 FROM marked_incomplete i FULL JOIN counts c ON c.id = i.id
-WHERE i.id IS NULL OR (i.walked AND i.unwalked_inputs <> coalesce(c.n, 0))
+WHERE i.id IS NULL OR (i.inputs_recorded AND i.unrecorded_input_closure_count <> coalesce(c.n, 0))
 LIMIT 1
 "#;
 
@@ -47,7 +47,7 @@ crate::sql! {
     LOCK_WALK_ROWS = "SELECT id FROM derivation WHERE id = ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE",
         params = [DerivationIds(64)];
 
-    SEED_UNWALKED_INPUTS = r#"
+    SEED_UNRECORDED_INPUT_CLOSURE_COUNTS = r#"
 WITH seed AS MATERIALIZED (
     SELECT id, fresh FROM unnest($1::uuid[], $2::bool[]) AS s(id, fresh)),
 incomplete_input_counts AS (
@@ -56,34 +56,34 @@ incomplete_input_counts AS (
     JOIN derivation_dependency e ON e.derivation = s.id AND e.kind IN (0, 2)
     JOIN derivation dep ON dep.id = e.dependency
     LEFT JOIN seed f ON f.id = e.dependency
-    WHERE NOT (dep.walked AND dep.unwalked_inputs = 0 AND NOT coalesce(f.fresh, false))
+    WHERE NOT (dep.inputs_recorded AND dep.unrecorded_input_closure_count = 0 AND NOT coalesce(f.fresh, false))
     GROUP BY e.derivation)
-UPDATE derivation d SET unwalked_inputs = coalesce(c.n, 0)
+UPDATE derivation d SET unrecorded_input_closure_count = coalesce(c.n, 0)
 FROM seed s
 JOIN derivation d0 ON d0.id = s.id
 LEFT JOIN incomplete_input_counts c ON c.id = s.id
 WHERE d.id = s.id
-RETURNING d.id, (d0.walked AND d0.unwalked_inputs = 0 AND NOT s.fresh) AS was_complete,
-          (d.walked AND d.unwalked_inputs = 0) AS complete
+RETURNING d.id, (d0.inputs_recorded AND d0.unrecorded_input_closure_count = 0 AND NOT s.fresh) AS was_complete,
+          (d.inputs_recorded AND d.unrecorded_input_closure_count = 0) AS complete
 "#,
         params = [DerivationIds(64), Bools(false, 64)],
         tier = Bulk;
 
-    RIPPLE_UNWALKED_INPUTS = "SELECT id FROM ripple_unwalked_inputs($1::uuid[], $2::bool) AS r(id)",
+    ADJUST_UNRECORDED_INPUT_COUNTS = "SELECT id FROM adjust_unrecorded_input_counts($1::uuid[], $2::bool) AS r(id)",
         params = [DerivationIds(64), Bool(true)],
         tier = Bulk;
 
-    COMPLETE_AMONG = "SELECT id FROM derivation WHERE id = ANY($1::uuid[]) AND walked AND unwalked_inputs = 0 ORDER BY id FOR NO KEY UPDATE",
+    COMPLETE_AMONG = "SELECT id FROM derivation WHERE id = ANY($1::uuid[]) AND inputs_recorded AND unrecorded_input_closure_count = 0 ORDER BY id FOR NO KEY UPDATE",
         params = [DerivationIds(64)];
 
-    UNWALK = "UPDATE derivation SET walked = false WHERE id = ANY($1)",
+    CLEAR_INPUTS_RECORDED = "UPDATE derivation SET inputs_recorded = false WHERE id = ANY($1)",
         params = [DerivationIds(64)];
 
     SELECT_DERIVATION_IDS_WITH_DRV_OR_INPUT_SOURCE_HASH_AMONG = "SELECT id FROM derivation WHERE hash = ANY($1::text[]) \
              UNION SELECT derivation FROM derivation_input_source WHERE hash = ANY($1::text[])",
         params = [CachedPathHashes(64)];
 
-    UNWALKED_INPUTS_DRIFTED = UNWALKED_INPUTS_DRIFTED_SQL,
+    UNRECORDED_INPUT_CLOSURE_COUNT_DRIFTED = UNRECORDED_INPUT_CLOSURE_COUNT_DRIFTED_SQL,
         params = [],
         tier = Sweep,
         flags = [Walk];
@@ -117,7 +117,7 @@ pub async fn seed_walk_completeness(
     txn.query_all_raw(LOCK_WALK_ROWS.bind([ids(&sorted)]))
         .await?;
     let rows = txn
-        .query_all_raw(SEED_UNWALKED_INPUTS.bind([ids(&sorted), fresh.into()]))
+        .query_all_raw(SEED_UNRECORDED_INPUT_CLOSURE_COUNTS.bind([ids(&sorted), fresh.into()]))
         .await?;
     let flipped: Vec<DerivationId> = rows
         .iter()
@@ -134,7 +134,10 @@ pub async fn seed_walk_completeness(
     Ok(reached)
 }
 
-pub async fn unwalk(txn: &DatabaseTransaction, derivations: &[DerivationId]) -> Result<(), DbErr> {
+pub async fn clear_inputs_recorded(
+    txn: &DatabaseTransaction,
+    derivations: &[DerivationId],
+) -> Result<(), DbErr> {
     if derivations.is_empty() {
         return Ok(());
     }
@@ -143,13 +146,14 @@ pub async fn unwalk(txn: &DatabaseTransaction, derivations: &[DerivationId]) -> 
         &txn.query_all_raw(COMPLETE_AMONG.bind([ids(derivations)]))
             .await?,
     );
-    txn.execute_raw(UNWALK.bind([ids(derivations)])).await?;
+    txn.execute_raw(CLEAR_INPUTS_RECORDED.bind([ids(derivations)]))
+        .await?;
     ripple(txn, complete, false).await?;
 
     Ok(())
 }
 
-pub async fn mark_derivations_not_walked_for_store_path_hashes(
+pub async fn clear_inputs_recorded_for_store_path_hashes(
     txn: &DatabaseTransaction,
     hashes: &[String],
 ) -> Result<Vec<DerivationId>, DbErr> {
@@ -165,7 +169,7 @@ pub async fn mark_derivations_not_walked_for_store_path_hashes(
         .await?,
     );
     owners.sort_unstable();
-    unwalk(txn, &owners).await?;
+    clear_inputs_recorded(txn, &owners).await?;
 
     Ok(owners)
 }
@@ -182,7 +186,7 @@ async fn ripple(
     frontier.dedup();
 
     Ok(derivation_ids(
-        &txn.query_all_raw(RIPPLE_UNWALKED_INPUTS.bind([ids(&frontier), down.into()]))
+        &txn.query_all_raw(ADJUST_UNRECORDED_INPUT_COUNTS.bind([ids(&frontier), down.into()]))
             .await?,
     ))
 }
@@ -193,7 +197,7 @@ where
 {
     crate::graph::walks::recount_if_drifted(
         db,
-        &UNWALKED_INPUTS_DRIFTED,
+        &UNRECORDED_INPUT_CLOSURE_COUNT_DRIFTED,
         &RECOUNT_WALK_COMPLETENESS,
     )
     .await
@@ -217,19 +221,25 @@ mod tests {
             .depends_on(&input_path)
             .into_database()
             .await;
-        db.execute("UPDATE derivation SET walked = true, unwalked_inputs = 0")
-            .await;
+        db.execute(
+            "UPDATE derivation SET inputs_recorded = true, unrecorded_input_closure_count = 0",
+        )
+        .await;
         let (parent, input) = (db.id_of(&parent_path).await, db.id_of(&input_path).await);
         let connection = db.connection();
 
         for (fresh, expected) in [(true, 1), (false, 0)] {
             connection
                 .query_all_raw(
-                    SEED_UNWALKED_INPUTS.bind([ids(&[parent, input]), vec![fresh, fresh].into()]),
+                    SEED_UNRECORDED_INPUT_CLOSURE_COUNTS
+                        .bind([ids(&[parent, input]), vec![fresh, fresh].into()]),
                 )
                 .await
                 .unwrap();
-            let counted = db.derivation(&parent_path).await.unwalked_inputs;
+            let counted = db
+                .derivation(&parent_path)
+                .await
+                .unrecorded_input_closure_count;
             assert_eq!(counted, expected, "batch freshly walked: {fresh}");
         }
         db.finish().await;
@@ -240,7 +250,10 @@ mod tests {
         let statements = crate::sql::registry()
             .filter(|q| q.file.ends_with("walk_completeness.rs"))
             .map(|q| (q.name, q.text()))
-            .chain([("RIPPLE_UNWALKED_INPUTS_FN", ripple_fn().into())]);
+            .chain([(
+                "ADJUST_UNRECORDED_INPUT_COUNTS_FN",
+                adjust_unrecorded_input_counts_sql().into(),
+            )]);
         let mut edges = 0;
         for (name, sql) in statements {
             assert_eq!(
@@ -256,8 +269,8 @@ mod tests {
         );
     }
 
-    fn ripple_fn() -> &'static str {
-        gradient_migration::function_sql("ripple_unwalked_inputs")
+    fn adjust_unrecorded_input_counts_sql() -> &'static str {
+        gradient_migration::function_sql("adjust_unrecorded_input_counts")
     }
 
     fn id_row(id: DerivationId, flags: &[(&str, bool)]) -> BTreeMap<String, Value> {
@@ -299,7 +312,7 @@ mod tests {
             .iter()
             .filter(|s| {
                 s.sql
-                    .contains("FROM ripple_unwalked_inputs($1::uuid[], $2::bool)")
+                    .contains("FROM adjust_unrecorded_input_counts($1::uuid[], $2::bool)")
             })
             .map(|s| format!("{:?}", s.values))
             .collect();
@@ -355,13 +368,13 @@ mod tests {
             .into_connection();
 
         let txn = db.begin().await.unwrap();
-        unwalk(&txn, &[gone]).await.unwrap();
+        clear_inputs_recorded(&txn, &[gone]).await.unwrap();
         txn.commit().await.unwrap();
 
         let log = raw_statements(db.into_transaction_log());
         let up = log
             .iter()
-            .find(|s| s.sql.contains("FROM ripple_unwalked_inputs("))
+            .find(|s| s.sql.contains("FROM adjust_unrecorded_input_counts("))
             .expect("the un-walk ripples up from what was complete");
         let values = format!("{:?}", up.values);
         assert!(
@@ -379,21 +392,21 @@ mod tests {
             .evaluation(gradient_entity::ids::EvaluationId::now_v7())
             .derivation(&path(stub))
             .derivation(&path(above_stub))
-            .walked()
+            .inputs_recorded()
             .depends_on(&path(stub))
             .derivation(&path(runtime_only))
-            .walked()
+            .inputs_recorded()
             .runtime_depends_on(&path(stub))
             .derivation(&path(above_incomplete))
-            .walked()
+            .inputs_recorded()
             .depends_on(&path(above_stub))
             .derivation(&path(settled))
-            .walked()
+            .inputs_recorded()
             .into_database()
             .await;
         db.execute(&format!(
-            "UPDATE derivation SET unwalked_inputs = 5; \
-             UPDATE derivation SET unwalked_inputs = 0 WHERE id = '{}'",
+            "UPDATE derivation SET unrecorded_input_closure_count = 5; \
+             UPDATE derivation SET unrecorded_input_closure_count = 0 WHERE id = '{}'",
             db.id_of(&path(settled)).await
         ))
         .await;
@@ -401,7 +414,11 @@ mod tests {
         let rewritten = recount_walk_completeness(&db.connection()).await.unwrap();
         let mut counts = Vec::new();
         for key in [stub, above_stub, runtime_only, above_incomplete, settled] {
-            counts.push(db.derivation(&path(key)).await.unwalked_inputs);
+            counts.push(
+                db.derivation(&path(key))
+                    .await
+                    .unrecorded_input_closure_count,
+            );
         }
         let rewritten_again = recount_walk_completeness(&db.connection()).await.unwrap();
         db.finish().await;

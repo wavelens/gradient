@@ -1456,7 +1456,7 @@ async fn m13_completed_build_updates_only_the_completing_workers_store_summary()
         .chain(EvaluationId::now_v7())
         .add_missing_cached_build_input(B, D, D_OUT)
         .derivation(C)
-        .walked()
+        .inputs_recorded()
         .probed()
         .drv_cached()
         .entry_point(&attr_of(C))
@@ -1675,7 +1675,7 @@ async fn a_build_admitted_between_ticks_scores_with_rank_zero_until_the_tick_rec
             .evaluation(e)
             .evaluation_status(EvaluationStatus::Building)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .probed()
             .drv_cached()
             .entry_point(&attr_of(A))
@@ -1683,14 +1683,14 @@ async fn a_build_admitted_between_ticks_scores_with_rank_zero_until_the_tick_rec
             .output(A_OUT)
             .depends_on(B)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .probed()
             .drv_cached()
             .job()
             .output(B_OUT)
             .depends_on(C)
             .derivation(C)
-            .walked()
+            .inputs_recorded()
             .probed()
             .drv_cached()
             .job()
@@ -1720,7 +1720,7 @@ async fn kick_and_timer_passes_run_while_a_refresh_is_in_flight() {
             .evaluation(e)
             .evaluation_status(EvaluationStatus::Building)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .probed()
             .drv_cached()
             .entry_point(&attr_of(A))
@@ -1728,7 +1728,7 @@ async fn kick_and_timer_passes_run_while_a_refresh_is_in_flight() {
             .output(A_OUT)
             .depends_on(B)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .probed()
             .drv_cached()
             .job()
@@ -1985,7 +1985,7 @@ async fn add_build_depending_on(case: &SchedulerCase, e: EvaluationId, path: &st
             hash: hash.into(),
             name: name.into(),
             architecture: "x86_64-linux".into(),
-            walked: true,
+            inputs_recorded: true,
             created_at: gradient_types::now(),
             ..Default::default()
         },

@@ -44,7 +44,7 @@ async fn f01_no_store_path_or_no_build_job_answers_unknown_and_opens_no_wait() {
         shape()
             .evalq(e1)
             .derivation(&entry_point_derivation_store_file_name_for_imported_derivations(&[]))
-            .walked()
+            .inputs_recorded()
             .entry_point(&attr_of(P))
             .job()
             .output(&entry_point_derivation_store_path_hash_for_imported_derivations(&[])),
@@ -101,7 +101,7 @@ async fn f02_an_import_without_an_entry_point_in_the_evaluation_answers_failed()
         shape()
             .evalq(e1)
             .derivation(&X_DERIVATION_STORE_FILE_NAME)
-            .walked()
+            .inputs_recorded()
             .probed()
             .drv_cached()
             .ifd()
@@ -996,7 +996,7 @@ fn importing(evaluation: EvaluationId, imports: &[&str], entry_status: BuildStat
     for path in imports {
         seed = seed
             .derivation(path)
-            .walked()
+            .inputs_recorded()
             .probed()
             .drv_cached()
             .ifd()
@@ -1006,7 +1006,7 @@ fn importing(evaluation: EvaluationId, imports: &[&str], entry_status: BuildStat
     }
     seed = seed
         .derivation(&entry_point_derivation_store_file_name_for_imported_derivations(imports))
-        .walked()
+        .inputs_recorded()
         .entry_point(&attr_of(P))
         .job()
         .output(&entry_point_derivation_store_path_hash_for_imported_derivations(imports))

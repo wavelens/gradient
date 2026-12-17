@@ -7,13 +7,21 @@
 //! No edge may join twins producing the same output paths, and no edge may close a cycle with a
 //! direct edge back. Real Nix references can form neither, and either edge would make two closures
 //! wait on each other, so no build of them could ever become fetchable.
+//!
+//! Edges to a twin without recorded inputs do not appear while recorded inputs exist on the other
+//! twin. Only derivations with recorded inputs can build. Edges to an unrecorded twin make the
+//! referrer incomplete forever. The repair pass can move such existing edges to the twin with
+//! recorded inputs.
 
-use gradient_types::ids::DerivationId;
-use sea_orm::{ConnectionTrait, DbErr};
+use gradient_entity::build::BuildStatus;
+use gradient_types::ids::{DerivationId, EvaluationId};
+use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, TransactionTrait, Value};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use crate::HasOpenTransaction;
 use crate::graph::can_start::ids;
+use crate::status::TransitionChange;
 
 /// A bare `NOT EXISTS` becomes an anti join, which the overestimated `&&` matches turn into a scan
 /// of every edge. The scalar subquery stays one index probe per candidate pair.
@@ -21,6 +29,35 @@ fn no_edge_back(referrer: &str, producer: &str) -> String {
     format!(
         "(SELECT NOT EXISTS (SELECT 1 FROM derivation_dependency back \
          WHERE back.derivation = {producer} AND back.dependency = {referrer}))"
+    )
+}
+
+fn twin_derivation_id_subquery(producer: &str) -> String {
+    format!(
+        "(SELECT twin.id FROM derivation_output own_output \
+          JOIN derivation_output twin_output \
+            ON twin_output.hash = own_output.hash \
+           AND twin_output.derivation <> own_output.derivation \
+          JOIN derivation twin ON twin.id = twin_output.derivation AND twin.inputs_recorded \
+          LEFT JOIN derivation_build twin_build ON twin_build.derivation = twin.id \
+          WHERE own_output.derivation = {producer} \
+            AND NOT EXISTS (SELECT 1 FROM derivation_output uncovered \
+                            WHERE uncovered.derivation = {producer} \
+                              AND NOT EXISTS (SELECT 1 FROM derivation_output covering \
+                                              WHERE covering.derivation = twin.id \
+                                                AND covering.hash = uncovered.hash)) \
+          ORDER BY coalesce(twin_build.status IN ({failed}), false), twin.id \
+          LIMIT 1)",
+        failed = crate::sql::status::build_in(&BuildStatus::TERMINAL_FAILURE),
+    )
+}
+
+fn producer_inputs_recorded_condition(producer: &str) -> String {
+    format!(
+        "(SELECT CASE WHEN produced_by.inputs_recorded THEN true \
+         ELSE {twin} IS NULL END \
+         FROM derivation produced_by WHERE produced_by.id = {producer})",
+        twin = twin_derivation_id_subquery("produced_by.id"),
     )
 }
 
@@ -35,6 +72,7 @@ WITH allowed AS (
                       JOIN derivation_output twin ON twin.hash = own.hash
                       WHERE own.derivation = d.derivation AND twin.derivation = d.dependency)
       AND {no_cycle}
+      AND {recorded_or_no_recorded_twin}
 )
 INSERT INTO derivation_dependency (derivation, dependency, kind)
 SELECT a.derivation, a.dependency, 1 FROM allowed a
@@ -44,6 +82,7 @@ WHERE NOT (a.derivation > a.dependency
 ON CONFLICT (derivation, dependency) DO UPDATE SET kind = 2 WHERE derivation_dependency.kind = 0
 "#,
         no_cycle = no_edge_back("d.derivation", "d.dependency"),
+        recorded_or_no_recorded_twin = producer_inputs_recorded_condition("d.dependency"),
     )
 });
 
@@ -83,11 +122,13 @@ FROM (
 WHERE (SELECT NOT EXISTS (SELECT 1 FROM derivation_dependency known
                           WHERE known.derivation = a.referrer AND known.dependency = a.producer
                             AND known.kind <> 0)
-              AND {no_cycle})
+              AND {no_cycle}
+              AND {recorded_or_no_recorded_twin})
 ON CONFLICT (derivation, dependency) DO UPDATE SET kind = 2 WHERE derivation_dependency.kind = 0
 RETURNING derivation
 "#,
         no_cycle = no_edge_back("a.referrer", "a.producer"),
+        recorded_or_no_recorded_twin = producer_inputs_recorded_condition("a.producer"),
     )
 });
 
@@ -225,6 +266,112 @@ pub async fn adopt_referenced_outputs<C: ConnectionTrait>(
     Ok(wanted_by)
 }
 
+crate::sql_fn! {
+    UNRECORDED_DEP_TWIN_QUERY = || format!(
+        r#"
+WITH unrecorded AS MATERIALIZED (
+    SELECT DISTINCT e.dependency AS derivation
+    FROM build_job bj
+    JOIN derivation_dependency e ON e.derivation = bj.derivation AND e.kind = 1
+    WHERE bj.evaluation = $1
+      AND (SELECT NOT d.inputs_recorded FROM derivation d WHERE d.id = e.dependency)
+      AND (SELECT NOT db.fetchable FROM derivation_build db WHERE db.derivation = e.dependency)
+), moved AS MATERIALIZED (
+    SELECT u.derivation AS unrecorded, {twin} AS twin FROM unrecorded u
+)
+SELECT e.derivation AS referrer, m.unrecorded, m.twin
+FROM moved m
+JOIN derivation_dependency e ON e.dependency = m.unrecorded AND e.kind = 1
+WHERE m.twin IS NOT NULL
+ORDER BY e.derivation, m.unrecorded
+"#,
+        twin = twin_derivation_id_subquery("u.derivation"),
+    ),
+        params = [EvaluationId],
+        tier = Walk;
+}
+
+crate::sql! {
+    DELETE_RUNTIME_EDGES_TO_UNRECORDED_DERIVATIONS = r#"
+DELETE FROM derivation_dependency e
+USING unnest($1::uuid[], $2::uuid[], $3::uuid[]) AS m(referrer, unrecorded, twin)
+WHERE e.derivation = m.referrer AND e.dependency = m.unrecorded AND e.kind = 1
+  AND EXISTS (SELECT 1 FROM derivation_dependency kept
+              WHERE kept.derivation = m.referrer AND kept.dependency = m.twin
+                AND kept.kind IN (1, 2))
+"#,
+        params = [DerivationIds(64), DerivationIds(64), DerivationIds(64)];
+}
+
+#[derive(Debug, Default)]
+pub struct RuntimeEdgeRepairChanges {
+    pub dependencies_moved: u64,
+    pub changes: Vec<TransitionChange>,
+    pub complete: Vec<DerivationId>,
+}
+
+pub async fn move_runtime_deps_to_recorded_twin<C>(
+    db: &C,
+    evaluation: EvaluationId,
+) -> Result<RuntimeEdgeRepairChanges, DbErr>
+where
+    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction> + HasOpenTransaction,
+{
+    let txn = crate::graph::walks::reuse_or_begin_transaction(db).await?;
+    let rows = txn
+        .query_all_raw(UNRECORDED_DEP_TWIN_QUERY.bind([Value::Uuid(Some(evaluation.into_inner()))]))
+        .await?;
+    let mut referrers = Vec::with_capacity(rows.len());
+    let mut unrecorded = Vec::with_capacity(rows.len());
+    let mut twins = Vec::with_capacity(rows.len());
+    for row in &rows {
+        referrers.push(DerivationId::new(row.try_get("", "referrer")?));
+        unrecorded.push(DerivationId::new(row.try_get("", "unrecorded")?));
+        twins.push(DerivationId::new(row.try_get("", "twin")?));
+    }
+    if referrers.is_empty() {
+        txn.commit().await?;
+        return Ok(RuntimeEdgeRepairChanges::default());
+    }
+
+    let pairs: Vec<(DerivationId, DerivationId)> = referrers
+        .iter()
+        .copied()
+        .zip(twins.iter().copied())
+        .collect();
+    insert_referrer_and_producer_pairs(&*txn, &pairs).await?;
+    let dependencies_moved = txn
+        .execute_raw(DELETE_RUNTIME_EDGES_TO_UNRECORDED_DERIVATIONS.bind([
+            ids(&referrers),
+            ids(&unrecorded),
+            ids(&twins),
+        ]))
+        .await?
+        .rows_affected();
+
+    let mut need_roots: Vec<DerivationId> = unrecorded.iter().chain(&twins).copied().collect();
+    need_roots.sort_unstable();
+    need_roots.dedup();
+    let mut changes = crate::graph::can_start::update_and_settle_need(&*txn, &need_roots)
+        .await?
+        .changes;
+    referrers.sort_unstable();
+    referrers.dedup();
+    let seed_lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &referrers).await?;
+    let seeded = crate::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &[]).await?;
+    if !seeded.incomplete.is_empty() {
+        let lock = crate::graph::can_start::lock_shared_builds(&txn, &seeded.incomplete).await?;
+        changes.extend(crate::graph::can_start::lost_fetchability(&lock).await?);
+    }
+    txn.commit().await?;
+
+    Ok(RuntimeEdgeRepairChanges {
+        dependencies_moved,
+        changes,
+        complete: seeded.complete,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +434,55 @@ mod tests {
                 Some(EdgeKind::Both)
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_edges_skip_an_unrecorded_twin_while_another_twin_has_recorded_inputs() {
+        let [
+            referrer,
+            unrecorded,
+            recorded,
+            lone_unrecorded,
+            partial,
+            partial_twin,
+        ] = ["a", "b", "c", "d", "f", "h"];
+        let hash = |key: &str| key.repeat(32);
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(gradient_types::EvaluationId::now_v7())
+            .derivation(&drv_path(referrer))
+            .output(&hash(referrer))
+            .derivation(&drv_path(unrecorded))
+            .output(&hash(unrecorded))
+            .derivation(&drv_path(recorded))
+            .inputs_recorded()
+            .output(&hash(unrecorded))
+            .derivation(&drv_path(lone_unrecorded))
+            .output(&hash(lone_unrecorded))
+            .derivation(&drv_path(partial))
+            .output(&hash(partial))
+            .named_output(&hash("g"), "dev")
+            .derivation(&drv_path(partial_twin))
+            .inputs_recorded()
+            .output(&hash(partial))
+            .into_database()
+            .await;
+        let mut producers = Vec::new();
+        for key in [unrecorded, recorded, lone_unrecorded, partial] {
+            producers.push(db.id_of(&drv_path(key)).await);
+        }
+        let referrer_id = db.id_of(&drv_path(referrer)).await;
+
+        let written = insert_runtime_dependencies(&db.connection(), &[referrer_id], &producers)
+            .await
+            .unwrap();
+        let mut edges = Vec::new();
+        for key in [unrecorded, recorded, lone_unrecorded, partial] {
+            edges.push(db.edge(&drv_path(referrer), &drv_path(key)).await.is_some());
+        }
+        db.finish().await;
+
+        assert_eq!(written, 3);
+        assert_eq!(edges, [false, true, true, true]);
     }
 
     #[tokio::test]

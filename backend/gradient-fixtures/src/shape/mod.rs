@@ -183,9 +183,9 @@ impl Shape {
         self
     }
 
-    pub fn walked(mut self) -> Self {
+    pub fn inputs_recorded(mut self) -> Self {
         let at = self.current_derivation();
-        self.derivations[at].walked = true;
+        self.derivations[at].inputs_recorded = true;
         self
     }
 
@@ -961,7 +961,7 @@ mod tests {
         let db = shape()
             .evaluation(evaluation)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .depends_on(B)
             .derivation(B)
             .output(B_OUT)
@@ -972,8 +972,8 @@ mod tests {
             .into_database()
             .await;
 
-        assert!(db.derivation(A).await.walked);
-        assert!(!db.derivation(B).await.walked);
+        assert!(db.derivation(A).await.inputs_recorded);
+        assert!(!db.derivation(B).await.inputs_recorded);
         assert_eq!(
             db.edge(A, B).await.expect("the edge").kind,
             EdgeKind::Buildtime
@@ -996,7 +996,7 @@ mod tests {
             .derivation(B)
             .output(B_OUT)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .cached_output(B)
             .cached_output(B)
             .into_database()
@@ -1009,7 +1009,7 @@ mod tests {
                 .len(),
             1
         );
-        assert!(db.derivation(A).await.walked);
+        assert!(db.derivation(A).await.inputs_recorded);
         db.finish().await;
     }
 
@@ -1365,7 +1365,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "name a derivation first")]
     fn a_setter_without_a_named_derivation_panics() {
-        let _ = shape().walked();
+        let _ = shape().inputs_recorded();
     }
 
     #[test]

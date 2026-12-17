@@ -366,7 +366,7 @@ mod tests {
             |shape, (at, build)| {
                 shape
                     .derivation(&build.a.derivation.drv_path)
-                    .walked()
+                    .inputs_recorded()
                     .probed()
                     .drv_cached()
                     .entry_point(&format!("packages.x86_64-linux.a{at}"))
@@ -375,7 +375,7 @@ mod tests {
                     .build_status(BuildStatus::Queued)
                     .depends_on(&build.b.derivation.drv_path)
                     .derivation(&build.b.derivation.drv_path)
-                    .walked()
+                    .inputs_recorded()
                     .probed()
                     .drv_cached()
                     .output(&output_hash(&build.b))
@@ -627,7 +627,7 @@ mod tests {
             |shape, dependency| {
                 shape
                     .derivation(&dependency.derivation.drv_path)
-                    .walked()
+                    .inputs_recorded()
                     .probed()
                     .drv_cached()
                     .output(&output_hash(dependency))
@@ -641,7 +641,7 @@ mod tests {
                 .fold(with_dependencies, |shape, (name, target)| {
                     let shape = shape
                         .derivation(&target.derivation.drv_path)
-                        .walked()
+                        .inputs_recorded()
                         .probed()
                         .drv_cached()
                         .entry_point(&format!("packages.x86_64-linux.{name}"))
@@ -755,7 +755,7 @@ mod tests {
             |shape, (at, link)| {
                 let shape = shape
                     .derivation(&link.derivation.drv_path)
-                    .walked()
+                    .inputs_recorded()
                     .probed()
                     .drv_cached()
                     .job()

@@ -73,7 +73,7 @@ mod tests {
 
     async fn insert_derivations(db: &TestDatabase, numbers: std::ops::RangeInclusive<u32>) {
         db.execute(&format!(
-            "INSERT INTO derivation (id, hash, name, architecture, walked, created_at) \
+            "INSERT INTO derivation (id, hash, name, architecture, inputs_recorded, created_at) \
              SELECT uuidv7(), lpad(g::text, 32, '0'), 'd', '', false, now() \
              FROM generate_series({}, {}) g; \
              SELECT pg_stat_force_next_flush()",

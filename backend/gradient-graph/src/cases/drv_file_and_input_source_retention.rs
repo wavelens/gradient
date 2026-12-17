@@ -35,10 +35,14 @@ fn entry_derivation_depends_on_derivation_with_cached_input_source(
         .add_input_source_and_cache_path(B_INPUT_SOURCE_PATCH_STORE_PATH_NAME)
 }
 
-async fn assert_dependent_walked_with_one_unwalked_input_and_neither_derivation_known(case: &Case) {
+async fn assert_dependent_has_one_unrecorded_input_and_neither_derivation_known(case: &Case) {
     let (a, b) = (case.derivation(A).await, case.derivation(B).await);
     assert_eq!(
-        (b.walked, a.walked, a.unwalked_inputs),
+        (
+            b.inputs_recorded,
+            a.inputs_recorded,
+            a.unrecorded_input_closure_count
+        ),
         (false, true, 1),
         "B no longer walked after 1. A: one unwalked input."
     );
@@ -63,7 +67,7 @@ async fn k01_cache_expiry_scan_keeps_drv_file_and_input_source_of_unreachable_wa
         shape()
             .evaluation(e1)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .probed()
             .drv_cached()
             .build_status(BuildStatus::Skipped)
@@ -137,7 +141,7 @@ async fn removing_cached_input_source_marks_derivation_not_walked_and_its_depend
         path.is_none(),
         "After 1: the deleted path disappeared from the cache"
     );
-    assert_dependent_walked_with_one_unwalked_input_and_neither_derivation_known(&case).await;
+    assert_dependent_has_one_unrecorded_input_and_neither_derivation_known(&case).await;
     case.zero_drift("step 1").await;
     case.finish().await;
 }
@@ -159,7 +163,7 @@ async fn removing_dependent_derivation_drv_from_cache_marks_it_unwalked_and_depe
         path.is_none(),
         "After 1: the deleted path disappeared from the cache"
     );
-    assert_dependent_walked_with_one_unwalked_input_and_neither_derivation_known(&case).await;
+    assert_dependent_has_one_unrecorded_input_and_neither_derivation_known(&case).await;
     case.zero_drift("step 1").await;
     case.finish().await;
 }
@@ -192,7 +196,7 @@ async fn expiry_gc_paths_keeps_live_input_source_and_removes_missing_nar_file_ma
         path.is_none(),
         "after 1: the cached_path row with the missing NAR file is gone"
     );
-    assert_dependent_walked_with_one_unwalked_input_and_neither_derivation_known(&case).await;
+    assert_dependent_has_one_unrecorded_input_and_neither_derivation_known(&case).await;
     case.zero_drift("step 1").await;
     case.finish().await;
 }
@@ -226,7 +230,7 @@ async fn failed_build_with_missing_input_source_and_missing_storage_object_marks
     )
     .await;
 
-    assert_dependent_walked_with_one_unwalked_input_and_neither_derivation_known(&case).await;
+    assert_dependent_has_one_unrecorded_input_and_neither_derivation_known(&case).await;
     case.zero_drift("step 1").await;
     case.finish().await;
 }

@@ -959,7 +959,7 @@ gradient_db::sql_fn! {
 
 fn unproducible_drv_block_sql() -> String {
     let drv_nar_absent = gradient_db::graph::predicates::drv_nar_absent_predicate("db");
-    let walked = gradient_db::graph::predicates::walked_predicate("db");
+    let inputs_recorded = gradient_db::graph::predicates::inputs_recorded_predicate("db");
     format!(
         r#"
         SELECT EXISTS (
@@ -969,7 +969,7 @@ fn unproducible_drv_block_sql() -> String {
             WHERE bj.evaluation = $1
               AND db.status IN ({created}, {queued})
               AND db.wanted
-              AND {walked}
+              AND {inputs_recorded}
               AND NOT db.cache_available
               AND {drv_nar_absent}
               AND db.blocking_deps = 0

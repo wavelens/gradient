@@ -73,7 +73,7 @@ def wait_evaluation(eval_id, want, timeout=300):
         server.sleep(1)
     print(sql(
         "SELECT d.name, db.status, db.wanted, db.probed, db.cache_available, db.blocking_deps, "
-        "db.missing_runtime_deps, d.walked, EXISTS (SELECT 1 FROM cached_path cp "
+        "db.missing_runtime_deps, d.inputs_recorded, EXISTS (SELECT 1 FROM cached_path cp "
         "WHERE cp.hash = d.hash AND cp.file_hash IS NOT NULL), db.fetchable, db.unneeded_outputs, "
         "(SELECT count(*) FROM derivation_output o LEFT JOIN cached_path cp ON cp.hash = o.hash "
         "WHERE o.derivation = d.id AND cp.file_hash IS NULL) FROM build_job bj "

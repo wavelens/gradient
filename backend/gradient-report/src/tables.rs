@@ -47,7 +47,9 @@ pub fn redact_value(
         ("derivation", "name") | ("derivation", "pname") => r.package(&v),
         ("derivation_output", "package") | ("cached_path", "package") => r.package(&v),
         ("derivation_metric", "input_pnames") => r.package_list(&v),
-        ("derivation_output", "deriver") | ("cached_path", "deriver") => r.store_path(&v),
+        ("derivation_output", "deriver")
+        | ("cached_path", "deriver")
+        | ("derivation_input_source", "store_path") => r.store_path(&v),
         ("derivation_output", "references_list") | ("cached_path", "references") => {
             r.store_path_list(&v)
         }
@@ -94,7 +96,9 @@ pub fn map_stored_value_to_original_form(
         | ("derivation_output", "hash")
         | ("derivation_output", "deriver")
         | ("cached_path", "hash")
-        | ("cached_path", "deriver") => mapper.outbound_text(&v).unwrap_or(v),
+        | ("cached_path", "deriver")
+        | ("derivation_input_source", "hash")
+        | ("derivation_input_source", "store_path") => mapper.outbound_text(&v).unwrap_or(v),
         ("derivation_output", "references_list") | ("cached_path", "references") => {
             convert_stored_store_path_list_to_original_form(mapper, &v)
         }
@@ -172,34 +176,46 @@ macro_rules! own_shared_builds {
     };
 }
 
-/// `blocking_deps` is one count per edge over exactly this set. The `LEFT JOIN ... IS NULL` rule is
-/// counting a missing dependency as blocking. Exporting edges without their far end would fire it
-/// on every omitted dependency. One hop is enough because a dependency's own `blocking_deps` is
-/// already summarizing its dependencies.
+macro_rules! own_unnamed_dependencies {
+    () => {
+        concat!(
+            "SELECT e.dependency FROM derivation_dependency e WHERE e.derivation IN (",
+            own_derivations!(),
+            ") AND NOT EXISTS (SELECT 1 FROM derivation_build b WHERE b.derivation = e.dependency)"
+        )
+    };
+}
+
+/// `blocking_deps` is exactly one count per edge in this set. Missing dependencies count as
+/// blocking under the `LEFT JOIN ... IS NULL` rule. Exports of an edge without the far end trigger
+/// this rule for every omitted dependency. One hop is enough because the dependency's own
+/// `blocking_deps` can already summarize that dependency. Direct dependencies without a
+/// `derivation_build` row have no such count. The export can then go one hop further and include
+/// that dependency's own edges and their far ends.
 macro_rules! derivation_scope {
     () => {
         concat!(
             own_derivations!(),
             " UNION SELECT e.dependency FROM derivation_dependency e WHERE e.derivation IN (",
             own_derivations!(),
+            ") UNION SELECT u.dependency FROM derivation_dependency u WHERE u.derivation IN (",
+            own_unnamed_dependencies!(),
             ")"
         )
     };
 }
 
-macro_rules! output_hashes {
+macro_rules! needed_cache_path_hashes {
     () => {
         concat!(
             "SELECT o.hash FROM derivation_output o WHERE o.derivation IN (",
             derivation_scope!(),
+            ") UNION SELECT d.hash FROM derivation d WHERE d.id IN (",
+            derivation_scope!(),
+            ") UNION SELECT s.hash FROM derivation_input_source s WHERE s.derivation IN (",
+            derivation_scope!(),
             ")"
         )
-    };
-}
-
-macro_rules! cached_path_scope {
-    () => {
-        output_hashes!()
     };
 }
 
@@ -334,9 +350,9 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
         ),
         spec!(
             "derivation_build",
-            "CREATE TABLE derivation_build (id TEXT, derivation TEXT, status INTEGER, cache_available INTEGER, probed INTEGER, substituted INTEGER, attempt INTEGER, timeout_secs INTEGER, max_silent_secs INTEGER, created_at TEXT, updated_at TEXT, queued_at TEXT, ready_at TEXT, dispatched_at TEXT, fetchable INTEGER, blocking_deps INTEGER, wanted INTEGER, missing_runtime_deps INTEGER, last_unblocked_parent_id TEXT)",
+            "CREATE TABLE derivation_build (id TEXT, derivation TEXT, status INTEGER, cache_available INTEGER, probed INTEGER, substituted INTEGER, attempt INTEGER, timeout_secs INTEGER, max_silent_secs INTEGER, created_at TEXT, updated_at TEXT, queued_at TEXT, ready_at TEXT, dispatched_at TEXT, fetchable INTEGER, blocking_deps INTEGER, wanted INTEGER, missing_runtime_deps INTEGER, last_unblocked_parent_id TEXT, unneeded_outputs TEXT, probed_at TEXT)",
             concat!(
-                "SELECT db.id::text, db.derivation::text, db.status::text, db.cache_available::int::text, db.probed::int::text, db.substituted::int::text, db.attempt::text, drv.timeout_secs::text, drv.max_silent_secs::text, db.created_at::text, db.updated_at::text, db.queued_at::text, db.ready_at::text, db.dispatched_at::text, db.fetchable::int::text, db.blocking_deps::text, db.wanted::int::text, db.missing_runtime_deps::text, db.last_unblocked_parent_id::text FROM derivation_build db JOIN derivation drv ON drv.id = db.derivation WHERE db.derivation IN (",
+                "SELECT db.id::text, db.derivation::text, db.status::text, db.cache_available::int::text, db.probed::int::text, db.substituted::int::text, db.attempt::text, drv.timeout_secs::text, drv.max_silent_secs::text, db.created_at::text, db.updated_at::text, db.queued_at::text, db.ready_at::text, db.dispatched_at::text, db.fetchable::int::text, db.blocking_deps::text, db.wanted::int::text, db.missing_runtime_deps::text, db.last_unblocked_parent_id::text, array_to_string(db.unneeded_outputs, ','), db.probed_at::text FROM derivation_build db JOIN derivation drv ON drv.id = db.derivation WHERE db.derivation IN (",
                 derivation_scope!(),
                 ")"
             ),
@@ -360,14 +376,16 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
                 "blocking_deps",
                 "wanted",
                 "missing_runtime_deps",
-                "last_unblocked_parent_id"
+                "last_unblocked_parent_id",
+                "unneeded_outputs",
+                "probed_at"
             ]
         ),
         spec!(
             "derivation",
-            "CREATE TABLE derivation (id TEXT, created_at TEXT, architecture TEXT, hash TEXT, name TEXT, pname TEXT, prefer_local_build INTEGER, allow_substitutes INTEGER, closure_size INTEGER, is_fixed_output INTEGER, walked INTEGER, unwalked_inputs INTEGER)",
+            "CREATE TABLE derivation (id TEXT, created_at TEXT, architecture TEXT, hash TEXT, name TEXT, pname TEXT, prefer_local_build INTEGER, allow_substitutes INTEGER, closure_size INTEGER, is_fixed_output INTEGER, inputs_recorded INTEGER, unrecorded_input_closure_count INTEGER)",
             concat!(
-                "SELECT d.id::text, d.created_at::text, d.architecture::text, d.hash::text, d.name::text, d.pname::text, d.prefer_local_build::int::text, d.allow_substitutes::int::text, d.closure_size::text, d.is_fixed_output::int::text, d.walked::int::text, d.unwalked_inputs::text FROM derivation d WHERE d.id IN (",
+                "SELECT d.id::text, d.created_at::text, d.architecture::text, d.hash::text, d.name::text, d.pname::text, d.prefer_local_build::int::text, d.allow_substitutes::int::text, d.closure_size::text, d.is_fixed_output::int::text, d.inputs_recorded::int::text, d.unrecorded_input_closure_count::text FROM derivation d WHERE d.id IN (",
                 derivation_scope!(),
                 ")"
             ),
@@ -383,15 +401,15 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
                 "allow_substitutes",
                 "closure_size",
                 "is_fixed_output",
-                "walked",
-                "unwalked_inputs"
+                "inputs_recorded",
+                "unrecorded_input_closure_count"
             ]
         ),
         spec!(
             "derivation_output",
-            "CREATE TABLE derivation_output (id TEXT, derivation TEXT, name TEXT, hash TEXT, package TEXT, ca TEXT, nar_size INTEGER, created_at TEXT, external_url TEXT, nar_hash TEXT, file_size INTEGER, references_list TEXT, deriver TEXT, file_hash TEXT)",
+            "CREATE TABLE derivation_output (id TEXT, derivation TEXT, name TEXT, hash TEXT, package TEXT, ca TEXT, nar_size INTEGER, created_at TEXT, external_url TEXT, nar_hash TEXT, file_size INTEGER, references_list TEXT, deriver TEXT, file_hash TEXT, verified_by_upstream TEXT)",
             concat!(
-                "SELECT o.id::text, o.derivation::text, o.name::text, o.hash::text, o.package::text, o.ca::text, o.nar_size::text, o.created_at::text, o.external_url::text, o.nar_hash::text, o.file_size::text, o.references_list::text, o.deriver::text, o.file_hash::text FROM derivation_output o WHERE o.derivation IN (",
+                "SELECT o.id::text, o.derivation::text, o.name::text, o.hash::text, o.package::text, o.ca::text, o.nar_size::text, o.created_at::text, o.external_url::text, o.nar_hash::text, o.file_size::text, o.references_list::text, o.deriver::text, o.file_hash::text, o.verified_by_upstream::text FROM derivation_output o WHERE o.derivation IN (",
                 derivation_scope!(),
                 ")"
             ),
@@ -410,8 +428,20 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
                 "file_size",
                 "references_list",
                 "deriver",
-                "file_hash"
+                "file_hash",
+                "verified_by_upstream"
             ]
+        ),
+        spec!(
+            "derivation_input_source",
+            "CREATE TABLE derivation_input_source (derivation TEXT, hash TEXT, store_path TEXT, created_at TEXT)",
+            concat!(
+                "SELECT s.derivation::text, s.hash::text, '/nix/store/' || s.store_path, s.created_at::text FROM derivation_input_source s WHERE s.derivation IN (",
+                derivation_scope!(),
+                ")"
+            ),
+            "the exported derivations' input sources",
+            ["derivation", "hash", "store_path", "created_at"]
         ),
         spec!(
             "build_attempt",
@@ -593,9 +623,11 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
             concat!(
                 "SELECT dd.derivation::text, dd.dependency::text, dd.kind::text FROM derivation_dependency dd WHERE dd.derivation IN (",
                 own_derivations!(),
+                ") OR dd.derivation IN (",
+                own_unnamed_dependencies!(),
                 ")"
             ),
-            "the evaluation's own derivations, with both ends of every edge exported",
+            "both ends of every edge exported, plus the evaluation's own derivations and direct dependency edges with no shared build",
             ["derivation", "dependency", "kind"]
         ),
         spec!(
@@ -603,10 +635,10 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
             "CREATE TABLE cached_path (id TEXT, hash TEXT, package TEXT, file_hash TEXT, file_size INTEGER, nar_size INTEGER, nar_hash TEXT, ca TEXT, created_at TEXT, deriver TEXT, \"references\" TEXT)",
             concat!(
                 "SELECT c.id::text, c.hash::text, c.package::text, c.file_hash::text, c.file_size::text, c.nar_size::text, c.nar_hash::text, c.ca::text, c.created_at::text, c.deriver::text, c.\"references\"::text FROM cached_path c WHERE c.hash IN (",
-                cached_path_scope!(),
+                needed_cache_path_hashes!(),
                 ")"
             ),
-            "the exported derivations' output hashes and every path they reference, shared with every other evaluation that produced them",
+            "the exported derivations' outputs, .drv files and input sources, shared with every other evaluation that produced them",
             [
                 "id",
                 "hash",
@@ -626,7 +658,7 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
             "CREATE TABLE cached_path_signature (id TEXT, cached_path TEXT, cache TEXT, cache_name TEXT, signed INTEGER, last_fetched_at TEXT, fetch_count INTEGER, created_at TEXT)",
             concat!(
                 "SELECT s.id::text, s.cached_path::text, s.cache::text, c.name::text, (s.signature IS NOT NULL)::int::text, s.last_fetched_at::text, s.fetch_count::text, s.created_at::text FROM cached_path_signature s LEFT JOIN cache c ON c.id = s.cache WHERE s.cached_path IN (SELECT cp.id FROM cached_path cp WHERE cp.hash IN (",
-                cached_path_scope!(),
+                needed_cache_path_hashes!(),
                 "))"
             ),
             "the exported cached paths, one row per cache holding the path",

@@ -81,11 +81,13 @@ pub(crate) async fn repair_missing_inputs(
     failed_derivation: DerivationId,
     missing_paths: &[String],
 ) -> Result<()> {
-    use gradient_db::caches::demotion::{DemoteWhen, demote_cached_output, unwalk_parents_of};
+    use gradient_db::caches::demotion::{
+        DemoteWhen, clear_inputs_recorded_of_parents, demote_cached_output,
+    };
 
     let db = &ctx.worker_db;
     let mut purged = 0usize;
-    let mut parents_unwalked = 0usize;
+    let mut cleared_parent_count = 0usize;
     let mut kept: Vec<&str> = Vec::new();
     let mut demoted_producers: Vec<DerivationId> = Vec::new();
     for path in missing_paths {
@@ -105,8 +107,8 @@ pub(crate) async fn repair_missing_inputs(
             Ok(drvs) if !drvs.is_empty() => {
                 purged += 1;
                 if !any_reachable(db, &drvs).await {
-                    match unwalk_parents_of(ctx, hash).await {
-                        Ok(parents) => parents_unwalked += parents.len(),
+                    match clear_inputs_recorded_of_parents(ctx, hash).await {
+                        Ok(parents) => cleared_parent_count += parents.len(),
                         Err(e) => {
                             warn!(%path, error = %e, "repair: re-walk of the orphan producer's parents failed")
                         }
@@ -154,7 +156,7 @@ pub(crate) async fn repair_missing_inputs(
         purged,
         kept = kept.len(),
         sample = ?kept.iter().take(5).collect::<Vec<_>>(),
-        parents_unwalked,
+        cleared_parent_count,
         requeued,
         paths = missing_paths.len(),
         "Repaired missing inputs. Purged gone outputs. Marked derivations that list gone paths as unwalked. Kept present objects."

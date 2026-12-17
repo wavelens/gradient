@@ -22,10 +22,10 @@ async fn walk_leaf(case: &Case, evaluation: EvaluationId, path: &str, output: &s
     case.walk(case.tasked(evaluation, vec![leaf]).await).await
 }
 
-async fn unwalked_inputs(case: &Case, paths: &[&str]) -> Vec<i32> {
+async fn unrecorded_closure_counts(case: &Case, paths: &[&str]) -> Vec<i32> {
     let mut inputs = Vec::new();
     for path in paths {
-        inputs.push(case.derivation(path).await.unwalked_inputs);
+        inputs.push(case.derivation(path).await.unrecorded_input_closure_count);
     }
 
     inputs
@@ -38,7 +38,7 @@ async fn w01_unwalked_inputs_reads_build_inputs_only_and_ignores_a_runtime_stub(
         shape()
             .evaluation(e1)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .with_verified_serialized_derivation_hash_for_dependent_output_paths()
             .entry_point("pkg.a")
             .job()
@@ -61,8 +61,8 @@ async fn w01_unwalked_inputs_reads_build_inputs_only_and_ignores_a_runtime_stub(
 
     walk_leaf(&case, e1, C, C_OUT).await;
 
-    let inputs = unwalked_inputs(&case, &[A]).await;
-    assert_eq!(inputs, [0], "after 2: unwalked_inputs of A");
+    let inputs = unrecorded_closure_counts(&case, &[A]).await;
+    assert_eq!(inputs, [0], "after 2: unrecorded_input_closure_count of A");
     case.zero_drift("step 2").await;
 
     let known = case.known(&[A, B, C]).await;
@@ -79,7 +79,7 @@ async fn w02_a_chain_completes_level_by_level_in_a_single_batch() {
         shape()
             .evaluation(e1)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .with_verified_serialized_derivation_hash_for_dependent_output_paths()
             .entry_point("pkg.a")
             .job()
@@ -88,7 +88,7 @@ async fn w02_a_chain_completes_level_by_level_in_a_single_batch() {
             .output(A_OUT)
             .depends_on(B)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .with_verified_serialized_derivation_hash_for_dependent_output_paths()
             .job()
             .probed()
@@ -102,8 +102,12 @@ async fn w02_a_chain_completes_level_by_level_in_a_single_batch() {
 
     walk_leaf(&case, e1, C, C_OUT).await;
 
-    let inputs = unwalked_inputs(&case, &[C, B, A]).await;
-    assert_eq!(inputs, [0, 0, 0], "after 1: unwalked_inputs of C, B, A");
+    let inputs = unrecorded_closure_counts(&case, &[C, B, A]).await;
+    assert_eq!(
+        inputs,
+        [0, 0, 0],
+        "after 1: unrecorded_input_closure_count of C, B, A"
+    );
     let known = case.known(&[A, B, C]).await;
     assert_eq!(known, [A, B, C], "after 1: known_derivations");
     case.zero_drift("step 1").await;
@@ -117,7 +121,7 @@ async fn w03_both_unknown_inputs_of_a_diamond_top_drop_with_its_leaf() {
         shape()
             .evaluation(e1)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.a")
             .job()
             .probed()
@@ -126,14 +130,14 @@ async fn w03_both_unknown_inputs_of_a_diamond_top_drop_with_its_leaf() {
             .depends_on(B)
             .depends_on(C)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
             .output(B_OUT)
             .depends_on(D)
             .derivation(C)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -145,19 +149,29 @@ async fn w03_both_unknown_inputs_of_a_diamond_top_drop_with_its_leaf() {
     .await;
 
     let diamond = [A, B, C, D];
-    let inputs = unwalked_inputs(&case, &diamond).await;
-    assert_eq!(inputs, [2, 1, 1, 0], "given: unwalked_inputs of A to D");
+    let inputs = unrecorded_closure_counts(&case, &diamond).await;
+    assert_eq!(
+        inputs,
+        [2, 1, 1, 0],
+        "given: unrecorded_input_closure_count of A to D"
+    );
 
     walk_leaf(&case, e1, D, D_OUT).await;
 
-    let inputs = unwalked_inputs(&case, &diamond).await;
-    assert_eq!(inputs, [0; 4], "after 1: unwalked_inputs of A to D");
+    let inputs = unrecorded_closure_counts(&case, &diamond).await;
+    assert_eq!(
+        inputs, [0; 4],
+        "after 1: unrecorded_input_closure_count of A to D"
+    );
     case.zero_drift("step 1").await;
 
     walk_leaf(&case, e1, D, D_OUT).await;
 
-    let inputs = unwalked_inputs(&case, &diamond).await;
-    assert_eq!(inputs, [0; 4], "after 2: unwalked_inputs of A to D");
+    let inputs = unrecorded_closure_counts(&case, &diamond).await;
+    assert_eq!(
+        inputs, [0; 4],
+        "after 2: unrecorded_input_closure_count of A to D"
+    );
     case.zero_drift("step 2").await;
     case.finish().await;
 }
@@ -171,7 +185,7 @@ async fn w04_missing_producerless_drv_in_cache_fails_build_marks_derivation_not_
             .evaluation(e1)
             .evaluation_status(EvaluationStatus::Building)
             .derivation(X)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.x")
             .job()
             .probed()
@@ -179,7 +193,7 @@ async fn w04_missing_producerless_drv_in_cache_fails_build_marks_derivation_not_
             .output(X_OUT)
             .depends_on(A)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -198,9 +212,12 @@ async fn w04_missing_producerless_drv_in_cache_fails_build_marks_derivation_not_
     let stored = case.find_cached_path(drv_hash).await;
     assert_eq!(stored, None, "after 1: cached_path(A.drv)");
     let derivation = case.derivation(A).await;
-    assert!(!derivation.walked, "after 1: derivation(A).walked");
-    let inputs = unwalked_inputs(&case, &[X]).await;
-    assert_eq!(inputs, [1], "after 1: unwalked_inputs of X");
+    assert!(
+        !derivation.inputs_recorded,
+        "after 1: derivation(A).inputs_recorded"
+    );
+    let inputs = unrecorded_closure_counts(&case, &[X]).await;
+    assert_eq!(inputs, [1], "after 1: unrecorded_input_closure_count of X");
     let a = case.sb(A).await;
     let columns = (a.status, a.attempt, a.wanted);
     assert_eq!(columns, (FailedTransient, 1, true), "after 1: sb(A)");

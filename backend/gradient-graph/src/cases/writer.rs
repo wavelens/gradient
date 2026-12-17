@@ -60,10 +60,10 @@ use gradient_util::telemetry::metric::{
 };
 
 const DERIVATION_UPDATE_TRANSACTION_ID_TRIGGER_SQL: &str = "
-    CREATE TRIGGER note_top_level_transaction_on_unwalked_inputs_update
-        AFTER UPDATE OF unwalked_inputs ON derivation
-        FOR EACH ROW WHEN (OLD.unwalked_inputs <> NEW.unwalked_inputs)
-        EXECUTE FUNCTION note_transaction('unwalked_inputs');
+    CREATE TRIGGER record_top_level_transaction_id_on_unrecorded_input_closure_count_update
+        AFTER UPDATE OF unrecorded_input_closure_count ON derivation
+        FOR EACH ROW WHEN (OLD.unrecorded_input_closure_count <> NEW.unrecorded_input_closure_count)
+        EXECUTE FUNCTION note_transaction('unrecorded_input_closure_count');
     CREATE TRIGGER note_wanted_change_transaction_id
         AFTER UPDATE OF wanted ON derivation_build
         FOR EACH ROW WHEN (OLD.wanted <> NEW.wanted)
@@ -195,7 +195,7 @@ async fn insert_many_created_shared_builds_with_wrong_blocking_deps(case: &Case,
             hash: format!("{i:032}"),
             name: "bulk".into(),
             architecture: "x86_64-linux".into(),
-            walked: true,
+            inputs_recorded: true,
             created_at: test_date(),
             ..Default::default()
         })
@@ -826,7 +826,7 @@ async fn m12_graph_writer_retries_row_lock_then_fails_when_lock_never_released()
         "after 1: error once every attempt failed"
     );
     let b = case.derivation(B).await;
-    assert!(!b.walked, "after 1: derivation(B) is still a stub");
+    assert!(!b.inputs_recorded, "after 1: derivation(B) is still a stub");
     assert_eq!(case.gv(e1).await, gv, "after 1: gv(E1) unchanged");
     derivation_b_build_row_lock_transaction
         .rollback()
@@ -864,7 +864,7 @@ async fn m12_graph_writer_retries_row_lock_then_fails_when_lock_never_released()
         "after 2: commit on the third attempt"
     );
     let b = case.derivation(B).await;
-    assert!(b.walked, "after 2: derivation(B) walked");
+    assert!(b.inputs_recorded, "after 2: derivation(B) walked");
     assert_eq!(case.gv(e1).await, gv + 1, "after 2: gv(E1) +1 exactly");
     case.zero_drift("step 2").await;
     case.finish().await;
@@ -938,7 +938,7 @@ async fn m14_two_check_steps_repair_counters_and_a_large_scope_in_several_transa
     let case = Case::start(chain(e1)).await;
     let (a, b) = (case.db.id_of(A).await, case.db.id_of(B).await);
     case.sql(&format!(
-        "UPDATE derivation SET unwalked_inputs = 3 WHERE id = '{a}'"
+        "UPDATE derivation SET unrecorded_input_closure_count = 3 WHERE id = '{a}'"
     ))
     .await;
     case.sql(&format!(
@@ -959,19 +959,22 @@ async fn m14_two_check_steps_repair_counters_and_a_large_scope_in_several_transa
         (1, 1),
         "after 1: {report:?}"
     );
-    let unwalked =
-        distinct_top_level_transaction_ids_that_changed_counter_column(&case, "unwalked_inputs")
-            .await;
+    let closure_count_changed_tx_ids =
+        distinct_top_level_transaction_ids_that_changed_counter_column(
+            &case,
+            "unrecorded_input_closure_count",
+        )
+        .await;
     let wanted =
         distinct_top_level_transaction_ids_that_changed_counter_column(&case, "wanted").await;
     assert_eq!(
-        unwalked.len(),
+        closure_count_changed_tx_ids.len(),
         1,
-        "after 1: repaired 1 transaction unwalked_inputs"
+        "after 1: repaired 1 transaction unrecorded_input_closure_count"
     );
     assert_eq!(wanted.len(), 1, "after 1: wanted = 1 repaired transaction");
     assert!(
-        unwalked.is_disjoint(&wanted),
+        closure_count_changed_tx_ids.is_disjoint(&wanted),
         "after 1: one commit per step, each in its own transaction"
     );
     case.zero_drift("step 1").await;
@@ -1046,7 +1049,7 @@ async fn consistency_check_adopts_orphaned_subtrees_under_live_evaluation_leaves
         shape()
             .evaluation(e1)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.a")
             .job()
             .probed()
@@ -1055,28 +1058,28 @@ async fn consistency_check_adopts_orphaned_subtrees_under_live_evaluation_leaves
             .depends_on(B)
             .depends_on(D)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
             .output(B_OUT)
             .depends_on(C)
             .derivation(C)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
             .output(C_OUT)
             .build_status(BuildStatus::Queued)
             .derivation(D)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
             .output(D_OUT)
             .build_status(BuildStatus::Queued)
             .derivation(Z)
-            .walked()
+            .inputs_recorded()
             .probed()
             .drv_cached()
             .output(Z_OUT)
@@ -1177,7 +1180,7 @@ async fn row_lock_timeout_in_first_step_still_repairs_wanted_counter_of_other_bu
     let case = Case::start(chain(e1)).await;
     let (a, b) = (case.db.id_of(A).await, case.db.id_of(B).await);
     case.sql(&format!(
-        "UPDATE derivation SET unwalked_inputs = 3 WHERE id = '{a}'"
+        "UPDATE derivation SET unrecorded_input_closure_count = 3 WHERE id = '{a}'"
     ))
     .await;
     case.sql(&format!(
@@ -1284,7 +1287,7 @@ async fn m15_two_batches_of_different_evaluations_committed_in_separate_transact
     let waiting = poll_once_and_check_still_pending(second.as_mut()).await;
     assert!(waiting, "After 2: batches from E2 wait for the lock");
     let b = case.derivation(B).await;
-    assert!(!b.walked, "after 2: derivation(B) is still a stub");
+    assert!(!b.inputs_recorded, "after 2: derivation(B) is still a stub");
     derivation_b_build_row_lock_transaction
         .rollback()
         .await
@@ -1292,7 +1295,7 @@ async fn m15_two_batches_of_different_evaluations_committed_in_separate_transact
 
     second.await.expect("After 3: second result is OK");
     let b = case.derivation(B).await;
-    assert!(b.walked, "After 3: derivation(B) walked");
+    assert!(b.inputs_recorded, "After 3: derivation(B) walked");
     case.zero_drift("step 3").await;
     case.finish().await;
 }
@@ -1466,7 +1469,7 @@ async fn test_first_recount_postgres_lock_timeout_still_commits_demotion_of_comp
             .await;
     let c = case.db.id_of(C).await;
     case.sql(&format!(
-        "UPDATE derivation SET unwalked_inputs = 3 WHERE id = '{c}'"
+        "UPDATE derivation SET unrecorded_input_closure_count = 3 WHERE id = '{c}'"
     ))
     .await;
     let holder = case
@@ -1517,7 +1520,7 @@ async fn test_completed_build_demotion_postgres_lock_timeout_still_repairs_walk_
             .await;
     let (b, c) = (case.db.id_of(B).await, case.db.id_of(C).await);
     case.sql(&format!(
-        "UPDATE derivation SET unwalked_inputs = 3 WHERE id = '{c}'"
+        "UPDATE derivation SET unrecorded_input_closure_count = 3 WHERE id = '{c}'"
     ))
     .await;
     let holder = case
@@ -1579,7 +1582,7 @@ async fn test_completed_build_demotion_non_lock_database_error_returns_round_rep
             .await;
     let (b, c) = (case.db.id_of(B).await, case.db.id_of(C).await);
     case.sql(&format!(
-        "UPDATE derivation SET unwalked_inputs = 3 WHERE id = '{c}'; \
+        "UPDATE derivation SET unrecorded_input_closure_count = 3 WHERE id = '{c}'; \
          CREATE FUNCTION reject_derivation_build_status_change_for_build_b() \
          RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
            RAISE EXCEPTION 'injected'; \
@@ -1841,7 +1844,7 @@ const BUILD_ATTEMPT_WRITE_TRANSACTION_TRIGGER_SQL: &str = "
 pub(super) fn building_with_open_dispatch(shape: Shape, path: &str, output: &str) -> Shape {
     shape
         .derivation(path)
-        .walked()
+        .inputs_recorded()
         .job()
         .probed()
         .drv_cached()
@@ -1861,7 +1864,7 @@ pub(super) fn add_parent_derivations(shape: Shape, dependency_derivation: &str) 
     (0..TEST_PARENT_DERIVATIONS_WAITING).fold(shape, |shape, index| {
         shape
             .derivation(&parent_drv_path(index))
-            .walked()
+            .inputs_recorded()
             .entry_point(&format!("pkg.p{index}"))
             .job()
             .probed()
@@ -2154,7 +2157,7 @@ async fn m15_an_output_report_of_a_closed_dispatch_is_ignored() {
 fn queued_build(shape: Shape, path: &str, output: &str) -> Shape {
     shape
         .derivation(path)
-        .walked()
+        .inputs_recorded()
         .entry_point(path)
         .job()
         .probed()

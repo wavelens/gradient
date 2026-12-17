@@ -60,8 +60,8 @@ async fn named(case: &Case, evaluation: EvaluationId, path: &str) -> bool {
     case.job(evaluation, path).await.is_some()
 }
 
-async fn unwalked_inputs(case: &Case, path: &str) -> i32 {
-    case.derivation(path).await.unwalked_inputs
+async fn read_unrecorded_input_closure_count(case: &Case, path: &str) -> i32 {
+    case.derivation(path).await.unrecorded_input_closure_count
 }
 
 async fn walk(
@@ -94,8 +94,16 @@ async fn b01_a_first_batch_writes_its_graph_rows_and_leaves_the_unwanted_stub_sk
     let report = walk(&case, e1, vec![a_above_b()]).await;
 
     let (a, b) = (case.derivation(A).await, case.derivation(B).await);
-    assert_eq!((a.walked, a.unwalked_inputs), (true, 1), "after 1: A");
-    assert_eq!((b.walked, b.unwalked_inputs), (false, 0), "after 1: B");
+    assert_eq!(
+        (a.inputs_recorded, a.unrecorded_input_closure_count),
+        (true, 1),
+        "after 1: A"
+    );
+    assert_eq!(
+        (b.inputs_recorded, b.unrecorded_input_closure_count),
+        (false, 0),
+        "after 1: B"
+    );
     let kind = case.edge_kind(A, B).await;
     assert_eq!(kind, Some(EdgeKind::Buildtime), "after 1: edge(A,B).kind");
     let output = case.output_of(A, "out").await;
@@ -172,7 +180,7 @@ async fn b02_a_batch_outside_the_evaluating_statuses_is_skipped_and_fetching_is_
 
     assert!(!report.skipped, "after 2: report.skipped");
     let a = case.derivation(A).await;
-    assert!(a.walked, "after 2: derivation(A).walked");
+    assert!(a.inputs_recorded, "after 2: derivation(A).inputs_recorded");
     assert!(named(&case, e2, A).await, "after 2: build_job(E2,A)");
     assert!(case.gv(e2).await > gv, "after 2: gv(E2) rose");
     case.zero_drift("step 2").await;
@@ -187,7 +195,7 @@ async fn b03_walking_a_stub_marks_it_walked_and_drops_the_unwalked_inputs_of_its
             .evaluation(e1)
             .with_http_upstream()
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .with_verified_serialized_derivation_hash_for_dependent_output_paths()
             .entry_point("pkg.a")
             .job()
@@ -205,9 +213,12 @@ async fn b03_walking_a_stub_marks_it_walked_and_drops_the_unwalked_inputs_of_its
     let report = walk(&case, e1, vec![walked(B, B_OUT, &[])]).await;
 
     let b = case.derivation(B).await;
-    assert!(b.walked, "after 1: derivation(B).walked");
-    let inputs = unwalked_inputs(&case, A).await;
-    assert_eq!(inputs, 0, "after 1: derivation(A).unwalked_inputs");
+    assert!(b.inputs_recorded, "after 1: derivation(B).inputs_recorded");
+    let inputs = read_unrecorded_input_closure_count(&case, A).await;
+    assert_eq!(
+        inputs, 0,
+        "after 1: derivation(A).unrecorded_input_closure_count"
+    );
     assert_eq!(report.walked, 1, "after 1: report.walked");
     let asked = case.ids(&[B]).await;
     assert_eq!(as_set(&report.to_probe), asked, "after 1: report.to_probe");
@@ -274,7 +285,7 @@ async fn b05_a_build_edge_onto_a_runtime_edge_becomes_both_and_the_counters_incl
         shape()
             .evaluation(e1)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.a")
             .job()
             .probed()
@@ -303,8 +314,11 @@ async fn b05_a_build_edge_onto_a_runtime_edge_becomes_both_and_the_counters_incl
     assert_eq!(to_c, Some(EdgeKind::Both), "after 1: edge(A,C).kind");
     let to_d = case.edge_kind(A, D).await;
     assert_eq!(to_d, Some(EdgeKind::Buildtime), "after 1: edge(A,D).kind");
-    let inputs = unwalked_inputs(&case, A).await;
-    assert_eq!(inputs, 3, "after 1: derivation(A).unwalked_inputs");
+    let inputs = read_unrecorded_input_closure_count(&case, A).await;
+    assert_eq!(
+        inputs, 3,
+        "after 1: derivation(A).unrecorded_input_closure_count"
+    );
     let a = case.sb(A).await;
     let columns = (a.blocking_deps, a.missing_runtime_deps, a.status);
     assert_eq!(columns, (3, 2, Created), "after 1: sb(A)");
@@ -329,7 +343,7 @@ async fn b06_a_grown_edge_set_raises_graph_version_of_every_naming_evaluation_on
             .evaluation(e1)
             .with_http_upstream()
             .derivation(X)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.x")
             .job()
             .probed()
@@ -341,7 +355,7 @@ async fn b06_a_grown_edge_set_raises_graph_version_of_every_naming_evaluation_on
             .evaluation(e2)
             .with_http_upstream()
             .derivation(Y)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.y")
             .job()
             .probed()
@@ -353,7 +367,7 @@ async fn b06_a_grown_edge_set_raises_graph_version_of_every_naming_evaluation_on
             .evaluation(e3)
             .with_http_upstream()
             .derivation(Z)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.z")
             .job()
             .probed()
@@ -368,13 +382,13 @@ async fn b06_a_grown_edge_set_raises_graph_version_of_every_naming_evaluation_on
     walk(&case, e1, vec![walked(A, A_OUT, &[B, C])]).await;
 
     let a = case.derivation(A).await;
-    let columns = (a.walked, a.unwalked_inputs);
+    let columns = (a.inputs_recorded, a.unrecorded_input_closure_count);
     assert_eq!(columns, (true, 2), "after 1: derivation(A)");
     for stub in [B, C] {
         let kind = case.edge_kind(A, stub).await;
         assert_eq!(kind, Some(EdgeKind::Buildtime), "after 1: edge(A, {stub})");
         let derivation = case.derivation(stub).await;
-        assert!(!derivation.walked, "after 1: {stub} is a stub");
+        assert!(!derivation.inputs_recorded, "after 1: {stub} is a stub");
         assert!(named(&case, e1, stub).await, "after 1: E1 job on {stub}");
         assert!(!named(&case, e2, stub).await, "after 1: E2 job on {stub}");
     }
@@ -386,8 +400,11 @@ async fn b06_a_grown_edge_set_raises_graph_version_of_every_naming_evaluation_on
     let columns = (a.status, a.wanted, a.blocking_deps, a.probed);
     assert_eq!(columns, (Created, true, 2, false), "after 1: sb(A)");
     for parent in [X, Y] {
-        let inputs = unwalked_inputs(&case, parent).await;
-        assert_eq!(inputs, 1, "after 1: unwalked_inputs of {parent}");
+        let inputs = read_unrecorded_input_closure_count(&case, parent).await;
+        assert_eq!(
+            inputs, 1,
+            "after 1: unrecorded_input_closure_count of {parent}"
+        );
     }
 
     let counters = [case.counters(e1).await, case.counters(e2).await];
@@ -468,7 +485,7 @@ async fn b08_walked_derivation_build_limits_are_written_onto_its_derivation_row_
             .evaluation(e1)
             .with_http_upstream()
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.a")
             .job()
             .probed()
@@ -500,8 +517,11 @@ async fn b08_walked_derivation_build_limits_are_written_onto_its_derivation_row_
     let c = case.sb(C).await;
     let columns = (c.status, c.wanted);
     assert_eq!(columns, (Skipped, false), "after 1: sb(C)");
-    let inputs = unwalked_inputs(&case, A).await;
-    assert_eq!(inputs, 1, "after 1: derivation(A).unwalked_inputs");
+    let inputs = read_unrecorded_input_closure_count(&case, A).await;
+    assert_eq!(
+        inputs, 1,
+        "after 1: derivation(A).unrecorded_input_closure_count"
+    );
     case.zero_drift("step 1").await;
     case.finish().await;
 }
@@ -532,8 +552,11 @@ async fn b09_a_derivation_with_a_stored_output_starts_substituted_and_fetchable(
     let a = case.sb(A).await;
     let columns = (a.status, a.wanted, a.blocking_deps, a.probed);
     assert_eq!(columns, (Created, true, 0, false), "after 1: sb(A)");
-    let inputs = unwalked_inputs(&case, A).await;
-    assert_eq!(inputs, 0, "after 1: derivation(A).unwalked_inputs");
+    let inputs = read_unrecorded_input_closure_count(&case, A).await;
+    assert_eq!(
+        inputs, 0,
+        "after 1: derivation(A).unrecorded_input_closure_count"
+    );
     let counters = case.counters(e1).await;
     assert_eq!(counters, [2, 1, 0, 0, 0], "after 1: counters(E1)");
     let stored = case.output_stored(B, "out").await;
@@ -611,7 +634,7 @@ async fn b12_an_entry_point_is_not_duplicated_and_a_batch_without_a_task_creates
         shape()
             .evaluation(e1)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.a")
             .job()
             .probed()
@@ -645,7 +668,10 @@ async fn b12_an_entry_point_is_not_duplicated_and_a_batch_without_a_task_creates
     let entry_point = case.entry_point(e1, "pkg.c").await;
     assert_eq!(entry_point, None, "after 2: entry_point(E1, pkg.c)");
     let derivation = case.derivation(C).await;
-    assert!(derivation.walked, "after 2: derivation(C).walked");
+    assert!(
+        derivation.inputs_recorded,
+        "after 2: derivation(C).inputs_recorded"
+    );
     assert!(named(&case, e1, C).await, "after 2: build_job(E1,C)");
     let counters = case.counters(e1).await;
     assert_eq!(counters, [2, 1, 0, 1, 0], "after 2: counters(E1)");
@@ -678,7 +704,7 @@ async fn b14_walking_a_referenced_derivation_gives_its_referrer_a_runtime_edge()
             .evaluation(e1)
             .with_http_upstream()
             .derivation(X)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.x")
             .job()
             .probed()
@@ -687,7 +713,7 @@ async fn b14_walking_a_referenced_derivation_gives_its_referrer_a_runtime_edge()
             .depends_on(A)
             .build_status(Queued)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -731,7 +757,7 @@ async fn b15_a_batch_writes_no_cache_available_on_a_second_producer_of_a_known_o
             .evaluation(e1)
             .with_http_upstream()
             .derivation(F1)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.f1")
             .job()
             .probed()
@@ -790,7 +816,7 @@ async fn b17_derivations_walked_in_the_same_batch_are_not_stubbed_and_all_go_to_
 
     for path in [A, B, C] {
         let row = case.derivation(path).await;
-        let columns = (row.walked, row.unwalked_inputs);
+        let columns = (row.inputs_recorded, row.unrecorded_input_closure_count);
         assert_eq!(columns, (true, 0), "after 1: derivation({path})");
     }
 
@@ -850,7 +876,7 @@ async fn b19_a_kind_upgrade_to_both_is_a_grown_edge_set_for_the_other_naming_eva
             .evaluation(e1)
             .with_http_upstream()
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.a")
             .job()
             .probed()
@@ -859,7 +885,7 @@ async fn b19_a_kind_upgrade_to_both_is_a_grown_edge_set_for_the_other_naming_eva
             .runtime_depends_on(B)
             .build_status(Queued)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -879,8 +905,11 @@ async fn b19_a_kind_upgrade_to_both_is_a_grown_edge_set_for_the_other_naming_eva
 
     let kind = case.edge_kind(A, B).await;
     assert_eq!(kind, Some(EdgeKind::Both), "after 1: edge(A,B).kind");
-    let inputs = unwalked_inputs(&case, A).await;
-    assert_eq!(inputs, 0, "after 1: derivation(A).unwalked_inputs");
+    let inputs = read_unrecorded_input_closure_count(&case, A).await;
+    assert_eq!(
+        inputs, 0,
+        "after 1: derivation(A).unrecorded_input_closure_count"
+    );
     let after = (case.gv(e1).await, case.gv(e2).await);
     assert_eq!(after, (gv.0 + 1, gv.1 + 1), "after 1: gv of E1, E2");
     let a = case.sb(A).await;
@@ -897,7 +926,7 @@ async fn b20_a_batch_with_errors_stores_the_message_and_the_verdict_is_failed() 
         shape()
             .evaluation(e1)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.a")
             .job()
             .probed()
@@ -986,7 +1015,7 @@ async fn b22_a_batch_with_shared_and_two_feature_requirements_writes_expected_ro
     let seed = shape()
         .evaluation(e1)
         .derivation(X)
-        .walked()
+        .inputs_recorded()
         .feature("kvm")
         .build_status(Skipped);
     let case = Case::start(seed).await;
@@ -1077,7 +1106,7 @@ async fn read_comparable_graph_summary_for_derivation_paths(
         builds.push((
             shared_build(case, path).await,
             named(case, evaluation, path).await,
-            unwalked_inputs(case, path).await,
+            read_unrecorded_input_closure_count(case, path).await,
         ));
     }
     let mut edges = Vec::new();
@@ -1245,7 +1274,7 @@ async fn the_first_evaluation_on_an_empty_database_is_analysed_before_its_second
     assert_eq!(second.len(), 2000);
     let fresh = vec![true; second.len()];
     let seed = gradient_db::sql::registry()
-        .find(|query| query.name == "SEED_UNWALKED_INPUTS")
+        .find(|query| query.name == "SEED_UNRECORDED_INPUT_CLOSURE_COUNTS")
         .expect("the registry holds the walk completeness seed");
     let plan: Vec<String> = connection
         .query_all_raw(seed.bind_built(
@@ -1266,7 +1295,7 @@ async fn the_first_evaluation_on_an_empty_database_is_analysed_before_its_second
 }
 
 const RECORDED_ROWS_BY_DERIVATION_HASH_SQL: [&str; 4] = [
-    "SELECT concat_ws(' ', hash, name, walked, unwalked_inputs, closure_size) FROM derivation ORDER BY 1",
+    "SELECT concat_ws(' ', hash, name, inputs_recorded, unrecorded_input_closure_count, closure_size) FROM derivation ORDER BY 1",
     "SELECT concat_ws(' ', d.hash, p.hash, e.kind, e.dependency_outputs::text) FROM derivation_dependency e \
      JOIN derivation d ON d.id = e.derivation JOIN derivation p ON p.id = e.dependency ORDER BY 1",
     "SELECT concat_ws(' ', d.hash, b.status, b.wanted, b.blocking_deps) FROM derivation_build b \
@@ -1366,7 +1395,7 @@ async fn a_recorded_edge_that_was_runtime_only_joins_the_closure() {
         shape()
             .evaluation(e1)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.a")
             .job()
             .probed()
@@ -1375,7 +1404,7 @@ async fn a_recorded_edge_that_was_runtime_only_joins_the_closure() {
             .build_status(Queued)
             .runtime_depends_on(B)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .job(),
     )
     .await;

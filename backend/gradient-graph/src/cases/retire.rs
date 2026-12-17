@@ -115,7 +115,7 @@ async fn r02_a_build_that_only_referenced_the_path_stays_terminal_and_loses_its_
         shape()
             .evaluation(e1)
             .derivation(X)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.x")
             .job()
             .probed()
@@ -124,7 +124,7 @@ async fn r02_a_build_that_only_referenced_the_path_stays_terminal_and_loses_its_
             .depends_on(B)
             .build_status(Queued)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -134,7 +134,7 @@ async fn r02_a_build_that_only_referenced_the_path_stays_terminal_and_loses_its_
             .references(&[(B_OUT, "b"), (D_OUT, "d")])
             .runtime_depends_on(D)
             .derivation(D)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -177,7 +177,7 @@ async fn r03_removing_cached_drv_file_marks_derivation_not_walked_moves_queued_b
     let case = Case::start(
         chain(e1)
             .derivation(C)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.c")
             .job()
             .probed()
@@ -196,8 +196,8 @@ async fn r03_removing_cached_drv_file_marks_derivation_not_walked_moves_queued_b
     let b = case.sb(B).await;
     let b = (b.status, b.wanted);
     assert_eq!(b, (Created, true), "after 1: sb(B)");
-    let walked = case.derivation(B).await.walked;
-    assert!(!walked, "after 1: derivation(B).walked");
+    let inputs_recorded = case.derivation(B).await.inputs_recorded;
+    assert!(!inputs_recorded, "after 1: derivation(B).inputs_recorded");
     let c = case.sb(C).await.status;
     assert_eq!(c, Building, "after 1: sb(C).status");
     let counters = case.counters(e1).await;
@@ -208,8 +208,8 @@ async fn r03_removing_cached_drv_file_marks_derivation_not_walked_moves_queued_b
 
     let b = case.sb(B).await.status;
     assert_eq!(b, Created, "after 2: sb(B).status");
-    let walked = case.derivation(B).await.walked;
-    assert!(!walked, "after 2: derivation(B).walked");
+    let inputs_recorded = case.derivation(B).await.inputs_recorded;
+    assert!(!inputs_recorded, "after 2: derivation(B).inputs_recorded");
     case.zero_drift("step 2").await;
 
     let leaf = with_output(drv(B, &[]), B_OUT);
@@ -313,7 +313,7 @@ async fn r06_retiring_a_path_with_two_producers_resets_both() {
         shape()
             .evaluation(e1)
             .derivation(F1)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.f1")
             .job()
             .probed()
@@ -322,7 +322,7 @@ async fn r06_retiring_a_path_with_two_producers_resets_both() {
             .build_status(Completed)
             .cached_output(F1)
             .derivation(F2)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.f2")
             .job()
             .probed()
@@ -360,7 +360,7 @@ async fn r07_a_building_parent_outlasts_the_retire_of_its_input_and_ends_incompl
             .evaluation(e1)
             .evaluation_status(EvaluationStatus::Building)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.a")
             .job()
             .probed()
@@ -371,7 +371,7 @@ async fn r07_a_building_parent_outlasts_the_retire_of_its_input_and_ends_incompl
             .attempt(AttemptOutcome::Running, None)
             .open_assignment()
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -415,7 +415,7 @@ async fn r08_a_three_level_runtime_chain_reverses_exactly() {
         shape()
             .evaluation(e1)
             .derivation(P)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.p")
             .job()
             .probed()
@@ -424,7 +424,7 @@ async fn r08_a_three_level_runtime_chain_reverses_exactly() {
             .depends_on(X)
             .build_status(Queued)
             .derivation(X)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -433,7 +433,7 @@ async fn r08_a_three_level_runtime_chain_reverses_exactly() {
             .cached_output(X)
             .runtime_depends_on(A)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -442,7 +442,7 @@ async fn r08_a_three_level_runtime_chain_reverses_exactly() {
             .cached_output(A)
             .runtime_depends_on(B)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -528,7 +528,7 @@ async fn r10_demoting_a_stored_unneeded_output_of_a_complete_shared_build_counts
         shape()
             .evaluation(e1)
             .derivation(D)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.d")
             .job()
             .probed()
@@ -538,7 +538,7 @@ async fn r10_demoting_a_stored_unneeded_output_of_a_complete_shared_build_counts
             .build_status(Completed)
             .runtime_depends_on(B)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()

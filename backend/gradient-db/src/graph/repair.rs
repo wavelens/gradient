@@ -33,6 +33,7 @@ pub struct RepairReport {
     pub thawed: u64,
     pub cached_repaired: usize,
     pub adopted: usize,
+    pub dependencies_moved: u64,
     pub dependency_failed: Vec<TransitionChange>,
     pub promoted: Vec<TransitionChange>,
 }
@@ -42,6 +43,7 @@ impl RepairReport {
         self.thawed == 0
             && self.cached_repaired == 0
             && self.adopted == 0
+            && self.dependencies_moved == 0
             && self.dependency_failed.is_empty()
             && self.promoted.is_empty()
     }
@@ -52,6 +54,7 @@ pub enum RepairStep {
     RequeueFailedClosureBuilds,
     RepairEvalSharedBuilds,
     PropagateDependencyFailure,
+    MoveRuntimeDepsToRecordedTwin,
     AdoptPendingClosureChunk {
         remaining: Option<Vec<DerivationId>>,
         evaluations: Vec<EvaluationId>,
@@ -84,6 +87,7 @@ pub fn log_repair_progress(scope: RepairScope, report: &RepairReport) {
             thawed = report.thawed,
             cached_repaired = report.cached_repaired,
             adopted = report.adopted,
+            dependencies_moved = report.dependencies_moved,
             dependency_failed = report.dependency_failed.len(),
             promoted = report.promoted.len(),
             "graph repair made progress"
@@ -133,6 +137,29 @@ pub async fn next_repair_step(
             report.dependency_failed =
                 crate::graph::promotion::repair_dependency_failed(db, evaluation).await?;
             emit_transition_effects(ctx, &report.dependency_failed).await?;
+            Ok(Some(match scope {
+                RepairScope::Unstick(_) => RepairStep::MoveRuntimeDepsToRecordedTwin,
+                RepairScope::Eval(_) | RepairScope::Retry(_) => {
+                    RepairStep::AdoptPendingClosureChunk {
+                        remaining: None,
+                        evaluations: Vec::new(),
+                    }
+                }
+            }))
+        }
+        RepairStep::MoveRuntimeDepsToRecordedTwin => {
+            let moved = crate::graph::runtime_dependencies::move_runtime_deps_to_recorded_twin(
+                db, evaluation,
+            )
+            .await?;
+            report.dependencies_moved = moved.dependencies_moved;
+            emit_transition_effects(ctx, &moved.changes).await?;
+            let advanced = crate::graph::can_start::advance_fetchable(db, &moved.complete).await?;
+            ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
+                advanced.marked,
+                advanced.parents_still_blocked,
+            );
+            emit_transition_effects(ctx, &advanced.changes).await?;
             Ok(Some(RepairStep::AdoptPendingClosureChunk {
                 remaining: None,
                 evaluations: Vec::new(),
@@ -290,7 +317,13 @@ mod tests {
         };
         let db = mock_db()
             .append_exec_results([exec(0), exec(0), exec(0), exec(0)])
-            .append_query_results([empty.clone(), empty.clone(), empty.clone(), empty.clone()])
+            .append_query_results([
+                empty.clone(),
+                empty.clone(),
+                empty.clone(),
+                empty.clone(),
+                empty.clone(),
+            ])
             .append_exec_results([exec(0)])
             .append_query_results([empty])
             .into_connection();

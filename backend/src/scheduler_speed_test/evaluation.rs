@@ -303,7 +303,7 @@ mod tests {
         let evaluation = EvaluationId::now_v7();
         let db = shape().evaluation(evaluation).into_database().await;
         db.execute(&format!(
-            "INSERT INTO derivation (id, hash, name, architecture, walked, created_at) \
+            "INSERT INTO derivation (id, hash, name, architecture, inputs_recorded, created_at) \
              SELECT uuidv7(), lpad(g::text, 32, '0'), 'd', '', false, now() \
              FROM generate_series(1, 70000) g; \
              INSERT INTO derivation_build (id, derivation, status, cache_available, \

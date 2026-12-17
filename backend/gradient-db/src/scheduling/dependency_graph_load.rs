@@ -16,7 +16,7 @@ use crate::scheduling::dependency_graph::{DependencyGraph, EvaluationDerivation}
 
 crate::sql! {
     LOAD_DERIVATIONS_FOR_EVALUATION_PAGE = r#"
-SELECT d.id, d.hash, d.name, d.walked
+SELECT d.id, d.hash, d.name, d.inputs_recorded
 FROM build_job j
 JOIN derivation d ON d.id = j.derivation
 WHERE j.evaluation = $1 AND j.derivation > $2
@@ -29,7 +29,7 @@ LIMIT $3
             "Evaluation derivations joined with build jobs enter memory at startup as a page of 30,000 rows. Rows access about 3 buffers each."
         );
 
-    DERIVATION_ROWS_BY_ID = "SELECT id, hash, name, walked FROM derivation WHERE id = ANY($1::uuid[])",
+    DERIVATION_ROWS_BY_ID = "SELECT id, hash, name, inputs_recorded FROM derivation WHERE id = ANY($1::uuid[])",
         params = [DerivationIds(64)],
         tier = Bulk;
 
@@ -242,7 +242,7 @@ fn evaluation_derivation_from_row(row: &QueryResult) -> Result<EvaluationDerivat
         id: DerivationId::new(row.try_get("", "id")?),
         hash: row.try_get("", "hash")?,
         name: row.try_get("", "name")?,
-        drv_file_reported: row.try_get("", "walked")?,
+        drv_file_reported: row.try_get("", "inputs_recorded")?,
         build_dependency_ids: Vec::new(),
     })
 }
@@ -297,38 +297,38 @@ mod tests {
         let db = shape()
             .evaluation(e1)
             .derivation(&r1)
-            .walked()
+            .inputs_recorded()
             .job()
             .depends_on(&x)
             .runtime_depends_on(&w)
             .derivation(&x)
-            .walked()
+            .inputs_recorded()
             .job()
             .depends_on(&y)
             .derivation(&y)
-            .walked()
+            .inputs_recorded()
             .job()
             .depends_on(&z)
             .derivation(&z)
-            .walked()
+            .inputs_recorded()
             .job()
             .derivation(&w)
-            .walked()
+            .inputs_recorded()
             .job()
             .evaluation(e2)
             .derivation(&r2)
-            .walked()
+            .inputs_recorded()
             .job()
             .depends_on(&x)
             .both_depends_on(&v)
             .derivation(&x)
             .job()
             .derivation(&v)
-            .walked()
+            .inputs_recorded()
             .job()
             .evaluation(e3)
             .derivation(&r3)
-            .walked()
+            .inputs_recorded()
             .job()
             .depends_on(&y)
             .into_database()
@@ -364,12 +364,12 @@ mod tests {
         let db = shape()
             .evaluation(running)
             .derivation(&drv(1))
-            .walked()
+            .inputs_recorded()
             .job()
             .evaluation(finished)
             .evaluation_status(EvaluationStatus::Completed)
             .derivation(&drv(2))
-            .walked()
+            .inputs_recorded()
             .job()
             .into_database()
             .await;
@@ -391,17 +391,17 @@ mod tests {
             .evaluation(held)
             .evaluation_status(EvaluationStatus::Building)
             .derivation(&drv(1))
-            .walked()
+            .inputs_recorded()
             .job()
             .evaluation(recorded_elsewhere)
             .evaluation_status(EvaluationStatus::Waiting)
             .derivation(&drv(2))
-            .walked()
+            .inputs_recorded()
             .job()
             .evaluation(still_recording)
             .evaluation_status(EvaluationStatus::EvaluatingDerivation)
             .derivation(&drv(3))
-            .walked()
+            .inputs_recorded()
             .job()
             .into_database()
             .await;
@@ -461,7 +461,7 @@ mod tests {
 
     struct RandomShape {
         members: Vec<usize>,
-        unwalked: HashSet<usize>,
+        stub_node_indexes: HashSet<usize>,
         evaluation: EvaluationId,
     }
 
@@ -480,7 +480,7 @@ mod tests {
         let (evaluation, other) = (EvaluationId::now_v7(), EvaluationId::now_v7());
         let mut random = RandomShape {
             members: Vec::new(),
-            unwalked: HashSet::new(),
+            stub_node_indexes: HashSet::new(),
             evaluation,
         };
         let mut owner = Vec::with_capacity(DERIVATIONS);
@@ -494,7 +494,7 @@ mod tests {
                 None
             });
             if chance(10) {
-                random.unwalked.insert(node);
+                random.stub_node_indexes.insert(node);
             }
         }
         for evaluation in [evaluation, other] {
@@ -508,10 +508,10 @@ mod tests {
             if owner.is_some() {
                 fixture = fixture.job();
             }
-            if random.unwalked.contains(&node) {
+            if random.stub_node_indexes.contains(&node) {
                 continue;
             }
-            fixture = fixture.walked();
+            fixture = fixture.inputs_recorded();
             for dependency in first..node {
                 fixture = match next_random(&mut state) % 20 {
                     0 | 1 => fixture.depends_on(&drv(dependency)),
@@ -546,9 +546,9 @@ mod tests {
             for &node in &random.members {
                 members.push(db.id_of(&drv(node)).await);
             }
-            let unwalked: HashSet<DerivationId> = {
+            let stub_derivation_ids: HashSet<DerivationId> = {
                 let mut ids = HashSet::new();
-                for &node in &random.unwalked {
+                for &node in &random.stub_node_indexes {
                     ids.insert(db.id_of(&drv(node)).await);
                 }
                 ids
@@ -556,8 +556,8 @@ mod tests {
             let sql = sql_closure_ids(&connection, &members).await;
             for member in members {
                 let closure = &sql[&member];
-                let expected = (!unwalked.contains(&member)
-                    && closure.iter().all(|id| !unwalked.contains(id)))
+                let expected = (!stub_derivation_ids.contains(&member)
+                    && closure.iter().all(|id| !stub_derivation_ids.contains(id)))
                 .then_some(closure);
                 assert_eq!(
                     graph_closure_ids(&graph, member).as_ref(),

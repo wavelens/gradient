@@ -24,10 +24,10 @@ pub struct Model {
     pub allow_substitutes: bool,
     /// A stub row only named by a batch is `false` until walked. `true` is set once outputs,
     /// dependency edges and input sources are recorded.
-    pub walked: bool,
-    /// The walk is pruning on `walked AND unwalked_inputs = 0`. See
+    pub inputs_recorded: bool,
+    /// The walk is pruning on `inputs_recorded AND unrecorded_input_closure_count = 0`. See
     /// `gradient_db::graph::walk_completeness`.
-    pub unwalked_inputs: i32,
+    pub unrecorded_input_closure_count: i32,
     pub closure_size: Option<i64>,
     pub ifd: bool,
     pub timeout_secs: Option<i64>,

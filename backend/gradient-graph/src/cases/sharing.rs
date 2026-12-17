@@ -32,7 +32,7 @@ async fn x01_two_projects_share_the_rows_of_a_graph_and_finish_through_the_same_
             .evaluation(e1)
             .evaluation_status(EvaluationStatus::Building)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.a")
             .job()
             .probed()
@@ -40,7 +40,7 @@ async fn x01_two_projects_share_the_rows_of_a_graph_and_finish_through_the_same_
             .output(A_OUT)
             .depends_on(B)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .job()
             .drv_cached()
             .output(B_OUT)
@@ -125,7 +125,7 @@ async fn x02_a_second_walk_with_an_extra_dependency_makes_the_first_evaluation_w
         "after 1: edge(A,N)"
     );
     assert!(
-        !case.derivation(N).await.walked,
+        !case.derivation(N).await.inputs_recorded,
         "after 1: derivation(N) is a stub"
     );
     assert!(
@@ -140,9 +140,9 @@ async fn x02_a_second_walk_with_an_extra_dependency_makes_the_first_evaluation_w
     assert_eq!(top.status, BuildStatus::Created, "after 1: sb(A).status");
     assert_eq!(top.blocking_deps, 1, "after 1: sb(A).blocking_deps");
     assert_eq!(
-        case.derivation(A).await.unwalked_inputs,
+        case.derivation(A).await.unrecorded_input_closure_count,
         1,
-        "after 1: derivation(A).unwalked_inputs"
+        "after 1: derivation(A).unrecorded_input_closure_count"
     );
     assert_eq!(added.status, BuildStatus::Created, "after 1: sb(N).status");
     assert!(added.wanted, "after 1: sb(N).wanted");
@@ -242,7 +242,7 @@ async fn x05_a_later_evaluation_asks_the_probe_again_about_an_earlier_miss() {
             .evaluation(e1)
             .with_http_upstream()
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -278,7 +278,7 @@ async fn x05b_aborted_shared_build_forgets_earlier_miss() {
             .with_http_upstream()
             .evaluation_status(EvaluationStatus::Aborted)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -322,7 +322,7 @@ async fn later_evaluation_keeps_miss_and_probes_shared_build_again() {
             .with_http_upstream()
             .evaluation_status(EvaluationStatus::Building)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.b")
             .job()
             .probed()
@@ -380,7 +380,7 @@ async fn later_evaluation_without_upstream_marks_shared_build_missed_again() {
             .evaluation(e1)
             .evaluation_status(EvaluationStatus::Building)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.b")
             .job()
             .probed()
@@ -440,23 +440,23 @@ async fn x06_per_evaluation_adoption_names_open_shared_builds_b_and_d_when_walk_
         shape()
             .evaluation(e1)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.a")
             .job()
             .output(A_OUT)
             .runtime_depends_on(B)
             .derivation(B)
-            .walked()
+            .inputs_recorded()
             .job()
             .output(B_OUT)
             .runtime_depends_on(C)
             .derivation(C)
-            .walked()
+            .inputs_recorded()
             .job()
             .output(C_OUT)
             .runtime_depends_on(D)
             .derivation(D)
-            .walked()
+            .inputs_recorded()
             .job()
             .output(D_OUT),
     )

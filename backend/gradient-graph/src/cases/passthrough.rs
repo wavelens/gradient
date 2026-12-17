@@ -4,16 +4,20 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_db::graph::repair::RepairScope;
 use gradient_db::scheduling::dependency_graph::EvaluationDerivation;
 use gradient_entity::build::BuildStatus;
+use gradient_entity::derivation_dependency::EdgeKind;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::EvaluationId;
 use gradient_fixtures::shape::shape;
 use gradient_wire::types::BuildFailureKind;
 
 use super::{
-    A, A_OUT, B, B_OUT, BD, BD_OUT, Case, R, R_OUT, X, X_OUT, drv_nar, nar, pass, with_references,
+    A, A_OUT, B, B_OUT, B_OUT2, BD, BD_OUT, Case, R, R_OUT, S, S_OUT, T, X, X_OUT, drv_nar, nar,
+    pass, with_references,
 };
+use crate::messages::Transition;
 
 async fn substitute_miss(case: &Case, evaluation: EvaluationId) {
     case.assigned(evaluation, A, true)
@@ -36,7 +40,7 @@ async fn u01_a_passthrough_completes_as_substituted_and_is_fetchable_after_its_r
             .evaluation(e1)
             .evaluation_status(EvaluationStatus::Building)
             .derivation(X)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.x")
             .job()
             .probed()
@@ -44,7 +48,7 @@ async fn u01_a_passthrough_completes_as_substituted_and_is_fetchable_after_its_r
             .output(X_OUT)
             .depends_on(A)
             .derivation(A)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .output(A_OUT)
@@ -53,14 +57,14 @@ async fn u01_a_passthrough_completes_as_substituted_and_is_fetchable_after_its_r
             .depends_on(BD)
             .build_status(BuildStatus::Queued)
             .derivation(R)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
             .output(R_OUT)
             .build_status(BuildStatus::Queued)
             .derivation(BD)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -307,5 +311,134 @@ async fn u04_a_given_up_passthrough_stays_a_builder_and_queues_after_its_drv_com
     let counters = case.counters(e1).await;
     assert_eq!(counters, [2, 1, 0, 1, 0], "after 3: counters(E1)");
     case.zero_drift("step 3").await;
+    case.finish().await;
+}
+
+fn substituted_parent_with_runtime_dependency_on_unrecorded_twin(
+    e1: EvaluationId,
+    recorded_twin: bool,
+    twin_cache_available: bool,
+) -> gradient_fixtures::shape::Shape {
+    let shape = shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building)
+        .derivation(X)
+        .inputs_recorded()
+        .entry_point("pkg.x")
+        .job()
+        .probed()
+        .drv_cached()
+        .output(X_OUT)
+        .depends_on(A)
+        .derivation(A)
+        .inputs_recorded()
+        .job()
+        .probed()
+        .output(A_OUT)
+        .cached_output(A)
+        .runtime_depends_on(S)
+        .build_status(BuildStatus::Substituted)
+        .derivation(S)
+        .job()
+        .probed()
+        .output(S_OUT)
+        .named_output(B_OUT2, "man");
+    let shape = if twin_cache_available {
+        shape.cache_available().build_status(BuildStatus::Queued)
+    } else {
+        shape
+    };
+    if !recorded_twin {
+        return shape;
+    }
+    shape
+        .derivation(T)
+        .inputs_recorded()
+        .probed()
+        .drv_cached()
+        .output(S_OUT)
+        .unneeded_output(B_OUT2, "man")
+        .cached_output(T)
+        .build_status(BuildStatus::Substituted)
+}
+
+#[tokio::test]
+async fn u04_unstick_moves_a_runtime_dependency_from_an_unrecorded_twin_to_its_recorded_twin() {
+    let e1 = EvaluationId::now_v7();
+    let case =
+        Case::start(substituted_parent_with_runtime_dependency_on_unrecorded_twin(e1, true, false))
+            .await;
+    assert_eq!(
+        case.closure_state(A).await,
+        (false, 1),
+        "seed: A waits on S"
+    );
+    assert!(case.sb(S).await.wanted, "seed: sb(S).wanted");
+    assert_eq!(
+        case.status(S).await,
+        BuildStatus::Created,
+        "seed: S never queues"
+    );
+    assert_eq!(
+        case.status(X).await,
+        BuildStatus::Created,
+        "seed: X is blocked"
+    );
+
+    case.transition(Transition::Repair {
+        scope: RepairScope::Unstick(e1),
+    })
+    .await;
+
+    assert_eq!(case.edge_kind(A, S).await, None, "after 1: edge(A, S)");
+    assert_eq!(
+        case.edge_kind(A, T).await,
+        Some(EdgeKind::Runtime),
+        "after 1: edge(A, T)"
+    );
+    assert_eq!(
+        case.closure_state(A).await,
+        (true, 0),
+        "after 1: A complete"
+    );
+    assert!(!case.sb(S).await.wanted, "after 1: sb(S).wanted");
+    assert_eq!(
+        case.status(X).await,
+        BuildStatus::Queued,
+        "after 1: X queues"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn u05_a_cache_available_build_without_recorded_inputs_queues_as_a_passthrough() {
+    let e1 = EvaluationId::now_v7();
+    let case =
+        Case::start(substituted_parent_with_runtime_dependency_on_unrecorded_twin(e1, false, true))
+            .await;
+
+    assert!(
+        !case.derivation(S).await.inputs_recorded,
+        "seed: S unrecorded"
+    );
+    assert_eq!(case.status(S).await, BuildStatus::Queued, "seed: S queues");
+
+    case.transition(Transition::Repair {
+        scope: RepairScope::Unstick(e1),
+    })
+    .await;
+
+    assert_eq!(
+        case.status(S).await,
+        BuildStatus::Queued,
+        "after 1: S stays queued"
+    );
+    assert_eq!(
+        case.edge_kind(A, S).await,
+        Some(EdgeKind::Runtime),
+        "after 1: edge(A, S), no recorded twin to move it to"
+    );
+    case.zero_drift("step 1").await;
     case.finish().await;
 }

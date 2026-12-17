@@ -381,7 +381,7 @@ mod tests {
     fn building_dep(fixture: Shape) -> Shape {
         fixture
             .derivation(DEP)
-            .walked()
+            .inputs_recorded()
             .job()
             .output(DEP_OUT)
             .shared_build_option(|b| b.wanted = true)
@@ -399,7 +399,7 @@ mod tests {
         let fixture = shape()
             .evaluation(EvaluationId::now_v7())
             .derivation(PARENT)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()

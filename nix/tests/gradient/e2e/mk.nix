@@ -407,7 +407,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         is printed for: it is why the rows BELOW it are missing from this list,
         which is the one shape the others cannot show."""
         return sql(
-            f"SELECT status::text || ' walked=' || walked::int::text"
+            f"SELECT status::text || ' inputs_recorded=' || inputs_recorded::int::text"
             f"  || ' drv=' || drv::int::text"
             f"  || ' cache_available=' || cache_available::int::text"
             f"  || ' probed=' || probed::int::text"
@@ -415,7 +415,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             f"  || ' present=' || present::int::text"
             f"  || ' complete=' || complete::int::text"
             f"  || ' count=' || count(*)::text"
-            f" FROM (SELECT db.status, w.walked, db.cache_available, db.probed,"
+            f" FROM (SELECT db.status, w.inputs_recorded, db.cache_available, db.probed,"
             f"              EXISTS (SELECT 1 FROM cached_path cp"
             f"                      WHERE cp.hash = w.hash AND cp.file_hash IS NOT NULL) AS drv,"
             f"              db.blocking_deps = 0 AS no_blocking_deps,"
@@ -431,7 +431,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             f"       WHERE bj.evaluation = '{evaluation}'"
             f"         AND db.status IN (0, 1, 2, 8)"
             f"         AND (db.wanted OR db.status IN (1, 2))) g"
-            f" GROUP BY status, walked, drv, cache_available, probed, no_blocking_deps, present, complete"
+            f" GROUP BY status, inputs_recorded, drv, cache_available, probed, no_blocking_deps, present, complete"
             f" ORDER BY 1;"
         )
 
@@ -570,7 +570,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     }
 
     fixture() {
-      q "INSERT INTO derivation (id, created_at, architecture, hash, name, prefer_local_build, allow_substitutes, is_fixed_output, walked) VALUES ('$1', now() AT TIME ZONE 'UTC', 'x86_64-linux', '$2', '$4', false, true, false, false); INSERT INTO derivation_build (id, derivation, status, cache_available, substituted, fetchable, blocking_deps, attempt, created_at, updated_at) VALUES (uuidv7(), '$1', 3, false, false, false, 0, 0, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC'); INSERT INTO derivation_output (id, derivation, name, hash, package, created_at) VALUES (uuidv7(), '$1', 'out', '$3', '$4-out', now() AT TIME ZONE 'UTC'); INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, file_size, nar_size, nar_hash, created_at) VALUES (uuidv7(), '$3', '$3', '$4-out', 'sha256:lockrace', 1, 1, 'sha256:lockrace', now() AT TIME ZONE 'UTC');"
+      q "INSERT INTO derivation (id, created_at, architecture, hash, name, prefer_local_build, allow_substitutes, is_fixed_output, inputs_recorded) VALUES ('$1', now() AT TIME ZONE 'UTC', 'x86_64-linux', '$2', '$4', false, true, false, false); INSERT INTO derivation_build (id, derivation, status, cache_available, substituted, fetchable, blocking_deps, attempt, created_at, updated_at) VALUES (uuidv7(), '$1', 3, false, false, false, 0, 0, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC'); INSERT INTO derivation_output (id, derivation, name, hash, package, created_at) VALUES (uuidv7(), '$1', 'out', '$3', '$4-out', now() AT TIME ZONE 'UTC'); INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, file_size, nar_size, nar_hash, created_at) VALUES (uuidv7(), '$3', '$3', '$4-out', 'sha256:lockrace', 1, 1, 'sha256:lockrace', now() AT TIME ZONE 'UTC');"
     }
 
     retire() {
@@ -1277,20 +1277,20 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     assert duplicates == 0, f"{duplicates} duplicate derivation rows"
     unwalked = int(sql(
         f"WITH RECURSIVE {reach1} "
-        f"SELECT count(*) FROM reach1 r JOIN derivation d ON d.id = r.derivation WHERE NOT d.walked;"
+        f"SELECT count(*) FROM reach1 r JOIN derivation d ON d.id = r.derivation WHERE NOT d.inputs_recorded;"
     ))
     assert unwalked == 0, f"{unwalked} derivations of the closure are stubs"
     edges = int(sql("SELECT count(*) FROM derivation_dependency;"))
     assert edges > 0, "the graph recorded no dependency edge at all"
     unwalked_deps = int(sql(
         "SELECT count(*) FROM derivation_dependency e JOIN derivation d ON d.id = e.dependency "
-        "WHERE NOT d.walked;"
+        "WHERE NOT d.inputs_recorded;"
     ))
     assert unwalked_deps == 0, f"{unwalked_deps} of {edges} dependency edges point at a stub"
     incomplete = sql(
-        "SELECT d.name || ' unwalked_inputs=' || d.unwalked_inputs::text"
-        " FROM derivation d WHERE d.walked AND d.unwalked_inputs <> 0"
-        " ORDER BY d.unwalked_inputs, d.name LIMIT 20;"
+        "SELECT d.name || ' unrecorded_input_closure_count=' || d.unrecorded_input_closure_count::text"
+        " FROM derivation d WHERE d.inputs_recorded AND d.unrecorded_input_closure_count <> 0"
+        " ORDER BY d.unrecorded_input_closure_count, d.name LIMIT 20;"
     )
     assert not incomplete, (
         f"walked derivations still count an unwalked input after a complete walk:\n{incomplete}"
@@ -1635,7 +1635,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         def is_open(a):
             return f"NOT {a}.fetchable AND {a}.status NOT IN (4, 6, 9)"
         def is_builder(a):
-            return f"w.walked AND {a}.probed AND NOT {a}.cache_available AND {a}.status IN (0, 1, 2, 8)"
+            return f"w.inputs_recorded AND {a}.probed AND NOT {a}.cache_available AND {a}.status IN (0, 1, 2, 8)"
         return int(sql(
             "WITH RECURSIVE wanted(derivation, builder) AS ("
             f"  SELECT db.derivation, ({is_builder('db')}) FROM entry_point ep "
@@ -2192,7 +2192,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             f"JOIN derivation_build db ON db.derivation = e.dependency "
             f"JOIN derivation d ON d.id = e.dependency "
             f"JOIN cached_path drv ON drv.hash = d.hash "
-            f"WHERE e.derivation = '{derivation}' AND d.walked AND NOT db.cache_available "
+            f"WHERE e.derivation = '{derivation}' AND d.inputs_recorded AND NOT db.cache_available "
             f"  AND db.status IN (3, 7) AND db.fetchable AND db.blocking_deps = 0 "
             f"  AND drv.file_hash IS NOT NULL {inputs}"
             f"ORDER BY (SELECT count(*) FROM derivation_dependency r WHERE r.dependency = e.dependency), "
@@ -2488,7 +2488,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     def counterrace_shared_build(drv, name, status):
         sql(
             f"INSERT INTO derivation (id, created_at, architecture, hash, name, "
-            f"prefer_local_build, allow_substitutes, is_fixed_output, walked) VALUES "
+            f"prefer_local_build, allow_substitutes, is_fixed_output, inputs_recorded) VALUES "
             f"('{drv}', now() AT TIME ZONE 'UTC', 'x86_64-linux', '{name.ljust(32, '0')}', "
             f"'{name}', false, true, false, false);\n"
             f"INSERT INTO derivation_build (id, derivation, status, cache_available, substituted, "
@@ -2531,7 +2531,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     cl_eval, cl_project = cl_owner.split()
     sql(
         f"INSERT INTO derivation (id, created_at, architecture, hash, name, "
-        f"prefer_local_build, allow_substitutes, is_fixed_output, walked) VALUES "
+        f"prefer_local_build, allow_substitutes, is_fixed_output, inputs_recorded) VALUES "
         f"('{CL_DRV}', now() AT TIME ZONE 'UTC', 'x86_64-linux', '{'claimrace'.ljust(32, '0')}', "
         f"'claimrace', false, true, false, true);\n"
         f"INSERT INTO derivation_build (id, derivation, status, cache_available, substituted, "
