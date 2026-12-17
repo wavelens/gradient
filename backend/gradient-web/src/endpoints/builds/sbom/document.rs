@@ -202,7 +202,7 @@ fn add_derivation_paths(
     let paths = derivation_paths(derivation, wanted);
     for (hash, package) in &paths {
         let component = add(components, hash, package, None);
-        component.inputs_recorded |= derivation.walked;
+        component.inputs_recorded |= derivation.inputs_recorded;
         component.name.get_or_insert_with(|| DerivationName {
             name: derivation.name.clone(),
             pname: derivation.pname.clone(),
@@ -444,12 +444,17 @@ mod tests {
         }
     }
 
-    fn derivation(hash: &str, name: &str, walked: bool, out: Option<&str>) -> ClosureDerivation {
+    fn derivation(
+        hash: &str,
+        name: &str,
+        inputs_recorded: bool,
+        out: Option<&str>,
+    ) -> ClosureDerivation {
         ClosureDerivation {
             hash: hash.into(),
             name: name.into(),
             pname: name.split('-').next().map(str::to_owned),
-            walked,
+            inputs_recorded,
             outputs: out
                 .map(|out| {
                     (

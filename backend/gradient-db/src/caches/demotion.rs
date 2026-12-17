@@ -198,11 +198,8 @@ async fn clear_producer_cache_available(
     producers: &[DerivationId],
 ) -> Result<(), sea_orm::DbErr> {
     crate::graph::runtime_can_start::lock_cached_paths(txn, hashes).await?;
-    crate::graph::walk_completeness::mark_derivations_not_walked_for_store_path_hashes(
-        txn,
-        graph_hashes,
-    )
-    .await?;
+    crate::graph::walk_completeness::clear_inputs_recorded_for_store_path_hashes(txn, graph_hashes)
+        .await?;
     let _shared_builds = crate::graph::can_start::lock_shared_builds(txn, producers).await?;
     if !producers.is_empty() {
         let ids: Vec<uuid::Uuid> = producers.iter().map(|d| d.into_inner()).collect();
@@ -377,12 +374,13 @@ pub async fn end_all_upstream_holds(
 
 /// The parents keep their cached outputs. Their next walk names the orphan producer below
 /// them again.
-pub async fn unwalk_parents_of(
+pub async fn clear_inputs_recorded_of_parents(
     ctx: &crate::DbContext,
     missing_hash: &str,
 ) -> Result<Vec<DerivationId>, sea_orm::DbErr> {
     let parents = parents_of_hash(&ctx.worker_db, missing_hash).await?;
-    let changes = crate::graph::can_start::unwalk_derivations(ctx, &parents).await?;
+    let changes =
+        crate::graph::can_start::clear_inputs_recorded_of_derivations(ctx, &parents).await?;
     crate::status::emit_transition_effects(ctx, &changes).await?;
 
     Ok(parents)
@@ -965,7 +963,7 @@ mod tests {
         let db = seed
             .derivation(&format!("{}-parent.drv", "p".repeat(32)))
             .depends_on(&format!("{}-dependency.drv", "x".repeat(32)))
-            .walked()
+            .inputs_recorded()
             .probed()
             .shared_build_option(|b| b.wanted = true)
             .job()
@@ -1045,7 +1043,7 @@ mod tests {
             .references(&[(y, "middle")])
             .derivation(&format!("{}-parent.drv", "p".repeat(32)))
             .depends_on(&format!("{}-dependency.drv", "x".repeat(32)))
-            .walked()
+            .inputs_recorded()
             .probed()
             .shared_build_option(|b| b.wanted = true)
             .job()
@@ -1127,7 +1125,7 @@ mod tests {
             seed = seed.depends_on(seeded_input_derivation_path);
         }
         let db = seed
-            .walked()
+            .inputs_recorded()
             .probed()
             .shared_build_option(|b| b.wanted = true)
             .job()
@@ -1225,7 +1223,7 @@ mod tests {
                       JOIN derivation_build p ON p.derivation = e.derivation
                       JOIN derivation pw ON pw.id = p.derivation
                       WHERE e.dependency = o.derivation AND e.kind IN (0, 2)
-                        AND p.wanted AND (NOT p.fetchable AND p.status NOT IN (4, 6, 9)) AND (pw.walked AND p.probed AND NOT p.cache_available AND p.status IN (0, 1, 2, 8)) AND EXISTS (SELECT 1 FROM build_job live_job JOIN evaluation live_evaluation ON live_evaluation.id = live_job.evaluation JOIN task live_task ON live_task.id = live_evaluation.task WHERE live_job.derivation_build = p.id AND NOT live_job.aborted AND live_evaluation.status NOT IN (5, 6, 7))
+                        AND p.wanted AND (NOT p.fetchable AND p.status NOT IN (4, 6, 9)) AND (pw.inputs_recorded AND p.probed AND NOT p.cache_available AND p.status IN (0, 1, 2, 8)) AND EXISTS (SELECT 1 FROM build_job live_job JOIN evaluation live_evaluation ON live_evaluation.id = live_job.evaluation JOIN task live_task ON live_task.id = live_evaluation.task WHERE live_job.derivation_build = p.id AND NOT live_job.aborted AND live_evaluation.status NOT IN (5, 6, 7))
                         AND (e.dependency_outputs IS NULL OR o.name = ANY(e.dependency_outputs))))
     GROUP BY o.hash
     ),
@@ -1347,13 +1345,13 @@ mod tests {
             .references(&[(r, "reference")])
             .derivation(&format!("{}-idle-parent.drv", "q".repeat(32)))
             .depends_on(&format!("{}-idle-dependency.drv", "z".repeat(32)))
-            .walked()
+            .inputs_recorded()
             .probed()
             .shared_build_option(|b| b.wanted = true)
             .derivation(&format!("{}-parent.drv", "p".repeat(32)))
             .depends_on(&format!("{}-dependency.drv", "x".repeat(32)))
             .depends_on(&format!("{}-null-hash.drv", "n".repeat(32)))
-            .walked()
+            .inputs_recorded()
             .probed()
             .shared_build_option(|b| b.wanted = true)
             .job()
@@ -1434,7 +1432,7 @@ mod tests {
             .depends_on(&format!("{:a>32}-input-2.drv", 2))
             .depends_on(&format!("{:a>32}-input-3.drv", 3));
         let db = seed
-            .walked()
+            .inputs_recorded()
             .probed()
             .shared_build_option(|b| b.wanted = true)
             .job()
@@ -1471,7 +1469,7 @@ mod tests {
             .references(&[(r, "reference")])
             .derivation(&format!("{}-cached-parent.drv", "c".repeat(32)))
             .depends_on(&format!("{}-cached-parent-input.drv", "b".repeat(32)))
-            .walked()
+            .inputs_recorded()
             .probed()
             .cache_available()
             .shared_build_option(|b| b.wanted = true)
@@ -1484,7 +1482,7 @@ mod tests {
             .references(&[(r, "reference")])
             .derivation(&format!("{}-unwanted-parent.drv", "f".repeat(32)))
             .depends_on(&format!("{}-unwanted-parent-input.drv", "d".repeat(32)))
-            .walked()
+            .inputs_recorded()
             .probed()
             .job()
             .derivation(&format!("{}-both-input.drv", "g".repeat(32)))
@@ -1534,7 +1532,7 @@ mod tests {
             .depends_on(&format!("{}-later-same-output.drv", "k".repeat(32)))
             .depends_on(&format!("{}-rebuilt-input.drv", "l".repeat(32)))
             .depends_on(&format!("{}-substituted-input.drv", "m".repeat(32)))
-            .walked()
+            .inputs_recorded()
             .probed()
             .shared_build_option(|b| b.wanted = true)
             .job()
@@ -1612,7 +1610,7 @@ mod tests {
             .runtime_depends_on(&held_build())
             .derivation(&parent())
             .depends_on(&held_build())
-            .walked()
+            .inputs_recorded()
             .probed()
             .entry_point("parent")
             .shared_build_option(|b| b.wanted = true)

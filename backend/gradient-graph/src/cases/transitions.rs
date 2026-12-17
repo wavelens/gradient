@@ -1001,7 +1001,7 @@ async fn t14_requeue_imports_thaws_the_failed_closure_except_reproducible_builde
             .evaluation(e1)
             .evaluation_status(EvaluationStatus::Failed)
             .derivation(I)
-            .walked()
+            .inputs_recorded()
             .entry_point("pkg.i")
             .job()
             .probed()
@@ -1012,7 +1012,7 @@ async fn t14_requeue_imports_thaws_the_failed_closure_except_reproducible_builde
             .depends_on(Q)
             .build_status(BuildStatus::DependencyFailed)
             .derivation(P)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -1023,7 +1023,7 @@ async fn t14_requeue_imports_thaws_the_failed_closure_except_reproducible_builde
                 Some(AttemptFailureReason::NotEnoughResources),
             )
             .derivation(Q)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -1031,7 +1031,7 @@ async fn t14_requeue_imports_thaws_the_failed_closure_except_reproducible_builde
             .build_status(BuildStatus::DependencyFailed)
             .depends_on(R)
             .derivation(R)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -1267,7 +1267,7 @@ fn three_queued_leaf_builds(evaluation: EvaluationId) -> Shape {
         |shape, (path, output, attr)| {
             shape
                 .derivation(path)
-                .walked()
+                .inputs_recorded()
                 .entry_point(attr)
                 .job()
                 .probed()
@@ -1410,7 +1410,7 @@ const NOTE_DISPATCHED_JOB_UPDATES: &str = "
 fn building_with_output(shape: Shape, path: &str, output: &str) -> Shape {
     shape
         .derivation(path)
-        .walked()
+        .inputs_recorded()
         .job()
         .probed()
         .drv_cached()

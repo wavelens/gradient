@@ -416,7 +416,7 @@ fn unanswered_need_query(after: Option<DerivationId>) -> sea_orm::Select<EDeriva
                 .add(CDerivationBuild::ProbedAt.is_null()),
         )
         .filter(CDerivationBuild::Wanted.eq(true))
-        .filter(CDerivation::Walked.eq(true))
+        .filter(CDerivation::InputsRecorded.eq(true))
         .filter(CDerivationBuild::Id.in_subquery(named))
         .apply_if(after, |query, after| {
             query.filter(CDerivationBuild::Derivation.gt(after))

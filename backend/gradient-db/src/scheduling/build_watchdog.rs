@@ -128,7 +128,7 @@ mod tests {
                 b.id = id;
                 b.updated_at = long_ago;
             })
-            .walked()
+            .inputs_recorded()
             .job()
             .build_status(BuildStatus::Building)
             .attempt(AttemptOutcome::Running, None)

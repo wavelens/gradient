@@ -27,8 +27,10 @@ pub fn drv_nar_absent_predicate(alias: &str) -> String {
     format!("NOT {}", drv_present_predicate(alias))
 }
 
-pub fn walked_predicate(alias: &str) -> String {
-    format!("EXISTS (SELECT 1 FROM derivation w WHERE w.id = {alias}.derivation AND w.walked)")
+pub fn inputs_recorded_predicate(alias: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM derivation w WHERE w.id = {alias}.derivation AND w.inputs_recorded)"
+    )
 }
 
 pub const BUILDER_STATUSES: [BuildStatus; 4] = [
@@ -79,17 +81,17 @@ pub fn aborted_in_evaluation(evaluation: &str) -> String {
     )
 }
 
-pub fn builder_predicate(shared_build: &str, walked: &str) -> String {
-    builds_here(shared_build, walked, &BUILDER_STATUSES)
+pub fn builder_predicate(shared_build: &str, derivation_alias: &str) -> String {
+    builds_here(shared_build, derivation_alias, &BUILDER_STATUSES)
 }
 
-pub fn builds_once_wanted_predicate(shared_build: &str, walked: &str) -> String {
-    builds_here(shared_build, walked, &BUILDS_ONCE_WANTED)
+pub fn builds_once_wanted_predicate(shared_build: &str, derivation_alias: &str) -> String {
+    builds_here(shared_build, derivation_alias, &BUILDS_ONCE_WANTED)
 }
 
-fn builds_here(shared_build: &str, walked: &str, statuses: &[BuildStatus]) -> String {
+fn builds_here(shared_build: &str, derivation_alias: &str, statuses: &[BuildStatus]) -> String {
     format!(
-        "{walked}.walked AND {shared_build}.probed AND NOT {shared_build}.cache_available \
+        "{derivation_alias}.inputs_recorded AND {shared_build}.probed AND NOT {shared_build}.cache_available \
          AND {shared_build}.status IN ({pending})",
         pending = crate::sql::status::build_in(statuses),
     )
@@ -412,13 +414,13 @@ pub fn shared_build_complete_predicate(alias: &str) -> String {
 /// They are only independent while this predicate is ignoring the column the demote is writing.
 pub fn gates_predicate(alias: &str) -> String {
     format!(
-        r#"({walked}
-    AND EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = {alias}.derivation)
+        r#"(EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = {alias}.derivation)
     AND {alias}.wanted
-    AND ({alias}.cache_available
-         OR ({alias}.probed AND {alias}.blocking_deps = 0 AND {drv_present} AND {inputs_cached}
-             AND NOT {withdrawn})))"#,
-        walked = walked_predicate(alias),
+    AND (({alias}.cache_available
+          AND EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = {alias}.derivation))
+         OR ({inputs_recorded} AND {alias}.probed AND {alias}.blocking_deps = 0 AND {drv_present}
+             AND {inputs_cached} AND NOT {withdrawn})))"#,
+        inputs_recorded = inputs_recorded_predicate(alias),
         drv_present = drv_present_predicate(alias),
         inputs_cached = inputs_cached_predicate(alias),
         withdrawn = probe_answer_withdrawn(alias),
@@ -1099,11 +1101,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gates_and_promotable_predicates_accept_build_only_when_walked_named_wanted_and_cache_available_or_probe_has_no_blocking_deps_and_stored_drv()
+    async fn gates_and_promotable_predicates_accept_named_wanted_build_with_cache_and_outputs_or_recorded_probed_build_without_blocking_deps_and_with_stored_drv()
      {
         let path = |name: &str| format!("/nix/store/{}-gate.drv", name.repeat(32));
         let ready_shape = |shape: gradient_fixtures::shape::Shape, key: &str| {
-            shape.derivation(&path(key)).walked().job().drv_cached()
+            shape
+                .derivation(&path(key))
+                .inputs_recorded()
+                .job()
+                .drv_cached()
         };
         let shape = gradient_fixtures::shape::shape()
             .evaluation(gradient_entity::ids::EvaluationId::now_v7());
@@ -1119,14 +1125,18 @@ mod tests {
             .job()
             .drv_cached()
             .derivation(&path("3"))
-            .walked()
+            .inputs_recorded()
             .drv_cached()
             .derivation(&path("7"))
-            .walked()
+            .inputs_recorded()
             .job()
             .derivation(&path("8"))
-            .walked()
+            .inputs_recorded()
             .job()
+            .output(&"8".repeat(32))
+            .derivation(&path("g"))
+            .job()
+            .output(&"g".repeat(32))
             .into_database()
             .await;
         db.execute(
@@ -1147,8 +1157,10 @@ mod tests {
         .await;
         db.execute(&format!(
             "UPDATE derivation_build SET cache_available = true, probed = false, blocking_deps = 5 \
-             WHERE derivation = '{}'",
+             WHERE derivation IN ('{}', '{}', '{}')",
             db.id_of(&path("8")).await,
+            db.id_of(&path("g")).await,
+            db.id_of(&path("2")).await,
         ))
         .await;
         db.execute(&format!(
@@ -1160,10 +1172,29 @@ mod tests {
         let gated = derivation_ids_matching(&db, &gates_predicate("db")).await;
         let promotable = derivation_ids_matching(&db, &promotable_predicate("db")).await;
         let (ready, cached, queued) = (path("1"), path("8"), path("9"));
+        let cached_without_inputs_recorded = path("g");
         let ready_with_stored_source = path("c");
-        let expected_gated =
-            ids_of(&db, &[&ready, &cached, &queued, &ready_with_stored_source]).await;
-        let expected_promotable = ids_of(&db, &[&ready, &cached, &ready_with_stored_source]).await;
+        let expected_gated = ids_of(
+            &db,
+            &[
+                &ready,
+                &cached,
+                &cached_without_inputs_recorded,
+                &queued,
+                &ready_with_stored_source,
+            ],
+        )
+        .await;
+        let expected_promotable = ids_of(
+            &db,
+            &[
+                &ready,
+                &cached,
+                &cached_without_inputs_recorded,
+                &ready_with_stored_source,
+            ],
+        )
+        .await;
         db.finish().await;
 
         assert_eq!(gated, expected_gated);

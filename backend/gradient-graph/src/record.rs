@@ -31,23 +31,23 @@ use crate::messages::{EvaluationBatchDerivation, RecordBatch, RecordReport, Upst
 gradient_db::sql! {
     WALKED_UPSERT = r#"
 INSERT INTO derivation
-    (id, hash, name, architecture, pname, prefer_local_build, is_fixed_output, allow_substitutes, walked, unwalked_inputs, timeout_secs, max_silent_secs, created_at)
+    (id, hash, name, architecture, pname, prefer_local_build, is_fixed_output, allow_substitutes, inputs_recorded, unrecorded_input_closure_count, timeout_secs, max_silent_secs, created_at)
 SELECT d.id, d.hash, d.name, d.architecture, NULLIF(d.pname, ''), d.prefer_local_build,
-       d.is_fixed_output, d.allow_substitutes, true, d.unwalked_inputs,
+       d.is_fixed_output, d.allow_substitutes, true, d.unrecorded_input_closure_count,
        NULLIF(d.timeout_secs, 0), NULLIF(d.max_silent_secs, 0), $10
 FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bool[], $7::bool[], $8::bool[], $9::int[], $11::bigint[], $12::bigint[])
-     AS d(id, hash, name, architecture, pname, prefer_local_build, is_fixed_output, allow_substitutes, unwalked_inputs, timeout_secs, max_silent_secs)
+     AS d(id, hash, name, architecture, pname, prefer_local_build, is_fixed_output, allow_substitutes, unrecorded_input_closure_count, timeout_secs, max_silent_secs)
 ON CONFLICT (hash, name) DO UPDATE SET
     architecture = EXCLUDED.architecture,
     pname = EXCLUDED.pname,
     prefer_local_build = EXCLUDED.prefer_local_build,
     is_fixed_output = EXCLUDED.is_fixed_output,
     allow_substitutes = EXCLUDED.allow_substitutes,
-    walked = true,
-    unwalked_inputs = EXCLUDED.unwalked_inputs,
+    inputs_recorded = true,
+    unrecorded_input_closure_count = EXCLUDED.unrecorded_input_closure_count,
     timeout_secs = EXCLUDED.timeout_secs,
     max_silent_secs = EXCLUDED.max_silent_secs
-WHERE NOT derivation.walked
+WHERE NOT derivation.inputs_recorded
 RETURNING hash
 "#,
         params = [
@@ -57,7 +57,7 @@ RETURNING hash
         ];
 
     STUB_INSERT = r#"
-INSERT INTO derivation (id, hash, name, architecture, walked, created_at)
+INSERT INTO derivation (id, hash, name, architecture, inputs_recorded, created_at)
 SELECT d.id, d.hash, d.name, '', false, $4
 FROM unnest($1::uuid[], $2::text[], $3::text[]) AS d(id, hash, name)
 ON CONFLICT (hash, name) DO NOTHING
@@ -292,7 +292,7 @@ fn mark_probed_sql() -> String {
          SET probed = true, probed_at = (now() AT TIME ZONE 'UTC'), \
              updated_at = (now() AT TIME ZONE 'UTC') \
          WHERE db.derivation = ANY($1::uuid[]) AND (NOT db.probed OR {withdrawn}) \
-           AND EXISTS (SELECT 1 FROM derivation w WHERE w.id = db.derivation AND w.walked) \
+           AND EXISTS (SELECT 1 FROM derivation w WHERE w.id = db.derivation AND w.inputs_recorded) \
            AND EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = db.derivation) \
          RETURNING db.derivation",
         withdrawn = gradient_db::graph::predicates::probe_answer_withdrawn("db"),
@@ -304,7 +304,7 @@ fn mark_builds_probed_without_upstream_sql() -> String {
         "UPDATE derivation_build db SET probed = true, probed_at = (now() AT TIME ZONE 'UTC'), \
          updated_at = (now() AT TIME ZONE 'UTC') \
          WHERE db.derivation = ANY($1::uuid[]) AND (NOT db.probed OR {withdrawn}) \
-           AND EXISTS (SELECT 1 FROM derivation w WHERE w.id = db.derivation AND w.walked) \
+           AND EXISTS (SELECT 1 FROM derivation w WHERE w.id = db.derivation AND w.inputs_recorded) \
            AND EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = db.derivation) \
            AND EXISTS (SELECT 1 FROM build_job own \
                        WHERE own.derivation = db.derivation AND own.evaluation = $2) \
@@ -746,7 +746,7 @@ impl BatchWriter<'_> {
 
         gradient_db::graph::walk_completeness::seed_walk_completeness(self.txn()?, &walked, grew)
             .await
-            .context("seed unwalked_inputs")?;
+            .context("seed unrecorded_input_closure_count")?;
 
         Ok(())
     }

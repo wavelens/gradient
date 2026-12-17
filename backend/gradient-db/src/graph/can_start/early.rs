@@ -6,7 +6,7 @@
 
 use crate::graph::predicates::{
     builds_with_unneeded_output_predicate, drv_present_predicate, inputs_cached_predicate,
-    probe_answer_withdrawn, walked_predicate,
+    inputs_recorded_predicate, probe_answer_withdrawn,
 };
 use gradient_entity::build::BuildStatus;
 use gradient_types::{DerivationBuildId, DerivationId};
@@ -37,7 +37,7 @@ crate::sql_fn! {
            AND NOT {unneeded_output} \
            AND p.status = {created} AND p.blocking_deps = 1 \
            AND p.wanted AND p.probed AND NOT p.cache_available AND NOT {withdrawn} \
-           AND {walked} \
+           AND {inputs_recorded} \
            AND EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = p.derivation AND NOT bj.aborted) \
            AND {drv_present} \
            AND {inputs_cached}) \
@@ -46,7 +46,7 @@ crate::sql_fn! {
          LIMIT $2",
         unneeded_output = builds_with_unneeded_output_predicate("e", "dep"),
         created = crate::sql::status::build(BuildStatus::Created),
-        walked = walked_predicate("p"),
+        inputs_recorded = inputs_recorded_predicate("p"),
         drv_present = drv_present_predicate("p"),
         inputs_cached = inputs_cached_predicate("p"),
         withdrawn = probe_answer_withdrawn("p"),
@@ -95,7 +95,7 @@ mod tests {
         let parent = dependencies.iter().fold(
             shape
                 .derivation(&path('a', "a"))
-                .walked()
+                .inputs_recorded()
                 .job()
                 .probed()
                 .drv_cached(),

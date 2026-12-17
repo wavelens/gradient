@@ -375,6 +375,48 @@ async fn exported_attempt_whose_job_was_deleted_names_no_job() {
     db.finish().await;
 }
 
+#[tokio::test]
+async fn export_includes_drv_files_input_sources_and_edges_below_a_dependency_without_shared_build()
+{
+    let evaluation = EvaluationId::now_v7();
+    let (a, b, c) = (drv('a', "a"), drv('b', "b"), drv('c', "c"));
+    let source = format!("{}-fix.patch", hash('f'));
+    let db = shape()
+        .evaluation(evaluation)
+        .derivation(&a)
+        .job()
+        .depends_on(&b)
+        .derivation(&b)
+        .drv_cached()
+        .add_input_source_and_cache_path(&source)
+        .depends_on(&c)
+        .into_database()
+        .await;
+    let (a_id, b_id, c_id) = (db.id_of(&a).await, db.id_of(&b).await, db.id_of(&c).await);
+    db.execute(&format!(
+        "DELETE FROM derivation_build WHERE derivation = '{b_id}'"
+    ))
+    .await;
+
+    assert_eq!(
+        exported_column(&db, "derivation", "id", evaluation).await,
+        ids([a_id, b_id, c_id])
+    );
+    assert_eq!(
+        exported_column(&db, "derivation_dependency", "derivation", evaluation).await,
+        ids([a_id, b_id])
+    );
+    assert_eq!(
+        exported_column(&db, "derivation_input_source", "store_path", evaluation).await,
+        BTreeSet::from([format!("/nix/store/{source}")])
+    );
+    assert_eq!(
+        exported_column(&db, "cached_path", "hash", evaluation).await,
+        BTreeSet::from([hash('b'), hash('f')])
+    );
+    db.finish().await;
+}
+
 async fn seed_credential_rows(db: &TestDatabase) -> Vec<String> {
     let conn = db.connection();
     let owner = user_id();

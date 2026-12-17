@@ -157,7 +157,7 @@ def watch_wanted_roots():
     bootstrap = ("SELECT db.derivation FROM derivation_build db JOIN derivation d ON d.id = db.derivation "
                  "WHERE d.name LIKE 'stage0-posix%' AND db.wanted")
     wants = ("p.wanted AND NOT p.fetchable AND (e.kind IN (1, 2) OR "
-             "(pw.walked AND p.probed AND NOT p.cache_available))")
+             "(pw.inputs_recorded AND p.probed AND NOT p.cache_available))")
     chain = (
         f"WITH RECURSIVE chain(derivation) AS ({bootstrap} UNION "
         "  SELECT e.derivation FROM chain JOIN derivation_dependency e ON e.dependency = chain.derivation "
@@ -204,7 +204,7 @@ def watch_wanted_roots():
         "  JOIN derivation_build p ON p.derivation = e.derivation JOIN derivation pw ON pw.id = p.derivation "
         f"  WHERE dn.depth < 10 AND {wants}) "
         "SELECT * FROM (SELECT DISTINCT ON (dn.derivation) dn.depth, dn.via, dn.kind, dn.outputs, d.name, "
-        "  left(d.hash, 8), db.status, pw.walked, db.probed, db.probed_at, db.cache_available, db.fetchable, "
+        "  left(d.hash, 8), db.status, pw.inputs_recorded, db.probed, db.probed_at, db.cache_available, db.fetchable, "
         "  db.wanted, db.unneeded_outputs, (SELECT string_agg(o.name || ':' || (o.references_list IS NOT NULL)::text "
         "    || ':' || (cp.file_hash IS NOT NULL)::text, ',' ORDER BY o.name) FROM derivation_output o "
         "    LEFT JOIN cached_path cp ON cp.hash = o.hash WHERE o.derivation = d.id) AS outputs_refs_held, "
@@ -226,14 +226,14 @@ def watch_wanted_roots():
         "CROSS JOIN LATERAL ("
         "  SELECT 'entry point' AS rule, '' AS parent, -1 AS kind, '' AS outputs, '' AS state "
         "  FROM entry_point ep WHERE ep.derivation = d.id UNION ALL "
-        "  SELECT CASE WHEN e.kind IN (0, 2) AND pw.walked AND p.probed AND NOT p.cache_available "
+        "  SELECT CASE WHEN e.kind IN (0, 2) AND pw.inputs_recorded AND p.probed AND NOT p.cache_available "
         "              AND (e.dependency_outputs IS NULL OR o.name = ANY(e.dependency_outputs)) THEN 'builder' "
         "         ELSE 'runtime' END, pd.name, e.kind, coalesce(array_to_string(e.dependency_outputs, ','), 'every'), "
         "    p.status || ',' || p.probed || ',' || p.cache_available || ',' || p.fetchable "
         "  FROM derivation_dependency e JOIN derivation_build p ON p.derivation = e.derivation "
         "  JOIN derivation pd ON pd.id = e.derivation JOIN derivation pw ON pw.id = e.derivation "
         "  WHERE e.dependency = d.id AND p.wanted AND NOT p.fetchable AND p.status NOT IN (4, 6, 9, 10) AND ("
-        "    (e.kind IN (0, 2) AND pw.walked AND p.probed AND NOT p.cache_available "
+        "    (e.kind IN (0, 2) AND pw.inputs_recorded AND p.probed AND NOT p.cache_available "
         "     AND (e.dependency_outputs IS NULL OR o.name = ANY(e.dependency_outputs))) "
         "    OR (e.kind IN (1, 2) AND EXISTS (SELECT 1 FROM derivation_output po "
         "        LEFT JOIN cached_path pcp ON pcp.hash = po.hash WHERE po.derivation = e.derivation "

@@ -4604,7 +4604,7 @@ mod job_limit_tests {
             .keyed(testing::signing_key(&secret_path))
             .worker_registration("w1")
             .derivation(&a_drv)
-            .walked()
+            .inputs_recorded()
             .probed()
             .drv_cached()
             .entry_point("packages.x86_64-linux.a")
@@ -4615,7 +4615,7 @@ mod job_limit_tests {
             .build_status(BuildStatus::Queued)
             .depends_on(&b_drv)
             .derivation(&b_drv)
-            .walked()
+            .inputs_recorded()
             .probed()
             .drv_cached()
             .output(&rotate(&hash_part_from_store_path(

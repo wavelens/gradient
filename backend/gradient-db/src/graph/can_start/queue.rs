@@ -169,7 +169,7 @@ pub async fn unpromote_ungated<C: ConnectionTrait>(
 
 /// The un-walk must go first and lock `derivation` rows before `derivation_build`.
 /// Record and the GC's orphan reclaim are following the same class order.
-pub async fn unwalk_derivations(
+pub async fn clear_inputs_recorded_of_derivations(
     ctx: &crate::DbContext,
     derivations: &[DerivationId],
 ) -> Result<Vec<TransitionChange>, DbErr> {
@@ -178,7 +178,7 @@ pub async fn unwalk_derivations(
     }
 
     let txn = ctx.worker_db.begin().await?;
-    crate::graph::walk_completeness::unwalk(&txn, derivations).await?;
+    crate::graph::walk_completeness::clear_inputs_recorded(&txn, derivations).await?;
     let _shared_builds = lock_shared_builds(&txn, derivations).await?;
     let changes = unpromote_ungated(&txn, derivations).await?;
     txn.commit().await?;

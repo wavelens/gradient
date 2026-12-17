@@ -96,7 +96,7 @@ async fn count<C: ConnectionTrait>(db: &C, stmt: Statement) -> Result<i64, DbErr
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildGraphConsistencyCheckStep {
-    RecountUnwalkedInputs,
+    RecountUnrecordedInputClosureCounts,
     RecountMissingRuntimeDeps,
     ReadRepairScope,
     RepairFetchable,
@@ -110,7 +110,7 @@ pub enum BuildGraphConsistencyCheckStep {
 
 impl BuildGraphConsistencyCheckStep {
     const ALL_CONSISTENCY_CHECK_STEPS_IN_RUN_ORDER: [Self; 10] = [
-        Self::RecountUnwalkedInputs,
+        Self::RecountUnrecordedInputClosureCounts,
         Self::RecountMissingRuntimeDeps,
         Self::ReadRepairScope,
         Self::RepairFetchable,
@@ -124,7 +124,7 @@ impl BuildGraphConsistencyCheckStep {
 
     pub const fn step_name(self) -> &'static str {
         match self {
-            Self::RecountUnwalkedInputs => "recount_unwalked_inputs",
+            Self::RecountUnrecordedInputClosureCounts => "recount_unrecorded_input_closure_counts",
             Self::RecountMissingRuntimeDeps => "recount_missing_runtime_deps",
             Self::ReadRepairScope => "read_repair_scope",
             Self::RepairFetchable => "repair_fetchable",
@@ -297,7 +297,7 @@ pub async fn run_one_consistency_check_step(
     let db = &ctx.worker_db;
     let report = &mut progress.report_so_far;
     match step {
-        Step::RecountUnwalkedInputs => {
+        Step::RecountUnrecordedInputClosureCounts => {
             report.walk_drift =
                 crate::graph::walk_completeness::recount_walk_completeness(db).await? as i64;
         }
@@ -652,7 +652,7 @@ mod tests {
         assert!(
             log[0].contains("SET LOCAL work_mem")
                 && log[1].contains("FROM marked_incomplete i FULL JOIN counts c")
-                && log[2].contains("SET unwalked_inputs = coalesce(c.n, 0)"),
+                && log[2].contains("SET unrecorded_input_closure_count = coalesce(c.n, 0)"),
             "the walk recount runs under its own raise, first of all: {log:?}"
         );
         assert!(

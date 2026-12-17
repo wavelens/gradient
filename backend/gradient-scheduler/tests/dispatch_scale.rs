@@ -796,7 +796,7 @@ fn the_closure_statement_binds_no_derivation_the_worker_already_holds() {
         for (i, path) in dep_paths.iter().enumerate() {
             fixture = fixture
                 .derivation(path)
-                .walked()
+                .inputs_recorded()
                 .input_source(&format!("/nix/store/2{i:0>31}-src{i}"));
             if i > 0 {
                 fixture = fixture.depends_on(&dep_paths[i - 1]);
@@ -815,7 +815,7 @@ fn the_closure_statement_binds_no_derivation_the_worker_already_holds() {
         for (i, path) in build_paths.iter().enumerate() {
             fixture = fixture
                 .derivation(path)
-                .walked()
+                .inputs_recorded()
                 .probed()
                 .drv_cached()
                 .entry_point(&format!("packages.x86_64-linux.build{i}"))

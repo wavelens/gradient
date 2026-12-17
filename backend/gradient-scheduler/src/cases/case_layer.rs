@@ -27,7 +27,7 @@ fn queued_build(evaluation: EvaluationId) -> Shape {
     shape()
         .evaluation(evaluation)
         .derivation(A)
-        .walked()
+        .inputs_recorded()
         .entry_point("pkg.a")
         .job()
         .probed()

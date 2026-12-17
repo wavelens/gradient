@@ -495,12 +495,11 @@ pub async fn read_output_completeness_without_cached_paths(
     txn: &DatabaseTransaction,
     graph_hashes: &[String],
 ) -> Result<RetireOutputs, DbErr> {
-    let owners =
-        crate::graph::walk_completeness::mark_derivations_not_walked_for_store_path_hashes(
-            txn,
-            graph_hashes,
-        )
-        .await?;
+    let owners = crate::graph::walk_completeness::clear_inputs_recorded_for_store_path_hashes(
+        txn,
+        graph_hashes,
+    )
+    .await?;
     let gone = crate::graph::reachability::producers_of_hashes(txn, graph_hashes).await?;
     let was_complete: BTreeSet<DerivationId> =
         complete_among(txn, &gone).await?.into_iter().collect();
@@ -655,13 +654,13 @@ mod tests {
         let db = gradient_fixtures::shape::shape()
             .evaluation(evaluation)
             .derivation(&first)
-            .walked()
+            .inputs_recorded()
             .output(&shared_hash)
             .job()
             .cached_output(&first)
             .mark_cached_path_built_by_team_worker()
             .derivation(&second)
-            .walked()
+            .inputs_recorded()
             .output(&shared_hash)
             .job()
             .into_database()
@@ -698,12 +697,12 @@ mod tests {
         let db = gradient_fixtures::shape::shape()
             .evaluation(EvaluationId::now_v7())
             .derivation(&dependency)
-            .walked()
+            .inputs_recorded()
             .derivation(&parent)
-            .walked()
+            .inputs_recorded()
             .runtime_depends_on(&dependency)
             .derivation(&landed)
-            .walked()
+            .inputs_recorded()
             .output(&"6".repeat(32))
             .job()
             .cached_output(&landed)

@@ -221,6 +221,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn substitute_cache_available_shared_builds_moves_only_unstarted_trusted_builds() {
+        let stored = |shape: gradient_fixtures::shape::Shape, key: &str| {
+            shape
+                .derivation(&path(key))
+                .output(&key.repeat(32))
+                .cache_available()
+                .cached_output(&path(key))
+        };
+        let shape = gradient_fixtures::shape::shape().evaluation(EvaluationId::now_v7());
+        let shape = stored(shape, "1");
+        let shape = stored(shape, "2").build_status(BuildStatus::Queued);
+        let db = stored(shape, "3").into_database().await;
+        let ids = [
+            db.id_of(&path("1")).await,
+            db.id_of(&path("2")).await,
+            db.id_of(&path("3")).await,
+        ];
+        let trusted = [(ids[0], "out".to_owned()), (ids[1], "out".to_owned())];
+
+        let changes = substitute_cache_available_shared_builds(&db.connection(), &ids, &trusted)
+            .await
+            .unwrap();
+        let rows = [
+            db.shared_build(&path("1")).await,
+            db.shared_build(&path("2")).await,
+            db.shared_build(&path("3")).await,
+        ];
+        db.finish().await;
+
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| (change.derivation, change.from, change.to))
+                .collect::<Vec<_>>(),
+            [(ids[0], BuildStatus::Created, BuildStatus::Substituted)]
+        );
+        assert_eq!(
+            rows.map(|row| (row.status, row.substituted)),
+            [
+                (BuildStatus::Substituted, true),
+                (BuildStatus::Queued, false),
+                (BuildStatus::Created, false),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn repair_cached_shared_builds_for_eval_only_completes_builds_with_all_outputs_stored() {
         use gradient_entity::build_attempt::AttemptOutcome;
 

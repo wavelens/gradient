@@ -273,7 +273,7 @@ fn unfetchable_completed_dependency_with_waiting_parents(evaluation: EvaluationI
         shape()
             .evaluation(evaluation)
             .derivation(D)
-            .walked()
+            .inputs_recorded()
             .job()
             .probed()
             .drv_cached()
@@ -359,7 +359,7 @@ async fn record_two_parents_with_commit_order(record_commits_first: bool) {
     .await;
     let (hash_of_p, _) = P.split_once('-').expect("a store path");
     case.sql(&format!(
-        "INSERT INTO derivation (id, hash, name, architecture, walked, created_at) \
+        "INSERT INTO derivation (id, hash, name, architecture, inputs_recorded, created_at) \
          VALUES ('{below}', '{hash_of_p}', 'p', '', false, now())"
     ))
     .await;

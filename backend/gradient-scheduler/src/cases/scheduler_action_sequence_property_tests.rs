@@ -188,7 +188,7 @@ fn build_test_database_shape_from_dependency_lists(
         .fold(seed, |seed, (at, list)| {
             let (path, out) = SIX_DERIVATION_STORE_PATHS_AND_OUTPUT_HASHES[at];
             let state = states[at];
-            let mut seed = seed.derivation(path).walked().drv_cached();
+            let mut seed = seed.derivation(path).inputs_recorded().drv_cached();
             if !matches!(
                 state,
                 OutputInOwnCacheUpstreamCacheProbeUnansweredBuildCreated

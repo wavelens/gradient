@@ -42,7 +42,7 @@ pub struct ClosureDerivation {
     pub hash: String,
     pub name: String,
     pub pname: Option<String>,
-    pub walked: bool,
+    pub inputs_recorded: bool,
     pub outputs: BTreeMap<String, OutputPath>,
 }
 
@@ -80,7 +80,7 @@ struct ClosureOutputRow {
     drv_hash: String,
     drv_name: String,
     pname: Option<String>,
-    walked: bool,
+    inputs_recorded: bool,
     output: Option<String>,
     hash: Option<String>,
     package: Option<String>,
@@ -99,9 +99,9 @@ fn build_closure_cte() -> String {
 
 fn build_closure_outputs_sql() -> String {
     format!(
-        "{} SELECT d.id AS derivation, d.hash AS drv_hash, d.name AS drv_name, d.pname, d.walked, \
+        "{} SELECT d.id AS derivation, d.hash AS drv_hash, d.name AS drv_name, d.pname, d.inputs_recorded, \
          o.name AS output, o.hash, o.package FROM closure c \
-         CROSS JOIN LATERAL (SELECT d.id, d.hash, d.name, d.pname, d.walked FROM derivation d \
+         CROSS JOIN LATERAL (SELECT d.id, d.hash, d.name, d.pname, d.inputs_recorded FROM derivation d \
                              WHERE d.id = c.derivation OFFSET 0) d \
          LEFT JOIN LATERAL (SELECT o.name, o.hash, o.package FROM derivation_output o \
                             WHERE o.derivation = c.derivation OFFSET 0) o ON true",
@@ -198,7 +198,7 @@ fn closure_derivations(rows: Vec<ClosureOutputRow>) -> HashMap<DerivationId, Clo
                 hash: row.drv_hash,
                 name: row.drv_name,
                 pname: row.pname,
-                walked: row.walked,
+                inputs_recorded: row.inputs_recorded,
                 outputs: BTreeMap::new(),
             });
         if let (Some(output), Some(hash), Some(package)) = (row.output, row.hash, row.package) {
@@ -333,16 +333,16 @@ mod tests {
     async fn the_build_graph_holds_every_reachable_derivation_with_its_outputs_and_edges() {
         let db = shape()
             .derivation(APP)
-            .walked()
+            .inputs_recorded()
             .output(APP_OUT)
             .depends_on_outputs(GCC, &["out"])
             .derivation(GCC)
-            .walked()
+            .inputs_recorded()
             .output(GCC_OUT)
             .named_output(GCC_MAN, "man")
             .depends_on(SOURCE)
             .derivation(UNRELATED)
-            .walked()
+            .inputs_recorded()
             .into_database()
             .await;
         let (app, gcc, source) = (
@@ -367,7 +367,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("man", GCC_MAN), ("out", GCC_OUT)]
         );
-        assert!(!graph.derivations[&source].walked);
+        assert!(!graph.derivations[&source].inputs_recorded);
         assert!(graph.derivations[&source].outputs.is_empty());
         let mut dependencies = graph.dependencies.clone();
         dependencies.sort_by_key(|d| d.derivation != app);
