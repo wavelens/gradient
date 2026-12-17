@@ -17,9 +17,6 @@ use connector::api::{
 };
 use connector::webhooks::WebhookResource;
 
-#[derive(Args, Debug)]
-pub struct NoOwnerArguments {}
-
 #[derive(Subcommand, Debug)]
 pub enum WebhookSubcommands<WebhookOwnerArgs: Args> {
     /// List webhooks with the last delivery result.

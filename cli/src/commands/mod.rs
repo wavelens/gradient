@@ -51,3 +51,6 @@ pub mod user_access;
 pub mod watch;
 pub mod webhook;
 pub mod worker;
+
+#[derive(clap::Args, Debug)]
+pub struct NoOwnerArguments {}
