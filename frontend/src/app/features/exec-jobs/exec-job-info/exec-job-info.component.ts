@@ -35,7 +35,7 @@ function countAttemptsEndedByLostWorkerMachine(job: ExecJobResponse): number {
   return job.attempts.filter((attempt) => attempt.end_reason === 'lost').length;
 }
 
-function requestedFields(job: ExecJobResponse): RequestedField[] {
+function requestedFields(job: ExecJobResponse, attemptNumber: number): RequestedField[] {
   return [
     field('Architecture', [job.architecture]),
     field('Guest', [guestSizeLabel(job.guest)]),
@@ -50,7 +50,7 @@ function requestedFields(job: ExecJobResponse): RequestedField[] {
     field('Image', [job.image]),
     field('Timeout', [seconds(job.timeout_secs)]),
     field('Time without output', [seconds(job.max_silent_secs)]),
-    field('Attempt', [attemptLabel(job.attempts.length, job.retries + 1 + countAttemptsEndedByLostWorkerMachine(job))]),
+    field('Attempt', [attemptLabel(attemptNumber, job.retries + 1 + countAttemptsEndedByLostWorkerMachine(job))]),
   ].filter((requested) => requested.values.length > 0);
 }
 
@@ -64,6 +64,7 @@ function requestedFields(job: ExecJobResponse): RequestedField[] {
 })
 export class ExecJobInfoComponent {
   job = input.required<ExecJobResponse>();
+  attemptNumber = input<number | null>(null);
 
-  fields = computed(() => requestedFields(this.job()));
+  fields = computed(() => requestedFields(this.job(), this.attemptNumber() ?? this.job().attempts.length));
 }

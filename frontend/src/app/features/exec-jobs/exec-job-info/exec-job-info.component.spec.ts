@@ -33,10 +33,11 @@ const JOB = {
   },
 } as unknown as ExecJobResponse;
 
-function render(job: ExecJobResponse): HTMLElement {
+function render(job: ExecJobResponse, attemptNumber: number | null = null): HTMLElement {
   TestBed.configureTestingModule({ imports: [ExecJobInfoComponent] });
   const fixture = TestBed.createComponent(ExecJobInfoComponent);
   fixture.componentRef.setInput('job', job);
+  fixture.componentRef.setInput('attemptNumber', attemptNumber);
   fixture.detectChanges();
   return fixture.nativeElement as HTMLElement;
 }
@@ -77,6 +78,11 @@ describe('ExecJobInfoComponent', () => {
       attempts: [{ number: 1, end_reason: 'lost' }, { number: 2 }],
     } as unknown as ExecJobResponse;
     expect(rows(render(restartedAfterWorkerLoss))['Attempt']).toBe('2 of 4');
+  });
+
+  it('names the attempt selected on the page, not the newest one', () => {
+    const retried = { ...JOB, retries: 2, attempts: [{ number: 1 }, { number: 2 }] } as unknown as ExecJobResponse;
+    expect(rows(render(retried, 1))['Attempt']).toBe('1 of 3');
   });
 
   it('leaves the wait reason to the banner above every view', () => {

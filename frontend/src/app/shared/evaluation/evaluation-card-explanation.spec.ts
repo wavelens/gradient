@@ -37,8 +37,8 @@ describe('getAbortedEvaluationExplanationWithReplacementId', () => {
     expect(explanation?.text).toBe("Aborted: connected workers can't build the required system");
   });
 
-  it('reads plain Aborted for old rows without a reason', () => {
-    expect(getAbortedEvaluationExplanationWithReplacementId({ ...aborted, abort_reason: null })).toEqual({ text: 'Aborted', replacementId: null });
+  it('adds nothing to the Aborted status badge for rows without a reason', () => {
+    expect(getAbortedEvaluationExplanationWithReplacementId({ ...aborted, abort_reason: null })).toBeNull();
   });
 
   it('returns nothing for an evaluation that did not abort', () => {

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import type { AttemptFailureReason, AttemptOutcome, BuildAttemptResponse, ExecJobAttemptView } from '@core/models';
+import type { AttemptEndReason, AttemptFailureReason, AttemptOutcome, BuildAttemptResponse, ExecJobAttemptView } from '@core/models';
 import { buildAttemptEndReasonLabel, type StatusPhase } from '@shared/evaluation';
 import { dateTimeText, formatDuration, serverTime } from '@shared/text';
 
@@ -38,6 +38,15 @@ const statusPhaseByAttemptOutcome: Record<AttemptOutcome, StatusPhase> = {
   Aborted: 'failure',
 };
 
+const statusPhaseByExecAttemptEndReason: Record<AttemptEndReason | 'running', StatusPhase> = {
+  running: 'running',
+  completed: 'success',
+  failed: 'failure',
+  timeout: 'failure',
+  lost: 'failure',
+  aborted: 'aborted',
+};
+
 // The attempts endpoint can return a worker as an ID without a name. Rows for build attempts then include no worker.
 export function buildAttemptResponseToAttemptRow(attempt: BuildAttemptResponse): AttemptLogRow {
   const attemptFailureReasonWords = attempt.outcome === 'Failed' && attempt.reason ? ATTEMPT_FAILURE_REASON_ROW_TEXT[attempt.reason] : undefined;
@@ -56,7 +65,7 @@ export function buildExecJobAttemptViewToAttemptLogRow(attempt: ExecJobAttemptVi
   return {
     number: attempt.number,
     status: attemptEndReason ? buildAttemptEndReasonLabel(attemptEndReason).toLowerCase() : 'running',
-    statusPhase: !attemptEndReason ? 'running' : attemptEndReason === 'completed' ? 'success' : 'failure',
+    statusPhase: statusPhaseByExecAttemptEndReason[attemptEndReason ?? 'running'],
     attemptStartedAt: attempt.started_at,
     attemptEndedAt: attempt.ended_at ?? null,
     attemptWorkerMachineDisplayName,

@@ -232,12 +232,16 @@ export class ExecJobPageComponent implements OnInit {
       this.pickedOrHighestNumberedAttemptForSelectedNode()?.number ?? null,
     );
   });
+  isTimelineForShownAttempt = computed(() => {
+    const job = this.job();
+    const attempt = this.pickedOrHighestNumberedAttemptForSelectedNode();
+    return !!job && !!attempt && this.node() === 0 && attempt.number === latestAttemptNumber(job, 0);
+  });
   formattedProgramRunTime = computed(() => {
     const attempt = this.pickedOrHighestNumberedAttemptForSelectedNode();
     if (!attempt?.program_started_at) return '';
     if (!attempt.ended_at) return formatDuration(Math.max(0, this.now() - serverTime(attempt.program_started_at).getTime()));
-    const isLatestAttempt = this.node() === 0 && attempt.number === latestAttemptNumber(this.job()!, 0);
-    const programPhase = isLatestAttempt ? this.job()?.timeline.filter((phase) => phase.phase === 'program').at(-1) : undefined;
+    const programPhase = this.isTimelineForShownAttempt() ? this.job()?.timeline.filter((phase) => phase.phase === 'program').at(-1) : undefined;
     return formatDuration(programPhase
       ? programPhase.end_ms - programPhase.start_ms
       : serverTime(attempt.ended_at).getTime() - serverTime(attempt.program_started_at).getTime());

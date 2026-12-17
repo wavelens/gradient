@@ -17,7 +17,7 @@ export function abortExecJobConfirm<T>(target: string, action: () => Observable<
     target,
     consequence: force
       ? 'Exec jobs in a phase marked to finish on abort stop at once, in the middle of that phase.'
-      : 'A stop of the program and deletion of its VM follow. Phases marked to finish on abort run to completion first.',
+      : 'Abort requests stop the program and delete the VM. Phases set to finish on abort run to completion first.',
     confirmLabel: force ? 'Force Abort' : 'Abort',
     failure: 'Failed to abort the exec job.',
     severity: 'danger',
