@@ -47,7 +47,16 @@ const MIN_DIAGRAM_WIDTH_FOR_HEIGHT_ONLY_FIT = 576;
 
 type ClosureType = 'runtime' | 'build';
 type LaidNode = SankeyNode & { x0: number; x1: number; y0: number; y1: number; depth: number };
-type LaidLink = { source: LaidNode; target: LaidNode; width?: number; value: number };
+type LaidLink = { source: LaidNode; target: LaidNode; width?: number; value: number; y0: number; y1: number };
+
+function linkBandPath(l: LaidLink): string {
+  const x0 = l.source.x1;
+  const x1 = l.target.x0;
+  const xm = (x0 + x1) / 2;
+  const h = Math.max(0.5, (l.width ?? 1) / 2);
+  return `M${x0},${l.y0 - h}C${xm},${l.y0 - h} ${xm},${l.y1 - h} ${x1},${l.y1 - h}` +
+    `L${x1},${l.y1 + h}C${xm},${l.y1 + h} ${xm},${l.y0 + h} ${x0},${l.y0 + h}Z`;
+}
 
 @Component({
   selector: 'app-closure-graph',
@@ -189,7 +198,7 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
     this.graph = graph;
     const model = buildClosureSankey(graph, TOP_N);
 
-    const { sankey, sankeyLinkHorizontal, sankeyJustify } = await import('d3-sankey');
+    const { sankey, sankeyRight } = await import('d3-sankey');
 
     this.zone.runOutsideAngular(() => {
       try {
@@ -200,7 +209,9 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
             .nodeId((d) => d.id)
             .nodeWidth(NODE_WIDTH)
             .nodePadding(NODE_PADDING)
-            .nodeAlign(sankeyJustify)
+            .nodeAlign(sankeyRight)
+            .nodeSort(null)
+            .linkSort(null)
             .extent([[1, 6], [width - 1, height - 6]])({
             nodes: model.nodes.map((n) => ({ ...n, fixedValue: Math.max(1, n.subtreeSizeBytes) })),
             links: model.links.map((l) => ({ ...l, value: Math.max(1, l.value) })),
@@ -225,8 +236,7 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
         const height = Math.max(480, densest * ROW_HEIGHT);
         const { nodes, links } = layout(width, height);
 
-        const linkPath = sankeyLinkHorizontal() as unknown as (l: unknown) => string;
-        this.build(group, nodes as LaidNode[], links as unknown as LaidLink[], width, linkPath);
+        this.build(group, nodes as LaidNode[], links as unknown as LaidLink[], width);
         this.bounds = { minX: 0, minY: 0, maxX: width, maxY: height };
       } catch {
         this.zone.run(() => this.loadError.set('Unable to render closure diagram'));
@@ -244,20 +254,17 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
     nodes: LaidNode[],
     links: LaidLink[],
     width: number,
-    linkPath: (l: unknown) => string,
   ): void {
     group.innerHTML = '';
     this.nodeEls.clear();
     this.linkEls = [];
 
     const linkLayer = document.createElementNS(SVG_NS, 'g');
-    linkLayer.setAttribute('fill', 'none');
     for (const l of links) {
       const path = document.createElementNS(SVG_NS, 'path');
-      path.setAttribute('d', linkPath(l));
-      path.style.setProperty('stroke', this.fill(l.source));
-      path.setAttribute('stroke-width', `${Math.max(1, l.width ?? 1)}`);
-      path.setAttribute('stroke-opacity', LINK_OPACITY);
+      path.setAttribute('d', linkBandPath(l));
+      path.style.setProperty('fill', this.fill(l.source));
+      path.setAttribute('fill-opacity', LINK_OPACITY);
       path.appendChild(this.titleEl(`${l.source.name} -> ${l.target.name}\n${formatBytes(l.value)}`));
       linkLayer.appendChild(path);
       this.linkEls.push({ el: path, source: l.source.id, target: l.target.id });
@@ -307,7 +314,7 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
       for (const el of els) el.setAttribute('opacity', lit.has(id) ? '1' : '0.2');
     }
     for (const { el, source, target } of this.linkEls) {
-      el.setAttribute('stroke-opacity', lit.has(source) && lit.has(target) ? '0.75' : '0.05');
+      el.setAttribute('fill-opacity', lit.has(source) && lit.has(target) ? '0.75' : '0.05');
     }
     this.zone.run(() => this.hovered.set({ name: n.name, consumers: consumers.size }));
   }
@@ -316,7 +323,7 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
     for (const els of this.nodeEls.values()) {
       for (const el of els) el.removeAttribute('opacity');
     }
-    for (const { el } of this.linkEls) el.setAttribute('stroke-opacity', LINK_OPACITY);
+    for (const { el } of this.linkEls) el.setAttribute('fill-opacity', LINK_OPACITY);
     this.zone.run(() => this.hovered.set(null));
   }
 
