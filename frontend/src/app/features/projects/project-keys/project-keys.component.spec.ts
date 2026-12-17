@@ -8,10 +8,10 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, provideRouter } from '@angular/router';
 import { By } from '@angular/platform-browser';
-import { Observable, Subject, of } from 'rxjs';
+import { Observable, of } from 'rxjs';
 import type { Permission } from '@core/models';
 import { projectRouteStub } from '@core/resolvers/access-route.testing';
-import { ApiError, ApiService } from '@core/services/api.service';
+import { ApiService } from '@core/services/api.service';
 import { AuthService } from '@core/services/auth.service';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { ConfigService } from '@core/services/config.service';
@@ -32,11 +32,10 @@ const subscribedCaches = [
   { name: 'waiting', display_name: '', status: 'pending', mode: 'ReadWrite' },
 ];
 
-function setup(permissions: Permission[], { sshEnabled = true, roles = of({ roles: [], available_permissions: projectPermissions }) as Observable<unknown> } = {}) {
+function setup(permissions: Permission[], { sshEnabled = true } = {}) {
   const responses: Record<string, Observable<unknown>> = {
     'user/keys/permissions': of(catalog),
     'projects/acme/subscribe': of(subscribedCaches),
-    'projects/acme/roles': roles,
   };
   const api = {
     get: vi.fn((path: string) => responses[path] ?? of([])),
@@ -84,29 +83,14 @@ describe('ProjectKeysComponent', () => {
     expect(fixture.debugElement.query(By.directive(SshKeyListComponent))).toBeNull();
   });
 
-  it('adds a project SSH key with its name, public key and permissions', () => {
+  it('adds a project SSH key with only its name and public key', () => {
     const { fixture, api } = setup(['viewProject', 'manageProjectApiAndLoginKeys', 'triggerEvaluation']);
     const list = fixture.debugElement.query(By.directive(SshKeyListComponent)).componentInstance as SshKeyListComponent;
-    expect(list.permissions()).toEqual(projectPermissions);
     list.openDialog();
     list.formName = 'builder';
     list.formPublicKey = 'ssh-ed25519 AAAA builder@ci';
-    list.formPermissions = { viewProject: true, triggerEvaluation: true };
     list.addKey();
-    expect(api.post).toHaveBeenCalledWith('projects/acme/ssh-keys', {
-      name: 'builder',
-      public_key: 'ssh-ed25519 AAAA builder@ci',
-      permissions: ['viewProject', 'triggerEvaluation'],
-    });
-  });
-
-  it('offers project SSH keys only the permissions an SSH session checks', () => {
-    const manageMembers = { id: 'manageMembers', mutating: true, permission_explanation: '' };
-    const { fixture } = setup(['viewProject', 'manageProjectApiAndLoginKeys', 'triggerEvaluation'], {
-      roles: of({ roles: [], available_permissions: [...projectPermissions, manageMembers] }),
-    });
-    const list = fixture.debugElement.query(By.directive(SshKeyListComponent)).componentInstance as SshKeyListComponent;
-    expect(list.permissions()).toEqual(projectPermissions);
+    expect(api.post).toHaveBeenCalledWith('projects/acme/ssh-keys', { name: 'builder', public_key: 'ssh-ed25519 AAAA builder@ci' });
   });
 
   it('hides project SSH keys while the server has SSH turned off', () => {
@@ -115,18 +99,4 @@ describe('ProjectKeysComponent', () => {
     expect(fixture.debugElement.query(By.directive(ApiKeyListComponent))).not.toBeNull();
   });
 
-  it('offers project SSH keys only after the permission list arrived, with a retry on failure', () => {
-    const roles = new Subject<unknown>();
-    const { fixture, api } = setup(['viewProject', 'manageProjectApiAndLoginKeys'], { roles });
-    const section = () => (fixture.nativeElement as HTMLElement).querySelector('[data-testid="project-ssh-keys"]')!;
-    expect(fixture.debugElement.query(By.directive(SshKeyListComponent))).toBeNull();
-    expect(section().querySelector('gr-load-state')?.getAttribute('aria-busy')).toBe('true');
-    roles.error(new ApiError('database is down', 500));
-    fixture.detectChanges();
-    expect(section().textContent).toContain('database is down');
-    api.get.mockImplementation((path: string) => (path === 'projects/acme/roles' ? of({ roles: [], available_permissions: projectPermissions }) : of([])));
-    section().querySelector<HTMLButtonElement>('.gr-load-state__error button')!.click();
-    fixture.detectChanges();
-    expect(fixture.debugElement.query(By.directive(SshKeyListComponent))).not.toBeNull();
-  });
 });

@@ -4,17 +4,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::access::{Caller, load_caller_project_permissions_and_require_can_grant};
+use crate::access::{Caller, caller_project_mask};
 use crate::api_spec::{ProjectPath, ProjectSshKeyPathParameters};
 use crate::audit::Audit;
 use crate::endpoints::user_ssh_keys::{fingerprint, require_ssh};
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::helpers::{OptionExt, ok_json};
-use crate::permissions::{
-    parse_permission_list_for_project_role, project_permission_mask_to_wire_names,
-};
-use crate::refusal::{Refusal, RefusalStatus, SharedRefusal};
+use crate::permissions::project_permission_mask_to_wire_names;
+use crate::refusal::SharedRefusal;
 use crate::resource::Resource;
 use crate::scope::{ProjectScope, Requires, can};
 use axum::Json;
@@ -24,30 +22,9 @@ use gradient_core::ServerState;
 use gradient_db::lookup::by_id;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
-use gradient_types::permissions::{
-    Permission, mask_from, mask_to_vec, mask_with_view_project_permission,
-};
+use gradient_types::permissions::{Permission, mask_from, mask_with_view_project_permission};
 use gradient_types::*;
 use std::sync::Arc;
-
-#[derive(Debug, thiserror::Error)]
-enum ProjectSshKeyRefusal {
-    #[error("Project SSH keys need at least one permission.")]
-    NoPermissionsSelected,
-    #[error(
-        "A project SSH key cannot hold the {permission} permission. SSH sessions only check {allowed}."
-    )]
-    PermissionNotChecked {
-        permission: &'static str,
-        allowed: String,
-    },
-}
-
-impl Refusal for ProjectSshKeyRefusal {
-    fn status(&self) -> RefusalStatus {
-        RefusalStatus::BadRequest
-    }
-}
 
 fn project_ssh_key(key: MSshKey) -> ProjectSshKey {
     ProjectSshKey {
@@ -89,7 +66,7 @@ pub async fn get_project_ssh_keys(
     operation_id = "createProjectSshKey",
     tag = "projects",
     summary = "Add project SSH key",
-    description = "Add an OpenSSH public key to a project. Put the wire name of the project permission in `permissions`. Only `viewProject`, `triggerEvaluation`, and `openJobTerminal` can appear. SSH sessions don't check other permissions. These names can only refer to the caller's permissions on the project. A fingerprint can belong to only one user key or one project key. Otherwise, the response is `409`. Call this endpoint from a browser session with `manageProjectApiAndLoginKeys` permission.",
+    description = "Add an OpenSSH public key to a project. Assign the key the permissions that SSH sessions check (`viewProject`, `triggerEvaluation`, `openJobTerminal`). These permissions never exceed the permissions of the caller on the project. A fingerprint can belong to one user key or one project key only. Other cases produce the response `409`. Call this endpoint from a browser session with `manageProjectApiAndLoginKeys` permission.",
     params(ProjectPath),
     request_body = CreateProjectSshKeyRequest,
     responses((status = OK, description = "Key added", body = ProjectSshKey), WebError)
@@ -113,33 +90,16 @@ pub async fn add_project_ssh_key(
     }
     let fingerprint = fingerprint(&body.public_key)?;
 
-    let requested =
-        parse_permission_list_for_project_role(&body.permissions, "GET /projects/{project}/roles")?;
-    if requested == 0 {
-        return Err(ProjectSshKeyRefusal::NoPermissionsSelected.into());
-    }
-    if let Some(unchecked) =
-        mask_to_vec(requested & !mask_from(Permission::SSH_KEY_PERMISSIONS)).first()
-    {
-        return Err(ProjectSshKeyRefusal::PermissionNotChecked {
-            permission: unchecked.as_wire_name(),
-            allowed: Permission::SSH_KEY_PERMISSIONS
-                .iter()
-                .map(|permission| permission.as_wire_name())
-                .collect::<Vec<_>>()
-                .join(", "),
-        }
-        .into());
-    }
-    let permission = mask_with_view_project_permission(requested);
-    load_caller_project_permissions_and_require_can_grant(
-        &db.web_db,
-        Caller::User(&user),
-        project.id,
-        api_key.as_ref(),
-        permission,
-    )
-    .await?;
+    let permission = mask_with_view_project_permission(
+        mask_from(Permission::SSH_KEY_PERMISSIONS)
+            & caller_project_mask(
+                &db.web_db,
+                Caller::User(&user),
+                project.id,
+                api_key.as_ref(),
+            )
+            .await?,
+    );
 
     let inserted = gradient_db::rows::insert::<ESshKey, _>(
         &db.web_db,

@@ -211,9 +211,6 @@ pub enum ProjectSshKeyCommands {
         name: String,
         /// OpenSSH public key (such as the contents of ~/.ssh/id_ed25519.pub)
         public_key: String,
-        /// Permission of the key on the project, such as triggerEvaluation. Repeat the flag to grant more.
-        #[arg(long = "permission", required = true)]
-        permissions: Vec<String>,
     },
     /// Delete an SSH key
     #[command(add = UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES)]
@@ -702,19 +699,8 @@ pub async fn handle(cmd: Commands, out: Output) {
                     }
                     Err(e) => out.fail(e),
                 },
-                ProjectSshKeyCommands::Add {
-                    name,
-                    public_key,
-                    permissions,
-                } => match projects
-                    .add_login_ssh_key(
-                        &project,
-                        CreateProjectSshKeyRequest {
-                            name,
-                            public_key,
-                            permissions,
-                        },
-                    )
+                ProjectSshKeyCommands::Add { name, public_key } => match projects
+                    .add_login_ssh_key(&project, CreateProjectSshKeyRequest { name, public_key })
                     .await
                 {
                     Ok(key) => {

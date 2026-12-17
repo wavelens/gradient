@@ -287,5 +287,4 @@ pub struct ProjectSshKey {
 pub struct CreateProjectSshKeyRequest {
     pub name: String,
     pub public_key: String,
-    pub permissions: Vec<String>,
 }

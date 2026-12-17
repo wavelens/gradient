@@ -9,10 +9,8 @@ import { FormsModule } from '@angular/forms';
 import { apiErrorMessage } from '@core/services/api.service';
 import { NotifyService } from '@core/services/notify.service';
 import { SshKeyListRow, SshKeyRequests } from '@core/services/ssh-key-requests';
-import { PermissionEntry } from '@core/models';
 import { ConfirmService } from '@shared/confirm';
 import { ServerTimestampToLocalDateTimePipe, summarizePermissions } from '@shared/text';
-import { PermissionPickerComponent } from '@shared/ui';
 import {
   ButtonComponent,
   DialogComponent,
@@ -41,7 +39,6 @@ function sshKeyComment(publicKey: string): string {
     FormFieldComponent,
     InputDirective,
     LoadStateComponent,
-    PermissionPickerComponent,
     RowComponent,
     RowListComponent,
   ],
@@ -50,8 +47,6 @@ function sshKeyComment(publicKey: string): string {
 })
 export class SshKeyListComponent implements OnInit {
   requests = input.required<SshKeyRequests>();
-  permissions = input<readonly PermissionEntry[] | null>(null);
-  selectablePermissionIds = input<readonly string[] | null>(null);
 
   private notify = inject(NotifyService);
   private confirm = inject(ConfirmService);
@@ -66,7 +61,6 @@ export class SshKeyListComponent implements OnInit {
   attempted = signal(false);
   formName = '';
   formPublicKey = '';
-  formPermissions: Record<string, boolean> = {};
   private nameFromKey = '';
 
   ngOnInit(): void {
@@ -93,7 +87,6 @@ export class SshKeyListComponent implements OnInit {
   openDialog(): void {
     this.formName = '';
     this.formPublicKey = '';
-    this.formPermissions = { viewProject: true };
     this.nameFromKey = '';
     this.errorMessage.set(null);
     this.attempted.set(false);
@@ -110,17 +103,6 @@ export class SshKeyListComponent implements OnInit {
     return OPENSSH_PUBLIC_KEY.test(key) ? null : 'Paste an OpenSSH public key, for example the contents of ~/.ssh/id_ed25519.pub.';
   }
 
-  private selectedPermissions(): string[] {
-    const selectable = this.selectablePermissionIds();
-    return (this.permissions() ?? [])
-      .map((permission) => permission.id)
-      .filter((id) => this.formPermissions[id] && (selectable?.includes(id) ?? true));
-  }
-
-  permissionsError(): string | null {
-    return this.attempted() && this.permissions() && !this.selectedPermissions().length ? 'Select at least one permission.' : null;
-  }
-
   onPublicKeyChange(publicKey: string): void {
     this.formPublicKey = publicKey;
     const comment = sshKeyComment(publicKey);
@@ -134,12 +116,11 @@ export class SshKeyListComponent implements OnInit {
   addKey(): void {
     if (this.saving()) return;
     this.attempted.set(true);
-    if (this.nameError() || this.publicKeyError() || this.permissionsError()) return;
+    if (this.nameError() || this.publicKeyError()) return;
     this.saving.set(true);
     this.errorMessage.set(null);
-    const body = { name: this.formName.trim(), public_key: this.formPublicKey.trim() };
     this.requests()
-      .add(this.permissions() ? { ...body, permissions: this.selectedPermissions() } : body)
+      .add({ name: this.formName.trim(), public_key: this.formPublicKey.trim() })
       .subscribe({
         next: () => {
           this.saving.set(false);

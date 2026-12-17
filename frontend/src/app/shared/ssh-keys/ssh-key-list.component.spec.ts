@@ -15,7 +15,6 @@ import { SshKeyListComponent } from './ssh-key-list.component';
 import { NotifyService } from '@core/services/notify.service';
 import { ApiError } from '@core/services/api.service';
 import { SshKeyListRow, SshKeyRequests } from '@core/services/ssh-key-requests';
-import { PermissionEntry } from '@core/models';
 
 let notify = { success: vi.fn(), failure: vi.fn() };
 const confirm = vi.fn();
@@ -28,12 +27,9 @@ const key: SshKeyListRow = {
   last_used_at: null,
 };
 
-const entry = (id: string): PermissionEntry => ({ id, mutating: false, permission_explanation: '' });
-
 function setup(
   keys: SshKeyListRow[],
   overrides: Partial<Record<'list' | 'add' | 'delete', unknown>> = {},
-  inputs: { permissions?: PermissionEntry[]; selectablePermissionIds?: string[] } = {},
 ): ComponentFixture<SshKeyListComponent> {
   notify = { success: vi.fn(), failure: vi.fn() };
   confirm.mockReset().mockImplementation((request: ConfirmRequest) => request.action());
@@ -49,7 +45,6 @@ function setup(
   });
   const fixture = TestBed.createComponent(SshKeyListComponent);
   fixture.componentRef.setInput('requests', { list: () => of(keys), add: () => of(key), delete: () => of('ok'), ...overrides } as SshKeyRequests);
-  for (const [name, value] of Object.entries(inputs)) fixture.componentRef.setInput(name, value);
   fixture.detectChanges();
   return fixture;
 }
@@ -81,50 +76,20 @@ describe('SshKeyListComponent', () => {
     expect(text).toContain('SHA256:abc');
   });
 
-  it('sends a user key without permissions and hides the permission picker', () => {
+  it('sends only the name and public key of a new key', () => {
     const add = vi.fn(() => of(key));
     const fixture = setup([], { add });
     const component = fixture.componentInstance;
     component.openDialog();
     fixture.detectChanges();
-    expect(document.querySelector('[data-testid="ssh-key-permissions"]')).toBeNull();
     component.formName = 'laptop';
     component.formPublicKey = 'ssh-ed25519 AAAA';
     component.addKey();
     expect(add).toHaveBeenCalledWith({ name: 'laptop', public_key: 'ssh-ed25519 AAAA' });
   });
 
-  it('sends the picked permissions that the caller can grant with a project key', () => {
-    const add = vi.fn(() => of(key));
-    const permissions = [entry('viewProject'), entry('triggerEvaluation'), entry('manageWorkers')];
-    const fixture = setup([], { add }, { permissions, selectablePermissionIds: ['viewProject', 'triggerEvaluation'] });
-    const component = fixture.componentInstance;
-    component.openDialog();
-    fixture.detectChanges();
-    expect(document.querySelector('[data-testid="ssh-key-permissions"]')).not.toBeNull();
-    component.formName = 'nixpkgs-review-gha';
-    component.formPublicKey = 'ssh-ed25519 AAAA';
-    component.formPermissions = { viewProject: true, triggerEvaluation: true, manageWorkers: true };
-    component.addKey();
-    expect(add).toHaveBeenCalledWith({ name: 'nixpkgs-review-gha', public_key: 'ssh-ed25519 AAAA', permissions: ['viewProject', 'triggerEvaluation'] });
-  });
-
-  it('asks for a permission before it adds a project key', () => {
-    const add = vi.fn(() => of(key));
-    const fixture = setup([], { add }, { permissions: [entry('viewProject')] });
-    const component = fixture.componentInstance;
-    component.openDialog();
-    component.formName = 'laptop';
-    component.formPublicKey = 'ssh-ed25519 AAAA';
-    component.formPermissions = {};
-    component.addKey();
-    fixture.detectChanges();
-    expect(document.querySelector('.gr-dialog')!.textContent).toContain('Select at least one permission.');
-    expect(add).not.toHaveBeenCalled();
-  });
-
   it('summarizes the permissions of a project key in its row', () => {
-    const fixture = setup([{ ...key, permissions: ['viewProject', 'triggerEvaluation'] }], {}, { permissions: [entry('viewProject')] });
+    const fixture = setup([{ ...key, permissions: ['viewProject', 'triggerEvaluation'] }]);
     expect(fixture.nativeElement.textContent).toContain('view project');
   });
 

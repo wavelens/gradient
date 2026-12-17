@@ -42,16 +42,7 @@
       @if (sshKeyList()?.keys().length) {
         <button slot="actions" grButton label="Add SSH Key" icon="add" size="small" (click)="sshKeyList()?.openDialog()"></button>
       }
-      <gr-load-state
-        [loading]="!projectPermissions() && !projectPermissionsError()"
-        [empty]="!projectPermissions()"
-        [error]="projectPermissionsError()"
-        (retry)="loadProjectPermissions()"
-      >
-        @if (projectPermissions(); as permissions) {
-          <app-ssh-key-list [requests]="sshKeyRequests" [permissions]="permissions" [selectablePermissionIds]="holdablePermissionIds()" />
-        }
-      </gr-load-state>
+      <app-ssh-key-list [requests]="sshKeyRequests" />
     </gr-settings-section>
   }
 </gr-page-layout>

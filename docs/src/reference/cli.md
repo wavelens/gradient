@@ -141,7 +141,7 @@ gradient account switch work
 | `gradient project api-keys regenerate <KEY>` | - | Replace the API key with a new one and print it once. The old key stops working. |
 | `gradient project api-keys delete <KEY>` | - | Delete the API key |
 | `gradient project login-ssh-keys list` | - | List the SSH keys |
-| `gradient project login-ssh-keys add <NAME> <PUBLIC_KEY>` | `--permission <PERMISSION>` | Add an SSH public key |
+| `gradient project login-ssh-keys add <NAME> <PUBLIC_KEY>` | - | Add an SSH public key |
 | `gradient project login-ssh-keys delete <ID>` | - | Delete an SSH key |
 | `gradient project secret list` | - | List secret names for the selected project. No values appear. |
 | `gradient project secret show <NAME>` | - | Show who last set a secret and when. |

@@ -34,7 +34,7 @@
   </gr-row-list>
 </gr-load-state>
 
-<gr-dialog [(visible)]="showDialog" [width]="permissions() ? '640px' : '520px'" header="Add SSH Key" [error]="errorMessage()" [busy]="saving()">
+<gr-dialog [(visible)]="showDialog" width="520px" header="Add SSH Key" [error]="errorMessage()" [busy]="saving()">
   <gr-form-field label="Name" for="ssh-key-name" [invalid]="!!nameError()" [error]="nameError() ?? ''">
     <input grInput id="ssh-key-name" [(ngModel)]="formName" placeholder="e.g. Laptop" (keyup.enter)="addKey()" />
   </gr-form-field>
@@ -49,12 +49,6 @@
       placeholder="ssh-ed25519 AAAA... user@host"
     ></textarea>
   </gr-form-field>
-
-  @if (permissions(); as permissions) {
-    <gr-form-field label="Permissions" data-testid="ssh-key-permissions" [invalid]="!!permissionsError()" [error]="permissionsError() ?? ''">
-      <app-permission-picker [permissions]="permissions" [selectablePermissionIds]="selectablePermissionIds()" [(selection)]="formPermissions" />
-    </gr-form-field>
-  }
 
   <div grDialogFooter>
     <button grButton label="Cancel" severity="secondary" (click)="showDialog.set(false)" [disabled]="saving()"></button>

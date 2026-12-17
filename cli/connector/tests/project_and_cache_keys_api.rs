@@ -189,7 +189,6 @@ async fn project_ssh_keys_are_listed_added_and_deleted() {
             CreateProjectSshKeyRequest {
                 name: "builder".into(),
                 public_key: "ssh-ed25519 AAAA".into(),
-                permissions: vec!["requestRemoteBuild".into()],
             },
         )
         .await
