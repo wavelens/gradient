@@ -16,6 +16,7 @@ use super::{
     with_references,
 };
 use crate::messages::{BuildClaimResult, Transition};
+use crate::writer::COMMITTED_MESSAGE_KINDS;
 
 #[tokio::test]
 async fn q01_a_build_queues_only_after_the_walk_and_the_probe_answer() {
@@ -496,12 +497,14 @@ async fn q_a_thousand_ready_stamps_commit_in_one_transaction() {
                 case.graph
                     .queue_ready_stamp(vec![shared_builds[stamp % 2]], vec![]);
             }
-            let stamped = async {
-                while case.sb(B).await.ready_at.is_none() {
+            let wait_for_committed_kind = async {
+                while COMMITTED_MESSAGE_KINDS
+                    .with_borrow(|kinds| kinds.as_ref().is_none_or(Vec::is_empty))
+                {
                     tokio::task::yield_now().await;
                 }
             };
-            tokio::time::timeout(std::time::Duration::from_secs(10), stamped)
+            tokio::time::timeout(std::time::Duration::from_secs(10), wait_for_committed_kind)
                 .await
                 .expect("the queued stamps are written");
         })
@@ -509,6 +512,7 @@ async fn q_a_thousand_ready_stamps_commit_in_one_transaction() {
 
     assert_eq!(kinds, ["ready_stamp_write"]);
     assert!(case.sb(A).await.ready_at.is_some(), "sb(A).ready_at set");
+    assert!(case.sb(B).await.ready_at.is_some(), "sb(B).ready_at set");
     case.zero_drift("step 1").await;
     case.finish().await;
 }
