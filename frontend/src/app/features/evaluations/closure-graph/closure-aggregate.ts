@@ -105,7 +105,8 @@ export function buildClosureSankey(graph: ClosureGraph, topN: number): ClosureSa
   const nodes: SankeyNode[] = [];
   const links: SankeyLink[] = [];
 
-  for (const id of kept) {
+  const bySize = (a: string, b: string) => value.get(b)! - value.get(a)!;
+  const emit = (id: string): void => {
     nodes.push({
       id,
       name: name.get(id) ?? id,
@@ -118,8 +119,11 @@ export function buildClosureSankey(graph: ClosureGraph, topN: number): ClosureSa
 
     let bucketValue = 0;
     let bucketCount = 0;
-    for (const child of children.get(id) ?? []) {
-      if (kept.has(child)) continue;
+    for (const child of [...(children.get(id) ?? [])].sort(bySize)) {
+      if (kept.has(child)) {
+        emit(child);
+        continue;
+      }
       bucketValue += value.get(child)!;
       bucketCount += count.get(child)!;
     }
@@ -134,7 +138,8 @@ export function buildClosureSankey(graph: ClosureGraph, topN: number): ClosureSa
       });
       links.push({ source: bucketId, target: id, value: bucketValue });
     }
-  }
+  };
+  for (const id of order) if (!parent.has(id) && kept.has(id)) emit(id);
 
   const totalSize = graph.total_size_bytes ?? [...own.values()].reduce((acc, s) => acc + s, 0);
   return { nodes, links, totalSize };
