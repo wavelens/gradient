@@ -130,10 +130,39 @@ describe('ClosureGraphComponent - diagram', () => {
 
     rect.dispatchEvent(new FocusEvent('focus'));
     fixture.detectChanges();
-    expect(root.querySelector('.header-meta')?.textContent).toContain('ok contributes to');
+    expect(root.querySelector('.hover-info')?.textContent).toMatch(/ok\s+contributes to/);
+    expect(root.querySelector('.header-meta')?.textContent).not.toContain('contributes to');
     rect.dispatchEvent(new FocusEvent('blur'));
     fixture.detectChanges();
-    expect(root.querySelector('.header-meta')?.textContent).not.toContain('contributes to');
+    expect(root.querySelector('.hover-info')).toBeNull();
+    fixture.destroy();
+  });
+
+  it('lights only the drawn path of a shared package, not every package that uses it', async () => {
+    const { fixture } = setup('build', undefined, {
+      ...emptyGraph, roots: ['app'], total_size_bytes: 40, node_count: 4,
+      nodes: [
+        { id: 'app', name: 'app', path: '/nix/store/hash-app', nar_size: 10 },
+        { id: 'a', name: 'a', path: '/nix/store/hash-a', nar_size: 10 },
+        { id: 'b', name: 'b', path: '/nix/store/hash-b', nar_size: 10 },
+        { id: 'glibc', name: 'glibc', path: '/nix/store/hash-glibc', nar_size: 10 },
+      ],
+      edges: [
+        { source: 'a', target: 'app' }, { source: 'b', target: 'app' },
+        { source: 'glibc', target: 'a' }, { source: 'glibc', target: 'b' },
+      ],
+    });
+    const root = fixture.nativeElement as HTMLElement;
+    const rectOf = (name: string) => root.querySelector<SVGRectElement>(`svg rect[aria-label^="${name},"]`)!;
+
+    await vi.waitFor(() => expect(rectOf('glibc')).not.toBeNull(), { timeout: 5000 });
+    rectOf('glibc').dispatchEvent(new MouseEvent('mouseenter'));
+    fixture.detectChanges();
+    const lit = ['app', 'a', 'b', 'glibc'].filter((name) => rectOf(name).classList.contains('is-lit'));
+    expect(lit).toHaveLength(3);
+    expect(lit).toContain('glibc');
+    expect(lit).toContain('app');
+    expect(root.querySelector('.hover-info')?.textContent).toContain('contributes to 3 packages');
     fixture.destroy();
   });
 
