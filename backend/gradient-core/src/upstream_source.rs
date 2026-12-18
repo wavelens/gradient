@@ -423,6 +423,30 @@ pub async fn probe_protocol(
     }
 }
 
+pub async fn fetch_gradient_url(
+    http: &HttpClientForUserSuppliedUrls,
+    base_url: &ValidatedHttpBaseUrl,
+) -> Option<ValidatedHttpBaseUrl> {
+    let url = base_url.append_api_path_to_base_url("gradient-cache-info");
+    let response = http
+        .download_get_request_builder(&url, HttpProtocolSelection::Negotiated, None)
+        .ok()?
+        .timeout(PROTOCOL_PROBE_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = read_response_body_with_limit(response, UPSTREAM_NIX_CACHE_INFO_PROBE_MAX_BYTES)
+        .await
+        .ok()?;
+    String::from_utf8_lossy(&body)
+        .lines()
+        .find_map(|line| line.strip_prefix("GradientUrl:"))
+        .and_then(|url| url.trim().parse().ok())
+}
+
 async fn fetch_cache_info(
     http: &HttpClientForUserSuppliedUrls,
     base_url: &ValidatedHttpBaseUrl,

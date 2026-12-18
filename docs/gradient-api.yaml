@@ -6088,6 +6088,44 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/caches/{cache}/upstream-caches/gradient-check:
+    post:
+      tags:
+      - caches
+      summary: Check whether a binary cache URL is a Gradient cache
+      description: Fetch `gradient-cache-info` under the specified binary cache URL. The Gradient server can return its own URL and cache name. A client can then add that cache as a `gradient_proto` upstream cache, not as a `http` upstream cache. Both fields stay empty when the URL isn't a Gradient cache or the server can't reach it. Callers need `manageUpstreamCaches`.
+      operationId: checkGradientUpstreamCache
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckCacheUrlRequest'
+        required: true
+      responses:
+        '200':
+          description: Gradient server behind the URL
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/GradientCacheResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/caches/{cache}/upstream-caches/{id}:
     delete:
       tags:
@@ -6129,12 +6167,21 @@ paths:
       - caches
       summary: Update upstream cache
       description: |-
-        Updates an upstream entry. For external upstream caches the mode is always forced to ReadOnly;
-        `url`, `public_key`, `http1_only`, `never_copy_to_cache` and `credential` may be updated. `credential` takes `basic` (`user`, `password`) or `bearer` (`token`) to set or replace the stored credential, or `none` to remove it. A credential needs an https:// URL. Moving the URL to another scheme, host or port while a credential is stored needs the credential again in the same request, or its removal. For internal upstream caches only `mode` and `display_name` apply.
-        Set `never_copy_to_cache` only on HTTP upstream caches that have no credentials. Requests that set this flag on other upstream cache types, or that add credentials while the flag is on, get an error. The paths this upstream cache held for the graph become free when the flag is off. Gradient can build or copy them again.
-        `active` toggles any upstream cache. An inactive upstream cache is kept but never queried. Setting `active` to true checks the stored URL again and refuses a URL with a username, password or query.
-        A state-managed cache accepts only `active`, and the next server start restores the declared value.
-        Callers need `manageUpstreamCaches` for this cache. Callers also need `writeStore` for the upstream cache in ReadWrite mode or WriteOnly mode to link an internal upstream cache. Callers need `readStore` for the upstream cache in ReadOnly mode or ReadWrite mode unless the upstream cache is public.
+        Update an upstream entry.
+
+        For a `http` upstream cache, the mode is always `ReadOnly`. The request can update `url`, `public_key`, `http1_only`, `never_copy_to_cache` and `credential`. `credential` takes `basic` (`user`, `password`) or `bearer` (`token`) to set or replace stored credentials, or `none` to remove them. Credentials need a `https://` URL. Requests that move the URL to another scheme, host or port while credentials are stored need the credentials again in the same request, or their removal.
+
+        For a `gradient_proto` upstream cache, the request can update `url`, `remote_cache`, `mode` and `credential`. Use `bearer` (`token`) to set the API key. Use `none` to remove it. The same `https://` and host rules apply.
+
+        For an internal upstream cache, only `mode` and `display_name` apply.
+
+        Set `never_copy_to_cache` only on a `http` upstream cache with no credentials. Requests that turn this flag on for another upstream cache type get an error. Requests that add credentials while the flag is on also get an error. The paths this upstream cache kept for the graph are released when the flag goes off and Gradient can build or copy them again.
+
+        `active` toggles any upstream cache. An inactive upstream cache stays stored. Queries no longer reach it. Requests that set `active` to true trigger a new check of the stored URL. URLs with a username, password or query return an error.
+
+        State-managed caches accept only `active`. The next server start restores the declared value.
+
+        Callers need `manageUpstreamCaches` on this cache. Callers that link an internal upstream cache also need `writeStore` on that cache in `ReadWrite` or `WriteOnly` mode. They need `readStore` on that cache in `ReadOnly` or `ReadWrite` mode unless the cache is public.
       operationId: patchUpstreamCache
       parameters:
       - name: cache
@@ -6176,12 +6223,13 @@ paths:
     post:
       tags:
       - caches
-      summary: Test an HTTP upstream cache over HTTP/1.1 and HTTP/2
+      summary: Test an upstream cache’s connection
       description: |-
-        Fetches the upstream cache's `nix-cache-info` twice in parallel, once over HTTP/1.1 only and once
-        over HTTP/2 only, and reports each result. A probe passes on a 2xx body with a `StoreDir:` line.
-        Does not change the upstream cache's `http1_only` setting. Only `http` upstream caches can be tested.
-        Requires `manageUpstreamCaches`; state-managed caches may be tested.
+        Tests for `http` upstream cache fetch the `nix-cache-info` of the upstream cache twice in parallel. Run one fetch with HTTP/1.1 only and the other with HTTP/2 only. Report each result (`kind: http`). A probe can succeed on a 2xx body with the `StoreDir:` line.
+        Tests don't change the `http1_only` setting of the upstream cache.
+        Tests for a `gradient_proto` upstream cache open a connection over the WebSocket protocol of Gradient with the stored API key, complete the handshake and report the result (`kind: gradient_proto`).
+        Tests cannot cover an internal upstream cache.
+        Tests need `manageUpstreamCaches`. Tests can cover caches that keep state.
       operationId: testUpstreamCache
       parameters:
       - name: cache
@@ -19758,6 +19806,13 @@ components:
           - string
           - 'null'
           format: date-time
+    CheckCacheUrlRequest:
+      type: object
+      required:
+      - url
+      properties:
+        url:
+          type: string
     CheckRepositoryRequest:
       type: object
       properties:
@@ -23023,6 +23078,17 @@ components:
           type: string
         GradientUrl:
           type: string
+    GradientCacheResponse:
+      type: object
+      properties:
+        url:
+          type:
+          - string
+          - 'null'
+        remote_cache:
+          type:
+          - string
+          - 'null'
     GradientCapabilities:
       type: object
       required:
@@ -25210,6 +25276,10 @@ components:
           - $ref: '#/components/schemas/CacheSubscriptionMode'
           - type: 'null'
         url:
+          type:
+          - string
+          - 'null'
+        remote_cache:
           type:
           - string
           - 'null'
@@ -28477,27 +28547,50 @@ components:
           type: boolean
         stored_url_has_user_password_or_query:
           type: boolean
-          description: 'True when the stored URL holds a user, password or query, which `url` leaves out. Such an upstream cache can''t be set active until its URL is fixed: with PATCH for an HTTP upstream cache, by creating it again for a Gradient Proto one.'
+          description: True for a stored URL with a user, password, or query. `url` does not include these parts. An upstream cache of this kind can't become active. PATCH can fix the URL, and the cache can become active after that.
         credential_scheme:
           oneOf:
           - $ref: '#/components/schemas/CredentialSchemeItem'
           - type: 'null'
     UpstreamTestResponse:
-      type: object
-      required:
-      - ok
-      - http1
-      - http2
-      - message
-      properties:
-        ok:
-          type: boolean
-        http1:
-          $ref: '#/components/schemas/ProtocolProbe'
-        http2:
-          $ref: '#/components/schemas/ProtocolProbe'
-        message:
-          type: string
+      oneOf:
+      - type: object
+        required:
+        - ok
+        - http1
+        - http2
+        - message
+        - kind
+        properties:
+          ok:
+            type: boolean
+          http1:
+            $ref: '#/components/schemas/ProtocolProbe'
+          http2:
+            $ref: '#/components/schemas/ProtocolProbe'
+          message:
+            type: string
+          kind:
+            type: string
+            enum:
+            - http
+      - type: object
+        required:
+        - ok
+        - websocket_handshake
+        - message
+        - kind
+        properties:
+          ok:
+            type: boolean
+          websocket_handshake:
+            $ref: '#/components/schemas/ProtocolProbe'
+          message:
+            type: string
+          kind:
+            type: string
+            enum:
+            - gradient_proto
     UrlRequest:
       type: object
       required:

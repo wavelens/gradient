@@ -520,7 +520,7 @@ async fn list_api_flags_inactive_upstream_caches_and_removes_credentials_and_que
 }
 
 #[tokio::test]
-async fn patch_active_true_with_url_is_refused_for_gradient_proto_upstream_cache_with_user_name_or_password_in_stored_url()
+async fn patch_active_true_with_url_without_password_replaces_stored_url_with_password_and_does_not_echo_password()
  {
     let setup = Setup::new().await;
     let id = insert_inactive_upstream_cache_row_with_stored_url(
@@ -536,13 +536,15 @@ async fn patch_active_true_with_url_is_refused_for_gradient_proto_upstream_cache
             json!({"active": true, "url": "https://127.0.0.1:1"}),
         )
         .await;
-    reactivate.assert_status_bad_request();
+    reactivate.assert_status_ok();
     assert!(
         !reactivate.text().contains(PASSWORD),
         "{}",
         reactivate.text()
     );
-    assert!(!setup.stored_one().await.active);
+    let stored = setup.stored_one().await;
+    assert!(stored.active);
+    assert_eq!(stored.url.as_deref(), Some("https://127.0.0.1:1"));
     setup.db.finish().await;
 }
 

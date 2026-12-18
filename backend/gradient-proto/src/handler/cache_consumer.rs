@@ -10,6 +10,7 @@ use gradient_core::upstream::inbound_cached_path;
 use gradient_types::{StorePath, StorePathMapper};
 use gradient_util::http_base_url::ValidatedHttpBaseUrl;
 use gradient_util::http_validation::UserUrlDestinationAllowlist;
+use gradient_wire::session::frame::ProtoSocket;
 use gradient_wire::types::{CachedPath, GradientCapabilities, QueryMode};
 use tracing::warn;
 
@@ -39,6 +40,79 @@ fn consumer_capabilities() -> GradientCapabilities {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum UpstreamConnectError {
+    #[error("the URL is not an allowed destination: {0}")]
+    DestinationNotAllowed(String),
+    #[error("{0:#}")]
+    Dial(anyhow::Error),
+    #[error("the connection closed before the handshake finished")]
+    Closed,
+    #[error("the server did not finish the handshake within {}s", HANDSHAKE_TIMEOUT.as_secs())]
+    TimedOut,
+    #[error("Server refused the connection: {0}")]
+    Refused(String),
+}
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn connect_upstream_cache(
+    base_url: &ValidatedHttpBaseUrl,
+    remote_cache: &str,
+    api_key: Option<&str>,
+    allowlist: &UserUrlDestinationAllowlist,
+) -> Result<ProtoSocket, UpstreamConnectError> {
+    let handshake = async {
+        let addrs = allowlist
+            .allowed_socket_addresses_for_url(base_url)
+            .await
+            .map_err(|e| UpstreamConnectError::DestinationNotAllowed(e.to_string()))?;
+        let url = proto_ws_url(base_url, remote_cache);
+        let mut socket =
+            gradient_wire::client::dial_with_prechecked_socket_addrs(&url, &addrs, api_key)
+                .await
+                .map_err(UpstreamConnectError::Dial)?;
+
+        let init = ClientMessage::InitConnection {
+            capabilities: consumer_capabilities(),
+            id: uuid::Uuid::now_v7().to_string(),
+        };
+        socket
+            .send_client_msg(&init)
+            .await
+            .map_err(|_| UpstreamConnectError::Closed)?;
+
+        match socket.recv_server_msg().await {
+            None => Err(UpstreamConnectError::Closed),
+            Some(ServerMessage::InitAck { .. }) => Ok(socket),
+            Some(
+                ServerMessage::Reject { reason, .. }
+                | ServerMessage::Error {
+                    message: reason, ..
+                },
+            ) => Err(UpstreamConnectError::Refused(reason)),
+            Some(other) => Err(UpstreamConnectError::Refused(format!(
+                "unexpected {} message",
+                other.variant_name()
+            ))),
+        }
+    };
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+        .await
+        .map_err(|_| UpstreamConnectError::TimedOut)?
+}
+
+pub async fn check_upstream_cache_reachable(
+    base_url: &ValidatedHttpBaseUrl,
+    remote_cache: &str,
+    api_key: Option<&str>,
+    allowlist: &UserUrlDestinationAllowlist,
+) -> Result<(), UpstreamConnectError> {
+    connect_upstream_cache(base_url, remote_cache, api_key, allowlist)
+        .await
+        .map(drop)
+}
+
 pub(crate) async fn pull_paths(
     base_url: &ValidatedHttpBaseUrl,
     remote_cache: &str,
@@ -47,9 +121,9 @@ pub(crate) async fn pull_paths(
     mapper: &StorePathMapper,
     paths: &[StorePath],
 ) -> Vec<CachedPath> {
-    let addrs = match allowlist.allowed_socket_addresses_for_url(base_url).await {
-        Ok(addrs) => addrs,
-        Err(error) => {
+    let socket = match connect_upstream_cache(base_url, remote_cache, api_key, allowlist).await {
+        Ok(socket) => socket,
+        Err(UpstreamConnectError::DestinationNotAllowed(error)) => {
             let host = base_url
                 .as_str()
                 .split_once("://")
@@ -58,28 +132,8 @@ pub(crate) async fn pull_paths(
             warn!(%host, remote_cache, %error, "Skip the gradient-proto upstream cache. The URL is not an allowed destination.");
             return vec![];
         }
+        Err(_) => return vec![],
     };
-    let url = proto_ws_url(base_url, remote_cache);
-    let mut socket =
-        match gradient_wire::client::dial_with_prechecked_socket_addrs(&url, &addrs, api_key).await
-        {
-            Ok(s) => s,
-            Err(_) => return vec![],
-        };
-
-    let init = ClientMessage::InitConnection {
-        capabilities: consumer_capabilities(),
-        id: uuid::Uuid::now_v7().to_string(),
-    };
-    let sent = tokio::time::timeout(Duration::from_secs(10), socket.send_client_msg(&init)).await;
-    if !matches!(sent, Ok(Ok(()))) {
-        return vec![];
-    }
-
-    match tokio::time::timeout(Duration::from_secs(10), socket.recv_server_msg()).await {
-        Ok(Some(ServerMessage::InitAck { .. })) => {}
-        _ => return vec![],
-    }
 
     let (mut reader, writer, _writer_task) = socket.split_peer(SEND_TIMEOUT);
     let query = ClientMessage::CacheQuery {
@@ -198,6 +252,36 @@ mod tests {
         assert_eq!(
             pull_from_loopback_upstream(&allowlist, &["localhost."]).await,
             1
+        );
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test listener that accepts and never answers"
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn check_upstream_cache_reachable_times_out_when_server_does_not_reply() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let allowlist =
+            UserUrlDestinationAllowlist::parse(&["127.0.0.0/8".to_owned()]).expect("allowlist");
+        let base: ValidatedHttpBaseUrl = format!("http://127.0.0.1:{port}")
+            .parse()
+            .expect("base url");
+
+        let result = check_upstream_cache_reachable(&base, "prod", None, &allowlist).await;
+
+        assert!(
+            matches!(result, Err(UpstreamConnectError::TimedOut)),
+            "{result:?}"
         );
     }
 

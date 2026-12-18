@@ -52,7 +52,11 @@ Add an upstream cache through the UI or API. Set the URL to a public address. Gr
 
 Use **Deactivate** to disable an upstream cache while keeping the entry. Use **Activate** to switch it back on. Inactive upstream caches keep their settings. Gradient never queries an inactive upstream cache. Paths then come from the remaining upstream caches. Declared caches also accept **Deactivate** and **Activate**. The next server start will restore the declared `active` value.
 
-Use **Test** on an HTTP upstream cache to fetch its `nix-cache-info` over HTTP/1.1 and over HTTP/2. Both results appear in a notification.
+**Test** with an HTTP upstream cache can fetch `nix-cache-info` over HTTP/1.1 and HTTP/2. **Test** with a Gradient Proto upstream cache can open a connection with the stored API key. Results show in the row of the upstream cache.
+
+The add form can check the URL of a new HTTP upstream cache. The URL field for a Gradient cache can show **Switch to Gradient Proto** and accept the server URL and remote cache name.
+
+The edit form for a Gradient Proto upstream cache can change the server URL, remote cache name, API key and mode.
 
 Some HTTP upstream caches break HTTP/2 transfers. Enable **HTTP/1.1 only** in the add or edit form for such an upstream cache. Declared caches take the value from `http1_only`. These upstream caches show an **HTTP/1.1** badge.
 

@@ -87,6 +87,7 @@ The sections for each release cover only the work that admins do after an upgrad
 - Upstream caches have a new API field `never_copy_to_cache`. API clients read this field on each listed upstream cache.
 - Gradient can keep each upstream narinfo response for 1 hour. New paths in an upstream cache can stay undetected for up to 1 hour.
 - Upstream caches with credentials cannot use `never_copy_to_cache`.
+- API clients see a new `kind` field in the `POST /caches/{cache}/upstream-caches/{id}/test` response. The `http1` and `http2` fields live in `http`. Clients find `websocket_handshake` in `gradient_proto`. API clients use `kind` to select fields.
 
 ### Pull Request Actions
 

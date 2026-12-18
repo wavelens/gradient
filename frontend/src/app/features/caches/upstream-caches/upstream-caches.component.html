@@ -41,6 +41,8 @@
             <gr-badge>{{ modeLabel(u.mode) }}</gr-badge>
             @if (u.kind === 'http') {
               <gr-badge>{{ credentialKindLabel(u) }}</gr-badge>
+            } @else if (u.kind === 'gradientproto') {
+              <gr-badge>{{ u.credential_scheme ? 'API key' : 'No API key' }}</gr-badge>
             }
             @if (u.http1_only) {
               <gr-badge severity="neutral">HTTP/1.1</gr-badge>
@@ -61,7 +63,7 @@
                   @if (u.kind === 'http') {
                     Parts of the saved address still include a user name, a password, or a query. The server can no longer use this upstream cache. The edit form shows the address without those parts. Save once to fix the saved address. Enter credentials in Credentials.
                   } @else {
-                    A user, password, or query still remain in the stored address. The server can no longer use this upstream cache. Delete this cache and add it again without those to fix.
+                    Parts of the saved address still include a user name, a password, or a query. The server can no longer use this upstream cache. The edit form shows the address without those parts. Save once to fix the saved address. Enter the API key in API Key.
                   }
                 </gr-message-banner>
               }
@@ -71,7 +73,7 @@
                 <a grButton icon="arrow_forward" severity="secondary" label="Open cache" [routerLink]="links.cache(upstream)"></a>
               }
               @if (access().canEdit) {
-                @if (u.kind === 'http') {
+                @if (u.kind !== 'internal') {
                   <button
                     grButton
                     label="Test"
@@ -165,6 +167,27 @@
         }
         <small class="text-secondary">HTTP caches are always Read Only.</small>
       } @else {
+        @if (u.kind === 'gradientproto') {
+          <gr-form-field label="Server URL" for="edit-gp-url" [invalid]="!!editErrors().url" [error]="editErrors().url ?? ''">
+            <input grInput id="edit-gp-url" [(ngModel)]="editForm.url" placeholder="https://gradient.example.com" (keyup.enter)="saveUpstream()" />
+          </gr-form-field>
+          <gr-form-field label="Remote Cache Name" for="edit-gp-remote-cache" [invalid]="!!editErrors().remote_cache" [error]="editErrors().remote_cache ?? ''">
+            <input grInput id="edit-gp-remote-cache" [(ngModel)]="editForm.remote_cache" placeholder="my-cache" (keyup.enter)="saveUpstream()" />
+          </gr-form-field>
+          <gr-form-field
+            label="API Key"
+            [hint]="urlStartsWithPlainHttp(editForm.url) ? credentialNeedsHttps : apiKeySentToOtherServerStoredEncryptedAndNeverShownAgainHint"
+            [invalid]="!!editErrors().credentialChoice"
+            [error]="editErrors().credentialChoice ?? ''"
+          >
+            <gr-tab-switch ariaLabel="API key" [options]="getApiKeyChoiceTabOptions()" [ngModel]="editForm.credentialChoice" (ngModelChange)="onCredentialKindChange(editForm, $event)" />
+          </gr-form-field>
+          @if (editForm.credentialChoice === 'bearer') {
+            <gr-form-field label="New API Key" for="edit-gp-api-key" [invalid]="!!editErrors().bearerToken" [error]="editErrors().bearerToken ?? ''">
+              <input grInput type="password" id="edit-gp-api-key" autocomplete="new-password" [(ngModel)]="editForm.bearerToken" (keyup.enter)="saveUpstream()" />
+            </gr-form-field>
+          }
+        }
         <gr-form-field label="Mode" for="edit-mode">
           <gr-label-help slot="label" doc="concepts/caches/#upstream-types" title="Upstream modes" />
           <gr-select
@@ -262,8 +285,14 @@
         <input grInput id="up-display-name" [(ngModel)]="upstreamForm.display_name" placeholder="cache.nixos.org" (keyup.enter)="addUpstream()" />
       </gr-form-field>
       <gr-form-field label="Substituter URL" for="up-url" [invalid]="!!addErrors().url" [error]="addErrors().url ?? ''">
-        <input grInput id="up-url" [(ngModel)]="upstreamForm.url" placeholder="https://cache.nixos.org" (keyup.enter)="addUpstream()" />
+        <input grInput id="up-url" [(ngModel)]="upstreamForm.url" (ngModelChange)="detectedGradientCache.set(null)" (blur)="checkGradientCache()" placeholder="https://cache.nixos.org" (keyup.enter)="addUpstream()" />
       </gr-form-field>
+      @if (detectedGradientCache()) {
+        <gr-message-banner type="info" data-testid="upstream-detected-gradient-cache">
+          This address is a Gradient cache. Gradient Proto can connect directly and support all modes, including writes.
+          <button grButton label="Switch to Gradient Proto" severity="secondary" size="small" (click)="applyDetectedGradient()"></button>
+        </gr-message-banner>
+      }
       <gr-form-field label="Public Key" for="up-pubkey" [invalid]="!!addErrors().public_key" [error]="addErrors().public_key ?? ''">
         <input grInput id="up-pubkey" [(ngModel)]="upstreamForm.public_key" placeholder="cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=" (keyup.enter)="addUpstream()" />
       </gr-form-field>

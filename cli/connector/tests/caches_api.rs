@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use connector::Client;
+use connector::api::UpstreamTestResponse;
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -326,6 +327,7 @@ async fn test_connector_upstream_cache_decodes_both_protocol_probes() {
         ))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(ok(serde_json::json!({
+                "kind": "http",
                 "ok": false,
                 "message": "HTTP/2 failed",
                 "http1": {"ok": true, "status": 200, "latency_ms": 12, "error": null},
@@ -345,8 +347,53 @@ async fn test_connector_upstream_cache_decodes_both_protocol_probes() {
         .test_upstream_cache("mycache", "00000000-0000-0000-0000-000000000002")
         .await
         .unwrap();
-    assert!(result.http1.ok);
-    assert_eq!(result.http2.error.as_deref(), Some("reset"));
+    let UpstreamTestResponse::Http { http1, http2, .. } = result else {
+        panic!("expected an HTTP test result, got {result:?}");
+    };
+    assert!(http1.ok);
+    assert_eq!(http2.error.as_deref(), Some("reset"));
+}
+
+#[tokio::test]
+async fn test_connector_upstream_cache_decodes_gradient_proto_handshake() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v1/caches/mycache/upstream-caches/00000000-0000-0000-0000-000000000003/test",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(ok(serde_json::json!({
+                "kind": "gradient_proto",
+                "ok": false,
+                "message": "Unreachable over the Gradient protocol.",
+                "websocket_handshake": {"ok": false, "status": null, "latency_ms": 9, "error": "Server refused the connection: unknown cache"}
+            }))),
+        )
+        .mount(&server)
+        .await;
+
+    let client = Client::builder()
+        .base_url(server.uri())
+        .token("t")
+        .build()
+        .unwrap();
+    let result = client
+        .caches()
+        .test_upstream_cache("mycache", "00000000-0000-0000-0000-000000000003")
+        .await
+        .unwrap();
+    assert!(!result.ok());
+    let UpstreamTestResponse::GradientProto {
+        websocket_handshake,
+        ..
+    } = result
+    else {
+        panic!("expected a gradient-proto test result, got {result:?}");
+    };
+    assert_eq!(
+        websocket_handshake.error.as_deref(),
+        Some("Server refused the connection: unknown cache")
+    );
 }
 
 #[tokio::test]

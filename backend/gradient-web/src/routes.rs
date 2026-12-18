@@ -334,6 +334,7 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                     caches::upstream_caches::delete_cache_upstream
                 ))
                 .routes(routes!(caches::upstream_caches::post_cache_upstream_test))
+                .routes(routes!(caches::upstream_caches::post_cache_upstream_gradient_check))
                 .routes(routes!(
                     membership::endpoints::cache::list_roles,
                     membership::endpoints::cache::create_role

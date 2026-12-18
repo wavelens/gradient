@@ -628,6 +628,10 @@ export interface ChannelUpdatePublishFailure {
   failed_at?: string | null;
 }
 
+export interface CheckCacheUrlRequest {
+  url: string;
+}
+
 export interface CheckRepositoryRequest {
   repository?: string | null;
 }
@@ -1716,6 +1720,11 @@ export interface GradientCacheInfo {
   GradientUrl: string;
 }
 
+export interface GradientCacheResponse {
+  url?: string | null;
+  remote_cache?: string | null;
+}
+
 export interface GradientCapabilities {
   core: boolean;
   federate: boolean;
@@ -2451,6 +2460,7 @@ export interface PatchUpstreamRequest {
   display_name?: string | null;
   mode?: CacheSubscriptionMode | null;
   url?: string | null;
+  remote_cache?: string | null;
   public_key?: string | null;
   http1_only?: boolean | null;
   never_copy_to_cache?: boolean | null;
@@ -3603,12 +3613,18 @@ export interface UpstreamCacheItem {
   credential_scheme?: CredentialSchemeItem | null;
 }
 
-export interface UpstreamTestResponse {
+export type UpstreamTestResponse = {
   ok: boolean;
   http1: ProtocolProbe;
   http2: ProtocolProbe;
   message: string;
-}
+  kind: "http";
+} | {
+  ok: boolean;
+  websocket_handshake: ProtocolProbe;
+  message: string;
+  kind: "gradient_proto";
+};
 
 export interface UrlRequest {
   project: string;
