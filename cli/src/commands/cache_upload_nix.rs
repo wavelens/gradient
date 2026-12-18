@@ -87,6 +87,7 @@ struct PathMeta {
     references: Vec<String>,
     deriver: Option<String>,
     nar_hash_sri: String,
+    ca: Option<String>,
 }
 
 async fn gather_path_meta(pool: &ConnectionPool, store_path: &str) -> anyhow::Result<PathMeta> {
@@ -105,6 +106,7 @@ async fn gather_path_meta(pool: &ConnectionPool, store_path: &str) -> anyhow::Re
         references,
         deriver: pi.deriver.as_ref().map(|d| d.to_string()),
         nar_hash_sri: pi.nar_hash.as_sri().to_string(),
+        ca: pi.ca.as_ref().map(|ca| ca.to_string()),
     })
 }
 
@@ -205,6 +207,7 @@ pub async fn upload_paths(args: &UploadArgs, out: Output) {
             nar_size,
             references: meta.references,
             deriver: meta.deriver,
+            ca: meta.ca,
         };
 
         upload_bytes(&args.cache, ni, compressed, out).await;

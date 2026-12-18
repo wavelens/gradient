@@ -31,6 +31,14 @@ fn run_cache_upload_with_optional_narinfo_compression(
     server: &MockServer,
     compression: Option<&str>,
 ) -> assert_cmd::assert::Assert {
+    run_cache_upload_with_narinfo_metadata(server, compression, None)
+}
+
+fn run_cache_upload_with_narinfo_metadata(
+    server: &MockServer,
+    compression: Option<&str>,
+    ca: Option<&str>,
+) -> assert_cmd::assert::Assert {
     let home = TempDir::new().unwrap();
     let cfg_dir = home.path().join("gradient");
     fs::create_dir_all(&cfg_dir).unwrap();
@@ -47,9 +55,10 @@ fn run_cache_upload_with_optional_narinfo_compression(
     let compression_line = compression
         .map(|value| format!("Compression: {value}\n"))
         .unwrap_or_default();
+    let ca_line = ca.map(|value| format!("CA: {value}\n")).unwrap_or_default();
     fs::write(
         &narinfo,
-        format!("StorePath: {STORE_PATH}\n{compression_line}FileHash: sha256:a\nFileSize: 3\nNarHash: sha256:b\nNarSize: 3\nReferences: \n"),
+        format!("StorePath: {STORE_PATH}\n{compression_line}{ca_line}FileHash: sha256:a\nFileSize: 3\nNarHash: sha256:b\nNarSize: 3\nReferences: \n"),
     )
     .unwrap();
 
@@ -124,6 +133,24 @@ async fn upload_nar_file_with_zstd_compression_succeeds() {
     mount_nar_chunk_put_and_finalize_post_mocks(&server, 1).await;
 
     run_cache_upload_with_optional_narinfo_compression(&server, Some("zstd")).success();
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn upload_nar_file_preserves_content_address() {
+    let server = MockServer::start().await;
+    mount_nar_chunk_put_and_finalize_post_mocks(&server, 1).await;
+    let ca = "fixed:r:sha256:1v325hxans78yb91f0iihz667gscdvszlgjkbddkrlncsa2m7m7d";
+
+    run_cache_upload_with_narinfo_metadata(&server, Some("zstd"), Some(ca)).success();
+
+    let requests = server.received_requests().await.unwrap();
+    let finalize = requests
+        .iter()
+        .find(|request| request.method == "POST")
+        .unwrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&finalize.body).unwrap();
+    assert_eq!(metadata["ca"], ca);
     server.verify().await;
 }
 

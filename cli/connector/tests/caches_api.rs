@@ -135,6 +135,7 @@ async fn a_rate_limited_finalize_is_retried_after_the_servers_delay() {
         nar_hash: "sha256:b".into(),
         references: vec![],
         deriver: None,
+        ca: None,
     };
     client
         .caches()

@@ -183,6 +183,8 @@ pub struct NarinfoPart {
     pub references: Vec<String>,
     #[serde(default)]
     pub deriver: Option<String>,
+    #[serde(default)]
+    pub ca: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]

@@ -70,6 +70,8 @@
           echo restarted
         '';
       in {
+        # Catch missing CA schema initialization in the read-only guest store image.
+        nix.settings.extra-experimental-features = [ "ca-derivations" ];
         services.journald.settings.Journal = {
           ForwardToConsole = true;
           TTYPath = "/dev/ttyS0";
