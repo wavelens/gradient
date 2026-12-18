@@ -136,11 +136,9 @@ describe('TaskSettingsComponent - task kind', () => {
     expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { kind: 'build_and_publish_channel', channel_branch: 'main' });
   });
 
-  it('sends only sign_outputs when output signing is turned off and links to the cache subscriptions', () => {
+  it('sends only sign_outputs when output signing is turned off', () => {
     const updateTask = vi.fn(() => of('ok'));
     const fixture = setup(editor, undefined, updateTask);
-    const root = fixture.nativeElement as HTMLElement;
-    expect(root.querySelector('[data-testid="task-sign-outputs-caches"]')?.getAttribute('href')).toBe('/project/acme/caches');
     fixture.componentInstance.formData.sign_outputs = false;
     fixture.componentInstance.saveSettings();
     expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { sign_outputs: false });

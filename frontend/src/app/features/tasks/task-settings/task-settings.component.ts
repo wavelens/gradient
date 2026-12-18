@@ -6,7 +6,7 @@
 
 import { Component, ElementRef, Injector, OnInit, afterNextRender, computed, inject, signal, viewChild, ChangeDetectionStrategy } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { ActivatedRoute, Router, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { Observable } from 'rxjs';
 import { TasksService } from '@core/services/tasks.service';
@@ -90,7 +90,6 @@ interface TaskForm {
     SubmitDirective,
     NameFieldsComponent,
     RenameUrlNameComponent,
-    RouterLink,
   ],
   templateUrl: './task-settings.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -98,7 +97,6 @@ interface TaskForm {
 })
 export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
   protected readonly maxDisplayNameCharacterCount = maxDisplayNameCharacterCount;
-  protected readonly links = links;
   private route = inject(ActivatedRoute);
   private router = inject(Router);
   private tasksService = inject(TasksService);
