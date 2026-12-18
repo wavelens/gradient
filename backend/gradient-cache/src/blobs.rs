@@ -6,10 +6,12 @@
 
 use anyhow::{Context, Result};
 use gradient_db::DbContext;
-use gradient_types::events::gc::{Pass, Swept};
+use gradient_db::chunked::fetch_in_chunks;
+use gradient_types::events::gc::Pass;
 use gradient_types::*;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter};
-use tracing::{info, warn};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use std::collections::HashSet;
+use tracing::warn;
 
 pub async fn cleanup_unused_build_request_blobs(db: &DbContext) -> Result<()> {
     let ttl_hours = db.config.gc.nar_ttl_hours;
@@ -18,54 +20,59 @@ pub async fn cleanup_unused_build_request_blobs(db: &DbContext) -> Result<()> {
     }
 
     let cutoff = now() - chrono::Duration::hours(ttl_hours as i64);
-    let stale = EBuildRequestBlob::find()
+    let deleted_blobs = EBuildRequestBlob::delete_many()
         .filter(CBuildRequestBlob::LastUsedAt.lt(cutoff))
-        .all(&db.worker_db)
+        .exec_with_returning(&db.worker_db)
         .await
-        .context("query stale build_request_blob rows")?;
+        .context("delete stale build_request_blob rows")?;
+    let removed = deleted_blobs.len() as u64;
 
-    let mut removed = 0u64;
-    for blob in stale {
-        if blob.hash.len() != 32 {
-            warn!(blob_id = %blob.id, "skipping build_request_blob with malformed hash");
-            continue;
+    let mut payloads_to_delete: HashSet<(ProjectId, [u8; 32])> = deleted_blobs
+        .iter()
+        .filter_map(|blob| match <[u8; 32]>::try_from(blob.hash.as_slice()) {
+            Ok(hash) => Some((blob.project, hash)),
+            Err(_) => {
+                warn!(blob_id = %blob.id, "skipping build_request_blob with malformed hash");
+                None
+            }
+        })
+        .collect();
+
+    let projects: HashSet<ProjectId> = payloads_to_delete
+        .iter()
+        .map(|(project, _)| *project)
+        .collect();
+    let hashes: Vec<Vec<u8>> = payloads_to_delete
+        .iter()
+        .map(|(_, hash)| hash.to_vec())
+        .collect();
+    let blob_rows_to_keep = fetch_in_chunks(&hashes, |hashes| {
+        EBuildRequestBlob::find()
+            .filter(CBuildRequestBlob::Project.is_in(projects.iter().copied()))
+            .filter(CBuildRequestBlob::Hash.is_in(hashes))
+            .all(&db.worker_db)
+    })
+    .await
+    .context("query build_request_blob rows uploaded again")?;
+    for row in blob_rows_to_keep {
+        if let Ok(hash) = <[u8; 32]>::try_from(row.hash.as_slice()) {
+            payloads_to_delete.remove(&(row.project, hash));
         }
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&blob.hash);
-        let blob_id = blob.id;
-        let project_id = blob.project;
-        if let Err(e) = blob.into_active_model().delete(&db.worker_db).await {
-            warn!(error = %e, %blob_id, "failed to delete build_request_blob row");
-            continue;
-        }
-        let uploaded_again = EBuildRequestBlob::find()
-            .filter(CBuildRequestBlob::Project.eq(project_id))
-            .filter(CBuildRequestBlob::Hash.eq(hash.to_vec()))
-            .one(&db.worker_db)
-            .await;
-        if !matches!(uploaded_again, Ok(None)) {
-            removed += 1;
-            continue;
-        }
+    }
+
+    for (project_id, hash) in payloads_to_delete {
         if let Err(e) = db
             .storage
             .nar_storage
             .delete_blob(project_id.into_inner(), &hash)
             .await
         {
-            warn!(error = %e, %blob_id, "failed to delete build-request blob payload");
+            warn!(error = %e, %project_id, "failed to delete build-request blob payload");
         }
-        removed += 1;
     }
 
-    if removed > 0 {
-        info!(count = removed, "Removed stale build-request blobs");
-        db.record(Swept {
-            pass: Pass::BuildRequestBlobs,
-            removed,
-        })
+    db.record_swept_if_removed(Pass::BuildRequestBlobs, removed)
         .await;
-    }
     Ok(())
 }
 
@@ -77,14 +84,8 @@ pub(crate) async fn cleanup_expired_upload_sessions(db: &DbContext) -> Result<()
         .await
         .context("delete expired upload_session rows")?;
 
-    if res.rows_affected > 0 {
-        info!(count = res.rows_affected, "Removed expired upload sessions");
-        db.record(Swept {
-            pass: Pass::UploadSessions,
-            removed: res.rows_affected,
-        })
+    db.record_swept_if_removed(Pass::UploadSessions, res.rows_affected)
         .await;
-    }
     Ok(())
 }
 
@@ -124,10 +125,6 @@ mod tests {
         let db = mock_db()
             .append_query_results([vec![stale.clone()]])
             .append_query_results([Vec::<gradient_entity::build_request_blob::Model>::new()])
-            .append_exec_results([sea_orm::MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 1,
-            }])
             .into_connection();
         let state = state_with_worker_db(tmp.path(), db);
 
@@ -175,10 +172,6 @@ mod tests {
         let db = mock_db()
             .append_query_results([vec![stale]])
             .append_query_results([vec![fresh]])
-            .append_exec_results([sea_orm::MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 1,
-            }])
             .into_connection();
         let state = state_with_worker_db(tmp.path(), db);
         state

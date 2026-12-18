@@ -13,19 +13,23 @@ use gradient_db::DbContext;
 use gradient_db::graph::runtime_can_start::{StoreContentToRetire, retire_outputs};
 use gradient_db::graph::walks::{ClosureDirection, live_store_path_closure_cte_body};
 use gradient_entity::build::BuildStatus;
-use gradient_types::ids::{BuildAttemptId, CachedPathId, DerivationId, EvaluationId};
+use gradient_types::ids::{BuildAttemptId, CachedPathId, CommitId, DerivationId, EvaluationId};
 use gradient_types::*;
-use ractor::ActorRef;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait, Value};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::messages::{GcReport, GcRequest};
-use crate::writer::GraphMsg;
 
 const MAX_CONCURRENT_NAR_OBJECT_DELETES: usize = 16;
 
 const MAX_DEPENDENT_DERIVATION_UPWARD_WALK_STEPS: usize = 5_000;
+
+const MAX_GC_EVALUATIONS_PER_TRANSACTION: usize = 16;
+
+const MAX_GC_ORPHAN_DERIVATIONS_PER_PART: usize = 1024;
+
+pub const MAX_GC_BATCH_SIZE: usize = 64;
 
 const DELETE_DERIVATIONS_SQL: &str = "WITH RECURSIVE candidate AS MATERIALIZED ( \
          SELECT DISTINCT c.id FROM unnest($1::uuid[]) AS c(id)), \
@@ -147,44 +151,88 @@ gradient_db::sql! {
         tier = Sweep;
 }
 
-pub(crate) async fn gc_task_evaluations(
-    ctx: &DbContext,
-    writer: ActorRef<GraphMsg>,
-    task_id: TaskId,
-    keep: usize,
-) -> Result<()> {
-    let plan = gradient_db::maintenance::gc::evaluation_gc_plan(ctx, task_id, keep).await?;
+impl GcRequest {
+    pub(crate) fn split_into_bounded_requests(self) -> Vec<GcRequest> {
+        fn parts<T: Clone>(
+            items: Vec<T>,
+            size: usize,
+            request: impl Fn(Vec<T>) -> GcRequest,
+        ) -> Vec<GcRequest> {
+            items
+                .chunks(size)
+                .map(|part| request(part.to_vec()))
+                .collect()
+        }
 
-    for chunk in plan.chunks(gradient_db::IN_CHUNK_SIZE) {
-        let ids: Vec<EvaluationId> = chunk.iter().map(|e| e.id).collect();
-        let report = match writer
-            .call(
-                |reply| GraphMsg::Gc(GcRequest::Evaluations { ids }, reply),
-                None,
-            )
+        match self {
+            GcRequest::Derivations { candidates } => parts(
+                candidates,
+                MAX_GC_ORPHAN_DERIVATIONS_PER_PART,
+                |candidates| GcRequest::Derivations { candidates },
+            ),
+            GcRequest::UnusedCacheClaims {
+                hashes,
+                unused_since,
+                scanned_at,
+            } => parts(hashes, MAX_GC_BATCH_SIZE, |hashes| {
+                GcRequest::UnusedCacheClaims {
+                    hashes,
+                    unused_since,
+                    scanned_at,
+                }
+            }),
+            GcRequest::RetireCachedPathsWithMissingNarFiles { ids } => {
+                parts(ids, MAX_GC_BATCH_SIZE, |ids| {
+                    GcRequest::RetireCachedPathsWithMissingNarFiles { ids }
+                })
+            }
+            GcRequest::Evaluations { ids } => {
+                parts(ids, MAX_GC_EVALUATIONS_PER_TRANSACTION, |ids| {
+                    GcRequest::Evaluations { ids }
+                })
+            }
+            GcRequest::OrphanObjects {
+                object_storage_keys,
+            } => parts(
+                object_storage_keys,
+                MAX_GC_BATCH_SIZE,
+                |object_storage_keys| GcRequest::OrphanObjects {
+                    object_storage_keys,
+                },
+            ),
+        }
+    }
+}
+
+pub(crate) async fn delete_removed_row_files(ctx: &DbContext, report: &GcReport) {
+    for attempt in &report.attempt_logs {
+        if let Err(e) = ctx.storage.log_storage.delete(*attempt).await {
+            warn!(error = %e, %attempt, "GC: failed to remove orphan build log");
+        }
+    }
+    for job in &report.deleted_exec_jobs {
+        if let Err(e) = ctx
+            .storage
+            .nar_storage
+            .delete_exec_outputs(job.into_inner())
             .await
         {
-            Ok(ractor::rpc::CallResult::Success(result)) => result?,
-            other => anyhow::bail!("the graph writer did not apply the evaluation GC: {other:?}"),
-        };
-
-        let deleted: Vec<MEvaluation> = chunk
-            .iter()
-            .filter(|e| report.deleted_evaluations.contains(&e.id))
-            .cloned()
-            .collect();
-        gradient_db::maintenance::gc::after_evaluation_delete(ctx, &deleted).await?;
+            warn!(error = %e, %job, "Evaluation GC failed to delete exec outputs");
+        }
     }
-
-    Ok(())
+    if let Err(e) = gradient_db::maintenance::gc::delete_unreferenced_commits(
+        ctx,
+        &report.deleted_evaluation_commit_ids,
+    )
+    .await
+    {
+        warn!(error = %e, "GC: failed to delete orphaned commits");
+    }
 }
 
 pub(crate) async fn apply(ctx: &DbContext, req: GcRequest) -> Result<GcReport> {
     match req {
         GcRequest::Derivations { candidates } => delete_derivations(ctx, &candidates).await,
-        GcRequest::Paths { hashes, scanned_at } => {
-            retire_stale_paths(ctx, &hashes, scanned_at).await
-        }
         GcRequest::UnusedCacheClaims {
             hashes,
             unused_since,
@@ -332,19 +380,6 @@ async fn remove_unowned_output_paths(ctx: &DbContext, mut hashes: Vec<String>) -
     Ok(())
 }
 
-async fn retire_stale_paths(
-    ctx: &DbContext,
-    hashes: &[String],
-    scanned_at: NaiveDateTime,
-) -> Result<GcReport> {
-    let still_stale = recheck_path_hashes(ctx, hashes, scanned_at).await?;
-    retire_outputs_in_savepoint_and_report_unreferenced_object_storage_keys(
-        ctx,
-        StoreContentToRetire::StoreHashesWithGraphOutput(still_stale),
-    )
-    .await
-}
-
 async fn delete_unused_claims(
     ctx: &DbContext,
     hashes: &[String],
@@ -451,9 +486,12 @@ async fn delete_evaluations(ctx: &DbContext, chosen: &[EvaluationId]) -> Result<
     if chosen.is_empty() {
         return Ok(GcReport::default());
     }
-    let evaluations = &still_finished(db, chosen)
+    let (evaluations, commit_ids): (Vec<EvaluationId>, Vec<CommitId>) = still_finished(db, chosen)
         .await
-        .context("GC: recheck the status of the evaluations to delete")?;
+        .context("GC: recheck the status of the evaluations to delete")?
+        .into_iter()
+        .unzip();
+    let evaluations = &evaluations;
     if evaluations.is_empty() {
         return Ok(GcReport::default());
     }
@@ -490,6 +528,7 @@ async fn delete_evaluations(ctx: &DbContext, chosen: &[EvaluationId]) -> Result<
     Ok(GcReport {
         deleted_evaluations: evaluations.to_vec(),
         deleted_exec_jobs,
+        deleted_evaluation_commit_ids: commit_ids,
         ..Default::default()
     })
 }
@@ -497,7 +536,7 @@ async fn delete_evaluations(ctx: &DbContext, chosen: &[EvaluationId]) -> Result<
 async fn still_finished<C: ConnectionTrait>(
     db: &C,
     chosen: &[EvaluationId],
-) -> Result<Vec<EvaluationId>, sea_orm::DbErr> {
+) -> Result<Vec<(EvaluationId, CommitId)>, sea_orm::DbErr> {
     use gradient_entity::evaluation::EvaluationStatus;
     use sea_orm::QuerySelect;
 
@@ -505,6 +544,7 @@ async fn still_finished<C: ConnectionTrait>(
     EEvaluation::find()
         .select_only()
         .column(CEvaluation::Id)
+        .column(CEvaluation::Commit)
         .filter(CEvaluation::Id.is_in(chosen.to_vec()))
         .filter(CEvaluation::Status.is_in(terminal))
         .into_tuple()

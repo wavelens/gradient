@@ -555,6 +555,7 @@ pub struct Wakeups {
     pub postgres_notify: crate::notifications::Listener,
     pub eval_assign: Arc<Notify>,
     pub run_cache_maintenance_now: Arc<Notify>,
+    pub run_storage_maintenance_now: Arc<Notify>,
     pub run_signature_sweep_now: Arc<Notify>,
     pub run_signature_backfill_now: Arc<Notify>,
     pub run_signature_placeholder_insert_now: Arc<Notify>,
@@ -742,6 +743,18 @@ impl DbContext {
             crate::deliveries::events::record(&self.worker_db, &self.events, event).await
         {
             tracing::error!(error = %e, event = %name, "failed to record an event");
+        }
+    }
+
+    pub async fn record_swept_if_removed(
+        &self,
+        pass: gradient_types::events::gc::Pass,
+        removed: u64,
+    ) {
+        if removed > 0 {
+            tracing::info!(?pass, removed, "Background GC pass removed items");
+            self.record(gradient_types::events::gc::Swept { pass, removed })
+                .await;
         }
     }
 

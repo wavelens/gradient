@@ -104,7 +104,7 @@ All instances also hold graph state in memory. Writes from the same instance are
 - The wire of the worker is without an acknowledgement to retry on. A failed batch will fail its evaluation (`fail_evaluation`) instead of leaving the graph incomplete.
 - The graph writer can look up the stored derivations of a batch in the batch transaction itself (`stored_derivations`). Stored derivations have every output in our cache, with a complete closure. New and `Created` shared builds of stored derivations go to `Substituted`. Ids come from the transaction alone.
 - Upstream availability is not part of a batch. The probe can answer through `UpstreamHits` for shared builds needing a build. A batch can write `cache_available = false` on new shared builds only.
-- Post-commit (`record::after_commit`): entry point statuses, per-task evaluation GC, probe requests, the `evaluation::Progress` event.
+- Post-commit (`record::after_commit`): entry point statuses, probe requests, the `evaluation::Progress` event.
 
 ## Timeouts and Retries
 

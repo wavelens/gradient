@@ -21,8 +21,9 @@ use gradient_entity::store_path_content_producer::CacheUploadChannel;
 use gradient_storage::ServerComputedNarAndCompressedFileHashesAndSizes;
 use gradient_types::MCachedPath;
 use gradient_types::ids::{
-    ApiId, BuildAttemptId, CacheId, CacheUpstreamId, CachedPathId, DerivationBuildId, DerivationId,
-    DispatchedJobId, EvaluationId, ExecJobAttemptId, ExecJobId, ProjectId, TaskId, UserId,
+    ApiId, BuildAttemptId, CacheId, CacheUpstreamId, CachedPathId, CommitId, DerivationBuildId,
+    DerivationId, DispatchedJobId, EvaluationId, ExecJobAttemptId, ExecJobId, ProjectId, TaskId,
+    UserId,
 };
 use gradient_wire::types::{
     BuildFailureKind, BuildMetrics, BuildOutput, DiscoveredDerivation, ExecSpec, License,
@@ -390,12 +391,9 @@ pub struct DemoteReport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GcRequest {
+    /// Place each candidate before its dependencies. Parts can keep a derivation while referrers still exist in later parts.
     Derivations {
         candidates: Vec<DerivationId>,
-    },
-    Paths {
-        hashes: Vec<String>,
-        scanned_at: NaiveDateTime,
     },
     UnusedCacheClaims {
         hashes: Vec<String>,
@@ -426,6 +424,41 @@ pub struct GcReport {
     pub deleted_claim_row_count: u64,
     pub deleted_evaluations: Vec<EvaluationId>,
     pub deleted_exec_jobs: Vec<ExecJobId>,
+    pub deleted_evaluation_commit_ids: Vec<CommitId>,
+}
+
+impl GcReport {
+    pub(crate) fn append_report(&mut self, part: GcReport) {
+        self.deleted_derivations.extend(part.deleted_derivations);
+        self.attempt_logs.extend(part.attempt_logs);
+        self.unreferenced_cached_path_object_storage_keys
+            .extend(part.unreferenced_cached_path_object_storage_keys);
+        self.unreferenced_orphan_object_storage_keys
+            .extend(part.unreferenced_orphan_object_storage_keys);
+        self.deleted_claim_row_count += part.deleted_claim_row_count;
+        self.deleted_evaluations.extend(part.deleted_evaluations);
+        self.deleted_exec_jobs.extend(part.deleted_exec_jobs);
+        self.deleted_evaluation_commit_ids
+            .extend(part.deleted_evaluation_commit_ids);
+    }
+}
+
+#[derive(Debug)]
+pub struct GcPartFailure {
+    pub committed_report: GcReport,
+    pub error: anyhow::Error,
+}
+
+impl std::fmt::Display for GcPartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for GcPartFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -7,30 +7,15 @@
 use anyhow::{Context, Result};
 use gradient_db::DbContext;
 use gradient_graph::{GcRequest, Graph};
-use gradient_types::events::gc::{Pass, Swept};
+use gradient_types::events::gc::Pass;
 use gradient_types::*;
 use tracing::info;
-
-pub(crate) const MAX_CACHED_PATH_HASHES_PER_GC_REQUEST: usize = 64;
 
 fn keep_hours(ttl_hours: u64, grace_hours: i64) -> i64 {
     (ttl_hours as i64).max(grace_hours)
 }
 
 pub(crate) async fn evict_expired_cached_paths(db: &DbContext, graph: &Graph) -> Result<u64> {
-    evict_expired_cached_paths_with_max_hashes_per_retire_transaction(
-        db,
-        graph,
-        MAX_CACHED_PATH_HASHES_PER_GC_REQUEST,
-    )
-    .await
-}
-
-async fn evict_expired_cached_paths_with_max_hashes_per_retire_transaction(
-    db: &DbContext,
-    graph: &Graph,
-    max_cached_path_hashes_per_retire_transaction: usize,
-) -> Result<u64> {
     let scanned_at = now();
     let keep = keep_hours(
         db.config.gc.nar_ttl_hours,
@@ -42,36 +27,32 @@ async fn evict_expired_cached_paths_with_max_hashes_per_retire_transaction(
             .await
             .context("select expired cached paths")?;
 
-    let (mut evicted, mut deleted_claim_row_count) = (0u64, 0u64);
-    for hashes in expired.chunks(max_cached_path_hashes_per_retire_transaction) {
-        let report = graph
-            .gc(GcRequest::UnusedCacheClaims {
-                hashes: hashes.to_vec(),
-                unused_since,
-                scanned_at,
-            })
-            .await
-            .context("retire expired paths")?;
-        evicted += report.unreferenced_cached_path_object_storage_keys.len() as u64;
-        deleted_claim_row_count += report.deleted_claim_row_count;
-    }
-    if deleted_claim_row_count == 0 && evicted == 0 {
-        return Ok(0);
-    }
-
-    info!(
-        evicted,
-        deleted_claim_row_count, "Evicted expired cached paths"
-    );
-    db.events.publish(gradient_types::events::cache::Changed {});
-    if evicted > 0 {
-        db.record(Swept {
-            pass: Pass::StaleCachedPaths,
-            removed: evicted,
+    let (report, failure) = match graph
+        .gc(GcRequest::UnusedCacheClaims {
+            hashes: expired,
+            unused_since,
+            scanned_at,
         })
-        .await;
+        .await
+    {
+        Ok(report) => (report, None),
+        Err(failure) => (failure.committed_report, Some(failure.error)),
+    };
+    let evicted = report.unreferenced_cached_path_object_storage_keys.len() as u64;
+    let deleted_claim_row_count = report.deleted_claim_row_count;
+    if deleted_claim_row_count > 0 || evicted > 0 {
+        info!(
+            evicted,
+            deleted_claim_row_count, "Evicted expired cached paths"
+        );
+        db.events.publish(gradient_types::events::cache::Changed {});
+        db.record_swept_if_removed(Pass::StaleCachedPaths, evicted)
+            .await;
     }
-    Ok(evicted)
+    match failure {
+        Some(error) => Err(error.context("retire expired paths")),
+        None => Ok(evicted),
+    }
 }
 
 #[cfg(test)]
@@ -167,9 +148,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eviction_of_five_expired_paths_with_two_hashes_per_retire_sends_three_retire_requests_to_graph_writer()
+    async fn eviction_of_just_over_two_batches_of_expired_paths_sends_three_retire_requests_to_graph_writer()
      {
         let (hash, cache) = ("dfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdf", CacheId::now_v7());
+        let generated = 2 * gradient_graph::MAX_GC_BATCH_SIZE;
         let db = gradient_fixtures::shape::shape()
             .evaluation(EvaluationId::now_v7())
             .into_cache(cache)
@@ -183,7 +165,7 @@ mod tests {
              SELECT uuidv7(), lpad(i::text, 32, '0'), lpad(i::text, 32, '0') || '-expired', \
                  package, 'sha256:' || i, file_size, nar_size, 'sha256:nar' || i, false, false, \
                  created_at \
-             FROM cached_path, generate_series(1, 4) AS i WHERE hash = '{hash}'; \
+             FROM cached_path, generate_series(1, {generated}) AS i WHERE hash = '{hash}'; \
              INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at) \
              SELECT uuidv7(), id, '{cache}', 0, now() - interval '10 days' FROM cached_path;"
         ))
@@ -200,13 +182,9 @@ mod tests {
         .await;
         let mut events = state.db().events.subscribe();
 
-        evict_expired_cached_paths_with_max_hashes_per_retire_transaction(
-            &state.db(),
-            &state.graph,
-            2,
-        )
-        .await
-        .expect("the expiry runs");
+        evict_expired_cached_paths(&state.db(), &state.graph)
+            .await
+            .expect("the expiry runs");
 
         let retire_requests = std::iter::from_fn(|| events.try_recv().ok())
             .filter(|envelope| {
@@ -223,7 +201,7 @@ mod tests {
         use sea_orm::EntityTrait;
 
         let hash = "dfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdf";
-        let generated = 2 * MAX_CACHED_PATH_HASHES_PER_GC_REQUEST;
+        let generated = 2 * gradient_graph::MAX_GC_BATCH_SIZE;
         let (unused_cache, used_cache) = (CacheId::now_v7(), CacheId::now_v7());
         let db = gradient_fixtures::shape::shape()
             .evaluation(EvaluationId::now_v7())

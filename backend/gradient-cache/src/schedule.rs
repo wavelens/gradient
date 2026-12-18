@@ -17,12 +17,13 @@ use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_db::fleet_pass::{FleetPass, OncePerPeriodPass};
 use gradient_graph::Graph;
-use gradient_types::NarStoreKind;
+use gradient_types::{GcArgs, NarStoreKind};
 use gradient_util::supervision::{ChildSpec, Pass, PassError};
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tracing::error;
 
 fn once_per_period<P: Pass>(state: &ServerState, fleet_pass: FleetPass, pass: P) -> ChildSpec {
@@ -32,6 +33,8 @@ fn once_per_period<P: Pass>(state: &ServerState, fleet_pass: FleetPass, pass: P)
 pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
     let config = &state.config;
     let secs = |s: std::num::NonZeroU64| Duration::from_secs(s.get());
+    let storage_maintenance_wake = Arc::clone(&state.wake.run_storage_maintenance_now);
+    storage_maintenance_wake.notify_one();
     let mut specs = vec![
         once_per_period(
             state,
@@ -48,7 +51,9 @@ pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
             StorageMaintenance {
                 db: state.db(),
                 graph: Arc::clone(&state.graph),
-                period: Duration::from_millis(config.gc.deep_pace_ms.max(1)),
+                period: idle_maintenance_check_interval(&config.gc),
+                pace: Duration::from_millis(config.gc.deep_pace_ms),
+                wake: storage_maintenance_wake,
             },
         ),
         ChildSpec::pass(SignSweep {
@@ -124,10 +129,22 @@ pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
     specs
 }
 
+const MAX_MAINTENANCE_RUN_DURATION: Duration = Duration::from_secs(600);
+
+fn idle_maintenance_check_interval(gc: &GcArgs) -> Duration {
+    let interval = gc.interval_secs.get();
+    Duration::from_secs(match gc.deep_interval_secs {
+        0 => interval,
+        deep => deep.min(interval),
+    })
+}
+
 struct StorageMaintenance {
     db: DbContext,
     graph: Arc<Graph>,
     period: Duration,
+    pace: Duration,
+    wake: Arc<Notify>,
 }
 
 impl Pass for StorageMaintenance {
@@ -138,6 +155,10 @@ impl Pass for StorageMaintenance {
         self.period
     }
 
+    fn wake(&self) -> Option<Arc<Notify>> {
+        Some(Arc::clone(&self.wake))
+    }
+
     async fn run(&self) -> Result<(), PassError> {
         self.maintain().await.map_err(Into::into)
     }
@@ -145,12 +166,19 @@ impl Pass for StorageMaintenance {
 
 impl StorageMaintenance {
     async fn maintain(&self) -> anyhow::Result<()> {
+        let stop_at = Instant::now() + MAX_MAINTENANCE_RUN_DURATION;
         loop {
             let step = match storage_migrations::step(&self.db).await? {
                 Step::Idle => deep_gc::step(&self.db, &self.graph).await?,
                 step => step,
             };
-            if step != Step::Requested {
+            match step {
+                Step::Idle => return Ok(()),
+                Step::Paced => tokio::time::sleep(self.pace).await,
+                Step::Requested => {}
+            }
+            if Instant::now() >= stop_at {
+                self.wake.notify_one();
                 return Ok(());
             }
         }

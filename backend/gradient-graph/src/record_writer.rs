@@ -489,7 +489,7 @@ async fn write_record_batch_group_in_own_transaction(
             for (commit, done) in group.inline_drv_nar_commits.iter().zip(&committed) {
                 nar::delete_uploaded_object_if_no_row_references_it(&st.ctx, commit, done).await;
             }
-            record::after_commit(&st.ctx, &st.graph_writer, &group, &report).await;
+            record::after_commit(&st.ctx, &group, &report).await;
             if first_batch_split {
                 st.committed_parts_report = Some(merge_record_reports(
                     st.committed_parts_report.take(),

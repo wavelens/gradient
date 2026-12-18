@@ -8,7 +8,8 @@ use anyhow::{Context, Result};
 use chrono::{Duration as ChronoDuration, NaiveDateTime};
 use gradient_entity::evaluation::EvaluationStatus;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-use tracing::{info, warn};
+use std::collections::{HashMap, VecDeque};
+use tracing::info;
 use uuid::Uuid;
 
 use crate::DbContext;
@@ -40,6 +41,62 @@ crate::sql_fn! {
         params = [Now],
         tier = Sweep,
         flags = [Walk];
+}
+
+crate::sql! {
+    ORPHAN_DERIVATION_EDGES_QUERY = "WITH candidate AS MATERIALIZED ( \
+             SELECT DISTINCT c.id FROM unnest($1::uuid[]) AS c(id)) \
+         SELECT e.derivation, e.dependency FROM derivation_dependency e \
+         JOIN candidate d ON d.id = e.dependency \
+         JOIN candidate r ON r.id = e.derivation \
+         UNION \
+         SELECT ro.derivation, po.derivation AS dependency FROM candidate c \
+         JOIN derivation_output po ON po.derivation = c.id \
+         JOIN store_path_reference sr ON sr.referenced = po.hash \
+         JOIN derivation_output ro ON ro.hash = sr.referrer \
+         JOIN candidate r ON r.id = ro.derivation \
+         WHERE ro.derivation <> po.derivation",
+        params = [DerivationIds(64)],
+        tier = Sweep;
+}
+
+fn order_referrers_first(
+    candidates: Vec<DerivationId>,
+    orphan_derivation_edges: &[(DerivationId, DerivationId)],
+) -> Vec<DerivationId> {
+    let mut pending_referrer_counts: HashMap<DerivationId, usize> =
+        candidates.iter().map(|id| (*id, 0)).collect();
+    let mut dependencies_by_derivation: HashMap<DerivationId, Vec<DerivationId>> = HashMap::new();
+    for &(referrer, dependency) in orphan_derivation_edges {
+        *pending_referrer_counts.entry(dependency).or_default() += 1;
+        dependencies_by_derivation
+            .entry(referrer)
+            .or_default()
+            .push(dependency);
+    }
+
+    let mut ready_derivations: VecDeque<DerivationId> = candidates
+        .iter()
+        .copied()
+        .filter(|id| pending_referrer_counts[id] == 0)
+        .collect();
+    let mut ordered = Vec::with_capacity(candidates.len());
+    while let Some(id) = ready_derivations.pop_front() {
+        ordered.push(id);
+        for dependency in dependencies_by_derivation.remove(&id).unwrap_or_default() {
+            let count = pending_referrer_counts.entry(dependency).or_default();
+            *count -= 1;
+            if *count == 0 {
+                ready_derivations.push_back(dependency);
+            }
+        }
+    }
+    ordered.extend(
+        candidates
+            .into_iter()
+            .filter(|id| pending_referrer_counts[id] > 0),
+    );
+    ordered
 }
 
 fn scan_deletable_path_hashes_sql() -> String {
@@ -114,27 +171,55 @@ where
         .collect())
 }
 
-pub async fn evaluation_gc_plan(
-    ctx: &DbContext,
+crate::sql! {
+    TASKS_EXCEEDING_EVALUATION_LIMIT = "SELECT t.id, t.keep_evaluations FROM task t \
+         WHERE t.keep_evaluations > 0 \
+           AND EXISTS (SELECT 1 FROM evaluation e WHERE e.task = t.id \
+                       OFFSET t.keep_evaluations LIMIT 1)",
+        params = [],
+        tier = Sweep;
+}
+
+pub async fn tasks_exceeding_evaluation_limit<C: ConnectionTrait>(
+    db: &C,
+) -> Result<Vec<(TaskId, usize)>> {
+    db.query_all_raw(TASKS_EXCEEDING_EVALUATION_LIMIT.stmt())
+        .await
+        .context("GC: query the tasks with more evaluations than they keep")?
+        .iter()
+        .map(|row| {
+            let task = TaskId::new(row.try_get::<Uuid>("", "id")?);
+            let keep = row.try_get::<i32>("", "keep_evaluations")?;
+            Ok((task, usize::try_from(keep).unwrap_or_default()))
+        })
+        .collect()
+}
+
+pub async fn evaluation_gc_plan<C: ConnectionTrait>(
+    db: &C,
     task_id: TaskId,
     keep: usize,
-) -> Result<Vec<MEvaluation>> {
+) -> Result<Vec<EvaluationId>> {
     if keep == 0 {
         return Ok(Vec::new());
     }
 
-    let all_evals = EEvaluation::find()
+    let (ids, statuses): (Vec<EvaluationId>, Vec<EvaluationStatus>) = EEvaluation::find()
+        .select_only()
+        .column(CEvaluation::Id)
+        .column(CEvaluation::Status)
         .filter(CEvaluation::Task.eq(task_id))
         .order_by_desc(CEvaluation::CreatedAt)
-        .all(&ctx.worker_db)
+        .into_tuple::<(EvaluationId, EvaluationStatus)>()
+        .all(db)
         .await
-        .context("GC: query evaluations")?;
-
-    let statuses: Vec<EvaluationStatus> = all_evals.iter().map(|e| e.status).collect();
+        .context("GC: query evaluations")?
+        .into_iter()
+        .unzip();
 
     Ok(evaluations_to_gc(&statuses, keep)
         .into_iter()
-        .map(|i| all_evals[i].clone())
+        .map(|i| ids[i])
         .collect())
 }
 
@@ -207,17 +292,16 @@ pub async fn cleanup_old_channel_tarballs(ctx: &DbContext) -> Result<()> {
     clear_tarballs(&ctx.worker_db, &updates).await
 }
 
-pub async fn after_evaluation_delete(ctx: &DbContext, deleted: &[MEvaluation]) -> Result<()> {
-    if deleted.is_empty() {
+pub async fn delete_unreferenced_commits(ctx: &DbContext, commit_ids: &[CommitId]) -> Result<()> {
+    if commit_ids.is_empty() {
         return Ok(());
     }
 
-    let commit_ids: Vec<CommitId> = deleted.iter().map(|e| e.commit).collect();
     let still_referenced: std::collections::HashSet<CommitId> = EEvaluation::find()
         .select_only()
         .column(CEvaluation::Commit)
         .distinct()
-        .filter(CEvaluation::Commit.is_in(commit_ids.clone()))
+        .filter(CEvaluation::Commit.is_in(commit_ids.to_vec()))
         .into_tuple::<CommitId>()
         .all(&ctx.worker_db)
         .await
@@ -226,19 +310,19 @@ pub async fn after_evaluation_delete(ctx: &DbContext, deleted: &[MEvaluation]) -
         .collect();
 
     let orphaned: Vec<CommitId> = commit_ids
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|c| !still_referenced.contains(c))
         .collect();
-
-    if !orphaned.is_empty()
-        && let Err(e) = ECommit::delete_many()
-            .filter(CCommit::Id.is_in(orphaned))
-            .exec(&ctx.worker_db)
-            .await
-    {
-        warn!(error = %e, "GC: failed to delete orphaned commits");
+    if orphaned.is_empty() {
+        return Ok(());
     }
 
+    ECommit::delete_many()
+        .filter(CCommit::Id.is_in(orphaned))
+        .exec(&ctx.worker_db)
+        .await
+        .context("GC: delete orphaned commits")?;
     Ok(())
 }
 
@@ -348,11 +432,23 @@ where
         .iter()
         .filter_map(|r| r.try_get::<Uuid>("", "id").ok().map(DerivationId::new))
         .collect();
-    if !candidates.is_empty() {
-        info!(count = candidates.len(), "Running orphan derivation GC");
+    if candidates.is_empty() {
+        return Ok(candidates);
     }
+    info!(count = candidates.len(), "Running orphan derivation GC");
 
-    Ok(candidates)
+    let candidate_ids: Vec<Uuid> = candidates.iter().map(|id| id.into_inner()).collect();
+    let orphan_derivation_edges: Vec<(DerivationId, DerivationId)> = db
+        .query_all_raw(ORPHAN_DERIVATION_EDGES_QUERY.bind([candidate_ids.into()]))
+        .await?
+        .iter()
+        .filter_map(|r| {
+            let referrer = r.try_get::<Uuid>("", "derivation").ok()?;
+            let dependency = r.try_get::<Uuid>("", "dependency").ok()?;
+            Some((DerivationId::new(referrer), DerivationId::new(dependency)))
+        })
+        .collect();
+    Ok(order_referrers_first(candidates, &orphan_derivation_edges))
 }
 
 #[cfg(test)]
@@ -362,6 +458,66 @@ mod tests {
     use gradient_fixtures::mock::{mock_db, statements};
 
     use super::evaluations_to_gc as gc;
+
+    #[test]
+    fn orphan_derivations_come_before_their_dependencies() {
+        let [a, b, c, d] = std::array::from_fn(|_| DerivationId::now_v7());
+        let ordered = order_referrers_first(vec![c, b, d, a], &[(a, b), (b, c), (d, c)]);
+        let position = |id| ordered.iter().position(|x| *x == id).expect("ordered");
+        assert_eq!(ordered.len(), 4);
+        assert!(position(a) < position(b));
+        assert!(position(b) < position(c));
+        assert!(position(d) < position(c));
+    }
+
+    #[test]
+    fn orphan_derivations_in_a_reference_cycle_keep_their_place_in_the_order() {
+        let [a, b, c] = std::array::from_fn(|_| DerivationId::now_v7());
+        let ordered = order_referrers_first(vec![a, b, c], &[(a, b), (b, a)]);
+        assert_eq!(ordered, vec![c, a, b]);
+    }
+
+    #[tokio::test]
+    async fn only_tasks_with_more_evaluations_than_they_keep_exceed_the_limit() {
+        let (first, second) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(first)
+            .evaluation_status(EvaluationStatus::Completed)
+            .evaluation(second)
+            .same_task_as(first)
+            .evaluation_status(EvaluationStatus::Completed)
+            .into_database()
+            .await;
+        let task = db
+            .find::<EEvaluation>(first)
+            .await
+            .expect("the evaluation is present")
+            .task
+            .expect("the evaluation belongs to a task");
+
+        db.execute(&format!(
+            "UPDATE task SET keep_evaluations = 2 WHERE id = '{task}'"
+        ))
+        .await;
+        assert!(
+            tasks_exceeding_evaluation_limit(&db.connection())
+                .await
+                .expect("the query runs")
+                .is_empty()
+        );
+
+        db.execute(&format!(
+            "UPDATE task SET keep_evaluations = 1 WHERE id = '{task}'"
+        ))
+        .await;
+        assert_eq!(
+            tasks_exceeding_evaluation_limit(&db.connection())
+                .await
+                .expect("the query runs"),
+            vec![(task, 1)]
+        );
+        db.finish().await;
+    }
 
     #[test]
     fn active_evaluations_are_never_deleted() {

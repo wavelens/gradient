@@ -114,9 +114,9 @@ Every storage backend checked against the database, a unit at a time (`gradient-
 | `partials` | Expired temporary NAR uploads. Multipart uploads with `multipart_upload` rows whose worker connection closed and job hold ended. Abort them in S3, then delete the rows. Chunked HTTP uploads with no writes during `nar.partialTtlSecs` (`chunked_uploads` rows and their `upload-chunks/...` objects). `upload-chunks/...` objects older than `nar.partialTtlSecs` with no rows. |
 
 - **Rounds:** an `admin_task` row, `kind = deep_gc`, `pending` -> `running` -> `completed`. A single active round per the partial unique index `admin_task_one_active_per_kind`.
-- **Background:** A round `gc.deepIntervalSecs` after the last round, a value of `0` to disable background rounds, a unit per `gc.deepPaceMs` in a background round.
+- **Background:** A round `gc.deepIntervalSecs` after the last round, a value of `0` to disable background rounds, a unit per `gc.deepPaceMs` in a background round. The `storage-maintenance` pass can check for due work every `gc.intervalSecs`, or every `gc.deepIntervalSecs` when that is shorter. A background round can start up to one check interval after it is due. A pass can stop after 10 minutes and wake itself to continue. Pending storage migrations start at server start.
 - **Local files:** Each instance can sweep its `nar-partial` and `nar-upload-partial` directories in the `staging-file-sweep` pass every `gc.intervalSecs`. Each instance can remove files older than `nar.partialTtlSecs`. A deep GC round can run on a single instance and cannot reach the disks of other instances.
-- **Requested:** A `POST /api/v1/admin/maintenance/deep-gc` call (superuser, `202`) for a round. A `POST` during an active round: back to the first unit. A requested round: units back to back.
+- **Requested:** A `POST /api/v1/admin/maintenance/deep-gc` call (superuser, `202`) for a round. The call can wake the `storage-maintenance` pass of the receiving instance. A `POST` during an active round: back to the first unit. A requested round: units back to back.
 - **Checkpoint:** The `admin_task.checkpoint` column for the last finished unit, the running report in `progress`.
     - Both for the `GET /api/v1/admin/tasks[/{task_id}]` endpoint.
     - A server restart: continuation after the checkpoint.

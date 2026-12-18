@@ -110,11 +110,7 @@ async fn k01_cache_expiry_scan_keeps_drv_file_and_input_source_of_unreachable_wa
     );
     case.zero_drift("step 2").await;
 
-    case.gc(GcRequest::Paths {
-        hashes: listed.into_iter().collect(),
-        scanned_at: t0(),
-    })
-    .await;
+    case.gc_paths(listed).await;
 
     for hash in &recorded {
         let path = case.find_cached_path(hash).await;
@@ -175,11 +171,7 @@ async fn expiry_gc_paths_keeps_live_input_source_and_removes_missing_nar_file_ma
     let case =
         Case::start(entry_derivation_depends_on_derivation_with_cached_input_source(e1)).await;
     let source = store_path_name_hash_part(B_INPUT_SOURCE_PATCH_STORE_PATH_NAME);
-    case.gc(GcRequest::Paths {
-        hashes: vec![source.to_owned()],
-        scanned_at: t0(),
-    })
-    .await;
+    case.gc_paths([source.to_owned()]).await;
     let path = case.find_cached_path(source).await;
     assert!(
         path.is_some(),

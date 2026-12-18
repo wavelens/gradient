@@ -1987,37 +1987,20 @@ async fn persist_narinfo(
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
-pub(crate) async fn after_commit(
-    ctx: &DbContext,
-    writer: &ractor::ActorRef<crate::writer::GraphMsg>,
-    batch: &RecordBatch,
-    report: &RecordReport,
-) {
+pub(crate) async fn after_commit(ctx: &DbContext, batch: &RecordBatch, report: &RecordReport) {
     if report.skipped {
         return;
     }
 
-    if let Some(task_id) = batch.task {
-        if let Err(e) = gradient_db::status::announce_entry_point_statuses(
+    if batch.task.is_some()
+        && let Err(e) = gradient_db::status::announce_entry_point_statuses(
             ctx,
             report.evaluation,
             &report.entry_points,
         )
         .await
-        {
-            error!(error = %e, evaluation = %report.evaluation, "failed to report the entry points");
-        }
-        if let Ok(Some(task)) = ETask::find_by_id(task_id).one(&ctx.worker_db).await {
-            let gc_ctx = ctx.detached();
-            let keep = task.keep_evaluations as usize;
-            let writer = writer.clone();
-            ctx.shutdown.spawn(async move {
-                if let Err(e) = crate::gc::gc_task_evaluations(&gc_ctx, writer, task_id, keep).await
-                {
-                    error!(error = %e, %task_id, "GC: per-task evaluation GC failed");
-                }
-            });
-        }
+    {
+        error!(error = %e, evaluation = %report.evaluation, "failed to report the entry points");
     }
 
     ctx.memory.probe_requests.send(report.to_probe.clone());

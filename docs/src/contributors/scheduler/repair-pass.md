@@ -173,7 +173,7 @@ The function work through these steps:
 | Caller | Path |
 |---|---|
 | Stale-path eviction | `GcRequest::UnusedCacheClaims` -> `delete_unused_claims` in the graph writer |
-| Zombie purge | `GcRequest::Paths` -> `retire_stale_paths` in the graph writer |
+| Zombie purge | `GcRequest::RetireCachedPathsWithMissingNarFiles` -> `retire_outputs_in_savepoint_and_report_unreferenced_object_storage_keys` in the graph writer |
 | Missing inputs, path invalidation | `demote_cached_output` |
 
 Gradient prevent an unbacked terminal-success output instead of repairing one. On a failed NAR commit, the build answer `Retry` and fail. `JobCompleted` wait for every `UploadCommitted` message. A substitution can succeed only with a complete closure for every output. Every retire reset the producers of the deleted paths. A non-zero `unbacked_trusted_outputs` count as a bug report.
@@ -182,10 +182,10 @@ Gradient prevent an unbacked terminal-success output instead of repairing one. O
 
 | Pass | Reclaimed |
 |---|---|
-| Evaluation GC (`gc_task_evaluations`, per task, keeping `keep_evaluations`) | Old evaluations. Live evaluations first adopt pending shared builds via `adopt_pending_closures` |
+| Evaluation GC (`cleanup_old_evaluations`, per task over `keep_evaluations`) | Old evaluations. Live evaluations first adopt pending shared builds via `adopt_pending_closures` |
 | Derivation GC (`collect_orphan_derivations`) | Derivations outside the dependency closure of every `entry_point` and `build_job` once they exceed `gc.orphanDerivationHours` (24). This pass also removes their attempt logs from log storage |
 | Stale-path eviction (`evict_expired_cached_paths`) | Each cache's claims on unreachable paths with no fetch from that cache in `gc.narTtlHours` (336), then paths left without a claim |
-| Orphan NAR files | Stored NARs referenced by no row, probed in batches of 5000 and older than `gc.narUploadGraceHours` (24) |
+| Orphan NAR files | Stored NARs referenced by no row, probed in batches of 64 and older than `gc.narUploadGraceHours` (24) |
 
 - Keep the `.drv` and input-source NARs of any derivation with a shared build, regardless of status. Only an evaluation can re-push them.
 - Active evaluations never block GC for the task that owns them. The GC pass can never delete them. These evaluations never count toward `keep_evaluations`. The first GC step is deletion of `Aborted` evaluations. The second GC step is deletion of the oldest terminal evaluations. The latest evaluation of a task and its latest `Completed` evaluation remain even if they exceed `keep_evaluations`.

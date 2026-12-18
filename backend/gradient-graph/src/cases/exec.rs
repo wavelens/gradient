@@ -1203,9 +1203,17 @@ async fn a_failed_continuation_fails_the_evaluation_with_its_message() {
 }
 
 #[tokio::test]
-async fn deleting_an_evaluation_reports_its_exec_jobs() {
+async fn deleting_an_evaluation_reports_and_deletes_its_exec_job_outputs() {
     let (case, e1) = queued_case(spec()).await;
     let exec_job = job(&case, e1).await.id;
+    let nar_storage = &case.ctx.storage.nar_storage;
+    let staging = tempfile::tempdir().expect("tempdir");
+    let staged = staging.path().join("output.staged");
+    std::fs::write(&staged, b"weights").expect("the staged output is written");
+    nar_storage
+        .adopt_exec_output(exec_job.into_inner(), "model/w.bin", &staged)
+        .await
+        .expect("the output is stored");
 
     let report = case.collect_evaluations(&[e1]).await;
 
@@ -1213,6 +1221,14 @@ async fn deleting_an_evaluation_reports_its_exec_jobs() {
         report.deleted_exec_jobs,
         vec![exec_job],
         "after 1: the report"
+    );
+    assert!(
+        nar_storage
+            .list_exec_output_jobs()
+            .await
+            .expect("the outputs are listed")
+            .is_empty(),
+        "after 1: the stored outputs"
     );
     case.finish().await;
 }

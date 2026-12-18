@@ -46,14 +46,6 @@ async fn gc_derivations(case: &Case, candidates: &[&str]) -> GcReport {
     .await
 }
 
-async fn gc_paths(case: &Case, hashes: impl IntoIterator<Item = String>) -> GcReport {
-    case.gc(GcRequest::Paths {
-        hashes: hashes.into_iter().collect(),
-        scanned_at: t0(),
-    })
-    .await
-}
-
 async fn gc_unused_cache_claims(case: &Case, unused_since: NaiveDateTime) -> GcReport {
     let hashes = scan_deletable_path_hashes(&case.ctx.worker_db, unused_since)
         .await
@@ -294,7 +286,7 @@ async fn c05_path_gc_retires_only_what_the_scan_lists_as_not_live() {
     .await;
 
     let listed = paths_the_scan_lists(&case).await;
-    gc_paths(&case, listed.clone()).await;
+    case.gc_paths(listed.clone()).await;
 
     let not_live = BTreeSet::from([O_OUT.to_owned()]);
     assert_eq!(
@@ -330,7 +322,7 @@ async fn c06_a_path_of_an_output_row_created_since_the_scan_stays() {
     case.walk(case.tasked(e1, vec![producer]).await).await;
     case.zero_drift("step 1").await;
 
-    gc_paths(&case, [N_OUT.to_owned()]).await;
+    case.gc_paths([N_OUT.to_owned()]).await;
 
     let path = case.output_stored(N, "out").await;
     assert!(path, "after 2: cached_path(output(N,out).hash) stored");
@@ -344,7 +336,7 @@ async fn c07_the_output_of_a_build_input_of_a_pending_named_parent_is_live() {
     let case = Case::start(chain_done(e1)).await;
 
     let listed = paths_the_scan_lists(&case).await;
-    gc_paths(&case, listed.clone()).await;
+    case.gc_paths(listed.clone()).await;
 
     let live = !listed.contains(B_OUT);
     assert!(live, "the scan does not list B_OUT: {listed:?}");
@@ -382,7 +374,7 @@ async fn c07b_cached_output_path_without_build_job_is_live_when_dependent_deriva
     )
     .await;
 
-    gc_paths(&case, [B_OUT.to_owned()]).await;
+    case.gc_paths([B_OUT.to_owned()]).await;
 
     let path = stored(&case, B_OUT).await;
     assert!(
