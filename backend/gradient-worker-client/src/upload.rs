@@ -307,7 +307,6 @@ impl Upload<'_> {
             match answer {
                 (Answer::SessionLost, _) => self.client.forget(request_id),
                 (Answer::Granted(granted), outcome) => {
-                    self.attempts += 1;
                     return match granted.context("upload cancelled before its grant")? {
                         GrantTarget::Skip => {
                             self.client.forget(request_id);
@@ -324,7 +323,6 @@ impl Upload<'_> {
                     };
                 }
                 (Answer::Settled(answered), _) => {
-                    self.attempts += 1;
                     self.client.forget(request_id);
                     if self.stored(answered.context("upload cancelled before its grant")?)? {
                         return Ok(None);
@@ -412,10 +410,11 @@ impl Upload<'_> {
         }
     }
 
-    fn stored(&self, outcome: UploadOutcome) -> Result<bool> {
+    fn stored(&mut self, outcome: UploadOutcome) -> Result<bool> {
         match outcome {
             UploadOutcome::Ok => Ok(true),
             UploadOutcome::Retry { reason } => {
+                self.attempts += 1;
                 tracing::warn!(job_id = %self.job_id, object = ?self.object, attempt = self.attempts, %reason, "upload asked to retry");
                 Ok(false)
             }
@@ -973,6 +972,50 @@ mod tests {
             .unwrap();
 
         assert!(upload.await.unwrap().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_transfer_cut_by_a_session_loss_spends_no_upload_attempt() {
+        let client = UploadClient::new(ReconnectingWriter::new(), 4);
+        let (granted_tx, mut granted_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (cut_tx, mut cut_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let upload = tokio::spawn({
+            let client = client.clone();
+            async move {
+                let mut upload = client.start("build:1", nar(), LARGE).await?;
+                while upload.next_grant().await?.is_some() {
+                    granted_tx.send(()).await?;
+                    cut_rx.recv().await;
+                    upload.settle(Err(SessionLost.into())).await?;
+                }
+                anyhow::Ok(())
+            }
+        });
+        for _ in 0..MAX_UPLOAD_ATTEMPTS {
+            let (mut server, _pump) = reattach(&client).await;
+            let request_id = requested(&mut server).await;
+            server
+                .send(ServerMessage::UploadGrant {
+                    request_id,
+                    target: GrantTarget::Passthrough { resume_offset: 0 },
+                })
+                .await
+                .unwrap();
+            granted_rx.recv().await.unwrap();
+            client.writer().detach();
+            cut_tx.send(()).await.unwrap();
+        }
+        let (mut server, _pump) = reattach(&client).await;
+        let request_id = requested(&mut server).await;
+        server
+            .send(ServerMessage::UploadGrant {
+                request_id,
+                target: GrantTarget::Skip,
+            })
+            .await
+            .unwrap();
+
+        upload.await.unwrap().unwrap();
     }
 
     #[tokio::test]
