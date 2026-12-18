@@ -39,7 +39,7 @@ impl RecordingCiReporter {
 
 #[async_trait]
 impl CiReporter for RecordingCiReporter {
-    async fn report(&self, report: &CiReport) -> Result<Option<i64>> {
+    async fn report(&self, report: &CiReport) -> Result<Option<gradient_ci::CommitStatusId>> {
         self.calls.lock().unwrap().push(report.clone());
         Ok(None)
     }

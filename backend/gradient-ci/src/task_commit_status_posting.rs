@@ -8,6 +8,7 @@
 
 use crate::actions::report::{
     build_ci_reports_from_commit_status_check_rows, persist_evaluation_check_id,
+    persist_first_evaluation_pipeline_id,
 };
 use crate::context::CiContext;
 use crate::git_host_connection_token_refresh::refresh_and_get_usable_decrypted_access_token_for_task_repository;
@@ -20,7 +21,9 @@ use gradient_db::git_host_connection_repository_grants::{
 };
 use gradient_db::lookup::by_id;
 use gradient_entity::task_commit_status_post_attempt as post_attempt;
-use gradient_git_host::reporter::{CiReport, CiReporter, CiStatus, GithubAppReporter};
+use gradient_git_host::reporter::{
+    CiReport, CiReporter, CiStatus, CommitStatusId, GithubAppReporter,
+};
 use gradient_types::ids::TaskCommitStatusPostAttemptId;
 use gradient_types::*;
 use std::sync::Arc;
@@ -169,30 +172,49 @@ async fn post_reports(
     check: Option<&CommitStatusCheckWithIds>,
 ) -> Result<PostOutcome> {
     let mut first_id = None;
+    let mut batch_pipeline_id = None;
     for report in reports {
+        let report = CiReport {
+            gitlab_pipeline_id: report.gitlab_pipeline_id.or(batch_pipeline_id),
+            ..report.clone()
+        };
         let new_id = reporter
-            .report(report)
+            .report(&report)
             .await
             .context("send Git host status report")?;
+        if let Some(CommitStatusId::AllStatusesPipelineId(pipeline_id)) = new_id {
+            batch_pipeline_id = Some(pipeline_id);
+        }
         if let (Some(new_id), Some(check)) = (new_id, check) {
-            persist_check_run_id(ctx, check, &report.context, new_id).await?;
+            store_commit_status_id(ctx, check, &report.context, new_id).await?;
         }
         first_id = first_id.or(new_id);
     }
     Ok(PostOutcome {
         response_status: Some(200),
-        response_body: first_id.map(|id| format!("{{\"check_run_id\":{id}}}")),
+        response_body: first_id.map(|id| {
+            match id {
+                CommitStatusId::CheckRunId(id) => serde_json::json!({ "check_run_id": id }),
+                CommitStatusId::AllStatusesPipelineId(id) => {
+                    serde_json::json!({ "pipeline_id": id })
+                }
+            }
+            .to_string()
+        }),
     })
 }
 
-async fn persist_check_run_id(
+async fn store_commit_status_id(
     ctx: &CiContext,
     check: &CommitStatusCheckWithIds,
     context: &str,
-    check_run_id: i64,
+    id: CommitStatusId,
 ) -> Result<()> {
-    match check {
-        CommitStatusCheckWithIds::Approval { approval, .. } => {
+    match (check, id) {
+        (
+            CommitStatusCheckWithIds::Approval { approval, .. },
+            CommitStatusId::CheckRunId(check_run_id),
+        ) => {
             gradient_db::fork_pull_request_approvals::store_approval_check_run_id(
                 &ctx.db.worker_db,
                 *approval,
@@ -201,9 +223,15 @@ async fn persist_check_run_id(
             .await
             .context("store the check run id of the approval check")?;
         }
-        other => {
+        (CommitStatusCheckWithIds::Approval { .. }, CommitStatusId::AllStatusesPipelineId(_)) => {}
+        (other, CommitStatusId::CheckRunId(check_run_id)) => {
             if let Some(evaluation_id) = other.evaluation_id() {
                 persist_evaluation_check_id(ctx, evaluation_id, context, check_run_id).await;
+            }
+        }
+        (other, CommitStatusId::AllStatusesPipelineId(pipeline_id)) => {
+            if let Some(evaluation_id) = other.evaluation_id() {
+                persist_first_evaluation_pipeline_id(ctx, evaluation_id, pipeline_id).await;
             }
         }
     }
@@ -329,6 +357,7 @@ pub async fn post_pending_test_commit_status_for_last_evaluation_and_record_atte
         description: Some("Test for status reports on commits from Gradient".to_owned()),
         details_url: None,
         existing_check_id: None,
+        gitlab_pipeline_id: None,
         requested_actions: Vec::new(),
     };
 

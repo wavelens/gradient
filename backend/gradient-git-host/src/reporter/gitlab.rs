@@ -5,8 +5,8 @@
  */
 
 use super::{
-    CiReport, CiReporter, CiStatus, CreatedComment, GitHostCommentPayload, PullRequestSnapshot,
-    ReactionKind, ReactionTarget, author_or_bot, comment_exists,
+    CiReport, CiReporter, CiStatus, CommitStatusId, CreatedComment, GitHostCommentPayload,
+    PullRequestSnapshot, ReactionKind, ReactionTarget, author_or_bot, comment_exists,
     parse_user_git_host_base_url_and_check_allowlist,
 };
 use crate::client::HostClient;
@@ -68,6 +68,14 @@ struct GitlabStatusPayload<'a> {
     description: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     target_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pipeline_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct GitlabStatusResponse {
+    #[serde(default)]
+    pipeline_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -120,15 +128,17 @@ fn gitlab_comment_path(owner: &str, repo: &str, pr_number: u64) -> String {
 
 #[async_trait]
 impl CiReporter for GitlabReporter {
-    async fn report(&self, report: &CiReport) -> Result<Option<i64>> {
+    async fn report(&self, report: &CiReport) -> Result<Option<CommitStatusId>> {
         let payload = GitlabStatusPayload {
             state: GitlabState::from(&report.status),
             name: &report.context,
             description: report.description.as_deref(),
             target_url: report.details_url.as_deref(),
+            pipeline_id: report.gitlab_pipeline_id,
         };
-        self.client
-            .post(
+        let created: GitlabStatusResponse = self
+            .client
+            .post_json(
                 &format!(
                     "{}/statuses/{}",
                     project_path(&report.owner, &report.repo),
@@ -138,7 +148,10 @@ impl CiReporter for GitlabReporter {
             )
             .await?;
 
-        Ok(None)
+        Ok(created
+            .pipeline_id
+            .filter(|_| report.gitlab_pipeline_id.is_none())
+            .map(CommitStatusId::AllStatusesPipelineId))
     }
 
     async fn is_repo_writer(&self, owner: &str, repo: &str, username: &str) -> Result<bool> {
@@ -311,6 +324,68 @@ mod tests {
     fn gitlab_reporter_trims_trailing_slash() {
         let r = GitlabReporter::new(test_client(), "https://gitlab.example.com/", "tok").unwrap();
         assert_eq!(r.client.base_url(), "https://gitlab.example.com");
+    }
+
+    fn pending_report(gitlab_pipeline_id: Option<i64>) -> CiReport {
+        CiReport {
+            owner: "group".into(),
+            repo: "app".into(),
+            sha: "abc".into(),
+            context: "gradient/app: Evaluation".into(),
+            status: CiStatus::Pending,
+            description: None,
+            details_url: None,
+            existing_check_id: None,
+            gitlab_pipeline_id,
+            requested_actions: Vec::new(),
+        }
+    }
+
+    async fn post_status_to_gitlab_answering_pipeline_42(
+        report: &CiReport,
+    ) -> (Option<CommitStatusId>, serde_json::Value) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/group%2Fapp/statuses/abc"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({ "id": 7, "pipeline_id": 42 })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let reporter = GitlabReporter::new(
+            crate::client::http_client_allow_loopback(),
+            server.uri(),
+            "tok",
+        )
+        .expect("reporter");
+
+        let returned = reporter.report(report).await.expect("post status");
+        let requests = server.received_requests().await.expect("recorded requests");
+        let body = serde_json::from_slice(&requests[0].body).expect("JSON body");
+        (returned, body)
+    }
+
+    #[tokio::test]
+    async fn first_status_returns_the_pipeline_gitlab_chose() {
+        let (returned, body) =
+            post_status_to_gitlab_answering_pipeline_42(&pending_report(None)).await;
+
+        assert_eq!(returned, Some(CommitStatusId::AllStatusesPipelineId(42)));
+        assert!(body.get("pipeline_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn later_status_targets_the_stored_pipeline() {
+        let (returned, body) =
+            post_status_to_gitlab_answering_pipeline_42(&pending_report(Some(42))).await;
+
+        assert_eq!(returned, None);
+        assert_eq!(body["pipeline_id"], 42);
     }
 
     #[test]

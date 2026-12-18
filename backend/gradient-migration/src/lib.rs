@@ -62,6 +62,7 @@ mod m20270228_000001_add_evaluation_aborted_by_api_key;
 mod m20270301_000000_add_run_exec_job_permission_to_trigger_evaluation_roles_and_api_keys;
 mod m20270302_000000_rename_derivation_input_names;
 mod m20270303_000000_store_path_closure;
+mod m20270304_000000_add_gitlab_pipeline_id_to_evaluation;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -205,6 +206,7 @@ impl MigratorTrait for Migrator {
             ),
             Box::new(m20270302_000000_rename_derivation_input_names::Migration),
             Box::new(m20270303_000000_store_path_closure::Migration),
+            Box::new(m20270304_000000_add_gitlab_pipeline_id_to_evaluation::Migration),
         ]
     }
 }

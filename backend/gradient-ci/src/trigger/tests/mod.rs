@@ -884,3 +884,32 @@ async fn drv_recovery_skips_aborted_report() {
     assert!(deliveries.is_empty(), "{deliveries:?}");
     assert_eq!(aborted_phase_events, 0);
 }
+
+#[tokio::test]
+async fn recovery_evaluation_keeps_pipeline_id() {
+    use gradient_fixtures::shape::shape;
+
+    let stuck = EvaluationId::now_v7();
+    let db = shape()
+        .evaluation(stuck)
+        .evaluation_status(EvaluationStatus::Building)
+        .into_database()
+        .await;
+    let task = db
+        .find::<gradient_entity::task::Entity>(db.task_of(stuck).await)
+        .await
+        .expect("the task");
+    let stuck_evaluation = MEvaluation {
+        gitlab_pipeline_id: Some(42),
+        ..db.find::<evaluation::Entity>(stuck)
+            .await
+            .expect("the stuck evaluation")
+    };
+
+    let recovery = trigger_drv_recovery(&db.connection(), &task, &stuck_evaluation)
+        .await
+        .expect("the recovery is created");
+    db.finish().await;
+
+    assert_eq!(recovery.gitlab_pipeline_id, Some(42));
+}

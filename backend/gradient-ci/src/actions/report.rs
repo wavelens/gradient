@@ -34,6 +34,10 @@ gradient_db::sql! {
                )
                WHERE id = $1"#,
         params = [EvaluationId, Text("Evaluation"), Int(123456)];
+    PERSIST_FIRST_EVALUATION_PIPELINE_ID = r#"UPDATE evaluation
+               SET gitlab_pipeline_id = $2
+               WHERE id = $1 AND gitlab_pipeline_id IS NULL"#,
+        params = [EvaluationId, Int(123456)];
 }
 
 /// `jsonb_set` is keeping concurrent persists for different context keys from wiping each other. A
@@ -58,6 +62,26 @@ pub(crate) async fn persist_evaluation_check_id(
         .await;
     if let Err(e) = result {
         warn!(error = %e, %evaluation_id, "persisting evaluation check_run_ids");
+    }
+}
+
+pub(crate) async fn persist_first_evaluation_pipeline_id(
+    ctx: &CiContext,
+    evaluation_id: EvaluationId,
+    pipeline_id: i64,
+) {
+    use sea_orm::ConnectionTrait;
+
+    let result = ctx
+        .db
+        .worker_db
+        .execute_raw(PERSIST_FIRST_EVALUATION_PIPELINE_ID.bind([
+            sea_orm::Value::Uuid(Some(evaluation_id.into_inner())),
+            sea_orm::Value::BigInt(Some(pipeline_id)),
+        ]))
+        .await;
+    if let Err(e) = result {
+        warn!(error = %e, %evaluation_id, "persisting evaluation gitlab_pipeline_id");
     }
 }
 
@@ -142,6 +166,7 @@ async fn approval_reports(
         repo,
         context: reporting::approval_check_context(&task.name),
         existing_check_id: approval.check_run_id,
+        gitlab_pipeline_id: None,
         requested_actions: requested_actions_for(status.clone()),
         description: reporting::fork_pull_request_approval_check_description(approved, phase, &sha),
         sha,
@@ -287,6 +312,7 @@ impl ReportTarget<'_> {
             repo: self.repo.clone(),
             sha: self.sha.clone(),
             existing_check_id: check_run_id_for_context(self.evaluation, &context),
+            gitlab_pipeline_id: self.evaluation.gitlab_pipeline_id,
             context,
             requested_actions: requested_actions_for(status.clone()),
             status,

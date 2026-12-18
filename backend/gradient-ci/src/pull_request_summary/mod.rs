@@ -158,7 +158,7 @@ mod tests {
 
     #[async_trait]
     impl CiReporter for FakeHost {
-        async fn report(&self, _report: &CiReport) -> Result<Option<i64>> {
+        async fn report(&self, _report: &CiReport) -> Result<Option<crate::CommitStatusId>> {
             Ok(None)
         }
 
