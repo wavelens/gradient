@@ -7,7 +7,7 @@
 import { BuildGraph, BuildStatus, DependencyGraphNode } from '@core/models';
 import { buildPhase, type StatusPhase } from '@shared/evaluation';
 
-export type DependencySide = 'needs' | 'needed-by';
+export type DependencySide = 'dependencies' | 'dependents';
 
 export type BuildColumnRow =
   | { kind: 'build'; node: DependencyGraphNode }
@@ -31,7 +31,7 @@ export function isBuilt(node: DependencyGraphNode): boolean {
 
 export function directNeighbours(graph: BuildGraph, side: DependencySide): DependencyGraphNode[] {
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
-  const ids = side === 'needs'
+  const ids = side === 'dependencies'
     ? graph.edges.filter((edge) => edge.target === graph.root).map((edge) => edge.source)
     : graph.edges.filter((edge) => edge.source === graph.root).map((edge) => edge.target);
   return [...new Set(ids)].flatMap((id) => byId.get(id) ?? []);

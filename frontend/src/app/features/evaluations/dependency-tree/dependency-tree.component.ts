@@ -45,8 +45,8 @@ const PHASE_SUMMARY_LABEL: Record<StatusPhase, string> = {
 };
 
 const SIDE_TEXT: Record<DependencySide, { heading: string; empty: string }> = {
-  'needs': { heading: 'Needs', empty: 'This build needs no other build.' },
-  'needed-by': { heading: 'Needed by', empty: 'No other build of this evaluation needs this build.' },
+  dependencies: { heading: 'Dependencies', empty: 'This build has no dependencies.' },
+  dependents: { heading: 'Dependents', empty: 'No other builds in this evaluation depend on this build.' },
 };
 
 @Component({
@@ -98,8 +98,8 @@ export class DependencyTreeComponent implements OnDestroy {
   expandedGroupKeys = signal<ReadonlySet<string>>(new Set());
   currentTimeMs = signal(Date.now());
 
-  sideColumns = computed(() => (['needs', 'needed-by'] as const).map((side) => {
-    const graph = side === 'needs' ? this.dependencies() : this.dependents();
+  sideColumns = computed(() => (['dependencies', 'dependents'] as const).map((side) => {
+    const graph = side === 'dependencies' ? this.dependencies() : this.dependents();
     const search = this.buildSearchText();
     const rows = buildSideColumnRows(graph, side, search, this.unfinishedOnly());
     const emptyText = search.trim()

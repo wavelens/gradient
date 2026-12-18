@@ -84,7 +84,7 @@
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(16rem, 22rem) minmax(0, 1fr);
-  grid-template-areas: 'needs focus needed-by';
+  grid-template-areas: 'dependencies focus dependents';
   transition: opacity 150ms;
 
   &.is-loading {
@@ -101,8 +101,8 @@
   padding: $spacing-md $spacing-lg;
 }
 
-.side-column--needs { grid-area: needs; }
-.side-column--needed-by { grid-area: needed-by; }
+.side-column--dependencies { grid-area: dependencies; }
+.side-column--dependents { grid-area: dependents; }
 
 .focus-column {
   grid-area: focus;
@@ -289,7 +289,7 @@
   .tree-columns {
     flex: none;
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: 'focus' 'needs' 'needed-by';
+    grid-template-areas: 'focus' 'dependencies' 'dependents';
   }
 
   .side-column,

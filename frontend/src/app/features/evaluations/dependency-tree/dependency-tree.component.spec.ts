@@ -58,17 +58,17 @@ describe('DependencyTreeComponent', () => {
     return { fixture, el, column, params, getBuildGraph, send };
   }
 
-  it('lists what the build needs on the left and what needs it on the right', () => {
+  it('lists dependencies on the left and dependents on the right', () => {
     const { el, column, fixture } = setup(
       { root: 'b1', nodes: [node('b1', 'Building'), node('lib', 'Completed'), node('libc', 'Completed')], edges: [{ source: 'lib', target: 'b1' }, { source: 'libc', target: 'lib' }] },
       { root: 'b1', nodes: [node('b1', 'Building'), node('app', 'Queued')], edges: [{ source: 'b1', target: 'app' }] },
     );
 
-    expect(column('needs').querySelector('.column-count')?.textContent?.trim()).toBe('1');
-    expect(column('needs').textContent).toContain('2 in total');
-    expect(column('needs').textContent).toContain('lib');
-    expect(column('needs').textContent).not.toContain('libc');
-    expect(column('needed-by').textContent).toContain('app');
+    expect(column('dependencies').querySelector('.column-count')?.textContent?.trim()).toBe('1');
+    expect(column('dependencies').textContent).toContain('2 in total');
+    expect(column('dependencies').textContent).toContain('lib');
+    expect(column('dependencies').textContent).not.toContain('libc');
+    expect(column('dependents').textContent).toContain('app');
     expect(el.querySelector('.header-name')?.textContent).toContain('b1');
     fixture.destroy();
   });
@@ -79,7 +79,7 @@ describe('DependencyTreeComponent', () => {
       nodes: [node('b1', 'DependencyFailed'), node('a-cached', 'Substituted'), node('b-cached', 'Substituted'), node('z-broken', 'FailedPermanent')],
       edges: ['a-cached', 'b-cached', 'z-broken'].map((source) => ({ source, target: 'b1' })),
     });
-    const rows = () => [...column('needs').querySelectorAll<HTMLElement>('.build-row')];
+    const rows = () => [...column('dependencies').querySelectorAll<HTMLElement>('.build-row')];
 
     expect(rows().map((row) => row.querySelector('.build-name, .group-label')?.textContent)).toEqual(['z-broken', 'From cache']);
     expect(rows()[0].getAttribute('aria-label')).toBe('z-broken, Failed');
@@ -101,13 +101,13 @@ describe('DependencyTreeComponent', () => {
 
     cmp.buildSearchText.set('ssl');
     fixture.detectChanges();
-    expect(column('needs').textContent).toContain('openssl');
-    expect(column('needs').textContent).not.toContain('lib ');
+    expect(column('dependencies').textContent).toContain('openssl');
+    expect(column('dependencies').textContent).not.toContain('lib ');
 
     cmp.buildSearchText.set('');
     cmp.unfinishedOnly.set(true);
     fixture.detectChanges();
-    expect(column('needs').textContent).toContain('Every build in this column completed.');
+    expect(column('dependencies').textContent).toContain('Every build in this column completed.');
     expect(el.textContent).toContain('1 building');
     fixture.destroy();
   });
@@ -115,7 +115,7 @@ describe('DependencyTreeComponent', () => {
   it('links each build row to its own tree and the focused build to its log', () => {
     const { column, el, fixture } = setup({ root: 'b1', nodes: [node('b1', 'Completed'), node('lib', 'Completed')], edges: [{ source: 'lib', target: 'b1' }] });
 
-    expect(column('needs').querySelector('a.build-row')?.getAttribute('href')).toBe('/project/proj/dependency-tree/lib?eval=e1');
+    expect(column('dependencies').querySelector('a.build-row')?.getAttribute('href')).toBe('/project/proj/dependency-tree/lib?eval=e1');
     expect([...el.querySelectorAll('a')].find((a) => a.textContent?.includes('Open log'))?.getAttribute('href')).toBe('/project/proj/log/e9?build=b1');
     fixture.destroy();
   });
@@ -180,7 +180,7 @@ describe('DependencyTreeComponent', () => {
     [...el.querySelectorAll('button')].find((b) => b.textContent?.includes('Try Again'))!.click();
     fixture.detectChanges();
     expect(getBuildGraph).toHaveBeenCalledTimes(4);
-    expect(el.querySelector('.side-column--needs')?.textContent).toContain('This build needs no other build.');
+    expect(el.querySelector('.side-column--dependencies')?.textContent).toContain('This build has no dependencies.');
     fixture.destroy();
   });
 });
