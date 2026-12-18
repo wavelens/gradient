@@ -36,10 +36,6 @@
                 <span class="sep">·</span>
                 <span>Large closure - the largest packages shown</span>
               }
-              @if (hovered(); as h) {
-                <span class="sep">·</span>
-                <span>{{ h.name }} contributes to {{ plural(h.consumers, 'package') }}</span>
-              }
             </div>
           } @else {
             <div class="header-title">
@@ -78,6 +74,11 @@
       >
         <g #graphEl [attr.transform]="transform()"></g>
       </svg>
+      @if (hovered(); as h) {
+        <p class="hover-info" aria-live="polite">
+          <span class="hover-name">{{ h.name }}</span> contributes to {{ plural(h.consumers, 'package') }}
+        </p>
+      }
     } @else {
       <gr-empty-state icon="inventory_2" title="No packages in this closure"
         [message]="drawnClosureType() === 'build'

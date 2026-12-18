@@ -42,7 +42,6 @@ const NODE_WIDTH = 14;
 const NODE_PADDING = 28;
 const ROW_HEIGHT = 56;
 const COLUMN_WIDTH = 320;
-const LINK_OPACITY = '0.35';
 const MIN_PACKAGE_BOX_HEIGHT = 4;
 const MIN_DIAGRAM_WIDTH_FOR_HEIGHT_ONLY_FIT = 576;
 
@@ -126,6 +125,9 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
   private graph: ClosureGraph | null = null;
   private nodeEls = new Map<string, SVGElement[]>();
   private linkEls: { el: SVGPathElement; source: string; target: string }[] = [];
+  private nodeToConsumer = new Map<string, string>();
+  private incomingDependencyIdsByNode = new Map<string, string[]>();
+  private highlightedNodeId: string | null = null;
 
   private bounds = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
   private isPanning = false;
@@ -263,19 +265,26 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
     links: LaidLink[],
     width: number,
   ): void {
+    this.clearHighlight();
     group.innerHTML = '';
     this.nodeEls.clear();
     this.linkEls = [];
+    this.nodeToConsumer.clear();
+    this.incomingDependencyIdsByNode.clear();
 
     const linkLayer = document.createElementNS(SVG_NS, 'g');
     for (const l of links) {
       const path = document.createElementNS(SVG_NS, 'path');
       path.setAttribute('d', linkBandPath(l));
       path.style.setProperty('fill', this.fill(l.source));
-      path.setAttribute('fill-opacity', LINK_OPACITY);
       path.appendChild(this.titleEl(`${l.source.name} -> ${l.target.name}\n${formatBytes(l.value)}`));
+      path.addEventListener('mouseenter', () => this.highlight(l.source));
+      path.addEventListener('mouseleave', () => this.clearHighlight());
       linkLayer.appendChild(path);
       this.linkEls.push({ el: path, source: l.source.id, target: l.target.id });
+      this.nodeToConsumer.set(l.source.id, l.target.id);
+      const dependencyIds = this.incomingDependencyIdsByNode.get(l.target.id) ?? [];
+      this.incomingDependencyIdsByNode.set(l.target.id, [...dependencyIds, l.source.id]);
     }
     group.appendChild(linkLayer);
 
@@ -315,24 +324,36 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
   }
 
   private highlight(n: SankeyNode): void {
-    if (!this.graph) return;
-    const consumers = contributesTo(this.graph, n.id);
-    const lit = new Set([...consumers, n.id]);
+    if (!this.graph || this.isPanning || this.highlightedNodeId === n.id) return;
+    this.highlightedNodeId = n.id;
+    const lit = this.getHoverNodeIds(n.id);
+    this.graphRef.nativeElement.classList.add('is-highlighting');
     for (const [id, els] of this.nodeEls) {
-      for (const el of els) el.setAttribute('opacity', lit.has(id) ? '1' : '0.2');
+      for (const el of els) el.classList.toggle('is-lit', lit.has(id));
     }
-    for (const { el, source, target } of this.linkEls) {
-      el.setAttribute('fill-opacity', lit.has(source) && lit.has(target) ? '0.75' : '0.05');
-    }
-    this.zone.run(() => this.hovered.set({ name: n.name, consumers: consumers.size }));
+    for (const { el, source, target } of this.linkEls) el.classList.toggle('is-lit', lit.has(source) && lit.has(target));
+    const consumers = contributesTo(this.graph, n.id).size;
+    this.zone.run(() => this.hovered.set({ name: n.name, consumers }));
   }
 
   private clearHighlight(): void {
-    for (const els of this.nodeEls.values()) {
-      for (const el of els) el.removeAttribute('opacity');
-    }
-    for (const { el } of this.linkEls) el.setAttribute('fill-opacity', LINK_OPACITY);
+    if (this.highlightedNodeId === null) return;
+    this.highlightedNodeId = null;
+    this.graphRef.nativeElement.classList.remove('is-highlighting');
     this.zone.run(() => this.hovered.set(null));
+  }
+
+  private getHoverNodeIds(id: string): Set<string> {
+    const lit = new Set([id]);
+    for (let consumer = this.nodeToConsumer.get(id); consumer !== undefined; consumer = this.nodeToConsumer.get(consumer)) lit.add(consumer);
+    const pending = [id];
+    while (pending.length) {
+      for (const dependency of this.incomingDependencyIdsByNode.get(pending.pop()!) ?? []) {
+        lit.add(dependency);
+        pending.push(dependency);
+      }
+    }
+    return lit;
   }
 
   private fill(n: SankeyNode): string {
@@ -364,6 +385,7 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
     if (event.button !== 0) return;
     this.svgRef.nativeElement.setPointerCapture?.(event.pointerId);
     this.isPanning = true;
+    this.clearHighlight();
     this.panStart = { x: event.clientX, y: event.clientY, tx: this.tx(), ty: this.ty() };
   }
 

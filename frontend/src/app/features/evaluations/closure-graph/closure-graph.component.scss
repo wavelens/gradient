@@ -108,15 +108,49 @@
 
   &:active { cursor: grabbing; }
 
-  rect:focus-visible {
-    outline: none;
-    stroke: var(--gr-focus-ring);
-    stroke-width: 2;
-  }
+  ::ng-deep {
+    rect:focus-visible {
+      outline: none;
+      stroke: var(--gr-focus-ring);
+      stroke-width: 2;
+    }
 
-  text {
-    user-select: none;
-    pointer-events: none;
-    font-family: inherit;
+    text {
+      user-select: none;
+      pointer-events: none;
+      font-family: inherit;
+    }
+
+    rect, text { transition: opacity $transition-fast; }
+
+    path {
+      fill-opacity: 0.35;
+      transition: fill-opacity $transition-fast;
+    }
+
+    .is-highlighting {
+      rect:not(.is-lit), text:not(.is-lit) { opacity: 0.2; }
+      path { fill-opacity: 0.05; }
+      path.is-lit { fill-opacity: 0.75; }
+    }
+  }
+}
+
+.hover-info {
+  position: absolute;
+  left: $spacing-md;
+  bottom: $spacing-md;
+  margin: 0;
+  padding: $spacing-xs $spacing-sm;
+  font-size: $font-size-sm;
+  color: var(--gr-text-secondary);
+  background: var(--gr-surface-raised);
+  border: 1px solid var(--gr-border-subtle);
+  border-radius: $border-radius-sm;
+  pointer-events: none;
+
+  .hover-name {
+    font-family: $font-family-mono;
+    color: var(--gr-text-primary);
   }
 }
