@@ -5,8 +5,8 @@
  */
 
 use super::{
-    CiReport, CiReporter, CiStatus, ContentReactionPayload, CreatedComment, GitHostCommentPayload,
-    PullRequestSnapshot, ReactionKind, ReactionTarget, comment_exists,
+    CiReport, CiReporter, CiStatus, CommitStatusId, ContentReactionPayload, CreatedComment,
+    GitHostCommentPayload, PullRequestSnapshot, ReactionKind, ReactionTarget, comment_exists,
     parse_user_git_host_base_url_and_check_allowlist,
 };
 use crate::client::{HostClient, validated_public_github_api_base_url};
@@ -241,7 +241,7 @@ pub(super) async fn add_reaction(
 
 #[async_trait]
 impl CiReporter for GithubReporter {
-    async fn report(&self, report: &CiReport) -> Result<Option<i64>> {
+    async fn report(&self, report: &CiReport) -> Result<Option<CommitStatusId>> {
         post_status(&self.client, report).await?;
 
         Ok(None)

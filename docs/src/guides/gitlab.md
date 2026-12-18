@@ -133,6 +133,7 @@ services.gradient.state.tasks.app = {
 - A push to GitLab starts an evaluation within seconds.
 - The webhook logs a `200` delivery on the **Settings -> Webhooks -> Edit -> Recent events** page.
 - The GitLab commit shows the pipeline status from Gradient.
+- The Gradient jobs of one evaluation appear together in one GitLab pipeline, also after a tag push on the same commit.
 
 ## Merge Requests
 

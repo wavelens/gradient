@@ -51,7 +51,7 @@ impl ReporterRestrictedToGrantedRepository {
 
 #[async_trait]
 impl CiReporter for ReporterRestrictedToGrantedRepository {
-    async fn report(&self, report: &CiReport) -> Result<Option<i64>> {
+    async fn report(&self, report: &CiReport) -> Result<Option<crate::CommitStatusId>> {
         self.check(&report.owner, &report.repo)?;
         self.inner.report(report).await
     }

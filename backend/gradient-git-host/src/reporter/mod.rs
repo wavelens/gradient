@@ -124,12 +124,19 @@ pub struct CiReport {
     pub description: Option<String>,
     pub details_url: Option<String>,
     pub existing_check_id: Option<i64>,
+    pub gitlab_pipeline_id: Option<i64>,
     pub requested_actions: Vec<RequestedAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitStatusId {
+    CheckRunId(i64),
+    AllStatusesPipelineId(i64),
 }
 
 #[async_trait]
 pub trait CiReporter: Send + Sync + std::fmt::Debug + 'static {
-    async fn report(&self, report: &CiReport) -> Result<Option<i64>>;
+    async fn report(&self, report: &CiReport) -> Result<Option<CommitStatusId>>;
 
     /// The default must fail closed. Untrusted PRs are then always parked for approval on Git hosts
     /// without a permission probe.
@@ -223,7 +230,7 @@ pub struct NoopCiReporter;
 
 #[async_trait]
 impl CiReporter for NoopCiReporter {
-    async fn report(&self, _report: &CiReport) -> Result<Option<i64>> {
+    async fn report(&self, _report: &CiReport) -> Result<Option<CommitStatusId>> {
         Ok(None)
     }
 }
@@ -272,7 +279,7 @@ mod tests {
 
     #[async_trait]
     impl CiReporter for ProbeReporter {
-        async fn report(&self, _report: &CiReport) -> Result<Option<i64>> {
+        async fn report(&self, _report: &CiReport) -> Result<Option<CommitStatusId>> {
             self.reported
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(None)

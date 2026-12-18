@@ -291,7 +291,10 @@ mod tests {
 
     #[async_trait]
     impl CiReporter for RecordingReporter {
-        async fn report(&self, _report: &CiReport) -> anyhow::Result<Option<i64>> {
+        async fn report(
+            &self,
+            _report: &CiReport,
+        ) -> anyhow::Result<Option<crate::CommitStatusId>> {
             Ok(None)
         }
 

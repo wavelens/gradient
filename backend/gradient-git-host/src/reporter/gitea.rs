@@ -5,8 +5,8 @@
  */
 
 use super::{
-    CiReport, CiReporter, CiStatus, ContentReactionPayload, PullRequestSnapshot, ReactionKind,
-    ReactionTarget, author_or_bot, parse_user_git_host_base_url_and_check_allowlist,
+    CiReport, CiReporter, CiStatus, CommitStatusId, ContentReactionPayload, PullRequestSnapshot,
+    ReactionKind, ReactionTarget, author_or_bot, parse_user_git_host_base_url_and_check_allowlist,
 };
 use crate::client::HostClient;
 use crate::pr::{BranchCommit, PrRef};
@@ -138,7 +138,7 @@ impl From<GiteaPullRequest> for PullRequestSnapshot {
 
 #[async_trait]
 impl CiReporter for GiteaReporter {
-    async fn report(&self, report: &CiReport) -> Result<Option<i64>> {
+    async fn report(&self, report: &CiReport) -> Result<Option<CommitStatusId>> {
         let payload = GiteaStatusPayload {
             state: GiteaState::from(&report.status),
             description: report.description.as_deref(),

@@ -6,8 +6,8 @@
 
 use super::github;
 use super::{
-    CiReport, CiReporter, CiStatus, PullRequestSnapshot, ReactionKind, ReactionTarget,
-    RequestedAction, parse_user_git_host_base_url_and_check_allowlist,
+    CiReport, CiReporter, CiStatus, CommitStatusId, PullRequestSnapshot, ReactionKind,
+    ReactionTarget, RequestedAction, parse_user_git_host_base_url_and_check_allowlist,
 };
 use crate::client::{HostClient, validated_public_github_api_base_url};
 use crate::pr::{BranchCommit, PrRef};
@@ -148,7 +148,7 @@ struct CheckRunCreateResponse {
 
 #[async_trait]
 impl CiReporter for GithubAppReporter {
-    async fn report(&self, report: &CiReport) -> Result<Option<i64>> {
+    async fn report(&self, report: &CiReport) -> Result<Option<CommitStatusId>> {
         let client = self.installation_client().await?;
 
         let (gh_status, conclusion) = map_ci_status(&report.status);
@@ -193,7 +193,7 @@ impl CiReporter for GithubAppReporter {
                 )
                 .await?;
 
-            Ok(Some(created.id))
+            Ok(Some(CommitStatusId::CheckRunId(created.id)))
         }
     }
 

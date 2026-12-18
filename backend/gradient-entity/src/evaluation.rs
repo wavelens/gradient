@@ -212,6 +212,7 @@ pub struct Model {
     pub updated_at: NaiveDateTime,
     pub flake_source: Option<String>,
     pub check_run_ids: Option<Json>,
+    pub gitlab_pipeline_id: Option<i64>,
     pub waiting_reason: Option<Json>,
     pub trigger: Option<TaskTriggerId>,
     pub started_by: Option<UserId>,

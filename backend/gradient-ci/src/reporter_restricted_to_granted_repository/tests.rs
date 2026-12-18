@@ -28,7 +28,7 @@ impl RecordingReporter {
 
 #[async_trait]
 impl CiReporter for RecordingReporter {
-    async fn report(&self, report: &CiReport) -> Result<Option<i64>> {
+    async fn report(&self, report: &CiReport) -> Result<Option<crate::CommitStatusId>> {
         self.record("report", &report.owner, &report.repo);
         Ok(None)
     }
@@ -101,6 +101,7 @@ async fn call_report_reaction_and_branch(
         description: None,
         details_url: None,
         existing_check_id: None,
+        gitlab_pipeline_id: None,
         requested_actions: Vec::new(),
     };
     let target = ReactionTarget {

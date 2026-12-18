@@ -59,6 +59,7 @@ pub async fn trigger_drv_recovery<C: ConnectionTrait>(
             .allows_project_credentials_and_privileged_actions,
         flake_generated: stuck.flake_generated,
         commit_was_branch_head: stuck.commit_was_branch_head,
+        gitlab_pipeline_id: stuck.gitlab_pipeline_id,
         ..Default::default()
     }
     .into_active_model();
