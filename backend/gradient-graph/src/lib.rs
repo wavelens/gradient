@@ -56,6 +56,7 @@ pub use claims::{
     PARENT_BUILD_SKIP_DURATION_AFTER_ONLY_PARENT_PAGE_PUBLISH_FAILURE,
     SignatureRowForGraphWriterInsert, UnfinishedRequestsError,
 };
+pub use gc::MAX_GC_BATCH_SIZE;
 pub use messages::*;
 pub use policy::retry_backoff_elapsed;
 use writer::{CALL_TIMEOUT, GraphArgs, GraphMsg, GraphWriter, HEALTH_NAME};
@@ -852,17 +853,32 @@ impl Graph {
         Ok(report)
     }
 
-    pub async fn gc(&self, request: GcRequest) -> anyhow::Result<GcReport> {
+    pub async fn gc(&self, request: GcRequest) -> Result<GcReport, Box<GcPartFailure>> {
         #[cfg(feature = "stub")]
         if self.stub {
             return Ok(GcReport::default());
         }
-        let report = self.call(|reply| GraphMsg::Gc(request, reply)).await?;
-        self.announce(|| graph::Collected {
-            derivations: report.deleted_derivations.len(),
-            evaluations: report.deleted_evaluations.len(),
-            retired_paths: report.unreferenced_cached_path_object_storage_keys.len(),
-        });
+        let mut report = GcReport::default();
+        for part in request.split_into_bounded_requests() {
+            let part = match self.call(|reply| GraphMsg::Gc(part, reply)).await {
+                Ok(part) => part,
+                Err(error) => {
+                    return Err(Box::new(GcPartFailure {
+                        committed_report: report,
+                        error,
+                    }));
+                }
+            };
+            if let Some(ctx) = self.ctx.get() {
+                gc::delete_removed_row_files(ctx, &part).await;
+            }
+            self.announce(|| graph::Collected {
+                derivations: part.deleted_derivations.len(),
+                evaluations: part.deleted_evaluations.len(),
+                retired_paths: part.unreferenced_cached_path_object_storage_keys.len(),
+            });
+            report.append_report(part);
+        }
         Ok(report)
     }
 }

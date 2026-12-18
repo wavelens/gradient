@@ -795,7 +795,7 @@
     "flag": "gc-interval-secs",
     "env": "GRADIENT_GC_INTERVAL_SECS",
     "type": "NonZeroU64",
-    "description": "Seconds between garbage collection passes.",
+    "description": "Interval in seconds for a pass of garbage collection. The server can also check at this\ninterval whether to start a background round of deep garbage collection, or at the interval\nof `deep_interval_secs` when that value is shorter.",
     "default": "3600",
     "values": []
   },

@@ -226,7 +226,7 @@ flowchart LR
 - `follow` can wait for open uploads before mapping `Exited`. All outputs reach the store before the attempt is over.
 - The agent can upload `gradient/tree.patch` after the post-script. The upload can happen before `Exited`.
 - Paths pass `check_output_path` when relative and `/`-separated. Paths don't allow empty, `.` or `..` segments. The limit is 1024 bytes.
-- Per-task evaluation GC can delete the outputs of `GcReport.deleted_exec_jobs` right away. Task and project deletions leave objects behind. The deep GC pass `exec-outputs` can remove those objects.
+- The evaluation GC can delete the output files of `GcReport.deleted_exec_jobs` right after the commit of each GC part. Task and project deletions leave objects in place. The deep GC pass `exec-outputs` can delete those objects.
 
 ### Continuations
 

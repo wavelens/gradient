@@ -85,7 +85,7 @@ Only `retire_outputs` in `gradient-db/src/graph/runtime_can_start.rs` can remove
 |---|---|
 | `demote_cached_output` (`gradient-db/src/caches/demotion.rs`) | Self-heal, admin invalidation, a cache dropping its last claim, a NAR missing from storage |
 | `GcRequest::UnusedCacheClaims` (`gradient-graph/src/gc.rs`) | Stale-path eviction |
-| `GcRequest::Paths` (`gradient-graph/src/gc.rs`) | Zombie purge |
+| `GcRequest::RetireCachedPathsWithMissingNarFiles` (`gradient-graph/src/gc.rs`) | Zombie purge |
 | `end_cache_hold` (`gradient-db/src/caches/demotion.rs`) | Deletion, deactivation, re-copy setting, or new URL, public key, or credentials on a never-copy upstream cache. |
 
 - **One cache's claim:** `Demotion::CacheClaim` can remove only the `cached_path_signature` row of that cache. The retire can follow only after the last signing cache is gone.
@@ -129,8 +129,9 @@ The `cache-maintenance` pass in `gradient-cache/src/schedule.rs` can run every `
 | Orphan NAR files | Objects without any referencing row | Older than `gc.narUploadGraceHours` (24 h) |
 
 - **Derivation re-check:** the graph writer can delete a listed derivation only if the current rows still leave it unreachable. Any job, entry point or dependent outside the list will keep the derivation and its listed closure alive.
-- **Path re-check:** The graph writer can split enumerated paths into chunks of 64 and process each chunk in one transaction. Paths stay when the path is a `.drv` file or an input source for any derivation. A walk can start at a derivation with that output and follow dependents. Paths also stay when that walk can reach a job, an entry point, or a derivation or output that came after the scan (`scanned_at`). Paths stay when a walk can cover more than 5000 derivations. Object deletion can happen only for rows that the graph writer can report as retired.
+- **Path re-check:** Paths stay when the path is a `.drv` file or an input source for any derivation. A walk can start at a derivation with that output and follow dependents. Paths also stay when that walk can reach a job, an entry point, or a derivation or output that came after the scan (`scanned_at`). Paths stay when a walk can cover more than 5000 derivations. Object deletion can happen only for rows that the graph writer can report as retired.
 - **Unowned paths:** Derivation GC can remove references to output paths that lose their last producer and lack a `cached_path` row. Shared builds that reference one of these paths then update their complete closure and `fetchable`. GC can eventually remove path rows with no cache copy, no producer and no path with a reference to them.
+- **Parts:** `Graph::gc` can split each request into chunks of 64 paths, 64 claims, 64 object keys, 16 evaluations, or 1024 orphan derivations. Candidates can arrive in an order with each derivation before its dependencies. One run can delete a whole orphan chain across chunks. A chunk can start only while the record writer is idle. The record writer can process NAR commits and record batches before the next chunk can start. A cleanup step outside the graph writer can delete build logs, run outputs and commit records for removed rows from storage after each chunk.
 - **Live paths:** outputs of root-reachable derivations, plus the `.drv` NAR and `inputSrcs` of all recorded derivations.
 - **Fetch time:** every NAR download bumps `cached_path_signature.last_fetched_at` and `fetch_count` (`gradient-web/src/endpoints/caches/nar.rs`).
 - **Per-cache storage use:** a cache's use is the sum over its own claims. Evicting a cache's unused claim lowers that cache's use, even while another cache keeps the path.

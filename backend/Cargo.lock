@@ -3551,7 +3551,6 @@ dependencies = [
  "git2",
  "governor",
  "gradient-api-types",
- "gradient-cache",
  "gradient-ci",
  "gradient-core",
  "gradient-daemon",

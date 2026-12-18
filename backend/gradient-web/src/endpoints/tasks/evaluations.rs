@@ -554,20 +554,35 @@ pub async fn delete_finished_evaluations_before_date(
     Query(query): Query<DeleteEvaluationsBeforeQuery>,
 ) -> WebResult<Json<BaseResponse<u64>>> {
     let before = query.before.naive_utc();
-    let evaluations = gradient_db::maintenance::gc::finished_evaluations_of_task_created_before(
+    let ids = gradient_db::maintenance::gc::finished_evaluations_of_task_created_before(
         &db.web_db, task.id, before,
     )
-    .await?;
-    let deleted =
-        gradient_cache::delete_evaluations(&state.db(), &state.graph, &evaluations).await?;
-
-    audit
-        .write(
-            Action::TaskEvaluationDeleteBeforeDate,
-            EventOwner::task(project.id, task.id),
-            serde_json::json!({ "before": before, "deleted": deleted }),
-        )
-        .await;
+    .await?
+    .into_iter()
+    .map(|evaluation| evaluation.id)
+    .collect();
+    let graph = Arc::clone(&state.graph);
+    let owner = EventOwner::task(project.id, task.id);
+    // Runs in its own task, so a client disconnect can't stop the deletion between parts and skip the audit entry.
+    let deletion = state.shutdown.spawn(async move {
+        let (report, failure) = match graph
+            .gc(gradient_graph::GcRequest::Evaluations { ids })
+            .await
+        {
+            Ok(report) => (report, None),
+            Err(failure) => (failure.committed_report, Some(failure.error)),
+        };
+        let deleted = report.deleted_evaluations.len() as u64;
+        audit
+            .write(
+                Action::TaskEvaluationDeleteBeforeDate,
+                owner,
+                serde_json::json!({ "before": before, "deleted": deleted }),
+            )
+            .await;
+        failure.map_or(Ok(deleted), Err)
+    });
+    let deleted = deletion.await.map_err(anyhow::Error::from)??;
     Ok(ok_json(deleted))
 }
 

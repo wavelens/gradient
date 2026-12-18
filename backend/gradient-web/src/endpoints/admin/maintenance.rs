@@ -59,6 +59,7 @@ pub async fn start_deep_gc(
         }
     };
 
+    state.wake.run_storage_maintenance_now.notify_one();
     info!(%task_id, "deep_gc: round requested");
     Ok((
         StatusCode::ACCEPTED,

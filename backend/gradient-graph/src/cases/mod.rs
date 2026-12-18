@@ -1027,6 +1027,15 @@ impl Case {
         self.graph.gc(request).await.expect("the collection runs")
     }
 
+    pub async fn gc_paths(&self, hashes: impl IntoIterator<Item = String>) -> GcReport {
+        self.gc(GcRequest::UnusedCacheClaims {
+            hashes: hashes.into_iter().collect(),
+            unused_since: chrono::Utc::now().naive_utc() + chrono::Duration::days(1),
+            scanned_at: shared::t0(),
+        })
+        .await
+    }
+
     pub async fn collect_evaluations(&self, ids: &[EvaluationId]) -> GcReport {
         for id in ids {
             self.set_evaluation_status(*id, EvaluationStatus::Aborted)

@@ -12,7 +12,9 @@ use gradient_derive::config_group;
 #[config_group("gc")]
 #[derive(Args, Debug, Clone)]
 pub struct GcArgs {
-    /// Seconds between garbage collection passes.
+    /// Interval in seconds for a pass of garbage collection. The server can also check at this
+    /// interval whether to start a background round of deep garbage collection, or at the interval
+    /// of `deep_interval_secs` when that value is shorter.
     #[arg(default_value = "3600")]
     pub interval_secs: NonZeroU64,
 

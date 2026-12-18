@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::expiry::MAX_CACHED_PATH_HASHES_PER_GC_REQUEST;
 use anyhow::{Context, Result};
 use gradient_db::{DbContext, WorkerDb};
 use gradient_entity::cached_path::Model as MCachedPath;
@@ -14,7 +13,7 @@ use gradient_entity::nar_awaiting_store_path::{
 use gradient_graph::{GcRequest, Graph};
 use gradient_storage::NarStore;
 use gradient_storage::nix_store::{HostNixStore, NarObjectLocation};
-use gradient_types::events::gc::{Pass, Swept};
+use gradient_types::events::gc::Pass;
 use gradient_types::*;
 use harmonia_store_path::StorePath;
 use sea_orm::sea_query::Expr;
@@ -49,22 +48,10 @@ pub async fn repair_nar_shard(db: &DbContext, graph: &Graph, shard: &str) -> Res
             .await?;
         debug!(shard, deleted, "deleted leftover temporary gc roots");
     }
-    let candidates = past_upload_grace(&db.config, &on_disk);
-    for chunk in candidates.chunks(ORPHAN_CANDIDATE_BATCH) {
-        report.orphan_nars_removed += delete_orphan_objects(graph, chunk).await?;
-    }
-
-    if report.orphan_nars_removed > 0 {
-        info!(
-            count = report.orphan_nars_removed,
-            "Removed orphaned NAR files"
-        );
-        db.record(Swept {
-            pass: Pass::OrphanNars,
-            removed: report.orphan_nars_removed,
-        })
+    report.orphan_nars_removed =
+        delete_orphan_objects(graph, &past_upload_grace(&db.config, &on_disk)).await;
+    db.record_swept_if_removed(Pass::OrphanNars, report.orphan_nars_removed)
         .await;
-    }
 
     report.zombie_cached_paths_purged =
         purge_zombie_cached_paths(db, graph, shard, &on_disk_set).await?;
@@ -214,19 +201,16 @@ async fn load_blocked_import_ids(
 }
 
 async fn unblock_import_queue(db: &WorkerDb, ids: &[CachedPathId]) -> Result<()> {
-    let mut unblocked = 0;
-    for chunk in ids.chunks(MAX_CACHED_PATH_HASHES_PER_GC_REQUEST) {
-        unblocked += ENarAwaiting::update_many()
-            .col_expr(CNarAwaiting::NextAttemptAt, Expr::value(now()))
-            .col_expr(CNarAwaiting::Attempts, Expr::value(0))
-            .col_expr(CNarAwaiting::LastError, Expr::value(Option::<String>::None))
-            .filter(CNarAwaiting::CachedPathId.is_in(chunk.iter().copied()))
-            .filter(CNarAwaiting::NextAttemptAt.is_null())
-            .exec(db)
-            .await
-            .context("Queue the blocked NAR imports again")?
-            .rows_affected;
-    }
+    let unblocked = ENarAwaiting::update_many()
+        .col_expr(CNarAwaiting::NextAttemptAt, Expr::value(now()))
+        .col_expr(CNarAwaiting::Attempts, Expr::value(0))
+        .col_expr(CNarAwaiting::LastError, Expr::value(Option::<String>::None))
+        .filter(CNarAwaiting::CachedPathId.is_in(ids.iter().copied()))
+        .filter(CNarAwaiting::NextAttemptAt.is_null())
+        .exec(db)
+        .await
+        .context("Queue the blocked NAR imports again")?
+        .rows_affected;
     if unblocked > 0 {
         info!(
             count = unblocked,
@@ -247,22 +231,18 @@ async fn purge_zombie_cached_paths(
         return Ok(0);
     }
 
-    let mut purged = 0u64;
-    for chunk in zombies.chunks(MAX_CACHED_PATH_HASHES_PER_GC_REQUEST) {
-        match graph
-            .gc(GcRequest::RetireCachedPathsWithMissingNarFiles {
-                ids: chunk.to_vec(),
-            })
-            .await
-        {
-            Ok(report) => {
-                purged += report.unreferenced_cached_path_object_storage_keys.len() as u64
-            }
-            Err(e) => {
-                warn!(error = %e, batch = chunk.len(), "failed to purge zombie cached_path batch")
-            }
+    let zombie_count = zombies.len();
+    let report = match graph
+        .gc(GcRequest::RetireCachedPathsWithMissingNarFiles { ids: zombies })
+        .await
+    {
+        Ok(report) => report,
+        Err(failure) => {
+            warn!(error = %failure, batch = zombie_count, "failed to purge zombie cached_path batch");
+            failure.committed_report
         }
-    }
+    };
+    let purged = report.unreferenced_cached_path_object_storage_keys.len() as u64;
 
     if purged > 0 {
         info!(
@@ -273,8 +253,6 @@ async fn purge_zombie_cached_paths(
 
     Ok(purged)
 }
-
-const ORPHAN_CANDIDATE_BATCH: usize = 5000;
 
 /// A fresh NAR is on disk before the evaluation committed its `derivation` and `cached_path` rows.
 /// Reclaiming it would strand a zombie `cached_path` that the dispatch gate is trusting. A grace of
@@ -297,14 +275,20 @@ pub(crate) fn orphan_delete_cutoff_timestamp(config: &RuntimeConfig) -> i64 {
     }
 }
 
-async fn delete_orphan_objects(graph: &Graph, candidates: &[String]) -> Result<u64> {
-    let report = graph
+async fn delete_orphan_objects(graph: &Graph, candidates: &[String]) -> u64 {
+    let report = match graph
         .gc(GcRequest::OrphanObjects {
             object_storage_keys: candidates.to_vec(),
         })
         .await
-        .context("delete orphaned NAR objects")?;
-    Ok(report.unreferenced_orphan_object_storage_keys.len() as u64)
+    {
+        Ok(report) => report,
+        Err(failure) => {
+            warn!(error = %failure, "failed to batch delete orphaned NAR objects");
+            failure.committed_report
+        }
+    };
+    report.unreferenced_orphan_object_storage_keys.len() as u64
 }
 
 #[cfg(test)]
@@ -560,7 +544,7 @@ mod tests {
                  'sha256:nar', false, false, now())"
         ))
         .await;
-        delete_orphan_objects(&state.graph, &listed).await.unwrap();
+        delete_orphan_objects(&state.graph, &listed).await;
 
         assert_eq!(
             object_keys_of_cached_paths(&db).await,
@@ -597,7 +581,7 @@ mod tests {
         .await;
         let listed = past_upload_grace(&state.config, &[(key.clone(), 0)]);
 
-        delete_orphan_objects(&state.graph, &listed).await.unwrap();
+        delete_orphan_objects(&state.graph, &listed).await;
         let skipped_write = state
             .graph
             .commit_nar(NarCommit {
