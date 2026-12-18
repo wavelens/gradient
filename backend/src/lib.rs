@@ -14,8 +14,9 @@ use gradient_web::otlp::{
 use std::sync::Arc;
 use tracing::{info, warn};
 
-fn log_overrides(log: &LogArgs) -> [(&'static str, Option<&str>); 7] {
+fn log_overrides(log: &LogArgs) -> [(&'static str, Option<&str>); 8] {
     [
+        ("sea_orm_migration", Some(&log.level_default)),
         ("gradient_web", log.level_web.as_deref()),
         ("gradient_cache", log.level_cache.as_deref()),
         ("gradient_proto", log.level_proto.as_deref()),
@@ -207,6 +208,13 @@ mod tests {
         };
         let d = server_directive(&logging);
         assert!(d.contains("gradient_storage::passthrough=trace"), "{d}");
+    }
+
+    #[test]
+    fn migration_progress_follows_the_global_level_despite_quiet_sea_orm() {
+        let d = server_directive(&LogArgs::default());
+        assert!(d.contains("sea_orm=warn"), "{d}");
+        assert!(d.contains("sea_orm_migration=info"), "{d}");
     }
 
     #[test]
