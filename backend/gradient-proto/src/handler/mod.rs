@@ -47,6 +47,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+pub use cache_consumer::{UpstreamConnectError, check_upstream_cache_reachable};
 pub use cache_session::handle_cache_socket;
 pub use handles::SessionHandles;
 pub(crate) use session::{SessionOrigin, handle_socket};

@@ -254,7 +254,7 @@ pub struct UpstreamCacheItem {
     pub http1_only: bool,
     pub never_copy_to_cache: bool,
     pub active: bool,
-    /// True when the stored URL holds a user, password or query, which `url` leaves out. Such an upstream cache can't be set active until its URL is fixed: with PATCH for an HTTP upstream cache, by creating it again for a Gradient Proto one.
+    /// True for a stored URL with a user, password, or query. `url` does not include these parts. An upstream cache of this kind can't become active. PATCH can fix the URL, and the cache can become active after that.
     pub stored_url_has_user_password_or_query: bool,
     pub credential_scheme: Option<CredentialSchemeItem>,
 }
@@ -268,6 +268,8 @@ pub struct PatchUpstreamRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_cache: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http1_only: Option<bool>,
@@ -280,11 +282,30 @@ pub struct PatchUpstreamRequest {
 }
 
 #[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
-pub struct UpstreamTestResponse {
-    pub ok: bool,
-    pub http1: ProtocolProbe,
-    pub http2: ProtocolProbe,
-    pub message: String,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UpstreamTestResponse {
+    Http {
+        ok: bool,
+        http1: ProtocolProbe,
+        http2: ProtocolProbe,
+        message: String,
+    },
+    GradientProto {
+        ok: bool,
+        websocket_handshake: ProtocolProbe,
+        message: String,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct CheckCacheUrlRequest {
+    pub url: String,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct GradientCacheResponse {
+    pub url: Option<String>,
+    pub remote_cache: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
@@ -358,18 +379,43 @@ impl PatchHttpUpstreamCredentialRequest {
 }
 
 impl UpstreamTestResponse {
-    pub fn new(http1: ProtocolProbe, http2: ProtocolProbe) -> Self {
+    pub fn http(http1: ProtocolProbe, http2: ProtocolProbe) -> Self {
         let message = match (http1.ok, http2.ok) {
             (true, true) => "Reachable over HTTP/1.1 and HTTP/2.",
             (true, false) => "Reachable over HTTP/1.1 only.",
             (false, true) => "Reachable over HTTP/2 only.",
             (false, false) => "Unreachable over HTTP/1.1 and HTTP/2.",
         };
-        Self {
+        Self::Http {
             ok: http1.ok || http2.ok,
             http1,
             http2,
             message: message.to_string(),
+        }
+    }
+
+    pub fn gradient_proto(websocket_handshake: ProtocolProbe) -> Self {
+        let message = if websocket_handshake.ok {
+            "Reachable over the Gradient protocol."
+        } else {
+            "Unreachable over the Gradient protocol."
+        };
+        Self::GradientProto {
+            ok: websocket_handshake.ok,
+            websocket_handshake,
+            message: message.to_string(),
+        }
+    }
+
+    pub fn ok(&self) -> bool {
+        match self {
+            Self::Http { ok, .. } | Self::GradientProto { ok, .. } => *ok,
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Http { message, .. } | Self::GradientProto { message, .. } => message,
         }
     }
 }

@@ -16,7 +16,7 @@ use clap::{Args, Subcommand};
 use clap_complete::engine::ArgValueCompleter;
 use connector::api::{
     AddUpstreamRequest, CacheSubscriptionMode, HttpUpstreamCredentialRequest,
-    PatchHttpUpstreamCredentialRequest, PatchUpstreamRequest,
+    PatchHttpUpstreamCredentialRequest, PatchUpstreamRequest, UpstreamTestResponse,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -155,6 +155,9 @@ pub enum CacheUpstreamCommands {
         /// URL of the upstream cache
         #[arg(long)]
         url: Option<String>,
+        /// Name of the cache on the other Gradient server
+        #[arg(long)]
+        remote_cache_name: Option<String>,
         /// Public signing key for a Nix binary cache (example: `cache.nixos.org-1:...`)
         #[arg(long)]
         public_key: Option<String>,
@@ -182,7 +185,7 @@ pub enum CacheUpstreamCommands {
         /// Upstream cache ID
         id: String,
     },
-    /// Probe the HTTP upstream cache via HTTP/1.1 and HTTP/2
+    /// Test the connection to an external upstream cache with HTTP/1.1 and HTTP/2 for a Nix binary cache and with a handshake of the Gradient protocol for a cache on another Gradient server.
     #[command(add = McpToolMayRunCommand)]
     Test {
         /// Cache name
@@ -297,6 +300,7 @@ pub async fn handle(cmd: CacheUpstreamCommands, out: Output) {
             display_name,
             cache_access_mode,
             url,
+            remote_cache_name,
             public_key,
             http1_only,
             never_copy_to_cache,
@@ -313,6 +317,7 @@ pub async fn handle(cmd: CacheUpstreamCommands, out: Output) {
                 display_name,
                 mode: cache_access_mode,
                 url,
+                remote_cache: remote_cache_name,
                 public_key,
                 http1_only,
                 never_copy_to_cache,
@@ -339,10 +344,17 @@ pub async fn handle(cmd: CacheUpstreamCommands, out: Output) {
             match caches.test_upstream_cache(&cache, &id).await {
                 Ok(result) => {
                     out.ok(&result);
-                    out.human(&result.message);
-                    for (protocol, probe) in
-                        [("HTTP/1.1", &result.http1), ("HTTP/2", &result.http2)]
-                    {
+                    out.human(result.message());
+                    let probes = match &result {
+                        UpstreamTestResponse::Http { http1, http2, .. } => {
+                            vec![("HTTP/1.1", http1), ("HTTP/2", http2)]
+                        }
+                        UpstreamTestResponse::GradientProto {
+                            websocket_handshake,
+                            ..
+                        } => vec![("Gradient protocol", websocket_handshake)],
+                    };
+                    for (protocol, probe) in probes {
                         let outcome = match (&probe.error, probe.status) {
                             (Some(error), _) => error.clone(),
                             (None, Some(status)) => status.to_string(),

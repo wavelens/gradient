@@ -38,6 +38,8 @@ import {
   HttpUpstreamCredentialRequest,
   PatchUpstreamRequest,
   ProtocolProbe,
+  GradientCacheResponse,
+  UpstreamTestResponse,
 } from '@core/models';
 import { CreateCacheDialogComponent, fieldChecks, injectCanCreateCache } from '@shared/forms';
 import { links } from '@shared/routing';
@@ -143,6 +145,18 @@ interface ConnectionTestResult {
   detail: string;
 }
 
+function connectionTestResult(r: UpstreamTestResponse, upstream: UpstreamCacheItem): ConnectionTestResult {
+  if (r.kind === 'gradient_proto') {
+    return { ok: r.ok, message: r.message, detail: `Handshake: ${probeSummary(r.websocket_handshake)}.` };
+  }
+  const http1OnlyHint = r.http1.ok && !r.http2.ok && !upstream.http1_only ? ' HTTP/1.1 only works. Turn on "HTTP/1.1 only" in Edit.' : '';
+  return {
+    ok: r.ok,
+    message: r.message,
+    detail: `HTTP/1.1: ${probeSummary(r.http1)}; HTTP/2: ${probeSummary(r.http2)}.${http1OnlyHint}`,
+  };
+}
+
 const hasError = (errors: UpstreamErrors): boolean => Object.values(errors).some((message) => !!message);
 
 @Component({
@@ -229,10 +243,13 @@ export class UpstreamCachesComponent implements OnInit {
     bearerToken: '',
   };
 
+  detectedGradientCache = signal<GradientCacheResponse | null>(null);
+
   editForm = {
     display_name: '',
     mode: 'ReadWrite' as CacheSubscriptionMode,
     url: '',
+    remote_cache: '',
     public_key: '',
     http1_only: false,
     never_copy_to_cache: false,
@@ -256,6 +273,8 @@ export class UpstreamCachesComponent implements OnInit {
   protected readonly credentialNeedsHttps = CREDENTIAL_NEEDS_HTTPS;
   protected readonly credentialSentOnFetchStoredEncryptedAndNeverShownAgainHint =
     'Upstream cache requests from the server carry this credential. Storage layers keep the value encrypted. Later displays never show the value again.';
+  protected readonly apiKeySentToOtherServerStoredEncryptedAndNeverShownAgainHint =
+    'The server sends this key to other Gradient servers. Storage layers keep the value encrypted. Later displays never show the value again.';
   protected readonly urlStartsWithPlainHttp = urlStartsWithPlainHttp;
 
   isNeverCopyDisabled(form: HttpUpstreamCredentialFields): boolean {
@@ -315,9 +334,25 @@ export class UpstreamCachesComponent implements OnInit {
     const attempted = this.editAttempted();
     const upstream = this.editingUpstream();
     const errors: UpstreamErrors = { display_name: required(form.display_name, attempted, DISPLAY_NAME_REQUIRED) };
-    if (upstream?.kind !== 'http') return errors;
+    if (!upstream || upstream.kind === 'internal') return errors;
     const hostChangedWhileKeeping =
-      form.credentialChoice === 'keep' && urlsHaveDifferentOrigins(upstream.url ?? '', form.url);
+      form.credentialChoice === 'keep' && !!upstream.credential_scheme && urlsHaveDifferentOrigins(upstream.url ?? '', form.url);
+    if (upstream.kind === 'gradientproto') {
+      return {
+        ...errors,
+        url: urlError(form.url, attempted),
+        remote_cache: required(form.remote_cache, attempted, 'Enter the cache name on the other server.'),
+        ...(form.credentialChoice === 'bearer'
+          ? {
+              credentialChoice: urlStartsWithPlainHttp(form.url) ? CREDENTIAL_NEEDS_HTTPS : null,
+              bearerToken: required(form.bearerToken, attempted, 'Enter the API key.'),
+            }
+          : {}),
+        ...(hostChangedWhileKeeping
+          ? { credentialChoice: 'The address changed to a different host. Re-enter the API key or delete it.' }
+          : {}),
+      };
+    }
     return {
       ...errors,
       url: urlError(form.url, attempted),
@@ -327,6 +362,20 @@ export class UpstreamCachesComponent implements OnInit {
         ? { credentialChoice: 'The address changed to a different host. Re-enter the credential or delete it.' }
         : {}),
     };
+  }
+
+  getApiKeyChoiceTabOptions(): readonly { label: string; value: HttpUpstreamCacheCredentialSelection }[] {
+    if (!this.editingUpstream()?.credential_scheme) {
+      return [
+        { label: 'None', value: 'none' },
+        { label: 'API key', value: 'bearer' },
+      ];
+    }
+    return [
+      { label: 'Keep', value: 'keep' },
+      { label: 'Replace', value: 'bearer' },
+      { label: 'Delete', value: 'none' },
+    ];
   }
 
   getCredentialChoiceTabOptions(): readonly { label: string; value: HttpUpstreamCacheCredentialSelection }[] {
@@ -398,6 +447,7 @@ export class UpstreamCachesComponent implements OnInit {
     };
     this.addError.set(null);
     this.addAttempted.set(false);
+    this.detectedGradientCache.set(null);
     this.showAddDialog.set(true);
   }
 
@@ -407,6 +457,7 @@ export class UpstreamCachesComponent implements OnInit {
       display_name: upstream.display_name,
       mode: upstream.mode,
       url: upstream.url ?? '',
+      remote_cache: upstream.remote_cache ?? '',
       public_key: upstream.public_key ?? '',
       http1_only: upstream.http1_only,
       never_copy_to_cache: upstream.never_copy_to_cache,
@@ -444,11 +495,17 @@ export class UpstreamCachesComponent implements OnInit {
       data.public_key = this.editForm.public_key.trim();
       data.http1_only = this.editForm.http1_only;
       data.never_copy_to_cache = this.editForm.never_copy_to_cache;
+    } else {
+      data.mode = this.editForm.mode;
+    }
+    if (upstream.kind === 'gradientproto') {
+      data.url = this.editForm.url.trim();
+      data.remote_cache = this.editForm.remote_cache.trim();
+    }
+    if (upstream.kind !== 'internal') {
       const credential = buildCredentialRequestBody(this.editForm);
       if (credential) data.credential = credential;
       else if (this.editForm.credentialChoice === 'none' && upstream.credential_scheme) data.credential = { scheme: 'none' };
-    } else {
-      data.mode = this.editForm.mode;
     }
     this.cachesService.updateUpstream(this.cacheName, upstream.id, data).subscribe({
       next: () => {
@@ -514,8 +571,34 @@ export class UpstreamCachesComponent implements OnInit {
 
   switchUpstreamType(type: UpstreamType): void {
     this.upstreamType = type;
+    this.detectedGradientCache.set(null);
     this.addError.set(null);
     this.addAttempted.set(false);
+  }
+
+  checkGradientCache(): void {
+    const url = this.upstreamForm.url.trim();
+    this.detectedGradientCache.set(null);
+    if (!url || urlError(url, true)) return;
+    this.cachesService.testGradientUpstream(this.cacheName, url).subscribe({
+      next: (detected) => {
+        if (detected.url && this.upstreamType === 'http' && this.upstreamForm.url.trim() === url) {
+          this.detectedGradientCache.set(detected);
+        }
+      },
+      error: () => this.detectedGradientCache.set(null),
+    });
+  }
+
+  applyDetectedGradient(): void {
+    const detected = this.detectedGradientCache();
+    if (!detected?.url) return;
+    const displayName = this.upstreamForm.display_name;
+    clearUpstreamCacheCredentialSecretFields(this.upstreamForm);
+    this.switchUpstreamType('gradient_proto');
+    this.upstreamForm.url = detected.url;
+    this.upstreamForm.remote_cache = detected.remote_cache ?? '';
+    this.upstreamForm.display_name = displayName;
   }
 
   testUpstream(upstream: UpstreamCacheItem): void {
@@ -523,14 +606,9 @@ export class UpstreamCachesComponent implements OnInit {
     this.cachesService.testUpstream(this.cacheName, upstream.id).subscribe({
       next: (r) => {
         this.testingUpstreamId.set(null);
-        const http1OnlyHint = r.http1.ok && !r.http2.ok && !upstream.http1_only ? ' HTTP/1.1 only works. Turn on "HTTP/1.1 only" in Edit.' : '';
         this.upstreamConnectionTestResultByUpstreamId.update((results) => ({
           ...results,
-          [upstream.id]: {
-            ok: r.ok,
-            message: r.message,
-            detail: `HTTP/1.1: ${probeSummary(r.http1)}; HTTP/2: ${probeSummary(r.http2)}.${http1OnlyHint}`,
-          },
+          [upstream.id]: connectionTestResult(r, upstream),
         }));
       },
       error: (error: unknown) => {

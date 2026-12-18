@@ -20,6 +20,7 @@ import {
   TrafficKind,
   UpstreamCacheItem,
   UpstreamTestResponse,
+  GradientCacheResponse,
   NarSummary,
   NarDetail,
   CachedPathPinStateChangeCount,
@@ -136,6 +137,10 @@ export class CachesService {
 
   testUpstream(cache: string, upstreamId: string): Observable<UpstreamTestResponse> {
     return this.api.post<UpstreamTestResponse>(`caches/${cache}/upstream-caches/${upstreamId}/test`, {});
+  }
+
+  testGradientUpstream(cache: string, url: string): Observable<GradientCacheResponse> {
+    return this.api.post<GradientCacheResponse>(`caches/${cache}/upstream-caches/gradient-check`, { url });
   }
 
   removeUpstream(cache: string, upstreamId: string): Observable<void> {

@@ -20,11 +20,14 @@ use anyhow::Context;
 use axum::Json;
 use axum::extract::State;
 pub use gradient_api_types::{
-    AddUpstreamRequest, HttpUpstreamCredentialRequest, PatchHttpUpstreamCredentialRequest,
-    PatchUpstreamRequest, UpstreamCacheItem, UpstreamTestResponse,
+    AddUpstreamRequest, CheckCacheUrlRequest, GradientCacheResponse, HttpUpstreamCredentialRequest,
+    PatchHttpUpstreamCredentialRequest, PatchUpstreamRequest, ProtocolProbe, UpstreamCacheItem,
+    UpstreamTestResponse,
 };
 use gradient_core::ServerState;
-use gradient_core::upstream_source::{credential_of_upstream_row, probe_protocol};
+use gradient_core::upstream_source::{
+    credential_of_upstream_row, fetch_gradient_url, probe_protocol,
+};
 use gradient_db::WebDb;
 use gradient_entity::cache_upstream::{
     CacheUpstreamKind, CacheUpstreamSource, UpstreamCredentialScheme,
@@ -95,6 +98,7 @@ fn patch_edits_managed_fields(body: &PatchUpstreamRequest) -> bool {
     body.display_name.is_some()
         || body.mode.is_some()
         || body.url.is_some()
+        || body.remote_cache.is_some()
         || body.public_key.is_some()
         || body.http1_only.is_some()
         || body.never_copy_to_cache.is_some()
@@ -181,20 +185,25 @@ fn validate_gradient_proto(
     {
         return Err(CacheRefusal::ApiKeyOverCleartext.into());
     }
+    validate_remote_cache_name(remote_cache)?;
+    Ok(validated)
+}
+
+fn validate_remote_cache_name(remote_cache: &str) -> Result<&str, CacheRefusal> {
     let name = remote_cache.trim();
     if name.is_empty() {
-        return Err(CacheRefusal::RemoteCacheNameRequired.into());
+        return Err(CacheRefusal::RemoteCacheNameRequired);
     }
     if name == "." || name == ".." {
-        return Err(CacheRefusal::RemoteCacheNameInvalid.into());
+        return Err(CacheRefusal::RemoteCacheNameInvalid);
     }
     if !name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
-        return Err(CacheRefusal::RemoteCacheNameBadCharacters.into());
+        return Err(CacheRefusal::RemoteCacheNameBadCharacters);
     }
-    Ok(validated)
+    Ok(name)
 }
 
 async fn load_upstream(
@@ -438,7 +447,7 @@ pub async fn put_cache_upstream(
     operation_id = "patchUpstreamCache",
     tag = "caches",
     summary = "Update upstream cache",
-    description = "Updates an upstream entry. For external upstream caches the mode is always forced to ReadOnly;\n`url`, `public_key`, `http1_only`, `never_copy_to_cache` and `credential` may be updated. `credential` takes `basic` (`user`, `password`) or `bearer` (`token`) to set or replace the stored credential, or `none` to remove it. A credential needs an https:// URL. Moving the URL to another scheme, host or port while a credential is stored needs the credential again in the same request, or its removal. For internal upstream caches only `mode` and `display_name` apply.\nSet `never_copy_to_cache` only on HTTP upstream caches that have no credentials. Requests that set this flag on other upstream cache types, or that add credentials while the flag is on, get an error. The paths this upstream cache held for the graph become free when the flag is off. Gradient can build or copy them again.\n`active` toggles any upstream cache. An inactive upstream cache is kept but never queried. Setting `active` to true checks the stored URL again and refuses a URL with a username, password or query.\nA state-managed cache accepts only `active`, and the next server start restores the declared value.\nCallers need `manageUpstreamCaches` for this cache. Callers also need `writeStore` for the upstream cache in ReadWrite mode or WriteOnly mode to link an internal upstream cache. Callers need `readStore` for the upstream cache in ReadOnly mode or ReadWrite mode unless the upstream cache is public.",
+    description = "Update an upstream entry.\n\nFor a `http` upstream cache, the mode is always `ReadOnly`. The request can update `url`, `public_key`, `http1_only`, `never_copy_to_cache` and `credential`. `credential` takes `basic` (`user`, `password`) or `bearer` (`token`) to set or replace stored credentials, or `none` to remove them. Credentials need a `https://` URL. Requests that move the URL to another scheme, host or port while credentials are stored need the credentials again in the same request, or their removal.\n\nFor a `gradient_proto` upstream cache, the request can update `url`, `remote_cache`, `mode` and `credential`. Use `bearer` (`token`) to set the API key. Use `none` to remove it. The same `https://` and host rules apply.\n\nFor an internal upstream cache, only `mode` and `display_name` apply.\n\nSet `never_copy_to_cache` only on a `http` upstream cache with no credentials. Requests that turn this flag on for another upstream cache type get an error. Requests that add credentials while the flag is on also get an error. The paths this upstream cache kept for the graph are released when the flag goes off and Gradient can build or copy them again.\n\n`active` toggles any upstream cache. An inactive upstream cache stays stored. Queries no longer reach it. Requests that set `active` to true trigger a new check of the stored URL. URLs with a username, password or query return an error.\n\nState-managed caches accept only `active`. The next server start restores the declared value.\n\nCallers need `manageUpstreamCaches` on this cache. Callers that link an internal upstream cache also need `writeStore` on that cache in `ReadWrite` or `WriteOnly` mode. They need `readStore` on that cache in `ReadOnly` or `ReadWrite` mode unless the cache is public.",
     params(CachePath, ("id" = CacheUpstreamId, Path)),
     request_body = PatchUpstreamRequest,
     responses((status = OK, description = "Updated", body = String, content_type = "application/json"), WebError)
@@ -461,11 +470,16 @@ pub async fn patch_cache_upstream(
         reject_managed_cache(&cache)?;
     }
     let record = load_upstream(&db.web_db, cache.id, upstream_id).await?;
-    let is_external = matches!(record.as_source(), Some(CacheUpstreamSource::Http { .. }));
-    let request_replaces_external_http_cache_url = is_external && body.url.is_some();
+    let is_http = matches!(record.as_source(), Some(CacheUpstreamSource::Http { .. }));
+    let is_gradient_proto = matches!(
+        record.as_source(),
+        Some(CacheUpstreamSource::GradientProto { .. })
+    );
+    let is_external = is_http || is_gradient_proto;
+    let request_replaces_external_cache_url = is_external && body.url.is_some();
 
     if body.active == Some(true)
-        && !request_replaces_external_http_cache_url
+        && !request_replaces_external_cache_url
         && let Some(stored_url) = record.url.as_deref()
     {
         validate_upstream_cache_url(stored_url)?;
@@ -496,8 +510,12 @@ pub async fn patch_cache_upstream(
     if let Some(enabled) = body.active {
         row.active = Set(enabled);
     }
-    if is_external {
+    if is_http {
         row.mode = Set(CacheSubscriptionMode::ReadOnly);
+    } else if let Some(mode) = body.mode {
+        row.mode = Set(mode);
+    }
+    if is_external {
         let new_url = body
             .url
             .as_deref()
@@ -506,6 +524,14 @@ pub async fn patch_cache_upstream(
         let credential_change = body
             .credential
             .map(PatchHttpUpstreamCredentialRequest::into_credential_request_to_store);
+        if is_gradient_proto
+            && matches!(
+                credential_change,
+                Some(Some(HttpUpstreamCredentialRequest::Basic { .. }))
+            )
+        {
+            return Err(CacheRefusal::BasicCredentialOnUpstreamCache.into());
+        }
         let payload = credential_change
             .as_ref()
             .and_then(Option::as_ref)
@@ -544,17 +570,18 @@ pub async fn patch_cache_upstream(
             row.encrypted_credential = Set(encrypted_credential);
             row.credential_scheme = Set(credential_scheme);
         }
-        if let Some(key) = body.public_key {
+        if is_gradient_proto && let Some(name) = body.remote_cache.as_deref() {
+            row.remote_cache_name = Set(Some(validate_remote_cache_name(name)?.to_string()));
+        }
+        if is_http && let Some(key) = body.public_key {
             if key.trim().is_empty() {
                 return Err(CacheRefusal::HttpPublicKeyRequired.into());
             }
             row.public_key = Set(Some(key));
         }
-        if let Some(http1_only) = body.http1_only {
+        if is_http && let Some(http1_only) = body.http1_only {
             row.http1_only = Set(http1_only);
         }
-    } else if let Some(mode) = body.mode {
-        row.mode = Set(mode);
     }
     if let Some(never_copy_to_cache) = body.never_copy_to_cache {
         row.never_copy_to_cache = Set(never_copy_to_cache);
@@ -589,8 +616,8 @@ pub async fn patch_cache_upstream(
     path = "/caches/{cache}/upstream-caches/{id}/test",
     operation_id = "testUpstreamCache",
     tag = "caches",
-    summary = "Test an HTTP upstream cache over HTTP/1.1 and HTTP/2",
-    description = "Fetches the upstream cache's `nix-cache-info` twice in parallel, once over HTTP/1.1 only and once\nover HTTP/2 only, and reports each result. A probe passes on a 2xx body with a `StoreDir:` line.\nDoes not change the upstream cache's `http1_only` setting. Only `http` upstream caches can be tested.\nRequires `manageUpstreamCaches`; state-managed caches may be tested.",
+    summary = "Test an upstream cache’s connection",
+    description = "Tests for `http` upstream cache fetch the `nix-cache-info` of the upstream cache twice in parallel. Run one fetch with HTTP/1.1 only and the other with HTTP/2 only. Report each result (`kind: http`). A probe can succeed on a 2xx body with the `StoreDir:` line.\nTests don't change the `http1_only` setting of the upstream cache.\nTests for a `gradient_proto` upstream cache open a connection over the WebSocket protocol of Gradient with the stored API key, complete the handshake and report the result (`kind: gradient_proto`).\nTests cannot cover an internal upstream cache.\nTests need `manageUpstreamCaches`. Tests can cover caches that keep state.",
     params(CachePath, ("id" = CacheUpstreamId, Path)),
     responses((status = OK, description = "Test result", body = UpstreamTestResponse), WebError)
 )]
@@ -602,15 +629,43 @@ pub async fn post_cache_upstream_test(
     let upstream_id: CacheUpstreamId = params.param("id")?;
 
     let record = load_upstream(&db.web_db, cache.id, upstream_id).await?;
-    let Some(CacheUpstreamSource::Http { url, .. }) = record.as_source() else {
-        return Err(CacheRefusal::UpstreamNotHttp.into());
+    let parse_url = |url: &str| -> Result<ValidatedHttpBaseUrl, CacheRefusal> {
+        url.parse().map_err(|e: InvalidHttpBaseUrlError| {
+            CacheRefusal::UpstreamCacheUrlInvalid(e.to_string())
+        })
     };
-
-    let url: ValidatedHttpBaseUrl =
-        url.parse()
-            .map_err(|e: gradient_util::http_base_url::InvalidHttpBaseUrlError| {
-                CacheRefusal::UpstreamCacheUrlInvalid(e.to_string())
-            })?;
+    let url = match record.as_source() {
+        Some(CacheUpstreamSource::Http { url, .. }) => parse_url(url)?,
+        Some(CacheUpstreamSource::GradientProto {
+            url, remote_cache, ..
+        }) => {
+            let url = parse_url(url)?;
+            let api_key = record
+                .encrypted_credential
+                .as_deref()
+                .map(|enc| gradient_sources::decrypt_secret(&db.config.secrets.crypt_file, enc))
+                .transpose()
+                .context("decrypt gradient-proto upstream API key")?;
+            let started = std::time::Instant::now();
+            let outcome = gradient_proto::handler::check_upstream_cache_reachable(
+                &url,
+                remote_cache,
+                api_key.as_ref().map(SecretString::expose),
+                db.user_supplied_url_http_client.allowlist(),
+            )
+            .await;
+            let websocket_handshake = ProtocolProbe {
+                ok: outcome.is_ok(),
+                status: None,
+                latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                error: outcome.err().map(|e| e.to_string()),
+            };
+            return Ok(ok_json(UpstreamTestResponse::gradient_proto(
+                websocket_handshake,
+            )));
+        }
+        _ => return Err(CacheRefusal::UpstreamNotExternal.into()),
+    };
     let credential = credential_of_upstream_row(&db.config.secrets.crypt_file, &record)
         .await
         .context("decrypt upstream cache credential")?;
@@ -630,7 +685,39 @@ pub async fn post_cache_upstream_test(
         ),
     );
 
-    Ok(ok_json(UpstreamTestResponse::new(http1, http2)))
+    Ok(ok_json(UpstreamTestResponse::http(http1, http2)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/caches/{cache}/upstream-caches/gradient-check",
+    operation_id = "checkGradientUpstreamCache",
+    tag = "caches",
+    summary = "Check whether a binary cache URL is a Gradient cache",
+    description = "Fetch `gradient-cache-info` under the specified binary cache URL. The Gradient server can return its own URL and cache name. A client can then add that cache as a `gradient_proto` upstream cache, not as a `http` upstream cache. Both fields stay empty when the URL isn't a Gradient cache or the server can't reach it. Callers need `manageUpstreamCaches`.",
+    params(CachePath),
+    request_body = CheckCacheUrlRequest,
+    responses((status = OK, description = "Gradient server behind the URL", body = GradientCacheResponse), WebError)
+)]
+pub async fn post_cache_upstream_gradient_check(
+    CacheScope { db, .. }: CacheScope<Requires<can::ManageUpstreamCaches>>,
+    JsonBody(body): JsonBody<CheckCacheUrlRequest>,
+) -> WebResult<Json<BaseResponse<GradientCacheResponse>>> {
+    let url = validate_upstream_cache_url(&body.url)?;
+    let Some(server_url) = fetch_gradient_url(&db.user_supplied_url_http_client, &url).await else {
+        return Ok(ok_json(GradientCacheResponse::default()));
+    };
+    let remote_cache = url
+        .as_str()
+        .trim_end_matches('/')
+        .rsplit_once("/cache/")
+        .map(|(_, name)| name)
+        .and_then(|name| validate_remote_cache_name(name).ok())
+        .map(str::to_owned);
+    Ok(ok_json(GradientCacheResponse {
+        url: Some(server_url.to_string()),
+        remote_cache,
+    }))
 }
 
 #[utoipa::path(

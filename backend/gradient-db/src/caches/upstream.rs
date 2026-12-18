@@ -227,7 +227,11 @@ fn upstream_source_changed(
     credential_changed: bool,
 ) -> bool {
     credential_changed
-        || updated.is_none_or(|u| u.url != stored.url || u.public_key != stored.public_key)
+        || updated.is_none_or(|u| {
+            u.url != stored.url
+                || u.public_key != stored.public_key
+                || u.remote_cache_name != stored.remote_cache_name
+        })
 }
 
 pub fn row_change_ends_holds(

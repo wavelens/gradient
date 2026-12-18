@@ -55,6 +55,17 @@ const oneUpstream = [
   },
 ];
 
+const protoUpstream = {
+  ...httpUpstream,
+  id: 'u3',
+  display_name: 'Remote',
+  mode: 'ReadWrite' as const,
+  kind: 'gradientproto',
+  url: 'https://gradient.example.com',
+  public_key: null,
+  remote_cache: 'main',
+};
+
 function findByText(root: HTMLElement, text: string): HTMLElement | null {
   const target = text.toLowerCase();
   return (Array.from(root.querySelectorAll('button')) as HTMLElement[]).find(
@@ -357,9 +368,14 @@ describe('UpstreamCachesComponent - access gating', () => {
 });
 
 describe('UpstreamCachesComponent - protocol test', () => {
-  it('offers Test only for HTTP binary-cache upstreams', () => {
+  it('offers Test only for external upstreams', () => {
     const fixture = setup({ managed: false, canEdit: true, canTrigger: true });
     expect(findByText(fixture.nativeElement, 'test')).toBeNull();
+  });
+
+  it('offers Test for a Gradient Proto upstream', () => {
+    const fixture = setup({ managed: false, canEdit: true, canTrigger: true }, [protoUpstream]);
+    expect(findByText(fixture.nativeElement, 'test')).not.toBeNull();
   });
 
   it('keeps Test usable on a state-managed cache, since a test changes nothing', () => {
@@ -391,19 +407,9 @@ describe('UpstreamCachesComponent - HTTP/1.1 only', () => {
 
 describe('UpstreamCachesComponent - field checks', () => {
   const admin: AccessState = { managed: false, canEdit: true, canTrigger: true };
-  const protoUpstream = {
-    ...httpUpstream,
-    id: 'u3',
-    display_name: 'Remote',
-    mode: 'ReadWrite' as const,
-    kind: 'gradientproto',
-    url: 'https://gradient.example.com',
-    public_key: null,
-    remote_cache: 'main',
-  };
   const fieldText = (id: string) => document.querySelector(`#${id}`)!.closest('gr-form-field')!.textContent ?? '';
 
-  it('edits the mode of a Gradient Proto upstream instead of a public key', () => {
+  it('edits server URL, remote cache and mode of a Gradient Proto upstream instead of a public key', () => {
     const updateUpstream = vi.fn().mockReturnValue(of('ok'));
     const fixture = setup(admin, [protoUpstream], updateUpstream);
     const component = fixture.componentInstance;
@@ -412,9 +418,42 @@ describe('UpstreamCachesComponent - field checks', () => {
     fixture.detectChanges();
     expect(document.querySelector('#edit-pubkey')).toBeNull();
     expect(document.querySelector('#edit-mode')).not.toBeNull();
+    expect(document.querySelector('#edit-gp-url')).not.toBeNull();
+    expect(component.editForm).toMatchObject({ url: 'https://gradient.example.com', remote_cache: 'main' });
     component.editForm.mode = 'ReadOnly';
+    component.editForm.remote_cache = 'other';
     component.saveUpstream();
-    expect(updateUpstream).toHaveBeenCalledWith('demo', 'u3', { display_name: 'Remote', mode: 'ReadOnly' });
+    expect(updateUpstream).toHaveBeenCalledWith('demo', 'u3', {
+      display_name: 'Remote',
+      mode: 'ReadOnly',
+      url: 'https://gradient.example.com',
+      remote_cache: 'other',
+    });
+  });
+
+  it('replaces the API key of a Gradient Proto upstream', () => {
+    const updateUpstream = vi.fn().mockReturnValue(of('ok'));
+    const withKey = { ...protoUpstream, credential_scheme: 'bearer' as const };
+    const fixture = setup(admin, [withKey], updateUpstream);
+    const component = fixture.componentInstance;
+    component.openEditDialog(withKey);
+    expect(component.getApiKeyChoiceTabOptions().map((o) => o.label)).toEqual(['Keep', 'Replace', 'Delete']);
+    component.onCredentialKindChange(component.editForm, 'bearer');
+    component.saveUpstream();
+    expect(updateUpstream).not.toHaveBeenCalled();
+    expect(component.editErrors().bearerToken).toBe('Enter the API key.');
+    component.editForm.bearerToken = 'new-key';
+    component.saveUpstream();
+    expect(updateUpstream).toHaveBeenCalledWith('demo', 'u3', expect.objectContaining({ credential: { scheme: 'bearer', token: 'new-key' } }));
+  });
+
+  it('asks for the API key again when the Gradient Proto server moves to another host', () => {
+    const withKey = { ...protoUpstream, credential_scheme: 'bearer' as const };
+    const fixture = setup(admin, [withKey]);
+    const component = fixture.componentInstance;
+    component.openEditDialog(withKey);
+    component.editForm.url = 'https://elsewhere.example.com';
+    expect(component.editErrors().credentialChoice).toBe('The address changed to a different host. Re-enter the API key or delete it.');
   });
 
   it('shows an emptied URL under its field and sends nothing', () => {
@@ -561,7 +600,7 @@ describe('UpstreamCachesComponent - connection test', () => {
     [true, false],
   ])('shows the result in the tested row and suggests HTTP/1.1 only when only HTTP/1.1 works (already on: %s)', (http1Only, hinted) => {
     const fixture = setup({ managed: false, canEdit: true, canTrigger: true }, [{ ...httpUpstream, http1_only: http1Only }]);
-    Object.assign(TestBed.inject(CachesService), { testUpstream: () => of({ ok: true, message: 'Reachable over HTTP/1.1 only.', http1: probe(true), http2: probe(false) }) });
+    Object.assign(TestBed.inject(CachesService), { testUpstream: () => of({ kind: 'http', ok: true, message: 'Reachable over HTTP/1.1 only.', http1: probe(true), http2: probe(false) }) });
     fixture.componentInstance.testUpstream({ ...httpUpstream, http1_only: http1Only });
     fixture.detectChanges();
     const result = (fixture.nativeElement as HTMLElement).querySelector('gr-row .connection-test-result')!;
@@ -573,12 +612,59 @@ describe('UpstreamCachesComponent - connection test', () => {
 
   it('marks an unreachable upstream as failed in its row', () => {
     const fixture = setup({ managed: false, canEdit: true, canTrigger: true }, [httpUpstream]);
-    Object.assign(TestBed.inject(CachesService), { testUpstream: () => of({ ok: false, message: 'Unreachable over HTTP/1.1 and HTTP/2.', http1: probe(false), http2: probe(false) }) });
+    Object.assign(TestBed.inject(CachesService), { testUpstream: () => of({ kind: 'http', ok: false, message: 'Unreachable over HTTP/1.1 and HTTP/2.', http1: probe(false), http2: probe(false) }) });
     fixture.componentInstance.testUpstream(httpUpstream);
     fixture.detectChanges();
     const result = (fixture.nativeElement as HTMLElement).querySelector('gr-row .connection-test-result')!;
     expect(result.classList).toContain('failed');
     expect(result.textContent).toContain('HTTP/1.1: failed - protocol error');
+  });
+
+  it('shows the handshake result of a Gradient Proto upstream', () => {
+    const fixture = setup({ managed: false, canEdit: true, canTrigger: true }, [protoUpstream]);
+    Object.assign(TestBed.inject(CachesService), {
+      testUpstream: () => of({ kind: 'gradient_proto', ok: false, message: 'Unreachable over the Gradient protocol.', websocket_handshake: probe(false) }),
+    });
+    fixture.componentInstance.testUpstream(protoUpstream);
+    fixture.detectChanges();
+    const result = (fixture.nativeElement as HTMLElement).querySelector('gr-row .connection-test-result')!;
+    expect(result.classList).toContain('failed');
+    expect(result.textContent).toContain('Handshake: failed - protocol error');
+  });
+});
+
+describe('UpstreamCachesComponent - Gradient cache detection', () => {
+  const admin: AccessState = { managed: false, canEdit: true, canTrigger: true };
+
+  function openHttpForm(detected: { url?: string | null; remote_cache?: string | null }) {
+    const testGradientUpstream = vi.fn(() => of(detected));
+    const fixture = setup(admin);
+    Object.assign(TestBed.inject(CachesService), { testGradientUpstream });
+    const component = fixture.componentInstance;
+    component.openAddDialog();
+    component.switchUpstreamType('http');
+    component.upstreamForm.display_name = 'Remote';
+    component.upstreamForm.url = 'https://gradient.example.com/cache/main';
+    component.checkGradientCache();
+    fixture.detectChanges();
+    return { fixture, component, testGradientUpstream };
+  }
+
+  it('offers to switch a Gradient cache address to Gradient Proto and prefills its fields', () => {
+    const { fixture, component, testGradientUpstream } = openHttpForm({ url: 'https://gradient.example.com', remote_cache: 'main' });
+    expect(testGradientUpstream).toHaveBeenCalledWith('demo', 'https://gradient.example.com/cache/main');
+    const banner = document.querySelector('[data-testid="upstream-detected-gradient-cache"]');
+    expect(banner).not.toBeNull();
+    (findByText(banner as HTMLElement, 'switch to gradient proto') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(component.upstreamType).toBe('gradient_proto');
+    expect(component.upstreamForm).toMatchObject({ display_name: 'Remote', url: 'https://gradient.example.com', remote_cache: 'main' });
+    expect(document.querySelector('[data-testid="upstream-detected-gradient-cache"]')).toBeNull();
+  });
+
+  it('stays quiet for an address that is no Gradient cache', () => {
+    openHttpForm({});
+    expect(document.querySelector('[data-testid="upstream-detected-gradient-cache"]')).toBeNull();
   });
 });
 

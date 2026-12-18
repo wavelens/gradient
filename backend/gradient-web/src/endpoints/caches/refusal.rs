@@ -74,8 +74,12 @@ pub(crate) enum CacheRefusal {
     RemoteCacheNameBadCharacters,
     #[error("A cache cannot be its own upstream")]
     CacheIsOwnUpstream,
-    #[error("Only HTTP binary-cache upstreams can be tested.")]
-    UpstreamNotHttp,
+    #[error("This endpoint tests external upstream caches only.")]
+    UpstreamNotExternal,
+    #[error(
+        "The Gradient Proto upstream cache can accept an API key only as `bearer` credentials."
+    )]
+    BasicCredentialOnUpstreamCache,
     #[error(
         "Only an HTTP upstream cache without credentials can use `never_copy_to_cache`. Remove the credential first, or turn `never_copy_to_cache` off."
     )]
@@ -172,7 +176,8 @@ impl Refusal for CacheRefusal {
             | Self::RemoteCacheNameInvalid
             | Self::RemoteCacheNameBadCharacters
             | Self::CacheIsOwnUpstream
-            | Self::UpstreamNotHttp
+            | Self::UpstreamNotExternal
+            | Self::BasicCredentialOnUpstreamCache
             | Self::NeverCopyUpstreamNeedsPlainHttpWithoutCredentials
             | Self::MultipartFieldUnreadable(_)
             | Self::InvalidNarinfoJson { .. }

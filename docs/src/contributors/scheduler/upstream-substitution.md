@@ -100,6 +100,7 @@ Misses follow the gain walk (`gain_need`). Builds that are newly available in th
 - Requests to such an upstream cache use a client limited to the HTTP/1.1 ALPN (`upstream_download_client` in `gradient-util/src/http.rs`).
 - These upstream caches get an `HTTP/1.1` badge in the upstream list.
 - `POST /caches/{cache}/upstream-caches/{id}/test` (`probe_protocol` in `gradient-core/src/upstream_source.rs`) can fetch `nix-cache-info` twice. Both requests use a single-protocol ALPN, HTTP/1.1 only or HTTP/2 only. The test leaves `http1_only` untouched. A small `nix-cache-info` over HTTP/2 can prove nothing about resets inside large NAR bodies.
+- `POST /caches/{cache}/upstream-caches/{id}/test` can complete a WebSocket handshake against the upstream cache of Gradient Proto (`check_upstream_cache_reachable` in `gradient-proto/src/handler/cache_consumer.rs`). The connection then closed. The response included `kind: gradient_proto` and `websocket_handshake` probes.
 
 ## Never Copy to Cache
 
