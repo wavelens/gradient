@@ -323,7 +323,10 @@ fn roots_with_open_dependency_sql() -> String {
 
 crate::sql_fn! {
     ROOTS_WITH_OPEN_DEPENDENCY = roots_with_open_dependency_sql,
-        params = [DerivationIds(64)];
+        params = [DerivationIds(64)],
+        budget = crate::sql::Budget::hot().buffers(3_000).because(
+            "Root builds go through in batches of 64 per call. Builds use about 30 buffers each for index lookups on direct dependencies and runtime dependencies, so full batches go past the hot default of 2000."
+        );
 }
 
 crate::sql! {
