@@ -170,6 +170,9 @@ pub struct GitHostConnectionSummary {
     #[serde(default)]
     #[schema(required = false, default = false)]
     pub access_token_refreshes_automatically: bool,
+    #[serde(default)]
+    #[schema(required = false, default = false)]
+    pub oauth2_sign_in: bool,
     pub last_delivery: Option<IncomingWebhookDeliveryResponse>,
     #[serde(default)]
     #[schema(required = false, default = 0)]

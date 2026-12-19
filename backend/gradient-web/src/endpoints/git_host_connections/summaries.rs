@@ -237,6 +237,7 @@ pub(crate) async fn summaries(
             webhook_url: webhook_url(options.serve_url, &connection),
             access_token_expires_at: connection.access_token_expires_at,
             access_token_refreshes_automatically: connection.encrypted_refresh_token.is_some(),
+            oauth2_sign_in: connection.oauth2_sign_in,
             last_delivery: last_deliveries
                 .remove(&connection.id)
                 .map(IncomingWebhookDeliveryResponse::from),

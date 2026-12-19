@@ -1655,6 +1655,7 @@ export interface GitHostConnectionSummary {
   webhook_url?: string | null;
   access_token_expires_at?: string | null;
   access_token_refreshes_automatically?: boolean;
+  oauth2_sign_in?: boolean;
   last_delivery?: IncomingWebhookDeliveryResponse | null;
   refused_signature_count?: number;
   last_refused_signature_at?: string | null;

@@ -440,6 +440,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 base_url: c.base_url.clone(),
                 allowed_repository_hosts: c.allowed_repository_hosts.clone(),
                 access_token_file: None,
+                oauth2_sign_in: c.oauth2_sign_in,
                 receives_events: c.receives_events,
                 reports_status: Some(c.reports_status),
                 installation_id: c.github_installation_id,

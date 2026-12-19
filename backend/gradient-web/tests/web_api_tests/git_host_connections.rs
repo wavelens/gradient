@@ -847,6 +847,7 @@ async fn replacing_the_access_token_ends_the_automatic_token_refresh() {
         git_host_connection::Model {
             encrypted_refresh_token: Some("encrypted".into()),
             access_token_expires_at: Some(test_date()),
+            oauth2_sign_in: true,
             ..build_gitea_git_host_connection_for_project_with_event_and_status_flags(
                 project_id(),
                 "https://gitea.example.com",
@@ -881,6 +882,7 @@ async fn replacing_the_access_token_ends_the_automatic_token_refresh() {
     let stored = s.db.rows::<git_host_connection::Entity>().await;
     assert_eq!(stored[0].encrypted_refresh_token, None);
     assert_eq!(stored[0].access_token_expires_at, None);
+    assert!(!stored[0].oauth2_sign_in);
     s.db.finish().await;
 }
 
@@ -3287,24 +3289,199 @@ fn git_host_oauth_connect_cookie_claims_signed_with_signing_key(
     user: UserId,
     project: ProjectId,
 ) -> String {
+    sign_git_host_oauth_connect_cookie_claims_for_connection(
+        secret,
+        session,
+        user,
+        project,
+        json!({ "name": "codeberg", "display_name": "Codeberg" }),
+    )
+}
+
+fn sign_git_host_oauth_connect_cookie_claims_for_connection(
+    secret: &str,
+    session: SessionId,
+    user: UserId,
+    project: ProjectId,
+    connection: Value,
+) -> String {
     let now = chrono::Utc::now().timestamp();
+    let mut claims = json!({
+        "exp": now + 600,
+        "iat": now,
+        "state": "s",
+        "pkce_verifier": "v",
+        "user_id": user,
+        "session_id": session,
+        "project_id": project,
+        "project_name": "test-project",
+    });
+    claims
+        .as_object_mut()
+        .unwrap()
+        .extend(connection.as_object().unwrap().clone());
     jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
-        &json!({
-            "exp": now + 600,
-            "iat": now,
-            "state": "s",
-            "pkce_verifier": "v",
-            "user_id": user,
-            "session_id": session,
-            "project_id": project,
-            "project_name": "test-project",
-            "name": "codeberg",
-            "display_name": "Codeberg",
-        }),
+        &claims,
         &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
     )
     .unwrap()
+}
+
+fn signed_oauth_connect_cookie_for_existing_connection(
+    session: SessionId,
+    connection: GitHostConnectionId,
+) -> String {
+    let jwt = sign_git_host_oauth_connect_cookie_claims_for_connection(
+        TEST_JWT_SECRET,
+        session,
+        user_id(),
+        project_id(),
+        json!({ "connection_id": connection }),
+    );
+    format!("git_host_oauth_connect={jwt}")
+}
+
+async fn insert_declared_forgejo_connection_waiting_for_oauth2_sign_in(
+    s: &RealTestDatabaseHttpServerAndBearerAuthHeader,
+    base_url: &str,
+    oauth2_sign_in: bool,
+) -> git_host_connection::Model {
+    s.db.execute("UPDATE project SET managed = true").await;
+    let connection = insert_test_git_host_connection(
+        s,
+        git_host_connection::Model {
+            git_host_type: GitHostType::Forgejo,
+            access_token: None,
+            secret: None,
+            managed: true,
+            oauth2_sign_in,
+            ..build_gitea_git_host_connection_for_project_with_event_and_status_flags(
+                project_id(),
+                base_url,
+                true,
+            )
+        },
+    )
+    .await;
+    s.db.execute(&format!(
+        "UPDATE task SET managed = true, git_host_connection = '{}'",
+        connection.id
+    ))
+    .await;
+    connection
+}
+
+#[tokio::test]
+async fn oauth2_sign_in_on_a_declared_connection_stores_its_tokens_and_installs_the_webhook_of_its_managed_task()
+ {
+    let setup = create_test_project_with_git_host_oauth_application(rows::admin_role(), 1).await;
+    let s = &setup.s;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/acme/app/hooks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&setup.git_host)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/repos/acme/app/hooks"))
+        .and(header("authorization", "token access"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 1 })))
+        .expect(1)
+        .mount(&setup.git_host)
+        .await;
+    let connection = insert_declared_forgejo_connection_waiting_for_oauth2_sign_in(
+        s,
+        &setup.git_host.uri(),
+        true,
+    )
+    .await;
+    let cookie = signed_oauth_connect_cookie_for_existing_connection(s.session, connection.id);
+
+    let res =
+        post_complete_git_host_oauth_connection_with_test_bearer_auth_connect_cookie_and_state(
+            s, &cookie,
+        )
+        .await;
+
+    res.assert_status_ok();
+    let completed = res.json::<Value>()["message"].clone();
+    assert_eq!(completed["name"], connection.name.as_str(), "{completed}");
+    assert_eq!(completed["webhooks_installed"], 1, "{completed}");
+    let stored =
+        s.db.find::<git_host_connection::Entity>(connection.id)
+            .await
+            .unwrap();
+    let token = gradient_ci::actions::decrypt_secret_with_file(
+        &s.secret_encryption_key_file_path,
+        stored.access_token.as_deref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(token.expose(), "access");
+    assert!(stored.encrypted_refresh_token.is_some());
+    assert!(stored.secret.is_some());
+    assert!(stored.managed && stored.oauth2_sign_in);
+    assert_eq!(s.db.rows::<git_host_connection::Entity>().await.len(), 1);
+    let audited =
+        s.db.rows::<gradient_entity::audit_log::Entity>()
+            .await
+            .into_iter()
+            .filter(|row| row.event == "git_host_connection.update")
+            .count();
+    assert_eq!(audited, 1);
+    setup.git_host.verify().await;
+    setup.s.db.finish().await;
+}
+
+async fn assert_oauth2_sign_in_on_declared_connection_is_refused_without_token_request(
+    base_url_of_connection: Option<&str>,
+    oauth2_sign_in: bool,
+) {
+    let setup = create_test_project_with_git_host_oauth_application(rows::admin_role(), 0).await;
+    let base_url = base_url_of_connection
+        .map(str::to_owned)
+        .unwrap_or_else(|| setup.git_host.uri());
+    let connection = insert_declared_forgejo_connection_waiting_for_oauth2_sign_in(
+        &setup.s,
+        &base_url,
+        oauth2_sign_in,
+    )
+    .await;
+    let cookie =
+        signed_oauth_connect_cookie_for_existing_connection(setup.s.session, connection.id);
+
+    let res =
+        post_complete_git_host_oauth_connection_with_test_bearer_auth_connect_cookie_and_state(
+            &setup.s, &cookie,
+        )
+        .await;
+
+    assert_eq!(res.status_code().as_u16(), 400, "{}", res.text());
+    let stored = setup
+        .s
+        .db
+        .find::<git_host_connection::Entity>(connection.id)
+        .await
+        .unwrap();
+    assert_eq!(stored.access_token, None);
+    setup.git_host.verify().await;
+    setup.s.db.finish().await;
+}
+
+#[tokio::test]
+async fn oauth2_sign_in_on_a_declared_connection_without_oauth2_sign_in_is_refused() {
+    assert_oauth2_sign_in_on_declared_connection_is_refused_without_token_request(None, false)
+        .await;
+}
+
+#[tokio::test]
+async fn oauth2_sign_in_on_a_connection_to_another_git_host_than_the_oauth2_application_is_refused()
+{
+    assert_oauth2_sign_in_on_declared_connection_is_refused_without_token_request(
+        Some("https://codeberg.org"),
+        true,
+    )
+    .await;
 }
 
 async fn post_complete_git_host_oauth_connection_with_test_bearer_auth_connect_cookie_and_state(

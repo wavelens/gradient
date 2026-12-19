@@ -627,6 +627,67 @@ fn state_validation_rejects_missing_or_non_plain_http_base_url_for_gitea_forgejo
 }
 
 #[test]
+fn oauth2_sign_in_project_connection_without_token_or_secret_is_valid_and_reports_status() {
+    let cfg = state_with_one_user_one_project_and_git_host_connections(
+        r#"{
+            "codeberg": { "name": "codeberg", "owner": "project/acme", "git_host_type": "forgejo", "base_url": "https://codeberg.org", "oauth2_sign_in": true, "created_by": "alice" }
+        }"#,
+    );
+    assert_eq!(errors_of(&cfg), Vec::<(String, String)>::new());
+    assert!(cfg.git_host_connections["codeberg"].reports_status());
+}
+
+#[test]
+fn oauth2_sign_in_requires_the_oauth2_application_on_the_same_origin() {
+    let cfg = state_with_one_user_one_project_and_git_host_connections(
+        r#"{
+            "codeberg": { "name": "codeberg", "owner": "project/acme", "git_host_type": "forgejo", "base_url": "https://codeberg.org/", "oauth2_sign_in": true, "created_by": "alice" },
+            "manual": { "name": "manual", "owner": "project/acme", "git_host_type": "gitea", "base_url": "https://gitea.example.com", "created_by": "alice" }
+        }"#,
+    );
+    let fields = |instance: Option<&str>| -> Vec<String> {
+        cfg.validate_oauth2_sign_in(instance)
+            .into_iter()
+            .map(|error| error.field)
+            .collect()
+    };
+
+    assert!(fields(Some("https://codeberg.org")).is_empty());
+    assert_eq!(
+        fields(Some("https://www.codeberg.org")),
+        ["git_host_connections.codeberg.base_url"]
+    );
+    assert_eq!(
+        fields(None),
+        ["git_host_connections.codeberg.oauth2_sign_in"]
+    );
+}
+
+#[test]
+fn oauth2_sign_in_rejects_token_file_other_owners_and_other_git_hosts() {
+    let cfg = state_with_one_user_one_project_and_git_host_connections(
+        r#"{
+            "token": { "name": "token", "owner": "project/acme", "git_host_type": "gitea", "base_url": "https://gitea.example.com", "oauth2_sign_in": true, "access_token_file": "/dev/null", "created_by": "alice" },
+            "shared": { "name": "shared", "owner": "instance", "git_host_type": "gitea", "base_url": "https://gitea.example.com", "oauth2_sign_in": true, "created_by": "alice" },
+            "lab": { "name": "lab", "owner": "project/acme", "git_host_type": "gitlab", "oauth2_sign_in": true, "created_by": "alice" }
+        }"#,
+    );
+    let mut fields: Vec<_> = errors_of(&cfg)
+        .into_iter()
+        .map(|(field, _)| field)
+        .collect();
+    fields.sort();
+    assert_eq!(
+        fields,
+        [
+            "git_host_connections.lab.git_host_type",
+            "git_host_connections.shared.owner",
+            "git_host_connections.token.access_token_file",
+        ]
+    );
+}
+
+#[test]
 fn state_github_connection_requires_installation_id() {
     let connections = r#"{
         "gh": { "name": "gh", "owner": "instance", "git_host_type": "github", "created_by": "alice" }

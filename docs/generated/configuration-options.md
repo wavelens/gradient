@@ -116,7 +116,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `giteaApp.clientId` | string | - | `GRADIENT_GITEA_APP_CLIENT_ID` | The client ID of the OAuth2 application. |
 | `giteaApp.clientSecretFile` | path | - | `GRADIENT_GITEA_APP_CLIENT_SECRET_FILE` | File for the client secret of an OAuth2 application. Register the application on the Git host with redirect URI `<serveUrl>/api/v1/git-host-connections/oauth/callback`. |
 | `giteaApp.enable` | bool | `false` | - | Whether to enable an OAuth2 application for Gitea or Forgejo that project members can use for one-click connection to a Git host. |
-| `giteaApp.gitHostType` | one of `gitea` `forgejo` | `"forgejo"` | `GRADIENT_GITEA_APP_GIT_HOST_TYPE` | Software to host Git on the instance. |
+| `giteaApp.gitHostType` | one of `gitea` `forgejo` | `"forgejo"` | `GRADIENT_GITEA_APP_GIT_HOST_TYPE` | Software to host Git on an instance. Gitea and Forgejo share one API, so this value can only affect UI labels. |
 | `giteaApp.instanceBaseUrl` | string | - | `GRADIENT_GITEA_APP_INSTANCE_BASE_URL` | Base URL of the Gitea or Forgejo instance that has the OAuth2 application registered. |
 
 ## `github`

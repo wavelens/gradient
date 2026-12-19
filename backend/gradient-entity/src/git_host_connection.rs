@@ -100,6 +100,7 @@ pub struct Model {
     pub auto_add_project_id: Option<ProjectId>,
     #[sea_orm(column_type = "JsonBinary")]
     pub auto_add_task_defaults: AutoAddedTaskDefaults,
+    pub oauth2_sign_in: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

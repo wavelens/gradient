@@ -477,6 +477,7 @@ mod tests {
             webhook_url: Some("https://ci.example.com/api/v1/hooks/gitea/gitea".to_owned()),
             access_token_expires_at: None,
             access_token_refreshes_automatically: false,
+            oauth2_sign_in: false,
             last_delivery: None,
             refused_signature_count: 0,
             last_refused_signature_at: None,

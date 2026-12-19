@@ -33,6 +33,12 @@ pub struct ValidationResult {
 }
 
 impl StateConfiguration {
+    pub fn validate_oauth2_sign_in(&self, instance_base_url: Option<&str>) -> Vec<ValidationError> {
+        let mut errors = ErrorCollector::new();
+        git_host_connections::validate_oauth2_sign_in(self, instance_base_url, &mut errors);
+        errors.into_errors()
+    }
+
     pub fn validate(&self) -> ValidationResult {
         let lookup = EntityLookup::new(self);
         let mut errors = ErrorCollector::new();

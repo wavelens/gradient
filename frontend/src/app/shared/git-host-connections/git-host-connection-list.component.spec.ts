@@ -7,7 +7,15 @@
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
 import { Subject, of, throwError } from 'rxjs';
-import type { AccessState, AutoAddedTaskDefaults, CompletedGitHostOAuthConnection, GitHostConnectionOwner, GitHostConnectionResponse, GitHostConnectionSummary } from '@core/models';
+import type {
+  AccessState,
+  AutoAddedTaskDefaults,
+  CompletedGitHostOAuthConnection,
+  GiteaOAuthAppConfig,
+  GitHostConnectionOwner,
+  GitHostConnectionResponse,
+  GitHostConnectionSummary,
+} from '@core/models';
 import { ApiError, ApiService } from '@core/services/api.service';
 import { GitHostConnectionsApi } from '@core/services/git-host-connections.service';
 import { NotifyService } from '@core/services/notify.service';
@@ -73,6 +81,7 @@ function render(
   api: object = {},
   inputs: Record<string, unknown> = {},
   projectSummaries: object[] = [],
+  giteaOauthAppConfig: GiteaOAuthAppConfig | null = null,
 ) {
   const notify = { success: vi.fn(), failure: vi.fn(), copyToClipboard: vi.fn(() => Promise.resolve()) };
   const confirm = vi.fn((request: ConfirmRequest) => request.action());
@@ -85,7 +94,7 @@ function render(
       { provide: ProjectsService, useValue: { getAllProjects: () => of(projectSummaries) } },
       { provide: NotifyService, useValue: notify },
       { provide: ConfirmService, useValue: { confirm } },
-      { provide: ConfigService, useValue: { giteaOauthAppConfig: null } },
+      { provide: ConfigService, useValue: { giteaOauthAppConfig } },
     ],
   });
   const fixture = TestBed.createComponent(GitHostConnectionListComponent);
@@ -102,6 +111,34 @@ function rows(el: HTMLElement, testId: string): HTMLElement[] {
 }
 
 describe('GitHostConnectionListComponent', () => {
+  describe('OAuth2 sign-in of a declared connection', () => {
+    const managedProject: AccessState = { managed: true, canEdit: true, canTrigger: true };
+    const declared: GitHostConnectionSummary = { ...own, managed: true, oauth2_sign_in: true };
+    const forgejoApp: GiteaOAuthAppConfig = { git_host_type: 'forgejo', instance_base_url: 'https://forgejo.example.com/' };
+    const renderDeclared = (connection: GitHostConnectionSummary, app: GiteaOAuthAppConfig | null, access = managedProject) =>
+      render(access, [connection], {}, {}, [], app).el;
+
+    it('offers sign-in on a managed project while the connection waits for its token', () => {
+      const el = renderDeclared(declared, forgejoApp);
+      expect(rows(el, 'waiting-for-sign-in')).toHaveLength(1);
+      expect(rows(el, 'connection-sign-in')).toHaveLength(1);
+    });
+
+    it('drops the waiting hint once sign-in stored a renewable token', () => {
+      const el = renderDeclared({ ...declared, access_token_refreshes_automatically: true }, forgejoApp);
+      expect(rows(el, 'waiting-for-sign-in')).toHaveLength(0);
+      expect(rows(el, 'connection-sign-in')).toHaveLength(1);
+    });
+
+    it('hides sign-in when the OAuth2 application serves another host or the user cannot manage integrations', () => {
+      expect(rows(renderDeclared(declared, { ...forgejoApp, instance_base_url: 'https://codeberg.org' }), 'connection-sign-in')).toHaveLength(0);
+      TestBed.resetTestingModule();
+      expect(rows(renderDeclared(declared, forgejoApp, readOnly), 'connection-sign-in')).toHaveLength(0);
+      TestBed.resetTestingModule();
+      expect(rows(renderDeclared({ ...declared, oauth2_sign_in: false }, forgejoApp), 'connection-sign-in')).toHaveLength(0);
+    });
+  });
+
   const installation: GitHostConnectionSummary = {
     ...own,
     id: 'c3',

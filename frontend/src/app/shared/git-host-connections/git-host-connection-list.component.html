@@ -58,7 +58,9 @@
                     <span class="text-secondary">No events yet</span>
                   }
                 }
-                @if (tokenState(connection); as token) {
+                @if (isWaitingForSignIn(connection)) {
+                  <gr-badge severity="warning" data-testid="waiting-for-sign-in">Waiting for sign-in</gr-badge>
+                } @else if (tokenState(connection); as token) {
                   @if (token.expired) {
                     <gr-badge severity="danger">{{ token.text }}</gr-badge>
                   } @else {
@@ -119,6 +121,11 @@
               }
             </div>
             <div class="connection-actions">
+              @if (canShowSignInButton(connection)) {
+                <button grButton label="Sign in" icon="login" size="small" [severity]="isWaitingForSignIn(connection) ? 'primary' : 'secondary'"
+                  [attr.aria-label]="'Sign in for ' + connection.display_name" (click)="signInToConnection(connection)"
+                  data-testid="connection-sign-in"></button>
+              }
               @if (canReadDeliveries(connection)) {
                 <button grButton label="Deliveries" icon="list" severity="secondary" size="small"
                   [attr.aria-label]="'Deliveries of ' + connection.display_name"

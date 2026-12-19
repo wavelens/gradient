@@ -11,7 +11,7 @@ use crate::config::*;
 use anyhow::Result;
 use gradient_ci::actions::encrypt_secret_with_file;
 use gradient_db::git_host_connections::{self, GitHostConnectionOwnerByDatabaseId};
-use gradient_types::git_host::GitHostConnectionOwner;
+use gradient_types::git_host::{GitHostConnectionOwner, stored_host_differs};
 use gradient_types::*;
 use gradient_util::http_base_url::ValidatedHttpBaseUrl;
 use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
@@ -179,6 +179,9 @@ impl<'a> StateApplicator<'a> {
             )?;
 
             if let Some(existing) = existing {
+                let keeps_sign_in_credentials = state_connection.oauth2_sign_in
+                    && existing.oauth2_sign_in
+                    && !stored_host_differs(&existing, git_host, base_url.as_deref());
                 let mut active = existing.into_active_model();
                 active.project = Set(project);
                 active.owner_team = Set(owner_team);
@@ -187,10 +190,15 @@ impl<'a> StateApplicator<'a> {
                 active.git_host_type = Set(git_host);
                 active.base_url = Set(base_url);
                 active.allowed_repository_hosts = Set(allowed_repository_hosts);
-                active.secret = Set(encrypted_secret);
-                active.access_token = Set(encrypted_token);
-                active.encrypted_refresh_token = Set(None);
-                active.access_token_expires_at = Set(None);
+                if !keeps_sign_in_credentials {
+                    active.access_token = Set(encrypted_token);
+                    active.encrypted_refresh_token = Set(None);
+                    active.access_token_expires_at = Set(None);
+                }
+                if !keeps_sign_in_credentials || encrypted_secret.is_some() {
+                    active.secret = Set(encrypted_secret);
+                }
+                active.oauth2_sign_in = Set(state_connection.oauth2_sign_in);
                 active.receives_events = Set(state_connection.receives_events);
                 active.reports_status = Set(state_connection.reports_status());
                 active.github_installation_id = Set(github_installation_id);
@@ -227,6 +235,7 @@ impl<'a> StateApplicator<'a> {
                     last_refused_signature_at: None,
                     auto_add_project_id,
                     auto_add_task_defaults,
+                    oauth2_sign_in: state_connection.oauth2_sign_in,
                 }
                 .into_active_model()
                 .insert(self.db)
@@ -327,6 +336,7 @@ mod tests {
             base_url: Some("https://forge.example.com".into()),
             allowed_repository_hosts: Vec::new(),
             access_token_file: None,
+            oauth2_sign_in: false,
             receives_events: true,
             reports_status: None,
             installation_id: None,
@@ -493,6 +503,105 @@ mod tests {
 
         let row = db.rows::<EGitHostConnection>().await.remove(0);
         assert_eq!(row.base_url.as_deref(), Some("https://gitlab.com"));
+        db.finish().await;
+    }
+
+    async fn sign_in(db: &TestDatabase) {
+        let mut row = db
+            .rows::<EGitHostConnection>()
+            .await
+            .remove(0)
+            .into_active_model();
+        row.access_token = Set(Some("token".into()));
+        row.encrypted_refresh_token = Set(Some("refresh".into()));
+        row.access_token_expires_at = Set(Some(gradient_fixtures::test_date()));
+        row.secret = Set(Some("secret".into()));
+        row.update(&db.connection()).await.unwrap();
+    }
+
+    fn sign_in_connection(base_url: &str) -> StateGitHostConnection {
+        StateGitHostConnection {
+            oauth2_sign_in: true,
+            base_url: Some(base_url.into()),
+            ..state_connection("forge", None)
+        }
+    }
+
+    #[tokio::test]
+    async fn applying_state_again_keeps_the_credentials_from_oauth2_sign_in() {
+        let db = database_with_user().await;
+        apply(
+            &db.connection(),
+            sign_in_connection("https://forge.example.com"),
+        )
+        .await
+        .unwrap();
+        sign_in(&db).await;
+
+        apply(
+            &db.connection(),
+            sign_in_connection("https://forge.example.com/"),
+        )
+        .await
+        .unwrap();
+
+        let row = db.rows::<EGitHostConnection>().await.remove(0);
+        assert!(row.oauth2_sign_in);
+        assert_eq!(row.access_token.as_deref(), Some("token"));
+        assert_eq!(row.encrypted_refresh_token.as_deref(), Some("refresh"));
+        assert_eq!(
+            row.access_token_expires_at,
+            Some(gradient_fixtures::test_date())
+        );
+        assert_eq!(row.secret.as_deref(), Some("secret"));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn moving_an_oauth2_sign_in_connection_to_another_host_clears_its_credentials() {
+        let db = database_with_user().await;
+        apply(
+            &db.connection(),
+            sign_in_connection("https://forge.example.com"),
+        )
+        .await
+        .unwrap();
+        sign_in(&db).await;
+
+        apply(
+            &db.connection(),
+            sign_in_connection("https://other.example.com"),
+        )
+        .await
+        .unwrap();
+
+        let row = db.rows::<EGitHostConnection>().await.remove(0);
+        assert_eq!(row.access_token, None);
+        assert_eq!(row.encrypted_refresh_token, None);
+        assert_eq!(row.access_token_expires_at, None);
+        assert_eq!(row.secret, None);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn turning_oauth2_sign_in_off_clears_the_token_from_sign_in() {
+        let db = database_with_user().await;
+        apply(
+            &db.connection(),
+            sign_in_connection("https://forge.example.com"),
+        )
+        .await
+        .unwrap();
+        sign_in(&db).await;
+
+        apply(&db.connection(), state_connection("forge", None))
+            .await
+            .unwrap();
+
+        let row = db.rows::<EGitHostConnection>().await.remove(0);
+        assert!(!row.oauth2_sign_in);
+        assert_eq!(row.access_token, None);
+        assert_eq!(row.encrypted_refresh_token, None);
         db.finish().await;
     }
 

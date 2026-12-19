@@ -7,9 +7,23 @@
 import { ChangeDetectionStrategy, Component, computed, inject, input } from '@angular/core';
 import { ButtonComponent } from '@gradient/ui/ui';
 import { environment } from '@environments/environment';
+import { GiteaOAuthAppConfig } from '@core/models';
 import { ConfigService } from '@core/services/config.service';
 import { gitHostLabel } from '@shared/git/git-host';
 import { gitHostConnectionNameFromHost } from './git-host-connection-form';
+
+export function buildOAuthSignInUrl(projectName: string, connectionId: string): string {
+  return `${environment.apiUrl}/projects/${encodeURIComponent(projectName)}/git-host-connections/${encodeURIComponent(connectionId)}/oauth/connect`;
+}
+
+export function isConnectionSameOriginAsOAuthApp(app: GiteaOAuthAppConfig | null, baseUrl: string | null | undefined): boolean {
+  if (!app || !baseUrl) return false;
+  try {
+    return new URL(baseUrl).origin === new URL(app.instance_base_url).origin;
+  } catch {
+    return false;
+  }
+}
 
 @Component({
   selector: 'app-git-host-oauth-sign-in',

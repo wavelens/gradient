@@ -9077,7 +9077,7 @@ paths:
       tags:
       - git-host-connections
       summary: Complete a Gitea or Forgejo OAuth2 connection
-      description: The project page calls this endpoint with `code` and `state` from the callback redirect. Gradient accepts the call only when the `git_host_oauth_connect` cookie matches `state`, and when the same browser session, the same user and this project started the flow. Then Gradient exchanges the code for a token and creates the project connection. Gradient links that connection to project tasks that have no connection on the same Git host and installs webhooks in their repositories. A project connection with the same name returns 409. Every response after the sign-in, permission and request body checks clears the cookie. A refused call stores nothing and sends no request to the Git host. API keys can't call this endpoint.
+      description: Calls from the project page to this endpoint include `code` and `state` from the callback redirect. Gradient can accept this call only when the `git_host_oauth_connect` Cookie value and `state` agree, the browser session and user stay the same, and this project started the flow. Gradient can exchange the code for a token after that. A flow from `connectGitHostWithOAuth` can create a project connection, link the new connection to project tasks that have no connection on the same Git host, and install Webhooks in those repositories. This flow can run only for a project that declarative state does not manage. Existing project connections with the same name return 409. A flow from `signInGitHostConnectionWithOAuth` can save the token to that connection, create a Webhook secret if absent, and install Webhooks in the repositories of all tasks that use the connection (managed tasks included). All responses after the sign-in, permission, and request body checks clear the Cookie. Rejected calls save nothing and send no request to the Git host. API keys cannot call this endpoint.
       operationId: completeGitHostOAuthConnection
       parameters:
       - name: project
@@ -9291,6 +9291,31 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/IncomingWebhookDeliveryResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/git-host-connections/{id}/oauth/connect:
+    get:
+      tags:
+      - git-host-connections
+      summary: Sign in to Gitea or Forgejo for a connection
+      description: Replace the access token of an existing project connection. Send a signed-in browser to a Gitea or Forgejo instance with HTTP 302. Set `oauth2_sign_in` on the connection from a state file or a previous sign-in. Point the base URL at the instance of the OAuth2 application. Projects and connections from declarative state use the same flow. Cookie and callback match `connectGitHostWithOAuth`. The steps after the callback (`completeGitHostOAuthConnection`) store a new token for this connection and add a webhook to the repositories of every task on this connection. API keys can't call this endpoint.
+      operationId: signInGitHostConnectionWithOAuth
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/GitHostConnectionId'
+      responses:
+        '302':
+          description: Redirect to Git host
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -22908,6 +22933,9 @@ components:
           - 'null'
           format: date-time
         access_token_refreshes_automatically:
+          type: boolean
+          default: false
+        oauth2_sign_in:
           type: boolean
           default: false
         last_delivery:
