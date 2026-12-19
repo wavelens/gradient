@@ -344,6 +344,10 @@ impl WorkerMetricsView {
     pub fn will_release_ram(&self) -> bool {
         self.ram_reserved_mb + self.ram_reserved_for_waiting_build_mb > 0
     }
+
+    pub fn is_idle(&self) -> bool {
+        self.running_builds == 0 && self.assigned_build_job_count == 0 && !self.will_release_ram()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

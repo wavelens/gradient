@@ -59,6 +59,13 @@ describe('getEstimateRowExplanations', () => {
     expect(why.cores).toContain('larger worker');
   });
 
+  it('says the idle worker with the most RAM runs the build as a last resort', () => {
+    const why = getEstimateRowExplanations(estimate({ core_count_reason: 'runs_on_largest_ram_worker' }), worker, instance);
+    expect(why.cores).toContain('with 1 core');
+    expect(why.cores).toContain('32');
+    expect(why.cores).toContain('last resort');
+  });
+
   it('compares a too high RAM prediction with the largest usable worker', () => {
     const why = getEstimateRowExplanations(estimate({ core_count_reason: 'predicted_ram_too_high' }), worker, instance);
     expect(why.cores).toContain('largest worker that the project can use');

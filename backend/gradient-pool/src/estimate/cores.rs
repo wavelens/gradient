@@ -61,6 +61,7 @@ pub enum CoreCountReason {
     FitsFreeRam,
     WaitsForFreeRam,
     WaitsForLargerWorker,
+    RunsOnLargestRamWorker,
     CustomPolicy(String),
 }
 
@@ -94,14 +95,36 @@ pub fn choose_cores(
         Some(cap) if cap < worker_cores => (cap, CoreCountReason::CappedForOutOfMemory),
         _ => (worker_cores, CoreCountReason::AllCores),
     };
-    choose_cores_for_ram(
+    let choice = choose_cores_for_ram(
         worker,
         full,
         &full_core_count_reason,
         unmeasured_mb,
         largest_usable_worker_ram_mb,
         need_at,
-    )
+    );
+    mark_last_resort_fit(worker, unmeasured_mb, largest_usable_worker_ram_mb, choice)
+}
+
+fn mark_last_resort_fit(
+    worker: &WorkerMetricsView,
+    unmeasured_mb: u64,
+    largest_usable_worker_ram_mb: Option<u64>,
+    choice: CoreChoice,
+) -> CoreChoice {
+    let runs_anyway = choice.reason == CoreCountReason::WaitsForFreeRam
+        && worker.ram_free_mb.is_some()
+        && worker.is_idle()
+        && largest_usable_worker_ram_mb.is_none_or(|largest| worker.ram_total_mb >= largest)
+        && choice.need.reserved_mb(unmeasured_mb) <= worker.ram_total_mb;
+    if !runs_anyway {
+        return choice;
+    }
+    CoreChoice {
+        fit: RamFit::Fits,
+        reason: CoreCountReason::RunsOnLargestRamWorker,
+        ..choice
+    }
 }
 
 fn ram_ceiling_mb(worker: &WorkerMetricsView, largest_usable_worker_ram_mb: Option<u64>) -> u64 {
@@ -373,6 +396,15 @@ mod tests {
                 choice(idle(), Some(29), None, &linear(10)),
                 choice(idle(), None, Some(128_000), &linear(4_000)),
                 choice(worker(128_000, 50_000, 0), None, None, &linear(1_000)),
+                choice(
+                    WorkerMetricsView {
+                        running_builds: 1,
+                        ..worker(128_000, 500, 0)
+                    },
+                    None,
+                    Some(128_000),
+                    &linear(1_000)
+                ),
                 choice(worker(128_000, 500, 0), None, Some(128_000), &linear(1_000)),
                 choice(worker(32_000, 32_000, 0), None, Some(64_000), &linear(800)),
                 choice(worker(60_000, 60_000, 0), None, None, &|_| {
@@ -391,6 +423,7 @@ mod tests {
                 (29, RamFit::Fits, CoreCountReason::PredictedRamTooHigh),
                 (43, RamFit::Fits, CoreCountReason::FitsFreeRam),
                 (1, RamFit::DoesNotFit, CoreCountReason::WaitsForFreeRam),
+                (1, RamFit::Fits, CoreCountReason::RunsOnLargestRamWorker),
                 (
                     64,
                     RamFit::WaitsForLargerWorker,
@@ -404,6 +437,105 @@ mod tests {
                 ),
                 (1, RamFit::DoesNotFit, CoreCountReason::WaitsForFreeRam),
             ]
+        );
+    }
+
+    fn eight_core_worker_with_too_little_free_ram_while_idle() -> WorkerMetricsView {
+        WorkerMetricsView {
+            cpu_count: 8,
+            ram_total_mb: 7_496,
+            ram_free_mb: Some(4_400),
+            ..WorkerMetricsView::default()
+        }
+    }
+
+    fn above_the_free_ram_at_every_step(cores: u32) -> RamNeed {
+        RamNeed::Predicted(5_000 + 100 * u64::from(cores))
+    }
+
+    #[test]
+    fn an_idle_largest_worker_runs_a_build_above_its_free_ram_at_one_core() {
+        for largest_usable_worker_ram_mb in [Some(7_496), Some(4_000), None] {
+            let choice = choose_cores(
+                &eight_core_worker_with_too_little_free_ram_while_idle(),
+                None,
+                0,
+                largest_usable_worker_ram_mb,
+                above_the_free_ram_at_every_step,
+            );
+            assert_eq!(
+                (choice.cores, choice.fit, choice.reason),
+                (1, RamFit::Fits, CoreCountReason::RunsOnLargestRamWorker)
+            );
+        }
+    }
+
+    #[test]
+    fn a_busy_or_smaller_worker_keeps_waiting_for_free_ram() {
+        let idle = eight_core_worker_with_too_little_free_ram_while_idle();
+        let reason = |worker: WorkerMetricsView, largest_usable_worker_ram_mb| {
+            choose_cores(
+                &worker,
+                None,
+                0,
+                largest_usable_worker_ram_mb,
+                above_the_free_ram_at_every_step,
+            )
+            .reason
+        };
+
+        for busy in [
+            WorkerMetricsView {
+                running_builds: 1,
+                ..idle
+            },
+            WorkerMetricsView {
+                assigned_build_job_count: 1,
+                ..idle
+            },
+        ] {
+            assert_eq!(reason(busy, None), CoreCountReason::WaitsForFreeRam);
+        }
+        assert_eq!(reason(idle, Some(16_000)), CoreCountReason::WaitsForFreeRam);
+        assert_ne!(
+            reason(
+                WorkerMetricsView {
+                    ram_free_mb: None,
+                    ..idle
+                },
+                None
+            ),
+            CoreCountReason::RunsOnLargestRamWorker
+        );
+        for reserving in [
+            WorkerMetricsView {
+                ram_reserved_mb: 1_000,
+                ..idle
+            },
+            WorkerMetricsView {
+                ram_reserved_for_waiting_build_mb: 1_000,
+                ..idle
+            },
+        ] {
+            assert_ne!(
+                reason(reserving, None),
+                CoreCountReason::RunsOnLargestRamWorker
+            );
+        }
+    }
+
+    #[test]
+    fn an_idle_largest_worker_keeps_waiting_when_one_core_needs_more_than_its_total_ram() {
+        let choice = choose_cores(
+            &eight_core_worker_with_too_little_free_ram_while_idle(),
+            None,
+            0,
+            None,
+            |_| RamNeed::Predicted(80_000),
+        );
+        assert_eq!(
+            (choice.cores, choice.fit, choice.reason),
+            (1, RamFit::DoesNotFit, CoreCountReason::WaitsForFreeRam)
         );
     }
 

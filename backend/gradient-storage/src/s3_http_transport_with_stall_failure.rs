@@ -128,45 +128,56 @@ impl http_body::Body for S3ResponseBodyWithChunkIdleTimeout {
 }
 
 fn convert_reqwest_error_to_object_store_http_error(error: reqwest::Error) -> HttpError {
-    let mut kind = if error.is_timeout() {
+    let kind = if error.is_timeout() {
         HttpErrorKind::Timeout
     } else if error.is_connect() {
         HttpErrorKind::Connect
     } else if error.is_decode() {
         HttpErrorKind::Decode
     } else {
-        HttpErrorKind::Unknown
+        http_error_kind_from_chain(error.source())
     };
+    HttpError::new(kind, error.without_url())
+}
 
-    let mut source = error.source();
-    while kind == HttpErrorKind::Unknown {
-        let Some(cause) = source else {
-            break;
-        };
+fn http_error_kind_from_chain(
+    mut source: Option<&(dyn std::error::Error + 'static)>,
+) -> HttpErrorKind {
+    while let Some(cause) = source {
         if let Some(hyper_error) = cause.downcast_ref::<hyper::Error>() {
             if hyper_error.is_closed()
                 || hyper_error.is_incomplete_message()
                 || hyper_error.is_body_write_aborted()
             {
-                kind = HttpErrorKind::Request;
-            } else if hyper_error.is_timeout() {
-                kind = HttpErrorKind::Timeout;
+                return HttpErrorKind::Request;
             }
+            if hyper_error.is_timeout() {
+                return HttpErrorKind::Timeout;
+            }
+        }
+        if cause
+            .downcast_ref::<h2::Error>()
+            .is_some_and(is_unprocessed_request_error)
+        {
+            return HttpErrorKind::Request;
         }
         if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
             match io_error.kind() {
-                std::io::ErrorKind::TimedOut => kind = HttpErrorKind::Timeout,
+                std::io::ErrorKind::TimedOut => return HttpErrorKind::Timeout,
                 std::io::ErrorKind::ConnectionAborted
                 | std::io::ErrorKind::ConnectionReset
                 | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::UnexpectedEof => kind = HttpErrorKind::Interrupted,
+                | std::io::ErrorKind::UnexpectedEof => return HttpErrorKind::Interrupted,
                 _ => {}
             }
         }
         source = cause.source();
     }
+    HttpErrorKind::Unknown
+}
 
-    HttpError::new(kind, error.without_url())
+fn is_unprocessed_request_error(error: &h2::Error) -> bool {
+    error.is_remote() && (error.is_go_away() || error.reason() == Some(h2::Reason::REFUSED_STREAM))
 }
 
 #[cfg(test)]
@@ -317,6 +328,90 @@ mod tests {
         assert!(!head.contains("transfer-encoding"), "{head}");
         assert!(!head.contains("content-length"), "{head}");
         assert!(start.is_empty());
+    }
+
+    async fn h2_error_from_request<Reaction>(
+        react: impl FnOnce(h2::server::Connection<tokio::io::DuplexStream, Bytes>) -> Reaction
+        + Send
+        + 'static,
+    ) -> h2::Error
+    where
+        Reaction: std::future::Future<Output = ()> + Send,
+    {
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        let server = async move {
+            let connection = h2::server::handshake(server_io)
+                .await
+                .expect("server handshake");
+            react(connection).await;
+        };
+        let client = async move {
+            let (mut send_request, connection) = h2::client::handshake(client_io)
+                .await
+                .expect("client handshake");
+            let (response, _) = send_request
+                .send_request(
+                    http::Request::put("http://s3.test/nars/object")
+                        .body(())
+                        .expect("request"),
+                    true,
+                )
+                .expect("send request");
+            let mut response = std::pin::pin!(response);
+            tokio::select! {
+                result = &mut response => return result.expect_err("the server must not answer the request"),
+                _ = connection => {}
+            }
+            response
+                .await
+                .expect_err("the server must not answer the request")
+        };
+        let mut client = std::pin::pin!(client);
+        tokio::select! {
+            error = &mut client => error,
+            () = server => client.await,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_the_server_dropped_with_goaway_is_retried() {
+        let goaway = h2_error_from_request(|mut connection| async move {
+            connection.abrupt_shutdown(h2::Reason::NO_ERROR);
+            while connection.accept().await.is_some() {}
+        })
+        .await;
+
+        assert!(goaway.is_go_away(), "{goaway}");
+        assert_eq!(
+            http_error_kind_from_chain(Some(&goaway)),
+            HttpErrorKind::Request
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_the_server_refused_with_a_stream_reset_is_retried() {
+        let refused = h2_error_from_request(|mut connection| async move {
+            if let Some(Ok((_, mut respond))) = connection.accept().await {
+                respond.send_reset(h2::Reason::REFUSED_STREAM);
+            }
+            while connection.accept().await.is_some() {}
+        })
+        .await;
+
+        assert!(refused.is_reset(), "{refused}");
+        assert_eq!(
+            http_error_kind_from_chain(Some(&refused)),
+            HttpErrorKind::Request
+        );
+    }
+
+    #[test]
+    fn an_h2_error_the_client_detected_itself_is_not_retried() {
+        let local = h2::Error::from(h2::Reason::PROTOCOL_ERROR);
+        assert_eq!(
+            http_error_kind_from_chain(Some(&local)),
+            HttpErrorKind::Unknown
+        );
     }
 
     #[tokio::test]

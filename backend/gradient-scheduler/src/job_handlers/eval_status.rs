@@ -123,6 +123,22 @@ fn not_uploaded_or_mismatching(path: &str) -> String {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[error("the server can't write derivation file {drv_path} to storage")]
+struct DerivationFileStorageWriteError {
+    drv_path: String,
+    #[source]
+    source: anyhow::Error,
+}
+
+fn inline_derivation_error_message(drv_path: &str, error: &anyhow::Error) -> String {
+    if error.is::<DerivationFileStorageWriteError>() {
+        format!("{error}. The server log records the cause. Run the evaluation again.")
+    } else {
+        not_uploaded_or_mismatching(drv_path)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
 #[error("The graph writer did not save the report batch for evaluation {evaluation_id}.")]
 pub struct GraphWriterDidNotSaveReportBatchError {
     pub evaluation_id: EvaluationId,
@@ -512,7 +528,7 @@ impl Scheduler {
                             )),
                             Err(error) => {
                                 warn!(%project, drv_path = %reported.drv_path, error = format!("{error:#}"), "Failed to verify or store the derivation file sent inside the evaluation result");
-                                Err(not_uploaded_or_mismatching(&reported.drv_path))
+                                Err(inline_derivation_error_message(&reported.drv_path, &error))
                             }
                         }
                     }
@@ -585,9 +601,17 @@ impl Scheduler {
                     stored.hash(),
                 );
                 let nar_storage = &self.db.storage.nar_storage;
-                if !nar_storage.exists(&key).await? {
-                    nar_storage.put(&key, compressed).await?;
+                async {
+                    if !nar_storage.exists(&key).await? {
+                        nar_storage.put(&key, compressed).await?;
+                    }
+                    anyhow::Ok(())
                 }
+                .await
+                .map_err(|source| DerivationFileStorageWriteError {
+                    drv_path: stored.full(),
+                    source,
+                })?;
                 NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(hashes)
             }
         };
@@ -897,6 +921,25 @@ fn worker_pin_matches_job_channel(
 mod tests {
     use super::*;
     use gradient_wire::types::NixChannelPin;
+
+    #[test]
+    fn only_a_storage_write_failure_asks_to_run_the_evaluation_again() {
+        let drv_path = "/nix/store/00000000000000000000000000000000-hello.drv";
+        let write_failure = anyhow::Error::from(DerivationFileStorageWriteError {
+            drv_path: drv_path.to_owned(),
+            source: anyhow::anyhow!("http2 error: connection error received"),
+        });
+        let mismatch = anyhow::anyhow!("the hash does not match the store path");
+
+        assert!(
+            inline_derivation_error_message(drv_path, &write_failure)
+                .ends_with("Run the evaluation again.")
+        );
+        assert_eq!(
+            inline_derivation_error_message(drv_path, &mismatch),
+            not_uploaded_or_mismatching(drv_path)
+        );
+    }
 
     #[test]
     fn worker_pin_requires_matching_job_channel() {
