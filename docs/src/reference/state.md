@@ -139,9 +139,10 @@ services.gradient.state = {
 | `id` | null or string | `null` | The UUID of the connection. The webhook URL `/api/v1/hooks/<id>` can end with this value. The server can generate a UUID with `null`. The server can reject a conflicting value for an existing connection of the same name. |
 | `installation_id` | null or int | `null` | The installation ID of the GitHub App. This number shows at the end of the installation URL. The field is required for `git_host_type = "github"` and allowed only with `owner = "instance"`. |
 | `name` | string | attribute name | Name of the connection. Unique per owner. |
+| `oauth2_sign_in` | bool | `false` | The source of the access token for the connection is OAuth2 sign-in instead of `access_token_file`. Prerequisites are `services.gradient.giteaApp` and a `git_host_type`, `gitea` or `forgejo` instance. Prerequisites also include `base_url` on the instance of the OAuth2 application and `owner = "project/<name>"`. After deployment, project members click **Sign in** on the connection. Deployments keep the token from sign-in. Webhooks go into the repositories of all tasks with this connection at sign-in. See [Declared OAuth2 Connection](../guides/gitea.md#declared-oauth2-connection). |
 | `owner` | string | - | `instance`, `team/<name>` or `project/<name>`. Tasks can use instance and team connections only with a [repository grant](../concepts/projects-and-tasks.md#repository-grants). Team connections stay limited to projects of the team. A Gitea or Forgejo connection needs `base_url`. |
 | `receives_events` | bool | `true` | Whether the connection can receive webhooks from the Git host with HMAC verification. Triggers for push and pull requests need this. |
-| `reports_status` | null or bool | `null` | Whether the connection can post commit statuses to the Git host. Tasks that use `report_status` need this setting. `null` means `true` on `github` and `false` on other Git hosts. |
+| `reports_status` | null or bool | `null` | Whether the connection can post commit statuses to the Git host. Tasks that use `report_status` need this setting. `null` means `true` on `github` and with `oauth2_sign_in = true` and `false` otherwise. |
 | `secret_file` | null or path | `null` | Path to the file with the secret for HMAC signatures on incoming webhooks. |
 
 ### Rejected Connection Settings
@@ -152,6 +153,9 @@ These declarations stop the Nix build during validation. Server-side checks at `
 |---|---|
 | `git_host_type = "github"` without `account_login` | Set `account_login` to the GitHub account of the installation. |
 | `git_host_type` `gitea`, `forgejo` or `gitlab` without `secret_file` | Set `secret_file`. A connection for commit status only can set `receives_events = false` instead. |
+| `oauth2_sign_in = true` with `access_token_file` | Delete `access_token_file`. |
+| `oauth2_sign_in = true` without `owner = "project/<name>"` | Declare the connection on the project of the tasks. |
+| `oauth2_sign_in = true` without `git_host_type` `gitea` or `forgejo` | Set `access_token_file` instead. |
 | Task with a `repository` on a host other than the `base_url` host of its `git_host_connection` | Choose the connection for the host of the repository, correct `base_url`, or add the repository host to `allowed_repository_hosts`. |
 
 ## `caches.<name>`

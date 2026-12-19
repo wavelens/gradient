@@ -199,6 +199,20 @@ pub fn base_url_of_git_host_connection(connection: &crate::MGitHostConnection) -
     base_url_of_git_host_type_and_base_url(connection.git_host_type, connection.base_url.as_deref())
 }
 
+pub fn stored_host_differs(
+    current: &crate::MGitHostConnection,
+    git_host_type: GitHostType,
+    base_url: Option<&str>,
+) -> bool {
+    current.git_host_type != git_host_type
+        || match (base_url, current.base_url.as_deref()) {
+            (Some(next), Some(current)) => {
+                gradient_util::http_base_url::urls_differ_in_scheme_host_or_port(next, current)
+            }
+            (next, current) => next.is_some() != current.is_some(),
+        }
+}
+
 pub fn host_name_of_git_host_connection(connection: &crate::MGitHostConnection) -> Option<String> {
     host_name_of_git_host_type_and_base_url(
         connection.git_host_type,

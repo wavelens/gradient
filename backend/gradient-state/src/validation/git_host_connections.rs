@@ -5,11 +5,12 @@
  */
 
 use super::helpers::{EntityLookup, ErrorCollector};
+use crate::config::StateConfiguration;
 use gradient_types::git_host::{
     GitHostConnectionOwner, GitHostType, MissingGitHostConnectionSetting,
 };
 use gradient_types::input::check_index_name;
-use gradient_util::http_base_url::ValidatedHttpBaseUrl;
+use gradient_util::http_base_url::{ValidatedHttpBaseUrl, urls_differ_in_scheme_host_or_port};
 use std::collections::HashSet;
 
 pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
@@ -74,6 +75,30 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
                     connection.git_host_type
                 ),
             );
+        }
+
+        if connection.oauth2_sign_in {
+            if connection.access_token_file.is_some() {
+                errors.push(
+                    field("access_token_file"),
+                    "Delete `access_token_file`. A connection with `oauth2_sign_in` receives an access token from the Sign in button on the page of Git host connections for the project.",
+                );
+            }
+            if !matches!(
+                git_host_type,
+                None | Some(GitHostType::Gitea | GitHostType::Forgejo)
+            ) {
+                errors.push(
+                    field("git_host_type"),
+                    "oauth2_sign_in needs git_host_type 'gitea' or 'forgejo'.",
+                );
+            }
+            if !matches!(owner, None | Some(GitHostConnectionOwner::Project { .. })) {
+                errors.push(
+                    field("owner"),
+                    "oauth2_sign_in needs an owner in the 'project/<name>' form. Perform the sign-in on the Git host connection page for that project.",
+                );
+            }
         }
 
         let is_github = git_host_type == Some(GitHostType::GitHub);
@@ -158,6 +183,34 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
             errors.push(
                 field("installation_id"),
                 "Set owner to 'instance' and git_host_type to 'github' for installation_id.",
+            );
+        }
+    }
+}
+
+pub(super) fn validate_oauth2_sign_in(
+    config: &StateConfiguration,
+    instance_base_url: Option<&str>,
+    errors: &mut ErrorCollector,
+) {
+    for (label, connection) in &config.git_host_connections {
+        if !connection.oauth2_sign_in {
+            continue;
+        }
+        let Some(instance) = instance_base_url else {
+            errors.push(
+                format!("git_host_connections.{label}.oauth2_sign_in"),
+                "oauth2_sign_in needs the OAuth2 application of this server. Configure `services.gradient.giteaApp`.",
+            );
+            continue;
+        };
+        let base_url = connection.base_url.as_deref().map(str::trim);
+        if base_url.is_some_and(|url| urls_differ_in_scheme_host_or_port(url, instance)) {
+            errors.push(
+                format!("git_host_connections.{label}.base_url"),
+                format!(
+                    "The `oauth2_sign_in` option needs a `base_url` with the scheme, host and port of the OAuth2 application instance \"{instance}\"."
+                ),
             );
         }
     }

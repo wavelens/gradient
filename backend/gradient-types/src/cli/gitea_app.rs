@@ -28,7 +28,7 @@ impl From<GitHostSoftwareChoice> for GitHostType {
 pub struct GiteaOAuth2ApplicationArgs {
     /// Base URL of the Gitea or Forgejo instance that has the OAuth2 application registered (example: `https://codeberg.org`).
     pub instance_base_url: Option<String>,
-    /// Software to host Git on the instance.
+    /// Software to host Git on an instance. Gitea and Forgejo share one API, so this value can only affect UI labels.
     #[arg(value_enum, default_value_t = GitHostSoftwareChoice::Forgejo)]
     pub git_host_type: GitHostSoftwareChoice,
     /// The client ID for the OAuth2 application.

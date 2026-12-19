@@ -471,7 +471,10 @@ pub async fn init_state(
         &cli.secrets.crypt_file,
         &cli.server.credentials_dir,
         cli.state.delete,
-        cli.email.enable,
+        &gradient_state::StateCheckSettings {
+            email_enabled: cli.email.enable,
+            instance_base_url: cli.gitea_app_config().map(|app| app.instance_base_url),
+        },
         user_supplied_url_http_client.allowlist(),
     )
     .await

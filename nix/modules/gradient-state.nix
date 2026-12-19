@@ -645,7 +645,7 @@
         type = types.nullOr types.bool;
         default = null;
         description = ''
-          Whether a task with `report_status` can report commit status over the connection. `null` means `true` on `github` and `false` on other Git hosts. Set `base_url` and `access_token_file` together with this option on hosts other than GitHub.
+          Whether a task with `report_status` can report commit status over the connection. The value `null` means `true` for two cases: `git_host_type = "github"` and `oauth2_sign_in = true`. In all other cases `null` means `false`. Set `base_url` and `access_token_file` (or `oauth2_sign_in`) together with this option on hosts other than GitHub.
         '';
       };
 
@@ -730,6 +730,14 @@
         default = null;
         description = ''
           File for a Git host API token. Commit status reports and pull requests use this token. Gradient can load this file as a systemd credential and save the file in encrypted form. GitHub connections get their credentials from {option}`services.gradient.githubApp` instead.
+        '';
+      };
+
+      oauth2_sign_in = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Whether to get the access token from OAuth2 sign-in instead of `access_token_file`. Prerequisites are {option}`services.gradient.giteaApp`, a Gitea or Forgejo `base_url` equal to the `instanceBaseUrl` of {option}`services.gradient.giteaApp` and the owner `project/<name>`. Project members with permission to manage integrations click "Sign in" on the connection under the Git host connections of the project after deploy. Deploys keep the access token from sign-in. Access tokens remain stored in Gradient and refresh automatically. Webhooks from Gradient go into the repositories of all tasks that use this connection. Webhook secrets come from sign-in when `secret_file` is absent. The `reports_status` default is true.
         '';
       };
 

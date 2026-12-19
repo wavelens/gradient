@@ -216,6 +216,9 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                     git_host_connections::project_gitea_oauth2_connection::complete_project_git_host_oauth_connection_and_clear_connect_cookie
                 ))
                 .routes(routes!(
+                    git_host_connections::project_gitea_oauth2_connection::redirect_signed_in_browser_to_existing_connection_oauth_approval
+                ))
+                .routes(routes!(
                     git_host_connections::team::list_team_git_host_connections,
                     git_host_connections::team::create_team_git_host_connection
                 ))

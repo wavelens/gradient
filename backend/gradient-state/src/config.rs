@@ -203,6 +203,8 @@ pub struct StateGitHostConnection {
     pub allowed_repository_hosts: Vec<String>,
     #[serde(default)]
     pub access_token_file: Option<String>,
+    #[serde(default)]
+    pub oauth2_sign_in: bool,
     #[serde(default = "default_true")]
     pub receives_events: bool,
     #[serde(default)]
@@ -283,7 +285,7 @@ impl StateGitHostConnection {
 
     pub fn reports_status(&self) -> bool {
         self.reports_status
-            .unwrap_or(self.git_host_type() == Some(GitHostType::GitHub))
+            .unwrap_or(self.oauth2_sign_in || self.git_host_type() == Some(GitHostType::GitHub))
     }
 
     pub fn address(&self) -> Option<GitHostConnectionAddress<'_>> {
@@ -310,8 +312,8 @@ impl StateGitHostConnection {
             has_base_url: self
                 .address()
                 .is_some_and(|address| address.base_url.is_some()),
-            has_access_token: self.access_token_file.is_some(),
-            has_webhook_secret: self.secret_file.is_some(),
+            has_access_token: self.oauth2_sign_in || self.access_token_file.is_some(),
+            has_webhook_secret: self.oauth2_sign_in || self.secret_file.is_some(),
         }
     }
 }

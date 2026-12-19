@@ -1647,7 +1647,7 @@
     "flag": "gitea-app-git-host-type",
     "env": "GRADIENT_GITEA_APP_GIT_HOST_TYPE",
     "type": "GitHostSoftwareChoice",
-    "description": "Software to host Git on the instance.",
+    "description": "Software to host Git on an instance. Gitea and Forgejo share one API, so this value can only affect UI labels.",
     "default": "forgejo",
     "values": [
       "gitea",

@@ -16,6 +16,11 @@ pub use validation::{ValidationError, ValidationResult};
 use sea_orm::DatabaseConnection;
 use std::path::Path;
 
+pub struct StateCheckSettings {
+    pub email_enabled: bool,
+    pub instance_base_url: Option<String>,
+}
+
 pub fn validate_state_file(path: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let config = StateConfiguration::from_file(path)?;
     Ok(config
@@ -32,7 +37,7 @@ pub async fn load_and_apply_state(
     crypt_secret_file: &str,
     credentials_dir: &Path,
     delete_state: bool,
-    email_enabled: bool,
+    settings: &StateCheckSettings,
     user_url_destination_allowlist: &gradient_util::http_validation::UserUrlDestinationAllowlist,
 ) -> Result<Vec<gradient_db::status::TransitionChange>, Box<dyn std::error::Error>> {
     let Some(path) = state_file_path else {
@@ -44,10 +49,10 @@ pub async fn load_and_apply_state(
 
     let config = StateConfiguration::from_file(path)?;
 
-    let validation = config.validate();
-    if !validation.is_valid {
-        let error_messages: Vec<String> = validation
-            .errors
+    let mut errors = config.validate().errors;
+    errors.extend(config.validate_oauth2_sign_in(settings.instance_base_url.as_deref()));
+    if !errors.is_empty() {
+        let error_messages: Vec<String> = errors
             .iter()
             .map(|e| format!("{}: {}", e.field, e.message))
             .collect();
@@ -67,7 +72,7 @@ pub async fn load_and_apply_state(
         crypt_secret_file,
         credentials_dir,
         delete_state,
-        email_enabled,
+        settings.email_enabled,
         user_url_destination_allowlist,
     )
     .await

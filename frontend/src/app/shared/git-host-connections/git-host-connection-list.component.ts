@@ -44,6 +44,8 @@ import { formatEntityLabel } from '@shared/ui';
 import { GitHostConnectionDialogComponent } from './git-host-connection-dialog.component';
 import { accessTokenState, gitHostConnectionHost, refusedSignatureNewerThanLastDelivery } from './git-host-connection-health';
 import { GitHostOAuthReturnBannerComponent } from './git-host-oauth-return-banner.component';
+import { buildOAuthSignInUrl, isConnectionSameOriginAsOAuthApp } from './git-host-oauth-sign-in.component';
+import { ConfigService } from '@core/services/config.service';
 import { RepositoryGrantsComponent } from './repository-grants.component';
 
 export interface AutoAddTaskDefaultsForm {
@@ -98,6 +100,7 @@ export class GitHostConnectionListComponent implements OnInit {
   private route = inject(ActivatedRoute);
   private injector = inject(Injector);
   private clock = inject(CurrentTimeSignal);
+  private oauthApp = inject(ConfigService).giteaOauthAppConfig;
   protected accessService = inject(AccessService);
   private dialog = viewChild.required(GitHostConnectionDialogComponent);
 
@@ -253,6 +256,26 @@ export class GitHostConnectionListComponent implements OnInit {
 
   canReadDeliveries(connection: GitHostConnectionSummary): boolean {
     return connection.receives_events && (connection.can_manage || connection.owner.type === 'project');
+  }
+
+  isWaitingForSignIn(connection: GitHostConnectionSummary): boolean {
+    return !!connection.oauth2_sign_in && !connection.access_token_refreshes_automatically;
+  }
+
+  canShowSignInButton(connection: GitHostConnectionSummary): boolean {
+    return (
+      !!connection.oauth2_sign_in &&
+      connection.owner.type === 'project' &&
+      this.isOwn(connection) &&
+      this.access().canEdit &&
+      isConnectionSameOriginAsOAuthApp(this.oauthApp, connection.base_url)
+    );
+  }
+
+  signInToConnection(connection: GitHostConnectionSummary): void {
+    const owner = this.gitHostConnectionOwner();
+    if (owner.type !== 'project') return;
+    window.location.href = buildOAuthSignInUrl(owner.name, connection.id);
   }
 
   tokenState(connection: GitHostConnectionSummary) {

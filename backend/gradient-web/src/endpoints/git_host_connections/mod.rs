@@ -48,7 +48,7 @@ use gradient_types::git_host::{
     normalize_allowed_repository_hosts, shared_parent_domain_host,
 };
 use gradient_types::*;
-use gradient_util::http_base_url::{ValidatedHttpBaseUrl, urls_differ_in_scheme_host_or_port};
+use gradient_util::http_base_url::ValidatedHttpBaseUrl;
 use sea_orm::TransactionTrait;
 
 pub(crate) fn repository_fit_for_git_host_connection(
@@ -472,6 +472,7 @@ pub(crate) async fn create(
         last_refused_signature_at: None,
         auto_add_project_id: None,
         auto_add_task_defaults: Default::default(),
+        oauth2_sign_in: false,
     };
     check_capabilities(&connection)?;
     let (created, _) = insert_and_link_fitting_tasks(ci.db.web_db.inner(), connection)
@@ -532,11 +533,11 @@ pub(crate) async fn patch(
         next.allowed_repository_hosts =
             normalize_allowed_repository_hosts(hosts).map_err(GitHostConnectionRefusal::from)?;
     }
-    let git_host_target_changed = next.git_host_type != current.git_host_type
-        || match (next.base_url.as_deref(), current.base_url.as_deref()) {
-            (Some(next), Some(current)) => urls_differ_in_scheme_host_or_port(next, current),
-            (next, current) => next.is_some() != current.is_some(),
-        };
+    let git_host_target_changed = gradient_types::git_host::stored_host_differs(
+        &current,
+        next.git_host_type,
+        next.base_url.as_deref(),
+    );
     if git_host_target_changed {
         next.access_token = None;
         next.encrypted_refresh_token = None;
@@ -554,6 +555,7 @@ pub(crate) async fn patch(
             .transpose()?;
         next.encrypted_refresh_token = None;
         next.access_token_expires_at = None;
+        next.oauth2_sign_in = false;
     }
     if let Some(canon) = normalize_allowed_ips(body.allowed_ips)? {
         next.allowed_ips = (!canon.is_empty()).then_some(canon);

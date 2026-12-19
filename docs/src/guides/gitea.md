@@ -137,12 +137,40 @@ Project members:
 
 1. Open **Git host connections** in the project. Click **New connection**.
 2. Click **Sign in with Forgejo (codeberg.org)** in the dialog. Approve access on the Git host.
-3. Gradient created a connection named after the host. That connection can receive webhooks and report commit status. The browser returned to **Git host connections** of the project.
+3. Gradient created a connection named after the host, without the top-level domain (`codeberg` for `codeberg.org`). That connection can receive webhooks and report commit status. The browser returned to **Git host connections** of the project.
 
 - Forgejo and Gitea don't add scopes to OAuth2 tokens. An OAuth2 token can access the full account that approved it. Approve the token with the bot account from Step 1.
 - Gradient can refresh access tokens automatically. A connection can show **Automatic refresh of the token**. Enter a token in **Edit** to replace the OAuth2 token and end the refresh.
 - Gradient can link a new connection to project tasks on the same Git host that don't have a connection yet. Gradient can install webhooks on those repositories. The account for authorization must have admin rights on each repository.
+- Declared tasks stay out of sign-in for a new connection. Use a [declared OAuth2 connection](#declared-oauth2-connection) for declared tasks.
 - A Gradient server can have at most one OAuth2 application, so only one Gitea or Forgejo instance can use this connection.
+
+## Declared OAuth2 Connection
+
+A declared connection can obtain a token from OAuth2 sign-in. Declared tasks can use that connection after one deploy.
+
+Set `oauth2_sign_in = true` on a project connection to the instance of `giteaApp`. Leave out `access_token_file` and `secret_file`.
+
+```nix
+services.gradient.state.git_host_connections.codeberg = {
+  owner = "project/acme";
+  git_host_type = "forgejo";
+  base_url = "https://codeberg.org"; # (1)!
+  oauth2_sign_in = true;
+  created_by = "alice";
+};
+```
+
+1.  Same scheme, host and port as `giteaApp.instanceBaseUrl`.
+
+After deployment
+
+1. Open **Git host connections** in the project. The connection shows **Waiting for sign-in**.
+2. Click **Sign in** on the connection. Approve access on the Git host.
+3. Gradient saved the token and created a webhook secret. Gradient installed a webhook in the repositories of all tasks with this connection, declared tasks included.
+
+- Later deploys keep the token. A new `base_url` can clear the token. Sign in again after that.
+- Tasks added later get webhooks from **Install webhook** on the task, or from a new sign-in.
 
 ## Declarative Setup
 

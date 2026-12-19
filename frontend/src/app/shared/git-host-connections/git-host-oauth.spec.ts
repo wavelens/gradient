@@ -12,7 +12,7 @@ import type { GiteaOAuthAppConfig } from '@core/models';
 import { ConfigService } from '@core/services/config.service';
 import { environment } from '@environments/environment';
 import { GitHostOAuthReturnBannerComponent } from './git-host-oauth-return-banner.component';
-import { GitHostOAuthSignInComponent } from './git-host-oauth-sign-in.component';
+import { GitHostOAuthSignInComponent, buildOAuthSignInUrl } from './git-host-oauth-sign-in.component';
 
 const codeberg: GiteaOAuthAppConfig = { git_host_type: 'forgejo', instance_base_url: 'https://codeberg.org' };
 const completeOAuth2ProjectConnectionUrl = `${environment.apiUrl}/projects/acme/git-host-connections/oauth/complete`;
@@ -61,6 +61,12 @@ describe('GitHostOAuthSignInComponent', () => {
     const { el, component } = renderSignIn(codeberg, ['codeberg']);
     expect(el.querySelector('[data-testid="oauth-sign-in"]')?.textContent).toContain('Sign in with Forgejo (codeberg.org)');
     expect(component.connectUrl()).toBe('/api/v1/projects/acme/git-host-connections/oauth/connect?name=codeberg-2');
+  });
+});
+
+describe('buildOAuthSignInUrl', () => {
+  it('points at the sign-in route of the existing connection', () => {
+    expect(buildOAuthSignInUrl('my project', 'c1')).toBe('/api/v1/projects/my%20project/git-host-connections/c1/oauth/connect');
   });
 });
 

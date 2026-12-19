@@ -187,9 +187,9 @@ fn webhook_body(git_host: GitHostType, webhook_url: &str, secret: &str) -> serde
             "releases_events": true,
             "enable_ssl_verification": true,
         }),
-        host => json!({
+        _ => json!({
             "name": WEBHOOK_DISPLAY_NAME,
-            "type": host.as_path_segment(),
+            "type": "gitea",
             "active": true,
             "events": GITEA_EVENTS,
             "config": { "url": webhook_url, "content_type": "json", "secret": secret },
@@ -404,7 +404,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forgejo_webhook_carries_url_secret_and_events() {
+    async fn forgejo_webhook_uses_the_gitea_type_accepted_by_gitea_and_forgejo() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/acme/app/hooks"))
@@ -416,7 +416,7 @@ mod tests {
             .and(header("Authorization", "token tok"))
             .and(body_partial_json(json!({
                 "name": "Gradient",
-                "type": "forgejo",
+                "type": "gitea",
                 "config": { "url": "https://ci/hook", "secret": "s3cret", "content_type": "json" },
             })))
             .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 1 })))

@@ -91,6 +91,10 @@ pub(crate) enum GitHostConnectionRefusal {
     )]
     GitHostRefusedOAuthAuthorizationCode,
     #[error(
+        "Sign-in can't set the token of this connection. Sign-in needs a project connection with OAuth2 sign-in enabled on the Gitea or Forgejo instance of the OAuth2 application of this server."
+    )]
+    GitHostOAuthConnectionIneligible,
+    #[error(
         "{field} '{value}' is not a single path segment. Use only letters, digits, '.', '_' and '-'. Don't use '.' or '..'."
     )]
     RepositoryGrantOwnerNotSingleUrlPathSegment { field: &'static str, value: String },

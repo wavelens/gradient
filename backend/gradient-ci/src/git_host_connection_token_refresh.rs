@@ -159,14 +159,11 @@ pub async fn refresh_and_get_usable_decrypted_access_token_for_git_host_connecti
     {
         return Err(refusal.into());
     }
-    let git_host_target_changed = locked.git_host_type != connection.git_host_type
-        || match (locked.base_url.as_deref(), connection.base_url.as_deref()) {
-            (Some(locked), Some(connection)) => {
-                urls_differ_in_scheme_host_or_port(locked, connection)
-            }
-            (locked, connection) => locked.is_some() != connection.is_some(),
-        };
-    if git_host_target_changed {
+    if gradient_types::git_host::stored_host_differs(
+        &locked,
+        connection.git_host_type,
+        connection.base_url.as_deref(),
+    ) {
         return refusal_for_missing_or_different_gitea_oauth_base_url_origin(&locked, app)
             .map_or(Ok(None), |refusal| Err(refusal.into()));
     }
