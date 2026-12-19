@@ -99,6 +99,8 @@ include-operation-id = [
   "addUpstreamCache",
   "checkProjectRepository",
   "checkTaskRepository",
+  "completeGitHostOAuthConnection",
+  "connectGitHostWithOAuth",
   "connectGradientCi",
   "gitHostOAuthCallback",
   "githubAppManifestCallback",
@@ -109,6 +111,7 @@ include-operation-id = [
   "postBuildRequestManifest",
   "postBuildRequestUrl",
   "scanProjectSshHostKey",
+  "signInGitHostConnectionWithOAuth",
   "triggerEvaluation",
 ]
 
