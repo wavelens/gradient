@@ -188,14 +188,15 @@ fn ensure_open_for_sign_in(
 }
 
 fn redirect_to_git_host_for_sign_in(
-    state: &ServerState,
+    config: &RuntimeConfig,
+    jwt_secret: &SecretString,
     headers: &HeaderMap,
     project: MProject,
     user: UserId,
     connection: SignInConnection,
 ) -> WebResult<Response> {
-    let app = gitea_app(&state.config)?;
-    let session = session_claims(&state.jwt_secret, headers)
+    let app = gitea_app(config)?;
+    let session = session_claims(jwt_secret, headers)
         .filter(|claims| claims.id == user)
         .ok_or(GitHostConnectionRefusal::GitHostOAuthConnectNeedsSignedInBrowserSession)?;
 
@@ -204,7 +205,7 @@ fn redirect_to_git_host_for_sign_in(
     let pkce_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(pkce_verifier.as_bytes()));
     let auth_url = build_git_host_oauth_authorization_url(
         app,
-        &gitea_oauth2_redirect_uri(&state.config.server.serve_url),
+        &gitea_oauth2_redirect_uri(&config.server.serve_url),
         &csrf_state,
         &pkce_challenge,
     )?;
@@ -221,9 +222,9 @@ fn redirect_to_git_host_for_sign_in(
         project_name: project.name,
         connection,
     };
-    let cookie = sign_claims(&state.jwt_secret, &claims)
-        .context("Cookie Signing for the OAuth2 Connection")?;
-    let use_tls = state.config.server.use_tls;
+    let cookie =
+        sign_claims(jwt_secret, &claims).context("Cookie Signing for the OAuth2 Connection")?;
+    let use_tls = config.server.use_tls;
     build_redirect_response_with_location_and_set_cookie(
         auth_url.as_str(),
         Some(csrf_set_cookie(
@@ -263,7 +264,8 @@ pub async fn redirect_signed_in_browser_to_git_host_for_project_oauth_approval(
         .unwrap_or(&name)
         .to_owned();
     redirect_to_git_host_for_sign_in(
-        &state,
+        &state.config,
+        &state.jwt_secret,
         &headers,
         project,
         user.id,
@@ -295,7 +297,8 @@ pub async fn redirect_signed_in_browser_to_existing_connection_oauth_approval(
     let connection =
         connection_open_for_sign_in(&state.web_db, app, project.id, params.param("id")?).await?;
     redirect_to_git_host_for_sign_in(
-        &state,
+        &state.config,
+        &state.jwt_secret,
         &headers,
         project,
         user.id,
