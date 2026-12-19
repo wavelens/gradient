@@ -5,21 +5,23 @@
 -->
 
 <div class="tree-page">
-  @if (loading() && !hasLoadedOnce()) {
-    <div class="full-loading">
-      <gr-loading-spinner message="Loading dependency tree…" />
-    </div>
-  } @else if (loadError()) {
+  @if (loadError()) {
     <div class="tree-header">
       <gr-breadcrumb [trail]="breadcrumb()" />
     </div>
     <gr-load-state class="error-state" [error]="loadError()" errorTitle="Failed to load dependency tree" (retry)="loadGraph()" />
   } @else {
-    <div class="tree-header">
+    @let isFirstLoadPending = !hasLoadedOnce();
+    <div class="tree-header" [attr.aria-busy]="isFirstLoadPending">
       <gr-breadcrumb [trail]="breadcrumb()" />
       <div class="header-title">
-        <h1 class="header-name">{{ focused()?.name }}</h1>
-        <gr-badge [severity]="statusSeverity(focused()?.status)">{{ statusLabel(focused()?.status) }}</gr-badge>
+        @if (isFirstLoadPending) {
+          <h1 class="header-name"><gr-skeleton width="24ch" height="1lh" /></h1>
+          <gr-skeleton width="6ch" height="1.3rem" />
+        } @else {
+          <h1 class="header-name">{{ focused()?.name }}</h1>
+          <gr-badge [severity]="statusSeverity(focused()?.status)">{{ statusLabel(focused()?.status) }}</gr-badge>
+        }
       </div>
     </div>
 
@@ -30,20 +32,37 @@
         [ngModel]="unfinishedOnly()" (ngModelChange)="unfinishedOnly.set($event)" />
     </form>
 
-    <div class="tree-columns" [class.is-loading]="loading()" [attr.aria-busy]="loading()">
+    <div class="tree-columns" [class.is-loading]="loading() && !isFirstLoadPending" [attr.aria-busy]="loading()">
       @for (column of sideColumns(); track column.side + buildId()) {
         <section class="side-column" [class]="'side-column--' + column.side" [attr.aria-labelledby]="column.side + '-heading'">
           <div class="column-head">
             <h2 class="column-heading" [id]="column.side + '-heading'">
               {{ column.heading }}
-              <span class="column-count">{{ column.direct }}</span>
+              @if (!isFirstLoadPending) {
+                <span class="column-count">{{ column.direct }}</span>
+              }
             </h2>
-            <span class="column-total">{{ column.total }}{{ column.truncated ? '+' : '' }} in total</span>
+            @if (isFirstLoadPending) {
+              <gr-skeleton class="column-total" width="7ch" />
+            } @else {
+              <span class="column-total">{{ column.total }}{{ column.truncated ? '+' : '' }} in total</span>
+            }
           </div>
           @if (column.truncated) {
             <p class="column-hint">Large graph: totals and search cover only the closest builds.</p>
           }
-          @if (column.rows.length) {
+          @if (isFirstLoadPending) {
+            <ul class="build-rows">
+              @for (_ of placeholders; track $index) {
+                <li class="build-row">
+                  <gr-skeleton width="1rem" />
+                  <gr-skeleton [width]="$even ? '70%' : '50%'" />
+                  <gr-skeleton width="5ch" />
+                  <gr-skeleton width="4ch" />
+                </li>
+              }
+            </ul>
+          } @else if (column.rows.length) {
             <ul class="build-rows">
               @for (row of column.rows; track row.kind === 'build' ? row.node.id : row.label) {
                 @if (row.kind === 'build') {
@@ -78,7 +97,19 @@
         <div class="column-head">
           <h2 class="column-heading" id="focus-heading">This build</h2>
         </div>
-        @if (focused(); as node) {
+        @if (isFirstLoadPending) {
+          <div class="focus-card">
+            <div class="focus-status">
+              <gr-skeleton width="1.25rem" height="1.25rem" />
+              <gr-skeleton width="8ch" height="1lh" />
+            </div>
+            <gr-skeleton class="focus-path" height="2lh" />
+            <div class="focus-actions">
+              <gr-skeleton width="6rem" height="1.75rem" />
+              <gr-skeleton width="6rem" height="1.75rem" />
+            </div>
+          </div>
+        } @else if (focused(); as node) {
           <div class="focus-card">
             <div class="focus-status">
               <gr-status-icon [phase]="phase(node.status)" />

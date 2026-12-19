@@ -169,6 +169,25 @@ describe('DependencyTreeComponent', () => {
     fixture.destroy();
   });
 
+  it('shows skeletons in the page layout until the first load arrives', () => {
+    const pending = new Subject<BuildGraph>();
+    const { el, column, fixture } = setup({ root: 'b1', nodes: [node('b1', 'Completed'), node('lib', 'Completed')], edges: [{ source: 'lib', target: 'b1' }] }, undefined, pending);
+
+    expect(el.querySelector('gr-breadcrumb')).not.toBeNull();
+    expect(el.querySelector('.header-name gr-skeleton')).not.toBeNull();
+    expect(column('dependencies').querySelectorAll('.build-row gr-skeleton').length).toBeGreaterThan(0);
+    expect(column('dependencies').querySelector('.column-count')).toBeNull();
+    expect(el.querySelector('.focus-card gr-skeleton')).not.toBeNull();
+    expect(el.querySelector('.tree-columns.is-loading')).toBeNull();
+
+    pending.next({ truncated: false, root: 'b1', nodes: [node('b1', 'Completed'), node('lib', 'Completed')], edges: [{ source: 'lib', target: 'b1' }] });
+    pending.complete();
+    fixture.detectChanges();
+    expect(el.querySelector('gr-skeleton')).toBeNull();
+    expect(column('dependencies').textContent).toContain('lib');
+    fixture.destroy();
+  });
+
   it('keeps the breadcrumb on a failed load and loads again on Try Again', () => {
     const { el, getBuildGraph, fixture } = setup(
       { root: 'b1', nodes: [node('b1', 'Completed')], edges: [] }, undefined,
