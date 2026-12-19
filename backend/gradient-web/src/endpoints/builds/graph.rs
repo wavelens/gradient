@@ -41,47 +41,58 @@ pub struct BuildGraphQuery {
     /// Default: `build_dependencies`.
     #[serde(default)]
     pub direction: GraphDirection,
+    /// Number of steps from the root build to search. Set `1` to return only direct dependencies or direct dependents. Default: no limit.
+    #[serde(default)]
+    pub max_depth: Option<u32>,
 }
 
 pub async fn dependency_graph<C: ConnectionTrait>(
     db: &C,
     root: &MBuildJob,
-    direction: GraphDirection,
+    query: &BuildGraphQuery,
 ) -> WebResult<BuildGraph> {
     let Walk {
         reached,
         edges,
-        truncated,
-    } = walk(db, root, direction).await?;
+        truncated_node_ids,
+    } = walk(db, root, query).await?;
     let nodes = graph_nodes(db, root.evaluation, &reached).await?;
 
     Ok(BuildGraph {
         root: root.derivation,
         nodes,
         edges,
-        truncated,
+        truncated: !truncated_node_ids.is_empty(),
+        truncated_node_ids: truncated_node_ids.into_iter().collect(),
     })
 }
 
 struct Walk {
     reached: Vec<DerivationId>,
     edges: Vec<DependencyEdge>,
-    truncated: bool,
+    truncated_node_ids: HashSet<DerivationId>,
 }
 
 async fn walk<C: ConnectionTrait>(
     db: &C,
     root_build: &MBuildJob,
-    direction: GraphDirection,
+    query: &BuildGraphQuery,
 ) -> WebResult<Walk> {
     let root = root_build.derivation;
+    let direction = query.direction;
     let mut reached = vec![root];
     let mut seen = HashSet::from([root]);
     let mut edges = Vec::new();
     let mut frontier = vec![root];
-    let mut truncated = false;
+    let mut truncated_node_ids = HashSet::new();
+    let mut depth = 0;
 
     while !frontier.is_empty() {
+        if query.max_depth.is_some_and(|max_depth| depth >= max_depth) {
+            truncated_node_ids.extend(frontier);
+            break;
+        }
+        depth += 1;
         let layer = std::mem::take(&mut frontier);
         let rows = match direction {
             GraphDirection::BuildDependencies => {
@@ -97,9 +108,9 @@ async fn walk<C: ConnectionTrait>(
             }
         };
         for row in rows {
-            let next = match direction {
-                GraphDirection::BuildDependencies => row.dependency,
-                GraphDirection::SameEvaluationDependents => row.derivation,
+            let (from, next) = match direction {
+                GraphDirection::BuildDependencies => (row.derivation, row.dependency),
+                GraphDirection::SameEvaluationDependents => (row.dependency, row.derivation),
             };
             if !seen.contains(&next) {
                 if reached.len() < GRAPH_NODE_CAP {
@@ -107,7 +118,7 @@ async fn walk<C: ConnectionTrait>(
                     reached.push(next);
                     frontier.push(next);
                 } else {
-                    truncated = true;
+                    truncated_node_ids.insert(from);
                 }
             }
 
@@ -120,7 +131,7 @@ async fn walk<C: ConnectionTrait>(
     Ok(Walk {
         reached,
         edges,
-        truncated,
+        truncated_node_ids,
     })
 }
 
@@ -168,7 +179,7 @@ async fn graph_nodes<C: ConnectionTrait>(
     operation_id = "getBuildGraph",
     tag = "builds",
     summary = "Get dependency graph",
-    description = "Returns the full transitive dependency graph rooted at the given build's derivation\nvia BFS over the recorded derivation dependencies, capped at 500 nodes. Node ids are\nderivation UUIDs; `build` is the build of the same evaluation, or null for a\nderivation that evaluation does not list. Each edge `source -> target` means\n`source` must be built before `target`.\n\n`direction=same_evaluation_dependents` walks the other way: the root plus every build of the same evaluation that needs it, directly or through other builds.\n\n**Access:** Accessible to members of any project whose evaluation references this derivation (a derivation is built once and shared across projects via cache reachability). See `docs/src/concepts/overview.md#shared-builds`.",
+    description = "Return the dependency graph for the derivation of the specified build. The derivation is the root. The server can build this graph with a breadth-first search over recorded derivation dependencies. The search can stop at 500 nodes or `max_depth`. Nodes in `truncated_node_ids` have truncated edges. Node ids are\nderivation UUIDs; `build` is the build of the same evaluation, or null for a\nderivation that evaluation does not list. Each edge `source -> target` means\n`source` must be built before `target`.\n\n`direction=same_evaluation_dependents` walks the other way: the root plus every build of the same evaluation that needs it, directly or through other builds.\n\n**Access:** Accessible to members of any project whose evaluation references this derivation (a derivation is built once and shared across projects via cache reachability). See `docs/src/concepts/overview.md#shared-builds`.",
     params(("build" = BuildJobId, Path), BuildGraphQuery),
     responses((status = OK, description = "Dependency graph", body = BuildGraph), WebError)
 )]
@@ -188,7 +199,7 @@ pub async fn get_build_graph(
     )
     .await?;
     let mapper = state.project_mapper(ctx.project.id).await?;
-    let mut graph = dependency_graph(&state.web_db, &ctx.build_job, query.direction).await?;
+    let mut graph = dependency_graph(&state.web_db, &ctx.build_job, &query).await?;
     for node in &mut graph.nodes {
         node.path = original_text(&mapper, std::mem::take(&mut node.path));
     }
@@ -256,7 +267,7 @@ mod tests {
             }]])
             .into_connection();
 
-        let graph = dependency_graph(&db, &root_job, GraphDirection::BuildDependencies)
+        let graph = dependency_graph(&db, &root_job, &BuildGraphQuery::default())
             .await
             .unwrap();
 
@@ -306,11 +317,11 @@ mod tests {
             .append_query_results([Vec::<derivation_dependency::Model>::new()])
             .into_connection();
 
-        let walked = walk(&db, &root_job, GraphDirection::BuildDependencies)
+        let walked = walk(&db, &root_job, &BuildGraphQuery::default())
             .await
             .unwrap();
 
-        assert!(walked.truncated);
+        assert_eq!(walked.truncated_node_ids, HashSet::from([root]));
         assert_eq!(walked.reached.len(), GRAPH_NODE_CAP);
     }
 
@@ -341,7 +352,11 @@ mod tests {
             ]])
             .into_connection();
 
-        let graph = dependency_graph(&db, &root_job, GraphDirection::SameEvaluationDependents)
+        let dependents_query = BuildGraphQuery {
+            direction: GraphDirection::SameEvaluationDependents,
+            max_depth: None,
+        };
+        let graph = dependency_graph(&db, &root_job, &dependents_query)
             .await
             .unwrap();
 
@@ -367,5 +382,27 @@ mod tests {
             "{}",
             walk.sql
         );
+    }
+
+    #[tokio::test]
+    async fn a_depth_limit_stops_the_walk_and_lists_the_unexpanded_nodes() {
+        let (root, app) = (DerivationId::now_v7(), DerivationId::now_v7());
+        let root_job = build_job::Model {
+            derivation: root,
+            ..Default::default()
+        };
+        let db = mock_db()
+            .append_query_results([vec![derivation_dependency(app, root)]])
+            .into_connection();
+        let direct_dependents = BuildGraphQuery {
+            direction: GraphDirection::SameEvaluationDependents,
+            max_depth: Some(1),
+        };
+
+        let walked = walk(&db, &root_job, &direct_dependents).await.unwrap();
+
+        assert_eq!(walked.reached, [root, app]);
+        assert_eq!(walked.truncated_node_ids, HashSet::from([app]));
+        assert_eq!(db.into_transaction_log().len(), 1);
     }
 }

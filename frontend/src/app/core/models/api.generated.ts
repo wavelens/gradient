@@ -386,6 +386,7 @@ export interface BuildGraph {
   nodes: DependencyGraphNode[];
   edges: DependencyEdge[];
   truncated: boolean;
+  truncated_node_ids: DerivationId[];
 }
 
 export interface BuildItem {

@@ -91,8 +91,8 @@ export class EvaluationsService {
     return this.api.get<string>(`builds/${buildId}/log?format=plain`);
   }
 
-  getBuildGraph(buildId: string, direction: GraphDirection = 'build_dependencies'): Observable<BuildGraph> {
-    return this.api.get<BuildGraph>(`builds/${buildId}/graph?direction=${direction}`);
+  getBuildGraph(buildId: string, direction: GraphDirection = 'build_dependencies', maxDepth?: number): Observable<BuildGraph> {
+    return this.api.get<BuildGraph>(`builds/${buildId}/graph?direction=${direction}${maxDepth == null ? '' : `&max_depth=${maxDepth}`}`);
   }
 
   getBuildClosure(buildId: string): Observable<ClosureGraph> {
