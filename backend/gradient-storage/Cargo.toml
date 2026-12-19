@@ -30,6 +30,7 @@ anyhow                         = { workspace = true }
 async-trait                    = { workspace = true }
 bytes                          = { workspace = true }
 futures                        = { workspace = true }
+h2                             = { workspace = true }
 harmonia-file-nar              = { workspace = true }
 harmonia-store-content-address = { workspace = true }
 harmonia-store-path            = { workspace = true }

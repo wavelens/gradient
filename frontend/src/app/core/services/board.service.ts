@@ -72,6 +72,7 @@ export type CoreCountReason =
   | 'fits_free_ram'
   | 'waits_for_free_ram'
   | 'waits_for_larger_worker'
+  | 'runs_on_largest_ram_worker'
   | { custom_policy: string };
 
 export type RamNeed = 'negligible' | 'unmeasured' | { predicted: number };
