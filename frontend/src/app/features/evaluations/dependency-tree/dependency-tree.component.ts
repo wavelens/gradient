@@ -24,7 +24,7 @@ import {
   IconComponent,
   InputDirective,
   LoadStateComponent,
-  LoadingSpinnerComponent,
+  SkeletonComponent,
 } from '@gradient/ui/ui';
 import { StatusIconComponent } from '@shared/ui';
 import { isFindShortcut } from '@shared/log';
@@ -56,7 +56,7 @@ const SIDE_TEXT: Record<DependencySide, { heading: string; empty: string }> = {
     NgTemplateOutlet,
     FormsModule,
     RouterLink,
-    LoadingSpinnerComponent,
+    SkeletonComponent,
     LoadStateComponent,
     IconComponent,
     BadgeComponent,
@@ -80,6 +80,7 @@ export class DependencyTreeComponent implements OnDestroy {
 
   loading = signal(true);
   hasLoadedOnce = signal(false);
+  readonly placeholders = Array.from({ length: 6 });
   loadError = signal<unknown>(null);
 
   projectName = '';
