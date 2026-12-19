@@ -11,154 +11,139 @@
     </div>
     <gr-load-state class="error-state" [error]="loadError()" errorTitle="Failed to load dependency tree" (retry)="loadGraph()" />
   } @else {
-    @let isFirstLoadPending = !hasLoadedOnce();
+    @let isFirstLoadPending = !routeBuildNode();
     <div class="tree-header" [attr.aria-busy]="isFirstLoadPending">
       <gr-breadcrumb [trail]="breadcrumb()" />
-      <div class="header-title">
-        @if (isFirstLoadPending) {
-          <h1 class="header-name"><gr-skeleton width="24ch" height="1lh" /></h1>
-          <gr-skeleton width="6ch" height="1.3rem" />
-        } @else {
-          <h1 class="header-name">{{ focused()?.name }}</h1>
-          <gr-badge [severity]="statusSeverity(focused()?.status)">{{ statusLabel(focused()?.status) }}</gr-badge>
-        }
+      <div class="header-row">
+        <h1 class="header-name">
+          @if (routeBuildNode(); as root) {
+            {{ root.name }}
+          } @else {
+            <gr-skeleton width="24ch" height="1lh" />
+          }
+        </h1>
+        <form class="tree-filters" role="search" (submit)="$event.preventDefault()">
+          <input #buildSearchInput grInput type="search" name="search" aria-label="Search builds by name" placeholder="Search builds"
+            [ngModel]="buildSearchText()" (ngModelChange)="buildSearchText.set($event)" />
+          <gr-checkbox inputId="tree-hide-built" name="hide-built" label="Hide built"
+            [ngModel]="unfinishedOnly()" (ngModelChange)="unfinishedOnly.set($event)" />
+          <gr-label-explanation-button iconButtonAriaLabel="How to use the dependency tree"
+            explanationText="The columns show the dependencies of the build that's selected in the column to the left. Use Up and Down to select a build. Press Right to open its dependencies and Left to go back. Press / to search the builds loaded so far." />
+        </form>
       </div>
     </div>
 
-    <form class="tree-filters" role="search" (submit)="$event.preventDefault()">
-      <input #buildSearchInput grInput type="search" name="search" aria-label="Search builds by name" placeholder="Search all dependencies and dependents"
-        [ngModel]="buildSearchText()" (ngModelChange)="buildSearchText.set($event)" />
-      <gr-checkbox inputId="tree-hide-built" name="hide-built" label="Hide built"
-        [ngModel]="unfinishedOnly()" (ngModelChange)="unfinishedOnly.set($event)" />
-    </form>
-
-    <div class="tree-columns" [class.is-loading]="loading() && !isFirstLoadPending" [attr.aria-busy]="loading()">
-      @for (column of sideColumns(); track column.side + buildId()) {
-        <section class="side-column" [class]="'side-column--' + column.side" [attr.aria-labelledby]="column.side + '-heading'">
-          <div class="column-head">
-            <h2 class="column-heading" [id]="column.side + '-heading'">
-              {{ column.heading }}
-              @if (!isFirstLoadPending) {
-                <span class="column-count">{{ column.direct }}</span>
-              }
-            </h2>
-            @if (isFirstLoadPending) {
-              <gr-skeleton class="column-total" width="7ch" />
-            } @else {
-              <span class="column-total">{{ column.total }}{{ column.truncated ? '+' : '' }} in total</span>
-            }
-          </div>
-          @if (column.truncated) {
-            <p class="column-hint">Large graph: totals and search cover only the closest builds.</p>
-          }
-          @if (isFirstLoadPending) {
-            <ul class="build-rows">
-              @for (_ of placeholders; track $index) {
-                <li class="build-row">
-                  <gr-skeleton width="1rem" />
-                  <gr-skeleton [width]="$even ? '70%' : '50%'" />
-                  <gr-skeleton width="5ch" />
-                  <gr-skeleton width="4ch" />
-                </li>
-              }
-            </ul>
-          } @else if (column.rows.length) {
-            <ul class="build-rows">
-              @for (row of column.rows; track row.kind === 'build' ? row.node.id : row.label) {
-                @if (row.kind === 'build') {
-                  <li><ng-container [ngTemplateOutlet]="buildRow" [ngTemplateOutletContext]="{ $implicit: row.node }" /></li>
-                } @else {
-                  @let key = groupKey(column.side, row);
-                  @let open = expandedGroupKeys().has(key);
-                  <li>
-                    <button type="button" class="build-row group-row" [attr.aria-expanded]="open" (click)="toggleGroup(key)">
-                      <gr-icon [name]="open ? 'expand_more' : 'chevron_right'" size="sm" />
-                      <span class="group-label">{{ row.label }}</span>
-                      <span class="build-status">{{ plural(row.nodes.length, 'build') }}</span>
-                    </button>
-                    @if (open) {
-                      <ul class="build-rows nested-rows">
-                        @for (node of row.nodes; track node.id) {
-                          <li><ng-container [ngTemplateOutlet]="buildRow" [ngTemplateOutletContext]="{ $implicit: node }" /></li>
-                        }
-                      </ul>
-                    }
-                  </li>
-                }
-              }
-            </ul>
-          } @else {
-            <p class="column-empty">{{ column.emptyText }}</p>
-          }
-        </section>
-      }
-
-      <section class="focus-column" aria-labelledby="focus-heading">
-        <div class="column-head">
-          <h2 class="column-heading" id="focus-heading">This build</h2>
-        </div>
-        @if (isFirstLoadPending) {
-          <div class="focus-card">
-            <div class="focus-status">
-              <gr-skeleton width="1.25rem" height="1.25rem" />
-              <gr-skeleton width="8ch" height="1lh" />
-            </div>
-            <gr-skeleton class="focus-path" height="2lh" />
-            <div class="focus-actions">
-              <gr-skeleton width="6rem" height="1.75rem" />
-              <gr-skeleton width="6rem" height="1.75rem" />
-            </div>
-          </div>
-        } @else if (focused(); as node) {
-          <div class="focus-card">
-            <div class="focus-status">
-              <gr-status-icon [phase]="phase(node.status)" />
-              <span>{{ statusLabel(node.status) }}</span>
-              @if (duration(node)) {
-                <span class="focus-duration">{{ duration(node) }}</span>
-              }
-            </div>
-            <p class="focus-path">{{ node.path }}</p>
-            <div class="focus-actions">
-              @if (focusedLogLink(); as logLink) {
-                <a grButton label="Open log" icon="article" size="small" [routerLink]="logLink"></a>
-              }
-              <a grButton label="Closure" icon="hub" severity="secondary" size="small" [routerLink]="focusedClosureLink()"></a>
-            </div>
-            @for (column of sideColumns(); track column.side) {
-              @if (column.summary.length) {
-                <div class="focus-summary">
-                  <h3>{{ column.heading }}</h3>
-                  <ul>
-                    @for (entry of column.summary; track entry.phase) {
-                      <li><gr-status-icon size="sm" [phase]="entry.phase" />{{ entry.text }}</li>
-                    }
-                  </ul>
-                </div>
-              }
-            }
-          </div>
+    <div class="tree-columns" [attr.aria-busy]="loading()" (keydown)="navigateColumnsWithArrowKeys($event)">
+      @if (isFirstLoadPending) {
+        @for (_ of [1, 2, 3]; track $index) {
+          <ul class="build-column">
+            <ng-container [ngTemplateOutlet]="skeletonRows" [ngTemplateOutletContext]="{ $implicit: placeholders }" />
+          </ul>
         }
-      </section>
+      } @else if (buildSearchText().trim()) {
+        <ul class="build-column search-results" aria-label="Search results">
+          @for (node of matchedBuilds(); track node.id) {
+            <li>
+              <button type="button" class="build-row" (click)="goToSearchResult(node)">
+                <ng-container [ngTemplateOutlet]="buildRowContent" [ngTemplateOutletContext]="{ $implicit: node }" />
+              </button>
+            </li>
+          } @empty {
+            <li class="column-empty">No matches</li>
+          }
+        </ul>
+      } @else {
+        @for (column of visibleColumns(); track column.depth) {
+          <ul class="build-column" [attr.aria-label]="column.label">
+            @for (node of column.nodes; track node.id) {
+              @let selected = node.id === column.selectedId;
+              @let current = selected && column.depth === derivationPath().length - 1;
+              <li>
+                <button type="button" class="build-row" [class.is-on-path]="selected" [attr.aria-current]="current ? 'true' : null"
+                  [attr.tabindex]="current ? 0 : -1" (click)="selectBuildRowInColumn(column.depth, node)">
+                  <ng-container [ngTemplateOutlet]="buildRowContent" [ngTemplateOutletContext]="{ $implicit: node }" />
+                  <gr-icon class="row-chevron" [class.is-hidden]="!canOpenNextColumn(node)" name="chevron_right" size="sm" />
+                </button>
+              </li>
+            } @empty {
+              @if (column.loading) {
+                <ng-container [ngTemplateOutlet]="skeletonRows" [ngTemplateOutletContext]="{ $implicit: placeholders }" />
+              } @else if (column.failed) {
+                <li class="column-empty">Couldn't load</li>
+              } @else {
+                <li class="column-empty">{{ unfinishedOnly() ? 'Everything built' : 'No dependencies' }}</li>
+              }
+            }
+            @if (column.loading && column.nodes.length) {
+              <ng-container [ngTemplateOutlet]="skeletonRows" [ngTemplateOutletContext]="{ $implicit: placeholders.slice(0, 1) }" />
+            }
+          </ul>
+        }
+      }
     </div>
+
+    <footer class="selection-info" [attr.aria-busy]="isFirstLoadPending">
+      @if (selectedBuildNode(); as node) {
+        <div class="info-head">
+          <gr-status-icon [phase]="phase(node.status)" />
+          <h2 class="info-name" [title]="node.path">{{ node.name }}</h2>
+          <span class="info-status">{{ statusLabel(node.status) }}@if (duration(node)) { · {{ duration(node) }}}</span>
+          <div class="info-actions">
+            @if (selectedBuildLogLink(); as logLink) {
+              <a grButton label="Open log" icon="article" size="small" [routerLink]="logLink"></a>
+            }
+            @if (selectedBuildClosureLink(); as closureLink) {
+              <a grButton label="Closure" icon="hub" severity="secondary" size="small" [routerLink]="closureLink"></a>
+            }
+          </div>
+        </div>
+        @if (node.build) {
+          <p class="info-dependents">
+            @if (failedDerivationIds().has(node.id)) {
+              Couldn't load this build's details.
+              <button grButton type="button" label="Retry" severity="secondary" size="small" (click)="retryDependentsAndDependencies()"></button>
+            } @else if (directDependents(); as dependents) {
+              <span class="info-label">Dependents{{ dependents.nodes.length ? ' (' + dependents.nodes.length + (dependents.complete ? '' : '+') + ')' : '' }}:</span>
+              @for (dependent of dependents.nodes.slice(0, MAX_NAMED_DEPENDENTS); track dependent.id; let last = $last) {
+                @if (getDependencyTreeLink(dependent); as link) {
+                  <a [routerLink]="link">{{ dependent.name }}</a>
+                } @else {
+                  <span>{{ dependent.name }}</span>
+                }{{ last ? '' : ',' }}
+              } @empty {
+                none
+              }
+              @if (dependents.nodes.length > MAX_NAMED_DEPENDENTS) {
+                and {{ dependents.nodes.length - MAX_NAMED_DEPENDENTS }}{{ dependents.complete ? "" : "+" }} more
+              }
+            } @else {
+              <gr-skeleton width="30ch" />
+            }
+          </p>
+        }
+      } @else {
+        <div class="info-head">
+          <gr-skeleton width="1.25rem" height="1.25rem" />
+          <gr-skeleton width="20ch" height="1lh" />
+        </div>
+        <gr-skeleton width="30ch" />
+      }
+    </footer>
   }
 </div>
 
-<ng-template #buildRow let-node>
-  @if (focusLink(node); as link) {
-    <a class="build-row" [routerLink]="link" [attr.aria-label]="node.name + ', ' + statusLabel(node.status)">
-      <ng-container [ngTemplateOutlet]="buildRowContent" [ngTemplateOutletContext]="{ $implicit: node }" />
-    </a>
-  } @else {
-    <div class="build-row">
-      <ng-container [ngTemplateOutlet]="buildRowContent" [ngTemplateOutletContext]="{ $implicit: node }" />
-    </div>
-  }
+<ng-template #buildRowContent let-node>
+  <gr-status-icon size="sm" [phase]="phase(node.status)" [label]="statusLabel(node.status)" [grTooltip]="statusLabel(node.status)" />
+  <span class="build-name" [title]="node.path">{{ node.name }}@if (duplicatePackageNames().has(node.name)) {<span class="build-hash"> {{ shortHash(node) }}</span>}</span>
+  <span class="build-duration">{{ duration(node) }}</span>
 </ng-template>
 
-<ng-template #buildRowContent let-node>
-  <gr-status-icon size="sm" [phase]="phase(node.status)" />
-  <span class="build-name" [title]="node.path">{{ node.name }}@if (duplicatePackageNames().has(node.name)) {<span class="build-hash"> {{ shortHash(node) }}</span>}</span>
-  <span class="build-status">{{ statusLabel(node.status) }}</span>
-  <span class="build-duration">{{ duration(node) }}</span>
+<ng-template #skeletonRows let-rows>
+  @for (_ of rows; track $index) {
+    <li class="build-row">
+      <gr-skeleton width="1rem" />
+      <gr-skeleton [width]="$even ? '70%' : '50%'" />
+      <gr-skeleton width="4ch" />
+    </li>
+  }
 </ng-template>

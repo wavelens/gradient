@@ -317,7 +317,12 @@ pub struct BuildGraph {
     pub root: DerivationId,
     pub nodes: Vec<DependencyGraphNode>,
     pub edges: Vec<DependencyEdge>,
+    /// True when `truncated_node_ids` is not empty.
     pub truncated: bool,
+    /// Nodes whose edges are incomplete in this response. The walk stopped at the node cap or at `max_depth`. Fetch the graph of one of these nodes to get the remaining edges.
+    #[serde(default)]
+    #[schema(required = true)]
+    pub truncated_node_ids: Vec<DerivationId>,
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]

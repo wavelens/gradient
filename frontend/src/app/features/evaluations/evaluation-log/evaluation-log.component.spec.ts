@@ -822,6 +822,7 @@ describe('EvaluationLogComponent', () => {
         ],
         edges: [],
         truncated: false,
+        truncated_node_ids: [],
       }));
       const app = build('b-app', 'app', 'DependencyFailed');
       const lib = build('b-lib', 'lib', 'FailedPermanent');

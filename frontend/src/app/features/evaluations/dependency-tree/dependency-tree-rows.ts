@@ -5,65 +5,90 @@
  */
 
 import { BuildGraph, BuildStatus, DependencyGraphNode } from '@core/models';
-import { buildPhase, type StatusPhase } from '@shared/evaluation';
+import { buildPhase } from '@shared/evaluation';
 
-export type DependencySide = 'dependencies' | 'dependents';
-
-export type BuildColumnRow =
-  | { kind: 'build'; node: DependencyGraphNode }
-  | { kind: 'group'; label: string; nodes: DependencyGraphNode[] };
+export interface FetchedDependencyGraph {
+  root: string;
+  nodes: ReadonlyMap<string, DependencyGraphNode>;
+  directDependencyIdsByDerivation: ReadonlyMap<string, readonly string[]>;
+  completeDependencyListIds: ReadonlySet<string>;
+}
 
 const STATUS_ORDER: readonly (string | null)[] = [
   'FailedPermanent', 'FailedTimeout', 'DependencyFailed', 'Aborted', 'Building',
   'FailedTransient', 'Queued', 'Created', 'Skipped', 'Completed', 'Substituted', null,
 ];
 
-const GROUPS: readonly { label: string; holds: (status: string | null) => boolean }[] = [
-  { label: 'From cache', holds: (status) => status === 'Substituted' },
-  { label: 'No build', holds: (status) => status == null },
-];
-
 const statusRank = (node: DependencyGraphNode) => STATUS_ORDER.indexOf(node.status ?? null);
+
+export const compareRowsFailedFirst = (a: DependencyGraphNode, b: DependencyGraphNode) =>
+  statusRank(a) - statusRank(b) || a.name.localeCompare(b.name);
 
 export function isBuilt(node: DependencyGraphNode): boolean {
   return node.status == null || buildPhase(node.status as BuildStatus) === 'success';
 }
 
-export function directNeighbours(graph: BuildGraph, side: DependencySide): DependencyGraphNode[] {
+export interface DirectDependents {
+  nodes: DependencyGraphNode[];
+  complete: boolean;
+}
+
+export function directDependents(graph: BuildGraph): DirectDependents {
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
-  const ids = side === 'dependencies'
-    ? graph.edges.filter((edge) => edge.target === graph.root).map((edge) => edge.source)
-    : graph.edges.filter((edge) => edge.source === graph.root).map((edge) => edge.target);
-  return [...new Set(ids)].flatMap((id) => byId.get(id) ?? []);
+  const ids = graph.edges.filter((edge) => edge.source === graph.root).map((edge) => edge.target);
+  return {
+    nodes: [...new Set(ids)].flatMap((id) => byId.get(id) ?? []).sort(compareRowsFailedFirst),
+    complete: !graph.truncated_node_ids.includes(graph.root),
+  };
 }
 
-export function buildSideColumnRows(graph: BuildGraph | null, side: DependencySide, search: string, unfinishedOnly: boolean): BuildColumnRow[] {
-  if (!graph) return [];
-  const query = search.trim().toLowerCase();
-  const candidates = query
-    ? graph.nodes.filter((node) => node.id !== graph.root && node.name.toLowerCase().includes(query))
-    : directNeighbours(graph, side);
-  const shown = candidates
-    .filter((node) => !unfinishedOnly || !isBuilt(node))
-    .sort((a, b) => statusRank(a) - statusRank(b) || a.name.localeCompare(b.name));
-
-  const rows: BuildColumnRow[] = [];
-  for (const group of GROUPS) {
-    const members = shown.filter((node) => group.holds(node.status ?? null));
-    if (members.length > 1) rows.push({ kind: 'group', label: group.label, nodes: members });
+function buildDerivationDependencyMap(graph: BuildGraph): Map<string, string[]> {
+  const ids = new Map<string, string[]>();
+  for (const { source, target } of graph.edges) {
+    const list = ids.get(target) ?? [];
+    if (!list.includes(source)) list.push(source);
+    ids.set(target, list);
   }
-  const grouped = new Set(rows.flatMap((row) => (row.kind === 'group' ? row.nodes : [])));
-  return [...shown.filter((node) => !grouped.has(node)).map((node) => ({ kind: 'build' as const, node })), ...rows];
+  return ids;
 }
 
-export function countBuildsByPhaseExcludingFocused(graph: BuildGraph | null): { phase: StatusPhase; count: number }[] {
-  if (!graph) return [];
-  const counts = new Map<StatusPhase, number>();
-  for (const node of graph.nodes) {
-    if (node.id === graph.root || node.status == null) continue;
-    const phase = buildPhase(node.status as BuildStatus);
-    counts.set(phase, (counts.get(phase) ?? 0) + 1);
+export function addBuildGraph(fetched: FetchedDependencyGraph | null, graph: BuildGraph): FetchedDependencyGraph {
+  const nodes = new Map(fetched?.nodes);
+  for (const node of graph.nodes) nodes.set(node.id, node);
+  const merged = new Map(fetched?.directDependencyIdsByDerivation);
+  for (const [id, list] of buildDerivationDependencyMap(graph)) merged.set(id, [...new Set([...(merged.get(id) ?? []), ...list])]);
+  const truncated = new Set(graph.truncated_node_ids);
+  return {
+    root: fetched?.root ?? graph.root,
+    nodes,
+    directDependencyIdsByDerivation: merged,
+    completeDependencyListIds: new Set([
+      ...(fetched?.completeDependencyListIds ?? []),
+      ...graph.nodes.map((node) => node.id).filter((id) => !truncated.has(id)),
+    ]),
+  };
+}
+
+export function getDirectDependencies(fetched: FetchedDependencyGraph, id: string): DependencyGraphNode[] {
+  return (fetched.directDependencyIdsByDerivation.get(id) ?? [])
+    .flatMap((dependency) => fetched.nodes.get(dependency) ?? [])
+    .sort(compareRowsFailedFirst);
+}
+
+export function findShortestDerivationPath(fetched: FetchedDependencyGraph, target: string): string[] | null {
+  const previous = new Map<string, string | null>([[fetched.root, null]]);
+  const queue = [fetched.root];
+  for (const id of queue) {
+    if (id === target) {
+      const path = [];
+      for (let step: string | null = id; step != null; step = previous.get(step)!) path.unshift(step);
+      return path;
+    }
+    for (const dependency of fetched.directDependencyIdsByDerivation.get(id) ?? []) {
+      if (previous.has(dependency)) continue;
+      previous.set(dependency, id);
+      queue.push(dependency);
+    }
   }
-  const order: StatusPhase[] = ['failure', 'aborted', 'running', 'waiting', 'queued', 'success'];
-  return order.filter((phase) => counts.has(phase)).map((phase) => ({ phase, count: counts.get(phase)! }));
+  return null;
 }

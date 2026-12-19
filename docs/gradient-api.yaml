@@ -3341,8 +3341,7 @@ paths:
       - builds
       summary: Get dependency graph
       description: |-
-        Returns the full transitive dependency graph rooted at the given build's derivation
-        via BFS over the recorded derivation dependencies, capped at 500 nodes. Node ids are
+        Return the dependency graph for the derivation of the specified build. The derivation is the root. The server can build this graph with a breadth-first search over recorded derivation dependencies. The search can stop at 500 nodes or `max_depth`. Nodes in `truncated_node_ids` have truncated edges. Node ids are
         derivation UUIDs; `build` is the build of the same evaluation, or null for a
         derivation that evaluation does not list. Each edge `source -> target` means
         `source` must be built before `target`.
@@ -3367,6 +3366,14 @@ paths:
         required: false
         schema:
           $ref: '#/components/schemas/GraphDirection'
+      - name: max_depth
+        in: query
+        description: 'Number of steps from the root build to search. Set `1` to return only direct dependencies or direct dependents. Default: no limit.'
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
       responses:
         '200':
           description: Dependency graph
@@ -19104,6 +19111,7 @@ components:
       - nodes
       - edges
       - truncated
+      - truncated_node_ids
       properties:
         root:
           $ref: '#/components/schemas/DerivationId'
@@ -19117,6 +19125,12 @@ components:
             $ref: '#/components/schemas/DependencyEdge'
         truncated:
           type: boolean
+          description: True when `truncated_node_ids` is not empty.
+        truncated_node_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/DerivationId'
+          description: Nodes whose edges are incomplete in this response. The walk stopped at the node cap or at `max_depth`. Fetch the graph of one of these nodes to get the remaining edges.
     BuildItem:
       type: object
       required:
