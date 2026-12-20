@@ -1798,7 +1798,14 @@ async fn substitute_available(
         .context("find the outputs a wanted parent needs")?;
     let seed_lock =
         gradient_db::graph::can_start::lock_seed_shared_builds(txn, shared_builds).await?;
-    let flipped = flip_cache_available(db, substitutable(&outputs, available, &needed)).await?;
+    let substitutable = substitutable(&outputs, available, &needed);
+    let mut partly_unneeded: Vec<DerivationId> =
+        substitutable.unneeded.iter().map(|(d, _)| *d).collect();
+    partly_unneeded.dedup();
+    let flipped = flip_cache_available(db, substitutable).await?;
+    gradient_db::graph::needed_outputs::extend_unneeded_outputs_for_builds(db, &partly_unneeded)
+        .await
+        .context("mark outputs referencing a missing unneeded sibling as unneeded")?;
     let mut freshly_present = flipped.freshly_present;
     let mut touched: &[String] = &[];
     let mut changes = match found {

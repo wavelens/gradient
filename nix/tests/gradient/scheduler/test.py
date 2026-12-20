@@ -170,6 +170,19 @@ only_build("twin-builds-missing-man-output", "app3")
 assert_clean()
 latency_report("twin-builds-missing-man-output")
 
+e = phase("dev-output-references-missing-bin")
+wait_evaluation(e, "Completed", timeout=120)
+assert builds_of("dev-output-references-missing-bin", "lib") == []
+only_build("dev-output-references-missing-bin", "app")
+lib_drv_store_hash = drv_of("dev-output-references-missing-bin", "lib").split("/")[-1].split("-")[0]
+lib_unneeded_outputs = sql(
+    "SELECT db.unneeded_outputs FROM derivation_build db JOIN derivation d ON d.id = db.derivation "
+    f"WHERE d.hash = '{lib_drv_store_hash}'"
+)
+assert lib_unneeded_outputs == "{bin,dev}", lib_unneeded_outputs
+assert_clean()
+latency_report("dev-output-references-missing-bin")
+
 SUBSTITUTED, COMPLETED = 7, 3
 lib_store_hash = out_of("upstream-never-copy", "lib").split("/")[-1].split("-")[0]
 lib_drv_hash = drv_of("upstream-never-copy", "lib").split("/")[-1].split("-")[0]

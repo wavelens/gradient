@@ -26,6 +26,7 @@ let
     twins = ./specs/twins.nix;
     upstream-partial-outputs = ./specs/upstream-partial-outputs.nix;
     twin-builds-missing-man-output = ./specs/twin-builds-missing-man-output.nix;
+    dev-output-references-missing-bin = ./specs/dev-output-references-missing-bin.nix;
     hang = ./specs/hang.nix;
     frozen = ./specs/frozen.nix;
     server-restart = ./specs/server-restart.nix;

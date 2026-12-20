@@ -12,11 +12,15 @@ use std::collections::{BTreeSet, HashSet};
 use gradient_types::DerivationId;
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, QueryResult, TransactionTrait};
 
+use crate::WorkerDb;
 use crate::graph::can_start::{
     ids, lock_seed_shared_builds, lock_shared_builds, lost_fetchability, promote,
     seed_blocking_deps, unpromote_ungated, update_and_settle_need,
 };
-use crate::graph::predicates::{open_predicate, output_needed_predicate};
+use crate::graph::predicates::{
+    open_predicate, output_needed_predicate,
+    sql_condition_for_output_without_cache_or_upstream_hold,
+};
 use crate::graph::runtime_can_start::{
     complete_among, lost_completeness, reset_uncached_producers,
 };
@@ -57,7 +61,58 @@ fn unneeded_outputs_now_needed_sql() -> String {
     )
 }
 
+fn unneeded_outputs_cte_sql(shared_builds: &str) -> String {
+    format!(
+        "WITH RECURSIVE unusable(derivation, name, hash) AS ( \
+             SELECT o.derivation, o.name, o.hash FROM derivation_build db \
+             JOIN derivation_output o ON o.derivation = db.derivation AND o.name = ANY(db.unneeded_outputs) \
+             WHERE db.unneeded_outputs <> '{{}}' AND {shared_builds} AND {missing} \
+             UNION \
+             SELECT s.derivation, s.name, s.hash FROM unusable u \
+             JOIN store_path_reference r ON r.referenced = u.hash \
+             JOIN derivation_output s ON s.hash = r.referrer AND s.derivation = u.derivation) ",
+        missing = sql_condition_for_output_without_cache_or_upstream_hold("o"),
+    )
+}
+
+fn shared_build_derivations_referencing_unneeded_outputs_sql() -> String {
+    format!(
+        "{unusable} \
+         SELECT DISTINCT u.derivation FROM unusable u \
+         JOIN derivation_build db ON db.derivation = u.derivation \
+         WHERE u.name <> ALL(db.unneeded_outputs) \
+           AND NOT EXISTS (SELECT 1 FROM unusable n JOIN derivation_output o \
+                             ON o.derivation = n.derivation AND o.name = n.name \
+                           WHERE n.derivation = u.derivation AND {needed}) \
+         ORDER BY u.derivation",
+        unusable = unneeded_outputs_cte_sql("db.missing_runtime_deps > 0"),
+        needed = output_needed_predicate("o"),
+    )
+}
+
+fn propagate_unneeded_outputs_sql() -> String {
+    format!(
+        "{unusable} \
+         UPDATE derivation_build db \
+         SET unneeded_outputs = ARRAY(SELECT DISTINCT n FROM unnest(db.unneeded_outputs::text[] || x.names) n ORDER BY n), \
+                updated_at = (now() AT TIME ZONE 'UTC') \
+         FROM (SELECT derivation, array_agg(DISTINCT name)::text[] AS names \
+               FROM unusable GROUP BY derivation) x \
+         WHERE db.derivation = x.derivation AND NOT x.names <@ db.unneeded_outputs::text[] \
+         RETURNING db.derivation",
+        unusable = unneeded_outputs_cte_sql("db.derivation = ANY($1::uuid[])"),
+    )
+}
+
 crate::sql_fn! {
+    SHARED_BUILD_DERIVATIONS_REFERENCING_UNNEEDED_OUTPUTS =
+        shared_build_derivations_referencing_unneeded_outputs_sql,
+        params = [],
+        tier = Sweep;
+
+    PROPAGATE_UNNEEDED_OUTPUTS = propagate_unneeded_outputs_sql,
+        params = [DerivationIds(64)];
+
     NEEDED_OUTPUTS = needed_outputs_sql,
         params = [DerivationIds(64)],
         tier = Bulk;
@@ -123,6 +178,36 @@ pub async fn unneeded_outputs_now_needed<C: ConnectionTrait>(
 ) -> Result<Vec<DerivationId>, DbErr> {
     Ok(derivation_ids(
         &db.query_all_raw(UNNEEDED_OUTPUTS_NOW_NEEDED.stmt()).await?,
+    ))
+}
+
+pub async fn extend_unneeded_outputs(db: &WorkerDb) -> Result<i64, DbErr> {
+    let candidates = derivation_ids(
+        &db.query_all_raw(SHARED_BUILD_DERIVATIONS_REFERENCING_UNNEEDED_OUTPUTS.stmt())
+            .await?,
+    );
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let txn = db.begin().await?;
+    let _lock = lock_shared_builds(&txn, &candidates).await?;
+    let extended = extend_unneeded_outputs_for_builds(&txn, &candidates).await?;
+    txn.commit().await?;
+
+    Ok(extended.len() as i64)
+}
+
+pub async fn extend_unneeded_outputs_for_builds<C: ConnectionTrait>(
+    db: &C,
+    shared_builds: &[DerivationId],
+) -> Result<Vec<DerivationId>, DbErr> {
+    if shared_builds.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(derivation_ids(
+        &db.query_all_raw(PROPAGATE_UNNEEDED_OUTPUTS.bind([ids(shared_builds)]))
+            .await?,
     ))
 }
 
