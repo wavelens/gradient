@@ -21,11 +21,13 @@ pub fn pick_derivation_for_output_hash(hash: &str) -> String {
          JOIN derivation picked_derivation ON picked_derivation.id = picked_output.derivation \
          LEFT JOIN derivation_build picked_build ON picked_build.derivation = picked_output.derivation \
          WHERE picked_output.hash = {hash} \
-         ORDER BY coalesce(picked_build.fetchable, false) DESC, coalesce(picked_build.cache_available, false) DESC, \
+         ORDER BY coalesce(picked_build.fetchable AND {held}, false) DESC, \
+                  coalesce(picked_build.cache_available AND {held}, false) DESC, \
                   (picked_derivation.inputs_recorded AND coalesce(picked_build.status NOT IN ({failed}), true)) DESC, \
-                  picked_output.derivation \
+                  coalesce({held}, true) DESC, picked_output.derivation \
          LIMIT 1",
         failed = crate::sql::status::build_in(&BuildStatus::TERMINAL_FAILURE),
+        held = "picked_output.name <> ALL(picked_build.unneeded_outputs)",
     )
 }
 

@@ -20,6 +20,7 @@ use crate::graph::predicates::{open_predicate, output_needed_predicate};
 use crate::graph::runtime_can_start::{
     complete_among, lost_completeness, reset_uncached_producers,
 };
+use crate::graph::store_path_references::select_runtime_needed_derivations;
 use crate::scheduling::assignment_record::{build_job_key_sql, no_open_assignment_predicate};
 use crate::status::TransitionChange;
 
@@ -31,9 +32,6 @@ fn needed_outputs_sql() -> String {
     )
 }
 
-/// Only an entry point for that derivation or a wanted open parent can make an output needed.
-/// Those rows form the start of the lookup. They avoid a scan of all parents of all builds
-/// that have unneeded outputs.
 fn unneeded_outputs_now_needed_sql() -> String {
     format!(
         "SELECT db.derivation FROM derivation_build db \
@@ -42,7 +40,11 @@ fn unneeded_outputs_now_needed_sql() -> String {
                                  UNION ALL \
                                  SELECT e.dependency FROM derivation_build p \
                                  JOIN derivation_dependency e ON e.derivation = p.derivation \
-                                 WHERE p.wanted AND {open}) \
+                                 WHERE p.wanted AND {open} \
+                                 UNION ALL \
+                                 SELECT runtime_needed.dependency FROM derivation_build p \
+                                 CROSS JOIN LATERAL ({runtime_needed}) runtime_needed \
+                                 WHERE p.wanted AND {open} AND p.missing_runtime_deps > 0) \
            AND EXISTS (SELECT 1 FROM derivation_output o \
                        WHERE o.derivation = db.derivation AND o.name = ANY(db.unneeded_outputs) \
                          AND {needed}) \
@@ -51,6 +53,7 @@ fn unneeded_outputs_now_needed_sql() -> String {
         idle = no_open_assignment_predicate(&build_job_key_sql("db.id")),
         open = open_predicate("p"),
         needed = output_needed_predicate("o"),
+        runtime_needed = select_runtime_needed_derivations("p.derivation"),
     )
 }
 
