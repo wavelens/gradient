@@ -113,7 +113,7 @@ rand_core       = { version = "0.10", default-features = false }
 sha2            = { version = "0.11", default-features = false }
 ssh-key         = { version = "0.7.0-rc.12", default-features = false, features = ["ecdsa", "ed25519", "rand_core", "std"] }
 aes-gcm         = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
-age             = { version = "0.11", default-features = false, features = ["armor", "ssh"] }
+age             = { version = "0.13", default-features = false, features = ["armor", "legacy-decrypt", "ssh"] }
 bech32          = { version = "0.12", default-features = false, features = ["std"] }
 curve25519-dalek = { version = "5", default-features = false }
 yaml_serde      = { version = "0.10", default-features = false }
