@@ -90,6 +90,7 @@ fn log_periodic_graph_consistency_report(
             counter_drift = report.counter_drift,
             reference_edge_changes = report.reference_edge_changes,
             walk_drift = report.walk_drift,
+            unneeded_output_extension_count = report.unneeded_output_extension_count,
             runtime_drift = report.runtime_drift,
             need_drift = report.need_drift,
             skipped_moves = report.skipped_moves,

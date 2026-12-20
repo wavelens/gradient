@@ -12,7 +12,9 @@ use gradient_entity::ids::{CacheId, CacheUpstreamId, EvaluationId};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::{Shape, shape};
 
-use super::{A, A_OUT, B, B_OUT, B_OUT2, C, C_OUT, C_OUT2, Case, D, D_OUT, commit_of, narinfo};
+use super::{
+    A, A_OUT, B, B_OUT, B_OUT2, B_OUT3, C, C_OUT, C_OUT2, Case, D, D_OUT, commit_of, narinfo,
+};
 use crate::messages::{Transition, UpstreamHit};
 
 fn a_builds_with(evaluation: EvaluationId, outputs_of_b: &[&str]) -> Shape {
@@ -996,6 +998,139 @@ async fn s17_a_complete_producer_whose_unneeded_output_only_another_project_hold
         "after 1: sb(D) fetchable, missing_runtime_deps"
     );
     case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+fn shared_build_whose_cached_dev_output_references_its_missing_bin_output(
+    e1: EvaluationId,
+) -> Shape {
+    shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building)
+        .derivation(A)
+        .inputs_recorded()
+        .entry_point("pkg.a")
+        .job()
+        .probed()
+        .drv_cached()
+        .output(A_OUT)
+        .depends_on_outputs(B, &["out"])
+        .derivation(B)
+        .inputs_recorded()
+        .job()
+        .drv_cached()
+        .output(B_OUT)
+        .named_output(B_OUT2, "dev")
+        .cached_path(B_OUT, "b")
+        .cached_path(B_OUT2, "b-dev")
+        .references(&[(B_OUT3, "b-bin")])
+}
+
+#[tokio::test]
+async fn s18_a_cached_output_referencing_a_missing_sibling_turns_unneeded_so_the_shared_build_stays_fetchable_for_its_parent()
+ {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shared_build_whose_cached_dev_output_references_its_missing_bin_output(e1)
+            .named_output(B_OUT3, "bin"),
+    )
+    .await;
+
+    case.upstream_probed(&[B]).await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (
+            b.cache_available,
+            b.unneeded_outputs,
+            b.missing_runtime_deps
+        ),
+        (true, vec!["bin".to_owned(), "dev".to_owned()], 0),
+        "after 1: sb(B) cache_available, unneeded_outputs, missing_runtime_deps"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn s19_the_consistency_check_marks_a_cached_output_referencing_an_unneeded_sibling_unneeded_and_unblocks_the_parent()
+ {
+    use sea_orm::ConnectionTrait as _;
+
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shared_build_whose_cached_dev_output_references_its_missing_bin_output(e1)
+            .unneeded_output(B_OUT3, "bin")
+            .unneeded_output(B_OUT2, "dev")
+            .probed()
+            .cache_available()
+            .build_status(BuildStatus::Substituted)
+            .derivation(A)
+            .build_status(BuildStatus::Queued),
+    )
+    .await;
+    let (a, b) = (case.sb(A).await.derivation, case.sb(B).await.derivation);
+    case.ctx
+        .worker_db
+        .execute_unprepared(&format!(
+            "UPDATE derivation_build SET unneeded_outputs = '{{bin}}', missing_runtime_deps = 1, \
+             fetchable = false WHERE derivation = '{b}'; \
+             UPDATE derivation_build SET status = 0, blocking_deps = 1 WHERE derivation = '{a}'"
+        ))
+        .await
+        .expect("the stuck rows the earlier probe wrote");
+
+    let report = case.drift().await;
+
+    assert_eq!(
+        report.unneeded_output_extension_count, 1,
+        "after 1: {report:?}"
+    );
+    assert_eq!(
+        case.sb(B).await.unneeded_outputs,
+        vec!["bin".to_owned(), "dev".to_owned()],
+        "after 1: sb(B) unneeded_outputs"
+    );
+    assert_eq!(
+        case.closure_state(B).await,
+        (true, 0),
+        "after 1: sb(B) fetchable, missing_runtime_deps"
+    );
+    assert_eq!(
+        case.queue_state(A).await,
+        (BuildStatus::Queued, 0),
+        "after 1: sb(A) status, blocking_deps"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn s20_a_cached_output_referencing_a_stored_unneeded_sibling_stays_needed() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shared_build_whose_cached_dev_output_references_its_missing_bin_output(e1)
+            .unneeded_output(B_OUT3, "bin")
+            .cached_path(B_OUT3, "b-bin")
+            .probed()
+            .cache_available()
+            .build_status(BuildStatus::Substituted)
+            .derivation(A)
+            .build_status(BuildStatus::Queued),
+    )
+    .await;
+
+    assert_eq!(
+        case.sb(B).await.unneeded_outputs,
+        vec!["bin".to_owned()],
+        "after seed: sb(B) unneeded_outputs"
+    );
+    assert_eq!(
+        case.closure_state(B).await,
+        (true, 0),
+        "after seed: sb(B) fetchable, missing_runtime_deps"
+    );
+    case.zero_drift("seed").await;
     case.finish().await;
 }
 

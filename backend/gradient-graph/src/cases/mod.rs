@@ -1358,6 +1358,7 @@ mod shared {
     pub(crate) const O2_OUT: &str = "90909090909090909090909090909090";
     pub(crate) const A_OUT2: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
     pub(crate) const B_OUT2: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
+    pub(crate) const B_OUT3: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
     pub(crate) const C_OUT2: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
     pub(crate) const SOURCE: &str = "k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0";
     pub(crate) const UNKNOWN_OUT: &str = "l0l0l0l0l0l0l0l0l0l0l0l0l0l0l0l0";

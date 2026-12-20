@@ -93,20 +93,21 @@ Changes to `evaluation.graph_version` can invalidate the per-entry-point status 
 |---|---|---|
 | 1 | Repair `derivation_runtime_dependency` for the source of each hash of a store path in `store_path_pending_runtime_dependency_recheck`. Add missing pairs of derivations. Delete pairs with no reference on either side. A transaction can process at most 2000 queued hashes. Repeat this step until the queue is empty. | `reference_edge_changes` |
 | 2 | Recount `unrecorded_input_closure_count` | `walk_drift` |
-| 3 | Recheck `missing_runtime_deps` and the path rows for shared builds queued in `derivation_build_pending_missing_runtime_deps_recheck`. The check can also cover their output paths and the paths referencing them. Recount both tables in full on drift | `runtime_drift` |
-| 4 | Correct `fetchable` over the repair scope, moving each parent's `blocking_deps` along | `counter_drift` |
-| 5 | Recount `wanted`, table-wide | `need_drift` |
-| 6 | `settle_skipped`: settle shared builds wanted by no evaluation to `Skipped`, thaw needed ones | `skipped_moves` |
-| 7 | Recount `blocking_deps` over the repair scope, then un-queue and queue | `counter_drift`, `unpromoted_startable` |
-| 8 | Adopt open shared builds that no evaluation names, below an open parent that a live evaluation names. Find them among builds without a `build_job` row | `adopted` |
-| 9 | Count unbacked outputs of terminal-success producers, without `unneeded_outputs` (read-only) | `unbacked_trusted_outputs` |
-| 10 | Recount evaluation shared-build counters | `eval_counter_drift` |
-| 11 | Tally `Building` evaluations where `active_shared_builds = 0`. These evaluations lack an open exec job and a queued continue file. Keep the tally read-only. | `wedged_building_evals` |
+| 3 | If `missing_runtime_deps` > 0 in a shared build, mark outputs that point to unneeded sibling outputs absent from the cache as unneeded. Cached dev outputs that point to missing bin outputs leave the build unfetchable otherwise. | `unneeded_output_extension_count` |
+| 4 | Recheck `missing_runtime_deps` and the path rows for shared builds queued in `derivation_build_pending_missing_runtime_deps_recheck`. The check can also cover their output paths and the paths referencing them. Recount both tables in full on drift | `runtime_drift` |
+| 5 | Correct `fetchable` over the repair scope, moving each parent's `blocking_deps` along | `counter_drift` |
+| 6 | Recount `wanted`, table-wide | `need_drift` |
+| 7 | `settle_skipped`: settle shared builds wanted by no evaluation to `Skipped`, thaw needed ones | `skipped_moves` |
+| 8 | Recount `blocking_deps` over the repair scope, then un-queue and queue | `counter_drift`, `unpromoted_startable` |
+| 9 | Adopt open shared builds that no evaluation names, below an open parent that a live evaluation names. Find them among builds without a `build_job` row | `adopted` |
+| 10 | Count unbacked outputs of terminal-success producers, without `unneeded_outputs` (read-only) | `unbacked_trusted_outputs` |
+| 11 | Recount evaluation shared-build counters | `eval_counter_drift` |
+| 12 | Tally `Building` evaluations where `active_shared_builds = 0`. These evaluations lack an open exec job and a queued continue file. Keep the tally read-only. | `wedged_building_evals` |
 
 - **Repair scope:** pending shared builds, their direct dependencies, `fetchable` rows with `missing_runtime_deps > 0`, and terminal-success rows without a set `fetchable` flag. Every pass must log the scope size under the `scope` field.
-- Steps 2 and 3 first compare each counter with its direct inputs. The full recount can only start on a mismatch.
+- Steps 2 and 4 first compare each counter with its direct inputs. The full recount can only start on a mismatch.
 - Agreeing counters already equal the recount result on the acyclic dependency graph.
-- Each step is a separate transaction by the graph writer. Steps 4 and 7 process up to 8,000 derivations in one transaction. Step 8 can scan up to 20,000 open builds in one transaction. Step 8 can then update the wanted flag for adopted builds at 8,000 per transaction. Steps 4 and 7 first use `try_lock_shared_builds` to lock each slice of 1,000 derivations. They recount that slice. Failed or canceled checks put only the in-progress transaction at risk. Committed steps stay intact.
+- Each step is a separate transaction by the graph writer. Steps 5 and 8 process up to 8,000 derivations in one transaction. Step 9 can scan up to 20,000 open builds in one transaction. Step 9 can then update the wanted flag for adopted builds at 8,000 per transaction. Steps 5 and 8 first use `try_lock_shared_builds` to lock each slice of 1,000 derivations. They recount that slice. Failed or canceled checks put only the in-progress transaction at risk. Committed steps stay intact.
 - A recount can read one snapshot and spread nothing. A chain of drifted rows will converge one level per interval.
 - Drift counts are rows already repaired. A warning naming only those rows is a successful self-repair.
 - Interval `0` will disable the check and the `graph-stuck-reheal` pass.
