@@ -33,6 +33,8 @@ gradient_db::sql! {
         tier = Bulk;
 }
 
+const FAILED_LOG_READS_AT_ONCE: usize = 8;
+
 pub fn create_log_table(conn: &Connection) -> Result<()> {
     conn.execute(
         "CREATE TABLE build_log (build_attempt TEXT PRIMARY KEY, log TEXT NOT NULL)",
@@ -66,20 +68,23 @@ pub async fn fetch_failed_logs<C: ConnectionTrait>(
         .await
         .context("query failed attempts")?;
 
-    let mut entries = Vec::with_capacity(failed.len());
-    for row in &failed {
-        let Some(id) = row.try_get_by_index::<Option<String>>(0).ok().flatten() else {
-            continue;
-        };
-        let Ok(attempt_id) = id.parse::<BuildAttemptId>() else {
-            continue;
-        };
-
-        match logs.read(attempt_id).await {
-            Ok(text) if !text.is_empty() => entries.push((id, text)),
-            Ok(_) => {}
-            Err(e) => tracing::warn!(attempt = %id, error = %e, "report: log unreadable, skipping"),
-        }
+    let attempts: Vec<(String, BuildAttemptId)> = failed
+        .iter()
+        .filter_map(|row| {
+            let id = row.try_get_by_index::<Option<String>>(0).ok().flatten()?;
+            let attempt_id = id.parse::<BuildAttemptId>().ok()?;
+            Some((id, attempt_id))
+        })
+        .collect();
+    let mut entries = Vec::with_capacity(attempts.len());
+    for chunk in attempts.chunks(FAILED_LOG_READS_AT_ONCE) {
+        let read = futures::future::join_all(
+            chunk
+                .iter()
+                .map(|(id, attempt_id)| read_log(logs, id, *attempt_id)),
+        )
+        .await;
+        entries.extend(read.into_iter().flatten());
     }
 
     let attempts_available = db
@@ -94,6 +99,21 @@ pub async fn fetch_failed_logs<C: ConnectionTrait>(
         entries,
         attempts_available,
     })
+}
+
+async fn read_log(
+    logs: &dyn LogStorage,
+    id: &str,
+    attempt_id: BuildAttemptId,
+) -> Option<(String, String)> {
+    match logs.read(attempt_id).await {
+        Ok(text) if !text.is_empty() => Some((id.to_owned(), text)),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(attempt = %id, error = %e, "report: log unreadable, skipping");
+            None
+        }
+    }
 }
 
 pub fn write_failed_logs(

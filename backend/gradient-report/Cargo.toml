@@ -20,6 +20,7 @@ workspace = true
 [dependencies]
 gradient-redact = { workspace = true }
 anyhow = { workspace = true }
+futures = { workspace = true }
 gradient-db = { workspace = true }
 gradient-entity = { workspace = true }
 gradient-storage = { workspace = true }

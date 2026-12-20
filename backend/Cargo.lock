@@ -3110,6 +3110,7 @@ version = "2.1.1"
 dependencies = [
  "anyhow",
  "chrono",
+ "futures",
  "gradient-db",
  "gradient-entity",
  "gradient-fixtures",

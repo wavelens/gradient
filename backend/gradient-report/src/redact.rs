@@ -117,6 +117,24 @@ impl Redactor {
         }
     }
 
+    pub fn redact_other_build_job_ids(&self, score_breakdown: &str) -> String {
+        if self.opts.include_instance {
+            return score_breakdown.to_owned();
+        }
+        let Ok(mut breakdown) = serde_json::from_str::<serde_json::Value>(score_breakdown) else {
+            return score_breakdown.to_owned();
+        };
+        let running_builds = breakdown
+            .pointer_mut("/overlap_check/running_builds")
+            .and_then(serde_json::Value::as_array_mut);
+        for build in running_builds.into_iter().flatten() {
+            if let Some(build) = build.as_object_mut() {
+                build.remove("dispatched_job");
+            }
+        }
+        breakdown.to_string()
+    }
+
     /// Free text is redacted in one pass against every minted pseudonym and any named store path.
     /// The longest match is going first. A shorter prefix cannot clip a longer original, and a
     /// later pseudonym cannot rewrite a token.
@@ -135,6 +153,11 @@ impl Redactor {
         matcher
             .as_ref()
             .map_or(out.clone(), |m| m.replacements.apply_str(&out))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn matcher_compilations(&self) -> usize {
+        self.compilations.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn log_redactions(&self) -> String {
@@ -221,6 +244,23 @@ mod tests {
         assert!(
             first.starts_with("repo-"),
             "token should name its kind: {first}"
+        );
+    }
+
+    #[test]
+    fn other_build_job_ids_leave_a_report_without_the_instance_sections() {
+        let breakdown = r#"{"overlap_check":{"kind":"phase_overlap","running_builds":[{"dispatched_job":"0190a5b2-0000-7000-8000-000000000001","steps":[]}]}}"#;
+        let evaluation_only = Redactor::new(ReportOptions {
+            include_instance: false,
+            ..opts(true, false)
+        });
+        assert_eq!(
+            evaluation_only.redact_other_build_job_ids(breakdown),
+            r#"{"overlap_check":{"kind":"phase_overlap","running_builds":[{"steps":[]}]}}"#
+        );
+        assert_eq!(
+            Redactor::new(opts(true, false)).redact_other_build_job_ids(breakdown),
+            breakdown
         );
     }
 

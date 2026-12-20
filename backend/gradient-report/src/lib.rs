@@ -14,7 +14,8 @@ mod tables;
 
 pub use config_snapshot::write_config_snapshot;
 pub use extract::{
-    create_table, fetch_rows, manifest_row, redact_row, scope_statement, write_rows,
+    create_table, fetch_rows, manifest_row, redact_free_text_columns, redact_non_free_text_columns,
+    redact_row, scope_statement, write_rows,
 };
 pub use logs::{FetchedLogs, create_log_table, fetch_failed_logs, insert_log, write_failed_logs};
 pub use redact::Redactor;
@@ -25,7 +26,7 @@ pub use tables::{Row, TableSpec, eval_scope_tables, exec_tables, instance_tables
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gradient_storage::LogStorage;
 use gradient_types::{RuntimeConfig, StorePathMapper};
 use sea_orm::ConnectionTrait;
@@ -47,13 +48,23 @@ pub async fn generate_report<C: ConnectionTrait>(
     opts: ReportOptions,
     out: &Path,
 ) -> Result<()> {
-    let mut fetched: Vec<(&'static TableSpec, Vec<Row>)> = Vec::new();
-    for (spec, scope) in requested_tables(&opts) {
-        let id = match scope {
-            Scope::Evaluation => evaluation,
-            Scope::Project => project,
-        };
-        fetched.push((spec, fetch_rows(db, spec, id).await?));
+    let requested: Vec<(&'static TableSpec, Uuid)> = requested_tables(&opts)
+        .into_iter()
+        .map(|(spec, scope)| match scope {
+            Scope::Evaluation => (spec, evaluation),
+            Scope::Project => (spec, project),
+        })
+        .collect();
+    let mut fetched: Vec<(&'static TableSpec, Vec<Row>)> = Vec::with_capacity(requested.len());
+    for chunk in requested.chunks(TABLE_QUERY_CONCURRENCY) {
+        fetched.extend(
+            futures::future::try_join_all(
+                chunk
+                    .iter()
+                    .map(|&(spec, scope)| fetch_table(db, spec, scope)),
+            )
+            .await?,
+        );
     }
 
     let logs = if opts.include_logs {
@@ -68,7 +79,8 @@ pub async fn generate_report<C: ConnectionTrait>(
     let mapper = ctx.mapper.clone();
 
     tokio::task::spawn_blocking(move || {
-        let conn = open_report(&path)?;
+        let mut conn = open_report(&path)?;
+        let conn = conn.transaction().context("begin report transaction")?;
         write_meta(
             &conn,
             &evaluation,
@@ -77,12 +89,23 @@ pub async fn generate_report<C: ConnectionTrait>(
         )?;
 
         let redactor = Redactor::new(opts);
-        let mut manifest = Vec::with_capacity(fetched.len() + 1);
-        for (spec, rows) in &fetched {
+        let partly_redacted: Vec<(&TableSpec, Vec<Row>)> = fetched
+            .into_iter()
+            .map(|(spec, rows)| {
+                let rows = rows
+                    .into_iter()
+                    .map(|r| redact_non_free_text_columns(spec, &redactor, &mapper, r))
+                    .collect();
+                (spec, rows)
+            })
+            .collect();
+
+        let mut manifest = Vec::with_capacity(partly_redacted.len() + 1);
+        for (spec, rows) in partly_redacted {
             create_table(&conn, spec)?;
             let redacted: Vec<Row> = rows
-                .iter()
-                .map(|r| redact_row(spec, &redactor, &mapper, r))
+                .into_iter()
+                .map(|r| redact_free_text_columns(spec, &redactor, r))
                 .collect();
             write_rows(&conn, spec, &redacted)?;
             manifest.push(manifest_row(spec, &redactor, redacted.len() as i64));
@@ -97,10 +120,21 @@ pub async fn generate_report<C: ConnectionTrait>(
         }
 
         write_manifest(&conn, &manifest)?;
+        conn.commit().context("commit report transaction")?;
         Ok(())
     })
     .await
     .map_err(|e| anyhow::anyhow!("report writer panicked: {e}"))?
+}
+
+const TABLE_QUERY_CONCURRENCY: usize = 4;
+
+async fn fetch_table<C: ConnectionTrait>(
+    db: &C,
+    spec: &'static TableSpec,
+    scope: Uuid,
+) -> Result<(&'static TableSpec, Vec<Row>)> {
+    Ok((spec, fetch_rows(db, spec, scope).await?))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

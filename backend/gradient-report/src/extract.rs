@@ -11,7 +11,9 @@ use sea_orm::{ConnectionTrait, Statement};
 
 use crate::redact::Redactor;
 use crate::schema::ManifestRow;
-use crate::tables::{Row, TableSpec, map_stored_value_to_original_form, redact_value};
+use crate::tables::{
+    Row, TableSpec, is_pseudonym_matched_free_text, map_stored_value_to_original_form, redact_value,
+};
 use gradient_types::StorePathMapper;
 
 pub fn redact_row(
@@ -20,19 +22,38 @@ pub fn redact_row(
     mapper: &StorePathMapper,
     row: &Row,
 ) -> Row {
-    spec.columns
-        .iter()
-        .enumerate()
-        .map(|(i, column)| {
-            let original = map_stored_value_to_original_form(
-                mapper,
-                spec.name,
-                column,
-                row.get(i).cloned().flatten(),
-            );
+    let row = redact_non_free_text_columns(spec, redactor, mapper, row.clone());
+    redact_free_text_columns(spec, redactor, row)
+}
+
+/// Free text can match against every pseudonym generated so far. Run this pass over all tables
+/// before [`redact_free_text_columns`] to generate every pseudonym first. The matcher can build
+/// once instead of once per new pseudonym.
+pub fn redact_non_free_text_columns(
+    spec: &TableSpec,
+    redactor: &Redactor,
+    mapper: &StorePathMapper,
+    mut row: Row,
+) -> Row {
+    row.resize(spec.columns.len(), None);
+    for (column, cell) in spec.columns.iter().zip(row.iter_mut()) {
+        let original = map_stored_value_to_original_form(mapper, spec.name, column, cell.take());
+        *cell = if is_pseudonym_matched_free_text(spec.name, column) {
+            original
+        } else {
             redact_value(redactor, spec.name, column, original)
-        })
-        .collect()
+        };
+    }
+    row
+}
+
+pub fn redact_free_text_columns(spec: &TableSpec, redactor: &Redactor, mut row: Row) -> Row {
+    for (column, cell) in spec.columns.iter().zip(row.iter_mut()) {
+        if is_pseudonym_matched_free_text(spec.name, column) {
+            *cell = redact_value(redactor, spec.name, column, cell.take());
+        }
+    }
+    row
 }
 
 pub fn create_table(conn: &Connection, spec: &TableSpec) -> Result<()> {
