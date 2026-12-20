@@ -2407,7 +2407,7 @@ paths:
       tags:
       - board
       summary: Assigned job detail
-      description: 'Assignment records describe a single job and its timeline. The `phases` of an exec job can also store the reported phases as spans. `assigned_scheduler_reasoning` (score, per-rule breakdown, worker, job and instance context, runner-up candidates) is for superusers only. The value is null for other users. ``can_open_worker_metrics_page`` is true when the caller is a member of the job''s project. Only members can open the statistics page for a worker. `can_view_project` is true when the caller can open the project page for that job (the project is public or the caller can view that project). Superusers can view jobs in every project. They cannot always view those project pages. `retried_by`: the next assignment after this one on the same job (if any). `evaluation.status`: the current status of the whole evaluation. `outcome`: the result of this job.'
+      description: 'Assignment records describe a single job and its timeline. The `phases` of an exec job can also store the reported phases as spans. `assigned_scheduler_reasoning` (score, per-rule breakdown, worker, job and instance context, runner-up candidates) is for superusers only. The value is null for other users. ``can_open_worker_metrics_page`` is true when the caller is a member of the job''s project. Only members can open the statistics page for a worker. `can_view_project` is true when the caller can open the project page for that job (the project is public or the caller can view that project). Superusers can view jobs in every project. They cannot always view those project pages. `retried_by`: the next assignment after this one on the same job (if any). `evaluation.status`: the current status of the whole evaluation. `outcome`: the result of this job. `cpu_ram_phases`: CPU and RAM usage that workers measure for the build of this job. The segments follow build order, one per phase. The list is empty when no measurements exist. `running_build_packages` can map each dispatched job ID to the package name of a build that ran on the worker when the scheduler scored this job.'
       operationId: getBoardJob
       parameters:
       - name: id
@@ -18561,6 +18561,7 @@ components:
       - worker_context
       - job_context
       - instance_context
+      - running_build_packages
       properties:
         score:
           type: number
@@ -18570,6 +18571,13 @@ components:
         job_context: {}
         instance_context: {}
         candidates: {}
+        running_build_packages:
+          type: object
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+            format: uuid
     AttemptEndReason:
       type: string
       enum:
@@ -20878,6 +20886,8 @@ components:
           $ref: '#/components/schemas/DerivationId'
         target:
           $ref: '#/components/schemas/DerivationId'
+        kind:
+          $ref: '#/components/schemas/DependencyUse'
     DependencyGraphNode:
       type: object
       required:
@@ -20909,6 +20919,17 @@ components:
           - string
           - 'null'
           format: date-time
+    DependencyUse:
+      type: string
+      description: |-
+        Use of the source by the target of a dependency edge.
+        `runtime`: Reference from the target output to the source output.
+        `build_time`: Source requirement limited to the target build.
+        `source`: The source is a fixed-output derivation for a download, such as a source tarball, Git checkout, or patch.
+      enum:
+      - runtime
+      - build_time
+      - source
     DerivationId:
       type: string
       format: uuid
@@ -21001,6 +21022,7 @@ components:
         - evaluation_id
         - previous_attempts
         - passed_over
+        - cpu_ram_phases
         properties:
           id:
             type: string
@@ -21098,6 +21120,10 @@ components:
             format: uuid
           passed_over:
             type: boolean
+          cpu_ram_phases:
+            type: array
+            items:
+              $ref: '#/components/schemas/PhaseMeasurement'
     DispatchedJobId:
       type: string
       format: uuid
@@ -25593,6 +25619,28 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/PersonAccessReason'
+    PhaseMeasurement:
+      type: object
+      description: |-
+        One measured segment of a build: how long it lasted, the average CPU use in millicores (1000 =
+        one core) and the peak RAM in MB.
+      required:
+      - duration_ms
+      - avg_millicores
+      - peak_ram_mb
+      properties:
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        avg_millicores:
+          type: integer
+          format: int32
+          minimum: 0
+        peak_ram_mb:
+          type: integer
+          format: int64
+          minimum: 0
     PrGranularity:
       type: string
       enum:

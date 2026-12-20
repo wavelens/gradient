@@ -7,23 +7,32 @@
 import { TestBed } from '@angular/core/testing';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { ActivatedRoute, ParamMap, convertToParamMap, provideRouter } from '@angular/router';
-import { BehaviorSubject, Observable, Subject, of, throwError } from 'rxjs';
+import { BehaviorSubject, Observable, Subject, map, of, throwError } from 'rxjs';
 import { EvaluationsService } from '@core/services/evaluations.service';
 import { LiveEvent, LiveService } from '@core/services/live.service';
 import { DependencyTreeComponent } from './dependency-tree.component';
-import { BuildGraph, GraphDirection } from '@core/models';
+import { BuildGraph, DependencyEdge, GraphDirection } from '@core/models';
 
 const node = (id: string, status: string | null) => ({
   id, build: status == null ? null : id, name: id, path: `/nix/store/hash-${id}.drv`, status,
   build_time_ms: null, build_started_at: null,
 });
 
-type Shown = Omit<BuildGraph, 'truncated' | 'truncated_node_ids'> & Partial<BuildGraph>;
+type ShownEdge = Omit<DependencyEdge, 'kind'> & Partial<DependencyEdge>;
+type Shown = Omit<BuildGraph, 'truncated' | 'truncated_node_ids' | 'edges'> &
+  Partial<Omit<BuildGraph, 'edges'>> & { edges: ShownEdge[] };
+
+const withKinds = (graph: Shown): BuildGraph => ({
+  truncated: false,
+  truncated_node_ids: [],
+  ...graph,
+  edges: graph.edges.map((edge) => ({ kind: 'build_time', ...edge })),
+});
 
 interface SetupOptions {
   dependents?: Shown;
-  firstLoad?: Observable<BuildGraph>;
-  graphsByBuildAndDirection?: Record<string, Observable<BuildGraph>>;
+  firstLoad?: Observable<Shown>;
+  graphsByBuildAndDirection?: Record<string, Observable<Shown>>;
 }
 
 describe('DependencyTreeComponent', () => {
@@ -34,12 +43,12 @@ describe('DependencyTreeComponent', () => {
     const frames = new Subject<LiveEvent>();
     const params = new BehaviorSubject<ParamMap>(convertToParamMap({ project: 'proj', buildId: 'b1' }));
     const graphs: Record<GraphDirection, BuildGraph> = {
-      build_dependencies: { truncated: false, truncated_node_ids: [], ...dependencies },
-      same_evaluation_dependents: { truncated: false, truncated_node_ids: [], root: dependencies.root, nodes: [dependencies.nodes[0]], edges: [], ...options.dependents },
+      build_dependencies: withKinds(dependencies),
+      same_evaluation_dependents: withKinds({ root: dependencies.root, nodes: [dependencies.nodes[0]], edges: [], ...options.dependents }),
     };
     const getBuildGraph = vi.fn((id: string, direction: GraphDirection) =>
-      options.graphsByBuildAndDirection?.[`${id}:${direction}`] ?? of(graphs[direction]));
-    if (options.firstLoad) getBuildGraph.mockReturnValueOnce(options.firstLoad);
+      options.graphsByBuildAndDirection?.[`${id}:${direction}`]?.pipe(map(withKinds)) ?? of(graphs[direction]));
+    if (options.firstLoad) getBuildGraph.mockReturnValueOnce(options.firstLoad.pipe(map(withKinds)));
     TestBed.configureTestingModule({
       imports: [DependencyTreeComponent],
       providers: [
@@ -81,7 +90,7 @@ describe('DependencyTreeComponent', () => {
 
     expect(columns().map(names)).toEqual([['b1'], ['lib']]);
     expect(el.querySelector('.header-name')?.textContent).toContain('b1');
-    expect(el.querySelector('.info-name')?.textContent).toBe('b1');
+    expect(el.querySelector('.info-name')?.textContent).toBe('hash-b1');
     const dependents = el.querySelector('.info-dependents')!;
     expect(dependents.textContent).toContain('Dependents (1):');
     expect(dependents.querySelector('a')?.getAttribute('href')).toBe('/project/proj/dependency-tree/app?eval=e1');
@@ -100,7 +109,7 @@ describe('DependencyTreeComponent', () => {
     expect(columns().map(names)).toEqual([['b1'], ['lib'], ['libc']]);
     click('libc');
     expect(columns().map(names)).toEqual([['lib'], ['libc'], []]);
-    expect(el.querySelector('.info-name')?.textContent).toBe('libc');
+    expect(el.querySelector('.info-name')?.textContent).toBe('hash-libc');
     expect(el.querySelector('.info-dependents gr-skeleton')).not.toBeNull();
 
     vi.advanceTimersByTime(150);
@@ -119,6 +128,24 @@ describe('DependencyTreeComponent', () => {
     });
 
     expect(names(columns()[1])).toEqual(['z-broken', 'a-cached', 'b-cached']);
+    fixture.destroy();
+  });
+
+  it('lists runtime dependencies, then build-time dependencies, then sources under headings', () => {
+    const { columns, names, fixture } = setup({
+      root: 'b1',
+      nodes: [node('b1', 'Queued'), node('src', 'Completed'), node('gcc', 'FailedPermanent'), node('glibc', 'Completed'), node('cmake', 'Completed')],
+      edges: [
+        { source: 'src', target: 'b1', kind: 'source' },
+        { source: 'gcc', target: 'b1', kind: 'build_time' },
+        { source: 'glibc', target: 'b1', kind: 'runtime' },
+        { source: 'cmake', target: 'b1', kind: 'build_time' },
+      ],
+    });
+
+    const column = columns()[1];
+    expect(names(column)).toEqual(['glibc', 'gcc', 'cmake', 'src']);
+    expect([...column.querySelectorAll('.column-group')].map((heading) => heading.textContent?.trim())).toEqual(['Runtime', 'Build time', 'Sources']);
     fixture.destroy();
   });
 
@@ -155,7 +182,7 @@ describe('DependencyTreeComponent', () => {
     nodes: [node('b1', 'Building'), node('l1', 'Completed'), node('l2', 'Completed'), node('l3', 'Completed')],
     edges: [{ source: 'l1', target: 'b1' }, { source: 'l2', target: 'l1' }, { source: 'l3', target: 'l2' }],
   };
-  const l2Dependencies: BuildGraph = {
+  const l2Dependencies: Shown = {
     truncated: false,
     truncated_node_ids: [],
     root: 'l2',
@@ -164,7 +191,7 @@ describe('DependencyTreeComponent', () => {
   };
 
   it('fetches the dependencies of a build whose list the server cut short', () => {
-    const deeper = new Subject<BuildGraph>();
+    const deeper = new Subject<Shown>();
     const { el, columns, names, click, getBuildGraph, fixture } = setup(truncatedChain, { graphsByBuildAndDirection: { 'l2:build_dependencies': deeper } });
 
     click('l1');
@@ -198,7 +225,7 @@ describe('DependencyTreeComponent', () => {
   });
 
   it('says when the details of a build fail to load and loads them again on Retry', () => {
-    const failures: Record<string, Observable<BuildGraph>> = { 'lib:same_evaluation_dependents': throwError(() => new Error('offline')) };
+    const failures: Record<string, Observable<Shown>> = { 'lib:same_evaluation_dependents': throwError(() => new Error('offline')) };
     const { el, click, getBuildGraph, fixture } = setup(
       { root: 'b1', nodes: [node('b1', 'Completed'), node('lib', 'Completed')], edges: [{ source: 'lib', target: 'b1' }] },
       { graphsByBuildAndDirection: failures },
@@ -264,7 +291,7 @@ describe('DependencyTreeComponent', () => {
     fixture.detectChanges();
     expect(cmp.buildSearchText()).toBe('');
     expect(columns().map(names)).toEqual([['lib'], ['openssl'], []]);
-    expect(el.querySelector('.info-name')?.textContent).toBe('openssl');
+    expect(el.querySelector('.info-name')?.textContent).toBe('hash-openssl');
     fixture.destroy();
   });
 
@@ -341,7 +368,7 @@ describe('DependencyTreeComponent', () => {
   });
 
   it('shows skeletons in the page layout until the first load arrives', () => {
-    const pending = new Subject<BuildGraph>();
+    const pending = new Subject<Shown>();
     const loaded = { root: 'b1', nodes: [node('b1', 'Completed'), node('lib', 'Completed')], edges: [{ source: 'lib', target: 'b1' }] };
     const { el, columns, names, fixture } = setup(loaded, { firstLoad: pending });
 

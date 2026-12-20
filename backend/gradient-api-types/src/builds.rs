@@ -306,10 +306,25 @@ pub struct DependencyGraphNode {
     pub build_started_at: Option<chrono::NaiveDateTime>,
 }
 
+/// Use of the source by the target of a dependency edge.
+/// `runtime`: Reference from the target output to the source output.
+/// `build_time`: Source requirement limited to the target build.
+/// `source`: The source is a fixed-output derivation for a download, such as a source tarball, Git checkout, or patch.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyUse {
+    Runtime,
+    #[default]
+    BuildTime,
+    Source,
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, utoipa::ToSchema)]
 pub struct DependencyEdge {
     pub source: DerivationId,
     pub target: DerivationId,
+    #[serde(default)]
+    pub kind: DependencyUse,
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]

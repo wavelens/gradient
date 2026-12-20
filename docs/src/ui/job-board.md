@@ -72,6 +72,15 @@ A slow job's timeline shows where the time went. The score explains why the serv
 
 **Abort** can halt a running job in any project for a superuser.
 
+### Resource Usage
+
+CPU cores and RAM across the job build appear in the **Resource usage** section. A toggle can switch between the two views.
+
+- **Measured:** CPU cores and RAM GB per phase, as the worker recorded them during the build. Visible to everyone who can see the job.
+- **At dispatch:** The scheduler made this prediction when it assigned the job. The chart can display this job in accent colour above builds already running on the same worker. Builds already running on the same worker use muted colour. Dashed lines mark the worker's core count and RAM. Peak cores, peak RAM and parallel build count appear on the summary line. Hover can reveal the name of the other build. Click can open that job's page. Superuser only.
+
+Jobs without recorded phases got a flat reservation for the whole build, labelled "no recorded phases, flat reservation" in the chart. The **At dispatch** view doesn't appear if schedulers skip the overlap check. A note with the reason goes in too. See [Scoring](../contributors/scheduler/scoring.md#contexts) for the overlap check.
+
 ### Cluster Jobs
 
 [Multi-node exec jobs](../exec/multi-node.md) and [split evaluations](../guides/multi-node-evaluations.md) form cluster jobs. Cluster jobs hold one sub job per node or part.

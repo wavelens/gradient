@@ -50,12 +50,3 @@ impl From<Model> for gradient_api_types::ClosureEdge {
         }
     }
 }
-
-impl From<Model> for gradient_api_types::DependencyEdge {
-    fn from(edge: Model) -> Self {
-        Self {
-            source: edge.dependency,
-            target: edge.derivation,
-        }
-    }
-}

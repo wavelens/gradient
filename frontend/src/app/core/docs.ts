@@ -41,6 +41,7 @@ export type DocLink =
   | 'reference/wildcards/'
   | 'ui/job-board/'
   | 'ui/job-board/#job-inspection'
+  | 'ui/job-board/#resource-usage'
   | 'ui/job-board/#storage-metrics'
   | 'ui/job-board/#workers'
   | 'ui/members-and-roles/#project-roles'

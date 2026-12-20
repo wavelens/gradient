@@ -41,6 +41,7 @@ export interface ChartTheme {
   text: string;
   textStrong: string;
   muted: string;
+  accent: string;
   mono: string;
   grid: string;
   border: string;

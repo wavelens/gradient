@@ -56,6 +56,9 @@
         @for (column of visibleColumns(); track column.depth) {
           <ul class="build-column" [attr.aria-label]="column.label">
             @for (node of column.nodes; track node.id) {
+              @if (column.groupHeadingByNodeId.get(node.id); as heading) {
+                <li class="column-group" aria-hidden="true">{{ heading }}</li>
+              }
               @let selected = node.id === column.selectedId;
               @let current = selected && column.depth === derivationPath().length - 1;
               <li>
@@ -86,7 +89,7 @@
       @if (selectedBuildNode(); as node) {
         <div class="info-head">
           <gr-status-icon [phase]="phase(node.status)" />
-          <h2 class="info-name" [title]="node.path">{{ node.name }}</h2>
+          <h2 class="info-name" [title]="node.path">{{ derivationStoreName(node) }}</h2>
           <span class="info-status">{{ statusLabel(node.status) }}@if (duration(node)) { · {{ duration(node) }}}</span>
           <div class="info-actions">
             @if (selectedBuildLogLink(); as logLink) {

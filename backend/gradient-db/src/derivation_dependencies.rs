@@ -7,6 +7,7 @@
 use gradient_types::*;
 use sea_orm::sea_query::Query;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use std::collections::HashSet;
 
 pub async fn of_derivations<C: ConnectionTrait>(
     db: &C,
@@ -30,6 +31,27 @@ pub async fn build_inputs_of<C: ConnectionTrait>(
         .await
 }
 
+pub async fn runtime_dependency_pairs<C: ConnectionTrait>(
+    db: &C,
+    derivations: &[DerivationId],
+) -> Result<HashSet<(DerivationId, DerivationId)>, DbErr> {
+    if derivations.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let ids: Vec<sea_orm::prelude::Uuid> = derivations.iter().map(|d| d.into_inner()).collect();
+    db.query_all_raw(RUNTIME_DEPENDENCY_PAIRS.bind([ids.into()]))
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                DerivationId::new(row.try_get("", "derivation")?),
+                DerivationId::new(row.try_get("", "dependency")?),
+            ))
+        })
+        .collect()
+}
+
 pub async fn build_dependents_of<C: ConnectionTrait>(
     db: &C,
     evaluation: EvaluationId,
@@ -48,6 +70,11 @@ pub async fn build_dependents_of<C: ConnectionTrait>(
 }
 
 crate::sql! {
+    RUNTIME_DEPENDENCY_PAIRS = "SELECT derivation, dependency FROM derivation_runtime_dependency \
+     WHERE derivation = ANY($1::uuid[]) AND dependency = ANY($1::uuid[])",
+        params = [DerivationIds(500)],
+        tier = Bulk;
+
     BUILD_METRIC_VALUES_COPIED_FROM_DERIVATION = r#"
 SELECT
     coalesce((SELECT array_agg(input.pname ORDER BY input.pname)

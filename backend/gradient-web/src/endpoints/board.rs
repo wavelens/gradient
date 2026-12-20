@@ -671,6 +671,26 @@ pub struct DispatchedJobDetail {
     pub previous_attempts: Vec<AttemptSummary>,
     pub retried_by: Option<Uuid>,
     pub passed_over: bool,
+    pub cpu_ram_phases: Vec<PhaseMeasurement>,
+}
+
+/// One measured segment of a build: how long it lasted, the average CPU use in millicores (1000 =
+/// one core) and the peak RAM in MB.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct PhaseMeasurement {
+    pub duration_ms: u64,
+    pub avg_millicores: u32,
+    pub peak_ram_mb: u64,
+}
+
+impl From<gradient_wire::types::ResourceUsageSegment> for PhaseMeasurement {
+    fn from(segment: gradient_wire::types::ResourceUsageSegment) -> Self {
+        Self {
+            duration_ms: segment.duration_ms,
+            avg_millicores: segment.avg_millicores,
+            peak_ram_mb: segment.peak_ram_mb,
+        }
+    }
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -681,6 +701,28 @@ pub struct AssignedJobSchedulerReasoning {
     pub job_context: serde_json::Value,
     pub instance_context: serde_json::Value,
     pub candidates: Option<serde_json::Value>,
+    pub running_build_packages: HashMap<Uuid, String>,
+}
+
+async fn load_running_build_package_names<C: ConnectionTrait>(
+    db: &C,
+    score_breakdown: &serde_json::Value,
+) -> Result<HashMap<Uuid, String>, sea_orm::DbErr> {
+    let ids: Vec<DispatchedJobId> = score_breakdown
+        .pointer("/overlap_check/running_builds")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|build| serde_json::from_value(build.get("dispatched_job")?.clone()).ok())
+        .collect();
+
+    Ok(
+        gradient_db::scheduling::assignment_record::load_package_names(db, &ids)
+            .await?
+            .into_iter()
+            .map(|(id, pname)| (id.into_inner(), pname))
+            .collect(),
+    )
 }
 
 #[utoipa::path(
@@ -689,7 +731,7 @@ pub struct AssignedJobSchedulerReasoning {
     operation_id = "getBoardJob",
     tag = "board",
     summary = "Assigned job detail",
-    description = "Assignment records describe a single job and its timeline. The `phases` of an exec job can also store the reported phases as spans. `assigned_scheduler_reasoning` (score, per-rule breakdown, worker, job and instance context, runner-up candidates) is for superusers only. The value is null for other users. ``can_open_worker_metrics_page`` is true when the caller is a member of the job's project. Only members can open the statistics page for a worker. `can_view_project` is true when the caller can open the project page for that job (the project is public or the caller can view that project). Superusers can view jobs in every project. They cannot always view those project pages. `retried_by`: the next assignment after this one on the same job (if any). `evaluation.status`: the current status of the whole evaluation. `outcome`: the result of this job.",
+    description = "Assignment records describe a single job and its timeline. The `phases` of an exec job can also store the reported phases as spans. `assigned_scheduler_reasoning` (score, per-rule breakdown, worker, job and instance context, runner-up candidates) is for superusers only. The value is null for other users. ``can_open_worker_metrics_page`` is true when the caller is a member of the job's project. Only members can open the statistics page for a worker. `can_view_project` is true when the caller can open the project page for that job (the project is public or the caller can view that project). Superusers can view jobs in every project. They cannot always view those project pages. `retried_by`: the next assignment after this one on the same job (if any). `evaluation.status`: the current status of the whole evaluation. `outcome`: the result of this job. `cpu_ram_phases`: CPU and RAM usage that workers measure for the build of this job. The segments follow build order, one per phase. The list is empty when no measurements exist. `running_build_packages` can map each dispatched job ID to the package name of a build that ran on the worker when the scheduler scored this job.",
     params(("id" = Uuid, Path)),
     responses((status = OK, description = "Job detail", body = DispatchedJobDetail), WebError)
 )]
@@ -733,6 +775,11 @@ pub async fn get_dispatched_job(
             candidate_subject(c.kind, &c.job_id, c.evaluation_id),
         )
         .await?;
+        let running_build_packages = if scope.is_all() {
+            load_running_build_package_names(&state.web_db, &c.score_breakdown).await?
+        } else {
+            HashMap::new()
+        };
 
         return Ok(ok_json(DispatchedJobDetail {
             id: c.id.into(),
@@ -784,10 +831,12 @@ pub async fn get_dispatched_job(
                 job_context: c.job_context,
                 instance_context: c.instance_context,
                 candidates: None,
+                running_build_packages,
             }),
             previous_attempts: Vec::new(),
             retried_by: None,
             passed_over: !c.won,
+            cpu_ram_phases: Vec::new(),
         }));
     }
 
@@ -877,6 +926,19 @@ pub async fn get_dispatched_job(
         }
         None => None,
     };
+    let cpu_ram_phases = gradient_db::scheduling::assignment_record::dispatched_job_metric_phases(
+        &state.web_db,
+        j.id,
+    )
+    .await?
+    .into_iter()
+    .map(PhaseMeasurement::from)
+    .collect();
+    let running_build_packages = if scope.is_all() {
+        load_running_build_package_names(&state.web_db, &j.score_breakdown).await?
+    } else {
+        HashMap::new()
+    };
 
     Ok(ok_json(DispatchedJobDetail {
         id: j.id.into(),
@@ -932,10 +994,12 @@ pub async fn get_dispatched_job(
             job_context: j.job_context,
             instance_context: j.instance_context.unwrap_or(serde_json::Value::Null),
             candidates: j.candidates,
+            running_build_packages,
         }),
         previous_attempts,
         retried_by,
         passed_over: false,
+        cpu_ram_phases,
     }))
 }
 
