@@ -62,5 +62,6 @@ xz2               = { workspace = true }
 gradient-daemon = { workspace = true, features = ["mock"] }
 gradient-util = { workspace = true, features = ["test-functions"] }
 gradient-wire = { workspace = true, features = ["testing"] }
+hyper-util    = { workspace = true }
 tokio         = { workspace = true, features = ["macros", "rt"] }
 wiremock      = { workspace = true }
