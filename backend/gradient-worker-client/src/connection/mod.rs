@@ -15,8 +15,6 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::instrument;
 
-const SEND_TIMEOUT: Duration = Duration::from_secs(30);
-
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct ProtoConnection {
@@ -86,7 +84,9 @@ impl ProtoConnection {
     }
 
     pub fn split(self) -> (ProtoWriter, ProtoReader, WriterFlush) {
-        let (reader, writer, task) = self.socket.split_peer(SEND_TIMEOUT);
+        let (reader, writer, task) = self
+            .socket
+            .split_peer(gradient_util::net::UNACKNOWLEDGED_DATA_LIMIT);
         (
             ProtoWriter { inner: writer },
             ProtoReader { inner: reader },
@@ -201,5 +201,41 @@ mod tests {
             .expect("the server must see the socket close, not wait on a dead session");
         assert!(seen.is_err());
         assert!(background.send(ClientMessage::Draining).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn worker_waits_with_queued_bulk_reports_until_server_reads_again() {
+        const REPORTS: usize = 256;
+        let server = MockProtoServer::bind().await;
+        let (mut sc, conn) = tokio::join!(server.accept(), ProtoConnection::open(server.url()));
+        let (writer, _reader, _flush) = conn.unwrap().split();
+
+        let sending = async {
+            for _ in 0..REPORTS {
+                writer
+                    .send(ClientMessage::LogChunk {
+                        job_id: "eval:1".into(),
+                        data: bytes::Bytes::from(vec![0u8; 256 * 1024]),
+                    })
+                    .await?;
+            }
+            anyhow::Ok(())
+        };
+        tokio::pin!(sending);
+        tokio::time::pause();
+        tokio::select! {
+            sent = &mut sending => panic!("a server busy for a minute must not end the session: {sent:?}"),
+            () = tokio::time::sleep(gradient_util::net::UNACKNOWLEDGED_DATA_LIMIT / 2) => {}
+        }
+        tokio::time::resume();
+
+        let receiving = tokio::time::timeout(Duration::from_secs(60), async {
+            for _ in 0..REPORTS {
+                sc.recv().await.expect("every queued report arrives");
+            }
+        });
+        let (sent, received) = tokio::join!(sending, receiving);
+        received.expect("the queued reports arrive once the server reads again");
+        sent.expect("every report was sent");
     }
 }
