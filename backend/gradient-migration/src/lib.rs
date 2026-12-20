@@ -65,6 +65,7 @@ mod m20270303_000000_store_path_closure;
 mod m20270304_000000_add_gitlab_pipeline_id_to_evaluation;
 mod m20270305_000000_add_git_host_connection_oauth2_sign_in;
 mod m20270306_000000_add_dispatched_job_index_to_derivation_metric;
+mod m20270307_000000_count_incomplete_runtime_shared_builds;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -88,6 +89,7 @@ const BASELINE_MIGRATION_SQL: &str = include_str!("m20270113_000000_baseline.sql
 /// The function SQL is the text that the latest migration left after it created or replaced the function. Tests compare it to SQL built in Rust.
 pub fn function_sql(name: &str) -> &'static str {
     [
+        m20270307_000000_count_incomplete_runtime_shared_builds::EVALUATION_SHARED_BUILD_COUNTS_SQL,
         m20270303_000000_store_path_closure::ADJUST_UNRECORDED_INPUT_COUNTS_SQL,
         m20270302_000000_rename_derivation_input_names::ADJUST_UNRECORDED_INPUT_COUNTS_SQL,
         m20270303_000000_store_path_closure::RECOMPUTE_MISSING_RUNTIME_DEPS_SQL,
@@ -211,6 +213,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270304_000000_add_gitlab_pipeline_id_to_evaluation::Migration),
             Box::new(m20270305_000000_add_git_host_connection_oauth2_sign_in::Migration),
             Box::new(m20270306_000000_add_dispatched_job_index_to_derivation_metric::Migration),
+            Box::new(m20270307_000000_count_incomplete_runtime_shared_builds::Migration),
         ]
     }
 }

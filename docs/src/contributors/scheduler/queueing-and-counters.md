@@ -133,6 +133,7 @@ Apply each needs-build move in `can_start::settle_need` in a fixed order.
 ## Evaluation Verdict
 
 - `graph_sql::blocks_evaluation` blocks an evaluation in two cases. Either the status sits in `NEED_BUILD_STATUSES` while the shared build is `wanted`, or the status is `Queued` or `Building` (the assigner hands those out regardless of need).
+- `evaluation_unfinished_predicate` can also block evaluation for wanted shared builds that ended in `Completed` or `Substituted` while `missing_runtime_deps` is greater than 0. Their outputs reference store paths not yet in any cache. The producers of those paths must build them before anyone can use that build.
 - A pending shared build with no wanters can never block anything. No code path can queue such a build.
 - `Aborted` does not appear in `NEED_BUILD_STATUSES`. So no evaluation can wait for an aborted shared build, and a later need can still thaw it.
 - Once no blocking shared build remains, `check_evaluation_done` can write a verdict. Any named shared build in `BuildStatus::REQUEUEABLE` (`Aborted` included) or a present error message yields `Failed`. Everything else yields `Completed`.
@@ -145,14 +146,14 @@ The `evaluation` table holds five counter columns. They cover the shared builds 
 | Column | Counts |
 |---|---|
 | `named_shared_builds` | Every named shared build |
-| `active_shared_builds` | `blocks_evaluation` |
+| `active_shared_builds` | `evaluation_unfinished_predicate` |
 | `failed_shared_builds` | `BuildStatus::REQUEUEABLE` |
 | `queued_shared_builds` | `Queued` |
 | `building_shared_builds` | `Building` |
 
-- **Triggers** (current bodies in `m20270113_000000_baseline.sql`): `evaluation_shared_build_moved`, `evaluation_shared_build_named` and `evaluation_shared_build_unnamed` fire once per statement. Those statements cover `derivation_build` update, `build_job` insert and `build_job` delete. These triggers sum their transition tables per evaluation, then write one delta row per evaluation. Raw SQL and ORM changes both pass through these triggers.
+- **Triggers** (current bodies in `m20270307_000000_count_incomplete_runtime_shared_builds.rs`): `evaluation_shared_build_moved`, `evaluation_shared_build_named` and `evaluation_shared_build_unnamed` fire once per statement. Those statements cover `derivation_build` update, `build_job` insert and `build_job` delete. These triggers sum their transition tables per evaluation, then write one delta row per evaluation. Raw SQL and ORM changes both pass through these triggers.
 - Triggers append signed rows to `evaluation_shared_build_delta`, for live evaluations only, and take no lock.
-- **Membership:** the SQL function `evaluation_shared_build_counts(status, wanted)` (current body in `m20270113_000000_baseline.sql`). Keep its body in sync with `graph/predicates.rs` through a unit test in `evaluations/counters.rs`. A predicate change will require a migration.
+- **Membership:** the SQL function `evaluation_shared_build_counts(status, wanted, missing_runtime_deps)` (current body in `m20270307_000000_count_incomplete_runtime_shared_builds.rs`). Keep its body in sync with `graph/predicates.rs` through a unit test in `evaluations/counters.rs`. A predicate change will require a migration.
 - **Fold:** `fold_shared_build_deltas` can run at the start of every waiting-state pass. One fold is a single `DELETE ... RETURNING` under advisory lock `640`. An instance that sees the lock taken can skip the fold. Rows held by another transaction (`SKIP LOCKED`) get skipped as well, and their deltas wait for the next pass. The fold never blocks on an evaluation row, so it cannot deadlock with the graph writer.
 - **Read:** `eval_counters` should return the folded columns plus the unfolded deltas.
 - **Counters answer only "not yet":** a naming and a transition in flight together can miss each other. Confirm a zero with `reachability::eval_blocked`. `recount_evaluations` can recount a contradicted value under the fold lock. The recount, like the fold, will skip an evaluation held by another transaction. The next contradicting read will recount that evaluation.

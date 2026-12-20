@@ -1427,3 +1427,80 @@ async fn the_db_ripple_counts_a_held_output_as_present() {
     case.zero_drift("step 1").await;
     case.finish().await;
 }
+
+#[tokio::test]
+async fn s21_a_cached_entry_point_referencing_a_missing_unneeded_dependency_output_stays_building_until_dependency_rebuild()
+ {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(A)
+            .inputs_recorded()
+            .entry_point("pkg.a")
+            .job()
+            .drv_cached()
+            .output(A_OUT)
+            .depends_on(B)
+            .derivation(B)
+            .inputs_recorded()
+            .job()
+            .drv_cached()
+            .output(B_OUT)
+            .unneeded_output(B_OUT2, "man")
+            .cached_path(B_OUT, "b")
+            .probed()
+            .cache_available()
+            .build_status(BuildStatus::Substituted),
+    )
+    .await;
+    let a_references = [(A_OUT, "a"), (B_OUT2, "b-man")];
+    case.upstream_hits(&[(A_OUT, narinfo(&a_references))]).await;
+    case.upstream_probed(&[A]).await;
+    case.assigned(e1, A, true)
+        .await
+        .expect("a worker claims the substitution of A");
+    case.build_started(A).await;
+    case.commit_nar(commit_of(A_OUT, "a", &a_references)).await;
+    case.build_output(A, true).await;
+    case.build_completed(A).await;
+    case.stream_completed(e1).await;
+
+    let a = case.sb(A).await;
+    assert_eq!(
+        (a.status, a.missing_runtime_deps),
+        (BuildStatus::Substituted, 1),
+        "after 1: sb(A) status, missing_runtime_deps"
+    );
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Building,
+        "after 1: the evaluation waits for the man output of B"
+    );
+    case.zero_drift("step 1").await;
+
+    case.requeue_needed_outputs().await;
+    case.assigned(e1, B, false)
+        .await
+        .expect("a worker claims the rebuild of B");
+    case.build_started(B).await;
+    for (hash, package) in [(B_OUT, "b"), (B_OUT2, "b-man")] {
+        case.commit_nar(commit_of(hash, package, &[(hash, package)]))
+            .await;
+    }
+    case.build_completed(B).await;
+
+    assert_eq!(
+        case.closure_state(A).await,
+        (true, 0),
+        "after 2: sb(A) fetchable, missing_runtime_deps"
+    );
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Completed,
+        "after 2: evaluation status"
+    );
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}

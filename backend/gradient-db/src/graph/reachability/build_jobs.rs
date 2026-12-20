@@ -18,7 +18,7 @@ static EVAL_BLOCKED_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT EXISTS (SELECT 1 FROM build_job bj \
          JOIN derivation_build db ON db.id = bj.derivation_build \
          WHERE bj.evaluation = $1 AND {blocks}) AS blocked",
-        blocks = crate::graph::predicates::blocks_evaluation_predicate("db"),
+        blocks = crate::graph::predicates::evaluation_unfinished_predicate("db"),
     )
 });
 

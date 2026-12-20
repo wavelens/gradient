@@ -770,7 +770,7 @@ async fn b14_walking_a_referenced_derivation_gives_its_referrer_a_runtime_edge()
     assert_eq!(as_set(&report.to_probe), asked, "after 1: report.to_probe");
     assert!(case.gv(e1).await > gv, "after 1: gv(E1) rose");
     let counters = case.counters(e1).await;
-    assert_eq!(counters, [3, 2, 0, 0, 0], "after 1: counters(E1)");
+    assert_eq!(counters, [3, 3, 0, 0, 0], "after 1: counters(E1)");
     case.zero_drift("step 1").await;
     case.finish().await;
 }

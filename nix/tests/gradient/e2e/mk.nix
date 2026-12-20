@@ -687,7 +687,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     rm -rf $D
     mkdir -p $D
 
-    q "BEGIN; SELECT pg_advisory_xact_lock(640); UPDATE evaluation SET status = 3, waiting_reason = NULL WHERE id = '$CR_EVAL'; $(name "$CR_HOLD") WITH gone AS (DELETE FROM evaluation_shared_build_delta WHERE evaluation = '$CR_EVAL' RETURNING 1), c AS (SELECT count(bj.id)::int AS named, coalesce(sum(x.active), 0)::int AS active, coalesce(sum(x.failed), 0)::int AS failed, coalesce(sum(x.queued), 0)::int AS queued, coalesce(sum(x.building), 0)::int AS building FROM build_job bj JOIN derivation_build db ON db.id = bj.derivation_build CROSS JOIN LATERAL evaluation_shared_build_counts(db.status, db.wanted) x WHERE bj.evaluation = '$CR_EVAL') UPDATE evaluation e SET named_shared_builds = c.named, active_shared_builds = c.active, failed_shared_builds = c.failed, queued_shared_builds = c.queued, building_shared_builds = c.building FROM c WHERE e.id = '$CR_EVAL'; COMMIT;" >/dev/null
+    q "BEGIN; SELECT pg_advisory_xact_lock(640); UPDATE evaluation SET status = 3, waiting_reason = NULL WHERE id = '$CR_EVAL'; $(name "$CR_HOLD") WITH gone AS (DELETE FROM evaluation_shared_build_delta WHERE evaluation = '$CR_EVAL' RETURNING 1), c AS (SELECT count(bj.id)::int AS named, coalesce(sum(x.active), 0)::int AS active, coalesce(sum(x.failed), 0)::int AS failed, coalesce(sum(x.queued), 0)::int AS queued, coalesce(sum(x.building), 0)::int AS building FROM build_job bj JOIN derivation_build db ON db.id = bj.derivation_build CROSS JOIN LATERAL evaluation_shared_build_counts(db.status, db.wanted, db.missing_runtime_deps) x WHERE bj.evaluation = '$CR_EVAL') UPDATE evaluation e SET named_shared_builds = c.named, active_shared_builds = c.active, failed_shared_builds = c.failed, queued_shared_builds = c.queued, building_shared_builds = c.building FROM c WHERE e.id = '$CR_EVAL'; COMMIT;" >/dev/null
 
     mkfifo $D/a.in
     mkfifo $D/b.in
@@ -2540,7 +2540,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "e.active_shared_builds + coalesce((SELECT sum(d.active) FROM evaluation_shared_build_delta d WHERE d.evaluation = e.id), 0)) "
         "= (SELECT count(*), coalesce(sum(x.active), 0) FROM build_job bj "
         "JOIN derivation_build db ON db.id = bj.derivation_build "
-        "CROSS JOIN LATERAL evaluation_shared_build_counts(db.status, db.wanted) x "
+        "CROSS JOIN LATERAL evaluation_shared_build_counts(db.status, db.wanted, db.missing_runtime_deps) x "
         f"WHERE bj.evaluation = e.id) FROM evaluation e WHERE e.id = '{cr_eval}';"
     )
 

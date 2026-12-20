@@ -156,7 +156,7 @@ async fn r02_a_build_that_only_referenced_the_path_stays_terminal_and_loses_its_
     let x = case.queue_state(X).await;
     assert_eq!(x, (Created, 1), "after 1: sb(X)");
     let counters = case.counters(e1).await;
-    assert_eq!(counters, [3, 2, 0, 1, 0], "after 1: counters(E1)");
+    assert_eq!(counters, [3, 3, 0, 1, 0], "after 1: counters(E1)");
     case.zero_drift("step 1").await;
 
     rebuild(&case, D, commit_of(D_OUT, "d", &[(D_OUT, "d")])).await;
@@ -403,7 +403,7 @@ async fn r07_a_building_parent_outlasts_the_retire_of_its_input_and_ends_incompl
     let building = EvaluationStatus::Building;
     assert_eq!(status, building, "after 2: evaluation(E1).status");
     let counters = case.counters(e1).await;
-    assert_eq!(counters, [2, 1, 0, 1, 0], "after 2: counters(E1)");
+    assert_eq!(counters, [2, 2, 0, 1, 0], "after 2: counters(E1)");
     case.zero_drift("step 2").await;
     case.finish().await;
 }

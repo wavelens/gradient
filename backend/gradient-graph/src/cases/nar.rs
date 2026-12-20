@@ -400,7 +400,7 @@ async fn n06_a_reference_to_a_missing_path_leaves_the_producer_incomplete() {
     let a = case.queue_state(A).await;
     assert_eq!(a, (Created, 1), "after 2: sb(A)");
     let counters = case.counters(e1).await;
-    assert_eq!(counters, [3, 2, 0, 1, 0], "after 2: counters(E1)");
+    assert_eq!(counters, [3, 3, 0, 1, 0], "after 2: counters(E1)");
     case.zero_drift("step 2").await;
 
     case.commit_nar(commit_of(D_OUT, "d", &[(D_OUT, "d")]))
