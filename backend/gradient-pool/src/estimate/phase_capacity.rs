@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_types::ids::DispatchedJobId;
 use gradient_wire::types::ResourceUsageSegment;
+use serde::{Deserialize, Serialize};
 
 use crate::estimate::cores::MIN_RESERVED_MILLICORES;
 
@@ -14,6 +16,7 @@ const MIN_PHASE_CONTENTION_WEIGHT: f64 = 0.05;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildResourceTimeline {
+    pub job_key: String,
     pub elapsed_ms: u64,
     pub remaining_ms: Option<u64>,
     pub usage_phases: Vec<ResourceUsageSegment>,
@@ -24,7 +27,7 @@ pub struct BuildResourceTimeline {
     pub observed_cpu_millicores: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct OverlapPeaks {
     pub peak_cpu_millicores: u64,
     pub peak_ram_mb: u64,
@@ -209,13 +212,21 @@ fn candidate_cpu_ram_at(
     }
 }
 
-pub fn candidate_peak_cpu_ram_builds(
+#[derive(Clone, Copy, Debug, Default)]
+struct BuildUseAtInstant {
+    cpu_millicores: u32,
+    ram_mb: u64,
+    contention_share: f64,
+}
+
+fn visit_overlap_instants(
     running: &[BuildResourceTimeline],
     candidate_duration_ms: u64,
     candidate_phases: &[ResourceUsageSegment],
     candidate_flat_cpu_millicores: u32,
     candidate_flat_ram_mb: u64,
-) -> OverlapPeaks {
+    mut visit: impl FnMut(u64, (u32, u64), &[BuildUseAtInstant]),
+) {
     let horizon = candidate_duration_ms.max(1);
     let candidate_spans = build_spans(candidate_phases, candidate_flat_ram_mb);
     let prepared: Vec<(Vec<PhaseSpan>, u32)> = running
@@ -265,45 +276,186 @@ pub fn candidate_peak_cpu_ram_builds(
     points.sort_unstable();
     points.dedup();
 
-    let mut peak_cpu = 0u64;
-    let mut peak_ram = 0u64;
-    let mut peak_parallel = 0.0f64;
-
+    let mut usage = vec![BuildUseAtInstant::default(); running.len()];
     for dt in points {
-        let (cand_cpu, cand_ram) = candidate_cpu_ram_at(
+        let candidate = candidate_cpu_ram_at(
             candidate_phases,
             &candidate_spans,
             candidate_flat_cpu_millicores,
             candidate_flat_ram_mb,
             dt,
         );
-        let mut cpu = u64::from(cand_cpu);
-        let mut ram = cand_ram;
-        let mut parallel = 0.0f64;
-        for (timeline, (spans, peak_phase_cpu)) in running.iter().zip(&prepared) {
-            let running_cpu = running_cpu_at(timeline, spans, dt);
-            let running_ram = observed_ram_reservation_with_spans(timeline, spans, dt);
-            cpu = cpu.saturating_add(u64::from(running_cpu));
-            ram = ram.saturating_add(running_ram);
-            if spans.is_empty() {
-                if running_cpu > 0 || running_ram > 0 {
-                    parallel += 1.0;
+        for ((timeline, (spans, peak_phase_cpu)), at) in
+            running.iter().zip(&prepared).zip(&mut usage)
+        {
+            let cpu_millicores = running_cpu_at(timeline, spans, dt);
+            let ram_mb = observed_ram_reservation_with_spans(timeline, spans, dt);
+            let contention_share = if spans.is_empty() {
+                if cpu_millicores > 0 || ram_mb > 0 {
+                    1.0
+                } else {
+                    0.0
                 }
-            } else if running_cpu > 0 {
-                let share = (f64::from(running_cpu) / f64::from(*peak_phase_cpu))
-                    .clamp(MIN_PHASE_CONTENTION_WEIGHT, 1.0);
-                parallel += share;
-            }
+            } else if cpu_millicores > 0 {
+                (f64::from(cpu_millicores) / f64::from(*peak_phase_cpu))
+                    .clamp(MIN_PHASE_CONTENTION_WEIGHT, 1.0)
+            } else {
+                0.0
+            };
+            *at = BuildUseAtInstant {
+                cpu_millicores,
+                ram_mb,
+                contention_share,
+            };
         }
-        peak_cpu = peak_cpu.max(cpu);
-        peak_ram = peak_ram.max(ram);
-        peak_parallel = peak_parallel.max(parallel);
+        visit(dt, candidate, &usage);
     }
+}
 
-    OverlapPeaks {
-        peak_cpu_millicores: peak_cpu,
-        peak_ram_mb: peak_ram,
-        effective_parallel_builds: peak_parallel,
+impl OverlapPeaks {
+    fn raise_with_totals(
+        &mut self,
+        (candidate_cpu, candidate_ram): (u32, u64),
+        running: &[BuildUseAtInstant],
+    ) {
+        let cpu = running.iter().fold(u64::from(candidate_cpu), |sum, at| {
+            sum.saturating_add(u64::from(at.cpu_millicores))
+        });
+        let ram = running
+            .iter()
+            .fold(candidate_ram, |sum, at| sum.saturating_add(at.ram_mb));
+        let parallel: f64 = running.iter().map(|at| at.contention_share).sum();
+        self.peak_cpu_millicores = self.peak_cpu_millicores.max(cpu);
+        self.peak_ram_mb = self.peak_ram_mb.max(ram);
+        self.effective_parallel_builds = self.effective_parallel_builds.max(parallel);
+    }
+}
+
+pub fn candidate_peak_cpu_ram_builds(
+    running: &[BuildResourceTimeline],
+    candidate_duration_ms: u64,
+    candidate_phases: &[ResourceUsageSegment],
+    candidate_flat_cpu_millicores: u32,
+    candidate_flat_ram_mb: u64,
+) -> OverlapPeaks {
+    let mut peaks = OverlapPeaks::default();
+    visit_overlap_instants(
+        running,
+        candidate_duration_ms,
+        candidate_phases,
+        candidate_flat_cpu_millicores,
+        candidate_flat_ram_mb,
+        |_, candidate, usage| peaks.raise_with_totals(candidate, usage),
+    );
+    peaks
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CapacityCheck {
+    PhaseOverlap(PhaseOverlapCheck),
+    FlatCoreCheck { reason: FlatCoreCheckReason },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlatCoreCheckReason {
+    NoWorkerMetrics,
+    NoBuildAssigned,
+    NoRunningBuildWithPhases,
+    PolicyWithoutCoreSaturationRule,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhaseOverlapCheck {
+    pub worker_cpu_millicores: u64,
+    pub worker_ram_mb: u64,
+    pub duration_ms: u64,
+    pub flat_reservation: bool,
+    pub peaks: OverlapPeaks,
+    pub candidate_steps: Vec<CapacityStep>,
+    pub running_builds: Vec<RunningBuildUsage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunningBuildUsage {
+    #[serde(skip)]
+    pub job_key: String,
+    pub dispatched_job: Option<DispatchedJobId>,
+    pub steps: Vec<CapacityStep>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityStep {
+    pub at_ms: u64,
+    pub cpu_millicores: u32,
+    pub ram_mb: u64,
+}
+
+fn append_changed_step(
+    steps: &mut Vec<CapacityStep>,
+    at_ms: u64,
+    cpu_millicores: u32,
+    ram_mb: u64,
+) {
+    if steps
+        .last()
+        .is_none_or(|last| last.cpu_millicores != cpu_millicores || last.ram_mb != ram_mb)
+    {
+        steps.push(CapacityStep {
+            at_ms,
+            cpu_millicores,
+            ram_mb,
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WorkerCapacity {
+    pub cpu_millicores: u64,
+    pub ram_mb: u64,
+}
+
+pub fn phase_overlap_check(
+    running: &[BuildResourceTimeline],
+    candidate_duration_ms: u64,
+    candidate_phases: &[ResourceUsageSegment],
+    candidate_flat_cpu_millicores: u32,
+    candidate_flat_ram_mb: u64,
+    worker: WorkerCapacity,
+) -> PhaseOverlapCheck {
+    let mut peaks = OverlapPeaks::default();
+    let mut candidate_steps = Vec::new();
+    let mut running_builds: Vec<RunningBuildUsage> = running
+        .iter()
+        .map(|timeline| RunningBuildUsage {
+            job_key: timeline.job_key.clone(),
+            dispatched_job: None,
+            steps: Vec::new(),
+        })
+        .collect();
+    visit_overlap_instants(
+        running,
+        candidate_duration_ms,
+        candidate_phases,
+        candidate_flat_cpu_millicores,
+        candidate_flat_ram_mb,
+        |dt, (cpu, ram), usage| {
+            peaks.raise_with_totals((cpu, ram), usage);
+            append_changed_step(&mut candidate_steps, dt, cpu, ram);
+            for (build, at) in running_builds.iter_mut().zip(usage) {
+                append_changed_step(&mut build.steps, dt, at.cpu_millicores, at.ram_mb);
+            }
+        },
+    );
+    PhaseOverlapCheck {
+        worker_cpu_millicores: worker.cpu_millicores,
+        worker_ram_mb: worker.ram_mb,
+        duration_ms: candidate_duration_ms.max(1),
+        flat_reservation: candidate_phases.is_empty(),
+        peaks,
+        candidate_steps,
+        running_builds,
     }
 }
 
@@ -334,6 +486,7 @@ mod tests {
     #[test]
     fn short_build_fits_inside_single_core_link_phase_without_overlapping_burst() {
         let running = vec![BuildResourceTimeline {
+            job_key: String::new(),
             elapsed_ms: 700_000,
             remaining_ms: Some(860_000),
             usage_phases: unittest_phases(),
@@ -356,6 +509,7 @@ mod tests {
     #[test]
     fn lookahead_buffer_prevents_overcommit_right_before_burst() {
         let running = vec![BuildResourceTimeline {
+            job_key: String::new(),
             elapsed_ms: 1_480_000,
             remaining_ms: Some(80_000),
             usage_phases: unittest_phases(),
@@ -373,6 +527,7 @@ mod tests {
     #[test]
     fn ram_peak_is_released_only_after_observation_confirms_peak_passed() {
         let mut timeline = BuildResourceTimeline {
+            job_key: String::new(),
             elapsed_ms: 1_510_000,
             remaining_ms: Some(50_000),
             usage_phases: unittest_phases(),
@@ -392,6 +547,7 @@ mod tests {
     #[test]
     fn early_cpu_burst_raises_near_term_cpu_without_skipping_later_phases() {
         let running = vec![BuildResourceTimeline {
+            job_key: String::new(),
             elapsed_ms: 100_000,
             remaining_ms: Some(1_460_000),
             usage_phases: unittest_phases(),
@@ -409,6 +565,7 @@ mod tests {
     #[test]
     fn overrun_keeps_unreached_ram_peak_and_live_cpu() {
         let running = vec![BuildResourceTimeline {
+            job_key: String::new(),
             elapsed_ms: 1_700_000,
             remaining_ms: None,
             usage_phases: unittest_phases(),
@@ -428,6 +585,7 @@ mod tests {
     #[test]
     fn flat_ram_floor_above_phase_peak_is_never_dropped_before_peak_passes() {
         let timeline = BuildResourceTimeline {
+            job_key: String::new(),
             elapsed_ms: 10_000,
             remaining_ms: Some(1_550_000),
             usage_phases: unittest_phases(),
@@ -438,5 +596,61 @@ mod tests {
             observed_cpu_millicores: Some(8_000),
         };
         assert_eq!(observed_ram_reservation(&timeline, 0), 80_000);
+    }
+
+    #[test]
+    fn the_stored_step_series_peaks_at_the_peaks_of_the_overlap_check_during_a_burst() {
+        let running = vec![BuildResourceTimeline {
+            job_key: "build:running".into(),
+            elapsed_ms: 1_520_000,
+            remaining_ms: Some(40_000),
+            usage_phases: unittest_phases(),
+            flat_cpu_millicores: 96_000,
+            flat_ram_mb: 38_000,
+            observed_peak_ram_mb: 38_000,
+            observed_current_ram_mb: Some(16_000),
+            observed_cpu_millicores: Some(96_000),
+        }];
+        let worker = WorkerCapacity {
+            cpu_millicores: 128_000,
+            ram_mb: 64_000,
+        };
+
+        let check = phase_overlap_check(&running, 900_000, &[], 40_000, 2_000, worker);
+
+        let series: Vec<&[CapacityStep]> = std::iter::once(check.candidate_steps.as_slice())
+            .chain(check.running_builds.iter().map(|b| b.steps.as_slice()))
+            .collect();
+        let value_at = |steps: &[CapacityStep], at_ms: u64| {
+            steps
+                .iter()
+                .rev()
+                .find(|s| s.at_ms <= at_ms)
+                .map_or((0, 0), |s| (u64::from(s.cpu_millicores), s.ram_mb))
+        };
+        let totals: Vec<(u64, u64)> = series
+            .iter()
+            .flat_map(|steps| steps.iter().map(|s| s.at_ms))
+            .map(|at_ms| {
+                series
+                    .iter()
+                    .map(|steps| value_at(steps, at_ms))
+                    .fold((0, 0), |(cpu, ram), (c, r)| (cpu + c, ram + r))
+            })
+            .collect();
+        assert_eq!(
+            totals.iter().map(|t| t.0).max(),
+            Some(check.peaks.peak_cpu_millicores)
+        );
+        assert_eq!(
+            totals.iter().map(|t| t.1).max(),
+            Some(check.peaks.peak_ram_mb)
+        );
+        assert_eq!(
+            check.peaks,
+            candidate_peak_cpu_ram_builds(&running, 900_000, &[], 40_000, 2_000)
+        );
+        assert_eq!(check.peaks.peak_cpu_millicores, 136_000);
+        assert_eq!(check.running_builds[0].job_key, "build:running");
     }
 }

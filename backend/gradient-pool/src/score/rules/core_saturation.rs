@@ -6,7 +6,10 @@
 
 use crate::estimate::MILLISECONDS_PER_SECOND;
 use crate::estimate::cores::{MIN_RESERVED_MILLICORES, expected_millicores};
-use crate::estimate::phase_capacity::{OverlapPeaks, candidate_peak_cpu_ram_builds};
+use crate::estimate::phase_capacity::{
+    CapacityCheck, FlatCoreCheckReason, PhaseOverlapCheck, WorkerCapacity,
+    candidate_peak_cpu_ram_builds, phase_overlap_check,
+};
 use crate::score::context::{InstanceContext, ScoredBuild, WorkerMetricsView};
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 use crate::score::weights::{
@@ -55,7 +58,7 @@ fn candidate_phase_overlap(
     worker: &WorkerContext<'_>,
     instance: &InstanceContext,
     estimate: &CandidateEstimate,
-) -> Option<OverlapPeaks> {
+) -> Option<PhaseOverlapCheck> {
     if !has_phased_running_builds(worker) {
         return None;
     }
@@ -65,12 +68,16 @@ fn candidate_phase_overlap(
         choice.need.reserved_mb(instance.unmeasured_build_ram_mb())
     });
     let duration_ms = ((estimate.time.build_secs * MILLISECONDS_PER_SECOND).round() as u64).max(1);
-    Some(candidate_peak_cpu_ram_builds(
+    Some(phase_overlap_check(
         worker.running_build_phases,
         duration_ms,
         &build_estimate.usage_phases,
         expected_cpu,
         expected_ram,
+        WorkerCapacity {
+            cpu_millicores: u64::from(metrics.cpu_count) * 1000,
+            ram_mb: metrics.ram_total_mb,
+        },
     ))
 }
 
@@ -142,6 +149,27 @@ pub fn worker_can_take_chain_step_past_limit(
     })
 }
 
+pub fn candidate_capacity_check(
+    job: &JobContext<'_>,
+    worker: &WorkerContext<'_>,
+    instance: &InstanceContext,
+    estimate: &CandidateEstimate,
+) -> Option<CapacityCheck> {
+    if !job.is_derivation_build() {
+        return None;
+    }
+    let flat = |reason| Some(CapacityCheck::FlatCoreCheck { reason });
+    let Some(metrics) = worker.metrics.as_ref() else {
+        return flat(FlatCoreCheckReason::NoWorkerMetrics);
+    };
+    if metrics.assigned_build_job_count == 0 {
+        return flat(FlatCoreCheckReason::NoBuildAssigned);
+    }
+    candidate_phase_overlap(metrics, job, worker, instance, estimate)
+        .map(CapacityCheck::PhaseOverlap)
+        .or_else(|| flat(FlatCoreCheckReason::NoRunningBuildWithPhases))
+}
+
 pub fn chain_step_skips_throughput_limit(
     job: &JobContext<'_>,
     worker: &WorkerContext<'_>,
@@ -152,8 +180,8 @@ pub fn chain_step_skips_throughput_limit(
             let estimate = CandidateEstimate::new(job, worker, instance);
             candidate_phase_overlap(metrics, job, worker, instance, &estimate).is_none_or(
                 |overlap| {
-                    let capacity = u64::from(metrics.cpu_count) * 1000;
-                    capacity == 0 || overlap.peak_cpu_millicores <= capacity
+                    overlap.worker_cpu_millicores == 0
+                        || overlap.peaks.peak_cpu_millicores <= overlap.worker_cpu_millicores
                 },
             )
         } else {
@@ -189,30 +217,39 @@ impl ScoreRule for CoreSaturationRule {
         instance: &InstanceContext,
         estimate: &CandidateEstimate,
     ) -> bool {
-        let Some(metrics) = worker.metrics.as_ref() else {
-            return false;
-        };
-        if !job.is_derivation_build() || metrics.assigned_build_job_count == 0 {
-            return false;
+        match (
+            estimate.capacity_check(job, worker, instance),
+            worker.metrics.as_ref(),
+        ) {
+            (Some(CapacityCheck::PhaseOverlap(overlap)), _) => {
+                let peaks = overlap.peaks;
+                let cpu_full = overlap.worker_cpu_millicores > 0
+                    && peaks.peak_cpu_millicores > overlap.worker_cpu_millicores;
+                let ram_full =
+                    overlap.worker_ram_mb > 0 && peaks.peak_ram_mb > overlap.worker_ram_mb;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "non-negative effective parallel build count"
+                )]
+                let effective_running = peaks.effective_parallel_builds.round().max(0.0) as u32;
+                let throughput_full =
+                    extra_build_gains_too_little_at(effective_running, worker, instance)
+                        && !chain_step_skips_throughput_limit(job, worker, instance);
+                cpu_full || ram_full || throughput_full
+            }
+            (
+                Some(CapacityCheck::FlatCoreCheck {
+                    reason: FlatCoreCheckReason::NoRunningBuildWithPhases,
+                }),
+                Some(metrics),
+            ) => {
+                job_exceeds_cpu_capacity(metrics, job, instance)
+                    || (extra_build_gains_too_little(metrics, worker, instance)
+                        && !chain_step_skips_throughput_limit(job, worker, instance))
+            }
+            _ => false,
         }
-        if let Some(overlap) = candidate_phase_overlap(metrics, job, worker, instance, estimate) {
-            let cpu_capacity = u64::from(metrics.cpu_count) * 1000;
-            let cpu_full = cpu_capacity > 0 && overlap.peak_cpu_millicores > cpu_capacity;
-            let ram_full = metrics.ram_total_mb > 0 && overlap.peak_ram_mb > metrics.ram_total_mb;
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "non-negative effective parallel build count"
-            )]
-            let effective_running = overlap.effective_parallel_builds.round().max(0.0) as u32;
-            let throughput_full =
-                extra_build_gains_too_little_at(effective_running, worker, instance)
-                    && !chain_step_skips_throughput_limit(job, worker, instance);
-            return cpu_full || ram_full || throughput_full;
-        }
-        job_exceeds_cpu_capacity(metrics, job, instance)
-            || (extra_build_gains_too_little(metrics, worker, instance)
-                && !chain_step_skips_throughput_limit(job, worker, instance))
     }
 
     fn vetoes_all_builds(&self, worker: &WorkerContext<'_>, instance: &InstanceContext) -> bool {
@@ -692,6 +729,7 @@ mod tests {
             },
         ];
         let running = [BuildResourceTimeline {
+            job_key: String::new(),
             elapsed_ms: 700_000,
             remaining_ms: Some(860_000),
             usage_phases: phases,
@@ -758,5 +796,34 @@ mod tests {
         };
         let long_ce = CandidateEstimate::new(&long_ctx, &worker, &instance);
         assert!(CoreSaturationRule.veto(&long_ctx, &worker, &instance, &long_ce));
+        let Some(CapacityCheck::PhaseOverlap(recorded)) =
+            long_ce.capacity_check(&long_ctx, &worker, &instance)
+        else {
+            panic!("{:?}", long_ce.capacity_check);
+        };
+        assert!(recorded.peaks.peak_cpu_millicores > recorded.worker_cpu_millicores);
+    }
+
+    #[test]
+    fn a_flat_core_check_records_its_reason() {
+        let job = build_job(Some(2.0));
+        let ctx = JobContext {
+            job: &job,
+            ..Default::default()
+        };
+        let worker = WorkerContext {
+            metrics: Some(worker_with(1, 15_000)),
+            ..Default::default()
+        };
+        let instance = InstanceContext::default();
+        let estimate = CandidateEstimate::new(&ctx, &worker, &instance);
+
+        assert!(CoreSaturationRule.veto(&ctx, &worker, &instance, &estimate));
+        assert_eq!(
+            estimate.capacity_check(&ctx, &worker, &instance),
+            Some(&CapacityCheck::FlatCoreCheck {
+                reason: FlatCoreCheckReason::NoRunningBuildWithPhases
+            })
+        );
     }
 }

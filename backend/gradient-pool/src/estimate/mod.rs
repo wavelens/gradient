@@ -13,7 +13,9 @@ pub use cores::{
 };
 pub use model::{DerivationTraits, GroupKey, Model, PriorSource, Sample, input_overlap};
 pub use phase_capacity::{
-    BuildResourceTimeline, OverlapPeaks, candidate_peak_cpu_ram_builds, observed_ram_reservation,
+    BuildResourceTimeline, CapacityCheck, CapacityStep, FlatCoreCheckReason, OverlapPeaks,
+    PhaseOverlapCheck, RunningBuildUsage, WorkerCapacity, candidate_peak_cpu_ram_builds,
+    observed_ram_reservation, phase_overlap_check,
 };
 
 use crate::score::weights::{RAM_FLOOR_MARGIN, RAM_UPPER_Z, REFERENCE_CORES};

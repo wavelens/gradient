@@ -2138,7 +2138,12 @@ impl JobTracker {
                 .flatten(),
             ..build_scoring_job_context_for_pending_job(job, score, project_work_share, now)
         };
-        let (breakdown, choice) = policy.score_detailed(&ctx, worker_ctx, instance);
+        let (mut breakdown, choice) = policy.score_detailed(&ctx, worker_ctx, instance);
+        breakdown.fill_running_assignment_ids(|key| {
+            worker_ctx
+                .worker_id
+                .and_then(|worker| self.active_dispatch_id(worker, key))
+        });
         let choice = choice.filter(|_| matches!(job, PendingJob::Build(_)));
         ScoredCandidate {
             total: breakdown.total,
@@ -6063,6 +6068,31 @@ mod tests {
         assert_eq!(rec.derivation_build, Some(shared_build));
         assert!(rec.substitute);
         assert!(rec.score_breakdown.is_object(), "{}", rec.score_breakdown);
+    }
+
+    #[test]
+    fn a_flat_core_check_stores_its_reason_and_no_series() {
+        let tracker = JobTracker::new();
+        let shared_build = DerivationBuildId::now_v7();
+        let job = PendingJob::Build(crate::test_jobs::build_job(
+            EvaluationId::now_v7(),
+            ProjectId::now_v7(),
+            shared_build,
+        ));
+
+        let rec = tracker.member_record(
+            None,
+            None,
+            &build_job_key(shared_build),
+            &job,
+            &*gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware),
+            &gradient_pool::score::InstanceContext::default(),
+        );
+
+        assert_eq!(
+            rec.score_breakdown["overlap_check"],
+            serde_json::json!({ "kind": "flat_core_check", "reason": "no_worker_metrics" })
+        );
     }
 
     #[test]
