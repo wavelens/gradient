@@ -4,13 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { BuildGraph, BuildStatus, DependencyGraphNode } from '@core/models';
+import { BuildGraph, BuildStatus, DependencyGraphNode, DependencyUse } from '@core/models';
 import { buildPhase } from '@shared/evaluation';
 
 export interface FetchedDependencyGraph {
   root: string;
   nodes: ReadonlyMap<string, DependencyGraphNode>;
-  directDependencyIdsByDerivation: ReadonlyMap<string, readonly string[]>;
+  directDependencyUsesByDerivation: ReadonlyMap<string, ReadonlyMap<string, DependencyUse>>;
   completeDependencyListIds: ReadonlySet<string>;
 }
 
@@ -23,6 +23,14 @@ const statusRank = (node: DependencyGraphNode) => STATUS_ORDER.indexOf(node.stat
 
 export const compareRowsFailedFirst = (a: DependencyGraphNode, b: DependencyGraphNode) =>
   statusRank(a) - statusRank(b) || a.name.localeCompare(b.name);
+
+const dependencyKindOrder: readonly DependencyUse[] = ['runtime', 'build_time', 'source'];
+
+export const dependencyUseHeadings: Record<DependencyUse, string> = {
+  runtime: 'Runtime',
+  build_time: 'Build time',
+  source: 'Sources',
+};
 
 export function isBuilt(node: DependencyGraphNode): boolean {
   return node.status == null || buildPhase(node.status as BuildStatus) === 'success';
@@ -42,26 +50,26 @@ export function directDependents(graph: BuildGraph): DirectDependents {
   };
 }
 
-function buildDerivationDependencyMap(graph: BuildGraph): Map<string, string[]> {
-  const ids = new Map<string, string[]>();
-  for (const { source, target } of graph.edges) {
-    const list = ids.get(target) ?? [];
-    if (!list.includes(source)) list.push(source);
-    ids.set(target, list);
+function buildDerivationDependencyMap(graph: BuildGraph): Map<string, Map<string, DependencyUse>> {
+  const uses = new Map<string, Map<string, DependencyUse>>();
+  for (const { source, target, kind } of graph.edges) {
+    const dependencies = uses.get(target) ?? new Map<string, DependencyUse>();
+    if (!dependencies.has(source)) dependencies.set(source, kind ?? 'build_time');
+    uses.set(target, dependencies);
   }
-  return ids;
+  return uses;
 }
 
 export function addBuildGraph(fetched: FetchedDependencyGraph | null, graph: BuildGraph): FetchedDependencyGraph {
   const nodes = new Map(fetched?.nodes);
   for (const node of graph.nodes) nodes.set(node.id, node);
-  const merged = new Map(fetched?.directDependencyIdsByDerivation);
-  for (const [id, list] of buildDerivationDependencyMap(graph)) merged.set(id, [...new Set([...(merged.get(id) ?? []), ...list])]);
+  const merged = new Map(fetched?.directDependencyUsesByDerivation);
+  for (const [id, uses] of buildDerivationDependencyMap(graph)) merged.set(id, new Map([...uses, ...(merged.get(id) ?? [])]));
   const truncated = new Set(graph.truncated_node_ids);
   return {
     root: fetched?.root ?? graph.root,
     nodes,
-    directDependencyIdsByDerivation: merged,
+    directDependencyUsesByDerivation: merged,
     completeDependencyListIds: new Set([
       ...(fetched?.completeDependencyListIds ?? []),
       ...graph.nodes.map((node) => node.id).filter((id) => !truncated.has(id)),
@@ -69,10 +77,15 @@ export function addBuildGraph(fetched: FetchedDependencyGraph | null, graph: Bui
   };
 }
 
+export function getDirectDependencyUse(fetched: FetchedDependencyGraph, parent: string, dependency: string): DependencyUse {
+  return fetched.directDependencyUsesByDerivation.get(parent)?.get(dependency) ?? 'build_time';
+}
+
 export function getDirectDependencies(fetched: FetchedDependencyGraph, id: string): DependencyGraphNode[] {
-  return (fetched.directDependencyIdsByDerivation.get(id) ?? [])
+  const kindRank = (node: DependencyGraphNode) => dependencyKindOrder.indexOf(getDirectDependencyUse(fetched, id, node.id));
+  return [...(fetched.directDependencyUsesByDerivation.get(id)?.keys() ?? [])]
     .flatMap((dependency) => fetched.nodes.get(dependency) ?? [])
-    .sort(compareRowsFailedFirst);
+    .sort((a, b) => kindRank(a) - kindRank(b) || compareRowsFailedFirst(a, b));
 }
 
 export function findShortestDerivationPath(fetched: FetchedDependencyGraph, target: string): string[] | null {
@@ -84,7 +97,7 @@ export function findShortestDerivationPath(fetched: FetchedDependencyGraph, targ
       for (let step: string | null = id; step != null; step = previous.get(step)!) path.unshift(step);
       return path;
     }
-    for (const dependency of fetched.directDependencyIdsByDerivation.get(id) ?? []) {
+    for (const dependency of fetched.directDependencyUsesByDerivation.get(id)?.keys() ?? []) {
       if (previous.has(dependency)) continue;
       previous.set(dependency, id);
       queue.push(dependency);

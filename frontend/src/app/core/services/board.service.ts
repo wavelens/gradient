@@ -126,9 +126,36 @@ export interface InstanceContextView {
   cpu_core_score_mean?: number | null;
 }
 
+export interface CpuRamStepPoint { at_ms: number; cpu_millicores: number; ram_mb: number; }
+
+export interface RunningBuild { dispatched_job: string | null; steps: CpuRamStepPoint[]; }
+
+export interface PhaseOverlapPeaks { peak_cpu_millicores: number; peak_ram_mb: number; effective_parallel_builds: number; }
+
+export interface PhaseOverlapSnapshot {
+  kind: 'phase_overlap';
+  worker_cpu_millicores: number;
+  worker_ram_mb: number;
+  duration_ms: number;
+  flat_reservation: boolean;
+  peaks: PhaseOverlapPeaks;
+  candidate_steps: CpuRamStepPoint[];
+  running_builds: RunningBuild[];
+}
+
+export type FlatCoreCheckReason =
+  | 'no_worker_metrics'
+  | 'no_build_assigned'
+  | 'no_running_build_with_phases'
+  | 'policy_without_core_saturation_rule';
+
+export interface FlatCoreCheckResult { kind: 'flat_core_check'; reason: FlatCoreCheckReason; }
+
+export type OverlapCheck = PhaseOverlapSnapshot | FlatCoreCheckResult;
+
 export interface AssignedJobSchedulerReasoningDetail
   extends Omit<AssignedJobSchedulerReasoning, 'score_breakdown' | 'worker_context' | 'job_context' | 'instance_context'> {
-  score_breakdown: { rules: Record<string, number>; total: number };
+  score_breakdown: { rules: Record<string, number>; total: number; overlap_check?: OverlapCheck | null };
   worker_context: WorkerContextView;
   job_context: JobContextView;
   instance_context: InstanceContextView | null;

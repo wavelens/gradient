@@ -116,9 +116,11 @@ const DETAIL: AssignedJobDetail = {
       idle_workers: 2,
     },
     candidates: null,
+    running_build_packages: {},
   },
   passed_over: false,
   previous_attempts: [],
+  cpu_ram_phases: [],
 };
 
 const EVAL_DETAIL: AssignedJobDetail = {

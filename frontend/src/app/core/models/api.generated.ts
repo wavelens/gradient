@@ -207,6 +207,7 @@ export interface AssignedJobSchedulerReasoning {
   job_context: unknown;
   instance_context: unknown;
   candidates?: unknown;
+  running_build_packages: { [key: string]: string };
 }
 
 export type AttemptEndReason = "completed" | "failed" | "timeout" | "lost" | "aborted";
@@ -1007,6 +1008,7 @@ export type DeliveryResult = "queued" | "skipped" | "no_matching_task" | "ignore
 export interface DependencyEdge {
   source: DerivationId;
   target: DerivationId;
+  kind?: DependencyUse;
 }
 
 export interface DependencyGraphNode {
@@ -1018,6 +1020,8 @@ export interface DependencyGraphNode {
   build_time_ms?: number | null;
   build_started_at?: string | null;
 }
+
+export type DependencyUse = "runtime" | "build_time" | "source";
 
 export type DerivationId = string;
 
@@ -1076,6 +1080,7 @@ export type DispatchedJobDetail = ReportGap & {
   previous_attempts: AttemptSummary[];
   retried_by?: string | null;
   passed_over: boolean;
+  cpu_ram_phases: PhaseMeasurement[];
 };
 
 export type DispatchedJobId = string;
@@ -2544,6 +2549,12 @@ export interface PersonWithAccessToProjectOrCache {
   role?: string | null;
   permissions: string[];
   reasons: PersonAccessReason[];
+}
+
+export interface PhaseMeasurement {
+  duration_ms: number;
+  avg_millicores: number;
+  peak_ram_mb: number;
 }
 
 export type PrGranularity = "per_run" | "per_input";

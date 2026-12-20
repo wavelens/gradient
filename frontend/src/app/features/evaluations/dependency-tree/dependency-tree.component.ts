@@ -35,6 +35,8 @@ import {
   type FetchedDependencyGraph,
   addBuildGraph,
   compareRowsFailedFirst,
+  dependencyUseHeadings,
+  getDirectDependencyUse,
   directDependents,
   findShortestDerivationPath,
   getDirectDependencies,
@@ -112,13 +114,26 @@ export class DependencyTreeComponent implements OnDestroy {
     const isVisibleUnderHideBuilt = (node: DependencyGraphNode) => !this.unfinishedOnly() || !isBuilt(node) || path.includes(node.id);
     const columnRows = (depth: number) =>
       (depth === 0 ? [graph.nodes.get(graph.root)!] : getDirectDependencies(graph, path[depth - 1])).filter(isVisibleUnderHideBuilt);
+    const groupHeadings = (depth: number, nodes: DependencyGraphNode[]) => {
+      const headings = new Map<string, string>();
+      if (depth === 0) return headings;
+      let previous: string | null = null;
+      for (const node of nodes) {
+        const heading = dependencyUseHeadings[getDirectDependencyUse(graph, path[depth - 1], node.id)];
+        if (heading !== previous) headings.set(node.id, heading);
+        previous = heading;
+      }
+      return headings;
+    };
     const selected = graph.nodes.get(path.at(-1)!);
     return [...path, null]
-      .map((selectedId, depth) => ({
+      .map((selectedId, depth) => ({ selectedId, depth, nodes: columnRows(depth) }))
+      .map(({ selectedId, depth, nodes }) => ({
         depth,
         selectedId,
         label: depth === 0 ? 'Build' : `Dependencies of ${graph.nodes.get(path[depth - 1])?.name}`,
-        nodes: columnRows(depth),
+        nodes,
+        groupHeadingByNodeId: groupHeadings(depth, nodes),
         loading: selectedId === null && !!selected && this.shouldFetchDependencyGraph(selected),
         failed: selectedId === null && !!selected && this.failedDerivationIds().has(selected.id) && !graph.completeDependencyListIds.has(selected.id),
       }))
@@ -262,7 +277,7 @@ export class DependencyTreeComponent implements OnDestroy {
   }
 
   canOpenNextColumn(node: DependencyGraphNode): boolean {
-    return !!this.graph()?.directDependencyIdsByDerivation.get(node.id)?.length || this.shouldFetchDependencyGraph(node);
+    return !!this.graph()?.directDependencyUsesByDerivation.get(node.id)?.size || this.shouldFetchDependencyGraph(node);
   }
 
   shouldFetchDependencyGraph(node: DependencyGraphNode): boolean {
@@ -381,7 +396,11 @@ export class DependencyTreeComponent implements OnDestroy {
   }
 
   shortHash(node: DependencyGraphNode): string {
-    return node.path.split('/').pop()!.slice(0, 7);
+    return this.derivationStoreName(node).slice(0, 7);
+  }
+
+  derivationStoreName(node: DependencyGraphNode): string {
+    return node.path.split('/').pop()!.replace(/\.drv$/, '');
   }
 
   phase(status?: string | null): StatusPhase {

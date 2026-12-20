@@ -18,6 +18,7 @@ const THEME = {
   text: '#abb0b4',
   textStrong: '#ffffff',
   muted: '#8b949e',
+  accent: '#7c3aed',
   mono: "'Space Mono', monospace",
   grid: '#2d333b',
   border: '#2d333b',

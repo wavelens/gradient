@@ -64,6 +64,7 @@ mod m20270302_000000_rename_derivation_input_names;
 mod m20270303_000000_store_path_closure;
 mod m20270304_000000_add_gitlab_pipeline_id_to_evaluation;
 mod m20270305_000000_add_git_host_connection_oauth2_sign_in;
+mod m20270306_000000_add_dispatched_job_index_to_derivation_metric;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -209,6 +210,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270303_000000_store_path_closure::Migration),
             Box::new(m20270304_000000_add_gitlab_pipeline_id_to_evaluation::Migration),
             Box::new(m20270305_000000_add_git_host_connection_oauth2_sign_in::Migration),
+            Box::new(m20270306_000000_add_dispatched_job_index_to_derivation_metric::Migration),
         ]
     }
 }

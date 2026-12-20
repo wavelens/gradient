@@ -23,6 +23,7 @@ use gradient_entity::worker_connection::{
     Column as CWorkerConnection, Entity as EWorkerConnection,
 };
 use gradient_types::{CDerivationBuild, CDerivationOutput, CEvaluation, CExecJob};
+use gradient_wire::types::ResourceUsageSegment;
 use sea_orm::sea_query::{
     Expr, InsertStatement, IntoCondition, LockType, OnConflict, Query, SelectStatement, Value,
 };
@@ -628,6 +629,56 @@ pub(crate) async fn abandon_open_returning_keys<C: ConnectionTrait>(
     Ok(closed.into_iter().filter_map(|row| row.job_id).collect())
 }
 
+pub async fn dispatched_job_metric_phases<C: ConnectionTrait>(
+    db: &C,
+    dispatched_job: DispatchedJobId,
+) -> Result<Vec<ResourceUsageSegment>, DbErr> {
+    use gradient_entity::derivation_metric::{
+        Column as CDerivationMetric, Entity as EDerivationMetric,
+    };
+
+    let phases: Option<Option<serde_json::Value>> = EDerivationMetric::find()
+        .select_only()
+        .column(CDerivationMetric::CpuRamPhases)
+        .filter(CDerivationMetric::DispatchedJob.eq(dispatched_job))
+        .filter(CDerivationMetric::CpuRamPhases.is_not_null())
+        .order_by_desc(CDerivationMetric::CreatedAt)
+        .into_tuple()
+        .one(db)
+        .await?;
+
+    Ok(phases
+        .flatten()
+        .and_then(|json| serde_json::from_value(json).ok())
+        .unwrap_or_default())
+}
+
+pub async fn load_package_names<C: ConnectionTrait>(
+    db: &C,
+    dispatched_jobs: &[DispatchedJobId],
+) -> Result<HashMap<DispatchedJobId, String>, DbErr> {
+    if dispatched_jobs.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let rows: Vec<(DispatchedJobId, serde_json::Value)> = EDispatchedJob::find()
+        .select_only()
+        .column(CDispatchedJob::Id)
+        .column(CDispatchedJob::JobContext)
+        .filter(id_is_any(dispatched_jobs))
+        .into_tuple()
+        .all(db)
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, context)| {
+            let pname = context.get("pname")?.as_str()?.to_owned();
+            Some((id, pname))
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,6 +903,61 @@ mod tests {
         claim_assignment(&db.connection(), row, ClaimGate::Exec { exec_job })
             .await
             .expect("the claim runs")
+    }
+
+    #[tokio::test]
+    async fn a_job_s_measured_phases_and_package_come_from_its_own_rows() {
+        let (measured, unmeasured) = (DispatchedJobId::now_v7(), DispatchedJobId::now_v7());
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .derivation("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello.drv")
+            .eval_assignment()
+            .assignment_option(|a| {
+                a.id = measured;
+                a.job_context = serde_json::json!({ "pname": "hello" });
+            })
+            .eval_assignment()
+            .assignment_option(|a| {
+                a.id = unmeasured;
+                a.job_id = None;
+            })
+            .derivation_metric(|m| {
+                m.dispatched_job = Some(measured);
+                m.cpu_ram_phases = Some(serde_json::json!([
+                    { "duration_ms": 4000, "avg_millicores": 2500, "peak_ram_mb": 900 },
+                    { "duration_ms": 1000, "avg_millicores": 1000, "peak_ram_mb": 300 },
+                ]));
+            })
+            .into_database()
+            .await;
+        let conn = db.connection();
+
+        let phases = dispatched_job_metric_phases(&conn, measured).await.unwrap();
+        let none = dispatched_job_metric_phases(&conn, unmeasured)
+            .await
+            .unwrap();
+        let names = load_package_names(&conn, &[measured, unmeasured])
+            .await
+            .unwrap();
+        db.finish().await;
+
+        assert_eq!(
+            phases,
+            [
+                ResourceUsageSegment {
+                    duration_ms: 4000,
+                    avg_millicores: 2500,
+                    peak_ram_mb: 900,
+                },
+                ResourceUsageSegment {
+                    duration_ms: 1000,
+                    avg_millicores: 1000,
+                    peak_ram_mb: 300,
+                },
+            ]
+        );
+        assert!(none.is_empty());
+        assert_eq!(names, HashMap::from([(measured, "hello".to_owned())]));
     }
 
     #[tokio::test]

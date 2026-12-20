@@ -46,6 +46,7 @@ import { EvalStatusBadgeComponent, LabelHelpComponent, StatusBadgeComponent, Wai
 import { Title } from '@angular/platform-browser';
 import { composeTitle } from '@core/title/gradient-title-strategy';
 import { JobTimelineComponent } from './job-timeline.component';
+import { JobResourceUsageComponent } from './job-resource-usage.component';
 import { BUILD_KIND, EXEC_KIND, evaluationJobCommitLabel, jobKindName, jobSubjectLabel, pendingJobPageId } from '../job-kind';
 import { workerDisplayNameOrNotSharedLabel } from '../worker-label';
 import { scoringRuleClassNameToReadableLabel, schedulerScoreDecimalPipeDigitsFormat } from '../scoring-rule-label';
@@ -114,7 +115,7 @@ interface RuleRow {
 @Component({
   selector: 'app-board-job-detail',
   standalone: true,
-  imports: [CommonModule, ServerTimestampToLocalDateTimePipe, RouterModule, DialogComponent, ButtonComponent, IconComponent, PopoverComponent, JobTimelineComponent, TableComponent, LoadingSpinnerComponent, LoadStateComponent, BadgeComponent, EvalStatusBadgeComponent, LabelHelpComponent, StatusBadgeComponent, WaitingNoticeComponent, EvaluationWildcardComponent],
+  imports: [CommonModule, ServerTimestampToLocalDateTimePipe, RouterModule, DialogComponent, ButtonComponent, IconComponent, PopoverComponent, JobTimelineComponent, JobResourceUsageComponent, TableComponent, LoadingSpinnerComponent, LoadStateComponent, BadgeComponent, EvalStatusBadgeComponent, LabelHelpComponent, StatusBadgeComponent, WaitingNoticeComponent, EvaluationWildcardComponent],
   template: `
     <div class="top-row phone-icon-buttons">
       <a [routerLink]="boardJobBackLink.href" class="back" (click)="goBack($event)">
@@ -256,6 +257,13 @@ interface RuleRow {
       @if (j.phases.length) {
         <h2>Worker timeline <gr-label-help doc="ui/job-board/#job-inspection" title="About the worker timeline" /></h2>
         <gr-job-timeline [phases]="j.phases" [jobFinished]="!!j.finished_at" />
+      }
+
+      @if (j.cpu_ram_phases.length || j.assigned_scheduler_reasoning?.score_breakdown?.overlap_check) {
+        <h2>Resource usage <gr-label-help doc="ui/job-board/#resource-usage" title="About resource usage" /></h2>
+        <gr-job-resource-chart [phases]="j.cpu_ram_phases"
+                               [schedulerOverlapCheck]="j.assigned_scheduler_reasoning?.score_breakdown?.overlap_check"
+                               [runningBuildPackages]="j.assigned_scheduler_reasoning?.running_build_packages ?? {}" />
       }
 
       @if (j.derivations.length) {

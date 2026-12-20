@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::BuildAccessContext;
-pub use gradient_api_types::{BuildGraph, DependencyEdge, DependencyGraphNode};
+pub use gradient_api_types::{BuildGraph, DependencyEdge, DependencyGraphNode, DependencyUse};
 
 const GRAPH_NODE_CAP: usize = 500;
 
@@ -56,7 +56,27 @@ pub async fn dependency_graph<C: ConnectionTrait>(
         edges,
         truncated_node_ids,
     } = walk(db, root, query).await?;
-    let nodes = graph_nodes(db, root.evaluation, &reached).await?;
+    let drv_by_id = gradient_db::graph::reachability::derivations_by_id(db, &reached).await?;
+    let nodes = graph_nodes(db, root.evaluation, &reached, &drv_by_id).await?;
+    let runtime =
+        gradient_db::derivation_dependencies::runtime_dependency_pairs(db, &reached).await?;
+    let edges = edges
+        .into_iter()
+        .map(|row| DependencyEdge {
+            source: row.dependency,
+            target: row.derivation,
+            kind: if runtime.contains(&(row.derivation, row.dependency)) {
+                DependencyUse::Runtime
+            } else if drv_by_id
+                .get(&row.dependency)
+                .is_some_and(|d| d.is_fixed_output)
+            {
+                DependencyUse::Source
+            } else {
+                DependencyUse::BuildTime
+            },
+        })
+        .collect();
 
     Ok(BuildGraph {
         root: root.derivation,
@@ -69,7 +89,7 @@ pub async fn dependency_graph<C: ConnectionTrait>(
 
 struct Walk {
     reached: Vec<DerivationId>,
-    edges: Vec<DependencyEdge>,
+    edges: Vec<MDerivationDependency>,
     truncated_node_ids: HashSet<DerivationId>,
 }
 
@@ -123,7 +143,7 @@ async fn walk<C: ConnectionTrait>(
             }
 
             if seen.contains(&next) {
-                edges.push(DependencyEdge::from(row));
+                edges.push(row);
             }
         }
     }
@@ -139,6 +159,7 @@ async fn graph_nodes<C: ConnectionTrait>(
     db: &C,
     evaluation: EvaluationId,
     derivations: &[DerivationId],
+    drv_by_id: &HashMap<DerivationId, MDerivation>,
 ) -> WebResult<Vec<DependencyGraphNode>> {
     let builds: HashMap<DerivationId, BuildJobId> =
         gradient_db::build_jobs::of_derivations_in_evaluation(db, evaluation, derivations)
@@ -149,7 +170,6 @@ async fn graph_nodes<C: ConnectionTrait>(
 
     let shared_builds =
         gradient_db::graph::reachability::shared_builds_by_derivation(db, derivations).await?;
-    let drv_by_id = gradient_db::graph::reachability::derivations_by_id(db, derivations).await?;
     let shared_build_ids: Vec<DerivationBuildId> = shared_builds.values().map(|b| b.id).collect();
     let attempts =
         gradient_db::scheduling::build_attempt::latest_attempts(db, &shared_build_ids).await?;
@@ -215,6 +235,20 @@ mod tests {
     use gradient_fixtures::mock::mock_db;
     use gradient_fixtures::rows::{derivation_dependency, derivation_named};
 
+    fn runtime_pairs(
+        pairs: &[(DerivationId, DerivationId)],
+    ) -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+        pairs
+            .iter()
+            .map(|(derivation, dependency)| {
+                std::collections::BTreeMap::from([
+                    ("derivation", sea_orm::Value::from(derivation.into_inner())),
+                    ("dependency", sea_orm::Value::from(dependency.into_inner())),
+                ])
+            })
+            .collect()
+    }
+
     fn shared_build(derivation: DerivationId, status: BuildStatus) -> derivation_build::Model {
         derivation_build::Model {
             id: DerivationBuildId::now_v7(),
@@ -249,15 +283,18 @@ mod tests {
             .append_query_results([vec![derivation_dependency(root, input)]])
             .append_query_results([vec![derivation_dependency(input, interior)]])
             .append_query_results([Vec::<derivation_dependency::Model>::new()])
+            .append_query_results([vec![
+                derivation_named(root, "root"),
+                derivation_named(input, "input"),
+                gradient_entity::derivation::Model {
+                    is_fixed_output: true,
+                    ..derivation_named(interior, "interior")
+                },
+            ]])
             .append_query_results([vec![root_job.clone()]])
             .append_query_results([vec![
                 root_build,
                 shared_build(input, BuildStatus::Substituted),
-            ]])
-            .append_query_results([vec![
-                derivation_named(root, "root"),
-                derivation_named(input, "input"),
-                derivation_named(interior, "interior"),
             ]])
             .append_query_results([vec![build_attempt::Model {
                 derivation_build: root_job.derivation_build,
@@ -265,6 +302,7 @@ mod tests {
                 build_finished_at: chrono::DateTime::from_timestamp(107, 0).map(|t| t.naive_utc()),
                 ..Default::default()
             }]])
+            .append_query_results([runtime_pairs(&[(root, input)])])
             .into_connection();
 
         let graph = dependency_graph(&db, &root_job, &BuildGraphQuery::default())
@@ -291,10 +329,12 @@ mod tests {
                 DependencyEdge {
                     source: input,
                     target: root,
+                    kind: DependencyUse::Runtime,
                 },
                 DependencyEdge {
                     source: interior,
                     target: input,
+                    kind: DependencyUse::Source,
                 },
             ]
         );
@@ -343,13 +383,14 @@ mod tests {
             .append_query_results([vec![derivation_dependency(app, root)]])
             .append_query_results([vec![derivation_dependency(image, app)]])
             .append_query_results([Vec::<derivation_dependency::Model>::new()])
-            .append_query_results([Vec::<build_job::Model>::new()])
-            .append_query_results([Vec::<derivation_build::Model>::new()])
             .append_query_results([vec![
                 derivation_named(root, "root"),
                 derivation_named(app, "app"),
                 derivation_named(image, "image"),
             ]])
+            .append_query_results([Vec::<build_job::Model>::new()])
+            .append_query_results([Vec::<derivation_build::Model>::new()])
+            .append_query_results([runtime_pairs(&[])])
             .into_connection();
 
         let dependents_query = BuildGraphQuery {
@@ -368,10 +409,12 @@ mod tests {
                 DependencyEdge {
                     source: root,
                     target: app,
+                    kind: DependencyUse::BuildTime,
                 },
                 DependencyEdge {
                     source: app,
                     target: image,
+                    kind: DependencyUse::BuildTime,
                 },
             ]
         );

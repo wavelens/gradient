@@ -163,6 +163,18 @@
   color: var(--gr-text-secondary);
 }
 
+.column-group {
+  padding: $spacing-sm $spacing-sm $spacing-xs;
+  font-size: $font-size-xs;
+  font-weight: 600;
+  color: var(--gr-text-secondary);
+
+  &:not(:first-child) {
+    margin-top: $spacing-xs;
+    border-top: 1px solid var(--gr-border-subtle);
+  }
+}
+
 .selection-info {
   flex-shrink: 0;
   display: flex;
