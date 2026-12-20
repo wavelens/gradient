@@ -40,6 +40,8 @@ Tool calls execute with the identity of the logged-in user. Each call has access
     }
     ```
 
+The server is also in the [official MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.wavelens/gradient`. Clients that install from the registry download the x86_64 Linux CLI and get prompts for the server URL and API key. Leave both fields blank to use the login from step 1.
+
 ## Verify Deployment
 
 Ask the assistant: "Explain the last failed evaluation of `web-app`."
