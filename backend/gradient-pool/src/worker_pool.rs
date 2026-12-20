@@ -405,7 +405,7 @@ impl WorkerPool {
                     sample.recent_cpu_millicores
                 });
                 if !job.usage_phases.is_empty() {
-                    let timeline = job.phase_timeline(now);
+                    let timeline = job.phase_timeline(&sample.job_id, now);
                     let gated = crate::estimate::observed_ram_reservation(&timeline, 0);
                     job.reserved_ram_mb = gated.min(job.initial_reserved_ram_mb);
                 }
@@ -438,7 +438,7 @@ impl WorkerPool {
                     && job.runs_build
                     && crate::worker_state::stage_reserves_cpu_cores(job)
             })
-            .map(|(_, job)| job.phase_timeline(now))
+            .map(|(id, job)| job.phase_timeline(id, now))
             .collect()
     }
 

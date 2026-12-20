@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::estimate::CapacityCheck;
 use crate::score::rules::estimated_time::TimeEstimate;
+use gradient_types::ids::DispatchedJobId;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScoreBreakdown {
@@ -21,6 +23,21 @@ pub struct ScoreBreakdown {
     pub vetoes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate: Option<TimeEstimate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap_check: Option<CapacityCheck>,
+}
+
+impl ScoreBreakdown {
+    pub fn fill_running_assignment_ids(
+        &mut self,
+        assignment_of: impl Fn(&str) -> Option<DispatchedJobId>,
+    ) {
+        if let Some(CapacityCheck::PhaseOverlap(check)) = &mut self.overlap_check {
+            for build in &mut check.running_builds {
+                build.dispatched_job = assignment_of(&build.job_key);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

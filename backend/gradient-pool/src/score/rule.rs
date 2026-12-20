@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::cell::OnceCell;
 use std::sync::LazyLock;
 
 use crate::estimate::{
-    BuildEstimate, BuildResourceTimeline, CoreChoice, NO_ESTIMATE, choose_cores,
+    BuildEstimate, BuildResourceTimeline, CapacityCheck, CoreChoice, NO_ESTIMATE, choose_cores,
 };
 use crate::score::context::{InstanceContext, RamNeed, ScoredJob, WorkerMetricsView};
 use crate::score::rules::estimated_time::TimeEstimate;
@@ -112,6 +113,7 @@ impl<'a> JobContext<'a> {
 pub struct CandidateEstimate {
     pub time: TimeEstimate,
     pub core_choice: Option<CoreChoice>,
+    pub capacity_check: OnceCell<Option<CapacityCheck>>,
 }
 
 impl CandidateEstimate {
@@ -129,7 +131,23 @@ impl CandidateEstimate {
                 core_choice.as_ref(),
             ),
             core_choice,
+            capacity_check: OnceCell::new(),
         }
+    }
+
+    pub fn capacity_check(
+        &self,
+        job: &JobContext<'_>,
+        worker: &WorkerContext<'_>,
+        instance: &InstanceContext,
+    ) -> Option<&CapacityCheck> {
+        self.capacity_check
+            .get_or_init(|| {
+                crate::score::rules::core_saturation::candidate_capacity_check(
+                    job, worker, instance, self,
+                )
+            })
+            .as_ref()
     }
 }
 

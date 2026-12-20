@@ -32,6 +32,7 @@ pub trait ScoringPolicy: Send + Sync + std::fmt::Debug {
             total: self.score(job, worker, instance),
             vetoes: Vec::new(),
             estimate: None,
+            overlap_check: None,
         };
         (breakdown, job.core_choice_on_worker(worker, instance))
     }
@@ -113,11 +114,24 @@ impl ScoringPolicy for RulePolicy {
                 vetoes.push(r.name().to_string());
             }
         }
+        let overlap_check = if self
+            .rules
+            .iter()
+            .any(|r| r.name() == crate::score::rules::core_saturation::CoreSaturationRule::NAME)
+        {
+            estimate.capacity_check(job, worker, instance).cloned()
+        } else {
+            job.is_derivation_build()
+                .then_some(crate::estimate::CapacityCheck::FlatCoreCheck {
+                    reason: crate::estimate::FlatCoreCheckReason::PolicyWithoutCoreSaturationRule,
+                })
+        };
         let breakdown = crate::score::ScoreBreakdown {
             rules,
             total,
             vetoes,
             estimate: Some(estimate.time),
+            overlap_check,
         };
         (breakdown, estimate.core_choice)
     }
@@ -666,7 +680,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&breakdown).unwrap(),
-            r#"{"rules":{"CriticalPathRule":0.0,"EstimatedTimeRule":3599.633333333333,"QosRule":0.0,"RecentRejectionRule":0.0,"ReserveFetchWorkersRule":0.0,"TransferLimitRule":0.0,"WaitTimeRule":600.0},"total":4199.633333333333}"#
+            r#"{"rules":{"CriticalPathRule":0.0,"EstimatedTimeRule":3599.633333333333,"QosRule":0.0,"RecentRejectionRule":0.0,"ReserveFetchWorkersRule":0.0,"TransferLimitRule":0.0,"WaitTimeRule":600.0},"total":4199.633333333333,"overlap_check":{"kind":"flat_core_check","reason":"policy_without_core_saturation_rule"}}"#
         );
     }
 

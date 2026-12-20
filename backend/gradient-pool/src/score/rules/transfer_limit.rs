@@ -249,6 +249,7 @@ mod tests {
                 ..Default::default()
             },
             core_choice: None,
+            capacity_check: std::cell::OnceCell::new(),
         };
         TransferLimitRule::default().veto(job, &worker(), instance, &estimate)
     }

@@ -73,7 +73,7 @@ impl AssignedJob {
         }
     }
 
-    pub fn phase_timeline(&self, now: Instant) -> BuildResourceTimeline {
+    pub fn phase_timeline(&self, job_key: &str, now: Instant) -> BuildResourceTimeline {
         let elapsed_ms = self.build_started_at.map_or(0, |started| {
             u64::try_from(now.saturating_duration_since(started).as_millis()).unwrap_or(u64::MAX)
         });
@@ -81,6 +81,7 @@ impl AssignedJob {
             u64::try_from(end.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
         });
         BuildResourceTimeline {
+            job_key: job_key.to_owned(),
             elapsed_ms,
             remaining_ms,
             usage_phases: self.usage_phases.clone(),
