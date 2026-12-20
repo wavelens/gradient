@@ -35,7 +35,7 @@ let
     present = { workers = [ ]; cache = false; };
   };
 
-  defaultOutput = { size = 4096; references = [ ]; products = [ ]; };
+  defaultOutput = { size = 4096; references = [ ]; products = [ ]; exportToCache = true; };
 
   fail = msg: throw "store-spec: ${msg}";
 
@@ -44,6 +44,10 @@ let
   closure = spec: id:
     let go = seen: i: if elem i seen then seen else foldl' go (seen ++ [ i ]) spec.derivations.${i}.deps;
     in go [ ] id;
+
+  isNodeCached = spec: id:
+    let node = spec.derivations.${id};
+    in node.present.cache || (node.sameAs != null && spec.derivations.${node.sameAs}.present.cache);
 
   references = node: concatMap (o: o.references) (attrValues node.outputs);
 
@@ -68,7 +72,7 @@ let
         || fail "${id}: a FOD has one output `out` without references or products";
       workersClosed = all (r: all (w: elem w spec.derivations.${refNode r}.present.workers) node.present.workers
         || fail "${id}: present.workers not closed under ${r}") (references node);
-      cacheClosed = all (r: !node.present.cache || spec.derivations.${refNode r}.present.cache
+      cacheClosed = all (r: !node.present.cache || isNodeCached spec (refNode r)
         || fail "${id}: present.cache not closed under ${r}") (references node);
       twin = spec.derivations.${node.sameAs} or (fail "${id}: sameAs names unknown node ${node.sameAs}");
       twinShape = node.sameAs == null

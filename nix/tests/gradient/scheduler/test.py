@@ -149,6 +149,27 @@ only_build("twins", "app2")
 assert_clean()
 latency_report("twins")
 
+e = phase("upstream-partial-outputs")
+wait_evaluation(e, "Completed")
+assert all(builds_of("upstream-partial-outputs", n) == [] for n in ["lib1", "app1"])
+lib1_drv_store_hash = drv_of("upstream-partial-outputs", "lib1").split("/")[-1].split("-")[0]
+lib1_unneeded_outputs = sql(
+    "SELECT db.unneeded_outputs FROM derivation_build db JOIN derivation d ON d.id = db.derivation "
+    f"WHERE d.hash = '{lib1_drv_store_hash}'"
+)
+assert lib1_unneeded_outputs == "{man}", lib1_unneeded_outputs
+assert_clean()
+latency_report("upstream-partial-outputs")
+
+e = phase("twin-builds-missing-man-output")
+wait_evaluation(e, "Completed", timeout=120)
+lib1_lib2_builds = [b for n in ["lib1", "lib2"] for b in builds_of("twin-builds-missing-man-output", n)]
+assert len(lib1_lib2_builds) == 1, lib1_lib2_builds
+assert builds_of("twin-builds-missing-man-output", "app2") == []
+only_build("twin-builds-missing-man-output", "app3")
+assert_clean()
+latency_report("twin-builds-missing-man-output")
+
 SUBSTITUTED, COMPLETED = 7, 3
 lib_store_hash = out_of("upstream-never-copy", "lib").split("/")[-1].split("-")[0]
 lib_drv_hash = drv_of("upstream-never-copy", "lib").split("/")[-1].split("-")[0]

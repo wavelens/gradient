@@ -11,7 +11,7 @@ let
   daemon = self.packages.${pkgs.stdenv.hostPlatform.system}.gradient.daemon;
   storeSpec = import ../../store-spec { inherit pkgs lib daemon; };
 
-  # chain-4 is keeping the name chain-3. It is landing in chain-3's repo with c0-c2 unchanged.
+  # chain-4 can keep the name chain-3, leave c0-c2 unchanged, and land in the chain-3 repo. twin-builds-missing-man-output can also keep the name upstream-partial-outputs, and lib1 from the upstream-partial-outputs phase is a dependency.
   specFiles = lib.mapAttrs (_: import) {
     chain-3 = ./specs/chain.nix;
     chain-4 = ./specs/chain-4.nix;
@@ -24,6 +24,8 @@ let
     never-copy-held-consumer = ./specs/never-copy-held-consumer.nix;
     download = ./specs/download.nix;
     twins = ./specs/twins.nix;
+    upstream-partial-outputs = ./specs/upstream-partial-outputs.nix;
+    twin-builds-missing-man-output = ./specs/twin-builds-missing-man-output.nix;
     hang = ./specs/hang.nix;
     frozen = ./specs/frozen.nix;
     server-restart = ./specs/server-restart.nix;
