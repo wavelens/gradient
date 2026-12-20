@@ -560,3 +560,133 @@ async fn u06_a_stale_twin_reached_only_by_a_reference_is_substituted_and_the_top
     case.zero_drift("step 1").await;
     case.finish().await;
 }
+
+fn substituted_with_runtime_dependency_on_unneeded_twin_output(
+    e1: EvaluationId,
+    new_derivation_exists: bool,
+) -> gradient_fixtures::shape::Shape {
+    let producer = if new_derivation_exists { S } else { T };
+    let shape = shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building)
+        .derivation(T)
+        .inputs_recorded()
+        .probed()
+        .cache_available()
+        .drv_cached()
+        .output(S_OUT)
+        .unneeded_output(B_OUT2, "man")
+        .cached_output(T)
+        .build_status(BuildStatus::Substituted)
+        .derivation(X)
+        .inputs_recorded()
+        .entry_point("pkg.x")
+        .job()
+        .probed()
+        .drv_cached()
+        .output(X_OUT)
+        .depends_on(A)
+        .derivation(A)
+        .inputs_recorded()
+        .job()
+        .probed()
+        .output(A_OUT)
+        .cached_output(A)
+        .runtime_depends_on_output(producer, "man")
+        .build_status(BuildStatus::Substituted);
+    if !new_derivation_exists {
+        return shape;
+    }
+    shape
+        .derivation(S)
+        .inputs_recorded()
+        .job()
+        .probed()
+        .drv_cached()
+        .output(S_OUT)
+        .named_output(B_OUT2, "man")
+        .build_status(BuildStatus::Queued)
+}
+
+#[tokio::test]
+async fn u08_sole_producer_builds_requeued_output() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(substituted_with_runtime_dependency_on_unneeded_twin_output(
+        e1, false,
+    ))
+    .await;
+
+    let t = case.sb(T).await;
+    assert_eq!(
+        (t.fetchable, t.wanted),
+        (true, false),
+        "seed: sb(T) fetchable, wanted"
+    );
+    assert_eq!(
+        case.sb(A).await.missing_runtime_deps,
+        1,
+        "seed: sb(A).missing_runtime_deps"
+    );
+
+    case.requeue_needed_outputs().await;
+
+    let t = case.sb(T).await;
+    assert_eq!(
+        (t.status, t.wanted, t.unneeded_outputs),
+        (BuildStatus::Queued, true, Vec::<String>::new()),
+        "after 1: sb(T) status, wanted, unneeded_outputs"
+    );
+    case.zero_drift("step 1").await;
+
+    case.assigned(e1, T, false)
+        .await
+        .expect("step 2: a worker claims T");
+    case.build_started(T).await;
+    case.commit_nar(with_references(nar(S_OUT, "t"), &[(S_OUT, "t")]))
+        .await;
+    case.commit_nar(with_references(nar(B_OUT2, "t-man"), &[(B_OUT2, "t-man")]))
+        .await;
+    case.build_output(T, false).await;
+    case.build_completed(T).await;
+
+    let a = case.sb(A).await;
+    assert_eq!(
+        (a.fetchable, a.missing_runtime_deps),
+        (true, 0),
+        "after 2: sb(A) fetchable, missing_runtime_deps"
+    );
+    assert_eq!(
+        case.queue_state(X).await,
+        (BuildStatus::Queued, 0),
+        "after 2: sb(X) status, blocking_deps"
+    );
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn u09_requeue_leaves_older_twin_output_unneeded() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(substituted_with_runtime_dependency_on_unneeded_twin_output(
+        e1, true,
+    ))
+    .await;
+
+    assert!(case.sb(S).await.wanted, "seed: sb(S).wanted");
+
+    case.requeue_needed_outputs().await;
+
+    let t = case.sb(T).await;
+    assert_eq!(
+        (t.status, t.wanted, t.fetchable, t.unneeded_outputs),
+        (
+            BuildStatus::Substituted,
+            false,
+            true,
+            vec!["man".to_owned()]
+        ),
+        "after 1: sb(T) status, wanted, fetchable, unneeded_outputs"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
