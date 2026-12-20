@@ -32,17 +32,15 @@ pub fn redact_value(
     value: Option<String>,
 ) -> Option<String> {
     let v = value?;
+    if is_pseudonym_matched_free_text(table, column) {
+        return Some(r.text(&remove_user_name_and_password_from_urls_in_error_text(&v)));
+    }
     let out = match (table, column) {
         ("evaluation", "repository") | ("evaluation", "flake_source") => r.identity(&v, "repo"),
         ("evaluation", "started_by") => r.identity(&v, "user"),
         ("commit", "author") | ("commit", "author_name") => r.identity(&v, "user"),
-        ("commit", "message") => r.text(&v),
-        ("build_attempt", "failure_message")
-        | ("exec_job", "message")
-        | ("exec_job_attempt", "message")
-        | ("exec_job_continuation", "message")
-        | ("evaluation_message", "message") => {
-            r.text(&remove_user_name_and_password_from_urls_in_error_text(&v))
+        ("dispatched_job", "score_breakdown") | ("build_job", "score_breakdown") => {
+            r.redact_other_build_job_ids(&v)
         }
         ("derivation", "name") | ("derivation", "pname") => r.package(&v),
         ("derivation_output", "package") | ("cached_path", "package") => r.package(&v),
@@ -71,7 +69,6 @@ pub fn redact_value(
         ("exec_job_attempt", "guest_address") | ("exec_job_pull_request", "url") => {
             r.identity(&v, "url")
         }
-        ("exec_job_pull_request", "branch") => r.text(&v),
         ("worker_registration", "created_by") | ("team_worker", "created_by") => {
             r.identity(&v, "user")
         }
@@ -82,6 +79,19 @@ pub fn redact_value(
     };
 
     Some(out)
+}
+
+pub fn is_pseudonym_matched_free_text(table: &str, column: &str) -> bool {
+    matches!(
+        (table, column),
+        ("commit", "message")
+            | ("build_attempt", "failure_message")
+            | ("exec_job", "message")
+            | ("exec_job_attempt", "message")
+            | ("exec_job_continuation", "message")
+            | ("evaluation_message", "message")
+            | ("exec_job_pull_request", "branch")
+    )
 }
 
 pub fn map_stored_value_to_original_form(
@@ -208,16 +218,15 @@ macro_rules! derivation_scope {
     };
 }
 
-macro_rules! needed_cache_path_hashes {
+macro_rules! report_cte {
     () => {
         concat!(
-            "SELECT o.hash FROM derivation_output o WHERE o.derivation IN (",
+            "WITH exported_derivation_ids AS MATERIALIZED (",
             derivation_scope!(),
-            ") UNION SELECT d.hash FROM derivation d WHERE d.id IN (",
-            derivation_scope!(),
-            ") UNION SELECT s.hash FROM derivation_input_source s WHERE s.derivation IN (",
-            derivation_scope!(),
-            ")"
+            "), exported_path_hashes AS MATERIALIZED (",
+            "SELECT o.hash FROM derivation_output o WHERE o.derivation IN (SELECT derivation FROM exported_derivation_ids)",
+            " UNION SELECT d.hash FROM derivation d WHERE d.id IN (SELECT derivation FROM exported_derivation_ids)",
+            " UNION SELECT s.hash FROM derivation_input_source s WHERE s.derivation IN (SELECT derivation FROM exported_derivation_ids)) "
         )
     };
 }
@@ -336,7 +345,7 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
             "build_job",
             "CREATE TABLE build_job (id TEXT, evaluation TEXT, derivation TEXT, derivation_build TEXT, score REAL, score_breakdown TEXT, created_at TEXT)",
             concat!(
-                "SELECT id::text, evaluation::text, derivation::text, derivation_build::text, score::text, score_breakdown::text, created_at::text FROM build_job WHERE evaluation = $1 OR id IN (SELECT a.build_job FROM build_attempt a WHERE a.derivation_build IN (",
+                "SELECT id::text, evaluation::text, derivation::text, derivation_build::text, score::text, score_breakdown::text, created_at::text FROM build_job WHERE id IN (SELECT id FROM build_job WHERE evaluation = $1 UNION SELECT a.build_job FROM build_attempt a WHERE a.derivation_build IN (",
                 own_shared_builds!(),
                 "))"
             ),
@@ -604,7 +613,7 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
             "phase_event",
             "CREATE TABLE phase_event (id TEXT, subject_kind INTEGER, subject_id TEXT, phase INTEGER, event INTEGER, at TEXT, worker_id TEXT, detail TEXT)",
             concat!(
-                "SELECT p.id::text, p.subject_kind::text, p.subject_id::text, p.phase::text, p.event::text, p.at::text, p.worker_id::text, p.detail::text FROM phase_event p WHERE p.subject_id = $1 OR p.subject_id IN (",
+                "SELECT p.id::text, p.subject_kind::text, p.subject_id::text, p.phase::text, p.event::text, p.at::text, p.worker_id::text, p.detail::text FROM phase_event p WHERE p.subject_id IN (SELECT $1::uuid UNION ",
                 own_shared_builds!(),
                 ")"
             ),
@@ -626,7 +635,7 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
             concat!(
                 "SELECT dd.derivation::text, dd.dependency::text FROM derivation_dependency dd WHERE dd.derivation IN (",
                 own_derivations!(),
-                ") OR dd.derivation IN (",
+                " UNION ",
                 own_unnamed_dependencies!(),
                 ")"
             ),
@@ -637,9 +646,8 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
             "store_path_reference",
             "CREATE TABLE store_path_reference (referrer TEXT, referenced TEXT)",
             concat!(
-                "SELECT r.referrer::text, r.referenced::text FROM store_path_reference r WHERE r.referrer IN (",
-                needed_cache_path_hashes!(),
-                ")"
+                report_cte!(),
+                "SELECT r.referrer::text, r.referenced::text FROM store_path_reference r WHERE r.referrer IN (SELECT hash FROM exported_path_hashes)"
             ),
             "the references of every exported store path",
             ["referrer", "referenced"]
@@ -648,11 +656,8 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
             "path_closure_completeness",
             "CREATE TABLE path_closure_completeness (hash TEXT, missing_references INTEGER, is_missing INTEGER)",
             concat!(
-                "SELECT p.hash::text, p.missing_references::text, p.is_missing::int::text FROM path_closure_completeness p WHERE p.hash IN (",
-                needed_cache_path_hashes!(),
-                ") OR p.hash IN (SELECT r.referenced FROM store_path_reference r WHERE r.referrer IN (",
-                needed_cache_path_hashes!(),
-                "))"
+                report_cte!(),
+                "SELECT p.hash::text, p.missing_references::text, p.is_missing::int::text FROM path_closure_completeness p WHERE p.hash IN (SELECT hash FROM exported_path_hashes UNION SELECT r.referenced FROM store_path_reference r WHERE r.referrer IN (SELECT hash FROM exported_path_hashes))"
             ),
             "every exported store path and every path such a store path references",
             ["hash", "missing_references", "is_missing"]
@@ -661,9 +666,8 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
             "cached_path",
             "CREATE TABLE cached_path (id TEXT, hash TEXT, package TEXT, file_hash TEXT, file_size INTEGER, nar_size INTEGER, nar_hash TEXT, ca TEXT, created_at TEXT, deriver TEXT, \"references\" TEXT)",
             concat!(
-                "SELECT c.id::text, c.hash::text, c.package::text, c.file_hash::text, c.file_size::text, c.nar_size::text, c.nar_hash::text, c.ca::text, c.created_at::text, c.deriver::text, c.\"references\"::text FROM cached_path c WHERE c.hash IN (",
-                needed_cache_path_hashes!(),
-                ")"
+                report_cte!(),
+                "SELECT c.id::text, c.hash::text, c.package::text, c.file_hash::text, c.file_size::text, c.nar_size::text, c.nar_hash::text, c.ca::text, c.created_at::text, c.deriver::text, c.\"references\"::text FROM cached_path c WHERE c.hash IN (SELECT hash FROM exported_path_hashes)"
             ),
             "the exported derivations' outputs, .drv files and input sources, shared with every other evaluation that produced them",
             [
@@ -684,9 +688,8 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
             "cached_path_signature",
             "CREATE TABLE cached_path_signature (id TEXT, cached_path TEXT, cache TEXT, cache_name TEXT, signed INTEGER, last_fetched_at TEXT, fetch_count INTEGER, created_at TEXT)",
             concat!(
-                "SELECT s.id::text, s.cached_path::text, s.cache::text, c.name::text, (s.signature IS NOT NULL)::int::text, s.last_fetched_at::text, s.fetch_count::text, s.created_at::text FROM cached_path_signature s LEFT JOIN cache c ON c.id = s.cache WHERE s.cached_path IN (SELECT cp.id FROM cached_path cp WHERE cp.hash IN (",
-                needed_cache_path_hashes!(),
-                "))"
+                report_cte!(),
+                "SELECT s.id::text, s.cached_path::text, s.cache::text, c.name::text, (s.signature IS NOT NULL)::int::text, s.last_fetched_at::text, s.fetch_count::text, s.created_at::text FROM cached_path_signature s LEFT JOIN cache c ON c.id = s.cache WHERE s.cached_path IN (SELECT cp.id FROM cached_path cp WHERE cp.hash IN (SELECT hash FROM exported_path_hashes))"
             ),
             "the exported cached paths, one row per cache holding the path",
             [
@@ -1045,6 +1048,28 @@ mod tests {
             .iter()
             .chain(instance_tables())
             .chain(exec_tables())
+    }
+
+    #[test]
+    fn only_the_free_text_columns_are_matched_against_pseudonyms() {
+        for spec in all_tables() {
+            for column in spec.columns {
+                let r = crate::redact::Redactor::new(ReportOptions {
+                    anonymize_identities: true,
+                    anonymize_packages: true,
+                    include_logs: true,
+                    include_instance: true,
+                    include_exec: true,
+                });
+                redact_value(&r, spec.name, column, Some("probe".to_owned()));
+                assert_eq!(
+                    r.matcher_compilations() > 0,
+                    is_pseudonym_matched_free_text(spec.name, column),
+                    "{}.{column}",
+                    spec.name
+                );
+            }
+        }
     }
 
     fn spec_named(name: &str) -> &'static TableSpec {
