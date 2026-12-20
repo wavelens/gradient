@@ -16,6 +16,8 @@ use super::{
     A, A_OUT, B, B_OUT, B_OUT2, B_OUT3, C, C_OUT, C_OUT2, Case, D, D_OUT, commit_of, narinfo,
 };
 use crate::messages::{Transition, UpstreamHit};
+use gradient_wire::types::BuildFailureKind;
+use std::convert::identity;
 
 fn a_builds_with(evaluation: EvaluationId, outputs_of_b: &[&str]) -> Shape {
     shape()
@@ -1428,11 +1430,11 @@ async fn the_db_ripple_counts_a_held_output_as_present() {
     case.finish().await;
 }
 
-#[tokio::test]
-async fn s21_a_cached_entry_point_referencing_a_missing_unneeded_dependency_output_stays_building_until_dependency_rebuild()
- {
-    let e1 = EvaluationId::now_v7();
-    let case = Case::start(
+async fn substituted_with_missing_man_output(
+    e1: EvaluationId,
+    extend: impl FnOnce(Shape) -> Shape,
+) -> Case {
+    let case = Case::start(extend(
         shape()
             .evaluation(e1)
             .evaluation_status(EvaluationStatus::Building)
@@ -1453,7 +1455,7 @@ async fn s21_a_cached_entry_point_referencing_a_missing_unneeded_dependency_outp
             .probed()
             .cache_available()
             .build_status(BuildStatus::Substituted),
-    )
+    ))
     .await;
     let a_references = [(A_OUT, "a"), (B_OUT2, "b-man")];
     case.upstream_hits(&[(A_OUT, narinfo(&a_references))]).await;
@@ -1471,20 +1473,36 @@ async fn s21_a_cached_entry_point_referencing_a_missing_unneeded_dependency_outp
     assert_eq!(
         (a.status, a.missing_runtime_deps),
         (BuildStatus::Substituted, 1),
-        "after 1: sb(A) status, missing_runtime_deps"
+        "after the substitution: sb(A) status, missing_runtime_deps"
     );
     assert_eq!(
         case.evaluation_status(e1).await,
         EvaluationStatus::Building,
-        "after 1: the evaluation waits for the man output of B"
+        "after the substitution: the evaluation waits for the man output of B"
     );
-    case.zero_drift("step 1").await;
+    case.zero_drift("the substitution").await;
+    case
+}
 
+async fn cached_build_starts_rebuild_of_dep_with_missing_man_output(
+    e1: EvaluationId,
+    extend: impl FnOnce(Shape) -> Shape,
+) -> Case {
+    let case = substituted_with_missing_man_output(e1, extend).await;
     case.requeue_needed_outputs().await;
     case.assigned(e1, B, false)
         .await
         .expect("a worker claims the rebuild of B");
     case.build_started(B).await;
+    case
+}
+
+#[tokio::test]
+async fn s21_a_cached_entry_point_referencing_a_missing_unneeded_dependency_output_stays_building_until_dependency_rebuild()
+ {
+    let e1 = EvaluationId::now_v7();
+    let case = cached_build_starts_rebuild_of_dep_with_missing_man_output(e1, identity).await;
+
     for (hash, package) in [(B_OUT, "b"), (B_OUT2, "b-man")] {
         case.commit_nar(commit_of(hash, package, &[(hash, package)]))
             .await;
@@ -1494,13 +1512,133 @@ async fn s21_a_cached_entry_point_referencing_a_missing_unneeded_dependency_outp
     assert_eq!(
         case.closure_state(A).await,
         (true, 0),
-        "after 2: sb(A) fetchable, missing_runtime_deps"
+        "after 1: sb(A) fetchable, missing_runtime_deps"
     );
     assert_eq!(
         case.evaluation_status(e1).await,
         EvaluationStatus::Completed,
-        "after 2: evaluation status"
+        "after 1: evaluation status"
     );
-    case.zero_drift("step 2").await;
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn s22_cached_entry_point_fails_when_dependency_rebuild_fails() {
+    let e1 = EvaluationId::now_v7();
+    let case = cached_build_starts_rebuild_of_dep_with_missing_man_output(e1, identity).await;
+
+    case.build_failed(B, BuildFailureKind::Permanent, &[]).await;
+
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Failed,
+        "after 1: evaluation status"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn s23_periodic_graph_repair_marks_entry_point_dependency_failed_and_fails_evaluation_when_dependency_fails()
+ {
+    let e1 = EvaluationId::now_v7();
+    let case = substituted_with_missing_man_output(e1, identity).await;
+    case.requeue_needed_outputs().await;
+    let b = case.db.id_of(B).await;
+    case.sql(&format!(
+        "UPDATE derivation_build SET status = 4, attempt = 100 WHERE derivation = '{b}'"
+    ))
+    .await;
+
+    case.transition(Transition::Repair {
+        scope: RepairScope::Unstick(e1),
+    })
+    .await;
+
+    assert_eq!(
+        case.status(A).await,
+        BuildStatus::DependencyFailed,
+        "after 1: sb(A).status"
+    );
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Failed,
+        "after 1: evaluation status"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn s24_entry_point_fails_when_substituted_dependency_has_missing_output_and_rebuild_fails() {
+    let e1 = EvaluationId::now_v7();
+    let case = cached_build_starts_rebuild_of_dep_with_missing_man_output(e1, |shape| {
+        shape
+            .derivation(D)
+            .inputs_recorded()
+            .entry_point("pkg.d")
+            .job()
+            .drv_cached()
+            .output(D_OUT)
+            .depends_on(A)
+    })
+    .await;
+
+    case.build_failed(B, BuildFailureKind::Permanent, &[]).await;
+
+    assert_eq!(
+        (case.status(A).await, case.status(D).await),
+        (BuildStatus::DependencyFailed, BuildStatus::DependencyFailed),
+        "after 1: sb(A).status, sb(D).status"
+    );
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Failed,
+        "after 1: evaluation status"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn s25_missing_output_fails_without_repair_pass() {
+    let e1 = EvaluationId::now_v7();
+    let case = substituted_with_missing_man_output(e1, |shape| {
+        shape
+            .depends_on(C)
+            .derivation(C)
+            .inputs_recorded()
+            .job()
+            .drv_cached()
+            .output(C_OUT)
+            .build_status(BuildStatus::Skipped)
+    })
+    .await;
+    case.requeue_needed_outputs().await;
+    let (b, c) = (case.db.id_of(B).await, case.db.id_of(C).await);
+    case.sql(&format!(
+        "UPDATE derivation_build SET status = 0, cache_available = false WHERE derivation = '{b}'; \
+         UPDATE derivation_build SET status = 1, wanted = true WHERE derivation = '{c}'"
+    ))
+    .await;
+    case.assigned(e1, C, false)
+        .await
+        .expect("a worker claims the build of C");
+    case.build_started(C).await;
+
+    case.build_failed(C, BuildFailureKind::Permanent, &[]).await;
+
+    assert_eq!(
+        (case.status(A).await, case.status(B).await),
+        (BuildStatus::DependencyFailed, BuildStatus::DependencyFailed),
+        "after 1: sb(A).status, sb(B).status"
+    );
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Failed,
+        "after 1: evaluation status"
+    );
+    case.zero_drift("step 1").await;
     case.finish().await;
 }

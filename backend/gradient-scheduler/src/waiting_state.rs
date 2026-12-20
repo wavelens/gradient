@@ -1093,7 +1093,7 @@ async fn eval_blocking_shared_builds(
     EDerivationBuild::find()
         .filter(CDerivationBuild::Id.in_subquery(named))
         .filter(Expr::cust(
-            gradient_db::graph::predicates::blocks_evaluation_predicate("derivation_build"),
+            gradient_db::graph::predicates::evaluation_unfinished_predicate("derivation_build"),
         ))
         .all(db)
         .await

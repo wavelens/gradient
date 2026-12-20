@@ -181,6 +181,7 @@ The `evaluation` table holds five counter columns. They cover the shared builds 
 - A passthrough can fail only on a dependency output its own outputs reference. That output must also be missing from our cache and from every upstream cache. Every other producer of the same hash must have a terminal failure.
 - A passthrough without known references can't fail through a dependency.
 - Failure can also spread over a reference outside the build dependencies (`failure_spreads_via_reference_predicate`). The same rule for the referenced output must hold. The dependency must not be `fetchable`.
+- Both walks can also mark a wanted shared build in `Completed` or `Substituted` as `DependencyFailed`. There is one condition. The output of that build points at a store path that doesn't exist. The producer of the path is inside the walk. That producer either already ended in a terminal failure, or the same walk can move that producer to `DependencyFailed`. Nothing can complete the runtime closure of that build in that case. The reactive cascade can continue from every build marked this way.
 - Both walks skip a shared build with an open dispatch. The worker report of that dispatch must settle the status, as with an unqueue.
 
 ## Build Abort and Retry
