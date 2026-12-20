@@ -94,7 +94,7 @@ pub fn init(setup: &LogSetup<'_>, extra_tracing_layer: Option<AdditionalTracingL
         journal_stream.as_deref(),
         log_writer_file_device_and_inode(&setup.writer),
     ) {
-        console.without_time().boxed()
+        console.without_time().with_ansi(false).boxed()
     } else {
         console.boxed()
     };
