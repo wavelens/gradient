@@ -20,7 +20,12 @@ pub fn export(config: &DaemonConfig, secret_key: &str, out: &Path) -> anyhow::Re
     std::fs::write(out.join("nix-cache-info"), CACHE_INFO)?;
     let mut count = 0;
     for (id, node) in config.derivations.iter().filter(|(_, n)| n.present.cache) {
-        for name in node.outputs.keys() {
+        for name in node
+            .outputs
+            .iter()
+            .filter(|(_, o)| o.export_to_cache)
+            .map(|(name, _)| name)
+        {
             export_output(&key, id, node, name, out)?;
             count += 1;
         }
@@ -100,5 +105,25 @@ mod tests {
         assert!(narinfo.contains("NarHash: sha256:"));
         assert!(narinfo.contains("Sig: test-1:"));
         assert!(dir.path().join("nix-cache-info").exists());
+    }
+
+    #[test]
+    fn skips_outputs_kept_out_of_the_cache() {
+        let mut config = fixture();
+        for node in config.derivations.values_mut() {
+            node.present.cache = true;
+        }
+        let app = config.derivations.get_mut("t/app").expect("app");
+        app.outputs.get_mut("out").expect("out").export_to_cache = false;
+        let app_hash = store_path(&app.outputs["out"].path)
+            .expect("path")
+            .hash()
+            .to_string();
+        let dir = tempfile::tempdir().expect("tmp");
+        let key = SecretKey::generate("test-1".into())
+            .expect("key")
+            .to_string();
+        assert_eq!(export(&config, &key, dir.path()).expect("export"), 1);
+        assert!(!dir.path().join(format!("{app_hash}.narinfo")).exists());
     }
 }

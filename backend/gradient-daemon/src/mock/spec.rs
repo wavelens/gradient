@@ -36,6 +36,7 @@ pub struct Output {
     pub size: u64,
     pub references: Vec<String>,
     pub products: Vec<Product>,
+    pub export_to_cache: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
