@@ -104,9 +104,9 @@ crate::sql! {
         params = [CachedPathHashes(64)];
 
     DELETE_UNOWNED_REFERRER_REFERENCES = "DELETE FROM store_path_reference r \
-         WHERE r.referrer = ANY($1::text[]) \
-           AND NOT EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = r.referrer) \
-           AND NOT EXISTS (SELECT 1 FROM derivation_output o WHERE o.hash = r.referrer) \
+         WHERE r.referrer IN (SELECT h.hash FROM unnest($1::text[]) h(hash) \
+           WHERE NOT EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = h.hash) \
+             AND NOT EXISTS (SELECT 1 FROM derivation_output o WHERE o.hash = h.hash)) \
          RETURNING r.referenced",
         params = [CachedPathHashes(64)];
 
