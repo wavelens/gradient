@@ -143,6 +143,7 @@ fn convert_reqwest_error_to_object_store_http_error(error: reqwest::Error) -> Ht
 fn http_error_kind_from_chain(
     mut source: Option<&(dyn std::error::Error + 'static)>,
 ) -> HttpErrorKind {
+    let mut fallback_error_kind = HttpErrorKind::Unknown;
     while let Some(cause) = source {
         if let Some(hyper_error) = cause.downcast_ref::<hyper::Error>() {
             if hyper_error.is_closed()
@@ -153,6 +154,9 @@ fn http_error_kind_from_chain(
             }
             if hyper_error.is_timeout() {
                 return HttpErrorKind::Timeout;
+            }
+            if hyper_error.is_user() {
+                fallback_error_kind = HttpErrorKind::Interrupted;
             }
         }
         if cause
@@ -173,7 +177,7 @@ fn http_error_kind_from_chain(
         }
         source = cause.source();
     }
-    HttpErrorKind::Unknown
+    fallback_error_kind
 }
 
 fn is_unprocessed_request_error(error: &h2::Error) -> bool {
@@ -306,6 +310,39 @@ mod tests {
             started.elapsed() < SHORT_NO_PROGRESS_TIMEOUT * 5,
             "{:?}",
             started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_task_dropped_after_request_was_written_is_interrupted() {
+        use tokio::io::AsyncReadExt as _;
+        let (client_io, mut server_io) = tokio::io::duplex(1 << 16);
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client_io))
+                .await
+                .expect("handshake");
+        let response = sender.send_request(
+            http::Request::put("/")
+                .body(http_body_util::Empty::<Bytes>::new())
+                .expect("request"),
+        );
+        let mut connection = Box::pin(connection);
+        let mut server_read_byte = [0u8; 1];
+        tokio::select! {
+            ended = &mut connection => panic!("connection ended early: {ended:?}"),
+            read = server_io.read_exact(&mut server_read_byte) => read.map(drop).expect("request bytes"),
+        }
+        drop(connection);
+
+        let error = response.await.unwrap_err();
+
+        assert!(
+            error.to_string().contains("dispatch task is gone"),
+            "{error}"
+        );
+        assert_eq!(
+            http_error_kind_from_chain(Some(&error)),
+            HttpErrorKind::Interrupted
         );
     }
 

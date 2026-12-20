@@ -3282,6 +3282,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "hyper",
+ "hyper-util",
  "nix 0.31.3",
  "object_store",
  "reqwest",
