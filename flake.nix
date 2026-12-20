@@ -107,6 +107,9 @@
       gradient-cli-static = mkGradientCli pkgs.pkgsStatic (crane.mkLib pkgs.pkgsStatic)
         pkgs.pkgsStatic.gradient-nix [ ];
 
+      gradient-cli-mcpb = pkgs.callPackage ./nix/packages/gradient-cli-mcpb.nix { inherit gradient-cli-static; };
+      print-registry-entry = pkgs.callPackage ./nix/packages/print-registry-entry.nix { inherit gradient-cli-mcpb; };
+
       gradient-cli-full = mkGradientCli pkgs craneLib pkgs.gradient-nix [ "nix" "eval" ];
 
       gradient-evalbench = import ./nix/tests/bench/evalbench { inherit self pkgs; };
