@@ -206,7 +206,7 @@ async fn d02_the_walk_stops_at_failed_or_fetchable_builds_and_at_build_edges_of_
     let counters = case.counters(e1).await;
     assert_eq!(
         counters,
-        [7, 2, 0, 1, 0],
+        [7, 3, 0, 1, 0],
         "second shape after 1: counters(E1)"
     );
     let report = case.finish_with_drift().await;

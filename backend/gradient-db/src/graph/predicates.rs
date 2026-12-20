@@ -73,6 +73,14 @@ pub fn blocks_evaluation_predicate(alias: &str) -> String {
     )
 }
 
+pub fn evaluation_unfinished_predicate(alias: &str) -> String {
+    format!(
+        "({blocks} OR ({alias}.wanted AND {incomplete}))",
+        blocks = blocks_evaluation_predicate(alias),
+        incomplete = settled_incomplete_predicate(alias),
+    )
+}
+
 pub fn aborted_in_evaluation(evaluation: &str) -> String {
     format!(
         "SELECT bj.derivation FROM build_job bj JOIN derivation_build ab ON ab.id = bj.derivation_build \

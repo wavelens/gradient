@@ -92,7 +92,7 @@ fn shared_build_counter_conditions(alias: &str) -> [(&'static str, String); 4] {
     [
         (
             "active",
-            crate::graph::predicates::blocks_evaluation_predicate(alias),
+            crate::graph::predicates::evaluation_unfinished_predicate(alias),
         ),
         (
             "failed",
