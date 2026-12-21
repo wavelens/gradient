@@ -7,7 +7,7 @@
 use crate::graph::{
     predicates::{
         aborted_in_evaluation, failure_spreads_predicate, failure_spreads_via_reference_predicate,
-        settled_incomplete_predicate,
+        wanted_settled_incomplete_predicate,
     },
     store_path_references::{derivation_references, select_runtime_needed_derivations},
     walks::{ClosureDirection, bounded_dependency_closure_cte_body, eval_closure_cte_body},
@@ -32,34 +32,54 @@ fn cascade_dependency_failed_sql() -> String {
             None,
         )
     );
+    dependency_failed_updates_sql(
+        &cte,
+        "db.derivation IN (SELECT derivation FROM wanted_by WHERE derivation <> $1)",
+        "TRUE",
+    )
+}
+
+fn dependency_failed_updates_sql(
+    prelude: &str,
+    pending_scope: &str,
+    finished_scope: &str,
+) -> String {
     format!(
         r#"
-    {cte}
-    UPDATE derivation_build AS db
-    SET status = {dependency_failed}, updated_at = (now() AT TIME ZONE 'UTC')
-    WHERE {moves} AND {not_in_flight} AND db.derivation <> $1
-    RETURNING db.derivation, old.status AS from_status, db.status AS to_status
+    {prelude},
+    pending AS (
+        UPDATE derivation_build AS db
+        SET status = {dependency_failed}, updated_at = (now() AT TIME ZONE 'UTC')
+        WHERE db.status IN ({cascade_target}) AND {not_in_flight} AND {pending_scope}
+        RETURNING db.derivation, old.status AS from_status, db.status AS to_status
+    ),
+    finished AS (
+        UPDATE derivation_build AS db
+        SET status = {dependency_failed}, updated_at = (now() AT TIME ZONE 'UTC')
+        WHERE {finished_moves} AND {not_in_flight} AND {finished_scope}
+        RETURNING db.derivation, old.status AS from_status, db.status AS to_status
+    )
+    SELECT * FROM pending UNION ALL SELECT * FROM finished
     "#,
         dependency_failed = crate::sql::status::to(BuildStatus::CASCADE_DEPENDENCY_FAILED),
-        moves = cascade_dependency_failed_predicate("wanted_by"),
+        cascade_target = crate::sql::status::from(BuildStatus::CASCADE_DEPENDENCY_FAILED),
+        finished_moves = finished_dependency_failed_predicate("wanted_by"),
         not_in_flight = not_in_flight(),
     )
 }
 
-fn cascade_dependency_failed_predicate(walk: &str) -> String {
+fn finished_dependency_failed_predicate(walk: &str) -> String {
     let in_walk = format!("SELECT derivation FROM {walk}");
     format!(
-        "db.derivation IN ({in_walk} UNION SELECT e.derivation FROM ({references}) e \
-                           WHERE e.dependency IN ({in_walk})) \
-         AND ((db.status IN ({cascade_target}) AND db.derivation IN ({in_walk})) \
-              OR (db.wanted AND {settled_incomplete} \
-                  AND EXISTS (SELECT 1 FROM ({runtime_needed}) rt \
-                              JOIN derivation_build pb ON pb.derivation = rt.dependency \
-                              WHERE rt.dependency IN ({in_walk}) \
-                                AND (pb.status IN ({terminal_failure}) \
-                                     OR (pb.status IN ({cascade_target}) AND {producer_not_in_flight})))))",
+        "{wanted_settled_incomplete} \
+         AND db.derivation IN (SELECT e.derivation FROM ({references}) e WHERE e.dependency IN ({in_walk})) \
+         AND EXISTS (SELECT 1 FROM ({runtime_needed}) rt \
+                     JOIN derivation_build pb ON pb.derivation = rt.dependency \
+                     WHERE rt.dependency IN ({in_walk}) \
+                       AND (pb.status IN ({terminal_failure}) \
+                            OR (pb.status IN ({cascade_target}) AND {producer_not_in_flight})))",
         cascade_target = crate::sql::status::from(BuildStatus::CASCADE_DEPENDENCY_FAILED),
-        settled_incomplete = settled_incomplete_predicate("db"),
+        wanted_settled_incomplete = wanted_settled_incomplete_predicate("db"),
         references = derivation_references(),
         runtime_needed = select_runtime_needed_derivations("db.derivation"),
         terminal_failure = crate::sql::status::build_in(&BuildStatus::TERMINAL_FAILURE),
@@ -152,7 +172,6 @@ where
 }
 
 fn dependency_failed_repair_sql() -> String {
-    let dependency_failed = crate::sql::status::to(BuildStatus::CASCADE_DEPENDENCY_FAILED);
     let terminal_failure = crate::sql::status::build_in(&BuildStatus::TERMINAL_FAILURE);
     let prelude = format!(
         "WITH RECURSIVE {closure},\n    {wanted_by}",
@@ -173,17 +192,11 @@ fn dependency_failed_repair_sql() -> String {
         ),
     );
 
-    format!(
-        r#"
-    {prelude}
-    UPDATE derivation_build AS db
-    SET status = {dependency_failed}, updated_at = (now() AT TIME ZONE 'UTC')
-    WHERE {moves} AND {not_in_flight}
-      AND db.derivation IN (SELECT derivation FROM closure)
-    RETURNING db.derivation, old.status AS from_status, db.status AS to_status
-    "#,
-        moves = cascade_dependency_failed_predicate("wanted_by"),
-        not_in_flight = not_in_flight(),
+    let in_closure = "db.derivation IN (SELECT derivation FROM closure)";
+    dependency_failed_updates_sql(
+        &prelude,
+        &format!("db.derivation IN (SELECT derivation FROM wanted_by) AND {in_closure}"),
+        in_closure,
     )
 }
 
