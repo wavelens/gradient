@@ -77,6 +77,7 @@ pub(crate) fn eval_job(peer: ProjectId) -> PendingEvalJob {
             source: gradient_wire::types::FlakeSource::Repository {
                 url: "https://example.com/repo".into(),
                 commit: "abc123".into(),
+                fetch_submodules: false,
             },
             wildcards: vec!["*".into()],
             timeout_secs: None,

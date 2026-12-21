@@ -693,6 +693,7 @@ async fn c11_a_won_eval_claim_writes_the_row_and_leaves_the_evaluation_queued() 
             FlakeSource::Repository {
                 url: REPOSITORY.into(),
                 commit: "c1".repeat(20),
+                fetch_submodules: false,
             },
             vec!["pkg.*".to_owned()],
             Vec::new(),

@@ -198,6 +198,7 @@ async fn files_of_patch(
         let fetched = gradient_sources::fetch_commit_into_new_bare_temporary_repository(
             &repository,
             &start_commit,
+            gradient_sources::SubmoduleFetch::Skip,
             &blocking_credentials,
         )
         .map_err(start_commit_fetch_error_to_does_not_apply)?;

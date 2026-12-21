@@ -40,9 +40,13 @@ fn refusal_reasons_of_listing_and_fetch(
         Err(SourceError::GitServerAddressRefusedByAdminAllowlist { reason }) => reason,
         result => panic!("Expected rejection from the admin allowlist, but got {result:?}."),
     };
-    let fetched =
-        fetch_commit_into_new_bare_temporary_repository(url, &"a".repeat(40), credentials)
-            .map(drop);
+    let fetched = fetch_commit_into_new_bare_temporary_repository(
+        url,
+        &"a".repeat(40),
+        crate::git::SubmoduleFetch::Skip,
+        credentials,
+    )
+    .map(drop);
     let fetch_reason = match fetched.as_ref().map_err(|error| error.downcast_ref()) {
         Err(Some(SourceError::GitServerAddressRefusedByAdminAllowlist { reason })) => {
             reason.clone()

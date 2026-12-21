@@ -392,6 +392,7 @@ mod tests {
         let fetched = gradient_sources::fetch_commit_into_new_bare_temporary_repository(
             &url,
             &start,
+            gradient_sources::SubmoduleFetch::Skip,
             &gradient_sources::GitOperationCredentials::default(),
         )
         .unwrap();

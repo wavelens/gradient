@@ -438,6 +438,7 @@ fn a_flake_job_carries_its_flake_directory() {
         source: FlakeSource::Repository {
             url: "https://h/o/r".into(),
             commit: "0".repeat(40),
+            fetch_submodules: false,
         },
         wildcards: vec!["*".into()],
         timeout_secs: None,
@@ -466,6 +467,7 @@ fn flake_job_fetch_url_access_round_trips_and_v60_restricted_default() {
         source: FlakeSource::Repository {
             url: "https://h/o/r".into(),
             commit: "0".repeat(40),
+            fetch_submodules: false,
         },
         wildcards: vec!["*".into()],
         timeout_secs: None,
@@ -507,6 +509,7 @@ fn a_flake_job_and_fetch_result_from_before_version_71_carry_no_nix_channels() {
         source: FlakeSource::Repository {
             url: "https://h/o/r".into(),
             commit: "0".repeat(40),
+            fetch_submodules: false,
         },
         wildcards: vec!["legacyPackages.x86_64-linux.*".into()],
         timeout_secs: None,
@@ -1232,6 +1235,7 @@ fn assign_job_message_for_flake_with_git_ssh_key_and_host_keys() -> crate::messa
             source: FlakeSource::Repository {
                 url: "ssh://git@git.elektrat.de:2222/o/r".into(),
                 commit: "0".repeat(40),
+                fetch_submodules: false,
             },
             wildcards: vec!["*".into()],
             timeout_secs: None,

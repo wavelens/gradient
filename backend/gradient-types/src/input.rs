@@ -46,8 +46,16 @@ pub enum InputError {
     RepositoryUrlPortInvalid { scheme: String, port: String },
     #[error("Flake directory `{0}` must be a relative path inside the repository")]
     InvalidFlakeDir(String),
-    #[error("Repository URL query `{0}` is not supported, only `dir` is")]
+    #[error(
+        "The task repository URL can't accept query key `{0}`. Use only `dir` and `submodules`."
+    )]
     UnsupportedRepositoryQuery(String),
+    #[error(
+        "The repository URL query `submodules={0}` must be `submodules=1` to fetch git submodules and `submodules=0` to skip them."
+    )]
+    InvalidSubmodulesValue(String),
+    #[error("The URL of submodule `{0}` can resolve above the server root of the relative target")]
+    SubmoduleUrlLeavesServerRoot(String),
     #[error("Keep the allowed URL prefix `{0}` non-empty and without whitespace")]
     ExtraAllowedUrlPrefixEmptyOrWhitespace(String),
     #[error("Evaluation wildcard cannot have leading or trailing whitespace")]

@@ -8,10 +8,12 @@ mod changed_paths;
 pub(crate) mod fixtures;
 mod git_listing_and_fetch_refuse_loopback_and_private_addresses_without_tcp_connections_tests;
 mod git_smart_http_subtransport_and_admin_allowlist_tests;
+mod submodules;
 
 use super::checkout::Origin;
 use super::checkout::{
-    checkout_commit, checkout_commit_into, fetch_commit_into_new_bare_temporary_repository,
+    SubmoduleFetch, checkout_commit, checkout_commit_into,
+    fetch_commit_into_new_bare_temporary_repository,
 };
 use super::commit_info::{fetch_commit, head_refspec};
 use super::git_credentials::{
@@ -464,6 +466,7 @@ fn a_commit_is_fetched_into_a_bare_repository_without_a_working_tree() {
     let fetched = fetch_commit_into_new_bare_temporary_repository(
         &url,
         &pinned.to_string(),
+        SubmoduleFetch::Skip,
         &GitOperationCredentials::default(),
     )
     .unwrap();
@@ -506,6 +509,7 @@ fn a_commit_lands_in_the_given_directory() {
         work.path(),
         &url,
         &sha.to_string(),
+        SubmoduleFetch::Skip,
         &GitOperationCredentials::default(),
     )
     .unwrap();

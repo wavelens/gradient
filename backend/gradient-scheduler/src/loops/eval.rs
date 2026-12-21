@@ -695,6 +695,7 @@ pub(crate) fn flake_job_for_eval_source(
         source: FlakeSource::Repository {
             url: location.clone_url.to_owned(),
             commit: commit_sha,
+            fetch_submodules: location.fetch_submodules,
         },
         wildcards,
         timeout_secs: None,
@@ -905,9 +906,31 @@ mod eval_source_tests {
             FlakeSource::Repository {
                 url: "https://h/o/r".into(),
                 commit: sha,
+                fetch_submodules: false,
             }
         );
         assert_eq!(job.flake_dir.as_deref(), Some("nix"));
+    }
+
+    #[test]
+    fn a_repository_with_a_submodules_query_asks_the_worker_to_fetch_submodules() {
+        let sha = "0".repeat(40);
+        let (job, _) = flake_job_for_eval_source(
+            "https://h/o/r?submodules=1",
+            sha.clone(),
+            vec!["*".into()],
+            false,
+            vec![],
+            None,
+        );
+        assert_eq!(
+            job.source,
+            FlakeSource::Repository {
+                url: "https://h/o/r".into(),
+                commit: sha,
+                fetch_submodules: true,
+            }
+        );
     }
 
     #[test]

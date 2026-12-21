@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, PathBuf};
 
 use anyhow::{Context, Result};
 use git2::{ObjectType, Oid, Repository, Tree};
@@ -27,13 +27,16 @@ pub(crate) async fn add_git_tree(
     store: &dyn WorkerStore,
     repo_path: &str,
     commit: &str,
+    submodule_commits_by_path: BTreeMap<PathBuf, Oid>,
     added: Vec<AddedFile>,
 ) -> Result<String> {
     let repo_path = repo_path.to_owned();
     let commit = commit.to_owned();
-    let nar = tokio::task::spawn_blocking(move || nar_of_commit(&repo_path, &commit, &added))
-        .await
-        .context("git export panicked")??;
+    let nar = tokio::task::spawn_blocking(move || {
+        nar_of_commit(&repo_path, &commit, &submodule_commits_by_path, &added)
+    })
+    .await
+    .context("git export panicked")??;
 
     store.add_nar("source", nar).await
 }
@@ -52,15 +55,26 @@ pub(crate) async fn add_directory_to_store(
     store.add_nar("source", nar).await
 }
 
-pub(crate) fn nar_of_commit(repo_path: &str, commit: &str, added: &[AddedFile]) -> Result<Vec<u8>> {
+pub(crate) fn nar_of_commit(
+    repo_path: &str,
+    commit: &str,
+    submodule_commits_by_path: &BTreeMap<PathBuf, Oid>,
+    added: &[AddedFile],
+) -> Result<Vec<u8>> {
     let repo = Repository::open(repo_path).with_context(|| format!("open {repo_path}"))?;
     let oid = Oid::from_str(commit).with_context(|| format!("invalid commit SHA: {commit}"))?;
     let tree = repo
         .find_commit(oid)
         .and_then(|c| c.tree())
         .with_context(|| format!("tree of {commit} in {repo_path}"))?;
+    let root = RepositoryTree {
+        repo: &repo,
+        tree,
+        path: PathBuf::new(),
+        submodule_commits_by_path,
+    };
 
-    nar_of_directory_with_added_files(&RepositoryTree { repo: &repo, tree }, added)
+    nar_of_directory_with_added_files(&root, added)
 }
 
 fn nar_of_directory_with_added_files<D: NarSerializableDirectory>(
@@ -93,59 +107,36 @@ fn nar_of_directory_with_added_files<D: NarSerializableDirectory>(
     Ok(nar)
 }
 
-pub(crate) fn find_flake_files_in_commit_tree(
-    tree: &Tree<'_>,
-    flake_dir: Option<&str>,
-) -> Result<ExistingNixFiles> {
-    let exists = |name: &str| {
-        let path = Path::new(flake_dir.unwrap_or("")).join(name);
-        match tree.get_path(&path) {
-            Ok(_) => Ok(true),
-            Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("look up {}", path.display())),
-        }
-    };
-    Ok(ExistingNixFiles {
-        has_flake_nix: exists("flake.nix")?,
-        has_default_nix: exists("default.nix")?,
-        has_shell_nix: exists("shell.nix")?,
-        has_release_nix: exists("release.nix")?,
-    })
+pub(crate) fn find_flake_files_in_tree(tree: Option<&Tree<'_>>) -> ExistingNixFiles {
+    let exists = |name: &str| tree.is_some_and(|tree| tree.get_name(name).is_some());
+    ExistingNixFiles {
+        has_flake_nix: exists("flake.nix"),
+        has_default_nix: exists("default.nix"),
+        has_shell_nix: exists("shell.nix"),
+        has_release_nix: exists("release.nix"),
+    }
 }
 
-pub(crate) fn read_regular_flake_lock_blob_from_commit_tree(
-    fetched: &gradient_sources::FetchedCommitInTemporaryBareRepository,
+pub(crate) fn read_flake_lock_blob(
+    repo: &Repository,
+    tree: Option<&Tree<'_>>,
     commit: &str,
-    flake_dir: Option<&str>,
     max_bytes: u64,
 ) -> Result<Option<Vec<u8>>> {
-    let repo = fetched.repository();
-    let tree = fetched.fetched_commit_tree()?;
-    let path = std::path::Path::new(flake_dir.unwrap_or("")).join("flake.lock");
-    let entry = match tree.get_path(&path) {
-        Ok(entry) => entry,
-        Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("look up {}", path.display())),
+    let Some(entry) = tree.and_then(|tree| tree.get_name("flake.lock")) else {
+        return Ok(None);
     };
     if !matches!(entry.filemode(), 0o100644 | 0o100755) {
-        anyhow::bail!(
-            "{} is not a regular file in commit {commit}",
-            path.display()
-        );
+        anyhow::bail!("flake.lock is not a regular file in commit {commit}");
     }
     let (size, _) = repo
         .odb()
         .and_then(|odb| odb.read_header(entry.id()))
-        .with_context(|| format!("look up {}", path.display()))?;
+        .context("look up flake.lock")?;
     if size as u64 > max_bytes {
-        anyhow::bail!(
-            "{} in commit {commit} is larger than {max_bytes} bytes",
-            path.display()
-        );
+        anyhow::bail!("flake.lock in commit {commit} is larger than {max_bytes} bytes");
     }
-    let blob = repo
-        .find_blob(entry.id())
-        .with_context(|| format!("read {}", path.display()))?;
+    let blob = repo.find_blob(entry.id()).context("read flake.lock")?;
     Ok(Some(blob.content().to_vec()))
 }
 
@@ -162,6 +153,19 @@ trait NarSerializableDirectory: Sized {
 struct RepositoryTree<'r> {
     repo: &'r Repository,
     tree: Tree<'r>,
+    path: PathBuf,
+    submodule_commits_by_path: &'r BTreeMap<PathBuf, Oid>,
+}
+
+impl<'r> RepositoryTree<'r> {
+    fn below(&self, name: &[u8], tree: Tree<'r>) -> Self {
+        RepositoryTree {
+            repo: self.repo,
+            tree,
+            path: self.path.join(std::ffi::OsStr::from_bytes(name)),
+            submodule_commits_by_path: self.submodule_commits_by_path,
+        }
+    }
 }
 
 impl NarSerializableDirectory for RepositoryTree<'_> {
@@ -169,22 +173,30 @@ impl NarSerializableDirectory for RepositoryTree<'_> {
         self.tree
             .iter()
             .map(|entry| {
+                let name = entry.name_bytes();
                 let node = match entry.kind() {
-                    Some(ObjectType::Tree) => DirectoryEntry::Directory(RepositoryTree {
-                        repo: self.repo,
-                        tree: self.repo.find_tree(entry.id())?,
-                    }),
+                    Some(ObjectType::Tree) => DirectoryEntry::Directory(
+                        self.below(name, self.repo.find_tree(entry.id())?),
+                    ),
                     Some(ObjectType::Blob) => DirectoryEntry::FileOrSymlink {
                         contents: self.repo.find_blob(entry.id())?.content().to_vec(),
                         mode: entry.filemode(),
                     },
-                    Some(ObjectType::Commit) => DirectoryEntry::EmptyDirectory,
+                    Some(ObjectType::Commit) => {
+                        let path = self.path.join(std::ffi::OsStr::from_bytes(name));
+                        match self.submodule_commits_by_path.get(&path) {
+                            Some(commit) => DirectoryEntry::Directory(
+                                self.below(name, self.repo.find_commit(*commit)?.tree()?),
+                            ),
+                            None => DirectoryEntry::EmptyDirectory,
+                        }
+                    }
                     other => anyhow::bail!(
                         "unexpected tree entry {other:?} at {}",
                         String::from_utf8_lossy(entry.name_bytes())
                     ),
                 };
-                Ok((entry.name_bytes().to_vec(), node))
+                Ok((name.to_vec(), node))
             })
             .collect()
     }
@@ -229,9 +241,10 @@ impl NarSerializableDirectory for LocalDirectorySource {
 
 type NarFileToAdd<'a> = (&'a [&'a [u8]], &'a [u8]);
 
-/// NAR entries are in byte order of their names. Git is ordering a subtree as if its
-/// name ended in `/`. A submodule is an empty directory, matching nix without
-/// `submodules=true`.
+/// NAR entries sort by the byte order of their names. Subtrees sort as if their name ended
+/// in `/`. Submodules hold the tree of the commit that was fetched. Without a fetch they
+/// become an empty directory. The results agree with nix both with and without
+/// `submodules=1`.
 fn directory<D: NarSerializableDirectory>(
     dir: Option<&D>,
     added: &[NarFileToAdd<'_>],
@@ -381,7 +394,13 @@ mod tests {
     #[test]
     fn the_export_hashes_to_what_nix_fetches_for_the_same_commit() {
         let dir = fixture();
-        let nar = nar_of_commit(dir.path().to_str().unwrap(), &head(dir.path()), &[]).unwrap();
+        let nar = nar_of_commit(
+            dir.path().to_str().unwrap(),
+            &head(dir.path()),
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
         assert_eq!(nar.len(), 1824);
         assert_eq!(
             sha256_hex(&nar),
@@ -403,12 +422,53 @@ mod tests {
             ],
         );
         git(dir.path(), &["commit", "-q", "-m", "gitlink"]);
-        let nar = nar_of_commit(dir.path().to_str().unwrap(), &head(dir.path()), &[]).unwrap();
+        let nar = nar_of_commit(
+            dir.path().to_str().unwrap(),
+            &head(dir.path()),
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
         assert_eq!(nar.len(), 2160);
         assert_eq!(
             sha256_hex(&nar),
             "1bac9e1ddfd99cdc279288801613d4ac90a302bcb6877058d4098a5ae1fe8e7d"
         );
+    }
+
+    #[test]
+    fn a_fetched_submodule_has_the_files_of_its_commit() {
+        let dir = fixture();
+        let repo = dir.path();
+        let first = head(repo);
+        git(
+            repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{first},vendor/lib"),
+            ],
+        );
+        git(repo, &["commit", "-q", "-m", "gitlink"]);
+        let with_gitlink = head(repo);
+        git(repo, &["rm", "-q", "--cached", "vendor/lib"]);
+        git(repo, &["read-tree", "--prefix=vendor/lib/", &first]);
+        git(repo, &["commit", "-q", "-m", "vendored"]);
+        let submodule_commits_by_path =
+            BTreeMap::from([(PathBuf::from("vendor/lib"), Oid::from_str(&first).unwrap())]);
+
+        let fetched = nar_of_commit(
+            repo.to_str().unwrap(),
+            &with_gitlink,
+            &submodule_commits_by_path,
+            &[],
+        )
+        .unwrap();
+        let vendored =
+            nar_of_commit(repo.to_str().unwrap(), &head(repo), &BTreeMap::new(), &[]).unwrap();
+
+        assert_eq!(fetched, vendored);
     }
 
     #[test]
@@ -443,7 +503,8 @@ mod tests {
             added("new/dir/flake.nix", "{}\n"),
         ];
 
-        let in_memory = nar_of_commit(repo.to_str().unwrap(), &before, &files).unwrap();
+        let in_memory =
+            nar_of_commit(repo.to_str().unwrap(), &before, &BTreeMap::new(), &files).unwrap();
 
         for file in &files {
             std::fs::create_dir_all(repo.join(&file.path).parent().unwrap()).unwrap();
@@ -451,7 +512,8 @@ mod tests {
         }
         git(repo, &["add", "-A"]);
         git(repo, &["commit", "-q", "-m", "generated"]);
-        let committed = nar_of_commit(repo.to_str().unwrap(), &head(repo), &[]).unwrap();
+        let committed =
+            nar_of_commit(repo.to_str().unwrap(), &head(repo), &BTreeMap::new(), &[]).unwrap();
 
         assert_eq!(in_memory, committed);
     }
@@ -484,7 +546,13 @@ mod tests {
             &files,
         )
         .unwrap();
-        let committed = nar_of_commit(repo.to_str().unwrap(), &head(repo), &files).unwrap();
+        let committed = nar_of_commit(
+            repo.to_str().unwrap(),
+            &head(repo),
+            &BTreeMap::new(),
+            &files,
+        )
+        .unwrap();
 
         assert_eq!(local, committed);
     }
@@ -502,14 +570,18 @@ mod tests {
         let tree = opened.head().unwrap().peel_to_tree().unwrap();
 
         assert_eq!(
-            find_flake_files_in_commit_tree(&tree, None).unwrap(),
+            find_flake_files_in_tree(Some(&tree)),
             ExistingNixFiles {
                 has_flake_nix: true,
                 ..ExistingNixFiles::default()
             }
         );
         assert_eq!(
-            find_flake_files_in_commit_tree(&tree, Some("legacy")).unwrap(),
+            find_flake_files_in_tree(Some(
+                &opened
+                    .find_tree(tree.get_name("legacy").unwrap().id())
+                    .unwrap()
+            )),
             ExistingNixFiles {
                 has_default_nix: true,
                 has_release_nix: true,
@@ -522,6 +594,14 @@ mod tests {
     fn add_file_below_regular_file_is_error() {
         let dir = fixture();
         let files = [added("a-b/flake.nix", "{}\n")];
-        assert!(nar_of_commit(dir.path().to_str().unwrap(), &head(dir.path()), &files).is_err());
+        assert!(
+            nar_of_commit(
+                dir.path().to_str().unwrap(),
+                &head(dir.path()),
+                &BTreeMap::new(),
+                &files
+            )
+            .is_err()
+        );
     }
 }

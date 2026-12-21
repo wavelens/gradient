@@ -339,7 +339,7 @@ fn source_flake_url(job: &FlakeJob, local_flake_path: Option<&str>) -> String {
     let store_path = match (local_flake_path, &job.source) {
         (Some(path), _) => path,
         (None, FlakeSource::Cached { store_path, .. }) => store_path,
-        (None, FlakeSource::Repository { url, commit }) => {
+        (None, FlakeSource::Repository { url, commit, .. }) => {
             return gradient_types::NixFlakeUrl::new(url, commit)
                 .map(|u| u.to_string())
                 .unwrap_or_else(|_| url.clone());
@@ -1488,6 +1488,7 @@ mod tests {
             source: FlakeSource::Repository {
                 url: repo.into(),
                 commit: "abc123".into(),
+                fetch_submodules: false,
             },
             wildcards: vec!["*".into()],
             timeout_secs: None,
@@ -1694,6 +1695,7 @@ mod tests {
         let repo = FlakeSource::Repository {
             url: "u".into(),
             commit: "c".into(),
+            fetch_submodules: false,
         };
         assert_eq!(required_local_source(&repo), None);
     }

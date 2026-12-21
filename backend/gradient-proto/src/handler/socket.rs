@@ -341,6 +341,7 @@ mod tests {
             source: FlakeSource::Repository {
                 url: "git+ssh://git@example.com/repo".into(),
                 commit: "abc123".into(),
+                fetch_submodules: false,
             },
             wildcards: vec![],
             timeout_secs: None,

@@ -80,6 +80,7 @@ async fn q01_a_queued_evaluation_becomes_one_pending_job_with_wildcards_and_over
             FlakeSource::Repository {
                 url: REPOSITORY.into(),
                 commit: commit_of(&case, e1).await,
+                fetch_submodules: false,
             },
             vec!["pkg.*".to_owned()],
             vec![FlakeInputOverride {
@@ -305,6 +306,7 @@ async fn q07_an_input_update_evaluation_is_queued_on_its_base_commit_with_the_up
             FlakeSource::Repository {
                 url: REPOSITORY.into(),
                 commit: "c0".into(),
+                fetch_submodules: false,
             },
             Some(InputUpdateSpec {
                 generator: "g".into(),
