@@ -314,7 +314,7 @@ async fn verify_id_token(
     validation.algorithms = algorithms.to_vec();
     validation.set_issuer(&[expected_iss]);
     validation.set_audience(&[expected_aud]);
-    validation.validate_exp = true;
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
 
     let data = decode::<IdTokenClaims>(id_token, &decoding_key, &validation)
         .context("id_token signature or claims invalid")?;
