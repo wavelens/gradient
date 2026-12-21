@@ -37,9 +37,18 @@ async fn discovery(State(base): State<String>) -> Json<Value> {
     }))
 }
 
+pub fn sign_jwt_with_header(header: &Header, claims: &Value) -> String {
+    encode(
+        header,
+        claims,
+        &EncodingKey::from_ed_pem(ED25519_PRIVATE_KEY_PEM.as_bytes()).unwrap(),
+    )
+    .unwrap()
+}
+
 pub fn sign_id_token(header: &Header, issuer: &str) -> String {
     let now = chrono::Utc::now().timestamp();
-    encode(
+    sign_jwt_with_header(
         header,
         &json!({
             "iss": issuer,
@@ -50,9 +59,7 @@ pub fn sign_id_token(header: &Header, issuer: &str) -> String {
             "nonce": NONCE,
             "preferred_username": "testuser",
         }),
-        &EncodingKey::from_ed_pem(ED25519_PRIVATE_KEY_PEM.as_bytes()).unwrap(),
     )
-    .unwrap()
 }
 
 pub fn public_key_jwk() -> Value {

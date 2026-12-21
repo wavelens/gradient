@@ -315,7 +315,7 @@ fn verify_id_token_with_jwks(
     let mut validation = Validation::new(alg);
     validation.set_issuer(&[expected_iss]);
     validation.set_audience(&[expected_aud]);
-    validation.validate_exp = true;
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
 
     let data = decode::<IdTokenClaims>(id_token, &decoding_key, &validation)
         .context("id_token signature or claims invalid")?;
@@ -343,7 +343,7 @@ fn external_identity(claims: IdTokenClaims) -> ExternalIdentity {
 mod tests {
     use super::*;
     use gradient_test_support::fakes::oidc_provider::{
-        FAKE_ID_TOKEN_SUBJECT, public_key_jwk, sign_id_token,
+        FAKE_ID_TOKEN_SUBJECT, public_key_jwk, sign_id_token, sign_jwt_with_header,
     };
     use jsonwebtoken::{EncodingKey, Header, encode};
     use serde_json::json;
@@ -480,6 +480,28 @@ mod tests {
             ),
             "InvalidKeyFormat",
         );
+    }
+
+    #[test]
+    fn an_id_token_without_an_audience_or_issuer_is_rejected() {
+        for missing_claim in ["aud", "iss"] {
+            let mut claims = json!({
+                "iss": ISSUER,
+                "sub": "42",
+                "aud": "test-client",
+                "exp": Utc::now().timestamp() + 600,
+            });
+            claims
+                .as_object_mut()
+                .expect("object")
+                .remove(missing_claim);
+            let id_token = sign_jwt_with_header(&eddsa_header(), &claims);
+
+            assert_rejected(
+                verify(&id_token, vec![public_key_jwk()], &[Algorithm::EdDSA]),
+                "id_token signature or claims invalid",
+            );
+        }
     }
 
     #[test]
