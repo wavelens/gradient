@@ -278,8 +278,14 @@ mod tests {
             .git_credentials_for_clone_and_fetch();
         let url: RepositoryUrl = format!("git://127.0.0.1:{port}/repo").parse().unwrap();
         let work = tempfile::tempdir().unwrap();
-        gradient_sources::checkout_commit_into(work.path(), &url, &"a".repeat(40), &context)
-            .unwrap_err()
+        gradient_sources::checkout_commit_into(
+            work.path(),
+            &url,
+            &"a".repeat(40),
+            gradient_sources::SubmoduleFetch::Skip,
+            &context,
+        )
+        .unwrap_err()
     }
 
     fn wait_until_connection_count_reaches_expected(

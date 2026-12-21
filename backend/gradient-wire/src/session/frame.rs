@@ -1492,7 +1492,7 @@ mod agreement_tests {
         );
         assert_eq!(
             server.refusal(),
-            Some("no shared protocol version: ours 67..=76, peer 66..=66")
+            Some("no shared protocol version: ours 67..=77, peer 66..=66")
         );
     }
 

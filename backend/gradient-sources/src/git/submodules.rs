@@ -1,0 +1,185 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result};
+use git2::{Oid, Repository, Tree};
+use gradient_types::RepositoryUrl;
+
+const GITLINK_FILE_MODE: i32 = 0o160000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SubmoduleEntry {
+    pub(super) path: PathBuf,
+    pub(super) url: RepositoryUrl,
+    pub(super) commit: Oid,
+}
+
+pub(super) fn list_submodules_in_tree(
+    repository: &Repository,
+    tree: &Tree<'_>,
+    superproject: &RepositoryUrl,
+) -> Result<Vec<SubmoduleEntry>> {
+    let Some(gitmodules) = tree.get_name(".gitmodules") else {
+        return Ok(Vec::new());
+    };
+    let contents = repository
+        .find_blob(gitmodules.id())
+        .context("read .gitmodules")?;
+    let text = std::str::from_utf8(contents.content()).context("read .gitmodules as UTF-8")?;
+
+    let mut submodules = Vec::new();
+    for (name, fields) in parse_gitmodules_text(text) {
+        let (Some(path), Some(url)) = fields else {
+            continue;
+        };
+        let path = PathBuf::from(path);
+        if !path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+        {
+            continue;
+        }
+        let Ok(gitlink) = tree.get_path(&path) else {
+            continue;
+        };
+        if gitlink.filemode() != GITLINK_FILE_MODE {
+            continue;
+        }
+        let url = superproject
+            .resolve_submodule_url(&url)
+            .with_context(|| format!("URL of submodule `{name}`"))?;
+        submodules.push(SubmoduleEntry {
+            path,
+            url,
+            commit: gitlink.id(),
+        });
+    }
+    submodules.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(submodules)
+}
+
+pub(super) fn parse_gitmodules_text(
+    text: &str,
+) -> BTreeMap<String, (Option<String>, Option<String>)> {
+    let mut declared: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    let mut section = None;
+    for line in text.lines() {
+        let mut line = line.trim_start();
+        if let Some(header) = line.strip_prefix('[') {
+            let Some((name, rest)) = submodule_name_from_section(header) else {
+                section = None;
+                continue;
+            };
+            section = name;
+            line = rest.trim_start();
+        }
+        let (Some(name), Some((key, value))) = (&section, line.split_once('=')) else {
+            continue;
+        };
+        let slot = declared.entry(name.clone()).or_default();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "path" => slot.0 = Some(parse_config_value(value)),
+            "url" => slot.1 = Some(parse_config_value(value)),
+            _ => {}
+        }
+    }
+    declared
+}
+
+fn submodule_name_from_section(header: &str) -> Option<(Option<String>, &str)> {
+    let end = header
+        .find(|c: char| c == ']' || c == '"' || c.is_whitespace())
+        .unwrap_or(header.len());
+    let (section, after) = header.split_at(end);
+    let after = after.trim_start();
+    if let Some(rest) = after.strip_prefix(']') {
+        let name = section
+            .split_once('.')
+            .filter(|(section, _)| section.eq_ignore_ascii_case("submodule"))
+            .map(|(_, name)| name.to_ascii_lowercase());
+        return Some((name, rest));
+    }
+    let quoted = after.strip_prefix('"')?;
+    let mut name = String::new();
+    let mut chars = quoted.char_indices();
+    while let Some((index, c)) = chars.next() {
+        match c {
+            '\\' => name.push(chars.next()?.1),
+            '"' => {
+                let rest = quoted[index + 1..].strip_prefix(']')?;
+                let is_submodule = section.eq_ignore_ascii_case("submodule");
+                return Some((is_submodule.then_some(name), rest));
+            }
+            c => name.push(c),
+        }
+    }
+    None
+}
+
+fn parse_config_value(raw: &str) -> String {
+    let mut value = String::new();
+    let mut quoted = false;
+    let mut trailing_whitespace = 0;
+    let mut chars = raw.trim_start().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' => match chars.next() {
+                Some('n') => value.push('\n'),
+                Some('t') => value.push('\t'),
+                Some('b') => {
+                    value.pop();
+                }
+                Some(c) => value.push(c),
+                None => {}
+            },
+            '#' | ';' if !quoted => break,
+            c if c.is_whitespace() && !quoted => {
+                value.push(c);
+                trailing_whitespace += c.len_utf8();
+                continue;
+            }
+            c => value.push(c),
+        }
+        trailing_whitespace = 0;
+    }
+    value.truncate(value.len() - trailing_whitespace);
+    value
+}
+
+pub(super) fn fetch_submodules_into_repository(
+    repository: &Repository,
+    tree: &Tree<'_>,
+    superproject: &RepositoryUrl,
+    below: &Path,
+    submodule_commits_by_path: &mut BTreeMap<PathBuf, Oid>,
+) -> Result<()> {
+    for submodule in list_submodules_in_tree(repository, tree, superproject)? {
+        let path = below.join(&submodule.path);
+        let commit = match repository.find_commit(submodule.commit) {
+            Ok(commit) => commit,
+            Err(_) => super::checkout::fetch_commit_by_object_id_from_url_into_repository(
+                repository,
+                submodule.url.git_connection_url(),
+                submodule.commit,
+            )
+            .with_context(|| format!("fetch submodule {}", path.display()))?,
+        };
+        let tree = commit.tree().context("read the tree of the submodule")?;
+        fetch_submodules_into_repository(
+            repository,
+            &tree,
+            &submodule.url,
+            &path,
+            submodule_commits_by_path,
+        )?;
+        submodule_commits_by_path.insert(path, submodule.commit);
+    }
+    Ok(())
+}

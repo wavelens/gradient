@@ -16,6 +16,7 @@ mod github_read_token;
 mod guarded_git_network_connections;
 mod remote;
 mod ssh;
+mod submodules;
 mod update_check;
 mod url;
 
@@ -29,7 +30,7 @@ use tracing::instrument;
 
 pub use changed_paths::ComparisonBaseCommit;
 pub use checkout::{
-    FetchedCommitInTemporaryBareRepository, checkout_commit, checkout_commit_into,
+    FetchedCommitInTemporaryBareRepository, SubmoduleFetch, checkout_commit, checkout_commit_into,
     commit_working_tree, fetch_commit_into_new_bare_temporary_repository,
 };
 pub use commit_info::HeadCommit;

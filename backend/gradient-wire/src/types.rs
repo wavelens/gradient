@@ -40,6 +40,8 @@ pub enum FlakeSource {
     Repository {
         url: String,
         commit: String,
+        #[proto(77, default)]
+        fetch_submodules: bool,
     },
     Cached {
         store_path: String,

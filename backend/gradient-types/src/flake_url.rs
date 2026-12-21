@@ -76,6 +76,54 @@ impl RepositoryUrl {
         }
     }
 
+    pub fn resolve_submodule_url(&self, submodule_url: &str) -> Result<Self, InputError> {
+        if !submodule_url.starts_with("./") && !submodule_url.starts_with("../") {
+            return submodule_url.parse();
+        }
+        if submodule_url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '#' | '\\' | '?'))
+        {
+            return Err(InputError::InvalidRepositoryUrl);
+        }
+        let path = self.repository_path.trim_start_matches('/');
+        let server = self
+            .git_connection_url
+            .strip_suffix(path)
+            .ok_or(InputError::InvalidRepositoryUrl)?;
+        let mut segments: Vec<&str> = path
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        for segment in submodule_url.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    segments.pop().ok_or_else(|| {
+                        InputError::SubmoduleUrlLeavesServerRoot(submodule_url.into())
+                    })?;
+                }
+                name => segments.push(name),
+            }
+        }
+        let resolved_path = segments.join("/");
+        let separator = match server.ends_with(['/', ':']) {
+            true => "",
+            false => "/",
+        };
+        let git_connection_url = format!("{server}{separator}{resolved_path}");
+        Ok(Self {
+            url: Self::normalize(&git_connection_url),
+            repository_path: match self.repository_path.starts_with('/') {
+                true => format!("/{resolved_path}"),
+                false => resolved_path,
+            },
+            git_connection_url,
+            git_server_host_name: self.git_server_host_name.clone(),
+            git_server_port: self.git_server_port,
+        })
+    }
+
     pub fn with_rev(self, commit_hash: &str) -> Result<NixFlakeUrl, InputError> {
         if commit_hash.len() != 40 {
             return Err(InputError::InvalidCommitHashLength);
@@ -167,23 +215,33 @@ fn parse_ssh_host_port_path(url: &str) -> Option<RepositoryHostPortPath<'_>> {
 pub struct RepositoryLocation<'a> {
     pub clone_url: &'a str,
     pub flake_dir: Option<&'a str>,
+    pub fetch_submodules: bool,
 }
 
 impl<'a> RepositoryLocation<'a> {
     pub fn of(url: &'a str) -> Self {
         let (clone_url, query) = split_query(url);
+        let value_of = |name: &str| {
+            query_pairs(query)
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value)
+        };
         Self {
             clone_url,
-            flake_dir: query_pairs(query)
-                .find(|(key, _)| *key == "dir")
-                .map(|(_, value)| value),
+            flake_dir: value_of("dir"),
+            fetch_submodules: value_of("submodules") == Some("1"),
         }
     }
 
     pub fn check(url: &'a str) -> Result<Self, InputError> {
         let (_, query) = split_query(url);
-        if let Some((key, _)) = query_pairs(query).find(|(key, _)| *key != "dir") {
-            return Err(InputError::UnsupportedRepositoryQuery(key.to_owned()));
+        for (key, value) in query_pairs(query) {
+            match key {
+                "dir" => {}
+                "submodules" if matches!(value, "0" | "1") => {}
+                "submodules" => return Err(InputError::InvalidSubmodulesValue(value.to_owned())),
+                _ => return Err(InputError::UnsupportedRepositoryQuery(key.to_owned())),
+            }
         }
         let location = Self::of(url);
         if let Some(dir) = location.flake_dir {
@@ -314,7 +372,8 @@ impl NixFlakeUrl {
 
 impl fmt::Display for NixFlakeUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}?rev={}", self.url, self.rev)
+        let separator = if self.url.contains('?') { '&' } else { '?' };
+        write!(f, "{}{separator}rev={}", self.url, self.rev)
     }
 }
 
@@ -520,6 +579,7 @@ mod tests {
     #[test]
     fn a_dir_query_names_the_flake_directory() {
         let l = RepositoryLocation::check("https://github.com/acme/infra?dir=nix/hosts").unwrap();
+        assert!(!l.fetch_submodules);
         assert_eq!(
             (l.clone_url, l.flake_dir),
             ("https://github.com/acme/infra", Some("nix/hosts"))
@@ -549,13 +609,82 @@ mod tests {
     }
 
     #[test]
-    fn only_the_dir_query_is_accepted() {
+    fn only_the_dir_and_submodules_queries_are_accepted() {
         assert_eq!(
             RepositoryLocation::check("https://h/o/r?ref=main").unwrap_err(),
             InputError::UnsupportedRepositoryQuery("ref".into())
         );
+        assert_eq!(
+            RepositoryLocation::check("https://h/o/r?submodules=true").unwrap_err(),
+            InputError::InvalidSubmodulesValue("true".into())
+        );
         assert!("https://h/o/r?dir=../x".parse::<RepositoryUrl>().is_err());
         assert!("https://h/o/r?dir=sub".parse::<RepositoryUrl>().is_ok());
+        assert!(
+            "https://h/o/r?dir=sub&submodules=0"
+                .parse::<RepositoryUrl>()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn submodules_are_fetched_only_when_the_url_asks_for_them() {
+        let fetched = |url| RepositoryLocation::check(url).unwrap().fetch_submodules;
+        assert!(!fetched("https://h/o/r"));
+        assert!(!fetched("https://h/o/r?submodules=0"));
+        assert!(fetched("https://h/o/r?dir=nix&submodules=1"));
+        assert_eq!(
+            RepositoryLocation::of("https://h/o/r?submodules=1").clone_url,
+            "https://h/o/r"
+        );
+    }
+
+    #[test]
+    fn relative_submodule_urls_resolve_against_the_repository_url() {
+        let resolve = |repository: &str, submodule: &str| {
+            repository
+                .parse::<RepositoryUrl>()
+                .unwrap()
+                .resolve_submodule_url(submodule)
+                .map(|url| url.git_connection_url().to_owned())
+        };
+        assert_eq!(
+            resolve("https://h/o/r.git", "../lib.git").unwrap(),
+            "https://h/o/lib.git"
+        );
+        assert_eq!(
+            resolve("https://u:t@h:8443/o/r/", "./sub").unwrap(),
+            "https://u:t@h:8443/o/r/sub"
+        );
+        assert_eq!(
+            resolve("git@h:o/r.git", "../../x/lib.git").unwrap(),
+            "git@h:x/lib.git"
+        );
+        assert_eq!(
+            resolve("https://h/o/r", "git@other:o/lib.git").unwrap(),
+            "git@other:o/lib.git"
+        );
+        assert_eq!(
+            resolve("https://h/o/r", "../../../x").unwrap_err(),
+            InputError::SubmoduleUrlLeavesServerRoot("../../../x".into())
+        );
+        assert_eq!(
+            resolve("https://h/o/r", "./a/../../../../x").unwrap_err(),
+            InputError::SubmoduleUrlLeavesServerRoot("./a/../../../../x".into())
+        );
+        assert_eq!(
+            resolve("https://h/o/r", "./a/./b/../c").unwrap(),
+            "https://h/o/r/a/c"
+        );
+        assert_eq!(resolve("https://h", "./x").unwrap(), "https://h/x");
+        assert_eq!(
+            resolve("https://h/o/r", "file:///etc").unwrap_err(),
+            InputError::LocalFileUrlNotAllowed
+        );
+        assert_eq!(
+            resolve("https://h/o/r", "../x?ref=y").unwrap_err(),
+            InputError::InvalidRepositoryUrl
+        );
     }
 
     #[test]
@@ -593,6 +722,10 @@ mod tests {
             u.to_string(),
             format!("git+https://github.com/foo/bar.git?rev={REV}")
         );
+        let queried: RepositoryUrl = "https://h/o/r?submodules=1".parse().unwrap();
+        let pinned = queried.with_rev(REV).unwrap().to_string();
+        assert_eq!(pinned, format!("git+https://h/o/r?submodules=1&rev={REV}"));
+        assert!(RepositoryLocation::of(&pinned).fetch_submodules);
     }
 
     #[test]

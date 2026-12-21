@@ -3667,6 +3667,7 @@ mod tests {
                 source: FlakeSource::Repository {
                     url: "https://example.com/repo".into(),
                     commit: "abc123".into(),
+                    fetch_submodules: false,
                 },
                 wildcards: vec!["*".into()],
                 timeout_secs: None,
@@ -3709,6 +3710,7 @@ mod tests {
                 source: FlakeSource::Repository {
                     url: "git+ssh://git@example.com/repo".into(),
                     commit: "abc123".into(),
+                    fetch_submodules: false,
                 },
                 wildcards: vec!["*".into()],
                 timeout_secs: None,
@@ -4223,6 +4225,7 @@ mod tests {
             source: FlakeSource::Repository {
                 url: "git+ssh://git@example.com/repo".into(),
                 commit: "abc123".into(),
+                fetch_submodules: false,
             },
             ..flake_job(vec![FlakeStep::FetchFlake])
         };
@@ -5653,6 +5656,7 @@ mod tests {
             source: FlakeSource::Repository {
                 url: "u".into(),
                 commit: "c".into(),
+                fetch_submodules: false,
             },
             wildcards: vec!["*".into()],
             timeout_secs: None,

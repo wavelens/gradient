@@ -232,9 +232,13 @@ fn ref_list_and_fetch_admin_allowlist_refusals(
         Err(SourceError::GitServerAddressRefusedByAdminAllowlist { reason }) => reason,
         result => panic!("Expected rejection from the admin allowlist, but got {result:?}."),
     };
-    let fetched =
-        fetch_commit_into_new_bare_temporary_repository(url, &"a".repeat(40), credentials)
-            .map(drop);
+    let fetched = fetch_commit_into_new_bare_temporary_repository(
+        url,
+        &"a".repeat(40),
+        crate::git::SubmoduleFetch::Skip,
+        credentials,
+    )
+    .map(drop);
     let fetch_reason = match fetched.as_ref().map_err(|error| error.downcast_ref()) {
         Err(Some(SourceError::GitServerAddressRefusedByAdminAllowlist { reason })) => {
             reason.clone()
@@ -374,9 +378,13 @@ fn test_plain_http_ref_listing_full_and_shallow_fetch_with_loopback_allowed_do_n
     );
 
     let refs = list_remote_refs(&url, &credentials).unwrap();
-    let shallow =
-        fetch_commit_into_new_bare_temporary_repository(&url, &tip.to_string(), &credentials)
-            .unwrap();
+    let shallow = fetch_commit_into_new_bare_temporary_repository(
+        &url,
+        &tip.to_string(),
+        crate::git::SubmoduleFetch::Skip,
+        &credentials,
+    )
+    .unwrap();
     let full_directory = tempfile::TempDir::new().unwrap();
     let full = git2::Repository::init_bare(full_directory.path()).unwrap();
     run_blocking_libgit2_operation_with_git_credentials(
@@ -482,7 +490,13 @@ fn git_smart_http_list_and_fetch_same_host_redirect_succeeds() {
     let credentials = git_operation_credentials_with_admin_allowlist_from_entries(&["127.0.0.0/8"]);
 
     let refs = list_remote_refs(&url, &credentials).unwrap();
-    fetch_commit_into_new_bare_temporary_repository(&url, &tip.to_string(), &credentials).unwrap();
+    fetch_commit_into_new_bare_temporary_repository(
+        &url,
+        &tip.to_string(),
+        crate::git::SubmoduleFetch::Skip,
+        &credentials,
+    )
+    .unwrap();
 
     assert_eq!(branch_head(&refs, None).unwrap().commit, tip.as_bytes());
     assert!(!redirecting.recorded_http_request_heads().is_empty());
@@ -784,8 +798,13 @@ fn ref_listing_and_fetch_from_local_git_smart_http_server_with_token_in_url_user
             .unwrap();
 
         list_remote_refs(&url, &credentials).unwrap();
-        fetch_commit_into_new_bare_temporary_repository(&url, &tip.to_string(), &credentials)
-            .unwrap();
+        fetch_commit_into_new_bare_temporary_repository(
+            &url,
+            &tip.to_string(),
+            crate::git::SubmoduleFetch::Skip,
+            &credentials,
+        )
+        .unwrap();
 
         let heads = server.recorded_http_request_heads();
         assert!(

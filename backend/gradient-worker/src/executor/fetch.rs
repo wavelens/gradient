@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use gradient_sources::{GitOperationCredentials, SshGitPrivateKeyKnownHostsAndObservations};
+use gradient_sources::{
+    GitOperationCredentials, SshGitPrivateKeyKnownHostsAndObservations, SubmoduleFetch,
+};
 use gradient_types::RepositoryUrl;
 use gradient_types::fetch_source_allowlist_and_request_validation::{
     AllowedFetchRequest, ValidatedFlakeLock,
@@ -52,18 +54,29 @@ struct FetchedInputs {
 
 #[derive(Debug)]
 enum ValidatedFlakeSource<'a> {
-    Repository { url: RepositoryUrl, commit: &'a str },
-    Cached { store_path: &'a str },
+    Repository {
+        url: RepositoryUrl,
+        commit: &'a str,
+        submodules: SubmoduleFetch,
+    },
+    Cached {
+        store_path: &'a str,
+    },
 }
 
 impl<'a> ValidatedFlakeSource<'a> {
     fn of(source: &'a FlakeSource) -> Result<Self> {
         Ok(match source {
-            FlakeSource::Repository { url, commit } => Self::Repository {
+            FlakeSource::Repository {
+                url,
+                commit,
+                fetch_submodules,
+            } => Self::Repository {
                 url: url
                     .parse()
                     .with_context(|| format!("job repository `{url}`"))?,
                 commit,
+                submodules: SubmoduleFetch::from_fetch_submodules(*fetch_submodules),
             },
             FlakeSource::Cached { store_path, .. } => Self::Cached { store_path },
         })
@@ -134,7 +147,11 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
     updater.report_fetching().await?;
 
     let (source_path, flake_root, lock, _checkout, generated_flake_pins) = match source {
-        ValidatedFlakeSource::Repository { url, commit } => {
+        ValidatedFlakeSource::Repository {
+            url,
+            commit,
+            submodules,
+        } => {
             debug!(
                 url = url.git_connection_url_for_log_without_username_password_and_query(),
                 %commit,
@@ -149,6 +166,7 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
                 gradient_sources::fetch_commit_into_new_bare_temporary_repository(
                     &url,
                     &commit_for_clone,
+                    submodules,
                     &git_credentials_for_clone,
                 )
             });
@@ -163,25 +181,31 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
                 }
             };
             let repository_path = fetched.repository().path().to_string_lossy().into_owned();
+            let submodule_commits_by_path = fetched.submodule_commits_by_path().clone();
             let flake_root = flake_root(Path::new(&commit), job.flake_dir.as_deref())?;
             let (lock_commit, flake_dir) = (commit.clone(), job.flake_dir.clone());
-            let (fetched, lock_bytes, existing) = tokio::task::spawn_blocking(move || {
-                let lock_bytes = super::source::read_regular_flake_lock_blob_from_commit_tree(
-                    &fetched,
-                    &lock_commit,
-                    flake_dir.as_deref(),
-                    MAX_FLAKE_LOCK_FILE_SIZE_BYTES,
-                );
-                let existing = fetched.fetched_commit_tree().and_then(|tree| {
-                    super::source::find_flake_files_in_commit_tree(&tree, flake_dir.as_deref())
-                });
-                (fetched, lock_bytes, existing)
+            let (fetched, flake_files) = tokio::task::spawn_blocking(move || {
+                let flake_files = fetched
+                    .directory_tree_at_path(Path::new(flake_dir.as_deref().unwrap_or("")))
+                    .and_then(|tree| {
+                        let lock_bytes = super::source::read_flake_lock_blob(
+                            fetched.repository(),
+                            tree.as_ref(),
+                            &lock_commit,
+                            MAX_FLAKE_LOCK_FILE_SIZE_BYTES,
+                        )?;
+                        Ok((
+                            lock_bytes,
+                            super::source::find_flake_files_in_tree(tree.as_ref()),
+                        ))
+                    });
+                (fetched, flake_files)
             })
             .await
             .context("`flake.lock` read task panicked")?;
-            let lock_bytes = lock_bytes?;
+            let (lock_bytes, existing) = flake_files?;
 
-            let generated = lock_channels_and_generate_flake(job, existing?, &*updater).await?;
+            let generated = lock_channels_and_generate_flake(job, existing, &*updater).await?;
             let (lock, added, generated_flake_pins) = match generated {
                 Some((pins, added)) => (validate_flake_lock(&added, job)?, added, Some(pins)),
                 None => {
@@ -202,8 +226,14 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
                 }
             };
 
-            let source_path =
-                super::source::add_git_tree(store, &repository_path, &commit, added).await?;
+            let source_path = super::source::add_git_tree(
+                store,
+                &repository_path,
+                &commit,
+                submodule_commits_by_path,
+                added,
+            )
+            .await?;
             (
                 source_path,
                 flake_root,
@@ -1000,6 +1030,7 @@ mod tests {
             source: FlakeSource::Repository {
                 url: "https://example.com/repo.git".into(),
                 commit: "abc123".into(),
+                fetch_submodules: false,
             },
             wildcards: vec![],
             timeout_secs: None,
@@ -1116,6 +1147,7 @@ mod tests {
             source: FlakeSource::Repository {
                 url: format!("file://{}", repo.display()),
                 commit,
+                fetch_submodules: false,
             },
             ..make_flake_job()
         }
@@ -1128,12 +1160,15 @@ mod tests {
         store: &FakeWorkerStore,
     ) -> Result<FetchOutcome> {
         let source = match &job.source {
-            FlakeSource::Repository { url, commit } if url.starts_with("file://") => {
-                ValidatedFlakeSource::Repository {
-                    url: RepositoryUrl::local_test_repository(Path::new(&url["file://".len()..])),
-                    commit,
-                }
-            }
+            FlakeSource::Repository {
+                url,
+                commit,
+                fetch_submodules,
+            } if url.starts_with("file://") => ValidatedFlakeSource::Repository {
+                url: RepositoryUrl::local_test_repository(Path::new(&url["file://".len()..])),
+                commit,
+                submodules: SubmoduleFetch::from_fetch_submodules(*fetch_submodules),
+            },
             other => ValidatedFlakeSource::of(other)?,
         };
         fetch_flake_inputs_from_validated_job_source(
@@ -1166,6 +1201,7 @@ mod tests {
                 source: FlakeSource::Repository {
                     url: url.clone(),
                     commit: sha.clone(),
+                    fetch_submodules: false,
                 },
                 ..make_flake_job()
             };
@@ -2021,6 +2057,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_job_fetching_submodules_puts_their_files_into_the_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("lib");
+        let lib = committed_repo(&lib_dir, &[("lib.nix", "{ }")]);
+        let repo_dir = tmp.path().join("repo");
+        committed_repo(
+            &repo_dir,
+            &[
+                ("flake.nix", "{ outputs = _: { }; }"),
+                (
+                    ".gitmodules",
+                    "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib\n",
+                ),
+            ],
+        );
+        let commit = |message: &str| {
+            git(
+                &repo_dir,
+                &[
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    message,
+                ],
+            );
+            git(&repo_dir, &["rev-parse", "HEAD"])
+        };
+        let gitlink = format!("160000,{lib},lib");
+        git(
+            &repo_dir,
+            &["update-index", "--add", "--cacheinfo", &gitlink],
+        );
+        let with_submodule = commit("submodule");
+        git(
+            &repo_dir,
+            &["fetch", "-q", lib_dir.to_str().unwrap(), "main"],
+        );
+        git(&repo_dir, &["rm", "-q", "--cached", "lib"]);
+        git(&repo_dir, &["read-tree", "--prefix=lib/", &lib]);
+        let vendored = commit("vendored");
+        let job = FlakeJob {
+            source: FlakeSource::Repository {
+                url: format!("file://{}", repo_dir.display()),
+                commit: with_submodule,
+                fetch_submodules: true,
+            },
+            ..make_flake_job()
+        };
+
+        let outcome = fetch(&job, &FakeWorkerStore::new()).await.unwrap();
+
+        let nar = super::super::source::nar_of_commit(
+            repo_dir.to_str().unwrap(),
+            &vendored,
+            &Default::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.source_path,
+            gradient_test_support::fakes::worker_store::fake_nar_path("source", &nar)
+        );
+    }
+
+    #[tokio::test]
     async fn default_nix_with_project_channels_generates_flake_and_reports_pins() {
         let tmp = tempfile::tempdir().unwrap();
         let repo_dir = tmp.path().join("repo");
@@ -2060,8 +2167,13 @@ mod tests {
                 contents: gradient_sources::legacy_flake::generate_flake_lock(&pinned).into_bytes(),
             },
         ];
-        let nar = super::super::source::nar_of_commit(repo_dir.to_str().unwrap(), &sha, &generated)
-            .unwrap();
+        let nar = super::super::source::nar_of_commit(
+            repo_dir.to_str().unwrap(),
+            &sha,
+            &Default::default(),
+            &generated,
+        )
+        .unwrap();
         assert_eq!(
             outcome.source_path,
             gradient_test_support::fakes::worker_store::fake_nar_path("source", &nar)

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use git2::ErrorClass;
+use gradient_sources::SubmoduleFetch;
 use gradient_types::{RepositoryLocation, RepositoryUrl};
 use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
 use gradient_wire::types::JobContext;
@@ -30,12 +31,14 @@ pub enum WorkSource<'a> {
     Git {
         url: RepositoryUrl,
         commit: &'a str,
+        submodules: SubmoduleFetch,
     },
 }
 
 impl<'a> WorkSource<'a> {
     pub fn of(context: &'a JobContext) -> Result<Self, BuildError> {
-        let clone_url = RepositoryLocation::of(&context.repository).clone_url;
+        let location = RepositoryLocation::of(&context.repository);
+        let clone_url = location.clone_url;
         if clone_url.starts_with(STORE_DIR) {
             let base = context
                 .source_repository_commit
@@ -50,6 +53,7 @@ impl<'a> WorkSource<'a> {
         Ok(Self::Git {
             url: parse_repository(&context.repository)?,
             commit: &context.commit,
+            submodules: SubmoduleFetch::from_fetch_submodules(location.fetch_submodules),
         })
     }
 }
@@ -78,7 +82,11 @@ pub async fn checkout_work(
                 .await
                 .map_err(BuildError::transient)
         }
-        WorkSource::Git { url, commit } => clone_commit(work, url, commit, credentials, updater)
+        WorkSource::Git {
+            url,
+            commit,
+            submodules,
+        } => clone_commit(work, url, commit, submodules, credentials, updater)
             .await
             .map(|()| commit.to_owned())
             .map_err(git_failure),
@@ -94,7 +102,16 @@ async fn checkout_uploaded_tree(
 ) -> Result<String> {
     if let Some((url, commit)) = base {
         let shown_url = url.git_connection_url_for_log_without_username_password_and_query();
-        if let Err(error) = clone_commit(work, url, commit, credentials, updater).await {
+        if let Err(error) = clone_commit(
+            work,
+            url,
+            commit,
+            SubmoduleFetch::Skip,
+            credentials,
+            updater,
+        )
+        .await
+        {
             let error =
                 remove_user_name_and_password_from_urls_in_error_text(&format!("{error:#}"));
             let _ = updater
@@ -144,6 +161,7 @@ async fn clone_commit(
     work: &Path,
     url: RepositoryUrl,
     commit: &str,
+    submodules: SubmoduleFetch,
     credentials: &JobCredentials,
     updater: &mut JobUpdater,
 ) -> Result<()> {
@@ -151,7 +169,7 @@ async fn clone_commit(
     let ssh = git_credentials.ssh_git_private_key_and_known_hosts.clone();
     let (dir, commit) = (work.to_path_buf(), commit.to_owned());
     let cloned = tokio::task::spawn_blocking(move || {
-        gradient_sources::checkout_commit_into(&dir, &url, &commit, &git_credentials)
+        gradient_sources::checkout_commit_into(&dir, &url, &commit, submodules, &git_credentials)
     })
     .await
     .context("checkout task panicked")?;
@@ -274,7 +292,17 @@ mod tests {
             WorkSource::of(&repository).unwrap(),
             WorkSource::Git {
                 url: "https://h/o/r?dir=nix".parse().unwrap(),
-                commit: "abc123"
+                commit: "abc123",
+                submodules: SubmoduleFetch::Skip,
+            }
+        );
+        let with_submodules = context("https://h/o/r?submodules=1", "abc123");
+        assert_eq!(
+            WorkSource::of(&with_submodules).unwrap(),
+            WorkSource::Git {
+                url: "https://h/o/r?submodules=1".parse().unwrap(),
+                commit: "abc123",
+                submodules: SubmoduleFetch::Include,
             }
         );
     }
@@ -296,6 +324,7 @@ mod tests {
             work.path(),
             &RepositoryUrl::local_test_repository(source.path()),
             NO_COMMIT,
+            SubmoduleFetch::Skip,
             &GitOperationCredentials::default(),
         )
         .unwrap_err();
@@ -324,6 +353,7 @@ mod tests {
             work.path(),
             &"git://127.0.0.1:9/repo".parse().unwrap(),
             NO_COMMIT,
+            SubmoduleFetch::Skip,
             &GitOperationCredentials::default().with_guarded_http_client(public_only),
         )
         .unwrap_err();

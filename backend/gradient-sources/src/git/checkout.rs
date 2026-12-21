@@ -12,16 +12,33 @@ use super::git_network_limits::{
     blocking_git_fetch_limit_exceeded_reason_before_connect,
     build_fetch_options_with_time_and_size_limits_and_optional_shallow,
 };
+use super::submodules::{fetch_submodules_into_repository, list_submodules_in_tree};
 use anyhow::{Context, Result};
-use git2::{Commit, Direction, Oid, Remote, Repository, Tree};
+use git2::{Commit, Direction, ObjectType, Oid, Remote, Repository, Tree};
 use gradient_types::RepositoryUrl;
 use gradient_util::http_base_url::{
     remove_user_name_and_password_from_urls_in_error_text,
     upstream_cache_url_for_display_without_username_password_query_and_fragment,
 };
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use tempfile::TempDir;
 use tracing::debug;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmoduleFetch {
+    Include,
+    Skip,
+}
+
+impl SubmoduleFetch {
+    pub fn from_fetch_submodules(fetch_submodules: bool) -> Self {
+        match fetch_submodules {
+            true => Self::Include,
+            false => Self::Skip,
+        }
+    }
+}
 
 pub fn checkout_commit(
     url: &RepositoryUrl,
@@ -32,7 +49,13 @@ pub fn checkout_commit(
         .prefix("gradient-fetch-")
         .tempdir()
         .context("create the checkout directory")?;
-    checkout_commit_into(checkout.path(), url, commit, credentials)?;
+    checkout_commit_into(
+        checkout.path(),
+        url,
+        commit,
+        SubmoduleFetch::Skip,
+        credentials,
+    )?;
     Ok(checkout)
 }
 
@@ -40,18 +63,20 @@ pub fn checkout_commit_into(
     dir: &Path,
     url: &RepositoryUrl,
     commit: &str,
+    submodules: SubmoduleFetch,
     credentials: &GitOperationCredentials,
 ) -> Result<()> {
     run_blocking_libgit2_operation_with_git_credentials(
         credentials,
         BlockingGitFetchOperationLimits::ordinary_fetch_operation_limits(),
-        || check_out_into(dir, url.git_connection_url(), commit),
+        || check_out_into(dir, url, parse_commit(commit)?, submodules),
     )
 }
 
 pub struct FetchedCommitInTemporaryBareRepository {
     repository: Repository,
     commit: Oid,
+    submodule_commits_by_path: BTreeMap<PathBuf, Oid>,
     _directory: TempDir,
 }
 
@@ -66,11 +91,40 @@ impl FetchedCommitInTemporaryBareRepository {
             .and_then(|commit| commit.tree())
             .context("read the tree of the fetched commit")
     }
+
+    pub fn submodule_commits_by_path(&self) -> &BTreeMap<PathBuf, Oid> {
+        &self.submodule_commits_by_path
+    }
+
+    pub fn directory_tree_at_path(&self, directory: &Path) -> Result<Option<Tree<'_>>> {
+        let mut tree = self.fetched_commit_tree()?;
+        let mut walked = PathBuf::new();
+        for component in directory.components() {
+            let Component::Normal(name) = component else {
+                return Ok(None);
+            };
+            walked.push(name);
+            let Some((id, kind)) = name
+                .to_str()
+                .and_then(|name| tree.get_name(name))
+                .map(|entry| (entry.id(), entry.kind()))
+            else {
+                return Ok(None);
+            };
+            tree = match (self.submodule_commits_by_path.get(&walked), kind) {
+                (Some(commit), _) => self.repository.find_commit(*commit)?.tree()?,
+                (None, Some(ObjectType::Tree)) => self.repository.find_tree(id)?,
+                (None, _) => return Ok(None),
+            };
+        }
+        Ok(Some(tree))
+    }
 }
 
 pub fn fetch_commit_into_new_bare_temporary_repository(
     url: &RepositoryUrl,
     commit: &str,
+    submodules: SubmoduleFetch,
     credentials: &GitOperationCredentials,
 ) -> Result<FetchedCommitInTemporaryBareRepository> {
     let directory = tempfile::Builder::new()
@@ -84,14 +138,28 @@ pub fn fetch_commit_into_new_bare_temporary_repository(
             let oid = parse_commit(commit)?;
             let repository =
                 Repository::init_bare(directory.path()).context("init the bare repository")?;
-            fetch_commit_by_object_id_from_url_into_repository(
+            let tree = fetch_commit_by_object_id_from_url_into_repository(
                 &repository,
                 url.git_connection_url(),
                 oid,
-            )?;
+            )?
+            .tree_id();
+            let mut submodule_commits_by_path = BTreeMap::new();
+            if submodules == SubmoduleFetch::Include {
+                fetch_submodules_into_repository(
+                    &repository,
+                    &repository
+                        .find_tree(tree)
+                        .context("read the tree of the fetched commit")?,
+                    url,
+                    Path::new(""),
+                    &mut submodule_commits_by_path,
+                )?;
+            }
             Ok(FetchedCommitInTemporaryBareRepository {
                 repository,
                 commit: oid,
+                submodule_commits_by_path,
                 _directory: directory,
             })
         },
@@ -102,7 +170,7 @@ fn parse_commit(commit: &str) -> Result<Oid> {
     Oid::from_str(commit).with_context(|| format!("invalid commit SHA: {commit}"))
 }
 
-fn fetch_commit_by_object_id_from_url_into_repository<'repo>(
+pub(super) fn fetch_commit_by_object_id_from_url_into_repository<'repo>(
     repo: &'repo Repository,
     url: &str,
     oid: Oid,
@@ -115,16 +183,34 @@ fn fetch_commit_by_object_id_from_url_into_repository<'repo>(
         .with_context(|| format!("commit {oid} not in the fetch from {url}"))
 }
 
-fn check_out_into(dir: &Path, url: &str, commit: &str) -> Result<()> {
-    let oid = parse_commit(commit)?;
+fn check_out_into(
+    dir: &Path,
+    url: &RepositoryUrl,
+    oid: Oid,
+    submodules: SubmoduleFetch,
+) -> Result<()> {
     let repo = Repository::init(dir).context("init the checkout")?;
-    let pinned = fetch_commit_by_object_id_from_url_into_repository(&repo, url, oid)?;
+    let pinned =
+        fetch_commit_by_object_id_from_url_into_repository(&repo, url.git_connection_url(), oid)?;
     let mut options = git2::build::CheckoutBuilder::new();
     options.force();
     repo.checkout_tree(pinned.as_object(), Some(&mut options))
         .context("check out the tree")?;
     repo.set_head_detached(oid)
         .context("point HEAD at the commit")?;
+    if submodules == SubmoduleFetch::Skip {
+        return Ok(());
+    }
+    let tree = pinned.tree().context("read the tree of the commit")?;
+    for submodule in list_submodules_in_tree(&repo, &tree, url)? {
+        check_out_into(
+            &dir.join(&submodule.path),
+            &submodule.url,
+            submodule.commit,
+            SubmoduleFetch::Include,
+        )
+        .with_context(|| format!("check out submodule {}", submodule.path.display()))?;
+    }
 
     Ok(())
 }

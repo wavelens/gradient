@@ -91,14 +91,16 @@ Grants don't have a UI page yet. Superusers and team admins manage grants throug
 | SCP-like SSH | `git@git.example.com:org/repo.git` |
 | HTTPS | `https://git.example.com/org/repo.git` |
 | Flake directory | `https://git.example.com/org/repo.git?dir=nix/hosts` |
+| Submodules | `https://git.example.com/org/repo.git?submodules=1` |
 
 - **SSH Key**: Both SSH forms use the project SSH key for authentication. Add that key as a deploy key on the Git host.
 - **HTTPS Login**: HTTPS URLs use the saved HTTPS credentials of the project for that host. Evaluation, flake inputs and workers all use them. Declare them in [`git_https_credentials`](../reference/state.md#projectsname) of the declarative state project, or save them through the API.
 - **Port**: A port number alone can follow the host in an `ssh://` URL. A path directly after `host:` can appear in the SCP-like form alone, without `ssh://`.
 - **Local Files**: `file://` URLs don't work.
-- **Flake Directory**: Use `?dir=<rel-dir>` on any URL form to target the flake in that directory. The path can't leave the repository. Other query keys don't work.
+- **Flake Directory**: Use `?dir=<rel-dir>` on any URL form to target the flake in that directory. The path can't leave the repository. Keys other than `dir` and `submodules` don't work.
+- **Submodules**: Add `?submodules=1` to fetch git submodules of a commit (same as `nix build git+<url>?submodules=1`). Without the key, submodules stay empty directories even if `flake.nix` set `inputs.self.submodules = true`. Nested submodules and relative submodule URLs work. Submodules on the same host use the repository SSH key and HTTPS login. Submodules that fail to fetch fail the evaluation.
 - **Checkout**: Workers check out the full repository. Polling, webhooks and pull requests skip the query in the URL. Flake lock pull requests commit `<rel-dir>/flake.lock`.
-- **Worker Version**: Older worker releases evaluate the repository root. Upgrade the workers first. A task can use `?dir=` after the upgrade.
+- **Worker Version**: Old worker releases evaluate the repository root and skip submodules. Upgrade workers first. After the upgrade, tasks can use `?dir=` and `?submodules=1`.
 
 ## Default Trigger
 
