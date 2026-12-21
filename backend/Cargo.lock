@@ -1904,9 +1904,9 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.2",
  "digest 0.11.3",
@@ -1975,9 +1975,9 @@ dependencies = [
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.1"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 dependencies = [
  "base16ct",
  "crypto-bigint",
@@ -1997,9 +1997,9 @@ dependencies = [
 
 [[package]]
 name = "email-encoding"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f690ae2169f2ceb3f45b28b6fcd8fa16839f2f5c8818546774b9425f5f71004"
+checksum = "3a39e1f97267413d1585683852a5abb1dd99046e53ad175512f193565a1edc2b"
 dependencies = [
  "base64 0.23.1",
  "memchr",
@@ -2090,7 +2090,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-api-types"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "chrono",
  "clap",
@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-cache"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2647,7 +2647,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-ci"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2690,7 +2690,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-core"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2736,7 +2736,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-daemon"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-db"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2810,7 +2810,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-derivation"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "gradient-wire",
@@ -2819,7 +2819,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-derive"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2828,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-effects"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "gradient-ci",
@@ -2851,7 +2851,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-entity"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "chrono",
  "futures",
@@ -2868,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-eval"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2888,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-fixtures"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "chrono",
  "gradient-db",
@@ -2904,7 +2904,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-git-host"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2932,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-graph"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2966,7 +2966,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-guest-agent"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-migration"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "async-trait",
  "sea-orm-migration",
@@ -3005,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-notify"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3020,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-pool"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "chrono",
  "gradient-api-types",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-proto"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3078,7 +3078,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-redact"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -3089,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-report"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3112,7 +3112,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-scheduler"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-secret"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "libc",
  "subtle",
@@ -3163,7 +3163,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-server"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3191,7 +3191,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-sops"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "aes-gcm 0.11.1",
  "age",
@@ -3209,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-sources"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3254,7 +3254,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-ssh"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -3302,7 +3302,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-state"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-storage"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -3367,7 +3367,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-test-support"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3410,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-types"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-util"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-vm"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "gradient-wire",
@@ -3497,7 +3497,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-web"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3584,11 +3584,11 @@ dependencies = [
 
 [[package]]
 name = "gradient-wildcard"
-version = "2.1.1"
+version = "2.1.2"
 
 [[package]]
 name = "gradient-wire"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3621,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-worker"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3685,7 +3685,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-worker-client"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4743,9 +4743,9 @@ dependencies = [
 
 [[package]]
 name = "lettre"
-version = "0.11.24"
+version = "0.11.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f294f3d7cdb313e578acef7d7727d4e8d897e0fcd0d6d58c19959cec95073f19"
+checksum = "35263186e88019728d6587ceb8f70b0ce8fd1b9eb53de5b0707fbf9aecff237e"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5266,7 +5266,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5838,9 +5838,9 @@ dependencies = [
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct",
  "ecdsa",
@@ -6553,7 +6553,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7120,7 +7120,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7179,7 +7179,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7640,9 +7640,9 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -7650,18 +7650,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7670,9 +7670,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -8353,7 +8353,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.5",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9441,7 +9441,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
