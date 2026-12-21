@@ -75,8 +75,15 @@ pub fn blocks_evaluation_predicate(alias: &str) -> String {
 
 pub fn evaluation_unfinished_predicate(alias: &str) -> String {
     format!(
-        "({blocks} OR ({alias}.wanted AND {incomplete}))",
+        "({blocks} OR {incomplete})",
         blocks = blocks_evaluation_predicate(alias),
+        incomplete = wanted_settled_incomplete_predicate(alias),
+    )
+}
+
+pub fn wanted_settled_incomplete_predicate(alias: &str) -> String {
+    format!(
+        "({alias}.wanted AND {incomplete})",
         incomplete = settled_incomplete_predicate(alias),
     )
 }
@@ -1026,6 +1033,17 @@ mod tests {
     fn blocking_index_uses_the_blocks_evaluation_predicate() {
         let index = gradient_migration::index_sql("idx-derivation_build-blocks-evaluation");
         let predicate = blocks_evaluation_predicate("derivation_build");
+        assert!(
+            index.ends_with(&format!(" WHERE {predicate};")),
+            "{index}\n{predicate}"
+        );
+    }
+
+    #[test]
+    fn finished_missing_runtime_paths_index_uses_the_wanted_settled_incomplete_predicate() {
+        let index =
+            gradient_migration::index_sql("idx-derivation_build-finished-missing-runtime-paths");
+        let predicate = wanted_settled_incomplete_predicate("derivation_build");
         assert!(
             index.ends_with(&format!(" WHERE {predicate};")),
             "{index}\n{predicate}"

@@ -66,6 +66,7 @@ mod m20270304_000000_add_gitlab_pipeline_id_to_evaluation;
 mod m20270305_000000_add_git_host_connection_oauth2_sign_in;
 mod m20270306_000000_add_dispatched_job_index_to_derivation_metric;
 mod m20270307_000000_count_incomplete_runtime_shared_builds;
+mod m20270308_000000_add_wanted_finished_build_missing_runtime_store_path_index_to_derivation_build;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -120,6 +121,9 @@ pub fn index_sql(name: &str) -> String {
             m20270115_000000_add_waiting_input_and_cached_path_size_indexes_concurrently::INDEXES
                 .iter(),
         )
+        .chain(std::iter::once(
+            &m20270308_000000_add_wanted_finished_build_missing_runtime_store_path_index_to_derivation_build::INDEX,
+        ))
         .find(|(index, _)| *index == name)
         .expect("the index in a migration");
     indexes::create_index_sql(name, definition)
@@ -214,6 +218,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20270305_000000_add_git_host_connection_oauth2_sign_in::Migration),
             Box::new(m20270306_000000_add_dispatched_job_index_to_derivation_metric::Migration),
             Box::new(m20270307_000000_count_incomplete_runtime_shared_builds::Migration),
+            Box::new(
+                m20270308_000000_add_wanted_finished_build_missing_runtime_store_path_index_to_derivation_build::Migration,
+            ),
         ]
     }
 }
