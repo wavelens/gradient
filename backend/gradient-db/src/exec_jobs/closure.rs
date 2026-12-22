@@ -41,7 +41,7 @@ crate::sql_fn! {
     EXEC_PROGRAM_CLOSURE = program_closure_sql,
         params = [CachedPathHashes(1)],
         tier = Walk,
-        budget = crate::sql::Budget::walk().amplification(10_000).because(
+        budget = crate::sql::Budget::walk().amplification(20_000).because(
             "A single store path can bind a runtime closure of hundreds of paths. The scan can visit every path in that closure, including paths with no derivation output, and can return only outputs that have a package."
         ),
         flags = [Walk];
