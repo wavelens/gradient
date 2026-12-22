@@ -356,14 +356,14 @@ impl PendingJob {
                 let job = build.job.clone();
                 Some(
                     if caps.is_some_and(|c| c.protocol_version >= COMPUTE_JOB_HASH_REPORT_SINCE) {
-                        Job::Compute(Box::new(ComputeJob::from(job)))
+                        Job::Compute(ComputeJob::from(job))
                     } else {
                         Job::Build(job)
                     },
                 )
             }
             PendingJob::Eval(eval) => Some(Job::Flake(Box::new(eval.job.clone()))),
-            PendingJob::Hash(hash) => Some(Job::Compute(Box::new(hash.job.clone()))),
+            PendingJob::Hash(hash) => Some(Job::Compute(hash.job.clone())),
         }
     }
 
@@ -4322,7 +4322,7 @@ mod tests {
             job: ComputeJob {
                 build: BuildSpec::default(),
                 requirement: BuildRequirement::default(),
-                steps: Vec::new(),
+                steps: Vec::new().into(),
             },
             queued_at: gradient_types::now(),
             ready_at: gradient_types::now(),

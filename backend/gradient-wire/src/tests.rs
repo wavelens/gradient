@@ -1911,7 +1911,7 @@ fn the_encoded_size_of_a_filled_build_job_is_its_encoded_length() {
 fn hash_only_compute_job() -> crate::types::Job {
     use crate::types::{BuildSpec, BuildSpecKind, ComputeJob, ComputeStep, HashAlgorithm, Job};
 
-    Job::Compute(Box::new(ComputeJob {
+    Job::Compute(ComputeJob {
         build: BuildSpec {
             build_id: "b".into(),
             kind: BuildSpecKind::Download,
@@ -1921,8 +1921,9 @@ fn hash_only_compute_job() -> crate::types::Job {
         steps: vec![
             ComputeStep::HashNarOutputs(HashAlgorithm::ALL.to_vec()),
             ComputeStep::HashOutputFiles(vec![HashAlgorithm::Sha1]),
-        ],
-    }))
+        ]
+        .into(),
+    })
 }
 
 #[test]
@@ -1968,10 +1969,7 @@ fn build_job_converts_to_prefetch_build_upload() {
         ]
     );
     assert_eq!(compute.build, job.build);
-    assert_eq!(
-        Job::Compute(Box::new(compute)).worker_kind(),
-        JobKind::Build
-    );
+    assert_eq!(Job::Compute(compute).worker_kind(), JobKind::Build);
 }
 
 #[test]

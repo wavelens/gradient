@@ -1420,7 +1420,7 @@ async fn run_job(
         }
         Job::Compute(compute_job) => {
             let timeout_secs = compute_job.build.timeout_secs;
-            let run = executor.execute_compute_job(*compute_job, updater, job_abort, early_inputs);
+            let run = executor.execute_compute_job(compute_job, updater, job_abort, early_inputs);
             run_build_job_with_timeout(until_aborted(Box::pin(run), abort), timeout_secs).await
         }
         Job::Exec(exec_job) => {
