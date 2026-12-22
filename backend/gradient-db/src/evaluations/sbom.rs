@@ -18,6 +18,10 @@ use sea_orm::{
     IntoActiveModel, TransactionTrait, Value,
 };
 
+const MISSING_HASH_OUTPUT_QUERY_BUDGET: crate::sql::Budget = crate::sql::Budget::sweep()
+    .buffers(3_000_000)
+    .because("These queries read all build outputs of an evaluation. They only run to create the hash jobs of an SBOM evaluation, and at its end.");
+
 crate::sql_fn! {
     ACTIVE_SBOM_EVALUATION_IDS_SQL = || format!(
         "SELECT id FROM evaluation WHERE kind = {sbom} AND status IN ({active})",
@@ -28,7 +32,9 @@ crate::sql_fn! {
 
     CACHED_BUILD_OUTPUT_MISSING_HASHES_QUERY =
         || missing_hash_outputs_sql("e.id = ANY($1::uuid[])"),
-        params = [EvaluationIds(4)];
+        params = [EvaluationIds(4)],
+        tier = Sweep,
+        budget = MISSING_HASH_OUTPUT_QUERY_BUDGET;
 
     SBOM_EVALUATION_DERIVATION_QUERY =
         || missing_hash_outputs_sql("e.id = $1 AND bj.derivation = $2"),
@@ -38,7 +44,9 @@ crate::sql_fn! {
         "SELECT EXISTS ({}) AS missing",
         missing_hash_outputs_sql("e.id = $1"),
     ),
-        params = [EvaluationId];
+        params = [EvaluationId],
+        tier = Sweep,
+        budget = MISSING_HASH_OUTPUT_QUERY_BUDGET;
 
     OUTPUT_CACHED_PATH_IDS_QUERY = || format!(
         "SELECT cp.id FROM cached_path cp \
@@ -89,22 +97,23 @@ fn missing_hash_outputs_sql(condition: &str) -> String {
     let readable = readable_by_evaluation_project("cp");
     let missing = |table: &str| {
         format!(
-            "ARRAY(SELECT a FROM unnest(ARRAY[{all}]::int2[]) a WHERE NOT EXISTS ( \
-               SELECT 1 FROM cached_path cp JOIN {table} done ON done.cached_path = cp.id \
-               WHERE cp.hash = o.hash AND done.algorithm = a AND {readable}))"
+            "ARRAY(SELECT unnest(ARRAY[{all}]::int2[]) EXCEPT \
+               SELECT done.algorithm FROM {table} done WHERE done.cached_path = ANY(readable.ids))"
         )
     };
     format!(
-        "SELECT * FROM ( \
-           SELECT e.id AS evaluation, t.project, bj.derivation, o.name, o.hash, o.package, \
-                  {nar} AS nar, {files} AS files \
-           FROM evaluation e \
-           JOIN task t ON t.id = e.task \
-           JOIN build_job bj ON bj.evaluation = e.previous \
-           JOIN derivation_output o ON o.derivation = bj.derivation \
-           WHERE {condition} \
-             AND EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = o.hash AND {readable}) \
-         ) outputs WHERE cardinality(nar) > 0 OR cardinality(files) > 0",
+        "SELECT e.id AS evaluation, t.project, bj.derivation, o.name, o.hash, o.package, \
+                missing.nar, missing.files \
+         FROM evaluation e \
+         JOIN task t ON t.id = e.task \
+         JOIN build_job bj ON bj.evaluation = e.previous \
+         JOIN derivation_output o ON o.derivation = bj.derivation \
+         CROSS JOIN LATERAL (SELECT array_agg(cp.id) AS ids FROM cached_path cp \
+           WHERE cp.hash = o.hash AND {readable}) readable \
+         CROSS JOIN LATERAL (SELECT {nar} AS nar, {files} AS files \
+           WHERE readable.ids IS NOT NULL OFFSET 0) missing \
+         WHERE {condition} \
+           AND (cardinality(missing.nar) > 0 OR cardinality(missing.files) > 0)",
         nar = missing("nar_extra_hash"),
         files = missing("nar_file_hash_complete"),
     )
