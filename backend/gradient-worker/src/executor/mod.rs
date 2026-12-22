@@ -9,7 +9,6 @@ pub mod build;
 mod build_metrics;
 mod built_derivations_awaiting_output_upload;
 mod capped_regular_file_below_trusted_root_reader;
-pub mod compress;
 mod compute;
 mod dependencies;
 pub(crate) mod download;
@@ -24,10 +23,12 @@ pub mod fetch;
 pub(crate) mod hash;
 pub(crate) mod input_fetch;
 pub mod log_limit;
+mod prefetch;
 mod progress_report;
 mod source;
 mod substitute;
 pub mod timeline;
+pub mod upload;
 pub mod watchdog;
 
 use std::sync::Arc;
@@ -699,55 +700,13 @@ impl JobExecutor {
         .await
     }
 
-    async fn collect_outputs<'a>(
-        &'a self,
-        build: &BuildSpec,
-        steps: &compute::StepFlags,
-        updater: &mut JobUpdater,
-        abort: &mut AbortSignal,
-        gc_handles: &mut Vec<GcRootHandle>,
-        early_inputs: Option<EarlyBuildInputs>,
-    ) -> Result<Vec<compress::OutputNar<'a>>> {
-        abort.check()?;
-        if steps.build {
-            report_building_after_inputs(&self.store, build, updater, abort, early_inputs).await?;
-        }
-        if !steps.prefetch && !steps.build {
-            return Ok(Vec::new());
-        }
-
-        let (realised, missing) =
-            split_already_realised(self.store.as_ref(), named_outputs(build)).await;
-        let fully_realised = fully_realised(&realised, &missing);
-        if steps.prefetch && build.kind == BuildSpecKind::Build && !fully_realised {
-            self.prepare_build_inputs(build, updater, gc_handles)
-                .await?;
-        }
-        if !steps.build {
-            return Ok(Vec::new());
-        }
-        if fully_realised {
-            return self
-                .adopt_realised(build, realised, updater, gc_handles)
-                .await;
-        }
-        match build.kind {
-            BuildSpecKind::Substitute => {
-                self.substitute(build, realised, &missing, updater, gc_handles)
-                    .await
-            }
-            BuildSpecKind::Download => self.download(build, updater).await,
-            BuildSpecKind::Build => self.build_locally(build, updater, abort, gc_handles).await,
-        }
-    }
-
-    async fn adopt_realised<'a>(
+    pub(super) async fn adopt_realised<'a>(
         &'a self,
         build: &BuildSpec,
         realised: Vec<(String, String)>,
         updater: &mut JobUpdater,
         gc_handles: &mut Vec<GcRootHandle>,
-    ) -> Result<Vec<compress::OutputNar<'a>>> {
+    ) -> Result<Vec<upload::OutputNar<'a>>> {
         if self.log_fetch_from_store {
             build::forward_store_build_log(updater, &build.drv_path, self.log_limits).await;
         }
@@ -766,7 +725,7 @@ impl JobExecutor {
             .await?;
         Ok(realised
             .into_iter()
-            .map(|(_, store_path)| compress::OutputNar {
+            .map(|(_, store_path)| upload::OutputNar {
                 build_id: build.build_id.clone(),
                 store_path,
                 source: nar::NarSource::Path {
@@ -776,14 +735,14 @@ impl JobExecutor {
             .collect())
     }
 
-    async fn substitute<'a>(
+    pub(super) async fn substitute<'a>(
         &'a self,
         build: &BuildSpec,
         realised: Vec<(String, String)>,
         missing: &[(String, String)],
         updater: &mut JobUpdater,
         gc_handles: &mut Vec<GcRootHandle>,
-    ) -> Result<Vec<compress::OutputNar<'a>>> {
+    ) -> Result<Vec<upload::OutputNar<'a>>> {
         for (_, path) in &realised {
             gc_handles.push(self.gcroots.add(path).await);
         }
@@ -817,7 +776,7 @@ impl JobExecutor {
 
         let local = realised
             .into_iter()
-            .map(|(_, store_path)| compress::OutputNar {
+            .map(|(_, store_path)| upload::OutputNar {
                 build_id: build.build_id.clone(),
                 store_path,
                 source: nar::NarSource::Path {
@@ -825,7 +784,7 @@ impl JobExecutor {
                 },
             });
         let streamed = fetched.into_iter().filter_map(|f| {
-            f.nar.map(|raw| compress::OutputNar {
+            f.nar.map(|raw| upload::OutputNar {
                 build_id: build.build_id.clone(),
                 store_path: f.store_path,
                 source: nar::NarSource::Stream {
@@ -840,11 +799,11 @@ impl JobExecutor {
         Ok(local.chain(streamed).collect())
     }
 
-    async fn download<'a>(
+    pub(super) async fn download<'a>(
         &'a self,
         build: &BuildSpec,
         updater: &mut JobUpdater,
-    ) -> Result<Vec<compress::OutputNar<'a>>> {
+    ) -> Result<Vec<upload::OutputNar<'a>>> {
         let (store_path, raw) = {
             let _phase = updater.phase(JobPhase::Download);
             let mut progress =
@@ -866,7 +825,7 @@ impl JobExecutor {
         updater
             .report_build_output(build.build_id.clone(), reported, None, false)
             .await?;
-        Ok(vec![compress::OutputNar {
+        Ok(vec![upload::OutputNar {
             build_id: build.build_id.clone(),
             store_path,
             source: nar::NarSource::Stream {
@@ -879,30 +838,13 @@ impl JobExecutor {
         }])
     }
 
-    async fn prepare_build_inputs(
-        &self,
-        build: &BuildSpec,
-        updater: &mut JobUpdater,
-        gc_handles: &mut Vec<GcRootHandle>,
-    ) -> Result<()> {
-        gc_handles.push(self.gcroots.add(&build.drv_path).await);
-
-        updater.report_stage(BuildStage::Prefetch).await?;
-        let mut prefetch = updater.phase(JobPhase::Prefetch);
-        let fetched = crate::proto::prefetch::prefetch_inputs(&self.store, build, updater)
-            .await
-            .map_err(|e| failure::classify_prefetch_error(&build.build_id, e))?;
-        prefetch.record(fetched.paths, fetched.bytes);
-        Ok(())
-    }
-
-    async fn build_locally<'a>(
+    pub(super) async fn build_locally<'a>(
         &'a self,
         build: &BuildSpec,
         updater: &mut JobUpdater,
         abort: &mut AbortSignal,
         gc_handles: &mut Vec<GcRootHandle>,
-    ) -> Result<Vec<compress::OutputNar<'a>>> {
+    ) -> Result<Vec<upload::OutputNar<'a>>> {
         updater.report_stage(BuildStage::Build).await?;
         let _build = updater.phase(JobPhase::Build);
         let built = build::build_derivation(
@@ -938,7 +880,7 @@ impl JobExecutor {
         Ok(built
             .outputs
             .into_iter()
-            .map(|o| compress::OutputNar {
+            .map(|o| upload::OutputNar {
                 build_id: build.build_id.clone(),
                 store_path: o.store_path,
                 source: nar::NarSource::Path {
