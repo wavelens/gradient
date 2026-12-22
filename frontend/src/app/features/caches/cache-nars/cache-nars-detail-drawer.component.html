@@ -22,18 +22,16 @@
       <gr-field-row label="Hash" [value]="d.hash" mono />
       <gr-field-row label="Package" [value]="d.package" />
       <gr-field-row label="Store path" [value]="d.store_path" mono />
-      @if (d.extra_nar_hashes.length === 0) {
-        <gr-field-row label="NAR hash" [value]="d.nar_hash ?? '-'" mono />
-      } @else {
-        <gr-field-row label="NAR hash" mono data-testid="nar-hash">
-          {{ d.nar_hash ?? '-' }}
+      <gr-field-row label="NAR hash" mono data-testid="nar-hash">
+        {{ d.nar_hash ?? '-' }}
+        @if (d.extra_nar_hashes.length > 0) {
           <dl class="hash-list" data-testid="extra-nar-hashes">
             @for (h of d.extra_nar_hashes; track h.algorithm) {
               <div><dt>{{ h.algorithm }}</dt><dd>{{ h.digest }}</dd></div>
             }
           </dl>
-        </gr-field-row>
-      }
+        }
+      </gr-field-row>
       <gr-field-row label="File hash" [value]="d.file_hash ?? '-'" mono />
       <gr-field-row label="Uncompressed size" [value]="formatBytes(d.nar_size)" />
       <gr-field-row label="Compressed size" [value]="formatBytes(d.file_size)" />
