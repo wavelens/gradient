@@ -63,22 +63,6 @@ Workers authorized by the proxy get recorded in a small local Postgres database.
 - Transfers over upstream presigned URLs bypass the proxy.
 - No cache on the proxy is exposed to its upstream servers.
 
-## Hetzner Workers
-
-The proxy can boot Hetzner Cloud VMs, each dedicated to a single tenant. Every 60 s, a reconcile pass compares pending jobs per tenant with that tenant's VMs and with servers labelled `gradient-tenant`.
-
-| Rule | Behavior |
-|---|---|
-| Scale up | The proxy targets `min(max VMs, ceil(pending / slots))` VMs per system with a configured server type |
-| Boot | VMs start from the uploaded worker snapshot. User data carries the proxy URL, a worker ID and a one-time token, stored as an argon2 hash |
-| Scale down | The proxy deletes idle VMs within the last 5 minutes of their billing unit (default 60 minutes) |
-| Boot deadline | A VM that failed to connect within the boot deadline (default 5 minutes) gets deleted. Its usage row ends as `failed_boot` and no bill gets issued |
-| Failing link or tenant may not run | The tenant stops upstream polls. Its VMs drain, and the proxy deletes them after the drain grace (default 15 minutes) |
-| Leak guard | The proxy deletes a labelled server without a VM row, and closes a row whose server has gone missing |
-| Rate limit | Hetzner `429` and `5xx` responses back the tenant off from 1 s to 5 minutes. Billing starts only after server creation |
-
-Deletion of a VM revokes its token. The `vm_usage` table meters uptime for each VM, from creation to deletion.
-
 ## Access Control
 
 Access control works at two levels.
