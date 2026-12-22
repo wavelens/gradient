@@ -287,7 +287,7 @@ impl Scheduler {
         row_jobs.jobs.extend(
             built
                 .into_iter()
-                .map(|(key, job)| (key, PendingJob::Build(job))),
+                .map(|(key, job)| (key, PendingJob::Compute(job))),
         );
         row_jobs.jobs.extend(
             evaluated

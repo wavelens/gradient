@@ -26,7 +26,7 @@ use tracing::{info, warn};
 use crate::jobs::{
     AssignDecision, Assignment, AssignmentMessage, AssignmentRecord, AwaitingReclaim,
     BoardActiveJob, CandidateDetail, DispatchAction, HeldReclaim, HigherScoringWorker, JobTracker,
-    LostMember, PendingBuildJob, PendingJob, PendingJobInfo, Reattached,
+    LostMember, PendingComputeJob, PendingJob, PendingJobInfo, Reattached,
     RefusedAndRevokedReattachedJobs, RevokedJobs, WorkerJobScore,
     score_worker_job_by_missing_inputs, visible_to, worker_capability_flags_allow_job,
 };
@@ -435,12 +435,12 @@ pub enum SchedulerMsg {
     ActiveBuildDispatch {
         worker: String,
         job_id: String,
-        reply: RpcReplyPort<Option<(DispatchedJobId, PendingBuildJob)>>,
+        reply: RpcReplyPort<Option<(DispatchedJobId, PendingComputeJob)>>,
     },
     AcceptFirstActiveBuildOutputReport {
         worker: String,
         job_id: String,
-        reply: RpcReplyPort<Option<(DispatchedJobId, PendingBuildJob)>>,
+        reply: RpcReplyPort<Option<(DispatchedJobId, PendingComputeJob)>>,
     },
     LimitReportedBuildMetricsToWorkerAdvertisedRamAndCoreCount {
         worker: String,
@@ -492,7 +492,7 @@ pub enum SchedulerMsg {
         reply: RpcReplyPort<Vec<(DerivationBuildId, DerivationId)>>,
     },
     PrunePendingBuilds {
-        stale: Box<dyn Fn(&PendingBuildJob) -> bool + Send>,
+        stale: Box<dyn Fn(&PendingComputeJob) -> bool + Send>,
         reply: RpcReplyPort<usize>,
     },
     RetainHashJobsForActiveEvaluations {
@@ -504,7 +504,7 @@ pub enum SchedulerMsg {
         reply: RpcReplyPort<usize>,
     },
     RerankPendingBuilds {
-        update: Box<dyn Fn(&mut PendingBuildJob) + Send>,
+        update: Box<dyn Fn(&mut PendingComputeJob) + Send>,
         reply: RpcReplyPort<()>,
     },
     PendingSharedBuilds {
@@ -558,7 +558,7 @@ pub enum SchedulerMsg {
         reporting_worker: String,
         parents: Vec<ParentWithPendingInput>,
         parent_input_closures: Vec<ClosureQueryRow>,
-        parent_build_jobs: Vec<(String, PendingBuildJob)>,
+        parent_build_jobs: Vec<(String, PendingComputeJob)>,
         uncommitted_input_paths: Vec<String>,
     },
     CancelInputAssignments {
@@ -1049,7 +1049,7 @@ impl SchedulerCore {
         let finished_build = self
             .tracker
             .active_job(job_id)
-            .filter(|job| job_succeeded && matches!(job, PendingJob::Build(_)))
+            .filter(|job| job_succeeded && matches!(job, PendingJob::Compute(_)))
             .cloned();
         if let Some(build) = finished_build {
             self.add_build_store_paths_to_worker_bloom_filter(worker, &build);
@@ -1057,7 +1057,7 @@ impl SchedulerCore {
     }
 
     fn add_build_store_paths_to_worker_bloom_filter(&mut self, worker: &str, build: &PendingJob) {
-        if !matches!(build, PendingJob::Build(_)) {
+        if !matches!(build, PendingJob::Compute(_)) {
             return;
         }
         let downloaded = collect_missing_paths(
@@ -1384,7 +1384,7 @@ impl SchedulerCore {
         self.transfers.set_job_transfer_data(worker, job_id, build);
         let reserved_ram_mb =
             ram_need.reserved_mb(self.latest_instance_snapshot.unmeasured_build_ram_mb());
-        if matches!(job, PendingJob::Build(_)) && !job.is_derivation_build(outputs_present) {
+        if matches!(job, PendingJob::Compute(_)) && !job.is_derivation_build(outputs_present) {
             self.pool
                 .assign_non_build_job(worker, job_id, reserved_ram_mb, expected_end);
             return;
@@ -1474,10 +1474,10 @@ impl SchedulerCore {
         reporting_worker: &str,
         parents: Vec<ParentWithPendingInput>,
         parent_input_closures: Vec<ClosureQueryRow>,
-        parent_build_jobs: Vec<(String, PendingBuildJob)>,
+        parent_build_jobs: Vec<(String, PendingComputeJob)>,
         uncommitted_input_paths: &[String],
     ) {
-        let mut parent_build_jobs: HashMap<String, PendingBuildJob> =
+        let mut parent_build_jobs: HashMap<String, PendingComputeJob> =
             parent_build_jobs.into_iter().collect();
         let mut input_closure_rows_by_build =
             group_rows_by_build_without_uploads(parent_input_closures, uncommitted_input_paths);
@@ -1498,7 +1498,7 @@ impl SchedulerCore {
             let Some(build) = parent_build_jobs.remove(&job_id) else {
                 continue;
             };
-            let mut job = PendingJob::Build(build);
+            let mut job = PendingJob::Compute(build);
             let Some((worker, mut record, score)) =
                 self.pick_worker_for_uploading_input(reporting_worker, &job_id, &job)
             else {
@@ -1637,7 +1637,7 @@ impl SchedulerCore {
     }
 
     fn cancel_assignments_waiting_on_job(&mut self, job_id: &str) {
-        if let Some(PendingJob::Build(build)) = self.tracker.active_job(job_id) {
+        if let Some(build) = self.tracker.active_build_job(job_id) {
             let input = build.derivation;
             self.abort_waiting_assignments_for_input(input);
         }
@@ -1650,6 +1650,24 @@ impl SchedulerCore {
         {
             self.abort_uncommitted_assignment(&waiting, WAITING_ASSIGNMENT_ABORT_REASON);
         }
+    }
+
+    fn reap_overdue_aborts(
+        &mut self,
+        now: Instant,
+        grace: Duration,
+    ) -> Vec<(String, DispatchedJobId, PendingJob)> {
+        let reaped = self.tracker.take_overdue_aborts(now, grace);
+        for (worker, job_id, _, job) in &reaped {
+            self.release_job(worker, job_id);
+            if let Some((_, build)) = job.derivation_build_job() {
+                self.abort_waiting_assignments_for_input(build.derivation);
+            }
+        }
+        reaped
+            .into_iter()
+            .map(|(_, job_id, assignment, job)| (job_id, assignment, job))
+            .collect()
     }
 
     fn abort_waiting_assignments(
@@ -1820,9 +1838,9 @@ impl SchedulerCore {
                     .tracker
                     .owns_dispatch(&waiting.worker, &waiting.job_id, waiting.assignment_id)
             })
-            .filter_map(|waiting| match &waiting.job {
-                PendingJob::Build(build) => Some((build.derivation_build, waiting.pending_input)),
-                _ => None,
+            .filter_map(|waiting| {
+                let (shared_build, _) = waiting.job.derivation_build_job()?;
+                Some((shared_build, waiting.pending_input))
             })
             .collect()
     }
@@ -1980,10 +1998,9 @@ impl SchedulerCore {
         let disconnected_worker_build_ids: Vec<DerivationId> = self
             .tracker
             .active_jobs()
-            .filter_map(|(_, on, job)| match job {
-                PendingJob::Build(build) if on == worker => Some(build.derivation),
-                _ => None,
-            })
+            .filter(|(_, on, _)| *on == worker)
+            .filter_map(|(_, _, job)| job.derivation_build_job())
+            .map(|(_, build)| build.derivation)
             .collect();
         for input in disconnected_worker_build_ids {
             self.abort_waiting_assignments_for_input(input);
@@ -2030,7 +2047,7 @@ impl SchedulerCore {
             let ram_need = job.ram_need_with(None, false);
             let held = match &job {
                 PendingJob::Exec(exec) => Some((exec.spec.devices.clone(), exec.spec.guest)),
-                PendingJob::Eval(_) | PendingJob::Build(_) | PendingJob::Hash(_) => None,
+                PendingJob::Eval(_) | PendingJob::Compute(_) => None,
             };
             if self.tracker.restore_active(worker, reattached) {
                 self.occupy(worker, &job_id, &job, ram_need, false, None);
@@ -2986,20 +3003,7 @@ impl CoreActor {
                 }
             }
             SchedulerMsg::ReapOverdueAborts { grace, reply } => {
-                let reaped = core.tracker.take_overdue_aborts(Instant::now(), grace);
-                for (worker, job_id, _, job) in &reaped {
-                    core.release_job(worker, job_id);
-                    if let PendingJob::Build(build) = job {
-                        core.abort_waiting_assignments_for_input(build.derivation);
-                    }
-                }
-
-                let _ = reply.send(
-                    reaped
-                        .into_iter()
-                        .map(|(_, job_id, assignment, job)| (job_id, assignment, job))
-                        .collect(),
-                );
+                let _ = reply.send(core.reap_overdue_aborts(Instant::now(), grace));
             }
             SchedulerMsg::AbortEvaluation {
                 evaluation_id,
@@ -3124,7 +3128,7 @@ impl CoreActor {
                 if let Some((_, build)) = &accepted {
                     core.add_build_store_paths_to_worker_bloom_filter(
                         &worker,
-                        &PendingJob::Build(build.clone()),
+                        &PendingJob::Compute(build.clone()),
                     );
                 }
                 let _ = reply.send(accepted);
@@ -3534,7 +3538,7 @@ mod tests {
         let taken_by_w1 = core
             .assign_pending_jobs("w1", &fleet_averaging_three_cores())
             .into_iter()
-            .filter(|a| matches!(a.pending, PendingJob::Build(_)))
+            .filter(|a| matches!(a.pending, PendingJob::Compute(_)))
             .count();
 
         assert_eq!(taken_by_w1, 3);
@@ -3659,7 +3663,7 @@ mod tests {
             core.tracker.add_member(
                 crate::cluster::book::book_tests::member_of(cluster, members),
                 crate::jobs::build_job_key(build),
-                PendingJob::Build(build_job(
+                PendingJob::Compute(build_job(
                     EvaluationId::now_v7(),
                     ProjectId::now_v7(),
                     build,
@@ -3731,7 +3735,7 @@ mod tests {
                 core.tracker.add_member(
                     crate::cluster::book::book_tests::member_of(cluster, 2),
                     crate::jobs::build_job_key(shared_build),
-                    PendingJob::Build(build_job(
+                    PendingJob::Compute(build_job(
                         EvaluationId::now_v7(),
                         ProjectId::now_v7(),
                         shared_build,
@@ -3894,7 +3898,7 @@ mod tests {
         let substitution =
             crate::test_jobs::substitution_job(ProjectId::now_v7(), shared_build, Vec::new());
         core.tracker
-            .add_pending(substitution_id.clone(), PendingJob::Build(substitution));
+            .add_pending(substitution_id.clone(), PendingJob::Compute(substitution));
 
         assert!(signalled(&core));
         assert_eq!(
@@ -3961,7 +3965,7 @@ mod tests {
         let substitution =
             crate::test_jobs::substitution_job(ProjectId::now_v7(), shared_build, Vec::new());
         core.tracker
-            .add_pending(job_id.clone(), PendingJob::Build(substitution));
+            .add_pending(job_id.clone(), PendingJob::Compute(substitution));
 
         assert_eq!(assigned_build(&mut core, "net"), Some(job_id));
         assert_eq!(core.pool.remaining_capacity("net", &JobKind::Build), 3);
@@ -4061,7 +4065,7 @@ mod tests {
     fn pending_build(
         core: &mut SchedulerCore,
         predicted_peak_ram_mb: u64,
-        adjust: impl FnOnce(&mut crate::jobs::PendingBuildJob),
+        adjust: impl FnOnce(&mut crate::jobs::PendingComputeJob),
     ) -> String {
         let shared_build = DerivationBuildId::now_v7();
         let mut job = build_job(EvaluationId::now_v7(), ProjectId::now_v7(), shared_build);
@@ -4070,7 +4074,7 @@ mod tests {
         adjust(&mut job);
         let job_id = crate::jobs::build_job_key(shared_build);
         core.tracker
-            .add_pending(job_id.clone(), PendingJob::Build(job));
+            .add_pending(job_id.clone(), PendingJob::Compute(job));
         job_id
     }
 
@@ -4142,7 +4146,7 @@ mod tests {
         core.pool.set_job_limit(worker, &JobKind::Build, 128);
         picked
             .into_iter()
-            .find(|a| matches!(a.pending, PendingJob::Build(_)))
+            .find(|a| matches!(a.pending, PendingJob::Compute(_)))
     }
 
     const MB: u64 = 1_000_000;
@@ -4327,7 +4331,7 @@ mod tests {
         let job_of = |derivation_build| {
             (
                 crate::jobs::build_job_key(derivation_build),
-                PendingBuildJob {
+                PendingComputeJob {
                     derivation,
                     ..build_job(
                         EvaluationId::now_v7(),
@@ -4350,6 +4354,58 @@ mod tests {
             received(&mut receiver),
             vec![crate::jobs::build_job_key(first)]
         );
+    }
+
+    #[test]
+    fn early_build_keeps_assignment_after_reap() {
+        let mut core = core_with_a_128_gb_worker();
+        core.pool
+            .set_worker_protocol_version("w1", gradient_wire::COMPUTE_JOB_HASH_REPORT_SINCE);
+        let mut receiver = assignment_channel(&mut core, "w1");
+        let project = ProjectId::now_v7();
+        let input = build_job(EvaluationId::now_v7(), project, DerivationBuildId::now_v7());
+        let hash = PendingComputeJob {
+            derivation: input.derivation,
+            ..crate::test_jobs::hash_job(EvaluationId::now_v7(), project)
+        };
+        let shared_build = DerivationBuildId::now_v7();
+        let parent = build_job(EvaluationId::now_v7(), project, shared_build);
+        let parent_key = parent.job_key();
+        core.assign_during_upload(
+            "w1",
+            vec![ParentWithPendingInput {
+                derivation: parent.derivation,
+                derivation_build: shared_build,
+                pending_input: input.derivation,
+            }],
+            Vec::new(),
+            vec![(parent_key.clone(), parent)],
+            &[],
+        );
+        assert_eq!(received(&mut receiver), vec![parent_key.clone()]);
+
+        let now = Instant::now();
+        for (job, keeps_assignment) in [(hash, true), (input, false)] {
+            let key = job.job_key();
+            core.tracker
+                .add_pending(key.clone(), PendingJob::Compute(job));
+            assert_eq!(
+                assigned_build_with(&mut core, "w1", &InstanceContext::default()),
+                Some(key.clone())
+            );
+            core.tracker.mark_aborting(&key, now);
+
+            let reaped = core.reap_overdue_aborts(now, Duration::ZERO);
+
+            assert_eq!(reaped.len(), 1);
+            assert_eq!(
+                core.uncommitted_assignments
+                    .early_assignment_for_job(&parent_key)
+                    .is_some(),
+                keeps_assignment,
+                "{key}"
+            );
+        }
     }
 
     #[test]
@@ -5289,14 +5345,14 @@ mod tests {
                 ProjectId::now_v7(),
                 DerivationBuildId::now_v7(),
             );
-            let key = crate::jobs::build_job_key(build.derivation_build);
+            let key = build.job_key();
             job_ids.push(key.clone());
             let (reply, replied) = ractor::concurrency::oneshot();
             replies.push(replied);
             core.cast(SchedulerMsg::EnqueueMany {
                 entries: vec![EnqueueManyEntry {
                     key,
-                    job: PendingJob::Build(build),
+                    job: PendingJob::Compute(build),
                     member_of: None,
                 }],
                 withdraw_job_ids: Vec::new(),
@@ -5526,7 +5582,7 @@ mod tests {
             let shared_build = DerivationBuildId::now_v7();
             core.tracker.add_pending(
                 crate::jobs::build_job_key(shared_build),
-                PendingJob::Build(build_job(EvaluationId::now_v7(), project, shared_build)),
+                PendingJob::Compute(build_job(EvaluationId::now_v7(), project, shared_build)),
             );
         }
     }
@@ -5791,7 +5847,7 @@ mod tests {
                     10
                 });
             let job_id = crate::jobs::build_job_key(shared_build);
-            core.tracker.add_pending(job_id, PendingJob::Build(job));
+            core.tracker.add_pending(job_id, PendingJob::Compute(job));
         }
         core
     }
@@ -5914,7 +5970,7 @@ mod tests {
             core.pool
                 .record_old_worker_request("w2", JobKind::Build, Instant::now())
         );
-        let early_build = PendingJob::Build(build_job(
+        let early_build = PendingJob::Compute(build_job(
             EvaluationId::now_v7(),
             project,
             DerivationBuildId::now_v7(),

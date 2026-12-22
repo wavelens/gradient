@@ -1418,7 +1418,7 @@ fn aggregate_worker_load(
 
     for j in jobs {
         match j.kind {
-            DispatchedJobKind::Build | DispatchedJobKind::Hash => bump_in_flight(&mut cap, "build"),
+            DispatchedJobKind::Compute => bump_in_flight(&mut cap, "build"),
             DispatchedJobKind::Exec => bump_in_flight(&mut cap, "exec"),
             DispatchedJobKind::Eval => {
                 if j.eval_step {
@@ -2144,7 +2144,7 @@ mod tests {
         BoardActiveJob {
             worker_id: "w".into(),
             project: ProjectId::now_v7(),
-            kind: DispatchedJobKind::Build,
+            kind: DispatchedJobKind::Compute,
             architecture: Some(arch.into()),
             required_features: features.iter().map(|s| s.to_string()).collect(),
             fetch_step: false,

@@ -488,7 +488,7 @@ impl Scheduler {
 
     pub(crate) async fn prune_pending_builds(
         &self,
-        stale: impl Fn(&jobs::PendingBuildJob) -> bool + Send + 'static,
+        stale: impl Fn(&jobs::PendingComputeJob) -> bool + Send + 'static,
     ) -> usize {
         let stale = Box::new(stale);
         self.call(|reply| SchedulerMsg::PrunePendingBuilds { stale, reply })
@@ -515,7 +515,7 @@ impl Scheduler {
 
     pub(crate) async fn rerank_pending_builds(
         &self,
-        update: impl Fn(&mut jobs::PendingBuildJob) + Send + 'static,
+        update: impl Fn(&mut jobs::PendingComputeJob) + Send + 'static,
     ) {
         let update = Box::new(update);
         self.call(|reply| SchedulerMsg::RerankPendingBuilds { update, reply })

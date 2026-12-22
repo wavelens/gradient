@@ -29,9 +29,7 @@ use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::cluster::{Failure, MemberReport};
 use crate::exec_secrets::SecretResolutionError;
-use crate::jobs::{
-    PendingBuildJob, PendingEvalJob, PendingHashOutputsJob, PendingJob, hash_job_key,
-};
+use crate::jobs::{PendingComputeJob, PendingEvalJob, PendingJob, hash_job_key};
 
 const HASH_JOB_MAX_ATTEMPTS: u64 = 3;
 
@@ -71,7 +69,7 @@ impl Scheduler {
         &self,
         worker_id: &str,
         job_id: &str,
-    ) -> Option<(DispatchedJobId, PendingBuildJob)> {
+    ) -> Option<(DispatchedJobId, PendingComputeJob)> {
         let (worker, job_id) = (worker_id.to_owned(), job_id.to_owned());
         self.call(|reply| SchedulerMsg::ActiveBuildDispatch {
             worker,
@@ -128,7 +126,9 @@ impl Scheduler {
                 reply,
             })
             .await?;
-        let Some((dispatched_job, build)) = accepted else {
+        let Some((dispatched_job, shared_build, build)) =
+            accepted.and_then(|(dispatch, build)| Some((dispatch, build.derivation_build?, build)))
+        else {
             warn!(%worker_id, %job_id, "Ignoring a second report for a dispatch, or build output when this worker has no active dispatch.");
             return Ok(());
         };
@@ -143,7 +143,7 @@ impl Scheduler {
         let recorded = self
             .graph
             .queue_build_output(QueuedBuildOutput {
-                shared_build: build.derivation_build,
+                shared_build,
                 dispatched_job,
                 outputs,
                 metrics,
@@ -230,7 +230,7 @@ impl Scheduler {
     async fn load_created_build_jobs(
         &self,
         build_ids: &[DerivationBuildId],
-    ) -> Result<Vec<(String, PendingBuildJob)>> {
+    ) -> Result<Vec<(String, PendingComputeJob)>> {
         let created_builds: Vec<MDerivationBuild> =
             by_ids::<EDerivationBuild, _>(&self.db.worker_db, build_ids)
                 .await?
@@ -291,7 +291,7 @@ impl Scheduler {
         job_completion: DispatchedJobCompletion,
         worker_idle: bool,
     ) -> Result<()> {
-        if !matches!(job, PendingJob::Build(_))
+        if job.derivation_build().is_none()
             && let Err(e) = finish_dispatched_job(
                 &self.db.worker_db,
                 job_completion.dispatched_job,
@@ -339,11 +339,14 @@ impl Scheduler {
 
                 r
             }
-            PendingJob::Build(j) => {
+            PendingJob::Compute(j) => {
+                let Some(shared_build) = j.derivation_build else {
+                    return self.on_hash_job_complete(&j).await;
+                };
                 let substitute_log = self
                     .graph
                     .queue_build_result(BuildCompleted {
-                        shared_build: j.derivation_build,
+                        shared_build,
                         dispatched_job: job_completion.dispatched_job,
                         received_at: job_completion.received_at,
                     })
@@ -365,36 +368,33 @@ impl Scheduler {
                 super::exec_status::end_attempt(&self.graph, &j, AttemptEndReason::Completed, None)
                     .await
             }
-            PendingJob::Hash(j) => {
-                match sbom_evaluation_has_missing_output_hash_algorithms(
-                    &self.db.worker_db,
-                    j.evaluation_id,
-                    j.derivation,
+        }
+    }
+
+    async fn on_hash_job_complete(&self, job: &PendingComputeJob) -> Result<()> {
+        match sbom_evaluation_has_missing_output_hash_algorithms(
+            &self.db.worker_db,
+            job.evaluation_id,
+            job.derivation,
+        )
+        .await
+        {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                self.fail_evaluation_permanently(
+                    job.evaluation_id,
+                    "The worker finished the hash job, but it did not report every requested hash of the derivation outputs.".into(),
                 )
                 .await
-                {
-                    Ok(false) => Ok(()),
-                    Ok(true) => {
-                        self.fail_evaluation_permanently(
-                            j.evaluation_id,
-                            "The worker finished the hash job, but it did not report every requested hash of the derivation outputs.".into(),
-                        )
-                        .await
-                    }
-                    Err(e) => {
-                        warn!(evaluation_id = %j.evaluation_id, derivation = %j.derivation, error = %e, "Unable to determine whether the hash job reported all requested hashes.");
-                        Ok(())
-                    }
-                }
+            }
+            Err(e) => {
+                warn!(evaluation_id = %job.evaluation_id, derivation = %job.derivation, error = %e, "Unable to determine whether the hash job reported all requested hashes.");
+                Ok(())
             }
         }
     }
 
-    async fn on_hash_job_failure(
-        &self,
-        job: &PendingHashOutputsJob,
-        failure: &Failure,
-    ) -> Result<()> {
+    async fn on_hash_job_failure(&self, job: &PendingComputeJob, failure: &Failure) -> Result<()> {
         if matches!(
             failure.kind,
             BuildFailureKind::Aborted | BuildFailureKind::Canceled
@@ -489,7 +489,7 @@ impl Scheduler {
             })
             .await?;
         }
-        if let PendingJob::Build(build) = &job {
+        if let Some((_, build)) = job.derivation_build_job() {
             self.cast(SchedulerMsg::CancelInputAssignments {
                 input: build.derivation,
             })
@@ -517,7 +517,7 @@ impl Scheduler {
             .await;
         }
 
-        let PendingJob::Build(build) = &job else {
+        let Some((_, build)) = job.derivation_build_job() else {
             return self.settle_failed(job, &failure, None).await;
         };
         let metrics = self
@@ -574,25 +574,28 @@ impl Scheduler {
                 self.build_kick.kick();
                 r
             }
-            PendingJob::Build(j) => {
-                let r = self
-                    .graph
-                    .transition(Transition::BuildFailed {
-                        shared_build: j.derivation_build,
-                        error: failure.error.clone(),
-                        log_banner: gradient_sources::strip_nix_log_tail(&failure.error),
-                        kind: failure.kind,
-                        missing_paths: failure.missing_paths.clone(),
-                        dispatch_that_reported_failure,
-                    })
-                    .await
-                    .map(|_| ());
-                if self.has_import_waits().await {
-                    self.build_kick.kick();
-                }
+            PendingJob::Compute(j) => match j.derivation_build {
+                None => self.on_hash_job_failure(&j, failure).await,
+                Some(shared_build) => {
+                    let r = self
+                        .graph
+                        .transition(Transition::BuildFailed {
+                            shared_build,
+                            error: failure.error.clone(),
+                            log_banner: gradient_sources::strip_nix_log_tail(&failure.error),
+                            kind: failure.kind,
+                            missing_paths: failure.missing_paths.clone(),
+                            dispatch_that_reported_failure,
+                        })
+                        .await
+                        .map(|_| ());
+                    if self.has_import_waits().await {
+                        self.build_kick.kick();
+                    }
 
-                r
-            }
+                    r
+                }
+            },
             PendingJob::Exec(j) if j.assignment.is_none() => self
                 .graph
                 .transition(Transition::FailExecJob {
@@ -612,7 +615,6 @@ impl Scheduler {
                 )
                 .await
             }
-            PendingJob::Hash(j) => self.on_hash_job_failure(&j, failure).await,
         };
         if let Some(evaluation) = failed_report_evaluation_id {
             self.abort_failed_evaluation(evaluation).await;

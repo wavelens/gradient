@@ -6,15 +6,25 @@
 
 use gradient_types::ids::ProjectId;
 
+use gradient_wire::COMPUTE_JOB_HASH_REPORT_SINCE;
 use gradient_wire::types::{
-    BuildJob, BuildSpecKind, DeviceClass, ExecInventory, ExecRequirement, FlakeJob, FlakeStep,
-    JobKind, ResourceAmount,
+    BuildSpecKind, ComputeJob, ComputeStep, DeviceClass, ExecInventory, ExecRequirement, FlakeJob,
+    FlakeStep, GradientCapabilities, JobKind, ResourceAmount,
 };
 
 use crate::exec_fit::ExecFit;
 
 pub fn build_needs_network(kind: BuildSpecKind, is_fixed_output: bool) -> bool {
     kind != BuildSpecKind::Build || is_fixed_output
+}
+
+pub fn capability_flags_allow_job(capabilities: &GradientCapabilities, job: &ComputeJob) -> bool {
+    let build = &job.build;
+    if !job.steps.contains(&ComputeStep::Build) {
+        return capabilities.build;
+    }
+    (build.kind != BuildSpecKind::Build || capabilities.build)
+        && (capabilities.network || !build_needs_network(build.kind, build.is_fixed_output))
 }
 
 pub fn effective_free(reported: &DeviceClass, held: u32) -> u32 {
@@ -95,15 +105,16 @@ impl WorkerCaps {
         ExecFit::of(self, devices).is_some_and(|fit| fit.fits(req, project_id))
     }
 
-    pub fn can_run_build(&self, job: &BuildJob) -> bool {
-        let needs_network = build_needs_network(job.build.kind, job.build.is_fixed_output);
+    pub fn can_run_compute(&self, job: &ComputeJob) -> bool {
         let only_transfers = job.build.kind != BuildSpecKind::Build;
         let runs_here = only_transfers
             || self.can_build(
                 &job.requirement.architecture,
                 &job.requirement.required_features,
             );
-        runs_here && (!needs_network || self.capabilities.network)
+        runs_here
+            && capability_flags_allow_job(&self.capabilities, job)
+            && (self.protocol_version >= COMPUTE_JOB_HASH_REPORT_SINCE || job.has_build_job_steps())
     }
 
     pub fn can_eval(&self, job: &FlakeJob, flake_fetch_needs_secrets: bool) -> bool {
@@ -153,12 +164,12 @@ mod tests {
         assert!(builder.can_build("x86_64-linux", &[]));
     }
 
-    fn fixed_output_job() -> BuildJob {
+    fn fixed_output_job() -> ComputeJob {
         job_of(BuildSpecKind::Build)
     }
 
-    fn job_of(kind: BuildSpecKind) -> BuildJob {
-        BuildJob {
+    fn job_of(kind: BuildSpecKind) -> ComputeJob {
+        ComputeJob {
             build: gradient_wire::types::BuildSpec {
                 build_id: "b1".into(),
                 drv_path: String::new(),
@@ -175,6 +186,7 @@ mod tests {
                 architecture: "x86_64-linux".into(),
                 required_features: Vec::new(),
             },
+            steps: gradient_wire::types::ComputeStep::BUILD_JOB.into(),
         }
     }
 
@@ -190,13 +202,13 @@ mod tests {
             ..Default::default()
         };
         let job = fixed_output_job();
-        assert!(with(true, true).can_run_build(&job));
+        assert!(with(true, true).can_run_compute(&job));
         assert!(
-            !with(true, false).can_run_build(&job),
+            !with(true, false).can_run_compute(&job),
             "network without build"
         );
         assert!(
-            !with(false, true).can_run_build(&job),
+            !with(false, true).can_run_compute(&job),
             "build without network"
         );
     }
@@ -211,9 +223,9 @@ mod tests {
             ..Default::default()
         };
         for kind in [BuildSpecKind::Substitute, BuildSpecKind::Download] {
-            assert!(network_only.can_run_build(&job_of(kind)), "{kind:?}");
+            assert!(network_only.can_run_compute(&job_of(kind)), "{kind:?}");
             assert!(
-                !WorkerCaps::default().can_run_build(&job_of(kind)),
+                !WorkerCaps::default().can_run_compute(&job_of(kind)),
                 "{kind:?} without network"
             );
         }

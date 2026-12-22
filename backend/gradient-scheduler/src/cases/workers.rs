@@ -29,7 +29,7 @@ use super::{
     eval_key, failure, is_recent, output_nar, w_all, w_build, w_eval, w_exec, w_network_build,
     w_network_eval,
 };
-use crate::jobs::{Assignment, PendingJob, RevokedJobs};
+use crate::jobs::{Assignment, RevokedJobs};
 use crate::reclaim::Reclaimed;
 
 const W1: &str = "w1";
@@ -2020,7 +2020,7 @@ async fn w33_a_server_restart_keeps_a_running_build_for_its_worker() {
     );
     let shared_build = case.sb(A).await.id;
     assert!(
-        matches!(&reclaimed.reattached[0].job, PendingJob::Build(build) if build.derivation_build == shared_build),
+        reclaimed.reattached[0].job.derivation_build() == Some(shared_build),
         "after 3: the reattached job builds A"
     );
     assert_eq!(reclaimed.unknown, vec![], "after 3: reclaimed.unknown");

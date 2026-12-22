@@ -22,6 +22,7 @@ use sea_orm::{ConnectionTrait, DbErr, EntityTrait, Iterable, Set};
 use tracing::debug;
 
 use crate::DbContext;
+use crate::scheduling::assignment_record::hash_job_predicate_sql;
 
 pub(super) struct BuildCount {
     pub(super) name: &'static str,
@@ -727,7 +728,8 @@ pub(super) fn dispatch_wait_sql(range: &SourceRange) -> String {
                 hashtextextended(dj.project::text, 0), \
                 count(*)::bigint, sum({ms}), min({ms}), max({ms}), sum(power({ms}, 2)), NULL \
          FROM dispatched_job dj \
-         WHERE dj.kind = {build} \
+         WHERE dj.kind = {compute} \
+           AND NOT {is_hash_job} \
            AND dj.ready_at IS NOT NULL \
            AND {in_range} \
          GROUP BY date_trunc('minute', dj.dispatched_at), dj.project \
@@ -735,7 +737,8 @@ pub(super) fn dispatch_wait_sql(range: &SourceRange) -> String {
         name = metric::DISPATCH_WAIT_MS,
         upsert = on_conflict_update_changed(STATISTICS_COLUMNS, ConflictRule::Overwrite),
         minute = i16::from(RollupGranularity::Minute),
-        build = i16::from(DispatchedJobKind::Build),
+        compute = i16::from(DispatchedJobKind::Compute),
+        is_hash_job = hash_job_predicate_sql("dj.job_id"),
         in_range = range.timestamp_range_condition("dj.dispatched_at"),
     )
 }
@@ -743,9 +746,8 @@ pub(super) fn dispatch_wait_sql(range: &SourceRange) -> String {
 fn dispatched_job_kind_series_segment(kind: DispatchedJobKind) -> &'static str {
     match kind {
         DispatchedJobKind::Eval => "eval",
-        DispatchedJobKind::Build => "build",
+        DispatchedJobKind::Compute => "build",
         DispatchedJobKind::Exec => "exec",
-        DispatchedJobKind::Hash => "hash",
     }
 }
 
@@ -781,12 +783,14 @@ pub(super) fn phase_duration_sql(range: &SourceRange) -> String {
            JOIN dispatched_job dj ON dj.id = p.dispatched_job \
            WHERE {in_range} \
              AND p.phase BETWEEN 0 AND {last} \
+             AND NOT {is_hash_job} \
          ) s \
          GROUP BY s.metric, s.bucket_start, s.project \
          {upsert}",
         upsert = on_conflict_update_changed(STATISTICS_COLUMNS, ConflictRule::Overwrite),
         minute = i16::from(RollupGranularity::Minute),
         in_range = range.timestamp_range_condition("p.created_at"),
+        is_hash_job = hash_job_predicate_sql("dj.job_id"),
         kinds = kinds,
         names = names,
         last = last,
@@ -841,6 +845,7 @@ pub(super) fn cascade_sql(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduling::assignment_record::{BUILD_KEY_PREFIX, HASH_KEY_PREFIX};
     use gradient_fixtures::database::TestDatabase;
 
     fn last_quarter_hour() -> SourceRange {
@@ -872,7 +877,7 @@ mod tests {
         let mut seed = gradient_fixtures::shape::shape().evaluation(EvaluationId::now_v7());
         for seconds in [5, 50] {
             seed = seed.eval_assignment().assignment_option(move |a| {
-                a.kind = DispatchedJobKind::Build;
+                a.kind = DispatchedJobKind::Compute;
                 a.job_id = Some(a.id.to_string());
                 a.dispatched_at = first_minute + TimeDelta::seconds(seconds);
                 a.ready_at = Some(first_minute);
@@ -901,7 +906,7 @@ mod tests {
             .evaluation(EvaluationId::now_v7())
             .eval_assignment()
             .assignment_option(move |a| {
-                a.kind = DispatchedJobKind::Build;
+                a.kind = DispatchedJobKind::Compute;
                 a.job_id = Some(a.id.to_string());
                 a.dispatched_at = missed;
                 a.ready_at = Some(missed - TimeDelta::seconds(1));
@@ -1187,10 +1192,16 @@ mod tests {
             .evaluation(EvaluationId::now_v7())
             .eval_assignment()
             .assignment_option(|a| {
-                a.kind = DispatchedJobKind::Build;
-                a.job_id = Some(a.id.to_string());
+                a.kind = DispatchedJobKind::Compute;
+                a.job_id = Some(format!("{BUILD_KEY_PREFIX}{}", a.id));
             })
             .phase(phase.as_i16(), 0, 100)
+            .eval_assignment()
+            .assignment_option(|a| {
+                a.kind = DispatchedJobKind::Compute;
+                a.job_id = Some(format!("{HASH_KEY_PREFIX}{}", a.id));
+            })
+            .phase(phase.as_i16(), 0, 200)
             .eval_assignment()
             .assignment_option(|a| {
                 a.kind = DispatchedJobKind::Exec;
@@ -1241,8 +1252,8 @@ mod tests {
         let at = gradient_types::now();
         let build = |wait: Option<i64>| {
             move |a: &mut gradient_entity::dispatched_job::Model| {
-                a.kind = DispatchedJobKind::Build;
-                a.job_id = Some(a.id.to_string());
+                a.kind = DispatchedJobKind::Compute;
+                a.job_id = Some(format!("{BUILD_KEY_PREFIX}{}", a.id));
                 a.dispatched_at = at;
                 a.ready_at = wait.map(|ms| at - ChronoDuration::milliseconds(ms));
             }
@@ -1253,6 +1264,11 @@ mod tests {
             .assignment_option(build(Some(1000)))
             .eval_assignment()
             .assignment_option(build(Some(3000)))
+            .eval_assignment()
+            .assignment_option(|a| {
+                build(Some(9000))(a);
+                a.job_id = Some(format!("{HASH_KEY_PREFIX}{}", a.id));
+            })
             .eval_assignment()
             .assignment_option(build(None))
             .into_database()
@@ -1470,8 +1486,8 @@ mod tests {
             .evaluation(EvaluationId::now_v7())
             .eval_assignment()
             .assignment_option(|a| {
-                a.kind = DispatchedJobKind::Build;
-                a.job_id = Some(a.id.to_string());
+                a.kind = DispatchedJobKind::Compute;
+                a.job_id = Some(format!("{BUILD_KEY_PREFIX}{}", a.id));
             });
         for phase in JobPhase::ALL {
             seed = seed.phase(phase.as_i16(), 0, 100);

@@ -10,11 +10,12 @@ use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_types::ids::*;
 use gradient_wire::host_resource_project_access::WorkerResourceProjectAccess;
 use gradient_wire::types::{
-    BuildJob, BuildSpec, BuildSpecKind, FlakeJob, FlakeStep, GradientCapabilities,
+    BuildJob, BuildSpec, BuildSpecKind, ComputeJob, ComputeStep, FlakeJob, FlakeStep,
+    GradientCapabilities, HashAlgorithm,
 };
 use tokio::sync::mpsc;
 
-use crate::jobs::{PendingBuildJob, PendingEvalJob, PendingExecJob};
+use crate::jobs::{PendingComputeJob, PendingEvalJob, PendingExecJob};
 use gradient_pool::{WorkerCaps, WorkerInfo, WorkerJob, WorkerJobPolicy};
 use gradient_types::exec::{
     DeviceClass, ExecAllow, ExecDefaults, ExecInventory, ExecSpec, PortRange, PortRanges,
@@ -38,7 +39,7 @@ pub(crate) fn substitution_job(
     peer: ProjectId,
     derivation_build: DerivationBuildId,
     verifying_keys: Vec<Option<String>>,
-) -> PendingBuildJob {
+) -> PendingComputeJob {
     let mut job = build_job(EvaluationId::now_v7(), peer, derivation_build);
     job.job.build.kind = BuildSpecKind::Substitute;
     job.job.requirement.architecture = gradient_types::BUILTIN_ARCH.into();
@@ -106,13 +107,35 @@ pub(crate) fn eval_job(peer: ProjectId) -> PendingEvalJob {
     }
 }
 
+pub(crate) fn hash_job(evaluation_id: EvaluationId, project_id: ProjectId) -> PendingComputeJob {
+    PendingComputeJob {
+        derivation: DerivationId::now_v7(),
+        evaluation_id,
+        project_id,
+        job: ComputeJob {
+            build: BuildSpec {
+                kind: BuildSpecKind::Download,
+                ..Default::default()
+            },
+            requirement: gradient_wire::types::BuildRequirement {
+                architecture: gradient_types::BUILTIN_ARCH.into(),
+                ..Default::default()
+            },
+            steps: vec![ComputeStep::HashNarOutputs(vec![HashAlgorithm::Sha512])].into(),
+        },
+        queued_at: gradient_types::now(),
+        ready_at: gradient_types::now(),
+        ..Default::default()
+    }
+}
+
 pub(crate) fn build_job(
     evaluation_id: EvaluationId,
     peer: ProjectId,
     derivation_build: DerivationBuildId,
-) -> PendingBuildJob {
-    PendingBuildJob {
-        derivation_build,
+) -> PendingComputeJob {
+    PendingComputeJob {
+        derivation_build: Some(derivation_build),
         derivation: DerivationId::now_v7(),
         evaluation_id,
         project_id: peer,
@@ -133,7 +156,8 @@ pub(crate) fn build_job(
                 architecture: "x86_64-linux".into(),
                 required_features: vec![],
             },
-        },
+        }
+        .into(),
         shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
         output_path_bloom_filter_probe_words_after_store_path_mapping: Default::default(),
         dependency_count: 0,

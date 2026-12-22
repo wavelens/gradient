@@ -6,7 +6,6 @@
 
 use gradient_db::evaluations::sbom::{insert_reported_hashes, start_sbom_evaluation};
 use gradient_entity::build::BuildStatus;
-use gradient_entity::dispatched_job::DispatchedJobKind;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DerivationId, EvaluationId};
 use gradient_fixtures::shape::{Shape, shape};
@@ -119,10 +118,7 @@ impl Sbom {
 
     async fn hash_dispatches(&self) -> i64 {
         self.case
-            .count(&format!(
-                "SELECT count(*) FROM dispatched_job WHERE kind = {}",
-                i16::from(DispatchedJobKind::Hash)
-            ))
+            .count("SELECT count(*) FROM dispatched_job WHERE job_id LIKE 'hash:%'")
             .await
     }
 

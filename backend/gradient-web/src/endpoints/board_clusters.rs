@@ -87,7 +87,7 @@ fn outcome_name(outcome: DispatchedJobOutcome) -> &'static str {
 fn kind_of(members: &[MClusterMember]) -> DispatchedJobKind {
     match members.first() {
         Some(m) if m.exec_job.is_some() => DispatchedJobKind::Exec,
-        Some(m) if m.derivation_build.is_some() => DispatchedJobKind::Build,
+        Some(m) if m.derivation_build.is_some() => DispatchedJobKind::Compute,
         _ => DispatchedJobKind::Eval,
     }
 }
@@ -96,8 +96,7 @@ fn member_of(job: &dispatched_job::Model, members: &[MClusterMember]) -> Option<
     let key = job.job_id.as_deref()?;
     let matches = |m: &&MClusterMember| match job.kind {
         DispatchedJobKind::Exec => m.exec_job.is_some() && m.exec_job == exec_job_of_key(key),
-        DispatchedJobKind::Hash => false,
-        DispatchedJobKind::Build => {
+        DispatchedJobKind::Compute => {
             m.derivation_build.is_some() && m.derivation_build == shared_build_of_key(key)
         }
         DispatchedJobKind::Eval => parse_eval_job_key(key).is_some_and(|(evaluation, index)| {

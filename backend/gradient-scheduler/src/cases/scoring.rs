@@ -1392,7 +1392,7 @@ async fn a_chain_priority_build_is_scored_whatever_the_window() {
             (
                 crate::cluster::Route::Single,
                 crate::jobs::build_job_key(shared_build),
-                crate::jobs::PendingJob::Build(build),
+                crate::jobs::PendingJob::Compute(build),
             )
         })
         .collect();

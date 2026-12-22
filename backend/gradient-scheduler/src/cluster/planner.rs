@@ -194,7 +194,7 @@ mod tests {
             primary: false,
             pin: pin.map(str::to_owned),
             key: crate::jobs::build_job_key(shared_build),
-            job: Some(PendingJob::Build(job)),
+            job: Some(PendingJob::Compute(job)),
             split: false,
             min_free_ram_mb: None,
         }

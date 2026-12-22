@@ -43,7 +43,7 @@ fn replace_pending_job_sort_key_if_sort_position_changed(
 
 fn chain_priority_key(job: &PendingJob) -> Option<Reverse<u64>> {
     match job {
-        PendingJob::Build(build) if build.chain.priority > 0.0 => {
+        PendingJob::Compute(build) if build.chain.priority > 0.0 => {
             Some(Reverse(build.chain.priority.to_bits()))
         }
         _ => None,
@@ -223,7 +223,7 @@ mod tests {
             DerivationBuildId::now_v7(),
         );
         job.chain.priority = priority;
-        PendingJob::Build(job)
+        PendingJob::Compute(job)
     }
 
     fn build_job_ids_in_priority_order(pending: &PendingJobs) -> Vec<String> {
@@ -235,7 +235,7 @@ mod tests {
 
     fn build_job_chain_priority_setter(priority: f64) -> impl FnMut(&mut PendingJob) {
         move |job| {
-            if let PendingJob::Build(build) = job {
+            if let PendingJob::Compute(build) = job {
                 build.chain.priority = priority;
             }
         }

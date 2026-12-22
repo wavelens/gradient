@@ -14,7 +14,7 @@ use gradient_types::ids::{DerivationId, EvaluationId, ProjectId};
 use sea_orm::{ConnectionTrait, DbErr, Value};
 use tracing::warn;
 
-use crate::jobs::PendingBuildJob;
+use crate::jobs::PendingComputeJob;
 
 pub fn critical_path_seconds(
     own_secs: &HashMap<DerivationId, f64>,
@@ -497,7 +497,10 @@ pub(crate) fn derivation_rank_map(
     ranks
 }
 
-pub(crate) fn update_pending_build_rank(build: &mut PendingBuildJob, ranks: &DerivationChainRanks) {
+pub(crate) fn update_pending_build_rank(
+    build: &mut PendingComputeJob,
+    ranks: &DerivationChainRanks,
+) {
     if let Some(cached) = ranks.get(&build.derivation) {
         let own_seconds = estimated_build_seconds(&build.estimate);
         (build.critical_path_seconds, build.chain) = final_build_rank(Some(*cached), own_seconds);
@@ -572,14 +575,14 @@ mod tests {
         let step = build.derivation;
         let head = DerivationId::now_v7();
         let mut tracker = crate::jobs::JobTracker::new();
-        tracker.add_pending("build:step".into(), crate::jobs::PendingJob::Build(build));
+        tracker.add_pending("build:step".into(), crate::jobs::PendingJob::Compute(build));
         let cache = cache_of([(
             evaluation,
             critical_path_entry(None, own(&[(head, 200.0), (step, 20.0)])),
         )]);
         let is_chain_step =
             |tracker: &crate::jobs::JobTracker| match tracker.pending_job("build:step") {
-                Some(crate::jobs::PendingJob::Build(build)) => build.chain.is_chain_step,
+                Some(crate::jobs::PendingJob::Compute(build)) => build.chain.is_chain_step,
                 _ => panic!("the step stays queued"),
             };
         let rerank = |tracker: &mut crate::jobs::JobTracker| {
@@ -738,7 +741,10 @@ mod tests {
         let shared = build.derivation;
         let longer = DerivationId::now_v7();
         let mut tracker = crate::jobs::JobTracker::new();
-        tracker.add_pending("build:shared".into(), crate::jobs::PendingJob::Build(build));
+        tracker.add_pending(
+            "build:shared".into(),
+            crate::jobs::PendingJob::Compute(build),
+        );
         let cache = cache_of([
             (aborted, critical_path_entry(None, own(&[(shared, 600.0)]))),
             (
@@ -750,7 +756,7 @@ mod tests {
             let ranks = derivation_rank_map(&cache, &evaluations);
             tracker.rerank_pending_builds(|build| update_pending_build_rank(build, &ranks));
             match tracker.pending_job("build:shared") {
-                Some(crate::jobs::PendingJob::Build(build)) => build.chain,
+                Some(crate::jobs::PendingJob::Compute(build)) => build.chain,
                 _ => panic!("the shared build stays queued"),
             }
         };
@@ -776,11 +782,11 @@ mod tests {
         let finished_predecessor = DerivationId::now_v7();
         let stale = critical_path_entry(None, own(&[(step, 20.0), (finished_predecessor, 200.0)]));
         let mut tracker = crate::jobs::JobTracker::new();
-        tracker.add_pending("build:step".into(), crate::jobs::PendingJob::Build(build));
+        tracker.add_pending("build:step".into(), crate::jobs::PendingJob::Compute(build));
         let cache = cache_of([]);
         let is_chain_step =
             |tracker: &crate::jobs::JobTracker| match tracker.pending_job("build:step") {
-                Some(crate::jobs::PendingJob::Build(build)) => build.chain.is_chain_step,
+                Some(crate::jobs::PendingJob::Compute(build)) => build.chain.is_chain_step,
                 _ => panic!("the step stays queued"),
             };
 

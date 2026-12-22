@@ -39,7 +39,7 @@ use crate::build_time_longest_chain::{
     update_pending_build_rank,
 };
 use crate::cluster::{Membership, Route};
-use crate::jobs::PendingBuildJob;
+use crate::jobs::PendingComputeJob;
 use crate::missing_download_paths::{
     NodesByHash, PendingBuildNodeMap, stored_store_path_to_bloom_filter_probe_words,
 };
@@ -48,7 +48,8 @@ use gradient_entity::build::BuildStatus;
 use gradient_entity::store_path_mapping::StorePathMapper;
 use gradient_pool::estimate::{BuildEstimate, DerivationTraits, GroupKey, estimated_build_seconds};
 use gradient_wire::types::{
-    BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, DerivationOutput, Realisation,
+    BuildRequirement, BuildSpec, BuildSpecKind, ComputeJob, ComputeStep, DerivationOutput,
+    Realisation,
 };
 
 use super::{
@@ -865,7 +866,7 @@ impl BuildAssignMaps {
         eval_id: EvaluationId,
         project_id: ProjectId,
         kind: BuildSpecKind,
-    ) -> (String, PendingBuildJob) {
+    ) -> (String, PendingComputeJob) {
         let job_id = crate::jobs::build_job_key(shared_build.id);
         let substitute = kind == BuildSpecKind::Substitute;
         let anywhere = kind != BuildSpecKind::Build;
@@ -880,7 +881,7 @@ impl BuildAssignMaps {
                 required_features: self.required_features(shared_build.derivation),
             }
         };
-        let build_job = BuildJob {
+        let build_job = ComputeJob {
             build: BuildSpec {
                 build_id: shared_build.id.to_string(),
                 drv_path: derivation.store_path(),
@@ -906,6 +907,7 @@ impl BuildAssignMaps {
                 ..Default::default()
             },
             requirement,
+            steps: ComputeStep::BUILD_JOB.into(),
         };
 
         let verifying_keys = if substitute {
@@ -941,8 +943,8 @@ impl BuildAssignMaps {
         );
         let prioritized =
             shared_build.prioritized || self.prioritized_by_eval.contains(&shared_build.id);
-        let pending = PendingBuildJob {
-            derivation_build: shared_build.id,
+        let pending = PendingComputeJob {
+            derivation_build: Some(shared_build.id),
             derivation: shared_build.derivation,
             evaluation_id: eval_id,
             project_id,
@@ -984,7 +986,7 @@ impl BuildAssignMaps {
 }
 
 enum AssignOutcome {
-    Assign(String, Box<PendingBuildJob>),
+    Assign(String, Box<PendingComputeJob>),
     Skip(&'static str),
 }
 
@@ -1196,7 +1198,8 @@ pub(crate) async fn resync_startable_set(scheduler: &Scheduler) -> anyhow::Resul
     let unfinished_evaluation_ids = unfinished_evaluation_ids(&scheduler.db.worker_db).await?;
     let pruned = scheduler
         .prune_pending_builds(move |b| {
-            !startable.contains(&b.derivation_build)
+            b.derivation_build
+                .is_none_or(|shared_build| !startable.contains(&shared_build))
                 || !unfinished_evaluation_ids.contains(&b.evaluation_id)
         })
         .await;
@@ -1335,7 +1338,7 @@ async fn enqueue_build_slice(
                 if !matches!(route, Route::Held | Route::Dead) {
                     ready.push(shared_build.id);
                 }
-                routed.push((route, job_id, crate::jobs::PendingJob::Build(*pending)));
+                routed.push((route, job_id, crate::jobs::PendingJob::Compute(*pending)));
             }
             AssignOutcome::Skip(reason) => {
                 error!(derivation_build = %shared_build.id, reason, "dispatch skipped");
@@ -1610,7 +1613,7 @@ fn traits_by_derivation(
 pub(crate) async fn pending_build_jobs(
     scheduler: &Scheduler,
     shared_builds: Vec<MDerivationBuild>,
-) -> anyhow::Result<Vec<(String, PendingBuildJob)>> {
+) -> anyhow::Result<Vec<(String, PendingComputeJob)>> {
     if shared_builds.is_empty() {
         return Ok(Vec::new());
     }

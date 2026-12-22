@@ -368,7 +368,7 @@ mod tests {
                     &conn,
                     dispatched_job::Model {
                         id: DispatchedJobId::now_v7(),
-                        kind: DispatchedJobKind::Build,
+                        kind: DispatchedJobKind::Compute,
                         project,
                         job_id: Some(format!("build:{build}")),
                         worker_id: worker_id.into(),

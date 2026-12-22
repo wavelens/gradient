@@ -24,7 +24,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use super::SchedulerCase;
 use crate::actor::SchedulerMsg;
 use crate::cluster::{PendingCluster, Reservation};
-use crate::jobs::{PendingBuildJob, PendingJob, build_job_key};
+use crate::jobs::{PendingComputeJob, PendingJob, build_job_key};
 use crate::probe::ProbePlan;
 use gradient_wire::types::{FlakeJob, JobKind};
 
@@ -321,14 +321,14 @@ impl SchedulerCase {
     pub async fn pending_flake_job(&self, key: &str) -> Option<FlakeJob> {
         match self.pending_job(key).await? {
             PendingJob::Eval(job) => Some(job.job),
-            PendingJob::Build(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
+            PendingJob::Compute(_) | PendingJob::Exec(_) => None,
         }
     }
 
-    pub async fn pending_build_job(&self, key: &str) -> Option<PendingBuildJob> {
+    pub async fn pending_build_job(&self, key: &str) -> Option<PendingComputeJob> {
         match self.pending_job(key).await? {
-            PendingJob::Build(job) => Some(job),
-            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
+            PendingJob::Compute(job) => Some(job),
+            PendingJob::Eval(_) | PendingJob::Exec(_) => None,
         }
     }
 

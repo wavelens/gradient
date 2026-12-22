@@ -330,7 +330,7 @@ impl ActiveJobs {
             .lock()
             .get(job_id)
             .map(|active| match &active.pending {
-                PendingJob::Build(build) => {
+                PendingJob::Compute(build) if build.derivation_build.is_some() => {
                     let outputs = &build.job.build.outputs;
                     if outputs.iter().any(|output| output.path == store_path) {
                         UploadedStorePathDeriverChoice::DispatchedBuildJobOutputDerivation {
@@ -340,7 +340,7 @@ impl ActiveJobs {
                         UploadedStorePathDeriverChoice::NoRecordedDeriver
                     }
                 }
-                PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => {
+                PendingJob::Eval(_) | PendingJob::Compute(_) | PendingJob::Exec(_) => {
                     UploadedStorePathDeriverChoice::UseWorkerStatedDeriver
                 }
             });
@@ -363,13 +363,15 @@ impl ActiveJobs {
             .lock()
             .get(job_id)
             .map(|active| match &active.pending {
-                PendingJob::Build(build) if isolate_projects => {
-                    StorePathContentVariantReader::Project(build.project_id)
-                }
-                PendingJob::Build(build) => StorePathContentVariantReader::SharedBuild(
-                    build.derivation_build,
-                    active.input_closure_set.clone(),
-                ),
+                PendingJob::Compute(compute) => match compute.derivation_build {
+                    Some(shared_build) if !isolate_projects => {
+                        StorePathContentVariantReader::SharedBuild(
+                            shared_build,
+                            active.input_closure_set.clone(),
+                        )
+                    }
+                    _ => StorePathContentVariantReader::Project(compute.project_id),
+                },
                 PendingJob::Exec(exec) => StorePathContentVariantReader::ExecJob(
                     exec.project_id,
                     exec.spec.program.clone(),
@@ -387,7 +389,6 @@ impl ActiveJobs {
                     eval.evaluation_id,
                     active.input_closure_set.clone(),
                 ),
-                PendingJob::Hash(hash) => StorePathContentVariantReader::Project(hash.project_id),
             });
         pending.or_else(|| {
             self.fetch_project(job_id)
@@ -419,10 +420,7 @@ impl ActiveJobs {
     }
 
     pub(crate) fn build(&self, job_id: &str) -> Option<DerivationBuildId> {
-        match &self.0.lock().get(job_id)?.pending {
-            PendingJob::Build(j) => Some(j.derivation_build),
-            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
-        }
+        self.0.lock().get(job_id)?.pending.derivation_build()
     }
 
     pub(crate) fn unapproved_fork_evaluation_id(&self, job_id: &str) -> Option<EvaluationId> {
@@ -435,7 +433,7 @@ impl ActiveJobs {
     pub(crate) fn eval(&self, job_id: &str) -> Option<(EvaluationId, Option<TaskId>)> {
         match &self.0.lock().get(job_id)?.pending {
             PendingJob::Eval(j) => Some((j.evaluation_id, j.task_id)),
-            PendingJob::Build(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
+            PendingJob::Compute(_) | PendingJob::Exec(_) => None,
         }
     }
 
@@ -445,7 +443,7 @@ impl ActiveJobs {
     ) -> Option<gradient_types::ids::ExecJobAttemptId> {
         match &self.0.lock().get(job_id)?.pending {
             PendingJob::Exec(j) => j.assignment.as_ref().map(|a| a.attempt),
-            PendingJob::Eval(_) | PendingJob::Build(_) | PendingJob::Hash(_) => None,
+            PendingJob::Eval(_) | PendingJob::Compute(_) => None,
         }
     }
 
@@ -1726,7 +1724,7 @@ impl<'a> InboundContext<'a> {
         };
         self.forget_uploads(job_id, uploads).await;
 
-        if let (PendingJob::Build(_), None) = (&active.pending, active.cluster) {
+        if active.pending.derivation_build().is_some() && active.cluster.is_none() {
             self.scheduler
                 .requeue_unaccepted_assignments(self.peer_id, vec![job_id.to_owned()])
                 .await;
@@ -2478,7 +2476,7 @@ pub(in crate::handler) mod fixture {
     use crate::handler::upload::{UploadSession, UploadTable};
     use bytes::Bytes;
     use gradient_core::ServerState;
-    use gradient_scheduler::jobs::{PendingBuildJob, PendingEvalJob};
+    use gradient_scheduler::jobs::{PendingComputeJob, PendingEvalJob};
     use gradient_storage::admission::Admitted;
     use gradient_types::ids::{CommitId, DerivationId, EvaluationId};
     use gradient_wire::types::{BuildJob, BuildSpec, FlakeJob, FlakeSource, FlakeStep};
@@ -2642,15 +2640,16 @@ pub(in crate::handler) mod fixture {
     }
 
     pub(in crate::handler) fn pending_build(derivation_build: DerivationBuildId) -> PendingJob {
-        PendingJob::Build(PendingBuildJob {
-            derivation_build,
+        PendingJob::Compute(PendingComputeJob {
+            derivation_build: Some(derivation_build),
             derivation: DerivationId::now_v7(),
             evaluation_id: EvaluationId::now_v7(),
             project_id: ProjectId::now_v7(),
             job: BuildJob {
                 build: BuildSpec::default(),
                 requirement: Default::default(),
-            },
+            }
+            .into(),
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
             output_path_bloom_filter_probe_words_after_store_path_mapping: Default::default(),
             dependency_count: 0,
@@ -2677,7 +2676,7 @@ pub(in crate::handler) mod fixture {
         project: ProjectId,
         output_store_paths: &[&str],
     ) -> PendingJob {
-        let PendingJob::Build(mut build) = pending_build(DerivationBuildId::now_v7()) else {
+        let PendingJob::Compute(mut build) = pending_build(DerivationBuildId::now_v7()) else {
             unreachable!()
         };
         build.project_id = project;
@@ -2690,7 +2689,7 @@ pub(in crate::handler) mod fixture {
                 path: (*path).to_owned(),
             })
             .collect();
-        PendingJob::Build(build)
+        PendingJob::Compute(build)
     }
 
     #[test]
@@ -2723,7 +2722,7 @@ pub(in crate::handler) mod fixture {
         active.insert_fetch("fetch".to_owned(), project);
 
         let dispatched_deriver_path = match &active.0.lock()["build"].pending {
-            PendingJob::Build(build) => build.job.build.drv_path.clone(),
+            PendingJob::Compute(build) => build.job.build.drv_path.clone(),
             _ => unreachable!(),
         };
         let expected_deriver_decision_for_build_job_output_own_derivation_path = Ok(

@@ -21,7 +21,7 @@ use tracing::warn;
 
 use crate::Scheduler;
 use crate::cluster::Route;
-use crate::jobs::{PendingHashOutputsJob, PendingJob, hash_job_key};
+use crate::jobs::{PendingComputeJob, PendingJob, hash_job_key};
 
 pub(crate) struct SbomHashQueueLoop {
     pub(crate) scheduler: Arc<Scheduler>,
@@ -89,7 +89,7 @@ fn hash_job(key: String, work: PendingHashWork, now: chrono::NaiveDateTime) -> P
         .into_iter()
         .map(|(name, path)| DerivationOutput { name, path })
         .collect();
-    PendingJob::Hash(Box::new(PendingHashOutputsJob {
+    PendingJob::Compute(PendingComputeJob {
         evaluation_id: work.evaluation,
         project_id: work.project,
         derivation: work.derivation,
@@ -108,6 +108,6 @@ fn hash_job(key: String, work: PendingHashWork, now: chrono::NaiveDateTime) -> P
         },
         queued_at: now,
         ready_at: now,
-        rescore_count: 0,
-    }))
+        ..PendingComputeJob::default()
+    })
 }

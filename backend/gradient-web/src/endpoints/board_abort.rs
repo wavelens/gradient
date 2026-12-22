@@ -36,17 +36,19 @@ fn job_abort(job: &dispatched_job::Model, evaluation_running: bool) -> Option<Jo
     let job_id = job.job_id.clone()?;
     let shared_build = shared_build_of_key(&job_id);
     match (job.kind, shared_build) {
-        (DispatchedJobKind::Exec, _) | (DispatchedJobKind::Build, None) => None,
-        (DispatchedJobKind::Build, Some(shared_build)) if evaluation_running => {
+        (DispatchedJobKind::Exec, _) => None,
+        (DispatchedJobKind::Compute, Some(shared_build)) if evaluation_running => {
             Some(JobAbort::Build(shared_build))
         }
-        (DispatchedJobKind::Build, Some(shared_build)) => {
+        (DispatchedJobKind::Compute, Some(shared_build)) => {
             Some(JobAbort::BuildForAllEvaluations(shared_build))
         }
-        (DispatchedJobKind::Eval | DispatchedJobKind::Hash, _) if evaluation_running => {
+        (DispatchedJobKind::Eval, _) | (DispatchedJobKind::Compute, None) if evaluation_running => {
             Some(JobAbort::Evaluation)
         }
-        (DispatchedJobKind::Eval | DispatchedJobKind::Hash, _) => Some(JobAbort::Worker(job_id)),
+        (DispatchedJobKind::Eval, _) | (DispatchedJobKind::Compute, None) => {
+            Some(JobAbort::Worker(job_id))
+        }
     }
 }
 
@@ -129,7 +131,7 @@ mod tests {
         let shared_build = DerivationBuildId::now_v7();
         assert_eq!(
             job_abort(
-                &job(DispatchedJobKind::Build, &build_key(shared_build)),
+                &job(DispatchedJobKind::Compute, &build_key(shared_build)),
                 false
             ),
             Some(JobAbort::BuildForAllEvaluations(shared_build))
@@ -150,7 +152,7 @@ mod tests {
         let shared_build = DerivationBuildId::now_v7();
         assert_eq!(
             job_abort(
-                &job(DispatchedJobKind::Build, &build_key(shared_build)),
+                &job(DispatchedJobKind::Compute, &build_key(shared_build)),
                 true
             ),
             Some(JobAbort::Build(shared_build))
@@ -164,6 +166,14 @@ mod tests {
             job_abort(&job(DispatchedJobKind::Eval, &key), true),
             Some(JobAbort::Evaluation)
         );
+    }
+
+    #[test]
+    fn a_hash_job_is_aborted_like_the_eval_job_of_its_evaluation() {
+        let key = format!("hash:{}:{}", EvaluationId::now_v7(), DerivationId::now_v7());
+        let hash = job(DispatchedJobKind::Compute, &key);
+        assert_eq!(job_abort(&hash, true), Some(JobAbort::Evaluation));
+        assert_eq!(job_abort(&hash, false), Some(JobAbort::Worker(key)));
     }
 
     #[test]

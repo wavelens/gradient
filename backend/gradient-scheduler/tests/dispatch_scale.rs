@@ -18,7 +18,7 @@ use gradient_pool::score::{
 };
 use gradient_pool::{ProjectAccess, WorkerCaps};
 use gradient_scheduler::jobs::{
-    Assignment, HigherScoringWorker, JobTracker, MAX_SCORED_JOBS_PER_REQUEST, PendingBuildJob,
+    Assignment, HigherScoringWorker, JobTracker, MAX_SCORED_JOBS_PER_REQUEST, PendingComputeJob,
     PendingJob, SCORED_JOBS_PER_FREE_SLOT, build_job_key,
 };
 use gradient_scheduler::missing_download_paths::StorePathNode;
@@ -210,8 +210,8 @@ fn create_job_tracker_with_pending_builds(
         let ready_at = now - chrono::Duration::seconds((random() % 86_400) as i64);
         let derivation_build = DerivationBuildId::now_v7();
         let architecture = architectures[index % architectures.len()];
-        let job = PendingJob::Build(PendingBuildJob {
-            derivation_build,
+        let job = PendingJob::Compute(PendingComputeJob {
+            derivation_build: Some(derivation_build),
             derivation: DerivationId::now_v7(),
             evaluation_id: EvaluationId::now_v7(),
             project_id: projects[index % NUMBER_OF_PROJECTS],
@@ -232,7 +232,8 @@ fn create_job_tracker_with_pending_builds(
                     architecture: architecture.into(),
                     required_features: Vec::new(),
                 },
-            },
+            }
+            .into(),
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: inputs.into(),
             output_path_bloom_filter_probe_words_after_store_path_mapping: Default::default(),
             dependency_count: 0,
@@ -1008,8 +1009,8 @@ fn the_closure_statement_binds_no_derivation_the_worker_already_holds() {
             scheduler
                 .enqueue_build_job(
                     build_job_key(derivation_build),
-                    PendingBuildJob {
-                        derivation_build,
+                    PendingComputeJob {
+                        derivation_build: Some(derivation_build),
                         derivation,
                         evaluation_id: evaluation,
                         project_id,
@@ -1030,7 +1031,8 @@ fn the_closure_statement_binds_no_derivation_the_worker_already_holds() {
                                 architecture: "x86_64-linux".into(),
                                 required_features: Vec::new(),
                             },
-                        },
+                        }
+                        .into(),
                         shared_direct_input_store_paths_with_probe_words_and_nar_sizes:
                             Default::default(),
                         output_path_bloom_filter_probe_words_after_store_path_mapping:

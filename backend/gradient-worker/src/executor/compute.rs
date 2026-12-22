@@ -170,7 +170,7 @@ mod tests {
     #[tokio::test]
     async fn a_build_job_requests_no_hashes() {
         assert_eq!(
-            pending_hash_before_first_step(&ComputeStep::BUILD_JOB).await,
+            pending_hash_before_first_step(ComputeStep::BUILD_JOB).await,
             None
         );
     }

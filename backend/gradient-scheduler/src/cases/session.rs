@@ -590,7 +590,7 @@ impl SchedulerCase {
                 .await
                 .and_then(|row| row.cluster_attempt);
             match (&job.job, cluster) {
-                (PendingJob::Build(_), None) => {
+                (PendingJob::Compute(_), None) => {
                     self.scheduler
                         .requeue_unaccepted_assignments(worker, vec![key.to_owned()])
                         .await;
@@ -1087,7 +1087,7 @@ impl SchedulerCase {
             let mut job = test_jobs::build_job(row.evaluation_id, row.project, shared_build);
             job.derivation = build.derivation;
             assert_eq!(build_job_key(shared_build), key);
-            return PendingJob::Build(job);
+            return PendingJob::Compute(job);
         }
         let mut job = test_jobs::eval_job(row.project);
         job.evaluation_id = row.evaluation_id;

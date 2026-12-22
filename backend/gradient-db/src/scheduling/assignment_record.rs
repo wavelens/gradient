@@ -47,6 +47,10 @@ pub fn hash_job_of_key(job_id: &str) -> Option<(EvaluationId, DerivationId)> {
     Some((evaluation.parse().ok()?, derivation.parse().ok()?))
 }
 
+pub fn hash_job_predicate_sql(job_id_expr: &str) -> String {
+    format!("coalesce({job_id_expr}, '') LIKE '{HASH_KEY_PREFIX}%'")
+}
+
 pub fn shared_build_of_key(job_id: &str) -> Option<DerivationBuildId> {
     job_id.strip_prefix(BUILD_KEY_PREFIX)?.parse().ok()
 }
@@ -1180,7 +1184,7 @@ mod tests {
             .eval_assignment()
             .assignment_option(|a| {
                 a.id = newest_build;
-                a.kind = DispatchedJobKind::Build;
+                a.kind = DispatchedJobKind::Compute;
                 a.job_id = Some(format!("{BUILD_KEY_PREFIX}x"));
             })
             .dispatched_at(hours(1))
