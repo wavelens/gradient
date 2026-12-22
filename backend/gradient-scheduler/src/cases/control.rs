@@ -108,6 +108,12 @@ impl SchedulerCase {
             .expect("the exec pass runs");
     }
 
+    pub async fn assign_hash_jobs(&self) {
+        crate::loops::assign_hash_jobs(&self.scheduler)
+            .await
+            .expect("the sbom hash pass runs");
+    }
+
     pub fn backdate_unplaceable_exec_jobs(&self, secs: i64) {
         self.scheduler
             .unplaceable_exec_jobs

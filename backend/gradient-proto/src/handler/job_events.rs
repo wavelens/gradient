@@ -701,7 +701,25 @@ impl SchedulerJobEvents {
                     error!(%peer_id, %job_id, error = %e, "handle_build_output failed");
                 }
             }
-            JobUpdateKind::Compressing | JobUpdateKind::OutputHashes { .. } => {}
+            JobUpdateKind::Compressing => {}
+            JobUpdateKind::OutputHashes { outputs } => {
+                let Some(derivation) = self.active.sbom_job_derivation(&job_id) else {
+                    warn!(%peer_id, %job_id, "A worker reported output hashes for a job that isn't a hash job. The server can ignore this report.");
+                    return;
+                };
+                for output in outputs.iter().filter(|o| o.skipped_non_utf8_files > 0) {
+                    warn!(%peer_id, %job_id, store_path = %output.store_path, skipped = output.skipped_non_utf8_files, "The worker skipped files whose names are not valid UTF-8 while it hashed the output files. The list of file hashes for this output is incomplete.");
+                }
+                if let Err(e) = gradient_db::evaluations::sbom::insert_reported_hashes(
+                    &scheduler.db.worker_db,
+                    derivation,
+                    &outputs,
+                )
+                .await
+                {
+                    error!(%peer_id, %job_id, error = %e, "Failed to store the output hashes that the worker reported.");
+                }
+            }
             JobUpdateKind::ProgramStarted => {
                 scheduler.handle_exec_started(peer_id, &job_id).await;
             }

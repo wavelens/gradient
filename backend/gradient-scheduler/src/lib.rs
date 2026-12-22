@@ -496,6 +496,14 @@ impl Scheduler {
             .unwrap_or_default()
     }
 
+    pub(crate) async fn retain_hash_jobs_for_active_evaluations(
+        &self,
+        active: std::collections::HashSet<EvaluationId>,
+    ) -> anyhow::Result<std::collections::HashSet<EvaluationId>> {
+        self.call(|reply| SchedulerMsg::RetainHashJobsForActiveEvaluations { active, reply })
+            .await
+    }
+
     pub(crate) async fn remove_pending_builds_for_derivations(
         &self,
         derivations: std::collections::HashSet<DerivationId>,

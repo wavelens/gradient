@@ -8,7 +8,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gradient_db::scheduling::assignment_record::{ClaimGate, exec_job_of_continuation_key};
+use gradient_db::scheduling::assignment_record::{
+    ClaimGate, exec_job_of_continuation_key, sbom_job_of_key,
+};
 use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_entity::dispatched_job::DispatchedJobKind;
 use gradient_entity::evaluation::WalkMode;
@@ -17,8 +19,10 @@ use gradient_types::ids::{
     ClusterAttemptId, ClusterJobId, ClusterMemberId, CommitId, DerivationBuildId, DerivationId,
     DispatchedJobId, EvaluationId, ExecJobId, ProjectId, TaskId,
 };
+use gradient_wire::COMPUTE_JOB_HASH_REPORT_SINCE;
 use gradient_wire::types::{
-    BuildJob, BuildSpecKind, FlakeJob, FlakeSource, FlakeStep, GradientCapabilities, Job, JobKind,
+    BuildJob, BuildSpecKind, ComputeJob, FlakeJob, FlakeSource, FlakeStep, GradientCapabilities,
+    Job, JobKind,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
@@ -177,10 +181,22 @@ pub struct PendingBuildJob {
 }
 
 #[derive(Debug, Clone)]
+pub struct PendingHashOutputsJob {
+    pub evaluation_id: EvaluationId,
+    pub project_id: ProjectId,
+    pub derivation: DerivationId,
+    pub job: ComputeJob,
+    pub queued_at: chrono::NaiveDateTime,
+    pub ready_at: chrono::NaiveDateTime,
+    pub rescore_count: u32,
+}
+
+#[derive(Debug, Clone)]
 pub enum PendingJob {
     Eval(PendingEvalJob),
     Build(PendingBuildJob),
     Exec(Box<PendingExecJob>),
+    Hash(Box<PendingHashOutputsJob>),
 }
 
 pub fn eval_job_key(evaluation: EvaluationId, index: u16) -> String {
@@ -213,6 +229,13 @@ pub fn build_job_key(shared_build: DerivationBuildId) -> String {
     )
 }
 
+pub fn sbom_job_key(evaluation: EvaluationId, derivation: DerivationId) -> String {
+    format!(
+        "{}{evaluation}:{derivation}",
+        gradient_db::scheduling::assignment_record::SBOM_KEY_PREFIX
+    )
+}
+
 impl PendingBuildJob {
     pub fn build_context(&self) -> serde_json::Value {
         serde_json::json!({
@@ -231,7 +254,9 @@ impl PendingJob {
     pub fn build_context_or_null(&self) -> serde_json::Value {
         match self {
             PendingJob::Build(build) => build.build_context(),
-            PendingJob::Eval(_) | PendingJob::Exec(_) => serde_json::Value::Null,
+            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => {
+                serde_json::Value::Null
+            }
         }
     }
 
@@ -239,7 +264,7 @@ impl PendingJob {
         match self {
             PendingJob::Eval(j) => j.allows_project_credentials_and_privileged_actions,
             PendingJob::Exec(j) => j.allows_project_credentials_and_privileged_actions,
-            PendingJob::Build(_) => false,
+            PendingJob::Build(_) | PendingJob::Hash(_) => false,
         }
     }
 
@@ -263,6 +288,7 @@ impl PendingJob {
             PendingJob::Eval(j) => eval_job_key(j.evaluation_id, j.eval_index),
             PendingJob::Build(j) => build_job_key(j.derivation_build),
             PendingJob::Exec(j) => exec_job_key(j.exec_job),
+            PendingJob::Hash(j) => sbom_job_key(j.evaluation_id, j.derivation),
         }
     }
 
@@ -277,6 +303,7 @@ impl PendingJob {
             PendingJob::Exec(j) => {
                 &j.shared_direct_input_store_paths_with_probe_words_and_nar_sizes
             }
+            PendingJob::Hash(_) => &[],
         }
     }
 
@@ -287,7 +314,7 @@ impl PendingJob {
             PendingJob::Build(j) => {
                 &j.output_path_bloom_filter_probe_words_after_store_path_mapping
             }
-            PendingJob::Eval(_) | PendingJob::Exec(_) => &[],
+            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => &[],
         }
     }
 
@@ -300,13 +327,14 @@ impl PendingJob {
             PendingJob::Eval(j) => j.project_id,
             PendingJob::Build(j) => j.project_id,
             PendingJob::Exec(j) => j.project_id,
+            PendingJob::Hash(j) => j.project_id,
         }
     }
 
     pub fn cluster_index(&self) -> Option<u32> {
         match self {
             PendingJob::Exec(j) => Some(j.node_index),
-            PendingJob::Eval(_) | PendingJob::Build(_) => None,
+            PendingJob::Eval(_) | PendingJob::Build(_) | PendingJob::Hash(_) => None,
         }
     }
 
@@ -325,9 +353,17 @@ impl PendingJob {
             }
             PendingJob::Build(build) => {
                 build.job.build.build_cores = record.choice.as_ref().map(|c| c.cores);
-                Some(Job::Build(build.job.clone()))
+                let job = build.job.clone();
+                Some(
+                    if caps.is_some_and(|c| c.protocol_version >= COMPUTE_JOB_HASH_REPORT_SINCE) {
+                        Job::Compute(Box::new(ComputeJob::from(job)))
+                    } else {
+                        Job::Build(job)
+                    },
+                )
             }
             PendingJob::Eval(eval) => Some(Job::Flake(Box::new(eval.job.clone()))),
+            PendingJob::Hash(hash) => Some(Job::Compute(Box::new(hash.job.clone()))),
         }
     }
 
@@ -336,6 +372,7 @@ impl PendingJob {
             PendingJob::Eval(j) => j.evaluation_id,
             PendingJob::Build(j) => j.evaluation_id,
             PendingJob::Exec(j) => j.evaluation_id,
+            PendingJob::Hash(j) => j.evaluation_id,
         }
     }
 
@@ -344,27 +381,28 @@ impl PendingJob {
             PendingJob::Eval(_) => DispatchedJobKind::Eval,
             PendingJob::Build(_) => DispatchedJobKind::Build,
             PendingJob::Exec(_) => DispatchedJobKind::Exec,
+            PendingJob::Hash(_) => DispatchedJobKind::Hash,
         }
     }
 
     pub fn derivation_build(&self) -> Option<DerivationBuildId> {
         match self {
             PendingJob::Build(j) => Some(j.derivation_build),
-            PendingJob::Eval(_) | PendingJob::Exec(_) => None,
+            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
         }
     }
 
     pub fn pname(&self) -> Option<String> {
         match self {
             PendingJob::Build(j) => j.pname.clone(),
-            PendingJob::Eval(_) | PendingJob::Exec(_) => None,
+            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
         }
     }
 
     pub fn dependency_count(&self) -> u32 {
         match self {
             PendingJob::Build(j) => j.dependency_count,
-            PendingJob::Eval(_) | PendingJob::Exec(_) => 0,
+            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => 0,
         }
     }
 
@@ -373,6 +411,7 @@ impl PendingJob {
             PendingJob::Build(j) => j.queued_at,
             PendingJob::Eval(j) => j.queued_at,
             PendingJob::Exec(j) => j.queued_at,
+            PendingJob::Hash(j) => j.queued_at,
         }
     }
 
@@ -381,6 +420,7 @@ impl PendingJob {
             PendingJob::Build(j) => j.ready_at,
             PendingJob::Eval(j) => j.ready_at,
             PendingJob::Exec(j) => j.ready_at,
+            PendingJob::Hash(j) => j.ready_at,
         }
     }
 
@@ -389,6 +429,7 @@ impl PendingJob {
             PendingJob::Build(j) => j.rescore_count,
             PendingJob::Eval(j) => j.rescore_count,
             PendingJob::Exec(j) => j.rescore_count,
+            PendingJob::Hash(j) => j.rescore_count,
         }
     }
 
@@ -396,7 +437,7 @@ impl PendingJob {
         match self {
             PendingJob::Build(j) => j.prioritized,
             PendingJob::Eval(j) => j.prioritized,
-            PendingJob::Exec(_) => false,
+            PendingJob::Exec(_) | PendingJob::Hash(_) => false,
         }
     }
 
@@ -404,14 +445,14 @@ impl PendingJob {
         match self {
             PendingJob::Build(j) => j.build_request,
             PendingJob::Eval(j) => j.build_request,
-            PendingJob::Exec(_) => false,
+            PendingJob::Exec(_) | PendingJob::Hash(_) => false,
         }
     }
 
     pub fn job_kind(&self) -> JobKind {
         match self {
             PendingJob::Eval(_) => JobKind::Flake,
-            PendingJob::Build(_) => JobKind::Build,
+            PendingJob::Build(_) | PendingJob::Hash(_) => JobKind::Build,
             PendingJob::Exec(_) => JobKind::Exec,
         }
     }
@@ -420,6 +461,7 @@ impl PendingJob {
         match self {
             PendingJob::Eval(_) => WorkerJob::Evaluation,
             PendingJob::Exec(_) => WorkerJob::Exec,
+            PendingJob::Hash(_) => WorkerJob::Download,
             PendingJob::Build(j) => match j.job.build.kind {
                 BuildSpecKind::Build => WorkerJob::Build,
                 BuildSpecKind::Download => WorkerJob::Download,
@@ -451,7 +493,7 @@ impl PendingJob {
                 j.is_fixed_output || j.job.requirement.architecture == gradient_types::BUILTIN_ARCH,
             ),
             PendingJob::Exec(j) => RamNeed::Predicted(j.spec.guest.memory_mb),
-            PendingJob::Eval(_) => RamNeed::Negligible,
+            PendingJob::Eval(_) | PendingJob::Hash(_) => RamNeed::Negligible,
         }
     }
 
@@ -464,14 +506,14 @@ impl PendingJob {
             PendingJob::Build(j) => {
                 gradient_pool::estimate::expected_millicores(&j.estimate, instance, full_cores)
             }
-            PendingJob::Eval(_) | PendingJob::Exec(_) => 0,
+            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => 0,
         }
     }
 
     pub fn usage_phases(&self) -> Vec<gradient_wire::types::ResourceUsageSegment> {
         match self {
             PendingJob::Build(j) => j.estimate.usage_phases.clone(),
-            PendingJob::Eval(_) | PendingJob::Exec(_) => Vec::new(),
+            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => Vec::new(),
         }
     }
 
@@ -496,6 +538,7 @@ impl PendingJob {
             PendingJob::Build(j) => j.rescore_count = n,
             PendingJob::Eval(j) => j.rescore_count = n,
             PendingJob::Exec(j) => j.rescore_count = n,
+            PendingJob::Hash(j) => j.rescore_count = n,
         }
     }
 }
@@ -592,6 +635,9 @@ impl From<&AssignmentRecord> for ClaimGate {
             },
             (None, Some(exec)) => ClaimGate::Exec {
                 exec_job: exec.exec_job,
+            },
+            (None, None) if rec.kind == DispatchedJobKind::Hash => ClaimGate::Sbom {
+                evaluation: rec.evaluation_id,
             },
             (None, None) => match exec_job_of_continuation_key(&rec.job_id) {
                 Some(exec_job) => ClaimGate::Continue { exec_job },
@@ -690,13 +736,14 @@ pub(crate) fn worker_capability_flags_allow_job(
                 && (capabilities.network
                     || !gradient_pool::build_needs_network(build.kind, build.is_fixed_output))
         }
+        PendingJob::Hash(_) => capabilities.build,
     }
 }
 
 fn job_eligible_for_caps(job: &PendingJob, caps: Option<&WorkerCaps>) -> bool {
     let Some(c) = caps else {
         return match job {
-            PendingJob::Exec(_) => false,
+            PendingJob::Exec(_) | PendingJob::Hash(_) => false,
             PendingJob::Eval(j) => j.job.nix_channels.is_none() && !j.job.hide_other_evaluations,
             PendingJob::Build(_) => true,
         };
@@ -713,6 +760,7 @@ fn job_eligible_for_caps(job: &PendingJob, caps: Option<&WorkerCaps>) -> bool {
                             >= gradient_wire::messages::HIDE_OTHER_EVAL_STORE_PATHS_SINCE)
             }
             PendingJob::Build(j) => c.can_run_build(&j.job),
+            PendingJob::Hash(_) => c.protocol_version >= COMPUTE_JOB_HASH_REPORT_SINCE,
         }
 }
 
@@ -876,6 +924,7 @@ fn assignment_record_for(
         ),
         PendingJob::Eval(e) => (DispatchedJobKind::Eval, None, e.task_id, Vec::new()),
         PendingJob::Exec(r) => (DispatchedJobKind::Exec, None, Some(r.task_id), Vec::new()),
+        PendingJob::Hash(_) => (DispatchedJobKind::Hash, None, None, Vec::new()),
     };
     AssignmentRecord {
         job_id: job_id.to_owned(),
@@ -2163,6 +2212,15 @@ impl JobTracker {
                 &e.estimate,
             ),
             PendingJob::Build(b) => build_scored_job(id, b),
+            PendingJob::Hash(h) => ScoredJob::new_build(
+                id,
+                h.project_id,
+                ScoredBuild {
+                    architecture: gradient_types::BUILTIN_ARCH,
+                    build_kind: BuildSpecKind::Download,
+                    ..ScoredBuild::default()
+                },
+            ),
         };
         let project_work_share = shares.share(job.project_id());
         let ctx = JobContext {
@@ -2531,7 +2589,7 @@ impl JobTracker {
         let active = self.active.get(job_id).filter(|a| a.worker == worker_id)?;
         match &active.job {
             PendingJob::Build(build) => Some((active.assignment_id, build)),
-            PendingJob::Eval(_) | PendingJob::Exec(_) => None,
+            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
         }
     }
 
@@ -2572,7 +2630,7 @@ impl JobTracker {
         let active = self.active.get(job_id).filter(|a| a.worker == worker_id)?;
         match &active.job {
             PendingJob::Exec(exec) => exec.assignment.as_ref().map(|a| a.attempt),
-            PendingJob::Eval(_) | PendingJob::Build(_) => None,
+            PendingJob::Eval(_) | PendingJob::Build(_) | PendingJob::Hash(_) => None,
         }
     }
 
@@ -3075,6 +3133,12 @@ impl JobTracker {
                         (None, Vec::new(), fetch, eval)
                     }
                     PendingJob::Exec(r) => (Some(r.architecture.clone()), Vec::new(), false, false),
+                    PendingJob::Hash(_) => (
+                        Some(gradient_types::BUILTIN_ARCH.to_owned()),
+                        Vec::new(),
+                        false,
+                        false,
+                    ),
                 };
 
                 BoardActiveJob {
@@ -3134,7 +3198,7 @@ impl JobTracker {
             .chain(members)
             .filter_map(|job| match job {
                 PendingJob::Build(b) => Some(b.derivation_build),
-                PendingJob::Eval(_) | PendingJob::Exec(_) => None,
+                PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
             })
             .collect()
     }
@@ -3190,6 +3254,39 @@ impl JobTracker {
         pruned.len() + members.len()
     }
 
+    pub fn retain_hash_jobs_for_active_evaluations(
+        &mut self,
+        active: &HashSet<EvaluationId>,
+    ) -> HashSet<EvaluationId> {
+        let inactive: Vec<String> = self
+            .pending
+            .iter()
+            .filter(
+                |(_, job)| matches!(job, PendingJob::Hash(h) if !active.contains(&h.evaluation_id)),
+            )
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &inactive {
+            self.remove_pending_job(id);
+        }
+        let queued_or_running = self
+            .pending
+            .values()
+            .chain(self.active.values().map(|a| &a.job))
+            .filter_map(|job| match job {
+                PendingJob::Hash(h) => Some(h.evaluation_id),
+                _ => None,
+            });
+        let awaiting_reclaim = self
+            .awaiting_reclaim
+            .keys()
+            .filter_map(|key| sbom_job_of_key(key).map(|(evaluation, _)| evaluation));
+        queued_or_running
+            .chain(awaiting_reclaim)
+            .filter(|evaluation| active.contains(evaluation))
+            .collect()
+    }
+
     pub fn remove_pending_builds_for_derivations(
         &mut self,
         derivations: &HashSet<DerivationId>,
@@ -3227,7 +3324,7 @@ impl JobTracker {
                 derivation_build: job.derivation_build(),
                 exec_job: match job {
                     PendingJob::Exec(exec) => Some(exec.exec_job),
-                    PendingJob::Eval(_) | PendingJob::Build(_) => None,
+                    PendingJob::Eval(_) | PendingJob::Build(_) | PendingJob::Hash(_) => None,
                 },
                 project: job.project_id(),
                 queued_at: job.queued_at(),
@@ -3296,8 +3393,8 @@ mod tests {
     use gradient_pool::score::InstanceContext;
     use gradient_pool::score::rules::estimated_time::TimeEstimate;
     use gradient_wire::types::{
-        BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, FlakeJob, FlakeSource, FlakeStep,
-        GuestSize,
+        BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, ComputeStep, FlakeJob, FlakeSource,
+        FlakeStep, GuestSize,
     };
     use gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words;
 
@@ -4180,6 +4277,60 @@ mod tests {
             serde_json::json!({}),
             serde_json::json!({}),
         )
+    }
+
+    #[test]
+    fn pending_job_is_no_larger_than_a_pending_build() {
+        assert_eq!(
+            std::mem::size_of::<PendingJob>(),
+            std::mem::size_of::<PendingBuildJob>()
+        );
+    }
+
+    #[test]
+    fn unknown_caps_get_build_job() {
+        let mut tracker = JobTracker::new();
+        tracker.add_pending("build:a".into(), build_job(ProjectId::now_v7(), vec![]));
+        let mut record = record_for(&tracker, "build:a");
+        let mut job = tracker.pending_job("build:a").cloned().expect("pending");
+        let newest = WorkerCaps {
+            protocol_version: COMPUTE_JOB_HASH_REPORT_SINCE,
+            ..crate::test_jobs::build_only_caps()
+        };
+        let older = WorkerCaps {
+            protocol_version: COMPUTE_JOB_HASH_REPORT_SINCE - 1,
+            ..crate::test_jobs::build_only_caps()
+        };
+
+        assert!(matches!(
+            job.assigned_job(None, &mut record, None),
+            Some(Job::Build(_))
+        ));
+        assert!(matches!(
+            job.assigned_job(Some(&older), &mut record, None),
+            Some(Job::Build(_))
+        ));
+        assert!(matches!(
+            job.assigned_job(Some(&newest), &mut record, None),
+            Some(Job::Compute(compute)) if compute.steps == ComputeStep::BUILD_JOB
+        ));
+
+        let hash = PendingJob::Hash(Box::new(PendingHashOutputsJob {
+            evaluation_id: EvaluationId::now_v7(),
+            project_id: ProjectId::now_v7(),
+            derivation: DerivationId::now_v7(),
+            job: ComputeJob {
+                build: BuildSpec::default(),
+                requirement: BuildRequirement::default(),
+                steps: Vec::new(),
+            },
+            queued_at: gradient_types::now(),
+            ready_at: gradient_types::now(),
+            rescore_count: 0,
+        }));
+        assert!(!job_eligible_for_caps(&hash, None));
+        assert!(!job_eligible_for_caps(&hash, Some(&older)));
+        assert!(job_eligible_for_caps(&hash, Some(&newest)));
     }
 
     #[test]

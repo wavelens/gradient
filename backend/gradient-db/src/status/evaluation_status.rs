@@ -103,7 +103,9 @@ fn running_evaluations_with_job_may_finish_sql() -> String {
     format!(
         "SELECT evaluation.*, ({open} OR (evaluation.status NOT IN ({not_started}) \
          AND {completed})) AS eval_job_can_finish FROM evaluation \
-         WHERE evaluation.status IN ({running}) ORDER BY evaluation.id",
+         WHERE evaluation.status IN ({running}) AND evaluation.kind <> {sbom} \
+         ORDER BY evaluation.id",
+        sbom = i32::from(EvaluationKind::Sbom),
         open = open_dispatch_live_worker_predicate(evaluation_id),
         completed = eval_newest_dispatch_completed_sql(evaluation_id),
         not_started =

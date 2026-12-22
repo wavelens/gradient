@@ -161,7 +161,7 @@ async fn send_claimed_assignments(
             PendingJob::Build(build) => build_probe_words
                 .remove(&build.derivation_build)
                 .unwrap_or_default(),
-            PendingJob::Eval(_) | PendingJob::Exec(_) => Vec::new(),
+            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => Vec::new(),
         };
         match send_assign_job_with_capabilities(
             session,

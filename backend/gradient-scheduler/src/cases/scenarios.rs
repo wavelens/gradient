@@ -1002,7 +1002,7 @@ async fn build_and_complete(
 }
 
 fn spec_kind(assignment: &Assignment) -> BuildSpecKind {
-    let Job::Build(build) = &assignment.job else {
+    let Job::Compute(build) = &assignment.job else {
         panic!("a build job, got {:?}", assignment.job);
     };
     build.build.kind

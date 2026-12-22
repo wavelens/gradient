@@ -495,6 +495,10 @@ pub enum SchedulerMsg {
         stale: Box<dyn Fn(&PendingBuildJob) -> bool + Send>,
         reply: RpcReplyPort<usize>,
     },
+    RetainHashJobsForActiveEvaluations {
+        active: HashSet<EvaluationId>,
+        reply: RpcReplyPort<HashSet<EvaluationId>>,
+    },
     RemovePendingBuildsForDerivations {
         derivations: HashSet<DerivationId>,
         reply: RpcReplyPort<usize>,
@@ -718,6 +722,7 @@ impl SchedulerMsg {
             Self::Untracked { .. } => "Untracked",
             Self::BuildsWithPendingInput { .. } => "BuildsWithPendingInput",
             Self::PrunePendingBuilds { .. } => "PrunePendingBuilds",
+            Self::RetainHashJobsForActiveEvaluations { .. } => "RetainHashJobsForActiveEvaluations",
             Self::RemovePendingBuildsForDerivations { .. } => "RemovePendingBuildsForDerivations",
             Self::RerankPendingBuilds { .. } => "RerankPendingBuilds",
             Self::PendingSharedBuilds { .. } => "PendingSharedBuilds",
@@ -2025,7 +2030,7 @@ impl SchedulerCore {
             let ram_need = job.ram_need_with(None, false);
             let held = match &job {
                 PendingJob::Exec(exec) => Some((exec.spec.devices.clone(), exec.spec.guest)),
-                PendingJob::Eval(_) | PendingJob::Build(_) => None,
+                PendingJob::Eval(_) | PendingJob::Build(_) | PendingJob::Hash(_) => None,
             };
             if self.tracker.restore_active(worker, reattached) {
                 self.occupy(worker, &job_id, &job, ram_need, false, None);
@@ -3204,6 +3209,12 @@ impl CoreActor {
             }
             SchedulerMsg::PrunePendingBuilds { stale, reply } => {
                 let _ = reply.send(core.tracker.prune_pending_builds(stale));
+            }
+            SchedulerMsg::RetainHashJobsForActiveEvaluations { active, reply } => {
+                let _ = reply.send(
+                    core.tracker
+                        .retain_hash_jobs_for_active_evaluations(&active),
+                );
             }
             SchedulerMsg::RemovePendingBuildsForDerivations { derivations, reply } => {
                 let _ = reply.send(

@@ -13,7 +13,7 @@
 use crate::graph::can_start::{SWEEP_CHUNKS_PER_TRANSACTION, SWEEP_LOCK_CHUNK};
 use crate::graph::reachability::BUILD_SCAN_BATCH_SIZE;
 use crate::{DbContext, WorkerDb};
-use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_entity::exec_job::ExecJobStatus;
 use gradient_entity::exec_job_continuation::ContinuationStatus;
 use gradient_types::DerivationId;
@@ -72,7 +72,7 @@ crate::sql_fn! {
 fn wedged_building_evals_sql() -> String {
     format!(
         "SELECT count(*) AS n FROM evaluation ev \
-         WHERE ev.status = {building} AND ev.active_shared_builds = 0 \
+         WHERE ev.status = {building} AND ev.active_shared_builds = 0 AND ev.kind <> {sbom} \
          AND NOT EXISTS (SELECT 1 FROM exec_job ej \
                          WHERE ej.evaluation = ev.id AND ej.status IN ({open_exec}) \
                          AND NOT {manual}) \
@@ -80,6 +80,7 @@ fn wedged_building_evals_sql() -> String {
                          WHERE c.evaluation = ev.id AND c.status = {queued})",
         manual = crate::exec_jobs::waits_for_manual_start_sql("ej"),
         building = crate::sql::status::eval(EvaluationStatus::Building),
+        sbom = i32::from(EvaluationKind::Sbom),
         open_exec = crate::sql::status::exec_in(&ExecJobStatus::OPEN),
         queued = i16::from(ContinuationStatus::Queued),
     )

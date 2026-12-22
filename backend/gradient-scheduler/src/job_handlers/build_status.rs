@@ -12,7 +12,8 @@ use gradient_db::graph::can_start::ParentWithPendingInput;
 use gradient_db::lookup::{by_id, by_ids};
 use tracing::{info, warn};
 
-use gradient_db::scheduling::assignment_record::finish_dispatched_job;
+use gradient_db::evaluations::sbom::sbom_evaluation_has_missing_output_hash_algorithms;
+use gradient_db::scheduling::assignment_record::{finish_dispatched_job, sbom_attempts};
 use gradient_db::status::update_evaluation_status;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
@@ -28,7 +29,9 @@ use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::cluster::{Failure, MemberReport};
 use crate::exec_secrets::SecretResolutionError;
-use crate::jobs::{PendingBuildJob, PendingEvalJob, PendingJob};
+use crate::jobs::{PendingBuildJob, PendingEvalJob, PendingHashOutputsJob, PendingJob};
+
+const HASH_JOB_MAX_ATTEMPTS: u64 = 3;
 
 const MAX_BUILD_PRODUCTS_PER_REPORT: usize = 1_000;
 
@@ -360,7 +363,66 @@ impl Scheduler {
                 super::exec_status::end_attempt(&self.graph, &j, AttemptEndReason::Completed, None)
                     .await
             }
+            PendingJob::Hash(j) => {
+                match sbom_evaluation_has_missing_output_hash_algorithms(
+                    &self.db.worker_db,
+                    j.evaluation_id,
+                    j.derivation,
+                )
+                .await
+                {
+                    Ok(false) => Ok(()),
+                    Ok(true) => {
+                        self.fail_sbom_permanently(
+                            j.evaluation_id,
+                            "The worker finished the hash job, but it did not report every requested hash of the derivation outputs.".into(),
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        warn!(evaluation_id = %j.evaluation_id, derivation = %j.derivation, error = %e, "Unable to determine whether the hash job reported all requested hashes.");
+                        Ok(())
+                    }
+                }
+            }
         }
+    }
+
+    async fn on_hash_job_failure(
+        &self,
+        job: &PendingHashOutputsJob,
+        failure: &Failure,
+    ) -> Result<()> {
+        if matches!(
+            failure.kind,
+            BuildFailureKind::Aborted | BuildFailureKind::Canceled
+        ) {
+            return Ok(());
+        }
+        if failure.kind != BuildFailureKind::Permanent {
+            match sbom_attempts(&self.db.worker_db, job.evaluation_id, job.derivation).await {
+                Ok(attempts) if attempts >= HASH_JOB_MAX_ATTEMPTS => {}
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    warn!(evaluation_id = %job.evaluation_id, derivation = %job.derivation, error = %e, "Failed to count the previous attempts of the hash job.");
+                    return Ok(());
+                }
+            }
+        }
+        self.fail_sbom_permanently(job.evaluation_id, failure.error.clone())
+            .await
+    }
+
+    async fn fail_sbom_permanently(&self, evaluation: EvaluationId, error: String) -> Result<()> {
+        self.graph
+            .transition(Transition::EvalFailed {
+                evaluation,
+                error,
+                kind: BuildFailureKind::Permanent,
+                missing_paths: Vec::new(),
+            })
+            .await
+            .map(|_| ())
     }
 
     pub(crate) async fn send_transition_and_fetch_substitute_log(
@@ -543,6 +605,7 @@ impl Scheduler {
                 )
                 .await
             }
+            PendingJob::Hash(j) => self.on_hash_job_failure(&j, failure).await,
         };
         if let Some(evaluation) = failed_report_evaluation_id {
             self.abort_failed_evaluation(evaluation).await;
