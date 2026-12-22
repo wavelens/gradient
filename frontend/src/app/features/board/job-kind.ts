@@ -7,16 +7,20 @@
 import { BoardExecJob } from '@core/models';
 import { commitLabel } from '@shared/evaluation';
 
-export type JobKindName = 'eval' | 'build' | 'exec' | 'hash';
+export type JobKindName = 'eval' | 'build' | 'exec';
 
-const KIND_NAMES: JobKindName[] = ['eval', 'build', 'exec', 'hash'];
+const KIND_NAMES: JobKindName[] = ['eval', 'build', 'exec'];
 
 export const EVAL_KIND = KIND_NAMES.indexOf('eval');
 export const EXEC_KIND = KIND_NAMES.indexOf('exec');
-export const BUILD_KIND = KIND_NAMES.indexOf('build');
+const BUILD_KIND = KIND_NAMES.indexOf('build');
 
 export function jobKindName(kind: number): string {
   return KIND_NAMES[kind] ?? String(kind);
+}
+
+export function isPackageBuildJob(job: { kind: number; build_id?: string | null; derivation_build_id?: string | null }): boolean {
+  return job.kind === BUILD_KIND && !!(job.derivation_build_id ?? job.build_id);
 }
 
 export function jobSubjectLabel(subject?: string | null, exec?: BoardExecJob | null): string {
