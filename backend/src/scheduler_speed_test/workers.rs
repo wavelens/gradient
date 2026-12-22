@@ -15,7 +15,7 @@ use gradient_wire::messages::{
     CACHE_QUERY_TIMEOUT, ClientMessage, GradientCapabilities, ServerMessage,
 };
 use gradient_wire::types::{
-    BuildOutput, BuildSpec, BuildStage, Job, JobKind, JobUpdateKind, QueryMode, UploadedNar,
+    BuildOutput, BuildSpec, BuildStage, JobKind, JobUpdateKind, QueryMode, UploadedNar,
 };
 use gradient_worker_client::nar::{NarSource, read_compress_nar};
 use gradient_worker_client::testing::{Assignment, ProtoPeer};
@@ -466,13 +466,13 @@ async fn run_worker_message_loop(
                 ..
             } => {
                 simulated.pending_jobs.fetch_add(1, Ordering::Relaxed);
-                if let Job::Build(build) = &job {
+                if let Some(build) = job.build_spec() {
                     timestamps.record_freed_slot_wait_ms(&worker_id);
                     timestamps
                         .first_assigned_at_by_drv
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .entry(build.build.drv_path.clone())
+                        .entry(build.drv_path.clone())
                         .or_insert_with(Instant::now);
                 }
                 let inputs_committed_rx = (!uncommitted_input_paths.is_empty()).then(|| {
@@ -568,13 +568,12 @@ async fn run_build_job(
     timestamps: &JobTimestamps,
     cache_queries: &CacheQueryRecorder,
 ) -> anyhow::Result<()> {
-    let Job::Build(job) = &assignment.job else {
+    let Some(build) = assignment.job.build_spec() else {
         anyhow::bail!(
             "the server assigned a job that is not a build: {:?}",
             assignment.job
         );
     };
-    let build = &job.build;
     let job_started = Instant::now();
     peer.send(ClientMessage::AssignJobResponse {
         job_id: assignment.job_id.clone(),
