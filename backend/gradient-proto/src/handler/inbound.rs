@@ -1770,7 +1770,7 @@ impl<'a> InboundContext<'a> {
             .build(job_id)
             .filter(|held| build_id.parse() == Ok(*held))
         else {
-            if gradient_db::scheduling::assignment_record::sbom_job_of_key(job_id).is_none() {
+            if gradient_db::scheduling::assignment_record::hash_job_of_key(job_id).is_none() {
                 warn!(peer_id = %self.peer_id, %job_id, %build_id, "Progress for a Build Not Run in This Session");
             }
             return;
@@ -3297,7 +3297,7 @@ mod assignment_response_tests {
             registration: None,
             worker_store_path_bloom_filter_chunk_collector: &mut Default::default(),
         };
-        let key = gradient_scheduler::jobs::sbom_job_key(
+        let key = gradient_scheduler::jobs::hash_job_key(
             gradient_types::ids::EvaluationId::now_v7(),
             gradient_types::ids::DerivationId::now_v7(),
         );

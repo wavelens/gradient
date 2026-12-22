@@ -18,7 +18,7 @@ use gradient_wire::types::{
 };
 
 use super::{A, A_OUT, B, B_OUT, CaseShapes, SchedulerCase, failure, w_all};
-use crate::jobs::{Assignment, sbom_job_key};
+use crate::jobs::{Assignment, hash_job_key};
 
 const W1: &str = "w1";
 const W2: &str = "w2";
@@ -58,7 +58,7 @@ impl Sbom {
             source,
             evaluation,
             derivation,
-            key: sbom_job_key(evaluation, derivation),
+            key: hash_job_key(evaluation, derivation),
         }
     }
 

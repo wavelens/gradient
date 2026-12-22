@@ -21,7 +21,7 @@ use tracing::warn;
 
 use crate::Scheduler;
 use crate::cluster::Route;
-use crate::jobs::{PendingHashOutputsJob, PendingJob, sbom_job_key};
+use crate::jobs::{PendingHashOutputsJob, PendingJob, hash_job_key};
 
 pub(crate) struct SbomHashQueueLoop {
     pub(crate) scheduler: Arc<Scheduler>,
@@ -63,7 +63,7 @@ pub(crate) async fn assign_hash_jobs(scheduler: &Scheduler) -> anyhow::Result<()
     let routed = work
         .into_iter()
         .map(|w| {
-            let key = sbom_job_key(w.evaluation, w.derivation);
+            let key = hash_job_key(w.evaluation, w.derivation);
             (Route::Single, key.clone(), hash_job(key, w, now))
         })
         .collect();
