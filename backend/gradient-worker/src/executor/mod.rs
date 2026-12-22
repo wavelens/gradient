@@ -10,6 +10,7 @@ mod build_metrics;
 mod built_derivations_awaiting_output_upload;
 mod capped_regular_file_below_trusted_root_reader;
 pub mod compress;
+mod compute;
 mod dependencies;
 pub(crate) mod download;
 pub mod eval;
@@ -20,6 +21,7 @@ mod eval_derivation_report_batches;
 pub mod eval_split;
 pub(crate) mod failure;
 pub mod fetch;
+pub(crate) mod hash;
 pub(crate) mod input_fetch;
 pub mod log_limit;
 mod progress_report;
@@ -37,8 +39,7 @@ use gradient_util::sync::Mutex;
 #[cfg(feature = "exec")]
 use gradient_vm::wanted_warm_guests;
 use gradient_wire::messages::{
-    BuildJob, BuildOutput, BuildProgressPhase, BuildSpec, BuildSpecKind, BuildStage, FlakeJob,
-    FlakeStep,
+    BuildOutput, BuildProgressPhase, BuildSpec, BuildSpecKind, BuildStage, FlakeJob, FlakeStep,
 };
 use gradient_wire::types::{ExecInventory, ExecJob, WarmGuests};
 use gradient_worker_client::throughput::{ActiveTransfer, UPLOAD};
@@ -701,17 +702,31 @@ impl JobExecutor {
     async fn collect_outputs<'a>(
         &'a self,
         build: &BuildSpec,
+        steps: &compute::StepFlags,
         updater: &mut JobUpdater,
         abort: &mut AbortSignal,
         gc_handles: &mut Vec<GcRootHandle>,
         early_inputs: Option<EarlyBuildInputs>,
     ) -> Result<Vec<compress::OutputNar<'a>>> {
         abort.check()?;
-        report_building_after_inputs(&self.store, build, updater, abort, early_inputs).await?;
+        if steps.build {
+            report_building_after_inputs(&self.store, build, updater, abort, early_inputs).await?;
+        }
+        if !steps.prefetch && !steps.build {
+            return Ok(Vec::new());
+        }
 
         let (realised, missing) =
             split_already_realised(self.store.as_ref(), named_outputs(build)).await;
-        if fully_realised(&realised, &missing) {
+        let fully_realised = fully_realised(&realised, &missing);
+        if steps.prefetch && build.kind == BuildSpecKind::Build && !fully_realised {
+            self.prepare_build_inputs(build, updater, gc_handles)
+                .await?;
+        }
+        if !steps.build {
+            return Ok(Vec::new());
+        }
+        if fully_realised {
             return self
                 .adopt_realised(build, realised, updater, gc_handles)
                 .await;
@@ -864,6 +879,23 @@ impl JobExecutor {
         }])
     }
 
+    async fn prepare_build_inputs(
+        &self,
+        build: &BuildSpec,
+        updater: &mut JobUpdater,
+        gc_handles: &mut Vec<GcRootHandle>,
+    ) -> Result<()> {
+        gc_handles.push(self.gcroots.add(&build.drv_path).await);
+
+        updater.report_stage(BuildStage::Prefetch).await?;
+        let mut prefetch = updater.phase(JobPhase::Prefetch);
+        let fetched = crate::proto::prefetch::prefetch_inputs(&self.store, build, updater)
+            .await
+            .map_err(|e| failure::classify_prefetch_error(&build.build_id, e))?;
+        prefetch.record(fetched.paths, fetched.bytes);
+        Ok(())
+    }
+
     async fn build_locally<'a>(
         &'a self,
         build: &BuildSpec,
@@ -871,17 +903,6 @@ impl JobExecutor {
         abort: &mut AbortSignal,
         gc_handles: &mut Vec<GcRootHandle>,
     ) -> Result<Vec<compress::OutputNar<'a>>> {
-        gc_handles.push(self.gcroots.add(&build.drv_path).await);
-
-        updater.report_stage(BuildStage::Prefetch).await?;
-        {
-            let mut prefetch = updater.phase(JobPhase::Prefetch);
-            let fetched = crate::proto::prefetch::prefetch_inputs(&self.store, build, updater)
-                .await
-                .map_err(|e| failure::classify_prefetch_error(&build.build_id, e))?;
-            prefetch.record(fetched.paths, fetched.bytes);
-        }
-
         updater.report_stage(BuildStage::Build).await?;
         let _build = updater.phase(JobPhase::Build);
         let built = build::build_derivation(
@@ -925,40 +946,6 @@ impl JobExecutor {
                 },
             })
             .collect())
-    }
-
-    #[instrument(skip_all)]
-    pub async fn execute_build_job(
-        &self,
-        job: BuildJob,
-        updater: &mut JobUpdater,
-        mut abort: AbortSignal,
-        early_inputs: Option<EarlyBuildInputs>,
-    ) -> Result<()> {
-        let mut gc_handles: Vec<GcRootHandle> = Vec::new();
-        let outputs = self
-            .collect_outputs(
-                &job.build,
-                updater,
-                &mut abort,
-                &mut gc_handles,
-                early_inputs,
-            )
-            .await?;
-
-        {
-            let mut compress = updater.phase(JobPhase::Compress);
-            compress.record(clamp_to_u32(outputs.len()), 0);
-            let packed = compress::push_outputs(updater, outputs, &abort)
-                .await
-                .map_err(failure::classify_upload_failure)?;
-            compress.record(0, packed.nar_size);
-        }
-        self.locally_built_unuploaded_derivations
-            .remove_derivation_with_uploaded_outputs(&job.build.drv_path);
-
-        drop(gc_handles);
-        Ok(())
     }
 
     #[cfg(not(feature = "exec"))]

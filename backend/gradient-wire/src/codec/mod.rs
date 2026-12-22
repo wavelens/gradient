@@ -173,6 +173,13 @@ pub const fn varint_len(value: u64) -> usize {
     (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
 }
 
+pub fn variant_wire_tag<T: PartialEq>(variants: &[T], value: &T) -> u64 {
+    variants
+        .iter()
+        .position(|variant| variant == value)
+        .map_or(u64::MAX, |index| index as u64)
+}
+
 pub fn get_u8(input: &mut MessageInput) -> Result<u8, DecodeError> {
     if !input.unread.has_remaining() {
         return Err(DecodeError::Truncated);
@@ -252,3 +259,54 @@ macro_rules! impl_proto_for_shared_struct {
 }
 
 pub(crate) use impl_proto_for_shared_struct;
+
+macro_rules! impl_proto_for_shared_enum {
+    ($ty:ident { $($variant:ident),+ $(,)? }) => {
+        impl $crate::codec::Proto for $ty {
+            const OLDEST: u16 = 0;
+            const NEWEST: u16 = 0;
+
+            fn encode(
+                &self,
+                _version: u16,
+                out: &mut $crate::codec::bytes::BytesMut,
+            ) -> Result<(), $crate::codec::EncodeError> {
+                let tag = $crate::codec::variant_wire_tag(&[$($ty::$variant),+], self);
+                $crate::codec::put_varint(out, tag);
+                Ok(())
+            }
+
+            fn encoded_size(&self, _version: u16) -> Result<usize, $crate::codec::EncodeError> {
+                let tag = $crate::codec::variant_wire_tag(&[$($ty::$variant),+], self);
+                Ok($crate::codec::varint_len(tag))
+            }
+
+            fn decode(
+                input: &mut $crate::codec::MessageInput,
+                version: u16,
+            ) -> Result<Self, $crate::codec::DecodeError> {
+                let tag = $crate::codec::get_varint(input)?;
+                usize::try_from(tag)
+                    .ok()
+                    .and_then(|index| [$($ty::$variant),+].get(index).copied())
+                    .ok_or($crate::codec::DecodeError::UnknownVariant {
+                        ty: stringify!($ty),
+                        tag,
+                        version,
+                    })
+            }
+
+            fn describe(_version: u16, out: &mut String) {
+                out.push('[');
+                let mut first = true;
+                for (index, variant) in [$(stringify!($variant)),+].iter().enumerate() {
+                    $crate::codec::push_separator(out, &mut first);
+                    out.push_str(&format!("{index}:{variant}{{}}"));
+                }
+                out.push(']');
+            }
+        }
+    };
+}
+
+pub(crate) use impl_proto_for_shared_enum;

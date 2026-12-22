@@ -873,11 +873,7 @@ impl MessageLoopState {
         credentials: JobCredentials,
         uncommitted_input_paths: Vec<String>,
     ) -> Result<()> {
-        let kind = match &job {
-            Job::Flake(_) => JobKind::Flake,
-            Job::Build(_) => JobKind::Build,
-            Job::Exec(_) => JobKind::Exec,
-        };
+        let kind = job.worker_kind();
         self.clear_unanswered_request(&kind);
         let readoption = self.jobs.registry.lock().readopt(&job_id, &assignment_id);
         match readoption {
@@ -1418,7 +1414,13 @@ async fn run_job(
         }
         Job::Build(build_job) => {
             let timeout_secs = build_job.build.timeout_secs;
-            let run = executor.execute_build_job(build_job, updater, job_abort, early_inputs);
+            let run =
+                executor.execute_compute_job(build_job.into(), updater, job_abort, early_inputs);
+            run_build_job_with_timeout(until_aborted(Box::pin(run), abort), timeout_secs).await
+        }
+        Job::Compute(compute_job) => {
+            let timeout_secs = compute_job.build.timeout_secs;
+            let run = executor.execute_compute_job(*compute_job, updater, job_abort, early_inputs);
             run_build_job_with_timeout(until_aborted(Box::pin(run), abort), timeout_secs).await
         }
         Job::Exec(exec_job) => {

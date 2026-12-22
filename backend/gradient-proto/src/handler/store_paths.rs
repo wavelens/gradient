@@ -15,8 +15,8 @@ use gradient_types::ids::ProjectId;
 use gradient_types::{MappingError, StorePathMapper};
 use gradient_wire::messages::{BuildFailureKind, ClientMessage, ServerMessage};
 use gradient_wire::types::{
-    CachedPath, EvalShardOutcome, FlakeSource, ImportOutcome, InputOutcome, Job, JobUpdateKind,
-    Realisation, UploadMetadata, UploadObject,
+    BuildSpec, CachedPath, EvalShardOutcome, FlakeSource, ImportOutcome, InputOutcome, Job,
+    JobUpdateKind, Realisation, UploadMetadata, UploadObject,
 };
 use serde_json::Value;
 
@@ -191,6 +191,11 @@ fn inbound_update(
                 });
             }
         }
+        JobUpdateKind::OutputHashes { outputs } => {
+            for output in outputs {
+                paths.path(&mut output.store_path)?;
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -247,18 +252,11 @@ fn outbound_fields(
         } => match job {
             Job::Build(build) => {
                 paths.paths(uncommitted_input_paths)?;
-                let spec = &mut build.build;
-                paths.path(&mut spec.drv_path)?;
-                for output in &mut spec.outputs {
-                    paths.path(&mut output.path)?;
-                }
-                outbound_realisations(&mut spec.input_realisations, paths)?;
-                for entry in &mut spec.missing_input_paths {
-                    to_worker_path(entry, paths)?;
-                }
-                for file in &mut spec.missing_drv_files {
-                    paths.path(&mut file.path)?;
-                }
+                rewrite_build_spec_paths(&mut build.build, paths)?;
+            }
+            Job::Compute(compute) => {
+                paths.paths(uncommitted_input_paths)?;
+                rewrite_build_spec_paths(&mut compute.build, paths)?;
             }
             Job::Flake(flake) => {
                 if let FlakeSource::Cached { store_path, .. } = &mut flake.source {
@@ -309,6 +307,24 @@ fn outbound_fields(
             ..
         } => paths.json_store_path(response)?,
         _ => {}
+    }
+    Ok(())
+}
+
+fn rewrite_build_spec_paths(
+    spec: &mut BuildSpec,
+    paths: &TextMapper<Infallible>,
+) -> Result<(), Infallible> {
+    paths.path(&mut spec.drv_path)?;
+    for output in &mut spec.outputs {
+        paths.path(&mut output.path)?;
+    }
+    outbound_realisations(&mut spec.input_realisations, paths)?;
+    for entry in &mut spec.missing_input_paths {
+        to_worker_path(entry, paths)?;
+    }
+    for file in &mut spec.missing_drv_files {
+        paths.path(&mut file.path)?;
     }
     Ok(())
 }

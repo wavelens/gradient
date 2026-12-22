@@ -40,9 +40,9 @@ pub use self::cached_path_info::CachedPathInfo;
 pub use self::error::HandshakeError;
 pub use self::limiter::{PerIpLimiter, ProtoLimiter};
 pub use self::messages::{
-    CACHE_FULL_REPORT_SINCE, ClientMessage, JOB_LIMITS_SINCE, MAX_NAR_SIZE_IN_MULTI_NAR,
-    MAX_PROTO_BATCH_BYTES, MIN_WORKER_PROTO_VERSION, PROTO_VERSIONS, STOP_JOB_AT_PHASE_END_SINCE,
-    ServerMessage, chunk_by_encoded_size,
+    CACHE_FULL_REPORT_SINCE, COMPUTE_JOB_HASH_REPORT_SINCE, ClientMessage, JOB_LIMITS_SINCE,
+    MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES, MIN_WORKER_PROTO_VERSION, PROTO_VERSIONS,
+    STOP_JOB_AT_PHASE_END_SINCE, ServerMessage, chunk_by_encoded_size,
 };
 pub use self::rejection::Rejection;
 pub use self::session::frame::WireMessage;

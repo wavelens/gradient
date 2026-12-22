@@ -701,7 +701,7 @@ impl SchedulerJobEvents {
                     error!(%peer_id, %job_id, error = %e, "handle_build_output failed");
                 }
             }
-            JobUpdateKind::Compressing => {}
+            JobUpdateKind::Compressing | JobUpdateKind::OutputHashes { .. } => {}
             JobUpdateKind::ProgramStarted => {
                 scheduler.handle_exec_started(peer_id, &job_id).await;
             }
