@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use crate::Scheduler;
 use crate::actor::{EnqueueManyEntry, SchedulerMsg};
 use crate::cluster::Route;
-use crate::jobs::{PendingBuildJob, PendingEvalJob, PendingJob};
+use crate::jobs::{PendingComputeJob, PendingEvalJob, PendingJob};
 use gradient_entity::store_path_mapping::StorePathMapper;
 use gradient_types::ids::ProjectId;
 use gradient_wire::types::GradientCapabilities;
@@ -73,7 +73,7 @@ impl Scheduler {
         let mut withdraw_job_ids = Vec::new();
         let mut dead_jobs = Vec::new();
         for (route, key, job) in routed {
-            if matches!(route, Route::Held | Route::Dead) && matches!(job, PendingJob::Build(_)) {
+            if matches!(route, Route::Held | Route::Dead) && matches!(job, PendingJob::Compute(_)) {
                 withdraw_job_ids.push(key.clone());
             }
             match route {
@@ -121,11 +121,11 @@ impl Scheduler {
     pub async fn enqueue_build_job(
         &self,
         job_id: String,
-        job: PendingBuildJob,
+        job: PendingComputeJob,
     ) -> anyhow::Result<()> {
         self.call(|reply| SchedulerMsg::Enqueue {
             job_id,
-            job: PendingJob::Build(job),
+            job: PendingJob::Compute(job),
             reply,
         })
         .await

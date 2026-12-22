@@ -185,7 +185,7 @@ mod tests {
             .cluster_attempt(cluster, cluster_attempt, Some(long_ago), None, None)
             .eval_assignment()
             .assignment_option(|a| {
-                a.kind = DispatchedJobKind::Build;
+                a.kind = DispatchedJobKind::Compute;
                 a.job_id = Some(format!("build:{redispatched}"));
             })
             .into_database()

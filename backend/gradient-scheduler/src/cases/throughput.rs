@@ -1156,7 +1156,7 @@ async fn enqueue_many_applies_member_held_and_dead_routes_and_signals_once() {
         shared_builds.push(case.sb(path).await);
         keys.push(case.key(path).await);
     }
-    let mut jobs: HashMap<String, crate::jobs::PendingBuildJob> =
+    let mut jobs: HashMap<String, crate::jobs::PendingComputeJob> =
         crate::loops::pending_build_jobs(&case.scheduler, shared_builds)
             .await
             .expect("the startable builds load")
@@ -1176,7 +1176,7 @@ async fn enqueue_many_applies_member_held_and_dead_routes_and_signals_once() {
         .zip(&keys)
         .map(|(route, key)| {
             let job = jobs.remove(key).expect("every startable build loads");
-            (route, key.clone(), crate::jobs::PendingJob::Build(job))
+            (route, key.clone(), crate::jobs::PendingJob::Compute(job))
         })
         .collect();
     let [single_key, member_key, held_key, _] = &keys[..] else {

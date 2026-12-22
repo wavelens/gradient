@@ -113,7 +113,7 @@ async fn c01_a_won_claim_opens_the_row_and_the_attempt_and_moves_the_build_to_bu
         ),
         (
             a1,
-            DispatchedJobKind::Build,
+            DispatchedJobKind::Compute,
             e1,
             case.db.project_of(e1).await,
             None,

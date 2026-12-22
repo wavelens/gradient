@@ -673,7 +673,7 @@ mod serve_nar_tests {
             state.nar_storage.put(key, bytes.to_vec()).await.unwrap();
         }
         let handles = SessionHandles::from_state(&state);
-        let PendingJob::Build(mut build_job) = pending_build(readers.build_b) else {
+        let PendingJob::Compute(mut build_job) = pending_build(readers.build_b) else {
             unreachable!("build jobs come from the fixture");
         };
         build_job.project_id = readers.project_a;
@@ -681,7 +681,7 @@ mod serve_nar_tests {
             "j1".to_owned(),
             ActiveJob {
                 assignment_id: gradient_types::ids::DispatchedJobId::now_v7(),
-                pending: PendingJob::Build(build_job),
+                pending: PendingJob::Compute(build_job),
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
@@ -896,7 +896,7 @@ mod serve_nar_tests {
             job_ids
                 .iter()
                 .map(|job_id| {
-                    let PendingJob::Build(mut build_job) = pending_build(fixture.shared_build_id)
+                    let PendingJob::Compute(mut build_job) = pending_build(fixture.shared_build_id)
                     else {
                         unreachable!("build jobs come from the fixture");
                     };
@@ -906,7 +906,7 @@ mod serve_nar_tests {
                         (*job_id).to_owned(),
                         ActiveJob {
                             assignment_id: gradient_types::ids::DispatchedJobId::now_v7(),
-                            pending: PendingJob::Build(build_job),
+                            pending: PendingJob::Compute(build_job),
                             cluster: None,
                             input_closure_set: Default::default(),
                             drv_probe_words: Vec::new(),

@@ -303,7 +303,7 @@ mod tests {
                 &conn,
                 dispatched_job::Model {
                     id: job,
-                    kind: DispatchedJobKind::Build,
+                    kind: DispatchedJobKind::Compute,
                     job_id: Some(format!("build:{build}")),
                     worker_id: worker_id.into(),
                     outcome: Some(outcome),

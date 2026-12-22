@@ -919,7 +919,7 @@ pub fn build_assignment(
 ) -> dispatched_job::Model {
     dispatched_job::Model {
         id: DispatchedJobId::now_v7(),
-        kind: DispatchedJobKind::Build,
+        kind: DispatchedJobKind::Compute,
         evaluation_id: evaluation,
         project,
         task: Some(task),

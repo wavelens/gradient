@@ -111,7 +111,7 @@ impl Rows {
         for worker in workers {
             let builds: Vec<_> = self
                 .open_assignments()
-                .filter(|row| row.worker_id == worker.id && row.kind == DispatchedJobKind::Build)
+                .filter(|row| row.worker_id == worker.id && row.kind == DispatchedJobKind::Compute)
                 .map(|row| row.id)
                 .collect();
             assert!(

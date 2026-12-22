@@ -149,7 +149,10 @@ impl JobContextView {
         };
 
         match job {
-            PendingJob::Build(b) => Self {
+            PendingJob::Compute(b) if b.derivation_build.is_none() => {
+                common("Build", b.job.requirement.architecture.clone())
+            }
+            PendingJob::Compute(b) => Self {
                 dependency_count: Some(ctx.dependency_count),
                 pname: b.pname.clone(),
                 closure_size: b.closure_size,
@@ -170,7 +173,6 @@ impl JobContextView {
                 ..common("Eval", String::new())
             },
             PendingJob::Exec(r) => common("Exec", r.architecture.clone()),
-            PendingJob::Hash(h) => common("Hash", h.job.requirement.architecture.clone()),
         }
     }
 }
@@ -184,8 +186,8 @@ mod tests {
 
     fn build_pending() -> PendingJob {
         let now = gradient_types::now();
-        PendingJob::Build(crate::jobs::PendingBuildJob {
-            derivation_build: DerivationBuildId::now_v7(),
+        PendingJob::Compute(crate::jobs::PendingComputeJob {
+            derivation_build: Some(DerivationBuildId::now_v7()),
             derivation: gradient_types::ids::DerivationId::now_v7(),
             evaluation_id: EvaluationId::now_v7(),
             project_id: ProjectId::now_v7(),
@@ -206,7 +208,8 @@ mod tests {
                     architecture: "x86_64-linux".into(),
                     required_features: vec![],
                 },
-            },
+            }
+            .into(),
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
             output_path_bloom_filter_probe_words_after_store_path_mapping: Default::default(),
             dependency_count: 3,

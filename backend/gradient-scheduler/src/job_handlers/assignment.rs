@@ -435,10 +435,8 @@ impl Scheduler {
     ) {
         let project_ids_by_derivation: HashMap<DerivationId, ProjectId> = kept
             .iter()
-            .filter_map(|(_, a)| match &a.pending {
-                PendingJob::Build(build) => Some((build.derivation, build.project_id)),
-                _ => None,
-            })
+            .filter_map(|(_, a)| a.pending.derivation_build_job())
+            .map(|(_, build)| (build.derivation, build.project_id))
             .collect();
         let mut missing: Vec<ClosureQueryRow> = missing_inputs
             .drv_rows
@@ -569,7 +567,7 @@ impl Scheduler {
 
     async fn withdraw_waiting_assignment(&self, a: &Assignment, reason: &'static str) {
         self.abort_waiting_assignment(a.job_id(), reason).await;
-        if let PendingJob::Build(build) = &a.pending {
+        if let Some((_, build)) = a.pending.derivation_build_job() {
             self.db.memory.startable_set.enter([build.derivation]);
         }
     }
@@ -731,10 +729,12 @@ impl Scheduler {
             self.unregister_worker_if_connection_closed(worker_id).await;
         }
         match (reason, &a.pending, exec_attempt) {
-            (UnclaimedReason::ClaimLost, crate::jobs::PendingJob::Build(b), _) => {
-                self.db.memory.startable_set.enter([b.derivation]);
+            (UnclaimedReason::ClaimLost, PendingJob::Compute(job), _)
+                if job.derivation_build.is_some() =>
+            {
+                self.db.memory.startable_set.enter([job.derivation]);
             }
-            (UnclaimedReason::ClaimLost, crate::jobs::PendingJob::Eval(_), _) => {
+            (UnclaimedReason::ClaimLost, PendingJob::Eval(_), _) => {
                 self.abort_evaluation_if_failed(a.pending.evaluation_id())
                     .await;
             }
@@ -845,6 +845,9 @@ pub(crate) fn assignment_row(
     connection: WorkerConnectionId,
     now: chrono::NaiveDateTime,
 ) -> gradient_entity::dispatched_job::Model {
+    let is_hash_job = rec.kind == gradient_entity::dispatched_job::DispatchedJobKind::Compute
+        && rec.derivation_build.is_none();
+    let input_metrics = (!is_hash_job).then_some(&rec.job_context);
     gradient_entity::dispatched_job::Model {
         id: rec.assignment_id,
         kind: rec.kind,
@@ -863,9 +866,10 @@ pub(crate) fn assignment_row(
         job_context: rec.job_context.clone(),
         instance_context: Some(rec.instance_context.clone()),
         created_at: now,
-        missing_nar_size: rec.job_context["missing_nar_size"].as_i64(),
-        missing_count: window_count(&rec.job_context, "missing_count"),
-        dependency_count: window_count(&rec.job_context, "dependency_count"),
+        missing_nar_size: input_metrics.and_then(|context| context["missing_nar_size"].as_i64()),
+        missing_count: input_metrics.and_then(|context| window_count(context, "missing_count")),
+        dependency_count: input_metrics
+            .and_then(|context| window_count(context, "dependency_count")),
         ..Default::default()
     }
 }
@@ -874,9 +878,7 @@ fn derivation_needing_input_closure(
     a: &Assignment,
     result: BuildClaimResult,
 ) -> Option<DerivationId> {
-    let PendingJob::Build(build) = &a.pending else {
-        return None;
-    };
+    let (_, build) = a.pending.derivation_build_job()?;
     let early = matches!(
         a.assignment_kind,
         DispatchAction::EarlyAssignmentInputsCommitted { .. }
@@ -909,7 +911,7 @@ fn assign_won_build_inputs(kept: &mut [(usize, Assignment)], rows: Vec<ClosureQu
         rows_of_build.entry(row.build).or_default().push(row);
     }
     for (_, assignment) in kept {
-        if let PendingJob::Build(build) = &assignment.pending {
+        if let Some((_, build)) = assignment.pending.derivation_build_job() {
             assignment.input_closure_rows =
                 rows_of_build.remove(&build.derivation).unwrap_or_default();
         }
@@ -1015,27 +1017,32 @@ async fn claim(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_jobs::build_job;
+    use crate::jobs::PendingJob;
+    use crate::test_jobs::{build_job, hash_job};
     use gradient_wire::types::Job;
 
     fn build_assignment(derivation: DerivationId) -> (usize, Assignment) {
-        let now = now();
         let mut pending = build_job(
             EvaluationId::now_v7(),
             ProjectId::now_v7(),
             DerivationBuildId::now_v7(),
         );
         pending.derivation = derivation;
-        let assignment = Assignment {
-            job: Job::Build(pending.job.clone()),
+        (0, compute_assignment(pending))
+    }
+
+    fn compute_assignment(pending: crate::jobs::PendingComputeJob) -> Assignment {
+        let now = now();
+        Assignment {
+            job: Job::Compute(pending.job.clone()),
             ram_need: Default::default(),
             outputs_present: false,
             project_id: pending.project_id,
             assignment_record: AssignmentRecord {
                 job_id: "build:x".into(),
                 assignment_id: DispatchedJobId::now_v7(),
-                kind: gradient_entity::dispatched_job::DispatchedJobKind::Build,
-                derivation_build: Some(pending.derivation_build),
+                kind: gradient_entity::dispatched_job::DispatchedJobKind::Compute,
+                derivation_build: pending.derivation_build,
                 evaluation_id: pending.evaluation_id,
                 project: pending.project_id,
                 task: None,
@@ -1052,11 +1059,36 @@ mod tests {
                 slot_busy_seconds: None,
                 exec: None,
             },
-            pending: PendingJob::Build(pending),
+            pending: PendingJob::Compute(pending),
             input_closure_rows: Vec::new(),
             assignment_kind: crate::jobs::DispatchAction::ClaimAndAssign,
+        }
+    }
+
+    #[test]
+    fn only_a_shared_build_records_input_metrics() {
+        let (evaluation, project) = (EvaluationId::now_v7(), ProjectId::now_v7());
+        let missing_count = |pending| {
+            let mut record = compute_assignment(pending).assignment_record;
+            record.job_context = serde_json::json!({ "missing_count": 4 });
+            assignment_row(&record, "w1", WorkerConnectionId::now_v7(), now()).missing_count
         };
-        (0, assignment)
+
+        assert_eq!(
+            missing_count(build_job(evaluation, project, DerivationBuildId::now_v7())),
+            Some(4)
+        );
+        assert_eq!(missing_count(hash_job(evaluation, project)), None);
+    }
+
+    #[test]
+    fn a_claimed_hash_job_needs_no_input_closure() {
+        let hash = compute_assignment(hash_job(EvaluationId::now_v7(), ProjectId::now_v7()));
+
+        assert_eq!(
+            derivation_needing_input_closure(&hash, BuildClaimResult::Claimed),
+            None
+        );
     }
 
     fn row(build: DerivationId, hash: &str) -> ClosureQueryRow {

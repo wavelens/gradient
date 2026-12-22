@@ -32,8 +32,10 @@ impl JobSubject {
         evaluation: EvaluationId,
     ) -> Option<Self> {
         match kind {
-            DispatchedJobKind::Eval | DispatchedJobKind::Hash => Some(Self::Evaluation(evaluation)),
-            DispatchedJobKind::Build => job_key.and_then(shared_build_of_key).map(Self::Build),
+            DispatchedJobKind::Eval => Some(Self::Evaluation(evaluation)),
+            DispatchedJobKind::Compute => job_key.map(|key| {
+                shared_build_of_key(key).map_or(Self::Evaluation(evaluation), Self::Build)
+            }),
             DispatchedJobKind::Exec => job_key.and_then(exec_job_of_key).map(Self::Exec),
         }
     }
@@ -510,11 +512,15 @@ mod tests {
 
         assert_eq!(
             JobSubject::of_key(
-                DispatchedJobKind::Build,
+                DispatchedJobKind::Compute,
                 Some(&format!("build:{shared_build}")),
                 evaluation
             ),
             Some(JobSubject::Build(shared_build))
+        );
+        assert_eq!(
+            JobSubject::of_key(DispatchedJobKind::Compute, Some("hash:x:y"), evaluation),
+            Some(JobSubject::Evaluation(evaluation))
         );
         assert_eq!(
             JobSubject::of_key(DispatchedJobKind::Eval, Some("eval:x"), evaluation),

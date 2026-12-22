@@ -284,7 +284,7 @@ async fn record_closed_job_timeline(
         return;
     };
 
-    if row.kind == DispatchedJobKind::Build
+    if row.kind == DispatchedJobKind::Compute
         && row.outcome == Some(DispatchedJobOutcome::Completed)
         && let Some(shared_build) = row.job_id.as_deref().and_then(shared_build_of_key)
         && let Err(e) = fill_build_metric_row_after_upload(

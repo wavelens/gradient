@@ -141,9 +141,9 @@ fn assignment_windows_sql() -> String {
           (AVG(dependency_count) FILTER (WHERE dispatched_at >= $2))::float8 AS dep_1h,
           (AVG(dependency_count) FILTER (WHERE dispatched_at >= $3))::float8 AS dep_24h
         FROM dispatched_job
-        WHERE kind = {kind} AND ready_at IS NOT NULL AND dispatched_at >= $3
+        WHERE kind = {kind} AND ready_at IS NOT NULL AND missing_count IS NOT NULL AND dispatched_at >= $3
     "#,
-        kind = i16::from(gradient_entity::dispatched_job::DispatchedJobKind::Build)
+        kind = i16::from(gradient_entity::dispatched_job::DispatchedJobKind::Compute)
     )
 }
 

@@ -45,7 +45,7 @@ flowchart LR
 - `collect_missing_paths` can walk from the direct inputs over all references. The search stops at each path in the worker's store, because a stored path always has its references beside it. Three totals come from that walk: paths, NAR bytes and compressed bytes.
 - `dependency_count` counts direct input derivations (`derivation_dependency` rows without runtime-only edges), not builds needing the derivation.
 - `ready_at` marks the moment the dependencies finished. `WaitTimeRule` measures from that moment, not from `queued_at`.
-- `critical_path_seconds` = estimated build time of the longest chain of unfinished builds that wait for builds. The build itself is part of that chain. `PendingBuildJob` can set this field.
+- `critical_path_seconds` = estimated build time of the longest chain of unfinished builds that wait for builds. The build itself is part of that chain. `PendingComputeJob` can set this field.
 - Chain priority (`ChainRank.priority`): the fraction of the longest remaining chain for the evaluation in this build, multiplied by the depth weight. Depth weight: longest chain observed for the evaluation / 120 seconds (`CHAIN_FULL_POINTS_SECONDS`), with a cap of 1. `CriticalPathRule` score: chain priority × 2000 (`CRITICAL_PATH_SCORE_CAP`).
 - Timer ticks for assignment run every 5 seconds. Each tick can start a background update of the critical path for evaluations with builds admitted since the previous tick. At most one update can be active at a time. The tick can continue without waiting for the update.
 - Build dependencies for the update come from the in-memory dependency graph. Evaluations missing from the graph keep their previous critical path and get another try at the next tick.

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gradient_scheduler::Scheduler;
-use gradient_scheduler::jobs::{Assignment, AssignmentMessage, DispatchAction, PendingJob};
+use gradient_scheduler::jobs::{Assignment, AssignmentMessage, DispatchAction};
 use gradient_types::ids::{DerivationBuildId, DispatchedJobId};
 use gradient_util::telemetry::{STATS, metric};
 use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage};
@@ -157,12 +157,11 @@ async fn send_claimed_assignments(
             }
             continue;
         }
-        let drv_probe_words = match &assignment.pending {
-            PendingJob::Build(build) => build_probe_words
-                .remove(&build.derivation_build)
-                .unwrap_or_default(),
-            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => Vec::new(),
-        };
+        let drv_probe_words = assignment
+            .pending
+            .derivation_build()
+            .and_then(|shared_build| build_probe_words.remove(&shared_build))
+            .unwrap_or_default();
         match send_assign_job_with_capabilities(
             session,
             assignment,
@@ -197,9 +196,7 @@ async fn cache_present_closures(
 
 fn build_job_to_fill(assignment: &mut Assignment) -> Option<BuildJobToFill<'_>> {
     let rows = std::mem::take(&mut assignment.input_closure_rows);
-    let PendingJob::Build(pending) = &assignment.pending else {
-        return None;
-    };
+    let (derivation_build, pending) = assignment.pending.derivation_build_job()?;
     if pending.substitute
         || matches!(
             assignment.assignment_kind,
@@ -208,7 +205,6 @@ fn build_job_to_fill(assignment: &mut Assignment) -> Option<BuildJobToFill<'_>> 
     {
         return None;
     }
-    let derivation_build = pending.derivation_build;
     let job_bytes = encoded_size(&assignment.job);
     let spec = assignment.job.build_spec_mut()?;
     Some(BuildJobToFill {
@@ -320,8 +316,11 @@ async fn send_inputs_committed(session: &DispatchSession, assignment: Assignment
         DispatchAction::EarlyAssignmentInputsCommitted {
             committed_input_paths,
         },
-        PendingJob::Build(build),
-    ) = (assignment.assignment_kind, &assignment.pending)
+        Some(derivation_build),
+    ) = (
+        assignment.assignment_kind,
+        assignment.pending.derivation_build(),
+    )
     else {
         return true;
     };
@@ -330,7 +329,7 @@ async fn send_inputs_committed(session: &DispatchSession, assignment: Assignment
         return abort_and_remove_job(session, job_id, UNMAPPABLE_STORE_PATHS.to_owned()).await;
     };
     let request = SharedBuildRequest {
-        derivation_build: build.derivation_build,
+        derivation_build,
         project: assignment.project_id,
         paths: committed_input_paths,
     };
