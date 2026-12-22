@@ -11,6 +11,8 @@ use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_types::*;
 use gradient_util::store_path::strip_store_prefix;
 use gradient_wire::types::OutputPathHashes;
+
+use crate::store_path_content_variant_trust::project_trusts_content_variant_exists_sql;
 use sea_orm::{
     ActiveModelTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, FromQueryResult,
     IntoActiveModel, TransactionTrait, Value,
@@ -37,14 +39,19 @@ crate::sql_fn! {
         missing_hash_outputs_sql("e.id = $1"),
     ),
         params = [EvaluationId];
+
+    OUTPUT_CACHED_PATH_IDS_QUERY = || format!(
+        "SELECT cp.id FROM cached_path cp \
+         JOIN evaluation e ON e.id = $4 \
+         JOIN task t ON t.id = e.task \
+         WHERE cp.hash = $1 AND cp.package = $2 AND cp.nar_hash = $3 AND {readable} \
+           AND EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = $5 AND o.hash = cp.hash)",
+        readable = readable_by_evaluation_project("cp"),
+    ),
+        params = [CachedPathHash, Text("hello"), Text("sha256:0"), EvaluationId, DerivationId];
 }
 
 crate::sql! {
-    OUTPUT_CACHED_PATH_IDS_QUERY =
-        "SELECT cp.id FROM cached_path cp \
-         WHERE cp.hash = $1 AND cp.package = $2 AND cp.nar_hash = $3 \
-           AND EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = $4 AND o.hash = cp.hash)",
-        params = [CachedPathHash, Text("hello"), Text("sha256:0"), DerivationId];
 
     INSERT_NAR_EXTRA_HASHES_SQL =
         "INSERT INTO nar_extra_hash (cached_path, algorithm, digest) \
@@ -85,13 +92,18 @@ fn join_codes(codes: impl IntoIterator<Item = impl ToString>) -> String {
         .join(", ")
 }
 
+fn readable_by_evaluation_project(cached_path: &str) -> String {
+    project_trusts_content_variant_exists_sql(&format!("{cached_path}.id"), "t.project")
+}
+
 fn missing_hash_outputs_sql(condition: &str) -> String {
     let all = join_codes(HashAlgorithm::ALL.map(i16::from));
+    let readable = readable_by_evaluation_project("cp");
     let missing = |table: &str| {
         format!(
             "ARRAY(SELECT a FROM unnest(ARRAY[{all}]::int2[]) a WHERE NOT EXISTS ( \
                SELECT 1 FROM cached_path cp JOIN {table} done ON done.cached_path = cp.id \
-               WHERE cp.hash = o.hash AND done.algorithm = a))"
+               WHERE cp.hash = o.hash AND done.algorithm = a AND {readable}))"
         )
     };
     format!(
@@ -103,7 +115,7 @@ fn missing_hash_outputs_sql(condition: &str) -> String {
            JOIN build_job bj ON bj.evaluation = e.previous \
            JOIN derivation_output o ON o.derivation = bj.derivation \
            WHERE {condition} \
-             AND EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = o.hash) \
+             AND EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = o.hash AND {readable}) \
          ) outputs WHERE cardinality(nar) > 0 OR cardinality(files) > 0",
         nar = missing("nar_extra_hash"),
         files = missing("nar_file_hash_complete"),
@@ -247,38 +259,48 @@ pub async fn sbom_evaluation_has_missing_hashes<C: ConnectionTrait>(
         .await
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HashStoreResult {
+    pub inserted: u64,
+    /// Store paths in the report that don't match any stored copy that the project can read. The server didn't store hashes for these paths.
+    pub unmatched: Vec<String>,
+}
+
 pub async fn insert_reported_hashes<C>(
     db: &C,
+    evaluation: EvaluationId,
     derivation: DerivationId,
     reports: &[OutputPathHashes],
-) -> Result<u64, DbErr>
+) -> Result<HashStoreResult, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
     let transaction = db.begin().await?;
-    let mut inserted = 0;
+    let mut stored = HashStoreResult::default();
     for report in reports {
-        let Some((hash, package)) = strip_store_prefix(&report.store_path).split_once('-') else {
-            continue;
+        let paths: Vec<uuid::Uuid> = match strip_store_prefix(&report.store_path).split_once('-') {
+            Some((hash, package)) => transaction
+                .query_all_raw(OUTPUT_CACHED_PATH_IDS_QUERY.bind([
+                    Value::from(hash),
+                    Value::from(package),
+                    Value::from(report.nar_hash.as_str()),
+                    Value::from(evaluation.into_inner()),
+                    Value::from(derivation.into_inner()),
+                ]))
+                .await?
+                .iter()
+                .map(|row| row.try_get::<uuid::Uuid>("", "id"))
+                .collect::<Result<_, _>>()?,
+            None => Vec::new(),
         };
-        let paths: Vec<uuid::Uuid> = transaction
-            .query_all_raw(OUTPUT_CACHED_PATH_IDS_QUERY.bind([
-                Value::from(hash),
-                Value::from(package),
-                Value::from(report.nar_hash.as_str()),
-                Value::from(derivation.into_inner()),
-            ]))
-            .await?
-            .iter()
-            .map(|row| row.try_get::<uuid::Uuid>("", "id"))
-            .collect::<Result<_, _>>()?;
         if paths.is_empty() {
+            stored.unmatched.push(report.store_path.clone());
             continue;
         }
-        inserted += insert_rows_for_paths(&transaction, &paths, report).await?;
+        stored.inserted += insert_rows_for_paths(&transaction, &paths, report).await?;
     }
     transaction.commit().await?;
-    Ok(inserted)
+    Ok(stored)
 }
 
 async fn insert_rows_for_paths(
