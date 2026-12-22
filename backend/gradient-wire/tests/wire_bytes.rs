@@ -83,6 +83,10 @@ struct ComputeJobWithOwnedSteps {
 }
 
 #[derive(Proto)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "This test-only type copies the layout of the previous Job, where only the build variant was stored inline."
+)]
 enum JobWithBoxedComputeJob {
     Flake(Box<FlakeJob>),
     Build(BuildJob),

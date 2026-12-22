@@ -4312,7 +4312,7 @@ mod tests {
         ));
         assert!(matches!(
             job.assigned_job(Some(&newest), &mut record, None),
-            Some(Job::Compute(compute)) if compute.steps == ComputeStep::BUILD_JOB
+            Some(Job::Compute(compute)) if *compute.steps == ComputeStep::BUILD_JOB
         ));
 
         let hash = PendingJob::Hash(Box::new(PendingHashOutputsJob {

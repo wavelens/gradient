@@ -209,7 +209,7 @@ impl From<BuildJob> for ComputeJob {
         Self {
             build: job.build,
             requirement: job.requirement,
-            steps: Cow::Borrowed(ComputeStep::BUILD_JOB),
+            steps: Cow::Borrowed(&BUILD_JOB_STEPS),
         }
     }
 }
@@ -224,8 +224,10 @@ pub enum ComputeStep {
 }
 
 impl ComputeStep {
-    pub const BUILD_JOB: &'static [Self] = &[Self::Prefetch, Self::Build, Self::Upload];
+    pub const BUILD_JOB: [Self; 3] = [Self::Prefetch, Self::Build, Self::Upload];
 }
+
+static BUILD_JOB_STEPS: [ComputeStep; 3] = ComputeStep::BUILD_JOB;
 
 #[derive(Proto, Debug, Clone, PartialEq, Eq)]
 pub struct HashValue {
