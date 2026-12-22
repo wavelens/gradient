@@ -2995,6 +2995,22 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "ON CONFLICT (cached_path_id) DO NOTHING;"
     )
     sql(
+        "INSERT INTO nar_extra_hash (cached_path, algorithm, digest) "
+        "SELECT id, 0, encode(uuid_send(id), 'hex') FROM cached_path "
+        "WHERE get_byte(uuid_send(id), 15) % 2 = 0 "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO nar_file_hash (cached_path, file_path, algorithm, digest) "
+        "SELECT cached_path, 'bin/gate', algorithm, digest FROM nar_extra_hash "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO nar_file_hash_complete (cached_path, algorithm) "
+        "SELECT cached_path, algorithm FROM nar_extra_hash "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
         "INSERT INTO cluster_job (id, status, retry_budget, attempts, created_at, updated_at) "
         "SELECT gen_random_uuid(), 3, 0, 1, created_at, created_at FROM exec_job;"
     )
