@@ -40,6 +40,7 @@ Gradient evaluates and builds Nix flakes on a pool of workers, starts builds whi
 | | |
 |---|---|
 | **[Git Host Integration](https://gradient.ci/docs/guides/github/)** | GitHub, Gitea / Forgejo and GitLab: builds on push and pull request. Sends status checks back |
+| **[CI for NixOS](https://gradient.ci/nixos-ci/)** | Every machine configuration and NixOS VM test built and cached on each commit |
 | **[Build Before Pushing](https://gradient.ci/docs/guides/build-before-push/)** | Uncommitted changes built on the CI workers with `gradient build` |
 | **[Built-in Binary Cache](https://gradient.ci/docs/concepts/caches/)** | Per-project caches with S3 storage, signing and sharing between projects |
 | **[Scales With Workers](https://gradient.ci/docs/concepts/workers/)** | Evaluation and builds both run on workers; each added machine adds capacity |
