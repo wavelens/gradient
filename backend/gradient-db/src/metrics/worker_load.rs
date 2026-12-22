@@ -33,7 +33,7 @@ fn busy_hours_sql(window_hours: i64, project_filter: Option<&str>) -> String {
              AND (finished_at IS NULL OR finished_at > {since}){scope} \
          ) j \
          CROSS JOIN LATERAL (VALUES \
-           ('capability', CASE j.kind WHEN {eval} THEN 'eval' WHEN {build} THEN 'build' WHEN {exec} THEN 'exec' END), \
+           ('capability', CASE j.kind WHEN {eval} THEN 'eval' WHEN {build} THEN 'build' WHEN {hash} THEN 'build' WHEN {exec} THEN 'exec' END), \
            ('capability', CASE WHEN j.kind = {eval} AND j.fetches THEN 'network' END), \
            ('architecture', nullif(nullif(j.architecture, ''), '{builtin}')) \
          ) v(dimension, key) \
@@ -46,6 +46,7 @@ fn busy_hours_sql(window_hours: i64, project_filter: Option<&str>) -> String {
         eval = i16::from(DispatchedJobKind::Eval),
         build = i16::from(DispatchedJobKind::Build),
         exec = i16::from(DispatchedJobKind::Exec),
+        hash = i16::from(DispatchedJobKind::Hash),
         builtin = gradient_types::BUILTIN_ARCH,
     )
 }

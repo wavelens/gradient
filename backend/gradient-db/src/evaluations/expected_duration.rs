@@ -24,7 +24,7 @@ pub async fn get_median_duration_ms_of_last_ten_completed_evaluations_for_task_o
         .filter(CEvaluation::Task.eq(task))
         .filter(CEvaluation::Branch.eq(branch))
         .filter(CEvaluation::Status.eq(EvaluationStatus::Completed))
-        .filter(CEvaluation::Kind.ne(EvaluationKind::Retry))
+        .filter(CEvaluation::Kind.is_not_in([EvaluationKind::Retry, EvaluationKind::Sbom]))
         .filter(CEvaluation::FinishedAt.is_not_null())
         .order_by_desc(CEvaluation::CreatedAt)
         .limit(SAMPLED_EVALUATIONS)

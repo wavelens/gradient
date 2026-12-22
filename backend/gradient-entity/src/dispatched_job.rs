@@ -38,6 +38,8 @@ pub enum DispatchedJobKind {
     Build = 1,
     #[sea_orm(num_value = 2)]
     Exec = 2,
+    #[sea_orm(num_value = 3)]
+    Hash = 3,
 }
 
 #[repr(i16)]

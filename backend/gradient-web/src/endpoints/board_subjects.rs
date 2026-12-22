@@ -32,7 +32,7 @@ impl JobSubject {
         evaluation: EvaluationId,
     ) -> Option<Self> {
         match kind {
-            DispatchedJobKind::Eval => Some(Self::Evaluation(evaluation)),
+            DispatchedJobKind::Eval | DispatchedJobKind::Hash => Some(Self::Evaluation(evaluation)),
             DispatchedJobKind::Build => job_key.and_then(shared_build_of_key).map(Self::Build),
             DispatchedJobKind::Exec => job_key.and_then(exec_job_of_key).map(Self::Exec),
         }

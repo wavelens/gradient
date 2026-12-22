@@ -9,7 +9,7 @@ use super::logging::{PhaseSubjectKind, insert_evaluation_message, record_phase_e
 use crate::DbContext;
 use crate::sql::StatusWrite;
 use chrono::NaiveDateTime;
-use gradient_entity::evaluation::{AbortReason, EvaluationStatus};
+use gradient_entity::evaluation::{AbortReason, EvaluationKind, EvaluationStatus};
 use gradient_entity::transition::Transition;
 use gradient_types::events::EventBus;
 use gradient_types::events::evaluation::{Phase, Reported};
@@ -298,7 +298,9 @@ async fn update_evaluation_status_only_if_changed(
         ) {
             ctx.queue_request_signature_sweep_to_check_all_parent_builds();
         }
-        ctx.events.publish(new_status_event(updated, status));
+        if let Some(event) = new_status_event(updated, status) {
+            ctx.events.publish(event);
+        }
     }
     Ok(updated)
 }
@@ -424,18 +426,20 @@ pub async fn report_evaluation_status<C: ConnectionTrait>(
     now: NaiveDateTime,
 ) -> Result<(), DbErr> {
     store_status_event(db, evaluation, status, now).await?;
-    bus.publish(new_status_event(evaluation, status));
+    if let Some(event) = new_status_event(evaluation, status) {
+        bus.publish(event);
+    }
     Ok(())
 }
 
-fn new_status_event(evaluation: &MEvaluation, status: EvaluationStatus) -> Reported {
-    Reported {
+fn new_status_event(evaluation: &MEvaluation, status: EvaluationStatus) -> Option<Reported> {
+    (evaluation.kind != EvaluationKind::Sbom).then(|| Reported {
         evaluation_id: evaluation.id,
         phase: Phase::from(status),
         status: i16::from(status),
         task: evaluation.task,
         ..Default::default()
-    }
+    })
 }
 
 async fn store_status_event<C: ConnectionTrait>(
@@ -444,8 +448,9 @@ async fn store_status_event<C: ConnectionTrait>(
     status: EvaluationStatus,
     now: NaiveDateTime,
 ) -> Result<(), DbErr> {
-    let event = new_status_event(evaluation, status).into();
-    crate::deliveries::events::record_pending(db, &[event]).await?;
+    if let Some(event) = new_status_event(evaluation, status) {
+        crate::deliveries::events::record_pending(db, &[event.into()]).await?;
+    }
     record_phase_event(
         db,
         PhaseSubjectKind::Evaluation,

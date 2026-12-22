@@ -745,6 +745,7 @@ fn dispatched_job_kind_series_segment(kind: DispatchedJobKind) -> &'static str {
         DispatchedJobKind::Eval => "eval",
         DispatchedJobKind::Build => "build",
         DispatchedJobKind::Exec => "exec",
+        DispatchedJobKind::Hash => "hash",
     }
 }
 

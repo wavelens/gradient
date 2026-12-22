@@ -43,8 +43,10 @@ fn job_abort(job: &dispatched_job::Model, evaluation_running: bool) -> Option<Jo
         (DispatchedJobKind::Build, Some(shared_build)) => {
             Some(JobAbort::BuildForAllEvaluations(shared_build))
         }
-        (DispatchedJobKind::Eval, _) if evaluation_running => Some(JobAbort::Evaluation),
-        (DispatchedJobKind::Eval, _) => Some(JobAbort::Worker(job_id)),
+        (DispatchedJobKind::Eval | DispatchedJobKind::Hash, _) if evaluation_running => {
+            Some(JobAbort::Evaluation)
+        }
+        (DispatchedJobKind::Eval | DispatchedJobKind::Hash, _) => Some(JobAbort::Worker(job_id)),
     }
 }
 

@@ -1418,7 +1418,7 @@ fn aggregate_worker_load(
 
     for j in jobs {
         match j.kind {
-            DispatchedJobKind::Build => bump_in_flight(&mut cap, "build"),
+            DispatchedJobKind::Build | DispatchedJobKind::Hash => bump_in_flight(&mut cap, "build"),
             DispatchedJobKind::Exec => bump_in_flight(&mut cap, "exec"),
             DispatchedJobKind::Eval => {
                 if j.eval_step {

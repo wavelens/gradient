@@ -7,7 +7,7 @@
 use super::evaluation_status::update_evaluation_status;
 use crate::DbContext;
 use crate::evaluations::EvaluationItemFailureAndAbortFlags;
-use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_types::*;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
@@ -46,6 +46,12 @@ pub async fn check_evaluation_done(
     };
 
     if !in_build_phase(&eval) {
+        return Ok(());
+    }
+
+    if eval.kind == EvaluationKind::Sbom
+        && crate::evaluations::sbom::sbom_evaluation_has_missing_hashes(db, evaluation_id).await?
+    {
         return Ok(());
     }
 
