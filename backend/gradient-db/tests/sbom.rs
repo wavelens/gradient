@@ -12,12 +12,14 @@ use gradient_db::evaluations::sbom::{
 };
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_fixtures::database::TestDatabase;
-use gradient_fixtures::shape::shape;
+use gradient_fixtures::shape::{Shape, shape};
 use gradient_types::{DerivationId, EvaluationId};
 use gradient_wire::types::{FileHash, HashValue, OutputPathHashes};
 
 const A: &str = "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0-a.drv";
 const A_OUT: &str = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
+const OTHER_VARIANT_PLACEHOLDER: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+const OTHER_NAR_HASH: &str = "sha256:other";
 
 struct Fixture {
     db: TestDatabase,
@@ -27,22 +29,44 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_from(|shape| shape).await
+}
+
+async fn fixture_with_variant_of_another_project() -> Fixture {
+    let f = fixture_from(|shape| {
+        shape
+            .evaluation(EvaluationId::now_v7())
+            .cached_path(OTHER_VARIANT_PLACEHOLDER, "a")
+    })
+    .await;
+    f.db.execute(&format!(
+        "UPDATE cached_path SET hash = '{A_OUT}', \
+           package = (SELECT package FROM cached_path WHERE hash = '{A_OUT}'), \
+           nar_hash = '{OTHER_NAR_HASH}', nar_object_storage_key = 'other' \
+         WHERE hash = '{OTHER_VARIANT_PLACEHOLDER}'"
+    ))
+    .await;
+    f
+}
+
+async fn fixture_from(extend: impl FnOnce(Shape) -> Shape) -> Fixture {
     let source = EvaluationId::now_v7();
-    let db = shape()
+    let source_shape = shape()
         .evaluation(source)
         .evaluation_status(EvaluationStatus::Completed)
         .derivation(A)
         .output(A_OUT)
         .job()
-        .cached_output(A)
-        .into_database()
-        .await;
+        .cached_output(A);
+    let db = extend(source_shape).into_database().await;
     let sbom = start_sbom_evaluation(&db.connection(), source)
         .await
         .expect("the sbom evaluation starts");
     let derivation = db.find_derivation(A).await.expect("derivation a").id;
     let name = db
-        .texts("SELECT hash || '-' || package FROM cached_path")
+        .texts(&format!(
+            "SELECT hash || '-' || package FROM cached_path WHERE hash = '{A_OUT}'"
+        ))
         .await
         .remove(0);
     Fixture {
@@ -125,15 +149,15 @@ async fn recording_twice_adds_no_rows() {
         &HashAlgorithm::ALL,
     )];
 
-    let first = insert_reported_hashes(&connection, f.derivation, &reports)
+    let first = insert_reported_hashes(&connection, f.sbom, f.derivation, &reports)
         .await
         .unwrap();
-    let second = insert_reported_hashes(&connection, f.derivation, &reports)
+    let second = insert_reported_hashes(&connection, f.sbom, f.derivation, &reports)
         .await
         .unwrap();
 
-    assert_eq!(first, 15);
-    assert_eq!(second, 0);
+    assert_eq!(first.inserted, 15);
+    assert_eq!(second.inserted, 0);
     f.db.finish().await;
 }
 
@@ -142,7 +166,7 @@ async fn nar_only_report_adds_no_file_rows() {
     let f = fixture().await;
     let reports = [report(&f.store_path, &[HashAlgorithm::Blake3], &[])];
 
-    insert_reported_hashes(&f.db.connection(), f.derivation, &reports)
+    insert_reported_hashes(&f.db.connection(), f.sbom, f.derivation, &reports)
         .await
         .unwrap();
 
@@ -157,7 +181,7 @@ async fn file_only_report_adds_no_nar_rows() {
     let f = fixture().await;
     let reports = [report(&f.store_path, &[], &[HashAlgorithm::Md5])];
 
-    insert_reported_hashes(&f.db.connection(), f.derivation, &reports)
+    insert_reported_hashes(&f.db.connection(), f.sbom, f.derivation, &reports)
         .await
         .unwrap();
 
@@ -176,7 +200,7 @@ async fn pending_lists_only_missing_algorithms() {
         &HashAlgorithm::ALL,
         &[HashAlgorithm::Sha1],
     )];
-    insert_reported_hashes(&connection, f.derivation, &reports)
+    insert_reported_hashes(&connection, f.sbom, f.derivation, &reports)
         .await
         .unwrap();
 
@@ -204,7 +228,7 @@ async fn a_file_chunk_without_marker_leaves_files_missing() {
     let connection = f.db.connection();
     let mut chunk = report(&f.store_path, &HashAlgorithm::ALL, &HashAlgorithm::ALL);
     chunk.complete_file_algorithms.clear();
-    insert_reported_hashes(&connection, f.derivation, &[chunk])
+    insert_reported_hashes(&connection, f.sbom, f.derivation, &[chunk])
         .await
         .unwrap();
 
@@ -223,7 +247,7 @@ async fn path_without_regular_files_is_complete_after_marker() {
     let mut without_files = report(&f.store_path, &HashAlgorithm::ALL, &[]);
     without_files.complete_file_algorithms = HashAlgorithm::ALL.to_vec();
 
-    insert_reported_hashes(&connection, f.derivation, &[without_files])
+    insert_reported_hashes(&connection, f.sbom, f.derivation, &[without_files])
         .await
         .unwrap();
 
@@ -255,11 +279,12 @@ async fn a_report_for_another_derivation_adds_no_rows() {
         &HashAlgorithm::ALL,
     )];
 
-    let inserted = insert_reported_hashes(&f.db.connection(), DerivationId::now_v7(), &reports)
-        .await
-        .unwrap();
+    let inserted =
+        insert_reported_hashes(&f.db.connection(), f.sbom, DerivationId::now_v7(), &reports)
+            .await
+            .unwrap();
 
-    assert_eq!(inserted, 0);
+    assert_eq!(inserted.inserted, 0);
     f.db.finish().await;
 }
 
@@ -271,7 +296,7 @@ async fn cascade_deletes_hash_rows() {
         &HashAlgorithm::ALL,
         &HashAlgorithm::ALL,
     )];
-    insert_reported_hashes(&f.db.connection(), f.derivation, &reports)
+    insert_reported_hashes(&f.db.connection(), f.sbom, f.derivation, &reports)
         .await
         .unwrap();
 
@@ -280,5 +305,86 @@ async fn cascade_deletes_hash_rows() {
     for table in ["nar_extra_hash", "nar_file_hash", "nar_file_hash_complete"] {
         assert_eq!(count(&f.db, table).await, "0", "{table}");
     }
+    f.db.finish().await;
+}
+
+#[tokio::test]
+async fn hashes_stored_on_another_projects_variant_leave_the_evaluation_incomplete() {
+    let f = fixture_with_variant_of_another_project().await;
+    let connection = f.db.connection();
+    f.db.execute(&format!(
+        "INSERT INTO nar_extra_hash (cached_path, algorithm, digest) \
+         SELECT cp.id, a, '00' FROM cached_path cp, unnest(ARRAY[{all}]::int2[]) a \
+         WHERE cp.nar_hash = '{OTHER_NAR_HASH}'; \
+         INSERT INTO nar_file_hash_complete (cached_path, algorithm) \
+         SELECT cp.id, a FROM cached_path cp, unnest(ARRAY[{all}]::int2[]) a \
+         WHERE cp.nar_hash = '{OTHER_NAR_HASH}'",
+        all = HashAlgorithm::ALL
+            .map(|algorithm| i16::from(algorithm).to_string())
+            .join(", "),
+    ))
+    .await;
+
+    assert!(
+        sbom_evaluation_has_missing_hashes(&connection, f.sbom)
+            .await
+            .unwrap()
+    );
+    assert!(
+        sbom_evaluation_has_missing_output_hash_algorithms(&connection, f.sbom, f.derivation)
+            .await
+            .unwrap()
+    );
+    let pending = list_derivations_missing_output_hash_algorithms(&connection, &[f.sbom])
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].nar, HashAlgorithm::ALL.to_vec());
+    f.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_report_for_another_projects_variant_stores_nothing_and_names_the_path() {
+    let f = fixture_with_variant_of_another_project().await;
+    let connection = f.db.connection();
+    let reports = [OutputPathHashes {
+        nar_hash: OTHER_NAR_HASH.to_owned(),
+        ..report(&f.store_path, &HashAlgorithm::ALL, &HashAlgorithm::ALL)
+    }];
+
+    let stored = insert_reported_hashes(&connection, f.sbom, f.derivation, &reports)
+        .await
+        .unwrap();
+
+    assert_eq!(stored.inserted, 0);
+    assert_eq!(stored.unmatched, vec![f.store_path.clone()]);
+    assert!(
+        sbom_evaluation_has_missing_hashes(&connection, f.sbom)
+            .await
+            .unwrap()
+    );
+    f.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_report_for_the_variant_the_project_reads_completes_the_evaluation() {
+    let f = fixture_with_variant_of_another_project().await;
+    let connection = f.db.connection();
+    let reports = [report(
+        &f.store_path,
+        &HashAlgorithm::ALL,
+        &HashAlgorithm::ALL,
+    )];
+
+    let stored = insert_reported_hashes(&connection, f.sbom, f.derivation, &reports)
+        .await
+        .unwrap();
+
+    assert!(stored.unmatched.is_empty());
+    assert!(
+        !sbom_evaluation_has_missing_hashes(&connection, f.sbom)
+            .await
+            .unwrap()
+    );
     f.db.finish().await;
 }

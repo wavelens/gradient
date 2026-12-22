@@ -6,8 +6,8 @@
 
 use gradient_db::evaluations::sbom::start_sbom_evaluation;
 use gradient_entity::evaluation::{self, EvaluationStatus};
-use gradient_fixtures::shape::shape;
 use gradient_fixtures::database::TestDatabase;
+use gradient_fixtures::shape::shape;
 use gradient_graph::testing;
 use gradient_scheduler::jobs::sbom_job_key;
 use gradient_types::ids::EvaluationId;

@@ -94,9 +94,14 @@ impl Sbom {
                 }
             })
             .collect();
-        insert_reported_hashes(&self.case.db.connection(), self.derivation, &reports)
-            .await
-            .expect("the hashes are stored");
+        insert_reported_hashes(
+            &self.case.db.connection(),
+            self.evaluation,
+            self.derivation,
+            &reports,
+        )
+        .await
+        .expect("the hashes are stored");
     }
 
     async fn hash_once(&self, worker: &str) {
