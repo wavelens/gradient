@@ -519,7 +519,11 @@ mod tests {
             Some(JobSubject::Build(shared_build))
         );
         assert_eq!(
-            JobSubject::of_key(DispatchedJobKind::Compute, Some("hash:x:y"), evaluation),
+            JobSubject::of_key(
+                DispatchedJobKind::Compute,
+                Some("sbom-outputs:x:y"),
+                evaluation
+            ),
             Some(JobSubject::Evaluation(evaluation))
         );
         assert_eq!(

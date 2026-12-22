@@ -23,7 +23,7 @@ use gradient_wire::types::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
-use tracing::{Instrument as _, debug, debug_span, error, info, warn};
+use tracing::{Instrument as _, debug, debug_span, error, info, info_span, warn};
 
 use gradient_wire::messages::JobUpdateKind;
 use gradient_wire::types::BuildStage;
@@ -702,32 +702,23 @@ impl SchedulerJobEvents {
                 }
             }
             JobUpdateKind::Compressing => {}
-            JobUpdateKind::OutputHashes { outputs } => {
+            JobUpdateKind::StepResult(result) => {
                 let Some((evaluation, derivation)) =
-                    gradient_db::scheduling::assignment_record::hash_job_of_key(&job_id)
+                    gradient_db::scheduling::assignment_record::sbom_outputs_job_of_key(&job_id)
                 else {
-                    warn!(%peer_id, %job_id, "A worker reported output hashes for a job that isn't a hash job. The server can ignore this report.");
+                    warn!(%peer_id, %job_id, "A worker reported the result of a step for a job that doesn't belong to an SBOM evaluation. The server can ignore that result.");
                     return;
                 };
-                for output in outputs.iter().filter(|o| o.skipped_non_utf8_files > 0) {
-                    warn!(%peer_id, %job_id, store_path = %output.store_path, skipped = output.skipped_non_utf8_files, "The worker skipped files whose names are not valid UTF-8 while it hashed the output files. The list of file hashes for this output is incomplete.");
-                }
-                match gradient_db::evaluations::sbom::insert_reported_hashes(
+                if let Err(e) = gradient_db::evaluations::compute_pipeline::store_compute_result(
                     &scheduler.db.worker_db,
                     evaluation,
                     derivation,
-                    &outputs,
+                    &result,
                 )
+                .instrument(info_span!("store_compute_result", %peer_id, %job_id))
                 .await
                 {
-                    Ok(stored) => {
-                        for store_path in stored.unmatched {
-                            warn!(%peer_id, %job_id, %store_path, "A worker reported output hashes for a store path, but no stored copy of that path that the project can read has this NAR hash. The server did not store these hashes.");
-                        }
-                    }
-                    Err(e) => {
-                        error!(%peer_id, %job_id, error = %e, "Failed to store the output hashes that the worker reported.");
-                    }
+                    error!(%peer_id, %job_id, error = %e, "Failed to store the step result that the worker reported.");
                 }
             }
             JobUpdateKind::ProgramStarted => {

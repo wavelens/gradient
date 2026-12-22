@@ -19,7 +19,7 @@ pub use crate::types::{
     HashAlgorithm, HashValue, HttpsGitCredential, InputFetch, InputFetchState, InputUpdateSpec,
     Job, JobKind, JobPhase, JobPhaseSpan, JobUpdateKind, NixChannelInput, NixChannelInputPinned,
     NixChannelPin, OutputPathHashes, QueryMode, Realisation, RequiredPath, ResourceUsageSegment,
-    RunningAssignment, VmStateKind, WorkerReportAssignment,
+    RunningAssignment, StepResult, VmStateKind, WorkerReportAssignment,
 };
 pub use crate::types::{
     CompletedMultipart, GrantTarget, NarUploadMetadata, PresignedMultipart, SegmentFetch,
@@ -72,7 +72,7 @@ pub const STOP_JOB_AT_PHASE_END_SINCE: u16 = 76;
 
 pub const HIDE_OTHER_EVAL_STORE_PATHS_SINCE: u16 = 78;
 
-pub const COMPUTE_JOB_HASH_REPORT_SINCE: u16 = 78;
+pub const JOB_COMPUTE_SINCE: u16 = 78;
 
 pub const MAX_PROTO_BATCH_BYTES: usize = 4 * 1024 * 1024;
 

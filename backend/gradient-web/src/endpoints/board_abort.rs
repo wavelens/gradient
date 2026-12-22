@@ -169,8 +169,12 @@ mod tests {
     }
 
     #[test]
-    fn a_hash_job_is_aborted_like_the_eval_job_of_its_evaluation() {
-        let key = format!("hash:{}:{}", EvaluationId::now_v7(), DerivationId::now_v7());
+    fn a_sbom_outputs_job_is_aborted_like_the_eval_job_of_its_evaluation() {
+        let key = format!(
+            "sbom-outputs:{}:{}",
+            EvaluationId::now_v7(),
+            DerivationId::now_v7()
+        );
         let hash = job(DispatchedJobKind::Compute, &key);
         assert_eq!(job_abort(&hash, true), Some(JobAbort::Evaluation));
         assert_eq!(job_abort(&hash, false), Some(JobAbort::Worker(key)));

@@ -22,7 +22,7 @@ use sea_orm::{ConnectionTrait, DbErr, EntityTrait, Iterable, Set};
 use tracing::debug;
 
 use crate::DbContext;
-use crate::scheduling::assignment_record::hash_job_predicate_sql;
+use crate::scheduling::assignment_record::sbom_outputs_job_predicate_sql;
 
 pub(super) struct BuildCount {
     pub(super) name: &'static str,
@@ -729,7 +729,7 @@ pub(super) fn dispatch_wait_sql(range: &SourceRange) -> String {
                 count(*)::bigint, sum({ms}), min({ms}), max({ms}), sum(power({ms}, 2)), NULL \
          FROM dispatched_job dj \
          WHERE dj.kind = {compute} \
-           AND NOT {is_hash_job} \
+           AND NOT {is_sbom_outputs_job} \
            AND dj.ready_at IS NOT NULL \
            AND {in_range} \
          GROUP BY date_trunc('minute', dj.dispatched_at), dj.project \
@@ -738,7 +738,7 @@ pub(super) fn dispatch_wait_sql(range: &SourceRange) -> String {
         upsert = on_conflict_update_changed(STATISTICS_COLUMNS, ConflictRule::Overwrite),
         minute = i16::from(RollupGranularity::Minute),
         compute = i16::from(DispatchedJobKind::Compute),
-        is_hash_job = hash_job_predicate_sql("dj.job_id"),
+        is_sbom_outputs_job = sbom_outputs_job_predicate_sql("dj.job_id"),
         in_range = range.timestamp_range_condition("dj.dispatched_at"),
     )
 }
@@ -843,7 +843,7 @@ pub(super) fn cascade_sql(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduling::assignment_record::{BUILD_KEY_PREFIX, HASH_KEY_PREFIX};
+    use crate::scheduling::assignment_record::{BUILD_KEY_PREFIX, SBOM_OUTPUTS_KEY_PREFIX};
     use gradient_fixtures::database::TestDatabase;
 
     fn last_quarter_hour() -> SourceRange {
@@ -1197,7 +1197,7 @@ mod tests {
             .eval_assignment()
             .assignment_option(|a| {
                 a.kind = DispatchedJobKind::Compute;
-                a.job_id = Some(format!("{HASH_KEY_PREFIX}{}", a.id));
+                a.job_id = Some(format!("{SBOM_OUTPUTS_KEY_PREFIX}{}", a.id));
             })
             .phase(phase.as_i16(), 0, 200)
             .eval_assignment()
@@ -1265,7 +1265,7 @@ mod tests {
             .eval_assignment()
             .assignment_option(|a| {
                 build(Some(9000))(a);
-                a.job_id = Some(format!("{HASH_KEY_PREFIX}{}", a.id));
+                a.job_id = Some(format!("{SBOM_OUTPUTS_KEY_PREFIX}{}", a.id));
             })
             .eval_assignment()
             .assignment_option(build(None))

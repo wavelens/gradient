@@ -845,9 +845,10 @@ pub(crate) fn assignment_row(
     connection: WorkerConnectionId,
     now: chrono::NaiveDateTime,
 ) -> gradient_entity::dispatched_job::Model {
-    let is_hash_job = rec.kind == gradient_entity::dispatched_job::DispatchedJobKind::Compute
+    let is_sbom_outputs_job = rec.kind
+        == gradient_entity::dispatched_job::DispatchedJobKind::Compute
         && rec.derivation_build.is_none();
-    let input_metrics = (!is_hash_job).then_some(&rec.job_context);
+    let input_metrics = (!is_sbom_outputs_job).then_some(&rec.job_context);
     gradient_entity::dispatched_job::Model {
         id: rec.assignment_id,
         kind: rec.kind,
@@ -1018,7 +1019,7 @@ async fn claim(
 mod tests {
     use super::*;
     use crate::jobs::PendingJob;
-    use crate::test_jobs::{build_job, hash_job};
+    use crate::test_jobs::{build_job, sbom_outputs_job};
     use gradient_wire::types::Job;
 
     fn build_assignment(derivation: DerivationId) -> (usize, Assignment) {
@@ -1078,12 +1079,15 @@ mod tests {
             missing_count(build_job(evaluation, project, DerivationBuildId::now_v7())),
             Some(4)
         );
-        assert_eq!(missing_count(hash_job(evaluation, project)), None);
+        assert_eq!(missing_count(sbom_outputs_job(evaluation, project)), None);
     }
 
     #[test]
-    fn a_claimed_hash_job_needs_no_input_closure() {
-        let hash = compute_assignment(hash_job(EvaluationId::now_v7(), ProjectId::now_v7()));
+    fn a_claimed_sbom_outputs_job_needs_no_input_closure() {
+        let hash = compute_assignment(sbom_outputs_job(
+            EvaluationId::now_v7(),
+            ProjectId::now_v7(),
+        ));
 
         assert_eq!(
             derivation_needing_input_closure(&hash, BuildClaimResult::Claimed),

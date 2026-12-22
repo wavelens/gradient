@@ -16,14 +16,14 @@ mod eval_split;
 mod failures;
 mod guest_channel;
 mod handles;
-#[cfg(test)]
-mod hash_job_session;
 mod inbound;
 mod job_events;
 mod log_lane;
 mod nar;
 mod nar_serve;
 mod refusal;
+#[cfg(test)]
+mod sbom_outputs_job_session;
 mod session;
 mod session_actor;
 mod session_authorization;

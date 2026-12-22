@@ -12,7 +12,9 @@ use gradient_db::graph::can_start::ParentWithPendingInput;
 use gradient_db::lookup::{by_id, by_ids};
 use tracing::{info, warn};
 
-use gradient_db::evaluations::sbom::sbom_evaluation_has_missing_output_hash_algorithms;
+use gradient_db::evaluations::compute_pipeline::{
+    MissingResultTarget, collect_pending_derivations,
+};
 use gradient_db::scheduling::assignment_record::{eval_attempts, finish_dispatched_job};
 use gradient_db::status::update_evaluation_status;
 use gradient_entity::build::BuildStatus;
@@ -29,9 +31,9 @@ use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::cluster::{Failure, MemberReport};
 use crate::exec_secrets::SecretResolutionError;
-use crate::jobs::{PendingComputeJob, PendingEvalJob, PendingJob, hash_job_key};
+use crate::jobs::{PendingComputeJob, PendingEvalJob, PendingJob, sbom_outputs_job_key};
 
-const HASH_JOB_MAX_ATTEMPTS: u64 = 3;
+const SBOM_OUTPUTS_JOB_MAX_ATTEMPTS: u64 = 3;
 
 const MAX_BUILD_PRODUCTS_PER_REPORT: usize = 1_000;
 
@@ -341,7 +343,7 @@ impl Scheduler {
             }
             PendingJob::Compute(j) => {
                 let Some(shared_build) = j.derivation_build else {
-                    return self.on_hash_job_complete(&j).await;
+                    return self.on_sbom_outputs_job_complete(&j).await;
                 };
                 let substitute_log = self
                     .graph
@@ -371,30 +373,32 @@ impl Scheduler {
         }
     }
 
-    async fn on_hash_job_complete(&self, job: &PendingComputeJob) -> Result<()> {
-        match sbom_evaluation_has_missing_output_hash_algorithms(
-            &self.db.worker_db,
-            job.evaluation_id,
-            job.derivation,
-        )
-        .await
-        {
-            Ok(false) => Ok(()),
-            Ok(true) => {
+    async fn on_sbom_outputs_job_complete(&self, job: &PendingComputeJob) -> Result<()> {
+        let target = MissingResultTarget::Derivation {
+            evaluation: job.evaluation_id,
+            derivation: job.derivation,
+        };
+        match collect_pending_derivations(&self.db.worker_db, target).await {
+            Ok(missing) if missing.is_empty() => Ok(()),
+            Ok(_) => {
                 self.fail_evaluation_permanently(
                     job.evaluation_id,
-                    "The worker finished the hash job, but it did not report every requested hash of the derivation outputs.".into(),
+                    "The worker finished the job, but it did not report every requested result for the derivation outputs.".into(),
                 )
                 .await
             }
             Err(e) => {
-                warn!(evaluation_id = %job.evaluation_id, derivation = %job.derivation, error = %e, "Unable to determine whether the hash job reported all requested hashes.");
+                warn!(evaluation_id = %job.evaluation_id, derivation = %job.derivation, error = %e, "Unable to determine whether the worker reported all requested results for the derivation outputs.");
                 Ok(())
             }
         }
     }
 
-    async fn on_hash_job_failure(&self, job: &PendingComputeJob, failure: &Failure) -> Result<()> {
+    async fn on_sbom_outputs_job_failure(
+        &self,
+        job: &PendingComputeJob,
+        failure: &Failure,
+    ) -> Result<()> {
         if matches!(
             failure.kind,
             BuildFailureKind::Aborted | BuildFailureKind::Canceled
@@ -402,12 +406,12 @@ impl Scheduler {
             return Ok(());
         }
         if failure.kind != BuildFailureKind::Permanent {
-            let job_key = hash_job_key(job.evaluation_id, job.derivation);
+            let job_key = sbom_outputs_job_key(job.evaluation_id, job.derivation);
             match eval_attempts(&self.db.worker_db, &job_key).await {
-                Ok(attempts) if attempts.without_lost_workers >= HASH_JOB_MAX_ATTEMPTS => {}
+                Ok(attempts) if attempts.without_lost_workers >= SBOM_OUTPUTS_JOB_MAX_ATTEMPTS => {}
                 Ok(_) => return Ok(()),
                 Err(e) => {
-                    warn!(evaluation_id = %job.evaluation_id, derivation = %job.derivation, error = %e, "Failed to count the previous attempts of the hash job.");
+                    warn!(evaluation_id = %job.evaluation_id, derivation = %job.derivation, error = %e, "Failed to count previous attempts for the SBOM evaluation job.");
                     return Ok(());
                 }
             }
@@ -575,7 +579,7 @@ impl Scheduler {
                 r
             }
             PendingJob::Compute(j) => match j.derivation_build {
-                None => self.on_hash_job_failure(&j, failure).await,
+                None => self.on_sbom_outputs_job_failure(&j, failure).await,
                 Some(shared_build) => {
                     let r = self
                         .graph

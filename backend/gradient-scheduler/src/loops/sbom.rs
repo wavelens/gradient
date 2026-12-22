@@ -8,27 +8,26 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gradient_db::evaluations::sbom::{
-    PendingHashWork, active_evaluation_ids, list_derivations_missing_output_hash_algorithms,
+use gradient_db::evaluations::compute_pipeline::{
+    DerivationToCompute, MissingResultTarget, collect_pending_derivations,
 };
+use gradient_db::evaluations::sbom::active_evaluation_ids;
 use gradient_db::status::check_evaluation_done;
 use gradient_types::ids::EvaluationId;
 use gradient_util::supervision::{Pass, PassError};
-use gradient_wire::types::{
-    BuildRequirement, BuildSpec, BuildSpecKind, ComputeJob, ComputeStep, DerivationOutput,
-};
+use gradient_wire::types::{BuildRequirement, BuildSpec, BuildSpecKind, ComputeJob};
 use tracing::warn;
 
 use crate::Scheduler;
 use crate::cluster::Route;
-use crate::jobs::{PendingComputeJob, PendingJob, hash_job_key};
+use crate::jobs::{PendingComputeJob, PendingJob, sbom_outputs_job_key};
 
-pub(crate) struct SbomHashQueueLoop {
+pub(crate) struct SbomOutputsQueueLoop {
     pub(crate) scheduler: Arc<Scheduler>,
 }
 
-impl Pass for SbomHashQueueLoop {
-    const NAME: &'static str = "sbom-hash-queue";
+impl Pass for SbomOutputsQueueLoop {
+    const NAME: &'static str = "sbom-outputs-queue";
     const BUDGET: Duration = super::ASSIGN_BUDGET;
 
     fn period(&self) -> Duration {
@@ -36,12 +35,14 @@ impl Pass for SbomHashQueueLoop {
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        assign_hash_jobs(&self.scheduler).await.map_err(Into::into)
+        assign_sbom_outputs_jobs(&self.scheduler)
+            .await
+            .map_err(Into::into)
     }
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
-pub(crate) async fn assign_hash_jobs(scheduler: &Scheduler) -> anyhow::Result<()> {
+pub(crate) async fn assign_sbom_outputs_jobs(scheduler: &Scheduler) -> anyhow::Result<()> {
     if scheduler.draining.is_draining().await {
         return Ok(());
     }
@@ -50,45 +51,40 @@ pub(crate) async fn assign_hash_jobs(scheduler: &Scheduler) -> anyhow::Result<()
         return Ok(());
     }
     let tracked = scheduler
-        .retain_hash_jobs_for_active_evaluations(active.iter().copied().collect())
+        .retain_sbom_outputs_jobs_for_active_evaluations(active.iter().copied().collect())
         .await?;
     let untracked: Vec<EvaluationId> = active
         .into_iter()
         .filter(|evaluation| !tracked.contains(evaluation))
         .collect();
-    let work = list_derivations_missing_output_hash_algorithms(&scheduler.db.worker_db, &untracked)
-        .await?;
+    let work = collect_pending_derivations(
+        &scheduler.db.worker_db,
+        MissingResultTarget::Evaluations(&untracked),
+    )
+    .await?;
     let with_work: HashSet<EvaluationId> = work.iter().map(|w| w.evaluation).collect();
     let now = gradient_types::now();
     let routed = work
         .into_iter()
         .map(|w| {
-            let key = hash_job_key(w.evaluation, w.derivation);
-            (Route::Single, key.clone(), hash_job(key, w, now))
+            let key = sbom_outputs_job_key(w.evaluation, w.derivation);
+            (Route::Single, key.clone(), sbom_outputs_job(key, w, now))
         })
         .collect();
     scheduler.enqueue_many_routed(routed).await?;
     for evaluation in untracked.into_iter().filter(|e| !with_work.contains(e)) {
         if let Err(e) = check_evaluation_done(&scheduler.db, evaluation).await {
-            warn!(%evaluation, error = %e, "Failed to complete an SBOM evaluation with no remaining hash work.");
+            warn!(%evaluation, error = %e, "Failed to complete an SBOM evaluation with no missing results.");
         }
     }
     Ok(())
 }
 
-fn hash_job(key: String, work: PendingHashWork, now: chrono::NaiveDateTime) -> PendingJob {
-    let steps = [
-        (!work.nar.is_empty()).then_some(ComputeStep::HashNarOutputs(work.nar)),
-        (!work.files.is_empty()).then_some(ComputeStep::HashOutputFiles(work.files)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let outputs = work
-        .outputs
-        .into_iter()
-        .map(|(name, path)| DerivationOutput { name, path })
-        .collect();
+fn sbom_outputs_job(
+    key: String,
+    work: DerivationToCompute,
+    now: chrono::NaiveDateTime,
+) -> PendingJob {
     PendingJob::Compute(PendingComputeJob {
         evaluation_id: work.evaluation,
         project_id: work.project,
@@ -97,14 +93,14 @@ fn hash_job(key: String, work: PendingHashWork, now: chrono::NaiveDateTime) -> P
             build: BuildSpec {
                 build_id: key,
                 kind: BuildSpecKind::Download,
-                outputs,
+                outputs: work.outputs,
                 ..BuildSpec::default()
             },
             requirement: BuildRequirement {
                 architecture: gradient_types::BUILTIN_ARCH.to_owned(),
                 ..BuildRequirement::default()
             },
-            steps,
+            steps: work.steps.into(),
         },
         queued_at: now,
         ready_at: now,

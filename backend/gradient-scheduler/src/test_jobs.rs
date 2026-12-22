@@ -107,7 +107,10 @@ pub(crate) fn eval_job(peer: ProjectId) -> PendingEvalJob {
     }
 }
 
-pub(crate) fn hash_job(evaluation_id: EvaluationId, project_id: ProjectId) -> PendingComputeJob {
+pub(crate) fn sbom_outputs_job(
+    evaluation_id: EvaluationId,
+    project_id: ProjectId,
+) -> PendingComputeJob {
     PendingComputeJob {
         derivation: DerivationId::now_v7(),
         evaluation_id,

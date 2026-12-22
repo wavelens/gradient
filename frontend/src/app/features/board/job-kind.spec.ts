@@ -22,7 +22,7 @@ describe('job kind labels', () => {
     expect([0, 1, 2].map(jobKindName)).toEqual(['eval', 'build', 'exec']);
   });
 
-  it('tells a package build from a hash job, which has the same kind but no build', () => {
+  it('tells a package build from an SBOM job, which has the same kind but no build', () => {
     expect(isPackageBuildJob({ kind: 1, build_id: 'b1' })).toBe(true);
     expect(isPackageBuildJob({ kind: 1, build_id: null, derivation_build_id: 'a1' })).toBe(true);
     expect(isPackageBuildJob({ kind: 1, build_id: null, derivation_build_id: null })).toBe(false);

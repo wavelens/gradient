@@ -40,15 +40,17 @@ pub const EVAL_KEY_PREFIX: &str = "eval:";
 pub const BUILD_KEY_PREFIX: &str = "build:";
 pub const EXEC_KEY_PREFIX: &str = "exec:";
 pub const CONTINUE_KEY_PREFIX: &str = "continue:";
-pub const HASH_KEY_PREFIX: &str = "hash:";
+pub const SBOM_OUTPUTS_KEY_PREFIX: &str = "sbom-outputs:";
 
-pub fn hash_job_of_key(job_id: &str) -> Option<(EvaluationId, DerivationId)> {
-    let (evaluation, derivation) = job_id.strip_prefix(HASH_KEY_PREFIX)?.split_once(':')?;
+pub fn sbom_outputs_job_of_key(job_id: &str) -> Option<(EvaluationId, DerivationId)> {
+    let (evaluation, derivation) = job_id
+        .strip_prefix(SBOM_OUTPUTS_KEY_PREFIX)?
+        .split_once(':')?;
     Some((evaluation.parse().ok()?, derivation.parse().ok()?))
 }
 
-pub fn hash_job_predicate_sql(job_id_expr: &str) -> String {
-    format!("coalesce({job_id_expr}, '') LIKE '{HASH_KEY_PREFIX}%'")
+pub fn sbom_outputs_job_predicate_sql(job_id_expr: &str) -> String {
+    format!("coalesce({job_id_expr}, '') LIKE '{SBOM_OUTPUTS_KEY_PREFIX}%'")
 }
 
 pub fn shared_build_of_key(job_id: &str) -> Option<DerivationBuildId> {
@@ -167,7 +169,7 @@ pub enum ClaimGate {
     Exec {
         exec_job: ExecJobId,
     },
-    Hash {
+    SbomOutputs {
         evaluation: EvaluationId,
     },
 }
@@ -225,7 +227,7 @@ impl ClaimGate {
                     ))
                     .to_owned()
             }
-            ClaimGate::Hash { evaluation } => {
+            ClaimGate::SbomOutputs { evaluation } => {
                 select_nonterminal_evaluation_by_id(evaluation)
             }
             ClaimGate::Exec { exec_job } => Query::select()

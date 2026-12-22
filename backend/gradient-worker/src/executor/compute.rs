@@ -6,18 +6,21 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use gradient_wire::messages::BuildSpec;
+use gradient_wire::messages::{BuildProgressPhase, BuildSpec};
 use gradient_wire::types::{ComputeJob, ComputeStep};
 use tracing::instrument;
 
 use crate::nix::gcroots::GcRootHandle;
 use crate::proto::job::JobUpdater;
+use crate::proto::prefetch::pull_cached;
 
 use super::build::Build;
 use super::hash::Hash;
 use super::prefetch::Prefetch;
 use super::upload::{self, Upload};
-use super::{AbortSignal, EarlyBuildInputs, JobExecutor, named_outputs, split_already_realised};
+use super::{
+    AbortSignal, EarlyBuildInputs, JobExecutor, failure, named_outputs, split_already_realised,
+};
 
 type NamedOutputs = Vec<(String, String)>;
 
@@ -30,7 +33,6 @@ pub(super) struct RunningComputeJob<'a> {
     pub(super) gc_handles: Vec<GcRootHandle>,
     pub(super) outputs: Vec<upload::OutputNar<'a>>,
     pub(super) output_store_paths: Option<Vec<String>>,
-    pub(super) pending_hash: Option<Hash>,
     presence: Option<(NamedOutputs, NamedOutputs)>,
 }
 
@@ -44,6 +46,35 @@ impl RunningComputeJob<'_> {
         }
         self.presence.clone().unwrap_or_default()
     }
+
+    pub(super) async fn fetch_outputs_with_gc_roots(&mut self) -> Result<Vec<String>> {
+        let store_paths = self.output_store_paths.clone().unwrap_or_else(|| {
+            named_outputs(self.build)
+                .into_iter()
+                .map(|(_, path)| path)
+                .collect()
+        });
+        if store_paths.is_empty() {
+            return Ok(store_paths);
+        }
+        let build_id = &self.build.build_id;
+        let mut progress = self
+            .updater
+            .build_progress(build_id.clone(), BuildProgressPhase::Download);
+        pull_cached(
+            &self.executor.store,
+            store_paths.clone(),
+            self.updater,
+            &mut progress,
+        )
+        .await
+        .map_err(|e| failure::classify_prefetch_error(build_id, e))?;
+        for store_path in &store_paths {
+            self.gc_handles
+                .push(self.executor.gcroots.add(store_path).await);
+        }
+        Ok(store_paths)
+    }
 }
 
 #[async_trait]
@@ -55,20 +86,15 @@ pub(super) trait Step: Send + Sync {
     async fn run(&self, job: &mut RunningComputeJob<'_>) -> Result<()>;
 }
 
-fn step_to_runner(step: &ComputeStep) -> Box<dyn Step> {
-    match step {
+fn step_to_runner(step: &ComputeStep, all_steps: &[ComputeStep]) -> Option<Box<dyn Step>> {
+    Some(match step {
         ComputeStep::Prefetch => Box::new(Prefetch),
         ComputeStep::Build => Box::new(Build),
         ComputeStep::Upload => Box::new(Upload),
-        ComputeStep::HashNarOutputs(algorithms) => Box::new(Hash {
-            nar: algorithms.clone(),
-            ..Hash::default()
-        }),
-        ComputeStep::HashOutputFiles(algorithms) => Box::new(Hash {
-            files: algorithms.clone(),
-            ..Hash::default()
-        }),
-    }
+        ComputeStep::HashNarOutputs(_) | ComputeStep::HashOutputFiles(_) => {
+            Box::new(Hash::from_steps(step, all_steps)?)
+        }
+    })
 }
 
 impl JobExecutor {
@@ -81,7 +107,11 @@ impl JobExecutor {
         early_inputs: Option<EarlyBuildInputs>,
     ) -> Result<()> {
         abort.check()?;
-        let steps: Vec<_> = job.steps.iter().map(step_to_runner).collect();
+        let steps: Vec<_> = job
+            .steps
+            .iter()
+            .filter_map(|step| step_to_runner(step, &job.steps))
+            .collect();
         let mut run = RunningComputeJob {
             executor: self,
             build: &job.build,
@@ -91,7 +121,6 @@ impl JobExecutor {
             gc_handles: Vec::new(),
             outputs: Vec::new(),
             output_store_paths: None,
-            pending_hash: None,
             presence: None,
         };
         for step in &steps {
@@ -112,7 +141,7 @@ mod tests {
         B_OUT, drv_file, start_fake_daemon_and_updater, store_path,
     };
     use gradient_wire::messages::{BuildFailureKind, BuildJob, BuildStage, DerivationOutput};
-    use gradient_wire::types::{HashAlgorithm, JobPhase, JobUpdateKind};
+    use gradient_wire::types::{HashAlgorithm, JobPhase, JobUpdateKind, StepResult};
     use gradient_wire::{JOB_LIMITS_SINCE, PROTO_VERSIONS};
 
     fn job_hashing_output_nar(output: &str) -> ComputeJob {
@@ -142,53 +171,29 @@ mod tests {
             .expect("the test binary links a library from /nix/store")
     }
 
-    async fn pending_hash_before_first_step(steps: &[ComputeStep]) -> Option<Hash> {
-        let mut fixture = start_fake_daemon_and_updater(*PROTO_VERSIONS.end(), vec![]).await;
-        let gcroots = tempfile::tempdir().unwrap();
-        let executor = crate::worker::test_executor(gcroots.path());
-        let mut job = RunningComputeJob {
-            executor: &executor,
-            build: &BuildSpec::default(),
-            updater: &mut fixture.updater,
-            abort: AbortSignal::never(),
-            early_inputs: None,
-            gc_handles: Vec::new(),
-            outputs: Vec::new(),
-            output_store_paths: None,
-            pending_hash: None,
-            presence: None,
-        };
-        for step in steps {
-            step_to_runner(step)
-                .before_first_step(&mut job)
-                .await
-                .unwrap();
-        }
-        job.pending_hash
-    }
-
-    #[tokio::test]
-    async fn a_build_job_requests_no_hashes() {
-        assert_eq!(
-            pending_hash_before_first_step(ComputeStep::BUILD_JOB).await,
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn hash_steps_merge_their_algorithms_once() {
+    #[test]
+    fn hash_steps_merge_their_algorithms_once() {
         let steps = [
             ComputeStep::HashNarOutputs(vec![HashAlgorithm::Sha512, HashAlgorithm::Blake3]),
             ComputeStep::HashOutputFiles(vec![HashAlgorithm::Md5]),
             ComputeStep::HashNarOutputs(vec![HashAlgorithm::Blake3]),
         ];
 
+        let runners: Vec<Option<Hash>> = steps
+            .iter()
+            .map(|step| Hash::from_steps(step, &steps))
+            .collect();
+
         assert_eq!(
-            pending_hash_before_first_step(&steps).await,
-            Some(Hash {
-                nar: vec![HashAlgorithm::Blake3, HashAlgorithm::Sha512],
-                files: vec![HashAlgorithm::Md5],
-            })
+            runners,
+            vec![
+                Some(Hash {
+                    nar: vec![HashAlgorithm::Blake3, HashAlgorithm::Sha512],
+                    files: vec![HashAlgorithm::Md5],
+                }),
+                None,
+                None,
+            ]
         );
     }
 
@@ -374,7 +379,7 @@ mod tests {
         assert!(
             matches!(
                 updates.as_slice(),
-                [JobUpdateKind::OutputHashes { outputs }]
+                [JobUpdateKind::StepResult(StepResult::OutputHashes(outputs))]
                     if outputs.len() == 1 && outputs[0].store_path == output
             ),
             "{updates:?}"

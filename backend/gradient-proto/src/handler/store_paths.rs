@@ -191,9 +191,9 @@ fn inbound_update(
                 });
             }
         }
-        JobUpdateKind::OutputHashes { outputs } => {
-            for output in outputs {
-                paths.path(&mut output.store_path)?;
+        JobUpdateKind::StepResult(result) => {
+            for store_path in result.iter_store_paths_mut() {
+                paths.path(store_path)?;
             }
         }
         _ => {}

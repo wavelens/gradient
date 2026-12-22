@@ -667,33 +667,32 @@ pub(crate) async fn eval_completion_watchdog_pass(
             "evaluation stranded past its job's terminal report - re-driving the lost transition"
         );
 
-        let repaired_one = match repair {
-            EvalRepair::Complete => scheduler.complete_eval_stream(evaluation).await,
-            EvalRepair::RequeueStuckFetching => {
-                scheduler.queue_fetched_evaluation(evaluation).await
-            }
-            EvalRepair::Fail => {
-                scheduler
+        let repaired_one =
+            match repair {
+                EvalRepair::Complete => scheduler.complete_eval_stream(evaluation).await,
+                EvalRepair::RequeueStuckFetching => {
+                    scheduler.queue_fetched_evaluation(evaluation).await
+                }
+                EvalRepair::Fail => scheduler
                     .fail_evaluation_permanently(
                         evaluation,
                         "the worker reported this evaluation failed, but the failure was never \
                          recorded; recovered by the completion watchdog"
                             .to_string(),
                     )
-                    .await
-            }
-            EvalRepair::RequeueAbandonedDispatch => {
-                crate::build::requeue_closed_keys(
-                    &scheduler.db,
-                    &scheduler.graph,
-                    &[crate::jobs::eval_job_key(evaluation, 0)],
-                    &Default::default(),
-                    gradient_graph::OrphanCause::WorkerLost,
-                )
-                .await;
-                Ok(())
-            }
-        };
+                    .await,
+                EvalRepair::RequeueAbandonedDispatch => {
+                    crate::build::requeue_closed_keys(
+                        &scheduler.db,
+                        &scheduler.graph,
+                        &[crate::jobs::eval_job_key(evaluation, 0)],
+                        &Default::default(),
+                        gradient_graph::OrphanCause::WorkerLost,
+                    )
+                    .await;
+                    Ok(())
+                }
+            };
 
         match repaired_one {
             Ok(()) => repaired += 1,

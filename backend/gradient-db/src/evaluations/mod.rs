@@ -6,6 +6,8 @@
 
 pub mod automatic_evaluations;
 pub mod branch;
+pub mod build_output_hash_pipeline;
+pub mod compute_pipeline;
 pub mod counters;
 pub mod current_evaluation;
 pub mod draining;

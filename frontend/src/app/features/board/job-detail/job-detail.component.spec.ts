@@ -740,7 +740,7 @@ describe('BoardJobDetailComponent - exec jobs', () => {
     expect(success).toHaveBeenLastCalledWith('Evaluation aborted');
   });
 
-  it('aborts a hash job as its evaluation, since it has no build', () => {
+  it('aborts an SBOM job as its evaluation, since it has no build', () => {
     const confirm = fakeConfirm();
     TestBed.overrideProvider(AuthService, { useValue: { user: () => ({ superuser: true }) } });
     const hash: AssignedJobDetail = { ...EVAL_DETAIL, kind: 1, build_id: null, derivation_build_id: null, finished_at: null };
@@ -751,7 +751,7 @@ describe('BoardJobDetailComponent - exec jobs', () => {
     expect(success).toHaveBeenLastCalledWith('Evaluation aborted');
   });
 
-  it('leaves the package rows out of the job context of a hash job', () => {
+  it('leaves the package rows out of the job context of an SBOM job', () => {
     const reasoning = DETAIL.assigned_scheduler_reasoning!;
     const common = {
       ...reasoning.job_context,

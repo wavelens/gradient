@@ -5,16 +5,17 @@
  */
 
 use gradient_api_types::HashAlgorithm;
-use gradient_db::evaluations::sbom::{
-    active_evaluation_ids, insert_reported_hashes, list_derivations_missing_output_hash_algorithms,
-    sbom_evaluation_has_missing_hashes, sbom_evaluation_has_missing_output_hash_algorithms,
-    start_sbom_evaluation,
+use gradient_db::WorkerDb;
+use gradient_db::evaluations::build_output_hash_pipeline::insert_reported_hashes;
+use gradient_db::evaluations::compute_pipeline::{
+    DerivationToCompute, MissingResultTarget, any_missing_result, collect_pending_derivations,
 };
+use gradient_db::evaluations::sbom::{active_evaluation_ids, start_sbom_evaluation};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_types::{DerivationId, EvaluationId};
-use gradient_wire::types::{FileHash, HashValue, OutputPathHashes};
+use gradient_wire::types::{ComputeStep, DerivationOutput, FileHash, HashValue, OutputPathHashes};
 
 const A: &str = "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0-a.drv";
 const A_OUT: &str = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
@@ -26,6 +27,41 @@ struct Fixture {
     sbom: EvaluationId,
     derivation: DerivationId,
     store_path: String,
+}
+
+impl Fixture {
+    async fn pending(&self, target: MissingResultTarget<'_>) -> Vec<DerivationToCompute> {
+        collect_pending_derivations(&WorkerDb::new(self.db.connection()), target)
+            .await
+            .expect("the pending derivations are readable")
+    }
+
+    async fn any_missing_result(&self) -> bool {
+        any_missing_result(&WorkerDb::new(self.db.connection()), self.sbom)
+            .await
+            .expect("the missing results are readable")
+    }
+
+    async fn pending_of_evaluation(&self) -> Vec<DerivationToCompute> {
+        self.pending(MissingResultTarget::Evaluations(&[self.sbom]))
+            .await
+    }
+
+    async fn pending_of_derivation(&self) -> Vec<DerivationToCompute> {
+        self.pending(MissingResultTarget::Derivation {
+            evaluation: self.sbom,
+            derivation: self.derivation,
+        })
+        .await
+    }
+}
+
+fn every_hash_step() -> Vec<ComputeStep> {
+    let algorithms = HashAlgorithm::ALL.to_vec();
+    vec![
+        ComputeStep::HashNarOutputs(algorithms.clone()),
+        ComputeStep::HashOutputFiles(algorithms),
+    ]
 }
 
 async fn fixture() -> Fixture {
@@ -120,22 +156,18 @@ async fn a_started_sbom_evaluation_is_active_and_misses_every_hash() {
         active_evaluation_ids(&connection).await.unwrap(),
         vec![f.sbom]
     );
-    let pending = list_derivations_missing_output_hash_algorithms(&connection, &[f.sbom])
-        .await
-        .unwrap();
+    let pending = f.pending_of_evaluation().await;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].derivation, f.derivation);
     assert_eq!(
         pending[0].outputs,
-        vec![("out".to_owned(), f.store_path.clone())]
+        vec![DerivationOutput {
+            name: "out".to_owned(),
+            path: f.store_path.clone(),
+        }]
     );
-    assert_eq!(pending[0].nar, HashAlgorithm::ALL.to_vec());
-    assert_eq!(pending[0].files, HashAlgorithm::ALL.to_vec());
-    assert!(
-        sbom_evaluation_has_missing_hashes(&connection, f.sbom)
-            .await
-            .unwrap()
-    );
+    assert_eq!(pending[0].steps, every_hash_step());
+    assert!(f.any_missing_result().await);
     f.db.finish().await;
 }
 
@@ -204,20 +236,17 @@ async fn pending_lists_only_missing_algorithms() {
         .await
         .unwrap();
 
-    let pending = list_derivations_missing_output_hash_algorithms(&connection, &[f.sbom])
-        .await
-        .unwrap();
+    let pending = f.pending_of_evaluation().await;
 
     assert_eq!(pending.len(), 1);
-    assert!(pending[0].nar.is_empty());
     assert_eq!(
-        pending[0].files,
-        vec![
+        pending[0].steps,
+        vec![ComputeStep::HashOutputFiles(vec![
             HashAlgorithm::Blake3,
             HashAlgorithm::Sha512,
             HashAlgorithm::Md5,
             HashAlgorithm::Sha384
-        ]
+        ])]
     );
     f.db.finish().await;
 }
@@ -232,11 +261,7 @@ async fn a_file_chunk_without_marker_leaves_files_missing() {
         .await
         .unwrap();
 
-    assert!(
-        sbom_evaluation_has_missing_output_hash_algorithms(&connection, f.sbom, f.derivation)
-            .await
-            .unwrap()
-    );
+    assert!(!f.pending_of_derivation().await.is_empty());
     f.db.finish().await;
 }
 
@@ -251,22 +276,9 @@ async fn path_without_regular_files_is_complete_after_marker() {
         .await
         .unwrap();
 
-    assert!(
-        list_derivations_missing_output_hash_algorithms(&connection, &[f.sbom])
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        !sbom_evaluation_has_missing_hashes(&connection, f.sbom)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !sbom_evaluation_has_missing_output_hash_algorithms(&connection, f.sbom, f.derivation)
-            .await
-            .unwrap()
-    );
+    assert!(f.pending_of_evaluation().await.is_empty());
+    assert!(!f.any_missing_result().await);
+    assert!(f.pending_of_derivation().await.is_empty());
     f.db.finish().await;
 }
 
@@ -311,7 +323,6 @@ async fn cascade_deletes_hash_rows() {
 #[tokio::test]
 async fn hashes_stored_on_another_projects_variant_leave_the_evaluation_incomplete() {
     let f = fixture_with_variant_of_another_project().await;
-    let connection = f.db.connection();
     f.db.execute(&format!(
         "INSERT INTO nar_extra_hash (cached_path, algorithm, digest) \
          SELECT cp.id, a, '00' FROM cached_path cp, unnest(ARRAY[{all}]::int2[]) a \
@@ -325,21 +336,11 @@ async fn hashes_stored_on_another_projects_variant_leave_the_evaluation_incomple
     ))
     .await;
 
-    assert!(
-        sbom_evaluation_has_missing_hashes(&connection, f.sbom)
-            .await
-            .unwrap()
-    );
-    assert!(
-        sbom_evaluation_has_missing_output_hash_algorithms(&connection, f.sbom, f.derivation)
-            .await
-            .unwrap()
-    );
-    let pending = list_derivations_missing_output_hash_algorithms(&connection, &[f.sbom])
-        .await
-        .unwrap();
+    assert!(f.any_missing_result().await);
+    assert!(!f.pending_of_derivation().await.is_empty());
+    let pending = f.pending_of_evaluation().await;
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].nar, HashAlgorithm::ALL.to_vec());
+    assert_eq!(pending[0].steps, every_hash_step());
     f.db.finish().await;
 }
 
@@ -358,11 +359,7 @@ async fn a_report_for_another_projects_variant_stores_nothing_and_names_the_path
 
     assert_eq!(stored.inserted, 0);
     assert_eq!(stored.unmatched, vec![f.store_path.clone()]);
-    assert!(
-        sbom_evaluation_has_missing_hashes(&connection, f.sbom)
-            .await
-            .unwrap()
-    );
+    assert!(f.any_missing_result().await);
     f.db.finish().await;
 }
 
@@ -381,10 +378,6 @@ async fn a_report_for_the_variant_the_project_reads_completes_the_evaluation() {
         .unwrap();
 
     assert!(stored.unmatched.is_empty());
-    assert!(
-        !sbom_evaluation_has_missing_hashes(&connection, f.sbom)
-            .await
-            .unwrap()
-    );
+    assert!(!f.any_missing_result().await);
     f.db.finish().await;
 }
