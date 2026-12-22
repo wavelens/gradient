@@ -3074,6 +3074,7 @@ dependencies = [
  "libc",
  "subtle",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

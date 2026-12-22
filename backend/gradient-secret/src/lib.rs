@@ -7,6 +7,7 @@
 mod page_locks;
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use page_locks::PageLockCounts;
@@ -193,13 +194,26 @@ fn mlock_slice(s: &[u8]) {
         // `mlock` is changing only the residency of that page. Its error code is handled below.
         let ret = unsafe { libc::mlock(page as *const libc::c_void, counts.page_size()) };
         if ret != 0 {
-            let err = std::io::Error::last_os_error();
-            tracing::warn!(
-                bytes = s.len(),
-                error = %err,
-                "mlock failed - secret may be swappable (raise RLIMIT_MEMLOCK or set LimitMEMLOCK in the service unit)"
+            log_mlock_failure_first_warn(
+                &MLOCK_WARNING_LOGGED,
+                s.len(),
+                std::io::Error::last_os_error(),
             );
         }
+    }
+}
+
+static MLOCK_WARNING_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn log_mlock_failure_first_warn(warning_logged: &AtomicBool, bytes: usize, error: std::io::Error) {
+    if warning_logged.swap(true, Ordering::Relaxed) {
+        tracing::debug!(bytes, %error, "mlock failed");
+    } else {
+        tracing::warn!(
+            bytes,
+            %error,
+            "mlock failed - secrets can end up in swap (raise RLIMIT_MEMLOCK or set LimitMEMLOCK in the service unit). Further failures log at debug level."
+        );
     }
 }
 
@@ -273,6 +287,37 @@ mod tests {
             SecretBytes::from(&[1, 2][..]),
             SecretBytes::from(&[1, 3][..])
         );
+    }
+
+    #[test]
+    fn repeated_mlock_failures_log_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+
+        struct WarningCount(Arc<AtomicUsize>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningCount {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(WarningCount(warnings.clone()));
+        let warning_logged = AtomicBool::new(false);
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..3 {
+                log_mlock_failure_first_warn(
+                    &warning_logged,
+                    64,
+                    std::io::Error::from_raw_os_error(libc::EPERM),
+                );
+            }
+        });
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
     }
 
     #[test]
