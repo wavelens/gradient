@@ -24,6 +24,7 @@ pub fn eval_kind_str(kind: EvaluationKind) -> &'static str {
         EvaluationKind::DrvRecovery => "drv_recovery",
         EvaluationKind::Ssh => "ssh",
         EvaluationKind::Retry => "retry",
+        EvaluationKind::Sbom => "sbom",
     }
 }
 

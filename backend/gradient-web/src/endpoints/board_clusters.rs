@@ -96,6 +96,7 @@ fn member_of(job: &dispatched_job::Model, members: &[MClusterMember]) -> Option<
     let key = job.job_id.as_deref()?;
     let matches = |m: &&MClusterMember| match job.kind {
         DispatchedJobKind::Exec => m.exec_job.is_some() && m.exec_job == exec_job_of_key(key),
+        DispatchedJobKind::Hash => false,
         DispatchedJobKind::Build => {
             m.derivation_build.is_some() && m.derivation_build == shared_build_of_key(key)
         }

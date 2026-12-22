@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_types::*;
 use sea_orm::sea_query::Query;
 use sea_orm::{
@@ -125,6 +125,7 @@ pub async fn active_on_branch<C: ConnectionTrait>(
     EEvaluation::find()
         .filter(on_branch(task, branch))
         .filter(active())
+        .filter(CEvaluation::Kind.ne(EvaluationKind::Sbom))
         .all(db)
         .await
 }

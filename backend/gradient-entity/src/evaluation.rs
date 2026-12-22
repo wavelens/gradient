@@ -82,10 +82,11 @@ mod status_tests {
             (EvaluationKind::DrvRecovery, 2),
             (EvaluationKind::Ssh, 3),
             (EvaluationKind::Retry, 4),
+            (EvaluationKind::Sbom, 5),
         ] {
             assert_eq!(i32::from(kind), n);
         }
-        assert_eq!(EvaluationKind::iter().count(), 5);
+        assert_eq!(EvaluationKind::iter().count(), 6);
     }
 
     #[test]
@@ -140,6 +141,8 @@ pub enum EvaluationKind {
     Ssh = 3,
     #[sea_orm(num_value = 4)]
     Retry = 4,
+    #[sea_orm(num_value = 5)]
+    Sbom = 5,
 }
 
 #[repr(i32)]

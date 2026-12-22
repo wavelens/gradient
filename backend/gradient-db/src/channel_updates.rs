@@ -589,6 +589,7 @@ mod tests {
             (EvaluationKind::DrvRecovery, true),
             (EvaluationKind::InputUpdate, false),
             (EvaluationKind::Ssh, false),
+            (EvaluationKind::Sbom, false),
         ] {
             let evaluation = MEvaluation {
                 kind,
