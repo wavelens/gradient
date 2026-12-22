@@ -276,6 +276,7 @@ fn build_worker_store_path_bloom_filters(pool: &[[u64; 2]]) -> Vec<WorkerStorePa
 fn build_worker_caps_for_arch(architecture: &str) -> WorkerCaps {
     WorkerCaps {
         architectures: vec![architecture.into()],
+        protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
         capabilities: GradientCapabilities {
             build: true,
             ..Default::default()
