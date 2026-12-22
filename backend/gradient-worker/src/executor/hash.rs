@@ -21,6 +21,7 @@ use tokio::io::AsyncBufReadExt as _;
 use crate::proto::prefetch::pull_cached;
 
 use super::compute::RunningComputeJob;
+use super::failure::{self, BuildError};
 use super::named_outputs;
 
 enum RunningHash {
@@ -253,12 +254,16 @@ pub(super) async fn run_step(job: &mut RunningComputeJob<'_>) -> Result<()> {
     let updater = &*job.updater;
     let mut progress =
         updater.build_progress(job.build.build_id.clone(), BuildProgressPhase::Download);
-    pull_cached(&executor.store, store_paths.clone(), updater, &mut progress).await?;
+    pull_cached(&executor.store, store_paths.clone(), updater, &mut progress)
+        .await
+        .map_err(|e| failure::classify_prefetch_error(&job.build.build_id, e))?;
     let mut reports = Vec::with_capacity(store_paths.len());
     for store_path in store_paths {
         job.gc_handles.push(executor.gcroots.add(&store_path).await);
         reports.push(
-            hash_store_path(store_path, nar_algorithms.clone(), file_algorithms.clone()).await?,
+            hash_store_path(store_path, nar_algorithms.clone(), file_algorithms.clone())
+                .await
+                .map_err(BuildError::transient)?,
         );
     }
     updater.report_output_hashes(reports).await
