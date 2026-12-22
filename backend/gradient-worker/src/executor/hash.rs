@@ -8,6 +8,7 @@ use std::io;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
+use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Stream, TryStreamExt as _};
 use gradient_wire::PROTO_VERSIONS;
@@ -20,7 +21,7 @@ use tokio::io::AsyncBufReadExt as _;
 
 use crate::proto::prefetch::pull_cached;
 
-use super::compute::RunningComputeJob;
+use super::compute::{RunningComputeJob, Step};
 use super::failure::{self, BuildError};
 use super::named_outputs;
 
@@ -237,36 +238,58 @@ pub(crate) fn split_hash_reports_by_size(
     chunk_by_encoded_size(pieces, budget, report_size)
 }
 
-pub(super) async fn run_step(job: &mut RunningComputeJob<'_>) -> Result<()> {
-    let Some((nar_algorithms, file_algorithms)) = job.pending_hash_algorithms.take() else {
-        return Ok(());
-    };
-    let store_paths = job.output_store_paths.clone().unwrap_or_else(|| {
-        named_outputs(job.build)
-            .into_iter()
-            .map(|(_, path)| path)
-            .collect()
-    });
-    if store_paths.is_empty() || (nar_algorithms.is_empty() && file_algorithms.is_empty()) {
-        return Ok(());
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Hash {
+    pub(super) nar: Vec<HashAlgorithm>,
+    pub(super) files: Vec<HashAlgorithm>,
+}
+
+#[async_trait]
+impl Step for Hash {
+    async fn before_first_step(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
+        let pending = job.pending_hash.get_or_insert_default();
+        for (algorithms, requested) in [
+            (&mut pending.nar, &self.nar),
+            (&mut pending.files, &self.files),
+        ] {
+            algorithms.extend(requested);
+            algorithms.sort_unstable();
+            algorithms.dedup();
+        }
+        Ok(())
     }
-    let executor = job.executor;
-    let updater = &*job.updater;
-    let mut progress =
-        updater.build_progress(job.build.build_id.clone(), BuildProgressPhase::Download);
-    pull_cached(&executor.store, store_paths.clone(), updater, &mut progress)
-        .await
-        .map_err(|e| failure::classify_prefetch_error(&job.build.build_id, e))?;
-    let mut reports = Vec::with_capacity(store_paths.len());
-    for store_path in store_paths {
-        job.gc_handles.push(executor.gcroots.add(&store_path).await);
-        reports.push(
-            hash_store_path(store_path, nar_algorithms.clone(), file_algorithms.clone())
-                .await
-                .map_err(BuildError::transient)?,
-        );
+
+    async fn run(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
+        let Some(Hash { nar, files }) = job.pending_hash.take() else {
+            return Ok(());
+        };
+        let store_paths = job.output_store_paths.clone().unwrap_or_else(|| {
+            named_outputs(job.build)
+                .into_iter()
+                .map(|(_, path)| path)
+                .collect()
+        });
+        if store_paths.is_empty() || (nar.is_empty() && files.is_empty()) {
+            return Ok(());
+        }
+        let executor = job.executor;
+        let updater = &*job.updater;
+        let mut progress =
+            updater.build_progress(job.build.build_id.clone(), BuildProgressPhase::Download);
+        pull_cached(&executor.store, store_paths.clone(), updater, &mut progress)
+            .await
+            .map_err(|e| failure::classify_prefetch_error(&job.build.build_id, e))?;
+        let mut reports = Vec::with_capacity(store_paths.len());
+        for store_path in store_paths {
+            job.gc_handles.push(executor.gcroots.add(&store_path).await);
+            reports.push(
+                hash_store_path(store_path, nar.clone(), files.clone())
+                    .await
+                    .map_err(BuildError::transient)?,
+            );
+        }
+        updater.report_output_hashes(reports).await
     }
-    updater.report_output_hashes(reports).await
 }
 
 #[cfg(test)]

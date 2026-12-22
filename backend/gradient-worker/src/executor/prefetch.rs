@@ -5,29 +5,35 @@
  */
 
 use anyhow::Result;
+use async_trait::async_trait;
 use gradient_wire::messages::{BuildSpecKind, BuildStage, JobPhase};
 
-use super::compute::RunningComputeJob;
+use super::compute::{RunningComputeJob, Step};
 use super::{failure, fully_realised};
 
-pub(super) async fn run_step(job: &mut RunningComputeJob<'_>) -> Result<()> {
-    if job.build.kind != BuildSpecKind::Build {
-        return Ok(());
-    }
-    let (realised, missing) = job.local_output_presence().await;
-    if fully_realised(&realised, &missing) {
-        return Ok(());
-    }
-    let (executor, build) = (job.executor, job.build);
-    job.gc_handles
-        .push(executor.gcroots.add(&build.drv_path).await);
+pub(super) struct Prefetch;
 
-    let updater = &mut *job.updater;
-    updater.report_stage(BuildStage::Prefetch).await?;
-    let mut prefetch = updater.phase(JobPhase::Prefetch);
-    let fetched = crate::proto::prefetch::prefetch_inputs(&executor.store, build, updater)
-        .await
-        .map_err(|e| failure::classify_prefetch_error(&build.build_id, e))?;
-    prefetch.record(fetched.paths, fetched.bytes);
-    Ok(())
+#[async_trait]
+impl Step for Prefetch {
+    async fn run(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
+        if job.build.kind != BuildSpecKind::Build {
+            return Ok(());
+        }
+        let (realised, missing) = job.local_output_presence().await;
+        if fully_realised(&realised, &missing) {
+            return Ok(());
+        }
+        let (executor, build) = (job.executor, job.build);
+        job.gc_handles
+            .push(executor.gcroots.add(&build.drv_path).await);
+
+        let updater = &mut *job.updater;
+        updater.report_stage(BuildStage::Prefetch).await?;
+        let mut prefetch = updater.phase(JobPhase::Prefetch);
+        let fetched = crate::proto::prefetch::prefetch_inputs(&executor.store, build, updater)
+            .await
+            .map_err(|e| failure::classify_prefetch_error(&build.build_id, e))?;
+        prefetch.record(fetched.paths, fetched.bytes);
+        Ok(())
+    }
 }

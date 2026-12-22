@@ -5,6 +5,7 @@
  */
 
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use gradient_derivation::parse_drv;
 use gradient_sources::{StoreDaemonError, get_hash_from_path};
 use gradient_util::hydra::parse_hydra_product_line;
@@ -36,10 +37,10 @@ use super::build_metrics::{
 use super::capped_regular_file_below_trusted_root_reader::{
     SizeCappedNoFollowReadError, open_regular_file_below_root_and_read_at_most_max_bytes,
 };
-use super::compute::RunningComputeJob;
+use super::compute::{RunningComputeJob, Step};
 pub use super::failure::BuildError;
 use super::failure::{classify_build_error, upload_to_cache_hint};
-use super::fully_realised;
+use super::{fully_realised, report_building_after_inputs};
 
 fn build_local_nix_daemon_client_options(build_cores: Option<NonZeroU32>) -> ClientOptions {
     let mut opts = ClientOptions::default();
@@ -599,31 +600,48 @@ fn log_message_to_text(msg: &LogMessage) -> Option<String> {
     }
 }
 
-pub(super) async fn run_step(job: &mut RunningComputeJob<'_>) -> Result<()> {
-    let (realised, missing) = job.local_output_presence().await;
-    let (executor, build) = (job.executor, job.build);
-    let outputs = if fully_realised(&realised, &missing) {
-        executor
-            .adopt_realised(build, realised, job.updater, &mut job.gc_handles)
-            .await?
-    } else {
-        match build.kind {
-            BuildSpecKind::Substitute => {
-                executor
-                    .substitute(build, realised, &missing, job.updater, &mut job.gc_handles)
-                    .await?
+pub(super) struct Build;
+
+#[async_trait]
+impl Step for Build {
+    async fn before_first_step(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
+        let early_inputs = job.early_inputs.take();
+        report_building_after_inputs(
+            &job.executor.store,
+            job.build,
+            job.updater,
+            &mut job.abort,
+            early_inputs,
+        )
+        .await
+    }
+
+    async fn run(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
+        let (realised, missing) = job.local_output_presence().await;
+        let (executor, build) = (job.executor, job.build);
+        let outputs = if fully_realised(&realised, &missing) {
+            executor
+                .adopt_realised(build, realised, job.updater, &mut job.gc_handles)
+                .await?
+        } else {
+            match build.kind {
+                BuildSpecKind::Substitute => {
+                    executor
+                        .substitute(build, realised, &missing, job.updater, &mut job.gc_handles)
+                        .await?
+                }
+                BuildSpecKind::Download => executor.download(build, job.updater).await?,
+                BuildSpecKind::Build => {
+                    executor
+                        .build_locally(build, job.updater, &mut job.abort, &mut job.gc_handles)
+                        .await?
+                }
             }
-            BuildSpecKind::Download => executor.download(build, job.updater).await?,
-            BuildSpecKind::Build => {
-                executor
-                    .build_locally(build, job.updater, &mut job.abort, &mut job.gc_handles)
-                    .await?
-            }
-        }
-    };
-    job.output_store_paths = Some(outputs.iter().map(|o| o.store_path.clone()).collect());
-    job.outputs = outputs;
-    Ok(())
+        };
+        job.output_store_paths = Some(outputs.iter().map(|o| o.store_path.clone()).collect());
+        job.outputs = outputs;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

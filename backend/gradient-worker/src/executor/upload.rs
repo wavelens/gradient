@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
+use async_trait::async_trait;
 use gradient_util::store_path::nix_store_path;
 use gradient_wire::messages::{
     BuildProgressPhase, BuildStage, CachedPath, MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES,
@@ -20,7 +21,7 @@ use gradient_wire::messages::{
 use gradient_wire::types::{JobPhase, UploadedNar as BundledNar};
 
 use super::NarUpload;
-use super::compute::RunningComputeJob;
+use super::compute::{RunningComputeJob, Step};
 use crate::count::clamp_to_u32;
 use crate::proto::job::JobUpdater;
 use crate::proto::progress::{BuildProgressSink, Progress, Tally, report_during};
@@ -72,18 +73,23 @@ pub async fn push_outputs(
     uploaded
 }
 
-pub(super) async fn run_step(job: &mut RunningComputeJob<'_>) -> Result<()> {
-    let outputs = std::mem::take(&mut job.outputs);
-    let mut compress = job.updater.phase(JobPhase::Compress);
-    compress.record(clamp_to_u32(outputs.len()), 0);
-    let packed = push_outputs(job.updater, outputs, &job.abort)
-        .await
-        .map_err(super::failure::classify_upload_failure)?;
-    compress.record(0, packed.nar_size);
-    job.executor
-        .locally_built_unuploaded_derivations
-        .remove_derivation_with_uploaded_outputs(&job.build.drv_path);
-    Ok(())
+pub(super) struct Upload;
+
+#[async_trait]
+impl Step for Upload {
+    async fn run(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
+        let outputs = std::mem::take(&mut job.outputs);
+        let mut compress = job.updater.phase(JobPhase::Compress);
+        compress.record(clamp_to_u32(outputs.len()), 0);
+        let packed = push_outputs(job.updater, outputs, &job.abort)
+            .await
+            .map_err(super::failure::classify_upload_failure)?;
+        compress.record(0, packed.nar_size);
+        job.executor
+            .locally_built_unuploaded_derivations
+            .remove_derivation_with_uploaded_outputs(&job.build.drv_path);
+        Ok(())
+    }
 }
 
 async fn upload_job_outputs(
