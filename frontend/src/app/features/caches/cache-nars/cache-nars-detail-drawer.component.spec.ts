@@ -31,6 +31,19 @@ const DETAIL: NarDetail = {
     { project: 'web', project_display_name: 'Web', task: 'main', task_display_name: '' },
   ],
   retaining_project_tasks_truncated: false,
+  extra_nar_hashes: [],
+  file_hashes: [],
+  file_hashes_truncated: false,
+};
+
+const HASHED: NarDetail = {
+  ...DETAIL,
+  nar_hash: 'sha256:0abc',
+  extra_nar_hashes: [
+    { algorithm: 'blake3', digest: 'b3digest' },
+    { algorithm: 'sha512', digest: 'sha512digest' },
+  ],
+  file_hashes: [{ file_path: 'bin/hello', hashes: [{ algorithm: 'md5', digest: 'md5digest' }] }],
 };
 
 function open(detail: NarDetail): HTMLElement {
@@ -66,5 +79,42 @@ describe('CacheNarsDetailDrawerComponent kept by', () => {
     const root = open({ ...DETAIL, retaining_project_tasks_truncated: true });
     expect(root.textContent).toContain('Kept by (1+)');
     expect(root.querySelector('[data-testid="retaining-project-tasks-truncated"]')).not.toBeNull();
+  });
+});
+
+describe('CacheNarsDetailDrawerComponent hashes', () => {
+  it('lists each extra NAR hash under the NAR hash with its algorithm', () => {
+    const row = open(HASHED).querySelector('[data-testid="nar-hash"]');
+    const lines = Array.from(row?.querySelectorAll('[data-testid="extra-nar-hashes"] div') ?? []);
+    expect(row?.textContent).toContain('sha256:0abc');
+    expect(lines.map((line) => [line.querySelector('dt')?.textContent?.trim(), line.querySelector('dd')?.textContent?.trim()])).toEqual([
+      ['blake3', 'b3digest'],
+      ['sha512', 'sha512digest'],
+    ]);
+  });
+
+  it('keeps the file list collapsed until the summary is clicked', () => {
+    const files = open(HASHED).querySelector<HTMLDetailsElement>('[data-testid="file-hashes"]');
+    expect(files?.open).toBe(false);
+    expect(files?.querySelector('summary')?.textContent?.trim()).toBe('Files (1)');
+
+    files?.querySelector('summary')?.click();
+
+    expect(files?.open).toBe(true);
+    expect(files?.textContent).toContain('bin/hello');
+    expect(files?.textContent).toContain('md5digest');
+    expect(files?.querySelector('[data-testid="file-hashes-truncated"]')).toBeNull();
+  });
+
+  it('marks the file list as incomplete when the server cut it short', () => {
+    const files = open({ ...HASHED, file_hashes_truncated: true }).querySelector('[data-testid="file-hashes"]');
+    expect(files?.querySelector('summary')?.textContent?.trim()).toBe('Files (1+)');
+    expect(files?.querySelector('[data-testid="file-hashes-truncated"]')).not.toBeNull();
+  });
+
+  it('adds nothing without extra hashes', () => {
+    const root = open(DETAIL);
+    expect(root.querySelector('[data-testid="extra-nar-hashes"]')).toBeNull();
+    expect(root.querySelector('[data-testid="file-hashes"]')).toBeNull();
   });
 });

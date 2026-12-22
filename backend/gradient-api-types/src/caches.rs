@@ -140,6 +140,23 @@ pub struct NarDetail {
     pub retaining_project_tasks: Vec<ProjectTaskKeepingPath>,
     /// True when a size limit stopped the search early. `retaining_project_tasks` can miss some tasks.
     pub retaining_project_tasks_truncated: bool,
+    /// Hashes of the whole uncompressed NAR besides the sha256 in `nar_hash`, ordered by algorithm. Digests are lowercase hex.
+    pub extra_nar_hashes: Vec<NarHash>,
+    pub file_hashes: Vec<NarFileHashes>,
+    /// True when more than 1000 files with hashes exist in a store path. Only the first 1000 file paths in path order appear in `file_hashes`.
+    pub file_hashes_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct NarHash {
+    pub algorithm: HashAlgorithm,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct NarFileHashes {
+    pub file_path: String,
+    pub hashes: Vec<NarHash>,
 }
 
 #[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]

@@ -44,6 +44,31 @@
   }
 }
 
+.file-hashes summary {
+  cursor: pointer;
+}
+
+.hash-list {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  column-gap: $spacing-sm;
+  margin: $spacing-xs 0 0;
+  font-family: $font-family-mono;
+
+  div {
+    display: contents;
+  }
+
+  dt {
+    color: var(--gr-text-secondary);
+  }
+
+  dd {
+    margin: 0;
+    word-break: break-all;
+  }
+}
+
 .signed-badge {
   display: inline-flex;
   align-items: center;

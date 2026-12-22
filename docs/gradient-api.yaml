@@ -24333,6 +24333,14 @@ components:
           type: integer
           format: int64
           default: 0
+    HashAlgorithm:
+      type: string
+      enum:
+      - blake3
+      - sha512
+      - md5
+      - sha1
+      - sha384
     HeatmapBand:
       type: object
       required:
@@ -25450,6 +25458,9 @@ components:
       - signed
       - retaining_project_tasks
       - retaining_project_tasks_truncated
+      - extra_nar_hashes
+      - file_hashes
+      - file_hashes_truncated
       properties:
         hash:
           type: string
@@ -25517,6 +25528,40 @@ components:
         retaining_project_tasks_truncated:
           type: boolean
           description: True when a size limit stopped the search early. `retaining_project_tasks` can miss some tasks.
+        extra_nar_hashes:
+          type: array
+          items:
+            $ref: '#/components/schemas/NarHash'
+          description: Hashes of the whole uncompressed NAR besides the sha256 in `nar_hash`, ordered by algorithm. Digests are lowercase hex.
+        file_hashes:
+          type: array
+          items:
+            $ref: '#/components/schemas/NarFileHashes'
+        file_hashes_truncated:
+          type: boolean
+          description: True when more than 1000 files with hashes exist in a store path. Only the first 1000 file paths in path order appear in `file_hashes`.
+    NarFileHashes:
+      type: object
+      required:
+      - file_path
+      - hashes
+      properties:
+        file_path:
+          type: string
+        hashes:
+          type: array
+          items:
+            $ref: '#/components/schemas/NarHash'
+    NarHash:
+      type: object
+      required:
+      - algorithm
+      - digest
+      properties:
+        algorithm:
+          $ref: '#/components/schemas/HashAlgorithm'
+        digest:
+          type: string
     NarList:
       type: object
       required:

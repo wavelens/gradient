@@ -10,10 +10,13 @@ use crate::store_path_content_variant_trust::{
 };
 use chrono::NaiveDateTime;
 pub use gradient_api_types::NarSummary;
+use gradient_api_types::{NarFileHashes, NarHash};
+use gradient_entity::{nar_extra_hash, nar_file_hash};
 use gradient_types::*;
+use sea_orm::sea_query::{Order, Query};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter,
-    Value,
+    QueryOrder, Value,
 };
 
 pub async fn signature_in_cache<C: ConnectionTrait>(
@@ -174,6 +177,69 @@ where
         (&a_project.name, &a_task.name).cmp(&(&b_project.name, &b_task.name))
     });
     Ok(CappedProjectTaskPairs { pairs, truncated })
+}
+
+pub const MAX_HASHED_FILE_PATHS: usize = 1_000;
+
+pub struct CappedNarFileHashes {
+    pub files: Vec<NarFileHashes>,
+    pub truncated: bool,
+}
+
+pub async fn nar_extra_hashes_for_cached_path<C: ConnectionTrait>(
+    db: &C,
+    cached_path: CachedPathId,
+) -> Result<Vec<NarHash>, DbErr> {
+    Ok(nar_extra_hash::Entity::find()
+        .filter(nar_extra_hash::Column::CachedPath.eq(cached_path))
+        .order_by_asc(nar_extra_hash::Column::Algorithm)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| NarHash {
+            algorithm: row.algorithm,
+            digest: row.digest,
+        })
+        .collect())
+}
+
+pub async fn file_hashes_for_store_path<C: ConnectionTrait>(
+    db: &C,
+    cached_path: CachedPathId,
+) -> Result<CappedNarFileHashes, DbErr> {
+    let first_file_paths = Query::select()
+        .distinct()
+        .column(nar_file_hash::Column::FilePath)
+        .from(nar_file_hash::Entity)
+        .and_where(nar_file_hash::Column::CachedPath.eq(cached_path))
+        .order_by(nar_file_hash::Column::FilePath, Order::Asc)
+        .limit(MAX_HASHED_FILE_PATHS as u64 + 1)
+        .to_owned();
+    let rows = nar_file_hash::Entity::find()
+        .filter(nar_file_hash::Column::CachedPath.eq(cached_path))
+        .filter(nar_file_hash::Column::FilePath.in_subquery(first_file_paths))
+        .order_by_asc(nar_file_hash::Column::FilePath)
+        .order_by_asc(nar_file_hash::Column::Algorithm)
+        .all(db)
+        .await?;
+
+    let mut files: Vec<NarFileHashes> = Vec::new();
+    for row in rows {
+        let hash = NarHash {
+            algorithm: row.algorithm,
+            digest: row.digest,
+        };
+        match files.last_mut() {
+            Some(file) if file.file_path == row.file_path => file.hashes.push(hash),
+            _ => files.push(NarFileHashes {
+                file_path: row.file_path,
+                hashes: vec![hash],
+            }),
+        }
+    }
+    let truncated = files.len() > MAX_HASHED_FILE_PATHS;
+    files.truncate(MAX_HASHED_FILE_PATHS);
+    Ok(CappedNarFileHashes { files, truncated })
 }
 
 pub async fn build_attempt_that_produced_derivation_output_served_by_cache<C: ConnectionTrait>(
