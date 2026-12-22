@@ -95,6 +95,7 @@ interface DecisionRow {
               <option value="eval">Eval</option>
               <option value="build">Build</option>
               <option value="exec">Exec</option>
+              <option value="hash">Hash</option>
             </select>
           </label>
           @if (superuser()) {
@@ -249,7 +250,7 @@ export class BoardLiveJobsComponent implements OnInit {
   pendingJobs = signal<PendingJobSummary[]>([]);
   otherPending = signal(0);
 
-  kindFilter = queryParamSignal<KindFilter>('type', 'all', oneOf<KindFilter>(['all', 'eval', 'build', 'exec']));
+  kindFilter = queryParamSignal<KindFilter>('type', 'all', oneOf<KindFilter>(['all', 'eval', 'build', 'exec', 'hash']));
   scoreMin = createScoreFilterQueryParamSignal('min');
   scoreMax = createScoreFilterQueryParamSignal('max');
 

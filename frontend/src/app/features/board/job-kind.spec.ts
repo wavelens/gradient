@@ -19,7 +19,7 @@ const NODE: BoardExecJob = {
 
 describe('job kind labels', () => {
   it('names every scheduler job kind', () => {
-    expect([0, 1, 2].map(jobKindName)).toEqual(['eval', 'build', 'exec']);
+    expect([0, 1, 2, 3].map(jobKindName)).toEqual(['eval', 'build', 'exec', 'hash']);
   });
 
   it('names an exec node by entry point and node, leaving the task to its own column', () => {
