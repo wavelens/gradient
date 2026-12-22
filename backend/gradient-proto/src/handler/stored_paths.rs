@@ -128,10 +128,10 @@ pub(super) struct Worker {
     received: Vec<ServerMessage>,
 }
 
-struct Claimed {
-    job_id: String,
-    assignment_id: String,
-    job: Job,
+pub(super) struct Claimed {
+    pub(super) job_id: String,
+    pub(super) assignment_id: String,
+    pub(super) job: Job,
 }
 
 impl Worker {
@@ -171,7 +171,7 @@ impl Worker {
             .expect("the server answers in time")
     }
 
-    async fn claim(&mut self, kind: JobKind, wanted: impl Fn(&Claimed) -> bool) -> Claimed {
+    pub(super) async fn claim(&mut self, kind: JobKind, wanted: impl Fn(&Claimed) -> bool) -> Claimed {
         let deadline = tokio::time::Instant::now() + WAIT;
         while tokio::time::Instant::now() < deadline {
             self.send(ClientMessage::JobLimit {
@@ -213,7 +213,7 @@ impl Worker {
         panic!("no {kind:?} job was handed out");
     }
 
-    async fn update(&mut self, claimed: &Claimed, update: JobUpdateKind) {
+    pub(super) async fn update(&mut self, claimed: &Claimed, update: JobUpdateKind) {
         self.send(ClientMessage::JobUpdate {
             job_id: claimed.job_id.clone(),
             assignment_id: claimed.assignment_id.clone(),
@@ -222,7 +222,7 @@ impl Worker {
         .await;
     }
 
-    async fn complete(&mut self, claimed: &Claimed) {
+    pub(super) async fn complete(&mut self, claimed: &Claimed) {
         self.send(ClientMessage::JobCompleted {
             job_id: claimed.job_id.clone(),
             assignment_id: claimed.assignment_id.clone(),
