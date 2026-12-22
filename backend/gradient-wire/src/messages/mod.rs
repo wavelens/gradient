@@ -11,14 +11,15 @@ pub use crate::types::{
     AssignmentId, BuildFailureKind, BuildJob, BuildMetrics, BuildOutput, BuildProduct,
     BuildProgressPhase, BuildRequirement, BuildSpec, BuildSpecKind, BuildStage, BuildUsageSample,
     BumpedInputWire, CacheInfo, CachedPath, ClusterAddress, ClusterMembership, ClusterPeer,
-    CompressedNar, CredentialKind, DerivationOutput, DiscoveredDerivation, EvalAttrCost,
-    EvalCachePullOutcome, EvalMessageLevel, EvalProgress, EvalSetCost, EvalShard, EvalShardOutcome,
-    EvalShardSpec, EvalStatsReport, EvalSubtreeCost, FinishedShard, FlakeInputOverride,
-    FlakeInputSourceWire, FlakeJob, FlakeOutputNode, FlakeSource, FlakeStep, GitServerSshHostKey,
-    GitSshHostKeyObservation, GradientCapabilities, GuestChannelKind, HttpsGitCredential,
-    InputFetch, InputFetchState, InputUpdateSpec, Job, JobKind, JobPhase, JobPhaseSpan,
-    JobUpdateKind, NixChannelInput, NixChannelInputPinned, NixChannelPin, QueryMode, Realisation,
-    RequiredPath, ResourceUsageSegment, RunningAssignment, VmStateKind, WorkerReportAssignment,
+    CompressedNar, ComputeJob, ComputeStep, CredentialKind, DerivationOutput, DiscoveredDerivation,
+    EvalAttrCost, EvalCachePullOutcome, EvalMessageLevel, EvalProgress, EvalSetCost, EvalShard,
+    EvalShardOutcome, EvalShardSpec, EvalStatsReport, EvalSubtreeCost, FileHash, FinishedShard,
+    FlakeInputOverride, FlakeInputSourceWire, FlakeJob, FlakeOutputNode, FlakeSource, FlakeStep,
+    GitServerSshHostKey, GitSshHostKeyObservation, GradientCapabilities, GuestChannelKind,
+    HashAlgorithm, HashValue, HttpsGitCredential, InputFetch, InputFetchState, InputUpdateSpec,
+    Job, JobKind, JobPhase, JobPhaseSpan, JobUpdateKind, NixChannelInput, NixChannelInputPinned,
+    NixChannelPin, OutputPathHashes, QueryMode, Realisation, RequiredPath, ResourceUsageSegment,
+    RunningAssignment, VmStateKind, WorkerReportAssignment,
 };
 pub use crate::types::{
     CompletedMultipart, GrantTarget, NarUploadMetadata, PresignedMultipart, SegmentFetch,
@@ -70,6 +71,8 @@ pub const JOB_LIMITS_SINCE: u16 = 75;
 pub const STOP_JOB_AT_PHASE_END_SINCE: u16 = 76;
 
 pub const HIDE_OTHER_EVAL_STORE_PATHS_SINCE: u16 = 78;
+
+pub const COMPUTE_JOB_HASH_REPORT_SINCE: u16 = 78;
 
 pub const MAX_PROTO_BATCH_BYTES: usize = 4 * 1024 * 1024;
 

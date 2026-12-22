@@ -8,7 +8,7 @@ use gradient_entity::build::BuildStatus;
 use gradient_entity::ids::{EvaluationId, ProjectId};
 use gradient_fixtures::shape::shape;
 use gradient_pool::score::RamNeed;
-use gradient_wire::types::{BuildFailureKind, BuildMetrics, Job, JobKind, JobPhase};
+use gradient_wire::types::{BuildFailureKind, BuildMetrics, JobKind, JobPhase};
 
 use super::{A, A_OUT, B, B_OUT, CaseShapes, SchedulerCase, failure, span, w_build};
 use crate::jobs::Assignment;
@@ -61,10 +61,7 @@ async fn kill(case: &SchedulerCase, worker: &str, taken: &Assignment, cores: Opt
 }
 
 fn sent_cores(taken: &Assignment) -> Option<u32> {
-    match &taken.job {
-        Job::Build(build) => build.build.build_cores,
-        Job::Flake(_) | Job::Exec(_) => None,
-    }
+    taken.job.build_spec().and_then(|build| build.build_cores)
 }
 
 fn reserved_mb(taken: &Assignment) -> Option<u64> {

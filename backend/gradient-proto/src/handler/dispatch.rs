@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tracing::{Instrument as _, debug_span, info, warn};
 
 use super::SessionHandles;
-use super::build_job_inputs::{BuildJobToFill, fill_build_jobs_from_closures};
+use super::build_job_inputs::{BuildJobToFill, encoded_size, fill_build_jobs_from_closures};
 use super::cache::{SharedBuildRequest, query_local_cache_entries_for_builds};
 use super::inbound::{ActiveJob, ActiveJobs, NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL};
 use super::refusal::refuse_waiting_requests;
@@ -129,7 +129,7 @@ fn assignment_needs_worker_capabilities(assignment: &Assignment) -> bool {
     !matches!(
         assignment.assignment_kind,
         DispatchAction::EarlyAssignmentInputsCommitted { .. }
-    ) && !matches!(assignment.job, Job::Build(_))
+    ) && assignment.job.build_spec().is_none()
 }
 
 async fn send_claimed_assignments(
@@ -209,13 +209,13 @@ fn build_job_to_fill(assignment: &mut Assignment) -> Option<BuildJobToFill<'_>> 
         return None;
     }
     let derivation_build = pending.derivation_build;
-    let Job::Build(job) = &mut assignment.job else {
-        return None;
-    };
+    let job_bytes = encoded_size(&assignment.job);
+    let spec = assignment.job.build_spec_mut()?;
     Some(BuildJobToFill {
         project: assignment.project_id,
         derivation_build,
-        job,
+        spec,
+        job_bytes,
         rows,
     })
 }

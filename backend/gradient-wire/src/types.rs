@@ -4,10 +4,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::codec::{Proto, impl_proto_for_shared_struct};
+use crate::codec::{Proto, impl_proto_for_shared_enum, impl_proto_for_shared_struct};
 use serde::{Deserialize as SerdeDeserialize, Serialize as SerdeSerialize};
 
-pub use gradient_api_types::{BuildProduct, GradientCapabilities};
+pub use gradient_api_types::{BuildProduct, GradientCapabilities, HashAlgorithm};
+
+impl_proto_for_shared_enum!(HashAlgorithm {
+    Blake3,
+    Sha512,
+    Md5,
+    Sha1,
+    Sha384,
+});
 
 impl_proto_for_shared_struct!(GradientCapabilities {
     core: bool,
@@ -33,6 +41,34 @@ pub enum Job {
     Build(BuildJob),
     #[proto(43)]
     Exec(Box<ExecJob>),
+    #[proto(78)]
+    Compute(Box<ComputeJob>),
+}
+
+impl Job {
+    pub fn build_spec(&self) -> Option<&BuildSpec> {
+        match self {
+            Self::Build(job) => Some(&job.build),
+            Self::Compute(job) => Some(&job.build),
+            Self::Flake(_) | Self::Exec(_) => None,
+        }
+    }
+
+    pub fn build_spec_mut(&mut self) -> Option<&mut BuildSpec> {
+        match self {
+            Self::Build(job) => Some(&mut job.build),
+            Self::Compute(job) => Some(&mut job.build),
+            Self::Flake(_) | Self::Exec(_) => None,
+        }
+    }
+
+    pub fn worker_kind(&self) -> JobKind {
+        match self {
+            Self::Flake(_) => JobKind::Flake,
+            Self::Build(_) | Self::Compute(_) => JobKind::Build,
+            Self::Exec(_) => JobKind::Exec,
+        }
+    }
 }
 
 #[derive(Proto, Debug, Clone, PartialEq)]
@@ -159,6 +195,58 @@ pub struct BuildJob {
     pub requirement: BuildRequirement,
 }
 
+#[derive(Proto, Debug, Clone, PartialEq)]
+pub struct ComputeJob {
+    pub build: BuildSpec,
+    pub requirement: BuildRequirement,
+    pub steps: Vec<ComputeStep>,
+}
+
+impl From<BuildJob> for ComputeJob {
+    fn from(job: BuildJob) -> Self {
+        Self {
+            build: job.build,
+            requirement: job.requirement,
+            steps: ComputeStep::BUILD_JOB.to_vec(),
+        }
+    }
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq)]
+pub enum ComputeStep {
+    Prefetch,
+    Build,
+    Upload,
+    HashNarOutputs(Vec<HashAlgorithm>),
+    HashOutputFiles(Vec<HashAlgorithm>),
+}
+
+impl ComputeStep {
+    pub const BUILD_JOB: [Self; 3] = [Self::Prefetch, Self::Build, Self::Upload];
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq)]
+pub struct HashValue {
+    pub algorithm: HashAlgorithm,
+    pub hex: String,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq)]
+pub struct FileHash {
+    pub path: String,
+    pub hashes: Vec<HashValue>,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutputPathHashes {
+    pub store_path: String,
+    pub nar_hash: String,
+    pub nar: Vec<HashValue>,
+    pub files: Vec<FileHash>,
+    pub complete_file_algorithms: Vec<HashAlgorithm>,
+    pub skipped_non_utf8_files: u32,
+}
+
 #[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
 pub struct BuildRequirement {
     pub architecture: String,
@@ -263,6 +351,10 @@ pub enum JobUpdateKind {
     InputSources {
         sources: Vec<FlakeInputSourceWire>,
     },
+    #[proto(78)]
+    OutputHashes {
+        outputs: Vec<OutputPathHashes>,
+    },
 }
 
 impl JobUpdateKind {
@@ -284,6 +376,7 @@ impl JobUpdateKind {
             Self::AbortRequested => "AbortRequested",
             Self::ProgramExited { .. } => "ProgramExited",
             Self::InputSources { .. } => "InputSources",
+            Self::OutputHashes { .. } => "OutputHashes",
         }
     }
 }

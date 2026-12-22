@@ -1907,3 +1907,110 @@ fn the_encoded_size_of_a_filled_build_job_is_its_encoded_length() {
         );
     }
 }
+
+fn hash_only_compute_job() -> crate::types::Job {
+    use crate::types::{BuildSpec, BuildSpecKind, ComputeJob, ComputeStep, HashAlgorithm, Job};
+
+    Job::Compute(Box::new(ComputeJob {
+        build: BuildSpec {
+            build_id: "b".into(),
+            kind: BuildSpecKind::Download,
+            ..Default::default()
+        },
+        requirement: Default::default(),
+        steps: vec![
+            ComputeStep::HashNarOutputs(HashAlgorithm::ALL.to_vec()),
+            ComputeStep::HashOutputFiles(vec![HashAlgorithm::Sha1]),
+        ],
+    }))
+}
+
+#[test]
+fn compute_job_round_trips_at_78() {
+    use crate::COMPUTE_JOB_HASH_REPORT_SINCE;
+    use crate::codec::{Proto, from_bytes, to_bytes};
+    use crate::types::Job;
+
+    let job = hash_only_compute_job();
+    let since = COMPUTE_JOB_HASH_REPORT_SINCE;
+    let bytes = to_bytes(&job, since).unwrap();
+    assert_eq!(job.encoded_size(since), Ok(bytes.len()));
+    assert_eq!(from_bytes::<Job>(bytes, since).unwrap(), job);
+}
+
+#[test]
+fn compute_job_is_refused_below_78() {
+    use crate::COMPUTE_JOB_HASH_REPORT_SINCE;
+    use crate::codec::{EncodeError, to_bytes};
+
+    assert!(matches!(
+        to_bytes(&hash_only_compute_job(), COMPUTE_JOB_HASH_REPORT_SINCE - 1),
+        Err(EncodeError::NewerThanPeer { .. })
+    ));
+}
+
+#[test]
+fn build_job_converts_to_prefetch_build_upload() {
+    use crate::types::{BuildJob, ComputeJob, ComputeStep, Job, JobKind};
+
+    let job = BuildJob {
+        build: Default::default(),
+        requirement: Default::default(),
+    };
+    let compute = ComputeJob::from(job.clone());
+
+    assert_eq!(
+        compute.steps,
+        vec![
+            ComputeStep::Prefetch,
+            ComputeStep::Build,
+            ComputeStep::Upload
+        ]
+    );
+    assert_eq!(compute.build, job.build);
+    assert_eq!(
+        Job::Compute(Box::new(compute)).worker_kind(),
+        JobKind::Build
+    );
+}
+
+#[test]
+fn output_hashes_round_trip() {
+    use crate::COMPUTE_JOB_HASH_REPORT_SINCE;
+    use crate::codec::{DecodeError, EncodeError, from_bytes, to_bytes};
+    use crate::types::{FileHash, HashAlgorithm, HashValue, JobUpdateKind, OutputPathHashes};
+
+    let update = JobUpdateKind::OutputHashes {
+        outputs: vec![OutputPathHashes {
+            store_path: "/nix/store/a-x".into(),
+            nar_hash: "sha256:00".into(),
+            nar: vec![HashValue {
+                algorithm: HashAlgorithm::Sha384,
+                hex: "ab".into(),
+            }],
+            files: vec![FileHash {
+                path: "bin/x".into(),
+                hashes: vec![HashValue {
+                    algorithm: HashAlgorithm::Md5,
+                    hex: "cd".into(),
+                }],
+            }],
+            complete_file_algorithms: vec![HashAlgorithm::Md5],
+            skipped_non_utf8_files: 2,
+        }],
+    };
+    let since = COMPUTE_JOB_HASH_REPORT_SINCE;
+
+    assert_eq!(
+        from_bytes::<JobUpdateKind>(to_bytes(&update, since).unwrap(), since).unwrap(),
+        update
+    );
+    assert!(matches!(
+        to_bytes(&update, since - 1),
+        Err(EncodeError::NewerThanPeer { .. })
+    ));
+    assert!(matches!(
+        from_bytes::<HashAlgorithm>(bytes::Bytes::from_static(&[5]), since),
+        Err(DecodeError::UnknownVariant { tag: 5, .. })
+    ));
+}

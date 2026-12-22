@@ -208,7 +208,7 @@ fn job_clone_url(job: &Job) -> Option<&str> {
             FlakeSource::Cached { .. } => None,
         },
         Job::Exec(exec) => Some(&exec.context.repository),
-        Job::Build(_) => None,
+        Job::Build(_) | Job::Compute(_) => None,
     }
 }
 
@@ -258,7 +258,7 @@ fn should_send_project_git_credentials_to_worker(
         && match job {
             Job::Flake(flake_job) => flake_job.steps.contains(&FlakeStep::FetchFlake),
             Job::Exec(_) => true,
-            Job::Build(_) => false,
+            Job::Build(_) | Job::Compute(_) => false,
         }
 }
 

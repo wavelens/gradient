@@ -18,7 +18,7 @@ use gradient_types::StorePathMapper;
 use gradient_types::ids::{DerivationBuildId, ProjectId};
 use gradient_wire::codec::Proto;
 use gradient_wire::messages::{MAX_PROTO_BATCH_BYTES, PROTO_VERSIONS};
-use gradient_wire::types::{BuildJob, CachedPath, InlineDrvFile};
+use gradient_wire::types::{BuildSpec, CachedPath, InlineDrvFile};
 
 use super::SessionHandles;
 use super::cache::{SharedBuildRequest, query_local_cache_entries_for_builds};
@@ -31,7 +31,8 @@ const CONCURRENT_DRV_FILE_READS: usize = 16;
 pub(super) struct BuildJobToFill<'a> {
     pub(super) project: ProjectId,
     pub(super) derivation_build: DerivationBuildId,
-    pub(super) job: &'a mut BuildJob,
+    pub(super) spec: &'a mut BuildSpec,
+    pub(super) job_bytes: usize,
     pub(super) rows: Vec<ClosureQueryRow>,
 }
 
@@ -97,7 +98,7 @@ async fn trusted_derivation_files_by_project<'a>(
             .iter()
             .filter(|job| job.project == *project)
             .flat_map(|job| {
-                std::iter::once(job.job.build.drv_path.clone()).chain(input_drv_paths(&job.rows))
+                std::iter::once(job.spec.drv_path.clone()).chain(input_drv_paths(&job.rows))
             })
             .collect();
         let project_files = TrustedDerivationFiles::lookup_trusted_copies(
@@ -136,10 +137,10 @@ async fn fill_build_job(
     cached: Vec<CachedPath>,
     batch_bytes_left: usize,
 ) -> (usize, Vec<[u64; 2]>) {
-    let job_bytes = encoded_size(&*job.job).saturating_add(LIST_LENGTH_PREFIX_BYTES);
+    let job_bytes = job.job_bytes.saturating_add(LIST_LENGTH_PREFIX_BYTES);
     let share = batch_bytes_left.min(MAX_PROTO_BATCH_BYTES.saturating_sub(job_bytes));
     let mut drv_budget = MessageBytesRemaining(share / 2);
-    let spec = &mut job.job.build;
+    let spec = job.spec;
     let Ok(Some(own)) = files
         .read_verified_derivation_bytes(&spec.drv_path, cache)
         .await
@@ -210,7 +211,7 @@ fn stored_store_path(row: &ClosureQueryRow) -> String {
     format!("{STORE_DIR}/{}-{}", row.hash, row.name)
 }
 
-fn encoded_size<T: Proto>(value: &T) -> usize {
+pub(super) fn encoded_size<T: Proto>(value: &T) -> usize {
     value
         .encoded_size(*PROTO_VERSIONS.end())
         .unwrap_or(usize::MAX)
@@ -244,7 +245,7 @@ mod tests {
     use gradient_test_support::state::TestState;
     use gradient_types::ids::{CacheId, DerivationId, EvaluationId};
     use gradient_wire::types::{
-        BuildRequirement, BuildSpec, DerivationOutput, DiscoveredDerivation,
+        BuildJob, BuildRequirement, BuildSpec, DerivationOutput, DiscoveredDerivation,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -440,7 +441,8 @@ mod tests {
                 .map(|(job, (derivation, derivation_build))| BuildJobToFill {
                     project,
                     derivation_build: *derivation_build,
-                    job,
+                    job_bytes: encoded_size(&*job),
+                    spec: &mut job.build,
                     rows: self
                         .rows
                         .iter()
@@ -600,7 +602,8 @@ mod tests {
         let to_fill = BuildJobToFill {
             project,
             derivation_build,
-            job: &mut job,
+            job_bytes: encoded_size(&job),
+            spec: &mut job.build,
             rows,
         };
         let mut words = fill_build_jobs_from_closures(handles, vec![to_fill])
@@ -788,7 +791,8 @@ mod tests {
         let to_fill = BuildJobToFill {
             project: db.project_of(evaluation).await,
             derivation_build: derivation_build_of(&db, derivation).await,
-            job: &mut job,
+            job_bytes: encoded_size(&job),
+            spec: &mut job.build,
             rows,
         };
         fill_build_jobs_from_closures(&handles, vec![to_fill])

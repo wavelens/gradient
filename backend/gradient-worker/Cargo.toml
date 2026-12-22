@@ -40,11 +40,13 @@ gradient-storage = { workspace = true }
 anyhow                = { workspace = true }
 async-trait           = { workspace = true }
 bytes                 = { workspace = true }
+blake3                = { workspace = true }
 bzip2                 = { workspace = true }
 clap                  = { workspace = true }
 futures               = { workspace = true }
 git2                  = { workspace = true }
 harmonia-daemon                = { workspace = true }
+harmonia-file-nar              = { workspace = true }
 harmonia-protocol              = { workspace = true }
 harmonia-store-content-address = { workspace = true }
 harmonia-store-derivation      = { workspace = true }
@@ -54,6 +56,7 @@ harmonia-utils-hash            = { workspace = true }
 harmonia-utils-signature       = { workspace = true }
 hex                   = { workspace = true }
 ipnet                 = { workspace = true }
+md-5                  = { workspace = true }
 nix                   = { workspace = true }
 nix-bindings          = { workspace = true, features = ["store"] }
 percent-encoding      = { workspace = true }
@@ -64,6 +67,7 @@ serde                 = { workspace = true }
 serde_json            = { workspace = true }
 serde_path_to_error   = { workspace = true }
 sd-notify             = { workspace = true }
+sha1                  = { workspace = true }
 sha2                  = { workspace = true }
 sysinfo               = { workspace = true }
 tempfile              = { workspace = true }
