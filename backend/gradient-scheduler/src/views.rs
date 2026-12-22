@@ -170,7 +170,7 @@ impl JobContextView {
                 ..common("Eval", String::new())
             },
             PendingJob::Exec(r) => common("Exec", r.architecture.clone()),
-            PendingJob::Hash(_) => common("Hash", gradient_types::BUILTIN_ARCH.to_owned()),
+            PendingJob::Hash(h) => common("Hash", h.job.requirement.architecture.clone()),
         }
     }
 }

@@ -13,7 +13,7 @@ use gradient_db::lookup::{by_id, by_ids};
 use tracing::{info, warn};
 
 use gradient_db::evaluations::sbom::sbom_evaluation_has_missing_output_hash_algorithms;
-use gradient_db::scheduling::assignment_record::{finish_dispatched_job, sbom_attempts};
+use gradient_db::scheduling::assignment_record::{eval_attempts, finish_dispatched_job};
 use gradient_db::status::update_evaluation_status;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
@@ -29,7 +29,9 @@ use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::cluster::{Failure, MemberReport};
 use crate::exec_secrets::SecretResolutionError;
-use crate::jobs::{PendingBuildJob, PendingEvalJob, PendingHashOutputsJob, PendingJob};
+use crate::jobs::{
+    PendingBuildJob, PendingEvalJob, PendingHashOutputsJob, PendingJob, hash_job_key,
+};
 
 const HASH_JOB_MAX_ATTEMPTS: u64 = 3;
 
@@ -373,7 +375,7 @@ impl Scheduler {
                 {
                     Ok(false) => Ok(()),
                     Ok(true) => {
-                        self.fail_sbom_permanently(
+                        self.fail_evaluation_permanently(
                             j.evaluation_id,
                             "The worker finished the hash job, but it did not report every requested hash of the derivation outputs.".into(),
                         )
@@ -400,8 +402,9 @@ impl Scheduler {
             return Ok(());
         }
         if failure.kind != BuildFailureKind::Permanent {
-            match sbom_attempts(&self.db.worker_db, job.evaluation_id, job.derivation).await {
-                Ok(attempts) if attempts >= HASH_JOB_MAX_ATTEMPTS => {}
+            let job_key = hash_job_key(job.evaluation_id, job.derivation);
+            match eval_attempts(&self.db.worker_db, &job_key).await {
+                Ok(attempts) if attempts.without_lost_workers >= HASH_JOB_MAX_ATTEMPTS => {}
                 Ok(_) => return Ok(()),
                 Err(e) => {
                     warn!(evaluation_id = %job.evaluation_id, derivation = %job.derivation, error = %e, "Failed to count the previous attempts of the hash job.");
@@ -409,11 +412,15 @@ impl Scheduler {
                 }
             }
         }
-        self.fail_sbom_permanently(job.evaluation_id, failure.error.clone())
+        self.fail_evaluation_permanently(job.evaluation_id, failure.error.clone())
             .await
     }
 
-    async fn fail_sbom_permanently(&self, evaluation: EvaluationId, error: String) -> Result<()> {
+    pub(crate) async fn fail_evaluation_permanently(
+        &self,
+        evaluation: EvaluationId,
+        error: String,
+    ) -> Result<()> {
         self.graph
             .transition(Transition::EvalFailed {
                 evaluation,
@@ -620,15 +627,11 @@ impl Scheduler {
         if eval.flake_source.is_none() {
             warn!(evaluation_id = %evaluation, "fetch-only job reported no flake_source; failing eval");
             return self
-                .graph
-                .transition(Transition::EvalFailed {
+                .fail_evaluation_permanently(
                     evaluation,
-                    error: "fetch completed but no flake source was archived".into(),
-                    kind: BuildFailureKind::Permanent,
-                    missing_paths: Vec::new(),
-                })
-                .await
-                .map(|_| ());
+                    "fetch completed but no flake source was archived".into(),
+                )
+                .await;
         }
 
         update_evaluation_status(&self.db, eval, EvaluationStatus::Queued).await?;

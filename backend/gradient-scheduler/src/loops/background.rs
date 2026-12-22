@@ -23,7 +23,6 @@ use gradient_graph::{
 
 use gradient_types::{EvaluationId, RuntimeConfig};
 use gradient_util::supervision::{Pass, PassError};
-use gradient_wire::types::BuildFailureKind;
 use tracing::{debug, info, warn};
 
 use crate::Scheduler;
@@ -580,14 +579,11 @@ async fn fail_ssh_evaluations_without_process(scheduler: &Scheduler) -> anyhow::
     .await?;
     for evaluation in stopped {
         let failed = scheduler
-            .graph
-            .transition(Transition::EvalFailed {
+            .fail_evaluation_permanently(
                 evaluation,
-                error: "The server stopped before it added all builds for this request to build over SSH. Start the build again."
+                "The server stopped before it added all builds for this request to build over SSH. Start the build again."
                     .to_owned(),
-                kind: BuildFailureKind::Permanent,
-                missing_paths: Vec::new(),
-            })
+            )
             .await;
         if let Err(e) = failed {
             warn!(error = %e, evaluation_id = %evaluation, "lost-completion repair failed");
@@ -676,18 +672,16 @@ pub(crate) async fn eval_completion_watchdog_pass(
             EvalRepair::RequeueStuckFetching => {
                 scheduler.queue_fetched_evaluation(evaluation).await
             }
-            EvalRepair::Fail => scheduler
-                .graph
-                .transition(Transition::EvalFailed {
-                    evaluation,
-                    error: "the worker reported this evaluation failed, but the failure was never \
-                        recorded; recovered by the completion watchdog"
-                        .to_string(),
-                    kind: BuildFailureKind::Permanent,
-                    missing_paths: Vec::new(),
-                })
-                .await
-                .map(|_| ()),
+            EvalRepair::Fail => {
+                scheduler
+                    .fail_evaluation_permanently(
+                        evaluation,
+                        "the worker reported this evaluation failed, but the failure was never \
+                         recorded; recovered by the completion watchdog"
+                            .to_string(),
+                    )
+                    .await
+            }
             EvalRepair::RequeueAbandonedDispatch => {
                 crate::build::requeue_closed_keys(
                     &scheduler.db,
@@ -727,15 +721,12 @@ async fn fail_evaluation_after_failed_repairs(
     error: &anyhow::Error,
 ) {
     let failed = scheduler
-        .graph
-        .transition(Transition::EvalFailed {
+        .fail_evaluation_permanently(
             evaluation,
-            error: format!(
+            format!(
                 "The server failed to complete this evaluation after {tries} attempts: {error:#}"
             ),
-            kind: BuildFailureKind::Permanent,
-            missing_paths: Vec::new(),
-        })
+        )
         .await;
     if let Err(e) = failed {
         warn!(error = %e, evaluation_id = %evaluation, "failing an evaluation after failed repairs failed");

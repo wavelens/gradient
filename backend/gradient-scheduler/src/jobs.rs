@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gradient_db::scheduling::assignment_record::{
-    ClaimGate, exec_job_of_continuation_key, sbom_job_of_key,
+    ClaimGate, exec_job_of_continuation_key, hash_job_of_key,
 };
 use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_entity::dispatched_job::DispatchedJobKind;
@@ -229,10 +229,10 @@ pub fn build_job_key(shared_build: DerivationBuildId) -> String {
     )
 }
 
-pub fn sbom_job_key(evaluation: EvaluationId, derivation: DerivationId) -> String {
+pub fn hash_job_key(evaluation: EvaluationId, derivation: DerivationId) -> String {
     format!(
         "{}{evaluation}:{derivation}",
-        gradient_db::scheduling::assignment_record::SBOM_KEY_PREFIX
+        gradient_db::scheduling::assignment_record::HASH_KEY_PREFIX
     )
 }
 
@@ -288,7 +288,7 @@ impl PendingJob {
             PendingJob::Eval(j) => eval_job_key(j.evaluation_id, j.eval_index),
             PendingJob::Build(j) => build_job_key(j.derivation_build),
             PendingJob::Exec(j) => exec_job_key(j.exec_job),
-            PendingJob::Hash(j) => sbom_job_key(j.evaluation_id, j.derivation),
+            PendingJob::Hash(j) => hash_job_key(j.evaluation_id, j.derivation),
         }
     }
 
@@ -636,7 +636,7 @@ impl From<&AssignmentRecord> for ClaimGate {
             (None, Some(exec)) => ClaimGate::Exec {
                 exec_job: exec.exec_job,
             },
-            (None, None) if rec.kind == DispatchedJobKind::Hash => ClaimGate::Sbom {
+            (None, None) if rec.kind == DispatchedJobKind::Hash => ClaimGate::Hash {
                 evaluation: rec.evaluation_id,
             },
             (None, None) => match exec_job_of_continuation_key(&rec.job_id) {
@@ -2216,7 +2216,7 @@ impl JobTracker {
                 id,
                 h.project_id,
                 ScoredBuild {
-                    architecture: gradient_types::BUILTIN_ARCH,
+                    architecture: &h.job.requirement.architecture,
                     build_kind: BuildSpecKind::Download,
                     ..ScoredBuild::default()
                 },
@@ -3133,8 +3133,8 @@ impl JobTracker {
                         (None, Vec::new(), fetch, eval)
                     }
                     PendingJob::Exec(r) => (Some(r.architecture.clone()), Vec::new(), false, false),
-                    PendingJob::Hash(_) => (
-                        Some(gradient_types::BUILTIN_ARCH.to_owned()),
+                    PendingJob::Hash(h) => (
+                        Some(h.job.requirement.architecture.clone()),
                         Vec::new(),
                         false,
                         false,
@@ -3280,7 +3280,7 @@ impl JobTracker {
         let awaiting_reclaim = self
             .awaiting_reclaim
             .keys()
-            .filter_map(|key| sbom_job_of_key(key).map(|(evaluation, _)| evaluation));
+            .filter_map(|key| hash_job_of_key(key).map(|(evaluation, _)| evaluation));
         queued_or_running
             .chain(awaiting_reclaim)
             .filter(|evaluation| active.contains(evaluation))
