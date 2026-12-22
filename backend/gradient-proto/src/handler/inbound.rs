@@ -1770,7 +1770,9 @@ impl<'a> InboundContext<'a> {
             .build(job_id)
             .filter(|held| build_id.parse() == Ok(*held))
         else {
-            warn!(peer_id = %self.peer_id, %job_id, %build_id, "Progress for a Build Not Run in This Session");
+            if gradient_db::scheduling::assignment_record::sbom_job_of_key(job_id).is_none() {
+                warn!(peer_id = %self.peer_id, %job_id, %build_id, "Progress for a Build Not Run in This Session");
+            }
             return;
         };
         self.handles
@@ -3262,6 +3264,65 @@ mod assignment_response_tests {
         }
         assert!(events.try_recv().is_err());
         assert!(log_db.into_transaction_log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn download_progress_of_a_hash_job_logs_no_warning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let state = test_state(empty_db());
+        let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
+        let writer = detached_writer();
+        let semaphore = Arc::new(Semaphore::new(1));
+        let job_events = JobEvents::spawn(
+            &state.shutdown,
+            "w1",
+            SchedulerJobEvents {
+                scheduler: Arc::clone(&scheduler),
+                peer_id: "w1".into(),
+                active: ActiveJobs::default(),
+            },
+        );
+        let active = ActiveJobs::default();
+        let ctx = InboundContext {
+            writer: &writer,
+            handles: &SessionHandles::from_state(&state),
+            scheduler: &scheduler,
+            peer_id: "w1",
+            nar_serve_semaphore: &semaphore,
+            active: &active,
+            job_events: &job_events,
+            logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
+            dialed: None,
+            registration: None,
+            worker_store_path_bloom_filter_chunk_collector: &mut Default::default(),
+        };
+        let key = gradient_scheduler::jobs::sbom_job_key(
+            gradient_types::ids::EvaluationId::now_v7(),
+            gradient_types::ids::DerivationId::now_v7(),
+        );
+        let progress = BuildProgress {
+            phase: BuildProgressPhase::Download,
+            bytes_done: 512,
+            bytes_total: Some(2048),
+            paths_done: 0,
+            paths_total: Some(1),
+        };
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&warnings);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                std::io::sink()
+            })
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            ctx.on_build_progress(&key, &key, progress);
+        });
+
+        assert_eq!(warnings.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
