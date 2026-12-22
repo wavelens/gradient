@@ -7,9 +7,9 @@
 import { BoardExecJob } from '@core/models';
 import { commitLabel } from '@shared/evaluation';
 
-export type JobKindName = 'eval' | 'build' | 'exec';
+export type JobKindName = 'eval' | 'build' | 'exec' | 'hash';
 
-const KIND_NAMES: JobKindName[] = ['eval', 'build', 'exec'];
+const KIND_NAMES: JobKindName[] = ['eval', 'build', 'exec', 'hash'];
 
 export const EVAL_KIND = KIND_NAMES.indexOf('eval');
 export const EXEC_KIND = KIND_NAMES.indexOf('exec');

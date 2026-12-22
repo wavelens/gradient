@@ -87,6 +87,7 @@ const JOB_KIND_ABORT_TOAST_TEXT: Record<string, string> = {
   eval: 'Evaluation aborted',
   build: 'Build aborted',
   exec: 'Exec job aborted',
+  hash: 'Hash job aborted',
 };
 
 export function getAssignedJobName(j: AssignedJobDetail): string {

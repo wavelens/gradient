@@ -738,6 +738,9 @@ describe('BoardJobDetailComponent - exec jobs', () => {
     cmp.job.set({ ...EVAL_DETAIL, id: 'job-2' });
     cmp.abort();
     expect(success).toHaveBeenLastCalledWith('Evaluation aborted');
+    cmp.job.set({ ...EVAL_DETAIL, id: 'job-3', kind: 3 });
+    cmp.abort();
+    expect(success).toHaveBeenLastCalledWith('Hash job aborted');
   });
 
   it('aborts a running build or eval job on the board, naming the package and task or the task and commit', () => {
