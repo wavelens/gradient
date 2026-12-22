@@ -159,20 +159,6 @@ describe('BoardLiveJobsComponent - assigned subject column', () => {
     expect(cmp.filteredJobs().map((j) => j.id)).toEqual([ASSIGNED.id]);
   });
 
-  it('names hash jobs and offers them as a type filter', () => {
-    const fixture = setupWithAssigned([ASSIGNED, { ...ASSIGNED, id: 'h', kind: 3, build_id: null }]);
-    fixture.componentInstance.kindFilter.set('hash');
-    fixture.detectChanges();
-    const root = fixture.nativeElement as HTMLElement;
-    expect(fixture.componentInstance.filteredJobs().map((j) => j.id)).toEqual(['h']);
-    expect(root.querySelector('tbody td.kind')?.textContent?.trim()).toBe('hash');
-    expect(Array.from(root.querySelectorAll('option')).map((o) => o.getAttribute('value'))).toContain('hash');
-  });
-
-  it('keeps a hash type filter from the URL', () => {
-    expect(setup({ type: 'hash' }).componentInstance.kindFilter()).toBe('hash');
-  });
-
   it('heads the column for both kinds', () => {
     const fixture = setupWithAssigned([ASSIGNED]);
     fixture.detectChanges();

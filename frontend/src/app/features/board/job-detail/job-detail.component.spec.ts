@@ -738,9 +738,41 @@ describe('BoardJobDetailComponent - exec jobs', () => {
     cmp.job.set({ ...EVAL_DETAIL, id: 'job-2' });
     cmp.abort();
     expect(success).toHaveBeenLastCalledWith('Evaluation aborted');
-    cmp.job.set({ ...EVAL_DETAIL, id: 'job-3', kind: 3 });
-    cmp.abort();
-    expect(success).toHaveBeenLastCalledWith('Hash job aborted');
+  });
+
+  it('aborts a hash job as its evaluation, since it has no build', () => {
+    const confirm = fakeConfirm();
+    TestBed.overrideProvider(AuthService, { useValue: { user: () => ({ superuser: true }) } });
+    const hash: AssignedJobDetail = { ...EVAL_DETAIL, kind: 1, build_id: null, derivation_build_id: null, finished_at: null };
+    const fixture = setup({ getJob: () => of(hash), abortJob: () => of('Success') });
+    const success = vi.spyOn(TestBed.inject(NotifyService), 'success');
+    fixture.componentInstance.abort();
+    expect(confirm).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Abort Evaluation', target: 'ci · abc1234d' }));
+    expect(success).toHaveBeenLastCalledWith('Evaluation aborted');
+  });
+
+  it('leaves the package rows out of the job context of a hash job', () => {
+    const reasoning = DETAIL.assigned_scheduler_reasoning!;
+    const common = {
+      ...reasoning.job_context,
+      dependency_count: undefined,
+      pname: undefined,
+      closure_size: undefined,
+      prefer_local_build: undefined,
+      is_fixed_output: undefined,
+      estimate: undefined,
+    };
+    const labels = (detail: AssignedJobDetail) => {
+      TestBed.resetTestingModule();
+      const el = setup({ getJob: () => of(detail) }).nativeElement as HTMLElement;
+      return Array.from(el.querySelectorAll('section.job td.label')).map((td) => td.textContent?.trim());
+    };
+    const hash: AssignedJobDetail = { ...DETAIL, build_id: null, derivation_build_id: null, assigned_scheduler_reasoning: { ...reasoning, job_context: common } };
+
+    expect(labels(DETAIL)).toEqual(expect.arrayContaining(['Package name', 'Fixed output']));
+    expect(labels(hash)).toContain('Architecture');
+    expect(labels(hash)).not.toContain('Package name');
+    expect(labels(hash)).not.toContain('Fixed output');
   });
 
   it('aborts a running build or eval job on the board, naming the package and task or the task and commit', () => {

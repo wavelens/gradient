@@ -47,7 +47,7 @@ import { Title } from '@angular/platform-browser';
 import { composeTitle } from '@core/title/gradient-title-strategy';
 import { JobTimelineComponent } from './job-timeline.component';
 import { JobResourceUsageComponent } from './job-resource-usage.component';
-import { BUILD_KIND, EXEC_KIND, evaluationJobCommitLabel, jobKindName, jobSubjectLabel } from '../job-kind';
+import { EXEC_KIND, evaluationJobCommitLabel, isPackageBuildJob, jobKindName, jobSubjectLabel } from '../job-kind';
 import { workerDisplayNameOrNotSharedLabel } from '../worker-label';
 import { scoringRuleClassNameToReadableLabel, schedulerScoreDecimalPipeDigitsFormat } from '../scoring-rule-label';
 import { abortExecJobConfirm } from '@features/exec-jobs/exec-job-status';
@@ -83,24 +83,17 @@ const JOB_OUTCOME_BADGES: Record<string, { phase: StatusPhase; label: string }> 
   abandoned: { phase: 'aborted', label: 'Aborted' },
 };
 
-const JOB_KIND_ABORT_TOAST_TEXT: Record<string, string> = {
-  eval: 'Evaluation aborted',
-  build: 'Build aborted',
-  exec: 'Exec job aborted',
-  hash: 'Hash job aborted',
-};
-
 export function getAssignedJobName(j: AssignedJobDetail): string {
   const task = j.evaluation?.task_display_name || j.evaluation?.task;
   if (j.kind === EXEC_KIND && j.exec_job) return `${task || j.exec_job.task}: ${jobSubjectLabel(null, j.exec_job)}`;
-  if (j.kind === BUILD_KIND) return j.pname ?? j.derivations[0]?.pname ?? j.derivations[0]?.drv_path ?? j.id;
+  if (isPackageBuildJob(j)) return j.pname ?? j.derivations[0]?.pname ?? j.derivations[0]?.drv_path ?? j.id;
   return task || j.project_display_name || j.project_name;
 }
 
 export function getPendingJobName(p: PendingJobSummary): string {
   const task = p.task_display_name || p.task;
   if (p.exec_job) return `${task || p.exec_job.task}: ${jobSubjectLabel(null, p.exec_job)}`;
-  if (p.kind === BUILD_KIND) return p.subject ?? p.build_id ?? p.evaluation_id;
+  if (isPackageBuildJob(p)) return p.subject ?? p.build_id ?? p.evaluation_id;
   return task || p.project_display_name || p.project_name || p.evaluation_id;
 }
 
@@ -388,8 +381,8 @@ interface RuleRow {
                 }
                 <tr><td class="label">Project work share</td><td class="mono">{{ s.job_context.project_work_share != null ? (s.job_context.project_work_share | number: '1.0-3') : '-' }}</td></tr>
                 <tr><td class="label">Rescore count</td><td class="mono">{{ s.job_context.rescore_count }}</td></tr>
-                @if (s.job_context.kind === 'Build') {
-                  <tr><td class="label">Dependency count</td><td class="mono">{{ s.job_context.dependency_count ?? '-' }}</td></tr>
+                @if (s.job_context.dependency_count != null) {
+                  <tr><td class="label">Dependency count</td><td class="mono">{{ s.job_context.dependency_count }}</td></tr>
                   <tr><td class="label">Package name</td><td class="mono">{{ s.job_context.pname ?? '-' }}</td></tr>
                   <tr><td class="label">Closure size</td><td class="mono">{{ formatBytes(s.job_context.closure_size) }}</td></tr>
                   <tr><td class="label">Prefer local build</td><td class="mono">{{ s.job_context.prefer_local_build ? 'yes' : 'no' }}</td></tr>
@@ -400,7 +393,7 @@ interface RuleRow {
               </tbody>
             </gr-table>
 
-            @if (s.job_context.kind === 'Build' && s.job_context.estimate; as e) {
+            @if (s.job_context.estimate; as e) {
               <h3>Estimate</h3>
               @let why = estimateRowExplanations(e, s);
               <gr-table class="kv">
@@ -494,7 +487,7 @@ interface RuleRow {
             <a class="mono exec-link" [routerLink]="links.boardExecJob(ex)">{{ jobSubjectLabel(p.subject, ex) }}</a>
           </div>
         } @else if (p.subject) {
-          <div><span class="label">{{ p.kind === BUILD_KIND ? 'Derivation' : 'Repository' }}</span><span class="mono">{{ p.subject }}</span></div>
+          <div><span class="label">{{ isPackageBuildJob(p) ? 'Derivation' : 'Repository' }}</span><span class="mono">{{ p.subject }}</span></div>
         }
         @if (evaluationJobCommitLabel(p); as commit) {
           <div><span class="label">Commit</span><span class="mono commit" [title]="p.commit">{{ commit }}</span></div>
@@ -627,7 +620,7 @@ export class BoardJobDetailComponent implements OnInit {
   });
 
   protected readonly jobKindName = jobKindName;
-  protected readonly BUILD_KIND = BUILD_KIND;
+  protected readonly isPackageBuildJob = isPackageBuildJob;
   protected readonly EXEC_KIND = EXEC_KIND;
   protected readonly jobSubjectLabel = jobSubjectLabel;
   protected readonly evaluationJobCommitLabel = evaluationJobCommitLabel;
@@ -827,7 +820,7 @@ export class BoardJobDetailComponent implements OnInit {
       return abortExecJobConfirm(getAssignedJobName(j), () => this.execJobs.abort(exec.id));
     }
     const action = () => this.board.abortJob(j.id);
-    if (j.kind === BUILD_KIND) {
+    if (isPackageBuildJob(j)) {
       const task = j.evaluation?.task_display_name || j.evaluation?.task || j.project_display_name || j.project_name;
       return abortBuildConfirm(buildAbortTargetLine(getAssignedJobName(j), task), action);
     }
@@ -838,8 +831,8 @@ export class BoardJobDetailComponent implements OnInit {
     const j = this.job();
     if (!j) return;
     this.confirm.confirm(this.abortConfirm(j)).pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => {
-      const toast = JOB_KIND_ABORT_TOAST_TEXT[jobKindName(j.kind)];
-      if (toast) this.notify.success(toast);
+      if (j.kind === EXEC_KIND) this.notify.success('Exec job aborted');
+      else this.notify.success(isPackageBuildJob(j) ? 'Build aborted' : 'Evaluation aborted');
       this.loadJob(j.id);
     });
   }

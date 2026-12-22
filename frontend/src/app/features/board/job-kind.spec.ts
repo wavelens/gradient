@@ -5,7 +5,7 @@
  */
 
 import { BoardExecJob } from '@core/models';
-import { collapseClusters, jobKindName, jobSubjectLabel } from './job-kind';
+import { collapseClusters, isPackageBuildJob, jobKindName, jobSubjectLabel } from './job-kind';
 
 const NODE: BoardExecJob = {
   id: 'x1',
@@ -19,7 +19,14 @@ const NODE: BoardExecJob = {
 
 describe('job kind labels', () => {
   it('names every scheduler job kind', () => {
-    expect([0, 1, 2, 3].map(jobKindName)).toEqual(['eval', 'build', 'exec', 'hash']);
+    expect([0, 1, 2].map(jobKindName)).toEqual(['eval', 'build', 'exec']);
+  });
+
+  it('tells a package build from a hash job, which has the same kind but no build', () => {
+    expect(isPackageBuildJob({ kind: 1, build_id: 'b1' })).toBe(true);
+    expect(isPackageBuildJob({ kind: 1, build_id: null, derivation_build_id: 'a1' })).toBe(true);
+    expect(isPackageBuildJob({ kind: 1, build_id: null, derivation_build_id: null })).toBe(false);
+    expect(isPackageBuildJob({ kind: 0, build_id: 'b1' })).toBe(false);
   });
 
   it('names an exec node by entry point and node, leaving the task to its own column', () => {
