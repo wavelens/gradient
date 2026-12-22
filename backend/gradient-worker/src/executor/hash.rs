@@ -18,11 +18,10 @@ use harmonia_file_nar::{NarByteStream, NarEvent, parse_nar_stream};
 use sha2::Digest as _;
 use tokio::io::AsyncBufReadExt as _;
 
-use crate::nix::gcroots::GcRootHandle;
-use crate::proto::job::JobUpdater;
 use crate::proto::prefetch::pull_cached;
 
-use super::JobExecutor;
+use super::compute::RunningComputeJob;
+use super::named_outputs;
 
 enum RunningHash {
     Blake3(Box<blake3::Hasher>),
@@ -237,36 +236,32 @@ pub(crate) fn split_hash_reports_by_size(
     chunk_by_encoded_size(pieces, budget, report_size)
 }
 
-impl JobExecutor {
-    pub(super) async fn run_hash_steps(
-        &self,
-        build_id: &str,
-        updater: &JobUpdater,
-        gc_handles: &mut Vec<GcRootHandle>,
-        store_paths: Vec<String>,
-        nar_algorithms: &[HashAlgorithm],
-        file_algorithms: &[HashAlgorithm],
-    ) -> Result<()> {
-        if store_paths.is_empty() || (nar_algorithms.is_empty() && file_algorithms.is_empty()) {
-            return Ok(());
-        }
-        let mut progress =
-            updater.build_progress(build_id.to_owned(), BuildProgressPhase::Download);
-        pull_cached(&self.store, store_paths.clone(), updater, &mut progress).await?;
-        let mut reports = Vec::with_capacity(store_paths.len());
-        for store_path in store_paths {
-            gc_handles.push(self.gcroots.add(&store_path).await);
-            reports.push(
-                hash_store_path(
-                    store_path,
-                    nar_algorithms.to_vec(),
-                    file_algorithms.to_vec(),
-                )
-                .await?,
-            );
-        }
-        updater.report_output_hashes(reports).await
+pub(super) async fn run_step(job: &mut RunningComputeJob<'_>) -> Result<()> {
+    let Some((nar_algorithms, file_algorithms)) = job.pending_hash_algorithms.take() else {
+        return Ok(());
+    };
+    let store_paths = job.output_store_paths.clone().unwrap_or_else(|| {
+        named_outputs(job.build)
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect()
+    });
+    if store_paths.is_empty() || (nar_algorithms.is_empty() && file_algorithms.is_empty()) {
+        return Ok(());
     }
+    let executor = job.executor;
+    let updater = &*job.updater;
+    let mut progress =
+        updater.build_progress(job.build.build_id.clone(), BuildProgressPhase::Download);
+    pull_cached(&executor.store, store_paths.clone(), updater, &mut progress).await?;
+    let mut reports = Vec::with_capacity(store_paths.len());
+    for store_path in store_paths {
+        job.gc_handles.push(executor.gcroots.add(&store_path).await);
+        reports.push(
+            hash_store_path(store_path, nar_algorithms.clone(), file_algorithms.clone()).await?,
+        );
+    }
+    updater.report_output_hashes(reports).await
 }
 
 #[cfg(test)]

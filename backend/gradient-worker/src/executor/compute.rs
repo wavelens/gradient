@@ -5,53 +5,61 @@
  */
 
 use anyhow::Result;
-use gradient_wire::messages::JobPhase;
+use gradient_wire::messages::BuildSpec;
 use gradient_wire::types::{ComputeJob, ComputeStep, HashAlgorithm};
 use tracing::instrument;
 
-use crate::count::clamp_to_u32;
 use crate::nix::gcroots::GcRootHandle;
 use crate::proto::job::JobUpdater;
 
-use super::{AbortSignal, EarlyBuildInputs, JobExecutor, compress, failure, named_outputs};
+use super::{
+    AbortSignal, EarlyBuildInputs, JobExecutor, build, hash, named_outputs, prefetch,
+    report_building_after_inputs, split_already_realised, upload,
+};
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct StepFlags {
-    pub(super) prefetch: bool,
-    pub(super) build: bool,
-    pub(super) upload: bool,
-    pub(super) nar_algorithms: Vec<HashAlgorithm>,
-    pub(super) file_algorithms: Vec<HashAlgorithm>,
+type NamedOutputs = Vec<(String, String)>;
+
+pub(super) struct RunningComputeJob<'a> {
+    pub(super) executor: &'a JobExecutor,
+    pub(super) build: &'a BuildSpec,
+    pub(super) updater: &'a mut JobUpdater,
+    pub(super) abort: AbortSignal,
+    pub(super) gc_handles: Vec<GcRootHandle>,
+    pub(super) outputs: Vec<upload::OutputNar<'a>>,
+    pub(super) output_store_paths: Option<Vec<String>>,
+    pub(super) pending_hash_algorithms: Option<(Vec<HashAlgorithm>, Vec<HashAlgorithm>)>,
+    presence: Option<(NamedOutputs, NamedOutputs)>,
 }
 
-impl StepFlags {
-    fn hashes(&self) -> bool {
-        !self.nar_algorithms.is_empty() || !self.file_algorithms.is_empty()
+impl RunningComputeJob<'_> {
+    pub(super) async fn local_output_presence(&mut self) -> (NamedOutputs, NamedOutputs) {
+        if self.presence.is_none() {
+            let split =
+                split_already_realised(self.executor.store.as_ref(), named_outputs(self.build))
+                    .await;
+            self.presence = Some(split);
+        }
+        self.presence.clone().unwrap_or_default()
     }
 }
 
-impl From<&[ComputeStep]> for StepFlags {
-    fn from(steps: &[ComputeStep]) -> Self {
-        let mut flags = Self::default();
-        for step in steps {
-            match step {
-                ComputeStep::Prefetch => flags.prefetch = true,
-                ComputeStep::Build => flags.build = true,
-                ComputeStep::Upload => flags.upload = true,
-                ComputeStep::HashNarOutputs(algorithms) => {
-                    flags.nar_algorithms.extend(algorithms);
-                }
-                ComputeStep::HashOutputFiles(algorithms) => {
-                    flags.file_algorithms.extend(algorithms);
-                }
-            }
+pub(super) fn requested_hash_algorithms(
+    steps: &[ComputeStep],
+) -> (Vec<HashAlgorithm>, Vec<HashAlgorithm>) {
+    let mut nar = Vec::new();
+    let mut files = Vec::new();
+    for step in steps {
+        match step {
+            ComputeStep::HashNarOutputs(algorithms) => nar.extend(algorithms),
+            ComputeStep::HashOutputFiles(algorithms) => files.extend(algorithms),
+            ComputeStep::Prefetch | ComputeStep::Build | ComputeStep::Upload => {}
         }
-        for algorithms in [&mut flags.nar_algorithms, &mut flags.file_algorithms] {
-            algorithms.sort_unstable();
-            algorithms.dedup();
-        }
-        flags
     }
+    for algorithms in [&mut nar, &mut files] {
+        algorithms.sort_unstable();
+        algorithms.dedup();
+    }
+    (nar, files)
 }
 
 impl JobExecutor {
@@ -63,51 +71,38 @@ impl JobExecutor {
         mut abort: AbortSignal,
         early_inputs: Option<EarlyBuildInputs>,
     ) -> Result<()> {
-        let steps = StepFlags::from(job.steps.as_slice());
-        let build = &job.build;
-        let mut gc_handles: Vec<GcRootHandle> = Vec::new();
-        let outputs = self
-            .collect_outputs(
-                build,
-                &steps,
+        abort.check()?;
+        if job.steps.contains(&ComputeStep::Build) {
+            report_building_after_inputs(
+                &self.store,
+                &job.build,
                 updater,
                 &mut abort,
-                &mut gc_handles,
                 early_inputs,
             )
             .await?;
-        let hashed_paths: Vec<String> = match (steps.hashes(), steps.build) {
-            (false, _) => Vec::new(),
-            (true, true) => outputs.iter().map(|o| o.store_path.clone()).collect(),
-            (true, false) => named_outputs(build)
-                .into_iter()
-                .map(|(_, path)| path)
-                .collect(),
-        };
-
-        if steps.upload {
-            let mut compress = updater.phase(JobPhase::Compress);
-            compress.record(clamp_to_u32(outputs.len()), 0);
-            let packed = compress::push_outputs(updater, outputs, &abort)
-                .await
-                .map_err(failure::classify_upload_failure)?;
-            compress.record(0, packed.nar_size);
-            drop(compress);
-            self.locally_built_unuploaded_derivations
-                .remove_derivation_with_uploaded_outputs(&build.drv_path);
         }
-
-        self.run_hash_steps(
-            &build.build_id,
+        let mut run = RunningComputeJob {
+            executor: self,
+            build: &job.build,
             updater,
-            &mut gc_handles,
-            hashed_paths,
-            &steps.nar_algorithms,
-            &steps.file_algorithms,
-        )
-        .await?;
-
-        drop(gc_handles);
+            abort,
+            gc_handles: Vec::new(),
+            outputs: Vec::new(),
+            output_store_paths: None,
+            pending_hash_algorithms: Some(requested_hash_algorithms(&job.steps)),
+            presence: None,
+        };
+        for step in &job.steps {
+            match step {
+                ComputeStep::Prefetch => prefetch::run_step(&mut run).await?,
+                ComputeStep::Build => build::run_step(&mut run).await?,
+                ComputeStep::Upload => upload::run_step(&mut run).await?,
+                ComputeStep::HashNarOutputs(_) | ComputeStep::HashOutputFiles(_) => {
+                    hash::run_step(&mut run).await?;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -116,45 +111,29 @@ impl JobExecutor {
 mod tests {
     use super::*;
     use crate::proto::prefetch::multi_nar_tests::start_fake_daemon_and_updater;
-    use gradient_wire::messages::{BuildJob, BuildSpec};
 
     #[test]
-    fn a_build_job_runs_prefetch_build_and_upload() {
-        let job = ComputeJob::from(BuildJob {
-            build: BuildSpec::default(),
-            requirement: Default::default(),
-        });
-        let steps = StepFlags::from(job.steps.as_slice());
-
+    fn a_build_job_requests_no_hashes() {
         assert_eq!(
-            steps,
-            StepFlags {
-                prefetch: true,
-                build: true,
-                upload: true,
-                ..StepFlags::default()
-            }
+            requested_hash_algorithms(&ComputeStep::BUILD_JOB),
+            (Vec::new(), Vec::new())
         );
     }
 
     #[test]
     fn hash_steps_merge_their_algorithms_once() {
-        let steps = StepFlags::from(
-            [
-                ComputeStep::HashNarOutputs(vec![HashAlgorithm::Sha512, HashAlgorithm::Blake3]),
-                ComputeStep::HashOutputFiles(vec![HashAlgorithm::Md5]),
-                ComputeStep::HashNarOutputs(vec![HashAlgorithm::Blake3]),
-            ]
-            .as_slice(),
-        );
+        let steps = [
+            ComputeStep::HashNarOutputs(vec![HashAlgorithm::Sha512, HashAlgorithm::Blake3]),
+            ComputeStep::HashOutputFiles(vec![HashAlgorithm::Md5]),
+            ComputeStep::HashNarOutputs(vec![HashAlgorithm::Blake3]),
+        ];
 
         assert_eq!(
-            steps,
-            StepFlags {
-                nar_algorithms: vec![HashAlgorithm::Blake3, HashAlgorithm::Sha512],
-                file_algorithms: vec![HashAlgorithm::Md5],
-                ..StepFlags::default()
-            }
+            requested_hash_algorithms(&steps),
+            (
+                vec![HashAlgorithm::Blake3, HashAlgorithm::Sha512],
+                vec![HashAlgorithm::Md5]
+            )
         );
     }
 
