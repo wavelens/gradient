@@ -22,7 +22,18 @@
       <gr-field-row label="Hash" [value]="d.hash" mono />
       <gr-field-row label="Package" [value]="d.package" />
       <gr-field-row label="Store path" [value]="d.store_path" mono />
-      <gr-field-row label="NAR hash" [value]="d.nar_hash ?? '-'" mono />
+      @if (d.extra_nar_hashes.length === 0) {
+        <gr-field-row label="NAR hash" [value]="d.nar_hash ?? '-'" mono />
+      } @else {
+        <gr-field-row label="NAR hash" mono data-testid="nar-hash">
+          {{ d.nar_hash ?? '-' }}
+          <dl class="hash-list" data-testid="extra-nar-hashes">
+            @for (h of d.extra_nar_hashes; track h.algorithm) {
+              <div><dt>{{ h.algorithm }}</dt><dd>{{ h.digest }}</dd></div>
+            }
+          </dl>
+        </gr-field-row>
+      }
       <gr-field-row label="File hash" [value]="d.file_hash ?? '-'" mono />
       <gr-field-row label="Uncompressed size" [value]="formatBytes(d.nar_size)" />
       <gr-field-row label="Compressed size" [value]="formatBytes(d.file_size)" />
@@ -77,6 +88,26 @@
           </ul>
         }
       </div>
+      @if (d.file_hashes.length > 0) {
+        <details class="references-row file-hashes" data-testid="file-hashes">
+          <summary class="references-label">Files ({{ d.file_hashes.length }}{{ d.file_hashes_truncated ? '+' : '' }})</summary>
+          <ul class="references-list">
+            @for (file of d.file_hashes; track file.file_path) {
+              <li>
+                <code class="mono">{{ file.file_path || d.store_path }}</code>
+                <dl class="hash-list">
+                  @for (h of file.hashes; track h.algorithm) {
+                    <div><dt>{{ h.algorithm }}</dt><dd>{{ h.digest }}</dd></div>
+                  }
+                </dl>
+              </li>
+            }
+            @if (d.file_hashes_truncated) {
+              <li class="text-secondary" data-testid="file-hashes-truncated">and more files</li>
+            }
+          </ul>
+        </details>
+      }
     </div>
   }
   <div grDialogFooter>

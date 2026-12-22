@@ -1829,6 +1829,8 @@ export interface HardestWorkingWorkerMachineTime {
   machine_time_ms?: number;
 }
 
+export type HashAlgorithm = "blake3" | "sha512" | "md5" | "sha1" | "sha384";
+
 export interface HeatmapBand {
   band: string;
   counts: number[];
@@ -2229,6 +2231,19 @@ export interface NarDetail {
   pinned_by_username?: string | null;
   retaining_project_tasks: ProjectTaskKeepingPath[];
   retaining_project_tasks_truncated: boolean;
+  extra_nar_hashes: NarHash[];
+  file_hashes: NarFileHashes[];
+  file_hashes_truncated: boolean;
+}
+
+export interface NarFileHashes {
+  file_path: string;
+  hashes: NarHash[];
+}
+
+export interface NarHash {
+  algorithm: HashAlgorithm;
+  digest: string;
 }
 
 export interface NarList {

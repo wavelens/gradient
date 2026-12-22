@@ -60,40 +60,6 @@ pub struct PinUnpinClosureQuery {
     pub include_referenced_paths: bool,
 }
 
-fn build_nar_detail_from_cached_path_row_with_signature_references_pinning_user_and_store_path_mapper(
-    path: MCachedPath,
-    signature: MCachedPathSignature,
-    references: Vec<String>,
-    pinned_by_username: Option<String>,
-    retaining_project_tasks: Vec<ProjectTaskKeepingPath>,
-    retaining_project_tasks_truncated: bool,
-    mapper: &StorePathMapper,
-) -> NarDetail {
-    NarDetail {
-        store_path: original_text(mapper, path.as_store_path().base()),
-        hash: original_text(mapper, path.hash),
-        package: path.package,
-        nar_size: Some(path.nar_size),
-        file_size: path.file_size,
-        file_hash: path.file_hash,
-        nar_hash: Some(path.nar_hash),
-        references: references
-            .into_iter()
-            .map(|reference| original_text(mapper, reference))
-            .collect(),
-        deriver: path.deriver.map(|deriver| original_text(mapper, deriver)),
-        ca: path.ca,
-        created_at: path.created_at,
-        last_fetched_at: signature.last_fetched_at,
-        fetch_count: signature.fetch_count,
-        signed: signature.present_signatures().next().is_some(),
-        pinned_at: signature.pinned_at,
-        pinned_by_username,
-        retaining_project_tasks,
-        retaining_project_tasks_truncated,
-    }
-}
-
 async fn viewable_project_tasks(
     db: &DbContext,
     caller: Caller<'_>,
@@ -285,7 +251,7 @@ pub async fn show(
         .as_deref()
         .unwrap_or_default()
         .split_whitespace()
-        .map(str::to_owned)
+        .map(|reference| original_text(&mapper, reference.to_owned()))
         .collect();
     let caller = Caller::from_user_and_api_key(&user, api_key.as_ref());
     let shows_people =
@@ -300,15 +266,34 @@ pub async fn show(
         gradient_db::cached_paths::projects_and_tasks_for_store_path(&db.web_db, &hash).await?;
     let retaining_project_tasks =
         viewable_project_tasks(&db, caller, api_key.as_ref(), holders.pairs).await?;
-    Ok(ok_json(build_nar_detail_from_cached_path_row_with_signature_references_pinning_user_and_store_path_mapper(
-        cp,
-        sig,
+    let extra_nar_hashes =
+        gradient_db::cached_paths::nar_extra_hashes_for_cached_path(&db.web_db, cp.id).await?;
+    let file_hashes =
+        gradient_db::cached_paths::file_hashes_for_store_path(&db.web_db, cp.id).await?;
+    let signed = sig.present_signatures().next().is_some();
+    Ok(ok_json(NarDetail {
+        store_path: original_text(&mapper, cp.as_store_path().base()),
+        hash: original_text(&mapper, cp.hash),
+        package: cp.package,
+        nar_size: Some(cp.nar_size),
+        file_size: cp.file_size,
+        file_hash: cp.file_hash,
+        nar_hash: Some(cp.nar_hash),
         references,
+        deriver: cp.deriver.map(|deriver| original_text(&mapper, deriver)),
+        ca: cp.ca,
+        created_at: cp.created_at,
+        last_fetched_at: sig.last_fetched_at,
+        fetch_count: sig.fetch_count,
+        signed,
+        pinned_at: sig.pinned_at,
         pinned_by_username,
         retaining_project_tasks,
-        holders.truncated,
-        &mapper,
-    )))
+        retaining_project_tasks_truncated: holders.truncated,
+        extra_nar_hashes,
+        file_hashes: file_hashes.files,
+        file_hashes_truncated: file_hashes.truncated,
+    }))
 }
 
 async fn get_cache_nar_store_path_and_hashes_to_pin_or_unpin(
