@@ -45,6 +45,10 @@
   } ''
     export HOME=$TMPDIR
     nix-store --store "local?root=$TMPDIR/lower" --option build-users-group "" \
+      --extra-experimental-features ${lib.escapeShellArg (lib.concatStringsSep " " (
+        lib.toList (config.nix.settings.experimental-features or [ ])
+        ++ lib.toList (config.nix.settings.extra-experimental-features or [ ])
+      ))} \
       --option use-sqlite-wal false --option gc-reserved-space 0 \
       --load-db < $closure/registration
     rm -f $TMPDIR/lower/nix/var/nix/db/{reserved,db.sqlite-journal}

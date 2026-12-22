@@ -24518,6 +24518,10 @@ components:
           type:
           - string
           - 'null'
+        ca:
+          type:
+          - string
+          - 'null'
     NixCacheInfo:
       type: object
       required:

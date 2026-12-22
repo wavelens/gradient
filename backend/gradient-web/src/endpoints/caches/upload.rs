@@ -251,7 +251,7 @@ async fn verify_temporary_upload_wait_for_admission_and_move_to_variant_storage_
                 uploaded_nar_with_stated_content_address_to_check: Some(
                     gradient_storage::UploadedStorePathAndContentAddress {
                         store_path: &upload.client_path,
-                        content_address: None,
+                        content_address: upload.stated.parsed_content_address(),
                     },
                 ),
             },
@@ -298,7 +298,7 @@ impl MappedUpload {
         let client_stated = CheckedUploadedStorePathReferencesDeriverAndContentAddress::checked_from_references_deriver_and_content_address(
             std::mem::take(&mut narinfo.references),
             narinfo.deriver.take(),
-            None,
+            narinfo.ca.take(),
         )?;
         let claimed_store_path_references = client_stated.references().to_vec();
         let stated = client_stated.rewrite_reference_and_deriver_hashes_to_stored_hashes(mapper)?;
@@ -570,6 +570,7 @@ mod tests {
             nar_hash: "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73".into(),
             references,
             deriver: None,
+            ca: None,
         }
     }
 
@@ -637,6 +638,64 @@ mod tests {
             .stream_reader_to_temporary_upload(&upload.stored_hash, compressed)
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn rest_upload_rejects_malformed_content_address() {
+        let mut metadata = part(uploaded_nar_store_path(), Vec::new());
+        metadata.ca = Some("not-a-content-address".to_owned());
+        assert!(MappedUpload::new(metadata, &identity()).is_err());
+    }
+
+    #[tokio::test]
+    async fn rest_upload_verifies_and_preserves_content_address() {
+        for mapper in [identity(), rotated()] {
+            for valid in [true, false] {
+                let nar_dir = tempfile::TempDir::new().unwrap();
+                let state = test_server_state_with_empty_database_and_local_nar_storage(nar_dir.path());
+                let contents = b"tarball bytes";
+                let fixed_output = gradient_test_support::content_address_and_store_path::flat_fixed_output_store_path_and_content_address_from_file_name_and_bytes(
+                    "source.tar.gz",
+                    contents,
+                );
+                let nar = gradient_util::nar::single_file_nar(
+                    if valid { contents } else { b"wrong bytes" },
+                    false,
+                );
+                let compressed = zstd::encode_all(nar.as_slice(), 3).unwrap();
+                let upload = MappedUpload::new(
+                    NarinfoPart {
+                        store_path: fixed_output.store_path,
+                        ca: Some(fixed_output.content_address.clone()),
+                        ..narinfo_part_for_bytes_with_matching_hashes(&compressed, &nar)
+                    },
+                    &mapper,
+                )
+                .unwrap();
+                let temporary = store_temp_nar(&state, &upload, &compressed).await;
+                let result = super::verify_temporary_upload_wait_for_admission_and_move_to_variant_storage_key(
+                    &state.db(),
+                    super::admit_nar(
+                        &state.config,
+                        &state.memory.upload_admission,
+                        &upload.stored_hash,
+                        upload.file_size,
+                    ),
+                    &temporary,
+                    &upload,
+                )
+                .await;
+                if valid {
+                    let (verified, _permit) = result.unwrap();
+                    assert_eq!(
+                        upload.import_input(&verified).ca,
+                        Some(fixed_output.content_address.as_str()),
+                    );
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
     }
 
     #[tokio::test]

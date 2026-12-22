@@ -15,6 +15,7 @@ pub struct Narinfo {
     pub nar_size: i64,
     pub references: Vec<String>,
     pub deriver: Option<String>,
+    pub ca: Option<String>,
 }
 
 impl Narinfo {
@@ -28,6 +29,7 @@ impl Narinfo {
         let mut nar_size = None;
         let mut references = Vec::new();
         let mut deriver = None;
+        let mut ca = None;
 
         for line in text.lines() {
             let Some((key, value)) = line.split_once(':') else {
@@ -48,6 +50,7 @@ impl Narinfo {
                 "Deriver" if !value.is_empty() && value != "unknown-deriver" => {
                     deriver = Some(value.to_string());
                 }
+                "CA" if !value.is_empty() => ca = Some(value.to_string()),
                 _ => {}
             }
         }
@@ -62,6 +65,7 @@ impl Narinfo {
             nar_size: nar_size.ok_or("missing NarSize")?,
             references,
             deriver,
+            ca,
         })
     }
 }
@@ -95,6 +99,17 @@ Deriver: dddddddddddddddddddddddddddddddd-hello-2.12.drv\n";
             ni.deriver.as_deref(),
             Some("dddddddddddddddddddddddddddddddd-hello-2.12.drv")
         );
+    }
+
+    #[test]
+    fn preserves_content_addresses_and_accepts_absence() {
+        assert_eq!(Narinfo::parse(SAMPLE).unwrap().ca, None);
+        assert_eq!(Narinfo::parse(&format!("{SAMPLE}CA: \n")).unwrap().ca, None);
+        for prefix in ["text:sha256:", "fixed:sha256:", "fixed:r:sha256:"] {
+            let ca = format!("{prefix}1v325hxans78yb91f0iihz667gscdvszlgjkbddkrlncsa2m7m7d");
+            let parsed = Narinfo::parse(&format!("{SAMPLE}CA: {ca}\n")).unwrap();
+            assert_eq!(parsed.ca.as_deref(), Some(ca.as_str()));
+        }
     }
 
     #[test]

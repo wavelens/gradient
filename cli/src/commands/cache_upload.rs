@@ -100,6 +100,7 @@ pub(crate) async fn upload_bytes(cache: &str, ni: Narinfo, bytes: Vec<u8>, out: 
         nar_hash: ni.nar_hash,
         references: ni.references,
         deriver: ni.deriver,
+        ca: ni.ca,
     };
 
     let bytes = bytes::Bytes::from(bytes);
