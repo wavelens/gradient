@@ -13,17 +13,16 @@ use bytes::Bytes;
 use futures::{Stream, TryStreamExt as _};
 use gradient_wire::PROTO_VERSIONS;
 use gradient_wire::codec::Proto as _;
-use gradient_wire::messages::{BuildProgressPhase, chunk_by_encoded_size};
-use gradient_wire::types::{FileHash, HashAlgorithm, HashValue, OutputPathHashes};
+use gradient_wire::messages::{MAX_PROTO_BATCH_BYTES, chunk_by_encoded_size};
+use gradient_wire::types::{
+    ComputeStep, FileHash, HashAlgorithm, HashValue, OutputPathHashes, StepResult,
+};
 use harmonia_file_nar::{NarByteStream, NarEvent, parse_nar_stream};
 use sha2::Digest as _;
 use tokio::io::AsyncBufReadExt as _;
 
-use crate::proto::prefetch::pull_cached;
-
 use super::compute::{RunningComputeJob, Step};
-use super::failure::{self, BuildError};
-use super::named_outputs;
+use super::failure::BuildError;
 
 enum RunningHash {
     Blake3(Box<blake3::Hasher>),
@@ -227,7 +226,7 @@ fn split_hash_report_by_file_budget(
         .collect()
 }
 
-pub(crate) fn split_hash_reports_by_size(
+fn split_hash_reports_by_size(
     reports: Vec<OutputPathHashes>,
     budget: usize,
 ) -> Vec<Vec<OutputPathHashes>> {
@@ -244,51 +243,53 @@ pub(super) struct Hash {
     pub(super) files: Vec<HashAlgorithm>,
 }
 
-#[async_trait]
-impl Step for Hash {
-    async fn before_first_step(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
-        let pending = job.pending_hash.get_or_insert_default();
-        for (algorithms, requested) in [
-            (&mut pending.nar, &self.nar),
-            (&mut pending.files, &self.files),
-        ] {
-            algorithms.extend(requested);
+impl Hash {
+    pub(super) fn from_steps(step: &ComputeStep, all_steps: &[ComputeStep]) -> Option<Self> {
+        let is_hash_step = |step: &&ComputeStep| {
+            matches!(
+                step,
+                ComputeStep::HashNarOutputs(_) | ComputeStep::HashOutputFiles(_)
+            )
+        };
+        if !std::ptr::eq(all_steps.iter().find(is_hash_step)?, step) {
+            return None;
+        }
+        let mut hash = Self::default();
+        for step in all_steps {
+            match step {
+                ComputeStep::HashNarOutputs(algorithms) => hash.nar.extend(algorithms),
+                ComputeStep::HashOutputFiles(algorithms) => hash.files.extend(algorithms),
+                _ => {}
+            }
+        }
+        for algorithms in [&mut hash.nar, &mut hash.files] {
             algorithms.sort_unstable();
             algorithms.dedup();
         }
-        Ok(())
+        Some(hash)
     }
+}
 
+#[async_trait]
+impl Step for Hash {
     async fn run(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
-        let Some(Hash { nar, files }) = job.pending_hash.take() else {
-            return Ok(());
-        };
-        let store_paths = job.output_store_paths.clone().unwrap_or_else(|| {
-            named_outputs(job.build)
-                .into_iter()
-                .map(|(_, path)| path)
-                .collect()
-        });
-        if store_paths.is_empty() || (nar.is_empty() && files.is_empty()) {
+        if self.nar.is_empty() && self.files.is_empty() {
             return Ok(());
         }
-        let executor = job.executor;
-        let updater = &*job.updater;
-        let mut progress =
-            updater.build_progress(job.build.build_id.clone(), BuildProgressPhase::Download);
-        pull_cached(&executor.store, store_paths.clone(), updater, &mut progress)
-            .await
-            .map_err(|e| failure::classify_prefetch_error(&job.build.build_id, e))?;
-        let mut reports = Vec::with_capacity(store_paths.len());
-        for store_path in store_paths {
-            job.gc_handles.push(executor.gcroots.add(&store_path).await);
+        let mut reports = Vec::new();
+        for store_path in job.fetch_outputs_with_gc_roots().await? {
             reports.push(
-                hash_store_path(store_path, nar.clone(), files.clone())
+                hash_store_path(store_path, self.nar.clone(), self.files.clone())
                     .await
                     .map_err(BuildError::transient)?,
             );
         }
-        updater.report_output_hashes(reports).await
+        for reports in split_hash_reports_by_size(reports, MAX_PROTO_BATCH_BYTES) {
+            job.updater
+                .report_step_result(StepResult::OutputHashes(reports))
+                .await?;
+        }
+        Ok(())
     }
 }
 

@@ -6,10 +6,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use gradient_wire::types::{BuildSpecKind, ResourceUsageSegment};
+use gradient_wire::types::{BuildSpecKind, ComputeStep, ResourceUsageSegment};
 
 use crate::estimate::BuildEstimate;
 use crate::score::weights::{CHAIN_FULL_POINTS_SECONDS, CHAIN_STEP_SHARE};
+use crate::worker_caps::WorkerNeeds;
 
 /// `None` is marking a window without samples. A measured zero is honored instead of being replaced
 /// by a rule's fallback constant.
@@ -404,20 +405,42 @@ impl ChainRank {
     }
 }
 
-#[derive(Default)]
 pub struct ScoredBuild<'a> {
     pub architecture: &'a str,
     pub prefer_local_build: bool,
     pub is_fixed_output: bool,
     pub pname: Option<&'a str>,
     pub build_kind: BuildSpecKind,
+    pub steps: &'a [ComputeStep],
     pub closure_size: Option<i64>,
     pub chain: ChainRank,
     pub estimate: &'a BuildEstimate,
 }
 
-pub fn is_derivation_build(kind: BuildSpecKind, outputs_present: bool) -> bool {
-    kind == BuildSpecKind::Build && !outputs_present
+impl Default for ScoredBuild<'_> {
+    fn default() -> Self {
+        Self {
+            architecture: "",
+            prefer_local_build: false,
+            is_fixed_output: false,
+            pname: None,
+            build_kind: BuildSpecKind::default(),
+            steps: ComputeStep::BUILD_JOB,
+            closure_size: None,
+            chain: ChainRank::default(),
+            estimate: Default::default(),
+        }
+    }
+}
+
+pub fn is_derivation_build(
+    steps: &[ComputeStep],
+    kind: BuildSpecKind,
+    outputs_present: bool,
+) -> bool {
+    steps
+        .iter()
+        .any(|step| step.uses_compiler_cores(kind, outputs_present))
 }
 
 impl<'a> ScoredBuild<'a> {

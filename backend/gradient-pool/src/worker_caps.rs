@@ -6,10 +6,9 @@
 
 use gradient_types::ids::ProjectId;
 
-use gradient_wire::COMPUTE_JOB_HASH_REPORT_SINCE;
 use gradient_wire::types::{
-    BuildSpecKind, ComputeJob, ComputeStep, DeviceClass, ExecInventory, ExecRequirement, FlakeJob,
-    FlakeStep, GradientCapabilities, JobKind, ResourceAmount,
+    BuildSpec, BuildSpecKind, ComputeJob, ComputeStep, DeviceClass, ExecInventory, ExecRequirement,
+    FlakeJob, FlakeStep, GradientCapabilities, JobKind, ResourceAmount,
 };
 
 use crate::exec_fit::ExecFit;
@@ -18,13 +17,39 @@ pub fn build_needs_network(kind: BuildSpecKind, is_fixed_output: bool) -> bool {
     kind != BuildSpecKind::Build || is_fixed_output
 }
 
-pub fn capability_flags_allow_job(capabilities: &GradientCapabilities, job: &ComputeJob) -> bool {
-    let build = &job.build;
-    if !job.steps.contains(&ComputeStep::Build) {
-        return capabilities.build;
+pub trait WorkerNeeds {
+    fn allows_step(&self, capabilities: &GradientCapabilities, build: &BuildSpec) -> bool;
+
+    fn uses_compiler_cores(&self, build_kind: BuildSpecKind, outputs_present: bool) -> bool;
+}
+
+impl WorkerNeeds for ComputeStep {
+    fn allows_step(&self, capabilities: &GradientCapabilities, build: &BuildSpec) -> bool {
+        match self {
+            Self::Prefetch | Self::Upload => true,
+            Self::Build => {
+                (build.kind != BuildSpecKind::Build || capabilities.build)
+                    && (capabilities.network
+                        || !build_needs_network(build.kind, build.is_fixed_output))
+            }
+            Self::HashNarOutputs(_) | Self::HashOutputFiles(_) => capabilities.build,
+        }
     }
-    (build.kind != BuildSpecKind::Build || capabilities.build)
-        && (capabilities.network || !build_needs_network(build.kind, build.is_fixed_output))
+
+    fn uses_compiler_cores(&self, build_kind: BuildSpecKind, outputs_present: bool) -> bool {
+        match self {
+            Self::Build => build_kind == BuildSpecKind::Build && !outputs_present,
+            Self::Prefetch | Self::Upload | Self::HashNarOutputs(_) | Self::HashOutputFiles(_) => {
+                false
+            }
+        }
+    }
+}
+
+pub fn capability_flags_allow_job(capabilities: &GradientCapabilities, job: &ComputeJob) -> bool {
+    job.steps
+        .iter()
+        .all(|step| step.allows_step(capabilities, &job.build))
 }
 
 pub fn effective_free(reported: &DeviceClass, held: u32) -> u32 {
@@ -114,7 +139,7 @@ impl WorkerCaps {
             );
         runs_here
             && capability_flags_allow_job(&self.capabilities, job)
-            && (self.protocol_version >= COMPUTE_JOB_HASH_REPORT_SINCE || job.has_build_job_steps())
+            && job.supports_protocol(self.protocol_version)
     }
 
     pub fn can_eval(&self, job: &FlakeJob, flake_fetch_needs_secrets: bool) -> bool {

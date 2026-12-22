@@ -1768,7 +1768,8 @@ impl<'a> InboundContext<'a> {
             .build(job_id)
             .filter(|held| build_id.parse() == Ok(*held))
         else {
-            if gradient_db::scheduling::assignment_record::hash_job_of_key(job_id).is_none() {
+            if gradient_db::scheduling::assignment_record::sbom_outputs_job_of_key(job_id).is_none()
+            {
                 warn!(peer_id = %self.peer_id, %job_id, %build_id, "Progress for a Build Not Run in This Session");
             }
             return;
@@ -3266,7 +3267,7 @@ mod assignment_response_tests {
     }
 
     #[tokio::test]
-    async fn download_progress_of_a_hash_job_logs_no_warning() {
+    async fn download_progress_of_a_sbom_outputs_job_logs_no_warning() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let state = test_state(empty_db());
@@ -3296,7 +3297,7 @@ mod assignment_response_tests {
             registration: None,
             worker_store_path_bloom_filter_chunk_collector: &mut Default::default(),
         };
-        let key = gradient_scheduler::jobs::hash_job_key(
+        let key = gradient_scheduler::jobs::sbom_outputs_job_key(
             gradient_types::ids::EvaluationId::now_v7(),
             gradient_types::ids::DerivationId::now_v7(),
         );
@@ -4880,7 +4881,7 @@ mod job_limit_tests {
     use gradient_scheduler::jobs::eval_job_key;
     use gradient_test_support::derivation_file_from_reported_facts::DerivationFileFromReportedFacts;
     use gradient_types::ids::{CacheId, DispatchedJobId, EvaluationId};
-    use gradient_wire::COMPUTE_JOB_HASH_REPORT_SINCE;
+    use gradient_wire::JOB_COMPUTE_SINCE;
     use gradient_wire::codec::to_bytes;
     use gradient_wire::messages::{
         ClientMessage, JobUpdateKind, MAX_PROTO_BATCH_BYTES, ServerMessage,
@@ -5441,7 +5442,7 @@ mod job_limit_tests {
 
         let job = assigned_build(&mut setup.worker).await;
 
-        let encoded = to_bytes(&Job::Compute(job.clone()), COMPUTE_JOB_HASH_REPORT_SINCE).unwrap();
+        let encoded = to_bytes(&Job::Compute(job.clone()), JOB_COMPUTE_SINCE).unwrap();
         assert!(encoded.len() <= MAX_PROTO_BATCH_BYTES, "{}", encoded.len());
         assert!(job.build.drv_bytes.is_some());
         assert!(

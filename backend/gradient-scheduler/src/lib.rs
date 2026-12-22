@@ -496,11 +496,11 @@ impl Scheduler {
             .unwrap_or_default()
     }
 
-    pub(crate) async fn retain_hash_jobs_for_active_evaluations(
+    pub(crate) async fn retain_sbom_outputs_jobs_for_active_evaluations(
         &self,
         active: std::collections::HashSet<EvaluationId>,
     ) -> anyhow::Result<std::collections::HashSet<EvaluationId>> {
-        self.call(|reply| SchedulerMsg::RetainHashJobsForActiveEvaluations { active, reply })
+        self.call(|reply| SchedulerMsg::RetainSbomOutputsJobsForActiveEvaluations { active, reply })
             .await
     }
 

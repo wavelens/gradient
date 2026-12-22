@@ -96,7 +96,11 @@ impl<'a> JobContext<'a> {
 
     pub fn is_derivation_build(&self) -> bool {
         self.job.build().is_some_and(|build| {
-            crate::score::context::is_derivation_build(build.build_kind, self.outputs_present)
+            crate::score::context::is_derivation_build(
+                build.steps,
+                build.build_kind,
+                self.outputs_present,
+            )
         })
     }
 

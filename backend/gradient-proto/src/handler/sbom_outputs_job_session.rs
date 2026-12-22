@@ -9,10 +9,10 @@ use gradient_entity::evaluation::{self, EvaluationStatus};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::shape::shape;
 use gradient_graph::testing;
-use gradient_scheduler::jobs::hash_job_key;
+use gradient_scheduler::jobs::sbom_outputs_job_key;
 use gradient_types::ids::EvaluationId;
 use gradient_wire::types::{
-    FileHash, HashAlgorithm, HashValue, Job, JobKind, JobUpdateKind, OutputPathHashes,
+    FileHash, HashAlgorithm, HashValue, Job, JobKind, JobUpdateKind, OutputPathHashes, StepResult,
 };
 
 use super::stored_paths::{
@@ -62,16 +62,16 @@ async fn hashes_reported_before_job_completed_complete_the_sbom_evaluation() {
     let sbom = start_sbom_evaluation(&db.connection(), source)
         .await
         .expect("the sbom evaluation starts");
-    let key = hash_job_key(sbom, db.id_of(A).await);
+    let key = sbom_outputs_job_key(sbom, db.id_of(A).await);
     let mut setup =
         start_worker_session_with_capabilities_for_test_database(db, &[source], secret_path).await;
 
-    let hash_job = setup
+    let sbom_outputs_job = setup
         .worker
         .claim(JobKind::Build, |c| c.job_id == key)
         .await;
-    let Job::Compute(job) = &hash_job.job else {
-        panic!("a compute job, got {:?}", hash_job.job);
+    let Job::Compute(job) = &sbom_outputs_job.job else {
+        panic!("a compute job, got {:?}", sbom_outputs_job.job);
     };
     let store_path = job.build.outputs[0].path.clone();
     let nar = OutputPathHashes {
@@ -89,10 +89,13 @@ async fn hashes_reported_before_job_completed_complete_the_sbom_evaluation() {
     for outputs in [vec![nar], vec![files]] {
         setup
             .worker
-            .update(&hash_job, JobUpdateKind::OutputHashes { outputs })
+            .update(
+                &sbom_outputs_job,
+                JobUpdateKind::StepResult(StepResult::OutputHashes(outputs)),
+            )
             .await;
     }
-    setup.worker.complete(&hash_job).await;
+    setup.worker.complete(&sbom_outputs_job).await;
 
     let finished = async |db: &TestDatabase| {
         db.find::<evaluation::Entity>(sbom)

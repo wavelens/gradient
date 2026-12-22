@@ -19,8 +19,8 @@ use gradient_util::http_base_url::presigned_url_without_signature_credential_use
 use gradient_wire::messages::{
     BuildMetrics, BuildOutput, CachedPath, ClientMessage, CompressedNar, DiscoveredDerivation,
     EvalCachePullOutcome, EvalMessageLevel, EvalStatsReport, GitSshHostKeyObservation,
-    JOB_LIMITS_SINCE, JobPhase, JobUpdateKind, MAX_PROTO_BATCH_BYTES, OutputPathHashes, QueryMode,
-    TRANSFER_TIMEOUT, WorkerReportAssignment,
+    JOB_LIMITS_SINCE, JobPhase, JobUpdateKind, QueryMode, StepResult, TRANSFER_TIMEOUT,
+    WorkerReportAssignment,
 };
 use gradient_worker_client::correlation::{
     AssignmentHandle, CacheWaiters, ImportWaiters, InputWaiters, KnownDerivationWaiters,
@@ -718,14 +718,8 @@ impl JobUpdater {
         self.send_update(JobUpdateKind::Stage(stage)).await
     }
 
-    pub async fn report_output_hashes(&self, outputs: Vec<OutputPathHashes>) -> Result<()> {
-        for outputs in
-            crate::executor::hash::split_hash_reports_by_size(outputs, MAX_PROTO_BATCH_BYTES)
-        {
-            self.send_update(JobUpdateKind::OutputHashes { outputs })
-                .await?;
-        }
-        Ok(())
+    pub async fn report_step_result(&self, result: StepResult) -> Result<()> {
+        self.send_update(JobUpdateKind::StepResult(result)).await
     }
 
     pub async fn send_log_chunk(&self, data: Vec<u8>) {

@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 
 use crate::codec::{Proto, impl_proto_for_shared_enum, impl_proto_for_shared_struct};
+use crate::messages::JOB_COMPUTE_SINCE;
 use serde::{Deserialize as SerdeDeserialize, Serialize as SerdeSerialize};
 
 pub use gradient_api_types::{BuildProduct, GradientCapabilities, HashAlgorithm};
@@ -208,6 +209,14 @@ impl ComputeJob {
     pub fn has_build_job_steps(&self) -> bool {
         *self.steps == *ComputeStep::BUILD_JOB
     }
+
+    pub fn supports_protocol(&self, version: u16) -> bool {
+        self.has_build_job_steps()
+            || self
+                .steps
+                .iter()
+                .all(|step| step.min_worker_version() <= version)
+    }
 }
 
 impl From<BuildJob> for ComputeJob {
@@ -231,6 +240,16 @@ pub enum ComputeStep {
 
 impl ComputeStep {
     pub const BUILD_JOB: &'static [Self] = &[Self::Prefetch, Self::Build, Self::Upload];
+
+    pub fn min_worker_version(&self) -> u16 {
+        match self {
+            Self::Prefetch
+            | Self::Build
+            | Self::Upload
+            | Self::HashNarOutputs(_)
+            | Self::HashOutputFiles(_) => JOB_COMPUTE_SINCE,
+        }
+    }
 }
 
 #[derive(Proto, Debug, Clone, PartialEq, Eq)]
@@ -253,6 +272,22 @@ pub struct OutputPathHashes {
     pub files: Vec<FileHash>,
     pub complete_file_algorithms: Vec<HashAlgorithm>,
     pub skipped_non_utf8_files: u32,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq)]
+pub enum StepResult {
+    OutputHashes(Vec<OutputPathHashes>),
+}
+
+impl StepResult {
+    pub fn iter_store_paths_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Self::OutputHashes(outputs) => outputs
+                .iter_mut()
+                .map(|output| &mut output.store_path)
+                .collect(),
+        }
+    }
 }
 
 #[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
@@ -360,9 +395,7 @@ pub enum JobUpdateKind {
         sources: Vec<FlakeInputSourceWire>,
     },
     #[proto(78)]
-    OutputHashes {
-        outputs: Vec<OutputPathHashes>,
-    },
+    StepResult(StepResult),
 }
 
 impl JobUpdateKind {
@@ -384,7 +417,7 @@ impl JobUpdateKind {
             Self::AbortRequested => "AbortRequested",
             Self::ProgramExited { .. } => "ProgramExited",
             Self::InputSources { .. } => "InputSources",
-            Self::OutputHashes { .. } => "OutputHashes",
+            Self::StepResult(_) => "StepResult",
         }
     }
 }

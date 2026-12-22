@@ -108,8 +108,8 @@ impl SchedulerCase {
             .expect("the exec pass runs");
     }
 
-    pub async fn assign_hash_jobs(&self) {
-        crate::loops::assign_hash_jobs(&self.scheduler)
+    pub async fn assign_sbom_outputs_jobs(&self) {
+        crate::loops::assign_sbom_outputs_jobs(&self.scheduler)
             .await
             .expect("the sbom hash pass runs");
     }

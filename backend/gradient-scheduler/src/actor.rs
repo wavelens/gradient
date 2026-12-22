@@ -495,7 +495,7 @@ pub enum SchedulerMsg {
         stale: Box<dyn Fn(&PendingComputeJob) -> bool + Send>,
         reply: RpcReplyPort<usize>,
     },
-    RetainHashJobsForActiveEvaluations {
+    RetainSbomOutputsJobsForActiveEvaluations {
         active: HashSet<EvaluationId>,
         reply: RpcReplyPort<HashSet<EvaluationId>>,
     },
@@ -722,7 +722,9 @@ impl SchedulerMsg {
             Self::Untracked { .. } => "Untracked",
             Self::BuildsWithPendingInput { .. } => "BuildsWithPendingInput",
             Self::PrunePendingBuilds { .. } => "PrunePendingBuilds",
-            Self::RetainHashJobsForActiveEvaluations { .. } => "RetainHashJobsForActiveEvaluations",
+            Self::RetainSbomOutputsJobsForActiveEvaluations { .. } => {
+                "RetainSbomOutputsJobsForActiveEvaluations"
+            }
             Self::RemovePendingBuildsForDerivations { .. } => "RemovePendingBuildsForDerivations",
             Self::RerankPendingBuilds { .. } => "RerankPendingBuilds",
             Self::PendingSharedBuilds { .. } => "PendingSharedBuilds",
@@ -3214,10 +3216,10 @@ impl CoreActor {
             SchedulerMsg::PrunePendingBuilds { stale, reply } => {
                 let _ = reply.send(core.tracker.prune_pending_builds(stale));
             }
-            SchedulerMsg::RetainHashJobsForActiveEvaluations { active, reply } => {
+            SchedulerMsg::RetainSbomOutputsJobsForActiveEvaluations { active, reply } => {
                 let _ = reply.send(
                     core.tracker
-                        .retain_hash_jobs_for_active_evaluations(&active),
+                        .retain_sbom_outputs_jobs_for_active_evaluations(&active),
                 );
             }
             SchedulerMsg::RemovePendingBuildsForDerivations { derivations, reply } => {
@@ -4360,13 +4362,13 @@ mod tests {
     fn early_build_keeps_assignment_after_reap() {
         let mut core = core_with_a_128_gb_worker();
         core.pool
-            .set_worker_protocol_version("w1", gradient_wire::COMPUTE_JOB_HASH_REPORT_SINCE);
+            .set_worker_protocol_version("w1", gradient_wire::JOB_COMPUTE_SINCE);
         let mut receiver = assignment_channel(&mut core, "w1");
         let project = ProjectId::now_v7();
         let input = build_job(EvaluationId::now_v7(), project, DerivationBuildId::now_v7());
         let hash = PendingComputeJob {
             derivation: input.derivation,
-            ..crate::test_jobs::hash_job(EvaluationId::now_v7(), project)
+            ..crate::test_jobs::sbom_outputs_job(EvaluationId::now_v7(), project)
         };
         let shared_build = DerivationBuildId::now_v7();
         let parent = build_job(EvaluationId::now_v7(), project, shared_build);

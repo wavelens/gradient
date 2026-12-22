@@ -50,7 +50,7 @@ pub async fn check_evaluation_done(
     }
 
     if eval.kind == EvaluationKind::Sbom
-        && crate::evaluations::sbom::sbom_evaluation_has_missing_hashes(db, evaluation_id).await?
+        && crate::evaluations::compute_pipeline::any_missing_result(db, evaluation_id).await?
     {
         return Ok(());
     }

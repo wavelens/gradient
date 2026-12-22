@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gradient_db::scheduling::assignment_record::{
-    ClaimGate, exec_job_of_continuation_key, hash_job_of_key,
+    ClaimGate, exec_job_of_continuation_key, sbom_outputs_job_of_key,
 };
 use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_entity::dispatched_job::DispatchedJobKind;
@@ -19,7 +19,7 @@ use gradient_types::ids::{
     ClusterAttemptId, ClusterJobId, ClusterMemberId, CommitId, DerivationBuildId, DerivationId,
     DispatchedJobId, EvaluationId, ExecJobId, ProjectId, TaskId,
 };
-use gradient_wire::COMPUTE_JOB_HASH_REPORT_SINCE;
+use gradient_wire::JOB_COMPUTE_SINCE;
 use gradient_wire::types::{
     BuildJob, BuildSpecKind, ComputeJob, FlakeJob, FlakeSource, FlakeStep, GradientCapabilities,
     Job, JobKind,
@@ -118,6 +118,7 @@ fn build_scored_job<'a>(job_id: &'a str, build: &'a PendingComputeJob) -> Scored
             is_fixed_output: build.is_fixed_output,
             pname: build.pname.as_deref(),
             build_kind: build.job.build.kind,
+            steps: &build.job.steps,
             closure_size: build.closure_size,
             chain: build.chain,
             estimate: &build.estimate,
@@ -217,10 +218,10 @@ pub fn build_job_key(shared_build: DerivationBuildId) -> String {
     )
 }
 
-pub fn hash_job_key(evaluation: EvaluationId, derivation: DerivationId) -> String {
+pub fn sbom_outputs_job_key(evaluation: EvaluationId, derivation: DerivationId) -> String {
     format!(
         "{}{evaluation}:{derivation}",
-        gradient_db::scheduling::assignment_record::HASH_KEY_PREFIX
+        gradient_db::scheduling::assignment_record::SBOM_OUTPUTS_KEY_PREFIX
     )
 }
 
@@ -228,7 +229,7 @@ impl PendingComputeJob {
     pub fn job_key(&self) -> String {
         match self.derivation_build {
             Some(shared_build) => build_job_key(shared_build),
-            None => hash_job_key(self.evaluation_id, self.derivation),
+            None => sbom_outputs_job_key(self.evaluation_id, self.derivation),
         }
     }
 
@@ -344,10 +345,13 @@ impl PendingJob {
             PendingJob::Compute(compute) => {
                 let job = &mut compute.job;
                 job.build.build_cores = record.choice.as_ref().map(|c| c.cores);
-                if caps.is_some_and(|c| c.protocol_version >= COMPUTE_JOB_HASH_REPORT_SINCE) {
-                    return Some(Job::Compute(job.clone()));
+                let protocol_version = caps.map_or(0, |c| c.protocol_version);
+                if !job.supports_protocol(protocol_version) {
+                    return None;
                 }
-                job.has_build_job_steps().then(|| {
+                Some(if protocol_version >= JOB_COMPUTE_SINCE {
+                    Job::Compute(job.clone())
+                } else {
                     Job::Build(BuildJob {
                         build: job.build.clone(),
                         requirement: job.requirement.clone(),
@@ -511,7 +515,7 @@ impl PendingJob {
 
     pub fn is_derivation_build(&self, outputs_present: bool) -> bool {
         matches!(self, PendingJob::Compute(j)
-            if gradient_pool::score::is_derivation_build(j.job.build.kind, outputs_present))
+            if gradient_pool::score::is_derivation_build(&j.job.steps, j.job.build.kind, outputs_present))
     }
 
     pub fn is_chain_step(&self) -> bool {
@@ -627,7 +631,7 @@ impl From<&AssignmentRecord> for ClaimGate {
             (None, Some(exec)) => ClaimGate::Exec {
                 exec_job: exec.exec_job,
             },
-            (None, None) if rec.kind == DispatchedJobKind::Compute => ClaimGate::Hash {
+            (None, None) if rec.kind == DispatchedJobKind::Compute => ClaimGate::SbomOutputs {
                 evaluation: rec.evaluation_id,
             },
             (None, None) => match exec_job_of_continuation_key(&rec.job_id) {
@@ -3222,7 +3226,7 @@ impl JobTracker {
         pruned.len() + members.len()
     }
 
-    pub fn retain_hash_jobs_for_active_evaluations(
+    pub fn retain_sbom_outputs_jobs_for_active_evaluations(
         &mut self,
         active: &HashSet<EvaluationId>,
     ) -> HashSet<EvaluationId> {
@@ -3248,7 +3252,7 @@ impl JobTracker {
         let awaiting_reclaim = self
             .awaiting_reclaim
             .keys()
-            .filter_map(|key| hash_job_of_key(key).map(|(evaluation, _)| evaluation));
+            .filter_map(|key| sbom_outputs_job_of_key(key).map(|(evaluation, _)| evaluation));
         queued_or_running
             .chain(awaiting_reclaim)
             .filter(|evaluation| active.contains(evaluation))
@@ -3793,10 +3797,10 @@ mod tests {
         };
         assert_eq!(Some(build.job_key()), b.derivation_build.map(build_job_key));
 
-        let hash = crate::test_jobs::hash_job(EvaluationId::now_v7(), peer);
+        let hash = crate::test_jobs::sbom_outputs_job(EvaluationId::now_v7(), peer);
         assert_eq!(
             hash.job_key(),
-            hash_job_key(hash.evaluation_id, hash.derivation)
+            sbom_outputs_job_key(hash.evaluation_id, hash.derivation)
         );
     }
 
@@ -4268,11 +4272,11 @@ mod tests {
         let mut record = record_for(&tracker, "build:a");
         let mut job = tracker.pending_job("build:a").cloned().expect("pending");
         let newest = WorkerCaps {
-            protocol_version: COMPUTE_JOB_HASH_REPORT_SINCE,
+            protocol_version: JOB_COMPUTE_SINCE,
             ..crate::test_jobs::build_only_caps()
         };
         let older = WorkerCaps {
-            protocol_version: COMPUTE_JOB_HASH_REPORT_SINCE - 1,
+            protocol_version: JOB_COMPUTE_SINCE - 1,
             ..crate::test_jobs::build_only_caps()
         };
 
@@ -4289,7 +4293,7 @@ mod tests {
             Some(Job::Compute(compute)) if compute.has_build_job_steps()
         ));
 
-        let hash = PendingJob::Compute(crate::test_jobs::hash_job(
+        let hash = PendingJob::Compute(crate::test_jobs::sbom_outputs_job(
             EvaluationId::now_v7(),
             ProjectId::now_v7(),
         ));
@@ -6058,34 +6062,34 @@ mod tests {
     }
 
     #[test]
-    fn build_bookkeeping_skips_the_hash_job_of_the_same_derivation() {
+    fn build_bookkeeping_skips_the_sbom_outputs_job_of_the_same_derivation() {
         let peer = ProjectId::now_v7();
         let mut tracker = JobTracker::new();
         let build =
             crate::test_jobs::build_job(EvaluationId::now_v7(), peer, DerivationBuildId::now_v7());
         let hash = PendingComputeJob {
             derivation: build.derivation,
-            ..crate::test_jobs::hash_job(build.evaluation_id, peer)
+            ..crate::test_jobs::sbom_outputs_job(build.evaluation_id, peer)
         };
-        let (build_key, hash_key) = (build.job_key(), hash.job_key());
+        let (build_key, sbom_outputs_key) = (build.job_key(), hash.job_key());
         let derivations = HashSet::from([build.derivation]);
         tracker.add_pending(build_key.clone(), PendingJob::Compute(build));
-        tracker.add_pending(hash_key.clone(), PendingJob::Compute(hash));
+        tracker.add_pending(sbom_outputs_key.clone(), PendingJob::Compute(hash));
         assert_eq!(tracker.pending_count(), 2);
 
         tracker.rerank_pending_builds(|job| job.dependency_count = 7);
         let dependency_count =
             |key: &str| tracker.pending_job(key).map(PendingJob::dependency_count);
         assert_eq!(dependency_count(&build_key), Some(7));
-        assert_eq!(dependency_count(&hash_key), Some(0));
+        assert_eq!(dependency_count(&sbom_outputs_key), Some(0));
 
         assert_eq!(
             tracker.remove_pending_builds_for_derivations(&derivations),
             1
         );
-        assert!(tracker.pending_job(&hash_key).is_some());
+        assert!(tracker.pending_job(&sbom_outputs_key).is_some());
         assert_eq!(tracker.prune_pending_builds(|_| true), 0);
-        assert!(tracker.pending_job(&hash_key).is_some());
+        assert!(tracker.pending_job(&sbom_outputs_key).is_some());
     }
 
     #[test]

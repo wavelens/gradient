@@ -1928,24 +1928,42 @@ fn hash_only_compute_job() -> crate::types::Job {
 
 #[test]
 fn compute_job_round_trips_at_78() {
-    use crate::COMPUTE_JOB_HASH_REPORT_SINCE;
+    use crate::JOB_COMPUTE_SINCE;
     use crate::codec::{Proto, from_bytes, to_bytes};
     use crate::types::Job;
 
     let job = hash_only_compute_job();
-    let since = COMPUTE_JOB_HASH_REPORT_SINCE;
+    let since = JOB_COMPUTE_SINCE;
     let bytes = to_bytes(&job, since).unwrap();
     assert_eq!(job.encoded_size(since), Ok(bytes.len()));
     assert_eq!(from_bytes::<Job>(bytes, since).unwrap(), job);
 }
 
 #[test]
+fn hash_steps_need_protocol_78_and_build_steps_run_on_every_protocol() {
+    use crate::JOB_COMPUTE_SINCE;
+    use crate::types::{BuildJob, ComputeJob, Job};
+
+    let Job::Compute(hash_job) = hash_only_compute_job() else {
+        panic!("the helper builds a compute job");
+    };
+    let build_job = ComputeJob::from(BuildJob {
+        build: Default::default(),
+        requirement: Default::default(),
+    });
+
+    assert!(hash_job.supports_protocol(JOB_COMPUTE_SINCE));
+    assert!(!hash_job.supports_protocol(JOB_COMPUTE_SINCE - 1));
+    assert!(build_job.supports_protocol(JOB_COMPUTE_SINCE - 1));
+}
+
+#[test]
 fn compute_job_is_refused_below_78() {
-    use crate::COMPUTE_JOB_HASH_REPORT_SINCE;
+    use crate::JOB_COMPUTE_SINCE;
     use crate::codec::{EncodeError, to_bytes};
 
     assert!(matches!(
-        to_bytes(&hash_only_compute_job(), COMPUTE_JOB_HASH_REPORT_SINCE - 1),
+        to_bytes(&hash_only_compute_job(), JOB_COMPUTE_SINCE - 1),
         Err(EncodeError::NewerThanPeer { .. })
     ));
 }
@@ -1974,30 +1992,30 @@ fn build_job_converts_to_prefetch_build_upload() {
 
 #[test]
 fn output_hashes_round_trip() {
-    use crate::COMPUTE_JOB_HASH_REPORT_SINCE;
+    use crate::JOB_COMPUTE_SINCE;
     use crate::codec::{DecodeError, EncodeError, from_bytes, to_bytes};
-    use crate::types::{FileHash, HashAlgorithm, HashValue, JobUpdateKind, OutputPathHashes};
-
-    let update = JobUpdateKind::OutputHashes {
-        outputs: vec![OutputPathHashes {
-            store_path: "/nix/store/a-x".into(),
-            nar_hash: "sha256:00".into(),
-            nar: vec![HashValue {
-                algorithm: HashAlgorithm::Sha384,
-                hex: "ab".into(),
-            }],
-            files: vec![FileHash {
-                path: "bin/x".into(),
-                hashes: vec![HashValue {
-                    algorithm: HashAlgorithm::Md5,
-                    hex: "cd".into(),
-                }],
-            }],
-            complete_file_algorithms: vec![HashAlgorithm::Md5],
-            skipped_non_utf8_files: 2,
-        }],
+    use crate::types::{
+        FileHash, HashAlgorithm, HashValue, JobUpdateKind, OutputPathHashes, StepResult,
     };
-    let since = COMPUTE_JOB_HASH_REPORT_SINCE;
+
+    let update = JobUpdateKind::StepResult(StepResult::OutputHashes(vec![OutputPathHashes {
+        store_path: "/nix/store/a-x".into(),
+        nar_hash: "sha256:00".into(),
+        nar: vec![HashValue {
+            algorithm: HashAlgorithm::Sha384,
+            hex: "ab".into(),
+        }],
+        files: vec![FileHash {
+            path: "bin/x".into(),
+            hashes: vec![HashValue {
+                algorithm: HashAlgorithm::Md5,
+                hex: "cd".into(),
+            }],
+        }],
+        complete_file_algorithms: vec![HashAlgorithm::Md5],
+        skipped_non_utf8_files: 2,
+    }]));
+    let since = JOB_COMPUTE_SINCE;
 
     assert_eq!(
         from_bytes::<JobUpdateKind>(to_bytes(&update, since).unwrap(), since).unwrap(),
