@@ -113,7 +113,8 @@ describe('CacheNarsDetailDrawerComponent hashes', () => {
   });
 
   it('adds nothing without extra hashes', () => {
-    const root = open(DETAIL);
+    const root = open({ ...DETAIL, nar_hash: 'sha256:0abc' });
+    expect(root.querySelector('[data-testid="nar-hash"]')?.textContent?.trim()).toBe('NAR hash sha256:0abc');
     expect(root.querySelector('[data-testid="extra-nar-hashes"]')).toBeNull();
     expect(root.querySelector('[data-testid="file-hashes"]')).toBeNull();
   });
