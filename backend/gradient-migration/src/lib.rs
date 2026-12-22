@@ -110,6 +110,7 @@ mod m20270407_000001_dispatched_job_add_keep_vm_running_send_requested_at;
 mod m20270407_000002_server_instance_add_shared_database_settings;
 mod m20270407_000003_cluster_job_add_creator_server_instance;
 mod m20270408_000000_create_nar_extra_hash_and_nar_file_hash;
+mod m20270409_000000_rename_phase_build_series_to_compute;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -312,6 +313,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270407_000002_server_instance_add_shared_database_settings::Migration),
             Box::new(m20270407_000003_cluster_job_add_creator_server_instance::Migration),
             Box::new(m20270408_000000_create_nar_extra_hash_and_nar_file_hash::Migration),
+            Box::new(m20270409_000000_rename_phase_build_series_to_compute::Migration),
         ]
     }
 }
