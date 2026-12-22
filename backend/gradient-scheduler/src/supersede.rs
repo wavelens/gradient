@@ -50,7 +50,7 @@ impl Scheduler {
         Ok(())
     }
 
-    async fn abort_superseded_evaluations(&self, evaluation: EvaluationId) {
+    pub(crate) async fn abort_superseded_evaluations(&self, evaluation: EvaluationId) {
         if let Err(e) = self.try_abort_superseded_evaluations(evaluation).await {
             warn!(error = %e, evaluation_id = %evaluation, "aborting the evaluations an evaluation supersedes failed");
         }

@@ -22,6 +22,7 @@ mod outside;
 mod probe;
 mod readers;
 mod reports;
+mod sbom;
 mod scenarios;
 mod scheduler_action_sequence_property_tests;
 mod scoring;

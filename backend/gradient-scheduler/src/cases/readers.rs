@@ -321,14 +321,14 @@ impl SchedulerCase {
     pub async fn pending_flake_job(&self, key: &str) -> Option<FlakeJob> {
         match self.pending_job(key).await? {
             PendingJob::Eval(job) => Some(job.job),
-            PendingJob::Build(_) | PendingJob::Exec(_) => None,
+            PendingJob::Build(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
         }
     }
 
     pub async fn pending_build_job(&self, key: &str) -> Option<PendingBuildJob> {
         match self.pending_job(key).await? {
             PendingJob::Build(job) => Some(job),
-            PendingJob::Eval(_) | PendingJob::Exec(_) => None,
+            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
         }
     }
 

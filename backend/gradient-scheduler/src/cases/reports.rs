@@ -3490,7 +3490,7 @@ async fn dispatch_uses_limits_from_verified_drv_file_instead_of_reported_limits(
         .request_job(W2, JobKind::Build)
         .await
         .expect("after 2: W2 gets build:A");
-    let Job::Build(build) = &assignment.job else {
+    let Job::Compute(build) = &assignment.job else {
         panic!("after 2: a build job, got {:?}", assignment.job);
     };
     assert_eq!(
@@ -4328,7 +4328,7 @@ async fn substitute(case: &SchedulerCase, worker: &str, key: &str) -> Dispatched
         .request_job(worker, JobKind::Build)
         .await
         .unwrap_or_else(|| panic!("{worker} gets {key}"));
-    let Job::Build(job) = &assignment.job else {
+    let Job::Compute(job) = &assignment.job else {
         panic!("a build job, got {:?}", assignment.job);
     };
     assert_eq!(

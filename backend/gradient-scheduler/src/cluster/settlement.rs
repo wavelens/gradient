@@ -56,7 +56,7 @@ impl MemberReport {
                 attempt_end_reason(failure.kind, exec.image_path.is_some())
                     == AttemptEndReason::Lost
             }
-            PendingJob::Eval(_) | PendingJob::Build(_) => {
+            PendingJob::Eval(_) | PendingJob::Build(_) | PendingJob::Hash(_) => {
                 failure.kind == BuildFailureKind::Canceled
             }
         };

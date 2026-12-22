@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use gradient_types::events::{build, evaluation};
 use gradient_types::ids::{
-    ClusterAttemptId, DerivationBuildId, DispatchedJobId, EvaluationId, ProjectId, TaskId,
+    ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
+    TaskId,
 };
 use gradient_types::{
     BuildProgress, BuildProgressPhase, EvaluationProgress, StorePath, StorePathMapper,
@@ -340,7 +341,7 @@ impl ActiveJobs {
                         UploadedStorePathDeriverChoice::NoRecordedDeriver
                     }
                 }
-                PendingJob::Eval(_) | PendingJob::Exec(_) => {
+                PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => {
                     UploadedStorePathDeriverChoice::UseWorkerStatedDeriver
                 }
             });
@@ -387,6 +388,7 @@ impl ActiveJobs {
                     eval.evaluation_id,
                     active.input_closure_set.clone(),
                 ),
+                PendingJob::Hash(hash) => StorePathContentVariantReader::Project(hash.project_id),
             });
         pending.or_else(|| {
             self.fetch_project(job_id)
@@ -420,7 +422,7 @@ impl ActiveJobs {
     pub(crate) fn build(&self, job_id: &str) -> Option<DerivationBuildId> {
         match &self.0.lock().get(job_id)?.pending {
             PendingJob::Build(j) => Some(j.derivation_build),
-            PendingJob::Eval(_) | PendingJob::Exec(_) => None,
+            PendingJob::Eval(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
         }
     }
 
@@ -434,7 +436,14 @@ impl ActiveJobs {
     pub(crate) fn eval(&self, job_id: &str) -> Option<(EvaluationId, Option<TaskId>)> {
         match &self.0.lock().get(job_id)?.pending {
             PendingJob::Eval(j) => Some((j.evaluation_id, j.task_id)),
-            PendingJob::Build(_) | PendingJob::Exec(_) => None,
+            PendingJob::Build(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
+        }
+    }
+
+    pub(crate) fn sbom_job_derivation(&self, job_id: &str) -> Option<DerivationId> {
+        match &self.0.lock().get(job_id)?.pending {
+            PendingJob::Hash(j) => Some(j.derivation),
+            PendingJob::Build(_) | PendingJob::Eval(_) | PendingJob::Exec(_) => None,
         }
     }
 
@@ -444,7 +453,7 @@ impl ActiveJobs {
     ) -> Option<gradient_types::ids::ExecJobAttemptId> {
         match &self.0.lock().get(job_id)?.pending {
             PendingJob::Exec(j) => j.assignment.as_ref().map(|a| a.attempt),
-            PendingJob::Eval(_) | PendingJob::Build(_) => None,
+            PendingJob::Eval(_) | PendingJob::Build(_) | PendingJob::Hash(_) => None,
         }
     }
 
@@ -4819,12 +4828,13 @@ mod job_limit_tests {
     use gradient_scheduler::jobs::eval_job_key;
     use gradient_test_support::derivation_file_from_reported_facts::DerivationFileFromReportedFacts;
     use gradient_types::ids::{CacheId, DispatchedJobId, EvaluationId};
+    use gradient_wire::COMPUTE_JOB_HASH_REPORT_SINCE;
     use gradient_wire::codec::to_bytes;
     use gradient_wire::messages::{
-        ClientMessage, JOB_LIMITS_SINCE, JobUpdateKind, MAX_PROTO_BATCH_BYTES, ServerMessage,
+        ClientMessage, JobUpdateKind, MAX_PROTO_BATCH_BYTES, ServerMessage,
     };
     use gradient_wire::types::{
-        BuildJob, CachedPath, DerivationOutput, DiscoveredDerivation, InlineDrvFile, Job, JobKind,
+        CachedPath, ComputeJob, DerivationOutput, DiscoveredDerivation, InlineDrvFile, Job, JobKind,
     };
     use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
     use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
@@ -5263,7 +5273,7 @@ mod job_limit_tests {
         }
     }
 
-    async fn assigned_build(worker: &mut Worker) -> BuildJob {
+    async fn assigned_build(worker: &mut Worker) -> ComputeJob {
         worker
             .send(ClientMessage::JobLimit {
                 kind: JobKind::Build,
@@ -5273,9 +5283,9 @@ mod job_limit_tests {
         worker
             .next_within(WAIT, |msg| match msg {
                 ServerMessage::AssignJob {
-                    job: Job::Build(build),
+                    job: Job::Compute(build),
                     ..
-                } => Some(build.clone()),
+                } => Some(build.as_ref().clone()),
                 _ => None,
             })
             .await
@@ -5379,7 +5389,11 @@ mod job_limit_tests {
 
         let job = assigned_build(&mut setup.worker).await;
 
-        let encoded = to_bytes(&Job::Build(job.clone()), JOB_LIMITS_SINCE).unwrap();
+        let encoded = to_bytes(
+            &Job::Compute(Box::new(job.clone())),
+            COMPUTE_JOB_HASH_REPORT_SINCE,
+        )
+        .unwrap();
         assert!(encoded.len() <= MAX_PROTO_BATCH_BYTES, "{}", encoded.len());
         assert!(job.build.drv_bytes.is_some());
         assert!(

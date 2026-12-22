@@ -1650,7 +1650,7 @@ async fn a20_aborting_one_of_two_evaluations_sharing_a_passthrough_keeps_the_sub
         .request_job(W1, JobKind::Build)
         .await
         .expect("after 1: W1 gets build:A");
-    let Job::Build(build) = &assignment.job else {
+    let Job::Compute(build) = &assignment.job else {
         panic!("after 1: a build job, got {:?}", assignment.job);
     };
     assert_eq!(

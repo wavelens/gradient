@@ -66,7 +66,7 @@ async fn c01_a_won_claim_opens_the_row_and_the_attempt_and_moves_the_build_to_bu
         .expect("after 4: W1 gets build:A");
     let a1 = assignment.assignment_id();
     assert_eq!(assignment.job_id(), a, "after 4: result.job_id");
-    let Job::Build(build) = &assignment.job else {
+    let Job::Compute(build) = &assignment.job else {
         panic!("after 4: a build job, got {:?}", assignment.job);
     };
     assert_eq!(
@@ -2088,7 +2088,7 @@ fn assigned_job_key_and_build_requirement(
     assignment: Option<&Assignment>,
 ) -> Option<(String, BuildRequirement)> {
     let assignment = assignment?;
-    let Job::Build(build) = &assignment.job else {
+    let Job::Compute(build) = &assignment.job else {
         return None;
     };
     Some((assignment.job_id().to_owned(), build.requirement.clone()))
@@ -2106,7 +2106,7 @@ fn taken(assignment: Option<&Assignment>) -> Option<String> {
 }
 
 fn build_spec(assignment: &Assignment) -> &BuildSpec {
-    let Job::Build(build) = &assignment.job else {
+    let Job::Compute(build) = &assignment.job else {
         panic!("a build job, got {:?}", assignment.job);
     };
     &build.build

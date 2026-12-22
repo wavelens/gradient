@@ -17,8 +17,8 @@ use gradient_entity::exec_job::ExecJobStatus;
 use gradient_entity::exec_job_continuation::ContinuationStatus;
 use gradient_entity::fleet_settings::{Column as CFleetSettings, Entity as EFleetSettings};
 use gradient_entity::ids::{
-    DerivationBuildId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId, ServerInstanceId,
-    WorkerConnectionId,
+    DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId,
+    ServerInstanceId, WorkerConnectionId,
 };
 use gradient_entity::worker_connection::{
     Column as CWorkerConnection, Entity as EWorkerConnection,
@@ -40,6 +40,16 @@ pub const EVAL_KEY_PREFIX: &str = "eval:";
 pub const BUILD_KEY_PREFIX: &str = "build:";
 pub const EXEC_KEY_PREFIX: &str = "exec:";
 pub const CONTINUE_KEY_PREFIX: &str = "continue:";
+pub const SBOM_KEY_PREFIX: &str = "sbom:";
+
+pub fn sbom_job_of_key(job_id: &str) -> Option<(EvaluationId, DerivationId)> {
+    let (evaluation, derivation) = job_id.strip_prefix(SBOM_KEY_PREFIX)?.split_once(':')?;
+    Some((evaluation.parse().ok()?, derivation.parse().ok()?))
+}
+
+pub fn sbom_job_key_sql(evaluation_expr: &str, derivation_expr: &str) -> String {
+    format!("'{SBOM_KEY_PREFIX}' || {evaluation_expr}::text || ':' || {derivation_expr}::text")
+}
 
 pub fn shared_build_of_key(job_id: &str) -> Option<DerivationBuildId> {
     job_id.strip_prefix(BUILD_KEY_PREFIX)?.parse().ok()
@@ -157,6 +167,9 @@ pub enum ClaimGate {
     Exec {
         exec_job: ExecJobId,
     },
+    Sbom {
+        evaluation: EvaluationId,
+    },
 }
 
 impl ClaimGate {
@@ -211,6 +224,9 @@ impl ClaimGate {
                             .to_owned(),
                     ))
                     .to_owned()
+            }
+            ClaimGate::Sbom { evaluation } => {
+                select_nonterminal_evaluation_by_id(evaluation)
             }
             ClaimGate::Exec { exec_job } => Query::select()
                 .expr(Expr::val(1))
@@ -401,9 +417,32 @@ fn count_eval_attempts_sql() -> String {
     )
 }
 
+pub async fn sbom_attempts<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+    derivation: DerivationId,
+) -> Result<u64, DbErr> {
+    COUNT_SBOM_ATTEMPTS
+        .scalar::<_, _, i64>(db, [evaluation.into(), derivation.into()], "attempts")
+        .await
+        .map(|attempts| attempts as u64)
+}
+
+fn count_sbom_attempts_sql() -> String {
+    format!(
+        "SELECT count(*) AS attempts FROM dispatched_job \
+         WHERE job_id = {key} AND (outcome IS NULL OR outcome <> {abandoned})",
+        key = sbom_job_key_sql("$1::uuid", "$2::uuid"),
+        abandoned = i16::from(DispatchedJobOutcome::Abandoned),
+    )
+}
+
 crate::sql_fn! {
     COUNT_EVAL_ATTEMPTS = count_eval_attempts_sql,
         params = [Text("eval:0")];
+
+    COUNT_SBOM_ATTEMPTS = count_sbom_attempts_sql,
+        params = [EvaluationId, DerivationId];
 }
 
 const LOST_DISPATCH_CLOSE_CHUNK: u64 = 1_000;

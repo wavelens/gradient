@@ -25,6 +25,7 @@ mod background;
 mod build;
 mod eval;
 mod exec;
+mod sbom;
 
 use background::{
     BuildHistoryRefit, ClosedWorkerJobRequeuer, DeadInstanceTermination, EvalCompletionWatchdog,
@@ -34,6 +35,7 @@ use background::{
 };
 use eval::EvalDispatch;
 use exec::ExecDispatch;
+use sbom::SbomHashQueueLoop;
 
 #[cfg(test)]
 pub(crate) use background::{
@@ -57,6 +59,8 @@ pub(crate) use eval::{evaluations_with_stored_source, pending_eval_jobs, project
 #[cfg(test)]
 pub(crate) use exec::assign_exec_jobs;
 pub(crate) use exec::{ProgramClosures, caps_of, pending_exec_job, serves_project};
+#[cfg(test)]
+pub(crate) use sbom::assign_hash_jobs;
 
 pub(crate) const ASSIGN_TICK_SECS: u64 = 5;
 pub(super) const ASSIGN_TICK: Duration = Duration::from_secs(ASSIGN_TICK_SECS);
@@ -116,6 +120,9 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
                     scheduler: Arc::clone(scheduler),
                 }),
                 ChildSpec::pass(ExecDispatch {
+                    scheduler: Arc::clone(scheduler),
+                }),
+                ChildSpec::pass(SbomHashQueueLoop {
                     scheduler: Arc::clone(scheduler),
                 }),
                 build::child_spec(scheduler),

@@ -77,7 +77,7 @@ pub(super) fn ready_builds(shape: Shape, evaluation: EvaluationId, count: usize)
 }
 
 fn instant_outputs(assignment: &Assignment) -> Vec<BuildOutput> {
-    let Job::Build(build) = &assignment.job else {
+    let Job::Compute(build) = &assignment.job else {
         panic!("a build job, got {:?}", assignment.job);
     };
     build
@@ -1272,7 +1272,7 @@ async fn five_thousand_startable_builds_are_enqueued_in_chunks_each_after_its_re
 }
 
 fn extract_derivation_and_hash(assignment: &Assignment) -> (String, String) {
-    let Job::Build(build) = &assignment.job else {
+    let Job::Compute(build) = &assignment.job else {
         panic!("a build job, got {:?}", assignment.job);
     };
     let drv = build

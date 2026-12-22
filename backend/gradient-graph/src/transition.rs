@@ -26,7 +26,7 @@ use gradient_entity::StorePathMapper;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
-use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_storage::eval_cache_segment::CheckedEvalCacheFingerprint;
 use gradient_types::*;
@@ -456,11 +456,13 @@ async fn eval_failed(
     kind: BuildFailureKind,
     missing_paths: &[String],
 ) -> Result<()> {
-    let status = EEvaluation::find_by_id(evaluation_id)
+    let failure_is_outdated = EEvaluation::find_by_id(evaluation_id)
         .one(&ctx.worker_db)
         .await?
-        .map(|eval| eval.status);
-    if status == Some(EvaluationStatus::Building) {
+        .is_some_and(|eval| {
+            eval.status == EvaluationStatus::Building && eval.kind != EvaluationKind::Sbom
+        });
+    if failure_is_outdated {
         info!(%evaluation_id, %error, "The evaluation stays Building. The server ignored the failure of the outdated evaluation job.");
         return Ok(());
     }

@@ -623,10 +623,10 @@ async fn claim_build_job_for_derivation_a_as_fake_worker(worker: &mut Worker) ->
     let build = worker
         .claim(
             JobKind::Build,
-            |c| matches!(&c.job, Job::Build(job) if job.build.drv_path == a_derivation.drv_path),
+            |c| matches!(&c.job, Job::Compute(job) if job.build.drv_path == a_derivation.drv_path),
         )
         .await;
-    let Job::Build(job) = &build.job else {
+    let Job::Compute(job) = &build.job else {
         panic!("a build job, got {:?}", build.job);
     };
     let build_id = job.build.build_id.clone();

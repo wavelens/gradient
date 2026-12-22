@@ -32,6 +32,7 @@ use crate::{DispatchedJobCompletion, ReportedTimeline, failed_job_outcome};
 
 const BUILD_PREFIX: &str = "build:";
 const EVAL_PREFIX: &str = "eval:";
+const NEWEST_PROTOCOL: u16 = *gradient_wire::PROTO_VERSIONS.end();
 
 #[derive(Clone, Debug)]
 pub(crate) struct Failure {
@@ -117,8 +118,14 @@ pub(crate) struct ClusterAssignment {
 
 impl SchedulerCase {
     pub async fn connect(&self, worker: &str, profile: Profile) {
-        self.register(worker, profile, ProjectAccess::AllProjects, false)
-            .await;
+        self.register(
+            worker,
+            profile,
+            ProjectAccess::AllProjects,
+            false,
+            NEWEST_PROTOCOL,
+        )
+        .await;
     }
 
     pub async fn connect_for_projects(
@@ -127,13 +134,25 @@ impl SchedulerCase {
         profile: Profile,
         projects: &[ProjectId],
     ) {
-        self.register(worker, profile, only_projects(projects), false)
-            .await;
+        self.register(
+            worker,
+            profile,
+            only_projects(projects),
+            false,
+            NEWEST_PROTOCOL,
+        )
+        .await;
     }
 
     pub async fn connect_reclaiming(&self, worker: &str, profile: Profile) {
-        self.register(worker, profile, ProjectAccess::AllProjects, true)
-            .await;
+        self.register(
+            worker,
+            profile,
+            ProjectAccess::AllProjects,
+            true,
+            NEWEST_PROTOCOL,
+        )
+        .await;
     }
 
     pub async fn connect_reclaiming_for_projects(
@@ -142,8 +161,14 @@ impl SchedulerCase {
         profile: Profile,
         projects: &[ProjectId],
     ) {
-        self.register(worker, profile, only_projects(projects), true)
-            .await;
+        self.register(
+            worker,
+            profile,
+            only_projects(projects),
+            true,
+            NEWEST_PROTOCOL,
+        )
+        .await;
     }
 
     pub async fn requeue_unreclaimed_after(&self, elapsed: Duration) {
@@ -162,12 +187,29 @@ impl SchedulerCase {
             .await;
     }
 
+    pub async fn connect_old_protocol(
+        &self,
+        worker: &str,
+        profile: Profile,
+        protocol_version: u16,
+    ) {
+        self.register(
+            worker,
+            profile,
+            ProjectAccess::AllProjects,
+            false,
+            protocol_version,
+        )
+        .await;
+    }
+
     async fn register(
         &self,
         worker: &str,
         profile: Profile,
         project_access: ProjectAccess,
         reclaims_jobs: bool,
+        protocol_version: u16,
     ) {
         let port = self.port_of(worker);
         let (assignment_sender, assignment_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -180,7 +222,7 @@ impl SchedulerCase {
                 port,
                 crate::ConnectionFacts {
                     reclaims_jobs,
-                    protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                    protocol_version,
                 },
                 assignment_sender,
             )
