@@ -20,9 +20,9 @@ use sea_orm::{
 
 crate::sql_fn! {
     ACTIVE_SBOM_EVALUATION_IDS_SQL = || format!(
-        "SELECT id FROM evaluation WHERE kind = {sbom} AND status = ANY (ARRAY[{active}])",
+        "SELECT id FROM evaluation WHERE kind = {sbom} AND status IN ({active})",
         sbom = i32::from(EvaluationKind::Sbom),
-        active = active_status_codes(),
+        active = crate::sql::status::eval_in(&EvaluationStatus::ACTIVE),
     ),
         params = [];
 
@@ -78,26 +78,14 @@ crate::sql! {
         params = [CachedPathIds(2), Ints(0, 5)];
 }
 
-fn active_status_codes() -> String {
-    let mut codes: Vec<i32> = EvaluationStatus::ACTIVE.map(i32::from).to_vec();
-    codes.sort_unstable();
-    join_codes(codes)
-}
-
-fn join_codes(codes: impl IntoIterator<Item = impl ToString>) -> String {
-    codes
-        .into_iter()
-        .map(|code| code.to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 fn readable_by_evaluation_project(cached_path: &str) -> String {
     project_trusts_content_variant_exists_sql(&format!("{cached_path}.id"), "t.project")
 }
 
 fn missing_hash_outputs_sql(condition: &str) -> String {
-    let all = join_codes(HashAlgorithm::ALL.map(i16::from));
+    let all = HashAlgorithm::ALL
+        .map(|a| i16::from(a).to_string())
+        .join(", ");
     let readable = readable_by_evaluation_project("cp");
     let missing = |table: &str| {
         format!(
