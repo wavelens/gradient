@@ -16,6 +16,8 @@ mod eval_split;
 mod failures;
 mod guest_channel;
 mod handles;
+#[cfg(test)]
+mod hash_job_session;
 mod inbound;
 mod job_events;
 mod log_lane;

@@ -703,7 +703,9 @@ impl SchedulerJobEvents {
             }
             JobUpdateKind::Compressing => {}
             JobUpdateKind::OutputHashes { outputs } => {
-                let Some(derivation) = self.active.sbom_job_derivation(&job_id) else {
+                let Some((_, derivation)) =
+                    gradient_db::scheduling::assignment_record::sbom_job_of_key(&job_id)
+                else {
                     warn!(%peer_id, %job_id, "A worker reported output hashes for a job that isn't a hash job. The server can ignore this report.");
                     return;
                 };

@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 
 use gradient_types::events::{build, evaluation};
 use gradient_types::ids::{
-    ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
-    TaskId,
+    ClusterAttemptId, DerivationBuildId, DispatchedJobId, EvaluationId, ProjectId, TaskId,
 };
 use gradient_types::{
     BuildProgress, BuildProgressPhase, EvaluationProgress, StorePath, StorePathMapper,
@@ -437,13 +436,6 @@ impl ActiveJobs {
         match &self.0.lock().get(job_id)?.pending {
             PendingJob::Eval(j) => Some((j.evaluation_id, j.task_id)),
             PendingJob::Build(_) | PendingJob::Exec(_) | PendingJob::Hash(_) => None,
-        }
-    }
-
-    pub(crate) fn sbom_job_derivation(&self, job_id: &str) -> Option<DerivationId> {
-        match &self.0.lock().get(job_id)?.pending {
-            PendingJob::Hash(j) => Some(j.derivation),
-            PendingJob::Build(_) | PendingJob::Eval(_) | PendingJob::Exec(_) => None,
         }
     }
 
