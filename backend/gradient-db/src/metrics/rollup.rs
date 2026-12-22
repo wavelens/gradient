@@ -746,7 +746,7 @@ pub(super) fn dispatch_wait_sql(range: &SourceRange) -> String {
 fn dispatched_job_kind_series_segment(kind: DispatchedJobKind) -> &'static str {
     match kind {
         DispatchedJobKind::Eval => "eval",
-        DispatchedJobKind::Compute => "build",
+        DispatchedJobKind::Compute => "compute",
         DispatchedJobKind::Exec => "exec",
     }
 }
@@ -783,14 +783,12 @@ pub(super) fn phase_duration_sql(range: &SourceRange) -> String {
            JOIN dispatched_job dj ON dj.id = p.dispatched_job \
            WHERE {in_range} \
              AND p.phase BETWEEN 0 AND {last} \
-             AND NOT {is_hash_job} \
          ) s \
          GROUP BY s.metric, s.bucket_start, s.project \
          {upsert}",
         upsert = on_conflict_update_changed(STATISTICS_COLUMNS, ConflictRule::Overwrite),
         minute = i16::from(RollupGranularity::Minute),
         in_range = range.timestamp_range_condition("p.created_at"),
-        is_hash_job = hash_job_predicate_sql("dj.job_id"),
         kinds = kinds,
         names = names,
         last = last,
@@ -1184,7 +1182,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_build_and_exec_phase_durations_rollup_writes_separate_rows_per_kind() {
+    async fn phase_durations_write_compute_and_exec_series() {
         use gradient_types::EvaluationId;
 
         let phase = JobPhase::ALL[0];
@@ -1238,7 +1236,7 @@ mod tests {
         assert_eq!(
             rows,
             [
-                (format!("phase.build.{name}.ms"), 1, 100.0),
+                (format!("phase.compute.{name}.ms"), 2, 300.0),
                 (format!("phase.exec.{name}.ms"), 2, 800.0),
             ]
         );
@@ -1511,7 +1509,7 @@ mod tests {
         db.finish().await;
         let mut expected: Vec<_> = JobPhase::ALL
             .iter()
-            .map(|p| format!("phase.build.{}.ms", p.as_str()))
+            .map(|p| format!("phase.compute.{}.ms", p.as_str()))
             .collect();
         expected.sort();
         assert_eq!(names, expected);
