@@ -93,7 +93,7 @@ impl JobExecutor {
             pending_hash_algorithms: Some(requested_hash_algorithms(&job.steps)),
             presence: None,
         };
-        for step in &job.steps {
+        for step in job.steps.iter() {
             match step {
                 ComputeStep::Prefetch => prefetch::run_step(&mut run).await?,
                 ComputeStep::Build => build::run_step(&mut run).await?,
@@ -110,7 +110,40 @@ impl JobExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::prefetch::multi_nar_tests::start_fake_daemon_and_updater;
+    use crate::executor::failure::wire_failure;
+    use crate::proto::prefetch::multi_nar_tests::{
+        B_OUT, drv_file, start_fake_daemon_and_updater, store_path,
+    };
+    use gradient_wire::messages::{BuildFailureKind, BuildJob, BuildStage, DerivationOutput};
+    use gradient_wire::types::{JobPhase, JobUpdateKind};
+    use gradient_wire::{JOB_LIMITS_SINCE, PROTO_VERSIONS};
+
+    fn job_hashing_output_nar(output: &str) -> ComputeJob {
+        ComputeJob {
+            build: BuildSpec {
+                build_id: "build-1".to_owned(),
+                outputs: vec![DerivationOutput {
+                    name: "out".to_owned(),
+                    path: output.to_owned(),
+                }],
+                ..BuildSpec::default()
+            },
+            requirement: Default::default(),
+            steps: std::iter::once(ComputeStep::HashNarOutputs(vec![HashAlgorithm::Blake3]))
+                .collect(),
+        }
+    }
+
+    fn store_path_from_process_maps() -> String {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        maps.lines()
+            .filter_map(|line| line.split_whitespace().nth(5))
+            .find_map(|path| {
+                let name = path.strip_prefix("/nix/store/")?.split('/').next()?;
+                Some(format!("/nix/store/{name}"))
+            })
+            .expect("the test binary links a library from /nix/store")
+    }
 
     #[test]
     fn a_build_job_requests_no_hashes() {
@@ -149,7 +182,8 @@ mod tests {
                 ..BuildSpec::default()
             },
             requirement: Default::default(),
-            steps: vec![ComputeStep::HashNarOutputs(vec![HashAlgorithm::Blake3])],
+            steps: std::iter::once(ComputeStep::HashNarOutputs(vec![HashAlgorithm::Blake3]))
+                .collect(),
         };
 
         executor
@@ -158,5 +192,186 @@ mod tests {
             .unwrap();
 
         assert!(!fixture.server.build_started());
+    }
+
+    #[tokio::test]
+    async fn hash_step_with_failed_output_pull_reports_transient_failure() {
+        let mut fixture = start_fake_daemon_and_updater(*PROTO_VERSIONS.end(), vec![]).await;
+        let gcroots = tempfile::tempdir().unwrap();
+        let unreachable_store = crate::worker::test_executor(gcroots.path());
+
+        let error = unreachable_store
+            .execute_compute_job(
+                job_hashing_output_nar(B_OUT),
+                &mut fixture.updater,
+                AbortSignal::never(),
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            wire_failure(&error).0,
+            BuildFailureKind::Transient,
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hash_step_with_output_read_error_reports_transient_failure() {
+        let mut fixture = start_fake_daemon_and_updater(*PROTO_VERSIONS.end(), vec![]).await;
+        fixture.mark_store_path_valid(B_OUT);
+        let gcroots = tempfile::tempdir().unwrap();
+        let executor =
+            crate::worker::test_executor_with_store(gcroots.path(), fixture.store.clone());
+
+        let error = executor
+            .execute_compute_job(
+                job_hashing_output_nar(B_OUT),
+                &mut fixture.updater,
+                AbortSignal::never(),
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            wire_failure(&error).0,
+            BuildFailureKind::Transient,
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hash_step_missing_from_store_and_cache_reports_inputs_unavailable_with_path() {
+        let mut fixture = start_fake_daemon_and_updater(*PROTO_VERSIONS.end(), vec![]).await;
+        let gcroots = tempfile::tempdir().unwrap();
+        let executor =
+            crate::worker::test_executor_with_store(gcroots.path(), fixture.store.clone());
+
+        let error = executor
+            .execute_compute_job(
+                job_hashing_output_nar(B_OUT),
+                &mut fixture.updater,
+                AbortSignal::never(),
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            wire_failure(&error),
+            (BuildFailureKind::InputsUnavailable, vec![B_OUT.to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn old_server_build_job_runs_prefetch_then_build() {
+        let mut fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![]).await;
+        let gcroots = tempfile::tempdir().unwrap();
+        let executor =
+            crate::worker::test_executor_with_store(gcroots.path(), fixture.store.clone());
+        let output = store_path('9', "target");
+        let target = drv_file("target", &output, &[], &[]);
+        let job = BuildJob {
+            build: BuildSpec {
+                build_id: "build-1".to_owned(),
+                drv_path: target.path,
+                drv_bytes: Some(target.drv_bytes),
+                outputs: vec![DerivationOutput {
+                    name: "out".to_owned(),
+                    path: output,
+                }],
+                ..BuildSpec::default()
+            },
+            requirement: Default::default(),
+        };
+
+        let error = executor
+            .execute_compute_job(job.into(), &mut fixture.updater, AbortSignal::never(), None)
+            .await
+            .unwrap_err();
+
+        fixture
+            .server
+            .wait_for_message_condition(|server| server.sent_job_update_kinds().len() >= 3)
+            .await;
+        assert_eq!(
+            fixture.server.sent_job_update_kinds(),
+            vec![
+                JobUpdateKind::Building {
+                    build_id: "build-1".to_owned()
+                },
+                JobUpdateKind::Stage(BuildStage::Prefetch),
+                JobUpdateKind::Stage(BuildStage::Build),
+            ]
+        );
+        let phases: Vec<JobPhase> = fixture
+            .updater
+            .timeline
+            .snapshot()
+            .spans
+            .iter()
+            .map(|span| span.phase)
+            .collect();
+        assert_eq!(
+            phases,
+            vec![JobPhase::Prefetch, JobPhase::NarImport, JobPhase::Build]
+        );
+        assert_eq!(
+            wire_failure(&error).0,
+            BuildFailureKind::Transient,
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hash_only_job_reports_output_hashes_without_uploads_or_building_update() {
+        let mut fixture = start_fake_daemon_and_updater(*PROTO_VERSIONS.end(), vec![]).await;
+        let output = store_path_from_process_maps();
+        fixture.mark_store_path_valid(&output);
+        let gcroots = tempfile::tempdir().unwrap();
+        let executor =
+            crate::worker::test_executor_with_store(gcroots.path(), fixture.store.clone());
+
+        executor
+            .execute_compute_job(
+                job_hashing_output_nar(&output),
+                &mut fixture.updater,
+                AbortSignal::never(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        fixture
+            .server
+            .wait_for_message_condition(|server| !server.sent_job_update_kinds().is_empty())
+            .await;
+        let updates = fixture.server.sent_job_update_kinds();
+        assert!(
+            matches!(
+                updates.as_slice(),
+                [JobUpdateKind::OutputHashes { outputs }]
+                    if outputs.len() == 1 && outputs[0].store_path == output
+            ),
+            "{updates:?}"
+        );
+        assert!(
+            fixture
+                .server
+                .sent_message_variant_names()
+                .iter()
+                .all(|name| !name.starts_with("Upload")),
+        );
+        assert!(
+            fixture
+                .updater
+                .timeline
+                .snapshot()
+                .spans
+                .iter()
+                .all(|span| span.phase != JobPhase::Compress)
+        );
     }
 }

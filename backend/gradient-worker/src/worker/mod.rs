@@ -412,6 +412,14 @@ async fn perform_setup(
 pub(crate) fn test_executor(gcroots: &std::path::Path) -> JobExecutor {
     let store =
         LocalNixStore::connect_at("/var/empty/gradient-nonexistent.sock", 1).expect("lazy connect");
+    test_executor_with_store(gcroots, store)
+}
+
+#[cfg(test)]
+pub(crate) fn test_executor_with_store(
+    gcroots: &std::path::Path,
+    store: LocalNixStore,
+) -> JobExecutor {
     let config = WorkerConfig::default();
     JobExecutor::new(
         store.clone(),

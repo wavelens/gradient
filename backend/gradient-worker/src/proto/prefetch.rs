@@ -1164,20 +1164,17 @@ pub async fn pull_cached(
         .chain(&by_request)
         .map(|cp| cp.path.clone())
         .collect();
-    let uncached: Vec<&String> = missing.iter().filter(|p| !cached.contains(p)).collect();
+    let uncached: Vec<String> = missing
+        .into_iter()
+        .filter(|p| !cached.contains(p))
+        .collect();
     if !cached.is_empty() {
         prefetcher.fetch_closure(cached, progress).await?;
         progress.finish().await;
     }
-    anyhow::ensure!(
-        uncached.is_empty(),
-        "not in the cache: {}",
-        uncached
-            .iter()
-            .map(|p| p.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    if !uncached.is_empty() {
+        return Err(anyhow::Error::new(MissingInputs(uncached)));
+    }
     Ok(())
 }
 
@@ -1778,6 +1775,25 @@ pub(crate) mod multi_nar_tests {
             })
         }
 
+        pub(crate) fn sent_job_update_kinds(&self) -> Vec<gradient_wire::types::JobUpdateKind> {
+            self.received
+                .lock()
+                .iter()
+                .filter_map(|msg| match msg {
+                    ClientMessage::JobUpdate { update, .. } => Some(update.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        pub(crate) fn sent_message_variant_names(&self) -> Vec<&'static str> {
+            self.received
+                .lock()
+                .iter()
+                .map(ClientMessage::variant_name)
+                .collect()
+        }
+
         fn corrupt(&self, path: &str) {
             self.corrupted.lock().insert(path.to_owned());
         }
@@ -1944,6 +1960,15 @@ pub(crate) mod multi_nar_tests {
         pub(crate) updater: JobUpdater,
         pub(crate) server: Arc<FakeGradientServer>,
         daemon: Arc<FakeDaemon>,
+    }
+
+    impl PrefetchTestFixture {
+        pub(crate) fn mark_store_path_valid(&self, path: &str) {
+            self.daemon
+                .valid
+                .lock()
+                .insert(gradient_util::store_path::strip_store_prefix(path).to_owned());
+        }
     }
 
     pub(crate) async fn start_fake_daemon_and_updater(
