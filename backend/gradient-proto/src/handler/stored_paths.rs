@@ -171,7 +171,11 @@ impl Worker {
             .expect("the server answers in time")
     }
 
-    pub(super) async fn claim(&mut self, kind: JobKind, wanted: impl Fn(&Claimed) -> bool) -> Claimed {
+    pub(super) async fn claim(
+        &mut self,
+        kind: JobKind,
+        wanted: impl Fn(&Claimed) -> bool,
+    ) -> Claimed {
         let deadline = tokio::time::Instant::now() + WAIT;
         while tokio::time::Instant::now() < deadline {
             self.send(ClientMessage::JobLimit {
