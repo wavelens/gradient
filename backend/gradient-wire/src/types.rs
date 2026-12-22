@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::borrow::Cow;
+
 use crate::codec::{Proto, impl_proto_for_shared_enum, impl_proto_for_shared_struct};
 use serde::{Deserialize as SerdeDeserialize, Serialize as SerdeSerialize};
 
@@ -34,7 +36,7 @@ pub use crate::port_ranges::*;
 #[derive(Proto, Debug, Clone, PartialEq)]
 #[allow(
     clippy::large_enum_variant,
-    reason = "Build jobs are the common case. Boxing a `Job::Build` can only move the allocation."
+    reason = "A dispatch can send a build job and a compute job to a worker. Boxing either variant can add one heap allocation per dispatch."
 )]
 pub enum Job {
     Flake(Box<FlakeJob>),
@@ -42,7 +44,7 @@ pub enum Job {
     #[proto(43)]
     Exec(Box<ExecJob>),
     #[proto(78)]
-    Compute(Box<ComputeJob>),
+    Compute(ComputeJob),
 }
 
 impl Job {
@@ -199,7 +201,7 @@ pub struct BuildJob {
 pub struct ComputeJob {
     pub build: BuildSpec,
     pub requirement: BuildRequirement,
-    pub steps: Vec<ComputeStep>,
+    pub steps: Cow<'static, [ComputeStep]>,
 }
 
 impl From<BuildJob> for ComputeJob {
@@ -207,7 +209,7 @@ impl From<BuildJob> for ComputeJob {
         Self {
             build: job.build,
             requirement: job.requirement,
-            steps: ComputeStep::BUILD_JOB.to_vec(),
+            steps: Cow::Borrowed(ComputeStep::BUILD_JOB),
         }
     }
 }
@@ -222,7 +224,7 @@ pub enum ComputeStep {
 }
 
 impl ComputeStep {
-    pub const BUILD_JOB: [Self; 3] = [Self::Prefetch, Self::Build, Self::Upload];
+    pub const BUILD_JOB: &'static [Self] = &[Self::Prefetch, Self::Build, Self::Upload];
 }
 
 #[derive(Proto, Debug, Clone, PartialEq, Eq)]

@@ -9,8 +9,9 @@ use gradient_wire::codec::agreement::version_frame;
 use gradient_wire::codec::{Proto, from_bytes, to_bytes};
 use gradient_wire::messages::ClientMessage;
 use gradient_wire::types::{
-    CachedPath, EvalCachePullOutcome, GrantTarget, PresignedMultipart, QueryMode, SegmentFetch,
-    SegmentSource,
+    BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, CachedPath, ComputeJob, ComputeStep,
+    EvalCachePullOutcome, ExecJob, FlakeJob, GrantTarget, HashAlgorithm, Job, PresignedMultipart,
+    QueryMode, SegmentFetch, SegmentSource,
 };
 
 #[derive(Proto)]
@@ -72,6 +73,23 @@ struct PreviousCachedPath {
     signatures: Option<Vec<String>>,
     deriver: Option<String>,
     ca: Option<String>,
+}
+
+#[derive(Proto)]
+struct ComputeJobWithOwnedSteps {
+    build: BuildSpec,
+    requirement: BuildRequirement,
+    steps: Vec<ComputeStep>,
+}
+
+#[derive(Proto)]
+enum JobWithBoxedComputeJob {
+    Flake(Box<FlakeJob>),
+    Build(BuildJob),
+    #[proto(43)]
+    Exec(Box<ExecJob>),
+    #[proto(78)]
+    Compute(Box<ComputeJobWithOwnedSteps>),
 }
 
 fn assert_same_bytes_and_readable_by_new_type<
@@ -182,6 +200,45 @@ fn url_with_secret_query_wire_messages_encode_same_bytes_at_every_supported_prot
             deriver: None,
             ca: None,
         },
+    );
+}
+
+#[test]
+fn compute_jobs_encode_the_same_bytes_as_boxed_jobs_with_owned_steps() {
+    let build = || BuildSpec {
+        build_id: "b".to_owned(),
+        kind: BuildSpecKind::Download,
+        ..BuildSpec::default()
+    };
+    let hash_steps = || {
+        vec![
+            ComputeStep::HashNarOutputs(HashAlgorithm::ALL.to_vec()),
+            ComputeStep::HashOutputFiles(vec![HashAlgorithm::Sha1]),
+        ]
+    };
+
+    assert_same_bytes_and_readable_by_new_type(
+        &JobWithBoxedComputeJob::Compute(Box::new(ComputeJobWithOwnedSteps {
+            build: build(),
+            requirement: BuildRequirement::default(),
+            steps: ComputeStep::BUILD_JOB.to_vec(),
+        })),
+        &Job::Compute(ComputeJob::from(BuildJob {
+            build: build(),
+            requirement: BuildRequirement::default(),
+        })),
+    );
+    assert_same_bytes_and_readable_by_new_type(
+        &JobWithBoxedComputeJob::Compute(Box::new(ComputeJobWithOwnedSteps {
+            build: build(),
+            requirement: BuildRequirement::default(),
+            steps: hash_steps(),
+        })),
+        &Job::Compute(ComputeJob {
+            build: build(),
+            requirement: BuildRequirement::default(),
+            steps: hash_steps().into(),
+        }),
     );
 }
 

@@ -5338,7 +5338,7 @@ mod job_limit_tests {
                 ServerMessage::AssignJob {
                     job: Job::Compute(build),
                     ..
-                } => Some(build.as_ref().clone()),
+                } => Some(build.clone()),
                 _ => None,
             })
             .await
@@ -5442,11 +5442,7 @@ mod job_limit_tests {
 
         let job = assigned_build(&mut setup.worker).await;
 
-        let encoded = to_bytes(
-            &Job::Compute(Box::new(job.clone())),
-            COMPUTE_JOB_HASH_REPORT_SINCE,
-        )
-        .unwrap();
+        let encoded = to_bytes(&Job::Compute(job.clone()), COMPUTE_JOB_HASH_REPORT_SINCE).unwrap();
         assert!(encoded.len() <= MAX_PROTO_BATCH_BYTES, "{}", encoded.len());
         assert!(job.build.drv_bytes.is_some());
         assert!(

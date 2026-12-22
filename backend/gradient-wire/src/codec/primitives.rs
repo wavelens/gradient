@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
@@ -281,13 +282,25 @@ impl<T: Proto> Proto for Option<T> {
     }
 }
 
+fn put_length_prefixed_slice<T: Proto>(
+    items: &[T],
+    version: u16,
+    out: &mut BytesMut,
+) -> Result<(), EncodeError> {
+    put_varint(out, items.len() as u64);
+    T::encode_slice(items, version, out)
+}
+
+fn encoded_slice_size<T: Proto>(items: &[T], version: u16) -> Result<usize, EncodeError> {
+    Ok(varint_len(items.len() as u64) + T::encoded_size_slice(items, version)?)
+}
+
 impl<T: Proto> Proto for Vec<T> {
     const OLDEST: u16 = T::OLDEST;
     const NEWEST: u16 = T::NEWEST;
 
     fn encode(&self, version: u16, out: &mut BytesMut) -> Result<(), EncodeError> {
-        put_varint(out, self.len() as u64);
-        T::encode_slice(self, version, out)
+        put_length_prefixed_slice(self, version, out)
     }
 
     fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError> {
@@ -300,7 +313,7 @@ impl<T: Proto> Proto for Vec<T> {
     }
 
     fn encoded_size(&self, version: u16) -> Result<usize, EncodeError> {
-        Ok(varint_len(self.len() as u64) + T::encoded_size_slice(self, version)?)
+        encoded_slice_size(self, version)
     }
 
     fn describe(version: u16, out: &mut String) {
@@ -313,6 +326,27 @@ impl<T: Proto> Proto for Vec<T> {
             out.push_str(&item);
             out.push('>');
         }
+    }
+}
+
+impl<T: Proto + Clone> Proto for Cow<'static, [T]> {
+    const OLDEST: u16 = T::OLDEST;
+    const NEWEST: u16 = T::NEWEST;
+
+    fn encode(&self, version: u16, out: &mut BytesMut) -> Result<(), EncodeError> {
+        put_length_prefixed_slice(self, version, out)
+    }
+
+    fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError> {
+        Vec::<T>::decode(input, version).map(Cow::Owned)
+    }
+
+    fn encoded_size(&self, version: u16) -> Result<usize, EncodeError> {
+        encoded_slice_size(self, version)
+    }
+
+    fn describe(version: u16, out: &mut String) {
+        Vec::<T>::describe(version, out);
     }
 }
 
