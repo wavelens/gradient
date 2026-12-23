@@ -20,7 +20,8 @@ use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::rows;
 use gradient_test_support::fakes::oidc_provider::{
     FAKE_ID_TOKEN_SUBJECT, OIDC_CALLBACK_PATH_WITH_QUERY, enable_fake_oidc,
-    signed_oidc_csrf_cookie_header, start_fake_openid_connect_server,
+    signed_oidc_csrf_cookie_header, signed_oidc_csrf_cookie_header_for_nonce,
+    start_fake_openid_connect_server,
 };
 use gradient_test_support::state::{TEST_JWT_SECRET, TestState};
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -128,6 +129,38 @@ async fn oidc_callback_sets_persistent_session_cookie_and_stores_remembered_sess
         .await;
 
     assert_one_remembered_session_with_persistent_cookie(&test_db, &response).await;
+    test_db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mismatched_state_or_nonce_creates_no_session() {
+    let base = start_fake_openid_connect_server().await;
+    let test_db = TestDatabase::create().await;
+    insert_account_linked_to(&test_db, &base).await;
+    let server = TestState::new()
+        .web_db(test_db.connection())
+        .cli(|cli| enable_fake_oidc(cli, base))
+        .server();
+
+    for (path, cookie) in [
+        (
+            "/api/v1/auth/oidc/callback?code=abc&state=other-state",
+            signed_oidc_csrf_cookie_header(),
+        ),
+        (
+            OIDC_CALLBACK_PATH_WITH_QUERY,
+            signed_oidc_csrf_cookie_header_for_nonce("other-nonce"),
+        ),
+    ] {
+        let response = server.get(path).add_header(header::COOKIE, cookie).await;
+        let sets_session_cookie = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|cookie| cookie.to_str().unwrap().starts_with("jwt_token="));
+        assert!(!sets_session_cookie, "{path}");
+        assert!(test_db.rows::<session::Entity>().await.is_empty(), "{path}");
+    }
     test_db.finish().await;
 }
 

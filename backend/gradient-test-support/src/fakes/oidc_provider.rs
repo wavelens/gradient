@@ -112,6 +112,10 @@ pub fn enable_fake_oidc(cli: &mut Cli, base: String) {
 }
 
 pub fn signed_oidc_csrf_cookie_header() -> HeaderValue {
+    signed_oidc_csrf_cookie_header_for_nonce(NONCE)
+}
+
+pub fn signed_oidc_csrf_cookie_header_for_nonce(nonce: &str) -> HeaderValue {
     let now = chrono::Utc::now().timestamp();
     let jwt = encode(
         &Header::default(),
@@ -119,7 +123,7 @@ pub fn signed_oidc_csrf_cookie_header() -> HeaderValue {
             "exp": now + 600,
             "iat": now,
             "state": "test-state",
-            "nonce": NONCE,
+            "nonce": nonce,
             "pkce_verifier": "verifier",
         }),
         &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()).unwrap(),

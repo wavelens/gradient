@@ -505,6 +505,48 @@ mod tests {
     }
 
     #[test]
+    fn id_token_with_wrong_audience_issuer_expiry_or_payload_is_rejected() {
+        let claims = json!({
+            "iss": ISSUER,
+            "sub": "42",
+            "aud": "test-client",
+            "exp": Utc::now().timestamp() + 600,
+        });
+        let sign_with = |claim: &str, value: serde_json::Value| {
+            let mut changed = claims.clone();
+            changed[claim] = value;
+            sign_jwt_with_header(&eddsa_header(), &changed)
+        };
+        let good_token = sign_jwt_with_header(&eddsa_header(), &claims);
+        let other_payload_token = sign_with("sub", json!("43"));
+        let (_, old_signature) = good_token.rsplit_once('.').expect("signature");
+        let (header_and_payload, _) = other_payload_token.rsplit_once('.').expect("signature");
+
+        let keys = || vec![public_key_jwk()];
+        assert_eq!(
+            verify(&good_token, keys(), &[Algorithm::EdDSA]).expect("verifies"),
+            "42"
+        );
+        for (id_token, reason) in [
+            (sign_with("aud", json!("other-client")), "InvalidAudience"),
+            (
+                sign_with("iss", json!("https://other.example.com")),
+                "InvalidIssuer",
+            ),
+            (
+                sign_with("exp", json!(Utc::now().timestamp() - 600)),
+                "ExpiredSignature",
+            ),
+            (
+                format!("{header_and_payload}.{old_signature}"),
+                "InvalidSignature",
+            ),
+        ] {
+            assert_rejected(verify(&id_token, keys(), &[Algorithm::EdDSA]), reason);
+        }
+    }
+
+    #[test]
     fn a_jwk_for_encryption_or_another_algorithm_is_not_used() {
         let id_token = sign_id_token(&eddsa_header(), ISSUER);
         let mut encryption_key = public_key_jwk();
