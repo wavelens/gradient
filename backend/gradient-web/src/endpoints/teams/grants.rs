@@ -382,7 +382,7 @@ pub async fn post_project_team(
     operation_id = "patchProjectTeam",
     tag = "teams",
     summary = "Change a project team grant",
-    description = "Needs the project permission of the changed part. Turning workers on also needs Admin in the team.\nRole changes require the caller to have every permission of both the current role and the new role.",
+    description = "Needs the project permission of the changed part. Turning on users or workers also needs Admin in the team.\nRole changes require the caller to have every permission of both the current role and the new role.",
     params(("project" = String, Path), ("team" = String, Path)),
     request_body = PatchProjectGrantRequest,
     responses((status = OK, description = "OK", body = String, content_type = "application/json"), WebError)
@@ -435,8 +435,9 @@ pub async fn patch_project_team(
     if !users && !workers {
         return Err(TeamRefusal::EmptyGrantAfterUpdate.into());
     }
-    if workers
-        && !grant.includes_workers
+    let turns_on_users = users && !grant.includes_users;
+    let turns_on_workers = workers && !grant.includes_workers;
+    if (turns_on_users || turns_on_workers)
         && !caller_has_team_admin_authority_without_api_key(
             &state.web_db,
             &user,
@@ -445,7 +446,12 @@ pub async fn patch_project_team(
         )
         .await?
     {
-        return Err(TeamRefusal::WorkersNeedTeamAdmin.into());
+        return Err(if turns_on_workers {
+            TeamRefusal::WorkersNeedTeamAdmin
+        } else {
+            TeamRefusal::UserAccessNeedsTeamAdmin
+        }
+        .into());
     }
     let role = match (users, body.role.as_deref()) {
         (true, Some(name)) => Some(project_role(&state.web_db, project.id, name).await?),

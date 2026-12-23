@@ -6,14 +6,15 @@
 
 use crate::audit::Audit;
 use crate::endpoints::caches::subscriptions::subscription_request_items;
+use crate::endpoints::membership::load_permission_mask_by_role_id;
 use crate::endpoints::teams::requests::build_team_request_items_for_team_ids;
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
-use crate::helpers::{ok_json, role_names};
+use crate::helpers::{OptionExt, ok_json, role_names};
 use crate::invite_policy::{
     InviteDecision, InviteItem, InviteKind, evaluate_invite, merge_invites,
 };
-use crate::refusal::{Refusal, RefusalStatus};
+use crate::refusal::{Change, Refusal, RefusalStatus, SharedRefusal};
 use crate::resource::Resource;
 use axum::extract::State;
 use axum::{Extension, Json};
@@ -22,12 +23,12 @@ pub use gradient_api_types::{
 };
 use gradient_core::ServerState;
 use gradient_db::WebDb;
-use gradient_db::lookup::by_ids;
+use gradient_db::lookup::{by_id, by_ids};
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
-use gradient_types::permissions::CachePermission;
+use gradient_types::permissions::{CachePermission, Permission, PermissionMask};
 use gradient_types::*;
-use sea_orm::TransactionTrait;
+use sea_orm::{ConnectionTrait, TransactionTrait};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -35,12 +36,15 @@ use std::sync::Arc;
 enum InviteRefusal {
     #[error("Invitation has expired")]
     ExpiredInvitation,
+    #[error("The sender can no longer grant this access. Ask for a new invitation or request.")]
+    SenderCannotGrant,
 }
 
 impl Refusal for InviteRefusal {
     fn status(&self) -> RefusalStatus {
         match self {
             Self::ExpiredInvitation => RefusalStatus::Gone,
+            Self::SenderCannotGrant => RefusalStatus::Forbidden,
         }
     }
 }
@@ -285,6 +289,80 @@ async fn find_invitation(db: &WebDb, token: &str) -> WebResult<Invitation> {
         .ok_or_else(|| WebError::not_found(Resource::Invitation))
 }
 
+async fn find_active_sender(db: &impl ConnectionTrait, sender: Option<UserId>) -> WebResult<MUser> {
+    let user = match sender {
+        Some(sender) => by_id::<EUser, _>(db, sender).await?,
+        None => None,
+    };
+    user.filter(|user| user.active)
+        .ok_or_else(|| InviteRefusal::SenderCannotGrant.into())
+}
+
+pub(crate) async fn check_sender_permissions(
+    db: &impl ConnectionTrait,
+    project: ProjectId,
+    sender: Option<UserId>,
+    required: PermissionMask,
+) -> WebResult<()> {
+    let project = by_id::<EProject, _>(db, project)
+        .await?
+        .or_not_found(Resource::Project)?;
+    if project.managed {
+        return Err(SharedRefusal::StateManaged(Change::Modify, Resource::Project).into());
+    }
+    let sender = find_active_sender(db, sender).await?;
+    let held = gradient_db::access::project_permission_mask(db, project.id, sender.id)
+        .await?
+        .unwrap_or(0);
+    if required & !held != 0 {
+        return Err(InviteRefusal::SenderCannotGrant.into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_unmanaged_cache_sender_permissions(
+    db: &impl ConnectionTrait,
+    cache: CacheId,
+    sender: Option<UserId>,
+    required: PermissionMask,
+) -> WebResult<()> {
+    let cache = by_id::<ECache, _>(db, cache)
+        .await?
+        .or_not_found(Resource::Cache)?;
+    if cache.managed {
+        return Err(SharedRefusal::StateManaged(Change::Modify, Resource::Cache).into());
+    }
+    let sender = find_active_sender(db, sender).await?;
+    let held = gradient_db::access::cache_permission_mask(db, cache.id, sender.id)
+        .await?
+        .unwrap_or(0);
+    if required & !held != 0 {
+        return Err(InviteRefusal::SenderCannotGrant.into());
+    }
+    Ok(())
+}
+
+async fn sender_can_invite(
+    db: &impl ConnectionTrait,
+    team: TeamId,
+    sender: UserId,
+) -> WebResult<()> {
+    let team = by_id::<ETeam, _>(db, team)
+        .await?
+        .or_not_found(Resource::Team)?;
+    if team.managed {
+        return Err(SharedRefusal::StateManaged(Change::Modify, Resource::Team).into());
+    }
+    let sender = find_active_sender(db, Some(sender)).await?;
+    let is_admin = gradient_db::teams::members::membership(db, team.id, sender.id)
+        .await?
+        .is_some_and(|membership| membership.role == TeamRole::Admin);
+    if !is_admin && !sender.superuser {
+        return Err(InviteRefusal::SenderCannotGrant.into());
+    }
+    Ok(())
+}
+
 /// The session must belong to the invitee. A forwarded mail is useless to anybody else.
 async fn claim_invitation(db: &WebDb, user: &MUser, token: &str) -> WebResult<Invitation> {
     let invitation = find_invitation(db, token).await?;
@@ -321,7 +399,7 @@ async fn claim_invitation(db: &WebDb, user: &MUser, token: &str) -> WebResult<In
     operation_id = "acceptUserInvite",
     tag = "user",
     summary = "Accept an invitation",
-    description = "Redeems an invitation token and creates the membership. The token must\naddress the authenticated user: a token forwarded to somebody else\nanswers `404`, so the mailed link is a convenience and never the trust\nboundary. An expired invitation answers `410` and is discarded.",
+    description = "Redeems an invitation token and creates the membership. The token must\naddress the authenticated user: a token forwarded to somebody else\nanswers `404`, so the mailed link is a convenience and never the trust\nboundary. An expired invitation answers `410` and is discarded.\nThe answer is `403` when the sender can no longer grant this access or\nthe state file manages the project, cache or team.",
     request_body = InviteTokenRequest,
     responses((status = OK, description = "Invitation accepted", body = String, content_type = "application/json"), WebError)
 )]
@@ -336,6 +414,14 @@ pub async fn post_accept_invite(
 
     let (action, owner, payload) = match invitation {
         Invitation::Project(inv) => {
+            let role_mask = load_permission_mask_by_role_id::<ERole>(&tx, inv.role).await?;
+            check_sender_permissions(
+                &tx,
+                inv.project,
+                Some(inv.invited_by),
+                role_mask | Permission::ManageMembers.bit(),
+            )
+            .await?;
             let already = gradient_db::memberships::by_owner_and_user::<EProjectUser, _>(
                 &tx,
                 CProjectUser::Project,
@@ -378,6 +464,14 @@ pub async fn post_accept_invite(
             )
         }
         Invitation::Cache(inv) => {
+            let role_mask = load_permission_mask_by_role_id::<ECacheRole>(&tx, inv.role).await?;
+            check_unmanaged_cache_sender_permissions(
+                &tx,
+                inv.cache,
+                Some(inv.invited_by),
+                role_mask | CachePermission::ManageCacheMembers.bit(),
+            )
+            .await?;
             let already = gradient_db::memberships::by_owner_and_user::<ECacheUser, _>(
                 &tx,
                 CCacheUser::Cache,
@@ -420,6 +514,7 @@ pub async fn post_accept_invite(
             )
         }
         Invitation::Team(inv) => {
+            sender_can_invite(&tx, inv.team, inv.invited_by).await?;
             let already = gradient_db::teams::members::membership(&tx, inv.team, inv.user)
                 .await?
                 .is_some();

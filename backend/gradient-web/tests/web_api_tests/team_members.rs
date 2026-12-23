@@ -254,26 +254,3 @@ async fn a_group_member_made_admin_stays_past_the_group_sync() {
 
     res.assert_status_ok();
 }
-
-#[tokio::test]
-async fn accepting_a_team_invite_adds_the_membership() {
-    let (db, auth) = signed_in();
-    let db = db
-        .append_query_results([Vec::<gradient_entity::project_invitation::Model>::new()])
-        .append_query_results([Vec::<gradient_entity::cache_invitation::Model>::new()])
-        .append_query_results([vec![invitation()]])
-        .append_query_results([Vec::<team_user::Model>::new()])
-        .append_query_results([vec![member_row(user_id(), TeamRole::Member)]])
-        .append_exec_results([exec_ok(), exec_ok()]);
-    let server = make_test_server(db.into_connection());
-
-    let res = server
-        .post("/api/v1/user/invites/accept")
-        .add_header("authorization", auth)
-        .json(&json!({ "token": "team-tok" }))
-        .await;
-
-    res.assert_status_ok();
-    let body: Value = res.json();
-    assert_eq!(body["message"], "Invitation accepted");
-}

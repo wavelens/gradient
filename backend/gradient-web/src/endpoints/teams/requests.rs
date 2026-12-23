@@ -6,9 +6,14 @@
 
 use crate::api_spec::TeamPath;
 use crate::audit::Audit;
+use crate::endpoints::invites::{
+    check_sender_permissions, check_unmanaged_cache_sender_permissions,
+};
+use crate::endpoints::membership::load_permission_mask_by_role_id;
 use crate::endpoints::teams::grants::grant_workers;
 use crate::error::{WebError, WebResult};
 use crate::helpers::{OptionExt, ok_json, role_names};
+use crate::permissions::{CachePermission, Permission};
 use crate::resource::Resource;
 use crate::scope::{Admin, Member, TeamScope};
 use axum::{Extension, Json};
@@ -269,7 +274,7 @@ async fn team_request_items(db: &WebDb, team: TeamId) -> WebResult<Vec<TeamReque
     operation_id = "approveTeamRequest",
     tag = "teams",
     summary = "Approve grant request",
-    description = "Needs Admin in the team. The grant becomes active.",
+    description = "Needs Admin in the team. The grant becomes active.\nThe answer is `403` when the sender can no longer grant this access or the state file manages the project or cache.",
     params(TeamPath, ("request_id" = Uuid, Path)),
     responses((status = OK, description = "OK", body = String, content_type = "application/json"), WebError)
 )]
@@ -291,6 +296,17 @@ pub async fn post_approve_team_request(
     {
         let (project, workers) = (request.project, request.includes_workers);
         let tx = db.web_db.inner().begin().await?;
+        let mut required = match request.role {
+            Some(role) => load_permission_mask_by_role_id::<ERole>(&tx, role).await?,
+            None => 0,
+        };
+        if request.includes_users {
+            required |= Permission::ManageMembers.bit();
+        }
+        if workers {
+            required |= Permission::ManageWorkers.bit();
+        }
+        check_sender_permissions(&tx, project, request.requested_by, required).await?;
         gradient_db::teams::grants::grant_project(
             &tx,
             MTeamProject {
@@ -325,6 +341,14 @@ pub async fn post_approve_team_request(
     .or_not_found(Resource::Request)?;
     let cache = request.cache;
     let tx = db.web_db.inner().begin().await?;
+    let role_mask = load_permission_mask_by_role_id::<ECacheRole>(&tx, request.role).await?;
+    check_unmanaged_cache_sender_permissions(
+        &tx,
+        cache,
+        request.requested_by,
+        role_mask | CachePermission::ManageCacheMembers.bit(),
+    )
+    .await?;
     gradient_db::teams::grants::grant_cache(
         &tx,
         MTeamCache {

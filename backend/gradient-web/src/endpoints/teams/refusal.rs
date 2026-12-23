@@ -16,6 +16,8 @@ pub(crate) enum TeamRefusal {
     RoleRequiredForUsers,
     #[error("Turning on a team's workers needs Admin in the team.")]
     WorkersNeedTeamAdmin,
+    #[error("Turning on access for a team's members needs Admin in the team.")]
+    UserAccessNeedsTeamAdmin,
     #[error("new_project_role must be Admin, Write or View")]
     InvalidNewProjectRole,
     #[error("member is managed by server state")]
@@ -29,7 +31,7 @@ impl Refusal for TeamRefusal {
             | Self::EmptyGrantAfterUpdate
             | Self::RoleRequiredForUsers
             | Self::InvalidNewProjectRole => RefusalStatus::BadRequest,
-            Self::WorkersNeedTeamAdmin => RefusalStatus::Forbidden,
+            Self::WorkersNeedTeamAdmin | Self::UserAccessNeedsTeamAdmin => RefusalStatus::Forbidden,
             Self::MemberManagedByState => RefusalStatus::Conflict,
         }
     }

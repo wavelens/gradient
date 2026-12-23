@@ -13,7 +13,7 @@ use gradient_entity::team_user::TeamRole;
 use gradient_entity::{
     api, cache, cache_invitation, cache_role, cache_user, commit, evaluation, pending_delivery,
     project, project_invitation, project_user, role, task, team, team_cache, team_cache_request,
-    team_project, team_project_request, team_user, user,
+    team_invitation, team_project, team_project_request, team_user, user,
 };
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::ids::{cache_id, commit_id, project_id};
@@ -1247,5 +1247,271 @@ async fn state_file_and_managed_project_owner_grants_return_403_on_delete() {
     );
     assert_eq!(read_all_project_team_grants(&instance).await.len(), 1);
     assert_eq!(read_all_team_cache_rows(&instance).await.len(), 1);
+    instance.db.finish().await;
+}
+
+async fn insert_admin_invitations_for_caller_sent_by(
+    instance: &TestPostgresDatabaseHttpServerAndBearerAuthorizationHeader,
+    sender: UserId,
+) {
+    let expires_at = gradient_types::now() + chrono::Duration::days(1);
+    insert(
+        &instance.db,
+        project_invitation::Model {
+            id: ProjectInvitationId::now_v7(),
+            project: project_id(),
+            user: rows::user().id,
+            role: BASE_ROLE_ADMIN_ID,
+            invited_by: sender,
+            token: "project-token".into(),
+            created_at: gradient_types::now(),
+            expires_at,
+        },
+    )
+    .await;
+    insert(
+        &instance.db,
+        cache_invitation::Model {
+            id: CacheInvitationId::now_v7(),
+            cache: cache_id(),
+            user: rows::user().id,
+            role: BASE_CACHE_ROLE_ADMIN_ID,
+            invited_by: sender,
+            token: "cache-token".into(),
+            created_at: gradient_types::now(),
+            expires_at,
+        },
+    )
+    .await;
+    insert(
+        &instance.db,
+        team_invitation::Model {
+            id: TeamInvitationId::now_v7(),
+            team: rows::team().id,
+            user: rows::user().id,
+            role: TeamRole::Admin,
+            invited_by: sender,
+            token: "team-token".into(),
+            created_at: gradient_types::now(),
+            expires_at,
+        },
+    )
+    .await;
+}
+
+async fn accept_project_cache_and_team_invitation(
+    instance: &TestPostgresDatabaseHttpServerAndBearerAuthorizationHeader,
+) -> [StatusCode; 3] {
+    let mut status = [StatusCode::OK; 3];
+    for (index, token) in ["project-token", "cache-token", "team-token"]
+        .into_iter()
+        .enumerate()
+    {
+        status[index] = send_json_request_with_user_bearer_token(
+            instance,
+            axum::http::Method::POST,
+            "/api/v1/user/invites/accept",
+            json!({ "token": token }),
+        )
+        .await
+        .status_code();
+    }
+    status
+}
+
+async fn make_user_admin_of_project_cache_and_team(
+    instance: &TestPostgresDatabaseHttpServerAndBearerAuthorizationHeader,
+    user: UserId,
+) {
+    insert(
+        &instance.db,
+        project_user::Model {
+            user,
+            ..rows::project_member(BASE_ROLE_ADMIN_ID)
+        },
+    )
+    .await;
+    insert(
+        &instance.db,
+        cache_user::Model {
+            user,
+            ..rows::cache_member(BASE_CACHE_ROLE_ADMIN_ID)
+        },
+    )
+    .await;
+    insert(
+        &instance.db,
+        team_user::Model {
+            user,
+            ..rows::team_member(TeamRole::Admin)
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn invitations_of_a_removed_admin_cannot_be_accepted() {
+    let (instance, carol) = create_test_instance_with_caller_and_carol_and_start_server().await;
+    insert(&instance.db, rows::project()).await;
+    insert(&instance.db, rows::cache()).await;
+    insert(&instance.db, rows::team()).await;
+    insert_admin_invitations_for_caller_sent_by(&instance, carol.id).await;
+
+    assert_eq!(
+        accept_project_cache_and_team_invitation(&instance).await,
+        [StatusCode::FORBIDDEN; 3]
+    );
+    make_user_admin_of_project_cache_and_team(&instance, carol.id).await;
+    assert_eq!(
+        accept_project_cache_and_team_invitation(&instance).await,
+        [StatusCode::OK; 3]
+    );
+    let memberships = read_all_rows_of_entity::<team_user::Entity>(&instance).await;
+    assert!(memberships.iter().any(|row| row.user == rows::user().id));
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn invitations_to_owners_managed_by_the_state_file_cannot_be_accepted() {
+    let (instance, carol) = create_test_instance_with_caller_and_carol_and_start_server().await;
+    insert(
+        &instance.db,
+        project::Model {
+            managed: true,
+            ..rows::project()
+        },
+    )
+    .await;
+    insert(
+        &instance.db,
+        cache::Model {
+            managed: true,
+            ..rows::cache()
+        },
+    )
+    .await;
+    insert(
+        &instance.db,
+        team::Model {
+            managed: true,
+            ..rows::team()
+        },
+    )
+    .await;
+    make_user_admin_of_project_cache_and_team(&instance, carol.id).await;
+    insert_admin_invitations_for_caller_sent_by(&instance, carol.id).await;
+
+    assert_eq!(
+        accept_project_cache_and_team_invitation(&instance).await,
+        [StatusCode::FORBIDDEN; 3]
+    );
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn team_requests_need_a_sender_with_the_requested_permissions() {
+    let (instance, carol) = create_test_instance_with_caller_and_carol_and_start_server().await;
+    insert(&instance.db, rows::project()).await;
+    insert(&instance.db, rows::cache()).await;
+    insert(&instance.db, rows::team()).await;
+    insert(&instance.db, rows::team_member(TeamRole::Admin)).await;
+    let project_request = insert(
+        &instance.db,
+        team_project_request::Model {
+            id: TeamProjectRequestId::now_v7(),
+            team: rows::team().id,
+            project: project_id(),
+            role: Some(BASE_ROLE_WRITE_ID),
+            includes_users: true,
+            includes_workers: true,
+            requested_by: Some(carol.id),
+            created_at: gradient_types::now(),
+        },
+    )
+    .await;
+    let cache_request = insert(
+        &instance.db,
+        team_cache_request::Model {
+            id: TeamCacheRequestId::now_v7(),
+            team: rows::team().id,
+            cache: cache_id(),
+            role: BASE_CACHE_ROLE_VIEW_ID,
+            requested_by: Some(carol.id),
+            created_at: gradient_types::now(),
+        },
+    )
+    .await;
+    let approve = async || {
+        let mut status = [StatusCode::OK; 2];
+        for (index, id) in [
+            project_request.id.into_inner(),
+            cache_request.id.into_inner(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            status[index] = send_json_request_with_user_bearer_token(
+                &instance,
+                axum::http::Method::POST,
+                &format!("/api/v1/teams/platform/requests/{id}"),
+                Value::Null,
+            )
+            .await
+            .status_code();
+        }
+        status
+    };
+
+    assert_eq!(approve().await, [StatusCode::FORBIDDEN; 2]);
+    insert(
+        &instance.db,
+        project_user::Model {
+            user: carol.id,
+            ..rows::project_member(BASE_ROLE_ADMIN_ID)
+        },
+    )
+    .await;
+    insert(
+        &instance.db,
+        cache_user::Model {
+            user: carol.id,
+            ..rows::cache_member(BASE_CACHE_ROLE_ADMIN_ID)
+        },
+    )
+    .await;
+    assert_eq!(approve().await, [StatusCode::OK; 2]);
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn turning_on_users_in_a_worker_grant_needs_a_team_admin() {
+    let (instance, _carol) = create_test_instance_with_caller_and_carol_and_start_server().await;
+    insert(&instance.db, rows::project()).await;
+    insert(&instance.db, rows::project_member(BASE_ROLE_ADMIN_ID)).await;
+    insert(&instance.db, rows::team()).await;
+    insert(
+        &instance.db,
+        team_project::Model {
+            id: TeamProjectId::now_v7(),
+            team: rows::team().id,
+            project: project_id(),
+            role: None,
+            includes_users: false,
+            includes_workers: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let response = send_json_request_with_user_bearer_token(
+        &instance,
+        axum::http::Method::PATCH,
+        "/api/v1/projects/test-project/teams/platform",
+        json!({ "users": true, "role": "View" }),
+    )
+    .await;
+
+    response.assert_status(StatusCode::FORBIDDEN);
+    assert!(!read_all_project_team_grants(&instance).await[0].includes_users);
     instance.db.finish().await;
 }
