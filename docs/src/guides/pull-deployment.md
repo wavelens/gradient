@@ -136,6 +136,17 @@ The waiting outcomes keep the unit in a successful state. The waiting service ca
 | `randomizedDelaySec` | `"0"` | Spread out deployments across many machines |
 | `trustedUsers` | `[]` | Users who can run `gradient-update` without root |
 
+### Pause
+
+Timer runs start MicroVMs that an admin stopped. These runs also replace a system that an admin enabled by hand with the built system. Stop the timer before a manual repair, then start the timer again after the repair.
+
+```sh
+sudo systemctl stop gradient-deploy.timer
+sudo systemctl start gradient-deploy.timer
+```
+
+A reboot starts the timer again. The `gradient-update` command can deploy even while the timer is off.
+
 ## Next Steps
 
 - [Share a Cache](share-a-cache.md): set up the substituter and netrc on the machine

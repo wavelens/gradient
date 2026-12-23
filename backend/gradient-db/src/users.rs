@@ -391,6 +391,14 @@ pub async fn revoke_previous_account_holder_access<C: ConnectionTrait>(
         .await?;
     EUser::update_many()
         .col_expr(CUser::Password, Expr::value(Option::<String>::None))
+        .col_expr(
+            CUser::EmailVerificationToken,
+            Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            CUser::EmailVerificationTokenExpires,
+            Expr::value(Option::<chrono::NaiveDateTime>::None),
+        )
         .filter(CUser::Id.eq(user))
         .exec(db)
         .await?;
@@ -428,6 +436,33 @@ pub async fn delete_account_identity_links_and_clear_scim_external_id<C: Connect
         .filter(CUser::Id.eq(user))
         .exec(db)
         .await?;
+    Ok(())
+}
+
+pub async fn delete_unverified_never_signed_in_account<C: ConnectionTrait>(
+    db: &C,
+    account: UserId,
+) -> Result<bool, DbErr> {
+    let deleted = EUser::delete_many()
+        .filter(CUser::Id.eq(account))
+        .filter(CUser::AccountOrigin.eq(AccountOrigin::PublicRegistration))
+        .filter(CUser::EmailVerified.eq(false))
+        .filter(CUser::LastLoginAt.eq(*NULL_TIME))
+        .exec(db)
+        .await?;
+    Ok(deleted.rows_affected > 0)
+}
+
+pub async fn clear_user_email<C: ConnectionTrait>(db: &C, user: UserId) -> Result<(), DbErr> {
+    AUser {
+        id: Set(user),
+        email: Set(String::new()),
+        email_verification_token: Set(None),
+        email_verification_token_expires: Set(None),
+        ..Default::default()
+    }
+    .update(db)
+    .await?;
     Ok(())
 }
 
@@ -851,6 +886,31 @@ mod tests {
             .map(|k| k.name)
             .collect();
         assert_eq!(names, ["live"]);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn revoke_previous_account_holder_clears_email_verification() {
+        use gradient_fixtures::rows;
+
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let connection = db.connection();
+        let account = MUser {
+            email_verification_token: Some("token".into()),
+            email_verification_token_expires: Some(gradient_types::now()),
+            ..rows::user()
+        };
+        let account = crate::rows::insert::<EUser, _>(&connection, account)
+            .await
+            .unwrap();
+
+        revoke_previous_account_holder_access(&connection, account.id)
+            .await
+            .unwrap();
+
+        let account = db.find::<EUser>(account.id).await.unwrap();
+        assert_eq!(account.email_verification_token, None);
+        assert_eq!(account.email_verification_token_expires, None);
         db.finish().await;
     }
 

@@ -108,7 +108,13 @@ async fn apply(db: &DatabaseConnection, tasks: &HashMap<String, StateTask>) -> R
         email_enabled: false,
         user_url_destination_allowlist: &Default::default(),
     };
-    let result = app.apply_tasks(tasks).await.map_err(|e| e.to_string());
+    let state_users = [(rows::user().username, rows::user().id)]
+        .into_iter()
+        .collect();
+    let result = app
+        .apply_tasks(tasks, &state_users)
+        .await
+        .map_err(|e| e.to_string());
     if result.is_ok() {
         transaction.commit().await.unwrap();
     }

@@ -5,20 +5,24 @@
  */
 
 use super::DynError;
-use super::StateApplicator;
+use super::{StateApplicator, StateFileManagedUserIdsByUsername};
 use crate::config::StateConfiguration;
+use gradient_db::build_request_task::{is_build_request_task, repair_build_request_tasks};
 use gradient_db::git_host_connections::GitHostConnectionOwnerByDatabaseId;
+use gradient_db::rows::delete_row_if_unreferenced;
+use gradient_db::users::{
+    delete_account_identity_links_and_clear_scim_external_id, revoke_previous_account_holder_access,
+};
 use gradient_entity::*;
 use gradient_types::git_host::GitHostConnectionOwner;
 use gradient_types::*;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter, Set};
 use std::collections::{HashMap, HashSet};
 
-/// Each set is built from the value's `name` or `username` field, the same field every `apply_*`
+/// Each set is built from the value's `name` field, the same field every `apply_*`
 /// writes. The attrset key would unmanage or delete rows whose Nix `name` was overridden away from
 /// it.
 pub(crate) struct ManagedKeepSets<'a> {
-    usernames: HashSet<&'a String>,
     project_names: HashSet<&'a String>,
     task_keys: HashSet<(&'a str, &'a str)>,
     cache_names: HashSet<&'a String>,
@@ -27,7 +31,6 @@ pub(crate) struct ManagedKeepSets<'a> {
 
 pub(crate) fn managed_keep_sets(config: &StateConfiguration) -> ManagedKeepSets<'_> {
     ManagedKeepSets {
-        usernames: config.users.values().map(|u| &u.username).collect(),
         project_names: config.projects.values().map(|o| &o.name).collect(),
         task_keys: config
             .tasks
@@ -68,9 +71,9 @@ impl<'a> StateApplicator<'a> {
         &self,
         config: &StateConfiguration,
         delete_state: bool,
+        state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<(), DynError> {
         let ManagedKeepSets {
-            usernames,
             project_names,
             task_keys,
             cache_names,
@@ -95,16 +98,18 @@ impl<'a> StateApplicator<'a> {
 
         let db = self.db;
 
-        self.remove_undeclared_accounts(&usernames, delete_state)
-            .await?;
+        let repaired_tasks = repair_build_request_tasks(db).await?;
+        if repaired_tasks > 0 {
+            tracing::info!(repaired_tasks, "Repaired the tasks for build-request.");
+        }
+
         unmark_managed!(db, project, project_names, name, delete_state, "project");
         unmark_managed!(db, cache, cache_names, name, delete_state, "cache");
-        self.delete_undeclared_api_keys(&config.api_keys).await?;
+        self.delete_undeclared_api_keys(&config.api_keys, state_users)
+            .await?;
         unmark_managed!(db, team, team_names, name, delete_state, "team");
 
         self.unmark_removed_tasks(&task_keys, &project_name_by_id, delete_state)
-            .await?;
-        self.unmark_removed_roles(config, &project_name_by_id, delete_state)
             .await?;
         let team_name_by_id: HashMap<TeamId, String> = team::Entity::find()
             .all(db)
@@ -129,14 +134,26 @@ impl<'a> StateApplicator<'a> {
             if !worker_keys.contains(&key) {
                 let worker_id = reg.worker_id.clone();
                 let peer_id = reg.peer_id;
-                worker_registration::Entity::delete_by_id(reg.id)
-                    .exec(db)
-                    .await?;
-                tracing::info!(
-                    worker_id,
-                    %peer_id,
-                    "Deleted worker registration"
-                );
+                if delete_state {
+                    worker_registration::Entity::delete_by_id(reg.id)
+                        .exec(db)
+                        .await?;
+                    tracing::info!(
+                        worker_id,
+                        %peer_id,
+                        "Deleted worker registration"
+                    );
+                } else {
+                    let mut active: worker_registration::ActiveModel = reg.into();
+                    active.managed = Set(false);
+                    active.active = Set(false);
+                    active.update(db).await?;
+                    tracing::info!(
+                        worker_id,
+                        %peer_id,
+                        "Deactivated worker registration no longer declared in state"
+                    );
+                }
             }
         }
 
@@ -155,42 +172,70 @@ impl<'a> StateApplicator<'a> {
                 continue;
             }
             let worker_id = worker.worker_id.clone();
-            team_worker::Entity::delete_by_id(worker.id)
-                .exec(db)
-                .await?;
-            tracing::info!(worker_id, "Deleted team worker");
+            if delete_state {
+                team_worker::Entity::delete_by_id(worker.id)
+                    .exec(db)
+                    .await?;
+                tracing::info!(worker_id, "Deleted team worker");
+            } else {
+                let mut active: team_worker::ActiveModel = worker.into();
+                active.managed = Set(false);
+                active.active = Set(false);
+                active.update(db).await?;
+                tracing::info!(
+                    worker_id,
+                    "Deactivated team worker no longer declared in state"
+                );
+            }
         }
 
-        Ok(())
+        self.remove_undeclared_accounts(state_users, delete_state)
+            .await?;
+        self.unmark_removed_roles(config, &project_name_by_id, delete_state)
+            .await
     }
 
     async fn remove_undeclared_accounts(
         &self,
-        usernames: &HashSet<&String>,
+        state_users: &StateFileManagedUserIdsByUsername,
         delete_state: bool,
     ) -> Result<(), DynError> {
-        let declared: HashSet<String> = usernames.iter().map(|u| u.to_lowercase()).collect();
         let state_accounts = user::Entity::find()
             .filter(user::Column::AccountOrigin.eq(AccountOrigin::DeclaredInStateFile))
-            .filter(user::Column::Managed.eq(true))
+            .filter(
+                Condition::any()
+                    .add(user::Column::Managed.eq(true))
+                    .add_option(delete_state.then(|| user::Column::Active.eq(false))),
+            )
             .all(self.db)
             .await?;
         for account in state_accounts {
-            if declared.contains(&account.username.to_lowercase()) {
+            if state_users.contains_user_id(account.id) {
                 continue;
             }
             let username = account.username.clone();
             if delete_state {
-                user::Entity::delete_by_id(account.id).exec(self.db).await?;
-                tracing::info!(%username, "Deleted managed user");
-            } else {
-                let mut active: user::ActiveModel = account.into();
-                active.managed = Set(false);
-                active.superuser = Set(false);
-                active.active = Set(false);
-                active.update(self.db).await?;
-                tracing::info!(%username, "Deactivated user no longer declared in state");
+                if delete_row_if_unreferenced::<user::Entity>(self.db, account.id).await? {
+                    tracing::info!(%username, "Deleted managed user");
+                    continue;
+                }
+                revoke_previous_account_holder_access(self.db, account.id).await?;
+                delete_account_identity_links_and_clear_scim_external_id(self.db, account.id)
+                    .await?;
+                if !account.managed {
+                    continue;
+                }
+                tracing::warn!(
+                    %username,
+                    "Other objects still reference this user. Gradient disabled the user instead of deleting the account."
+                );
             }
+            let mut active: user::ActiveModel = account.into();
+            active.managed = Set(false);
+            active.superuser = Set(false);
+            active.active = Set(false);
+            active.update(self.db).await?;
+            tracing::info!(%username, "Deactivated user no longer declared in state");
         }
         Ok(())
     }
@@ -206,6 +251,9 @@ impl<'a> StateApplicator<'a> {
             .all(self.db)
             .await?;
         for managed in managed_tasks {
+            if is_build_request_task(&managed) {
+                continue;
+            }
             let project_name = project_name_by_id
                 .get(&managed.project)
                 .map_or("", String::as_str);
@@ -251,14 +299,19 @@ impl<'a> StateApplicator<'a> {
             }
             let role_name = managed.name.clone();
             if delete_state {
-                role::Entity::delete_by_id(managed.id).exec(self.db).await?;
-                tracing::info!(role = %role_name, "Deleted managed role");
-            } else {
-                let mut active: role::ActiveModel = managed.into();
-                active.managed = Set(false);
-                active.update(self.db).await?;
-                tracing::info!(role = %role_name, "Unmarked managed role");
+                if delete_row_if_unreferenced::<role::Entity>(self.db, managed.id).await? {
+                    tracing::info!(role = %role_name, "Deleted managed role");
+                    continue;
+                }
+                tracing::warn!(
+                    role = %role_name,
+                    "Project members or teams still had this role. The server kept the role. The state file no longer managed it."
+                );
             }
+            let mut active: role::ActiveModel = managed.into();
+            active.managed = Set(false);
+            active.update(self.db).await?;
+            tracing::info!(role = %role_name, "Unmarked managed role");
         }
         Ok(())
     }
@@ -368,11 +421,6 @@ mod keep_set_tests {
         });
         let cfg: StateConfiguration = serde_json::from_value(json).unwrap();
         let sets = managed_keep_sets(&cfg);
-
-        let alice = "alice".to_string();
-        let alice_key = "alice-key".to_string();
-        assert!(sets.usernames.contains(&alice));
-        assert!(!sets.usernames.contains(&alice_key));
 
         let acme = "acme".to_string();
         let acme_key = "acme-key".to_string();

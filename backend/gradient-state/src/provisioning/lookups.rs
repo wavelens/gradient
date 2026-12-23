@@ -10,7 +10,7 @@ use gradient_db::git_host_connections::{self, GitHostConnectionOwnerByDatabaseId
 use gradient_db::lookup::by_id;
 use gradient_entity::*;
 use gradient_types::*;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
+use sea_orm::{ConnectionTrait, EntityTrait};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::str::FromStr;
@@ -126,7 +126,22 @@ pub(crate) fn keep_closest_owner_git_host_connection_for_each_name(
 
 pub(crate) struct StateFileManagedUserIdsByUsername(HashMap<String, UserId>);
 
+impl FromIterator<(String, UserId)> for StateFileManagedUserIdsByUsername {
+    fn from_iter<I: IntoIterator<Item = (String, UserId)>>(accounts: I) -> Self {
+        Self(
+            accounts
+                .into_iter()
+                .map(|(username, id)| (username.to_lowercase(), id))
+                .collect(),
+        )
+    }
+}
+
 impl StateFileManagedUserIdsByUsername {
+    pub(crate) fn contains_user_id(&self, account_id: UserId) -> bool {
+        self.0.values().any(|id| *id == account_id)
+    }
+
     pub(crate) fn resolve_username_to_user_id(
         &self,
         username: &str,
@@ -176,22 +191,6 @@ impl StateFileManagedUserIdsByUsername {
 }
 
 impl<'a> StateApplicator<'a> {
-    pub(crate) async fn load_managed_accounts_by_lowercase_user_name(
-        &self,
-    ) -> Result<StateFileManagedUserIdsByUsername, DynError> {
-        let users = user::Entity::find()
-            .filter(user::Column::AccountOrigin.eq(AccountOrigin::DeclaredInStateFile))
-            .filter(user::Column::Managed.eq(true))
-            .all(self.db)
-            .await?;
-        Ok(StateFileManagedUserIdsByUsername(
-            users
-                .into_iter()
-                .map(|u| (u.username.to_lowercase(), u.id))
-                .collect(),
-        ))
-    }
-
     pub(crate) async fn project_lookup(&self) -> Result<HashMap<String, ProjectId>, DynError> {
         let projects = project::Entity::find().all(self.db).await?;
         Ok(projects.into_iter().map(|o| (o.name, o.id)).collect())

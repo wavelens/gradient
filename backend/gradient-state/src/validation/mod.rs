@@ -43,6 +43,9 @@ impl StateConfiguration {
         let lookup = EntityLookup::new(self);
         let mut errors = ErrorCollector::new();
 
+        for path in &self.unknown_state_paths {
+            errors.push(path.clone(), "Unknown field".to_owned());
+        }
         users::validate(&lookup, &mut errors);
         projects::validate(&lookup, &mut errors);
         tasks::validate(&lookup, &mut errors);

@@ -24,20 +24,30 @@ pub fn database_error_kind_text_and_sqlstate_for_warning_log(
     let Some(db_err) = err.chain().find_map(|cause| cause.downcast_ref::<DbErr>()) else {
         return ("not a database error", None);
     };
-    let (kind, runtime) = match db_err {
-        DbErr::ConnectionAcquire(_) => ("database connection acquire error", None),
-        DbErr::Conn(runtime) => ("database connection failed", Some(runtime)),
-        DbErr::Exec(runtime) => ("database statement failed", Some(runtime)),
-        DbErr::Query(runtime) => ("error for database query", Some(runtime)),
-        _ => ("other database errors", None),
+    let kind = match db_err {
+        DbErr::ConnectionAcquire(_) => "database connection acquire error",
+        DbErr::Conn(_) => "database connection failed",
+        DbErr::Exec(_) => "database statement failed",
+        DbErr::Query(_) => "error for database query",
+        _ => "other database errors",
     };
-    let sqlstate = match runtime {
-        Some(RuntimeErr::SqlxError(e)) => e
+
+    (kind, postgres_sqlstate(db_err))
+}
+
+/// Postgres 18 and later report a delete blocked by `ON DELETE RESTRICT` as 23001.
+pub(crate) fn is_foreign_key_violation(err: &DbErr) -> bool {
+    matches!(postgres_sqlstate(err).as_deref(), Some("23503" | "23001"))
+}
+
+fn postgres_sqlstate(err: &DbErr) -> Option<String> {
+    match err {
+        DbErr::Conn(RuntimeErr::SqlxError(e))
+        | DbErr::Exec(RuntimeErr::SqlxError(e))
+        | DbErr::Query(RuntimeErr::SqlxError(e)) => e
             .as_database_error()
             .and_then(|e| e.code())
             .map(|code| code.into_owned()),
         _ => None,
-    };
-
-    (kind, sqlstate)
+    }
 }

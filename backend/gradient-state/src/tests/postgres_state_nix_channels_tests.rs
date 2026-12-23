@@ -72,10 +72,10 @@ async fn declared_nix_channels_are_stored_as_managed_and_exported_back() {
     assert!(exported_project.enable_nix_channels);
     assert_eq!(
         exported_project.nix_channels,
-        BTreeMap::from([(
+        Some(BTreeMap::from([(
             "nixpkgs".to_owned(),
             "https://channels.nixos.org/nixos-24.11".to_owned()
-        )])
+        )]))
     );
     test_db.finish().await;
 }
@@ -115,7 +115,10 @@ async fn api_created_channels_are_left_out_of_the_export_and_removed_by_the_next
 
     assert_eq!(
         exported.projects["acme"].nix_channels,
-        BTreeMap::from([("nixpkgs".to_owned(), "https://example.com".to_owned())])
+        Some(BTreeMap::from([(
+            "nixpkgs".to_owned(),
+            "https://example.com".to_owned()
+        )]))
     );
     assert_eq!(names, ["nixpkgs"]);
     test_db.finish().await;

@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::error::is_foreign_key_violation;
 use sea_orm::IntoActiveModel;
 use sea_orm::{
-    ActiveModelBehavior, ActiveModelTrait, Condition, ConnectionTrait, DbErr, EntityTrait,
-    QueryFilter,
+    ActiveModelBehavior, ActiveModelTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr,
+    EntityTrait, PrimaryKeyTrait, QueryFilter, TransactionTrait,
 };
 
 pub async fn insert<E, C>(db: &C, row: E::Model) -> Result<E::Model, DbErr>
@@ -68,4 +69,25 @@ where
 {
     let deleted = row.into_active_model().delete(db).await?;
     Ok(deleted.rows_affected > 0)
+}
+
+pub async fn delete_row_if_unreferenced<E>(
+    db: &DatabaseTransaction,
+    id: <E::PrimaryKey as PrimaryKeyTrait>::ValueType,
+) -> Result<bool, DbErr>
+where
+    E: EntityTrait,
+{
+    let savepoint = db.begin().await?;
+    match E::delete_by_id(id).exec(&savepoint).await {
+        Ok(_) => {
+            savepoint.commit().await?;
+            Ok(true)
+        }
+        Err(err) if is_foreign_key_violation(&err) => {
+            savepoint.rollback().await?;
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }

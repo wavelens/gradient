@@ -76,7 +76,7 @@ impl TemporaryCredentialsDirectoryAndCryptSecretWithStateApply {
     }
 }
 
-async fn insert_publicly_registered_account_with_password_hash(
+pub(super) async fn insert_publicly_registered_account_with_password_hash(
     db: &DatabaseConnection,
     username: &str,
     email: &str,

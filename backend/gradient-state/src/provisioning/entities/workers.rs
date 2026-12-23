@@ -5,7 +5,7 @@
  */
 
 use super::super::DynError;
-use super::super::StateApplicator;
+use super::super::{StateApplicator, StateFileManagedUserIdsByUsername};
 use super::super::{lookup_id, read_credential};
 use crate::config::*;
 use anyhow::Result;
@@ -15,16 +15,16 @@ use gradient_types::*;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter, Set,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 impl<'a> StateApplicator<'a> {
     pub(crate) async fn apply_workers(
         &self,
         state_workers: &HashMap<String, StateWorker>,
         team_ids: &HashMap<String, TeamId>,
+        state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<(), DynError> {
         let project_map = self.project_lookup().await?;
-        let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
 
         for state_worker in state_workers.values() {
             let (token, _) = read_credential(
@@ -34,11 +34,6 @@ impl<'a> StateApplicator<'a> {
                 "token",
                 "worker token file",
             )?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "This hash of worker tokens from state settings cannot call the password module of gradient-web, because gradient-web depends on gradient-state."
-            )]
-            let token_hash = password_auth::generate_hash(token.trim());
             let token_encrypted = self.encrypt_dial_token(state_worker, token.trim())?;
             let created_by_id = state_worker.created_by.as_deref().and_then(|user| {
                 state_users.resolve_username_to_user_id(
@@ -49,9 +44,18 @@ impl<'a> StateApplicator<'a> {
 
             if let Some(team) = &state_worker.team {
                 let team_id = lookup_id(team_ids, team, "Team")?;
+                let existing = team_worker::Entity::find()
+                    .filter(team_worker::Column::WorkerId.eq(&state_worker.worker_id))
+                    .one(self.db)
+                    .await?;
+                let token_hash = find_or_hash_token(
+                    token.trim(),
+                    existing.iter().map(|row| row.token_hash.as_str()),
+                );
                 apply_team_worker(
                     self.db,
                     state_worker,
+                    existing,
                     team_id,
                     created_by_id,
                     token_hash,
@@ -68,16 +72,26 @@ impl<'a> StateApplicator<'a> {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
 
-            for project_name in &state_worker.projects {
-                let peer_id = lookup_id(&project_map, project_name, "Project")?;
+            let projects = state_worker
+                .projects
+                .iter()
+                .map(|name| Ok((lookup_id(&project_map, name, "Project")?, name)))
+                .collect::<Result<HashMap<_, _>, DynError>>()?;
+            let mut registrations: HashMap<_, _> = worker_registration::Entity::find()
+                .filter(worker_registration::Column::PeerId.is_in(projects.keys().copied()))
+                .filter(worker_registration::Column::WorkerId.eq(&state_worker.worker_id))
+                .all(self.db)
+                .await?
+                .into_iter()
+                .map(|row| (row.peer_id, row))
+                .collect();
+            let token_hash = find_or_hash_token(
+                token.trim(),
+                registrations.values().map(|row| row.token_hash.as_str()),
+            );
 
-                let existing = worker_registration::Entity::find()
-                    .filter(worker_registration::Column::PeerId.eq(peer_id))
-                    .filter(worker_registration::Column::WorkerId.eq(&state_worker.worker_id))
-                    .one(self.db)
-                    .await?;
-
-                if let Some(existing) = existing {
+            for (peer_id, project_name) in projects {
+                if let Some(existing) = registrations.remove(&peer_id) {
                     let mut reg: worker_registration::ActiveModel = existing.into();
                     reg.token_hash = Set(token_hash.clone());
                     reg.token_encrypted = Set(token_encrypted.clone());
@@ -154,19 +168,27 @@ impl<'a> StateApplicator<'a> {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "This hash of worker tokens from state settings cannot call the password module of gradient-web, because gradient-web depends on gradient-state."
+)]
+fn find_or_hash_token<'a>(token: &str, stored_hashes: impl Iterator<Item = &'a str>) -> String {
+    stored_hashes
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .find(|hash| password_auth::verify_password(token, hash).is_ok())
+        .map_or_else(|| password_auth::generate_hash(token), str::to_owned)
+}
+
 async fn apply_team_worker<C: ConnectionTrait>(
     db: &C,
     worker: &StateWorker,
+    existing: Option<team_worker::Model>,
     team: TeamId,
     created_by: Option<UserId>,
     token_hash: String,
     token_encrypted: Option<String>,
 ) -> Result<(), DynError> {
-    let existing = team_worker::Entity::find()
-        .filter(team_worker::Column::WorkerId.eq(worker.worker_id.clone()))
-        .one(db)
-        .await?;
-
     if let Some(row) = existing {
         let mut active: team_worker::ActiveModel = row.into();
         active.team = Set(team);
@@ -239,7 +261,6 @@ mod team_worker_tests {
     async fn inserted_team_worker(worker: &StateWorker) -> sea_orm::Statement {
         let team = TeamId::now_v7();
         let db = mock_db()
-            .append_query_results([Vec::<team_worker::Model>::new()])
             .append_query_results([vec![team_worker::Model {
                 team,
                 worker_id: "w1".into(),
@@ -251,7 +272,7 @@ mod team_worker_tests {
             }])
             .into_connection();
 
-        apply_team_worker(&db, worker, team, None, "hash".into(), None)
+        apply_team_worker(&db, worker, None, team, None, "hash".into(), None)
             .await
             .unwrap();
 

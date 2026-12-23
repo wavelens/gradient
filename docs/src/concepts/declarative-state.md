@@ -103,14 +103,26 @@ services.gradient.state.caches.some-cache = {
 - The cache URL and the signing key name for the cache change with the cache name. Update the substituter URL and `trusted-public-keys` in Nix clients.
 - Tasks can't move to another project.
 - Rename controls for entities that the UI created sit in the Danger Zone on the settings page.
+- Changes to `username` rename the account and leave `email` unchanged. Changes to both at once create a new account and delete the old one. Set `existing_account_id` to rename the account in that case.
+- If the new `username` or `email` already belong to another account, the declared user can keep the old value. All other fields update and the server logs show an error.
+- Registrations with that `username` or `email` and an address that was never verified don't block the declared user. The server can delete those registrations.
 
 ## Removal
 
-The option `services.gradient.state.delete` controls deletion of users, projects and caches that no longer appear in the config. That option is on by default. Disable that option and these entities remain in the database, editable in the UI. Deleted users become inactive and lose superuser status. Always delete API keys removed from the config.
+`services.gradient.state.delete` controls removal of users, roles, projects, caches and workers that no longer exist in the configuration. It's enabled by default. Disabling it leaves those entities in the database and editable in the UI. Users and workers become inactive and users lose their superuser rights. API keys removed from the configuration are always deleted.
+
+Only the objects listed here fall under this option. Entries inside a declared object (cache roles, triggers, actions, secrets) always follow the declaration, even with `delete = false` enabled.
+
+Two kinds of entities remain even with the option on.
+
+- The server can keep a user as long as projects, tasks, task actions, caches, webhooks, or connections to a Git host still specify that user as the creator. The server can delete the user at the next startup once no entities still specify that user.
+- Roles that members or teams still hold.
 
 ## Export
 
 A `GET /api/v1/admin/state` request returns the live configuration in the `services.gradient.state` format. This output can serve as a starting point for a Nix setup built through the UI.
+
+Accounts that the state file doesn't manage, like accounts created through registration, don't appear in the export. Their memberships are missing from the `members` list. Add them before applying the export, or delete the `members` line. Otherwise these users lose their roles.
 
 ## Related
 

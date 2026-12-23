@@ -138,7 +138,7 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
 
         let declared_role_names: HashSet<&str> =
             cache.roles.iter().map(|r| r.name.as_str()).collect();
-        for member in &cache.members {
+        for member in cache.members.iter().flatten() {
             if !lookup.user_exists(&member.user) {
                 errors.push(
                     format!("caches.{}.members.{}.user", cache.name, member.user),

@@ -5,7 +5,7 @@
  */
 
 use super::super::DynError;
-use super::super::StateApplicator;
+use super::super::{StateApplicator, StateFileManagedUserIdsByUsername};
 use super::super::{
     choose_row_to_update_from_declared_id_and_name,
     load_git_host_connections_usable_by_project_by_name, lookup_id,
@@ -34,8 +34,8 @@ impl<'a> StateApplicator<'a> {
     pub(crate) async fn apply_tasks(
         &self,
         state_tasks: &HashMap<String, StateTask>,
+        state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<(), DynError> {
-        let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
         let project_map = self.project_lookup().await?;
         let mut applied = Vec::with_capacity(state_tasks.len());
         let mut connections_by_project: HashMap<ProjectId, HashMap<String, MGitHostConnection>> =
@@ -2072,9 +2072,15 @@ mod declared_task_git_host_connection_application_tests {
             "report_status": false,
         }))
         .unwrap();
-        app.apply_tasks(&HashMap::from([(state_task.name.clone(), state_task)]))
-            .await
-            .unwrap();
+        let state_users = [(rows::user().username, rows::user().id)]
+            .into_iter()
+            .collect();
+        app.apply_tasks(
+            &HashMap::from([(state_task.name.clone(), state_task)]),
+            &state_users,
+        )
+        .await
+        .unwrap();
         transaction.commit().await.unwrap();
 
         let task = db.rows::<ETask>().await.remove(0);

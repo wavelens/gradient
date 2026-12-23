@@ -46,27 +46,32 @@ pub(super) async fn apply_state_to_database(
         user_url_destination_allowlist,
     };
 
-    app.apply_users(&config.users).await?;
+    let state_users = app.apply_users(&config.users).await?;
     // Teams must exist before projects, for their new-project grants (the local worker's `server`).
-    let team_ids = app.apply_teams(&config.teams).await?;
-    app.apply_projects_without_members(&config.projects, &team_ids)
+    let team_ids = app.apply_teams(&config.teams, &state_users).await?;
+    app.apply_projects_without_members(&config.projects, &team_ids, &state_users)
         .await?;
     app.apply_project_secrets(&config.projects).await?;
     app.apply_project_git_https_credentials(&config.projects)
         .await?;
     app.apply_project_nix_channels(&config.projects).await?;
     app.apply_roles(&config.roles).await?;
-    app.apply_project_members(&config.projects).await?;
-    // Create connections to Git hosts before tasks. Tasks and `open_pr` actions look up a connection by name when they apply state (#332).
-    app.apply_git_host_connections(&config.git_host_connections, &team_ids)
+    app.apply_project_members(&config.projects, &state_users)
         .await?;
-    app.apply_tasks(&config.tasks).await?;
-    let transitions = app.apply_caches(&config.caches, &team_ids).await?;
+    // Create connections to Git hosts before tasks. Tasks and `open_pr` actions look up a connection by name when they apply state (#332).
+    app.apply_git_host_connections(&config.git_host_connections, &team_ids, &state_users)
+        .await?;
+    app.apply_tasks(&config.tasks, &state_users).await?;
+    let transitions = app
+        .apply_caches(&config.caches, &team_ids, &state_users)
+        .await?;
     app.apply_project_teams(&config.projects, &team_ids).await?;
     app.apply_cache_teams(&config.caches, &team_ids).await?;
-    app.apply_api_keys(&config.api_keys).await?;
-    app.apply_workers(&config.workers, &team_ids).await?;
-    app.unmark_removed_entities(config, delete_state).await?;
+    app.apply_api_keys(&config.api_keys, &state_users).await?;
+    app.apply_workers(&config.workers, &team_ids, &state_users)
+        .await?;
+    app.unmark_removed_entities(config, delete_state, &state_users)
+        .await?;
     transaction.commit().await?;
 
     tracing::info!("State applied successfully");

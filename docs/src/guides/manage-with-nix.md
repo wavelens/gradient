@@ -47,7 +47,7 @@ services.gradient.state = import ./state.nix;
 The NixOS build runs `state.validate` on the state. This check is on by default. Unknown users, unknown projects and broken references cause a build failure, not a failure at server start.
 
 !!! warning
-    `state.delete` is on by default. Once users, projects or caches disappear from the configuration, Gradient removes them from the database.
+    `state.delete` is on by default. Once users, projects or caches disappear from the configuration, Gradient removes them from the database. The exceptions are in [Removal](../concepts/declarative-state.md#removal).
 
 !!! note
     Upgrade from a release without superuser permissions for API keys. `services.gradient.state` API keys that relied on enumerating all permissions lose superuser access on the next startup. Add `readSuperuser` and `writeSuperuser` to their `permissions`. Logs on the server contain a warning for each such key.

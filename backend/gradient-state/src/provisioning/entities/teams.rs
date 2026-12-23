@@ -51,13 +51,13 @@ impl<'a> StateApplicator<'a> {
     pub(crate) async fn apply_teams(
         &self,
         state_teams: &HashMap<String, StateTeam>,
+        state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<HashMap<String, TeamId>, DynError> {
-        let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
         let mut team_ids = HashMap::new();
 
         for state_team in state_teams.values() {
             let team_id = self.upsert_team(state_team).await?;
-            self.reconcile_team_members(team_id, state_team, &state_users)
+            self.reconcile_team_members(team_id, state_team, state_users)
                 .await?;
             team_ids.insert(state_team.name.clone(), team_id);
         }

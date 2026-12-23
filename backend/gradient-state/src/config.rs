@@ -15,6 +15,7 @@ use gradient_types::{
     DEFAULT_TASK_WILDCARD, GitHostType, NIXOS_CACHE_NAME, NIXOS_CACHE_PUBLIC_KEY, NIXOS_CACHE_URL,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 
@@ -54,13 +55,10 @@ pub struct StateProject {
     #[serde(default)]
     pub enable_nix_channels: bool,
     #[serde(default)]
-    pub nix_channels: BTreeMap<String, String>,
+    pub nix_channels: Option<BTreeMap<String, String>>,
     pub created_by: String,
-    /// Empty lists keep the legacy behavior and add `created_by` as Admin. Non-empty lists are
-    /// authoritative. They revoke memberships not listed there. Only users declared in the state
-    /// file can appear as members.
     #[serde(default)]
-    pub members: Vec<StateProjectMemberEntry>,
+    pub members: Option<Vec<StateProjectMemberEntry>>,
     #[serde(default)]
     pub teams: Vec<StateProjectTeam>,
     #[serde(default)]
@@ -133,7 +131,6 @@ pub struct StateTask {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct StateAction {
     pub name: String,
     #[serde(rename = "type")]
@@ -346,7 +343,7 @@ pub struct StateCache {
     #[serde(default)]
     pub roles: Vec<StateCacheRoleEntry>,
     #[serde(default)]
-    pub members: Vec<StateCacheMemberEntry>,
+    pub members: Option<Vec<StateCacheMemberEntry>>,
     #[serde(default)]
     pub teams: Vec<StateCacheTeam>,
     #[serde(default)]
@@ -403,7 +400,6 @@ fn default_upstream_mode() -> CacheSubscriptionMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StateApiKey {
     pub name: String,
     pub key_file: String,
@@ -555,6 +551,8 @@ pub struct StateConfiguration {
     pub git_host_connections: HashMap<String, StateGitHostConnection>,
     #[serde(default)]
     pub teams: HashMap<String, StateTeam>,
+    #[serde(skip)]
+    pub(crate) unknown_state_paths: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -590,7 +588,76 @@ fn default_keep_evaluations() -> i32 {
 impl StateConfiguration {
     pub fn from_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let content = fs::read_to_string(path)?;
-        let config: StateConfiguration = serde_json::from_str(&content)?;
+        let mut config: StateConfiguration = serde_json::from_str(&content)?;
+        config.unknown_state_paths = find_unknown_field_paths(
+            &serde_json::from_str(&content)?,
+            &config.serialize_state_with_both_upstream_fields()?,
+        );
         Ok(config)
     }
+
+    fn serialize_state_with_both_upstream_fields(&self) -> Result<Value, serde_json::Error> {
+        let mut upstream_types = default_upstream_caches();
+        upstream_types.push(StateUpstream::Internal {
+            cache_name: String::new(),
+            display_name: None,
+            mode: default_upstream_mode(),
+            active: true,
+        });
+        let fields_of_both_types: serde_json::Map<String, Value> = upstream_types
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .filter_map(Value::as_object)
+            .flatten()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+
+        let mut state = serde_json::to_value(self)?;
+        let upstreams = state["caches"]
+            .as_object_mut()
+            .into_iter()
+            .flat_map(|caches| caches.values_mut())
+            .filter_map(|cache| cache["upstream_caches"].as_array_mut())
+            .flatten()
+            .filter_map(Value::as_object_mut);
+        for upstream in upstreams {
+            upstream.extend(fields_of_both_types.clone());
+        }
+        Ok(state)
+    }
+}
+
+fn find_unknown_field_paths(state_file: &Value, known: &Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut pending = vec![(String::new(), state_file, known)];
+    while let Some((path, state_file, known)) = pending.pop() {
+        let join = |name: &str| {
+            if path.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{path}.{name}")
+            }
+        };
+        match (state_file, known) {
+            (Value::Object(fields), Value::Object(known_fields)) => {
+                for (name, value) in fields {
+                    match known_fields.get(name) {
+                        Some(known) => pending.push((join(name), value, known)),
+                        None if value.is_null() => {}
+                        None => paths.push(join(name)),
+                    }
+                }
+            }
+            (Value::Array(entries), Value::Array(known_entries)) => {
+                for (index, (entry, known)) in entries.iter().zip(known_entries).enumerate() {
+                    pending.push((join(&index.to_string()), entry, known));
+                }
+            }
+            _ => {}
+        }
+    }
+    paths.sort();
+    paths
 }

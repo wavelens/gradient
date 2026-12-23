@@ -26,9 +26,8 @@ impl<'a> StateApplicator<'a> {
         &self,
         state_projects: &HashMap<String, StateProject>,
         team_ids: &HashMap<String, TeamId>,
+        state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<(), DynError> {
-        let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
-
         for state_project in
             order_state_entries_with_declared_id_first(state_projects.values(), |p| {
                 (&p.id, &p.name)
@@ -143,14 +142,14 @@ impl<'a> StateApplicator<'a> {
     pub(crate) async fn apply_project_members(
         &self,
         state_projects: &HashMap<String, StateProject>,
+        state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<(), DynError> {
-        let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
         let project_map = self.project_lookup().await?;
 
         for state_project in state_projects.values() {
             let project_id = lookup_id(&project_map, &state_project.name, "Project")?;
 
-            if state_project.members.is_empty() {
+            let Some(members) = &state_project.members else {
                 if state_project.created_by.is_empty() {
                     continue;
                 }
@@ -181,13 +180,9 @@ impl<'a> StateApplicator<'a> {
                         "Added admin member to project"
                     );
                 }
-            } else {
-                self.apply_members_for_project(
-                    project_id,
-                    &state_project.name,
-                    &state_project.members,
-                    &state_users,
-                )
+                continue;
+            };
+            self.apply_members_for_project(project_id, &state_project.name, members, state_users)
                 .await
                 .map_err(|e| {
                     format!(
@@ -195,7 +190,6 @@ impl<'a> StateApplicator<'a> {
                         state_project.name, e
                     )
                 })?;
-            }
         }
 
         Ok(())

@@ -152,9 +152,9 @@ mod tests {
             hide_build_requests: false,
             allow_exec_in_build_requests: false,
             enable_nix_channels: false,
-            nix_channels: Default::default(),
+            nix_channels: None,
             created_by: "alice".into(),
-            members: vec![],
+            members: None,
             teams: vec![],
         }
     }

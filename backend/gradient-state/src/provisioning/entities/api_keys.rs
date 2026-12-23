@@ -5,7 +5,7 @@
  */
 
 use super::super::DynError;
-use super::super::StateApplicator;
+use super::super::{StateApplicator, StateFileManagedUserIdsByUsername};
 use super::super::{parse_api_key_hash, read_credential};
 use crate::config::*;
 use anyhow::Result;
@@ -23,8 +23,8 @@ impl<'a> StateApplicator<'a> {
     pub(crate) async fn apply_api_keys(
         &self,
         state_api_keys: &HashMap<String, StateApiKey>,
+        state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<(), DynError> {
-        let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
         let project_lookup = self.project_lookup().await?;
         let cache_lookup = self.cache_lookup().await?;
         let now = now();
@@ -32,7 +32,7 @@ impl<'a> StateApplicator<'a> {
         for (attribute, state_api_key) in state_api_keys {
             let Some(owner) = api_key_owner_from_names(
                 state_api_key,
-                &state_users,
+                state_users,
                 &project_lookup,
                 &cache_lookup,
             ) else {
@@ -119,8 +119,8 @@ impl<'a> StateApplicator<'a> {
     pub(crate) async fn delete_undeclared_api_keys(
         &self,
         state_api_keys: &HashMap<String, StateApiKey>,
+        state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<(), DynError> {
-        let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
         let project_lookup = self.project_lookup().await?;
         let cache_lookup = self.cache_lookup().await?;
         let declared: HashSet<(ApiKeyOwner, &str)> = state_api_keys
@@ -128,7 +128,7 @@ impl<'a> StateApplicator<'a> {
             .filter_map(|state_api_key| {
                 let owner = api_key_owner_from_names(
                     state_api_key,
-                    &state_users,
+                    state_users,
                     &project_lookup,
                     &cache_lookup,
                 )?;
@@ -206,7 +206,7 @@ impl<'a> StateApplicator<'a> {
 
 fn api_key_owner_from_names(
     state_api_key: &StateApiKey,
-    state_users: &crate::provisioning::lookups::StateFileManagedUserIdsByUsername,
+    state_users: &StateFileManagedUserIdsByUsername,
     project_lookup: &HashMap<String, ProjectId>,
     cache_lookup: &HashMap<String, CacheId>,
 ) -> Option<ApiKeyOwner> {
@@ -350,19 +350,23 @@ mod tests {
             user_url_destination_allowlist: &Default::default(),
         };
 
+        let state_users = [(owner.username.clone(), owner.id)].into_iter().collect();
         let applied = app
-            .apply_api_keys(&HashMap::from([(
-                "ci".to_string(),
-                StateApiKey {
-                    name: "ci".into(),
-                    key_file: String::new(),
-                    owned_by: owner.username.clone(),
-                    permissions: Vec::new(),
-                    cache_permissions: vec!["readStore".into(), "writeStore".into()],
-                    projects: Default::default(),
-                    caches: Default::default(),
-                },
-            )]))
+            .apply_api_keys(
+                &HashMap::from([(
+                    "ci".to_string(),
+                    StateApiKey {
+                        name: "ci".into(),
+                        key_file: String::new(),
+                        owned_by: owner.username.clone(),
+                        permissions: Vec::new(),
+                        cache_permissions: vec!["readStore".into(), "writeStore".into()],
+                        projects: Default::default(),
+                        caches: Default::default(),
+                    },
+                )]),
+                &state_users,
+            )
             .await;
         std::fs::remove_dir_all(&credentials_dir).unwrap();
         applied.unwrap();
@@ -439,11 +443,15 @@ mod tests {
             user_url_destination_allowlist: &Default::default(),
         };
 
+        let state_users = [(owner.username.clone(), owner.id)].into_iter().collect();
         let applied = app
-            .apply_api_keys(&HashMap::from([
-                ("user-deploy".to_string(), user_key),
-                ("project-deploy".to_string(), project_key.clone()),
-            ]))
+            .apply_api_keys(
+                &HashMap::from([
+                    ("user-deploy".to_string(), user_key),
+                    ("project-deploy".to_string(), project_key.clone()),
+                ]),
+                &state_users,
+            )
             .await;
         std::fs::remove_dir_all(&credentials_dir).unwrap();
         applied.unwrap();
@@ -457,10 +465,10 @@ mod tests {
             [user_hash, project_hash.clone()]
         );
 
-        app.delete_undeclared_api_keys(&HashMap::from([(
-            "project-deploy".to_string(),
-            project_key,
-        )]))
+        app.delete_undeclared_api_keys(
+            &HashMap::from([("project-deploy".to_string(), project_key)]),
+            &state_users,
+        )
         .await
         .unwrap();
         let remaining = api::Entity::find().all(&transaction).await.unwrap();
@@ -516,19 +524,23 @@ mod tests {
             user_url_destination_allowlist: &Default::default(),
         };
 
+        let state_users = [(owner.username.clone(), owner.id)].into_iter().collect();
         let applied = app
-            .apply_api_keys(&HashMap::from([(
-                "ci".to_string(),
-                StateApiKey {
-                    name: "ci".into(),
-                    key_file: String::new(),
-                    owned_by: owner.username.clone(),
-                    permissions: Vec::new(),
-                    cache_permissions: Vec::new(),
-                    projects: [(project.name.clone(), vec!["triggerEvaluation".into()])].into(),
-                    caches: [(cache.name.clone(), vec!["readStore".into()])].into(),
-                },
-            )]))
+            .apply_api_keys(
+                &HashMap::from([(
+                    "ci".to_string(),
+                    StateApiKey {
+                        name: "ci".into(),
+                        key_file: String::new(),
+                        owned_by: owner.username.clone(),
+                        permissions: Vec::new(),
+                        cache_permissions: Vec::new(),
+                        projects: [(project.name.clone(), vec!["triggerEvaluation".into()])].into(),
+                        caches: [(cache.name.clone(), vec!["readStore".into()])].into(),
+                    },
+                )]),
+                &state_users,
+            )
             .await;
         std::fs::remove_dir_all(&credentials_dir).unwrap();
         applied.unwrap();

@@ -122,6 +122,15 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Paths that a project recorded before remain after a later switch of `trust.isolateProjects` from off to on. Set this option before the upgrade on instances with no trust between users.
 - A project in `trust.isolateProjects = true` can use only its own paths, paths from caches that the project can read and .drv files or content-addressed paths. The server checked those .drv files and content-addressed paths against the contents.
 
+### Declared Users, Members and Workers
+
+- Users now lose all direct project memberships under `services.gradient.state.projects.<name>.members = [ ];`. Earlier versions kept those memberships. Delete that line to keep memberships.
+- Empty `services.gradient.state.caches.<name>.members = [ ];` and empty `services.gradient.state.projects.<name>.nix_channels = { };` still delete all entries. Existing cache membership and Nix channels now stay in place if these lines are absent. Earlier versions deleted both.
+- Changes to `username` in `services.gradient.state.users` with `email` unchanged rename the account. The server used to delete the account.
+- Users that only became disabled because the option was off at the previous startup lose their accounts when `services.gradient.state.delete` is on.
+- In `services.gradient.state.delete = false`, workers that are no longer declared stay in the database as inactive workers. Earlier versions deleted them.
+- State files with unknown fields fail validation and all unknown fields appear in the output. The server ignored most of them before.
+
 ## 2.1
 
 ### Storage Backlog Limit
@@ -220,6 +229,7 @@ Admins need to review two cases after the upgrade.
 - Existing projects, tasks, caches and Git host connections with an empty `created_by` keep the stored creator.
 - Empty `created_by` values grant no new role to the stored creator.
 - New entities with an empty `created_by` fail the apply with `created_by is empty`.
+- The REST API and CLI reject creating, modifying, or deleting actions of a task from the state file with `403`. Change the actions in the state file instead. Testing actions and creating new tokens still work.
 
 ### SCIM
 
@@ -356,6 +366,8 @@ The manual start of an exec job, **Run again** and **Keep VM running** need the 
 - These callers need the Admin role of the old team, superuser permission, or all permissions of the role in that grant.
 - Team Admins and superusers receive the exception only for requests without an API key.
 - Other callers receive `403`. These calls leave the project unchanged.
+- API keys can no longer set `owner_team` of a project or cache, even when the user of the key is a Team Admin or superuser. These requests receive `403`. Use a signed-in session.
+- A grant of the owner team that somebody edited by hand counts as a manual grant. It stays on the project when the owner team changes.
 
 ```text
 Only team managers and instance administrators can set the team as the owner of a project or cache.

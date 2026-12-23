@@ -4,10 +4,16 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+mod apply_user_identity_tests;
+mod declared_and_team_worker_state_removal_tests;
 mod fixtures;
 mod postgres_state_apply_account_identity_tests;
 mod postgres_state_apply_twice_keeps_ids_changes_names_tests;
+mod postgres_state_keeps_build_request_task_evaluations_tests;
 mod postgres_state_nix_channels_tests;
+mod project_member_list_apply_tests;
+mod referenced_user_role_removal_tests;
+mod unknown_state_file_fields_tests;
 
 use super::StateConfiguration;
 use fixtures::{
@@ -759,32 +765,6 @@ fn installation_id_on_connection_not_owned_by_instance_is_refused() {
 }
 
 #[test]
-fn state_action_rejects_unknown_field() {
-    let json = r#"{
-        "tasks": {
-            "web": {
-                "name": "web",
-                "project": "acme",
-                "display_name": "Web",
-                "repository": "https://example.com/acme/web.git",
-                "created_by": "alice",
-                "actions": [
-                    {
-                        "name": "x",
-                        "type": "send_mail",
-                        "events": [],
-                        "config": {},
-                        "bogus": true
-                    }
-                ]
-            }
-        }
-    }"#;
-    let err = serde_json::from_str::<StateConfiguration>(json).unwrap_err();
-    assert!(err.to_string().contains("bogus"), "got: {err}");
-}
-
-#[test]
 fn state_action_validate_rejects_unknown_type() {
     let json = r#"{
         "users": {
@@ -932,26 +912,6 @@ fn state_action_validate_rejects_events_on_open_pr() {
         "expected open_pr-events error, got: {:?}",
         v.errors
     );
-}
-
-#[test]
-fn state_task_silently_ignores_legacy_force_evaluation_field() {
-    // Old state files may still set `force_evaluation`. Serde is dropping unknown fields by
-    // default, and parsing must keep working.
-    let json = r#"{
-        "tasks": {
-            "web": {
-                "name": "web",
-                "project": "acme",
-                "display_name": "Web",
-                "repository": "https://example.com/acme/web.git",
-                "created_by": "alice",
-                "force_evaluation": true
-            }
-        }
-    }"#;
-    let cfg: StateConfiguration = serde_json::from_str(json).unwrap();
-    assert_eq!(cfg.tasks["web"].name, "web");
 }
 
 #[test]
@@ -1775,15 +1735,6 @@ fn state_api_keys_share_a_name_only_across_owners() {
         fields.iter().any(|field| field.ends_with("-deploy.name")),
         "{fields:?}"
     );
-}
-
-#[test]
-fn state_api_key_with_the_removed_project_field_does_not_parse() {
-    let parsed = serde_json::from_str::<crate::config::StateApiKey>(
-        r#"{ "name": "ci", "key_file": "/dev/null", "owned_by": "alice", "project": "web", "permissions": ["viewProject"] }"#,
-    );
-
-    assert!(parsed.is_err());
 }
 
 #[test]

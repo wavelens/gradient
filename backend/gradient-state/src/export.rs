@@ -26,7 +26,7 @@ use gradient_types::triggers::TriggerConfig;
 use gradient_util::http_base_url::upstream_cache_url_for_display_without_username_password_query_and_fragment;
 use gradient_util::nix_literal::nix_string;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 const SECRET_KEYS: &[&str] = &[
     "password_file",
@@ -53,6 +53,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
             gradient_entity::user::Column::AccountOrigin
                 .eq(gradient_types::AccountOrigin::DeclaredInStateFile),
         )
+        .filter(gradient_entity::user::Column::Active.eq(true))
         .all(db)
         .await?;
     let projects = gradient_entity::project::Entity::find().all(db).await?;
@@ -140,6 +141,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         workers: HashMap::new(),
         git_host_connections: HashMap::new(),
         teams: HashMap::new(),
+        unknown_state_paths: Vec::new(),
     };
 
     for u in &users {
@@ -158,16 +160,15 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
     }
 
     for o in &projects {
-        let members = project_users
-            .iter()
-            .filter(|ou| ou.project == o.id)
-            .filter_map(|ou| {
+        let members = export_declared_memberships(
+            project_users.iter().filter(|member| member.project == o.id),
+            |member| {
                 Some(StateProjectMemberEntry {
-                    user: username.get(&ou.user)?.clone(),
-                    role: role_name.get(&ou.role)?.clone(),
+                    user: username.get(&member.user)?.clone(),
+                    role: role_name.get(&member.role)?.clone(),
                 })
-            })
-            .collect();
+            },
+        );
         let teams = team_projects
             .iter()
             .filter(|g| g.project == o.id)
@@ -196,11 +197,12 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 password_file: String::new(),
             })
             .collect();
-        project.nix_channels = nix_channels
+        let channels: BTreeMap<String, String> = nix_channels
             .iter()
             .filter(|channel| channel.project == o.id)
             .map(|channel| (channel.name.clone(), channel.url.clone()))
             .collect();
+        project.nix_channels = (!channels.is_empty()).then_some(channels);
         config.projects.insert(o.name.clone(), project);
     }
 
@@ -269,16 +271,13 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                     .collect(),
             })
             .collect();
-        let members = cache_users
-            .iter()
-            .filter(|cu| cu.cache == c.id)
-            .filter_map(|cu| {
+        let members =
+            export_declared_memberships(cache_users.iter().filter(|cu| cu.cache == c.id), |cu| {
                 Some(StateCacheMemberEntry {
                     user: username.get(&cu.user)?.clone(),
                     role: cache_role_name.get(&cu.role)?.clone(),
                 })
-            })
-            .collect();
+            });
         let teams = team_caches
             .iter()
             .filter(|g| g.cache == c.id)
@@ -406,7 +405,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 enable_eval: reg.enable_eval,
                 enable_build: reg.enable_build,
                 team: None,
-                enabled: true,
+                enabled: reg.active,
             },
         );
     }
@@ -483,10 +482,20 @@ fn cache_permission_wire_names(mask: PermissionMask) -> Vec<String> {
         .collect()
 }
 
+fn export_declared_memberships<M, E>(
+    memberships: impl Iterator<Item = M>,
+    export: impl Fn(M) -> Option<E>,
+) -> Option<Vec<E>> {
+    let memberships: Vec<M> = memberships.collect();
+    let is_empty = memberships.is_empty();
+    let declared: Vec<E> = memberships.into_iter().filter_map(export).collect();
+    (is_empty || !declared.is_empty()).then_some(declared)
+}
+
 fn export_project(
     project: &gradient_entity::project::Model,
     username: &HashMap<UserId, String>,
-    members: Vec<StateProjectMemberEntry>,
+    members: Option<Vec<StateProjectMemberEntry>>,
     teams: Vec<StateProjectTeam>,
 ) -> StateProject {
     StateProject {
@@ -501,7 +510,7 @@ fn export_project(
         hide_build_requests: project.hide_build_requests,
         allow_exec_in_build_requests: project.allow_exec_in_build_requests,
         enable_nix_channels: project.enable_nix_channels,
-        nix_channels: Default::default(),
+        nix_channels: None,
         created_by: name_or_blank(username, project.created_by),
         members,
         teams,

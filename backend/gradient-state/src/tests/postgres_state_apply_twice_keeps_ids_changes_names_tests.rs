@@ -253,3 +253,103 @@ async fn apply_points_internal_upstream_cache_to_cache_renamed_in_same_apply() {
     assert_eq!(upstreams_of_a, vec![Some(renamed_id)]);
     test_db.finish().await;
 }
+
+fn add_project_worker_and_team_worker(config: &mut Value) {
+    config["projects"]["other"] = json!({
+        "name": "other", "display_name": "Other",
+        "private_key_file": "k", "public": false, "created_by": "admin"
+    });
+    config["teams"] = json!({ "platform": { "name": "platform", "display_name": "Platform" } });
+    config["workers"] = json!({
+        "builder": {
+            "worker_id": "builder", "display_name": "Builder", "token_file": "t",
+            "projects": ["acme", "other", "acme"]
+        },
+        "shared": {
+            "worker_id": "shared", "display_name": "Shared", "token_file": "t",
+            "team": "platform"
+        }
+    });
+}
+
+async fn load_project_worker_and_team_worker_token_hashes(test_db: &TestDatabase) -> [String; 3] {
+    let mut registrations = test_db.rows::<EWorkerRegistration>().await;
+    registrations.sort_by_key(|registration| registration.id);
+    let team_workers = test_db.rows::<ETeamWorker>().await;
+    registrations
+        .into_iter()
+        .map(|registration| registration.token_hash)
+        .chain(team_workers.into_iter().map(|worker| worker.token_hash))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap()
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Tests in gradient-state can't call the password module in gradient-web. The two crates have a dependency from gradient-web to gradient-state."
+)]
+fn assert_password_hash_matches_token(token: &str, hashes: &[String]) {
+    for hash in hashes {
+        password_auth::verify_password(token, hash).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn apply_twice_keeps_project_and_team_worker_token_hashes() {
+    let test_db = create_empty_test_postgres_database_with_built_in_admin_role_row().await;
+    let db = test_db.connection();
+    let state = create_temp_credentials_dir_with_project_ssh_keys_and_cache_signing_keys(
+        &["acme", "other"],
+        &["main"],
+    );
+    state.write("worker", "builder", "token", "builder-token\n");
+    state.write("worker", "shared", "token", "shared-token\n");
+    let mut config = build_state_file_json_with_one_admin_user_one_project_one_task_and_one_cache(
+        "acme",
+        "web",
+        "main",
+        &StateFileDeclaredProjectTaskCacheUuids::new(),
+    );
+    add_project_worker_and_team_worker(&mut config);
+
+    apply(&state, &db, &config).await.unwrap();
+    let first = load_project_worker_and_team_worker_token_hashes(&test_db).await;
+    apply(&state, &db, &config).await.unwrap();
+
+    assert_eq!(
+        load_project_worker_and_team_worker_token_hashes(&test_db).await,
+        first
+    );
+    test_db.finish().await;
+}
+
+#[tokio::test]
+async fn state_file_stores_new_hash_after_token_change() {
+    let test_db = create_empty_test_postgres_database_with_built_in_admin_role_row().await;
+    let db = test_db.connection();
+    let state = create_temp_credentials_dir_with_project_ssh_keys_and_cache_signing_keys(
+        &["acme", "other"],
+        &["main"],
+    );
+    state.write("worker", "builder", "token", "old-token");
+    state.write("worker", "shared", "token", "old-token");
+    let mut config = build_state_file_json_with_one_admin_user_one_project_one_task_and_one_cache(
+        "acme",
+        "web",
+        "main",
+        &StateFileDeclaredProjectTaskCacheUuids::new(),
+    );
+    add_project_worker_and_team_worker(&mut config);
+    apply(&state, &db, &config).await.unwrap();
+    let first = load_project_worker_and_team_worker_token_hashes(&test_db).await;
+
+    state.write("worker", "builder", "token", "new-token");
+    state.write("worker", "shared", "token", "new-token");
+    apply(&state, &db, &config).await.unwrap();
+
+    let second = load_project_worker_and_team_worker_token_hashes(&test_db).await;
+    assert_password_hash_matches_token("old-token", &first);
+    assert_password_hash_matches_token("new-token", &second);
+    test_db.finish().await;
+}

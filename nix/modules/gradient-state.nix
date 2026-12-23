@@ -248,11 +248,11 @@
       };
 
       nix_channels = mkOption {
-        type = types.attrsOf types.str;
-        default = { };
+        type = types.nullOr (types.attrsOf types.str);
+        default = null;
         example = { nixpkgs = "https://channels.nixos.org/nixos-unstable"; };
         description = ''
-          Nix channels for a project. The channel name is the key. Each value is a channel URL, for example a channel on channels.nixos.org or a direct link to a tarball. Names follow Nix identifier rules. Nix reserves `self`. Use http or https for the URL. Keep credentials out of it. Point it to a host on the server allowlist. The next state application removes channels that don't exist in this attribute set. Channels added through the API stay as they are.
+          Nix channels for the project. Channel names serve as keys. Values are channel URLs, for example a channel on channels.nixos.org or a direct link to a tarball. Names follow the identifier rules of Nix. Those rules reserve `self`. URLs use http or https. Don't include credentials. Use hosts from the server allowlist. Existing channels stay unchanged with `null`. The set (including the empty set) is the only source of truth. Only channels in the set survive the next state apply.
         '';
       };
 
@@ -262,8 +262,8 @@
       };
 
       members = mkOption {
-        type = types.listOf projectMemberType;
-        default = [];
+        type = types.nullOr (types.listOf projectMemberType);
+        default = null;
         example = literalExpression ''
           [
             { user = "alice"; role = "Admin"; }
@@ -272,9 +272,9 @@
           ]
         '';
         description = ''
-          Users with a role in this project. Empty lists keep legacy behavior, make `created_by` Admin and leave all other memberships untouched.
+          Users with a role in this project. `null` does not modify existing memberships. `created_by` is an Admin.
 
-          A non-empty list is the only source of truth. Memberships outside the list are revoked at the next state apply. `created_by` can never become Admin implicitly. Each member is a user declared in `users`. Declare that user with `email` and without `password_file` to grant a role before first sign-in.
+          A list, also an empty one, is the only source of truth. The next state apply removes every membership that is not in the list and `created_by` does not become Admin automatically. Each member is a user declared in `users`. Declare that user with `email` and without `password_file` to grant a role before first sign-in.
         '';
       };
 
@@ -1271,9 +1271,11 @@
       };
 
       members = mkOption {
-        type = types.listOf cacheMemberType;
-        default = [];
-        description = "Users with direct roles on this cache.";
+        type = types.nullOr (types.listOf cacheMemberType);
+        default = null;
+        description = ''
+          Users with direct roles on this cache. Existing memberships stay unchanged with `null`. Use the list as the only source of truth, even when empty. All memberships outside the list disappear at the next state apply. Users in `created_by` always keep the Admin role.
+        '';
       };
 
       teams = mkOption {
@@ -1514,7 +1516,13 @@
       delete = mkOption {
         type = types.bool;
         default = true;
-        description = "Set `false` to choose whether to delete users, projects, and caches that are no longer declared here. Those objects remain in the database with this value. Deleted users become inactive and lose superuser status. Deleted API keys never remain.";
+        description = ''
+          Whether the server can delete users, roles, projects, caches and workers that are no longer declared. Those items stay in the database with `false`. Users and workers become inactive. Users lose superuser privileges.
+
+          Two exceptions stay in the database with `true`. One exception is a user who created a project, task, task action, cache, Webhook, or a connection to a Git host that is still present. The other exception is a role that members or teams still have.
+
+          Both values delete undeclared API keys.
+        '';
       };
 
       users = mkOption {

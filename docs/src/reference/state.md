@@ -22,7 +22,7 @@ services.gradient.state = {
 |---|---|---|---|
 | `api_keys` | attrs of submodule | `{ }` | API keys, one entry per key name. |
 | `caches` | attrs of submodule | `{ }` | Caches, one entry per cache name. |
-| `delete` | bool | `true` | Users, projects and caches that the declaration doesn't include undergo deletion by this option. Deleted users become disabled and lose superuser status in `false`. Deletions of API keys always remove those keys. |
+| `delete` | bool | `true` | Delete users, roles, projects, caches and workers that no longer appear in the declaration. Use `false` to keep them in the database. Users and workers become inactive. Both values delete undeclared API keys. Exceptions appear in [Removal](../concepts/declarative-state.md#removal). |
 | `git_host_connections` | attrs of submodule | `{ }` | Connections to Git hosts. One entry per connection. |
 | `projects` | attrs of submodule | `{ }` | Projects, one entry per project name. |
 | `roles` | attrs of submodule | `{ }` | Custom roles, one entry per role name. |
@@ -59,11 +59,11 @@ services.gradient.state = {
 | `allow_exec_in_build_requests` | bool | `false` | Build requests from `gradient build` and `gradient run` start exec jobs that match them. Instance and worker switches still apply. These exec jobs get project secrets and project SSH keys. The exception is a build request from an exec job of a pull request from a fork without maintainer approval. |
 | `hide_build_requests` | bool | `false` | Set to `true` to keep the project's automatic `build-request` task out of task listings in the web UI. |
 | `id` | null or string | `null` | UUID of the project. Declared values allow a rename of the existing project on a name change. Missing values lead to removal of the old project and creation of a new project on the server. Values that conflict with an existing project of the same name meet rejection from the server. |
-| `members` | list of submodule | `[ ]` | Users that hold a role on the project. |
+| `members` | null or list of submodule | `null` | Project users with roles. Existing memberships stay unchanged with `null`. That value can grant the Admin role to `created_by`. An empty list can remove every membership. |
 | `members.*.role` | string | - | Role assigned to the user: one of the built-in `Admin`, `Write` or `View`, or a custom role declared for this project in `state.roles`. |
 | `members.*.user` | string | - | Name of the user to add as a member, declared in `state.users`. |
 | `name` | string | attribute name | Unique name of the project. |
-| `nix_channels` | attrs of string | `{ }` | Nix channels of the project. One entry for each channel name, with the channel URL as value. Names begin with a letter or underscore and contain only letters, numbers, underscores and dashes. Reserve `self`. URLs start with http or https. They carry no credentials and point to a host on the server allowlist. Channels that leave this list vanish on the next state apply. Channels that come through the API stay untouched. |
+| `nix_channels` | null or attrs of string | `null` | Use one entry per channel name with the channel URL as its value. Channel names start with a letter or underscore and contain only letters, digits, underscores and dashes. Keep `self` reserved. URLs start with http or https, contain no credentials and point to hosts on the server allowlist. `null` doesn't change existing channels. Channels outside the set vanish on the next state apply. Provide an empty set to delete all channels. |
 | `owner_team` | null or string | `null` | Team with ownership of the project. Grants for that project come from the team's `new_projects` settings. |
 | `private_key_file` | string | - | Path to the SSH private key used for Git access. |
 | `public` | bool | `false` | Set to `true` to make the project visible to all users. |
@@ -169,7 +169,7 @@ These declarations stop the Nix build during validation. Server-side checks at `
 | `id` | null or string | `null` | Cache UUID. Renames that use an existing UUID preserve the cache and stored paths. Renames with a new UUID create a new cache instead. The cache URL and the name of the signing key change with the name. |
 | `local_priority` | null or int | `null` | Priority written to `nix-cache-info` for clients inside `http.localIps`. |
 | `max_storage_gb` | int | `0` | Storage limit for the cache, in GB. |
-| `members` | list of submodule | `[ ]` | Users with a direct role on this cache. |
+| `members` | null or list of submodule | `null` | Users with a role directly on this cache. `null` doesn't change existing memberships. Empty lists remove all of them. Users of `created_by` always keep the Admin role. |
 | `members.*.role` | string | - | Role assigned to the user: one of the built-in `Admin`, `Write`, `View`, or a custom role defined on this cache. |
 | `members.*.user` | string | - | User name, resolved during state application. |
 | `name` | string | attribute name | Unique name of the cache. |
@@ -186,7 +186,7 @@ These declarations stop the Nix build during validation. Server-side checks at `
 | `teams.*.team` | string | - | Team that receives the grant. |
 | `roles` | list of submodule | `[ ]` | Custom roles defined on this cache. |
 | `roles.*.name` | string | - | Name of the custom role, distinct from the built-in roles. |
-| `roles.*.permissions` | list of string | `[ ]` | Cache permissions granted by the role: `viewCache`, `readStore`, `writeStore`, `manageCacheSettings`, `manageCacheKeys`, `manageUpstreamCaches`, `manageCacheMembers`, `manageCacheRoles`, `manageCacheSubscriptions`, `manageCacheWebhooks`, `manageCacheNotices` or `deleteCache`. |
+| `roles.*.permissions` | list of string | - | Cache permissions granted by the role: `viewCache`, `readStore`, `writeStore`, `manageCacheSettings`, `manageCacheKeys`, `manageUpstreamCaches`, `manageCacheMembers`, `manageCacheRoles`, `manageCacheSubscriptions`, `manageCacheWebhooks`, `manageCacheNotices` or `deleteCache`. |
 | `signing_key_file` | string | - | Path to the file with the Nix cache signing key. |
 | `upstream_caches` | list of submodule | cache.nixos.org | Upstream caches used as substituters: internal Gradient caches or external Nix binary caches. |
 | `upstream_caches.*.active` | boolean | `true` | Whether the upstream cache is in use. Gradient keeps inactive upstream caches but never queries them. The UI can change this value and the server restores it on the next start. |
@@ -207,7 +207,7 @@ These declarations stop the Nix build during validation. Server-side checks at `
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `name` | string | attribute name | Role name. Unique within the project and distinct from the built-in roles `Admin`, `Write` and `View`. |
-| `permissions` | list of string | `[ ]` | Permissions granted by the role. Each entry is a camelCase identifier. Shell, console, port forwarding and SSH logins in exec jobs need `openJobTerminal`. Starting an exec job by hand, Run again and Keep VM running need `runExecJob`. |
+| `permissions` | list of string | - | Permissions granted by the role. Each entry is a camelCase identifier. Shell, console, port forwarding and SSH logins in exec jobs need `openJobTerminal`. Starting an exec job by hand, Run again and Keep VM running need `runExecJob`. |
 | `project` | string | - | Project that owns the role. |
 
 ## `api_keys.<name>`

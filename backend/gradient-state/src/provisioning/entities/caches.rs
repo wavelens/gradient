@@ -5,7 +5,7 @@
  */
 
 use super::super::DynError;
-use super::super::StateApplicator;
+use super::super::{StateApplicator, StateFileManagedUserIdsByUsername};
 use super::super::{
     choose_row_to_update_from_declared_id_and_name, lookup_id,
     order_state_entries_with_declared_id_first, parse_optional_uuid_string_as_typed_id,
@@ -34,9 +34,9 @@ impl<'a> StateApplicator<'a> {
         &self,
         state_caches: &HashMap<String, StateCache>,
         team_ids: &HashMap<String, TeamId>,
+        state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<Vec<TransitionChange>, DynError> {
         let mut transitions = Vec::new();
-        let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
         let project_map = self.project_lookup().await?;
         let mut applied = Vec::with_capacity(state_caches.len());
 
@@ -173,7 +173,8 @@ impl<'a> StateApplicator<'a> {
                 cache_id,
                 &state_cache.name,
                 &state_cache.roles,
-                &state_cache.members,
+                state_cache.members.as_deref(),
+                state_users,
             )
             .await
             .map_err(|e| {
@@ -580,7 +581,8 @@ impl<'a> StateApplicator<'a> {
         cache_id: CacheId,
         cache_name: &str,
         roles: &[StateCacheRoleEntry],
-        members: &[StateCacheMemberEntry],
+        members: Option<&[StateCacheMemberEntry]>,
+        state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<(), DynError> {
         let mut declared_role_names: HashSet<String> = HashSet::new();
         for entry in roles {
@@ -636,9 +638,8 @@ impl<'a> StateApplicator<'a> {
             declared_role_names.insert(entry.name.clone());
         }
 
-        let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
         let mut declared_members: HashSet<UserId> = HashSet::new();
-        for entry in members {
+        for entry in members.unwrap_or_default() {
             let Some(user_id) = state_users
                 .resolve_username_to_user_id(&entry.user, &format!("cache '{cache_name}' member"))
             else {
@@ -719,6 +720,9 @@ impl<'a> StateApplicator<'a> {
             }
         }
 
+        if members.is_none() {
+            return Ok(());
+        }
         let existing_members = ECacheUser::find()
             .filter(CCacheUser::Cache.eq(cache_id))
             .all(self.db)
@@ -795,7 +799,8 @@ mod tests {
                 name: "uploader".into(),
                 permissions: vec!["writeStore".into()],
             }],
-            &[],
+            None,
+            &std::iter::empty().collect(),
         )
         .await
         .unwrap();

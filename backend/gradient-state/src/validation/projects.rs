@@ -9,7 +9,7 @@ use crate::config::StateProject;
 use gradient_types::https_git_url_host::normalize_bare_https_git_host;
 use gradient_types::input::check_index_name;
 use gradient_types::nix_channel::validate_nix_channel_name;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
     let config = lookup.config;
@@ -40,7 +40,7 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
             .map(|r| r.name.as_str())
             .collect();
         let mut member_users_seen: HashSet<&str> = HashSet::new();
-        for member in &project.members {
+        for member in project.members.iter().flatten() {
             let builtin = matches!(member.role.as_str(), "Admin" | "Write" | "View");
             if !builtin && !declared_project_role_names.contains(member.role.as_str()) {
                 errors.push(
@@ -74,7 +74,7 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
 }
 
 fn validate_project_nix_channel_names(project: &StateProject, errors: &mut ErrorCollector) {
-    for name in project.nix_channels.keys() {
+    for name in project.nix_channels.iter().flat_map(BTreeMap::keys) {
         if let Err(error) = validate_nix_channel_name(name) {
             errors.push(
                 format!("projects.{}.nix_channels.{name}", project.name),

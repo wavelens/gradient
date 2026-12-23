@@ -5,8 +5,8 @@
  */
 
 use super::super::DynError;
-use super::super::StateApplicator;
 use super::super::read_credential;
+use super::super::{StateApplicator, StateFileManagedUserIdsByUsername};
 use crate::config::*;
 use anyhow::Result;
 use gradient_ci::actions::encrypt_secret_with_file;
@@ -22,13 +22,13 @@ impl<'a> StateApplicator<'a> {
         &self,
         state_connections: &HashMap<String, StateGitHostConnection>,
         team_ids: &HashMap<String, TeamId>,
+        state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<(), DynError> {
         if state_connections.is_empty() {
             return Ok(());
         }
 
         let project_map = self.project_lookup().await?;
-        let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
 
         for (label, state_connection) in state_connections {
             let owner = state_connection
@@ -376,6 +376,9 @@ mod tests {
         app.apply_git_host_connections(
             &HashMap::from([(connection.name.clone(), connection)]),
             &HashMap::new(),
+            &[(rows::user().username, rows::user().id)]
+                .into_iter()
+                .collect(),
         )
         .await?;
         transaction.commit().await?;
