@@ -494,6 +494,11 @@ export interface CacheMetricPoint {
   requests: number;
 }
 
+export interface CacheNameAndDisplayName {
+  name: string;
+  display_name: string;
+}
+
 export type CachePermission = "viewCache" | "readStore" | "writeStore" | "manageCacheSettings" | "manageCacheKeys" | "manageUpstreamCaches" | "manageCacheMembers" | "manageCacheRoles" | "manageCacheSubscriptions" | "deleteCache" | "manageCacheWebhooks" | "manageCacheNotices";
 
 export interface CachePublicKeyHistory {
@@ -521,6 +526,7 @@ export interface CacheResponse {
   can_edit: boolean;
   permissions: CachePermission[];
   role?: string | null;
+  public_caches_using_login: CacheNameAndDisplayName[];
 }
 
 export interface CacheRoleOwner {
@@ -565,6 +571,7 @@ export interface CacheSubscriptionItem {
   id: CacheId;
   name: string;
   display_name: string;
+  public: boolean;
   mode: CacheSubscriptionMode;
   status: SubscriptionStatus;
   managed: boolean;

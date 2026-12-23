@@ -73,6 +73,14 @@ pub struct CacheResponse {
     pub can_edit: bool,
     pub permissions: Vec<CachePermission>,
     pub role: Option<String>,
+    /// Public caches on this server that download from this private cache with a stored login. Anyone can download packages of this cache through them. Empty for a public cache.
+    pub public_caches_using_login: Vec<CacheNameAndDisplayName>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct CacheNameAndDisplayName {
+    pub name: String,
+    pub display_name: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, utoipa::ToSchema)]

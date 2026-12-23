@@ -256,6 +256,7 @@ pub struct CacheSubscriptionItem {
     pub id: CacheId,
     pub name: String,
     pub display_name: String,
+    pub public: bool,
     pub mode: CacheSubscriptionMode,
     pub status: SubscriptionStatus,
     pub managed: bool,

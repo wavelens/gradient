@@ -15,8 +15,8 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::store_path_content_producer::StoredContentVariantProducerKind;
 use gradient_entity::{
-    cache, cache_subscription_request, cache_user, project, project_cache, project_user,
-    store_path_content_producer, user,
+    cache, cache_subscription_request, cache_upstream, cache_user, project, project_cache,
+    project_user, store_path_content_producer, user,
 };
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::rows;
@@ -305,6 +305,7 @@ async fn the_picker_and_the_pending_request_name_the_cache_admins() {
         .await
         .json();
     assert_eq!(subscribed["message"][0]["status"], "pending");
+    assert_eq!(subscribed["message"][0]["public"], true);
     assert_eq!(subscribed["message"][0]["mode"], "ReadOnly");
     assert_eq!(
         subscribed["message"][0]["sign_outputs"], false,
@@ -318,6 +319,59 @@ async fn the_picker_and_the_pending_request_name_the_cache_admins() {
         .await
         .json();
     assert_eq!(picker_after["message"], json!([]));
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_private_cache_names_the_public_caches_that_download_from_it_with_a_login() {
+    let instance = instance_with_project_admin_and_cache_from_server_configuration(true).await;
+    let connection = instance.db.connection();
+    let open = insert(
+        &instance.db,
+        cache::Model {
+            public: true,
+            display_name: "Open Cache".into(),
+            ..rows::cache_with_id(CacheId::now_v7(), "open", rows::user().id)
+        },
+    )
+    .await;
+    insert(
+        &instance.db,
+        cache_upstream::Model {
+            encrypted_credential: Some("c2VjcmV0".into()),
+            credential_scheme: Some(cache_upstream::UpstreamCredentialScheme::Bearer),
+            ..rows::external_upstream(
+                CacheUpstreamId::now_v7(),
+                open.id,
+                "http://127.0.0.1:3000/cache/test-cache",
+                "test-1:key",
+            )
+        },
+    )
+    .await;
+    let named_public_caches = async || {
+        let response: Value = instance
+            .server
+            .get("/api/v1/caches/test-cache")
+            .add_header("authorization", instance.auth.clone())
+            .await
+            .json();
+        response["message"]["public_caches_using_login"].clone()
+    };
+
+    assert_eq!(
+        named_public_caches().await,
+        json!([]),
+        "a public cache needs no login itself"
+    );
+
+    gradient_db::caches::set_public(&connection, rows::cache(), false)
+        .await
+        .expect("make the cache private");
+    assert_eq!(
+        named_public_caches().await,
+        json!([{ "name": "open", "display_name": "Open Cache" }])
+    );
     instance.db.finish().await;
 }
 

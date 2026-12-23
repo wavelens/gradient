@@ -103,7 +103,8 @@ async fn cache_pinned_key_works_on_pinned_cache() {
 
     let db = api_key_db(mock_db(), &key)
         .append_query_results([vec![cache_row()]])
-        .append_query_results([Vec::<gradient_entity::cache_user::Model>::new()]);
+        .append_query_results([Vec::<gradient_entity::cache_user::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::cache::Model>::new()]);
 
     let server = make_test_server(db.into_connection());
     let res = server

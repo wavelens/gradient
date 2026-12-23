@@ -1818,7 +1818,7 @@ paths:
       tags:
       - auth
       summary: Resend verification email
-      description: Issues a fresh verification token and sends a new email. Only available when email verification is enabled.
+      description: The endpoint can create a new verification token and send a new email for accounts that don't have a confirmed email address. `username` is the account username or email address. The response is the same for a missing account and for an already confirmed address. The endpoint can only serve requests, when email verification is on.
       operationId: resendVerification
       requestBody:
         content:
@@ -19548,6 +19548,16 @@ components:
         requests:
           type: integer
           format: int64
+    CacheNameAndDisplayName:
+      type: object
+      required:
+      - name
+      - display_name
+      properties:
+        name:
+          type: string
+        display_name:
+          type: string
     CachePermission:
       type: string
       enum:
@@ -19597,6 +19607,7 @@ components:
       - managed
       - can_edit
       - permissions
+      - public_caches_using_login
       properties:
         id:
           $ref: '#/components/schemas/CacheId'
@@ -19646,6 +19657,11 @@ components:
           type:
           - string
           - 'null'
+        public_caches_using_login:
+          type: array
+          items:
+            $ref: '#/components/schemas/CacheNameAndDisplayName'
+          description: Public caches on this server that download from this private cache with a stored login. Anyone can download packages of this cache through them. Empty for a public cache.
     CacheRoleOwner:
       type: object
       properties:
@@ -19766,6 +19782,7 @@ components:
       - id
       - name
       - display_name
+      - public
       - mode
       - status
       - managed
@@ -19778,6 +19795,8 @@ components:
           type: string
         display_name:
           type: string
+        public:
+          type: boolean
         mode:
           $ref: '#/components/schemas/CacheSubscriptionMode'
         status:

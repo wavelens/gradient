@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use chrono::NaiveDateTime;
-use gradient_entity::cache::{Entity as ECache, Model as MCache};
+use gradient_entity::cache::{Column as CCache, Entity as ECache, Model as MCache};
 use gradient_entity::cache_upstream::{
     CacheUpstreamKind, Column as CCacheUpstream, Entity as ECacheUpstream, Model as MCacheUpstream,
 };
@@ -16,10 +16,10 @@ use gradient_entity::derivation_output::{
 use gradient_entity::project_cache::{
     CacheSubscriptionMode, Column as CProjectCache, Entity as EProjectCache,
 };
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
-    TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
+    QuerySelect, TransactionTrait,
 };
 
 use gradient_entity::cached_path_signature::{
@@ -658,6 +658,30 @@ pub async fn of_cache<C: ConnectionTrait>(
         .await
 }
 
+pub async fn public_caches_for_urls<C: ConnectionTrait>(
+    db: &C,
+    upstream_urls: &[String],
+) -> Result<Vec<MCache>, DbErr> {
+    let downloads_with_login = Query::select()
+        .column(CCacheUpstream::Cache)
+        .from(ECacheUpstream)
+        .and_where(CCacheUpstream::Kind.eq(CacheUpstreamKind::Http))
+        .and_where(CCacheUpstream::Active.eq(true))
+        .and_where(CCacheUpstream::Mode.ne(CacheSubscriptionMode::WriteOnly))
+        .and_where(CCacheUpstream::CredentialScheme.is_not_null())
+        .and_where(CCacheUpstream::Url.is_in(upstream_urls))
+        .to_owned();
+    super::ordered_by_name(
+        Condition::all()
+            .add(CCache::Public.eq(true))
+            .add(CCache::Active.eq(true))
+            .add(CCache::PullThrough.eq(true))
+            .add(CCache::Id.in_subquery(downloads_with_login)),
+    )
+    .all(db)
+    .await
+}
+
 pub async fn active_upstream_caches_by_cached_path_id<C: ConnectionTrait>(
     db: &C,
     cached_paths: &[CachedPathId],
@@ -842,6 +866,74 @@ mod tests {
 
         let ids: Vec<CacheUpstreamId> = endpoints.iter().map(|e| e.id).collect();
         assert_eq!(ids, [open.id]);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn only_public_pull_through_caches_with_a_stored_login_pass_a_private_cache_on() {
+        use gradient_entity::cache_upstream::UpstreamCredentialScheme;
+        use gradient_fixtures::ids::user_id;
+        use gradient_fixtures::rows;
+
+        const PRIVATE_CACHE_URL: &str = "https://gradient.example/cache/private";
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let connection = db.connection();
+        crate::rows::insert::<gradient_entity::user::Entity, _>(&connection, rows::user())
+            .await
+            .expect("insert user");
+        let with_login = |cache: CacheId| MCacheUpstream {
+            encrypted_credential: Some("c2VjcmV0LWNpcGhlcnRleHQ=".into()),
+            credential_scheme: Some(UpstreamCredentialScheme::Bearer),
+            ..rows::external_upstream(
+                CacheUpstreamId::now_v7(),
+                cache,
+                PRIVATE_CACHE_URL,
+                "private-1:key",
+            )
+        };
+        let public_cache = |name: &str| MCache {
+            public: true,
+            ..rows::cache_with_id(CacheId::now_v7(), name, user_id())
+        };
+        for name in [
+            "open",
+            "members-only",
+            "switched-off",
+            "own-paths-only",
+            "without-login",
+            "inactive-upstream",
+            "other-address",
+        ] {
+            let mut cache = public_cache(name);
+            let mut upstream = with_login(cache.id);
+            match name {
+                "members-only" => cache.public = false,
+                "switched-off" => cache.active = false,
+                "own-paths-only" => cache.pull_through = false,
+                "without-login" => {
+                    upstream.encrypted_credential = None;
+                    upstream.credential_scheme = None;
+                }
+                "inactive-upstream" => upstream.active = false,
+                "other-address" => {
+                    upstream.url = Some("https://other.example/cache/private".into())
+                }
+                _ => {}
+            }
+            crate::rows::insert::<ECache, _>(&connection, cache)
+                .await
+                .expect("insert cache");
+            crate::rows::insert::<ECacheUpstream, _>(&connection, upstream)
+                .await
+                .expect("insert upstream cache");
+        }
+
+        let found = public_caches_for_urls(&connection, &[PRIVATE_CACHE_URL.to_owned()])
+            .await
+            .expect("list public caches");
+
+        let names: Vec<&str> = found.iter().map(|cache| cache.name.as_str()).collect();
+        assert_eq!(names, ["open"]);
         db.finish().await;
     }
 

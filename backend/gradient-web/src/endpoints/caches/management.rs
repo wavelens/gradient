@@ -23,7 +23,9 @@ use anyhow::Context;
 use axum::Extension;
 use axum::Json;
 use axum::extract::State;
-pub use gradient_api_types::{CacheResponse, MakeCacheRequest, PatchCacheRequest};
+pub use gradient_api_types::{
+    CacheNameAndDisplayName, CacheResponse, MakeCacheRequest, PatchCacheRequest,
+};
 use gradient_core::{CacheCreationLimit, ServerState};
 use gradient_db::access::CacheRoleAndPermissionMask;
 use gradient_entity::cache_upstream::CacheUpstreamKind;
@@ -43,6 +45,7 @@ fn build_cache_response_body_from_cache_row_owner_team_names_public_key_and_call
     owner_team: Option<TeamNameAndDisplayName>,
     public_key: String,
     access: Option<CacheRoleAndPermissionMask>,
+    public_caches_using_login: Vec<CacheNameAndDisplayName>,
 ) -> CacheResponse {
     let (role, permissions) = access.map_or((None, 0), |access| (access.role, access.permissions));
     CacheResponse {
@@ -64,6 +67,7 @@ fn build_cache_response_body_from_cache_row_owner_team_names_public_key_and_call
         can_edit: cache_mask_grants(permissions, CachePermission::ManageCacheSettings),
         permissions: cache_mask_to_vec(permissions),
         role,
+        public_caches_using_login,
     }
 }
 
@@ -364,9 +368,27 @@ pub async fn get_cache(
         .await?
         .into_values()
         .next();
+    let public_caches_using_login = if cache.public {
+        Vec::new()
+    } else {
+        let base = state.config.server.serve_url.trim_end_matches('/');
+        let url = format!("{base}/cache/{}", cache.name);
+        let with_trailing_slash = format!("{url}/");
+        gradient_db::caches::upstream::public_caches_for_urls(
+            &state.web_db,
+            &[url, with_trailing_slash],
+        )
+        .await?
+        .into_iter()
+        .map(|cache| CacheNameAndDisplayName {
+            name: cache.name,
+            display_name: cache.display_name,
+        })
+        .collect()
+    };
 
     Ok(ok_json(build_cache_response_body_from_cache_row_owner_team_names_public_key_and_caller_role_permission_mask(
-        cache, owner_team, public_key, access,
+        cache, owner_team, public_key, access, public_caches_using_login,
     )))
 }
 
