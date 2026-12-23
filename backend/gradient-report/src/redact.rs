@@ -144,7 +144,7 @@ impl Redactor {
     pub fn anonymize_unknown(&mut self, value: &str) -> String {
         let anonymize = self.opts.anonymize_identities || self.opts.anonymize_packages;
         if !anonymize || value.is_empty() {
-            return value.to_owned();
+            return remove_user_password_from_urls(value);
         }
         self.replace(value, "value")
     }

@@ -49,16 +49,19 @@ impl ColumnValueChange {
     pub fn can_change_text(self, opts: &ReportOptions) -> bool {
         match self {
             Self::Plain | Self::StoreHash => false,
-            Self::Url | Self::Repository | Self::FreeText => true,
+            Self::Url
+            | Self::Repository
+            | Self::FreeText
+            | Self::Json
+            | Self::JsonWithInstance
+            | Self::JsonForSuperuser
+            | Self::UnknownText => true,
             Self::Identity(_) | Self::Feature => opts.anonymize_identities,
             Self::Package
             | Self::PackageList
             | Self::Attribute
             | Self::StorePath
             | Self::StorePathList => opts.anonymize_packages,
-            Self::Json | Self::JsonWithInstance | Self::JsonForSuperuser | Self::UnknownText => {
-                opts.anonymize_identities || opts.anonymize_packages
-            }
         }
     }
 

@@ -150,6 +150,23 @@ mod tests {
     }
 
     #[test]
+    fn logins_in_urls_of_unlisted_keys_are_removed_without_any_option() {
+        for json in [
+            r#"{"added_later": "https://bot:hunter2@cache.example/x"}"#,
+            "https://bot:hunter2@cache.example/x {",
+        ] {
+            let text = rewrite_json_column(
+                &mut redactor(false, false),
+                &identity_store_path_mapper(),
+                "detail",
+                json,
+            );
+            assert!(!text.contains("hunter2"), "{text}");
+            assert!(text.contains("cache.example/x"), "{text}");
+        }
+    }
+
+    #[test]
     fn worker_names_used_as_keys_and_strings_of_unlisted_keys_are_replaced() {
         let id = "0190a5b2-0000-7000-8000-000000000001";
         let out = rewritten(
