@@ -4,13 +4,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use chrono::NaiveDateTime;
 use gradient_entity::webhook::WebhookScope;
 use gradient_types::*;
+use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, FromQueryResult,
     IntoActiveModel, Order, QueryFilter, QueryOrder, QuerySelect,
 };
 use std::collections::HashMap;
+use std::time::Duration;
+
+const KEPT_DELIVERIES_PER_WEBHOOK: u64 = 200;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Owner {
@@ -55,18 +60,6 @@ pub async fn by_id_of_owner<C: ConnectionTrait>(
     EWebhook::find_by_id(id).filter(owner.rows()).one(db).await
 }
 
-pub async fn by_name_of_owner<C: ConnectionTrait>(
-    db: &C,
-    owner: Owner,
-    name: &str,
-) -> Result<Option<MWebhook>, DbErr> {
-    EWebhook::find()
-        .filter(owner.rows())
-        .filter(CWebhook::Name.eq(name))
-        .one(db)
-        .await
-}
-
 pub async fn insert<C: ConnectionTrait>(db: &C, webhook: MWebhook) -> Result<MWebhook, DbErr> {
     webhook.into_active_model().insert(db).await
 }
@@ -78,6 +71,46 @@ pub async fn update<C: ConnectionTrait>(db: &C, webhook: AWebhook) -> Result<MWe
 pub async fn delete<C: ConnectionTrait>(db: &C, webhook: MWebhook) -> Result<(), DbErr> {
     webhook.into_active_model().delete(db).await?;
     Ok(())
+}
+
+pub async fn record_test_delivery_if_due<C: ConnectionTrait>(
+    db: &C,
+    webhook: WebhookId,
+    now: NaiveDateTime,
+    minimum_interval: Duration,
+) -> Result<bool, DbErr> {
+    let updated = EWebhook::update_many()
+        .col_expr(CWebhook::LastTestSentAt, Expr::value(now))
+        .filter(CWebhook::Id.eq(webhook))
+        .filter(
+            Condition::any()
+                .add(CWebhook::LastTestSentAt.is_null())
+                .add(CWebhook::LastTestSentAt.lte(now - minimum_interval)),
+        )
+        .exec(db)
+        .await?;
+    Ok(updated.rows_affected == 1)
+}
+
+pub async fn save_delivery_keep_newest<C: ConnectionTrait>(
+    db: &C,
+    delivery: MWebhookDelivery,
+) -> Result<MWebhookDelivery, DbErr> {
+    let webhook = delivery.webhook_id;
+    let saved = delivery.into_active_model().insert(db).await?;
+    let newest = Query::select()
+        .column(CWebhookDelivery::Id)
+        .from(gradient_entity::webhook_delivery::Entity)
+        .and_where(CWebhookDelivery::WebhookId.eq(webhook))
+        .order_by(CWebhookDelivery::DeliveredAt, Order::Desc)
+        .limit(KEPT_DELIVERIES_PER_WEBHOOK)
+        .to_owned();
+    EWebhookDelivery::delete_many()
+        .filter(CWebhookDelivery::WebhookId.eq(webhook))
+        .filter(CWebhookDelivery::Id.not_in_subquery(newest))
+        .exec(db)
+        .await?;
+    Ok(saved)
 }
 
 pub async fn deliveries_of<C: ConnectionTrait>(
@@ -208,6 +241,69 @@ mod tests {
         let row = &newest[&delivered.id];
         assert!(!row.success);
         assert_eq!(row.response_status, Some(503));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_webhook_keeps_its_newest_deliveries_and_waits_between_tests() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        crate::rows::insert::<EUser, _>(&conn, rows::user())
+            .await
+            .expect("the owner is written");
+        let hook = crate::rows::insert::<EWebhook, _>(
+            &conn,
+            MWebhook {
+                id: WebhookId::now_v7(),
+                scope: WebhookScope::Instance,
+                name: "hook".into(),
+                url: "https://example.com/hook".into(),
+                events: serde_json::json!([]),
+                created_by: gradient_fixtures::ids::user_id(),
+                created_at: test_date(),
+                updated_at: test_date(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the webhook is written");
+        for second in 0..KEPT_DELIVERIES_PER_WEBHOOK + 2 {
+            save_delivery_keep_newest(
+                &conn,
+                MWebhookDelivery {
+                    id: WebhookDeliveryId::now_v7(),
+                    webhook_id: hook.id,
+                    event: "webhook.ping".into(),
+                    delivered_at: test_date() + Duration::from_secs(second),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the delivery is written");
+        }
+        let kept = deliveries_of(&conn, hook.id, 1000, 0)
+            .await
+            .expect("the deliveries load");
+        assert_eq!(kept.len() as u64, KEPT_DELIVERIES_PER_WEBHOOK);
+        assert_eq!(
+            kept.last().map(|row| row.delivered_at),
+            Some(test_date() + Duration::from_secs(2))
+        );
+
+        let mut allowed = Vec::new();
+        for second in [0, 4, 5] {
+            allowed.push(
+                record_test_delivery_if_due(
+                    &conn,
+                    hook.id,
+                    test_date() + Duration::from_secs(second),
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("the test time is written"),
+            );
+        }
+        assert_eq!(allowed, [true, false, true]);
         db.finish().await;
     }
 }

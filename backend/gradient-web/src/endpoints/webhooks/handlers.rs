@@ -33,8 +33,12 @@ use sea_orm::IntoActiveModel;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
 
 type ApiState = State<Arc<ServerState>>;
+
+pub(super) const MAX_WEBHOOKS_PER_OWNER: usize = 50;
+pub(super) const MIN_TEST_DELIVERY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize, Debug, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -133,10 +137,12 @@ pub async fn create_webhook(
 ) -> WebResult<Json<BaseResponse<CreateWebhookResponse>>> {
     check_url(&body.url, state.user_supplied_url_http_client.allowlist())?;
     check_events(&body.events)?;
-    let existing =
-        gradient_db::webhooks::by_name_of_owner(&state.web_db, (&owner).into(), &body.name).await?;
-    if existing.is_some() {
+    let existing = gradient_db::webhooks::of_owner(&state.web_db, (&owner).into()).await?;
+    if existing.iter().any(|webhook| webhook.name == body.name) {
         return Err(WebError::already_exists(Resource::Webhook));
+    }
+    if existing.len() >= MAX_WEBHOOKS_PER_OWNER {
+        return Err(WebhookRefusal::OwnerWebhookLimitReached.into());
     }
 
     let (secret, encrypted) = new_secret(&state.config)?;
@@ -158,6 +164,7 @@ pub async fn create_webhook(
             created_at: now,
             updated_at: now,
             last_fired_at: None,
+            last_test_sent_at: None,
         },
     )
     .await
@@ -339,6 +346,16 @@ pub async fn test_webhook(
     owner: WebhookOwner,
 ) -> WebResult<Json<BaseResponse<DeliveryListItem<WebhookDeliveryId>>>> {
     let hook = owned_webhook(&state.web_db, &owner).await?;
+    if !gradient_db::webhooks::record_test_delivery_if_due(
+        &state.web_db,
+        hook.id,
+        gradient_types::now(),
+        MIN_TEST_DELIVERY_INTERVAL,
+    )
+    .await?
+    {
+        return Err(WebhookRefusal::WebhookTestTooSoon.into());
+    }
     let envelope = Envelope::now(webhook::Ping { webhook: hook.id }.into());
     let delivery = gradient_ci::webhooks::deliver(
         &state.ci(),

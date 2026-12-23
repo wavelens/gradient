@@ -47,6 +47,7 @@ fn webhook_row() -> webhook::Model {
         created_at: test_date(),
         updated_at: test_date(),
         last_fired_at: None,
+        last_test_sent_at: None,
     }
 }
 

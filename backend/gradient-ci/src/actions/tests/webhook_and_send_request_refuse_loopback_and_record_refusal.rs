@@ -100,7 +100,9 @@ async fn webhook_delivery_to_loopback_host_name_records_refusal_without_opening_
         .write_all(b"test-secret-key-32-bytes-padding!")
         .expect("write crypt file");
     let mut ctx = ci_context_with_mock_database_http_client_resolving_every_host_name_to_loopback(
-        mock_db().append_query_results([vec![MWebhookDelivery::default()]]),
+        mock_db()
+            .append_query_results([vec![MWebhookDelivery::default()]])
+            .append_exec_results([exec_ok()]),
     );
     let mut config = (*ctx.db.config).clone();
     config.secrets.crypt_file = crypt_file.path().to_string_lossy().into_owned();

@@ -11,7 +11,7 @@ use crate::context::CiContext;
 use anyhow::{Context, Result, anyhow};
 use gradient_types::ids::PendingDeliveryId;
 use gradient_types::*;
-use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel};
+use sea_orm::ConnectionTrait;
 use serde_json::Value as JsonValue;
 use std::time::Instant;
 use tracing::warn;
@@ -51,14 +51,13 @@ pub async fn deliver(
         request_body: truncate(body, MAX_BODY_BYTES),
         response_status,
         response_body,
-        error_message,
+        error_message: error_message.map(|text| truncate(text, MAX_BODY_BYTES)),
         success,
         duration_ms,
         delivered_at: gradient_types::now(),
     };
-    if let Err(e) = (recorded.clone().into_active_model())
-        .insert(&ctx.db.worker_db)
-        .await
+    if let Err(e) =
+        gradient_db::webhooks::save_delivery_keep_newest(&ctx.db.worker_db, recorded.clone()).await
     {
         warn!(error = %e, webhook = %hook.id, "failed to store the history entry of a webhook delivery");
     }
