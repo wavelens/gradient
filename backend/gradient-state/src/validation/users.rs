@@ -5,7 +5,7 @@
  */
 
 use super::helpers::{EntityLookup, ErrorCollector};
-use gradient_types::input::{validate_display_name, validate_email, validate_username_syntax};
+use gradient_types::input::{validate_display_name, validate_email, validate_external_username};
 use std::collections::HashSet;
 
 pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
@@ -17,7 +17,7 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
         let field = |key: &str| format!("users.{}.{key}", user.username);
         errors.record_input_error_at_field(
             field("username"),
-            validate_username_syntax(&user.username),
+            validate_external_username(&user.username),
         );
         errors.record_input_error_at_field(field("name"), validate_display_name(&user.name));
         errors.record_input_error_at_field(field("email"), validate_email(&user.email));

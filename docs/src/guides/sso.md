@@ -63,7 +63,11 @@ Each [team](../concepts/teams.md) can follow one provider group. Team grants the
     ];
     ```
 
-Users with `acme-eng` in their claim join the team at sign-in. Users without that group in the claim leave the team at their next sign-in. Hand-added members stay.
+- Users with `acme-eng` in the claim join the team at sign-in.
+- Users without that group in the claim leave the team at the next sign-in, including Admins from the group. The last Admin of the team stays.
+- Manually added members stay.
+- A sign-in without a `groups` claim changes no team. The server log can show a warning.
+- Members from the group can leave only through the provider. Removal by hand fails while the team follows the group.
 
 ## 4. Provision with SCIM
 
@@ -82,12 +86,16 @@ services.gradient.state.teams.acme-eng.scim_group = "acme-eng";
 
 Configure the provider with the SCIM base URL `https://gradient.example.com/scim/v2` and the bearer token. Turn on pushing of users, profile updates and groups.
 
+SCIM can manage the accounts that SCIM created and the accounts that sign in through the OIDC provider. Users in the state file and accounts of other login providers stay out of reach.
+
+Usernames from the provider can have 2 to 128 characters. Allowed characters are letters, digits, `.`, `_`, `-` and `@`.
+
 | Provider action | Effect in Gradient |
 |---|---|
 | Add a user | A new passwordless account, claimed on the first OIDC sign-in |
 | Add to a group | Member of the team with that `scim_group` |
 | Remove from a group | Team membership removed |
-| Deactivate or delete | Sign-in requests fail and history records stay intact. Gradient can also delete the account with `scim.hardDelete = true`. Projects, caches and tasks that the person created stay without a creator. The account stays deactivated after a failed deletion. |
+| Deactivate or delete | Sign-in requests fail and history records stay intact. Gradient can also delete accounts that SCIM created with `scim.hardDelete = true`. Projects, caches and tasks that the person created stay without a creator. The account stays deactivated after a failed deletion. |
 
 ## Verify Deployment
 
@@ -102,7 +110,7 @@ Configure the provider with the SCIM base URL `https://gradient.example.com/scim
 | `An account already exists with this username or email` | A password account already holds that name or email. Delete the account, rename it, or sign in with the password instead |
 | `The username is taken` in the server log | The provider did not send `email_verified = true` for the address, or a password account already has that username. Fix the claim at the provider, or rename the password account |
 | `Refused to link an external sign-in` in the server log | Superusers and users of the state file need the issuer and subject from that log line in [`sign_in_identities`](../reference/state.md) |
-| No team after sign-in | The `groups` scope is missing from the request, or the group name does not match the team's `oidc_group` |
+| No team after sign-in | The `groups` scope is missing from the request, or the group name does not match the team's `oidc_group`. The server log has a warning for a missing `groups` claim |
 | `account is deactivated` | SCIM deactivated this account at the provider |
 | SCIM calls return `404` for a group | No team lists that group as its `scim_group` |
 

@@ -1078,7 +1078,7 @@
         example = "platform-team";
         description = ''
           OIDC group whose members join the team on sign-in and leave it once the group is gone
-          from their `groups` claim. The `groups` scope is required.
+          from their `groups` claim. A missing claim changes nothing. The `groups` scope is required.
         '';
       };
       scim_group = mkOption {

@@ -9,9 +9,9 @@ use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, ExprTrait, Func, SimpleExpr};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
-    EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
-    TransactionSession, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
+    DatabaseTransaction, DbErr, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait, Select, TransactionSession, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -159,9 +159,35 @@ pub enum ScimUserFilter {
     ScimExternalId(String),
 }
 
-fn build_scim_provisioned_users_select_query_for_filter(filter: &ScimUserFilter) -> Select<EUser> {
-    let query = EUser::find()
-        .filter(CUser::AccountOrigin.eq(AccountOrigin::ScimProvisionedByIdentityProvider));
+/// SCIM can manage the accounts it created. With OIDC sign-in it can also manage accounts that sign in through that provider.
+#[derive(Clone, Debug, Default)]
+pub struct ScimAccountAccess {
+    pub unmanaged_sign_in_issuers: Option<Vec<String>>,
+}
+
+pub(crate) fn scim_account_access_condition(access: &ScimAccountAccess) -> Condition {
+    let created_by_scim = CUser::AccountOrigin.eq(AccountOrigin::ScimProvisionedByIdentityProvider);
+    let condition = Condition::any().add(created_by_scim);
+    let Some(other_issuers) = &access.unmanaged_sign_in_issuers else {
+        return condition;
+    };
+    let users_with_oidc_identity = EUserIdentity::find()
+        .select_only()
+        .column(CUserIdentity::User)
+        .filter(CUserIdentity::Issuer.is_not_in(other_issuers))
+        .into_query();
+    condition.add(
+        Condition::all()
+            .add(CUser::AccountOrigin.ne(AccountOrigin::DeclaredInStateFile))
+            .add(CUser::Id.in_subquery(users_with_oidc_identity)),
+    )
+}
+
+fn build_scim_users_select_query(
+    access: &ScimAccountAccess,
+    filter: &ScimUserFilter,
+) -> Select<EUser> {
+    let query = EUser::find().filter(scim_account_access_condition(access));
     match filter {
         ScimUserFilter::Any => query,
         ScimUserFilter::Username(username) => {
@@ -173,22 +199,24 @@ fn build_scim_provisioned_users_select_query_for_filter(filter: &ScimUserFilter)
     }
 }
 
-pub async fn count_scim_provisioned_users_matching_filter<C: ConnectionTrait>(
+pub async fn count_scim_users<C: ConnectionTrait>(
     db: &C,
+    access: &ScimAccountAccess,
     filter: &ScimUserFilter,
 ) -> Result<u64, DbErr> {
-    build_scim_provisioned_users_select_query_for_filter(filter)
+    build_scim_users_select_query(access, filter)
         .count(db)
         .await
 }
 
-pub async fn list_scim_provisioned_users_page_matching_filter<C: ConnectionTrait>(
+pub async fn list_scim_users_page<C: ConnectionTrait>(
     db: &C,
+    access: &ScimAccountAccess,
     filter: &ScimUserFilter,
     offset: u64,
     limit: u64,
 ) -> Result<Vec<MUser>, DbErr> {
-    build_scim_provisioned_users_select_query_for_filter(filter)
+    build_scim_users_select_query(access, filter)
         .order_by_asc(CUser::Id)
         .offset(offset)
         .limit(limit)
@@ -196,11 +224,12 @@ pub async fn list_scim_provisioned_users_page_matching_filter<C: ConnectionTrait
         .await
 }
 
-pub async fn fetch_scim_provisioned_user_by_id<C: ConnectionTrait>(
+pub async fn fetch_scim_user_by_id<C: ConnectionTrait>(
     db: &C,
+    access: &ScimAccountAccess,
     id: UserId,
 ) -> Result<Option<MUser>, DbErr> {
-    build_scim_provisioned_users_select_query_for_filter(&ScimUserFilter::Any)
+    build_scim_users_select_query(access, &ScimUserFilter::Any)
         .filter(CUser::Id.eq(id))
         .one(db)
         .await
@@ -228,8 +257,13 @@ impl ValidatedNewUser {
         email: Option<&str>,
     ) -> Result<Self, input::InputError> {
         match origin {
-            AccountOrigin::DeclaredInStateFile => input::validate_username_syntax(username)?,
-            _ => input::validate_username(username)?,
+            AccountOrigin::PublicRegistration => input::validate_username(username)?,
+            AccountOrigin::DeclaredInStateFile => input::validate_external_username(username)?,
+            AccountOrigin::ScimProvisionedByIdentityProvider
+            | AccountOrigin::CreatedOnFirstSignInWithExternalLoginProvider => {
+                input::validate_external_username(username)?;
+                input::reject_reserved_username(username)?;
+            }
         }
         input::validate_display_name(display_name)?;
         let email = email.filter(|email| !email.is_empty());

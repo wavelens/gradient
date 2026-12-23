@@ -56,6 +56,22 @@ fn ensure_not_state_managed(membership: &MTeamUser) -> WebResult<()> {
     Ok(())
 }
 
+fn ensure_not_identity_provider_group_member(
+    state: &ServerState,
+    team: &MTeam,
+    membership: &MTeamUser,
+) -> WebResult<()> {
+    let group = match membership.source {
+        TeamMemberSource::SignInGroupSync if state.config.oidc.is_some() => &team.oidc_group,
+        TeamMemberSource::ScimGroup if state.config.scim.is_some() => &team.scim_group,
+        _ => return Ok(()),
+    };
+    match group {
+        Some(group) => Err(TeamRefusal::MemberFromIdentityGroup(group.clone()).into()),
+        None => Ok(()),
+    }
+}
+
 async fn ensure_not_last_admin(
     db: &impl ConnectionTrait,
     team: TeamId,
@@ -232,9 +248,6 @@ pub async fn patch_team_members(
 
     let mut active: ATeamUser = membership.into();
     active.role = Set(body.role);
-    if body.role == TeamRole::Admin {
-        active.source = Set(TeamMemberSource::Api);
-    }
     gradient_db::teams::members::update_member(&tx, active).await?;
     tx.commit().await?;
 
@@ -250,13 +263,14 @@ pub async fn patch_team_members(
     operation_id = "removeTeamMember",
     tag = "teams",
     summary = "Remove team member",
-    description = "Needs Admin in the team.",
+    description = "Needs Admin in the team. Members of the team's identity provider group return 409. Remove the user from that group instead.",
     params(TeamPath),
     request_body = RemoveTeamMemberRequest,
     responses((status = OK, description = "OK", body = String, content_type = "application/json"), WebError)
 )]
 pub async fn delete_team_members(
     TeamScope { team, db, .. }: TeamScope<Admin>,
+    state: State<Arc<ServerState>>,
     audit: Audit,
     JsonBody(body): JsonBody<RemoveTeamMemberRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
@@ -267,6 +281,7 @@ pub async fn delete_team_members(
         .await?
         .ok_or(SharedRefusal::NotAMember(Resource::Team))?;
     ensure_not_state_managed(&membership)?;
+    ensure_not_identity_provider_group_member(&state, &team, &membership)?;
 
     ensure_not_last_admin(&tx, team.id, &membership).await?;
     gradient_db::teams::members::remove_member(&tx, membership).await?;

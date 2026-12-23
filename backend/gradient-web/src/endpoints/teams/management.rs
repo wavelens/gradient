@@ -298,6 +298,7 @@ pub async fn patch_team(
     }
 
     let team_id = team.id;
+    let before = team.clone();
     let mut active: ATeam = team.into();
     if let Some(display_name) = body.display_name {
         active.display_name = Set(display_name.trim().to_string());
@@ -323,9 +324,12 @@ pub async fn patch_team(
     if let Some(group) = body.scim_group {
         active.scim_group = Set(blank_to_none(group));
     }
-    gradient_db::teams::update(&db.web_db, active)
+    let tx = db.web_db.inner().begin().await?;
+    let after = gradient_db::teams::update(&tx, active)
         .await
         .map_err(|e| WebError::from_db_err(e, Resource::ScimGroup))?;
+    gradient_db::teams::members::delete_old_group_memberships(&tx, &before, &after).await?;
+    tx.commit().await?;
 
     audit
         .write(

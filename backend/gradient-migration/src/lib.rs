@@ -84,6 +84,7 @@ mod m20270322_000000_git_hosts_add_and_fill_evaluation_is_from_fork_pull_request
 mod m20270329_000000_accounts_add_team_roles_to_access_views;
 mod m20270329_000001_accounts_created_by_null_on_user_delete;
 mod m20270329_000002_accounts_add_created_by_to_api_and_ssh_keys;
+mod m20270329_000003_accounts_drop_team_source_rewrite_trigger;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -255,6 +256,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270329_000000_accounts_add_team_roles_to_access_views::Migration),
             Box::new(m20270329_000001_accounts_created_by_null_on_user_delete::Migration),
             Box::new(m20270329_000002_accounts_add_created_by_to_api_and_ssh_keys::Migration),
+            Box::new(m20270329_000003_accounts_drop_team_source_rewrite_trigger::Migration),
         ]
     }
 }

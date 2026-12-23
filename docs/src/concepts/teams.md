@@ -71,8 +71,10 @@ Owner team changes make Gradient delete the owner grant. Edits to that grant by 
 
 A team can sync with an identity provider group. See [Single Sign-On](../guides/sso.md) for setup instructions.
 
-- `oidc_group`: users in that group join the team at sign-in. Removal from the claim removes them from the team.
+- `oidc_group`: users in that group join the team at sign-in. They leave the team at the next sign-in without the group in the claim.
 - `scim_group`: the provider can manage the team's membership directly.
+
+Members from a group can also be Admins and still leave with the group. The last Admin of a team stays. Removal by hand fails for members from a group.
 
 Only superusers can edit these two fields.
 

@@ -50,8 +50,25 @@ struct IdTokenClaims {
     name: Option<String>,
     #[serde(default)]
     preferred_username: Option<String>,
-    #[serde(default)]
-    groups: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_groups")]
+    groups: Option<Vec<String>>,
+}
+
+fn deserialize_groups<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(
+        Option::<OneOrMany>::deserialize(deserializer)?.map(|groups| match groups {
+            OneOrMany::One(group) => vec![group],
+            OneOrMany::Many(groups) => groups,
+        }),
+    )
 }
 
 impl IdTokenClaims {
@@ -276,12 +293,23 @@ pub async fn oidc_login_verify(
         issuer: identity.issuer.clone(),
         subject: identity.subject.clone(),
     };
+    let has_groups_claim = identity.groups.is_some();
     let user = sign_in_external(
         &state.web_db,
         identity,
         PasswordLogin::of(&state.login_methods()),
     )
     .await?;
+    if !has_groups_claim
+        && gradient_db::teams::any_team_has_oidc_group(&state.web_db)
+            .await
+            .unwrap_or(false)
+    {
+        tracing::warn!(
+            username = %user.username,
+            "The ID token has no `groups` claim. This sign-in left the user's team memberships unchanged. Check `oidc.scopes` and the group settings of the identity provider."
+        );
+    }
     Ok((user, identity_link))
 }
 
@@ -337,7 +365,7 @@ fn external_identity(claims: IdTokenClaims) -> ExternalIdentity {
         username,
         email,
         name: claims.name,
-        groups: Some(claims.groups),
+        groups: claims.groups,
         overwritten_fields: OverwrittenAccountFields {
             email: true,
             display_name: true,
@@ -353,6 +381,27 @@ mod tests {
     };
     use jsonwebtoken::{EncodingKey, Header, encode};
     use serde_json::json;
+
+    #[test]
+    fn missing_groups_claim_differs_from_an_empty_list_and_one_string_is_accepted() {
+        for (groups, expected) in [
+            (None, None),
+            (Some(json!(null)), None),
+            (Some(json!([])), Some(vec![])),
+            (Some(json!("eng")), Some(vec!["eng".to_owned()])),
+            (
+                Some(json!(["eng", "ops"])),
+                Some(vec!["eng".to_owned(), "ops".to_owned()]),
+            ),
+        ] {
+            let mut token = json!({ "iss": "https://provider.example.com", "sub": "42" });
+            if let Some(groups) = groups {
+                token["groups"] = groups;
+            }
+            let claims: IdTokenClaims = serde_json::from_value(token).unwrap();
+            assert_eq!(external_identity(claims).groups, expected);
+        }
+    }
 
     fn claims(email_verified: serde_json::Value) -> IdTokenClaims {
         serde_json::from_value(json!({

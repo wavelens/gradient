@@ -325,6 +325,14 @@ ORDER BY cache.name, stored.package;
 - Claims of accounts with an unverified email address remove the memberships and pending invitations. Accounts with verified addresses keep both.
 - Takeovers through `existing_account_id` also remove all memberships and pending invitations.
 
+### Identity Provider Groups and SCIM
+
+- SCIM can now list, modify and deactivate accounts that sign in through the built-in OIDC provider. Accounts in the state file stay inaccessible to SCIM. `scim.hardDelete` can delete only accounts that SCIM created. Gradient deactivates the others.
+- Sign-ins without a `groups` claim no longer delete team memberships. Only an empty claim can remove them.
+- Members from a group now also leave the team as Admins. Earlier versions kept them after a change to the Admin role. The last Admin of a team stays.
+- Members from a group leave after a removal of that `oidc_group` or `scim_group` from the team. Removal of such a member by hand fails with status 409 while the group is set.
+- Usernames from an identity provider or the state file can contain `.` and `@`. New registrations can use `.` too.
+
 ### Roles, Invitations and Keys
 
 - Direct roles and team roles now add up. Members with both have the permissions of both roles.

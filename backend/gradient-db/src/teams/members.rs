@@ -6,7 +6,8 @@
 
 use gradient_types::*;
 
-use sea_orm::sea_query::OnConflict;
+use crate::users::{ScimAccountAccess, scim_account_access_condition};
+use sea_orm::sea_query::{Expr, ExprTrait, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel, JoinType,
     PaginatorTrait, QueryFilter, QuerySelect, RelationTrait,
@@ -44,20 +45,21 @@ pub async fn sync_group_memberships<C: ConnectionTrait>(
             && synced.contains(&membership.team)
             && !wanted.contains(&membership.team)
         {
-            ETeamUser::delete_by_id(membership.id).exec(db).await?;
+            delete_idp_group_member_unless_last_admin(db, membership).await?;
         }
     }
 
     for team in wanted.difference(&present) {
-        MTeamUser {
-            id: TeamUserId::now_v7(),
-            team: *team,
-            user,
-            role: TeamRole::Member,
-            source: TeamMemberSource::SignInGroupSync,
-        }
-        .into_active_model()
-        .insert(db)
+        add_team_user_if_absent(
+            db,
+            MTeamUser {
+                id: TeamUserId::now_v7(),
+                team: *team,
+                user,
+                role: TeamRole::Member,
+                source: TeamMemberSource::SignInGroupSync,
+            },
+        )
         .await?;
     }
 
@@ -158,8 +160,77 @@ pub async fn memberships_of<C: ConnectionTrait>(
         .await
 }
 
+pub async fn upsert_scim_member<C: ConnectionTrait>(
+    db: &C,
+    team: TeamId,
+    user: UserId,
+) -> Result<(), DbErr> {
+    let membership = MTeamUser {
+        id: TeamUserId::now_v7(),
+        team,
+        user,
+        role: TeamRole::Member,
+        source: TeamMemberSource::ScimGroup,
+    };
+    ETeamUser::insert(membership.into_active_model())
+        .on_conflict(
+            OnConflict::columns([CTeamUser::Team, CTeamUser::User])
+                .update_column(CTeamUser::Source)
+                .action_and_where(
+                    Expr::col((gradient_entity::team_user::Entity, CTeamUser::Source))
+                        .eq(TeamMemberSource::SignInGroupSync),
+                )
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_idp_group_member_unless_last_admin<C: ConnectionTrait>(
+    db: &C,
+    membership: MTeamUser,
+) -> Result<(), DbErr> {
+    if membership.role == TeamRole::Admin {
+        crate::lookup::lock_for_admin_change::<ETeam, _>(db, membership.team).await?;
+        if admin_count(db, membership.team).await? <= 1 {
+            tracing::warn!(
+                team = %membership.team,
+                user = %membership.user,
+                "The last admin of this team left the group at the identity provider. The user stays in the team until the team has another admin."
+            );
+            return Ok(());
+        }
+    }
+    remove_member(db, membership).await
+}
+
+pub async fn delete_old_group_memberships<C: ConnectionTrait>(
+    db: &C,
+    before: &MTeam,
+    after: &MTeam,
+) -> Result<(), DbErr> {
+    let mut outdated = Vec::new();
+    if before.oidc_group.is_some() && after.oidc_group.is_none() {
+        outdated.push(TeamMemberSource::SignInGroupSync);
+    }
+    if before.scim_group.is_some() && before.scim_group != after.scim_group {
+        outdated.push(TeamMemberSource::ScimGroup);
+    }
+    if outdated.is_empty() {
+        return Ok(());
+    }
+    ETeamUser::delete_many()
+        .filter(CTeamUser::Team.eq(after.id))
+        .filter(CTeamUser::Source.is_in(outdated))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 pub async fn scim_memberships_of_team<C: ConnectionTrait>(
     db: &C,
+    access: &ScimAccountAccess,
     team: TeamId,
 ) -> Result<Vec<MTeamUser>, DbErr> {
     ETeamUser::find()
@@ -168,7 +239,7 @@ pub async fn scim_memberships_of_team<C: ConnectionTrait>(
             gradient_entity::team_user::Relation::User.def(),
         )
         .filter(CTeamUser::Team.eq(team))
-        .filter(CUser::AccountOrigin.eq(AccountOrigin::ScimProvisionedByIdentityProvider))
+        .filter(scim_account_access_condition(access))
         .all(db)
         .await
 }
@@ -178,13 +249,18 @@ pub async fn remove_group_member<C: ConnectionTrait>(
     team: TeamId,
     user: UserId,
 ) -> Result<(), DbErr> {
-    ETeamUser::delete_many()
-        .filter(CTeamUser::Team.eq(team))
-        .filter(CTeamUser::User.eq(user))
-        .filter(CTeamUser::Source.eq(TeamMemberSource::ScimGroup))
-        .exec(db)
-        .await?;
-    Ok(())
+    let membership = membership(db, team, user).await?;
+    match membership.filter(|membership| is_group_source(membership.source)) {
+        Some(membership) => delete_idp_group_member_unless_last_admin(db, membership).await,
+        None => Ok(()),
+    }
+}
+
+pub fn is_group_source(source: TeamMemberSource) -> bool {
+    matches!(
+        source,
+        TeamMemberSource::ScimGroup | TeamMemberSource::SignInGroupSync
+    )
 }
 
 #[cfg(test)]
@@ -211,135 +287,140 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_m20261223_old_server_membership_source_2_becomes_source_3_unless_scim_provisioned_and_team_has_scim_group()
-     {
-        let db = gradient_fixtures::database::TestDatabase::create().await;
-        let conn = db.connection();
-        let mut users = Vec::new();
-        for (username, origin) in [
-            (
-                "signed-in",
-                AccountOrigin::CreatedOnFirstSignInWithExternalLoginProvider,
-            ),
-            ("scim", AccountOrigin::ScimProvisionedByIdentityProvider),
-        ] {
-            let user = crate::rows::insert::<EUser, _>(
-                &conn,
-                MUser {
-                    id: UserId::now_v7(),
-                    username: username.into(),
-                    name: username.into(),
-                    email: format!("{username}@x.io"),
-                    account_origin: origin,
-                    active: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("the account is written");
-            users.push(user.id);
-        }
-        let (signed_in, scim) = (users[0], users[1]);
-        let mut teams = Vec::new();
-        for (name, scim_group) in [("oidc-only", None), ("scim-backed", Some("acme"))] {
-            let team = crate::rows::insert::<ETeam, _>(
-                &conn,
-                MTeam {
-                    id: TeamId::now_v7(),
-                    name: name.into(),
-                    display_name: name.into(),
-                    oidc_group: Some(format!("{name}-group")),
-                    scim_group: scim_group.map(str::to_owned),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("the team is written");
-            teams.push(team.id);
-        }
-        let (oidc_only, scim_backed) = (teams[0], teams[1]);
-
-        let mut expected = Vec::new();
-        for (team, user, migrated) in [
-            (oidc_only, scim, TeamMemberSource::SignInGroupSync),
-            (scim_backed, signed_in, TeamMemberSource::SignInGroupSync),
-            (scim_backed, scim, TeamMemberSource::ScimGroup),
-        ] {
-            let id = TeamUserId::now_v7();
-            db.execute(&format!(
-                "INSERT INTO team_user (id, team, \"user\", role, source) \
-                 VALUES ('{id}', '{team}', '{user}', 1, 2);"
-            ))
-            .await;
-            expected.push((id, migrated));
-        }
-        let updated = TeamUserId::now_v7();
-        db.execute(&format!(
-            "INSERT INTO team_user (id, team, \"user\", role, source) \
-             VALUES ('{updated}', '{oidc_only}', '{signed_in}', 1, 0); \
-             UPDATE team_user SET source = 2 WHERE id = '{updated}';"
-        ))
-        .await;
-        expected.push((updated, TeamMemberSource::SignInGroupSync));
-
-        for (id, migrated) in expected {
-            let stored = db
-                .find::<ETeamUser>(id)
-                .await
-                .expect("the membership exists");
-            assert_eq!(stored.source, migrated, "{stored:?}");
-        }
-        db.finish().await;
+    struct TeamWithGroupMember {
+        db: gradient_fixtures::database::TestDatabase,
+        conn: sea_orm::DatabaseConnection,
+        team: MTeam,
+        user: UserId,
     }
 
-    #[tokio::test]
-    async fn test_team_user_trigger_keeps_source_2_when_role_changes_after_scim_group_cleared() {
+    async fn team_with_group_member(
+        role: TeamRole,
+        source: TeamMemberSource,
+    ) -> TeamWithGroupMember {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
-        let user = crate::rows::insert::<EUser, _>(
-            &conn,
-            MUser {
-                id: UserId::now_v7(),
-                username: "scim".into(),
-                name: "scim".into(),
-                email: "scim@x.io".into(),
-                account_origin: AccountOrigin::ScimProvisionedByIdentityProvider,
-                active: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("the account is written");
+        let user = crate::rows::insert::<EUser, _>(&conn, gradient_fixtures::rows::user())
+            .await
+            .expect("the account is written")
+            .id;
         let team = crate::rows::insert::<ETeam, _>(
             &conn,
             MTeam {
-                id: TeamId::now_v7(),
-                name: "scim-backed".into(),
-                display_name: "scim-backed".into(),
-                scim_group: Some("acme".into()),
-                ..Default::default()
+                scim_group: Some("eng".into()),
+                created_by: None,
+                ..team("eng")
             },
         )
         .await
         .expect("the team is written");
-        let membership = TeamUserId::now_v7();
-        db.execute(&format!(
-            "INSERT INTO team_user (id, team, \"user\", role, source) \
-             VALUES ('{membership}', '{team}', '{user}', 1, 2); \
-             UPDATE team SET scim_group = NULL WHERE id = '{team}'; \
-             UPDATE team_user SET role = 0 WHERE id = '{membership}';",
-            team = team.id,
-            user = user.id,
-        ))
-        .await;
+        crate::rows::insert::<ETeamUser, _>(
+            &conn,
+            MTeamUser {
+                role,
+                ..membership(team.id, user, source)
+            },
+        )
+        .await
+        .expect("the membership is written");
+        TeamWithGroupMember {
+            db,
+            conn,
+            team,
+            user,
+        }
+    }
 
-        let stored = db
-            .find::<ETeamUser>(membership)
+    async fn add_admin(conn: &sea_orm::DatabaseConnection, team: TeamId) {
+        let admin = crate::rows::insert::<EUser, _>(
+            conn,
+            MUser {
+                id: UserId::now_v7(),
+                username: "other-admin".into(),
+                email: "other-admin@x.io".into(),
+                ..gradient_fixtures::rows::user()
+            },
+        )
+        .await
+        .expect("the admin is written");
+        crate::rows::insert::<ETeamUser, _>(
+            conn,
+            MTeamUser {
+                role: TeamRole::Admin,
+                ..membership(team, admin.id, TeamMemberSource::Api)
+            },
+        )
+        .await
+        .expect("the admin joins the team");
+    }
+
+    #[tokio::test]
+    async fn synced_admin_leaves_the_team_with_the_group_unless_no_other_admin_exists() {
+        let t = team_with_group_member(TeamRole::Admin, TeamMemberSource::SignInGroupSync).await;
+
+        sync_group_memberships(&t.conn, t.user, &[]).await.unwrap();
+        assert!(membership_exists(&t).await, "the last admin stays");
+
+        add_admin(&t.conn, t.team.id).await;
+        sync_group_memberships(&t.conn, t.user, &[]).await.unwrap();
+        assert!(!membership_exists(&t).await);
+        t.db.finish().await;
+    }
+
+    async fn membership_exists(t: &TeamWithGroupMember) -> bool {
+        super::membership(&t.conn, t.team.id, t.user)
             .await
-            .expect("the membership exists");
-        assert_eq!(stored.source, TeamMemberSource::ScimGroup, "{stored:?}");
-        db.finish().await;
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn scim_member_takes_over_the_sign_in_group_row_but_no_manual_row() {
+        for (source, expected) in [
+            (
+                TeamMemberSource::SignInGroupSync,
+                TeamMemberSource::ScimGroup,
+            ),
+            (TeamMemberSource::Api, TeamMemberSource::Api),
+        ] {
+            let t = team_with_group_member(TeamRole::Member, source).await;
+
+            upsert_scim_member(&t.conn, t.team.id, t.user)
+                .await
+                .unwrap();
+
+            let stored = super::membership(&t.conn, t.team.id, t.user).await.unwrap();
+            assert_eq!(stored.unwrap().source, expected);
+            t.db.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn members_of_a_group_leave_when_the_team_no_longer_names_the_group() {
+        use TeamMemberSource::{Api, ScimGroup, SignInGroupSync};
+        let renamed = || Some("renamed".to_owned());
+        for (source, oidc_group, scim_group, stays) in [
+            (SignInGroupSync, None, Some("eng".to_owned()), false),
+            (SignInGroupSync, renamed(), Some("eng".to_owned()), true),
+            (ScimGroup, Some("eng".to_owned()), None, false),
+            (ScimGroup, Some("eng".to_owned()), renamed(), false),
+            (ScimGroup, None, Some("eng".to_owned()), true),
+            (Api, None, None, true),
+        ] {
+            let t = team_with_group_member(TeamRole::Member, source).await;
+            let after = MTeam {
+                oidc_group,
+                scim_group,
+                ..t.team.clone()
+            };
+
+            delete_old_group_memberships(&t.conn, &t.team, &after)
+                .await
+                .unwrap();
+
+            assert_eq!(membership_exists(&t).await, stays, "{source:?} {after:?}");
+            t.db.finish().await;
+        }
     }
 
     #[tokio::test]
@@ -401,11 +482,6 @@ mod tests {
                 last_insert_id: 0,
                 rows_affected: 1,
             }])
-            .append_query_results([vec![membership(
-                joined.id,
-                user,
-                TeamMemberSource::SignInGroupSync,
-            )]])
             .append_exec_results([MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 1,

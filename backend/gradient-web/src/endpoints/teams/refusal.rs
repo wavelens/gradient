@@ -22,6 +22,10 @@ pub(crate) enum TeamRefusal {
     InvalidNewProjectRole,
     #[error("member is managed by server state")]
     MemberManagedByState,
+    #[error(
+        "This member originated in group {0} of the ID provider. Remove the user from that group instead."
+    )]
+    MemberFromIdentityGroup(String),
 }
 
 impl Refusal for TeamRefusal {
@@ -32,7 +36,9 @@ impl Refusal for TeamRefusal {
             | Self::RoleRequiredForUsers
             | Self::InvalidNewProjectRole => RefusalStatus::BadRequest,
             Self::WorkersNeedTeamAdmin | Self::UserAccessNeedsTeamAdmin => RefusalStatus::Forbidden,
-            Self::MemberManagedByState => RefusalStatus::Conflict,
+            Self::MemberManagedByState | Self::MemberFromIdentityGroup(_) => {
+                RefusalStatus::Conflict
+            }
         }
     }
 }

@@ -1128,20 +1128,20 @@ fn state_project_members_validator_refuses_unknown_user() {
 fn state_declared_user_and_project_validator_rejects_invalid_fields() {
     let json = r#"{
         "users": {
-            "a@b": { "username": "a@b", "name": "Alice", "email": "not-an-email", "password_file": "/dev/null" }
+            "a b": { "username": "a b", "name": "Alice", "email": "not-an-email", "password_file": "/dev/null" }
         },
         "projects": {
             "Acme Corp": {
                 "name": "Acme Corp", "display_name": "ACME",
-                "private_key_file": "/dev/null", "public": false, "created_by": "a@b"
+                "private_key_file": "/dev/null", "public": false, "created_by": "a b"
             }
         }
     }"#;
     let cfg: StateConfiguration = serde_json::from_str(json).unwrap();
     let fields: Vec<String> = cfg.validate().errors.into_iter().map(|e| e.field).collect();
     for expected in [
-        "users.a@b.username",
-        "users.a@b.email",
+        "users.a b.username",
+        "users.a b.email",
         "projects.Acme Corp.name",
     ] {
         assert!(

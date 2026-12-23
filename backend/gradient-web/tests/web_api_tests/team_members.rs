@@ -14,9 +14,11 @@ use gradient_entity::ids::*;
 use gradient_entity::team_user::{TeamMemberSource, TeamRole};
 use gradient_entity::{team, team_invitation, team_user};
 use gradient_fixtures::ids::{team_id, user_id};
-use gradient_fixtures::mock::{exec_ok, mock_db};
+use gradient_fixtures::mock::{all_statements, exec_ok, mock_db};
 use gradient_fixtures::rows::{team, team_member, user};
 use gradient_fixtures::test_date;
+use gradient_test_support::fakes::oidc_provider::enable_fake_oidc;
+use gradient_test_support::state::TestState;
 use gradient_test_support::web::{bearer, make_test_server, signed_in, with_auth};
 use gradient_types::SessionId;
 use sea_orm::MockDatabase;
@@ -227,7 +229,7 @@ async fn the_last_admin_cannot_be_demoted() {
 }
 
 #[tokio::test]
-async fn a_group_member_made_admin_stays_past_the_group_sync() {
+async fn a_group_member_made_admin_keeps_the_group_as_source() {
     let session_id = SessionId::now_v7();
     let group_member = team_user::Model {
         source: TeamMemberSource::SignInGroupSync,
@@ -240,7 +242,6 @@ async fn a_group_member_made_admin_stays_past_the_group_sync() {
         .append_query_results([vec![group_member.clone()]])
         .append_query_results([vec![team_user::Model {
             role: TeamRole::Admin,
-            source: TeamMemberSource::Api,
             ..group_member
         }]])
         .into_connection();
@@ -253,4 +254,46 @@ async fn a_group_member_made_admin_stays_past_the_group_sync() {
         .await;
 
     res.assert_status_ok();
+    drop(server);
+    let update = all_statements(conn.into_transaction_log())
+        .into_iter()
+        .find(|statement| statement.sql.starts_with("UPDATE \"team_user\""))
+        .expect("the role is written");
+    assert!(!update.sql.contains("\"source\" ="), "{}", update.sql);
+}
+
+#[tokio::test]
+async fn a_member_from_an_active_identity_group_cannot_be_removed_by_hand() {
+    for (group, status) in [(Some("eng"), StatusCode::CONFLICT), (None, StatusCode::OK)] {
+        let (db, auth) = signed_in();
+        let conn = db
+            .append_query_results([vec![team::Model {
+                oidc_group: group.map(str::to_owned),
+                ..team()
+            }]])
+            .append_query_results([vec![member_row(user_id(), TeamRole::Admin)]])
+            .append_query_results([vec![other_user()]])
+            .append_query_results([vec![team()]])
+            .append_query_results([vec![team_user::Model {
+                source: TeamMemberSource::SignInGroupSync,
+                ..member_row(other_user_id(), TeamRole::Member)
+            }]])
+            .append_exec_results([exec_ok()])
+            .into_connection();
+        let server = TestState::new()
+            .web_db(conn)
+            .cli(|cli| enable_fake_oidc(cli, "https://idp.example.com".into()))
+            .server();
+
+        let res = server
+            .delete("/api/v1/teams/platform/members")
+            .add_header("authorization", auth)
+            .json(&json!({ "user": "otheruser" }))
+            .await;
+
+        res.assert_status(status);
+        if group.is_some() {
+            assert!(res.text().contains("group eng"), "{}", res.text());
+        }
+    }
 }

@@ -88,6 +88,7 @@ fn build_user_info_response_from_user_row_and_cache_creation_permission(
         username: user.username.clone(),
         name: user.name.clone(),
         email: user.email.clone(),
+        email_verified: user.email_verified,
         superuser: user.superuser,
         last_seen_version: user.last_seen_version.clone(),
         can_create_cache,
@@ -141,6 +142,7 @@ fn build_get_user_settings_response_from_user_login_identities_and_login_methods
     user: &MUser,
     identities: &[MUserIdentity],
     methods: &LoginMethods,
+    scim_enabled: bool,
 ) -> GetUserSettingsResponse {
     let has_password = user.password.is_some();
     GetUserSettingsResponse {
@@ -156,11 +158,16 @@ fn build_get_user_settings_response_from_user_login_identities_and_login_methods
                 can_disconnect: can_disconnect(methods, has_password, identities, p.issuer()),
             })
             .collect(),
-        managed: user.managed,
+        managed: is_managed_by_scim_or_state_file(user, scim_enabled),
         username: user.username.clone(),
         name: user.name.clone(),
         email: user.email.clone(),
     }
+}
+
+fn is_managed_by_scim_or_state_file(user: &MUser, scim_enabled: bool) -> bool {
+    user.managed
+        && (scim_enabled || user.account_origin != AccountOrigin::ScimProvisionedByIdentityProvider)
 }
 
 fn has_oidc_identity(identities: &[MUserIdentity], methods: &LoginMethods) -> bool {
@@ -290,7 +297,7 @@ pub(crate) async fn delete(
     Extension(user): Extension<MUser>,
     JsonBody(body): JsonBody<DeleteUserRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
-    if user.managed {
+    if is_managed_by_scim_or_state_file(&user, state.config.scim.is_some()) {
         return Err(SharedRefusal::StateManaged(Change::Delete, Resource::User).into());
     }
     if user.password.is_some() {
@@ -728,6 +735,7 @@ pub async fn get_settings(
             &user,
             &identities,
             &state.login_methods(),
+            state.config.scim.is_some(),
         ),
     };
 
@@ -750,7 +758,7 @@ pub async fn patch_settings(
     Extension(user): Extension<MUser>,
     JsonBody(body): JsonBody<PatchUserSettingsRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
-    if user.managed {
+    if is_managed_by_scim_or_state_file(&user, state.config.scim.is_some()) {
         return Err(SharedRefusal::StateManaged(Change::Modify, Resource::User).into());
     }
 
@@ -760,6 +768,7 @@ pub async fn patch_settings(
     }
 
     let user_id = user.id;
+    let current_username = user.username.clone();
     let previous_email_address = user.email.clone();
     let verification_email_recipient_name = user.name.clone();
     let requires_verification = state
@@ -775,7 +784,10 @@ pub async fn patch_settings(
     ]);
     let mut auser: AUser = user.into();
 
-    if let Some(username) = body.username {
+    if let Some(username) = body
+        .username
+        .filter(|username| *username != current_username)
+    {
         if let Err(e) = validate_username(&username) {
             return Err(WebError::invalid_username(e.to_string()));
         }

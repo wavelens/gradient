@@ -15568,7 +15568,7 @@ paths:
       tags:
       - teams
       summary: Remove team member
-      description: Needs Admin in the team.
+      description: Needs Admin in the team. Members of the team's identity provider group return 409. Remove the user from that group instead.
       operationId: removeTeamMember
       parameters:
       - name: team
@@ -18158,7 +18158,7 @@ paths:
       tags:
       - scim
       summary: List SCIM groups
-      description: List SCIM groups. A SCIM group is a team with `scim_group` set. SCIM can't create groups. Group members are team members whose accounts SCIM provisioned. The response leaves out members from another method. The endpoint can take `displayName eq "..."` filters.
+      description: List SCIM groups. A SCIM group is a team with `scim_group` set. SCIM can't create groups. Group members are team members from an identity provider group whose accounts SCIM can manage. The response leaves out members from another method. The endpoint can take `displayName eq "..."` filters.
       operationId: scimListGroups
       parameters:
       - name: filter
@@ -18249,7 +18249,7 @@ paths:
       tags:
       - scim
       summary: Patch SCIM group membership
-      description: Use this endpoint to add, remove, or replace members of the team named in `scim_group`. Users from the add operation join as members. Use `replace` with `members` to remove members that SCIM added and that the new list doesn't contain. Members added manually or by the state remain. Set member values in `add` and `replace` to ids of users that SCIM provisioned. Other ids return 400. Let `remove` skip ids that don't belong to such users. Rejected operations leave the whole request unapplied. Return 404 for an unknown group name.
+      description: Use this endpoint to add, remove, or replace members of the team named in `scim_group`. Users from the add operation join as members. Use `replace` with `members` to remove members from the group that the new list doesn't contain. Use `remove` with the path `members` and no value to remove all of them. The last admin of a team remains. Members added manually or by the state remain. Set member values in `add` and `replace` to ids of users that SCIM can manage. Other ids return 400. Let `remove` skip ids that don't belong to such users. Rejected operations leave the whole request unapplied. Return 404 for an unknown group name.
       operationId: scimPatchGroup
       parameters:
       - name: id
@@ -18364,7 +18364,7 @@ paths:
       tags:
       - scim
       summary: List / filter SCIM users
-      description: Call this endpoint to list SCIM-provisioned users. Other origins are the state file, registration, and external sign-in. Users from those origins don't appear here. This endpoint can apply a subset of filters from `userName eq "..."` and `externalId eq "..."`. This endpoint can also paginate with `startIndex`/`count`.
+      description: Return a list of users that SCIM can manage. These include users that SCIM created and users who sign in through the OIDC provider. The response does not include users in the state file or users from other login providers. Use filters `userName eq "..."` and `externalId eq "..."` on this endpoint and paginate with `startIndex` and `count`.
       operationId: scimListUsers
       parameters:
       - name: filter
@@ -18421,7 +18421,7 @@ paths:
       tags:
       - scim
       summary: Provision a SCIM user
-      description: Create a passwordless user for SCIM to own. Only accept that user on the first external sign-in if the provider claims include a verified email address equal to the user's email. Invalid `userName` values or email addresses return 400. `userName` conflicts return 409.
+      description: Create a passwordless user for SCIM to own. Only accept that user on the first external sign-in if the provider claims include a verified email address equal to the user's email. An existing user of the OIDC provider with the same `userName` and email address is updated instead. Invalid `userName` values or email addresses return 400. Other `userName` conflicts return 409.
       operationId: scimCreateUser
       requestBody:
         content:
@@ -18563,7 +18563,7 @@ paths:
       summary: Deprovision a SCIM user
       description: |-
         Deactivates the user (`active=false`).
-        `GRADIENT_SCIM_HARD_DELETE=true` can also delete the account and its memberships.
+        `GRADIENT_SCIM_HARD_DELETE=true` can also delete the account and its memberships if SCIM created the account.
         The account stays deactivated when the deletion fails.
       operationId: scimDeleteUser
       parameters:
@@ -29747,6 +29747,8 @@ components:
           type: string
         email:
           type: string
+        email_verified:
+          type: boolean
         superuser:
           type: boolean
         last_seen_version:

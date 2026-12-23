@@ -138,12 +138,16 @@ pub enum InputError {
     UsernameTooShort,
     #[error("Username cannot exceed 50 characters")]
     UsernameTooLong,
-    #[error("Username can only contain letters, numbers, underscores, and hyphens")]
+    #[error("Username can only contain letters, numbers, dots, underscores and hyphens")]
     UsernameInvalidCharacters,
-    #[error("Username cannot start or end with underscore or hyphen")]
+    #[error("Username cannot start or end with a dot, underscore, or hyphen")]
     UsernameInvalidStartEnd,
     #[error("Username cannot contain consecutive special characters")]
     UsernameConsecutiveSpecialChars,
+    #[error(
+        "Use 2 to 128 characters for a username. Allowed characters are ASCII letters, digits, `.`, `_`, `-` and `@`. Start and end with a letter or digit."
+    )]
+    UsernameInvalidFormat,
     #[error("This username is reserved and cannot be used")]
     UsernameReserved,
     #[error("Email address is invalid")]
@@ -268,11 +272,6 @@ pub fn load_secret_bytes(f: &str) -> anyhow::Result<super::secret::SecretBytes> 
 }
 
 pub fn validate_username(username: &str) -> Result<(), InputError> {
-    validate_username_syntax(username)?;
-    reject_reserved_username(username)
-}
-
-pub fn validate_username_syntax(username: &str) -> Result<(), InputError> {
     if username.is_empty() {
         return Err(InputError::UsernameEmpty);
     }
@@ -287,28 +286,43 @@ pub fn validate_username_syntax(username: &str) -> Result<(), InputError> {
 
     if !username
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        .all(|c| c.is_ascii_alphanumeric() || is_username_separator(c))
     {
         return Err(InputError::UsernameInvalidCharacters);
     }
 
-    if username.starts_with('_')
-        || username.starts_with('-')
-        || username.ends_with('_')
-        || username.ends_with('-')
-    {
+    if username.starts_with(is_username_separator) || username.ends_with(is_username_separator) {
         return Err(InputError::UsernameInvalidStartEnd);
     }
 
-    if username.contains("__")
-        || username.contains("--")
-        || username.contains("_-")
-        || username.contains("-_")
+    let separators = username.chars().map(is_username_separator);
+    if separators
+        .clone()
+        .zip(separators.skip(1))
+        .any(|pair| pair == (true, true))
     {
         return Err(InputError::UsernameConsecutiveSpecialChars);
     }
 
-    Ok(())
+    reject_reserved_username(username)
+}
+
+fn is_username_separator(c: char) -> bool {
+    matches!(c, '.' | '_' | '-')
+}
+
+pub fn validate_external_username(username: &str) -> Result<(), InputError> {
+    let valid = (2..=128).contains(&username.len())
+        && username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '@' || is_username_separator(c))
+        && username.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && username.ends_with(|c: char| c.is_ascii_alphanumeric());
+    if valid {
+        Ok(())
+    } else {
+        Err(InputError::UsernameInvalidFormat)
+    }
 }
 
 pub fn reject_reserved_username(username: &str) -> Result<(), InputError> {

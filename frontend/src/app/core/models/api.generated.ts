@@ -3763,6 +3763,7 @@ export interface UserInfoResponse {
   username: string;
   name: string;
   email: string;
+  email_verified?: boolean;
   superuser: boolean;
   last_seen_version?: string | null;
   can_create_cache: boolean;

@@ -78,7 +78,7 @@ impl<'a> StateApplicator<'a> {
 
         if let Some(row) = existing {
             let id = row.id;
-            let mut active: team::ActiveModel = row.into();
+            let mut active: team::ActiveModel = row.clone().into();
             active.display_name = Set(state_team.display_name.clone());
             active.oidc_group = Set(state_team.oidc_group.clone());
             active.scim_group = Set(state_team.scim_group.clone());
@@ -86,7 +86,9 @@ impl<'a> StateApplicator<'a> {
             active.new_project_workers = Set(state_team.new_projects.workers);
             active.new_project_role = Set(new_project_role);
             active.managed = Set(true);
-            active.update(self.db).await?;
+            let updated = active.update(self.db).await?;
+            gradient_db::teams::members::delete_old_group_memberships(self.db, &row, &updated)
+                .await?;
             tracing::info!(team = %state_team.name, "Updated managed team");
             return Ok(id);
         }

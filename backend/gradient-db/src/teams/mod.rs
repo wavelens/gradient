@@ -131,6 +131,14 @@ pub async fn all_teams_with_counts_and_role_of_user<C: ConnectionTrait>(
         .collect())
 }
 
+pub async fn any_team_has_oidc_group<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr> {
+    Ok(ETeam::find()
+        .filter(CTeam::OidcGroup.is_not_null())
+        .one(db)
+        .await?
+        .is_some())
+}
+
 pub async fn linked_to_scim_group<C: ConnectionTrait>(
     db: &C,
     group: Option<&str>,

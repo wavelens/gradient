@@ -6,12 +6,14 @@
 
 use axum::http::StatusCode;
 use axum_test::TestServer;
+use gradient_core::{AuthorizeRequest, CodeExchange, ExternalIdentity, LoginProvider};
 use gradient_db::rows::insert;
 use gradient_db::users::{ValidatedNewUser, insert_user_account};
 use gradient_entity::team_user::{TeamMemberSource, TeamRole};
-use gradient_entity::{team, team_user, user};
+use gradient_entity::{team, team_user, user, user_identity};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::mock::{all_statements, empty_db, mock_db};
+use gradient_test_support::fakes::oidc_provider::enable_fake_oidc;
 use gradient_test_support::state::TestState;
 use gradient_types::{AccountOrigin, TeamId, TeamUserId, UserId};
 use sea_orm::{
@@ -19,9 +21,42 @@ use sea_orm::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 const SCIM_TOKEN: &str = "test-scim-token";
+
+const OIDC_ISSUER: &str = "https://idp.example.com";
+const OTHER_ISSUER: &str = "https://git.example.com";
+
+#[derive(Debug)]
+struct OtherLoginProvider;
+
+#[async_trait::async_trait]
+impl LoginProvider for OtherLoginProvider {
+    fn id(&self) -> &str {
+        "other"
+    }
+    fn label(&self) -> &str {
+        "Other"
+    }
+    fn issuer(&self) -> &str {
+        OTHER_ISSUER
+    }
+    fn replaces_password_login(&self) -> bool {
+        false
+    }
+    fn authorize_url(&self, _: AuthorizeRequest<'_>) -> anyhow::Result<url::Url> {
+        unimplemented!()
+    }
+    async fn identity(
+        &self,
+        _: &reqwest::Client,
+        _: CodeExchange<'_>,
+    ) -> anyhow::Result<ExternalIdentity> {
+        unimplemented!()
+    }
+}
 
 fn write_token() -> String {
     let path = std::env::temp_dir().join(format!("gradient-scim-token-{}", Uuid::now_v7()));
@@ -34,10 +69,10 @@ fn scim_server(db: DatabaseConnection) -> TestServer {
 }
 
 fn scim_server_with(db: DatabaseConnection, hard_delete: bool) -> TestServer {
-    build_server(db, hard_delete)
+    build_server(db, hard_delete, false)
 }
 
-fn build_server(db: DatabaseConnection, hard_delete: bool) -> TestServer {
+fn build_server(db: DatabaseConnection, hard_delete: bool, oidc: bool) -> TestServer {
     let jwt_path = std::env::temp_dir().join(format!("gradient-scim-jwt-{}", Uuid::now_v7()));
     std::fs::write(&jwt_path, "test-jwt-secret").expect("write jwt secret file");
 
@@ -48,7 +83,11 @@ fn build_server(db: DatabaseConnection, hard_delete: bool) -> TestServer {
             cli.scim.enable = true;
             cli.scim.token_file = Some(write_token());
             cli.scim.hard_delete = hard_delete;
+            if oidc {
+                enable_fake_oidc(cli, OIDC_ISSUER.into());
+            }
         })
+        .login_provider(Arc::new(OtherLoginProvider))
         .server()
 }
 
@@ -162,7 +201,7 @@ async fn scim_create_user_returns_201() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scim_create_user_with_at_sign_in_username_returns_invalid_value_and_writes_nothing() {
+async fn scim_create_user_with_unusable_username_returns_invalid_value_and_writes_nothing() {
     let db = mock_db()
         .append_query_results([Vec::<user::Model>::new()])
         .into_connection();
@@ -172,7 +211,7 @@ async fn scim_create_user_with_at_sign_in_username_returns_invalid_value_and_wri
         .add_header("Authorization", auth_header())
         .json(&json!({
             "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
-            "userName": "a@b",
+            "userName": "a b",
             "emails": [{"value": "a@b.io", "primary": true}],
             "active": true
         }))
@@ -434,7 +473,7 @@ async fn scim_patch_group_add_member_joins_the_team() {
 async fn scim_patch_group_replace_members_removes_absent_group_members() {
     let team = scim_team();
     let kept = UserId::now_v7();
-    let dropped = UserId::now_v7();
+    let dropped = team_member(team.id, UserId::now_v7());
     let added_by_hand = team_user::Model {
         source: TeamMemberSource::Api,
         ..team_member(team.id, UserId::now_v7())
@@ -448,7 +487,7 @@ async fn scim_patch_group_replace_members_removes_absent_group_members() {
         }])
         .append_query_results([vec![
             team_member(team.id, kept),
-            team_member(team.id, dropped),
+            dropped.clone(),
             added_by_hand.clone(),
         ]])
         .append_exec_results([MockExecResult {
@@ -474,7 +513,7 @@ async fn scim_patch_group_replace_members_removes_absent_group_members() {
         .collect();
     assert_eq!(deletes.len(), 1, "only the dropped group member leaves");
     assert!(
-        format!("{:?}", deletes[0].values).contains(&dropped.to_string()),
+        format!("{:?}", deletes[0].values).contains(&dropped.id.to_string()),
         "{:?}",
         deletes[0]
     );
@@ -983,5 +1022,205 @@ async fn patch_invalid_display_name_matches_put_and_is_not_stored() {
     }
 
     assert_eq!(answers[0], answers[1]);
+    test_db.finish().await;
+}
+
+async fn insert_account_with_identity(
+    db: &DatabaseConnection,
+    origin: AccountOrigin,
+    username: &str,
+    issuer: &str,
+) -> user::Model {
+    let account = insert_account(db, origin, username, &format!("{username}@corp.io")).await;
+    insert::<user_identity::Entity, _>(
+        db,
+        user_identity::Model {
+            id: gradient_types::UserIdentityId::now_v7(),
+            user: account.id,
+            issuer: issuer.into(),
+            subject: username.into(),
+            created_at: account.created_at,
+        },
+    )
+    .await
+    .expect("insert identity");
+    account
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scim_reaches_accounts_of_the_oidc_provider_only() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    let first_sign_in = AccountOrigin::CreatedOnFirstSignInWithExternalLoginProvider;
+    insert_account_with_identity(&db, first_sign_in, "alice", OIDC_ISSUER).await;
+    insert_account_with_identity(&db, AccountOrigin::PublicRegistration, "bob", OIDC_ISSUER).await;
+    insert_account_with_identity(&db, first_sign_in, "mallory", OTHER_ISSUER).await;
+    insert_account_with_identity(&db, AccountOrigin::DeclaredInStateFile, "ops", OIDC_ISSUER).await;
+    insert_account(&db, AccountOrigin::PublicRegistration, "eve", "eve@self.io").await;
+
+    let mut listed = Vec::new();
+    for oidc in [true, false] {
+        let server = build_server(db.clone(), false, oidc);
+        let res = server
+            .get("/scim/v2/Users")
+            .add_header("Authorization", auth_header())
+            .await;
+        res.assert_status_ok();
+        let names: Vec<String> = res.json::<Value>()["Resources"]
+            .as_array()
+            .expect("a list of users")
+            .iter()
+            .map(|user| user["userName"].as_str().expect("a name").to_owned())
+            .collect();
+        listed.push(names);
+    }
+
+    assert_eq!(listed, [vec!["alice", "bob"], vec![]]);
+    test_db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scim_create_updates_oidc_account_with_same_username_and_email_and_refuses_other_email() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    let origin = AccountOrigin::CreatedOnFirstSignInWithExternalLoginProvider;
+    let alice = insert_account_with_identity(&db, origin, "alice", OIDC_ISSUER).await;
+    let server = build_server(db.clone(), false, true);
+    let create = |email: &'static str| {
+        server
+            .post("/scim/v2/Users")
+            .add_header("Authorization", auth_header())
+            .json(&json!({
+                "userName": "alice",
+                "externalId": "idp-1",
+                "displayName": "Alice Doe",
+                "emails": [{"value": email, "primary": true}],
+                "active": true
+            }))
+    };
+
+    create("alice@other.io")
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    let created = create("Alice@corp.io").await;
+
+    created.assert_status(StatusCode::CREATED);
+    assert_eq!(created.json::<Value>()["id"], alice.id.to_string());
+    drop(server);
+    let stored = test_db.find::<user::Entity>(alice.id).await.expect("alice");
+    assert_eq!(stored.scim_external_id.as_deref(), Some("idp-1"));
+    assert_eq!(stored.name, "Alice Doe");
+    assert_eq!(stored.account_origin, origin);
+    test_db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scim_hard_delete_only_disables_an_account_that_scim_did_not_create() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    let origin = AccountOrigin::CreatedOnFirstSignInWithExternalLoginProvider;
+    let alice = insert_account_with_identity(&db, origin, "alice", OIDC_ISSUER).await;
+    let server = build_server(db.clone(), true, true);
+
+    server
+        .delete(&format!("/scim/v2/Users/{}", alice.id))
+        .add_header("Authorization", auth_header())
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+
+    drop(server);
+    let stored = test_db.find::<user::Entity>(alice.id).await.expect("alice");
+    assert!(!stored.active);
+    test_db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scim_group_patch_reads_every_standard_shape_and_refuses_the_others() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    let carol = insert_account(
+        &db,
+        AccountOrigin::ScimProvisionedByIdentityProvider,
+        "carol",
+        "carol@idp.io",
+    )
+    .await
+    .id
+    .to_string();
+    insert_scim_team(&db).await;
+    let server = scim_server(db.clone());
+    let member = json!({"value": carol});
+    let bad = StatusCode::BAD_REQUEST;
+
+    for (operation, status, members) in [
+        (
+            json!({"op": "add", "value": {"members": [member]}}),
+            StatusCode::OK,
+            1,
+        ),
+        (
+            json!({"op": "remove", "path": "members"}),
+            StatusCode::OK,
+            0,
+        ),
+        (
+            json!({"op": "add", "path": "members", "value": [member]}),
+            StatusCode::OK,
+            1,
+        ),
+        (
+            json!({"op": "replace", "path": "members", "value": member}),
+            bad,
+            1,
+        ),
+        (
+            json!({"op": "replace", "path": "members", "value": [carol]}),
+            bad,
+            1,
+        ),
+        (
+            json!({"op": "replace", "path": "members", "value": [{"id": carol}]}),
+            bad,
+            1,
+        ),
+        (json!({"op": "replace", "path": "members"}), bad, 1),
+        (
+            json!({"op": "replace", "path": "membership", "value": [member]}),
+            bad,
+            1,
+        ),
+        (json!({"op": "remove"}), bad, 1),
+        (
+            json!({"op": "remove", "path": "members[display eq \"carol\"]"}),
+            bad,
+            1,
+        ),
+        (
+            json!({"op": "remove", "path": format!("members[value eq \"{carol}\"]")}),
+            StatusCode::OK,
+            0,
+        ),
+        (
+            json!({"op": "replace", "value": {"members": [member]}}),
+            StatusCode::OK,
+            1,
+        ),
+        (
+            json!({"op": "remove", "path": "members", "value": [member]}),
+            StatusCode::OK,
+            0,
+        ),
+    ] {
+        let res = server
+            .patch("/scim/v2/Groups/acme-eng")
+            .add_header("Authorization", auth_header())
+            .json(&group_patch_body(json!([operation])))
+            .await;
+        assert_eq!(res.status_code(), status, "{operation}");
+        let stored = test_db.rows::<team_user::Entity>().await.len();
+        assert_eq!(stored, members, "{operation}");
+    }
+
+    drop(server);
     test_db.finish().await;
 }

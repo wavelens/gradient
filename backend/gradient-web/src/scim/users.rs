@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use gradient_db::WebDb;
 use std::sync::Arc;
 
 use axum::Json;
@@ -20,6 +19,7 @@ use gradient_entity::user::{ActiveModel as UserActive, Model as UserModel};
 use gradient_types::input::{choose_account_display_name_from_identity_provider, validate_email};
 use gradient_types::{AccountOrigin, UserId};
 
+use super::build_scim_account_access;
 use super::dto::*;
 use super::error::{SCIM_CONTENT_TYPE, ScimError, ScimResult};
 use super::filter::parse_eq_filter;
@@ -62,7 +62,7 @@ pub struct UserListQuery {
     operation_id = "scimListUsers",
     tag = "scim",
     summary = "List / filter SCIM users",
-    description = "Call this endpoint to list SCIM-provisioned users. Other origins are the state file, registration, and external sign-in. Users from those origins don't appear here. This endpoint can apply a subset of filters from `userName eq \"...\"` and `externalId eq \"...\"`. This endpoint can also paginate with `startIndex`/`count`.",
+    description = "Return a list of users that SCIM can manage. These include users that SCIM created and users who sign in through the OIDC provider. The response does not include users in the state file or users from other login providers. Use filters `userName eq \"...\"` and `externalId eq \"...\"` on this endpoint and paginate with `startIndex` and `count`.",
     params(UserListQuery),
     responses((status = OK, description = "User list", body = super::dto::ListResponse<UserResource>, content_type = "application/scim+json"), ScimError)
 )]
@@ -71,6 +71,7 @@ pub async fn list(
     Query(q): Query<UserListQuery>,
 ) -> ScimResult<impl IntoResponse> {
     let db = state.web_db.inner();
+    let access = build_scim_account_access(&state);
     let filter = match q.filter.as_deref() {
         None => ScimUserFilter::Any,
         Some(f) => match parse_eq_filter(f) {
@@ -87,20 +88,12 @@ pub async fn list(
 
     let start = q.start_index.unwrap_or(1).max(1) as u64;
     let count = q.count.unwrap_or(100).clamp(0, 200) as u64;
-    let total = usize::try_from(
-        gradient_db::users::count_scim_provisioned_users_matching_filter(db, &filter).await?,
-    )
-    .unwrap_or(usize::MAX);
+    let total = usize::try_from(gradient_db::users::count_scim_users(db, &access, &filter).await?)
+        .unwrap_or(usize::MAX);
     let rows = if count == 0 {
         Vec::new()
     } else {
-        gradient_db::users::list_scim_provisioned_users_page_matching_filter(
-            db,
-            &filter,
-            start - 1,
-            count,
-        )
-        .await?
+        gradient_db::users::list_scim_users_page(db, &access, &filter, start - 1, count).await?
     };
 
     let resources: Vec<_> = rows.iter().map(UserResource::from).collect();
@@ -127,7 +120,7 @@ pub async fn get(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
 ) -> ScimResult<impl IntoResponse> {
-    let u = find_user(&state.web_db, &id).await?;
+    let u = find_user(&state, &id).await?;
     Ok(scim_json(StatusCode::OK, UserResource::from(&u)))
 }
 
@@ -137,7 +130,7 @@ pub async fn get(
     operation_id = "scimCreateUser",
     tag = "scim",
     summary = "Provision a SCIM user",
-    description = "Create a passwordless user for SCIM to own. Only accept that user on the first external sign-in if the provider claims include a verified email address equal to the user's email. Invalid `userName` values or email addresses return 400. `userName` conflicts return 409.",
+    description = "Create a passwordless user for SCIM to own. Only accept that user on the first external sign-in if the provider claims include a verified email address equal to the user's email. An existing user of the OIDC provider with the same `userName` and email address is updated instead. Invalid `userName` values or email addresses return 400. Other `userName` conflicts return 409.",
     request_body(content = UserRequest, content_type = "application/scim+json"),
     responses((status = CREATED, description = "User created", body = UserResource, content_type = "application/scim+json"), ScimError)
 )]
@@ -146,11 +139,19 @@ pub async fn create(
     Json(body): Json<UserRequest>,
 ) -> ScimResult<impl IntoResponse> {
     let db = state.web_db.inner();
-    if gradient_db::users::by_username(db, &body.user_name)
-        .await?
-        .is_some()
-    {
-        return Err(ScimError::conflict("userName already exists"));
+    if let Some(existing) = gradient_db::users::by_username(db, &body.user_name).await? {
+        let same_person = scim_user_request_primary_email(&body)
+            .is_some_and(|email| email.eq_ignore_ascii_case(&existing.email));
+        if !same_person
+            || existing.account_origin == AccountOrigin::ScimProvisionedByIdentityProvider
+        {
+            return Err(ScimError::conflict("userName already exists"));
+        }
+        let account = find_user(&state, &existing.id.to_string())
+            .await
+            .map_err(|_| ScimError::conflict("userName already exists"))?;
+        let account = overwrite_user(&state, account, &body).await?;
+        return Ok(scim_json(StatusCode::CREATED, UserResource::from(&account)));
     }
 
     let new_user = ValidatedNewUser::new(
@@ -184,22 +185,36 @@ pub async fn replace(
     Path(id): Path<String>,
     Json(body): Json<UserRequest>,
 ) -> ScimResult<impl IntoResponse> {
-    let u = find_user(&state.web_db, &id).await?;
-    let mut active: UserActive = u.into();
-    active.name = Set(scim_user_display_name_from_request(&body));
-    if let Some(email) = scim_user_request_primary_email(&body) {
+    let u = find_user(&state, &id).await?;
+    let u = overwrite_user(&state, u, &body).await?;
+    Ok(scim_json(StatusCode::OK, UserResource::from(&u)))
+}
+
+async fn overwrite_user(
+    state: &ServerState,
+    user: UserModel,
+    body: &UserRequest,
+) -> ScimResult<UserModel> {
+    let mut active: UserActive = user.into();
+    active.name = Set(scim_user_display_name_from_request(body));
+    if let Some(email) = scim_user_request_primary_email(body) {
         validate_email(email).map_err(|e| ScimError::bad_request("invalidValue", e.to_string()))?;
         active.email = Set(email.to_owned());
+        active.email_verified = Set(true);
+        active.email_verification_token = Set(None);
+        active.email_verification_token_expires = Set(None);
+    }
+    if body.external_id.is_some() {
+        active.scim_external_id = Set(body.external_id.clone());
     }
 
     active.active = Set(body.active);
-    let u = gradient_db::users::update_user_and_delete_credentials_when_inactive(
+    gradient_db::users::update_user_and_delete_credentials_when_inactive(
         state.web_db.inner(),
         active,
     )
     .await
-    .map_err(map_user_database_error_to_scim_error)?;
-    Ok(scim_json(StatusCode::OK, UserResource::from(&u)))
+    .map_err(map_user_database_error_to_scim_error)
 }
 
 #[utoipa::path(
@@ -218,7 +233,7 @@ pub async fn patch(
     Path(id): Path<String>,
     Json(body): Json<PatchRequest>,
 ) -> ScimResult<impl IntoResponse> {
-    let u = find_user(&state.web_db, &id).await?;
+    let u = find_user(&state, &id).await?;
     let username = u.username.clone();
     let mut active: UserActive = u.into();
     for op in &body.operations {
@@ -243,7 +258,7 @@ pub async fn patch(
     operation_id = "scimDeleteUser",
     tag = "scim",
     summary = "Deprovision a SCIM user",
-    description = "Deactivates the user (`active=false`).\n`GRADIENT_SCIM_HARD_DELETE=true` can also delete the account and its memberships.\nThe account stays deactivated when the deletion fails.",
+    description = "Deactivates the user (`active=false`).\n`GRADIENT_SCIM_HARD_DELETE=true` can also delete the account and its memberships if SCIM created the account.\nThe account stays deactivated when the deletion fails.",
     params(("id" = String, Path)),
     responses((status = NO_CONTENT, description = "User deprovisioned"), ScimError)
 )]
@@ -251,13 +266,13 @@ pub async fn delete(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
 ) -> ScimResult<impl IntoResponse> {
-    let u = find_user(&state.web_db, &id).await?;
-    let hard = state
-        .config
-        .scim
-        .as_ref()
-        .map(|s| s.hard_delete)
-        .unwrap_or(false);
+    let u = find_user(&state, &id).await?;
+    let hard = u.account_origin == AccountOrigin::ScimProvisionedByIdentityProvider
+        && state
+            .config
+            .scim
+            .as_ref()
+            .is_some_and(|scim| scim.hard_delete);
     let mut active: UserActive = u.into();
     active.active = Set(false);
     let user = gradient_db::users::update_user_and_delete_credentials_when_inactive(
@@ -274,11 +289,12 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn find_user(db: &WebDb, id: &str) -> ScimResult<UserModel> {
+async fn find_user(state: &ServerState, id: &str) -> ScimResult<UserModel> {
     let user_id = id
         .parse::<UserId>()
         .map_err(|_| ScimError::not_found("user not found"))?;
-    gradient_db::users::fetch_scim_provisioned_user_by_id(db.inner(), user_id)
+    let access = build_scim_account_access(state);
+    gradient_db::users::fetch_scim_user_by_id(state.web_db.inner(), &access, user_id)
         .await?
         .ok_or_else(|| ScimError::not_found("user not found"))
 }

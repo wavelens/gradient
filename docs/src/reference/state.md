@@ -236,7 +236,7 @@ These declarations stop the Nix build during validation. Server-side checks at `
 | `new_projects.role` | null or one of `Admin` `Write` `View` | `null` | Project role that a team can grant to its users on projects that belong to that team. |
 | `new_projects.users` | bool | `false` | Team users receive `new_projects.role` on projects that belong to the team with this option on. UI screens show this as "Default role of members on team projects". |
 | `new_projects.workers` | bool | `false` | Turn this on to grant permission to this team's workers on every new project, regardless of project ownership. |
-| `oidc_group` | null or string | `null` | OIDC group whose members join the team at sign-in. They leave the team once the group no longer appears in their `groups` claim. The `groups` scope must be enabled. |
+| `oidc_group` | null or string | `null` | OIDC group whose members join the team at sign-in. They leave the team once the group no longer appears in their `groups` claim. A missing claim changes nothing. The `groups` scope must be enabled. |
 | `scim_group` | null or string | `null` | SCIM group mapped to the team's members. |
 
 ## `workers.<name>`

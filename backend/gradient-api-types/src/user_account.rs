@@ -14,6 +14,8 @@ pub struct UserInfoResponse {
     pub username: String,
     pub name: String,
     pub email: String,
+    #[serde(default)]
+    pub email_verified: bool,
     pub superuser: bool,
     pub last_seen_version: Option<String>,
     pub can_create_cache: bool,

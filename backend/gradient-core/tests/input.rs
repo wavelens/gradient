@@ -185,7 +185,14 @@ fn password_rejects_each_rule_violation() {
 
 #[test]
 fn username_accepts_valid_shapes() {
-    for name in ["alice", "alice_bob", "alice-bob", "a1b", "Bob42"] {
+    for name in [
+        "alice",
+        "alice_bob",
+        "alice-bob",
+        "john.doe",
+        "a1b",
+        "Bob42",
+    ] {
         assert!(validate_username(name).is_ok(), "{name}");
     }
     assert!(validate_username(&"a".repeat(50)).is_ok());
@@ -197,14 +204,16 @@ fn username_rejects_each_rule_violation() {
         ("ab".into(), "3 characters"),
         ("a".repeat(51), "exceed 50 characters"),
         ("alice!bob".into(), "can only contain letters, numbers"),
-        ("alice.bob".into(), "can only contain letters, numbers"),
+        ("alice@bob".into(), "can only contain letters, numbers"),
         ("alice bob".into(), "can only contain letters, numbers"),
-        ("_alice".into(), "cannot start or end with underscore"),
-        ("-alice".into(), "cannot start or end with underscore"),
-        ("alice_".into(), "cannot start or end with underscore"),
-        ("alice-".into(), "cannot start or end with underscore"),
+        ("_alice".into(), "cannot start or end with"),
+        (".alice".into(), "cannot start or end with"),
+        ("-alice".into(), "cannot start or end with"),
+        ("alice_".into(), "cannot start or end with"),
+        ("alice-".into(), "cannot start or end with"),
         ("a__b".into(), "consecutive special characters"),
         ("a--b".into(), "consecutive special characters"),
+        ("a._b".into(), "consecutive special characters"),
         ("a_-b".into(), "consecutive special characters"),
         ("a-_b".into(), "consecutive special characters"),
         ("admin".into(), "reserved and cannot be used"),
@@ -226,18 +235,21 @@ fn username_rejects_each_rule_violation() {
 }
 
 #[test]
-fn username_syntax_check_accepts_reserved_names_that_the_full_check_refuses() {
-    for name in ["admin", "ROOT", "System"] {
-        assert!(validate_username_syntax(name).is_ok(), "{name}");
+fn external_username_accepts_common_directory_names_and_refuses_unsafe_ones() {
+    let longest = "a".repeat(128);
+    for name in ["jo", "john.doe", "john.doe@corp.example", "admin", &longest] {
+        assert!(validate_external_username(name).is_ok(), "{name}");
+    }
+    let too_long = "a".repeat(129);
+    for name in [
+        "", "a", "..", ".jo", "jo.", "@corp", "a b", "a/b", "jörg", "a\nb", &too_long,
+    ] {
         assert_eq!(
-            validate_username(name).unwrap_err(),
-            InputError::UsernameReserved
+            validate_external_username(name).unwrap_err(),
+            InputError::UsernameInvalidFormat,
+            "{name}"
         );
     }
-    assert_eq!(
-        validate_username_syntax("a@b").unwrap_err(),
-        InputError::UsernameInvalidCharacters
-    );
 }
 
 #[test]
