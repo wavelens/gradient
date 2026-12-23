@@ -136,6 +136,35 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - nginx and Caddy from the NixOS module now send a `Content-Security-Policy` header with the web interface. Browsers block scripts, images and connections from other hosts. Browsers allow images from the host in `frontend.logoUrl`.
 - nginx and Caddy also send `X-Content-Type-Options` and `Referrer-Policy` and with `useTls` also `Strict-Transport-Security`. Remove own copies of these headers from the nginx configuration.
 
+### Browser Requests
+
+- Requests that change data with session cookies must come from a page on the same server. Pages on other hosts get `403`, including pages on hosts under the same parent domain. API keys and session tokens in the `Authorization` header still work.
+- Configure reverse proxies to forward the `Origin` and `Sec-Fetch-Site` headers from the browser unchanged.
+- Only API keys and job tokens work with `?token=`. Session tokens get `400`.
+- Status badges now send the `Content-Security-Policy` and `X-Content-Type-Options` headers.
+
+### Web Interface
+
+- Private projects show a warning when they write signed packages to a public cache.
+- Private caches show a warning when a public cache of the same server downloads from them with a stored login.
+- Links in confirmation emails open a page in the web interface. Users with an unconfirmed address can request a new email on the sign-in page.
+- Confirmation prompts appear at sign-out when unsaved changes exist in the settings form.
+- Entries in the dashboard sidebar show the latest commit status for each task. Later re-runs of old commits no longer change that status.
+- Dependency trees of completed evaluations preserve the build status at the time each evaluation ended.
+- Forms for connections to Git hosts keep a path in **Host URL** (for example, `https://example.com/forgejo`).
+- GitHub forms no longer include a field for the GitHub Enterprise address.
+
+### REST API
+
+- The exec log endpoint has a new `limit` parameter and a new `next_offset` field. Clients can load long logs in parts with both.
+- Log searches stop after 10000 hits. `total_matches` can still count all hits.
+- The evaluation list of a task has a new `evaluation_ids` filter.
+- `GET /board/jobs/counts` is new. The detail of a pending job has a new `pending_job` field.
+- `local_priority: null` can clear the local priority of a cache.
+- Cache subscriptions have a new `public` field. Caches have a new `public_caches_using_login` field.
+- Sign-ins with an unconfirmed email address now get the code `email_not_verified`.
+- Requests for a new verification email get the same response for every account.
+
 ### Flake Inputs on Workers
 
 - Flake inputs no longer use logins of the worker host. Workers ignore `access-tokens` in `nix.conf`, netrc files, SSH keys, SSH agents, `ssh_config`, Git config and `.hgrc` of the host for flake inputs.
