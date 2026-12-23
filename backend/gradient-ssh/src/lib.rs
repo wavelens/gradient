@@ -55,7 +55,7 @@ pub async fn start(state: Arc<ServerState>, scheduler: Arc<Scheduler>) -> std::i
             config.clone(),
             server,
             connections_before_login.clone(),
-            handles.db.shutdown.token(),
+            handles.db.shutdown.clone(),
         ));
     }
 

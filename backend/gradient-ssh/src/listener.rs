@@ -7,7 +7,7 @@
 use crate::server::SshServer;
 use gradient_util::net::rate_limit_key_for_client_ip;
 use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
-use gradient_util::shutdown::CancellationToken;
+use gradient_util::shutdown::{CancellationToken, Shutdown};
 use russh::Disconnect;
 use socket2::{Domain, Socket, Type};
 use std::io;
@@ -77,7 +77,7 @@ pub(crate) async fn accept_connections(
     config: Arc<russh::server::Config>,
     server: SshServer,
     permits: Arc<ConnectionPermits>,
-    shutdown: CancellationToken,
+    shutdown: Shutdown,
 ) {
     loop {
         let (stream, client) = tokio::select! {
@@ -87,12 +87,12 @@ pub(crate) async fn accept_connections(
         let Some(permit) = permits.try_acquire(client.ip()) else {
             continue;
         };
-        tokio::spawn(run_connection(
+        shutdown.spawn(run_connection(
             stream,
             config.clone(),
             server.new_client_connection(),
             permit,
-            shutdown.clone(),
+            shutdown.token(),
         ));
     }
 }
