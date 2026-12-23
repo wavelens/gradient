@@ -53,6 +53,7 @@ pub struct EvalPoolConfig {
     pub metrics: bool,
     pub fetch_through_parent: bool,
     pub request_timeout: Option<Duration>,
+    pub daemon_socket_path: Option<String>,
 }
 
 #[derive(Debug)]
@@ -73,6 +74,7 @@ impl EvalPool {
                 trace_dir: config.trace_dir,
                 metrics: config.metrics,
                 fetch_through_parent: config.fetch_through_parent,
+                daemon_socket_path: config.daemon_socket_path,
                 eval_mode: EvalMode::PureEvalOn,
                 remove_worker_credentials: false,
                 request_timeout: config.request_timeout,
@@ -492,6 +494,7 @@ mod tests {
             metrics: false,
             fetch_through_parent: false,
             request_timeout: None,
+            daemon_socket_path: None,
         })
     }
 

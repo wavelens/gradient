@@ -145,6 +145,8 @@ The `cache-maintenance` pass in `gradient-cache/src/schedule.rs` can run every `
 | Narinfo, NAR, `ls` and `serve` on `/cache/{cache}` | The active cache must hold a signed `cached_path_signature` row for the path (`cached_path_by_store_hash_subquery_sql`, `gradient-db/src/store_path_content_variant_reader_choice.rs`) |
 | `GET /cache/{cache}/log/{drv}` | The cache can serve the log only if the cache can hand out an output of that derivation under the same rule (`build_attempt_that_produced_derivation_output_served_by_cache` in `gradient-db/src/cached_paths.rs`). Requests fall through to the upstream caches (`caches/build_log.rs`) otherwise |
 
+The `unapproved_fork_store_paths` table lists, per project, the store paths that evaluations of unapproved forks upload or fetch. Such evaluations can read only those paths, their own flake source, the outputs of their own imports and signed paths in public caches.
+
 ## Related
 
 - [Shared Builds](shared-builds.md)

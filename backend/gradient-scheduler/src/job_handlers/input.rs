@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gradient_db::projects::load_project_allowed_hosts_and_repos;
+
+use gradient_db::unapproved_fork_store_paths::insert_missing_evaluation_paths;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_pool::session_port::SessionSignal;
 use gradient_pool::{InputRequest, WorkerCaps, WorkerInfo, WorkerJob};
@@ -25,7 +27,8 @@ use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::exec_secrets::SecretResolutionError;
 use crate::input_waits::{
-    AssignedFetch, InputFetchProjectGitCredentials, InputWaiter, NewInputWait, UnassignedFetch,
+    AssignedFetch, InputFetchProjectGitCredentials, InputWait, InputWaiter, NewInputWait,
+    UnassignedFetch,
 };
 use crate::jobs::PendingJob;
 use crate::waiting_state::announce_worker_gap;
@@ -171,6 +174,7 @@ impl Scheduler {
             project_git_credentials,
             content_hash_store_path: parsed.content_hash_store_path,
             needs_pure_eval_off,
+            hide_other_evaluations: !allowed,
             waiter,
         });
         self.dispatch_input_fetches().await;
@@ -241,21 +245,21 @@ impl Scheduler {
                 return;
             }
         }
-        let Some((project_git_credentials, waiters)) = self
+        let Some(wait) = self
             .input_waits
             .take_fetched(worker_id, fetch_id)
-            .filter(|(_, waiters)| !waiters.is_empty())
+            .filter(|wait| !wait.waiters.is_empty())
         else {
             debug!(%worker_id, %fetch_id, "input fetch answered without waiters; dropped");
             return;
         };
-        let withheld_reason = match project_git_credentials {
+        let withheld_reason = match &wait.project_git_credentials {
             InputFetchProjectGitCredentials::HttpsCredentialsWithheldForUnapprovedForkPullRequest => Some(
                 SecretResolutionError::ProjectGitCredentialsWithheldForUnapprovedForkPullRequest
                     .to_string(),
             ),
             InputFetchProjectGitCredentials::FetchWithoutUnlistedHostCredentials { url } => {
-                Some(SourceError::RepositoryNotInProjectTasksOrAllowedHosts { url }.to_string())
+                Some(SourceError::RepositoryNotInProjectTasksOrAllowedHosts { url: url.clone() }.to_string())
             }
             InputFetchProjectGitCredentials::FetchWithoutProjectCredentials
             | InputFetchProjectGitCredentials::FetchWithProjectCredentials => None,
@@ -264,10 +268,43 @@ impl Scheduler {
             (InputOutcome::Failed { message }, Some(reason)) => InputOutcome::Failed {
                 message: format!("{reason}\n{message}"),
             },
+            (InputOutcome::Fetched { response }, _) if wait.hide_other_evaluations => {
+                match self
+                    .record_unapproved_fork_store_path(&wait, &response)
+                    .await
+                {
+                    Ok(()) => InputOutcome::Fetched { response },
+                    Err(error) => {
+                        warn!(%worker_id, project = %wait.project, error = %format!("{error:#}"), "The server failed to record the store path for the fetched input.");
+                        InputOutcome::Failed {
+                            message: "The server failed to record the store path for the fetched input. Restart the evaluation.".to_owned(),
+                        }
+                    }
+                }
+            }
             (outcome, _) => outcome,
         };
 
-        self.answer_inputs(waiters, outcome).await;
+        self.answer_inputs(wait.waiters, outcome).await;
+    }
+
+    async fn record_unapproved_fork_store_path(
+        &self,
+        wait: &InputWait,
+        response: &str,
+    ) -> Result<()> {
+        let store_path = read_store_path_from_worker_input_response(response)
+            .context("the fetch response names no store path")?;
+        let hash = StorePath::parse_stored(&store_path)?.hash().to_owned();
+        let evaluation = wait
+            .waiters
+            .iter()
+            .map(|waiter| waiter.evaluation)
+            .max()
+            .context("no evaluation waits for the input")?;
+        insert_missing_evaluation_paths(&self.db.worker_db, wait.project, evaluation, &[hash])
+            .await?;
+        Ok(())
     }
 
     pub async fn handle_input_fetch_progress(
@@ -483,6 +520,7 @@ impl Scheduler {
                 request: fetch.request.clone(),
                 needs_secrets: fetch.needs_secrets,
                 needs_pure_eval_off: fetch.needs_pure_eval_off,
+                hide_other_evaluations: fetch.hide_other_evaluations,
             };
             let claimed = self
                 .call(|reply| SchedulerMsg::ClaimInputFetch {
@@ -616,6 +654,9 @@ fn can_ever_fetch(worker: &WorkerInfo, fetch: &UnassignedFetch) -> bool {
         && worker.project_access.contains(&fetch.project)
         && (!fetch.needs_pure_eval_off
             || worker.protocol_version >= gradient_wire::types::NIX_CHANNELS_SINCE)
+        && (!fetch.hide_other_evaluations
+            || worker.protocol_version
+                >= gradient_wire::messages::HIDE_OTHER_EVAL_STORE_PATHS_SINCE)
         && WorkerCaps {
             capabilities: worker.capabilities.clone(),
             ..WorkerCaps::default()

@@ -64,6 +64,8 @@ pub const JOB_LIMITS_SINCE: u16 = 75;
 
 pub const STOP_JOB_AT_PHASE_END_SINCE: u16 = 76;
 
+pub const HIDE_OTHER_EVAL_STORE_PATHS_SINCE: u16 = 78;
+
 pub const MAX_PROTO_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 pub const MAX_NAR_SIZE_IN_MULTI_NAR: u64 = 1024 * 1024;

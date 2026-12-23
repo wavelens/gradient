@@ -104,6 +104,8 @@ pub struct FlakeJob {
     pub nix_evaluation_fetch_url_access: NixEvaluationFetchUrlAccess,
     #[proto(71, default)]
     pub nix_channels: Option<Vec<NixChannelInput>>,
+    #[proto(78, default)]
+    pub hide_other_evaluations: bool,
 }
 
 #[derive(Proto, Debug, Clone, PartialEq, Eq)]

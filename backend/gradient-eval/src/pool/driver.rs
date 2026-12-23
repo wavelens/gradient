@@ -34,6 +34,7 @@ pub async fn run_eval_driver(
             trace_dir: None,
             metrics: eval_metrics,
             fetch_through_parent: false,
+            daemon_socket_path: None,
             eval_mode: EvalMode::PureEvalOn,
             remove_worker_credentials: false,
             request_timeout: None,

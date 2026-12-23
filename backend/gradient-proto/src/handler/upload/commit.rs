@@ -26,7 +26,7 @@ use gradient_storage::{
 };
 use gradient_types::EExecJob;
 use gradient_types::exec::ContinueFile;
-use gradient_types::ids::{CacheId, DispatchedJobId, ExecJobId, ProjectId};
+use gradient_types::ids::{CacheId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId};
 use gradient_types::{NarStoreKind, StorePathMapper};
 use gradient_wire::messages::ServerMessage;
 use gradient_wire::types::{
@@ -53,6 +53,7 @@ pub(super) struct Commit {
     pub request_id: u64,
     pub project: ProjectId,
     pub dispatched_job: Option<DispatchedJobId>,
+    pub fork_evaluation_id: Option<EvaluationId>,
     pub active: ActiveJobs,
     pub job_id: String,
     pub key: ObjectKey,
@@ -107,6 +108,7 @@ pub(super) async fn run(c: Commit) {
                 worker_id: &c.peer_id,
                 project: c.project,
                 dispatched_job: c.dispatched_job,
+                fork_evaluation_id: c.fork_evaluation_id,
             };
             let outcome = record(
                 &c.handles,
@@ -884,6 +886,7 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: Some(uploader),
+            fork_evaluation_id: None,
             active: active.clone(),
             job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),
@@ -973,6 +976,7 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: None,
+            fork_evaluation_id: None,
             active: ActiveJobs::default(),
             job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),
@@ -1048,6 +1052,7 @@ mod tests {
             request_id: 1,
             project,
             dispatched_job: None,
+            fork_evaluation_id: None,
             active: ActiveJobs::default(),
             job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),
@@ -1101,6 +1106,7 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: None,
+            fork_evaluation_id: None,
             active: ActiveJobs::default(),
             job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),
@@ -1592,6 +1598,7 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: None,
+            fork_evaluation_id: None,
             active: ActiveJobs::default(),
             job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),
@@ -1656,6 +1663,7 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: None,
+            fork_evaluation_id: None,
             active: ActiveJobs::default(),
             job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),
@@ -1784,6 +1792,7 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: None,
+            fork_evaluation_id: None,
             active: ActiveJobs::default(),
             job_id: "build:1".into(),
             key: ObjectKey::Rest(gradient_storage::exec_output_key(
@@ -2162,6 +2171,7 @@ mod tests {
             request_id: 1,
             project: ProjectId::nil(),
             dispatched_job: None,
+            fork_evaluation_id: None,
             active: ActiveJobs::default(),
             job_id: "build:1".into(),
             key: ObjectKey::Nar("c".repeat(32)),

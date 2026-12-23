@@ -449,6 +449,7 @@ fn a_flake_job_carries_its_flake_directory() {
         run_overrides: None,
         nix_evaluation_fetch_url_access: Default::default(),
         nix_channels: None,
+        hide_other_evaluations: false,
     };
     assert_eq!(
         from_bytes::<FlakeJob>(to_bytes(&job, 48).unwrap(), 48).unwrap(),
@@ -478,6 +479,7 @@ fn flake_job_fetch_url_access_round_trips_and_v60_restricted_default() {
         run_overrides: None,
         nix_evaluation_fetch_url_access: NixEvaluationFetchUrlAccess::UnrestrictedEvaluation,
         nix_channels: None,
+        hide_other_evaluations: false,
     };
     assert_eq!(
         from_bytes::<FlakeJob>(to_bytes(&job, 61).unwrap(), 61).unwrap(),
@@ -531,6 +533,7 @@ fn a_flake_job_and_fetch_result_from_before_version_71_carry_no_nix_channels() {
                 pin: None,
             },
         ]),
+        hide_other_evaluations: false,
     };
     assert_eq!(
         from_bytes::<FlakeJob>(to_bytes(&job, 71).unwrap(), 71).unwrap(),
@@ -1185,6 +1188,7 @@ fn fetch_input_drops_ssh_host_keys_below_version_63() {
         ssh_host_keys: vec![elektrat_host_key()],
         https_git_credentials: Vec::new(),
         needs_pure_eval_off: false,
+        hide_other_evaluations: false,
     };
     assert_eq!(
         from_bytes::<ServerMessage>(to_bytes(&msg, since).unwrap(), since).unwrap(),
@@ -1246,6 +1250,7 @@ fn assign_job_message_for_flake_with_git_ssh_key_and_host_keys() -> crate::messa
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
+            hide_other_evaluations: false,
         })),
         cluster: None,
         ssh_key: Some("-----BEGIN OPENSSH PRIVATE KEY-----".into()),
@@ -1325,6 +1330,7 @@ fn fetch_input_https_git_credentials_carries_secret_round_trip_at_protocol_versi
             password: "ghp-secret".into(),
         }],
         needs_pure_eval_off: false,
+        hide_other_evaluations: false,
     };
     assert!(msg.carries_secret());
     assert_eq!(
@@ -1347,6 +1353,7 @@ fn fetch_input_needs_pure_eval_off_round_trips_at_version_71_and_is_dropped_belo
         ssh_host_keys: Vec::new(),
         https_git_credentials: Vec::new(),
         needs_pure_eval_off: true,
+        hide_other_evaluations: false,
     };
     assert_eq!(
         from_bytes::<ServerMessage>(to_bytes(&msg, since).unwrap(), since).unwrap(),
@@ -1360,6 +1367,35 @@ fn fetch_input_needs_pure_eval_off_round_trips_at_version_71_and_is_dropped_belo
         panic!("decoded a different message");
     };
     assert!(!needs_pure_eval_off);
+}
+
+#[test]
+fn fetch_input_hide_other_evaluations_round_trips_at_version_78_and_is_dropped_below() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::messages::{HIDE_OTHER_EVAL_STORE_PATHS_SINCE, ServerMessage};
+
+    let msg = ServerMessage::FetchInput {
+        fetch_id: "f1".into(),
+        project: "p".into(),
+        request: "{}".into(),
+        ssh_key: None,
+        ssh_host_keys: Vec::new(),
+        https_git_credentials: Vec::new(),
+        needs_pure_eval_off: false,
+        hide_other_evaluations: true,
+    };
+    let received_at = |version: u16| {
+        let ServerMessage::FetchInput {
+            hide_other_evaluations,
+            ..
+        } = from_bytes(to_bytes(&msg, version).unwrap(), version).unwrap()
+        else {
+            panic!("decoded a different message");
+        };
+        hide_other_evaluations
+    };
+    assert!(received_at(HIDE_OTHER_EVAL_STORE_PATHS_SINCE));
+    assert!(!received_at(HIDE_OTHER_EVAL_STORE_PATHS_SINCE - 1));
 }
 
 #[test]

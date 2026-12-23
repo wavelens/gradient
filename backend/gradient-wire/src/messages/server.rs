@@ -191,6 +191,8 @@ pub enum ServerMessage {
         https_git_credentials: Vec<HttpsGitCredential>,
         #[proto(71, default)]
         needs_pure_eval_off: bool,
+        #[proto(78, default)]
+        hide_other_evaluations: bool,
     },
 
     InputProgress {

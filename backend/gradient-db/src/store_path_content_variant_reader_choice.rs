@@ -16,10 +16,12 @@ use crate::graph::predicates::{
 };
 use crate::sql::Query;
 use crate::store_path_content_variant_trust::{
-    project_trusts_content_variant_exists_sql, query_input_closure_store_path_hashes_for_build,
+    active_public_cache_signature_sql, project_trusts_content_variant_exists_sql,
+    query_input_closure_store_path_hashes_for_build,
     query_input_closure_store_path_hashes_for_evaluation,
     shared_build_input_closure_store_path_hashes_sql, variant_rank,
 };
+use crate::unapproved_fork_store_paths::unapproved_fork_store_path_condition;
 use gradient_types::*;
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult, Statement, Value};
 use std::collections::{HashMap, HashSet};
@@ -95,7 +97,14 @@ pub enum StorePathContentVariantReader {
     SharedBuild(DerivationBuildId, StorePathInputClosureHashes),
     ExecJob(ProjectId, String, StorePathInputClosureHashes),
     EvaluationJob(ProjectId, EvaluationId, StorePathInputClosureHashes),
+    UnapprovedForkEvaluation(ProjectId, EvaluationId, StorePathInputClosureHashes),
     Cache(CacheId),
+}
+
+impl StorePathContentVariantReader {
+    pub fn is_unapproved_fork_evaluation(&self) -> bool {
+        matches!(self, Self::UnapprovedForkEvaluation(..))
+    }
 }
 
 const CHOSEN: &str = "reader_choice";
@@ -285,7 +294,23 @@ CROSS JOIN LATERAL ({choice}) chosen"#,
     ),
         params = [CachedPathHashes(64), ProjectId, CachedPathHashes(64)];
 
-    BEST_RANKED_STORED_COPY_FROM_ANY_CACHE_FOR_STORE_PATH_HASHES_QUERY = || per_wanted_hash(
+    UNAPPROVED_FORK_READABLE_BEST_COPY_SQL = || per_wanted_hash(
+        &trusted_variant_sql(
+            "wanted.hash",
+            &format!(
+                "({CHOSEN}.hash = ANY($3::text[]) OR {public} OR ({stored_by_fork} AND {trusted}))",
+                public = active_public_cache_signature_sql(&format!("{CHOSEN}.id")),
+                stored_by_fork =
+                    unapproved_fork_store_path_condition("wanted.hash", "$2::uuid", "$4::uuid"),
+                trusted =
+                    project_trusts_content_variant_exists_sql(&format!("{CHOSEN}.id"), "$2::uuid"),
+            ),
+        ),
+        "",
+    ),
+        params = [CachedPathHashes(64), ProjectId, CachedPathHashes(64), EvaluationId];
+
+    BEST_RANKED_STORED_COPY_FROM_ANY_CACHE_FOR_STORE_PATH_HASHES_QUERY =|| per_wanted_hash(
         &cached_path_subquery_for_store_hash("wanted.hash"),
         "",
     ),
@@ -604,6 +629,32 @@ pub async fn get_trusted_content_variant_for_each_store_path_hash_for_project_sh
                 hashes,
             )
             .await
+        }
+        StorePathContentVariantReader::UnapprovedForkEvaluation(
+            project,
+            evaluation,
+            import_output_closure_set,
+        ) => {
+            let import_output_closure = import_output_closure_set
+                .get_or_load_allowed_store_path_hashes(
+                    query_input_closure_store_path_hashes_for_evaluation(db, evaluation),
+                )
+                .await?;
+            rows_for_hashes(db, hashes, |chunk| {
+                let imported: Vec<String> = chunk
+                    .iter()
+                    .filter(|hash| import_output_closure.contains(*hash))
+                    .cloned()
+                    .collect();
+                UNAPPROVED_FORK_READABLE_BEST_COPY_SQL.bind([
+                    chunk.into(),
+                    project.into_inner().into(),
+                    imported.into(),
+                    evaluation.into_inner().into(),
+                ])
+            })
+            .await
+            .map(by_hash)
         }
         StorePathContentVariantReader::SharedBuild(shared_build, input_closure_set) => {
             fetch_stored_copy_usable_as_build_input_of_shared_build_for_each_store_path_hash(
@@ -2374,6 +2425,88 @@ mod tests {
             ),
             "The reader for the evaluation job can return stored copies of import outputs and the paths that they reference, even though the evaluation project doesn't trust them. The reader for the project can return neither. Stored copies outside the closure of the import outputs stay unreadable to the evaluation job."
         );
+    }
+
+    #[tokio::test]
+    async fn unapproved_fork_reads_public_paths_and_paths_stored_by_its_own_evaluations() {
+        let [
+            project_only,
+            stored_by_fork,
+            untrusted_stored_by_fork,
+            public,
+            flake_source,
+        ] = ["1", "2", "3", "4", "5"].map(|digit| digit.repeat(32));
+        let evaluation = EvaluationId::now_v7();
+        let cache = CacheId::now_v7();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .mark_not_allowed_project_credentials()
+            .cached_path(&project_only, "project-only")
+            .cached_path(&stored_by_fork, "stored-by-fork")
+            .cached_path(&untrusted_stored_by_fork, "untrusted")
+            .cached_path(&flake_source, "source")
+            .cached_path(&public, "public")
+            .into_cache(cache)
+            .into_database()
+            .await;
+        let project = db.project_of(evaluation).await;
+        db.execute(&format!(
+            "DELETE FROM cached_path_signature; \
+             INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+             SELECT uuidv7(), id, '{cache}', decode(repeat('ab', 64), 'hex'), now(), 0, now() FROM cached_path WHERE hash = '{public}'; \
+             DELETE FROM store_path_content_producer; \
+             INSERT INTO store_path_content_producer (cached_path, kind, uploading_member_project_id) \
+             SELECT id, 2, '{project}' FROM cached_path \
+             WHERE hash IN ('{project_only}', '{stored_by_fork}', '{flake_source}'); \
+             UPDATE evaluation SET flake_source = '/nix/store/{flake_source}-source' WHERE id = '{evaluation}';"
+        ))
+        .await;
+        let conn = db.connection();
+        crate::unapproved_fork_store_paths::insert_missing_evaluation_paths(
+            &conn,
+            project,
+            evaluation,
+            &[stored_by_fork.clone(), untrusted_stored_by_fork.clone()],
+        )
+        .await
+        .unwrap();
+        let wanted = [
+            project_only,
+            stored_by_fork.clone(),
+            untrusted_stored_by_fork,
+            public.clone(),
+            flake_source.clone(),
+        ];
+        let readable = async || {
+            let mut hashes: Vec<String> =
+                get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache(
+                    &conn,
+                    StorePathContentVariantReader::UnapprovedForkEvaluation(
+                        project,
+                        evaluation,
+                        StorePathInputClosureHashes::default(),
+                    ),
+                    &wanted,
+                )
+                .await
+                .unwrap()
+                .into_keys()
+                .collect();
+            hashes.sort();
+            hashes
+        };
+
+        db.execute("UPDATE cache SET public = false").await;
+        let with_private_cache = readable().await;
+        db.execute("UPDATE cache SET public = true").await;
+        let with_public_cache = readable().await;
+        db.finish().await;
+
+        assert_eq!(
+            with_private_cache,
+            [stored_by_fork.clone(), flake_source.clone()]
+        );
+        assert_eq!(with_public_cache, [stored_by_fork, public, flake_source]);
     }
 
     #[tokio::test]

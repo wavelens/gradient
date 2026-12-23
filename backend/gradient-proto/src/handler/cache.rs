@@ -660,6 +660,7 @@ async fn query(
         .map(|(h, _)| (*h).to_owned())
         .collect();
 
+    let unapproved_fork_evaluation = job.content_variant_reader.is_unapproved_fork_evaluation();
     let trusted = gradient_db::store_path_content_variant_reader_choice::get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache(
         &handles.cache_db,
         job.content_variant_reader,
@@ -667,7 +668,7 @@ async fn query(
     )
     .await?;
 
-    if matches!(mode, QueryMode::Push) {
+    if matches!(mode, QueryMode::Push) && !unapproved_fork_evaluation {
         handles
             .db
             .queue_store_path_hashes_for_unsigned_signature_placeholder_insertion(
@@ -765,7 +766,7 @@ async fn query(
             &mut result,
         )
         .await;
-        if allowed.allow(None) {
+        if allowed.allow(None) && !unapproved_fork_evaluation {
             extend_with_gradient_proto_results(
                 handles,
                 project_id,

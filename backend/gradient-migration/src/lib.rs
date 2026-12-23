@@ -83,6 +83,7 @@ mod m20270321_000000_git_hosts_add_first_failed_at_to_pending_delivery;
 mod m20270322_000000_git_hosts_add_and_fill_evaluation_is_from_fork_pull_request;
 mod m20270323_000000_storage_create_nar_storage_id;
 mod m20270324_000000_storage_add_signing_allowed_at;
+mod m20270325_000000_storage_create_unapproved_fork_store_paths;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -253,6 +254,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270322_000000_git_hosts_add_and_fill_evaluation_is_from_fork_pull_request::Migration),
             Box::new(m20270323_000000_storage_create_nar_storage_id::Migration),
             Box::new(m20270324_000000_storage_add_signing_allowed_at::Migration),
+            Box::new(m20270325_000000_storage_create_unapproved_fork_store_paths::Migration),
         ]
     }
 }

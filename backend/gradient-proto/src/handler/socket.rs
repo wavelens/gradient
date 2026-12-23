@@ -276,6 +276,7 @@ pub(super) async fn send_input_fetch(
         ssh_host_keys: ssh_host_keys.unwrap_or_default(),
         https_git_credentials,
         needs_pure_eval_off: fetch.needs_pure_eval_off,
+        hide_other_evaluations: fetch.hide_other_evaluations,
     };
     send_server_msg(writer, &outbound_message(msg, &mapper)).await
 }
@@ -286,6 +287,7 @@ pub(super) struct InputFetch {
     pub request: String,
     pub needs_secrets: bool,
     pub needs_pure_eval_off: bool,
+    pub hide_other_evaluations: bool,
 }
 
 fn sends_input_ssh_key(
@@ -413,6 +415,7 @@ mod tests {
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
+            hide_other_evaluations: false,
         }))
     }
 
@@ -575,6 +578,7 @@ mod tests {
             request: String::new(),
             needs_secrets,
             needs_pure_eval_off: false,
+            hide_other_evaluations: false,
         };
         let (credentialed, withheld) = (fetch(true), fetch(false));
 
@@ -657,6 +661,7 @@ mod tests {
                 ),
                 needs_secrets,
                 needs_pure_eval_off: false,
+                hide_other_evaluations: false,
             };
             let request = InputRequest::parse(&fetch.request).ok();
             load_https_git_credentials_for_fetch_input(&ctx, caps, &fetch, request.as_ref()).await

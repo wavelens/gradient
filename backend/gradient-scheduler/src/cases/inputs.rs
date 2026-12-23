@@ -1553,6 +1553,26 @@ async fn unapproved_fork_pull_request_https_input_fetches_without_stored_credent
     );
     case.check("step 1").await;
 
+    let recorded = "SELECT store_path_hash || ' ' || project || ' ' || evaluation \
+                    FROM unapproved_fork_store_paths";
+    assert_eq!(case.db.texts(recorded).await, Vec::<String>::new());
+    case.input_fetched(W1, &fetches[0].fetch_id, fetched())
+        .await;
+    assert_eq!(
+        case.signals(W1),
+        vec![result(e1, "r1", fetched())],
+        "after 2: signals(W1)"
+    );
+    assert_eq!(
+        case.db.texts(recorded).await,
+        vec![format!(
+            "{} {project} {e1}",
+            &FETCHED.split_once("/nix/store/").unwrap().1[..32]
+        )],
+        "after 2: the evaluation can read the input that was fetched for it"
+    );
+    case.check("step 2").await;
+
     case.finish().await;
 }
 

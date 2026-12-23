@@ -707,7 +707,7 @@ fn job_eligible_for_caps(job: &PendingJob, caps: Option<&WorkerCaps>) -> bool {
     let Some(c) = caps else {
         return match job {
             PendingJob::Exec(_) => false,
-            PendingJob::Eval(j) => j.job.nix_channels.is_none(),
+            PendingJob::Eval(j) => j.job.nix_channels.is_none() && !j.job.hide_other_evaluations,
             PendingJob::Build(_) => true,
         };
     };
@@ -716,8 +716,11 @@ fn job_eligible_for_caps(job: &PendingJob, caps: Option<&WorkerCaps>) -> bool {
         && match job {
             PendingJob::Exec(j) => j.fits(c),
             PendingJob::Eval(j) => {
-                j.job.nix_channels.is_none()
-                    || c.protocol_version >= gradient_wire::types::NIX_CHANNELS_SINCE
+                (j.job.nix_channels.is_none()
+                    || c.protocol_version >= gradient_wire::types::NIX_CHANNELS_SINCE)
+                    && (!j.job.hide_other_evaluations
+                        || c.protocol_version
+                            >= gradient_wire::messages::HIDE_OTHER_EVAL_STORE_PATHS_SINCE)
             }
             PendingJob::Build(j) => c.can_run_build(&j.job),
         }
@@ -3399,6 +3402,28 @@ mod tests {
     }
 
     #[test]
+    fn evaluation_of_unapproved_fork_requires_protocol_78() {
+        let mut job = eval_job(ProjectId::now_v7());
+        if let PendingJob::Eval(j) = &mut job {
+            j.job.hide_other_evaluations = true;
+        }
+        let mut caps = WorkerCaps {
+            capabilities: GradientCapabilities {
+                eval: true,
+                network: true,
+                ..GradientCapabilities::default()
+            },
+            protocol_version: 77,
+            ..WorkerCaps::default()
+        };
+
+        assert!(!job_eligible_for_caps(&job, None));
+        assert!(!job_eligible_for_caps(&job, Some(&caps)));
+        caps.protocol_version = 78;
+        assert!(job_eligible_for_caps(&job, Some(&caps)));
+    }
+
+    #[test]
     fn nix_channels_requires_protocol_71() {
         let with_nix_channels = |channels: Vec<gradient_wire::types::NixChannelInput>| {
             let mut job = eval_job(ProjectId::now_v7());
@@ -3714,6 +3739,7 @@ mod tests {
                 run_overrides: None,
                 nix_evaluation_fetch_url_access: Default::default(),
                 nix_channels: None,
+                hide_other_evaluations: false,
             },
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
             queued_at: gradient_types::now(),
@@ -3758,6 +3784,7 @@ mod tests {
                 run_overrides: None,
                 nix_evaluation_fetch_url_access: Default::default(),
                 nix_channels: None,
+                hide_other_evaluations: false,
             },
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
             queued_at: gradient_types::now(),
@@ -4218,6 +4245,7 @@ mod tests {
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
+            hide_other_evaluations: false,
         }
     }
 
@@ -5733,6 +5761,7 @@ mod tests {
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
+            hide_other_evaluations: false,
         };
         assert!(is_fetch_only(&fetch_only));
 

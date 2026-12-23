@@ -32,6 +32,7 @@ use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
+use crate::nix::evaluation_store_socket::LimitedEvaluationDaemon;
 use crate::proto::job::JobUpdater;
 use gradient_worker_client::connection::ProtoWriter;
 
@@ -44,6 +45,7 @@ pub struct InputFetchJob {
     pub ssh_host_keys: Vec<GitServerSshHostKey>,
     pub https_git_credentials: Vec<HttpsGitCredential>,
     pub needs_pure_eval_off: bool,
+    pub hide_other_evaluations: bool,
 }
 
 const CHANNEL_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -69,6 +71,7 @@ pub(crate) trait InputDownloader: Send + Sync {
         &self,
         request: String,
         eval_mode: EvalMode,
+        hide_other_evaluations: bool,
         git_subprocess_environment: Vec<(String, String)>,
         project_with_credentials: Option<&str>,
         sink: Arc<dyn DownloadSink>,
@@ -95,13 +98,21 @@ impl InputDownloader for SubprocessDownloader {
         &self,
         request: String,
         eval_mode: EvalMode,
+        hide_other_evaluations: bool,
         git_subprocess_environment: Vec<(String, String)>,
         project_with_credentials: Option<&str>,
         sink: Arc<dyn DownloadSink>,
     ) -> Result<String> {
-        let config = EvalPoolConfig {
-            cache_dir: input_cache_dir(&self.0.cache_dir, project_with_credentials),
-            ..self.0.clone()
+        let limited = match hide_other_evaluations {
+            true => Some(LimitedEvaluationDaemon::start(&self.0.cache_dir).await?),
+            false => None,
+        };
+        let config = match &limited {
+            Some(limited) => limited.evaluator_pool_config(&self.0),
+            None => EvalPoolConfig {
+                cache_dir: input_cache_dir(&self.0.cache_dir, project_with_credentials),
+                ..self.0.clone()
+            },
         };
         let worker = EvalWorker::spawn_for_fetch(&config, eval_mode).await?;
         let allowed_fetch_uri_prefixes = ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES
@@ -376,6 +387,7 @@ async fn fetch_and_push(
     let download = downloader.download(
         fetch_request,
         eval_mode,
+        job.hide_other_evaluations,
         environment,
         has_credentials.then_some(job.project.as_str()),
         transfers,
@@ -871,6 +883,7 @@ mod tests {
                 &self,
                 _: String,
                 _: EvalMode,
+                _: bool,
                 _: Vec<(String, String)>,
                 _: Option<&str>,
                 _: Arc<dyn DownloadSink>,
@@ -948,6 +961,7 @@ mod tests {
             &self,
             request: String,
             eval_mode: EvalMode,
+            _hide_other_evaluations: bool,
             environment: Vec<(String, String)>,
             project_with_credentials: Option<&str>,
             sink: Arc<dyn DownloadSink>,
@@ -1055,6 +1069,7 @@ mod tests {
             ],
             https_git_credentials: Vec::new(),
             needs_pure_eval_off: false,
+            hide_other_evaluations: false,
         }
     }
 
@@ -1129,6 +1144,7 @@ mod tests {
         let approved = InputFetchJob {
             request: tarball_fetch_tree_request(&channel),
             needs_pure_eval_off: true,
+            hide_other_evaluations: false,
             ..job(None)
         };
 

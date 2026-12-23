@@ -320,6 +320,13 @@ impl InboundContext<'_> {
         let UploadObject::Nar { store_path } = &queued.object else {
             return false;
         };
+        if self
+            .active
+            .unapproved_fork_evaluation_id(&queued.job_id)
+            .is_some()
+        {
+            return false;
+        }
         let Some(stored) = StorePath::parse_stored(store_path)
             .ok()
             .filter(StorePath::is_derivation)
@@ -526,6 +533,7 @@ impl InboundContext<'_> {
             request_id,
             project: granted.project,
             dispatched_job: self.active.assignment_id(&granted.job_id),
+            fork_evaluation_id: self.active.unapproved_fork_evaluation_id(&granted.job_id),
             active: self.active.clone(),
             job_id: granted.job_id.clone(),
             key: granted.key,

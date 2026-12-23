@@ -600,6 +600,7 @@ impl MessageLoopState {
                 ssh_host_keys,
                 https_git_credentials,
                 needs_pure_eval_off,
+                hide_other_evaluations,
             } => {
                 self.on_fetch_input(InputFetchJob {
                     fetch_id,
@@ -609,6 +610,7 @@ impl MessageLoopState {
                     ssh_host_keys,
                     https_git_credentials,
                     needs_pure_eval_off,
+                    hide_other_evaluations,
                 });
             }
             ServerMessage::OpenGuestChannel {
@@ -1615,6 +1617,7 @@ mod tests {
             &self,
             _request: String,
             _eval_mode: gradient_eval::nix_eval::EvalMode,
+            _hide_other_evaluations: bool,
             _git_subprocess_environment: Vec<(String, String)>,
             _project_with_credentials: Option<&str>,
             _sink: Arc<dyn gradient_eval::pool::DownloadSink>,
@@ -1631,6 +1634,7 @@ mod tests {
             &self,
             _request: String,
             _eval_mode: gradient_eval::nix_eval::EvalMode,
+            _hide_other_evaluations: bool,
             _git_subprocess_environment: Vec<(String, String)>,
             _project_with_credentials: Option<&str>,
             _sink: Arc<dyn gradient_eval::pool::DownloadSink>,
@@ -1982,6 +1986,7 @@ mod tests {
                 ssh_host_keys: Vec::new(),
                 https_git_credentials: Vec::new(),
                 needs_pure_eval_off: false,
+                hide_other_evaluations: false,
             })
             .await
             .unwrap();
@@ -2072,6 +2077,7 @@ mod tests {
                 ssh_host_keys: Vec::new(),
                 https_git_credentials: Vec::new(),
                 needs_pure_eval_off: false,
+                hide_other_evaluations: false,
             })
             .await
             .unwrap();
@@ -2182,6 +2188,7 @@ mod tests {
                 ssh_host_keys: Vec::new(),
                 https_git_credentials: Vec::new(),
                 needs_pure_eval_off: false,
+                hide_other_evaluations: false,
             })
             .await
             .unwrap();

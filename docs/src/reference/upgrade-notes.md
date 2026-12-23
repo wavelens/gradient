@@ -101,6 +101,7 @@ The sections for each release cover only the work that admins do after an upgrad
 - Fork pull requests without approval no longer get any project resources. Only Pull Request triggers with `require_approval` off are affected.
 - Exec jobs with mounts, devices or custom images fail in these evaluations. Task actions such as mails and chat messages don't start.
 - These evaluations write nothing to the evaluation cache.
+- These evaluations can no longer read private store paths of the project or paths of other evaluations in the store of a worker. Only workers of this release can take them. They wait without an updated worker. Update all workers together with the server.
 - Build requests from their jobs need a full commit hash and can't replace a flake input with a `path:` URL.
 
 ### Pull Request Branch Filters

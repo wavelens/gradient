@@ -54,6 +54,7 @@ use crate::exec::host::ExecHost;
 #[cfg(feature = "exec")]
 use crate::exec::reattach::ResumedJob;
 use crate::executor::timeline::PhaseGuard;
+use crate::nix::evaluation_store_socket::LimitedEvaluationDaemon;
 use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
 use crate::nix::store::LocalNixStore;
 use crate::proto::progress::{Progress, Tally};
@@ -495,6 +496,40 @@ impl JobExecutor {
 
     #[instrument(name = "job", skip_all, fields(job_id = %updater.job_id, steps = ?job.steps))]
     pub async fn execute_flake_job(
+        &self,
+        job: FlakeJob,
+        updater: &mut JobUpdater,
+        credentials: &JobCredentials,
+        abort: AbortSignal,
+        split: Option<eval_split::SplitMember>,
+    ) -> Result<()> {
+        if !job.hide_other_evaluations {
+            return self
+                .run_evaluation_job(job, updater, credentials, abort, split)
+                .await;
+        }
+
+        let daemon =
+            LimitedEvaluationDaemon::start(self.evaluator.resolver().eval_cache_dir()).await?;
+        let limited = self.with_limited_daemon(&daemon)?;
+        updater.store = Some(Arc::clone(&limited.store));
+        let result = limited
+            .run_evaluation_job(job, updater, credentials, abort, split)
+            .await;
+        limited.shutdown().await;
+        result
+    }
+
+    fn with_limited_daemon(&self, daemon: &LimitedEvaluationDaemon) -> Result<Self> {
+        let pool = daemon.evaluator_pool_config(self.evaluator.resolver().config());
+        Ok(Self {
+            store: Arc::new(daemon.store()?),
+            evaluator: Arc::new(WorkerEvaluator::new_with_own_pool(pool)),
+            ..self.clone()
+        })
+    }
+
+    async fn run_evaluation_job(
         &self,
         job: FlakeJob,
         updater: &mut JobUpdater,

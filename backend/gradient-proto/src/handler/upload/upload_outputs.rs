@@ -82,6 +82,7 @@ impl UploadTask {
             worker_id: &self.peer_id,
             project: self.project,
             dispatched_job: self.active.assignment_id(job_id),
+            fork_evaluation_id: self.active.unapproved_fork_evaluation_id(job_id),
         };
         let credentials = match find_worker_credentials_for_project_job(
             &self.handles.db.worker_db,

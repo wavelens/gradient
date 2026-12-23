@@ -282,6 +282,13 @@ impl ActiveJobs {
                     exec.spec.program.clone(),
                     active.input_closure_set.clone(),
                 ),
+                PendingJob::Eval(eval) if eval.job.hide_other_evaluations => {
+                    StorePathContentVariantReader::UnapprovedForkEvaluation(
+                        eval.project_id,
+                        eval.evaluation_id,
+                        active.input_closure_set.clone(),
+                    )
+                }
                 PendingJob::Eval(eval) => StorePathContentVariantReader::EvaluationJob(
                     eval.project_id,
                     eval.evaluation_id,
@@ -320,6 +327,13 @@ impl ActiveJobs {
         match &self.0.lock().get(job_id)?.pending {
             PendingJob::Build(j) => Some(j.derivation_build),
             PendingJob::Eval(_) | PendingJob::Exec(_) => None,
+        }
+    }
+
+    pub(crate) fn unapproved_fork_evaluation_id(&self, job_id: &str) -> Option<EvaluationId> {
+        match &self.0.lock().get(job_id)?.pending {
+            PendingJob::Eval(j) if j.job.hide_other_evaluations => Some(j.evaluation_id),
+            _ => None,
         }
     }
 
@@ -2488,6 +2502,7 @@ pub(in crate::handler) mod fixture {
                 run_overrides: None,
                 nix_evaluation_fetch_url_access: Default::default(),
                 nix_channels: None,
+                hide_other_evaluations: false,
             },
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
             queued_at: gradient_types::now(),

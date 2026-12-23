@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use futures::future::{BoxFuture, FutureExt as _};
 use futures::stream::{FuturesOrdered, FuturesUnordered, StreamExt as _, TryStreamExt as _};
 use gradient_derivation::parse_drv;
-use gradient_eval::pool::MemoryGuard;
+use gradient_eval::pool::{EvalPoolConfig, MemoryGuard};
 use gradient_sources::{
     AttrError, DerivationResolver, FlakeDiscovery, FlakeEvalTarget, Resolved, ResolvedDerivation,
     ShardSpec,
@@ -204,6 +204,13 @@ impl WorkerEvaluator {
         Self {
             resolver: Arc::new(self.resolver.evaluation_resolver_with_own_statistics()),
             eval_cache_share: self.eval_cache_share,
+        }
+    }
+
+    pub(super) fn new_with_own_pool(config: EvalPoolConfig) -> Self {
+        Self {
+            resolver: Arc::new(WorkerPoolResolver::from_config(config)),
+            eval_cache_share: false,
         }
     }
 
@@ -1634,6 +1641,7 @@ mod tests {
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
+            hide_other_evaluations: false,
         }
     }
 

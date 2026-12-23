@@ -53,6 +53,7 @@ pub(super) struct SpawnConfig {
     pub(super) trace_dir: Option<String>,
     pub(super) metrics: bool,
     pub(super) fetch_through_parent: bool,
+    pub(super) daemon_socket_path: Option<String>,
     pub(super) eval_mode: EvalMode,
     pub(super) remove_worker_credentials: bool,
     pub(super) request_timeout: Option<Duration>,
@@ -72,16 +73,26 @@ fn eval_subprocess_command(exe: &Path, config: &SpawnConfig) -> Command {
         command.arg("--eval-metrics");
     }
     command.env("NIX_CACHE_HOME", &config.cache_dir);
+    if let Some(socket) = &config.daemon_socket_path {
+        command.env("NIX_REMOTE", format!("unix://{socket}"));
+    }
     if let Some(dir) = &config.trace_dir {
         command.env("GRADIENT_WORKER_LOG_TRACE_DIR", dir);
     }
+    let mut extra_nix_config = String::new();
+    if let Some(socket) = &config.daemon_socket_path {
+        extra_nix_config.push_str(&format!("\nstore = unix://{socket}\n"));
+    }
     if config.remove_worker_credentials {
+        extra_nix_config.push_str(NIX_CONFIG_WITHOUT_LOGINS);
+    }
+    if !extra_nix_config.is_empty() {
         #[expect(
             clippy::disallowed_methods,
             reason = "NIX_CONFIG is a variable of Nix, not an option of Gradient."
         )]
         let mut nix_config = std::env::var_os("NIX_CONFIG").unwrap_or_default();
-        nix_config.push(NIX_CONFIG_WITHOUT_LOGINS);
+        nix_config.push(extra_nix_config);
         command.env("NIX_CONFIG", nix_config);
     }
     for &(k, v) in eval_worker_stats_env(config.metrics) {
@@ -232,6 +243,7 @@ impl EvalWorker {
             trace_dir: config.trace_dir.clone(),
             metrics: false,
             fetch_through_parent: false,
+            daemon_socket_path: config.daemon_socket_path.clone(),
             eval_mode,
             remove_worker_credentials: true,
             request_timeout: None,
@@ -1156,6 +1168,7 @@ mod tests {
                     trace_dir: None,
                     metrics: false,
                     fetch_through_parent: false,
+                    daemon_socket_path: None,
                     eval_mode: EvalMode::PureEvalOn,
                     remove_worker_credentials,
                     request_timeout: None,
@@ -1177,6 +1190,34 @@ mod tests {
     }
 
     #[test]
+    fn eval_subprocess_connects_to_the_configured_daemon_socket() {
+        let command = eval_subprocess_command(
+            Path::new("/usr/bin/gradient"),
+            &SpawnConfig {
+                cache_dir: "/tmp/cache".into(),
+                trace_dir: None,
+                metrics: false,
+                request_timeout: None,
+                fetch_through_parent: false,
+                daemon_socket_path: Some("/tmp/limited/daemon.sock".into()),
+                eval_mode: EvalMode::PureEvalOn,
+                remove_worker_credentials: false,
+            },
+        );
+        let environment = |variable: &str| {
+            command
+                .as_std()
+                .get_envs()
+                .find(|(name, _)| *name == variable)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        assert_eq!(environment("NIX_REMOTE"), "unix:///tmp/limited/daemon.sock");
+        assert!(environment("NIX_CONFIG").ends_with("\nstore = unix:///tmp/limited/daemon.sock\n"));
+    }
+
+    #[test]
     fn the_spawned_command_asks_for_the_eval_subprocess() {
         let plain = eval_subprocess_command(
             Path::new("/usr/bin/gradient"),
@@ -1185,6 +1226,7 @@ mod tests {
                 trace_dir: None,
                 metrics: false,
                 fetch_through_parent: false,
+                daemon_socket_path: None,
                 eval_mode: EvalMode::PureEvalOn,
                 remove_worker_credentials: false,
                 request_timeout: None,
@@ -1215,6 +1257,7 @@ mod tests {
                 trace_dir: Some("/tmp/trace".into()),
                 metrics: true,
                 fetch_through_parent: true,
+                daemon_socket_path: None,
                 eval_mode: EvalMode::PureEvalOn,
                 remove_worker_credentials: false,
                 request_timeout: None,

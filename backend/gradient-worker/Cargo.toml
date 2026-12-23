@@ -45,6 +45,7 @@ bzip2                 = { workspace = true }
 clap                  = { workspace = true }
 futures               = { workspace = true }
 git2                  = { workspace = true }
+harmonia-daemon                = { workspace = true }
 harmonia-file-nar              = { workspace = true }
 harmonia-protocol              = { workspace = true }
 harmonia-store-content-address = { workspace = true }
@@ -81,7 +82,6 @@ xz2                   = { workspace = true }
 zstd                  = { workspace = true }
 
 [dev-dependencies]
-harmonia-daemon       = { workspace = true }
 gradient-test-support = { workspace = true }
 gradient-types        = { workspace = true, features = ["test-functions"] }
 gradient-util         = { workspace = true, features = ["test-functions"] }

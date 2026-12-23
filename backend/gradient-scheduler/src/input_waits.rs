@@ -34,6 +34,7 @@ pub struct UnassignedFetch {
     pub request: String,
     pub needs_secrets: bool,
     pub needs_pure_eval_off: bool,
+    pub hide_other_evaluations: bool,
     pub excluded: HashSet<String>,
 }
 
@@ -46,13 +47,14 @@ pub enum InputFetchProjectGitCredentials {
 }
 
 #[derive(Debug)]
-struct InputWait {
+pub struct InputWait {
     request: String,
-    project: ProjectId,
-    project_git_credentials: InputFetchProjectGitCredentials,
+    pub project: ProjectId,
+    pub project_git_credentials: InputFetchProjectGitCredentials,
     content_hash_store_path: Option<String>,
     needs_pure_eval_off: bool,
-    waiters: Vec<InputWaiter>,
+    pub hide_other_evaluations: bool,
+    pub waiters: Vec<InputWaiter>,
     fetch: Option<AssignedFetch>,
     excluded: HashSet<String>,
     announced: HashSet<EvaluationId>,
@@ -67,6 +69,7 @@ pub struct NewInputWait {
     pub project_git_credentials: InputFetchProjectGitCredentials,
     pub content_hash_store_path: Option<String>,
     pub needs_pure_eval_off: bool,
+    pub hide_other_evaluations: bool,
     pub waiter: InputWaiter,
 }
 
@@ -89,6 +92,7 @@ impl InputWaits {
                 project_git_credentials: new.project_git_credentials,
                 content_hash_store_path: new.content_hash_store_path,
                 needs_pure_eval_off: new.needs_pure_eval_off,
+                hide_other_evaluations: new.hide_other_evaluations,
                 waiters: Vec::new(),
                 fetch: None,
                 excluded: HashSet::new(),
@@ -112,6 +116,7 @@ impl InputWaits {
                 needs_secrets: wait.project_git_credentials
                     == InputFetchProjectGitCredentials::FetchWithProjectCredentials,
                 needs_pure_eval_off: wait.needs_pure_eval_off,
+                hide_other_evaluations: wait.hide_other_evaluations,
                 excluded: wait.excluded.clone(),
             })
             .collect();
@@ -137,16 +142,10 @@ impl InputWaits {
         }
     }
 
-    pub fn take_fetched(
-        &self,
-        worker: &str,
-        fetch_id: &str,
-    ) -> Option<(InputFetchProjectGitCredentials, Vec<InputWaiter>)> {
+    pub fn take_fetched(&self, worker: &str, fetch_id: &str) -> Option<InputWait> {
         let mut waits = self.0.lock();
         let key = key_of_fetch(&waits, worker, fetch_id)?;
-        waits
-            .remove(&key)
-            .map(|w| (w.project_git_credentials, w.waiters))
+        waits.remove(&key)
     }
 
     pub fn unplace(&self, worker: &str, fetch_id: &str) -> Option<String> {

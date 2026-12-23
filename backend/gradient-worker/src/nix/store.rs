@@ -123,7 +123,7 @@ pub(crate) fn build_pool_config(pool_size: usize) -> PoolConfig {
     }
 }
 
-const DEFAULT_DAEMON_SOCKET: &str = "/nix/var/nix/daemon-socket/socket";
+pub(crate) const DEFAULT_DAEMON_SOCKET: &str = "/nix/var/nix/daemon-socket/socket";
 
 #[derive(Clone)]
 pub struct LocalNixStore {
@@ -308,7 +308,11 @@ impl LocalNixStore {
             .map_err(|e| anyhow::anyhow!("daemon add_to_store_nar({}) failed: {e}", info.path))
     }
 
-    fn content_addressed(name: &str, nar_sha256: &[u8], nar_size: u64) -> Result<ValidPathInfo> {
+    pub(crate) fn content_addressed(
+        name: &str,
+        nar_sha256: &[u8],
+        nar_size: u64,
+    ) -> Result<ValidPathInfo> {
         let hash = Hash::new(Algorithm::SHA256, nar_sha256);
         let store_dir = StoreDir::default();
         let name: StorePathName = name

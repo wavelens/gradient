@@ -564,12 +564,19 @@ fn all_projects_trust_content_variant_sql(variant: &str) -> String {
 
 fn project_trusts_signed_public_cache_on_shared_instance_sql(variant: &str) -> String {
     format!(
-        "(NOT {isolated} AND EXISTS (SELECT 1 FROM cached_path_signature trust_public_signed \
+        "(NOT {isolated} AND {public})",
+        isolated = project_isolation_enabled_sql(),
+        public = active_public_cache_signature_sql(variant),
+    )
+}
+
+pub(crate) fn active_public_cache_signature_sql(variant: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM cached_path_signature trust_public_signed \
           JOIN cache trust_public_cache ON trust_public_cache.id = trust_public_signed.cache \
             AND trust_public_cache.public AND trust_public_cache.active \
           WHERE trust_public_signed.cached_path = {variant} \
-            AND coalesce(trust_public_signed.signature, trust_public_signed.previous_signing_key_signature) IS NOT NULL))",
-        isolated = project_isolation_enabled_sql(),
+            AND coalesce(trust_public_signed.signature, trust_public_signed.previous_signing_key_signature) IS NOT NULL)"
     )
 }
 

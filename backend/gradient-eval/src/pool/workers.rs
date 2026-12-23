@@ -435,6 +435,7 @@ pub(super) mod tests {
                 trace_dir: None,
                 metrics: true,
                 fetch_through_parent: false,
+                daemon_socket_path: None,
                 eval_mode: crate::nix_eval::EvalMode::PureEvalOn,
                 remove_worker_credentials: false,
                 request_timeout: None,

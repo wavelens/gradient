@@ -9,6 +9,7 @@ use gradient_db::store_path_content_variant_trust::{
     ProvenWorkerCredentialIds, find_worker_credentials_for_project_job,
     verified_ids_without_trusted_producer,
 };
+use gradient_db::unapproved_fork_store_paths::insert_missing_evaluation_paths;
 use gradient_graph::{Graph, NarCommit, NarCommitContent, StoredContentProducer};
 use gradient_scheduler::Scheduler;
 use gradient_storage::ServerComputedNarAndCompressedFileHashesAndSizes;
@@ -33,6 +34,7 @@ pub(super) struct NarUploadWorkerSession<'a> {
     pub worker_id: &'a str,
     pub project: ProjectId,
     pub dispatched_job: Option<DispatchedJobId>,
+    pub fork_evaluation_id: Option<EvaluationId>,
 }
 
 pub(super) async fn mark_nar_stored(
@@ -63,6 +65,15 @@ pub(super) async fn mark_nar_stored(
             },
         })
         .await?;
+    if let Some(evaluation) = worker.fork_evaluation_id {
+        insert_missing_evaluation_paths(
+            &db.worker_db,
+            worker.project,
+            evaluation,
+            &[path.hash().to_owned()],
+        )
+        .await?;
+    }
 
     worker
         .scheduler

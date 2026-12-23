@@ -146,7 +146,12 @@ impl WorkerPoolResolver {
             metrics: eval_metrics,
             fetch_through_parent: true,
             request_timeout,
+            daemon_socket_path: None,
         };
+        Self::from_config(config)
+    }
+
+    pub(crate) fn from_config(config: EvalPoolConfig) -> Self {
         Self {
             pool: EvalPool::new(config.clone()),
             config,
