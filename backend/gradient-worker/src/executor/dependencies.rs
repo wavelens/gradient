@@ -5,10 +5,10 @@
  */
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use futures::future::{BoxFuture, FutureExt as _, Shared, join_all};
+use futures::future::{BoxFuture, FutureExt as _, Shared, join_all, ready};
 use gradient_derivation::{Derivation, ProducedDrv, parse_drv};
 use gradient_sources::EvalDependencies;
 use gradient_types::fetch_source_allowlist_and_request_validation::AllowedFetchRequest;
@@ -23,6 +23,7 @@ use crate::traits::{DrvReader, JobReporter};
 use gradient_wire::messages::QueryMode;
 
 type ImportFuture<'a> = Shared<BoxFuture<'a, Result<Vec<Realisation>, String>>>;
+type ImportsInFlight<'a> = Mutex<HashMap<String, ImportFuture<'a>>>;
 type InputFuture<'a> = Shared<BoxFuture<'a, Result<String, String>>>;
 
 #[derive(Clone)]
@@ -31,7 +32,8 @@ pub(super) struct Imports<'a> {
     pub(super) drv_reader: &'a dyn DrvReader,
     abort: AbortSignal,
     names: Arc<Mutex<HashMap<String, String>>>,
-    in_flight: Arc<Mutex<HashMap<String, ImportFuture<'a>>>>,
+    in_flight: Weak<ImportsInFlight<'a>>,
+    _in_flight_keepalive: Option<Arc<ImportsInFlight<'a>>>,
 }
 
 impl<'a> Imports<'a> {
@@ -40,12 +42,21 @@ impl<'a> Imports<'a> {
         drv_reader: &'a dyn DrvReader,
         abort: AbortSignal,
     ) -> Self {
+        let in_flight = Arc::default();
         Self {
             reporter,
             drv_reader,
             abort,
             names: Arc::default(),
-            in_flight: Arc::default(),
+            in_flight: Arc::downgrade(&in_flight),
+            _in_flight_keepalive: Some(in_flight),
+        }
+    }
+
+    fn weak_copy(&self) -> Self {
+        Self {
+            _in_flight_keepalive: None,
+            ..self.clone()
         }
     }
 
@@ -67,10 +78,19 @@ impl<'a> Imports<'a> {
     }
 
     fn import(&self, drv_path: String) -> ImportFuture<'a> {
-        let mut in_flight = self.in_flight.lock();
+        let Some(in_flight) = self.in_flight.upgrade() else {
+            return ready(Err("the evaluation ended".to_owned()))
+                .boxed()
+                .shared();
+        };
         in_flight
+            .lock()
             .entry(drv_path.clone())
-            .or_insert_with(|| import_derivation(self.clone(), drv_path).boxed().shared())
+            .or_insert_with(|| {
+                import_derivation(self.weak_copy(), drv_path)
+                    .boxed()
+                    .shared()
+            })
             .clone()
     }
 
@@ -390,6 +410,31 @@ mod tests {
             build_id: "b-1".into(),
             status: "its build failed".into(),
         }
+    }
+
+    struct UnansweredDrvReader;
+
+    #[async_trait]
+    impl DrvReader for UnansweredDrvReader {
+        async fn read_drv(&self, _store_path: &str) -> anyhow::Result<Vec<u8>> {
+            std::future::pending().await
+        }
+    }
+
+    #[test]
+    fn an_abandoned_import_ends_with_its_evaluation() {
+        let reporter = RecordingJobReporter::new();
+        let imports = Imports::new(&reporter, &UnansweredDrvReader, AbortSignal::never());
+        let held_by_running_imports = Arc::downgrade(&imports.names);
+        let builder = EvalDependencySource::new(imports);
+
+        let answer = builder
+            .build_imports(vec![format!("{SOURCE_A}^out")])
+            .now_or_never();
+        assert!(answer.is_none(), "{answer:?}");
+        drop(builder);
+
+        assert!(held_by_running_imports.upgrade().is_none());
     }
 
     #[tokio::test]
