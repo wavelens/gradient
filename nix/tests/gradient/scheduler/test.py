@@ -388,7 +388,7 @@ for n, builds in built.items():
         assert oks == [False], f"{n}: {builds}"
     elif n in blocked:
         assert builds == [], f"{n} built although a dependency failed"
-    elif n in needed and not failing:
+    elif n in needed:
         assert oks == [True], f"{n} built {oks}"
     else:
         assert oks in ([], [True]), f"{n} built {oks}"
