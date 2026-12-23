@@ -271,10 +271,30 @@ def test_summary_without_message_timing_table_prints_no_timing(tmp_path):
     assert "abandoned claims:" not in out
 
 
-def test_manifest_shows_what_was_filtered_out(report):
-    out = commands.manifest(report)
+def test_summary_of_a_member_report_does_not_claim_zero_abandoned_claims(tmp_path):
+    path = tmp_path / "member.db"
+    build_report(path, with_instance=True)
+    conn = sqlite3.connect(path)
+    conn.execute("DELETE FROM message_timing")
+    conn.commit()
+    conn.close()
+    assert "abandoned claims:" not in commands.summary(open_report(path))
+
+
+def test_manifest_shows_what_was_filtered_out(tmp_path):
+    path = tmp_path / "filtered.db"
+    build_report(path, with_instance=False)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO report_manifest VALUES "
+        "('dispatched_job', 4, 4, 'without candidates', 'none')"
+    )
+    conn.commit()
+    conn.close()
+    out = commands.manifest(open_report(path))
     assert "1 of 8805" in out
     assert "failed attempts only" in out
+    assert "4 of 4  (without candidates)" in out
 
 
 def test_why_stuck_names_the_gate_and_the_blocking_dependency(report):

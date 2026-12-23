@@ -5,55 +5,20 @@
  */
 
 use anyhow::{Context as _, Result};
+use gradient_db::sql::Query;
 use rusqlite::Connection;
 use sea_orm::prelude::Uuid;
-use sea_orm::{ConnectionTrait, Statement};
+use sea_orm::{ConnectionTrait, Statement, Value};
 
-use crate::redact::Redactor;
-use crate::schema::ManifestRow;
-use crate::tables::{
-    Row, TableSpec, is_pseudonym_matched_free_text, map_stored_value_to_original_form, redact_value,
-};
-use gradient_types::StorePathMapper;
+use crate::schema::{ManifestRow, ReportOptions};
+use crate::tables::{Row, SelectParameters, TableSpec};
 
-pub fn redact_row(
-    spec: &TableSpec,
-    redactor: &Redactor,
-    mapper: &StorePathMapper,
-    row: &Row,
-) -> Row {
-    let row = redact_non_free_text_columns(spec, redactor, mapper, row.clone());
-    redact_free_text_columns(spec, redactor, row)
-}
-
-/// Free text can match against every pseudonym generated so far. Run this pass over all tables
-/// before [`redact_free_text_columns`] to generate every pseudonym first. The matcher can build
-/// once instead of once per new pseudonym.
-pub fn redact_non_free_text_columns(
-    spec: &TableSpec,
-    redactor: &Redactor,
-    mapper: &StorePathMapper,
-    mut row: Row,
-) -> Row {
-    row.resize(spec.columns.len(), None);
-    for (column, cell) in spec.columns.iter().zip(row.iter_mut()) {
-        let original = map_stored_value_to_original_form(mapper, spec.name, column, cell.take());
-        *cell = if is_pseudonym_matched_free_text(spec.name, column) {
-            original
-        } else {
-            redact_value(redactor, spec.name, column, original)
-        };
-    }
-    row
-}
-
-pub fn redact_free_text_columns(spec: &TableSpec, redactor: &Redactor, mut row: Row) -> Row {
-    for (column, cell) in spec.columns.iter().zip(row.iter_mut()) {
-        if is_pseudonym_matched_free_text(spec.name, column) {
-            *cell = redact_value(redactor, spec.name, column, cell.take());
-        }
-    }
-    row
+#[derive(Clone, Debug)]
+pub struct ExportAccess {
+    pub evaluation: Uuid,
+    pub project: Uuid,
+    pub superuser: bool,
+    pub readable_caches: Vec<Uuid>,
 }
 
 pub fn create_table(conn: &Connection, spec: &TableSpec) -> Result<()> {
@@ -67,16 +32,13 @@ pub fn write_rows(conn: &Connection, spec: &TableSpec, rows: &[Row]) -> Result<(
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(", ");
-    // Every column is quoted. `commit` is a reserved word in SQLite, and `position` is one keyword
-    // away from the same problem.
-    let columns = spec
-        .columns
-        .iter()
+    let quoted_columns = spec
+        .column_names()
         .map(|c| format!("\"{c}\""))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "INSERT INTO \"{}\" ({columns}) VALUES ({placeholders})",
+        "INSERT INTO \"{}\" ({quoted_columns}) VALUES ({placeholders})",
         spec.name
     );
 
@@ -105,67 +67,106 @@ gradient_db::sql_fn! {
         params = [EvaluationId];
 }
 
-/// The scope is bound as a uuid. Postgres has no `uuid = text` operator, and a text scope fails the
-/// whole export with `42883`.
-pub fn scope_statement(spec: &TableSpec, scope: Uuid) -> Statement {
-    REPORT_SCOPE_QUERY.bind_built(spec.sql, [sea_orm::Value::Uuid(Some(scope))])
+gradient_db::sql! {
+    LOG_ONLY_NAMES_SELECT = "SELECT n.kind, n.name FROM ( \
+         SELECT 'project' AS kind, unnest(ARRAY[p.name, p.display_name]::text[]) AS name FROM project p WHERE p.id = $2 \
+         UNION SELECT 'task', unnest(ARRAY[t.name, t.display_name]::text[]) FROM task t WHERE t.project = $2 \
+         UNION SELECT 'cache', unnest(ARRAY[c.name, c.display_name]::text[]) FROM cache c JOIN project_cache pc ON pc.cache = c.id WHERE pc.project = $2 \
+         UNION SELECT 'user', unnest(ARRAY[u.username, u.name, u.email]::text[]) FROM \"user\" u JOIN evaluation e ON e.started_by = u.id WHERE e.id = $1 \
+         UNION SELECT 'worker', unnest(ARRAY[w.worker_id, w.display_name]::text[]) FROM worker_registration w WHERE w.peer_id = $2 \
+         UNION SELECT 'worker', unnest(ARRAY[w.worker_id, w.display_name]::text[]) FROM team_worker w WHERE w.worker_id IN (SELECT d.worker_id FROM dispatched_job d WHERE d.evaluation_id = $1) \
+     ) n WHERE n.name <> '' ORDER BY n.kind, n.name",
+        params = [EvaluationId, ProjectId],
+        tier = Bulk;
+}
+
+pub async fn load_names_for_text_replacement<C: ConnectionTrait>(
+    db: &C,
+    access: &ExportAccess,
+) -> Result<Vec<(String, String)>> {
+    db.query_all_raw(LOG_ONLY_NAMES_SELECT.bind([access.evaluation.into(), access.project.into()]))
+        .await
+        .context("query names for free text")?
+        .iter()
+        .map(|row| Ok((row.try_get_by_index(0)?, row.try_get_by_index(1)?)))
+        .collect()
+}
+
+fn select_statement(spec: &TableSpec, access: &ExportAccess) -> Statement {
+    let values: Vec<Value> = match spec.parameters {
+        SelectParameters::Evaluation => vec![access.evaluation.into()],
+        SelectParameters::Project => vec![access.project.into()],
+        SelectParameters::EvaluationAndCaches => {
+            let readable = (!access.superuser).then(|| access.readable_caches.clone());
+            vec![
+                access.evaluation.into(),
+                readable.into(),
+                access.project.into(),
+            ]
+        }
+    };
+    let (sql, _) = spec.select_and_scope(access.superuser);
+    Query::bind_built(&REPORT_SCOPE_QUERY, sql, values)
 }
 
 pub async fn fetch_rows<C: ConnectionTrait>(
     db: &C,
     spec: &TableSpec,
-    scope: Uuid,
+    access: &ExportAccess,
 ) -> Result<Vec<Row>> {
-    let results = db
-        .query_all_raw(scope_statement(spec, scope))
+    db.query_all_raw(select_statement(spec, access))
         .await
-        .with_context(|| format!("query rows for {}", spec.name))?;
-
-    let mut rows = Vec::with_capacity(results.len());
-    for result in &results {
-        let mut row = Row::with_capacity(spec.columns.len());
-        for i in 0..spec.columns.len() {
-            row.push(result.try_get_by_index::<Option<String>>(i).ok().flatten());
-        }
-        rows.push(row);
-    }
-
-    Ok(rows)
+        .with_context(|| format!("query rows for {}", spec.name))?
+        .iter()
+        .map(|result| {
+            (0..spec.columns.len())
+                .map(|i| result.try_get_by_index::<Option<String>>(i))
+                .collect::<Result<Row, _>>()
+                .with_context(|| format!("decode a row of {}", spec.name))
+        })
+        .collect()
 }
 
-pub fn manifest_row(spec: &TableSpec, redactor: &Redactor, rows: i64) -> ManifestRow {
+pub fn manifest_row(
+    spec: &TableSpec,
+    opts: &ReportOptions,
+    superuser: bool,
+    rows: usize,
+) -> ManifestRow {
+    let columns_where = |keep: &dyn Fn(crate::tables::ColumnValueChange) -> bool| {
+        spec.columns
+            .iter()
+            .filter(|(_, change)| keep(*change))
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let none_if_empty = |text: String| match text.is_empty() {
+        true => "none".to_owned(),
+        false => text,
+    };
+    let omitted = columns_where(&|change| !change.is_exported(opts, superuser));
+    let (_, scope) = spec.select_and_scope(superuser);
     ManifestRow {
         table: spec.name.to_owned(),
-        rows_included: rows,
-        rows_available: rows,
-        scope: spec.scope.to_owned(),
-        filter: "none".to_owned(),
-        redactions: redaction_summary(spec, redactor),
-    }
-}
-
-fn redaction_summary(spec: &TableSpec, redactor: &Redactor) -> String {
-    let probe = "gradient-report-probe";
-    let changed: Vec<&str> = spec
-        .columns
-        .iter()
-        .copied()
-        .filter(|c| {
-            redact_value(redactor, spec.name, c, Some(probe.to_owned())).is_some_and(|v| v != probe)
-        })
-        .collect();
-
-    if changed.is_empty() {
-        "none".to_owned()
-    } else {
-        changed.join(", ")
+        rows_included: rows as i64,
+        rows_available: rows as i64,
+        scope: scope.to_owned(),
+        filter: match omitted.is_empty() {
+            true => "none".to_owned(),
+            false => format!("without {omitted}"),
+        },
+        redactions: none_if_empty(columns_where(&|change| {
+            change.is_exported(opts, superuser) && change.can_change_text(opts)
+        })),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{ReportOptions, open_report};
+    use crate::redact::tests::opts;
+    use crate::schema::open_report;
     use crate::tables::eval_scope_tables;
 
     fn spec(name: &str) -> &'static TableSpec {
@@ -175,36 +176,17 @@ mod tests {
             .expect("spec exists")
     }
 
-    fn redactor(identities: bool, packages: bool) -> Redactor {
-        Redactor::new(ReportOptions {
-            anonymize_identities: identities,
-            anonymize_packages: packages,
-            include_logs: true,
-            include_instance: true,
-            include_exec: true,
-        })
-    }
-
-    fn evaluation_row(repo: &str) -> Row {
-        let mut row = vec![None; spec("evaluation").columns.len()];
-        row[0] = Some("01a05a38-3276-7252-bc05-c139d9c8a015".into());
-        row[2] = Some(repo.into());
-        row[5] = Some("7".into());
-        row
-    }
-
     #[test]
     fn a_written_row_survives_the_round_trip_with_its_types() {
         let dir = tempfile::tempdir().expect("tempdir");
         let conn = open_report(&dir.path().join("r.db")).expect("open");
         let spec = spec("evaluation");
         create_table(&conn, spec).expect("ddl");
-        write_rows(
-            &conn,
-            spec,
-            &[evaluation_row("https://example.invalid/r.git")],
-        )
-        .expect("write");
+        let row: Row = spec
+            .column_names()
+            .map(|c| (c == "status").then(|| "7".to_owned()))
+            .collect();
+        write_rows(&conn, spec, &[row]).expect("write");
 
         let status: i64 = conn
             .query_row("SELECT status FROM evaluation", [], |r| r.get(0))
@@ -216,24 +198,10 @@ mod tests {
     fn a_table_named_after_a_reserved_word_round_trips() {
         let dir = tempfile::tempdir().expect("tempdir");
         let conn = open_report(&dir.path().join("r.db")).expect("open");
-        let spec = eval_scope_tables()
-            .iter()
-            .find(|s| s.name == "commit")
-            .expect("commit spec");
-
+        let spec = spec("commit");
         create_table(&conn, spec).expect("ddl");
-        write_rows(
-            &conn,
-            spec,
-            &[vec![
-                Some("01a05a38-3276-7252-bc05-c139d9c8a015".into()),
-                Some("dead".into()),
-                None,
-                Some("Ada".into()),
-                Some("fix the build".into()),
-            ]],
-        )
-        .expect("write");
+        let row: Row = spec.columns.iter().map(|_| Some("dead".into())).collect();
+        write_rows(&conn, spec, &[row]).expect("write");
 
         let hash: String = conn
             .query_row("SELECT hash FROM \"commit\"", [], |r| r.get(0))
@@ -243,11 +211,8 @@ mod tests {
 
     #[test]
     fn the_manifest_declares_each_table_s_own_scope() {
-        let shared_build_scoped = eval_scope_tables()
-            .iter()
-            .find(|s| s.name == "build_attempt")
-            .expect("spec");
-        let row = manifest_row(shared_build_scoped, &redactor(false, false), 7);
+        let shared_build_scoped = spec("build_attempt");
+        let row = manifest_row(shared_build_scoped, &opts(false, false), false, 7);
 
         assert_eq!(row.scope, shared_build_scoped.scope);
         assert!(row.scope.contains("other evaluations"), "{}", row.scope);
@@ -255,43 +220,24 @@ mod tests {
     }
 
     #[test]
-    fn redact_row_rewrites_only_the_columns_with_a_policy() {
-        let spec = spec("evaluation");
-        let row = evaluation_row("git@git.supersandro.de:sandro/nixos-config.git");
-        let out = redact_row(
-            spec,
-            &redactor(true, false),
-            &crate::tables::identity_store_path_mapper(),
-            &row,
-        );
+    fn the_manifest_lists_changed_columns_and_omitted_ones() {
+        let derivation = spec("derivation");
+        let redactions =
+            |identities, packages| manifest_row(derivation, &opts(identities, packages), false, 0);
+        assert_eq!(redactions(true, false).redactions, "none");
+        assert_eq!(redactions(false, true).redactions, "name, pname");
 
-        assert_eq!(out[0], row[0], "the id is not identifying");
-        assert_eq!(out[5], row[5], "the status is not identifying");
-        assert_ne!(out[2], row[2], "the repository is");
-        assert!(
-            !out[2]
-                .as_deref()
-                .unwrap_or_default()
-                .contains("supersandro")
-        );
-    }
-
-    #[test]
-    fn the_scope_is_bound_as_a_uuid_not_its_text_form() {
-        let id = Uuid::now_v7();
-        let stmt = scope_statement(spec("evaluation"), id);
-        let values = stmt.values.expect("the scope is bound").0;
-
-        assert_eq!(values, vec![sea_orm::Value::Uuid(Some(id))]);
-    }
-
-    #[test]
-    fn the_manifest_reports_what_was_rewritten_not_what_was_asked() {
-        let spec = spec("derivation");
-        assert_eq!(redaction_summary(spec, &redactor(true, false)), "none");
+        let without_instance = ReportOptions {
+            include_instance: false,
+            ..opts(true, true)
+        };
+        let row = manifest_row(spec("dispatched_job"), &without_instance, false, 0);
         assert_eq!(
-            redaction_summary(spec, &redactor(false, true)),
-            "name, pname"
+            row.filter,
+            "without score_breakdown, worker_context, job_context, candidates, instance_context"
         );
+        assert!(!row.redactions.contains("candidates"), "{}", row.redactions);
+        let row = manifest_row(spec("dispatched_job"), &opts(true, true), true, 0);
+        assert_eq!(row.filter, "none");
     }
 }

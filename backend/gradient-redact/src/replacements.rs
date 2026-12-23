@@ -45,13 +45,6 @@ impl<P: AsRef<[u8]>> Replacements<P> {
         out
     }
 
-    pub fn apply_str(&self, text: &str) -> String {
-        match String::from_utf8(self.apply(text.as_bytes())) {
-            Ok(out) => out,
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-        }
-    }
-
     pub fn matches_before(&self, haystack: &[u8], limit: usize) -> Vec<(usize, usize, usize)> {
         if self.patterns.is_empty() {
             return Vec::new();

@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! Building a report is reading every failed build's log. It is requiring a logged-in caller even
-//! where anonymous browsing is allowed.
+//! A report request reads the logs of every failed build. The request needs a login even where
+//! anonymous viewing is on.
 
 use crate::access::{Caller, ProjectItemAccessRequirement};
 use crate::api_spec::Binary;
@@ -18,16 +18,20 @@ use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::{Extension, body::Body};
 use gradient_core::ServerState;
-use gradient_report::{ReportContext, ReportOptions, generate_report};
+use gradient_db::dashboard::{Viewer, readable_cache_ids};
+use gradient_report::{ExportAccess, ReportContext, ReportOptions, generate_report};
 use gradient_types::MUser;
 use gradient_types::ids::EvaluationId;
-use gradient_types::permissions::Permission;
+use gradient_types::permissions::{Permission, mask_grants};
 use serde::Deserialize;
+use tokio_util::io::ReaderStream;
 
 use super::EvalAccessContext;
 use super::refusal::EvaluationRefusal;
+use super::report_limits_and_permits::ReportLimit;
 use crate::authorization::MaybeApiKey;
 use crate::error::{WebError, WebResult};
+use crate::resource::Resource;
 
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -51,8 +55,8 @@ impl ReportQuery {
     }
 }
 
-/// The fleet and upstream sections are describing more than the evaluation. They require the
-/// permission that is already governing worker config.
+/// The worker and upstream cache sections cover more than the evaluation. They need the
+/// `ManageWorkers` permission for worker settings.
 pub(crate) fn report_requires_manage_workers(opts: &ReportOptions) -> bool {
     opts.include_instance
 }
@@ -63,7 +67,7 @@ pub(crate) fn report_requires_manage_workers(opts: &ReportOptions) -> bool {
     operation_id = "getEvaluationReport",
     tag = "evals",
     summary = "Download an evaluation diagnostic report",
-    description = "Exports the evaluation, the instance context that explains it, and its\nfailed-build logs as a SQLite database, for attaching to a bug report.\nOpen it with any SQLite client, or with the `gradient-report` inspector.\n\nThe export carries the direct dependencies of the evaluation's\nderivations, build-time and runtime alike, and their outputs' paths, so\n`blocking_deps` and `missing_runtime_deps` can be recomputed from the file\nalone and an absent row means the instance never had it.\n\nRequires authentication even for a public project, whose evaluations are\notherwise browsable anonymously: a report reads every failed build's log\nin one request. Reading the evaluation requires `ViewProject`.\n`include_instance` also requires `ManageWorkers`, since the fleet and\nupstream sections describe more than the evaluation that asked for them;\nit is refused rather than silently dropped, so the report's manifest\nalways matches the request.\n\nAnonymisation replaces identifying strings with tokens derived from a\nper-report salt, stable within one file and uncorrelatable across two.\nBuild logs are rewritten against those same tokens, plus any store path\nthey name, so a log cannot reintroduce what the columns redacted.\nNix store hashes are always preserved: they are one-way, and they are\nwhat makes an upstream cache check possible.\n\nThe parameter defaults below apply to callers that omit them. The web\ndialog asks the inverse question - what to *include* - and always sends\nevery option explicitly, with build logs and exec jobs off unless asked for.",
+    description = "Exports the evaluation, the workers and caches that explain it and the\nlogs of its failed builds as a SQLite database for a bug report. Open it\nwith any SQLite client or with the `gradient-report` inspector.\n\nThe export has the direct dependencies of the evaluation's derivations\nand the paths of their outputs. `blocking_deps` and `missing_runtime_deps`\ncan be calculated again from the file alone.\n\nEven public projects require a login, because the report can read the logs\nof every failed build. The evaluation needs `ViewProject`. API keys need\n`ViewProject` for the project too, even when the project is public.\n\n`include_instance` also requires `ManageWorkers`. Members get the workers\nand upstream caches of their own project and signatures only of its caches\nand of caches that they can read. Data of the whole server is only for\nsuperusers: all registered workers, statistics for all upstream caches,\ntimings of graph messages and the scheduler's worker comparison. The table\n`report_manifest` lists the scope and the left out parts of each table.\n\nWith anonymisation, tokens take the place of names. Tokens differ per\nreport. IDs and Nix store hashes stay unchanged, so two reports of one\nevaluation still match. Build logs use the same tokens. Names under 3\ncharacters remain in the logs.\n\nA log keeps its last 2 MiB. The total size of all logs is at most 32 MiB.\nOne user can create one report at a time and one server two. Requests\nabove that limit return `429`.\n\nThe defaults below apply to omitted parameters. The web dialog always\nsends every option.",
     params(("evaluation" = EvaluationId, Path), ReportQuery),
     responses((status = OK, description = "SQLite report", body = Binary, content_type = "application/vnd.sqlite3"), WebError)
 )]
@@ -71,10 +75,11 @@ pub async fn get_evaluation_report(
     state: State<Arc<ServerState>>,
     Extension(user): Extension<MUser>,
     Extension(api_key): Extension<MaybeApiKey>,
+    Extension(report_limit): Extension<Arc<ReportLimit>>,
     Path(evaluation_id): Path<EvaluationId>,
     Query(query): Query<ReportQuery>,
 ) -> WebResult<Response> {
-    let user_id = user.id;
+    let (user_id, superuser) = (user.id, user.superuser);
     let maybe_user = Some(user);
     let ctx = EvalAccessContext::load(
         &state.web_db,
@@ -84,6 +89,12 @@ pub async fn get_evaluation_report(
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
     .await?;
+    if api_key
+        .as_ref()
+        .is_some_and(|key| !mask_grants(key.project_mask(ctx.project_id), Permission::ViewProject))
+    {
+        return Err(WebError::not_found(Resource::Evaluation));
+    }
     let opts = query.options();
 
     if report_requires_manage_workers(&opts) {
@@ -101,6 +112,17 @@ pub async fn get_evaluation_report(
         }
     }
 
+    let _permit = report_limit.try_take_permit(user_id)?;
+    let readable_caches = match api_key.as_ref() {
+        Some(_) => Vec::new(),
+        None => {
+            let viewer = Viewer {
+                user: user_id,
+                public_listing: state.config.server.public_listing,
+            };
+            readable_cache_ids(&state.web_db, viewer).await?
+        }
+    };
     let file = tempfile::NamedTempFile::new().context("create report file")?;
 
     let mapper = state.project_mapper(ctx.project_id).await?;
@@ -111,17 +133,22 @@ pub async fn get_evaluation_report(
     };
 
     generate_report(
-        &state.web_db,
+        state.web_db.inner(),
         &report_ctx,
-        evaluation_id.into_inner(),
-        ctx.project_id.into_inner(),
+        ExportAccess {
+            evaluation: evaluation_id.into_inner(),
+            project: ctx.project_id.into_inner(),
+            superuser,
+            readable_caches: readable_caches.into_iter().map(Into::into).collect(),
+        },
         opts,
         file.path(),
     )
     .await
     .context("generate report")?;
 
-    let bytes = std::fs::read(file.path()).context("read report file")?;
+    let report = tokio::fs::File::from_std(file.reopen().context("open report file")?);
+    let size = report.metadata().await.context("read report size")?.len();
 
     let filename = report_filename(evaluation_id);
     Response::builder()
@@ -132,7 +159,8 @@ pub async fn get_evaluation_report(
             format!("attachment; filename=\"{filename}\""),
         )
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(bytes))
+        .header(header::CONTENT_LENGTH, size)
+        .body(Body::from_stream(ReaderStream::new(report)))
         .context("build response")
         .map_err(Into::into)
 }

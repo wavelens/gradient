@@ -17,6 +17,8 @@ pub(crate) enum EvaluationRefusal {
     TaskAlreadyEvaluating,
     #[error("Instance context requires the ManageWorkers permission")]
     ManageWorkersRequired,
+    #[error("Too many reports are in progress. Try again in a few minutes.")]
+    ReportLimitReached,
 }
 
 impl Refusal for EvaluationRefusal {
@@ -26,13 +28,17 @@ impl Refusal for EvaluationRefusal {
                 RefusalStatus::Conflict
             }
             Self::ManageWorkersRequired => RefusalStatus::Forbidden,
+            Self::ReportLimitReached => RefusalStatus::TooManyRequests,
         }
     }
 
     fn missing_permission_wire_names(&self) -> Vec<&'static str> {
         match self {
             Self::ManageWorkersRequired => vec![Permission::ManageWorkers.as_wire_name()],
-            Self::StillRunning | Self::WithoutTask | Self::TaskAlreadyEvaluating => Vec::new(),
+            Self::StillRunning
+            | Self::WithoutTask
+            | Self::TaskAlreadyEvaluating
+            | Self::ReportLimitReached => Vec::new(),
         }
     }
 }

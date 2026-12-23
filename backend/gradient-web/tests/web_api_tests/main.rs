@@ -58,6 +58,7 @@ mod direct_nar_upload_by_cache_admin_is_signed_without_project_subscription;
 mod entry_point_metrics;
 mod evaluation_abort_access;
 mod evaluation_build_abort_retry_role_access;
+mod evaluation_report_on_real_db;
 mod evaluations_search;
 mod events_firehose;
 mod exec_jobs;

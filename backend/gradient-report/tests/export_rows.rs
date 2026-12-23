@@ -21,7 +21,8 @@ use gradient_fixtures::ids::user_id;
 use gradient_fixtures::shape::shape;
 use gradient_fixtures::test_date;
 use gradient_report::{
-    Row, TableSpec, eval_scope_tables, exec_tables, fetch_rows, instance_tables,
+    ExportAccess, ReportContext, ReportOptions, Row, TableSpec, eval_scope_tables, exec_tables,
+    fetch_rows, generate_report, instance_tables,
 };
 use sea_orm::prelude::Uuid;
 use sea_orm::sqlx::{AssertSqlSafe, Column, Executor, SqlSafeStr, Statement};
@@ -48,8 +49,17 @@ fn all_specs() -> impl Iterator<Item = &'static TableSpec> {
         .chain(instance_tables())
 }
 
-async fn exported(db: &TestDatabase, table: &str, scope: impl Into<Uuid>) -> Vec<Row> {
-    fetch_rows(&db.connection(), spec_named(table), scope.into())
+async fn access_to(db: &TestDatabase, evaluation: EvaluationId) -> ExportAccess {
+    ExportAccess {
+        evaluation: evaluation.into(),
+        project: db.rows::<project::Entity>().await[0].id.into(),
+        superuser: false,
+        readable_caches: Vec::new(),
+    }
+}
+
+async fn exported(db: &TestDatabase, table: &str, access: &ExportAccess) -> Vec<Row> {
+    fetch_rows(&db.connection(), spec_named(table), access)
         .await
         .unwrap_or_else(|e| panic!("{table}: {e:#}"))
 }
@@ -58,14 +68,23 @@ async fn exported_column(
     db: &TestDatabase,
     table: &str,
     column: &str,
-    scope: impl Into<Uuid>,
+    evaluation: EvaluationId,
+) -> BTreeSet<String> {
+    let access = access_to(db, evaluation).await;
+    exported_column_with(db, table, column, &access).await
+}
+
+async fn exported_column_with(
+    db: &TestDatabase,
+    table: &str,
+    column: &str,
+    access: &ExportAccess,
 ) -> BTreeSet<String> {
     let at = spec_named(table)
-        .columns
-        .iter()
-        .position(|c| *c == column)
+        .column_names()
+        .position(|c| c == column)
         .unwrap_or_else(|| panic!("no column {table}.{column}"));
-    exported(db, table, scope)
+    exported(db, table, access)
         .await
         .into_iter()
         .filter_map(|row| row[at].clone())
@@ -167,11 +186,16 @@ async fn seed_evaluation_with_dependencies_clusters_and_secrets() -> Seeded {
             evaluation,
             entry_point,
             program_derivation: db.id_of(&a).await,
-            requirement: serde_json::json!({}),
+            requirement: serde_json::json!({
+                "server_secrets": ["exec-server-secret-name"],
+            }),
             spec: serde_json::json!({
                 "env": {"TOKEN": "exec-env-secret"},
                 "args": ["--key=exec-arg-secret"],
                 "image": "kept",
+                "program": "/nix/store/exec-program-secret",
+                "sops": [{"path": "secrets/ci.yaml", "ciphertext": "exec-sops-ciphertext"}],
+                "added_later": "exec-unlisted-secret",
             }),
             created_at: test_date(),
             ..Default::default()
@@ -511,6 +535,10 @@ async fn seed_credential_rows(db: &TestDatabase) -> Vec<String> {
         "legacy-signature",
         "exec-env-secret",
         "exec-arg-secret",
+        "exec-program-secret",
+        "exec-sops-ciphertext",
+        "exec-unlisted-secret",
+        "exec-server-secret-name",
         "phase-payload-secret",
     ]
     .iter()
@@ -521,11 +549,16 @@ async fn seed_credential_rows(db: &TestDatabase) -> Vec<String> {
     .collect()
 }
 
-async fn selected_column_names(db: &TestDatabase, spec: &TableSpec) -> Vec<String> {
+async fn selected_column_names(
+    db: &TestDatabase,
+    spec: &TableSpec,
+    superuser: bool,
+) -> Vec<String> {
+    let (sql, _) = spec.select_and_scope(superuser);
     let conn = db.connection();
     let pool = conn.get_postgres_connection_pool();
     let described = pool
-        .prepare(AssertSqlSafe(spec.sql.replace("$1", "$1::uuid")).into_sql_str())
+        .prepare(AssertSqlSafe(sql.replace("$1", "$1::uuid")).into_sql_str())
         .await
         .unwrap_or_else(|e| panic!("{}: {e:#}", spec.name));
     described
@@ -556,29 +589,33 @@ async fn exec_export_keeps_job_but_omits_secret_columns_and_values() {
     ];
     let Seeded { db, evaluation, .. } =
         seed_evaluation_with_dependencies_clusters_and_secrets().await;
-    let project = db.rows::<project::Entity>().await[0].id;
+    let access = access_to(&db, evaluation).await;
     let forbidden = seed_credential_rows(&db).await;
 
     for spec in all_specs() {
         assert!(
-            spec.columns.iter().all(|c| !SECRET_COLUMNS.contains(c)),
+            spec.column_names().all(|c| !SECRET_COLUMNS.contains(&c)),
             "{}",
             spec.name
         );
-        for column in selected_column_names(&db, spec).await {
-            assert!(
-                !SECRET_COLUMNS.contains(&column.as_str()),
-                "{} selects {column}",
-                spec.name
-            );
-        }
-        let scope = if instance_tables().iter().any(|s| s.name == spec.name) {
-            Uuid::from(project)
-        } else {
-            Uuid::from(evaluation)
-        };
-        for row in exported(&db, spec.name, scope).await {
-            for cell in row.into_iter().flatten() {
+        for superuser in [false, true] {
+            for column in selected_column_names(&db, spec, superuser).await {
+                assert!(
+                    !SECRET_COLUMNS.contains(&column.as_str()),
+                    "{} selects {column}",
+                    spec.name
+                );
+            }
+            let access = ExportAccess {
+                superuser,
+                ..access.clone()
+            };
+            for cell in exported(&db, spec.name, &access)
+                .await
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
                 assert!(
                     !forbidden.iter().any(|secret| cell.contains(secret)),
                     "{} exports a secret: {cell}",
@@ -589,10 +626,13 @@ async fn exec_export_keeps_job_but_omits_secret_columns_and_values() {
     }
 
     let spec = exported_column(&db, "exec_job", "spec", evaluation).await;
-    assert_eq!(spec.len(), 1);
-    assert!(
-        spec.iter()
-            .all(|s| s.contains("kept") && !s.contains("env"))
+    let spec: Vec<serde_json::Value> = spec
+        .iter()
+        .map(|spec| serde_json::from_str(spec).expect("json"))
+        .collect();
+    assert_eq!(
+        spec,
+        [serde_json::json!({ "image": "kept", "sops_files": ["secrets/ci.yaml"] })]
     );
     assert_eq!(
         exported_column(&db, "exec_job_phase", "payload_bytes", evaluation).await,
@@ -729,4 +769,315 @@ fn test_every_table_spec_ddl_accepts_row_with_all_declared_columns() {
         let row: Row = spec.columns.iter().map(|_| Some("1".to_owned())).collect();
         gradient_report::write_rows(&conn, spec, &[row]).expect(spec.name);
     }
+}
+
+struct SeededInstance {
+    db: TestDatabase,
+    evaluation: EvaluationId,
+    other_cache: CacheId,
+}
+
+/// Worker `own` handled the build for the first project. Worker `foreign`, cache `foreign-cache`
+/// and upstream `foreign.example` belong to the second project.
+async fn seed_two_projects() -> SeededInstance {
+    let (evaluation, cache, other_cache) =
+        (EvaluationId::now_v7(), CacheId::now_v7(), CacheId::now_v7());
+    let a = drv('a', "a");
+    let db = shape()
+        .evaluation(evaluation)
+        .derivation(&a)
+        .output(&hash('1'))
+        .job()
+        .attempt(AttemptOutcome::Failed, None)
+        .eval_assignment()
+        .by_worker("own")
+        .cached_path(&hash('1'), "a")
+        .into_cache(cache)
+        .into_cache(other_cache)
+        .into_database()
+        .await;
+    let conn = db.connection();
+    let project = db.rows::<project::Entity>().await.remove(0);
+    let other_project = ProjectId::now_v7();
+    project::Model {
+        id: other_project,
+        name: "foreign-project".into(),
+        ..project.clone()
+    }
+    .into_active_model()
+    .insert(&conn)
+    .await
+    .expect("second project");
+    for cache in db.rows::<gradient_entity::cache::Entity>().await {
+        let name = if cache.id == other_cache {
+            "foreign-cache"
+        } else {
+            "own-cache"
+        };
+        db.execute(&format!(
+            "UPDATE cache SET name = '{name}' WHERE id = '{}'",
+            cache.id
+        ))
+        .await;
+    }
+    let cached_path = db.cached_path(&hash('1')).await.expect("cached path").id;
+    db.execute("DELETE FROM project_cache").await;
+    db.execute("DELETE FROM worker_registration").await;
+    for (project, cache, name) in [
+        (project.id, cache, "own"),
+        (other_project, other_cache, "foreign"),
+    ] {
+        gradient_entity::project_cache::Model {
+            id: ProjectCacheId::now_v7(),
+            project,
+            cache,
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .expect("project cache");
+        gradient_entity::cached_path_signature::Model {
+            id: CachedPathSignatureId::now_v7(),
+            cached_path,
+            cache,
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .expect("signature");
+        gradient_entity::cache_upstream::Model {
+            id: CacheUpstreamId::now_v7(),
+            cache,
+            display_name: name.into(),
+            url: Some(format!("https://{name}.example")),
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .expect("upstream");
+        gradient_entity::upstream_metric::Model {
+            id: UpstreamMetricId::now_v7(),
+            bucket_time: hours_ago(1),
+            upstream_url: format!("https://{name}.example"),
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .expect("upstream metric");
+        gradient_entity::worker_registration::Model {
+            id: WorkerRegistrationId::now_v7(),
+            peer_id: project,
+            worker_id: name.into(),
+            display_name: format!("{name}-worker"),
+            created_at: hours_ago(1),
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .expect("registration");
+        worker_sample::Model {
+            id: WorkerSampleId::now_v7(),
+            worker_id: name.into(),
+            at: Utc::now().naive_utc(),
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .expect("sample");
+    }
+    db.execute(&format!(
+        "UPDATE evaluation SET created_at = '{}', finished_at = NULL WHERE id = '{evaluation}'",
+        hours_ago(2)
+    ))
+    .await;
+    db.execute(
+        "UPDATE dispatched_job SET candidates = '[]', instance_context = '{\"contention_per_worker\": {\"foreign\": 1}}'",
+    )
+    .await;
+    db.execute(
+        "INSERT INTO metric_rollup (id, metric, scope, scope_hash, granularity, bucket_start, count, sum, min, max) \
+         VALUES (gen_random_uuid(), 'graph.transaction_ms', '{\"label\": \"message\"}', 1, 0, now() AT TIME ZONE 'UTC', 1, 1, 1, 1)",
+    )
+    .await;
+    SeededInstance {
+        db,
+        evaluation,
+        other_cache,
+    }
+}
+
+#[tokio::test]
+async fn only_a_superuser_exports_data_of_other_projects() {
+    let SeededInstance {
+        db,
+        evaluation,
+        other_cache,
+    } = seed_two_projects().await;
+    let member = access_to(&db, evaluation).await;
+    let superuser = ExportAccess {
+        superuser: true,
+        ..member.clone()
+    };
+    let names = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    for (table, column, own, all) in [
+        (
+            "worker_registration",
+            "worker_id",
+            vec!["own"],
+            vec!["own", "foreign"],
+        ),
+        (
+            "upstream_metric",
+            "upstream_url",
+            vec!["https://own.example"],
+            vec!["https://own.example", "https://foreign.example"],
+        ),
+        ("message_timing", "message_kind", vec![], vec!["message"]),
+        (
+            "cached_path_signature",
+            "cache_name",
+            vec!["own-cache"],
+            vec!["own-cache", "foreign-cache"],
+        ),
+        (
+            "cached_path",
+            "signatures_in_other_caches",
+            vec!["1"],
+            vec!["0"],
+        ),
+        ("cache_upstream", "display_name", vec!["own"], vec!["own"]),
+        ("worker_sample", "worker_id", vec!["own"], vec!["own"]),
+    ] {
+        assert_eq!(
+            exported_column_with(&db, table, column, &member).await,
+            names(&own),
+            "{table}"
+        );
+        assert_eq!(
+            exported_column_with(&db, table, column, &superuser).await,
+            names(&all),
+            "{table} for a superuser"
+        );
+    }
+    let reader = ExportAccess {
+        readable_caches: vec![other_cache.into()],
+        ..member
+    };
+    assert_eq!(
+        exported_column_with(&db, "cached_path_signature", "cache_name", &reader).await,
+        names(&["own-cache", "foreign-cache"])
+    );
+    db.finish().await;
+}
+
+async fn report_of(
+    db: &TestDatabase,
+    evaluation: EvaluationId,
+    superuser: bool,
+    include_instance: bool,
+) -> (tempfile::TempDir, rusqlite::Connection) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("r.db");
+    let logs = gradient_storage::FileLogStorage::new(dir.path())
+        .await
+        .expect("logs");
+    let attempt = db.attempts(&drv('a', "a")).await[0].id;
+    gradient_storage::LogStorage::append(&logs, attempt, "error on own-worker of ops@acme.example")
+        .await
+        .expect("log");
+    let config =
+        gradient_types::RuntimeConfig::from_cli(&gradient_types::Cli::default()).expect("config");
+    let mapper = gradient_types::StorePathMapper::for_cache(
+        std::sync::Arc::new(gradient_entity::IdentityMapping),
+        CacheId::nil(),
+    );
+    generate_report(
+        &db.connection(),
+        &ReportContext {
+            logs: &logs,
+            config: &config,
+            mapper: &mapper,
+        },
+        ExportAccess {
+            superuser,
+            ..access_to(db, evaluation).await
+        },
+        ReportOptions {
+            anonymize_identities: true,
+            anonymize_packages: false,
+            include_logs: true,
+            include_instance,
+            include_exec: true,
+        },
+        &path,
+    )
+    .await
+    .expect("report");
+    let conn = rusqlite::Connection::open(&path).expect("open report");
+    (dir, conn)
+}
+
+fn text_of(conn: &rusqlite::Connection, sql: &str) -> Option<String> {
+    conn.query_row(sql, [], |row| row.get(0)).expect(sql)
+}
+
+#[tokio::test]
+async fn a_generated_report_holds_worker_rows_logs_and_a_matching_manifest() {
+    let SeededInstance { db, evaluation, .. } = seed_two_projects().await;
+    let (_dir, report) = report_of(&db, evaluation, false, true).await;
+
+    let rows = |table: &str| {
+        text_of(
+            &report,
+            &format!("SELECT CAST(count(*) AS TEXT) FROM \"{table}\""),
+        )
+    };
+    assert_eq!(rows("worker_sample"), Some("1".into()));
+    assert_eq!(rows("worker_registration"), Some("1".into()));
+    assert_eq!(rows("message_timing"), Some("0".into()));
+    let log = text_of(&report, "SELECT log FROM build_log").expect("log");
+    assert!(
+        log.starts_with("error on worker-") && !log.contains("acme"),
+        "{log}"
+    );
+    let filter = text_of(
+        &report,
+        "SELECT filter FROM report_manifest WHERE \"table\" = 'dispatched_job'",
+    );
+    assert_eq!(filter, Some("without candidates, instance_context".into()));
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn scheduler_reasons_need_instance_context_and_a_superuser() {
+    let SeededInstance { db, evaluation, .. } = seed_two_projects().await;
+    for (superuser, include_instance, exported) in [
+        (true, true, true),
+        (false, true, false),
+        (true, false, false),
+    ] {
+        let (_dir, report) = report_of(&db, evaluation, superuser, include_instance).await;
+        let context = text_of(
+            &report,
+            "SELECT instance_context FROM dispatched_job LIMIT 1",
+        );
+        assert_eq!(
+            context.is_some(),
+            exported,
+            "{superuser} {include_instance}"
+        );
+        assert!(!context.unwrap_or_default().contains("foreign"));
+    }
+    db.finish().await;
 }

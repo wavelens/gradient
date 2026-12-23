@@ -11,6 +11,7 @@ mod progress;
 pub mod query;
 mod refusal;
 pub mod report;
+pub(crate) mod report_limits_and_permits;
 pub mod summary;
 pub mod task_run_history;
 pub mod types;

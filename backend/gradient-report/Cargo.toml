@@ -18,7 +18,7 @@ doctest = false
 workspace = true
 
 [dependencies]
-gradient-redact = { workspace = true }
+aho-corasick = { workspace = true }
 anyhow = { workspace = true }
 futures = { workspace = true }
 gradient-db = { workspace = true }

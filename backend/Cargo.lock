@@ -3006,13 +3006,13 @@ dependencies = [
 name = "gradient-report"
 version = "2.1.1"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "chrono",
  "futures",
  "gradient-db",
  "gradient-entity",
  "gradient-fixtures",
- "gradient-redact",
  "gradient-storage",
  "gradient-types",
  "gradient-util",
@@ -3493,6 +3493,7 @@ dependencies = [
  "prometheus",
  "rand 0.10.3",
  "reqwest",
+ "rusqlite",
  "sd-notify",
  "sea-orm",
  "serde",

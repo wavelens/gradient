@@ -159,6 +159,8 @@ def _input_commit_to_build_start_lines(conn: sqlite3.Connection) -> list[str]:
 
 
 def _message_timing_lines(conn: sqlite3.Connection) -> list[str]:
+    if conn.execute("SELECT 1 FROM message_timing LIMIT 1").fetchone() is None:
+        return []
     out: list[str] = []
     for heading, metric in (
         ("graph writer time by message kind:", "graph.transaction_ms"),
@@ -192,7 +194,8 @@ def manifest(conn: sqlite3.Connection) -> str:
     ).fetchall()
     out = ["contents:"]
     for r in rows:
-        note = "" if r["rows_included"] == r["rows_available"] else f"  ({r['filter']})"
+        complete = r["rows_included"] == r["rows_available"] and r["filter"] == "none"
+        note = "" if complete else f"  ({r['filter']})"
         out.append(
             f"  {r['table']:<24} {r['rows_included']:>6} of {r['rows_available']}{note}"
         )

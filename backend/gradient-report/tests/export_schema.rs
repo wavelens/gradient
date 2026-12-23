@@ -10,7 +10,7 @@
 )]
 
 use gradient_fixtures::database::TestDatabase;
-use gradient_report::{eval_scope_tables, fetch_rows, instance_tables};
+use gradient_report::{ExportAccess, eval_scope_tables, exec_tables, fetch_rows, instance_tables};
 use sea_orm::prelude::Uuid;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
@@ -37,9 +37,21 @@ async fn every_export_query_runs_against_the_migrated_schema() {
     let scope = Uuid::now_v7();
     let mut failures = Vec::new();
 
-    for spec in eval_scope_tables().iter().chain(instance_tables()) {
-        if let Err(e) = fetch_rows(&db, spec, scope).await {
-            failures.push(format!("{}: {e:#}", spec.name));
+    for superuser in [false, true] {
+        let access = ExportAccess {
+            evaluation: scope,
+            project: scope,
+            superuser,
+            readable_caches: vec![scope],
+        };
+        for spec in eval_scope_tables()
+            .iter()
+            .chain(exec_tables())
+            .chain(instance_tables())
+        {
+            if let Err(e) = fetch_rows(&db, spec, &access).await {
+                failures.push(format!("{} superuser={superuser}: {e:#}", spec.name));
+            }
         }
     }
 

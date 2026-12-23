@@ -6,232 +6,157 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::extract::{create_table, redact_row, write_rows};
-    use crate::logs::{create_log_table, insert_log};
-    use crate::redact::Redactor;
-    use crate::schema::{ReportOptions, open_report};
-    use crate::tables::{Row, TableSpec, eval_scope_tables, identity_store_path_mapper};
+    use gradient_entity::ids::BuildAttemptId;
+    use gradient_types::RuntimeConfig;
+    use sea_orm::prelude::Uuid;
 
-    const REPO: &str = "git@git.supersandro.de:sandro/nixos-config.git";
-    const EMAIL: &str = "sandro@example.invalid";
-    const PKG: &str = "clap_complete-4.6.9";
-    const STORE_PATH: &str = "/nix/store/2s7ijz3qblblfb903r4spy3pvd7ag35f-clap_complete-4.6.9";
+    use crate::extract::ExportAccess;
+    use crate::logs::FetchedLogs;
+    use crate::redact::tests::opts;
+    use crate::report_file::ReportFileWriter;
+    use crate::schema::ReportOptions;
+    use crate::tables::{
+        ColumnValueChange, eval_scope_tables, exec_tables, identity_store_path_mapper,
+        instance_tables,
+    };
 
-    fn spec(name: &str) -> &'static TableSpec {
-        eval_scope_tables()
-            .iter()
-            .find(|s| s.name == name)
-            .expect("spec exists")
+    const HASH: &str = "2s7ijz3qblblfb903r4spy3pvd7ag35f";
+    const PASSWORD: &str = "hunter2";
+
+    fn example_value(change: ColumnValueChange) -> String {
+        match change {
+            ColumnValueChange::Plain => "1".into(),
+            ColumnValueChange::Identity(kind) => format!("acme-{kind}"),
+            ColumnValueChange::Feature => "acme-feature".into(),
+            ColumnValueChange::Url => {
+                format!("https://bot:{PASSWORD}@cache.acme.example/acme?token={PASSWORD}")
+            }
+            ColumnValueChange::Repository => {
+                format!("https://bot:{PASSWORD}@git.acme.example/acme-org/acme-app.git")
+            }
+            ColumnValueChange::Package => "acmelib-4.6.9".into(),
+            ColumnValueChange::PackageList => "acmelib,acmetool".into(),
+            ColumnValueChange::Attribute => "packages.x86_64-linux.acmelib".into(),
+            ColumnValueChange::StoreHash => HASH.into(),
+            ColumnValueChange::StorePath => format!("/nix/store/{HASH}-acmelib-4.6.9.drv"),
+            ColumnValueChange::StorePathList => {
+                format!("/nix/store/{HASH}-acmelib-4.6.9 /nix/store/{HASH}-acmetool")
+            }
+            ColumnValueChange::FreeText => free_text(),
+            ColumnValueChange::Json
+            | ColumnValueChange::JsonWithInstance
+            | ColumnValueChange::JsonForSuperuser => serde_json::json!({
+                "kind": "kept",
+                "labels": ["acme-label"],
+                "image": format!("/nix/store/{HASH}-acmelib-4.6.9"),
+                "contention_per_worker": {"acme-worker": 1.5},
+            })
+            .to_string(),
+            ColumnValueChange::UnknownText => "acme-unknown".into(),
+        }
     }
 
-    fn row_with(spec: &TableSpec, values: &[(&str, &str)]) -> Row {
-        let mut row = vec![None; spec.columns.len()];
-        for (column, value) in values {
-            let index = spec
+    fn free_text() -> String {
+        format!(
+            "acme-project: fetch git@git.acme.example:acme-org/acme-app.git and \
+             https://bot:{PASSWORD}@git.acme.example/acme-org/acme-app for ops@acme.example, \
+             acmelib-4.6.9 and acmelate-1.0 of /nix/store/{HASH}-acmelib-4.6.9 failed on acme-worker"
+        )
+    }
+
+    fn write_report(opts: ReportOptions) -> (tempfile::TempDir, rusqlite::Connection) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r.db");
+        let access = ExportAccess {
+            evaluation: Uuid::nil(),
+            project: Uuid::nil(),
+            superuser: true,
+            readable_caches: Vec::new(),
+        };
+        let mut writer = ReportFileWriter::create(
+            &path,
+            &access,
+            opts,
+            RuntimeConfig::from_cli(&gradient_types::Cli::default()).expect("config"),
+            identity_store_path_mapper(),
+            &[("project".into(), "acme-project".into())],
+        )
+        .expect("create");
+        for spec in eval_scope_tables()
+            .iter()
+            .chain(exec_tables())
+            .chain(instance_tables())
+        {
+            let row = spec
                 .columns
                 .iter()
-                .position(|c| c == column)
-                .unwrap_or_else(|| panic!("{} has no column {column}", spec.name));
-            row[index] = Some((*value).to_owned());
+                .map(|(_, change)| Some(example_value(*change)))
+                .collect();
+            writer.write_table(spec, vec![row]).expect(spec.name);
         }
-        row
+        let logs = FetchedLogs {
+            entries: vec![
+                (BuildAttemptId::now_v7(), free_text()),
+                (
+                    BuildAttemptId::now_v7(),
+                    format!("building /nix/store/{HASH}-acmelate-1.0.drv"),
+                ),
+            ],
+            ..FetchedLogs::default()
+        };
+        writer.write_pending_and_commit(Some(&logs)).expect("write");
+        (dir, rusqlite::Connection::open(&path).expect("reopen"))
     }
 
-    fn write_seeded_report(conn: &rusqlite::Connection, redactor: &Redactor) {
-        let seeds: [(&str, Vec<(&str, &str)>); 5] = [
-            (
-                "evaluation",
-                vec![
-                    ("id", "01a05a38-3276-7252-bc05-c139d9c8a015"),
-                    ("repository", REPO),
-                    ("flake_source", REPO),
-                    ("started_by", EMAIL),
-                    ("status", "7"),
-                ],
-            ),
-            (
-                "derivation",
-                vec![("name", PKG), ("pname", "clap_complete")],
-            ),
-            (
-                "derivation_output",
-                vec![
-                    ("package", PKG),
-                    ("deriver", STORE_PATH),
-                    ("references_list", STORE_PATH),
-                ],
-            ),
-            (
-                "cached_path",
-                vec![("package", PKG), ("deriver", STORE_PATH)],
-            ),
-            (
-                "derivation_metric",
-                vec![("input_pnames", "clap_complete,libgit2")],
-            ),
-        ];
-
-        for (name, values) in seeds {
-            let spec = spec(name);
-            create_table(conn, spec).expect("ddl");
-            let row = row_with(spec, &values);
-            let mapper = identity_store_path_mapper();
-            write_rows(conn, spec, &[redact_row(spec, redactor, &mapper, &row)]).expect("write");
-        }
-
-        create_log_table(conn).expect("log ddl");
-        insert_log(
-            conn,
-            redactor,
-            "0199-attempt",
-            &format!("error: while building {STORE_PATH} for {REPO}"),
-        )
-        .expect("log");
-    }
-
-    /// `SELECT *` is correct only here. The test must read whatever the file contains, the opposite
-    /// of the extractor's rule.
-    fn count_occurrences(conn: &rusqlite::Connection, needle: &str) -> usize {
+    fn values_with(conn: &rusqlite::Connection, needle: &str) -> Vec<String> {
         let tables: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
             .and_then(|mut s| s.query_map([], |r| r.get(0)).and_then(|m| m.collect()))
             .expect("tables");
 
-        let mut hits = 0;
+        let mut hits = Vec::new();
         for table in tables {
             let mut stmt = conn
                 .prepare(&format!("SELECT * FROM \"{table}\""))
                 .expect("select");
-            let columns = stmt.column_count();
+            let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
             let mut rows = stmt.query([]).expect("query");
             while let Some(row) = rows.next().expect("row") {
-                for i in 0..columns {
+                for (i, column) in columns.iter().enumerate() {
                     if let Ok(text) = row.get::<_, String>(i)
                         && text.contains(needle)
                     {
-                        hits += 1;
+                        hits.push(format!("{table}.{column}: {text}"));
                     }
                 }
             }
         }
-
         hits
     }
 
-    fn opts(identities: bool, packages: bool) -> ReportOptions {
-        ReportOptions {
-            anonymize_identities: identities,
-            anonymize_packages: packages,
-            include_logs: true,
-            include_instance: true,
-            include_exec: true,
+    #[test]
+    fn no_name_of_any_column_stays_in_a_fully_anonymized_report() {
+        let (_dir, conn) = write_report(opts(true, true));
+        assert_eq!(values_with(&conn, "acme"), Vec::<String>::new());
+        assert!(!values_with(&conn, HASH).is_empty(), "store hashes stay");
+    }
+
+    #[test]
+    fn a_password_in_a_url_is_never_exported() {
+        for (identities, packages) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (_dir, conn) = write_report(opts(identities, packages));
+            assert_eq!(values_with(&conn, PASSWORD), Vec::<String>::new());
         }
     }
 
     #[test]
-    fn an_anonymized_report_contains_no_original_identifier() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("r.db");
-        let conn = open_report(&path).expect("open");
-        write_seeded_report(&conn, &Redactor::new(opts(true, true)));
-        drop(conn);
+    fn each_option_changes_only_its_own_names() {
+        let (_dir, conn) = write_report(opts(true, false));
+        assert!(!values_with(&conn, "acmelib-4.6.9").is_empty());
+        assert_eq!(values_with(&conn, "acme-org"), Vec::<String>::new());
 
-        let conn = rusqlite::Connection::open(&path).expect("reopen");
-        for needle in [
-            REPO,
-            EMAIL,
-            PKG,
-            "supersandro",
-            "nixos-config",
-            "clap_complete",
-            "libgit2",
-        ] {
-            assert_eq!(
-                count_occurrences(&conn, needle),
-                0,
-                "anonymized report still contains {needle}"
-            );
-        }
-    }
-
-    /// The hash half is one-way. It is enabling an upstream cache check, and full anonymisation
-    /// must keep it.
-    #[test]
-    fn store_path_hashes_survive_full_anonymization() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("r.db");
-        let conn = open_report(&path).expect("open");
-        write_seeded_report(&conn, &Redactor::new(opts(true, true)));
-        drop(conn);
-
-        let conn = rusqlite::Connection::open(&path).expect("reopen");
-        assert!(
-            count_occurrences(&conn, "2s7ijz3qblblfb903r4spy3pvd7ag35f") > 0,
-            "the store hash must survive: it is what a cache check needs"
-        );
-    }
-
-    #[test]
-    fn an_unanonymized_report_keeps_every_identifier() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("r.db");
-        let conn = open_report(&path).expect("open");
-        write_seeded_report(&conn, &Redactor::new(opts(false, false)));
-        drop(conn);
-
-        let conn = rusqlite::Connection::open(&path).expect("reopen");
-        assert!(count_occurrences(&conn, REPO) > 0);
-        assert!(count_occurrences(&conn, PKG) > 0);
-        assert!(count_occurrences(&conn, EMAIL) > 0);
-    }
-
-    #[test]
-    fn exported_failure_message_omits_presigned_s3_url_credentials_and_store_path() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("r.db");
-        let conn = open_report(&path).expect("open");
-        let redactor = Redactor::new(opts(true, true));
-        let spec = spec("build_attempt");
-        create_table(&conn, spec).expect("ddl");
-        let failure_message = format!(
-            "upload of {STORE_PATH} failed: error sending request for url (https://s3.example.com/bucket/nar-uploads/a.nar.zst?X-Amz-Credential=AKIAEXAMPLE%2F20260101&X-Amz-Signature=0123abcd)"
-        );
-        let row = row_with(spec, &[("failure_message", &failure_message)]);
-        let mapper = identity_store_path_mapper();
-        write_rows(&conn, spec, &[redact_row(spec, &redactor, &mapper, &row)]).expect("write");
-        drop(conn);
-
-        let conn = rusqlite::Connection::open(&path).expect("reopen");
-        for needle in [
-            "X-Amz-Signature",
-            "X-Amz-Credential",
-            "AKIAEXAMPLE",
-            "0123abcd",
-            "clap_complete",
-        ] {
-            assert_eq!(
-                count_occurrences(&conn, needle),
-                0,
-                "the exported failure message still contains {needle}"
-            );
-        }
-        assert_eq!(count_occurrences(&conn, "https://s3.example.com/bucket"), 1);
-    }
-
-    #[test]
-    fn packages_can_be_kept_while_identities_are_hidden() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("r.db");
-        let conn = open_report(&path).expect("open");
-        write_seeded_report(&conn, &Redactor::new(opts(true, false)));
-        drop(conn);
-
-        let conn = rusqlite::Connection::open(&path).expect("reopen");
-        assert_eq!(count_occurrences(&conn, REPO), 0);
-        assert_eq!(count_occurrences(&conn, EMAIL), 0);
-        assert!(
-            count_occurrences(&conn, PKG) > 0,
-            "knowing which package broke is the point of the separate toggle"
-        );
+        let (_dir, conn) = write_report(opts(false, true));
+        assert_eq!(values_with(&conn, "acmelib"), Vec::<String>::new());
+        assert!(!values_with(&conn, "git@git.acme.example:acme-org").is_empty());
     }
 }

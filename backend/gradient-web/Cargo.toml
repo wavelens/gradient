@@ -105,6 +105,7 @@ tokio-test   = { workspace = true }
 tonic        = { workspace = true, features = ["transport"] }
 tokio-tungstenite = { workspace = true }
 tower        = { workspace = true }
+rusqlite     = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 wiremock     = { workspace = true }
 zstd         = { workspace = true }

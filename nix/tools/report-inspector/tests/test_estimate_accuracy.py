@@ -122,7 +122,7 @@ def test_total_needs_the_worker_elapsed_time(report):
 def test_jobs_before_estimates_and_unfinished_jobs_are_left_out(report):
     out = estimate_accuracy(report)
     assert "estimate accuracy over 5 completed jobs" in out
-    assert "2 jobs recorded before estimates were stored" in out
+    assert "2 jobs without an estimate in this report (exported only with instance context)" in out
 
 
 def test_the_worst_job_comes_first_with_its_worker_name(report):

@@ -84,7 +84,7 @@ def estimate_accuracy(conn: sqlite3.Connection, element: str | None = None) -> s
     jobs = [j for j in jobs if j.completed]
     out = [f"estimate accuracy over {len(jobs)} completed jobs"]
     if skipped:
-        out.append(f"{skipped} jobs recorded before estimates were stored")
+        out.append(f"{skipped} jobs without an estimate in this report (exported only with instance context)")
     out += ["", *_table("element", ELEMENTS, jobs, lambda j: j.elements, "s")]
     for name in ELEMENTS:
         out += _worst(jobs, name)

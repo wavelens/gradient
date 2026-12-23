@@ -514,7 +514,10 @@ pub fn create_router_with_scheduler(
         )
         .layer(axum::Extension(Arc::clone(&scheduler)))
         .layer(axum::Extension(Arc::clone(&proto_limiter)))
-        .layer(axum::Extension(Arc::clone(&sessions)));
+        .layer(axum::Extension(Arc::clone(&sessions)))
+        .layer(axum::Extension(Arc::<
+            endpoints::evals::report_limits_and_permits::ReportLimit,
+        >::default()));
 
     if state.config.metrics.is_some() {
         let (metrics_route, _) = routes::metrics_api().split_for_parts();
