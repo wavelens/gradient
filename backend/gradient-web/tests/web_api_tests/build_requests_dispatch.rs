@@ -120,6 +120,7 @@ async fn happy_path_creates_task_commit_and_evaluation() {
         .append_query_results([vec![upload_session(upload, vec![], false, false)]])
         .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
         .append_query_results([vec![write_role()]])
+        .append_query_results([vec![gradient_fixtures::rows::project()]])
         .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
         .append_query_results([vec![model_to_row_with_was_inserted(
             task_model.clone(),
@@ -179,7 +180,8 @@ async fn rejects_local_input_override() {
     let db = db
         .append_query_results([vec![upload_session(upload, vec![], false, false)]])
         .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
-        .append_query_results([vec![write_role()]]);
+        .append_query_results([vec![write_role()]])
+        .append_query_results([vec![gradient_fixtures::rows::project()]]);
 
     let server = make_test_server(db.into_connection());
     let res = server
@@ -212,6 +214,7 @@ async fn happy_path_reuses_existing_build_request_task() {
         .append_query_results([vec![upload_session(upload, vec![], false, false)]])
         .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
         .append_query_results([vec![write_role()]])
+        .append_query_results([vec![gradient_fixtures::rows::project()]])
         .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
         .append_query_results([vec![model_to_row_with_was_inserted(
             task_model.clone(),
@@ -299,6 +302,7 @@ async fn dispatched_parent(
         .append_query_results([vec![upload_session(upload, vec![], false, false)]])
         .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
         .append_query_results([vec![write_role()]])
+        .append_query_results([vec![gradient_fixtures::rows::project()]])
         .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
         .append_query_results([vec![model_to_row_with_was_inserted(
             build_request_task(task_id),
@@ -428,7 +432,8 @@ async fn rejects_a_source_commit_that_is_no_full_hash() {
         let db = db
             .append_query_results([vec![upload_session(upload, vec![], false, false)]])
             .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
-            .append_query_results([vec![write_role()]]);
+            .append_query_results([vec![write_role()]])
+            .append_query_results([vec![gradient_fixtures::rows::project()]]);
 
         let res = make_test_server(db.into_connection())
             .post(&dispatch_url(upload))

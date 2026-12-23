@@ -63,23 +63,41 @@ pub fn build_request_task_sql(task: &str) -> String {
 
 pub async fn ensure_build_request_task<C: ConnectionTrait>(
     db: &C,
-    project: ProjectId,
-    created_by: UserId,
+    project: &MProject,
     keep_evaluations: i32,
 ) -> Result<MTask, DbErr> {
     Ok(insert_row_or_return_stored_row_on_conflict(
         db,
-        new_task(project, created_by, keep_evaluations).into_active_model(),
+        new_task(project, keep_evaluations).into_active_model(),
         [CTask::Project, CTask::Name],
     )
     .await?
     .stored_row)
 }
 
-fn new_task(project: ProjectId, created_by: UserId, keep_evaluations: i32) -> MTask {
+crate::sql_fn! {
+    REPAIR_BUILD_REQUEST_TASKS = || format!(
+        "UPDATE task t SET managed = true, created_by = p.created_by \
+         FROM project p \
+         WHERE p.id = t.project AND t.name = '{BUILD_REQUEST_TASK_NAME}' \
+           AND t.repository = '{BUILD_REQUEST_TASK_NAME}' \
+           AND (NOT t.managed OR t.created_by <> p.created_by)"
+    ),
+        params = [],
+        tier = Sweep;
+}
+
+pub async fn repair_build_request_tasks<C: ConnectionTrait>(db: &C) -> Result<u64, DbErr> {
+    Ok(db
+        .execute_raw(REPAIR_BUILD_REQUEST_TASKS.stmt())
+        .await?
+        .rows_affected())
+}
+
+fn new_task(project: &MProject, keep_evaluations: i32) -> MTask {
     MTask {
         id: TaskId::now_v7(),
-        project,
+        project: project.id,
         name: BUILD_REQUEST_TASK_NAME.to_string(),
         active: true,
         display_name: "Build Requests".to_string(),
@@ -88,7 +106,7 @@ fn new_task(project: ProjectId, created_by: UserId, keep_evaluations: i32) -> MT
         repository: BUILD_REQUEST_TASK_NAME.to_string(),
         wildcard: "*".to_string(),
         last_check_at: *NULL_TIME,
-        created_by,
+        created_by: project.created_by,
         created_at: now(),
         managed: true,
         keep_evaluations,
@@ -104,29 +122,30 @@ mod tests {
     use super::*;
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::shape::shape;
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 
-    async fn create_test_database_with_project() -> (TestDatabase, ProjectId, UserId) {
+    async fn create_test_database_with_project() -> (TestDatabase, MProject) {
         let evaluation = EvaluationId::now_v7();
         let db = shape().evaluation(evaluation).into_database().await;
         let project = db.project_of(evaluation).await;
-        let created_by = db
+        let project = db
             .find::<EProject>(project)
             .await
-            .expect("the project exists")
-            .created_by;
-        (db, project, created_by)
+            .expect("the project exists");
+        (db, project)
     }
 
     #[tokio::test]
     async fn a_missing_task_is_created_as_managed() {
-        let (db, project, created_by) = create_test_database_with_project().await;
+        let (db, project) = create_test_database_with_project().await;
 
-        let task = ensure_build_request_task(&db.connection(), project, created_by, 5)
+        let task = ensure_build_request_task(&db.connection(), &project, 5)
             .await
             .expect("task");
 
         assert!(task.managed);
-        assert_eq!(task.project, project);
+        assert_eq!(task.project, project.id);
+        assert_eq!(task.created_by, project.created_by);
         assert_eq!(task.name, BUILD_REQUEST_TASK_NAME);
         assert_eq!(task.keep_evaluations, 5);
         assert_eq!(task.kind, TaskKind::BuildOnly);
@@ -136,13 +155,13 @@ mod tests {
 
     #[tokio::test]
     async fn an_existing_task_is_reused() {
-        let (db, project, created_by) = create_test_database_with_project().await;
+        let (db, project) = create_test_database_with_project().await;
         let conn = db.connection();
-        let existing = ensure_build_request_task(&conn, project, created_by, 5)
+        let existing = ensure_build_request_task(&conn, &project, 5)
             .await
             .expect("task");
 
-        let task = ensure_build_request_task(&conn, project, created_by, 9)
+        let task = ensure_build_request_task(&conn, &project, 9)
             .await
             .expect("task");
 
@@ -154,6 +173,48 @@ mod tests {
             .filter(is_build_request_task)
             .count();
         assert_eq!(build_request_tasks, 1);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn repair_returns_a_released_task_to_the_server() {
+        let (db, project) = create_test_database_with_project().await;
+        let conn = db.connection();
+        let existing = ensure_build_request_task(&conn, &project, 5)
+            .await
+            .expect("task");
+        let mut unmanaged = existing.clone().into_active_model();
+        unmanaged.managed = Set(false);
+        unmanaged.update(&conn).await.expect("the task is updated");
+
+        let repaired = repair_build_request_tasks(&conn).await.expect("the repair");
+
+        assert_eq!(repaired, 1);
+        assert_eq!(db.find::<ETask>(existing.id).await, Some(existing));
+        assert_eq!(
+            repair_build_request_tasks(&conn).await.expect("the repair"),
+            0
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn repair_leaves_a_user_task_with_its_own_repository_alone() {
+        let (db, project) = create_test_database_with_project().await;
+        let conn = db.connection();
+        let mut user_task = new_task(&project, 5);
+        user_task.managed = false;
+        user_task.repository = "https://example.com/repo.git".to_string();
+        let user_task = user_task
+            .into_active_model()
+            .insert(&conn)
+            .await
+            .expect("the task is inserted");
+
+        let repaired = repair_build_request_tasks(&conn).await.expect("the repair");
+
+        assert_eq!(repaired, 0);
+        assert_eq!(db.find::<ETask>(user_task.id).await, Some(user_task));
         db.finish().await;
     }
 

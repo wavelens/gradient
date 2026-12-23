@@ -39,9 +39,9 @@ use gradient_types::input::{
     InputError, check_flake_input_override, check_manifest_path, decode_blake3_hex, hex_to_vec,
 };
 use gradient_types::{
-    BaseResponse, ECache, EEvaluation, EExecJob, EUploadSession, MCommit, MEvaluation,
-    MEvaluationFlakeInputOverride, MUploadSession, MUser, OriginalStorePath, RepositoryUrl,
-    StorePath, StorePathMapper, now,
+    BaseResponse, ECache, EEvaluation, EExecJob, EProject, EUploadSession, MCommit, MEvaluation,
+    MEvaluationFlakeInputOverride, MProject, MUploadSession, MUser, OriginalStorePath,
+    RepositoryUrl, StorePath, StorePathMapper, now,
 };
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use std::sync::Arc;
@@ -123,11 +123,13 @@ pub async fn post_dispatch(
         .map(|o| (o.input_name, o.url))
         .collect();
 
-    let project = session.project;
+    let project = by_id::<EProject, _>(&state.web_db, session.project)
+        .await?
+        .ok_or_else(|| WebError::data_inconsistency(Resource::Project))?;
     let response = finalize_build_request(
         &state.db(),
         &state.graph,
-        project,
+        &project,
         &user,
         &nar,
         BuildRequestOptions {
@@ -175,7 +177,7 @@ pub(super) fn parent_job(
 pub(super) async fn finalize_build_request(
     db: &DbContext,
     graph: &Arc<Graph>,
-    project: gradient_types::ids::ProjectId,
+    project: &MProject,
     user: &MUser,
     nar: &SourceNar,
     options: BuildRequestOptions,
@@ -184,9 +186,9 @@ pub(super) async fn finalize_build_request(
         check_flake_input_override(input_name, url)?;
     }
     let base = options.source.map(parse_base_commit).transpose()?;
-    refuse_when_caches_full(&db.web_db, &db.config, project).await?;
+    refuse_when_caches_full(&db.web_db, &db.config, project.id).await?;
 
-    let mapper = db.project_mapper(project).await?;
+    let mapper = db.project_mapper(project.id).await?;
     let stored = stored_source_path(&mapper, &nar.store_path)?;
     let verified = gradient_storage::verify_zstd_nar_stream_sha256_and_sizes_against_claims(
         nar.compressed_bytes.as_slice(),
@@ -219,7 +221,7 @@ pub(super) async fn finalize_build_request(
             deriver: None,
             ca: None,
             producer: StoredContentProducer::ProjectUserContentUpload {
-                project,
+                project: project.id,
                 user: Some(user.id),
                 channel: CacheUploadChannel::RestHttpApiUpload,
             },
@@ -301,14 +303,13 @@ async fn parent_exec_job_evaluation_allows_project_credentials<C: ConnectionTrai
 pub(super) async fn queue_build_request<C: ConnectionTrait>(
     tx: &C,
     config: &RuntimeConfig,
-    project: gradient_types::ids::ProjectId,
+    project: &MProject,
     user: &MUser,
     source: BuildRequestSource,
 ) -> WebResult<DispatchResponse> {
     let task = gradient_db::build_request_task::ensure_build_request_task(
         tx,
         project,
-        user.id,
         config.eval.default_keep_evaluations(),
     )
     .await?;
@@ -375,7 +376,7 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
         gradient_db::evaluations::flake_input_overrides::insert_many(tx, rows).await?;
     }
 
-    let cache = resolve_project_cache_name(tx, project).await?;
+    let cache = resolve_project_cache_name(tx, project.id).await?;
 
     Ok(DispatchResponse {
         evaluation: evaluation.id,

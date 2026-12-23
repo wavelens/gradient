@@ -113,7 +113,7 @@ pub async fn post_source(
     let response = finalize_build_request(
         &state.db(),
         &state.graph,
-        project.id,
+        &project,
         &user,
         &nar,
         BuildRequestOptions {
@@ -274,7 +274,7 @@ pub async fn source_finalize(
     let response = finalize_build_request(
         &state.db(),
         &state.graph,
-        project.id,
+        &project,
         &user,
         &nar,
         BuildRequestOptions {

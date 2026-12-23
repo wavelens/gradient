@@ -126,7 +126,7 @@ pub async fn post_url(
     let response = queue_build_request(
         &tx,
         &state.0.config,
-        project.id,
+        &project,
         &user,
         BuildRequestSource {
             repository,

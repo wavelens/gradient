@@ -190,11 +190,7 @@ async fn evaluation_for(session: &Session, drv_paths: &[String]) -> anyhow::Resu
     let handles = &session.handles;
     let task = ensure_build_request_task(
         &handles.db.web_db,
-        session.project.id,
-        session
-            .owner
-            .user_id()
-            .unwrap_or(session.project.created_by),
+        &session.project,
         handles.db.config.eval.default_keep_evaluations(),
     )
     .await?;
