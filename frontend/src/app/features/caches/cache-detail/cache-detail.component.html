@@ -22,6 +22,21 @@
     </div>
 
   <app-notice-banners [scope]="{ kind: 'cache', name: cacheName }" />
+  @if (publicDownloadEntries().length) {
+  <gr-message-banner type="warning" data-testid="login-bypass-warning">
+    Anyone can download packages through this public cache from upstream caches that need a login:
+    @for (u of publicDownloadEntries(); track u.id) {<strong>{{ u.display_name }}</strong>{{ $last ? '' : ', ' }}}
+    @if (c.permissions.includes('manageUpstreamCaches')) {
+      <a grButton size="small" severity="secondary" label="Open upstream caches" [routerLink]="links.cachePage(c.name, 'upstream-caches')"></a>
+    }
+  </gr-message-banner>
+  }
+  @if (c.public_caches_using_login?.length) {
+  <gr-message-banner type="warning" data-testid="login-bypass-warning">
+    This cache is private, but anyone can download its packages through the public {{ c.public_caches_using_login.length === 1 ? 'cache' : 'caches' }}
+    @for (publicCache of c.public_caches_using_login; track publicCache.name) {<a [routerLink]="links.cache(publicCache.name)">{{ publicCache.display_name }}</a>{{ $last ? '.' : ', ' }}}
+  </gr-message-banner>
+  }
   @if (!c.active) {
   <gr-message-banner type="warning" data-testid="inactive-cache">This cache is inactive. Nix clients can't fetch store paths from the cache until administrators activate the cache.
     @if (editAccess().canEdit) {

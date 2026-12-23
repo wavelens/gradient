@@ -19,6 +19,12 @@
     }
   </div>
   <app-notice-banners [scope]="{ kind: 'project', name: projectName }" />
+  @if (activePublicOutputCaches().length) {
+    <gr-message-banner type="warning" data-testid="public-cache-warning">
+      Anyone can download the builds of this private project. Public {{ activePublicOutputCaches().length === 1 ? 'cache' : 'caches' }}:
+      @for (cache of activePublicOutputCaches(); track cache.id) {<a [routerLink]="links.cache(cache.name)">{{ cache.display_name }}</a>{{ $last ? '' : ', ' }}}
+    </gr-message-banner>
+  }
   @if (isViewerProjectMember(project)) {
     <gr-project-readiness-card showOnlyProblemItems [project]="projectName" [projectPermissions]="project.permissions" [projectSettingsAreManagedByServer]="project.managed" />
   }

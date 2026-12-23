@@ -46,7 +46,7 @@ const EMPTY_CACHE: MakeCacheRequest = { name: '', display_name: '', description:
       <gr-form-field label="Description" for="cache-desc">
         <textarea grInput id="cache-desc" [(ngModel)]="cache.description" placeholder="Describe your cache..." rows="3"></textarea>
       </gr-form-field>
-      <gr-form-field label="Visibility" for="cache-visibility" hint="Public caches are visible and readable by all users">
+      <gr-form-field label="Visibility" for="cache-visibility" hint="Public: Anyone can download its store paths, even visitors who aren't signed in.">
         <gr-select
           inputId="cache-visibility"
           [options]="visibilityOptions"

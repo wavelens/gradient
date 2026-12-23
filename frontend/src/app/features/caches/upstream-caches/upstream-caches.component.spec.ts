@@ -14,14 +14,15 @@ import { ApiError } from '@core/services/api.service';
 import { UpstreamCachesComponent, probeSummary } from './upstream-caches.component';
 import { CachesService } from '@core/services/caches.service';
 import { AccessState } from '@core/models/access.model';
+import { CacheResponse } from '@core/models';
 import { MessageService } from '@gradient/ui/ui';
 import { ConfirmRequest, ConfirmService } from '@shared/confirm';
 
-function activatedRouteStub(access: AccessState): ActivatedRoute {
+function activatedRouteStub(access: AccessState, cache: Partial<CacheResponse>): ActivatedRoute {
   return {
     snapshot: { paramMap: convertToParamMap({ cache: 'demo' }) },
     data: of({}),
-    parent: { data: of(cacheAccessData(access)) },
+    parent: { data: of(cacheAccessData(access, cache)) },
   } as unknown as ActivatedRoute;
 }
 
@@ -85,7 +86,7 @@ function setup(
   access: AccessState,
   upstreamCaches: unknown[] | (() => Observable<unknown[]>) = oneUpstream,
   updateUpstream: (...args: unknown[]) => unknown = () => of('ok'),
-  extra: { removeUpstream?: unknown; confirm?: unknown } = {},
+  extra: { removeUpstream?: unknown; confirm?: unknown; cache?: Partial<CacheResponse> } = {},
 ): ComponentFixture<UpstreamCachesComponent> {
   TestBed.configureTestingModule({
     imports: [UpstreamCachesComponent],
@@ -93,7 +94,7 @@ function setup(
       provideRouter([]),
       provideHttpClient(),
       provideHttpClientTesting(),
-      { provide: ActivatedRoute, useValue: activatedRouteStub(access) },
+      { provide: ActivatedRoute, useValue: activatedRouteStub(access, extra.cache ?? {}) },
       {
         provide: CachesService,
         useValue: {
@@ -688,5 +689,43 @@ describe('UpstreamCachesComponent - removal', () => {
     const fixture = setup(admin, oneUpstream, undefined, { removeUpstream, confirm: vi.fn(() => EMPTY) });
     findIconButton(fixture.nativeElement, 'delete')!.click();
     expect(removeUpstream).not.toHaveBeenCalled();
+  });
+});
+
+describe('UpstreamCachesComponent - logins of a public cache', () => {
+  const admin: AccessState = { managed: false, canEdit: true, canTrigger: true };
+  const reader: AccessState = { managed: false, canEdit: false, canTrigger: false };
+  const publicCache = { public: true, active: true, pull_through: true };
+  const withLogin = { ...httpUpstream, credential_scheme: 'bearer' };
+  const warnings = () => document.querySelectorAll('[data-testid="login-bypass-warning"]').length;
+
+  it.each([
+    ['an admin', admin, publicCache, withLogin, 1],
+    ['a reader', reader, publicCache, withLogin, 1],
+    ['an upstream cache without a login', admin, publicCache, { ...httpUpstream, credential_scheme: null }, 0],
+    ['a switched off upstream cache', admin, publicCache, { ...withLogin, active: false }, 0],
+    ['a private cache', admin, { ...publicCache, public: false }, withLogin, 0],
+    ['a cache without pull-through', admin, { ...publicCache, pull_through: false }, withLogin, 0],
+  ] as const)('counts the row warnings for %s', async (_, access, cache, upstreamCache, expected) => {
+    const fixture = setup(access, [upstreamCache], undefined, { cache });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(warnings()).toBe(expected);
+  });
+
+  it('warns in the form as soon as a login is chosen', async () => {
+    const fixture = setup(admin, [], undefined, { cache: publicCache });
+    const component = fixture.componentInstance;
+    component.showAddDialog.set(true);
+    component.upstreamType = 'http';
+    fixture.changeDetectorRef.markForCheck();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(warnings()).toBe(0);
+    component.upstreamForm.credentialChoice = 'bearer';
+    fixture.changeDetectorRef.markForCheck();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(warnings()).toBe(1);
   });
 });

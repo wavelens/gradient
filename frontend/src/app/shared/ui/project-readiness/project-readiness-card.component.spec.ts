@@ -26,7 +26,7 @@ function readiness(overrides: Partial<ProjectReadinessResponse> = {}): ProjectRe
     workers: { ready: false, registered: 0, teams: [], teams_granted_without_workers: [design], teams_you_can_grant: [builders] },
     cache: {
       ready: false,
-      subscriptions: [{ id: 'c1', name: 'shared', display_name: 'Shared', mode: 'ReadWrite', status: 'pending', managed: false, sign_outputs: true, approvers: ['dave'] }],
+      subscriptions: [{ id: 'c1', name: 'shared', display_name: 'Shared', public: false, mode: 'ReadWrite', status: 'pending', managed: false, sign_outputs: true, approvers: ['dave'] }],
     },
     repository: {
       status: 'failing',
@@ -70,7 +70,7 @@ describe('ProjectReadinessCardComponent', () => {
     const { row } = render(readiness({
       ready: true,
       workers: { ready: true, registered: 1, teams: [infra], teams_granted_without_workers: [], teams_you_can_grant: [] },
-      cache: { ready: true, subscriptions: [{ id: 'c2', name: 'main', display_name: 'Main', mode: 'ReadWrite', status: 'active', managed: false, sign_outputs: true, approvers: [] }] },
+      cache: { ready: true, subscriptions: [{ id: 'c2', name: 'main', display_name: 'Main', public: false, mode: 'ReadWrite', status: 'active', managed: false, sign_outputs: true, approvers: [] }] },
       repository: { status: 'verified', tasks: [{ name: 'web', display_name: 'Web App', status: 'verified' }] },
     }));
     expect(row('workers').textContent).toContain('2 from');

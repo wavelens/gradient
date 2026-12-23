@@ -24,8 +24,8 @@ import { By } from '@angular/platform-browser';
 import { CreateCacheDialogComponent } from '@shared/forms';
 import { CacheSubscriptionItem, SubscribableCache } from '@core/models';
 
-function routeStub(access: AccessState, query: Record<string, string>): Partial<ActivatedRoute> {
-  const route = projectRouteStub('acme', access);
+function routeStub(access: AccessState, query: Record<string, string>, projectIsPublic: boolean): Partial<ActivatedRoute> {
+  const route = projectRouteStub('acme', access, { public: projectIsPublic });
   return { ...route, snapshot: { ...route.snapshot, queryParamMap: convertToParamMap(query) } as never };
 }
 
@@ -43,14 +43,14 @@ const notify = { success: vi.fn(), failure: vi.fn() };
 const confirm = vi.fn();
 
 function subscription(overrides: Partial<CacheSubscriptionItem>): CacheSubscriptionItem {
-  return { id: 'c', name: 'shared', display_name: 'Shared Cache', mode: 'ReadWrite', status: 'active', managed: false, sign_outputs: true, approvers: [], ...overrides };
+  return { id: 'c', name: 'shared', display_name: 'Shared Cache', public: false, mode: 'ReadWrite', status: 'active', managed: false, sign_outputs: true, approvers: [], ...overrides };
 }
 
 function subscribable(overrides: Partial<SubscribableCache>): SubscribableCache {
   return { name: 'mycache', display_name: 'MyCache', public: false, needs_approval: false, approvers: [], ...overrides };
 }
 
-function setup(access: AccessState, query: Record<string, string> = {}): ComponentFixture<CacheSubscriptionsComponent> {
+function setup(access: AccessState, query: Record<string, string> = {}, projectIsPublic = true): ComponentFixture<CacheSubscriptionsComponent> {
   confirm.mockReset().mockImplementation((request: ConfirmRequest) => request.action());
   subscribeCache.mockReset().mockReturnValue(of(undefined));
   unsubscribeCache.mockReset().mockReturnValue(of(undefined));
@@ -63,7 +63,7 @@ function setup(access: AccessState, query: Record<string, string> = {}): Compone
       provideRouter([]),
       provideHttpClient(),
       provideHttpClientTesting(),
-      { provide: ActivatedRoute, useFactory: () => routeStub(access, query) },
+      { provide: ActivatedRoute, useFactory: () => routeStub(access, query, projectIsPublic) },
       {
         provide: ProjectsService,
         useValue: {
@@ -109,6 +109,47 @@ describe('CacheSubscriptionsComponent - access gating', () => {
     await settled(fixture);
     expect(findByText(fixture.nativeElement, 'add cache')).toBeNull();
     expect(findByText(fixture.nativeElement, 'unsubscribe')).toBeNull();
+  });
+});
+
+describe('CacheSubscriptionsComponent - public cache of a private project', () => {
+  const reader: AccessState = { managed: false, canEdit: false, canTrigger: false };
+  const admin: AccessState = { managed: false, canEdit: true, canTrigger: true };
+  const warnings = (root: HTMLElement, selector: string) => root.querySelectorAll(`${selector} [data-testid="public-cache-warning"]`).length;
+
+  async function render(access: AccessState, projectIsPublic: boolean, cache: Partial<CacheSubscriptionItem>) {
+    const fixture = setup(access, {}, projectIsPublic);
+    const service = TestBed.inject(ProjectsService);
+    service.getSubscribedCaches = (() => of([subscription(cache)])) as never;
+    service.getSubscribableCaches = (() => of([subscribable({ name: 'open', public: true }), subscribable({ name: 'closed' })])) as never;
+    await settled(fixture);
+    return fixture;
+  }
+
+  it.each([
+    ['a reader of a private project', reader, false, { public: true }, 1],
+    ['an admin of a private project', admin, false, { public: true }, 1],
+    ['a public project', admin, true, { public: true }, 0],
+    ['a private cache', admin, false, { public: false }, 0],
+    ['a subscription without signing', admin, false, { public: true, sign_outputs: false }, 0],
+  ] as const)('counts the row warnings for %s', async (_, access, projectIsPublic, cache, expected) => {
+    const fixture = await render(access, projectIsPublic, cache);
+    expect(warnings(fixture.nativeElement, 'gr-row')).toBe(expected);
+  });
+
+  it('warns in the dialog before the project subscribes with write access', async () => {
+    const fixture = await render(admin, false, {});
+    const component = fixture.componentInstance;
+    component.openSubscribeDialog('open');
+    await settled(fixture);
+    expect(document.querySelectorAll('gr-dialog [data-testid="public-cache-warning"], .cdk-overlay-container [data-testid="public-cache-warning"]')).toHaveLength(1);
+    component.selectedSubscriptionMode.set('ReadOnly');
+    await settled(fixture);
+    expect(document.querySelector('[data-testid="public-cache-warning"]')).toBeNull();
+    component.selectedSubscriptionMode.set('ReadWrite');
+    component.newCacheName = 'closed';
+    await settled(fixture);
+    expect(document.querySelector('[data-testid="public-cache-warning"]')).toBeNull();
   });
 });
 

@@ -22,6 +22,7 @@ import {
   EmptyStateComponent,
   FormFieldComponent,
   LoadStateComponent,
+  MessageBannerComponent,
   PageLayoutComponent,
   RowComponent,
   RowListComponent,
@@ -35,6 +36,7 @@ import {
   ManagedDisableDirective,
   ServerConfigurationManagedLockButtonComponent,
   SettingsAccessStateBadgeComponent,
+  exposesOutputsPublicly,
   requestIfProjectMember,
 } from '@shared/access';
 import { ConfirmService } from '@shared/confirm';
@@ -65,6 +67,7 @@ const subscriptionRequestedResponseMessage = 'Subscription requested';
     SelectComponent,
     AutoCompleteComponent,
     LoadStateComponent,
+    MessageBannerComponent,
     WritableDirective,
     ManagedDisableDirective,
     ServerConfigurationManagedLockButtonComponent,
@@ -97,6 +100,8 @@ export class CacheSubscriptionsComponent implements OnInit {
 
   access = computed(() => accessTo(this.resolvedProject(), 'manageSubscriptions'));
   private userCanCreateCache = injectCanCreateCache();
+  protected exposesOutputsPublicly = (cache: CacheSubscriptionItem): boolean =>
+    exposesOutputsPublicly(this.resolvedProject(), { public: cache.public, sign_outputs: this.getSubscriptionSignPushedPathsCheckboxValue(cache) });
   canCreateAndSubscribe = computed(() => this.userCanCreateCache() && this.access().canEdit && !this.access().managed);
   showCreateDialog = signal(false);
 
@@ -219,6 +224,11 @@ export class CacheSubscriptionsComponent implements OnInit {
         this.notify.failure("Couldn't save cache subscription", error);
       },
     });
+  }
+
+  protected needsPublicCacheWarning(): boolean {
+    const cache = this.availableCaches.find((c) => c.name === this.newCacheName.trim());
+    return !!cache && exposesOutputsPublicly(this.resolvedProject(), { public: cache.public, sign_outputs: this.selectedSubscriptionMode() !== 'ReadOnly' });
   }
 
   createInsteadOfPick(): void {

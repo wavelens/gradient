@@ -17,6 +17,7 @@ import {
   CardGridComponent,
   LoadMoreComponent,
   LoadStateComponent,
+  MessageBannerComponent,
   PageLayoutComponent,
 } from '@gradient/ui/ui';
 import { NoticeBannersComponent, StarButtonComponent, ProjectReadinessCardComponent, entityKindToIconName } from '@shared/ui';
@@ -24,7 +25,7 @@ import { CacheSubscriptionItem, StarTarget, ProjectResponse, TaskResponse } from
 import { ProjectAccessData } from '@core/resolvers/project-access.resolver';
 import { links } from '@shared/routing';
 import { AddRepositoryComponent } from '@shared/forms';
-import { canOpenProjectSettings, isViewerProjectMember } from '@shared/access';
+import { canOpenProjectSettings, exposesOutputsPublicly, isViewerProjectMember } from '@shared/access';
 import { pagedList, runReloadIntervalWhileTabVisible } from '@shared/paging';
 import { ProjectsService } from '@core/services/projects.service';
 import { EMPTY, catchError, merge, tap } from 'rxjs';
@@ -42,6 +43,7 @@ import { ProjectChannelTable } from '../project-channel-table/project-channel-ta
     ButtonComponent,
     CopyFieldComponent,
     LoadStateComponent,
+    MessageBannerComponent,
     CardGridComponent,
     LoadMoreComponent,
     PageLayoutComponent,
@@ -74,6 +76,10 @@ export class ProjectDetailComponent implements OnInit {
   starred = signal(false);
   cacheSubscriptions = signal<CacheSubscriptionItem[] | null>(null);
   activeBinaryCacheNames = computed(() => (this.cacheSubscriptions() ?? []).filter((c) => c.status === 'active').map((c) => c.display_name));
+
+  protected activePublicOutputCaches = computed(() =>
+    (this.cacheSubscriptions() ?? []).filter((c) => c.status === 'active' && exposesOutputsPublicly(this.project(), c)),
+  );
 
   projectName = '';
   breadcrumb = computed(() => this.crumbs.project(this.projectName));

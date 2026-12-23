@@ -47,6 +47,7 @@ import {
   CacheResponse,
   CacheSubscribersResponse,
   TrafficKind,
+  UpstreamCacheItem,
 } from '@core/models';
 import { buildGradientCliInstallNetrcCommand, buildNixConfCacheSubstituterAndKeyLines, clockTime, formatBytes, formatCount, monthDay, plural, subscriptionModeLabel } from '@shared/text';
 import { UseCacheDialogComponent } from './use-cache-dialog.component';
@@ -55,7 +56,8 @@ import { BINARY_CACHE_STAT_TILE_VALUE_EXPLANATIONS } from '../cache-storage-stat
 import { oneOf, queryParamSignal } from '@shared/routing';
 import { FormsModule } from '@angular/forms';
 import { links } from '@shared/routing';
-import { canOpenCacheMembersPage } from '@shared/access';
+import { EMPTY, catchError } from 'rxjs';
+import { canOpenCacheMembersPage, getPublicPullThroughUpstreamEntries } from '@shared/access';
 
 type Window = 'minutes' | 'hours' | 'days' | 'weeks';
 
@@ -115,6 +117,8 @@ export class CacheDetailComponent implements OnInit {
   protected editAccess = injectCacheAccess();
   cache = computed<CacheResponse | null>(() => this.access()?.cache ?? null);
   canShowSettingsButton = computed(() => this.editAccess().canEdit || canOpenCacheMembersPage(this.cache(), this.authService.user()));
+  private upstreamCaches = signal<UpstreamCacheItem[]>([]);
+  protected publicDownloadEntries = computed(() => getPublicPullThroughUpstreamEntries(this.cache(), this.upstreamCaches()));
   statsLoading = signal(true);
   stats = signal<CacheStatsResponse | null>(null);
   statsError = signal<unknown>(null);
@@ -224,6 +228,12 @@ export class CacheDetailComponent implements OnInit {
     this.cacheUrl = `${this.serverUrl}/cache/${this.cacheName}`;
     this.loadStats();
     this.loadSubscribers();
+    if (this.cache()?.public && this.cache()?.permissions?.length) {
+      this.cachesService
+        .getUpstreamCaches(this.cacheName)
+        .pipe(catchError(() => EMPTY))
+        .subscribe((list) => this.upstreamCaches.set(list));
+    }
   }
 
   loadSubscribers(): void {

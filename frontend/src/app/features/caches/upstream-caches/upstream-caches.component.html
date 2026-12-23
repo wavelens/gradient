@@ -58,6 +58,9 @@
               @if (upstreamConnectionTestResultByUpstreamId()[u.id]; as result) {
                 <span class="connection-test-result" role="status" [class.failed]="!result.ok">{{ result.message }} {{ result.detail }}</span>
               }
+              @if (publicDownloadEntries().includes(u)) {
+                <gr-message-banner compact type="warning" data-testid="login-bypass-warning">Needs a login, but anyone can download its packages through this public cache.</gr-message-banner>
+              }
               @if (u.stored_url_has_user_password_or_query) {
                 <gr-message-banner type="warning">
                   @if (u.kind === 'http') {
@@ -164,6 +167,9 @@
           <gr-form-field label="Token" for="edit-bearer-token" [invalid]="!!editErrors().bearerToken" [error]="editErrors().bearerToken ?? ''">
             <input grInput type="password" id="edit-bearer-token" autocomplete="new-password" [(ngModel)]="editForm.bearerToken" (keyup.enter)="saveUpstream()" />
           </gr-form-field>
+        }
+        @if (needsPublicCacheWarning(editForm, u)) {
+          <gr-message-banner compact type="warning" data-testid="login-bypass-warning">This cache is public. Anyone can download packages of this upstream cache without the login.</gr-message-banner>
         }
         <small class="text-secondary">HTTP caches are always Read Only.</small>
       } @else {
@@ -321,6 +327,9 @@
         <gr-form-field label="Token" for="up-bearer-token" [invalid]="!!addErrors().bearerToken" [error]="addErrors().bearerToken ?? ''">
           <input grInput type="password" id="up-bearer-token" autocomplete="new-password" [(ngModel)]="upstreamForm.bearerToken" (keyup.enter)="addUpstream()" />
         </gr-form-field>
+      }
+      @if (needsPublicCacheWarning(upstreamForm, null)) {
+        <gr-message-banner compact type="warning" data-testid="login-bypass-warning">This cache is public. Anyone can download packages of this upstream cache without the login.</gr-message-banner>
       }
       <small class="text-secondary">HTTP caches are always Read Only.</small>
   }

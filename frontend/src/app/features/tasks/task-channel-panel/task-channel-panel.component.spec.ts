@@ -138,8 +138,8 @@ describe('TaskChannelPanelComponent', () => {
 
   it('lists substituters and keys of the caches the project writes to for members only', () => {
     const caches: CacheSubscriptionItem[] = [
-      { id: 'c1', name: 'main', display_name: 'Main', mode: 'ReadWrite', status: 'active', managed: false, sign_outputs: true, approvers: [] },
-      { id: 'c2', name: 'upstream', display_name: 'Upstream', mode: 'ReadOnly', status: 'active', managed: false, sign_outputs: true, approvers: [] },
+      { id: 'c1', name: 'main', display_name: 'Main', public: false, mode: 'ReadWrite', status: 'active', managed: false, sign_outputs: true, approvers: [] },
+      { id: 'c2', name: 'upstream', display_name: 'Upstream', public: false, mode: 'ReadOnly', status: 'active', managed: false, sign_outputs: true, approvers: [] },
     ];
     const member = render(channelResponse(), ['viewProject'], caches);
     const text = copyFieldValues(member.root);

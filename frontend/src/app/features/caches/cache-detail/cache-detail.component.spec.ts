@@ -303,6 +303,7 @@ describe('CacheDetailComponent header', () => {
           useValue: {
             getCache: () => NEVER,
             getCacheStats: () => NEVER,
+            getUpstreamCaches: () => of([]),
             getSubscribers: () => of({ projects: [{ project: 'acme', project_display_name: 'Acme', mode: 'ReadWrite' }], hidden: 2 }),
             getSubscriptionRequests: () => of([{ project: 'p1' }, { project: 'p2' }]),
           },
@@ -352,5 +353,57 @@ describe('CacheDetailComponent header', () => {
     const { root } = render(true, ['viewCache', 'manageCacheSubscriptions']);
     const link = root.querySelector('.used-by a[href="/caches/main/subscriptions"]')!;
     expect(link.closest('gr-row')?.textContent).toContain('2 subscription requests pending review');
+  });
+});
+
+describe('CacheDetailComponent - packages behind a login', () => {
+  const upstreamCache = { id: 'u1', display_name: 'Company', kind: 'http', active: true, mode: 'ReadOnly', credential_scheme: 'bearer' };
+
+  function render(cache: object) {
+    const getUpstreamCaches = vi.fn(() => of([upstreamCache, { ...upstreamCache, id: 'u2', display_name: 'Open', credential_scheme: null }]));
+    TestBed.configureTestingModule({
+      imports: [CacheDetailComponent],
+      providers: [
+        provideRouter([]),
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        { provide: CachesService, useValue: { getCache: () => NEVER, getCacheStats: () => NEVER, getSubscribers: () => NEVER, getUpstreamCaches } },
+        {
+          provide: ActivatedRoute,
+          useValue: {
+            snapshot: { paramMap: convertToParamMap({ cache: 'main' }), queryParamMap: convertToParamMap({}) },
+            parent: { data: of({ cacheAccess: { cache: { name: 'main', display_name: 'Main', active: true, pull_through: true, permissions: [], ...cache } } }) },
+          },
+        },
+        { provide: StarsService, useValue: { starred: () => of(false), set: () => of(true) } },
+      ],
+    });
+    const fixture = TestBed.createComponent(CacheDetailComponent);
+    fixture.detectChanges();
+    const warning = (fixture.nativeElement as HTMLElement).querySelector('[data-testid="login-bypass-warning"]');
+    return { getUpstreamCaches, warning, text: warning?.textContent?.replace(/\s+/g, ' ').trim() };
+  }
+
+  it('names the upstream caches with a login on the public cache', () => {
+    const { warning, text } = render({ public: true, permissions: ['viewCache', 'manageUpstreamCaches'] });
+    expect(text).toContain('Anyone can download packages through this public cache from upstream caches that need a login: Company');
+    expect(text).not.toContain('Open,');
+    expect(warning?.querySelector('a')?.getAttribute('href')).toBe('/caches/main/upstream-caches');
+  });
+
+  it('shows a reader the warning without a link to the settings', () => {
+    expect(render({ public: true, permissions: ['viewCache'] }).warning?.querySelector('a')).toBeNull();
+  });
+
+  it('asks nothing for a visitor without a role', () => {
+    const { getUpstreamCaches, warning } = render({ public: true });
+    expect(getUpstreamCaches).not.toHaveBeenCalled();
+    expect(warning).toBeNull();
+  });
+
+  it('names on a private cache the public caches that pass its packages on', () => {
+    const { warning, text } = render({ public: false, permissions: ['viewCache'], public_caches_using_login: [{ name: 'open', display_name: 'Open Cache' }] });
+    expect(text).toContain('This cache is private, but anyone can download its packages through the public cache Open Cache.');
+    expect(warning?.querySelector('a')?.getAttribute('href')).toBe('/caches/open');
   });
 });

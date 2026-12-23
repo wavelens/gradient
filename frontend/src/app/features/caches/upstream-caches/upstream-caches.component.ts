@@ -30,8 +30,8 @@ import { NotifyService } from '@core/services/notify.service';
 import { apiErrorMessage } from '@core/services/api.service';
 import { LabelHelpComponent } from '@shared/ui';
 import { ConfirmService } from '@shared/confirm';
-import { WritableDirective, ItemSettingsButtonComponent, SettingsAccessStateBadgeComponent, AccessService } from '@shared/access';
-import { injectCacheAccessTo } from '@core/resolvers/inject-access';
+import { WritableDirective, ItemSettingsButtonComponent, SettingsAccessStateBadgeComponent, AccessService, getPublicPullThroughUpstreamEntries } from '@shared/access';
+import { injectCacheAccessData, injectCacheAccessTo } from '@core/resolvers/inject-access';
 import {
   UpstreamCacheItem,
   CacheSubscriptionMode,
@@ -203,6 +203,7 @@ export class UpstreamCachesComponent implements OnInit {
   canCreateCache = injectCanCreateCache();
 
   access = injectCacheAccessTo('manageUpstreamCaches');
+  private cacheAccessData = injectCacheAccessData();
 
   rowBusy = computed(() => this.togglingUpstreamId() !== null || this.testingUpstreamId() !== null);
 
@@ -215,6 +216,7 @@ export class UpstreamCachesComponent implements OnInit {
   togglingUpstreamId = signal<string | null>(null);
 
   upstreamCaches = signal<UpstreamCacheItem[]>([]);
+  protected publicDownloadEntries = computed(() => getPublicPullThroughUpstreamEntries(this.cacheAccessData()?.cache, this.upstreamCaches()));
   showAddDialog = signal(false);
   showEditDialog = signal(false);
   editingUpstream = signal<UpstreamCacheItem | null>(null);
@@ -276,6 +278,16 @@ export class UpstreamCachesComponent implements OnInit {
   protected readonly apiKeySentToOtherServerStoredEncryptedAndNeverShownAgainHint =
     'The server sends this key to other Gradient servers. Storage layers keep the value encrypted. Later displays never show the value again.';
   protected readonly urlStartsWithPlainHttp = urlStartsWithPlainHttp;
+
+  protected needsPublicCacheWarning(form: HttpUpstreamCredentialFields, upstreamCache: Pick<UpstreamCacheItem, 'active' | 'credential_scheme'> | null): boolean {
+    const hasLogin = form.credentialChoice === 'keep' ? !!upstreamCache?.credential_scheme : form.credentialChoice !== 'none';
+    return (
+      hasLogin &&
+      getPublicPullThroughUpstreamEntries(this.cacheAccessData()?.cache, [
+        { kind: 'http', active: upstreamCache?.active ?? true, mode: 'ReadOnly', credential_scheme: 'bearer' },
+      ]).length > 0
+    );
+  }
 
   isNeverCopyDisabled(form: HttpUpstreamCredentialFields): boolean {
     return form.credentialChoice !== 'none';

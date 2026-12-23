@@ -39,6 +39,7 @@ describe('cacheAccessResolver', () => {
     pull_through: true,
     public_key: 'cache:key',
     public: false,
+    public_caches_using_login: [],
     created_by: 'u1',
     created_at: '2026-01-01T00:00:00',
     managed: false,

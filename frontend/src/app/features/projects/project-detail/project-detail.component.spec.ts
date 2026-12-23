@@ -64,9 +64,9 @@ function render(
 
 describe('ProjectDetailComponent subscribed caches', () => {
   const caches: CacheSubscriptionItem[] = [
-    { id: 'c1', name: 'main', display_name: 'Main', mode: 'ReadWrite', status: 'active', managed: false, sign_outputs: true, approvers: [] },
-    { id: 'c2', name: 'research', display_name: 'Research', mode: 'ReadOnly', status: 'active', managed: false, sign_outputs: true, approvers: [] },
-    { id: 'c3', name: 'waiting', display_name: 'Waiting', mode: 'ReadOnly', status: 'pending', managed: false, sign_outputs: true, approvers: [] },
+    { id: 'c1', name: 'main', display_name: 'Main', public: true, mode: 'ReadWrite', status: 'active', managed: false, sign_outputs: true, approvers: [] },
+    { id: 'c2', name: 'research', display_name: 'Research', public: true, mode: 'ReadOnly', status: 'active', managed: false, sign_outputs: false, approvers: [] },
+    { id: 'c3', name: 'waiting', display_name: 'Waiting', public: true, mode: 'ReadWrite', status: 'pending', managed: false, sign_outputs: true, approvers: [] },
   ];
 
   it('names the active caches in the header and links to the cache subscriptions', () => {
@@ -74,6 +74,21 @@ describe('ProjectDetailComponent subscribed caches', () => {
     const line = root.querySelector<HTMLAnchorElement>('a[slot="meta"]')!;
     expect(line.textContent?.trim()).toBe('Caches: Main, Research');
     expect(line.getAttribute('href')).toBe('/project/acme/caches');
+  });
+
+  it('warns on a private project about the public caches that its builds go to', () => {
+    const { root } = render(true, undefined, { role: 'View', permissions: ['viewProject'], public: false }, caches);
+    const warning = root.querySelector('[data-testid="public-cache-warning"]')!;
+    expect(warning.textContent?.replace(/\s+/g, ' ').trim()).toContain('Anyone can download the builds of this private project. Public cache: Main');
+    expect(warning.querySelectorAll('a')).toHaveLength(1);
+    expect(warning.querySelector('a')?.getAttribute('href')).toBe('/caches/main');
+  });
+
+  it('shows no public cache warning for a public project or a private cache', () => {
+    expect(render(true, undefined, { role: 'Admin', permissions: EVERY_PERMISSION, public: true }, caches).root.querySelector('[data-testid="public-cache-warning"]')).toBeNull();
+    TestBed.resetTestingModule();
+    const privateCaches = caches.map((cache) => ({ ...cache, public: false }));
+    expect(render(true, undefined, { role: 'Admin', permissions: EVERY_PERMISSION, public: false }, privateCaches).root.querySelector('[data-testid="public-cache-warning"]')).toBeNull();
   });
 
   it('asks nothing for a visitor without a role and shows neither cache line nor readiness', () => {
