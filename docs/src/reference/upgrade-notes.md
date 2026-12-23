@@ -68,13 +68,13 @@ The sections for each release cover only the work that admins do after an upgrad
 - **Evaluation time limit:** An evaluation request can take up to one hour. Attributes that exceed the limit fail. Set the limit with `services.gradient.worker.eval.requestTimeout`. The value `0` disables the limit.
 - **Large results of an evaluation:** Attributes with names over 1024 bytes, or settings over 4 MiB, fail on their own. The task page can show up to 200 warnings of 8 KiB per evaluation. Evaluations with results lost on the connection start again.
 - **Build requests of exec jobs:** Exec jobs can have up to 10 unfinished build requests at a time and 3 levels of nested build requests. Jobs of an unapproved fork pull request can start one level. The options `build.maxUnfinishedBuildRequestsPerExecJob` and `build.maxBuildRequestDepth` set the limits.
-- **Timeouts of exec jobs:** Programs that stop with `timeout` or `maxSilent` get up to 10 minutes to finish open uploads and the post-script. The attempt is over after that.
+- **Timeouts of exec jobs:** Programs that stop with `timeout` or `maxSilent` get up to 15 minutes to finish open uploads and the post-script. The attempt is over after that. Jobs that do not start within one hour move to another attempt.
 - **Phase limits:** The log can hold up to 10000 phases and 64 MiB of phase data per exec job attempt. A line in the job log can name the limit once.
 - **Console after a worker restart:** The console of a running job stays closed after a worker restart until the guest has sent the job secrets again. The worker needs them to mask the console output.
 - **Load errors of a flake:** The task page can show one error for a flake that cannot load. Earlier versions repeated the error for each attribute.
 - **Store paths in app settings:** Store paths in settings of an exec app, such as `env` or `args`, now fail the evaluation of the app. Jobs never had these paths before. Use the path inside the program instead.
 - **Sops files of exec apps:** Exec apps of a task accept `sops` files of the evaluated repository only. Files from flake inputs or build outputs fail the attribute.
-- **Retry after evaluation errors:** Retries of an evaluation with an error message evaluate the flake again. Previous versions showed such retries as completed even though attribute evaluation failed.
+- **Retry after evaluation errors:** Retries of an evaluation with an error message evaluate the flake again. Previous versions showed such retries as completed even though attribute evaluation failed. Retries keep the input overrides of the original evaluation, not the current ones of the task.
 - **Local evaluations:** Invocations of `gradient eval` no longer write `flake.lock`. Run `nix flake lock` first for inputs without a pinned revision.
 - **Worker startup errors:** Workers fail to start when the token files are unreadable or the listener address is already in use. Earlier versions logged a warning and continued.
 
@@ -233,7 +233,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Private inputs need the type `git+https://` or `git+ssh://`. Types such as `github:` and `gitlab:` have no login on a worker and only reach public repositories.
 - A certificate authority from `http.sslCAInfo` in the Git config of the host no longer applies. Set the environment variable `GIT_SSL_CAINFO` for the worker instead.
 - Evaluations fail for `path:` inputs that point outside the Nix store and for local submodules of a remote repository.
-- **Private addresses:** Workers reject flake inputs and `builtin:fetchurl` downloads whose hosts resolve to private addresses. Projects that include inputs from internal Git servers or internal web servers must add those hosts to `outbound.allowedNonPublicNetworkTargets` before the upgrade. Pull requests from forks that await approval get no exception.
+- **Private addresses:** Workers reject flake inputs and `builtin:fetchurl` downloads whose hosts resolve to private addresses. Projects that include inputs from internal Git servers or internal web servers must add those hosts to `outbound.allowedNonPublicNetworkTargets` before the upgrade. Pull requests from forks that await approval get no exception. Checks only cover the first address. Redirects inside Nix can reach a private address without the filter `services.gradient.worker.allowedPrivateNetworks`.
 - **Download limits:** Workers stop downloading flake inputs after one hour or 64 GiB. Workers stop build jobs one hour after the build timeout and that hour includes downloads and uploads. Builds that hit the time limit stay failed until a user retry.
 - **Optional filter:** `services.gradient.worker.allowedPrivateNetworks` can block connections from the worker, the Nix daemon and exec jobs without a VM to private addresses not in the list. The default `null` blocks nothing.
 
