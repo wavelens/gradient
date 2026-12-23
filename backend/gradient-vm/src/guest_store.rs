@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use gradient_wire::guest::GUEST_STORE_VSOCK_PORT;
+use tokio::io::AsyncReadExt as _;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 use tracing::warn;
@@ -15,6 +16,7 @@ use tracing::warn;
 use crate::vsock::connect_vsock;
 
 const GUEST_STORE_SOCKET: &str = "guest-store.sock";
+const MAX_DAEMON_READ_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct GuestStorePassthrough {
     socket: PathBuf,
@@ -49,7 +51,10 @@ async fn pass_connections(listener: UnixListener, vsock: PathBuf) {
 
 async fn pass_through(mut client: UnixStream, vsock: PathBuf) {
     let passed = async {
-        let mut guest = connect_vsock(&vsock, GUEST_STORE_VSOCK_PORT).await?;
+        let (replies, requests) = connect_vsock(&vsock, GUEST_STORE_VSOCK_PORT)
+            .await?
+            .into_split();
+        let mut guest = tokio::io::join(replies.take(MAX_DAEMON_READ_BYTES), requests);
         tokio::io::copy_bidirectional(&mut client, &mut guest).await?;
         anyhow::Ok(())
     };
@@ -60,7 +65,7 @@ async fn pass_through(mut client: UnixStream, vsock: PathBuf) {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
 
@@ -97,5 +102,25 @@ mod tests {
 
         assert_eq!(&answer, b"nix\0");
         assert_eq!(connect, format!("CONNECT {GUEST_STORE_VSOCK_PORT}\n"));
+    }
+
+    #[tokio::test]
+    async fn endless_reply_of_a_guest_ends_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let vsock = dir.path().join("vsock.sock");
+        let hypervisor = UnixListener::bind(&vsock).unwrap();
+        let mut guest = JoinSet::new();
+        guest.spawn(async move {
+            let (mut stream, _) = hypervisor.accept().await.unwrap();
+            stream.write_all(b"OK 1073741824\n").await.unwrap();
+            let block = vec![0_u8; 1024 * 1024];
+            while stream.write_all(&block).await.is_ok() {}
+        });
+        let passthrough = GuestStorePassthrough::open(dir.path(), vsock).unwrap();
+        let mut client = UnixStream::connect(passthrough.socket()).await.unwrap();
+
+        let received = tokio::io::copy(&mut client, &mut tokio::io::sink()).await;
+
+        assert_eq!(received.unwrap(), MAX_DAEMON_READ_BYTES);
     }
 }
