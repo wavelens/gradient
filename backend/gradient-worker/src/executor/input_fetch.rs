@@ -56,6 +56,7 @@ const NIX_FETCH_SSH_LOG_FILE_NAME: &str = "ssh.log";
 const NIX_FETCH_GIT_CREDENTIAL_STORE_FILE_NAME: &str = "git-credentials";
 const NIX_FETCH_MERCURIAL_CONFIG_FILE_NAME: &str = "hgrc";
 const ALLOWED_GIT_PROTOCOLS: &str = "https:http:ssh:git";
+const PROJECT_GIT_REPOS_DIR: &str = "project-git-repos";
 
 struct FetchTempDirEnv {
     directory: tempfile::TempDir,
@@ -69,6 +70,7 @@ pub(crate) trait InputDownloader: Send + Sync {
         request: String,
         eval_mode: EvalMode,
         git_subprocess_environment: Vec<(String, String)>,
+        project_with_credentials: Option<&str>,
         sink: Arc<dyn DownloadSink>,
     ) -> Result<String>;
 }
@@ -94,9 +96,14 @@ impl InputDownloader for SubprocessDownloader {
         request: String,
         eval_mode: EvalMode,
         git_subprocess_environment: Vec<(String, String)>,
+        project_with_credentials: Option<&str>,
         sink: Arc<dyn DownloadSink>,
     ) -> Result<String> {
-        let worker = EvalWorker::spawn_for_fetch(&self.0, eval_mode).await?;
+        let config = EvalPoolConfig {
+            cache_dir: input_cache_dir(&self.0.cache_dir, project_with_credentials),
+            ..self.0.clone()
+        };
+        let worker = EvalWorker::spawn_for_fetch(&config, eval_mode).await?;
         let allowed_fetch_uri_prefixes = ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES
             .iter()
             .map(|scheme| (*scheme).to_owned())
@@ -109,6 +116,13 @@ impl InputDownloader for SubprocessDownloader {
                 sink,
             )
             .await
+    }
+}
+
+fn input_cache_dir(shared: &str, project_with_credentials: Option<&str>) -> String {
+    match project_with_credentials {
+        Some(project) => format!("{shared}/{PROJECT_GIT_REPOS_DIR}/{project}"),
+        None => shared.to_owned(),
     }
 }
 
@@ -358,7 +372,14 @@ async fn fetch_and_push(
             false => (canonical, EvalMode::PureEvalOn),
         };
     let (transfers, totals) = Transfers::new();
-    let download = downloader.download(fetch_request, eval_mode, environment, transfers);
+    let has_credentials = job.ssh_key.is_some() || !job.https_git_credentials.is_empty();
+    let download = downloader.download(
+        fetch_request,
+        eval_mode,
+        environment,
+        has_credentials.then_some(job.project.as_str()),
+        transfers,
+    );
     let downloaded = tokio::select! {
         downloaded = tokio::time::timeout(MAX_INPUT_DOWNLOAD_TIME, download) => {
             downloaded.unwrap_or_else(|_| Err(InputFetchFailureReason::Timeout.into()))
@@ -851,6 +872,7 @@ mod tests {
                 _: String,
                 _: EvalMode,
                 _: Vec<(String, String)>,
+                _: Option<&str>,
                 _: Arc<dyn DownloadSink>,
             ) -> Result<String> {
                 std::future::pending().await
@@ -877,6 +899,7 @@ mod tests {
         download_error_message: Option<String>,
         download_call_count: std::sync::atomic::AtomicUsize,
         requests: Mutex<Vec<(String, EvalMode)>>,
+        projects_with_credentials: Mutex<Vec<Option<String>>>,
     }
 
     #[derive(Debug, Default, PartialEq)]
@@ -926,8 +949,12 @@ mod tests {
             request: String,
             eval_mode: EvalMode,
             environment: Vec<(String, String)>,
+            project_with_credentials: Option<&str>,
             sink: Arc<dyn DownloadSink>,
         ) -> Result<String> {
+            self.projects_with_credentials
+                .lock()
+                .push(project_with_credentials.map(str::to_owned));
             self.download_call_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.requests.lock().push((request, eval_mode));
@@ -1395,6 +1422,27 @@ mod tests {
         assert!(
             !identities.iter().any(|line| line.contains("/.ssh/")),
             "{identities:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_with_project_credentials_uses_a_git_cache_of_that_project() {
+        let downloader = FakeDownloader::answering(FETCHED);
+        let report = RecordedReport::default();
+
+        fetch_input(job(Some("key")), &downloader, &report, "ssh").await;
+        fetch_input(job(None), &downloader, &report, "ssh").await;
+
+        let projects = downloader.projects_with_credentials.lock();
+        assert_eq!(*projects, [Some(job(None).project), None]);
+        let directories = [Some("p1"), Some("p2"), None].map(|p| input_cache_dir("/cache", p));
+        assert_eq!(
+            directories,
+            [
+                "/cache/project-git-repos/p1",
+                "/cache/project-git-repos/p2",
+                "/cache"
+            ]
         );
     }
 

@@ -1664,6 +1664,27 @@ async fn same_project_unapproved_credentialless_and_approved_credentialed_fetche
     case.finish().await;
 }
 
+#[tokio::test]
+async fn approved_and_unapproved_evaluations_never_share_the_fetch_of_a_pinned_input() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case =
+        SchedulerCase::start(same_project(e1, e2).mark_not_allowed_project_credentials()).await;
+    evaluating(&case, W1, e1).await;
+    evaluating(&case, W2, e2).await;
+    for (worker, evaluation) in [(W1, e1), (W2, e2)] {
+        case.job_limit(worker, JobKind::Build, 1).await;
+        let request = FETCH_TREE_GITHUB_REQUEST_JSON_WITH_NAR_HASH;
+        case.input_request(worker, &eval_key(evaluation), "r1", request)
+            .await;
+    }
+
+    let fetches = fetches_of(&case, &[W1, W2]);
+    assert_eq!(fetches.len(), 2, "after 1: got {fetches:?}");
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
 async fn store_example_invalid_https_git_credential_in_project(
     case: &SchedulerCase,
     project: ProjectId,

@@ -100,21 +100,18 @@ impl Scheduler {
                 return Ok(());
             }
         }
-        let (project_git_credentials, fetch_key) = match (needs_secrets, allowed) {
-            (false, _) => (
-                InputFetchProjectGitCredentials::FetchWithoutProjectCredentials,
-                format!("{}/{}", job.project_id, parsed.fetch_key),
-            ),
-            (true, true) => (
-                InputFetchProjectGitCredentials::FetchWithProjectCredentials,
-                format!("{}/{}", job.project_id, parsed.fetch_key),
-            ),
-            (true, false) => (
-                InputFetchProjectGitCredentials::HttpsCredentialsWithheldForUnapprovedForkPullRequest,
-                format!(
-                    "{}/https-credentials-withheld/{}",
-                    job.project_id, parsed.fetch_key
-                ),
+        let project_git_credentials = match (needs_secrets, allowed) {
+            (false, _) => InputFetchProjectGitCredentials::FetchWithoutProjectCredentials,
+            (true, true) => InputFetchProjectGitCredentials::FetchWithProjectCredentials,
+            (true, false) => {
+                InputFetchProjectGitCredentials::HttpsCredentialsWithheldForUnapprovedForkPullRequest
+            }
+        };
+        let fetch_key = match allowed {
+            true => format!("{}/{}", job.project_id, parsed.fetch_key),
+            false => format!(
+                "{}/without-project-credentials/{}",
+                job.project_id, parsed.fetch_key
             ),
         };
         let needs_pure_eval_off = parsed
