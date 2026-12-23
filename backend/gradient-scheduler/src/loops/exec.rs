@@ -25,7 +25,7 @@ use tracing::{debug, error, warn};
 use crate::Scheduler;
 use crate::buildability::exec_waiting_reason;
 use crate::cluster::Membership;
-use crate::exec_secrets::{resolve_secret_names, secret_refusal};
+use crate::exec_secrets::{SecretResolutionError, resolve_secret_names, secret_refusal};
 use crate::jobs::{ExecAssignment, PendingExecJob, PendingJob, exec_job_key};
 use crate::pending_job_input_store_paths::build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping;
 use gradient_entity::store_path_mapping::StorePathMapper;
@@ -280,6 +280,13 @@ async fn queued_job(
         return Ok(None);
     };
     let db = &scheduler.db;
+    if !pending.allows_project_credentials_and_privileged_actions
+        && pending.spec.requests_worker_customization()
+    {
+        let refusal = SecretResolutionError::ProjectHostMountsDevicesAndImagesNotAllowedForUnapprovedForkPullRequest;
+        fail_queued_job(scheduler, row, key, false, refusal.to_string()).await?;
+        return Ok(None);
+    }
     match resolve_secret_names(
         &db.worker_db,
         &db.config,

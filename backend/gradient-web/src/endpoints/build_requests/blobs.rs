@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::caller::BuildCaller;
 use super::refusal::BuildRequestRefusal;
 use crate::access::has_permission;
 use crate::api_spec::Binary;
@@ -25,7 +26,7 @@ use gradient_db::WebDb;
 use gradient_storage::NarStore;
 use gradient_types::ids::{BuildRequestBlobId, ProjectId, UploadSessionId};
 use gradient_types::input::decode_blake3_hex;
-use gradient_types::{BaseResponse, EUploadSession, MBuildRequestBlob, MUser, now};
+use gradient_types::{BaseResponse, EUploadSession, MBuildRequestBlob, now};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -48,7 +49,7 @@ struct VerifiedBlob {
 )]
 pub async fn post_blobs(
     state: State<Arc<ServerState>>,
-    Extension(user): Extension<MUser>,
+    caller: BuildCaller,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(session_id): Path<UploadSessionId>,
     mut multipart: Multipart,
@@ -57,7 +58,7 @@ pub async fn post_blobs(
 
     if !has_permission(
         &state.web_db,
-        user.id,
+        caller.user.id,
         session.project,
         Permission::TriggerEvaluation,
         api_key.as_ref(),

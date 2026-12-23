@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::caller::BuildCaller;
 use super::refusal::BuildRequestRefusal;
 use crate::access::{Caller, ProjectAccess, load_project};
 use crate::authorization::MaybeApiKey;
@@ -20,7 +21,7 @@ use gradient_core::ServerState;
 use gradient_types::constants::UPLOAD_SESSION_TTL;
 use gradient_types::ids::UploadSessionId;
 use gradient_types::input::{check_manifest_path, decode_blake3_hex};
-use gradient_types::{BaseResponse, MUploadSession, MUser, now};
+use gradient_types::{BaseResponse, MUploadSession, now};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -36,13 +37,13 @@ use std::sync::Arc;
 )]
 pub async fn post_manifest(
     state: State<Arc<ServerState>>,
-    Extension(user): Extension<MUser>,
+    caller: BuildCaller,
     Extension(api_key): Extension<MaybeApiKey>,
     JsonBody(body): JsonBody<ManifestRequest>,
 ) -> WebResult<Json<BaseResponse<ManifestResponse>>> {
     let project = load_project(
         &state.0.db(),
-        Caller::User(&user),
+        Caller::User(&caller.user),
         api_key.as_ref(),
         body.project.clone(),
         ProjectAccess::Require {
@@ -113,7 +114,10 @@ pub async fn post_manifest(
 
     let missing_hex: Vec<String> = unique_hashes
         .iter()
-        .filter(|h| !existing_set.contains(*h))
+        .filter(|h| {
+            !caller.allows_project_credentials_and_privileged_actions()
+                || !existing_set.contains(*h)
+        })
         .map(hex::encode)
         .collect();
 

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::caller::BuildCaller;
 use super::refusal::BuildRequestRefusal;
 use super::types::ManifestEntry;
 use crate::access::has_permission;
@@ -38,14 +39,13 @@ use gradient_types::RuntimeConfig;
 use gradient_types::ids::{
     CommitId, EvaluationFlakeInputOverrideId, EvaluationId, UploadSessionId,
 };
-use gradient_types::input::check_url_has_no_login;
 use gradient_types::input::{
-    InputError, check_flake_input_override, check_manifest_path, decode_blake3_hex, hex_to_vec,
+    InputError, check_manifest_path, check_url_has_no_login, decode_blake3_hex, hex_to_vec,
 };
 use gradient_types::{
-    BaseResponse, BuildArgs, ECache, EEvaluation, EExecJob, EProject, EUploadSession, MCommit,
-    MEvaluation, MEvaluationFlakeInputOverride, MProject, MUploadSession, MUser, OriginalStorePath,
-    RepositoryUrl, StorePath, StorePathMapper, now,
+    BaseResponse, BuildArgs, ECache, EExecJob, EProject, EUploadSession, MCommit, MEvaluation,
+    MEvaluationFlakeInputOverride, MProject, MUploadSession, OriginalStorePath, RepositoryUrl,
+    StorePath, StorePathMapper, now,
 };
 use sea_orm::sea_query::LockType;
 use sea_orm::{ConnectionTrait, EntityTrait, QuerySelect, TransactionTrait};
@@ -68,9 +68,8 @@ pub(super) const COMMIT_HASH_BYTES: usize = 20;
 )]
 pub async fn post_dispatch(
     state: State<Arc<ServerState>>,
-    Extension(user): Extension<MUser>,
+    caller: BuildCaller,
     Extension(api_key): Extension<MaybeApiKey>,
-    principal: Option<Extension<Principal>>,
     Path(session_id): Path<UploadSessionId>,
     JsonBody(body): JsonBody<DispatchRequest>,
 ) -> WebResult<Json<BaseResponse<DispatchResponse>>> {
@@ -78,7 +77,7 @@ pub async fn post_dispatch(
 
     if !has_permission(
         &state.web_db,
-        user.id,
+        caller.user.id,
         session.project,
         Permission::TriggerEvaluation,
         api_key.as_ref(),
@@ -135,7 +134,7 @@ pub async fn post_dispatch(
         &state.db(),
         &state.graph,
         &project,
-        &user,
+        &caller,
         &nar,
         BuildRequestOptions {
             target: body.target,
@@ -143,7 +142,6 @@ pub async fn post_dispatch(
             run: body.run,
             source: body.source,
             session: Some(session),
-            parent_job: parent_job(principal),
         },
     )
     .await?;
@@ -157,7 +155,6 @@ pub(super) struct BuildRequestOptions {
     pub run: Option<RunOptions>,
     pub source: Option<BaseCommitRequest>,
     pub session: Option<MUploadSession>,
-    pub parent_job: Option<gradient_types::ExecJobId>,
 }
 
 fn parse_base_commit(source: BaseCommitRequest) -> Result<(String, Vec<u8>), BuildRequestRefusal> {
@@ -183,13 +180,11 @@ pub(super) async fn finalize_build_request(
     db: &DbContext,
     graph: &Arc<Graph>,
     project: &MProject,
-    user: &MUser,
+    caller: &BuildCaller,
     nar: &SourceNar,
     options: BuildRequestOptions,
 ) -> WebResult<DispatchResponse> {
-    for (input_name, url) in &options.input_overrides {
-        check_flake_input_override(input_name, url)?;
-    }
+    caller.check_flake_input_replacements(&options.input_overrides)?;
     let base = options.source.map(parse_base_commit).transpose()?;
     refuse_when_caches_full(&db.web_db, &db.config, project.id).await?;
 
@@ -227,7 +222,7 @@ pub(super) async fn finalize_build_request(
             ca: None,
             producer: StoredContentProducer::ProjectUserContentUpload {
                 project: project.id,
-                user: Some(user.id),
+                user: Some(caller.user.id),
                 channel: CacheUploadChannel::RestHttpApiUpload,
                 may_be_signed: false,
             },
@@ -240,7 +235,7 @@ pub(super) async fn finalize_build_request(
         &tx,
         &db.config,
         project,
-        user,
+        caller,
         BuildRequestSource {
             repository: stored.full(),
             commit_hash: vec![0; 20],
@@ -248,7 +243,6 @@ pub(super) async fn finalize_build_request(
             target: options.target,
             input_overrides: options.input_overrides,
             run_options: options.run,
-            parent_exec_job: options.parent_job,
             base,
         },
     )
@@ -290,38 +284,7 @@ pub(super) struct BuildRequestSource {
     pub target: Option<String>,
     pub input_overrides: Vec<(String, String)>,
     pub run_options: Option<RunOptions>,
-    pub parent_exec_job: Option<gradient_types::ExecJobId>,
     pub base: Option<(String, Vec<u8>)>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BuildRequestTrust {
-    allows_project_credentials_and_privileged_actions: bool,
-    is_from_fork_pull_request: bool,
-}
-
-async fn lock_job_and_load_credentials_allowed<C: ConnectionTrait>(
-    db: &C,
-    job: gradient_types::ExecJobId,
-) -> Result<BuildRequestTrust, sea_orm::DbErr> {
-    let untrusted = BuildRequestTrust {
-        allows_project_credentials_and_privileged_actions: false,
-        is_from_fork_pull_request: true,
-    };
-    let Some(job) = EExecJob::find_by_id(job)
-        .lock(LockType::NoKeyUpdate)
-        .one(db)
-        .await?
-    else {
-        return Ok(untrusted);
-    };
-    Ok(by_id::<EEvaluation, _>(db, job.evaluation)
-        .await?
-        .map_or(untrusted, |evaluation| BuildRequestTrust {
-            allows_project_credentials_and_privileged_actions: evaluation
-                .allows_project_credentials_and_privileged_actions,
-            is_from_fork_pull_request: evaluation.is_from_fork_pull_request,
-        }))
 }
 
 async fn refuse_when_build_limits_reached<C: ConnectionTrait>(
@@ -330,6 +293,10 @@ async fn refuse_when_build_limits_reached<C: ConnectionTrait>(
     job: gradient_types::ExecJobId,
     allows_project_credentials: bool,
 ) -> WebResult<()> {
+    EExecJob::find_by_id(job)
+        .lock(LockType::NoKeyUpdate)
+        .one(db)
+        .await?;
     let depth = match allows_project_credentials {
         true => limits.max_build_request_depth.get(),
         false => 1,
@@ -348,7 +315,7 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
     tx: &C,
     config: &RuntimeConfig,
     project: &MProject,
-    user: &MUser,
+    caller: &BuildCaller,
     source: BuildRequestSource,
 ) -> WebResult<DispatchResponse> {
     let task = gradient_db::build_request_task::ensure_build_request_task(
@@ -370,33 +337,24 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
             id: CommitId::now_v7(),
             message: source.commit_message,
             hash: source.commit_hash,
-            author: Some(user.id),
-            author_name: user.name.clone(),
+            author: Some(caller.user.id),
+            author_name: caller.user.name.clone(),
             ..Default::default()
         },
     )
     .await?;
 
-    let BuildRequestTrust {
-        allows_project_credentials_and_privileged_actions,
-        is_from_fork_pull_request,
-    } = match source.parent_exec_job {
-        Some(job) => {
-            let trust = lock_job_and_load_credentials_allowed(tx, job).await?;
-            refuse_when_build_limits_reached(
-                tx,
-                &config.build,
-                job,
-                trust.allows_project_credentials_and_privileged_actions,
-            )
-            .await?;
-            trust
-        }
-        None => BuildRequestTrust {
-            allows_project_credentials_and_privileged_actions: true,
-            is_from_fork_pull_request: false,
-        },
-    };
+    let allows_project_credentials_and_privileged_actions =
+        caller.allows_project_credentials_and_privileged_actions();
+    if let Some(job) = caller.parent_exec_job() {
+        refuse_when_build_limits_reached(
+            tx,
+            &config.build,
+            job,
+            allows_project_credentials_and_privileged_actions,
+        )
+        .await?;
+    }
     let (base_repository, base_commit_hash) = source.base.unzip();
     let now_ts = now();
     let evaluation = gradient_db::evaluations::insert(
@@ -410,10 +368,10 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
             status: gradient_entity::evaluation::EvaluationStatus::Queued,
             concurrent: true,
             branch: gradient_types::branch_key::NO_BRANCH.to_owned(),
-            parent_exec_job: source.parent_exec_job,
+            parent_exec_job: caller.parent_exec_job(),
             run_options: source.run_options,
             allows_project_credentials_and_privileged_actions,
-            is_from_fork_pull_request,
+            is_from_fork_pull_request: caller.is_from_fork_pull_request(),
             base_repository,
             base_commit_hash,
             created_at: now_ts,

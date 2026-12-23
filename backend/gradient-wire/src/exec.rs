@@ -404,6 +404,15 @@ pub struct ExecLimits {
 }
 
 impl ExecSpec {
+    pub fn requests_worker_customization(&self) -> bool {
+        !self.devices.is_empty()
+            || self
+                .mounts
+                .as_ref()
+                .is_some_and(|mounts| !mounts.is_empty())
+            || self.image.is_some()
+    }
+
     pub fn requirement_on(&self, architecture: &str, defaults: &ExecDefaults) -> ExecRequirement {
         ExecRequirement {
             architecture: architecture.to_owned(),

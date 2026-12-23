@@ -49,7 +49,7 @@ Every `build.*` event with a per-evaluation `build_id` also includes `derivation
 
 The `build.*`, `evaluation.*` and `exec_job.*` events include `status_name`, a snake_case status name, in addition to the numeric `status`. Example values include `completed`, `failed_permanent` and `running`.
 
-Events `build.*`, `evaluation.*`, and `exec_job.*` include `allows_project_credentials_and_privileged_actions`. The value is `false` for evaluations of pull requests from forks that maintainers have not approved. Such evaluations receive neither project secrets nor SSH keys. That event doesn't trigger `open_pr` or `start_evaluation` task actions.
+Events `build.*`, `evaluation.*`, and `exec_job.*` include `allows_project_credentials_and_privileged_actions`. The value is `false` for evaluations of pull requests from forks that maintainers have not approved. Such evaluations receive neither project secrets nor SSH keys. Events with the value `false` start no task actions, such as mails, chat messages or pull requests. Project webhooks still receive these events.
 
 ## Webhooks
 

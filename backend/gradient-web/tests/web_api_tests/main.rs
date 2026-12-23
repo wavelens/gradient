@@ -23,6 +23,7 @@ mod build_requests_blobs;
 mod build_requests_dispatch;
 mod build_requests_manifest;
 mod build_requests_source;
+mod build_requests_unapproved_fork;
 mod build_requests_url;
 mod cache_api_key_pinning;
 mod cache_creation_limit;

@@ -2987,7 +2987,8 @@ paths:
         Supply `rev` for an exact commit, `ref` for a branch or tag the server
         resolves first, or neither to take the repository's default branch. SSH
         URLs are authenticated with the project's deploy key. Local paths
-        (`file://`) are rejected.
+        (`file://`) are rejected. Job tokens of unapproved fork pull requests
+        must supply `rev`.
 
         Requires the `TriggerEvaluation` permission on the project. This lets a
         caller have Gradient fetch and evaluate an arbitrary remote flake on the

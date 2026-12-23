@@ -252,14 +252,16 @@ async fn happy_path_reuses_existing_build_request_task() {
     );
 }
 
-const JOB_TOKEN: &str =
+pub(crate) const JOB_TOKEN: &str =
     "Bearer GRJ_0123456789012345678901234567890123456789012345678901234567890123";
 
-fn job_id() -> ExecJobId {
+pub(crate) fn job_id() -> ExecJobId {
     ExecJobId::new(uuid::Uuid::from_u128(0x7a))
 }
 
-fn job_token_auth() -> sea_orm::MockDatabase {
+pub(crate) fn job_token_auth(
+    allows_project_credentials_and_privileged_actions: bool,
+) -> sea_orm::MockDatabase {
     use gradient_fixtures::ids::{project_id, task_id, user_id};
     use sea_orm::Value as Column;
 
@@ -273,9 +275,9 @@ fn job_token_auth() -> sea_orm::MockDatabase {
         ("acting_user", Column::from(user_id().into_inner())),
         (
             "allows_project_credentials_and_privileged_actions",
-            Column::from(false),
+            Column::from(allows_project_credentials_and_privileged_actions),
         ),
-        ("is_from_fork_pull_request", Column::from(false)),
+        ("is_from_fork_pull_request", Column::from(true)),
     ]);
     gradient_fixtures::mock::mock_db()
         .append_query_results([vec![resolved]])
@@ -285,7 +287,7 @@ fn job_token_auth() -> sea_orm::MockDatabase {
 async fn dispatched_parent(
     db: sea_orm::MockDatabase,
     auth: &str,
-    parent_exec_job_allows_project_credentials_and_privileged_actions: Option<bool>,
+    from_job: bool,
     body: Value,
 ) -> HashMap<String, sea_orm::Value> {
     let upload = UploadSessionId::now_v7();
@@ -310,23 +312,15 @@ async fn dispatched_parent(
             true,
         )]])
         .append_query_results([vec![commit_model.clone()]]);
-    let db = match parent_exec_job_allows_project_credentials_and_privileged_actions {
-        Some(allowed) => {
-            let parent_evaluation = gradient_entity::evaluation::Model {
-                allows_project_credentials_and_privileged_actions: allowed,
-                is_from_fork_pull_request: true,
-                ..queued_evaluation(task_id, commit_model.id)
-            };
-            db.append_query_results([vec![gradient_entity::exec_job::Model {
+    let db = match from_job {
+        true => db
+            .append_query_results([vec![gradient_entity::exec_job::Model {
                 id: job_id(),
-                evaluation: parent_evaluation.id,
                 ..Default::default()
             }]])
-            .append_query_results([vec![parent_evaluation]])
             .append_query_results([vec![count_row("levels", 1)]])
-            .append_query_results([vec![count_row("num_items", 0)]])
-        }
-        None => db,
+            .append_query_results([vec![count_row("num_items", 0)]]),
+        false => db,
     };
     let db = db
         .append_exec_results([executed()])
@@ -368,7 +362,7 @@ async fn dispatched_parent(
 
 #[tokio::test]
 async fn a_build_request_from_a_job_names_its_parent_job() {
-    let from_job = dispatched_parent(job_token_auth(), JOB_TOKEN, Some(true), json!({})).await;
+    let from_job = dispatched_parent(job_token_auth(true), JOB_TOKEN, true, json!({})).await;
     assert_eq!(
         from_job["parent_exec_job"],
         sea_orm::Value::Uuid(Some(job_id().into_inner()))
@@ -384,7 +378,7 @@ async fn a_build_request_from_a_job_names_its_parent_job() {
     );
 
     let (db, auth) = signed_in();
-    let from_user = dispatched_parent(db, &auth, None, json!({})).await;
+    let from_user = dispatched_parent(db, &auth, false, json!({})).await;
     assert_eq!(from_user["parent_exec_job"], sea_orm::Value::Uuid(None));
     assert_eq!(
         from_user["is_from_fork_pull_request"],
@@ -399,7 +393,7 @@ async fn a_build_request_from_a_job_names_its_parent_job() {
 #[tokio::test]
 async fn exec_job_build_request_without_project_credentials_creates_evaluation_without_project_credentials()
  {
-    let inserted = dispatched_parent(job_token_auth(), JOB_TOKEN, Some(false), json!({})).await;
+    let inserted = dispatched_parent(job_token_auth(false), JOB_TOKEN, true, json!({})).await;
     assert_eq!(
         inserted["allows_project_credentials_and_privileged_actions"],
         sea_orm::Value::Bool(Some(false))
@@ -423,13 +417,8 @@ async fn build_requests_of_a_job_stop_at_the_depth_limit_and_the_count_limit() {
         let (upload, task_id) = (UploadSessionId::now_v7(), TaskId::now_v7());
         let commit = build_request_commit();
         let evaluation = queued_evaluation(task_id, commit.id);
-        let parent_evaluation = gradient_entity::evaluation::Model {
-            allows_project_credentials_and_privileged_actions: allowed,
-            ..evaluation.clone()
-        };
         let parent_job = gradient_entity::exec_job::Model {
             id: job_id(),
-            evaluation: parent_evaluation.id,
             ..Default::default()
         };
         let dispatched = gradient_entity::upload_session::Model {
@@ -441,7 +430,7 @@ async fn build_requests_of_a_job_stop_at_the_depth_limit_and_the_count_limit() {
             rows_affected: 1,
         };
         let task = model_to_row_with_was_inserted(build_request_task(task_id), true);
-        let mut db = job_token_auth()
+        let mut db = job_token_auth(allowed)
             .append_query_results([vec![upload_session(upload, vec![], false, false)]])
             .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
             .append_query_results([vec![write_role()]])
@@ -450,7 +439,6 @@ async fn build_requests_of_a_job_stop_at_the_depth_limit_and_the_count_limit() {
             .append_query_results([vec![task]])
             .append_query_results([vec![commit]])
             .append_query_results([vec![parent_job]])
-            .append_query_results([vec![parent_evaluation]])
             .append_query_results([vec![count_row("levels", levels)]]);
         if expected == StatusCode::OK || unfinished > 0 {
             db = db.append_query_results([vec![count_row("num_items", unfinished)]]);
@@ -486,7 +474,7 @@ async fn a_build_request_stores_the_remote_commit_its_files_build_on() {
     let inserted = dispatched_parent(
         db,
         &auth,
-        None,
+        false,
         json!({ "source": { "repository": "https://example.com/o/r.git", "commit": commit } }),
     )
     .await;
@@ -500,7 +488,7 @@ async fn a_build_request_stores_the_remote_commit_its_files_build_on() {
     );
 
     let (db, auth) = signed_in();
-    let without_source = dispatched_parent(db, &auth, None, json!({})).await;
+    let without_source = dispatched_parent(db, &auth, false, json!({})).await;
     assert_eq!(
         without_source["base_repository"],
         sea_orm::Value::String(None)

@@ -1231,6 +1231,38 @@ async fn a_job_with_a_project_secret_fails_before_dispatch_when_project_credenti
 }
 
 #[tokio::test]
+async fn a_job_of_an_unapproved_fork_with_mounts_or_an_image_fails_before_dispatch() {
+    for spec in [
+        ExecSpec {
+            mounts: Some(vec!["data".into()]),
+            ..spec()
+        },
+        ExecSpec {
+            image: Some("custom".into()),
+            ..spec()
+        },
+    ] {
+        let case = SchedulerCase::start_then(
+            exec_shape(EvaluationId::now_v7()).mark_not_allowed_project_credentials(),
+            async |case| seed_queued_job(case, &spec).await,
+        )
+        .await;
+        case.connect(W1, w_exec(inventory())).await;
+
+        case.assign_exec_jobs().await;
+
+        let job = the_job(&case).await;
+        let refusal = crate::exec_secrets::SecretResolutionError::ProjectHostMountsDevicesAndImagesNotAllowedForUnapprovedForkPullRequest
+            .to_string();
+        assert_eq!(
+            (job.status, job.message.as_deref()),
+            (ExecJobStatus::Failed, Some(refusal.as_str()))
+        );
+        assert!(case.db.rows::<dispatched_job::Entity>().await.is_empty());
+        case.finish().await;
+    }
+}
+#[tokio::test]
 async fn a_requeued_job_carries_its_last_phase_to_the_next_attempt() {
     let e1 = EvaluationId::now_v7();
     let case = with_queued_job(e1, spec()).await;

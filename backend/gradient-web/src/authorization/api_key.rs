@@ -147,6 +147,8 @@ pub struct JobPrincipal {
     pub attempt: ExecJobAttemptId,
     pub project: ProjectId,
     pub task: TaskId,
+    pub allows_project_credentials_and_privileged_actions: bool,
+    pub is_from_fork_pull_request: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +245,9 @@ impl DecodedRequest {
                 attempt: job.attempt,
                 project: job.project,
                 task: job.task,
+                allows_project_credentials_and_privileged_actions: job
+                    .allows_project_credentials_and_privileged_actions,
+                is_from_fork_pull_request: job.is_from_fork_pull_request,
             })),
             None => self.user_id().map(Principal::User),
         }

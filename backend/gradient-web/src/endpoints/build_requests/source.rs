@@ -4,11 +4,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::dispatch::{BuildRequestOptions, DispatchResponse, finalize_build_request, parent_job};
+use super::caller::BuildCaller;
+use super::dispatch::{BuildRequestOptions, DispatchResponse, finalize_build_request};
 use super::refusal::BuildRequestRefusal;
 use crate::access::{Caller, ProjectAccess, load_project};
 use crate::api_spec::Binary;
-use crate::authorization::{MaybeApiKey, Principal};
+use crate::authorization::MaybeApiKey;
 use crate::endpoints::ChunkReceived;
 use crate::endpoints::upload_chunk::{delete_upload_after_finalize, write_chunk_at_offset};
 use crate::error::{WebError, WebResult};
@@ -26,7 +27,7 @@ use gradient_db::chunked_upload_queries::{
     ChunkedUploadKey, UploadKind, find_chunked_upload, sum_received_bytes,
 };
 use gradient_storage::source_nar::source_nar_from_bytes;
-use gradient_types::{BaseResponse, MUser};
+use gradient_types::BaseResponse;
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt as _;
@@ -57,15 +58,14 @@ pub struct SourceQuery {
 )]
 pub async fn post_source(
     state: State<Arc<ServerState>>,
-    Extension(user): Extension<MUser>,
+    caller: BuildCaller,
     Extension(api_key): Extension<MaybeApiKey>,
-    principal: Option<Extension<Principal>>,
     Query(query): Query<SourceQuery>,
     mut multipart: Multipart,
 ) -> WebResult<Json<BaseResponse<DispatchResponse>>> {
     let project = load_project(
         &state.0.db(),
-        Caller::User(&user),
+        Caller::User(&caller.user),
         api_key.as_ref(),
         query.project,
         ProjectAccess::Require {
@@ -114,7 +114,7 @@ pub async fn post_source(
         &state.db(),
         &state.graph,
         &project,
-        &user,
+        &caller,
         &nar,
         BuildRequestOptions {
             target,
@@ -122,7 +122,6 @@ pub async fn post_source(
             run: None,
             source: None,
             session: None,
-            parent_job: parent_job(principal),
         },
     )
     .await?;
@@ -137,10 +136,10 @@ pub struct SourceChunkQuery {
     project: String,
 }
 
-fn source_upload_key<'a>(user: &MUser, upload: &'a str) -> ChunkedUploadKey<'a> {
+fn source_upload_key<'a>(caller: &BuildCaller, upload: &'a str) -> ChunkedUploadKey<'a> {
     ChunkedUploadKey {
         kind: UploadKind::Source,
-        owner: user.id.into_inner(),
+        owner: caller.partial_upload_id(),
         name: upload,
     }
 }
@@ -165,7 +164,7 @@ fn require_safe_upload_id(upload: &str) -> WebResult<()> {
 )]
 pub async fn source_chunk(
     state: State<Arc<ServerState>>,
-    Extension(user): Extension<MUser>,
+    caller: BuildCaller,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(upload): Path<String>,
     Query(SourceChunkQuery { offset, project }): Query<SourceChunkQuery>,
@@ -181,7 +180,7 @@ pub async fn source_chunk(
 
     load_project(
         &state.0.db(),
-        Caller::User(&user),
+        Caller::User(&caller.user),
         api_key.as_ref(),
         project,
         ProjectAccess::Require {
@@ -191,13 +190,12 @@ pub async fn source_chunk(
     )
     .await?;
 
-    let key = source_upload_key(&user, &upload);
+    let key = source_upload_key(&caller, &upload);
     let staged = find_chunked_upload(&state.web_db, key)
         .await?
         .map_or(0, |staged| staged.received_bytes);
-    let staged_by_user =
-        sum_received_bytes(&state.web_db, UploadKind::Source, user.id.into_inner()).await?;
-    if staged_by_user.saturating_sub(staged).saturating_add(end) > max {
+    let staged_by_owner = sum_received_bytes(&state.web_db, UploadKind::Source, key.owner).await?;
+    if staged_by_owner.saturating_sub(staged).saturating_add(end) > max {
         return Err(BuildRequestRefusal::StagedSourceUploadsTooLarge { max }.into());
     }
     let received =
@@ -219,9 +217,8 @@ pub async fn source_chunk(
 )]
 pub async fn source_finalize(
     state: State<Arc<ServerState>>,
-    Extension(user): Extension<MUser>,
+    caller: BuildCaller,
     Extension(api_key): Extension<MaybeApiKey>,
-    principal: Option<Extension<Principal>>,
     Path(upload): Path<String>,
     Query(query): Query<SourceQuery>,
     JsonBody(body): JsonBody<SourceFinalize>,
@@ -230,7 +227,7 @@ pub async fn source_finalize(
 
     let project = load_project(
         &state.0.db(),
-        Caller::User(&user),
+        Caller::User(&caller.user),
         api_key.as_ref(),
         query.project,
         ProjectAccess::Require {
@@ -240,7 +237,7 @@ pub async fn source_finalize(
     )
     .await?;
 
-    let key = source_upload_key(&user, &upload);
+    let key = source_upload_key(&caller, &upload);
     let staged = find_chunked_upload(&state.web_db, key).await?.ok_or(
         BuildRequestRefusal::NoStagedSourceUpload {
             reason: "no chunks arrived for this upload".into(),
@@ -275,7 +272,7 @@ pub async fn source_finalize(
         &state.db(),
         &state.graph,
         &project,
-        &user,
+        &caller,
         &nar,
         BuildRequestOptions {
             target: body.target,
@@ -283,7 +280,6 @@ pub async fn source_finalize(
             run: body.run,
             source: body.source,
             session: None,
-            parent_job: parent_job(principal),
         },
     )
     .await?;

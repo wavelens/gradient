@@ -220,6 +220,13 @@ impl ActiveJobs {
         self.0.lock().get(job_id).map(|a| a.pending.project_id())
     }
 
+    pub(crate) fn allows_project_credentials_and_privileged_actions(&self, job_id: &str) -> bool {
+        self.0.lock().get(job_id).is_some_and(|job| {
+            job.pending
+                .allows_project_credentials_and_privileged_actions()
+        })
+    }
+
     pub(crate) fn session_project(&self, job_id: &str) -> Option<ProjectId> {
         self.project(job_id).or_else(|| self.fetch_project(job_id))
     }

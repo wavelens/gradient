@@ -96,6 +96,13 @@ The sections for each release cover only the work that admins do after an upgrad
 - The module sets `synchronous_commit = off` only for the role `gradient`. Other databases on the same PostgreSQL server use the PostgreSQL default again. An own value in `services.postgresql.settings.synchronous_commit` applies to all databases, `gradient` included.
 - Standalone containers and VMs convert PostgreSQL 18 data at first start. The old data is in `/var/lib/postgresql/18`. Delete that directory once the instance is up.
 
+### Fork Pull Requests Without Approval
+
+- Fork pull requests without approval no longer get any project resources. Only Pull Request triggers with `require_approval` off are affected.
+- Exec jobs with mounts, devices or custom images fail in these evaluations. Task actions such as mails and chat messages don't start.
+- These evaluations write nothing to the evaluation cache.
+- Build requests from their jobs need a full commit hash and can't replace a flake input with a `path:` URL.
+
 ### Pull Request Branch Filters
 
 - Pull Request triggers now apply the `branches` option to the target branch of a pull request, not the source branch.

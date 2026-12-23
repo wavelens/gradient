@@ -157,6 +157,13 @@ impl InboundContext<'_> {
             }
             UploadObject::EvalCacheSegment { fingerprint } => {
                 match self.parse_fingerprint_for_active_evaluation_job(&job_id, fingerprint) {
+                    Ok(_)
+                        if !self
+                            .active
+                            .allows_project_credentials_and_privileged_actions(&job_id) =>
+                    {
+                        return self.grant(request_id, GrantTarget::Skip).await;
+                    }
                     Ok(fingerprint) => match self.eval_cache_target(project, &fingerprint).await {
                         Some((cache, key)) => (ObjectKey::EvalCache(key), Some(cache)),
                         None => return self.grant(request_id, GrantTarget::Skip).await,
@@ -1690,5 +1697,30 @@ mod tests {
         );
         assert!(key.starts_with(&format!("{prefix}/")), "{key}");
         assert!(key.contains(&project.to_string()), "{key}");
+    }
+
+    #[tokio::test]
+    async fn a_segment_of_an_unapproved_fork_evaluation_is_skipped() {
+        let state = test_state(writable_cache(ProjectId::now_v7(), CacheId::now_v7()));
+        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
+        let mut job = session.active.remove(JOB).expect("an active evaluation");
+        let PendingJob::Eval(pending) = &mut job.pending else {
+            unreachable!("the session starts with an evaluation")
+        };
+        pending.allows_project_credentials_and_privileged_actions = false;
+        session.active.insert(JOB.into(), job);
+        let (mut ctx, uploads) = session.split();
+
+        ctx.on_upload_request(JOB.into(), 1, segment(FINGERPRINT), 3, uploads)
+            .await;
+
+        assert!(matches!(
+            decode(sent.try_recv().unwrap()),
+            ServerMessage::UploadGrant {
+                target: GrantTarget::Skip,
+                ..
+            }
+        ));
+        assert!(uploads.table.is_empty());
     }
 }

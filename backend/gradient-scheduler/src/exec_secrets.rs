@@ -75,6 +75,10 @@ pub enum SecretResolutionError {
     )]
     ProjectSecretsNotAllowedForUnapprovedForkPullRequest,
     #[error(
+        "This job runs code from a fork pull request that a maintainer has not approved. Mounts, devices and custom images of a worker are not available to it. To run the commit with them, comment `/gradient run <full 40-character commit hash>` on the pull request."
+    )]
+    ProjectHostMountsDevicesAndImagesNotAllowedForUnapprovedForkPullRequest,
+    #[error(
         "This job runs code from a fork pull request that a maintainer has not approved. The server did not provide project Git credentials (the project SSH key and stored credentials for HTTPS Git), so fetches that need them fail. To run the commit with those credentials, comment `/gradient run <full 40-character commit hash>` on the pull request."
     )]
     ProjectGitCredentialsWithheldForUnapprovedForkPullRequest,

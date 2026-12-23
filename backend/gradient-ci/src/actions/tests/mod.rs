@@ -600,7 +600,7 @@ fn an_action_that_does_not_subscribe_is_not_matched() {
 }
 
 #[test]
-fn open_pr_and_start_evaluation_are_dropped_for_unapproved_fork_pull_request() {
+fn events_of_an_unapproved_fork_pull_request_start_no_action() {
     let actions = || {
         vec![
             open_pr(gradient_types::VerifyGate::Build),
@@ -615,15 +615,18 @@ fn open_pr_and_start_evaluation_are_dropped_for_unapproved_fork_pull_request() {
             .collect::<Vec<_>>()
     };
 
-    for payload in [
-        json!({"evaluation_kind": "input_update"}),
-        json!({"evaluation_kind": "input_update", "allows_project_credentials_and_privileged_actions": false}),
-        json!({"evaluation_kind": "input_update", "allows_project_credentials_and_privileged_actions": "true"}),
-    ] {
+    assert_eq!(
+        kinds(json!({"evaluation_kind": "input_update"})),
+        vec![ActionType::SendMail],
+    );
+    for not_approved in [json!(false), json!("true")] {
         assert_eq!(
-            kinds(payload.clone()),
-            vec![ActionType::SendMail],
-            "{payload}"
+            kinds(json!({
+                "evaluation_kind": "input_update",
+                "allows_project_credentials_and_privileged_actions": not_approved,
+            })),
+            vec![],
+            "{not_approved}"
         );
     }
     assert_eq!(

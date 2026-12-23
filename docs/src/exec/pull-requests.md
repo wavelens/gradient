@@ -30,6 +30,7 @@ All attempts start with their own job token. The `gradient` CLI in the guest can
 | Evaluation without project credentials | Build request routes. `POST /evals/{id}/builds`, `GET /evals/{id}` and `GET /evals/{id}/artefacts` apply only to evaluations from the job's own build request. All other routes return `403` with `job tokens without project credentials for evaluations reach only build requests and the evaluations that those build requests started`. |
 
 - Job tokens act with the rights of the user behind the evaluation, else the task creator.
+- Build requests from jobs of unapproved fork pull requests have limits. `POST /build-requests/url` needs a full commit hash in `rev`. Flake input overrides can't use a `path:` URL.
 - Tokens end with the attempt. Job pages list each token with its expiry, never its value.
 - Logs show the token as `[secret:job-token]`.
 - Build requests from jobs have limits. `build.maxUnfinishedBuildRequestsPerExecJob` (10) limits unfinished ones. `build.maxBuildRequestDepth` (3) limits nested ones. Jobs of unapproved forks can start one level.

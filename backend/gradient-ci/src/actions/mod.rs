@@ -72,18 +72,20 @@ pub fn matching_actions(
     event: &str,
     payload: &JsonValue,
 ) -> Vec<gradient_types::MTaskAction> {
-    let is_input_update =
-        payload.get("evaluation_kind").and_then(|v| v.as_str()) == Some("input_update");
     let allows_project_credentials_and_privileged_actions = payload
         .get("allows_project_credentials_and_privileged_actions")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
+        .map(|allowed| allowed.as_bool() == Some(true));
+    if allows_project_credentials_and_privileged_actions == Some(false) {
+        return Vec::new();
+    }
+    let is_input_update =
+        payload.get("evaluation_kind").and_then(|v| v.as_str()) == Some("input_update");
 
     actions
         .into_iter()
         .filter(|a| matches_event(a, event))
         .filter(|a| {
-            allows_project_credentials_and_privileged_actions
+            allows_project_credentials_and_privileged_actions == Some(true)
                 || !matches!(
                     a.action_type,
                     ActionType::OpenPr | ActionType::StartEvaluation

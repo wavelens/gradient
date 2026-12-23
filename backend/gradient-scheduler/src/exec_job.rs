@@ -76,11 +76,15 @@ impl PendingExecJob {
     }
 
     fn requirement_with(&self, defaults: &ExecDefaults) -> ExecRequirement {
-        ExecRequirement {
+        let mut requirement = ExecRequirement {
             secrets: self.secrets.worker.clone(),
             server_secrets: self.secrets.server_names(),
             ..self.spec.requirement_on(&self.architecture, defaults)
+        };
+        if !self.allows_project_credentials_and_privileged_actions {
+            requirement.mounts.clear();
         }
+        requirement
     }
 
     pub fn fits(&self, caps: &WorkerCaps) -> bool {
@@ -228,5 +232,19 @@ mod tests {
         assert!(pinned_job.fits(&pinned));
         assert!(!other_job.fits(&pinned));
         assert!(other_job.fits(&unpinned));
+    }
+
+    #[test]
+    fn default_mounts_are_left_out_for_an_unapproved_fork_pull_request() {
+        let defaults = ExecDefaults {
+            mounts: vec!["data".into()],
+            ..ExecDefaults::default()
+        };
+        let mut job = exec_job(ExecSpec::default());
+        job.allows_project_credentials_and_privileged_actions = true;
+        assert_eq!(job.requirement_with(&defaults).mounts, defaults.mounts);
+
+        job.allows_project_credentials_and_privileged_actions = false;
+        assert!(job.requirement_with(&defaults).mounts.is_empty());
     }
 }
