@@ -5,10 +5,11 @@
  */
 
 import { TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
-import { Subject, of, throwError } from 'rxjs';
+import { Router, provideRouter } from '@angular/router';
+import { Observable, Subject, of, throwError } from 'rxjs';
 import { links } from '@shared/routing';
 import { ApiError } from '@core/services/api.service';
+import { NotifyService } from '@core/services/notify.service';
 import { ConfirmDialogComponent } from './confirm-dialog.component';
 import { ConfirmRequest, ConfirmService } from './confirm.service';
 
@@ -114,6 +115,40 @@ describe('ConfirmDialogComponent', () => {
     fixture.detectChanges();
     expect(attempts).toBe(2);
     expect(asked.results).toEqual(['removed']);
+  });
+
+  it('closes when the page changes and reports a later failure as a notification', async () => {
+    TestBed.configureTestingModule({ imports: [ConfirmDialogComponent], providers: [provideRouter([{ path: '**', children: [] }])] });
+    const fixture = TestBed.createComponent(ConfirmDialogComponent);
+    const confirm = TestBed.inject(ConfirmService);
+    const router = TestBed.inject(Router);
+    const failure = vi.spyOn(TestBed.inject(NotifyService), 'failure');
+    const response = new Subject<string>();
+    const results: string[] = [];
+    fixture.detectChanges();
+    const button = (label: string) => Array.from(document.querySelectorAll<HTMLButtonElement>('.gr-dialog button')).find((b) => b.textContent?.trim() === label)!;
+    const ask = (action: () => Observable<string>) => {
+      confirm.confirm({ title: 'Delete', target: 'p', consequence: 'Gone.', confirmLabel: 'Delete', failure: "Couldn't delete p", action })
+        .subscribe((value) => results.push(value));
+      fixture.detectChanges();
+    };
+
+    ask(() => response);
+    button('Delete').click();
+    await router.navigateByUrl('/?tab=1');
+    expect(confirm.pending()).not.toBeNull();
+    await router.navigateByUrl('/other');
+    fixture.detectChanges();
+    expect(confirm.pending()).toBeNull();
+
+    ask(() => of('second'));
+    expect(button('Delete').disabled).toBe(false);
+    const refused = new ApiError('in use', 409);
+    response.error(refused);
+    expect(failure).toHaveBeenCalledWith("Couldn't delete p", refused);
+    button('Delete').click();
+    fixture.detectChanges();
+    expect(results).toEqual(['second']);
   });
 
   it('links the consequence to a related page and cancels the action when followed', async () => {

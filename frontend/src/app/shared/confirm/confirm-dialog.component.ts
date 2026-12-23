@@ -9,6 +9,7 @@ import { RouterLink } from '@angular/router';
 import { defaultIfEmpty, take } from 'rxjs';
 import { ButtonComponent, DialogComponent } from '@gradient/ui/ui';
 import { apiErrorMessage } from '@core/services/api.service';
+import { NotifyService } from '@core/services/notify.service';
 import { ConfirmService } from './confirm.service';
 
 @Component({
@@ -44,6 +45,7 @@ import { ConfirmService } from './confirm.service';
 })
 export class ConfirmDialogComponent {
   protected confirm = inject(ConfirmService);
+  private notify = inject(NotifyService);
   protected running = signal(false);
   protected error = signal<string | null>(null);
   private resolveConfirmAfterDialogClosed: (() => void) | null = null;
@@ -51,7 +53,10 @@ export class ConfirmDialogComponent {
   constructor() {
     effect(() => {
       if (this.confirm.pending()) untracked(() => this.clearResultCallbackOnDialogHide());
-      untracked(() => this.error.set(null));
+      untracked(() => {
+        this.error.set(null);
+        this.running.set(false);
+      });
     });
   }
 
@@ -79,10 +84,15 @@ export class ConfirmDialogComponent {
     this.error.set(null);
     pending.request.action().pipe(take(1), defaultIfEmpty(undefined)).subscribe({
       next: (value) => {
+        if (this.confirm.pending() !== pending) return;
         this.running.set(false);
         this.closeDialogAndStoreResultCallback(() => pending.settle({ value }));
       },
       error: (error: unknown) => {
+        if (this.confirm.pending() !== pending) {
+          this.notify.failure(pending.request.failure, error);
+          return;
+        }
         this.running.set(false);
         this.error.set(apiErrorMessage(error, pending.request.failure));
       },

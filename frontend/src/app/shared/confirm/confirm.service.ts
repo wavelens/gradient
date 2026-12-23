@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Injectable, signal } from '@angular/core';
-import { Observable, Subscriber } from 'rxjs';
-import type { UrlTree } from '@angular/router';
+import { Injectable, inject, signal } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { NavigationEnd, Router, type UrlTree } from '@angular/router';
+import { Observable, Subscriber, distinctUntilChanged, filter, map, skip, startWith } from 'rxjs';
 import type { ButtonSeverity } from '@gradient/ui/ui';
 
 export interface ConfirmRequest<T = unknown> {
@@ -30,6 +31,18 @@ export interface PendingConfirm {
 @Injectable({ providedIn: 'root' })
 export class ConfirmService {
   readonly pending = signal<PendingConfirm | null>(null);
+  private router = inject(Router);
+
+  constructor() {
+    this.router.events.pipe(
+      filter((event) => event instanceof NavigationEnd),
+      startWith(null),
+      map(() => this.router.url.split(/[?#]/)[0]),
+      distinctUntilChanged(),
+      skip(1),
+      takeUntilDestroyed(),
+    ).subscribe(() => this.pending()?.settle(null));
+  }
 
   confirm<T>(request: ConfirmRequest<T>): Observable<T> {
     return new Observable<T>((subscriber: Subscriber<T>) => {
