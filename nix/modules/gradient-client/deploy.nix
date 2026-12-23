@@ -158,6 +158,9 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    warnings = lib.optional (lib.hasPrefix "http://" cfg.server)
+      "system.gradient-deploy.server uses http://. The API key and the store paths to install then travel over the network without encryption. Use https:// except in tests.";
+
     assertions = [
       {
         assertion = cfg.type != [ ];
