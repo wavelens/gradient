@@ -717,8 +717,8 @@ impl WorkerPool {
     pub fn has_idle_eval_only_worker(&self, fetch_needs_secrets: bool) -> bool {
         self.workers.values().any(|slot| match slot {
             WorkerSlot::Active(w) => {
-                let can_fetch = w.capabilities.network
-                    && (!fetch_needs_secrets || w.capabilities.secrets);
+                let can_fetch =
+                    w.capabilities.network && (!fetch_needs_secrets || w.capabilities.secrets);
                 w.capabilities.eval && !can_fetch && w.assigned_jobs.is_empty()
             }
             WorkerSlot::Draining(_) => false,

@@ -38,6 +38,7 @@ use gradient_types::RuntimeConfig;
 use gradient_types::ids::{
     CommitId, EvaluationFlakeInputOverrideId, EvaluationId, UploadSessionId,
 };
+use gradient_types::input::check_url_has_no_login;
 use gradient_types::input::{
     InputError, check_flake_input_override, check_manifest_path, decode_blake3_hex, hex_to_vec,
 };
@@ -160,11 +161,11 @@ pub(super) struct BuildRequestOptions {
 }
 
 fn parse_base_commit(source: BaseCommitRequest) -> Result<(String, Vec<u8>), BuildRequestRefusal> {
-    let repository: RepositoryUrl = source.repository.parse().map_err(|e: InputError| {
-        BuildRequestRefusal::InvalidRepositoryUrl {
+    let repository: RepositoryUrl = check_url_has_no_login(&source.repository)
+        .and_then(|()| source.repository.parse())
+        .map_err(|e: InputError| BuildRequestRefusal::InvalidRepositoryUrl {
             reason: e.to_string(),
-        }
-    })?;
+        })?;
     let commit_hash = hex_to_vec(&source.commit)
         .ok()
         .filter(|hash| hash.len() == COMMIT_HASH_BYTES)

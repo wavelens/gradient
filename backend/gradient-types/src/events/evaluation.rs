@@ -90,6 +90,10 @@ pub struct Reported {
     pub status: i16,
     pub task: Option<TaskId>,
     pub project: Option<ProjectId>,
+    #[serde(
+        default,
+        serialize_with = "gradient_api_types::repository_login_removal::serialize_optional_repo_address"
+    )]
     pub repository: Option<String>,
     pub evaluation_kind: Option<String>,
     pub description: Option<String>,

@@ -20,7 +20,7 @@ use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_core::ServerState;
 use gradient_sources::resolve_remote_ref;
-use gradient_types::flake_url::has_url_password;
+use gradient_types::input::check_url_has_no_login;
 use gradient_types::input::{InputError, check_flake_input_override, hex_to_vec};
 use gradient_types::{BaseResponse, MUser, RepositoryUrl};
 use sea_orm::TransactionTrait;
@@ -92,16 +92,8 @@ pub async fn post_url(
         |e: InputError| BuildRequestRefusal::InvalidRepositoryUrl {
             reason: e.to_string(),
         };
-    if has_url_password(url) {
-        return Err(
-            repository_url_parse_error_to_invalid_repository_url_refusal(
-                InputError::UrlContainsPassword,
-            )
-            .into(),
-        );
-    }
-    let repository_url: RepositoryUrl = url
-        .parse()
+    let repository_url: RepositoryUrl = check_url_has_no_login(url)
+        .and_then(|()| url.parse())
         .map_err(repository_url_parse_error_to_invalid_repository_url_refusal)?;
 
     let (commit_hash, label) = match body.rev.as_deref() {

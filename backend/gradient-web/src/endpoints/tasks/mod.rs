@@ -39,7 +39,6 @@ pub use gradient_api_types::{
     RepositoryFetchStatus, TaskDetailsResponse, TaskResponse,
 };
 use gradient_db::evaluations::LatestEvaluation;
-use gradient_types::flake_url::remove_url_password;
 use gradient_types::triggers::{TriggerConfig, next_poll_time_with_jitter};
 use gradient_types::{MTask, MTaskTrigger};
 use std::collections::BTreeSet;
@@ -123,7 +122,7 @@ pub fn build_task_response_from_task_row_latest_evaluation_recent_evaluation_bar
         active: task.active,
         display_name: task.display_name,
         description: task.description,
-        repository: remove_url_password(&task.repository),
+        repository: task.repository,
         wildcard: task.wildcard,
         last_evaluation: latest_evaluation.map(|e| e.id),
         last_evaluation_status: latest_evaluation.map(|e| e.status),
@@ -173,7 +172,7 @@ pub fn build_task_details_response_from_task_row_queue_summary_last_evaluations_
         name: task.name,
         display_name: task.display_name,
         description: task.description,
-        repository: remove_url_password(&task.repository),
+        repository: task.repository,
         wildcard: task.wildcard,
         active: task.active,
         created_at: task.created_at,

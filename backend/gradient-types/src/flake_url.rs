@@ -262,26 +262,6 @@ fn query_pairs(query: &str) -> impl Iterator<Item = (&str, &str)> {
         .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
 }
 
-fn split_url_password(url: &str) -> Option<(&str, &str)> {
-    let authority_start = url.find("://")? + 3;
-    let authority = url[authority_start..].split(['/', '?', '#']).next()?;
-    let (login, _) = authority.rsplit_once('@')?;
-    let (user, _) = login.split_once(':')?;
-    let (user_end, login_end) = (authority_start + user.len(), authority_start + login.len());
-    Some((&url[..user_end], &url[login_end..]))
-}
-
-pub fn has_url_password(url: &str) -> bool {
-    split_url_password(url).is_some()
-}
-
-pub fn remove_url_password(url: &str) -> String {
-    split_url_password(url).map_or_else(
-        || url.to_owned(),
-        |(before, after)| format!("{before}{after}"),
-    )
-}
-
 pub fn parse_owner_repo(repository_url: &str) -> Option<(String, String)> {
     let clone_url = RepositoryLocation::of(repository_url).clone_url;
     let url = clone_url.strip_prefix("git+").unwrap_or(clone_url);
@@ -705,30 +685,6 @@ mod tests {
             resolve("https://h/o/r", "../x?ref=y").unwrap_err(),
             InputError::InvalidRepositoryUrl
         );
-    }
-
-    #[test]
-    fn a_password_leaves_the_url_and_the_rest_stays() {
-        for (url, without_password) in [
-            (
-                "git+https://alice:s3c@ret@h:8443/o/r?dir=a",
-                "git+https://alice@h:8443/o/r?dir=a",
-            ),
-            ("https://:token@h/o/r", "https://@h/o/r"),
-        ] {
-            assert!(has_url_password(url), "{url}");
-            assert_eq!(remove_url_password(url), without_password);
-        }
-        for url in [
-            "https://h:8443/o/r",
-            "https://alice@h/o/a:b@c",
-            "git@h:o/r",
-            "github:o/r",
-            "/nix/store/x",
-        ] {
-            assert!(!has_url_password(url), "{url}");
-            assert_eq!(remove_url_password(url), url);
-        }
     }
 
     #[test]

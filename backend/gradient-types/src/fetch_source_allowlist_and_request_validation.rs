@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_api_types::repository_login_removal::redact_credentials;
 use std::collections::{BTreeMap, HashMap};
 
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
@@ -420,7 +421,7 @@ pub fn check_flake_input_override_is_remote(
     } else {
         Err(InputError::FlakeRefNotRemote {
             input_name: input_name.to_owned(),
-            flake_ref: flake_ref.to_owned(),
+            flake_ref: redact_credentials(flake_ref).into_owned(),
         })
     }
 }

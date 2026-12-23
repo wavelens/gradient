@@ -22,6 +22,7 @@ pub mod membership_invitations;
 pub mod notices;
 pub mod permissions;
 pub mod projects;
+pub mod repository_login_removal;
 pub mod resource_access;
 pub mod server;
 pub mod tasks;

@@ -16,7 +16,6 @@ use axum::{Extension, Json};
 use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_db::lookup::{by_id, by_ids};
-use gradient_types::flake_url::remove_url_password;
 use gradient_types::input::vec_to_hex;
 use gradient_types::*;
 use std::collections::{HashMap, HashSet};
@@ -196,7 +195,7 @@ pub async fn get_evaluation(
             repository: state
                 .project_mapper(ctx.project_id)
                 .await?
-                .outbound_if_store_path(&remove_url_password(&evaluation.repository)),
+                .outbound_if_store_path(&evaluation.repository),
             commit: commit_hash,
             wildcard: evaluation.wildcard,
             only_evaluate: evaluation.only_evaluate,

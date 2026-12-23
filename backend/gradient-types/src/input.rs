@@ -5,6 +5,7 @@
  */
 
 use anyhow::Result as AnyhowResult;
+pub use gradient_api_types::repository_login_removal::redact_credentials;
 use std::net::{SocketAddr, ToSocketAddrs};
 use thiserror::Error;
 
@@ -22,6 +23,10 @@ pub use crate::fetch_source_allowlist_and_request_validation::{
 pub enum InputError {
     #[error(transparent)]
     InvalidName(#[from] IndexOrDisplayNameValidationError),
+    #[error(
+        "Repository URL contains login information. Remove the username and password from the URL and add them to the project's Git credentials."
+    )]
+    RepositoryUrlHasCredentials,
     #[error("Port {port} is out of range {start}-{end}", port = .0, start = PORT_RANGE.start(), end = PORT_RANGE.end())]
     PortOutOfRange(i32),
     #[error("Invalid address: {0}")]
@@ -38,10 +43,6 @@ pub enum InputError {
     LocalFileUrlNotAllowed,
     #[error("Invalid repository URL; use {forms}", forms = REPOSITORY_URL_FORMS)]
     InvalidRepositoryUrl,
-    #[error(
-        "Remove the password from the URL. Everyone who can view the project can read this URL. Add an HTTPS login to the project instead."
-    )]
-    UrlContainsPassword,
     #[error(
         "`{scheme}://` expects a port number after the host, not `{port}`; drop `{scheme}://` for the `host:path` form or use {forms}",
         forms = REPOSITORY_URL_FORMS
@@ -407,6 +408,13 @@ pub fn validate_password(password: &str) -> Result<(), InputError> {
     Ok(())
 }
 
+pub fn check_url_has_no_login(url: &str) -> Result<(), InputError> {
+    match redact_credentials(url) == url {
+        true => Ok(()),
+        false => Err(InputError::RepositoryUrlHasCredentials),
+    }
+}
+
 pub fn check_flake_input_override(input_name: &str, flake_ref: &str) -> Result<(), InputError> {
     let mut chars = input_name.chars();
     let name_ok = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
@@ -415,9 +423,7 @@ pub fn check_flake_input_override(input_name: &str, flake_ref: &str) -> Result<(
     if !name_ok {
         return Err(InputError::FlakeInputNameInvalid);
     }
-    if crate::flake_url::has_url_password(flake_ref) {
-        return Err(InputError::UrlContainsPassword);
-    }
+    check_url_has_no_login(flake_ref)?;
 
     check_flake_input_override_is_remote(input_name, flake_ref)
 }
@@ -519,7 +525,7 @@ mod tests {
         assert!(check_flake_input_override("ok_name-1", "github:a/b").is_ok());
         assert_eq!(
             check_flake_input_override("private", "git+https://alice:token@h/o/r"),
-            Err(InputError::UrlContainsPassword)
+            Err(InputError::RepositoryUrlHasCredentials)
         );
     }
 

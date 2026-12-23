@@ -10,6 +10,7 @@ use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_entity::pending_delivery::PendingDeliveryKind;
 use gradient_storage::channel_tarball::write_tarball_from_nar;
 use gradient_storage::channel_tarball_key;
+use gradient_types::input::redact_credentials;
 use gradient_types::*;
 use sea_orm::sea_query::{LockType, OnConflict};
 use sea_orm::{
@@ -67,7 +68,7 @@ pub fn channel_should_advance(
     evaluation.status == EvaluationStatus::Completed
         && evaluation.task == Some(task.id)
         && evaluation.branch == branch_key::branch(channel_branch)
-        && evaluation.repository == task.repository
+        && redact_credentials(&evaluation.repository) == redact_credentials(&task.repository)
         && matches!(
             evaluation.kind,
             EvaluationKind::Normal | EvaluationKind::Retry | EvaluationKind::DrvRecovery

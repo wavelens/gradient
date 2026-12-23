@@ -16,6 +16,7 @@ use crate::resource::Resource;
 use crate::scope::{Member, RequiresUnmanaged, TaskScope, can};
 use axum::Json;
 use chrono::Utc;
+use gradient_api_types::repository_login_removal::redact_credentials;
 pub use gradient_api_types::{
     CreateFlakeInputOverrideRequest, FlakeInputOverrideOut, UpdateFlakeInputOverrideRequest,
 };
@@ -72,7 +73,7 @@ fn build_flake_input_override_audit_log_entry_metadata_json(
     serde_json::json!({
         "flake_input_override_id": input_override.id.to_string(),
         "input_name": input_override.input_name,
-        "url": input_override.url,
+        "url": input_override.url.as_deref().map(redact_credentials),
     })
 }
 
@@ -203,7 +204,11 @@ pub async fn update(
         .await?
         .or_not_found(Resource::FlakeInputOverride)?;
 
-    if let Some(url) = &body.url {
+    let url = body.url.filter(|sent| {
+        let shown = row.url.as_deref().map(redact_credentials);
+        sent.as_deref() != shown.as_deref()
+    });
+    if let Some(url) = &url {
         let input_name = body.input_name.as_deref().unwrap_or(&row.input_name);
         validate_url(input_name, url.as_deref())?;
     }
@@ -226,7 +231,7 @@ pub async fn update(
     if let Some(n) = body.input_name {
         active.input_name = Set(n);
     }
-    if let Some(u) = body.url {
+    if let Some(u) = url {
         active.url = Set(u);
     }
     active.updated_at = Set(Utc::now().naive_utc());

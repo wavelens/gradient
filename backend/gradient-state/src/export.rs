@@ -19,6 +19,7 @@ use gradient_entity::team_project::TeamGrantSource;
 use gradient_entity::team_user::{TeamMemberSource, TeamRole};
 use gradient_types::actions::{ActionConfig, ActionType};
 use gradient_types::git_host::GitHostConnectionOwner;
+use gradient_types::input::redact_credentials;
 use gradient_types::permissions::{
     PermissionMask, cache_mask_to_vec, is_builtin_cache_role, is_builtin_role, mask_to_vec,
 };
@@ -232,7 +233,10 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 (
                     o.input_name.clone(),
                     StateFlakeInputOverride {
-                        url: o.url.clone(),
+                        url: o
+                            .url
+                            .as_deref()
+                            .map(|url| redact_credentials(url).into_owned()),
                         keep_url: o.url.is_none(),
                     },
                 )
@@ -533,7 +537,7 @@ fn export_task(
         display_name: task.display_name.clone(),
         id: Some(task.id.to_string()),
         description: opt(&task.description),
-        repository: task.repository.clone(),
+        repository: redact_credentials(&task.repository).into_owned(),
         wildcard: task
             .wildcard
             .split(',')

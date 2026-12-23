@@ -149,6 +149,7 @@ pub struct FlakeInputOverrideOut {
     pub id: FlakeInputOverrideId,
     pub task: TaskId,
     pub input_name: String,
+    #[serde(serialize_with = "crate::repository_login_removal::serialize_optional_repo_address")]
     pub url: Option<String>,
     pub created_at: chrono::NaiveDateTime,
     pub updated_at: chrono::NaiveDateTime,
@@ -306,6 +307,7 @@ pub struct TaskResponse {
     pub active: bool,
     pub display_name: String,
     pub description: String,
+    #[serde(serialize_with = "crate::repository_login_removal::serialize_repo_url_without_login")]
     pub repository: String,
     pub wildcard: String,
     pub last_evaluation: Option<EvaluationId>,
@@ -459,6 +461,7 @@ pub struct TaskDetailsResponse {
     pub name: String,
     pub display_name: String,
     pub description: String,
+    #[serde(serialize_with = "crate::repository_login_removal::serialize_repo_url_without_login")]
     pub repository: String,
     pub wildcard: String,
     pub active: bool,
@@ -576,6 +579,7 @@ pub struct TaskCommitStatusPostAttempt {
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
 pub struct TaskRepositoryResponse {
+    #[serde(serialize_with = "crate::repository_login_removal::serialize_repo_url_without_login")]
     pub repository: String,
     pub uses_ssh: bool,
     pub deploy_key: Option<String>,

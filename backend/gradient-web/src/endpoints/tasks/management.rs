@@ -40,6 +40,7 @@ use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 
 use crate::endpoints::tasks::build_task_response_from_task_row_latest_evaluation_recent_evaluation_bars_triggers_and_caller_permission_mask;
+use gradient_api_types::repository_login_removal::redact_credentials;
 pub use gradient_api_types::{
     DuplicateTaskRequest, MakeTaskRequest, PatchTaskRequest, TransferOwnershipRequest,
 };
@@ -47,9 +48,8 @@ use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_sources::{SourceError, resolve_remote_ref};
 use gradient_types::consts::*;
-use gradient_types::flake_url::{has_url_password, remove_url_password};
 use gradient_types::input::{
-    InputError, check_allowed_uri_prefix_has_remote_nix_scheme, vec_to_hex,
+    InputError, check_allowed_uri_prefix_has_remote_nix_scheme, check_url_has_no_login, vec_to_hex,
 };
 use gradient_types::triggers::{ConcurrencyPolicy, TriggerConfig};
 use gradient_types::wildcard::Wildcard;
@@ -98,24 +98,28 @@ fn warn_repository_check_failed_without_username_and_password(
 }
 
 pub(crate) fn parse_task_repository_url(repository: &str) -> WebResult<RepositoryUrl> {
-    Ok(repository
-        .trim()
-        .parse::<RepositoryUrl>()
+    let repository = repository.trim();
+    Ok(check_url_has_no_login(repository)
+        .and_then(|()| repository.parse::<RepositoryUrl>())
         .map_err(|e| TaskRefusal::InvalidRepositoryUrl(e.to_string()))?)
+}
+
+fn address_matches_ignoring_login(sent: &str, stored: &str) -> bool {
+    sent.trim() == stored || sent.trim() == redact_credentials(stored)
 }
 
 pub(crate) fn validated_repository(repository: String) -> WebResult<String> {
     parse_task_repository_url(&repository)?;
-    if has_url_password(&repository) {
-        return Err(InputError::UrlContainsPassword.into());
-    }
     Ok(repository.trim().to_owned())
 }
 
 fn validate_extra_allowed_uri_prefixes(prefixes: Vec<String>) -> WebResult<Vec<String>> {
     Ok(prefixes
         .iter()
-        .map(|prefix| check_allowed_uri_prefix_has_remote_nix_scheme(prefix.trim()))
+        .map(|prefix| {
+            check_url_has_no_login(prefix)?;
+            check_allowed_uri_prefix_has_remote_nix_scheme(prefix.trim())
+        })
         .collect::<Result<Vec<_>, _>>()?)
 }
 
@@ -457,7 +461,7 @@ pub async fn patch_task(
     }: TaskScope<RequiresUnmanaged<can::EditTask>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
-    JsonBody(mut body): JsonBody<PatchTaskRequest>,
+    JsonBody(body): JsonBody<PatchTaskRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let owner = EventOwner::task(project.id, task.id);
     let kind = body.kind.unwrap_or(task.kind);
@@ -496,11 +500,10 @@ pub async fn patch_task(
             body.extra_allowed_uri_prefixes.is_some(),
         ),
     ]);
-    body.repository = body.repository.filter(|url| {
-        ![&task.repository, &remove_url_password(&task.repository)]
-            .contains(&&url.trim().to_owned())
-    });
-    let repository_changed = body.repository.is_some();
+    let repository_changed = body
+        .repository
+        .as_deref()
+        .is_some_and(|url| !address_matches_ignoring_login(url, &task.repository));
     if let (true, Some(repository), Some(connection)) = (
         repository_changed,
         body.repository.as_deref(),
@@ -546,7 +549,7 @@ pub async fn patch_task(
     if let Some(description) = body.description {
         patcher.atask.description = Set(description.trim().to_string());
     }
-    if let Some(repository) = body.repository {
+    if let Some(repository) = body.repository.filter(|_| repository_changed) {
         patcher.apply_repository(repository)?;
     }
     if let Some(wildcard) = body.wildcard {
@@ -781,8 +784,14 @@ pub async fn post_task_check_repository(
     let requested = body.and_then(|Json(b)| b?.repository);
     let checks_saved_url = requested
         .as_deref()
-        .is_none_or(|url| url.trim() == task.repository);
-    let repository = parse_task_repository_url(requested.as_deref().unwrap_or(&task.repository))?;
+        .is_none_or(|url| address_matches_ignoring_login(url, &task.repository));
+    let repository = match requested.as_deref().filter(|_| !checks_saved_url) {
+        Some(requested) => parse_task_repository_url(requested)?,
+        None => task
+            .repository
+            .parse()
+            .map_err(|e: InputError| TaskRefusal::InvalidRepositoryUrl(e.to_string()))?,
+    };
     let result =
         fetch_remote_repository_head_commit_with_project_ssh_key(&db, &project, &repository).await;
     if checks_saved_url {

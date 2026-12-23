@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use crate::job_handlers::input::evaluation_fetch_needs_secrets_capability;
 use gradient_db::status::{load_running_evaluations_with_job_can_finish, update_evaluation_status};
 use gradient_db::{DbContext, WorkerDb, database_error_kind_text_and_sqlstate_for_warning_log};
 use gradient_entity::build::BuildStatus;
@@ -18,7 +19,6 @@ use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_graph::Graph;
 use gradient_pool::{ProjectAccess, WorkerInfo};
 use gradient_types::events::worker_demand::WorkerDemand;
-use crate::job_handlers::input::evaluation_fetch_needs_secrets_capability;
 use gradient_types::*;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait, Value,
@@ -375,14 +375,12 @@ impl WaitingRefresh<'_> {
                     {
                         BuildPhase::Pending(a) => Some((a.target, a.reason)),
                         BuildPhase::Settled => return Ok(None),
-                        BuildPhase::Unnamed => {
-                            Some(decide_eval_recovery(
-                                eval.kind,
-                                EvalCapability::Eval,
-                                fetch_needs_secrets,
-                                project_workers,
-                            ))
-                        }
+                        BuildPhase::Unnamed => Some(decide_eval_recovery(
+                            eval.kind,
+                            EvalCapability::Eval,
+                            fetch_needs_secrets,
+                            project_workers,
+                        )),
                     },
                 },
                 EvaluationStatus::Queued

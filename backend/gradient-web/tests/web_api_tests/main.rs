@@ -110,6 +110,7 @@ mod pull_requests;
 mod rate_limit;
 mod registration_email_taken;
 mod reports_require_auth;
+mod repository_url_logins_on_real_db;
 mod request_id;
 mod roles_crud;
 mod router_construction;

@@ -280,6 +280,9 @@ pub async fn board_evaluations<C: ConnectionTrait>(
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct JobEvaluationView {
+    #[serde(
+        serialize_with = "gradient_api_types::repository_login_removal::serialize_repo_url_without_login"
+    )]
     pub repository: String,
     pub commit: String,
     pub commit_message: Option<String>,

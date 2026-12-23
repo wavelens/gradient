@@ -454,6 +454,7 @@ pub struct EvaluationResponse {
     pub project_name: String,
     pub task_name: Option<String>,
     pub task_display_name: Option<String>,
+    #[serde(serialize_with = "crate::repository_login_removal::serialize_repo_url_without_login")]
     pub repository: String,
     pub commit: String,
     pub wildcard: String,
