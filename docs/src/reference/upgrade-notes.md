@@ -138,7 +138,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 
 ### Browser Requests
 
-- Requests that change data with session cookies must come from a page on the same server. Pages on other hosts get `403`, including pages on hosts under the same parent domain. API keys and session tokens in the `Authorization` header still work.
+- Requests that change data with session cookies work only from pages on the `services.gradient.serveUrl` address. Pages on other hosts get `403`. That includes hosts under the same parent domain. API keys and session tokens in the `Authorization` header still work.
 - Configure reverse proxies to forward the `Origin` and `Sec-Fetch-Site` headers from the browser unchanged.
 - Only API keys and job tokens work with `?token=`. Session tokens get `400`.
 - Status badges now send the `Content-Security-Policy` and `X-Content-Type-Options` headers.
