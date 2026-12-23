@@ -220,6 +220,8 @@ describe('ExecJobListComponent', () => {
         fixture.componentRef.setInput('task', 'demo');
         fixture.detectChanges();
         vi.advanceTimersByTime(3 * 4000);
+        fixture.detectChanges();
+        expect((fixture.nativeElement as HTMLElement).textContent?.includes('Updates stopped. Evaluation not found')).toBe(forEvaluation === refused);
         fixture.destroy();
       }
 

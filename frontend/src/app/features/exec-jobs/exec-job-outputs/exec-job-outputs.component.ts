@@ -4,12 +4,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ChangeDetectionStrategy, Component, DOCUMENT, computed, inject, input } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DOCUMENT, computed, inject, input, signal } from '@angular/core';
 import { toObservable, toSignal } from '@angular/core/rxjs-interop';
-import { EMPTY, Observable, catchError, of, switchMap, takeWhile } from 'rxjs';
+import { EMPTY, Observable, catchError, combineLatest, switchMap, take } from 'rxjs';
 import { formatBytes, ServerTimestampToLocalDateTimePipe } from '@shared/text';
-import { refreshImmediatelyThenOnIntervalAndOnTabVisibleWhileTabVisible } from '@shared/paging';
-import { ApiError } from '@core/services/api.service';
+import { pollWhileTabVisible } from '@shared/paging';
+import { UpdatesStoppedWarningComponent } from '@shared/ui';
 import { ExecJobsService } from '@core/services/exec-jobs.service';
 import type { ExecJobOutputView, ExecJobResponse } from '@core/models';
 import { isOpenExecJob } from '../exec-job-status';
@@ -27,7 +27,7 @@ const sameTarget = (a: PollTarget, b: PollTarget): boolean => a.id === b.id && a
 @Component({
   selector: 'app-exec-job-outputs',
   standalone: true,
-  imports: [ServerTimestampToLocalDateTimePipe],
+  imports: [ServerTimestampToLocalDateTimePipe, UpdatesStoppedWarningComponent],
   templateUrl: './exec-job-outputs.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrls: ['../../../shared/log/log-sidebar.scss', './exec-job-outputs.component.scss'],
@@ -44,7 +44,10 @@ export class ExecJobOutputsComponent {
     { equal: sameTarget },
   );
 
-  outputs = toSignal(toObservable(this.target).pipe(switchMap((target) => this.watch(target))), {
+  pollingStopReason = signal<string | null>(null);
+  retryCount = signal(0);
+
+  outputs = toSignal(combineLatest([toObservable(this.target), toObservable(this.retryCount)]).pipe(switchMap(([target]) => this.watch(target))), {
     initialValue: [] as ExecJobOutputView[],
   });
 
@@ -55,12 +58,13 @@ export class ExecJobOutputsComponent {
   }
 
   private watch({ id, node, open }: PollTarget): Observable<ExecJobOutputView[]> {
-    const ticks = open ? refreshImmediatelyThenOnIntervalAndOnTabVisibleWhileTabVisible(this.document, POLL_MS) : of(0);
-    return ticks.pipe(
-      switchMap(() => this.execJobs.outputs(id, node).pipe(
-        catchError((error: unknown) => (error instanceof ApiError && !error.unreachable ? of(null) : EMPTY)),
-      )),
-      takeWhile((outputs): outputs is ExecJobOutputView[] => outputs !== null),
+    this.pollingStopReason.set(null);
+    const answers = pollWhileTabVisible(this.document, POLL_MS, () => this.execJobs.outputs(id, node));
+    return (open ? answers : answers.pipe(take(1))).pipe(
+      catchError((error: Error) => {
+        this.pollingStopReason.set(error.message);
+        return EMPTY;
+      }),
     );
   }
 }

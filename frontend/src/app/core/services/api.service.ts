@@ -34,6 +34,10 @@ export class ApiError extends Error {
   }
 }
 
+export function isNonRetryableApiError(error: unknown): boolean {
+  return error instanceof ApiError && [401, 403, 404, 410].includes(error.status);
+}
+
 const NO_CONTENT = 204;
 const EMPTY_RESPONSE = 'The server returned an empty response. Try again later.';
 

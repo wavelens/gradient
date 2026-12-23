@@ -26,7 +26,8 @@ import type { LogSearchHit } from '@core/models';
 import { DecimalPipe } from '@angular/common';
 import { ButtonComponent, IconComponent, InputDirective, LoadStateComponent, ScrollRegionDirective } from '@gradient/ui/ui';
 import { ansiToHtml } from './ansi';
-import { parseLineFragment, removeAnsiEscapeSequences, searchLines, windowAround } from './log-window';
+import { parseLineFragment, removeAnsiEscapeSequences, searchLines, shortenLogLine, windowAround } from './log-window';
+import { apiErrorMessage } from '@core/services/api.service';
 import { NotifyService } from '@core/services/notify.service';
 
 export interface ServerLog {
@@ -97,6 +98,8 @@ export class LogViewerComponent implements OnDestroy {
   searchQuery = signal('');
   searchHits = signal<LogSearchHit[]>([]);
   searchTotal = signal(0);
+  searchError = signal<unknown>(null);
+  protected readonly apiErrorMessage = apiErrorMessage;
   currentHit = signal(-1);
   searchLoading = signal(false);
   logLinesRequestError = signal<unknown>(null);
@@ -113,7 +116,7 @@ export class LogViewerComponent implements OnDestroy {
   private inFlightServerLogSearchRequest: { query: string; seq: number } | null = null;
   private readonly MIN_SEARCH_LEN = 3;
   private readonly SEARCH_DEBOUNCE_MS = 300;
-  private readonly LINE_PX = 18;
+  private averageLineHeight = 19.2;
   private readonly WINDOW_PAGE = 800;
   private readonly MAX_WINDOW = 4000;
 
@@ -200,9 +203,10 @@ export class LogViewerComponent implements OnDestroy {
   }
 
   private renderLine(text: string, n: number): RenderedLine {
-    const marker = this.marker()(text);
-    const html = marker === null ? this.sanitizer.bypassSecurityTrustHtml(ansiToHtml(text, this.highlightedQuery)) : null;
-    return { n, text, marker, html, startsWithErrorPrefix: nixErrorLinePattern.test(removeAnsiEscapeSequences(text)) };
+    const shown = shortenLogLine(text);
+    const marker = this.marker()(shown);
+    const html = marker === null ? this.sanitizer.bypassSecurityTrustHtml(ansiToHtml(shown, this.highlightedQuery)) : null;
+    return { n, text, marker, html, startsWithErrorPrefix: nixErrorLinePattern.test(removeAnsiEscapeSequences(shown)) };
   }
 
   private setHighlightedQuery(query: string): void {
@@ -253,10 +257,34 @@ export class LogViewerComponent implements OnDestroy {
   }
 
   private updateSpacers(): void {
-    const after = Math.max(0, this.totalLines() - (this.windowStart - 1 + this.windowLines().length));
-    this.topSpacerPx.set((this.windowStart - 1) * this.LINE_PX);
-    this.bottomSpacerPx.set(after * this.LINE_PX);
+    const visibleBefore = this.autoScroll() ? null : this.firstVisibleLogLineOffset();
     this.cdr.detectChanges();
+    this.averageLineHeight = this.getRenderedLogLinesHeight() / this.windowLines().length || this.averageLineHeight;
+    const after = Math.max(0, this.totalLines() - (this.windowStart - 1 + this.windowLines().length));
+    this.topSpacerPx.set((this.windowStart - 1) * this.averageLineHeight);
+    this.bottomSpacerPx.set(after * this.averageLineHeight);
+    this.cdr.detectChanges();
+    const movedLine = visibleBefore && this.getRenderedLineElement(visibleBefore.n);
+    const el = this.logContainerRef?.nativeElement;
+    if (movedLine && el) el.scrollTop += movedLine.getBoundingClientRect().top - visibleBefore.top;
+  }
+
+  private getRenderedLogLinesHeight(): number {
+    return this.logContainerRef?.nativeElement.querySelector<HTMLElement>('.log-lines')?.offsetHeight ?? 0;
+  }
+
+  private getRenderedLineElement(line: number): HTMLElement | null {
+    return this.logContainerRef?.nativeElement.querySelector<HTMLElement>(`[data-line="${line}"]`) ?? null;
+  }
+
+  private firstVisibleLogLineOffset(): { n: number; top: number } | null {
+    const el = this.logContainerRef?.nativeElement;
+    const top = el?.getBoundingClientRect().top ?? 0;
+    for (const line of el?.querySelectorAll<HTMLElement>('.log-line') ?? []) {
+      const rect = line.getBoundingClientRect();
+      if (rect.bottom > top) return { n: Number(line.dataset['line']), top: rect.top };
+    }
+    return null;
   }
 
   private appendStreamedLines(firstNew: number): void {
@@ -293,10 +321,7 @@ export class LogViewerComponent implements OnDestroy {
     }
     this.highlightLine.set(line);
     this.autoScroll.set(false);
-    setTimeout(() => {
-      const target = this.logContainerRef?.nativeElement.querySelector<HTMLElement>(`[data-line="${line}"]`);
-      target?.scrollIntoView({ block: 'center' });
-    }, 0);
+    setTimeout(() => this.getRenderedLineElement(line)?.scrollIntoView({ block: 'center' }), 0);
   }
 
   selectLine(line: number): void {
@@ -403,14 +428,15 @@ export class LogViewerComponent implements OnDestroy {
     this.searchTotal.set(0);
     this.currentHit.set(-1);
     this.searchLoading.set(true);
+    this.searchError.set(null);
     const isStale = () => seq !== this.searchSeq;
     this.inFlightServerLogSearchRequest = { query, seq };
     try {
       const total = await server.search(query, (hits) => this.searchHits.set(hits), isStale);
       if (isStale()) return;
       this.showSearchResult(this.searchHits(), total);
-    } catch {
-      return;
+    } catch (error) {
+      if (!isStale()) this.searchError.set(error);
     } finally {
       if (this.inFlightServerLogSearchRequest?.seq === seq) this.inFlightServerLogSearchRequest = null;
       if (!isStale()) this.searchLoading.set(false);
@@ -418,6 +444,7 @@ export class LogViewerComponent implements OnDestroy {
   }
 
   private showSearchResult(hits: LogSearchHit[], total: number): void {
+    this.searchError.set(null);
     this.searchHits.set(hits);
     this.searchTotal.set(total);
     if (hits.length > 0) return this.gotoHit(0);
@@ -474,30 +501,22 @@ export class LogViewerComponent implements OnDestroy {
     const windowCount = this.windowLines().length;
     const windowEnd = this.windowStart + windowCount - 1;
 
-    if (windowCount > 0) {
-      const loadedTopPx = this.topSpacerPx();
-      const loadedBottomPx = loadedTopPx + windowCount * this.LINE_PX;
-      const outsideAbove = el.scrollTop + el.clientHeight < loadedTopPx && this.windowStart > 1;
-      const outsideBelow = el.scrollTop > loadedBottomPx && windowEnd < total;
-      if (outsideAbove || outsideBelow) {
-        const centerLine = Math.min(total, Math.max(1, Math.round((el.scrollTop + el.clientHeight / 2) / this.LINE_PX)));
-        const { start, end } = windowAround(total, centerLine, this.WINDOW_PAGE);
-        void this.loadWindow(start, end, 'replace');
-        return;
-      }
-    }
+    const loadedTopPx = this.topSpacerPx();
+    const loadedBottomPx = loadedTopPx + (this.getRenderedLogLinesHeight() || windowCount * this.averageLineHeight);
+    const viewBottomPx = el.scrollTop + el.clientHeight;
+    const outsideAbove = viewBottomPx < loadedTopPx && this.windowStart > 1;
+    const outsideBelow = el.scrollTop > loadedBottomPx && windowEnd < total;
 
-    if (el.scrollTop < 200 && this.windowStart > 1) {
-      const start = Math.max(1, this.windowStart - this.WINDOW_PAGE);
-      const end = this.windowStart - 1;
-      const prevHeight = el.scrollHeight;
-      const prevTop = el.scrollTop;
-      void this.loadWindow(start, end, 'prepend').then(() => {
-        setTimeout(() => {
-          el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
-        }, 0);
-      });
-    } else if (el.scrollHeight - el.scrollTop - el.clientHeight < 200 && windowEnd < total) {
+    if (windowCount > 0 && (outsideAbove || outsideBelow)) {
+      const viewCenterPx = el.scrollTop + el.clientHeight / 2;
+      const centerLine = outsideAbove
+        ? Math.max(1, Math.round(viewCenterPx / this.averageLineHeight))
+        : Math.min(total, windowEnd + Math.round((viewCenterPx - loadedBottomPx) / this.averageLineHeight));
+      const { start, end } = windowAround(total, centerLine, this.WINDOW_PAGE);
+      void this.loadWindow(start, end, 'replace').then(() => this.getRenderedLineElement(centerLine)?.scrollIntoView({ block: 'center' }));
+    } else if (el.scrollTop < loadedTopPx + 200 && this.windowStart > 1) {
+      void this.loadWindow(Math.max(1, this.windowStart - this.WINDOW_PAGE), this.windowStart - 1, 'prepend');
+    } else if (viewBottomPx > loadedBottomPx - 200 && windowEnd < total) {
       void this.loadWindow(windowEnd + 1, Math.min(total, windowEnd + this.WINDOW_PAGE), 'append');
     }
   }

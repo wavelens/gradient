@@ -9,8 +9,16 @@ import { anyTerminalEscapeSequencePattern } from './ansi';
 
 // Nix strips carriage returns from build logs; exec jobs pass the guest output through untouched.
 function lastRewrite(line: string): string {
-  const text = line.replace(/\r+$/, '');
-  return text.slice(text.lastIndexOf('\r') + 1);
+  let end = line.length;
+  while (line[end - 1] === '\r') end--;
+  return line.slice(end === 0 ? 0 : line.lastIndexOf('\r', end - 1) + 1, end);
+}
+
+const maxLogLineChars = 20_000;
+
+export function shortenLogLine(line: string): string {
+  const hidden = line.length - maxLogLineChars;
+  return hidden > 0 ? `${line.slice(0, maxLogLineChars)}… (${hidden} more characters)` : line;
 }
 
 export function splitLogLines(text: string): string[] {

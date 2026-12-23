@@ -4,6 +4,9 @@
   SPDX-License-Identifier: AGPL-3.0-only
 -->
 
+@if (pollingStopReason(); as reason) {
+  <gr-updates-stopped-warning [reason]="reason" (retry)="watch()" />
+}
 @if (jobs().length > 0) {
   @if (isCompact()) {
     <section class="exec-jobs-compact" aria-label="Exec jobs">

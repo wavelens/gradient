@@ -29,6 +29,8 @@
     <span class="log-search-count">
       @if (searchLoading()) {
         <gr-icon name="progress_activity" class="gr-spin" />
+      } @else if (searchError()) {
+        <span class="log-search-error" role="alert" [title]="apiErrorMessage(searchError(), 'Try again later.')">Search failed</span>
       } @else {
         {{ searchHits().length === 0 ? 0 : currentHit() + 1 }} / {{ searchTotal() }}
       }

@@ -9,3 +9,10 @@ const PHASE_MARKER = /^::gradient-phase:: (.+?)\r?$/;
 export function phaseMarker(line: string): string | null {
   return PHASE_MARKER.exec(line)?.[1] ?? null;
 }
+
+export function findPhaseMarkers(lines: readonly string[], firstLine: number): { name: string; line: number }[] {
+  return lines.flatMap((line, i) => {
+    const name = phaseMarker(line);
+    return name === null ? [] : [{ name, line: firstLine + i }];
+  });
+}

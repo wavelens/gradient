@@ -54,7 +54,8 @@ const PULL_REQUEST = {
 };
 
 function fullLog(log: string): ExecJobLog {
-  return { offset: 0, log, total_bytes: new TextEncoder().encode(log).length };
+  const total_bytes = new TextEncoder().encode(log).length;
+  return { offset: 0, log, total_bytes, next_offset: total_bytes };
 }
 
 function job(status: ExecJobStatus, sshCommand: string | null = SSH): ExecJobResponse {
@@ -729,7 +730,31 @@ describe('ExecJobPageComponent', () => {
 
       await vi.advanceTimersByTimeAsync(10_000);
       expect(get).toHaveBeenCalledOnce();
-      expect((fixture.nativeElement as HTMLElement).textContent).toContain('Exec job not found.');
+      const root = fixture.nativeElement as HTMLElement;
+      expect(root.querySelector('gr-updates-stopped-warning')?.textContent).toContain('Updates stopped. Exec job not found.');
+
+      service.get = () => of(job('running'));
+      root.querySelector<HTMLButtonElement>('gr-updates-stopped-warning button')?.click();
+      fixture.detectChanges();
+      expect(root.querySelector('gr-updates-stopped-warning')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('loads a long log in parts and lists the phases of all parts', async () => {
+    vi.useFakeTimers();
+    try {
+      Element.prototype.scrollTo = vi.fn() as unknown as typeof Element.prototype.scrollTo;
+      const { fixture, logAfter } = setup('running');
+      logAfter.mockClear();
+      logAfter
+        .mockReturnValueOnce(of({ offset: 0, log: '::gradient-phase:: one\nhal', total_bytes: 51, next_offset: 26 }))
+        .mockReturnValueOnce(of({ offset: 26, log: 'f\n::gradient-phase:: two\n', total_bytes: 51, next_offset: 51 }));
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(logAfter.mock.calls).toEqual([['j1', LOG.length, 1, 0], ['j1', 26, 1, 0]]);
+      expect(fixture.componentInstance.logLines()).toEqual(['::gradient-phase:: one', 'half', '::gradient-phase:: two']);
+      expect(fixture.componentInstance.phaseLines()).toEqual([{ name: 'one', line: 1 }, { name: 'two', line: 3 }]);
     } finally {
       vi.useRealTimers();
     }
@@ -782,7 +807,7 @@ describe('ExecJobPageComponent', () => {
     vi.useFakeTimers();
     try {
       Element.prototype.scrollTo = vi.fn() as unknown as typeof Element.prototype.scrollTo;
-      const logAfter = vi.fn().mockReturnValueOnce(of(fullLog('hello\n'))).mockReturnValue(of({ offset: 6, log: 'bye\n', total_bytes: 10 }));
+      const logAfter = vi.fn().mockReturnValueOnce(of(fullLog('hello\n'))).mockReturnValue(of({ offset: 6, log: 'bye\n', total_bytes: 10, next_offset: 10 }));
       const route = {
         snapshot: { paramMap: convertToParamMap({ project: 'acme', task: 'demo', job: 'j1' }) },
         parent: { data: of(taskAccessData({ managed: false, canEdit: true, canTrigger: true })) },
@@ -815,7 +840,7 @@ describe('ExecJobPageComponent', () => {
     vi.useFakeTimers();
     try {
       const { fixture, logAfter } = setup('running');
-      logAfter.mockReturnValueOnce(of({ offset: LOG.length, log: 'more\n', total_bytes: LOG.length + 5 }));
+      logAfter.mockReturnValueOnce(of({ offset: LOG.length, log: 'more\n', total_bytes: LOG.length + 5, next_offset: LOG.length + 5 }));
       await vi.advanceTimersByTimeAsync(2000);
       expect(logAfter).toHaveBeenLastCalledWith('j1', LOG.length, 1, 0);
       expect(fixture.componentInstance.logLines().at(-1)).toBe('more');

@@ -82,6 +82,10 @@
   white-space: nowrap;
 }
 
+.log-search-error {
+  color: var(--gr-status-danger-text);
+}
+
 .log-search-btn {
   display: inline-flex;
   align-items: center;

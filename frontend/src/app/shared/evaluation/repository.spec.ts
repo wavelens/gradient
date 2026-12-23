@@ -37,6 +37,13 @@ describe('repositoryWebUrl', () => {
     expect(repositoryWebUrl('git+ssh://git@github.com/wavelens/gradient')).toBe('https://github.com/wavelens/gradient');
   });
 
+  it('keeps the port of a web URL, also with the git+ prefix of a flake URL', () => {
+    expect(repositoryWebUrl('https://git.example.org:8443/team/repo')).toBe('https://git.example.org:8443/team/repo');
+    expect(repositoryWebUrl('git+https://git.example.org:8443/team/repo.git?dir=nix')).toBe('https://git.example.org:8443/team/repo');
+    expect(repositoryWebUrl('git+http://git.example.org:3000/team/repo')).toBe('http://git.example.org:3000/team/repo');
+    expect(repositoryWebUrl('git://git.example.org/team/repo')).toBeNull();
+  });
+
   it('turns an scp-style address into an https URL', () => {
     expect(repositoryWebUrl('git@github.com:wavelens/gradient.git')).toBe('https://github.com/wavelens/gradient');
   });

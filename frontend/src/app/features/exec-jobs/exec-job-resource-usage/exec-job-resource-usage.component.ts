@@ -9,7 +9,7 @@ import { takeUntilDestroyed, toObservable } from '@angular/core/rxjs-interop';
 import { EMPTY, Subject, catchError, combineLatest, of, startWith, switchMap, takeWhile, throwError } from 'rxjs';
 import { LoadStateComponent, getForbiddenOrMissingKindFromError } from '@gradient/ui/ui';
 import { MetricChartComponent, type MetricSeries } from '@shared/ui';
-import { refreshImmediatelyThenOnIntervalAndOnTabVisibleWhileTabVisible } from '@shared/paging';
+import { pollWhileTabVisible } from '@shared/paging';
 import { formatBytes, formatPercent } from '@shared/text';
 import { ExecJobsService } from '@core/services/exec-jobs.service';
 import type { ExecJobMetricsResponse } from '@core/models';
@@ -136,23 +136,30 @@ export class ExecJobResourceUsageComponent {
         this.isAwaitingFirstResourceUsageResponse.set(true);
         this.execJobMetricsResponse.set(null);
         this.loadError.set(null);
-        return refreshImmediatelyThenOnIntervalAndOnTabVisibleWhileTabVisible(this.document, metricsPollIntervalMilliseconds).pipe(
-          switchMap(() => this.execJobs.getJobAttemptMetrics(job, attempt, node).pipe(
-            catchError((error: unknown) => {
-              if (getForbiddenOrMissingKindFromError(error) === 'missing') return of(null);
-              return this.execJobMetricsResponse() === null ? throwError(() => error) : EMPTY;
-            }),
-          )),
+        const showError = (error: unknown) => {
+          this.loadError.set(error);
+          this.isAwaitingFirstResourceUsageResponse.set(false);
+        };
+        return pollWhileTabVisible(
+          this.document,
+          metricsPollIntervalMilliseconds,
+          () => this.execJobs.getJobAttemptMetrics(job, attempt, node).pipe(
+            catchError((error: unknown) => getForbiddenOrMissingKindFromError(error) === 'missing' ? of(null) : throwError(() => error)),
+          ),
+          (error) => {
+            if (this.execJobMetricsResponse() === null) showError(error);
+          },
+        ).pipe(
           takeWhile((metrics) => metrics?.attempt_open === true, true),
           catchError((error: unknown) => {
-            this.loadError.set(error);
-            this.isAwaitingFirstResourceUsageResponse.set(false);
+            showError(error);
             return EMPTY;
           }),
         );
       }),
       takeUntilDestroyed(),
     ).subscribe((metrics) => {
+      this.loadError.set(null);
       this.execJobMetricsResponse.set(metrics);
       this.isAwaitingFirstResourceUsageResponse.set(false);
     });

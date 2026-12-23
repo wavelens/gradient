@@ -6,14 +6,18 @@
 
 const SCP_ADDRESS = /^[^@/\s]+@([^:/\s]+):(.+)$/;
 
-function hostAndPath(repository: string): { host: string; path: string } | null {
+function schemeHostAndPath(repository: string): { scheme: 'http' | 'https'; host: string; path: string } | null {
   const scp = SCP_ADDRESS.exec(repository);
-  if (scp) return { host: scp[1], path: scp[2] };
+  if (scp) return { scheme: 'https', host: scp[1], path: scp[2] };
 
   try {
-    const url = new URL(repository);
-    if (!/^(https?|ssh|git\+ssh):$/.test(url.protocol) || !url.hostname) return null;
-    return { host: url.protocol === 'http:' ? url.host : url.hostname, path: url.pathname };
+    const url = new URL(repository.replace(/^git\+/, ''));
+    if (!/^(https?|ssh):$/.test(url.protocol) || !url.hostname) return null;
+    return {
+      scheme: url.protocol === 'http:' ? 'http' : 'https',
+      host: url.protocol === 'ssh:' ? url.hostname : url.host,
+      path: url.pathname,
+    };
   } catch {
     return null;
   }
@@ -30,11 +34,10 @@ export function splitRepository(repository: string): { cloneUrl: string; flakeDi
 
 export function repositoryWebUrl(repository: string): string | null {
   const { cloneUrl } = splitRepository(repository);
-  const parts = hostAndPath(cloneUrl);
+  const parts = schemeHostAndPath(cloneUrl);
   if (!parts) return null;
-  const scheme = cloneUrl.startsWith('http://') ? 'http' : 'https';
   const path = parts.path.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.git$/, '');
-  return `${scheme}://${parts.host}/${path}`;
+  return `${parts.scheme}://${parts.host}/${path}`;
 }
 
 export function commitWebUrl(repository: string, commit: string | null | undefined): string | null {

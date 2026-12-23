@@ -44,6 +44,7 @@ import {
   SegmentedBarComponent,
   StarButtonComponent,
   StatusBadgeComponent,
+  UpdatesStoppedWarningComponent,
   StatusIconComponent,
   ThunkProgressComponent,
   ratioSegments,
@@ -69,7 +70,7 @@ function counts(c: Partial<BuildStatusCounts>): BuildStatusCounts {
     AllowedCapabilitiesComponent,
     PermissionPickerComponent,
     CheckGroupsComponent,
-    EntityNameComponent, LiveStatusComponent, LabelExplanationButtonComponent,
+    EntityNameComponent, LiveStatusComponent, UpdatesStoppedWarningComponent, LabelExplanationButtonComponent,
   ],
   // The demo star toggles locally instead of writing the viewer's real stars.
   providers: [MessageService, { provide: StarsService, useValue: { set: () => of(true) } }],

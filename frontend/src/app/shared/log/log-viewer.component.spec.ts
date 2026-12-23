@@ -16,7 +16,7 @@ type Internals = {
   scrollToBottom: (smooth?: boolean) => void;
   logContainerRef: { nativeElement: Partial<HTMLElement> } | undefined;
   MAX_WINDOW: number;
-  LINE_PX: number;
+  averageLineHeight: number;
 };
 
 function setup(inputs: Record<string, unknown> = {}) {
@@ -64,6 +64,47 @@ describe('LogViewerComponent', () => {
     Element.prototype.scrollTo = vi.fn() as unknown as typeof Element.prototype.scrollTo;
   });
 
+  describe('scrolling through lines taller than the estimate', () => {
+    const lineHeight = 40;
+
+    function layOut(fixture: ComponentFixture<LogViewerComponent>, viewer: LogViewerComponent): HTMLElement {
+      const container = (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>('.log-container')!;
+      const topOf = (n: number) => viewer.topSpacerPx() + (n - viewer.windowLines()[0].n) * lineHeight;
+      vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+        return this.classList.contains('log-lines') ? this.querySelectorAll('.log-line').length * lineHeight : 0;
+      });
+      vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400);
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        const top = this.dataset['line'] ? topOf(Number(this.dataset['line'])) - container.scrollTop : 0;
+        return { top, bottom: top + lineHeight } as DOMRect;
+      });
+      return container;
+    }
+
+    afterEach(() => vi.restoreAllMocks());
+
+    it('loads the next and the previous lines without moving the line on screen', async () => {
+      const { fixture, viewer, internals } = setup();
+      await show(fixture, numbered(5000));
+      const container = layOut(fixture, viewer);
+      await internals.loadWindow(1001, 1800, 'replace');
+      viewer.autoScroll.set(false);
+      const lineOnScreen = () => Math.round((container.scrollTop - viewer.topSpacerPx()) / lineHeight) + viewer.windowLines()[0].n;
+
+      container.scrollTop = viewer.topSpacerPx() + 795 * lineHeight;
+      viewer.onLogScroll({ target: container } as unknown as Event);
+      await settle(fixture);
+      expect(viewer.windowLines().at(-1)?.n).toBe(2600);
+      expect(lineOnScreen()).toBe(1796);
+
+      container.scrollTop = viewer.topSpacerPx() + 2 * lineHeight;
+      viewer.onLogScroll({ target: container } as unknown as Event);
+      await settle(fixture);
+      expect(viewer.windowLines()[0].n).toBe(201);
+      expect(lineOnScreen()).toBe(1003);
+    });
+  });
+
   it('shows a failed line request as an error and loads the tail again on retry', async () => {
     const log = serverLog(50);
     const lines = log.lines.getMockImplementation()!;
@@ -100,7 +141,7 @@ describe('LogViewerComponent', () => {
       await show(fixture, ['first', ...numbered(internals.MAX_WINDOW + 500, 2)]);
       expect(viewer.windowLines().length).toBe(internals.MAX_WINDOW);
       expect(viewer.windowLines()[0].n).toBe(502);
-      expect(viewer.topSpacerPx()).toBe(501 * internals.LINE_PX);
+      expect(viewer.topSpacerPx()).toBe(501 * internals.averageLineHeight);
       expect(viewer.lineCount()).toBe(internals.MAX_WINDOW + 501);
     });
 
@@ -110,7 +151,7 @@ describe('LogViewerComponent', () => {
       viewer.autoScroll.set(false);
       await show(fixture, ['a', 'b', 'c', 'd', 'e']);
       expect(viewer.windowLines().length).toBe(2);
-      expect(viewer.bottomSpacerPx()).toBe(3 * internals.LINE_PX);
+      expect(viewer.bottomSpacerPx()).toBe(3 * internals.averageLineHeight);
       expect(viewer.lineCount()).toBe(5);
     });
 
@@ -121,7 +162,7 @@ describe('LogViewerComponent', () => {
       await internals.loadWindow(201, 1200, 'prepend');
       expect(viewer.windowLines()[0].n).toBe(201);
       expect(viewer.windowLines().length).toBe(1800);
-      expect(viewer.topSpacerPx()).toBe(200 * internals.LINE_PX);
+      expect(viewer.topSpacerPx()).toBe(200 * internals.averageLineHeight);
     });
 
     it('updates a last line that grew, keeping the search open', async () => {
@@ -230,6 +271,23 @@ describe('LogViewerComponent', () => {
       expect(viewer.highlightLine()).toBe(40);
     });
 
+    it('shows a failed search as failed, not as zero matches', async () => {
+      const log = serverLog(5000, []);
+      const search = vi.spyOn(log, 'search').mockRejectedValueOnce(new Error('Too many requests'));
+      const { fixture, viewer } = setup({ serverLog: log });
+      await settle(fixture);
+      viewer.openSearch();
+      viewer.searchQuery.set('error');
+      await viewer.runSearch();
+      await settle(fixture);
+      const count = () => (fixture.nativeElement as HTMLElement).querySelector('.log-search-count')?.textContent?.trim();
+      expect(count()).toBe('Search failed');
+      await viewer.runSearch();
+      await settle(fixture);
+      expect(search).toHaveBeenCalledTimes(2);
+      expect(count()).toBe('0 / 0');
+    });
+
     it('jumps to the next hit without fetching lines it already shows', async () => {
       const log = serverLog(5000, [hit(40), hit(90)]);
       const { fixture, viewer } = setup({ serverLog: log });
@@ -330,7 +388,7 @@ describe('LogViewerComponent', () => {
       await settle(fixture);
       expect(log.lines).toHaveBeenCalledWith(4201, 5000);
       expect(viewer.windowLines()[0].n).toBe(4201);
-      expect(viewer.topSpacerPx()).toBe(4200 * internals.LINE_PX);
+      expect(viewer.topSpacerPx()).toBe(4200 * internals.averageLineHeight);
       expect(viewer.autoScroll()).toBe(true);
     });
 

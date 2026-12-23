@@ -171,7 +171,11 @@
 
       <div class="log-area">
         @if (errorMessage(); as message) {
-          <gr-message-banner compact type="error">{{ message }}</gr-message-banner>
+          @if (accessDeniedOrItemGone()) {
+            <gr-updates-stopped-warning [reason]="message" (retry)="watch()" />
+          } @else {
+            <gr-message-banner compact type="error">{{ message }}</gr-message-banner>
+          }
         }
         @if (job.waiting_reason; as reason) {
           <gr-waiting-notice banner compact [reason]="reason" [project]="job.project" [access]="waitingAccess()"
@@ -272,7 +276,7 @@
   </div>
 } @else if (errorMessage(); as message) {
   <div class="error-state">
-    <gr-empty-state icon="error" title="Exec job not available" [message]="message" />
+    <gr-load-state [error]="message" errorTitle="Exec job not available" (retry)="watch()" />
   </div>
 } @else {
   <div class="full-loading">

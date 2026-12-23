@@ -4,6 +4,9 @@
   SPDX-License-Identifier: AGPL-3.0-only
 -->
 
+@if (pollingStopReason(); as reason) {
+  <gr-updates-stopped-warning [reason]="reason" (retry)="retryCount.set(retryCount() + 1)" />
+}
 @if (outputs().length > 0) {
   <div class="sidebar-group-header">
     Outputs

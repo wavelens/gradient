@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { appendLogChunkToSplitLines, parseLineFragment, windowAround, searchLines, splitLogLines } from './log-window';
+import { appendLogChunkToSplitLines, parseLineFragment, windowAround, searchLines, shortenLogLine, splitLogLines } from './log-window';
 
 describe('appendLogChunkToSplitLines', () => {
   it('Split each appended chunk the same way as the whole log and finish the line that the previous chunk left open.', () => {
@@ -30,6 +30,20 @@ describe('splitLogLines', () => {
   it('shows a line rewritten by carriage returns as the terminal ends up showing it', () => {
     expect(splitLogLines('a\r\nb\r\n')).toEqual(['a', 'b']);
     expect(splitLogLines('\x1b[M\rpkg 1\x1b[M\rpkg 2\ndone\r')).toEqual(['pkg 2', 'done']);
+  });
+});
+
+describe('long log lines', () => {
+  it('splits a line of many carriage returns without searching it again from each one', () => {
+    const started = performance.now();
+    expect(splitLogLines('\r'.repeat(300_000) + 'x')).toEqual(['x']);
+    expect(splitLogLines('x' + '\r'.repeat(300_000))).toEqual(['x']);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it('cuts a line for display and says how much is hidden', () => {
+    expect(shortenLogLine('short')).toBe('short');
+    expect(shortenLogLine('x'.repeat(20_005))).toBe(`${'x'.repeat(20_000)}… (5 more characters)`);
   });
 });
 

@@ -11,6 +11,8 @@ import { ApiService } from './api.service';
 import { apiPath, appendQueryParams } from './api-path';
 import { ExecJobLog, ExecJobMetricsResponse, ExecJobOutputView, ExecJobPullRequestView, ExecJobResponse, ExecJobSummary } from '@core/models';
 
+const maxLogBytesPerRequest = 4 * 1024 * 1024;
+
 @Injectable({ providedIn: 'root' })
 export class ExecJobsService {
   private api = inject(ApiService);
@@ -24,7 +26,7 @@ export class ExecJobsService {
   }
 
   logAfter(job: string, offset?: number, attempt?: number, node?: number): Observable<ExecJobLog> {
-    return this.api.get<ExecJobLog>(appendQueryParams(apiPath`exec/${job}/log`, { attempt, node, offset }));
+    return this.api.get<ExecJobLog>(appendQueryParams(apiPath`exec/${job}/log`, { attempt, node, offset, limit: maxLogBytesPerRequest }));
   }
 
   getJobAttemptMetrics(job: string, attempt: number | null, node: number | null): Observable<ExecJobMetricsResponse> {

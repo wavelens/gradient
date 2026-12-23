@@ -6,17 +6,16 @@
 
 import { ChangeDetectionStrategy, Component, DOCUMENT, DestroyRef, OnChanges, SimpleChanges, booleanAttribute, computed, inject, input, output, signal } from '@angular/core';
 import { RouterModule, type UrlTree } from '@angular/router';
-import { Subscription, catchError, of, switchMap, takeWhile } from 'rxjs';
+import { Subscription, takeWhile } from 'rxjs';
 import { BadgeComponent, IconComponent, MenuComponent, type MenuItem } from '@gradient/ui/ui';
-import { StatusIconComponent } from '@shared/ui';
+import { StatusIconComponent, UpdatesStoppedWarningComponent } from '@shared/ui';
 import { buildAttemptEndReasonLabel, execJobPhase, waitingReasonText } from '@shared/evaluation';
 import type { EvaluationStatus, ExecJobSummary } from '@core/models';
-import { ApiError } from '@core/services/api.service';
 import { ExecJobsService } from '@core/services/exec-jobs.service';
 import { NotifyService } from '@core/services/notify.service';
 import { ConfirmService } from '@shared/confirm';
 import { links } from '@shared/routing';
-import { refreshImmediatelyThenOnIntervalAndOnTabVisibleWhileTabVisible } from '@shared/paging';
+import { pollWhileTabVisible } from '@shared/paging';
 import { EXEC_JOB_STATUS_LABEL, abortExecJobConfirm, deviceLabel, execJobMenu, execJobsMayStillAppear, getExecJobStatusBadgeLabel, isOpenExecJob } from '../exec-job-status';
 import { failedAttemptEndReasons } from '../exec-job-failed-attempt-warning';
 
@@ -30,7 +29,7 @@ function getLastAttemptFailedWaitingToStartAgainText(job: Pick<ExecJobSummary, '
 @Component({
   selector: 'app-exec-job-list',
   standalone: true,
-  imports: [RouterModule, BadgeComponent, IconComponent, MenuComponent, StatusIconComponent],
+  imports: [RouterModule, BadgeComponent, IconComponent, MenuComponent, StatusIconComponent, UpdatesStoppedWarningComponent],
   templateUrl: './exec-job-list.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrls: ['../../../shared/evaluation/entry-rows.scss', '../../../shared/log/log-sidebar.scss', './exec-job-list.component.scss'],
@@ -51,6 +50,7 @@ export class ExecJobListComponent implements OnChanges {
   allExecJobsLoadedOrPolled = output<ExecJobSummary[]>();
 
   jobs = signal<ExecJobSummary[]>([]);
+  pollingStopReason = signal<string | null>(null);
   menuModel = signal<MenuItem[]>([]);
   execJobActionMenuItemsById = computed(() => new Map(this.jobs().map((job) => [job.id, this.jobMenu(job)])));
   private poll?: Subscription;
@@ -72,20 +72,19 @@ export class ExecJobListComponent implements OnChanges {
     }
   }
 
-  private watch(): void {
+  watch(): void {
     this.poll?.unsubscribe();
+    this.pollingStopReason.set(null);
     const evaluation = this.evaluation();
-    this.poll = refreshImmediatelyThenOnIntervalAndOnTabVisibleWhileTabVisible(this.document, POLL_MS).pipe(
-      switchMap(() => this.execJobs.forEvaluation(evaluation).pipe(
-        catchError((error: unknown) => of(error instanceof ApiError && !error.unreachable ? 'refused' as const : null)),
-      )),
-      takeWhile((jobs) => jobs !== 'refused'
-        && (jobs === null || jobs.some((job) => isOpenExecJob(job.status)) || (jobs.length === 0 && execJobsMayStillAppear(this.evaluationStatus()))), true),
-    ).subscribe((jobs) => {
-      if (!Array.isArray(jobs)) return;
-      this.jobs.set(jobs);
-      this.allExecJobsLoadedOrPolled.emit(jobs);
-      this.openExecJobsWaitingWithReason.emit(jobs.filter((job) => isOpenExecJob(job.status) && !!job.waiting_reason));
+    this.poll = pollWhileTabVisible(this.document, POLL_MS, () => this.execJobs.forEvaluation(evaluation)).pipe(
+      takeWhile((jobs) => jobs.some((job) => isOpenExecJob(job.status)) || (jobs.length === 0 && execJobsMayStillAppear(this.evaluationStatus())), true),
+    ).subscribe({
+      next: (jobs) => {
+        this.jobs.set(jobs);
+        this.allExecJobsLoadedOrPolled.emit(jobs);
+        this.openExecJobsWaitingWithReason.emit(jobs.filter((job) => isOpenExecJob(job.status) && !!job.waiting_reason));
+      },
+      error: (error: Error) => this.pollingStopReason.set(error.message),
     });
   }
 

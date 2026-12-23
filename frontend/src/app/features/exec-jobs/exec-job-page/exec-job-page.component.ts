@@ -9,27 +9,27 @@ import { ActivatedRoute, NavigationEnd, Router, RouterModule } from '@angular/ro
 import { Title } from '@angular/platform-browser';
 import { FormsModule } from '@angular/forms';
 import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
-import { EMPTY, Subscription, catchError, filter, forkJoin, map, of, switchMap, takeWhile } from 'rxjs';
+import { EMPTY, Observable, Subscription, expand, filter, forkJoin, map, of, switchMap, takeWhile } from 'rxjs';
 import {
   ButtonComponent,
   CopyFieldComponent,
   EmptyStateComponent,
   FormFieldComponent,
   IconComponent,
+  LoadStateComponent,
   LoadingSpinnerComponent,
   MessageBannerComponent,
   DrawerDirective,
   SelectButtonComponent,
   TabSwitchComponent,
 } from '@gradient/ui/ui';
-import { LabelHelpComponent, StatusBadgeComponent, StatusIconComponent, WaitingNoticeComponent } from '@shared/ui';
+import { LabelHelpComponent, StatusBadgeComponent, StatusIconComponent, UpdatesStoppedWarningComponent, WaitingNoticeComponent } from '@shared/ui';
 import { ApiPath, apiPath } from '@core/services/api-path';
 import { AuthService } from '@core/services/auth.service';
 import { JobTimelineComponent } from '@features/board/job-detail/job-timeline.component';
 import { TerminalComponent, type TerminalSource, terminalSocket } from '@shared/terminal';
 import { LogAttemptListComponent, LogViewerComponent, appendLogChunkToSplitLines, buildExecJobAttemptViewToAttemptLogRow } from '@shared/log';
-import { refreshImmediatelyThenOnIntervalAndOnTabVisibleWhileTabVisible } from '@shared/paging';
-import { ApiError } from '@core/services/api.service';
+import { pollWhileTabVisible } from '@shared/paging';
 import { WritableDirective, AccessService } from '@shared/access';
 import { formatDuration, plural, RelativeTimePipe, serverTime, ServerTimestampToLocalDateTimePipe } from '@shared/text';
 import { buildAttemptEndReasonLabel, evaluationPhase, execJobPhase, waitingAccessFrom } from '@shared/evaluation';
@@ -45,13 +45,18 @@ import {
   abortExecJobConfirm, getAbortLabel, getExecJobStatusBadgeLabel, hasExecTerminal, isExecJobWaitingToStart, isOpenExecJob,
 } from '../exec-job-status';
 import { getFailureBannerForDisplayedAttempt } from '../exec-job-failed-attempt-warning';
-import { phaseMarker } from '../phase-markers';
+import { findPhaseMarkers, phaseMarker } from '../phase-markers';
 import { ExecJobOutputsComponent } from '../exec-job-outputs/exec-job-outputs.component';
 import { ExecJobInfoComponent } from '../exec-job-info/exec-job-info.component';
 import { ExecJobResourceUsageComponent } from '../exec-job-resource-usage/exec-job-resource-usage.component';
 
 const POLL_MS = 2000;
-const execJobPollingStopOnServerRefusal = Symbol('refused');
+
+interface ExecJobPageUpdate {
+  job: ExecJobResponse;
+  pullRequests: ExecJobPullRequestView[];
+  log: { source: string; chunk: ExecJobLog } | null;
+}
 
 type JobView = 'log' | 'info' | 'timeline' | 'metrics' | 'terminal';
 type TerminalMode = 'console' | 'attach' | 'shell';
@@ -86,10 +91,10 @@ const TERMINAL_VIEW = { label: 'Terminal', value: 'terminal', icon: 'terminal' }
   selector: 'app-exec-job-page',
   standalone: true,
   imports: [
-    RouterModule, FormsModule, ButtonComponent, CopyFieldComponent,
-    EmptyStateComponent, FormFieldComponent, IconComponent, LoadingSpinnerComponent, MessageBannerComponent,
+    RouterModule, FormsModule, ButtonComponent, CopyFieldComponent, EmptyStateComponent,
+    FormFieldComponent, IconComponent, LoadStateComponent, LoadingSpinnerComponent, MessageBannerComponent,
     SelectButtonComponent, TabSwitchComponent, StatusBadgeComponent, StatusIconComponent, TerminalComponent, WritableDirective, ExecJobOutputsComponent,
-    LogAttemptListComponent, LogViewerComponent, JobTimelineComponent, LabelHelpComponent, ExecJobInfoComponent, ExecJobResourceUsageComponent, WaitingNoticeComponent, DrawerDirective, RelativeTimePipe,
+    LogAttemptListComponent, LogViewerComponent, JobTimelineComponent, LabelHelpComponent, ExecJobInfoComponent, ExecJobResourceUsageComponent, UpdatesStoppedWarningComponent, WaitingNoticeComponent, DrawerDirective, RelativeTimePipe,
     ServerTimestampToLocalDateTimePipe,
   ],
   templateUrl: './exec-job-page.component.html',
@@ -125,6 +130,7 @@ export class ExecJobPageComponent implements OnInit {
   private poll?: Subscription;
   private logFinishedLines: string[] = [];
   private logUnfinishedLine = '';
+  private finishedLinePhaseMarkers: { name: string; line: number }[] = [];
   private logSource: string | null = null;
   private logBytes = 0;
   private now = signal(Date.now());
@@ -133,10 +139,12 @@ export class ExecJobPageComponent implements OnInit {
   job = signal<ExecJobResponse | null>(null);
   node = signal(0);
   logLines = signal<readonly string[]>([]);
+  phaseLines = signal<readonly { name: string; line: number }[]>([]);
   pullRequests = signal<ExecJobPullRequestView[]>([]);
   starting = signal(false);
   switchingKeep = signal(false);
   errorMessage = signal<string | null>(null);
+  accessDeniedOrItemGone = signal(false);
   sidebarOpen = signal(false);
 
   view = signal<JobView>('log');
@@ -157,10 +165,6 @@ export class ExecJobPageComponent implements OnInit {
     }
     return modes;
   });
-  phaseLines = computed(() => this.logLines().flatMap((line, i) => {
-    const name = phaseMarker(line);
-    return name === null ? [] : [{ name, line: i + 1 }];
-  }));
 
   open = computed(() => {
     const job = this.job();
@@ -310,59 +314,75 @@ export class ExecJobPageComponent implements OnInit {
     });
   }
 
-  private watch(): void {
+  watch(): void {
     this.poll?.unsubscribe();
-    this.poll = refreshImmediatelyThenOnIntervalAndOnTabVisibleWhileTabVisible(this.document, POLL_MS).pipe(
-      switchMap(() => forkJoin({
-        job: this.execJobs.get(this.jobId),
-        pullRequests: this.execJobs.pullRequests(this.jobId),
-      }).pipe(
-        switchMap(({ job, pullRequests }) => {
-          if (this.node() !== 0 && !job.node_jobs.some((n) => n.node === this.node())) this.setSelectedNodeIndexAndUrl(0);
-          if (isExecJobWaitingToStart(job.status)) return of({ job, pullRequests, log: null });
-          const node = this.node();
-          const attempt = this.selectedAttemptNumber() ?? latestAttemptNumber(job, node);
-          const source = `${node}:${attempt ?? ''}`;
-          const offset = source === this.logSource ? this.logBytes : undefined;
-          return this.execJobs.logAfter(this.jobId, offset, attempt, node).pipe(map((chunk) => ({ job, pullRequests, log: { source, chunk } })));
-        }),
-        catchError((error: Error) => {
-          this.errorMessage.set(error.message);
-          return error instanceof ApiError && !error.unreachable ? of(execJobPollingStopOnServerRefusal) : EMPTY;
-        }),
-      )),
-      takeWhile((update) => update !== execJobPollingStopOnServerRefusal && isOpenExecJob(update.job.status), true),
+    this.accessDeniedOrItemGone.set(false);
+    this.poll = pollWhileTabVisible(
+      this.document,
+      POLL_MS,
+      () => this.loadJobPageParts(),
+      (error) => this.errorMessage.set((error as Error).message),
+    ).pipe(
+      takeWhile(({ job, log }) => isOpenExecJob(job.status) || (log !== null && log.chunk.next_offset < log.chunk.total_bytes), true),
       takeUntilDestroyed(this.destroyRef),
-    ).subscribe((update) => {
-      if (update === execJobPollingStopOnServerRefusal) return;
-      const { job, log, pullRequests } = update;
-      this.errorMessage.set(null);
-      this.now.set(Date.now());
-      this.job.set(job);
-      this.showLog(log);
-      this.pullRequests.set(pullRequests);
-      if (this.terminalReachable()) {
-        if (this.wantsTerminal) this.showView('terminal');
-      } else if (this.view() === 'terminal') {
-        this.showView('log');
-      }
-      this.wantsTerminal = false;
+    ).subscribe({
+      next: ({ job, log, pullRequests }) => {
+        this.errorMessage.set(null);
+        this.now.set(Date.now());
+        this.job.set(job);
+        this.showLog(log);
+        this.pullRequests.set(pullRequests);
+        if (this.terminalReachable()) {
+          if (this.wantsTerminal) this.showView('terminal');
+        } else if (this.view() === 'terminal') {
+          this.showView('log');
+        }
+        this.wantsTerminal = false;
+      },
+      error: (error: Error) => {
+        this.errorMessage.set(error.message);
+        this.accessDeniedOrItemGone.set(true);
+      },
     });
   }
 
-  private showLog(update: { source: string; chunk: ExecJobLog } | null): void {
+  private loadJobPageParts(): Observable<ExecJobPageUpdate> {
+    return forkJoin({
+      job: this.execJobs.get(this.jobId),
+      pullRequests: this.execJobs.pullRequests(this.jobId),
+    }).pipe(
+      switchMap(({ job, pullRequests }) => {
+        if (this.node() !== 0 && !job.node_jobs.some((n) => n.node === this.node())) this.setSelectedNodeIndexAndUrl(0);
+        if (isExecJobWaitingToStart(job.status)) return of({ job, pullRequests, log: null });
+        const node = this.node();
+        const attempt = this.selectedAttemptNumber() ?? latestAttemptNumber(job, node);
+        const source = `${node}:${attempt ?? ''}`;
+        return this.execJobs.logAfter(this.jobId, source === this.logSource ? this.logBytes : undefined, attempt, node).pipe(
+          expand((chunk) => chunk.next_offset < chunk.total_bytes ? this.execJobs.logAfter(this.jobId, chunk.next_offset, attempt, node) : EMPTY),
+          map((chunk) => ({ job, pullRequests, log: { source, chunk } })),
+        );
+      }),
+    );
+  }
+
+  private showLog(update: ExecJobPageUpdate['log']): void {
     const continues = update !== null && update.chunk.offset !== 0;
     this.logSource = update?.source ?? null;
-    this.logBytes = update?.chunk.total_bytes ?? 0;
+    this.logBytes = update?.chunk.next_offset ?? 0;
     if (!update?.chunk.log && (continues || this.logLines().length === 0)) return;
-    const appended = appendLogChunkToSplitLines(
-      continues ? this.logFinishedLines : [],
-      continues ? this.logUnfinishedLine : '',
-      update?.chunk.log ?? '',
-    );
+    const shownFinishedLines = continues ? this.logFinishedLines : [];
+    const appended = appendLogChunkToSplitLines(shownFinishedLines, continues ? this.logUnfinishedLine : '', update?.chunk.log ?? '');
+    this.finishedLinePhaseMarkers = [
+      ...(continues ? this.finishedLinePhaseMarkers : []),
+      ...findPhaseMarkers(appended.finished.slice(shownFinishedLines.length), shownFinishedLines.length + 1),
+    ];
     this.logFinishedLines = appended.finished;
     this.logUnfinishedLine = appended.unfinished;
     this.logLines.set(appended.lines);
+    this.phaseLines.set([
+      ...this.finishedLinePhaseMarkers,
+      ...findPhaseMarkers(appended.lines.slice(appended.finished.length), appended.finished.length + 1),
+    ]);
   }
 
   showView(view: JobView): void {
