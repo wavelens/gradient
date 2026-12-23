@@ -17,13 +17,17 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use axum_streams::StreamBodyAs;
+use futures::Stream;
 use gradient_core::ServerState;
+use gradient_storage::LogStorage;
 use gradient_storage::sgr::SgrState;
 use gradient_types::*;
 use serde::Deserialize;
 use std::sync::Arc;
 
 use super::BuildAccessContext;
+
+const MAX_SEARCH_HITS: u64 = 10_000;
 
 type ChunkRow = gradient_entity::build_log_chunk::Model;
 
@@ -34,7 +38,7 @@ fn decode_chunk(raw: &[u8]) -> WebResult<String> {
 }
 
 async fn chunk_lines_text(
-    logs: &dyn gradient_storage::LogStorage,
+    logs: &dyn LogStorage,
     log_key: BuildAttemptId,
     row: &ChunkRow,
 ) -> WebResult<String> {
@@ -279,7 +283,7 @@ pub struct LogSearchQuery {
     operation_id = "searchBuildLog",
     tag = "builds",
     summary = "Search a build log",
-    description = "Streams NDJSON search hits in scan order as the server decompresses chunks,\nso first matches and a running count appear immediately. Each line is a\n`LogSearchHit`; the final frame is a `LogSearchDone` carrying `total_matches`.\nMatches are per-line substrings (no multi-line matches).\n\n**Access:** Same as `GET /builds/{build}/log`.",
+    description = "Streams NDJSON search hits in scan order as the server decompresses chunks,\nso first matches and a running count appear immediately. Each line is a\n`LogSearchHit`; the final frame is a `LogSearchDone` carrying `total_matches`.\nMatches are per-line substrings (no multi-line matches).\n\nA stream can carry up to 10000 hits. `total_matches` also counts the later matches.\n\n**Access:** Same as `GET /builds/{build}/log`.",
     params(("build" = BuildJobId, Path), LogSearchQuery, super::BuildLogAttemptQuery),
     responses((status = OK, description = "NDJSON stream of search hits, terminated by a done frame", body = LogSearchHit, content_type = "application/x-ndjson"), WebError)
 )]
@@ -313,20 +317,23 @@ pub async fn get_build_log_search(
             }
         };
 
-    let state = Arc::clone(&state);
+    let frames = stream_log_search_frames(state.log_storage.clone(), log_key, rows, query);
+    Ok(StreamBodyAs::json_nl(frames).into_response())
+}
 
-    let case = query.case;
-    let needle = if case {
-        query.q.clone()
-    } else {
-        query.q.to_lowercase()
-    };
+fn stream_log_search_frames(
+    logs: Arc<dyn LogStorage>,
+    log_key: BuildAttemptId,
+    rows: Vec<ChunkRow>,
+    LogSearchQuery { q, case }: LogSearchQuery,
+) -> impl Stream<Item = serde_json::Value> {
+    let needle = if case { q } else { q.to_lowercase() };
 
-    let stream = stream! {
+    stream! {
         let mut total: u64 = 0;
         if !needle.is_empty() {
             for row in &rows {
-                let raw = match state.log_storage.read_chunk(log_key, row.chunk_index as u32).await {
+                let raw = match logs.read_chunk(log_key, row.chunk_index as u32).await {
                     Ok(r) => r,
                     Err(_) => continue,
                 };
@@ -342,14 +349,16 @@ pub async fn get_build_log_search(
                     let haystack = if case { line.to_string() } else { line.to_lowercase() };
                     if haystack.contains(&needle) {
                         total += 1;
-                        let hit = LogSearchHit {
-                            line_number: line_no + 1,
-                            chunk_index: row.chunk_index as u32,
-                            byte_offset: byte_off,
-                            preview: line.trim_end_matches('\n').chars().take(200).collect(),
-                        };
+                        if total <= MAX_SEARCH_HITS {
+                            let hit = LogSearchHit {
+                                line_number: line_no + 1,
+                                chunk_index: row.chunk_index as u32,
+                                byte_offset: byte_off,
+                                preview: line.trim_end_matches('\n').chars().take(200).collect(),
+                            };
 
-                        yield serde_json::to_value(&hit).unwrap_or(serde_json::Value::Null);
+                            yield serde_json::to_value(&hit).unwrap_or(serde_json::Value::Null);
+                        }
                     }
 
                     byte_off += line.len() as u64;
@@ -359,16 +368,14 @@ pub async fn get_build_log_search(
 
         let done = LogSearchDone { done: true, total_matches: total };
         yield serde_json::to_value(&done).unwrap_or(serde_json::Value::Null);
-    };
-
-    Ok(StreamBodyAs::json_nl(stream).into_response())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ChunkRow, LineRangeQuery, chunk_lines_text, parse_line_range};
-    use gradient_storage::{FileLogStorage, LogStorage};
-    use gradient_types::BuildAttemptId;
+    use super::*;
+    use futures::StreamExt;
+    use gradient_storage::FileLogStorage;
 
     fn q(start: Option<u64>, end: Option<u64>, range: Option<&str>) -> LineRangeQuery {
         LineRangeQuery {
@@ -447,6 +454,30 @@ mod tests {
         assert_eq!(
             chunk_lines_text(&logs, key, &row(1, 3)).await.unwrap(),
             gradient_storage::log_chunk::MISSING_CHUNK_LINE.repeat(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_search_sends_a_limited_number_of_hits_and_counts_all_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = Arc::new(FileLogStorage::new(dir.path()).await.unwrap());
+        let key = BuildAttemptId::now_v7();
+        let lines = 10_005_i32;
+        let raw = zstd::stream::encode_all("Error\n".repeat(10_005).as_bytes(), 1).unwrap();
+        logs.write_chunk(key, 0, &raw).await.unwrap();
+
+        let query = LogSearchQuery {
+            q: "error".into(),
+            case: false,
+        };
+        let frames: Vec<_> = stream_log_search_frames(logs, key, vec![row(0, lines)], query)
+            .collect()
+            .await;
+
+        assert_eq!(frames.len(), 10_001);
+        assert_eq!(
+            frames.last(),
+            Some(&serde_json::json!({ "done": true, "total_matches": lines }))
         );
     }
 }
