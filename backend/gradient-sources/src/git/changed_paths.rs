@@ -7,18 +7,21 @@
 use super::checkout::Origin;
 use super::commit_info::head_refspec;
 use super::context::{TaskGitContext, save_observed_project_ssh_host_keys};
+use super::git_blocking_thread::run_limited_git_network;
 use super::git_credentials::{
     GitOperationCredentials, run_blocking_libgit2_operation_with_git_credentials,
     run_with_replaced_thread_local_git_credentials,
 };
-use super::git_network_limits::BlockingGitFetchOperationLimits;
+use super::git_network_limits::{
+    BlockingGitFetchOperationLimits, blocking_git_fetch_limit_exceeded_reason_before_connect,
+};
 use crate::SourceError;
 use futures::FutureExt;
-use git2::{Oid, Repository};
+use git2::{FileMode, Oid, Repository};
 use gradient_types::RepositoryUrl;
 use gradient_types::ids::ProjectId;
 use gradient_util::shutdown::{CancellationToken, Shutdown};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::panic::AssertUnwindSafe;
@@ -34,6 +37,8 @@ const FINISHED_CHANGED_FILE_LIST_STORAGE_TIME_FOR_BRANCH_NAME_BASE: Duration =
     Duration::from_secs(2 * 60);
 const MAX_STORED_COMPARISON_RESULTS: usize = 1024;
 const MAX_STORED_CHANGED_FILE_PATHS_PER_COMPARISON: usize = 10_000;
+const MAX_VISITED_TREE_ENTRIES: usize = 1_000_000;
+const MAX_CHANGED_PATHS_BYTES: usize = 64 * 1024 * 1024;
 
 type ChangedFileListAndBaseCommitCacheForProjectAndRepository =
     ChangedFileComparisonCacheWithOneRunPerProjectAndRepository<
@@ -301,7 +306,7 @@ pub(crate) fn fetch_base_and_head_into_temp_repo_and_get_changed_paths(
         );
     run_blocking_libgit2_operation_with_git_credentials(
         credentials,
-        BlockingGitFetchOperationLimits::path_filter_fetch_operation_limits(),
+        BlockingGitFetchOperationLimits::server_operation_limits(),
         || {
             let temp_dir = tempfile::TempDir::new().map_err(|e| SourceError::FileRead {
                 reason: e.to_string(),
@@ -336,19 +341,62 @@ fn changed_paths(
         .fetch_commit(head)
     })?;
 
-    let base_tree = repo.find_commit(base)?.tree()?;
-    let head_tree = repo.find_commit(head)?.tree()?;
-    let diff = repo.diff_tree_to_tree(Some(&base_tree), Some(&head_tree), None)?;
-    let paths: BTreeSet<String> = diff
-        .deltas()
-        .flat_map(|delta| [delta.old_file().path(), delta.new_file().path()])
-        .flatten()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect();
+    let base_tree = repo.find_commit(base)?.tree_id();
+    let head_tree = repo.find_commit(head)?.tree_id();
+    let paths = collect_changed_paths(&repo, base_tree, head_tree)?;
     Ok(ChangedFilePathsAndBaseCommit {
         changed_file_paths: paths.into_iter().collect(),
         comparison_base_commit_id_bytes: base.as_bytes().to_vec(),
     })
+}
+
+pub(crate) fn collect_changed_paths(
+    repo: &Repository,
+    base_tree: Oid,
+    head_tree: Oid,
+) -> Result<BTreeSet<String>, git2::Error> {
+    let mut paths = BTreeSet::new();
+    let (mut visited_entries, mut path_bytes) = (0, 0);
+    let mut unvisited = vec![(Vec::new(), Some(base_tree), Some(head_tree))];
+    while let Some((directory, base_tree, head_tree)) = unvisited.pop() {
+        if let Some(reason) = blocking_git_fetch_limit_exceeded_reason_before_connect() {
+            return Err(git2::Error::from_str(reason));
+        }
+        let mut changed_entries: BTreeMap<Vec<u8>, [Option<(Oid, i32)>; 2]> = BTreeMap::new();
+        for (side, tree) in [base_tree, head_tree].into_iter().enumerate() {
+            let Some(tree) = tree else { continue };
+            for entry in &repo.find_tree(tree)? {
+                visited_entries += 1;
+                let sides = changed_entries
+                    .entry(entry.name_bytes().to_vec())
+                    .or_default();
+                sides[side] = Some((entry.id(), entry.filemode()));
+            }
+        }
+        changed_entries.retain(|_, [base, head]| base != head);
+
+        for (name, sides) in changed_entries {
+            let mut path = directory.clone();
+            path.extend_from_slice(&name);
+            let is_tree = |(_, mode): &(Oid, i32)| *mode == i32::from(FileMode::Tree);
+            let [base_subtree, head_subtree] =
+                sides.map(|side| side.filter(is_tree).map(|(id, _)| id));
+            path_bytes += path.len();
+            if sides.iter().flatten().any(|side| !is_tree(side)) {
+                paths.insert(String::from_utf8_lossy(&path).into_owned());
+            }
+            if base_subtree.is_some() || head_subtree.is_some() {
+                path.push(b'/');
+                unvisited.push((path, base_subtree, head_subtree));
+            }
+            if visited_entries > MAX_VISITED_TREE_ENTRIES || path_bytes > MAX_CHANGED_PATHS_BYTES {
+                return Err(git2::Error::from_str(&format!(
+                    "The commits differ in more than {MAX_VISITED_TREE_ENTRIES} files and directories."
+                )));
+            }
+        }
+    }
+    Ok(paths)
 }
 
 fn fetch_base(
@@ -392,23 +440,20 @@ impl TaskGitContext<'_> {
         let blocking_comparison = comparison.clone();
         let run = move || async move {
             let blocking_credentials = credentials.clone();
-            let changed = tokio::task::spawn_blocking(move || {
+            let changed = run_limited_git_network(project, move || {
                 fetch_base_and_head_into_temp_repo_and_get_changed_paths(
                     &blocking_comparison,
                     &blocking_credentials,
                 )
             })
-            .await
-            .map_err(|e| SourceError::GitExecution {
-                error: e.to_string(),
-            });
+            .await;
             save_observed_project_ssh_host_keys(
                 &worker_db,
                 project,
                 credentials.ssh_git_private_key_and_known_hosts.as_ref(),
             )
             .await;
-            changed?
+            changed
         };
         CHANGED_PATH_FILTERS
             .get_or_wait_for_or_start_comparison_result(

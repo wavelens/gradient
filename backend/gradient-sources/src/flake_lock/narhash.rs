@@ -4,14 +4,21 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use anyhow::{Context, Result, bail};
+use crate::git::{UnpackedRepositoryTotals, check_caller_waiting, run_cancellable_git_operation};
+use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use futures::StreamExt as _;
 use gradient_wire::traits::InputProgressSink;
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::cell::Cell;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use tokio::io::AsyncWriteExt as _;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const MAX_TARBALL_BYTES: u64 = 2 * GIB;
+const MAX_ENTRY_HEADER_BYTES: u64 = 1024 * 1024;
 
 pub async fn nar_hash_of_dir(path: &Path) -> Result<String> {
     let mut stream = harmonia_file_nar::NarByteStream::new(path.to_path_buf());
@@ -36,10 +43,11 @@ pub async fn tarball_source_nar_hash(
     let archive = download_to_temp_file(response, progress).await?;
 
     let tmp = tempfile::tempdir().context("create extraction temp dir")?;
-    let dest = tmp.path().to_path_buf();
-    tokio::task::spawn_blocking(move || extract_targz_stripped(archive.as_file(), &dest))
-        .await
-        .context("extraction task panicked")??;
+    let tmp = run_cancellable_git_operation(move || {
+        extract_targz_stripped(archive.as_file(), tmp.path()).map(|()| tmp)
+    })
+    .await
+    .context("extraction task panicked")??;
 
     nar_hash_of_dir(tmp.path()).await
 }
@@ -54,10 +62,15 @@ async fn download_to_temp_file(
     let total = resp.content_length();
     let mut done = 0;
     while let Some(chunk) = resp.chunk().await.context("read source tarball body")? {
+        done += chunk.len() as u64;
+        ensure!(
+            done <= MAX_TARBALL_BYTES,
+            "The source archive is larger than {} GiB.",
+            MAX_TARBALL_BYTES / GIB
+        );
         file.write_all(&chunk)
             .await
             .context("Write the source tarball.")?;
-        done += chunk.len() as u64;
         progress.transfer(done, total);
     }
     file.flush().await.context("Write the source tarball.")?;
@@ -65,14 +78,43 @@ async fn download_to_temp_file(
     Ok(archive)
 }
 
+struct LimitedEntryReader<R> {
+    archive: R,
+    allowed_bytes: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for LimitedEntryReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_caller_waiting()?;
+        if self.allowed_bytes.get() == 0 && !buf.is_empty() {
+            return Err(io::Error::other(
+                "A file or header in the source archive is longer than allowed.",
+            ));
+        }
+        let allowed = usize::try_from(self.allowed_bytes.get()).unwrap_or(usize::MAX);
+        let length = buf.len().min(allowed);
+        let read = self.archive.read(&mut buf[..length])?;
+        self.allowed_bytes
+            .set(self.allowed_bytes.get() - read as u64);
+        Ok(read)
+    }
+}
+
 fn extract_targz_stripped(archive: impl Read, dest: &Path) -> Result<()> {
-    let decoder = flate2::read::GzDecoder::new(std::io::BufReader::new(archive));
-    let mut archive = tar::Archive::new(decoder);
+    let allowed_bytes = Rc::new(Cell::new(MAX_ENTRY_HEADER_BYTES));
+    let mut archive = tar::Archive::new(LimitedEntryReader {
+        archive: flate2::read::GzDecoder::new(std::io::BufReader::new(archive)),
+        allowed_bytes: Rc::clone(&allowed_bytes),
+    });
     archive.set_preserve_permissions(false);
     archive.set_preserve_mtime(false);
+    let mut totals = UnpackedRepositoryTotals::default();
 
     for entry in archive.entries().context("read tar entries")? {
         let mut entry = entry.context("read tar entry")?;
+        totals.add_entry()?;
+        totals.add_file(entry.size())?;
+        allowed_bytes.set(entry.size() + MAX_ENTRY_HEADER_BYTES);
         let path = entry.path().context("entry path")?.into_owned();
 
         let mut comps = path.components();
@@ -149,6 +191,38 @@ mod tests {
             }
         }
         builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn a_small_archive_that_declares_a_huge_file_or_an_endless_name_is_rejected() {
+        let archive = |kind, size: u64, content: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_path("top/file").unwrap();
+            header.set_entry_type(kind);
+            header.set_mode(0o644);
+            header.set_size(size);
+            header.set_cksum();
+            let mut bytes = header.as_bytes().to_vec();
+            bytes.extend_from_slice(content);
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut gz, &bytes).unwrap();
+            gz.finish().unwrap()
+        };
+        let extract = |archive: Vec<u8>| {
+            let dest = tempfile::tempdir().unwrap();
+            let error = extract_targz_stripped(archive.as_slice(), dest.path()).unwrap_err();
+            format!("{error:#}")
+        };
+
+        let huge_file = extract(archive(tar::EntryType::Regular, 3 * GIB, b""));
+        assert!(huge_file.contains("GiB"), "{huge_file}");
+        let name = vec![b'a'; 2 * usize::try_from(MAX_ENTRY_HEADER_BYTES).unwrap()];
+        let long_name = extract(archive(
+            tar::EntryType::GNULongName,
+            name.len() as u64,
+            &name,
+        ));
+        assert!(long_name.contains("longer than allowed"), "{long_name}");
     }
 
     fn extract(entries: &[(&[u8], tar::EntryType, &[u8])]) -> (tempfile::TempDir, Result<()>) {

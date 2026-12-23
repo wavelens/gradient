@@ -574,6 +574,7 @@ fn upload_pack_post_fetch_stops_at_byte_limit_when_server_sends_megabytes_of_com
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
         byte_limit: 1 << 20,
         finished_fetch_bytes: 0,
+        cancellation_token: Default::default(),
     };
 
     let fetched = run_blocking_libgit2_operation_with_git_credentials(

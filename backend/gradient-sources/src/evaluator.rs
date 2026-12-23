@@ -106,6 +106,10 @@ pub trait DerivationResolver: Send + Sync + std::fmt::Debug + 'static {
         anyhow::bail!("this resolver cannot list given shards")
     }
 
+    async fn fingerprint(&self, _eval_target: &FlakeEvalTarget) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     async fn release_evaluators(&self);
 
     async fn get_derivation(&self, drv_path: String) -> Result<Derivation>;

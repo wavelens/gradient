@@ -27,7 +27,7 @@ Pull requests carry `flake.lock` bumps. Successful builds of the updated flake p
     };
     ```
 
-    1.  `*` and `?` act as wildcards across input names. A bare `*` tracks every input.
+    1.  `*` and `?` act as wildcards across input names. A bare `*` tracks every supported input. Wildcards leave inputs alone that `flake.nix` pins to a commit. They skip unsupported inputs and add a warning to the evaluation.
 
 Supported input types: `github`, `gitlab` and `git`, including `git` over SSH with the project's SSH key.
 

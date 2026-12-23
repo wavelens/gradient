@@ -9,8 +9,10 @@ mod changed_paths;
 mod checkout;
 mod commit_info;
 mod context;
+mod git_blocking_thread;
 mod git_credentials;
 mod git_network_limits;
+mod git_repository_limits;
 mod git_transport_registration;
 mod github_read_token;
 mod guarded_git_network_connections;
@@ -39,7 +41,10 @@ pub use context::{
     load_project_https_git_credentials, repository_url_may_need_stored_credentials,
     save_observed_project_ssh_host_keys,
 };
+use git_blocking_thread::run_limited_git_network;
+pub use git_blocking_thread::{check_caller_waiting, run_cancellable_git_operation};
 pub use git_credentials::{GitOperationCredentials, HttpsGitCredential};
+pub(crate) use git_repository_limits::UnpackedRepositoryTotals;
 pub use git_transport_registration::initialize_libgit2_once;
 pub use github_read_token::{add_server_read_credential, add_worker_read_credential};
 pub use guarded_git_network_connections::set_default_git_http_client;
@@ -134,7 +139,7 @@ pub async fn resolve_remote_ref(
     ctx: &DbContext,
     project: &MProject,
     url: &RepositoryUrl,
-    branch: Option<&str>,
+    ref_: Option<&str>,
 ) -> Result<Vec<u8>, SourceError> {
     let credentials =
         load_project_git_credentials_for_repository_url(ctx, project, None, url).await?;
@@ -143,7 +148,7 @@ pub async fn resolve_remote_ref(
         project.id,
         url,
         credentials,
-        branch,
+        ref_,
     )
     .await
 }
@@ -153,33 +158,29 @@ async fn list_remote_refs_find_branch_head_and_save_host_keys<C: ConnectionTrait
     project: ProjectId,
     url: &RepositoryUrl,
     credentials: GitOperationCredentials,
-    branch: Option<&str>,
+    ref_: Option<&str>,
 ) -> Result<Vec<u8>, SourceError> {
-    let (url, branch, blocking_credentials) =
-        (url.clone(), branch.map(str::to_owned), credentials.clone());
-    let head = tokio::task::spawn_blocking(move || {
-        remote::ls_remote_head(&url, &blocking_credentials, branch.as_deref())
+    let (url, ref_, blocking_credentials) =
+        (url.clone(), ref_.map(str::to_owned), credentials.clone());
+    let commit = run_limited_git_network(project, move || {
+        remote_ref_commit(&url, ref_.as_deref(), &blocking_credentials)
     })
-    .await
-    .map_err(|e| SourceError::GitExecution {
-        error: e.to_string(),
-    });
+    .await;
     save_observed_project_ssh_host_keys(
         db,
         project,
         credentials.ssh_git_private_key_and_known_hosts.as_ref(),
     )
     .await;
-    Ok(head??.commit)
+    commit
 }
 
 pub(crate) fn remote_ref_commit(
     url: &RepositoryUrl,
     ref_: Option<&str>,
     credentials: &GitOperationCredentials,
-) -> Result<String, SourceError> {
-    let refs = remote::list_remote_refs(url, credentials)?;
-    remote::ref_commit(&refs, ref_).map(|commit| vec_to_hex(&commit))
+) -> Result<Vec<u8>, SourceError> {
+    remote::ref_commit(&remote::list_remote_refs(url, credentials)?, ref_)
 }
 
 #[cfg(test)]

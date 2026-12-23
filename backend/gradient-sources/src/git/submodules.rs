@@ -11,7 +11,10 @@ use anyhow::{Context, Result};
 use git2::{Oid, Repository, Tree};
 use gradient_types::RepositoryUrl;
 
+use super::git_repository_limits::UnpackedRepositoryTotals;
+
 const GITLINK_FILE_MODE: i32 = 0o160000;
+const MAX_GITMODULES_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SubmoduleEntry {
@@ -28,6 +31,14 @@ pub(super) fn list_submodules_in_tree(
     let Some(gitmodules) = tree.get_name(".gitmodules") else {
         return Ok(Vec::new());
     };
+    let (size, _) = repository
+        .odb()
+        .and_then(|objects| objects.read_header(gitmodules.id()))
+        .context("read .gitmodules")?;
+    anyhow::ensure!(
+        size <= MAX_GITMODULES_BYTES,
+        "The .gitmodules file is larger than {MAX_GITMODULES_BYTES} bytes."
+    );
     let contents = repository
         .find_blob(gitmodules.id())
         .context("read .gitmodules")?;
@@ -158,9 +169,12 @@ pub(super) fn fetch_submodules_into_repository(
     tree: &Tree<'_>,
     superproject: &RepositoryUrl,
     below: &Path,
+    depth: usize,
+    totals: &mut UnpackedRepositoryTotals,
     submodule_commits_by_path: &mut BTreeMap<PathBuf, Oid>,
 ) -> Result<()> {
     for submodule in list_submodules_in_tree(repository, tree, superproject)? {
+        totals.add_submodule(depth)?;
         let path = below.join(&submodule.path);
         let commit = match repository.find_commit(submodule.commit) {
             Ok(commit) => commit,
@@ -177,6 +191,8 @@ pub(super) fn fetch_submodules_into_repository(
             &tree,
             &submodule.url,
             &path,
+            depth + 1,
+            totals,
             submodule_commits_by_path,
         )?;
         submodule_commits_by_path.insert(path, submodule.commit);

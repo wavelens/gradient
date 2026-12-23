@@ -26,12 +26,12 @@ pub use self::evaluator::*;
 pub use self::git::{
     BranchCheckOutcome, BranchHead, ComparisonBaseCommit, FetchedCommitInTemporaryBareRepository,
     GitOperationCredentials, HeadCommit, HttpsGitCredential,
-    SshGitPrivateKeyKnownHostsAndObservations, SubmoduleFetch, TaskUpdateCheck, check_task_updates,
-    checkout_commit, checkout_commit_into, commit_working_tree,
-    fetch_commit_into_new_bare_temporary_repository, fetch_ssh_host_key,
+    SshGitPrivateKeyKnownHostsAndObservations, SubmoduleFetch, TaskUpdateCheck,
+    check_caller_waiting, check_task_updates, checkout_commit, checkout_commit_into,
+    commit_working_tree, fetch_commit_into_new_bare_temporary_repository, fetch_ssh_host_key,
     get_changed_file_path_pairs_between_commits, get_commit_info, head_commit,
     initialize_libgit2_once, open_or_init_repo, remote_branch_head, remote_tag_commit,
-    resolve_remote_ref, set_default_git_http_client,
+    resolve_remote_ref, run_cancellable_git_operation, set_default_git_http_client,
 };
 pub use self::secret::{decrypt_secret, encrypt_secret};
 pub use self::ssh_key::{decrypt_ssh_private_key, format_public_key, generate_ssh_key};
@@ -182,6 +182,40 @@ pub(crate) fn rate_limit_error_from_response(
         })
 }
 
+const RETRYABLE_GIT_ERROR_PARTS: &[&str] = &[
+    "status code: 5",
+    "timed out",
+    "made no progress",
+    "connection refused",
+    "connection reset",
+    "connection closed",
+    "broken pipe",
+    "network is unreachable",
+    "no route to host",
+    "dns error",
+    "failed to lookup address",
+    "error sending request",
+    "error reading a body",
+    "failed to fill whole buffer",
+    "unexpected end of file",
+    "unexpected eof",
+    "early eof",
+];
+
+pub fn is_retryable_fetch_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<SourceError>(),
+            Some(SourceError::HostRateLimitRefused { .. })
+        ) || cause.downcast_ref::<git2::Error>().is_some_and(|git| {
+            let message = git.message().to_lowercase();
+            RETRYABLE_GIT_ERROR_PARTS
+                .iter()
+                .any(|part| message.contains(part))
+        })
+    })
+}
+
 /// All network failures share the same reason, so the answer can't reveal which ports are open.
 fn readable_reason_for_git_transport_error(message: &str) -> &'static str {
     let message = message.to_lowercase();
@@ -218,7 +252,29 @@ fn readable_reason_for_git_transport_error(message: &str) -> &'static str {
 
 #[cfg(test)]
 mod short_reason_tests {
-    use super::SourceError;
+    use super::{SourceError, is_retryable_fetch_error};
+    use anyhow::Context as _;
+
+    #[test]
+    fn only_an_outage_of_the_git_server_makes_a_fetch_retryable() {
+        let retryable = |message: &str| {
+            let failed: Result<(), _> = Err(git2::Error::from_str(message));
+            is_retryable_fetch_error(&failed.context("fetch commit").unwrap_err())
+        };
+        assert!(retryable("unexpected http status code: 502"));
+        assert!(retryable("Connection refused (os error 111)"));
+        assert!(!retryable("unexpected http status code: 404"));
+        assert!(!retryable(
+            "remote authentication required but no callback set"
+        ));
+
+        let limited = SourceError::HostRateLimitRefused {
+            host: "git.example.com".into(),
+            rate_limit_reset_at: None,
+        };
+        assert!(is_retryable_fetch_error(&limited.into()));
+        assert!(!is_retryable_fetch_error(&anyhow::anyhow!("timed out")));
+    }
 
     fn reason(stderr: &str) -> String {
         SourceError::GitCommandFailed {

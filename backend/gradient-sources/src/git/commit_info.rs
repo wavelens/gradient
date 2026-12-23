@@ -5,6 +5,7 @@
  */
 
 use super::context::{TaskGitContext, save_observed_project_ssh_host_keys};
+use super::git_blocking_thread::run_limited_git_network;
 use super::git_credentials::{
     GitOperationCredentials, run_blocking_libgit2_operation_with_git_credentials,
 };
@@ -32,7 +33,7 @@ pub(crate) fn fetch_commit(
 ) -> Result<HeadCommit, SourceError> {
     run_blocking_libgit2_operation_with_git_credentials(
         credentials,
-        BlockingGitFetchOperationLimits::ordinary_fetch_operation_limits(),
+        BlockingGitFetchOperationLimits::server_operation_limits(),
         || fetch_commit_into_temp_repo(url.git_connection_url(), refspec),
     )
 }
@@ -90,12 +91,10 @@ impl TaskGitContext<'_> {
         let url = self.repository.clone();
         let credentials = self.credentials.clone();
 
-        let fetched =
-            tokio::task::spawn_blocking(move || fetch_commit(&url, &credentials, &refspec))
-                .await
-                .map_err(|e| SourceError::GitExecution {
-                    error: e.to_string(),
-                });
+        let fetched = run_limited_git_network(self.task.project, move || {
+            fetch_commit(&url, &credentials, &refspec)
+        })
+        .await;
         save_observed_project_ssh_host_keys(
             &self.ctx.worker_db,
             self.task.project,
@@ -104,6 +103,6 @@ impl TaskGitContext<'_> {
                 .as_ref(),
         )
         .await;
-        fetched?
+        fetched
     }
 }

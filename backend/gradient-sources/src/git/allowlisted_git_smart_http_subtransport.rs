@@ -11,7 +11,7 @@ use super::git_network_limits::{
     GitNetworkStreamReadDeadlineAndByteLimitChecker, RefAdvertisementEnd,
     blocking_git_fetch_limit_exceeded_reason_before_connect,
 };
-use super::guarded_git_network_connections::block_on_git_network_runtime_from_blocking_thread;
+use super::guarded_git_network_connections::wait_for_git_server;
 use crate::{SourceError, rate_limit_error_from_response};
 use bytes::Bytes;
 use git2::transport::{Service, SmartSubtransport, SmartSubtransportStream, Transport};
@@ -24,6 +24,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, USER_AGENT};
 use reqwest::{Method, StatusCode};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use url::Url;
 
 const MAX_BUFFERED_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -227,13 +228,12 @@ impl GitSmartHttpRequestAndResponseStream {
         if self.request_content_type.is_some() {
             request = request.body(std::mem::take(&mut self.request_body));
         }
-        let response =
-            block_on_git_network_runtime_from_blocking_thread(async move { request.send().await })
-                .map_err(|error| {
-                    io::Error::other(
-                        error_text_for_libgit2_from_reqwest_error_or_allowlist_refusal(error),
-                    )
-                })?;
+        let response = wait_for_git_server(Duration::MAX, async { request.send().await })?
+            .map_err(|error| {
+                io::Error::other(
+                    error_text_for_libgit2_from_reqwest_error_or_allowlist_refusal(error),
+                )
+            })?;
 
         match (response.status(), &self.credential) {
             (StatusCode::UNAUTHORIZED, Some((_, host))) => {
@@ -296,9 +296,8 @@ impl Read for GitSmartHttpRequestAndResponseStream {
                 Some(response) => response,
                 None => self.send_request()?,
             };
-            let chunk =
-                block_on_git_network_runtime_from_blocking_thread(async { response.chunk().await })
-                    .map_err(|error| io::Error::other(error.without_url()))?;
+            let chunk = wait_for_git_server(Duration::MAX, response.chunk())?
+                .map_err(|error| io::Error::other(error.without_url()))?;
             self.response = Some(response);
             match chunk {
                 Some(chunk) => self.unread_response_bytes = chunk,

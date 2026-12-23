@@ -24,6 +24,7 @@ pub(in crate::git) struct AdvertisedRef {
     pub symref_target: Option<String>,
 }
 
+#[cfg(test)]
 pub(in crate::git) fn ls_remote_head(
     url: &RepositoryUrl,
     credentials: &GitOperationCredentials,
@@ -39,7 +40,7 @@ pub(in crate::git) fn list_remote_refs(
     let url = url.git_connection_url();
     run_blocking_libgit2_operation_with_git_credentials(
         credentials,
-        BlockingGitFetchOperationLimits::ordinary_fetch_operation_limits(),
+        BlockingGitFetchOperationLimits::server_operation_limits(),
         || list_refs_libgit2(url),
     )
 }

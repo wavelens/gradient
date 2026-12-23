@@ -4,12 +4,16 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::git_network_limits::STALLED_SERVER_TIMEOUT;
+use super::git_network_limits::{
+    GIT_OPERATION_CANCELLED, STALLED_SERVER_TIMEOUT,
+    current_thread_blocking_libgit2_fetch_time_and_byte_limits_or_ordinary_fetch_limits,
+};
 use gradient_util::http::HttpClientForUserSuppliedUrls;
-use gradient_util::http_validation::{DestinationUrlRejectedError, UserUrlDestinationAllowlist};
+use gradient_util::http_validation::DestinationUrlRejectedError;
 use std::future::Future;
 use std::io;
 use std::sync::{LazyLock, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 
@@ -24,11 +28,6 @@ static GIT_NETWORK_IO_TWO_WORKER_TOKIO_RUNTIME: LazyLock<Runtime> = LazyLock::ne
 
 static GIT_HTTP_CLIENT_RWLOCK: RwLock<Option<HttpClientForUserSuppliedUrls>> = RwLock::new(None);
 
-static PUBLIC_ONLY_HTTP_CLIENT: LazyLock<HttpClientForUserSuppliedUrls> = LazyLock::new(|| {
-    HttpClientForUserSuppliedUrls::new(UserUrlDestinationAllowlist::default())
-        .expect("Build an HTTP Client with a Guard for Public Addresses Only")
-});
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConnectError {
     #[error(transparent)]
@@ -37,8 +36,30 @@ pub(crate) enum ConnectError {
     NoAllowedAddressAcceptedTcpConnection(io::Error),
 }
 
-pub(crate) fn block_on_git_network_runtime_from_blocking_thread<F: Future>(future: F) -> F::Output {
-    GIT_NETWORK_IO_TWO_WORKER_TOKIO_RUNTIME.block_on(future)
+pub(crate) fn wait_for_git_server<F: Future>(
+    longest_wait: Duration,
+    future: F,
+) -> io::Result<F::Output> {
+    let limits =
+        current_thread_blocking_libgit2_fetch_time_and_byte_limits_or_ordinary_fetch_limits();
+    let wait = longest_wait.min(limits.deadline.saturating_duration_since(Instant::now()));
+    GIT_NETWORK_IO_TWO_WORKER_TOKIO_RUNTIME.block_on(async {
+        tokio::select! {
+            biased;
+            () = limits.cancellation_token.cancelled() => {
+                Err(io::Error::other(GIT_OPERATION_CANCELLED))
+            }
+            output = tokio::time::timeout(wait, future) => output.map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "The Git server made no progress for {} seconds.",
+                        wait.as_secs()
+                    ),
+                )
+            }),
+        }
+    })
 }
 
 pub(crate) async fn connect_to_allowed_git_server_addresses_with_timeout(
@@ -82,14 +103,16 @@ pub(super) fn clone_git_http_client_or_public_client() -> HttpClientForUserSuppl
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
-        .unwrap_or_else(|| PUBLIC_ONLY_HTTP_CLIENT.clone())
+        .unwrap_or_else(|| HttpClientForUserSuppliedUrls::shared_public_only().clone())
 }
 
 #[cfg(test)]
 pub(crate) fn set_guarded_git_client_to_allow_loopback_for_tests() {
-    let allowlist =
-        UserUrlDestinationAllowlist::parse(&["127.0.0.0/8".to_owned(), "::1/128".to_owned()])
-            .expect("Build a guarded HTTP client for tests with loopback addresses allowed.");
+    let allowlist = gradient_util::http_validation::UserUrlDestinationAllowlist::parse(&[
+        "127.0.0.0/8".to_owned(),
+        "::1/128".to_owned(),
+    ])
+    .expect("Build a guarded HTTP client for tests with loopback addresses allowed.");
     set_default_git_http_client(
         HttpClientForUserSuppliedUrls::new(allowlist)
             .expect("Build a guarded HTTP client for tests with loopback addresses allowed."),

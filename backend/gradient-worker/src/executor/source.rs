@@ -8,13 +8,18 @@
 //! It is added to the store as `<hash>-source` without a nix process.
 
 use std::collections::BTreeMap;
+use std::io::{self, BufWriter, Read as _, Seek as _, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, PathBuf};
 
 use anyhow::{Context, Result};
 use git2::{ObjectType, Oid, Repository, Tree};
 use gradient_sources::legacy_flake::ExistingNixFiles;
-use gradient_wire::traits::WorkerStore;
+use gradient_sources::{check_caller_waiting, run_cancellable_git_operation};
+use gradient_wire::traits::{FinishedNarArchive, WorkerStore};
+use sha2::{Digest as _, Sha256};
+
+use super::failure::BuildError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AddedFile {
@@ -32,13 +37,18 @@ pub(crate) async fn add_git_tree(
 ) -> Result<String> {
     let repo_path = repo_path.to_owned();
     let commit = commit.to_owned();
-    let nar = tokio::task::spawn_blocking(move || {
-        nar_of_commit(&repo_path, &commit, &submodule_commits_by_path, &added)
+    let nar = run_cancellable_git_operation(move || {
+        HashingNarWriter::write_to_temporary_file(|nar| {
+            write_nar_of_commit(&repo_path, &commit, &submodule_commits_by_path, &added, nar)
+        })
     })
     .await
     .context("git export panicked")??;
 
-    store.add_nar("source", nar).await
+    Ok(store
+        .add_nar("source", nar)
+        .await
+        .map_err(BuildError::transient)?)
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -48,19 +58,71 @@ pub(crate) async fn add_directory_to_store(
     added: Vec<AddedFile>,
 ) -> Result<String> {
     let root = LocalDirectorySource(PathBuf::from(path));
-    let nar = tokio::task::spawn_blocking(move || nar_of_directory_with_added_files(&root, &added))
-        .await
-        .context("directory export panicked")??;
+    let nar = run_cancellable_git_operation(move || {
+        HashingNarWriter::write_to_temporary_file(|nar| {
+            write_nar_of_directory_with_added_files(&root, &added, nar)
+        })
+    })
+    .await
+    .context("directory export panicked")??;
 
-    store.add_nar("source", nar).await
+    Ok(store
+        .add_nar("source", nar)
+        .await
+        .map_err(BuildError::transient)?)
 }
 
-pub(crate) fn nar_of_commit(
+struct HashingNarWriter {
+    file: BufWriter<std::fs::File>,
+    hasher: Sha256,
+    size: u64,
+}
+
+impl HashingNarWriter {
+    fn write_to_temporary_file(
+        write: impl FnOnce(&mut dyn Write) -> Result<()>,
+    ) -> Result<FinishedNarArchive> {
+        let file = tempfile::tempfile().context("create the temporary NAR file")?;
+        let mut nar = Self {
+            file: BufWriter::with_capacity(1024 * 1024, file),
+            hasher: Sha256::new(),
+            size: 0,
+        };
+        write(&mut nar)?;
+        let mut file = nar
+            .file
+            .into_inner()
+            .context("write the temporary NAR file")?;
+        file.rewind().context("read the temporary NAR file")?;
+        Ok(FinishedNarArchive {
+            file,
+            sha256: nar.hasher.finalize().into(),
+            size: nar.size,
+        })
+    }
+}
+
+impl Write for HashingNarWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        check_caller_waiting()?;
+        let written = self.file.write(bytes)?;
+        self.hasher.update(&bytes[..written]);
+        self.size += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn write_nar_of_commit(
     repo_path: &str,
     commit: &str,
     submodule_commits_by_path: &BTreeMap<PathBuf, Oid>,
     added: &[AddedFile],
-) -> Result<Vec<u8>> {
+    nar: &mut dyn Write,
+) -> Result<()> {
     let repo = Repository::open(repo_path).with_context(|| format!("open {repo_path}"))?;
     let oid = Oid::from_str(commit).with_context(|| format!("invalid commit SHA: {commit}"))?;
     let tree = repo
@@ -74,13 +136,14 @@ pub(crate) fn nar_of_commit(
         submodule_commits_by_path,
     };
 
-    nar_of_directory_with_added_files(&root, added)
+    write_nar_of_directory_with_added_files(&root, added, nar)
 }
 
-fn nar_of_directory_with_added_files<D: NarSerializableDirectory>(
+fn write_nar_of_directory_with_added_files<D: NarSerializableDirectory>(
     root: &D,
     added: &[AddedFile],
-) -> Result<Vec<u8>> {
+    nar: &mut dyn Write,
+) -> Result<()> {
     let added = added
         .iter()
         .map(|file| {
@@ -100,11 +163,8 @@ fn nar_of_directory_with_added_files<D: NarSerializableDirectory>(
         .map(|(components, contents)| (components.as_slice(), *contents))
         .collect();
 
-    let mut nar = Vec::new();
-    string(&mut nar, b"nix-archive-1");
-    directory(Some(root), &added, &mut nar)?;
-
-    Ok(nar)
+    string(nar, b"nix-archive-1")?;
+    directory(Some(root), &added, nar)
 }
 
 pub(crate) fn find_flake_files_in_tree(tree: Option<&Tree<'_>>) -> ExistingNixFiles {
@@ -140,14 +200,19 @@ pub(crate) fn read_flake_lock_blob(
     Ok(Some(blob.content().to_vec()))
 }
 
-enum DirectoryEntry<D> {
+enum DirectoryEntry<D: NarSerializableDirectory> {
     Directory(D),
-    FileOrSymlink { contents: Vec<u8>, mode: i32 },
+    File { file: D::File, mode: i32 },
+    AddedFile(Vec<u8>),
     EmptyDirectory,
 }
 
 trait NarSerializableDirectory: Sized {
+    type File;
+
     fn entries(&self) -> Result<Vec<(Vec<u8>, DirectoryEntry<Self>)>>;
+
+    fn write_file_contents(&self, file: &Self::File, nar: &mut dyn Write) -> Result<()>;
 }
 
 struct RepositoryTree<'r> {
@@ -169,6 +234,12 @@ impl<'r> RepositoryTree<'r> {
 }
 
 impl NarSerializableDirectory for RepositoryTree<'_> {
+    type File = Oid;
+
+    fn write_file_contents(&self, blob: &Oid, nar: &mut dyn Write) -> Result<()> {
+        string(nar, self.repo.find_blob(*blob)?.content())
+    }
+
     fn entries(&self) -> Result<Vec<(Vec<u8>, DirectoryEntry<Self>)>> {
         self.tree
             .iter()
@@ -178,8 +249,8 @@ impl NarSerializableDirectory for RepositoryTree<'_> {
                     Some(ObjectType::Tree) => DirectoryEntry::Directory(
                         self.below(name, self.repo.find_tree(entry.id())?),
                     ),
-                    Some(ObjectType::Blob) => DirectoryEntry::FileOrSymlink {
-                        contents: self.repo.find_blob(entry.id())?.content().to_vec(),
+                    Some(ObjectType::Blob) => DirectoryEntry::File {
+                        file: entry.id(),
                         mode: entry.filemode(),
                     },
                     Some(ObjectType::Commit) => {
@@ -205,6 +276,25 @@ impl NarSerializableDirectory for RepositoryTree<'_> {
 struct LocalDirectorySource(PathBuf);
 
 impl NarSerializableDirectory for LocalDirectorySource {
+    type File = PathBuf;
+
+    fn write_file_contents(&self, path: &PathBuf, nar: &mut dyn Write) -> Result<()> {
+        let reading = || format!("read {}", path.display());
+        if std::fs::symlink_metadata(path)
+            .with_context(reading)?
+            .is_symlink()
+        {
+            let target = std::fs::read_link(path).with_context(reading)?;
+            return string(nar, target.as_os_str().as_bytes());
+        }
+        let file = std::fs::File::open(path).with_context(reading)?;
+        let size = file.metadata().with_context(reading)?.len();
+        nar.write_all(&size.to_le_bytes())?;
+        let copied = io::copy(&mut file.take(size), nar).with_context(reading)?;
+        anyhow::ensure!(copied == size, "{} shrank during the read", path.display());
+        padding(nar, size)
+    }
+
     fn entries(&self) -> Result<Vec<(Vec<u8>, DirectoryEntry<Self>)>> {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -218,15 +308,14 @@ impl NarSerializableDirectory for LocalDirectorySource {
                 let node = if file_type.is_dir() {
                     DirectoryEntry::Directory(LocalDirectorySource(path.clone()))
                 } else if file_type.is_symlink() {
-                    DirectoryEntry::FileOrSymlink {
-                        contents: std::fs::read_link(&path)?.as_os_str().as_bytes().to_vec(),
+                    DirectoryEntry::File {
+                        file: path.clone(),
                         mode: 0o120000,
                     }
                 } else if file_type.is_file() {
                     let executable = metadata.permissions().mode() & 0o111 != 0;
-                    DirectoryEntry::FileOrSymlink {
-                        contents: std::fs::read(&path)
-                            .with_context(|| format!("read {}", path.display()))?,
+                    DirectoryEntry::File {
+                        file: path.clone(),
                         mode: if executable { 0o100755 } else { 0o100644 },
                     }
                 } else {
@@ -248,7 +337,7 @@ type NarFileToAdd<'a> = (&'a [&'a [u8]], &'a [u8]);
 fn directory<D: NarSerializableDirectory>(
     dir: Option<&D>,
     added: &[NarFileToAdd<'_>],
-    nar: &mut Vec<u8>,
+    nar: &mut dyn Write,
 ) -> Result<()> {
     let mut entries: BTreeMap<Vec<u8>, DirectoryEntry<D>> = match dir {
         Some(dir) => dir.entries()?.into_iter().collect(),
@@ -258,13 +347,7 @@ fn directory<D: NarSerializableDirectory>(
     for (components, contents) in added {
         match components {
             [name] => {
-                entries.insert(
-                    name.to_vec(),
-                    DirectoryEntry::FileOrSymlink {
-                        contents: contents.to_vec(),
-                        mode: 0o100644,
-                    },
-                );
+                entries.insert(name.to_vec(), DirectoryEntry::AddedFile(contents.to_vec()));
             }
             [name, rest @ ..] => {
                 entries
@@ -276,61 +359,87 @@ fn directory<D: NarSerializableDirectory>(
         }
     }
 
-    string(nar, b"(");
-    string(nar, b"type");
-    string(nar, b"directory");
+    for token in ["(", "type", "directory"] {
+        string(nar, token.as_bytes())?;
+    }
     for (name, node) in entries {
-        string(nar, b"entry");
-        string(nar, b"(");
-        string(nar, b"name");
-        string(nar, &name);
-        string(nar, b"node");
+        for token in ["entry", "(", "name"] {
+            string(nar, token.as_bytes())?;
+        }
+        string(nar, &name)?;
+        string(nar, b"node")?;
         let below = nested.remove(name.as_slice()).unwrap_or_default();
-        match node {
-            DirectoryEntry::Directory(subdirectory) => directory(Some(&subdirectory), &below, nar)?,
-            DirectoryEntry::EmptyDirectory => directory::<D>(None, &below, nar)?,
-            DirectoryEntry::FileOrSymlink { .. } if !below.is_empty() => anyhow::bail!(
+        match (node, dir) {
+            (DirectoryEntry::Directory(subdirectory), _) => {
+                directory(Some(&subdirectory), &below, nar)?;
+            }
+            (DirectoryEntry::EmptyDirectory, _) => directory::<D>(None, &below, nar)?,
+            _ if !below.is_empty() => anyhow::bail!(
                 "{} is a file, so no file can be added below it",
                 String::from_utf8_lossy(&name)
             ),
-            DirectoryEntry::FileOrSymlink { contents, mode } => blob(&contents, mode, nar),
+            (DirectoryEntry::File { file, mode }, Some(dir)) => {
+                blob(mode, nar, |nar| dir.write_file_contents(&file, nar))?;
+            }
+            (DirectoryEntry::File { .. }, None) => {}
+            (DirectoryEntry::AddedFile(contents), _) => {
+                blob(0o100644, nar, |nar| string(nar, &contents))?;
+            }
         }
-        string(nar, b")");
+        string(nar, b")")?;
     }
-    string(nar, b")");
-
-    Ok(())
+    string(nar, b")")
 }
 
-fn blob(content: &[u8], mode: i32, nar: &mut Vec<u8>) {
-    string(nar, b"(");
-    string(nar, b"type");
-    if mode == 0o120000 {
-        string(nar, b"symlink");
-        string(nar, b"target");
-        string(nar, content);
-    } else {
-        string(nar, b"regular");
-        if mode & 0o111 != 0 {
-            string(nar, b"executable");
-            string(nar, b"");
-        }
-        string(nar, b"contents");
-        string(nar, content);
+fn blob(
+    mode: i32,
+    nar: &mut dyn Write,
+    write_contents: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    let tokens: &[&str] = match mode {
+        0o120000 => &["(", "type", "symlink", "target"],
+        mode if mode & 0o111 != 0 => &["(", "type", "regular", "executable", "", "contents"],
+        _ => &["(", "type", "regular", "contents"],
+    };
+    for token in tokens {
+        string(nar, token.as_bytes())?;
     }
-    string(nar, b")");
+    write_contents(nar)?;
+    string(nar, b")")
 }
 
-fn string(nar: &mut Vec<u8>, bytes: &[u8]) {
-    nar.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    nar.extend_from_slice(bytes);
-    nar.resize(nar.len() + (8 - bytes.len() % 8) % 8, 0);
+fn string(nar: &mut dyn Write, bytes: &[u8]) -> Result<()> {
+    nar.write_all(&(bytes.len() as u64).to_le_bytes())?;
+    nar.write_all(bytes)?;
+    padding(nar, bytes.len() as u64)
+}
+
+fn padding(nar: &mut dyn Write, written: u64) -> Result<()> {
+    let missing = (8 - written % 8) % 8;
+    Ok(nar.write_all(&[0; 8][..missing as usize])?)
+}
+
+#[cfg(test)]
+pub(crate) fn nar_of_commit(
+    repo_path: &str,
+    commit: &str,
+    submodule_commits_by_path: &BTreeMap<PathBuf, Oid>,
+    added: &[AddedFile],
+) -> Result<Vec<u8>> {
+    let mut nar = Vec::new();
+    write_nar_of_commit(
+        repo_path,
+        commit,
+        submodule_commits_by_path,
+        added,
+        &mut nar,
+    )?;
+    Ok(nar)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest as _, Sha256};
     use std::os::unix::fs::PermissionsExt as _;
     use std::process::Command;
 
@@ -474,14 +583,14 @@ mod tests {
     #[test]
     fn a_nar_string_is_length_prefixed_and_padded_to_eight() {
         let mut nar = Vec::new();
-        string(&mut nar, b"regular");
+        string(&mut nar, b"regular").unwrap();
         assert_eq!(
             nar,
             [
                 7, 0, 0, 0, 0, 0, 0, 0, b'r', b'e', b'g', b'u', b'l', b'a', b'r', 0
             ]
         );
-        string(&mut nar, b"");
+        string(&mut nar, b"").unwrap();
         assert_eq!(&nar[16..], [0; 8]);
     }
 
@@ -541,11 +650,16 @@ mod tests {
         assert!(git_archive_child.wait().unwrap().success());
         let files = [added("flake.lock", "{}\n")];
 
-        let local = nar_of_directory_with_added_files(
-            &LocalDirectorySource(checkout.path().into()),
-            &files,
-        )
+        let archive = HashingNarWriter::write_to_temporary_file(|nar| {
+            write_nar_of_directory_with_added_files(
+                &LocalDirectorySource(checkout.path().into()),
+                &files,
+                nar,
+            )
+        })
         .unwrap();
+        let mut local = Vec::new();
+        (&archive.file).read_to_end(&mut local).unwrap();
         let committed = nar_of_commit(
             repo.to_str().unwrap(),
             &head(repo),
@@ -555,6 +669,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(local, committed);
+        assert_eq!(archive.size, local.len() as u64);
+        assert_eq!(archive.sha256[..], Sha256::digest(&local)[..]);
     }
 
     #[test]

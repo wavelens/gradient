@@ -259,6 +259,7 @@ fn fetch_stops_at_byte_limit_when_git_server_sends_comment_packets_after_wants()
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
         byte_limit: 1 << 20,
         finished_fetch_bytes: 0,
+        cancellation_token: Default::default(),
     };
 
     let fetched = run_blocking_libgit2_operation_with_git_credentials(
@@ -287,6 +288,7 @@ fn test_read_with_passed_fetch_deadline_returns_existing_deadline_refusal_text()
             .unwrap(),
         byte_limit: usize::MAX,
         finished_fetch_bytes: 0,
+        cancellation_token: Default::default(),
     };
     let previous = CURRENT_THREAD_BLOCKING_LIBGIT2_FETCH_LIMITS.replace(Some(expired));
     let mut stream = GitNetworkStreamReadDeadlineAndByteLimitChecker::new(
@@ -438,6 +440,7 @@ fn checked_out_file(url: &RepositoryUrl, commit: git2::Oid) -> String {
     let checkout = checkout_commit(
         url,
         &commit.to_string(),
+        SubmoduleFetch::Skip,
         &GitOperationCredentials::default(),
     )
     .unwrap();
@@ -620,8 +623,13 @@ fn a_branch_tip_is_fetched_shallow_from_a_server_refusing_fetches_by_hash() {
     let tip = commit_file(&repo, "refs/heads/main", "tip");
     let (_daemon, url) = start_git_daemon(base.path());
 
-    let checkout =
-        checkout_commit(&url, &tip.to_string(), &GitOperationCredentials::default()).unwrap();
+    let checkout = checkout_commit(
+        &url,
+        &tip.to_string(),
+        SubmoduleFetch::Skip,
+        &GitOperationCredentials::default(),
+    )
+    .unwrap();
     assert_eq!(
         std::fs::read_to_string(checkout.path().join("file")).unwrap(),
         "tip"
@@ -659,6 +667,7 @@ fn fetch_commit_by_hash_fails_after_operation_deadline_and_fetch_all_branches_fa
             .unwrap(),
         byte_limit: usize::MAX,
         finished_fetch_bytes: 0,
+        cancellation_token: Default::default(),
     };
 
     let fetched = run_blocking_libgit2_operation_with_git_credentials(
@@ -748,7 +757,7 @@ async fn resolve_remote_ref_saves_the_key_of_an_unknown_host() {
         gradient_types::ids::ProjectId::now_v7(),
         &url,
         GitOperationCredentials::from(Some(ssh)),
-        None,
+        Some("refs/heads/main"),
     )
     .await
     .unwrap();

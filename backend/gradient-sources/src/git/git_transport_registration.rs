@@ -10,8 +10,7 @@ use super::git_network_limits::{
     GitNetworkStreamReadDeadlineAndByteLimitChecker, RefAdvertisementEnd, STALLED_SERVER_TIMEOUT,
 };
 use super::guarded_git_network_connections::{
-    ConnectError, block_on_git_network_runtime_from_blocking_thread,
-    connect_to_allowed_git_server_addresses_with_timeout,
+    ConnectError, connect_to_allowed_git_server_addresses_with_timeout, wait_for_git_server,
 };
 use super::ssh;
 use super::url::{GIT_PROTOCOL_DEFAULT_PORT, parse_git_protocol_url};
@@ -21,6 +20,7 @@ use git2::transport::{Service, SmartSubtransport, SmartSubtransportStream, Trans
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use std::io::{self, Read, Write};
 use std::sync::Once;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -96,9 +96,11 @@ impl SmartSubtransport for GitProtocolV0TcpSubtransport {
         let url = parse_git_protocol_url(url).map_err(|e| git2::Error::from_str(&e.to_string()))?;
         let host = url.git_server_host_name();
         let port = url.git_server_port().unwrap_or(GIT_PROTOCOL_DEFAULT_PORT);
-        let stream = block_on_git_network_runtime_from_blocking_thread(
+        let stream = wait_for_git_server(
+            Duration::MAX,
             connect_to_allowed_git_server_addresses_with_timeout(host, port, &self.client),
         )
+        .map_err(|error| git2::Error::from_str(&error.to_string()))?
         .map_err(|error| {
             if let ConnectError::DestinationRejectedByAdminAllowlist(refusal) = &error {
                 CURRENT_THREAD_GIT_TRANSPORT_ERROR.set(Some(
@@ -131,39 +133,17 @@ struct GitProtocolTcpStreamWithStallTimeout(TcpStream);
 
 impl Read for GitProtocolTcpStreamWithStallTimeout {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        block_on_git_network_runtime_from_blocking_thread(async {
-            tokio::time::timeout(STALLED_SERVER_TIMEOUT, self.0.read(buf)).await
-        })
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "Git server sent nothing for {} seconds",
-                    STALLED_SERVER_TIMEOUT.as_secs()
-                ),
-            )
-        })?
+        wait_for_git_server(STALLED_SERVER_TIMEOUT, self.0.read(buf))?
     }
 }
 
 impl Write for GitProtocolTcpStreamWithStallTimeout {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        block_on_git_network_runtime_from_blocking_thread(async {
-            tokio::time::timeout(STALLED_SERVER_TIMEOUT, self.0.write(buf)).await
-        })
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "Git server accepted no data for {} seconds",
-                    STALLED_SERVER_TIMEOUT.as_secs()
-                ),
-            )
-        })?
+        wait_for_git_server(STALLED_SERVER_TIMEOUT, self.0.write(buf))?
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        block_on_git_network_runtime_from_blocking_thread(self.0.flush())
+        wait_for_git_server(STALLED_SERVER_TIMEOUT, self.0.flush())?
     }
 }
 

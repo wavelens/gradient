@@ -717,6 +717,18 @@ fn fork_repository_url_kept_only_if_host_and_port_match() {
     );
 }
 
+#[test]
+fn a_fork_is_evaluated_with_the_directory_and_submodules_of_the_task() {
+    let mut task = make_task();
+    task.repository = "https://gitea.example.com/o/r?dir=nix&submodules=1".into();
+    let fork = "https://gitea.example.com/f/r?dir=other".parse().ok();
+
+    assert_eq!(
+        new_evaluation::fork_repository_url_if_same_host_and_port(&task, fork).as_deref(),
+        Some("https://gitea.example.com/f/r?dir=nix&submodules=1")
+    );
+}
+
 #[tokio::test]
 async fn retry_evaluation_after_walk_completed_takes_over_only_previous_evaluation_build_jobs() {
     use gradient_fixtures::shape::shape;

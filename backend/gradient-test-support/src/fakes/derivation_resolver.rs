@@ -22,11 +22,19 @@ pub struct FakeDerivationResolver {
     derivations: Mutex<HashMap<String, Derivation>>,
     features: Mutex<HashMap<String, (String, Vec<String>)>>,
     releases: Mutex<usize>,
+    fingerprint: Option<String>,
 }
 
 impl FakeDerivationResolver {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_fingerprint(self, fingerprint: impl Into<String>) -> Self {
+        Self {
+            fingerprint: Some(fingerprint.into()),
+            ..self
+        }
     }
 
     pub fn with_flake_attrs(self, flake: impl Into<String>, attrs: Vec<String>) -> Self {
@@ -127,6 +135,10 @@ impl DerivationResolver for FakeDerivationResolver {
                 .unwrap_or_default(),
             ..Default::default()
         })
+    }
+
+    async fn fingerprint(&self, _eval_target: &FlakeEvalTarget) -> Result<Option<String>> {
+        Ok(self.fingerprint.clone())
     }
 
     async fn release_evaluators(&self) {

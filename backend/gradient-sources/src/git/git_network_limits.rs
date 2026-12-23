@@ -9,12 +9,13 @@ use git2::{FetchOptions, RemoteCallbacks};
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 const FETCH_DEADLINE: Duration = Duration::from_secs(30 * 60);
 const FETCH_BYTE_LIMIT: usize = 16 * 1024 * 1024 * 1024;
-const PATH_FILTER_FETCH_DEADLINE: Duration = Duration::from_secs(120);
-const PATH_FILTER_FETCH_TOTAL_BYTE_LIMIT: usize = 2 * 1024 * 1024 * 1024;
+const SERVER_OPERATION_DEADLINE: Duration = Duration::from_secs(120);
+const SERVER_OPERATION_BYTE_LIMIT: usize = 2 * 1024 * 1024 * 1024;
 pub(super) const STALLED_SERVER_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const MAX_GIT_REF_ADVERTISEMENT_READ_BYTE_COUNT: usize = 64 * 1024 * 1024;
 
@@ -128,13 +129,18 @@ impl<S: Write> Write for GitNetworkStreamReadDeadlineAndByteLimitChecker<S> {
 thread_local! {
     pub(super) static CURRENT_THREAD_BLOCKING_LIBGIT2_FETCH_LIMITS:
         RefCell<Option<BlockingGitFetchOperationLimits>> = const { RefCell::new(None) };
+    pub(super) static CURRENT_THREAD_GIT_CANCEL_TOKEN: RefCell<CancellationToken> =
+        RefCell::new(CancellationToken::new());
 }
+
+pub(super) const GIT_OPERATION_CANCELLED: &str = "A caller cancelled the Git operation.";
 
 #[derive(Clone, Debug)]
 pub(crate) struct BlockingGitFetchOperationLimits {
     pub(super) deadline: Instant,
     pub(super) byte_limit: usize,
     pub(super) finished_fetch_bytes: usize,
+    pub(super) cancellation_token: CancellationToken,
 }
 
 impl BlockingGitFetchOperationLimits {
@@ -142,11 +148,8 @@ impl BlockingGitFetchOperationLimits {
         Self::ending_after(FETCH_DEADLINE, FETCH_BYTE_LIMIT)
     }
 
-    pub(crate) fn path_filter_fetch_operation_limits() -> Self {
-        Self::ending_after(
-            PATH_FILTER_FETCH_DEADLINE,
-            PATH_FILTER_FETCH_TOTAL_BYTE_LIMIT,
-        )
+    pub(crate) fn server_operation_limits() -> Self {
+        Self::ending_after(SERVER_OPERATION_DEADLINE, SERVER_OPERATION_BYTE_LIMIT)
     }
 
     fn ending_after(duration: Duration, byte_limit: usize) -> Self {
@@ -154,6 +157,7 @@ impl BlockingGitFetchOperationLimits {
             deadline: Instant::now() + duration,
             byte_limit,
             finished_fetch_bytes: 0,
+            cancellation_token: CURRENT_THREAD_GIT_CANCEL_TOKEN.with_borrow(Clone::clone),
         }
     }
 
@@ -161,7 +165,9 @@ impl BlockingGitFetchOperationLimits {
         &self,
         running_fetch_bytes: usize,
     ) -> Option<&'static str> {
-        if Instant::now() > self.deadline {
+        if self.cancellation_token.is_cancelled() {
+            Some(GIT_OPERATION_CANCELLED)
+        } else if Instant::now() > self.deadline {
             Some("fetch deadline exceeded")
         } else if self
             .finished_fetch_bytes

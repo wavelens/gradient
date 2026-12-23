@@ -90,7 +90,10 @@ pub(super) fn run_with_replaced_thread_local_git_credentials<T>(
     operation()
 }
 
-struct Restore<T: Default + 'static>(&'static LocalKey<RefCell<T>>, T);
+pub(super) struct Restore<T: Default + 'static>(
+    pub(super) &'static LocalKey<RefCell<T>>,
+    pub(super) T,
+);
 
 impl<T: Default + 'static> Drop for Restore<T> {
     fn drop(&mut self) {

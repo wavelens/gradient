@@ -7,13 +7,14 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use gradient_types::RepositoryUrl;
+use gradient_util::http::HttpProtocolSelection;
 use gradient_wire::traits::InputProgressSink;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
-use crate::{SourceError, rate_limit_error_from_response};
+use crate::{SourceError, SubmoduleFetch, rate_limit_error_from_response};
 
 use super::lock::{GITHUB_HOST, GITLAB_HOST, LockedRef};
 use super::narhash::{nar_hash_of_dir, tarball_source_nar_hash};
@@ -21,6 +22,7 @@ use super::narhash::{nar_hash_of_dir, tarball_source_nar_hash};
 const USER_AGENT: &str = "gradient-flake-lock";
 const GITHUB_API: &str = "https://api.github.com";
 const MAX_RATE_LIMIT_RESET_WAIT: Duration = Duration::from_secs(5 * 60);
+const MAX_COMMIT_JSON_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedRev {
@@ -40,7 +42,6 @@ pub trait RevisionResolver: Send + Sync {
 }
 
 pub struct HttpRevisionResolver {
-    client: reqwest::Client,
     github_api_base_url: Url,
     git_credentials: crate::git::GitOperationCredentials,
 }
@@ -55,24 +56,15 @@ impl std::fmt::Debug for HttpRevisionResolver {
 }
 
 impl HttpRevisionResolver {
-    pub fn new(client: reqwest::Client) -> Self {
+    pub fn new(git_credentials: crate::git::GitOperationCredentials) -> Self {
         Self {
-            client,
             github_api_base_url: Url::parse(GITHUB_API).expect("the GitHub API URL is valid"),
-            git_credentials: crate::git::GitOperationCredentials::default(),
+            git_credentials,
         }
     }
 
     pub fn with_api_base_url(mut self, github_api_base_url: Url) -> Self {
         self.github_api_base_url = github_api_base_url;
-        self
-    }
-
-    pub fn with_git_credentials(
-        mut self,
-        credentials: crate::git::GitOperationCredentials,
-    ) -> Self {
-        self.git_credentials = credentials;
         self
     }
 
@@ -87,11 +79,11 @@ impl HttpRevisionResolver {
         let github = &self.github_api_base_url;
         let url =
             url_with_percent_encoded_path_segments(github, &["repos", owner, repo, "commits", &r])?;
-        let commit: GithubCommit = self
+        let commit = self
             .get_with_rate_limit_wait(GITHUB_HOST, || self.github_get(url.clone()))
             .await
-            .context("look up the github commit")?
-            .json()
+            .context("look up the github commit")?;
+        let commit: GithubCommit = read_commit_json(commit)
             .await
             .context("parse github commit")?;
 
@@ -126,11 +118,11 @@ impl HttpRevisionResolver {
         let r = ref_.clone().unwrap_or_else(|| "HEAD".to_owned());
         let url =
             url_with_percent_encoded_path_segments(&project_api, &["repository", "commits", &r])?;
-        let commit: GitlabCommit = self
+        let commit = self
             .get_with_rate_limit_wait(host, || self.gitlab_get(url.clone()))
             .await
-            .context("look up the gitlab commit")?
-            .json()
+            .context("look up the gitlab commit")?;
+        let commit: GitlabCommit = read_commit_json(commit)
             .await
             .context("parse gitlab commit")?;
 
@@ -154,14 +146,19 @@ impl HttpRevisionResolver {
         })
     }
 
-    async fn resolve_git(&self, url: &str, ref_: &Option<String>) -> Result<ResolvedRev> {
+    async fn resolve_git(
+        &self,
+        url: &str,
+        ref_: &Option<String>,
+        submodules: SubmoduleFetch,
+    ) -> Result<ResolvedRev> {
         let url = url
             .parse::<RepositoryUrl>()
             .with_context(|| format!("Invalid URL `{url}` for the git input in flake.lock"))?;
         let ref_owned = ref_.clone();
         let git_credentials = self.git_credentials.clone();
-        let (rev, last_modified, tmp) = tokio::task::spawn_blocking(move || {
-            git_checkout(&url, ref_owned.as_deref(), &git_credentials)
+        let (rev, last_modified, tmp) = crate::git::run_cancellable_git_operation(move || {
+            git_checkout(&url, ref_owned.as_deref(), submodules, &git_credentials)
         })
         .await
         .context("git checkout task panicked")??;
@@ -178,11 +175,11 @@ impl HttpRevisionResolver {
     async fn get_with_rate_limit_wait(
         &self,
         host: &str,
-        request: impl Fn() -> reqwest::RequestBuilder,
+        request: impl Fn() -> Result<reqwest::RequestBuilder>,
     ) -> Result<reqwest::Response> {
         let mut waited = false;
         loop {
-            let response = request().send().await.context("send the request")?;
+            let response = request()?.send().await.context("send the request")?;
             let Some(refusal) =
                 rate_limit_error_from_response(host, response.status(), response.headers())
             else {
@@ -197,13 +194,25 @@ impl HttpRevisionResolver {
                     .unwrap_or_default(),
                 _ => return Err(refusal.into()),
             };
-            if waited || wait > MAX_RATE_LIMIT_RESET_WAIT {
+            if waited
+                || wait > MAX_RATE_LIMIT_RESET_WAIT
+                || !self.can_wait_for_rate_limit_reset(host)
+            {
                 return Err(refusal.into());
             }
             tracing::debug!(%host, wait_secs = wait.as_secs(), "waiting for the rate limit to reset");
             tokio::time::sleep(wait).await;
             waited = true;
         }
+    }
+
+    fn can_wait_for_rate_limit_reset(&self, host: &str) -> bool {
+        [GITHUB_HOST, GITLAB_HOST].contains(&host)
+            || self
+                .git_credentials
+                .https_git_credentials
+                .iter()
+                .any(|credential| credential.host == host)
     }
 
     fn github_token(&self) -> Option<&str> {
@@ -214,21 +223,23 @@ impl HttpRevisionResolver {
             .map(|credential| credential.password.expose())
     }
 
-    fn github_get(&self, url: Url) -> reqwest::RequestBuilder {
+    fn github_get(&self, url: Url) -> Result<reqwest::RequestBuilder> {
         let req = self
-            .client
-            .get(url)
-            .header("User-Agent", USER_AGENT)
+            .gitlab_get(url)?
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
-        match self.github_token() {
+        Ok(match self.github_token() {
             Some(token) => req.bearer_auth(token),
             None => req,
-        }
+        })
     }
 
-    fn gitlab_get(&self, url: Url) -> reqwest::RequestBuilder {
-        self.client.get(url).header("User-Agent", USER_AGENT)
+    fn gitlab_get(&self, url: Url) -> Result<reqwest::RequestBuilder> {
+        let request = self
+            .git_credentials
+            .http_client()
+            .download_get_request_builder(url.as_str(), HttpProtocolSelection::Negotiated, None)?;
+        Ok(request.header("User-Agent", USER_AGENT))
     }
 }
 
@@ -241,16 +252,8 @@ impl RevisionResolver for HttpRevisionResolver {
     ) -> Result<ResolvedRev> {
         match reference {
             LockedRef::Github {
-                owner,
-                repo,
-                host,
-                ref_,
-            } => {
-                if let Some(host) = host.as_deref().filter(|host| *host != GITHUB_HOST) {
-                    bail!("the updater doesn't support GitHub inputs on {host} yet");
-                }
-                self.resolve_github(owner, repo, ref_, &*progress).await
-            }
+                owner, repo, ref_, ..
+            } => self.resolve_github(owner, repo, ref_, &*progress).await,
             LockedRef::Gitlab {
                 owner,
                 repo,
@@ -261,16 +264,25 @@ impl RevisionResolver for HttpRevisionResolver {
                 self.resolve_gitlab(host, owner, repo, ref_, &*progress)
                     .await
             }
-            LockedRef::Git { url, ref_ } => self.resolve_git(url, ref_).await,
-            LockedRef::Tarball { .. } => {
-                bail!("tarball inputs are not yet supported by the updater")
+            LockedRef::Git {
+                url,
+                ref_,
+                submodules,
+            } => {
+                let submodules = SubmoduleFetch::from_fetch_submodules(*submodules);
+                self.resolve_git(url, ref_, submodules).await
             }
             LockedRef::Sourcehut { .. } => bail!("sourcehut inputs are not yet supported"),
-            LockedRef::Path { .. } => bail!("path inputs cannot be bumped"),
-            LockedRef::Indirect { .. } => bail!("indirect inputs cannot be bumped"),
-            LockedRef::Other(ty) => bail!("unsupported flake input type `{ty}`"),
         }
     }
+}
+
+async fn read_commit_json<Commit: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<Commit> {
+    let body =
+        gradient_util::http::read_response_body_with_limit(response, MAX_COMMIT_JSON_BYTES).await?;
+    Ok(serde_json::from_slice(&body)?)
 }
 
 fn gitlab_project_api(host: &str, owner: &str, repo: &str) -> Result<Url> {
@@ -297,18 +309,37 @@ fn url_with_percent_encoded_path_segments(base: &Url, segments: &[&str]) -> Resu
     Ok(url)
 }
 
-fn git_checkout(
+pub(crate) fn git_checkout(
     url: &RepositoryUrl,
     ref_: Option<&str>,
+    submodules: SubmoduleFetch,
     git_credentials: &crate::git::GitOperationCredentials,
 ) -> Result<(String, i64, tempfile::TempDir)> {
-    let rev = crate::git::remote_ref_commit(url, ref_, git_credentials)
+    let commit = crate::git::remote_ref_commit(url, ref_, git_credentials)
         .with_context(|| format!("Resolve git ref `{}` for {url}", ref_.unwrap_or("HEAD")))?;
-    let tmp = crate::git::checkout_commit(url, &rev, git_credentials)?;
+    let rev = gradient_types::input::vec_to_hex(&commit);
+    let tmp = crate::git::checkout_commit(url, &rev, submodules, git_credentials)?;
     let last_modified = commit_time(tmp.path(), &rev)?;
-    std::fs::remove_dir_all(tmp.path().join(".git")).ok();
+    remove_git_dirs(tmp.path()).context("Clean the checkout")?;
 
     Ok((rev, last_modified, tmp))
+}
+
+fn remove_git_dirs(checkout: &std::path::Path) -> std::io::Result<()> {
+    let mut unvisited = vec![checkout.to_path_buf()];
+    while let Some(directory) = unvisited.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            match entry.file_name() == ".git" {
+                true => std::fs::remove_dir_all(entry.path())?,
+                false => unvisited.push(entry.path()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn commit_time(checkout: &std::path::Path, rev: &str) -> Result<i64> {
@@ -409,14 +440,37 @@ mod tests {
             username: "x-access-token".to_owned(),
             password: "ghp_project".into(),
         };
-        HttpRevisionResolver::new(gradient_util::http::build_client().unwrap())
-            .with_api_base_url(server.uri().parse().unwrap())
-            .with_git_credentials(
-                crate::git::GitOperationCredentials::from_ssh_key_known_hosts_and_https_credentials(
-                    None,
-                    vec![credential],
-                ),
+        let loopback = gradient_util::http_validation::UserUrlDestinationAllowlist::parse(&[
+            "127.0.0.0/8".to_owned(),
+        ])
+        .unwrap();
+        let credentials =
+            crate::git::GitOperationCredentials::from_ssh_key_known_hosts_and_https_credentials(
+                None,
+                vec![credential],
             )
+            .with_guarded_http_client(
+                gradient_util::http::HttpClientForUserSuppliedUrls::new(loopback).unwrap(),
+            );
+        HttpRevisionResolver::new(credentials).with_api_base_url(server.uri().parse().unwrap())
+    }
+
+    #[test]
+    fn an_input_on_a_private_address_is_refused_before_any_request() {
+        let resolver = HttpRevisionResolver::new(
+            crate::git::GitOperationCredentials::default().with_guarded_http_client(
+                gradient_util::http::HttpClientForUserSuppliedUrls::shared_public_only().clone(),
+            ),
+        );
+
+        let error = resolver
+            .gitlab_get(Url::parse("https://10.0.0.5/api/v4/projects/o%2Fr").unwrap())
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("private address"),
+            "{error:#}"
+        );
     }
 
     async fn get_commit_through(server: &wiremock::MockServer) -> Result<reqwest::Response> {
@@ -506,8 +560,13 @@ mod tests {
     fn git_checkout_fetches_file_url() {
         let (_tmp, repo) = make_git_repo();
         let url = RepositoryUrl::local_test_repository(&repo);
-        let (rev, _, checkout) =
-            git_checkout(&url, None, &crate::git::GitOperationCredentials::default()).unwrap();
+        let (rev, _, checkout) = git_checkout(
+            &url,
+            None,
+            SubmoduleFetch::Skip,
+            &crate::git::GitOperationCredentials::default(),
+        )
+        .unwrap();
         assert_eq!(
             rev,
             run_git_command_in_repository_with_fixed_author_and_return_trimmed_stdout(
@@ -536,6 +595,7 @@ mod tests {
         let (rev, last_modified, checkout) = git_checkout(
             &url,
             Some("feature"),
+            SubmoduleFetch::Skip,
             &crate::git::GitOperationCredentials::default(),
         )
         .unwrap();
@@ -568,6 +628,7 @@ mod tests {
         let out = git_checkout(
             &url,
             None,
+            SubmoduleFetch::Skip,
             &crate::git::GitOperationCredentials::from(Some(ssh)),
         );
         assert!(

@@ -64,17 +64,8 @@ pub enum LockedRef {
     Git {
         url: String,
         ref_: Option<String>,
+        submodules: bool,
     },
-    Tarball {
-        url: String,
-    },
-    Path {
-        path: String,
-    },
-    Indirect {
-        id: String,
-    },
-    Other(String),
 }
 
 impl FlakeLock {
@@ -102,6 +93,12 @@ impl FlakeLock {
             InputRef::Direct(name) => Some(name),
             InputRef::Follows(_) => None,
         }
+    }
+
+    pub fn input_is_pinned(&self, input: &str) -> bool {
+        self.input_node_name(input)
+            .and_then(|name| self.nodes.get(name)?.original.as_ref())
+            .is_some_and(|original| original.contains_key("rev"))
     }
 
     pub fn root_input_names(&self) -> Vec<String> {
@@ -163,11 +160,9 @@ impl LockedRef {
             "git" => Self::Git {
                 url: req("url")?,
                 ref_: s("ref"),
+                submodules: map.get("submodules") == Some(&Value::Bool(true)),
             },
-            "tarball" => Self::Tarball { url: req("url")? },
-            "path" => Self::Path { path: req("path")? },
-            "indirect" => Self::Indirect { id: req("id")? },
-            other => Self::Other(other.to_owned()),
+            _ => bail!("The updater doesn't support flake inputs of the type `{ty}`."),
         })
     }
 }

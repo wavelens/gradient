@@ -169,6 +169,33 @@ fn gitmodules_are_parsed_without_following_includes() {
 }
 
 #[test]
+fn an_updated_git_input_has_the_files_of_its_submodules_without_git_directories() {
+    let repositories = repositories_with_nested_submodules("../lib");
+    let checkout = |submodules| {
+        crate::flake_lock::resolver::git_checkout(
+            &repositories.url("super"),
+            None,
+            submodules,
+            &GitOperationCredentials::default(),
+        )
+        .unwrap()
+        .2
+    };
+
+    let included = checkout(SubmoduleFetch::Include);
+    assert!(included.path().join("vendor/lib/inner/inner.txt").is_file());
+    for directory in ["", "vendor/lib", "vendor/lib/inner"] {
+        assert!(!included.path().join(directory).join(".git").exists());
+    }
+    assert!(
+        !checkout(SubmoduleFetch::Skip)
+            .path()
+            .join("vendor/lib/lib.txt")
+            .exists()
+    );
+}
+
+#[test]
 fn skipped_submodules_are_not_fetched() {
     let repositories = repositories_with_nested_submodules("../lib");
 

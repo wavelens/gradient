@@ -94,7 +94,11 @@ pub(super) fn fork_repository_url_if_same_host_and_port(
                 && repository.git_server_port() == fork.git_server_port()
         });
     if on_task_host {
-        return Some(fork.git_connection_url().to_owned());
+        let fork_url = fork.git_connection_url();
+        return Some(match task.repository.split_once('?') {
+            Some((_, task_options)) => format!("{fork_url}?{task_options}"),
+            None => fork_url.to_owned(),
+        });
     }
     tracing::warn!(
         task_id = %task.id,

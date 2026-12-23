@@ -5,6 +5,7 @@
  */
 
 use super::context::{TaskGitContext, save_observed_project_ssh_host_keys};
+use super::git_blocking_thread::run_limited_git_network;
 use super::remote::{AdvertisedRef, BranchHead, branch_head, list_remote_refs, tag_commit};
 use crate::SourceError;
 use gradient_db::evaluations::branch::newest_on_branch;
@@ -100,12 +101,10 @@ impl TaskGitContext<'_> {
         let url = self.repository.clone();
         let credentials = self.credentials.clone();
 
-        let selected =
-            tokio::task::spawn_blocking(move || select(&list_remote_refs(&url, &credentials)?))
-                .await
-                .map_err(|e| SourceError::GitExecution {
-                    error: e.to_string(),
-                });
+        let selected = run_limited_git_network(self.task.project, move || {
+            select(&list_remote_refs(&url, &credentials)?)
+        })
+        .await;
         save_observed_project_ssh_host_keys(
             &self.ctx.worker_db,
             self.task.project,
@@ -114,7 +113,7 @@ impl TaskGitContext<'_> {
                 .as_ref(),
         )
         .await;
-        selected?
+        selected
     }
 
     async fn commit_hash(&self, evaluation: &MEvaluation) -> Result<Option<Vec<u8>>, SourceError> {

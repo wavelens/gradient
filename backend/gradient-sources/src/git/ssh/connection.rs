@@ -10,8 +10,7 @@ use crate::SourceError;
 use crate::git::git_credentials::CURRENT_THREAD_GIT_TRANSPORT_ERROR;
 use crate::git::git_network_limits::STALLED_SERVER_TIMEOUT;
 use crate::git::guarded_git_network_connections::{
-    ConnectError, block_on_git_network_runtime_from_blocking_thread,
-    connect_to_allowed_git_server_addresses_with_timeout,
+    ConnectError, connect_to_allowed_git_server_addresses_with_timeout, wait_for_git_server,
 };
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_wire::messages::{GitServerSshHostKey, GitSshHostKeyObservation};
@@ -21,6 +20,7 @@ use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicK
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -82,13 +82,14 @@ impl SshCommandStream {
         credentials: &SshGitPrivateKeyKnownHostsAndObservations,
         http_client_with_outbound_address_allowlist: &HttpClientForUserSuppliedUrls,
     ) -> io::Result<Self> {
-        let allowlisted_tcp_stream = block_on_git_network_runtime_from_blocking_thread(
+        let allowlisted_tcp_stream = wait_for_git_server(
+            Duration::MAX,
             connect_to_allowed_git_server_addresses_with_timeout(
                 &target.host,
                 target.port,
                 http_client_with_outbound_address_allowlist,
             ),
-        )
+        )?
         .map_err(|error| {
             if let ConnectError::DestinationRejectedByAdminAllowlist(refusal) = &error {
                 CURRENT_THREAD_GIT_TRANSPORT_ERROR.set(Some(
@@ -108,13 +109,10 @@ impl SshCommandStream {
             saved,
             credentials: credentials.clone(),
         };
-        let (session, stream) = block_on_git_network_runtime_from_blocking_thread(run(
-            allowlisted_tcp_stream,
-            target,
-            key,
-            command,
-            verifier,
-        ))
+        let (session, stream) = wait_for_git_server(
+            STALLED_SERVER_TIMEOUT,
+            run(allowlisted_tcp_stream, target, key, command, verifier),
+        )?
         .map_err(|error| match error {
             russh::Error::UnknownKey => io::Error::other(format!(
                 "Host key changed for {}:{}. Check the new key in project settings.",
@@ -266,27 +264,16 @@ pub async fn fetch_ssh_host_key(
 
 impl Read for SshCommandStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        block_on_git_network_runtime_from_blocking_thread(async {
-            tokio::time::timeout(STALLED_SERVER_TIMEOUT, self.stream.read(buf)).await
-        })
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "SSH server sent nothing for {} seconds",
-                    STALLED_SERVER_TIMEOUT.as_secs()
-                ),
-            )
-        })?
+        wait_for_git_server(STALLED_SERVER_TIMEOUT, self.stream.read(buf))?
     }
 }
 
 impl Write for SshCommandStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        block_on_git_network_runtime_from_blocking_thread(self.stream.write(buf))
+        wait_for_git_server(STALLED_SERVER_TIMEOUT, self.stream.write(buf))?
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        block_on_git_network_runtime_from_blocking_thread(self.stream.flush())
+        wait_for_git_server(STALLED_SERVER_TIMEOUT, self.stream.flush())?
     }
 }

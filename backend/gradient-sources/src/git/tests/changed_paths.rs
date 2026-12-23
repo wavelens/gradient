@@ -9,7 +9,7 @@ use crate::git::changed_paths::{
     ChangedFileComparison, ChangedFileComparisonCacheWithOneRunPerProjectAndRepository,
     ChangedFilePathsAndBaseCommit, ComparisonBaseCommit,
     changed_file_list_has_at_most_max_paths_and_can_be_kept_in_comparison_cache,
-    changed_files_cache_duration_for_comparison_base,
+    changed_files_cache_duration_for_comparison_base, collect_changed_paths,
     fetch_base_and_head_into_temp_repo_and_get_changed_paths,
     project_git_credentials_for_pull_request_head_on_same_host_and_port,
 };
@@ -583,6 +583,26 @@ fn changed_paths_returns_added_modified_deleted_and_renamed_old_and_new_paths_be
         paths.changed_file_paths,
         ["deleted", "modified", "moved", "renamed", "src/added"]
     );
+}
+
+#[test]
+fn a_small_repository_with_billions_of_changed_files_ends_the_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init_bare(dir.path()).unwrap();
+    let empty = repo.treebuilder(None).unwrap().write().unwrap();
+    let mut id = repo.blob(b"x").unwrap();
+    for level in 0..9 {
+        let mode = if level == 0 { 0o100644 } else { 0o040000 };
+        let mut tree = repo.treebuilder(None).unwrap();
+        for name in 0..10 {
+            tree.insert(name.to_string(), id, mode).unwrap();
+        }
+        id = tree.write().unwrap();
+    }
+
+    let error = collect_changed_paths(&repo, empty, id).unwrap_err();
+    assert!(error.message().contains("differ"), "{error}");
+    assert!(collect_changed_paths(&repo, id, id).unwrap().is_empty());
 }
 
 #[test]

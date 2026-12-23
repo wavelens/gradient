@@ -4,16 +4,20 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
+use futures::StreamExt as _;
 use gradient_wire::traits::InputProgressSink;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::lock::{FlakeLock, LockedRef};
+use super::lock::{FlakeLock, GITHUB_HOST, LockedRef};
 use super::resolver::{ResolvedRev, RevisionResolver};
+
+const MAX_CONCURRENT_INPUTS: usize = 4;
+const MAX_INPUTS_PER_UPDATE: usize = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InputName(pub String);
@@ -61,6 +65,8 @@ pub trait ResolveProgress: Send + Sync {
     fn started(&self, index: usize) -> Arc<dyn InputProgressSink>;
 
     fn finished(&self, index: usize, resolved: bool);
+
+    fn input_skipped(&self, input: &str, reason: &anyhow::Error);
 }
 
 #[async_trait]
@@ -75,6 +81,7 @@ pub trait PatchGenerator: Send + Sync {
 
 struct Target {
     input: String,
+    matched_wildcard: bool,
     node_name: String,
     reference: LockedRef,
     old_rev: Option<String>,
@@ -94,15 +101,16 @@ impl<R: RevisionResolver> FlakeLockGenerator<R> {
         &self,
         targets: &[Target],
         progress: &dyn ResolveProgress,
-    ) -> Result<Vec<ResolvedRev>> {
-        let resolutions = targets
+    ) -> Vec<Result<ResolvedRev>> {
+        let resolutions: Vec<_> = targets
             .iter()
             .enumerate()
-            .map(|(index, target)| self.resolve_one(index, target, progress));
-        futures::future::join_all(resolutions)
-            .await
-            .into_iter()
+            .map(|(index, target)| self.resolve_one(index, target, progress))
+            .collect();
+        futures::stream::iter(resolutions)
+            .buffered(MAX_CONCURRENT_INPUTS)
             .collect()
+            .await
     }
 
     async fn resolve_one(
@@ -130,14 +138,23 @@ impl<R: RevisionResolver> PatchGenerator for FlakeLockGenerator<R> {
     ) -> Result<Option<Patch>> {
         let mut lock = FlakeLock::parse(flake_lock_bytes)?;
 
-        let targets = targets(&lock, tracked)?;
+        let targets = targets(&lock, tracked, &mut |input, reason| {
+            progress.input_skipped(input, &reason);
+        })?;
         let names: Vec<String> = targets.iter().map(|t| t.input.clone()).collect();
         progress.queued(&names);
-        let resolutions = self.resolve_all(&targets, progress).await?;
+        let resolutions = self.resolve_all(&targets, progress).await;
 
+        let every_input_failed = resolutions.iter().all(Result::is_err);
         let mut bumped = Vec::new();
         for (target, resolved) in targets.into_iter().zip(resolutions) {
-            bumped.extend(bump(&mut lock, target, resolved)?);
+            match resolved {
+                Ok(resolved) => bumped.extend(bump(&mut lock, target, resolved)?),
+                Err(reason) if target.matched_wildcard && !every_input_failed => {
+                    progress.input_skipped(&target.input, &reason);
+                }
+                Err(reason) => return Err(reason),
+            }
         }
 
         if bumped.is_empty() {
@@ -160,15 +177,38 @@ pub fn check_each_tracked_input_is_a_remote_direct_input(
     flake_lock_bytes: &[u8],
     tracked: &[InputName],
 ) -> Result<()> {
-    targets(&FlakeLock::parse(flake_lock_bytes)?, tracked).map(drop)
+    targets(
+        &FlakeLock::parse(flake_lock_bytes)?,
+        tracked,
+        &mut |_, _| {},
+    )
+    .map(drop)
 }
 
-fn targets(lock: &FlakeLock, tracked: &[InputName]) -> Result<Vec<Target>> {
+pub fn select_supported_inputs(
+    flake_lock_bytes: &[u8],
+    wildcards: &[InputName],
+    mut input_skipped: impl FnMut(&str, anyhow::Error),
+) -> Result<Vec<String>> {
+    let targets = targets(
+        &FlakeLock::parse(flake_lock_bytes)?,
+        wildcards,
+        &mut input_skipped,
+    )?;
+    Ok(targets.into_iter().map(|target| target.input).collect())
+}
+
+fn targets(
+    lock: &FlakeLock,
+    tracked: &[InputName],
+    input_skipped: &mut dyn FnMut(&str, anyhow::Error),
+) -> Result<Vec<Target>> {
     let declared = lock.root_input_names();
     let mut seen = std::collections::BTreeSet::new();
     let mut targets = Vec::with_capacity(tracked.len());
     for input in tracked {
-        let names: Vec<String> = if gradient_util::glob::is_pattern(&input.0) {
+        let matched_wildcard = gradient_util::glob::is_pattern(&input.0);
+        let names: Vec<String> = if matched_wildcard {
             declared
                 .iter()
                 .filter(|d| gradient_wildcard::candidate_matches_wildcard_pattern(&input.0, d))
@@ -178,15 +218,25 @@ fn targets(lock: &FlakeLock, tracked: &[InputName]) -> Result<Vec<Target>> {
             vec![input.0.clone()]
         };
         for name in names {
-            if seen.insert(name.clone()) {
-                targets.push(target(lock, name)?);
+            let keep_pinned_commit = matched_wildcard && lock.input_is_pinned(&name);
+            if keep_pinned_commit || !seen.insert(name.clone()) {
+                continue;
             }
+            match target(lock, name.clone(), matched_wildcard) {
+                Ok(target) => targets.push(target),
+                Err(reason) if matched_wildcard => input_skipped(&name, reason),
+                Err(reason) => return Err(reason),
+            }
+            ensure!(
+                targets.len() <= MAX_INPUTS_PER_UPDATE,
+                "The wildcards match more than {MAX_INPUTS_PER_UPDATE} flake inputs."
+            );
         }
     }
     Ok(targets)
 }
 
-fn target(lock: &FlakeLock, input: String) -> Result<Target> {
+fn target(lock: &FlakeLock, input: String, matched_wildcard: bool) -> Result<Target> {
     let node_name = lock
         .input_node_name(&input)
         .with_context(|| format!("tracked input `{input}` is not a direct flake input"))?
@@ -195,22 +245,59 @@ fn target(lock: &FlakeLock, input: String) -> Result<Target> {
         .nodes
         .get(&node_name)
         .with_context(|| format!("lock node `{node_name}` missing for input `{input}`"))?;
-    if let Some(original) = &node.original {
-        gradient_types::fetch_source_allowlist_and_request_validation::ValidatedFetchTreeInputAttributes::check(original)
-            .with_context(|| {
-                format!("The `original` reference for input `{input}` doesn't point to a remote source")
-            })?;
-    }
-    let reference = node
-        .original_ref()
+    ensure!(
+        !lock.input_is_pinned(&input),
+        "`flake.nix` pins the input `{input}` to a commit."
+    );
+    let original = node
+        .original
+        .as_ref()
+        .with_context(|| format!("read `original` of input `{input}`"))?;
+    gradient_types::fetch_source_allowlist_and_request_validation::ValidatedFetchTreeInputAttributes::check(original)
+        .with_context(|| {
+            format!("The `original` reference for input `{input}` doesn't point to a remote source")
+        })?;
+    let reference = LockedRef::from_map(original)
+        .and_then(|reference| {
+            check_input_update_supported(&reference, original).map(|()| reference)
+        })
         .with_context(|| format!("read `original` of input `{input}`"))?;
     let old_rev = node.locked_rev().map(str::to_owned);
     Ok(Target {
         input,
+        matched_wildcard,
         node_name,
         reference,
         old_rev,
     })
+}
+
+fn check_input_update_supported(
+    reference: &LockedRef,
+    original: &Map<String, Value>,
+) -> Result<()> {
+    match reference {
+        LockedRef::Sourcehut { .. } => {
+            bail!("The updater doesn't support flake inputs of the type `sourcehut`.")
+        }
+        LockedRef::Github {
+            host: Some(host), ..
+        } if host != GITHUB_HOST => {
+            bail!("the updater doesn't support GitHub inputs on {host} yet")
+        }
+        LockedRef::Git { .. } => {
+            for option in ["lfs", "exportIgnore", "verifyCommit"] {
+                ensure!(
+                    original
+                        .get(option)
+                        .is_none_or(|value| *value == Value::Bool(false)),
+                    "The updater doesn't support the option `{option}` of Git inputs."
+                );
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn bump(
@@ -223,6 +310,7 @@ fn bump(
         node_name,
         reference,
         old_rev,
+        matched_wildcard: _,
     } = target;
     if old_rev.as_deref() == Some(resolved.rev.as_str()) {
         return Ok(None);
@@ -232,7 +320,7 @@ fn bump(
         .nodes
         .get_mut(&node_name)
         .with_context(|| format!("lock node `{node_name}` missing for input `{input}`"))?;
-    let locked = node.locked.get_or_insert_with(Default::default);
+    let mut locked = node.original.clone().unwrap_or_default();
     locked.insert("rev".into(), Value::from(resolved.rev.clone()));
     locked.insert("narHash".into(), Value::from(resolved.nar_hash));
     locked.insert("lastModified".into(), Value::from(resolved.last_modified));
@@ -241,6 +329,8 @@ fn bump(
         Some(r) => locked.insert("ref".into(), Value::from(r)),
         None => locked.remove("ref"),
     };
+    locked.sort_keys();
+    node.locked = Some(locked);
 
     Ok(Some(BumpedInput {
         name: input,
@@ -283,6 +373,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     enum Event {
         Queued(Vec<String>),
+        Skipped(String, String),
         Started(usize),
         Finished(usize, bool),
     }
@@ -302,6 +393,12 @@ mod tests {
 
         fn finished(&self, index: usize, resolved: bool) {
             self.0.lock().push(Event::Finished(index, resolved));
+        }
+
+        fn input_skipped(&self, input: &str, reason: &anyhow::Error) {
+            self.0
+                .lock()
+                .push(Event::Skipped(input.to_owned(), format!("{reason:#}")));
         }
     }
 
@@ -391,6 +488,35 @@ mod tests {
             self.0.wait().await;
             Ok(resolved_at("1111111111111111111111111111111111111111"))
         }
+    }
+
+    #[tokio::test]
+    async fn an_input_pinned_to_a_commit_keeps_it() {
+        let lock = serde_json::json!({
+            "nodes": {
+                "dep": {
+                    "locked": { "narHash": "sha256-OLD", "owner": "o", "repo": "dep", "rev": "1".repeat(40), "type": "github" },
+                    "original": { "owner": "o", "repo": "dep", "rev": "1".repeat(40), "type": "github" }
+                },
+                "root": { "inputs": { "dep": "dep" } }
+            },
+            "root": "root",
+            "version": 7
+        })
+        .to_string();
+        let generator = FlakeLockGenerator::new(FakeResolver(HashMap::new()));
+        let progress = RecordedProgress::default();
+
+        let unchanged = generator
+            .produce(lock.as_bytes(), &["*".into()], &progress)
+            .await
+            .unwrap();
+        assert!(unchanged.is_none());
+        let refused = generator
+            .produce(lock.as_bytes(), &["dep".into()], &progress)
+            .await
+            .unwrap_err();
+        assert!(format!("{refused:#}").contains("pins the input `dep` to a commit"));
     }
 
     #[tokio::test]
@@ -668,6 +794,87 @@ mod tests {
             "refs/heads/main",
             "git locked blocks keep their ref alongside rev"
         );
+        assert!(
+            !locked.contains_key("revCount"),
+            "the count of the old commit must not stay"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wildcard_updates_supported_inputs_and_reports_the_others() {
+        let github = |repo: &str| {
+            serde_json::json!({
+                "locked": { "owner": "o", "repo": repo, "rev": "1111111111111111111111111111111111111111", "type": "github" },
+                "original": { "owner": "o", "repo": repo, "type": "github" }
+            })
+        };
+        let with_original =
+            |original: serde_json::Value| serde_json::json!({ "original": original });
+        let lock = serde_json::json!({
+            "nodes": {
+                "nixpkgs": github("nixpkgs"),
+                "unreachable": github("unreachable"),
+                "archive": with_original(serde_json::json!({ "type": "tarball", "url": "https://example.com/a.tar.gz" })),
+                "large": with_original(serde_json::json!({ "type": "git", "url": "https://example.com/large.git", "lfs": true })),
+                "root": { "inputs": {
+                    "archive": "archive", "follower": ["nixpkgs"], "large": "large",
+                    "nixpkgs": "nixpkgs", "unreachable": "unreachable"
+                } }
+            },
+            "root": "root",
+            "version": 7
+        })
+        .to_string();
+        let lockgen = FlakeLockGenerator::new(FakeResolver(HashMap::from([(
+            "nixpkgs".into(),
+            resolved_at("2222222222222222222222222222222222222222"),
+        )])));
+        let progress = RecordedProgress::default();
+
+        let patch = lockgen
+            .produce(lock.as_bytes(), &["*".into()], &progress)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(patch.bumped.len(), 1);
+        assert_eq!(patch.bumped[0].name, "nixpkgs");
+        let mut skipped: Vec<String> = progress
+            .0
+            .lock()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Skipped(input, _) => Some(input.clone()),
+                _ => None,
+            })
+            .collect();
+        skipped.sort();
+        assert_eq!(skipped, ["archive", "follower", "large", "unreachable"]);
+
+        let mut skipped = 0;
+        let supported =
+            select_supported_inputs(lock.as_bytes(), &["*".into()], |_, _| skipped += 1).unwrap();
+        assert_eq!((supported.len(), skipped), (2, 3));
+
+        let named = lockgen
+            .produce(lock.as_bytes(), &["archive".into()], &progress)
+            .await
+            .unwrap_err();
+        assert!(format!("{named:#}").contains("tarball"), "{named:#}");
+    }
+
+    #[test]
+    fn a_wildcard_that_matches_too_many_inputs_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..=MAX_INPUTS_PER_UPDATE)
+            .map(|n| format!("i{n}"))
+            .collect();
+        write_github_inputs(
+            dir.path(),
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let lock = std::fs::read(dir.path().join("flake.lock")).unwrap();
+        let refused = select_supported_inputs(&lock, &["*".into()], |_, _| {}).unwrap_err();
+        assert!(refused.to_string().contains("more than"), "{refused:#}");
     }
 
     #[tokio::test]

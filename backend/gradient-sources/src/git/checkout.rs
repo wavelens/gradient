@@ -12,6 +12,7 @@ use super::git_network_limits::{
     blocking_git_fetch_limit_exceeded_reason_before_connect,
     build_fetch_options_with_time_and_size_limits_and_optional_shallow,
 };
+use super::git_repository_limits::UnpackedRepositoryTotals;
 use super::submodules::{fetch_submodules_into_repository, list_submodules_in_tree};
 use anyhow::{Context, Result};
 use git2::{Commit, Direction, ObjectType, Oid, Remote, Repository, Tree};
@@ -43,19 +44,14 @@ impl SubmoduleFetch {
 pub fn checkout_commit(
     url: &RepositoryUrl,
     commit: &str,
+    submodules: SubmoduleFetch,
     credentials: &GitOperationCredentials,
 ) -> Result<TempDir> {
     let checkout = tempfile::Builder::new()
         .prefix("gradient-fetch-")
         .tempdir()
         .context("create the checkout directory")?;
-    checkout_commit_into(
-        checkout.path(),
-        url,
-        commit,
-        SubmoduleFetch::Skip,
-        credentials,
-    )?;
+    checkout_commit_into(checkout.path(), url, commit, submodules, credentials)?;
     Ok(checkout)
 }
 
@@ -69,7 +65,16 @@ pub fn checkout_commit_into(
     run_blocking_libgit2_operation_with_git_credentials(
         credentials,
         BlockingGitFetchOperationLimits::ordinary_fetch_operation_limits(),
-        || check_out_into(dir, url, parse_commit(commit)?, submodules),
+        || {
+            check_out_into(
+                dir,
+                url,
+                parse_commit(commit)?,
+                submodules,
+                1,
+                &mut UnpackedRepositoryTotals::default(),
+            )
+        },
     )
 }
 
@@ -144,18 +149,24 @@ pub fn fetch_commit_into_new_bare_temporary_repository(
                 oid,
             )?
             .tree_id();
+            let tree = repository
+                .find_tree(tree)
+                .context("read the tree of the fetched commit")?;
+            let mut totals = UnpackedRepositoryTotals::default();
             let mut submodule_commits_by_path = BTreeMap::new();
             if submodules == SubmoduleFetch::Include {
                 fetch_submodules_into_repository(
                     &repository,
-                    &repository
-                        .find_tree(tree)
-                        .context("read the tree of the fetched commit")?,
+                    &tree,
                     url,
                     Path::new(""),
+                    1,
+                    &mut totals,
                     &mut submodule_commits_by_path,
                 )?;
             }
+            totals.add_tree_usage(&repository, &tree, &submodule_commits_by_path)?;
+            drop(tree);
             Ok(FetchedCommitInTemporaryBareRepository {
                 repository,
                 commit: oid,
@@ -188,10 +199,14 @@ fn check_out_into(
     url: &RepositoryUrl,
     oid: Oid,
     submodules: SubmoduleFetch,
+    submodule_depth: usize,
+    totals: &mut UnpackedRepositoryTotals,
 ) -> Result<()> {
     let repo = Repository::init(dir).context("init the checkout")?;
     let pinned =
         fetch_commit_by_object_id_from_url_into_repository(&repo, url.git_connection_url(), oid)?;
+    let tree = pinned.tree().context("read the tree of the commit")?;
+    totals.add_tree_usage(&repo, &tree, &BTreeMap::new())?;
     let mut options = git2::build::CheckoutBuilder::new();
     options.force();
     repo.checkout_tree(pinned.as_object(), Some(&mut options))
@@ -201,13 +216,15 @@ fn check_out_into(
     if submodules == SubmoduleFetch::Skip {
         return Ok(());
     }
-    let tree = pinned.tree().context("read the tree of the commit")?;
     for submodule in list_submodules_in_tree(&repo, &tree, url)? {
+        totals.add_submodule(submodule_depth)?;
         check_out_into(
             &dir.join(&submodule.path),
             &submodule.url,
             submodule.commit,
             SubmoduleFetch::Include,
+            submodule_depth + 1,
+            totals,
         )
         .with_context(|| format!("check out submodule {}", submodule.path.display()))?;
     }

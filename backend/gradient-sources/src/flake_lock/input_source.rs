@@ -77,8 +77,7 @@ fn repository_of(original: &Map<String, Value>) -> Option<(String, Option<String
             ),
             ref_,
         ),
-        LockedRef::Git { url, ref_ } => (url, ref_),
-        _ => return None,
+        LockedRef::Git { url, ref_, .. } => (url, ref_),
     };
     let branch = branch.map(|b| b.strip_prefix("refs/heads/").unwrap_or(&b).to_owned());
     Some((url, branch))

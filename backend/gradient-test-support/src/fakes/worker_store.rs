@@ -7,7 +7,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use gradient_util::store_path::strip_store_prefix;
-use gradient_wire::traits::WorkerStore;
+use gradient_wire::traits::{FinishedNarArchive, WorkerStore};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -52,8 +52,10 @@ impl WorkerStore for FakeWorkerStore {
         Ok(self.present.lock().unwrap().contains(store_path))
     }
 
-    async fn add_nar(&self, name: &str, nar: Vec<u8>) -> Result<String> {
-        let path = fake_nar_path(name, &nar);
+    async fn add_nar(&self, name: &str, mut nar: FinishedNarArchive) -> Result<String> {
+        let mut contents = Vec::new();
+        std::io::Read::read_to_end(&mut nar.file, &mut contents)?;
+        let path = fake_nar_path(name, &contents);
         self.present.lock().unwrap().insert(path.clone());
         Ok(path)
     }

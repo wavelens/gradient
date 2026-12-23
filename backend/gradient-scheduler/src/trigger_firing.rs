@@ -395,7 +395,7 @@ pub(crate) async fn apply_to_task(
 ) -> bool {
     let metadata = commit_metadata(&scheduler.db, task, &head.commit).await;
     let missing_metadata = metadata.is_none();
-    let (msg, author) = metadata.unwrap_or_default();
+    let (message, author) = metadata.unzip();
     let outcome = apply_trigger(
         &scheduler.db.worker_db,
         &scheduler.db.events,
@@ -405,8 +405,8 @@ pub(crate) async fn apply_to_task(
             trigger_type: cfg.trigger_type(),
             branch: head.branch,
             commit_hash: head.commit.clone(),
-            commit_message: Some(msg),
-            author_name: Some(author),
+            commit_message: message,
+            author_name: author,
             manual: false,
             honors_skip_marker: trigger_config_honors_skip_marker(cfg),
             code_trust: EvaluationCodeTrust::CodeWithProjectCredentials,
