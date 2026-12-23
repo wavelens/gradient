@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, anyhow};
 use nix_bindings::eval_cache::{AttrCursor, EvalCache};
 use nix_bindings::flake::{
-    FetchersSettings, FlakeReference, FlakeReferenceParseFlags, FlakeSettings, LockFlags,
+    FetchersSettings, FlakeReference, FlakeReferenceParseFlags, FlakeSettings, LockFlags, LockMode,
     LockedFlake,
 };
 use nix_bindings::{Context, EvalState};
@@ -117,8 +117,8 @@ impl<'a> FlakeWalker<'a> {
         wildcards: &[String],
     ) -> Result<(Vec<DiscoveryShard>, Vec<AttrError>)> {
         let root = self.root()?;
-        let (includes, _) = wildcard_walk::parse_patterns(wildcards);
-        let (shards, errors) = wildcard_walk::plan_shards(&root, &includes);
+        let (includes, excludes) = wildcard_walk::parse_patterns(wildcards);
+        let (shards, errors) = wildcard_walk::plan_shards(&root, &includes, &excludes);
 
         Ok((
             shards.into_iter().map(DiscoveryShard::from).collect(),
@@ -192,7 +192,11 @@ pub(crate) fn lock_flake(
     let (reference, _frag) = FlakeReference::parse(ctx, fetch, flake, &parse_flags, flake_ref)
         .with_context(|| format!("parse flake reference '{flake_ref}'"))?;
 
-    let mut lock_flags = LockFlags::new(ctx, flake)?;
+    let mut lock_flags = LockFlags::new(ctx, flake)?.set_mode(if overrides.is_empty() {
+        LockMode::Check
+    } else {
+        LockMode::Virtual
+    })?;
     for (name, ref_str) in overrides {
         let (override_ref, _) = FlakeReference::parse(ctx, fetch, flake, &parse_flags, ref_str)
             .with_context(|| format!("parse override flake reference '{ref_str}'"))?;

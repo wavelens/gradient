@@ -131,36 +131,52 @@ impl Sink<'_> {
     }
 }
 
-fn wildcard_children<N: WalkNode>(
-    node: &N,
-    path: &[String],
-    only: Option<&[String]>,
-    glob: Option<&str>,
-    diags: &mut Vec<AttrError>,
-) -> Vec<String> {
-    let names = tolerate(node.child_names(), path, diags);
-    names
-        .into_iter()
-        .filter(|n| {
+struct WalkState<'a> {
+    sink: Sink<'a>,
+    diags: &'a mut Vec<AttrError>,
+    excludes: &'a [Vec<String>],
+}
+
+impl WalkState<'_> {
+    fn is_path_excluded(&self, parent: &[String], name: &str) -> bool {
+        self.excludes.iter().any(|exclude| {
+            exclude
+                .split_last()
+                .is_some_and(|(last, above)| last == name && above == parent)
+        })
+    }
+
+    fn wildcard_children<N: WalkNode>(
+        &mut self,
+        node: &N,
+        path: &[String],
+        rest: &[String],
+        only: Option<&[String]>,
+        glob: Option<&str>,
+    ) -> Vec<String> {
+        let mut names = self.tolerate(node.child_names(), path);
+        names.retain(|n| {
             glob.is_none_or(|glob| matches_pattern_with_only_star_wildcard(glob, n))
                 && only.is_none_or(|only| only.contains(n))
-        })
-        .collect()
-}
+                && !(rest.is_empty() && self.is_path_excluded(path, n))
+        });
 
-fn tolerate<T: Default>(res: Result<T>, path: &[String], diags: &mut Vec<AttrError>) -> T {
-    attempt(res, path, diags).unwrap_or_default()
-}
+        names
+    }
 
-/// Failed members stay failed; reuse the cached error.
-fn attempt<T>(res: Result<T>, path: &[String], diags: &mut Vec<AttrError>) -> Option<T> {
-    res.map_err(|e| {
-        diags.push(AttrError {
-            attr: segments_to_pattern(path),
-            message: format!("{e:#}"),
+    fn tolerate<T: Default>(&mut self, res: Result<T>, path: &[String]) -> T {
+        self.attempt(res, path).unwrap_or_default()
+    }
+
+    fn attempt<T>(&mut self, res: Result<T>, path: &[String]) -> Option<T> {
+        res.map_err(|e| {
+            self.diags.push(AttrError {
+                attr: segments_to_pattern(path),
+                message: format!("{e:#}"),
+            })
         })
-    })
-    .ok()
+        .ok()
+    }
 }
 
 enum Seg<'a> {
@@ -184,38 +200,28 @@ fn traverse<N: WalkNode>(
     path: &[String],
     segs: &[String],
     only: Option<&[String]>,
-    sink: &mut Sink<'_>,
-    diags: &mut Vec<AttrError>,
+    state: &mut WalkState<'_>,
 ) {
     let Some((seg, rest)) = segs.split_first() else {
-        match sink {
-            Sink::Derivations { out, .. } => {
-                if tolerate(is_leaf(node), path, diags) {
-                    out.push(segments_to_pattern(path));
-                }
-            }
-            Sink::Shards(_) => sink.emit_leaf(path.to_vec()),
+        if matches!(state.sink, Sink::Shards(_)) || state.tolerate(is_leaf(node), path) {
+            state.sink.emit_leaf(path.to_vec());
         }
         return;
     };
 
     match segment(seg) {
         Seg::Literal => {
+            if rest.is_empty() && state.is_path_excluded(path, seg) {
+                return;
+            }
+
             let mut p = path.to_vec();
             p.push(seg.clone());
-            if let Some(child) = tolerate(node.child(seg), &p, diags) {
-                traverse(&child, &p, rest, only, sink, diags);
+            if let Some(child) = state.tolerate(node.child(seg), &p) {
+                traverse(&child, &p, rest, only, state);
             }
         }
-        Seg::Any => level(
-            node,
-            path,
-            rest,
-            only,
-            Pattern { seg, glob: None },
-            sink,
-            diags,
-        ),
+        Seg::Any => level(node, path, rest, only, Pattern { seg, glob: None }, state),
         Seg::Glob(glob) => level(
             node,
             path,
@@ -225,10 +231,9 @@ fn traverse<N: WalkNode>(
                 seg,
                 glob: Some(glob),
             },
-            sink,
-            diags,
+            state,
         ),
-        Seg::Deep => nested(node, path, seg, rest, only, sink, diags),
+        Seg::Deep => nested(node, path, seg, rest, only, state),
     }
 }
 
@@ -243,28 +248,27 @@ fn level<N: WalkNode>(
     rest: &[String],
     only: Option<&[String]>,
     pattern: Pattern<'_>,
-    sink: &mut Sink<'_>,
-    diags: &mut Vec<AttrError>,
+    state: &mut WalkState<'_>,
 ) {
     let Pattern { seg, glob } = pattern;
-    let names = wildcard_children(node, path, only, glob, diags);
-    if sink.restrict(path, seg, rest, &names) {
+    let names = state.wildcard_children(node, path, rest, only, glob);
+    if state.sink.restrict(path, seg, rest, &names) {
         return;
     }
 
     for name in names {
         let mut p = path.to_vec();
         p.push(name.clone());
-        let Some(child) = tolerate(node.child(&name), &p, diags) else {
+        let Some(child) = state.tolerate(node.child(&name), &p) else {
             continue;
         };
 
         if rest.is_empty() {
-            if tolerate(is_leaf(&child), &p, diags) {
-                sink.emit_leaf(p);
+            if state.tolerate(is_leaf(&child), &p) {
+                state.sink.emit_leaf(p);
             }
         } else {
-            traverse(&child, &p, rest, None, sink, diags);
+            traverse(&child, &p, rest, None, state);
         }
     }
 }
@@ -276,58 +280,57 @@ fn nested<N: WalkNode>(
     seg: &str,
     rest: &[String],
     only: Option<&[String]>,
-    sink: &mut Sink<'_>,
-    diags: &mut Vec<AttrError>,
+    state: &mut WalkState<'_>,
 ) {
-    let names = wildcard_children(node, path, only, None, diags);
-    if sink.restrict(path, seg, rest, &names) {
+    let names = state.wildcard_children(node, path, rest, only, None);
+    if state.sink.restrict(path, seg, rest, &names) {
         return;
     }
 
     for name in names {
         let mut p = path.to_vec();
         p.push(name.clone());
-        let Some(child) = tolerate(node.child(&name), &p, diags) else {
+        let Some(child) = state.tolerate(node.child(&name), &p) else {
             continue;
         };
 
         if rest.is_empty() {
-            let Some(leaf) = attempt(is_leaf(&child), &p, diags) else {
+            let Some(leaf) = state.attempt(is_leaf(&child), &p) else {
                 continue;
             };
             if leaf {
-                sink.emit_leaf(p);
-            } else if tolerate(child.is_opaque(), &p, diags) {
+                state.sink.emit_leaf(p);
+            } else if state.tolerate(child.is_opaque(), &p) {
                 continue;
             } else {
-                let Some(subs) = attempt(child.child_names(), &p, diags) else {
-                    continue;
-                };
-                if sink.defer_children(&p, &subs) {
+                let subs = state.wildcard_children(&child, &p, rest, None, None);
+                if state.sink.defer_children(&p, &subs) {
                     continue;
                 }
 
                 for sub in subs {
                     let mut q = p.clone();
                     q.push(sub.clone());
-                    let Some(gc) = tolerate(child.child(&sub), &q, diags) else {
+                    let Some(gc) = state.tolerate(child.child(&sub), &q) else {
                         continue;
                     };
-                    if tolerate(is_leaf(&gc), &q, diags) {
-                        sink.emit_leaf(q);
+                    if state.tolerate(is_leaf(&gc), &q) {
+                        state.sink.emit_leaf(q);
                     }
                 }
             }
-        } else if is_opaque_set(&child, &p, diags) {
+        } else if is_opaque_set(&child, &p, state) {
             continue;
         } else {
-            traverse(&child, &p, rest, None, sink, diags);
+            traverse(&child, &p, rest, None, state);
         }
     }
 }
 
-fn is_opaque_set<N: WalkNode>(child: &N, path: &[String], diags: &mut Vec<AttrError>) -> bool {
-    attempt(child.is_opaque(), path, diags).is_none_or(|opaque| opaque)
+fn is_opaque_set<N: WalkNode>(child: &N, path: &[String], state: &mut WalkState<'_>) -> bool {
+    state
+        .attempt(child.is_opaque(), path)
+        .is_none_or(|opaque| opaque)
 }
 
 pub fn discover<N: WalkNode>(
@@ -375,15 +378,17 @@ fn collect_derivations<N: WalkNode>(
             &[],
             &segs,
             only,
-            &mut Sink::Derivations {
-                out: &mut out,
-                deferred: deferred.as_deref_mut(),
+            &mut WalkState {
+                sink: Sink::Derivations {
+                    out: &mut out,
+                    deferred: deferred.as_deref_mut(),
+                },
+                diags: &mut diags,
+                excludes,
             },
-            &mut diags,
         );
     }
 
-    out.retain(|p| !excludes.contains(&parse_pattern(p).1));
     out.sort();
     out.dedup();
     diags.sort();
@@ -410,6 +415,7 @@ pub fn parse_patterns(wildcards: &[String]) -> (Vec<Vec<String>>, Vec<Vec<String
 pub fn plan_shards<N: WalkNode>(
     root: &N,
     includes: &[Vec<String>],
+    excludes: &[Vec<String>],
 ) -> (Vec<Shard>, Vec<AttrError>) {
     let mut shards = Vec::new();
     let mut diags = Vec::new();
@@ -420,8 +426,11 @@ pub fn plan_shards<N: WalkNode>(
             &[],
             &segs,
             None,
-            &mut Sink::Shards(&mut shards),
-            &mut diags,
+            &mut WalkState {
+                sink: Sink::Shards(&mut shards),
+                diags: &mut diags,
+                excludes,
+            },
         );
     }
     diags.sort();
@@ -705,6 +714,63 @@ mod tests {
     }
 
     #[test]
+    fn an_excluded_attribute_is_never_evaluated() {
+        let root = StubNode::set(vec![(
+            "packages",
+            StubNode::set(vec![
+                ("hello", StubNode::drv()),
+                ("broken", StubNode::throwing()),
+                (
+                    "nested",
+                    StubNode::set(vec![
+                        ("inner", StubNode::drv()),
+                        ("broken", StubNode::throwing()),
+                    ]),
+                ),
+            ]),
+        )]);
+        let excludes = [
+            segs(&["packages", "broken"]),
+            segs(&["packages", "nested", "broken"]),
+        ];
+
+        for (pattern, expected) in [
+            (vec!["packages", "*"], vec!["packages.hello"]),
+            (
+                vec!["packages", "**"],
+                vec!["packages.hello", "packages.nested.inner"],
+            ),
+            (vec!["packages", "broken"], vec![]),
+        ] {
+            let (got, errors) = discover(&&root, &[segs(&pattern)], &excludes);
+
+            assert_eq!(got, expected, "{pattern:?}");
+            assert!(errors.is_empty(), "{pattern:?}: {errors:?}");
+        }
+        assert_eq!(root.children["packages"].children["broken"].forced.get(), 0);
+    }
+
+    #[test]
+    fn a_plan_leaves_excluded_attributes_out() {
+        let root = tree();
+        let excludes = [segs(&["packages", "x86_64-linux", "hello"])];
+
+        let (got, _) = plan_shards(
+            &&root,
+            &[segs(&["packages", "x86_64-linux", "*"])],
+            &excludes,
+        );
+
+        assert_eq!(
+            got,
+            vec![restricted(
+                &["packages", "x86_64-linux", "*"],
+                &["cowsay", "nested"]
+            )]
+        );
+    }
+
+    #[test]
     fn discover_checks_star() {
         let root = tree();
         let got = discover(&&root, &[segs(&["checks", "**"])], &[]).0;
@@ -877,7 +943,7 @@ mod tests {
     }
 
     fn shards(root: &StubNode, pattern: &[&str]) -> Vec<Shard> {
-        plan_shards(&root, &[segs(pattern)]).0
+        plan_shards(&root, &[segs(pattern)], &[]).0
     }
 
     fn residual(parts: &[&str]) -> Shard {
@@ -898,7 +964,7 @@ mod tests {
         let original = discover(&root, &[segs(pattern)], &[]).0;
 
         let mut union = Vec::new();
-        let mut queue = plan_shards(&root, &[segs(pattern)]).0;
+        let mut queue = plan_shards(&root, &[segs(pattern)], &[]).0;
         while let Some(shard) = queue.pop() {
             let names = shard.only.clone().unwrap_or_default();
             let batches: Vec<Option<&[String]>> = match shard.only {
@@ -943,7 +1009,7 @@ mod tests {
             ]),
         )]);
         for wildcard in ["*", "**"] {
-            let (got, errors) = plan_shards(&&root, &[segs(&["hydraJobs", wildcard])]);
+            let (got, errors) = plan_shards(&&root, &[segs(&["hydraJobs", wildcard])], &[]);
             assert_eq!(got, vec![restricted(&["hydraJobs", wildcard], &["a", "b"])]);
             assert!(errors.is_empty(), "no child was forced: {errors:?}");
         }
@@ -1098,6 +1164,7 @@ mod tests {
         let got = plan_shards(
             &&root,
             &[segs(&["packages", "**"]), segs(&["checks", "**"])],
+            &[],
         )
         .0;
         assert_eq!(

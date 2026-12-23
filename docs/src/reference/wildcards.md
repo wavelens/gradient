@@ -45,7 +45,7 @@ services.gradient.state.tasks.web.wildcard = [
 | `*` | Matches any name at one level. At the end of a pattern, only derivations on that level match |
 | `**` | Matches any name at one level, plus a nested attribute set on the next level if the pattern ends there. `a.**.**` and `a.**` mean the same thing |
 | `x86_64-*` | Matches part of a name at one level |
-| `!path` | Removes an exact path that earlier patterns selected |
+| `!path` | Exclude an exact path. Evaluations skip that attribute. For patterns with `**` at the end, the exclusion can cover a whole attribute set |
 | `"a.b"` | A segment in quotes, needed for names that contain dots or other special characters |
 
 ## Levels
