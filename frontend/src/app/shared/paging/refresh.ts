@@ -7,7 +7,7 @@
 import { DOCUMENT, DestroyRef, inject } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import {
-  EMPTY, Observable, OperatorFunction, catchError, defer, exhaustMap, filter, fromEvent, interval, map, merge, of, repeat, tap, throwError, timeout,
+  EMPTY, Observable, OperatorFunction, catchError, defer, exhaustMap, filter, fromEvent, interval, merge, of, repeat, tap, throwError, timeout,
 } from 'rxjs';
 import { ApiError, isNonRetryableApiError } from '@core/services/api.service';
 
@@ -60,11 +60,14 @@ export function reloadOneAtATime<T>(request: () => Observable<T>): OperatorFunct
 /// A timer and the return of the browser tab to view both start `fetch` again. A list in a background tab can catch up without a reload. A failed run does not clear the content on screen. Later ticks retry the run.
 export function runReloadIntervalWhileTabVisible(fetch: () => Observable<unknown>, millisecondsBetweenVisibleReloads = 15_000): void {
   let lastReload = Date.now();
-  whileTabVisible(inject(DOCUMENT), interval(millisecondsBetweenVisibleReloads))
+  const document = inject(DOCUMENT);
+  merge(
+    interval(millisecondsBetweenVisibleReloads),
+    fromEvent(document, 'visibilitychange').pipe(filter(() => Date.now() - lastReload >= millisecondsBetweenVisibleReloads)),
+  )
     .pipe(
-      map(() => Date.now()),
-      filter((now) => now - lastReload >= millisecondsBetweenVisibleReloads),
-      tap((now) => (lastReload = now)),
+      filter(() => document.visibilityState === 'visible'),
+      tap(() => (lastReload = Date.now())),
       exhaustMap(() => giveUpAfterTimeout(fetch()).pipe(catchError(() => EMPTY))),
       takeUntilDestroyed(inject(DestroyRef)),
     )

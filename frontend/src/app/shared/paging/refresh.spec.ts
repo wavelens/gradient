@@ -63,6 +63,16 @@ describe('runReloadIntervalWhileTabVisible', () => {
     expect(fetch).toHaveBeenCalledTimes(3);
   });
 
+  it('reloads on the next tick after a late one', () => {
+    const fetch = vi.fn(() => of(1));
+    TestBed.runInInjectionContext(() => runReloadIntervalWhileTabVisible(fetch, 1000));
+    vi.setSystemTime(Date.now() + 50);
+    vi.advanceTimersByTime(1000);
+    vi.setSystemTime(Date.now() - 50);
+    vi.advanceTimersByTime(1000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('skips ticks in a hidden tab and catches up when the tab shows again', () => {
     const fetch = vi.fn(() => of(1));
     TestBed.runInInjectionContext(() => runReloadIntervalWhileTabVisible(fetch, 1000));
