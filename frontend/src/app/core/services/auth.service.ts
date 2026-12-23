@@ -18,7 +18,7 @@ import { removeSavedConnectRepositoryWizardInput } from '@shared/git-host-connec
 
 const SIGNED_OUT_KEY = 'gradient-signed-out';
 
-const indicatesSignedOut = (error: unknown): boolean => error instanceof ApiError && error.status === 401;
+const indicatesSignedOut = (error: unknown): boolean => error instanceof ApiError && [401, 403].includes(error.status);
 
 @Injectable({ providedIn: 'root' })
 export class AuthService {

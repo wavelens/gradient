@@ -172,6 +172,16 @@ describe('AuthService session probe', () => {
     expect(signInFor(anonymous)).toBe('/account/login?next=%2Fteams');
   });
 
+  it('sends the session of a deactivated account to the sign-in page', async () => {
+    const refuse = () => httpMock.expectOne(userUrl).flush({ error: true, message: 'Account is deactivated' }, { status: 403, statusText: 'Forbidden' });
+    boot(refuse);
+    expect(service.isAuthenticated()).toBe(false);
+    expect(service.serverUnreachable()).toBe(false);
+    const check = firstValueFrom(service.stillSignedIn());
+    refuse();
+    expect(await check).toBe(false);
+  });
+
   it('reports a lost session when the server no longer finds a session cookie', async () => {
     boot(() => httpMock.expectOne(userUrl).flush({ error: false, message: user }));
     const check = firstValueFrom(service.stillSignedIn());
