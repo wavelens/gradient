@@ -13,22 +13,40 @@ fail() {
     exit 1
 }
 
+tag_reject_reason() {
+    local tag=$1 version commit
+    if ! grep -qxE "$stable$prerelease" <<< "$tag"; then
+        echo "$tag is not a release tag. Use vX.Y.Z or vX.Y.Z-<pre-release>."
+        return
+    fi
+
+    version=$(git show "$tag:backend/Cargo.toml" 2> /dev/null | sed -n 's/^version *= *"\(.*\)"$/\1/p' | sed 1q || true)
+    if [ "$tag" != "v$version" ]; then
+        echo "$tag does not match version $version in backend/Cargo.toml."
+        return
+    fi
+
+    commit=$(git rev-parse "$tag^{commit}")
+    if [ -z "$(git for-each-ref --contains "$commit" refs/remotes/origin/main 'refs/remotes/origin/release/*')" ]; then
+        echo "The commit of $tag is not on main or on a release/* branch."
+    fi
+}
+
 newest() {
-    git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | grep -xE -m1 "$1" || true
+    local tag reason
+    for tag in $(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | grep -xE "$1" || true); do
+        reason=$(tag_reject_reason "$tag")
+        if [ -z "$reason" ]; then
+            echo "$tag"
+            return
+        fi
+    done
 }
 
 check() {
-    local tag=$1 version commit
-    grep -qxE "$stable$prerelease" <<< "$tag" \
-        || fail "$tag is not a release tag. Use vX.Y.Z or vX.Y.Z-<pre-release>."
-
-    version=$(git show "$tag:backend/Cargo.toml" | sed -n 's/^version *= *"\(.*\)"$/\1/p' | sed 1q)
-    [ "$tag" = "v$version" ] \
-        || fail "$tag does not match version $version in backend/Cargo.toml."
-
-    commit=$(git rev-parse "$tag^{commit}")
-    [ -n "$(git for-each-ref --contains "$commit" refs/remotes/origin/main 'refs/remotes/origin/release/*')" ] \
-        || fail "The commit of $tag is not on main or on a release/* branch."
+    local reason
+    reason=$(tag_reject_reason "$1")
+    [ -z "$reason" ] || fail "$reason"
 }
 
 move_branches() {

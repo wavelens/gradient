@@ -64,7 +64,12 @@ pkgs.runCommand "release-tag-targets-check" { nativeBuildInputs = [ pkgs.git ]; 
   git checkout -q -b side v2.0.0
   release 2.0.1
   refuses v2.0.1 "is not on main or on a release/* branch"
+  test "$(script newest-stable)" = v2.0.0
   move
+  expect_on latest v2.0.0
+  expect_on beta v2.0.0
+
+  git push -q origin v2.0.1^{commit}:refs/heads/latest
   git checkout -q main
   release 2.1.0
   if script move-branches > refusal; then echo "latest left its history without an error"; exit 1; fi
@@ -72,10 +77,14 @@ pkgs.runCommand "release-tag-targets-check" { nativeBuildInputs = [ pkgs.git ]; 
   git fetch -q
   expect_on latest v2.0.1
   expect_on beta v2.1.0
+  git push -q --force origin v2.1.0^{commit}:refs/heads/latest
 
   release 3.0.0rc1
   refuses v3.0.0rc1 "is not a release tag"
   release 3.0.0 2.1.0
   refuses v3.0.0 "does not match version 2.1.0"
+  move
+  expect_on latest v2.1.0
+  expect_on beta v2.1.0
   touch $out
 ''
