@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,7 +78,7 @@ impl Scheduler {
 
     async fn clean_up_after_evaluation_abort(&self, evaluation: EvaluationId) {
         self.drop_import_waits(evaluation).await;
-        self.drop_input_waits(evaluation);
+        self.drop_input_waits(&HashSet::from([evaluation])).await;
         let sharing =
             crate::build_time_longest_chain::remove_evaluation_and_return_sharing_evaluations(
                 &self.critical_path_cache,

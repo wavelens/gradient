@@ -235,6 +235,9 @@ impl Scheduler {
         bytes_done: u64,
         bytes_total: Option<u64>,
     ) {
+        if bytes_done > 0 {
+            self.input_waits.mark_bytes_reported(worker_id, fetch_id);
+        }
         let signals = self
             .input_waits
             .waiters_of_fetch(worker_id, fetch_id)
@@ -261,13 +264,22 @@ impl Scheduler {
         self.dispatch_input_fetches().await;
     }
 
-    pub(crate) fn drop_input_waits(&self, evaluation: EvaluationId) {
-        let dropped = self
-            .input_waits
-            .drop_evaluations(&HashSet::from([evaluation]));
-        if dropped > 0 {
-            debug!(%evaluation, dropped, "dropped the input waits of an aborted evaluation");
+    pub(crate) async fn drop_input_waits(&self, evaluations: &HashSet<EvaluationId>) {
+        for fetch in self.input_waits.drop_evaluations(evaluations) {
+            self.cancel_input_fetch(&fetch, "No evaluation needs this input anymore.")
+                .await;
         }
+    }
+
+    async fn cancel_input_fetch(&self, fetch: &AssignedFetch, reason: &str) {
+        let abort = SessionSignal::Abort {
+            job_id: fetch.fetch_id.clone(),
+            reason: reason.to_owned(),
+        };
+        self.signal_workers(vec![(fetch.worker.clone(), abort)])
+            .await;
+        self.release_input_fetch(&fetch.worker, &fetch.fetch_id)
+            .await;
     }
 
     pub(crate) async fn settle_input_waits(&self) -> Result<()> {
@@ -291,7 +303,7 @@ impl Scheduler {
             .into_iter()
             .map(|e| e.id)
             .collect();
-        self.input_waits.drop_evaluations(&finished);
+        self.drop_input_waits(&finished).await;
         let now = Instant::now();
         self.fail_evaluations_waiting_on_inputs_without_worker_fetch_before_timeout(now)
             .await;
@@ -326,9 +338,22 @@ impl Scheduler {
             .input_waits
             .assigned_fetches_held_at_least_timeout(Duration::from_secs(seconds), now);
         for fetch in timed_out {
-            warn!(worker = %fetch.worker, fetch_id = %fetch.fetch_id, "The input fetch received no response in time. Trying another worker.");
-            self.release_input_fetch(&fetch.worker, &fetch.fetch_id)
+            self.cancel_input_fetch(&fetch, "The download of the input reached the time limit.")
                 .await;
+            if fetch.bytes_reported {
+                let taken = self
+                    .input_waits
+                    .take_fetched(&fetch.worker, &fetch.fetch_id);
+                let message = format!(
+                    "The download of the input took longer than {} minutes.",
+                    seconds.div_ceil(60)
+                );
+                let waiters = taken.map(|(_, waiters)| waiters).unwrap_or_default();
+                self.answer_inputs(waiters, InputOutcome::Failed { message })
+                    .await;
+                continue;
+            }
+            warn!(worker = %fetch.worker, fetch_id = %fetch.fetch_id, "The input fetch received no response in time. Trying another worker.");
             self.exclude_worker_from_input_fetch_and_reassign_or_fail_waiting_evaluations(
                 &fetch.worker,
                 &fetch.fetch_id,
@@ -434,6 +459,7 @@ impl Scheduler {
                 fetch_id: fetch_id.clone(),
                 worker: worker.clone(),
                 input_fetch_handed_to_worker_at: Instant::now(),
+                bytes_reported: false,
             };
             if !self.input_waits.assign(&fetch.fetch_key, assigned) {
                 self.release_input_fetch(&worker, &fetch_id).await;

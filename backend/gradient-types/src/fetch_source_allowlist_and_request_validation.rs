@@ -271,6 +271,30 @@ impl AllowedFetchRequest {
         }
     }
 
+    pub fn host_and_port(&self) -> Option<(String, u16)> {
+        let Some(url) = self.url_to_fetch() else {
+            return match &self.arguments {
+                FetchRequestArguments::Tree(attributes) => {
+                    host_for_flake_input(&attributes.0).map(|host| (host.to_owned(), 443))
+                }
+                FetchRequestArguments::Url(_) => None,
+            };
+        };
+        if is_scp_like_git_url(url) && !url.contains("://") {
+            let (user_and_host, _) = url.split_once(':')?;
+            let (_, host) = user_and_host.rsplit_once('@')?;
+            return Some((host.to_owned(), 22));
+        }
+        let (scheme, _) = url.split_once("://")?;
+        let transport = scheme.rsplit('+').next().unwrap_or(scheme);
+        let url = url::Url::parse(&url[scheme.len() - transport.len()..]).ok()?;
+        let port = url.port_or_known_default().unwrap_or(match transport {
+            "ssh" => 22,
+            _ => 9418,
+        });
+        Some((url.host_str()?.to_owned(), port))
+    }
+
     pub fn get_canonical_fetch_request_json(&self) -> String {
         let args = match &self.arguments {
             FetchRequestArguments::Tree(attributes) => {
@@ -287,6 +311,17 @@ impl AllowedFetchRequest {
         })
         .expect("plain JSON values serialise")
     }
+}
+
+fn host_for_flake_input(attributes: &BTreeMap<String, Value>) -> Option<&str> {
+    let attribute = |name: &str| attributes.get(name).and_then(Value::as_str);
+    let default_host = match attribute("type")? {
+        "github" => "github.com",
+        "gitlab" => "gitlab.com",
+        "sourcehut" => "git.sr.ht",
+        _ => return None,
+    };
+    Some(attribute("host").unwrap_or(default_host))
 }
 
 fn check_url_attribute_schemes_and_require_host_for_input_type(
@@ -611,6 +646,7 @@ fn join_inside_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const NAR_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     const STORE_PATH: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-source";
@@ -621,6 +657,48 @@ mod tests {
 
     fn refused(request: &str) -> InputError {
         AllowedFetchRequest::parse(request).expect_err(request)
+    }
+
+    #[test]
+    fn every_remote_request_names_the_host_it_connects_to() {
+        for (args, host, port) in [
+            (
+                json!({"type": "github", "owner": "o", "repo": "r"}),
+                "github.com",
+                443,
+            ),
+            (
+                json!({"type": "gitlab", "owner": "o", "repo": "r", "host": "10.0.0.5"}),
+                "10.0.0.5",
+                443,
+            ),
+            (
+                json!({"type": "git", "url": "git@git.lan:o/r"}),
+                "git.lan",
+                22,
+            ),
+            (
+                json!({"type": "git", "url": "ssh://git@git.lan:2222/o/r"}),
+                "git.lan",
+                2222,
+            ),
+            (
+                json!({"type": "git", "url": "git://git.lan/o/r"}),
+                "git.lan",
+                9418,
+            ),
+            (
+                json!({"type": "tarball", "url": "http://169.254.169.254/latest"}),
+                "169.254.169.254",
+                80,
+            ),
+        ] {
+            let request = AllowedFetchRequest::parse(&tree(args)).unwrap();
+            assert_eq!(request.host_and_port(), Some((host.to_owned(), port)));
+        }
+        let mercurial = tree(json!({"type": "hg", "url": "hg+ssh://hg@hg.lan/r"}));
+        let mercurial = AllowedFetchRequest::parse(&mercurial).unwrap();
+        assert_eq!(mercurial.host_and_port(), Some(("hg.lan".to_owned(), 22)));
     }
 
     #[test]

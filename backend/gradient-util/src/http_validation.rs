@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use ipnet::IpNet;
@@ -492,46 +493,34 @@ impl reqwest::dns::Resolve for DestinationRuleDnsResolver {
     }
 }
 
+fn private_network_ranges() -> &'static [IpNet] {
+    static RANGES: OnceLock<Vec<IpNet>> = OnceLock::new();
+    RANGES.get_or_init(|| {
+        let by_family: HashMap<String, Vec<String>> =
+            serde_json::from_str(include_str!("../private_networks.json"))
+                .expect("private_networks.json holds lists of networks");
+        by_family
+            .values()
+            .flatten()
+            .map(|network| network.parse().expect("a network of private_networks.json"))
+            .collect()
+    })
+}
+
 fn is_unsafe_ipv4(ip: &Ipv4Addr) -> bool {
-    if ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_unspecified()
-    {
-        return true;
-    }
-    let o = ip.octets();
-    if o[0] == 100 && (o[1] & 0xC0) == 64 {
-        return true;
-    }
-    if o[0] == 0 {
-        return true;
-    }
-    if o[0] == 192 && o[1] == 0 && o[2] == 0 {
-        return true;
-    }
-    if o[0] >= 240 {
-        return true;
-    }
-    false
+    let ip = IpAddr::V4(*ip);
+    private_network_ranges().iter().any(|n| n.contains(&ip))
 }
 
 fn is_unsafe_ipv6(ip: &Ipv6Addr) -> bool {
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+    let address = IpAddr::V6(*ip);
+    if private_network_ranges()
+        .iter()
+        .any(|n| n.contains(&address))
+    {
         return true;
     }
     let segs = ip.segments();
-    if (segs[0] & 0xfe00) == 0xfc00 {
-        return true;
-    }
-    if (segs[0] & 0xffc0) == 0xfe80 {
-        return true;
-    }
-    if matches!(segs, [0x2001, 0, ..] | [0x64, 0xff9b, 1, ..]) {
-        return true;
-    }
     let ipv4_from = |high: u16, low: u16| {
         let [a, b] = high.to_be_bytes();
         let [c, d] = low.to_be_bytes();
@@ -609,6 +598,12 @@ mod tests {
             "http://224.0.0.1/",
             "http://239.255.255.255/",
             "http://240.0.0.1/",
+            "http://168.63.129.16/metadata",
+            "http://198.18.0.1/",
+            "http://192.0.0.1/",
+            "http://[2001:db8::1]/",
+            "http://[3fff::1]/",
+            "http://[fec0::1]/",
             "http://[::1]/",
             "http://[::]/",
             "http://[fe80::1]/",
@@ -935,7 +930,7 @@ mod tests {
         let resolved: [SocketAddr; 3] = [
             "203.0.113.8:443".parse().unwrap(),
             "203.0.113.9:443".parse().unwrap(),
-            "[2001:db8::8]:443".parse().unwrap(),
+            "[2620:fe::fe]:443".parse().unwrap(),
         ];
 
         let kept = public_only()

@@ -6,6 +6,8 @@
 
 { lib, pkgs, config, ... }: let
   cfg = config.services.gradient.worker;
+  ipv4CidrRegex = "[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}";
+  ipv6CidrRegex = "[0-9a-fA-F:]*:[0-9a-fA-F:]*/[0-9]{1,3}";
   sharedWorkerModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
 in {
   options.services.gradient.worker = {
@@ -169,10 +171,7 @@ in {
         description = "Host directories that exec jobs can ask for.";
       };
 
-      allow = let
-        ipv4CidrRegex = "[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}";
-        ipv6CidrRegex = "[0-9a-fA-F:]*:[0-9a-fA-F:]*/[0-9]{1,3}";
-      in {
+      allow = {
         ports = lib.mkOption {
           type = lib.types.nullOr (lib.types.listOf (lib.types.oneOf [
             (lib.types.strMatching "[0-9]{1,5}(-[0-9]{1,5})?")
@@ -274,6 +273,18 @@ in {
           '';
         };
       };
+    };
+
+    allowedPrivateNetworks = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf (lib.types.strMatching "${ipv4CidrRegex}|${ipv6CidrRegex}"));
+      default = null;
+      example = [ "10.0.0.53/32" "192.168.10.0/24" ];
+      description = ''
+        Private networks that workers, the Nix daemon and exec jobs without a VM can reach. Filters
+        block every private address outside the list. Loopback addresses stay reachable. Include the
+        addresses of the Gradient server, the DNS server and the private cache. Set `null` to turn
+        the filter off.
+      '';
     };
 
     useTls = lib.mkEnableOption "TLS" // { default = true; };

@@ -17,6 +17,8 @@ use gradient_types::SecretString;
 use gradient_types::fetch_source_allowlist_and_request_validation::{
     ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES, AllowedFetchRequest,
 };
+use gradient_util::http::HttpClientForUserSuppliedUrls;
+use gradient_util::http_validation::{DestinationUrlRejectedError, UserUrlDestinationAllowlist};
 use gradient_util::sync::Mutex;
 use gradient_wire::messages::{
     ClientMessage, GitServerSshHostKey, GitSshHostKeyObservation, PROGRESS_INTERVAL,
@@ -45,6 +47,8 @@ pub struct InputFetchJob {
 }
 
 const CHANNEL_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_INPUT_DOWNLOAD_TIME: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const MAX_INPUT_BYTES: u64 = 64 << 30;
 const FLAKE_LOCK_QUERY_PARAM_NAMES: &[&str] = &["narHash", "rev", "revCount", "lastModified"];
 const NIX_FETCH_SSH_PRIVATE_KEY_FILE_NAME: &str = "key";
 const FETCH_SSH_TEMPORARY_KNOWN_HOSTS_FILE_NAME: &str = "known_hosts";
@@ -156,6 +160,7 @@ pub(crate) async fn fetch_input(
     downloader: &dyn InputDownloader,
     report: &dyn FetchReport,
     binpath_ssh: &str,
+    http_client_for_user_urls: &HttpClientForUserSuppliedUrls,
 ) -> InputOutcome {
     info!(fetch_id = %job.fetch_id, project = %job.project, "fetching an input");
     let request = match AllowedFetchRequest::parse(&job.request) {
@@ -167,7 +172,16 @@ pub(crate) async fn fetch_input(
             };
         }
     };
-    match fetch_and_push(&job, &request, downloader, report, binpath_ssh).await {
+    match fetch_and_push(
+        &job,
+        &request,
+        downloader,
+        report,
+        binpath_ssh,
+        http_client_for_user_urls,
+    )
+    .await
+    {
         Ok(response) => InputOutcome::Fetched { response },
         Err(e) => {
             warn!(fetch_id = %job.fetch_id, error = %format!("{e:#}"), "Failed to fetch input");
@@ -178,7 +192,7 @@ pub(crate) async fn fetch_input(
     }
 }
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum InputFetchFailureReason {
     #[error("The fetched content does not match the locked hash in flake.lock.")]
     HashMismatch,
@@ -190,6 +204,12 @@ pub(crate) enum InputFetchFailureReason {
     NotFoundOrAccessDenied,
     #[error("A network error caused the input fetch to fail.")]
     NetworkFailure,
+    #[error("{0}")]
+    PrivateAddressNotAllowed(String),
+    #[error("The input is larger than {} GiB.", MAX_INPUT_BYTES >> 30)]
+    SizeLimitExceeded,
+    #[error("The download of the input took longer than {} minutes.", MAX_INPUT_DOWNLOAD_TIME.as_secs() / 60)]
+    Timeout,
     #[error("the input fetch failed, see the worker log")]
     Other,
 }
@@ -231,6 +251,9 @@ fn classify_input_fetch_failure(
     request: &AllowedFetchRequest,
     e: &anyhow::Error,
 ) -> InputFetchFailureReason {
+    if let Some(reason) = e.downcast_ref::<InputFetchFailureReason>() {
+        return reason.clone();
+    }
     let message = format!("{e:#}");
     let lowercase = message.to_ascii_lowercase();
     if e.chain()
@@ -275,13 +298,42 @@ fn fetch_url_uses_http_or_https_scheme(request: &AllowedFetchRequest) -> bool {
     })
 }
 
+async fn check_input_host_allowed(
+    request: &AllowedFetchRequest,
+    allowlist: &UserUrlDestinationAllowlist,
+) -> Result<(), InputFetchFailureReason> {
+    let checked = match request.host_and_port() {
+        Some((host, port)) => allowlist
+            .allowed_socket_addresses_for_host_and_port(&host, port)
+            .await
+            .map(drop),
+        None => Err(DestinationUrlRejectedError::MissingHost),
+    };
+    checked
+        .map_err(|refusal| InputFetchFailureReason::PrivateAddressNotAllowed(refusal.to_string()))
+}
+
+async fn wait_until_too_large(mut totals: watch::Receiver<Totals>) -> InputFetchFailureReason {
+    let too_large = totals
+        .wait_for(|(done, _)| *done > MAX_INPUT_BYTES)
+        .await
+        .is_ok();
+    if !too_large {
+        std::future::pending::<()>().await;
+    }
+    InputFetchFailureReason::SizeLimitExceeded
+}
+
 async fn fetch_and_push(
     job: &InputFetchJob,
     request: &AllowedFetchRequest,
     downloader: &dyn InputDownloader,
     report: &dyn FetchReport,
     binpath_ssh: &str,
+    http_client_for_user_urls: &HttpClientForUserSuppliedUrls,
 ) -> Result<String> {
+    let allowlist = http_client_for_user_urls.allowlist();
+    check_input_host_allowed(request, allowlist).await?;
     let FetchTempDirEnv {
         directory,
         environment,
@@ -291,20 +343,27 @@ async fn fetch_and_push(
         match job.needs_pure_eval_off && request.is_tarball_fetch_tree_without_nar_hash() {
             true => {
                 let immutable = match request.url_to_fetch() {
-                    Some(url) => fetch_immutable_url(url).await,
+                    Some(url) => fetch_immutable_url(url, http_client_for_user_urls).await,
                     None => None,
                 };
                 let fetch_request = immutable
                     .and_then(|url| fetch_request_with_url(&canonical, &url))
-                    .unwrap_or(canonical);
-                (fetch_request, EvalMode::FetchUnlockedTarball)
+                    .unwrap_or_else(|| request.clone());
+                check_input_host_allowed(&fetch_request, allowlist).await?;
+                (
+                    fetch_request.get_canonical_fetch_request_json(),
+                    EvalMode::FetchUnlockedTarball,
+                )
             }
             false => (canonical, EvalMode::PureEvalOn),
         };
     let (transfers, totals) = Transfers::new();
     let download = downloader.download(fetch_request, eval_mode, environment, transfers);
     let downloaded = tokio::select! {
-        downloaded = download => downloaded,
+        downloaded = tokio::time::timeout(MAX_INPUT_DOWNLOAD_TIME, download) => {
+            downloaded.unwrap_or_else(|_| Err(InputFetchFailureReason::Timeout.into()))
+        }
+        too_large = wait_until_too_large(totals.clone()) => Err(too_large.into()),
         never = report_progress(totals, report) => match never {},
     };
     if job.ssh_key.is_some() {
@@ -330,13 +389,12 @@ async fn fetch_and_push(
     Ok(response)
 }
 
-async fn fetch_immutable_url(url: &str) -> Option<String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(CHANNEL_HEAD_TIMEOUT)
-        .build()
-        .ok()?;
-    let response = match client.head(url).send().await {
+async fn fetch_immutable_url(url: &str, client: &HttpClientForUserSuppliedUrls) -> Option<String> {
+    let request = client
+        .request_builder_for_checked_url(reqwest::Method::HEAD, url)
+        .ok()?
+        .timeout(CHANNEL_HEAD_TIMEOUT);
+    let response = match request.send().await {
         Ok(response) => response,
         Err(error) => {
             warn!(%url, error = %error.without_url(), "The worker failed to retrieve the immutable URL for the tarball of the Nix channel. The worker can fetch the channel URL and lock that URL.");
@@ -381,13 +439,13 @@ fn find_immutable_link_url(header: &str) -> Option<String> {
     })
 }
 
-fn fetch_request_with_url(canonical: &str, url: &str) -> Option<String> {
+fn fetch_request_with_url(canonical: &str, url: &str) -> Option<AllowedFetchRequest> {
     let mut request: serde_json::Value = serde_json::from_str(canonical).ok()?;
     request["args"]["url"] = url.into();
     let rewritten = AllowedFetchRequest::parse(&request.to_string()).ok()?;
     rewritten
         .is_tarball_fetch_tree_without_nar_hash()
-        .then(|| rewritten.get_canonical_fetch_request_json())
+        .then_some(rewritten)
 }
 
 fn checked_store_path(request: &AllowedFetchRequest, response: &str) -> Result<String> {
@@ -715,6 +773,100 @@ mod tests {
     const REQUEST: &str = r#"{"builtin":"fetchTree","args":{"type":"git","url":"git+ssh://git@example.com/r"},"storePath":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source"}"#;
     const FETCHED: &str = r#"{"storePath":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source"}"#;
 
+    fn lookup_any_host(
+        _: String,
+        port: u16,
+    ) -> futures::future::BoxFuture<'static, std::io::Result<Vec<std::net::SocketAddr>>> {
+        Box::pin(async move { Ok(vec![([8, 8, 8, 8], port).into()]) })
+    }
+
+    fn client_with_loopback_allowed() -> HttpClientForUserSuppliedUrls {
+        let allowlist = UserUrlDestinationAllowlist::parse(&["127.0.0.0/8".to_owned()])
+            .unwrap()
+            .with_dns_lookup_function(lookup_any_host);
+        HttpClientForUserSuppliedUrls::new(allowlist).unwrap()
+    }
+
+    async fn fetch_input(
+        job: InputFetchJob,
+        downloader: &dyn InputDownloader,
+        report: &dyn FetchReport,
+        binpath_ssh: &str,
+    ) -> InputOutcome {
+        let client = client_with_loopback_allowed();
+        super::fetch_input(job, downloader, report, binpath_ssh, &client).await
+    }
+
+    #[tokio::test]
+    async fn an_input_on_a_private_address_is_refused_without_a_download() {
+        for request in [
+            r#"{"builtin":"fetchTree","args":{"type":"git","url":"http://169.254.169.254/latest"}}"#,
+            r#"{"builtin":"fetchTree","args":{"type":"gitlab","host":"10.0.0.5","owner":"o","repo":"r"}}"#,
+            r#"{"builtin":"fetchTarball","args":{"url":"https://192.168.1.1/a.tar.gz"}}"#,
+        ] {
+            let downloader = FakeDownloader::answering(FETCHED);
+            let private = InputFetchJob {
+                request: request.into(),
+                ..job(None)
+            };
+
+            let outcome =
+                fetch_input(private, &downloader, &RecordedReport::default(), "ssh").await;
+
+            assert!(
+                matches!(&outcome, InputOutcome::Failed { message } if message.contains("private")),
+                "{request}: {outcome:?}"
+            );
+            assert!(downloader.requests.lock().is_empty(), "{request}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_input_above_the_size_limit_is_refused() {
+        let downloader = FakeDownloader {
+            transfers: vec![(1, MAX_INPUT_BYTES, 0), (2, 1, 0)],
+            ..FakeDownloader::answering(FETCHED)
+        };
+        let report = RecordedReport::default();
+
+        let outcome = fetch_input(job(None), &downloader, &report, "ssh").await;
+
+        assert_eq!(
+            outcome,
+            InputOutcome::Failed {
+                message: "The input is larger than 64 GiB.".into()
+            }
+        );
+        assert!(report.pushed.lock().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_without_an_end_stops_at_the_time_limit() {
+        struct Endless;
+
+        #[async_trait]
+        impl InputDownloader for Endless {
+            async fn download(
+                &self,
+                _: String,
+                _: EvalMode,
+                _: Vec<(String, String)>,
+                _: Arc<dyn DownloadSink>,
+            ) -> Result<String> {
+                std::future::pending().await
+            }
+        }
+
+        let outcome = fetch_input(job(None), &Endless, &RecordedReport::default(), "ssh").await;
+
+        assert_eq!(
+            outcome,
+            InputOutcome::Failed {
+                message: "The download of the input took longer than 60 minutes.".into()
+            }
+        );
+    }
+
     #[derive(Default)]
     struct FakeDownloader {
         answer: String,
@@ -929,14 +1081,15 @@ mod tests {
     async fn the_immutable_url_drops_the_query_parameters_nix_keeps_in_flake_lock() {
         let server = start_immutable_link_server().await;
 
+        let client = client_with_loopback_allowed();
         assert_eq!(
-            fetch_immutable_url(&format!("{}{CHANNEL_TARBALL_PATH}", server.uri())).await,
+            fetch_immutable_url(&format!("{}{CHANNEL_TARBALL_PATH}", server.uri()), &client).await,
             Some(
                 "https://releases.example.org/nixos/24.11/nixos-24.11.1.abc/nixexprs.tar.xz".into()
             )
         );
         assert_eq!(
-            fetch_immutable_url(&format!("{}/other.tar.gz", server.uri())).await,
+            fetch_immutable_url(&format!("{}/other.tar.gz", server.uri()), &client).await,
             None
         );
     }

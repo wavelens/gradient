@@ -135,6 +135,10 @@ impl PartialStore {
         Ok(Self { root })
     }
 
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn partial_path(&self, key: &str) -> PathBuf {
         self.root.join(format!("{}.partial", file_stem(key)))
     }

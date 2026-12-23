@@ -191,13 +191,8 @@ impl UpstreamIo for JobUpdaterIo<'_> {
     ) -> Result<Option<NarPayload>> {
         let mut fetch = self.0.phase(JobPhase::SubstituteFetch);
         let started = std::time::Instant::now();
-        let (_, body) = stage_one_presigned(
-            gradient_worker_client::http::download_client(),
-            upstream.clone(),
-            Staging::from(&*self.0),
-            progress,
-        )
-        .await?;
+        let (_, body) =
+            stage_one_presigned(upstream.clone(), Staging::from(&*self.0), progress).await?;
         if body.is_some()
             && let Some(nar_size) = upstream.nar_size
         {

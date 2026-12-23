@@ -333,6 +333,14 @@ impl HttpClientForUserSuppliedUrls {
         })
     }
 
+    pub fn shared_public_only() -> &'static Self {
+        static SHARED: OnceLock<HttpClientForUserSuppliedUrls> = OnceLock::new();
+        SHARED.get_or_init(|| {
+            Self::new(UserUrlDestinationAllowlist::default())
+                .expect("Build an HTTP Client with a Guard for Public Addresses Only")
+        })
+    }
+
     pub fn allowlist(&self) -> &UserUrlDestinationAllowlist {
         &self.allowlist
     }

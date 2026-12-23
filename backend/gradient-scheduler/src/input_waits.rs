@@ -24,6 +24,7 @@ pub struct AssignedFetch {
     pub fetch_id: String,
     pub worker: String,
     pub input_fetch_handed_to_worker_at: Instant,
+    pub bytes_reported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +215,15 @@ impl InputWaits {
             .unwrap_or_default()
     }
 
+    pub fn mark_bytes_reported(&self, worker: &str, fetch_id: &str) {
+        let mut waits = self.0.lock();
+        let fetch = key_of_fetch(&waits, worker, fetch_id)
+            .and_then(|key| waits.get_mut(&key)?.fetch.as_mut());
+        if let Some(fetch) = fetch {
+            fetch.bytes_reported = true;
+        }
+    }
+
     pub fn waiters_of_fetch(&self, worker: &str, fetch_id: &str) -> Vec<InputWaiter> {
         let waits = self.0.lock();
         key_of_fetch(&waits, worker, fetch_id)
@@ -234,17 +244,18 @@ impl InputWaits {
         waits.retain(|_, wait| !wait.waiters.is_empty());
     }
 
-    pub fn drop_evaluations(&self, evaluations: &HashSet<EvaluationId>) -> usize {
+    pub fn drop_evaluations(&self, evaluations: &HashSet<EvaluationId>) -> Vec<AssignedFetch> {
         let mut waits = self.0.lock();
-        let mut dropped = 0;
-        for wait in waits.values_mut() {
-            let before = wait.waiters.len();
+        let mut fetches_without_waiter = Vec::new();
+        waits.retain(|_, wait| {
             wait.waiters
                 .retain(|w| !evaluations.contains(&w.evaluation));
-            dropped += before - wait.waiters.len();
-        }
-        waits.retain(|_, wait| !wait.waiters.is_empty());
-        dropped
+            if wait.waiters.is_empty() {
+                fetches_without_waiter.extend(wait.fetch.take());
+            }
+            !wait.waiters.is_empty()
+        });
+        fetches_without_waiter
     }
 
     pub fn waiting_evaluations(&self) -> HashSet<EvaluationId> {

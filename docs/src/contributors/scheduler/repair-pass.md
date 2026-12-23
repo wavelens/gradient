@@ -27,7 +27,7 @@ Run `gradient_db::graph::repair::repair_build_graph(ctx, scope)` (`backend/gradi
 | Scope | Sent by | Thaw |
 |---|---|---|
 | `Eval(id)` | `EvalStreamCompleted` | Every `REQUEUEABLE` shared build in the closure, a reproducible builder exit included, minus the `kept_failed` subtree |
-| `Unstick(id)` | A `Building` evaluation judged graph-stuck (`waiting_state::attempt_graph_unstick`), and the `graph-stuck-reheal` pass | Exclude the `build_failure_repeats` subtree too (builder exit, or outputs that did not fit in the writable cache). Also exclude failed builds over the attempt limit (`attempt + 1 >= build.maxAttempts`). Each requeue of a `FailedPermanent` or `FailedTimeout` build is one attempt. |
+| `Unstick(id)` | A `Building` evaluation judged graph-stuck (`waiting_state::attempt_graph_unstick`), and the `graph-stuck-reheal` pass | Exclude the `build_failure_repeats` subtree too (builder exit, a build over its time limit, or outputs that did not fit in the writable cache). Also exclude failed builds over the attempt limit (`attempt + 1 >= build.maxAttempts`). Each requeue of a `FailedPermanent` or `FailedTimeout` build is one attempt. |
 | `Retry(id)` | An evaluation retry starting `Building` (`POST /evals/{id}/retry`) | Every `REQUEUEABLE` shared build in the closure, without exception |
 
 - A recorded failure counts only for the evaluation that recorded it. A fresh evaluation rebuilds the shared build once. An unstick of the same evaluation leaves the shared build alone.

@@ -23,11 +23,14 @@ use crate::proto::job::JobUpdater;
 use crate::proto::nar_daemon_import::{FetchedNar, FlatFileNar, digest_of, nar_hash};
 use crate::proto::prefetch::{MissingInputs, download_one_presigned};
 use crate::proto::progress::{Progress, ProgressSink, Tally, stage_body};
+use gradient_util::http::HttpProtocolSelection;
 use gradient_worker_client::compression::{
     decompress, extract_single_file_from_nar, resolve_compression,
 };
 use gradient_worker_client::nar::NarReader;
 use gradient_worker_client::nar_recv::NarPayload;
+
+pub(crate) const MAX_FETCHURL_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct FixedOutputMismatch(pub String);
@@ -177,7 +180,7 @@ impl DownloadIo for JobUpdaterIo<'_> {
             .ok_or_else(|| anyhow::Error::new(MissingInputs(vec![drv_path.to_owned()])))?;
         let compressed = if entry.url.is_some() {
             download_one_presigned(
-                gradient_worker_client::http::download_client(),
+                &self.0.http_client_for_user_urls,
                 entry.clone(),
                 &mut Progress::silent(),
             )
@@ -213,8 +216,10 @@ impl DownloadIo for JobUpdaterIo<'_> {
         output_path: &str,
         progress: &mut Progress<impl ProgressSink>,
     ) -> Result<Option<NarPayload>> {
-        let response = gradient_worker_client::http::download_client()
-            .get(url)
+        let response = self
+            .0
+            .http_client_for_user_urls
+            .download_get_request_builder(url, HttpProtocolSelection::Negotiated, None)?
             .send()
             .await?;
         if matches!(response.status().as_u16(), 404 | 410) {
@@ -223,12 +228,15 @@ impl DownloadIo for JobUpdaterIo<'_> {
         let response = response.error_for_status()?;
         let size = response.content_length();
         progress.set_total(size, 1);
+        let half_of_free_disk = self.0.nar_recv.free_disk_bytes().map(|free| free / 2);
+        let max_bytes =
+            half_of_free_disk.map_or(MAX_FETCHURL_FILE_BYTES, |b| b.min(MAX_FETCHURL_FILE_BYTES));
         let mut sink = self
             .0
             .nar_recv
             .stage_download(&self.0.job_id, output_path)
             .await?;
-        stage_body(response, &mut sink, progress).await?;
+        stage_body(response, &mut sink, max_bytes, progress).await?;
         progress.transfer_done();
         progress.finish().await;
         Ok(Some(sink.finish().await?))

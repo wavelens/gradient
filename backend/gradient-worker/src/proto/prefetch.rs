@@ -23,9 +23,12 @@ use crate::nix::store::{LocalNixStore, referenced_store_paths};
 use crate::proto::compression::drv_closure_seeds_from_compressed_nar;
 use crate::proto::job::JobUpdater;
 use crate::proto::nar_daemon_import::{holds_claimed_nar, import_received_nar};
-use crate::proto::progress::{Progress, ProgressSink, Tally, stage_body};
+use crate::proto::progress::{BodyTooLargeError, Progress, ProgressSink, Tally, stage_body};
+use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_base_url::presigned_url_without_signature_credential_user_info_and_fragment_for_error_and_log_messages_or_placeholder;
+use gradient_util::http_validation::DestinationUrlRejectedError;
 use gradient_worker_client::compression::resolve_compression;
+use gradient_worker_client::http::download_binary_cache_file;
 use gradient_worker_client::nar_recv::{DownloadSink, NarPayload, NarReceiver};
 use gradient_worker_client::shared_download::SharedDownloads;
 
@@ -34,6 +37,8 @@ const PREFETCH_CONCURRENCY: usize = 8;
 const PRESIGNED_DOWNLOAD_MAX_ATTEMPTS: u32 = 4;
 
 const PRESIGNED_RETRY_BASE: Duration = Duration::from_millis(500);
+
+const MAX_COMPRESSION_OVERHEAD_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Prefetched {
@@ -130,10 +135,18 @@ async fn body_holds_the_nar(body: &NarPayload, cp: &CachedPath) -> bool {
         || holds_claimed_nar(body, cp).await
 }
 
+fn max_body_bytes(cp: &CachedPath) -> u64 {
+    match cp.file_size.max(cp.nar_size) {
+        Some(bytes) => bytes.saturating_add(MAX_COMPRESSION_OVERHEAD_BYTES),
+        None => crate::executor::download::MAX_FETCHURL_FILE_BYTES,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Staging<'a> {
     nars: &'a NarReceiver,
     job_id: &'a str,
+    http_client_for_user_urls: &'a HttpClientForUserSuppliedUrls,
 }
 
 impl<'a> From<&'a JobUpdater> for Staging<'a> {
@@ -141,6 +154,7 @@ impl<'a> From<&'a JobUpdater> for Staging<'a> {
         Self {
             nars: &updater.nar_recv,
             job_id: &updater.job_id,
+            http_client_for_user_urls: &updater.http_client_for_user_urls,
         }
     }
 }
@@ -160,7 +174,7 @@ pub(crate) fn download_size<'a>(entries: impl Iterator<Item = &'a CachedPath>) -
 }
 
 pub(crate) async fn download_one_presigned(
-    http: &reqwest::Client,
+    http_client_for_user_urls: &HttpClientForUserSuppliedUrls,
     cp: CachedPath,
     progress: &mut Progress<impl ProgressSink>,
 ) -> Result<PresignedFetch> {
@@ -168,8 +182,9 @@ pub(crate) async fn download_one_presigned(
     let staging = Staging {
         nars: &in_memory,
         job_id: "",
+        http_client_for_user_urls,
     };
-    let (path, fetched) = stage_one_presigned(http, cp, staging, progress).await?;
+    let (path, fetched) = stage_one_presigned(cp, staging, progress).await?;
     Ok((
         path,
         match fetched {
@@ -180,7 +195,6 @@ pub(crate) async fn download_one_presigned(
 }
 
 pub(crate) async fn stage_one_presigned(
-    http: &reqwest::Client,
     cp: CachedPath,
     staging: Staging<'_>,
     progress: &mut Progress<impl ProgressSink>,
@@ -192,10 +206,11 @@ pub(crate) async fn stage_one_presigned(
     let mut backoff = PRESIGNED_RETRY_BASE;
 
     for attempt in 1..=PRESIGNED_DOWNLOAD_MAX_ATTEMPTS {
-        let attempt_err = match http
-            .get(url.as_full_url_with_access_credential_query())
-            .send()
-            .await
+        let attempt_err = match download_binary_cache_file(
+            url.as_full_url_with_access_credential_query(),
+            staging.http_client_for_user_urls,
+        )
+        .await
         {
             Ok(resp) => {
                 let status = resp.status().as_u16();
@@ -216,32 +231,52 @@ pub(crate) async fn stage_one_presigned(
                     ));
                 } else {
                     let mut sink = staging.open(&path).await?;
-                    stage_body(resp, &mut sink, progress)
-                        .await
-                        .with_context(|| {
-                            format!("read body of {presigned_url_without_query_string}")
-                        })?;
-                    let received = sink.len();
-                    let body = sink.finish().await.with_context(|| {
-                        format!("stage body of {presigned_url_without_query_string}")
-                    })?;
-                    if !body_holds_the_nar(&body, &cp).await {
-                        warn!(
-                            %path,
-                            declared = ?cp.file_size,
-                            received,
-                            "presigned NAR body does not match the declared file_size or nar_hash; \
-                             treating as a missing input (self-heal demotes it)"
-                        );
-                        return Ok((path, None));
+                    match stage_body(resp, &mut sink, max_body_bytes(&cp), progress).await {
+                        Ok(()) => {
+                            let received = sink.len();
+                            let body = sink.finish().await.with_context(|| {
+                                format!("stage body of {presigned_url_without_query_string}")
+                            })?;
+                            if !body_holds_the_nar(&body, &cp).await {
+                                warn!(
+                                    %path,
+                                    declared = ?cp.file_size,
+                                    received,
+                                    "presigned NAR body does not match the declared file_size or nar_hash; \
+                                     treating as a missing input (self-heal demotes it)"
+                                );
+                                return Ok((path, None));
+                            }
+                            return Ok((path, Some((body, cp))));
+                        }
+                        Err(e) if e.is::<BodyTooLargeError>() => {
+                            warn!(%path, declared = ?cp.file_size, error = %e, "The cached archive isn't the announced one, treating it as a missing input");
+                            return Ok((path, None));
+                        }
+                        Err(e) => {
+                            let connection_failed = e.is::<reqwest::Error>();
+                            let e = e.context(format!(
+                                "read body of {presigned_url_without_query_string}"
+                            ));
+                            if !connection_failed {
+                                return Err(e);
+                            }
+                            sink.remove_partial_file().await;
+                            e
+                        }
                     }
-
-                    return Ok((path, Some((body, cp))));
                 }
             }
-            Err(e) => anyhow::Error::new(e.without_url()).context(format!(
-                "send HTTP GET {presigned_url_without_query_string} (path {path})"
-            )),
+            Err(e) => {
+                let refused = e.is::<DestinationUrlRejectedError>();
+                let e = e.context(format!(
+                    "send HTTP GET {presigned_url_without_query_string} (path {path})"
+                ));
+                if refused {
+                    return Err(e);
+                }
+                e
+            }
         };
 
         if attempt < PRESIGNED_DOWNLOAD_MAX_ATTEMPTS {
@@ -966,17 +1001,13 @@ async fn download_by_url(
         return Ok(vec![]);
     }
 
-    let http = gradient_worker_client::http::download_client();
-
     let outcomes: Vec<Result<SharedFetch>> = futures::stream::iter(by_url.into_iter().map(|cp| {
-        let http = http.clone();
         let mut counted = Progress::counting(tally.clone());
         async move {
             let mut downloaded = false;
             let download = async {
                 downloaded = true;
-                let (_, fetched) =
-                    stage_one_presigned(&http, cp.clone(), staging, &mut counted).await?;
+                let (_, fetched) = stage_one_presigned(cp.clone(), staging, &mut counted).await?;
                 Ok(fetched.map(|(body, _)| body))
             };
             let fetched = staging
@@ -1343,7 +1374,10 @@ mod tests {
         );
         cp.file_size = Some(9);
 
-        let http = gradient_worker_client::http::build_download_client().expect("download client");
+        let http = crate::proto::credentials::parse_allowlist_entries_and_build_http_client(&[
+            "127.0.0.0/8".to_owned(),
+        ])
+        .unwrap();
         let (path, fetched) = download_one_presigned(&http, cp, &mut Progress::silent())
             .await
             .expect("download");
@@ -1353,16 +1387,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redirect_swallowed_as_empty_body_is_not_a_download() {
+    async fn a_connection_lost_in_the_body_is_tried_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        #[expect(clippy::disallowed_methods, reason = "ends with the test runtime")]
+        let _server = tokio::spawn(async move {
+            for body in [&b"NAR"[..], b"NAR-BYTES"] {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = connection.read(&mut request).await.unwrap();
+                let header = b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\n";
+                connection.write_all(header).await.unwrap();
+                connection.write_all(body).await.unwrap();
+            }
+        });
+
+        let mut cp = cached(
+            "/nix/store/aaaa-interrupted",
+            Some(&format!("http://{address}/nar/abc.nar")),
+        );
+        cp.file_size = Some(9);
+        let http = crate::proto::credentials::parse_allowlist_entries_and_build_http_client(&[
+            "127.0.0.0/8".to_owned(),
+        ])
+        .unwrap();
+        let (_, fetched) = download_one_presigned(&http, cp, &mut Progress::silent())
+            .await
+            .expect("the second attempt succeeds");
+        assert_eq!(fetched.expect("complete body").0, b"NAR-BYTES");
+    }
+
+    #[tokio::test]
+    async fn redirect_without_a_target_is_not_a_download() {
         use wiremock::matchers::{method, path as path_matcher};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let cache = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path_matcher("/nar/abc.nar"))
-            .respond_with(
-                ResponseTemplate::new(307).insert_header("location", "https://elsewhere.invalid/o"),
-            )
+            .respond_with(ResponseTemplate::new(307))
             .mount(&cache)
             .await;
 
@@ -1372,8 +1437,8 @@ mod tests {
         );
         cp.file_size = Some(227840);
 
-        let http = gradient_util::http::build_client().expect("api client");
-        let err = download_one_presigned(&http, cp, &mut Progress::silent())
+        let http = HttpClientForUserSuppliedUrls::shared_public_only();
+        let err = download_one_presigned(http, cp, &mut Progress::silent())
             .await
             .expect_err("an unfollowed 3xx is not a usable NAR response");
         assert!(
@@ -1400,8 +1465,8 @@ mod tests {
         );
         cp.file_size = Some(227840);
 
-        let http = gradient_worker_client::http::build_download_client().expect("download client");
-        let (path, fetched) = download_one_presigned(&http, cp, &mut Progress::silent())
+        let http = HttpClientForUserSuppliedUrls::shared_public_only();
+        let (path, fetched) = download_one_presigned(http, cp, &mut Progress::silent())
             .await
             .expect("download");
         assert_eq!(path, "/nix/store/aaaa-truncated");
@@ -1433,12 +1498,33 @@ mod tests {
         cp.nar_size = Some(nar.len() as u64);
         cp.nar_hash = Some(gradient_worker_client::nar::sha256_nix32(&nar));
 
-        let http = gradient_worker_client::http::build_download_client().expect("download client");
-        let (_, fetched) = download_one_presigned(&http, cp, &mut Progress::silent())
+        let http = HttpClientForUserSuppliedUrls::shared_public_only();
+        let (_, fetched) = download_one_presigned(http, cp, &mut Progress::silent())
             .await
             .expect("download");
         let (bytes, _) = fetched.expect("the NAR hash vouches for the body");
         assert_eq!(bytes, body);
+    }
+
+    #[tokio::test]
+    async fn a_body_far_above_the_announced_size_is_a_miss_and_stops_early() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+        let cache = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 4 << 20]))
+            .mount(&cache)
+            .await;
+        let mut cp = cached("/nix/store/aaaa-huge", Some(&cache.uri()));
+        cp.file_size = Some(100);
+        cp.nar_size = Some(200);
+
+        let http = HttpClientForUserSuppliedUrls::shared_public_only();
+        let (_, fetched) = download_one_presigned(http, cp, &mut Progress::silent())
+            .await
+            .unwrap();
+
+        assert!(fetched.is_none());
     }
 
     #[tokio::test]
@@ -1477,6 +1563,7 @@ mod tests {
         let staging = Staging {
             nars: &nars,
             job_id: "job",
+            http_client_for_user_urls: HttpClientForUserSuppliedUrls::shared_public_only(),
         };
         let fetched = download_by_url(entries, staging, &progress.tally())
             .await

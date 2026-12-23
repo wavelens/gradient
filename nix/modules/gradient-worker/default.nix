@@ -17,6 +17,7 @@ in {
     ./options.nix
     ./exec-vm.nix
     ./exec-host.nix
+    ./gradient-worker-private-network-filter.nix
     ./reverse-proxy.nix
     (lib.mkRemovedOptionModule [ "services" "gradient" "worker" "exec" "noSwap" ] "Swap is off by default now. Set `services.gradient.worker.exec.useSwap` to let guest and worker services use swap.")
   ];
@@ -31,6 +32,7 @@ in {
 
     systemd = {
       tmpfiles.settings."10-gradient" = {
+        "/nix/var/log/nix/drvs".e.age = "30d";
         ${cfg.baseDir}.d = {
           user = "gradient-worker";
           group = "gradient-worker";
@@ -111,6 +113,7 @@ in {
             Restart = "on-failure";
             RestartSec = 10;
             KillMode = "mixed";
+            OOMPolicy = "continue";
             LimitNOFILE = 65535;
             MemorySwapMax = lib.mkIf (cfg.capabilities.exec && !exec.useSwap) 0;
             RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX" ];

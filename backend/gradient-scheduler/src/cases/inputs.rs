@@ -1287,6 +1287,11 @@ async fn input_fetch_timeout_moves_to_second_worker_and_drops_late_first_answer(
 
     case.run_input_fetch_expiry_after(Duration::from_secs(3600))
         .await;
+    assert_eq!(
+        aborted_jobs(&case, W2),
+        vec![first.fetch_id.clone()],
+        "after 3: W2 stops its download"
+    );
     let second = single_fetch(&case, &[W1, W2, W3]);
     assert_eq!(second.worker, W3, "after 3: the fetch moves to W3");
     assert_ne!(second.fetch_id, first.fetch_id, "after 3: a new fetch id");
@@ -1305,6 +1310,43 @@ async fn input_fetch_timeout_moves_to_second_worker_and_drops_late_first_answer(
 }
 
 #[tokio::test]
+async fn a_slow_download_that_reached_the_time_limit_fails_and_does_not_move() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    evaluating(&case, W1, e1).await;
+    case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
+    case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
+    case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
+        .await;
+    let fetch = single_fetch(&case, &[W1, W2, W3]);
+    case.input_fetch_progress(&fetch.worker, &fetch.fetch_id, 1, None)
+        .await;
+    case.signals(W1);
+
+    case.run_input_fetch_expiry_after(Duration::from_secs(3600))
+        .await;
+
+    assert_eq!(
+        case.signals(W1),
+        vec![result(
+            e1,
+            "r1",
+            InputOutcome::Failed {
+                message: "The download of the input took longer than 60 minutes.".into()
+            }
+        )]
+    );
+    assert_eq!(aborted_jobs(&case, &fetch.worker), vec![fetch.fetch_id]);
+    assert_eq!(fetches_of(&case, &[W2, W3]), vec![]);
+    assert_eq!(case.input_waits(), 0);
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn input_fetch_timeout_fails_waiting_evaluation() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1)).await;
@@ -1313,7 +1355,7 @@ async fn input_fetch_timeout_fails_waiting_evaluation() {
     case.job_limit(W2, JobKind::Build, 1).await;
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
-    single_fetch(&case, &[W1, W2]);
+    let fetch = single_fetch(&case, &[W1, W2]);
 
     case.run_input_fetch_expiry_after(Duration::from_secs(3600))
         .await;
@@ -1330,9 +1372,9 @@ async fn input_fetch_timeout_fails_waiting_evaluation() {
         "after 1: W1 gets a failure, got {answers:?}"
     );
     assert_eq!(
-        fetches_of(&case, &[W2]),
-        vec![],
-        "after 1: W2 is not asked again"
+        aborted_jobs(&case, W2),
+        vec![fetch.fetch_id],
+        "after 1: W2 stops its download and is not asked again"
     );
     assert_eq!(case.input_waits(), 0, "after 1: no input wait left");
     case.check("step 1").await;
@@ -1742,6 +1784,16 @@ fn fetches_of(case: &SchedulerCase, workers: &[&str]) -> Vec<Fetch> {
         }
     }
     fetches
+}
+
+fn aborted_jobs(case: &SchedulerCase, worker: &str) -> Vec<String> {
+    case.signals(worker)
+        .into_iter()
+        .map(|signal| match signal {
+            SessionSignal::Abort { job_id, .. } => job_id,
+            other => panic!("{worker} got {other:?} besides Abort"),
+        })
+        .collect()
 }
 
 fn single_fetch(case: &SchedulerCase, workers: &[&str]) -> Fetch {

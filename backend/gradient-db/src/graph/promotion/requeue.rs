@@ -24,16 +24,19 @@ use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_types::{DerivationId, EvaluationId};
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, TransactionTrait, Value};
 
-/// Automatic repair must not requeue an unchanged failure. The builder exited non-zero,
-/// or the writable cache had no room for outputs. Otherwise the fleet members requeue,
-/// rebuild and repeat the same failure.
+/// Automatic repair must not requeue a failure that had no change. The builder exited with a
+/// non-zero status, the build reached its time limit, or a writable cache had no free output
+/// space. Otherwise workers build again and repeat the same failure.
 fn build_failure_repeats(alias: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM build_attempt ba WHERE ba.derivation_build = {alias}.id \
-         AND ba.outcome = {outcome} AND ba.reason IN ({builder_exit}, {cache_full}))",
+         AND ba.outcome = {outcome} \
+         AND ba.reason IN ({builder_exit}, {cache_full}, {wall_clock}, {silent}))",
         outcome = crate::sql::status::attempt_outcome(AttemptOutcome::Failed),
         builder_exit = crate::sql::status::attempt_reason(AttemptFailureReason::BuilderNonzero),
         cache_full = crate::sql::status::attempt_reason(AttemptFailureReason::DiskFull),
+        wall_clock = crate::sql::status::attempt_reason(AttemptFailureReason::WallClockTimeout),
+        silent = crate::sql::status::attempt_reason(AttemptFailureReason::SilentTimeout),
     )
 }
 
@@ -181,14 +184,15 @@ fn requeue_closure_update(blocked: &str, upstream_answer: &str, attempt: &str) -
     )
 }
 
-/// A task with `retry_failed_builds` off keeps its permanent failures until a user retries them.
+/// Tasks with `retry_failed_builds` off keep permanent failures and timeouts until the user
+/// retries.
 fn kept_failed_cte_body() -> String {
     let kept_permanent = format!(
         "SELECT kf.derivation FROM derivation_build kf \
-         WHERE kf.status = {failed_permanent} AND kf.derivation IN (SELECT derivation FROM closure) \
+         WHERE kf.status IN ({own}) AND kf.derivation IN (SELECT derivation FROM closure) \
            AND EXISTS (SELECT 1 FROM evaluation e JOIN task t ON t.id = e.task \
                        WHERE e.id = $1 AND NOT t.retry_failed_builds)",
-        failed_permanent = crate::sql::status::build(BuildStatus::FailedPermanent),
+        own = crate::sql::status::build_in(&FAILED_BY_BUILD_STATUSES),
     );
     bounded_dependency_closure_cte_body(
         "kept_failed",
@@ -423,7 +427,8 @@ mod tests {
             fresh_miss,
             stale_hit,
             out_of_attempts,
-        ] = ["1", "2", "3", "4", "5", "6", "7"];
+            failed_download,
+        ] = ["1", "2", "3", "4", "5", "6", "7", "8"];
         let db = gradient_fixtures::shape::shape()
             .evaluation(EvaluationId::now_v7())
             .derivation(&path(reproducible))
@@ -470,6 +475,11 @@ mod tests {
             .job()
             .probed()
             .build_status(BuildStatus::FailedTimeout)
+            .derivation(&path(failed_download))
+            .inputs_recorded()
+            .job()
+            .probed()
+            .build_status(BuildStatus::FailedPermanent)
             .into_database()
             .await;
         let keys = [
@@ -480,6 +490,7 @@ mod tests {
             fresh_miss,
             stale_hit,
             out_of_attempts,
+            failed_download,
         ];
         let mut ids = Vec::new();
         for key in keys {
@@ -489,7 +500,7 @@ mod tests {
             "UPDATE derivation_build SET attempt = CASE WHEN derivation = '{}' THEN 2 ELSE 1 END; \
              UPDATE derivation_build SET probed_at = (now() AT TIME ZONE 'UTC') - interval '2 hours' \
              WHERE derivation IN ('{}', '{}')",
-            ids[6], ids[2], ids[5]
+            ids[6], ids[7], ids[5]
         ))
         .await;
 
@@ -503,17 +514,18 @@ mod tests {
         }
         db.finish().await;
 
-        assert_eq!(changes.len(), 4);
+        assert_eq!(changes.len(), 3);
         assert_eq!(
             rows,
             [
                 (BuildStatus::FailedPermanent, 1, true),
                 (BuildStatus::DependencyFailed, 1, false),
-                (BuildStatus::Created, 2, false),
-                (BuildStatus::Created, 1, false),
+                (BuildStatus::FailedTimeout, 1, true),
+                (BuildStatus::DependencyFailed, 1, false),
                 (BuildStatus::Created, 1, true),
                 (BuildStatus::Created, 1, true),
                 (BuildStatus::FailedTimeout, 2, true),
+                (BuildStatus::Created, 2, false),
             ]
         );
     }

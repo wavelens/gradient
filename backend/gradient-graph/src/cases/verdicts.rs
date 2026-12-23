@@ -740,8 +740,8 @@ async fn v11_unstick_leaves_a_deterministic_builder_failure_alone_and_retry_thaw
     let timed_out = case.sb(T).await;
     assert_eq!(
         timed_out.status,
-        BuildStatus::Skipped,
-        "after 1: sb(T).status, nothing wants T below the failed A (Q17)"
+        BuildStatus::FailedTimeout,
+        "after 1: sb(T).status, a timeout repeats like a builder failure"
     );
     assert_eq!(timed_out.attempt, 1, "after 1: sb(T).attempt");
     assert!(timed_out.probed, "after 1: sb(T).probed");
@@ -787,7 +787,7 @@ async fn v11_unstick_leaves_a_deterministic_builder_failure_alone_and_retry_thaw
         BuildStatus::Skipped,
         "after 2: sb(T).status"
     );
-    assert!(timed_out.probed, "after 2: sb(T).probed");
+    assert!(!timed_out.probed, "after 2: sb(T).probed");
     assert!(!timed_out.wanted, "after 2: sb(T).wanted");
     assert_eq!(
         case.evaluation_status(e1).await,

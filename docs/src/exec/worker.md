@@ -120,6 +120,8 @@ services.gradient.worker.exec.allow = {
 1. Guest subnets of other workers in a multi-node job, and the package mirror on the LAN.
 2. The Gradient server on the worker host (for jobs that call its API).
 
+Option `services.gradient.worker.allowedPrivateNetworks` can restrict the worker itself, the Nix daemon and exec jobs that don't use a VM as well. The default `null` blocks nothing.
+
 ### Filter Tables
 
 - All exec workers load tables `bridge gradient-guests` and `inet gradient-guests` through unit `gradient-guest-nftables`.
@@ -166,7 +168,7 @@ Workers provide a budget for guest CPUs, memory and disk. Both running guests an
 |---|---|
 | `exec.guestCpus` | CPU count of the host |
 | `exec.guestMemoryMb` | 80 % of the host memory |
-| `exec.guestDiskMb` | 80 % of the free space under `<worker.baseDir>/guests` at worker start |
+| `exec.guestDiskMb` | 80 % of the free space under `<worker.baseDir>/guests`, measured before each guest start |
 
 - Only workers with enough free budget start jobs. Jobs with no such worker stay queued, the same way jobs wait on busy devices.
 - Set guest size to match the peak values in the [Metrics](phases-and-outputs.md#metrics) view for completed jobs.

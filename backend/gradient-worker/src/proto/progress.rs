@@ -306,9 +306,14 @@ pub(crate) async fn count_delivery(
 
 const STAGE_CHUNK_BYTES: usize = 1 << 20;
 
+#[derive(Debug, thiserror::Error)]
+#[error("The response body is larger than the limit of {0} bytes.")]
+pub(crate) struct BodyTooLargeError(pub(crate) u64);
+
 pub(crate) async fn stage_body(
     mut response: reqwest::Response,
     sink: &mut gradient_worker_client::nar_recv::DownloadSink,
+    max_bytes: u64,
     progress: &mut Progress<impl ProgressSink>,
 ) -> anyhow::Result<()> {
     let mut buffered = Vec::with_capacity(STAGE_CHUNK_BYTES);
@@ -318,6 +323,9 @@ pub(crate) async fn stage_body(
             chunk = response.chunk() => match chunk.map_err(reqwest::Error::without_url)? {
                 Some(chunk) => {
                     received += chunk.len() as u64;
+                    if received > max_bytes {
+                        return Err(BodyTooLargeError(max_bytes).into());
+                    }
                     buffered.extend_from_slice(&chunk);
                     if buffered.len() >= STAGE_CHUNK_BYTES {
                         sink.append(&buffered).await?;
@@ -546,18 +554,45 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 300_000]))
             .mount(&server)
             .await;
-        let http = gradient_worker_client::http::build_download_client().expect("download client");
+        let http = gradient_util::http::build_client().expect("client");
         let response = http.get(server.uri()).send().await.unwrap();
         let mut sent = Recorded::default();
         let mut progress = Progress::new(&mut sent);
 
         let mut body = gradient_worker_client::nar_recv::DownloadSink::memory();
-        stage_body(response, &mut body, &mut progress)
+        stage_body(response, &mut body, 300_000, &mut progress)
             .await
             .unwrap();
         progress.finish().await;
 
         assert_eq!(body.len(), 300_000);
         assert_eq!(sent.0, vec![transferred(300_000, None, 0, Some(0))]);
+    }
+
+    #[tokio::test]
+    async fn a_small_compressed_answer_stops_at_the_limit_of_its_decoded_size() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+        let compressed = zstd::encode_all(&vec![0u8; 10_000_000][..], 3).unwrap();
+        assert!(compressed.len() < 10_000);
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-encoding", "zstd")
+                    .set_body_bytes(compressed),
+            )
+            .mount(&server)
+            .await;
+        let http = gradient_util::http::build_client().expect("client");
+        let response = http.get(server.uri()).send().await.unwrap();
+        let mut body = gradient_worker_client::nar_recv::DownloadSink::memory();
+
+        let error = stage_body(response, &mut body, 1_000_000, &mut Progress::silent())
+            .await
+            .unwrap_err();
+
+        assert!(error.is::<BodyTooLargeError>(), "{error:#}");
+        assert!(body.len() <= 1_000_000);
     }
 }
