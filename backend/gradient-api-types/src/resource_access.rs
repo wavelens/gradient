@@ -40,6 +40,27 @@ pub struct PersonWithAccessToProjectOrCache {
     pub reasons: Vec<PersonAccessReason>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceKind {
+    ApiKey,
+    SshKey,
+    Worker,
+    TeamWorker,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct KeyOrWorkerWithAccessToProjectOrCache {
+    pub kind: ResourceKind,
+    pub id: String,
+    pub name: String,
+    pub team: Option<TeamNameAndDisplayName>,
+    pub created_by: Option<String>,
+    pub created_at: chrono::NaiveDateTime,
+    pub last_used_at: Option<chrono::NaiveDateTime>,
+    pub managed: bool,
+}
+
 #[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
 pub struct UserAccessibleProjectOrCacheRow {
     pub name: String,

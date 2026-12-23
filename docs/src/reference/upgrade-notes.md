@@ -331,6 +331,7 @@ ORDER BY cache.name, stored.package;
 - Invitations stay valid only while the sender can still invite with that role. Gradient checks the sender again on acceptance.
 - Only a team Admin can enable access for team members or team workers inside an existing grant.
 - Deactivation of an account deletes its sessions, API keys and SSH keys. A changed password in the state file deletes them too. A later activation can't restore them.
+- Project keys, cache keys and project SSH keys now store the user who created them. `GET /projects/{project}/access/keys-and-workers` and `GET /caches/{cache}/access/keys` can list them after a person leaves. Older keys have no creator.
 - **Revoke All Access** also ends the sessions, deletes the keys and removes the superuser flag. Superusers can't use the button on their own account.
 - A changed signing key of a cache in the state file replaces the signatures of stored paths.
 

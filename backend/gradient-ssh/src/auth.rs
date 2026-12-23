@@ -519,6 +519,7 @@ mod tests {
                 permission: Some(permission),
                 created_at: now(),
                 last_used_at: None,
+                created_by: None,
             },
         )
         .await

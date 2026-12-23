@@ -384,6 +384,8 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(access::post_revoke_user_access))
                 .routes(routes!(access::get_cache_access))
                 .routes(routes!(access::get_project_access))
+                .routes(routes!(access::get_project_keys_and_workers))
+                .routes(routes!(access::get_cache_keys_with_access))
                 .routes(routes!(dashboard::tasks::get_tasks))
                 .routes(routes!(dashboard::stats::get_stats))
                 .routes(routes!(dashboard::activity::get_activity))

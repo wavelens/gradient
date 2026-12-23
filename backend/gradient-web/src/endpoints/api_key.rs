@@ -108,6 +108,7 @@ pub(crate) fn build_api_key_info(
     key: MApi,
     targets: &ApiKeyTargetMasks,
     names: &ApiKeyProjectCacheNames,
+    created_by: Option<String>,
 ) -> ApiKeyInfo {
     ApiKeyInfo {
         id: key.id.to_string(),
@@ -122,6 +123,7 @@ pub(crate) fn build_api_key_info(
         expires_at: fmt_opt_dt(key.expires_at),
         revoked_at: fmt_opt_dt(key.revoked_at),
         allowed_ips: key.allowed_ips.unwrap_or_default(),
+        created_by,
     }
 }
 
@@ -468,11 +470,14 @@ pub(crate) async fn list_keys_for_owner(
     )
     .await?;
     let names = ApiKeyProjectCacheNames::of(db, targets.values()).await?;
+    let creators =
+        gradient_db::users::usernames_by_id(db, api_keys.iter().map(|key| key.created_by)).await?;
     Ok(api_keys
         .into_iter()
         .map(|key| {
             let key_targets = targets.remove(&key.id).unwrap_or_default();
-            build_api_key_info(key, &key_targets, &names)
+            let created_by = key.created_by.and_then(|id| creators.get(&id).cloned());
+            build_api_key_info(key, &key_targets, &names, created_by)
         })
         .collect())
 }
@@ -523,6 +528,7 @@ pub(crate) async fn create_key_for_owner(
         permission: masks.all_projects,
         cache_permission: masks.all_caches,
         allowed_ips: normalize_allowed_ips(body.allowed_ips.clone())?,
+        created_by: Some(editor.id),
         ..Default::default()
     }
     .set_owner_columns(owner);
@@ -636,7 +642,16 @@ pub(crate) async fn update_api_key(
     .await;
 
     let names = ApiKeyProjectCacheNames::of(&db.web_db, std::iter::once(&new_targets)).await?;
-    Ok(build_api_key_info(updated, &new_targets, &names))
+    let created_by = gradient_db::users::usernames_by_id(&db.web_db, [updated.created_by])
+        .await?
+        .into_values()
+        .next();
+    Ok(build_api_key_info(
+        updated,
+        &new_targets,
+        &names,
+        created_by,
+    ))
 }
 
 pub(crate) async fn delete_api_key(db: &WebDb, audit: &Audit, api_key: MApi) -> WebResult<()> {
@@ -771,7 +786,7 @@ mod tests {
             caches: [(cache, "nix-cache".to_string())].into(),
         };
 
-        let info = build_api_key_info(MApi::default(), &targets, &names);
+        let info = build_api_key_info(MApi::default(), &targets, &names, None);
 
         assert_eq!(info.caches.len(), 1);
         assert_eq!(info.caches[0].cache, "nix-cache");

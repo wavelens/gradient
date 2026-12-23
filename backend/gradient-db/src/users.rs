@@ -13,6 +13,7 @@ use sea_orm::{
     EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
     TransactionSession, TransactionTrait,
 };
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -133,6 +134,23 @@ pub async fn with_ids<C: ConnectionTrait>(db: &C, ids: &[UserId]) -> Result<Vec<
         EUser::find().filter(CUser::Id.is_in(chunk)).all(db).await
     })
     .await
+}
+
+pub async fn usernames_by_id<C: ConnectionTrait>(
+    db: &C,
+    users: impl IntoIterator<Item = Option<UserId>>,
+) -> Result<HashMap<UserId, String>, DbErr> {
+    let ids: Vec<UserId> = users
+        .into_iter()
+        .flatten()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(with_ids(db, &ids)
+        .await?
+        .into_iter()
+        .map(|user| (user.id, user.username))
+        .collect())
 }
 
 pub enum ScimUserFilter {

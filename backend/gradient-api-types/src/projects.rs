@@ -290,6 +290,8 @@ pub struct ProjectSshKey {
     pub permissions: Vec<String>,
     pub created_at: chrono::NaiveDateTime,
     pub last_used_at: Option<chrono::NaiveDateTime>,
+    #[serde(default)]
+    pub created_by: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]

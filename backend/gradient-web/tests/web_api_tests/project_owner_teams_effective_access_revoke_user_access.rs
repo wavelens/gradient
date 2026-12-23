@@ -375,3 +375,49 @@ async fn test_instance_admin_revoke_access_removes_project_and_team_memberships_
     assert!(remaining_team_rows.is_empty());
     instance.db.finish().await;
 }
+
+#[tokio::test]
+async fn keys_with_project_access_name_their_creator_and_stay_after_creator_is_deleted() {
+    let instance = instance_with_team_writing_on_its_projects(true).await;
+    create_team_project(&instance).await.assert_status_ok();
+    instance
+        .server
+        .post("/api/v1/projects/team-project/api-keys")
+        .add_header("authorization", instance.auth.clone())
+        .json(&json!({
+            "name": "ci",
+            "permissions": [],
+            "projects": [{ "project": "team-project", "permissions": ["viewProject"] }],
+        }))
+        .await
+        .assert_status_ok();
+    let list = async || -> Value {
+        let res = instance
+            .server
+            .get("/api/v1/projects/team-project/access/keys-and-workers")
+            .add_header("authorization", instance.auth.clone())
+            .await;
+        res.assert_status_ok();
+        res.json::<Value>()["message"].clone()
+    };
+
+    let created = list().await;
+    assert_eq!(created[0]["kind"], "api_key");
+    assert_eq!(created[0]["name"], "ci");
+    assert_eq!(created[0]["created_by"], rows::user().username);
+
+    instance
+        .db
+        .execute(&format!(
+            "UPDATE api SET created_by = '{}'",
+            instance.carol.id
+        ))
+        .await;
+    assert_eq!(list().await[0]["created_by"], "carol");
+    instance
+        .db
+        .execute("DELETE FROM \"user\" WHERE username = 'carol'")
+        .await;
+    assert_eq!(list().await[0]["created_by"], Value::Null);
+    instance.db.finish().await;
+}

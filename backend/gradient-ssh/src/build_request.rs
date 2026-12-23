@@ -1520,6 +1520,7 @@ mod tests {
                 permission: Some(i64::MAX),
                 created_at: now(),
                 last_used_at: None,
+                created_by: None,
             },
         )
         .await

@@ -4178,6 +4178,40 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/caches/{cache}/access/keys:
+    get:
+      tags:
+      - caches
+      summary: List keys with cache access
+      description: List the API keys of the cache. These keys have no user and continue to work after their creator left. `created_by` is `null` after deletion of the creator and for keys from before release 2.2. The caller needs the `manageCacheMembers` permission.
+      operationId: listCacheKeysWithAccess
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: One row per key
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/KeyOrWorkerWithAccessToProjectOrCache'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/caches/{cache}/active:
     post:
       tags:
@@ -8942,6 +8976,40 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/PersonWithAccessToProjectOrCache'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/access/keys-and-workers:
+    get:
+      tags:
+      - projects
+      summary: List keys and workers with project access
+      description: List the API keys, SSH keys and workers that can access the project without a person. Teams with worker grants contribute their workers to the response. These keys and workers continue to work after their creator left. `created_by` is `null` after deletion of the creator and for project keys from before release 2.2. The caller needs the `manageMembers` permission.
+      operationId: listProjectKeysAndWorkers
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: One row per key or worker
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/KeyOrWorkerWithAccessToProjectOrCache'
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -19077,6 +19145,10 @@ components:
           type: array
           items:
             type: string
+        created_by:
+          type:
+          - string
+          - 'null'
     ApiKeyPermissionsResponse:
       type: object
       required:
@@ -24406,6 +24478,39 @@ components:
         bytes:
           type: integer
           format: int64
+    KeyOrWorkerWithAccessToProjectOrCache:
+      type: object
+      required:
+      - kind
+      - id
+      - name
+      - created_at
+      - managed
+      properties:
+        kind:
+          $ref: '#/components/schemas/ResourceKind'
+        id:
+          type: string
+        name:
+          type: string
+        team:
+          oneOf:
+          - $ref: '#/components/schemas/TeamNameAndDisplayName'
+          - type: 'null'
+        created_by:
+          type:
+          - string
+          - 'null'
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        managed:
+          type: boolean
     LabelledPoint:
       type: object
       required:
@@ -26715,6 +26820,10 @@ components:
           - string
           - 'null'
           format: date-time
+        created_by:
+          type:
+          - string
+          - 'null'
     ProjectStoredBytes:
       type: object
       required:
@@ -27257,6 +27366,13 @@ components:
       enum:
       - project
       - cache
+    ResourceKind:
+      type: string
+      enum:
+      - api_key
+      - ssh_key
+      - worker
+      - team_worker
     RetiredPublicKeyEntry:
       type: object
       required:

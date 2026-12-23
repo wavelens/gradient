@@ -29,15 +29,20 @@ pub async fn project_has_eval_capable_worker_registration<C: ConnectionTrait>(
         .any(|(_, worker)| worker.active && worker.enable_eval))
 }
 
+pub async fn registrations_of_project<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+) -> Result<Vec<gradient_entity::worker_registration::Model>, sea_orm::DbErr> {
+    use gradient_entity::worker_registration::{Column as CWR, Entity as EWR};
+
+    EWR::find().filter(CWR::PeerId.eq(project)).all(db).await
+}
+
 pub async fn worker_ids_for_project<C: ConnectionTrait>(
     db: &C,
     project: ProjectId,
 ) -> Result<Vec<String>, sea_orm::DbErr> {
-    use gradient_entity::worker_registration::{Column as CWR, Entity as EWR};
-
-    let mut workers: Vec<String> = EWR::find()
-        .filter(CWR::PeerId.eq(project))
-        .all(db)
+    let mut workers: Vec<String> = registrations_of_project(db, project)
         .await?
         .into_iter()
         .map(|registration| registration.worker_id)

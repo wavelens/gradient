@@ -22,8 +22,9 @@ use crate::scope::{CacheScope, Member, ProjectScope, Requires, can};
 use axum::extract::State;
 use axum::{Extension, Json};
 pub use gradient_api_types::{
-    AccessReason, AccessRequest, PersonAccessReason, PersonWithAccessToProjectOrCache,
-    TeamNameAndDisplayName, UserAccessSummary, UserAccessibleProjectOrCacheRow, UserTeamMembership,
+    AccessReason, AccessRequest, KeyOrWorkerWithAccessToProjectOrCache, PersonAccessReason,
+    PersonWithAccessToProjectOrCache, ResourceKind, TeamNameAndDisplayName, UserAccessSummary,
+    UserAccessibleProjectOrCacheRow, UserTeamMembership,
 };
 use gradient_core::ServerState;
 use gradient_db::WebDb;
@@ -236,6 +237,114 @@ pub(crate) async fn people_with_access<O: Owner>(
         .collect())
 }
 
+async fn api_keys_and_creators(
+    db: &WebDb,
+    owner: ApiKeyOwner,
+) -> WebResult<Vec<(KeyOrWorkerWithAccessToProjectOrCache, Option<UserId>)>> {
+    Ok(gradient_db::api_keys::list_by_owner(db, owner)
+        .await?
+        .into_iter()
+        .map(|key| {
+            (
+                KeyOrWorkerWithAccessToProjectOrCache {
+                    kind: ResourceKind::ApiKey,
+                    id: key.id.to_string(),
+                    name: key.name,
+                    team: None,
+                    created_by: None,
+                    created_at: key.created_at,
+                    last_used_at: (key.last_used_at != *NULL_TIME).then_some(key.last_used_at),
+                    managed: key.managed,
+                },
+                key.created_by,
+            )
+        })
+        .collect())
+}
+
+async fn project_keys_and_workers_with_creators(
+    db: &WebDb,
+    project: ProjectId,
+) -> WebResult<Vec<(KeyOrWorkerWithAccessToProjectOrCache, Option<UserId>)>> {
+    let mut rows = api_keys_and_creators(db, ApiKeyOwner::Project(project)).await?;
+    rows.extend(
+        gradient_db::ssh_keys::of_project(db, project)
+            .await?
+            .into_iter()
+            .map(|key| {
+                (
+                    KeyOrWorkerWithAccessToProjectOrCache {
+                        kind: ResourceKind::SshKey,
+                        id: key.id.to_string(),
+                        name: key.name,
+                        team: None,
+                        created_by: None,
+                        created_at: key.created_at,
+                        last_used_at: key.last_used_at,
+                        managed: false,
+                    },
+                    key.created_by,
+                )
+            }),
+    );
+    rows.extend(
+        gradient_db::projects::workers::registrations_of_project(db, project)
+            .await?
+            .into_iter()
+            .map(|worker| {
+                (
+                    KeyOrWorkerWithAccessToProjectOrCache {
+                        kind: ResourceKind::Worker,
+                        id: worker.worker_id,
+                        name: worker.display_name,
+                        team: None,
+                        created_by: None,
+                        created_at: worker.created_at,
+                        last_used_at: None,
+                        managed: worker.managed,
+                    },
+                    worker.created_by,
+                )
+            }),
+    );
+    rows.extend(
+        gradient_db::teams::workers::team_workers_for_project(db, project)
+            .await?
+            .into_iter()
+            .map(|(team, worker)| {
+                (
+                    KeyOrWorkerWithAccessToProjectOrCache {
+                        kind: ResourceKind::TeamWorker,
+                        id: worker.worker_id,
+                        name: worker.display_name,
+                        team: Some((&team).into()),
+                        created_by: None,
+                        created_at: worker.created_at,
+                        last_used_at: None,
+                        managed: worker.managed,
+                    },
+                    worker.created_by,
+                )
+            }),
+    );
+    Ok(rows)
+}
+
+async fn fill_creator_usernames(
+    db: &WebDb,
+    rows: Vec<(KeyOrWorkerWithAccessToProjectOrCache, Option<UserId>)>,
+) -> WebResult<Vec<KeyOrWorkerWithAccessToProjectOrCache>> {
+    let usernames =
+        gradient_db::users::usernames_by_id(db, rows.iter().map(|(_, creator)| *creator)).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(row, creator)| KeyOrWorkerWithAccessToProjectOrCache {
+            created_by: creator.and_then(|id| usernames.get(&id).cloned()),
+            ..row
+        })
+        .collect())
+}
+
 async fn reachable_by_user<O: Owner>(
     db: &WebDb,
     user: &MUser,
@@ -356,6 +465,42 @@ pub async fn get_cache_access(
     Ok(ok_json(
         people_with_access::<CacheOwner>(&scope.db().web_db, scope.id(), scope.managed()).await?,
     ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/projects/{project}/access/keys-and-workers",
+    operation_id = "listProjectKeysAndWorkers",
+    tag = "projects",
+    summary = "List keys and workers with project access",
+    description = "List the API keys, SSH keys and workers that can access the project without a person. Teams with worker grants contribute their workers to the response. These keys and workers continue to work after their creator left. `created_by` is `null` after deletion of the creator and for project keys from before release 2.2. The caller needs the `manageMembers` permission.",
+    params(ProjectPath),
+    responses((status = OK, description = "One row per key or worker", body = Vec<KeyOrWorkerWithAccessToProjectOrCache>), WebError)
+)]
+pub async fn get_project_keys_and_workers(
+    scope: ProjectScope<Requires<can::ManageMembers>>,
+) -> WebResult<Json<BaseResponse<Vec<KeyOrWorkerWithAccessToProjectOrCache>>>> {
+    let db = &scope.db().web_db;
+    let rows = project_keys_and_workers_with_creators(db, scope.id()).await?;
+    Ok(ok_json(fill_creator_usernames(db, rows).await?))
+}
+
+#[utoipa::path(
+    get,
+    path = "/caches/{cache}/access/keys",
+    operation_id = "listCacheKeysWithAccess",
+    tag = "caches",
+    summary = "List keys with cache access",
+    description = "List the API keys of the cache. These keys have no user and continue to work after their creator left. `created_by` is `null` after deletion of the creator and for keys from before release 2.2. The caller needs the `manageCacheMembers` permission.",
+    params(CachePath),
+    responses((status = OK, description = "One row per key", body = Vec<KeyOrWorkerWithAccessToProjectOrCache>), WebError)
+)]
+pub async fn get_cache_keys_with_access(
+    scope: CacheScope<Requires<can::ManageCacheMembers>>,
+) -> WebResult<Json<BaseResponse<Vec<KeyOrWorkerWithAccessToProjectOrCache>>>> {
+    let db = &scope.db().web_db;
+    let rows = api_keys_and_creators(db, ApiKeyOwner::Cache(scope.id())).await?;
+    Ok(ok_json(fill_creator_usernames(db, rows).await?))
 }
 
 #[utoipa::path(

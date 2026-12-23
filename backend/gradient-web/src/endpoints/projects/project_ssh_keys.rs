@@ -26,7 +26,7 @@ use gradient_types::permissions::{Permission, mask_from, mask_with_view_project_
 use gradient_types::*;
 use std::sync::Arc;
 
-fn project_ssh_key(key: MSshKey) -> ProjectSshKey {
+fn project_ssh_key(key: MSshKey, created_by: Option<String>) -> ProjectSshKey {
     ProjectSshKey {
         id: key.id,
         name: key.name,
@@ -37,6 +37,7 @@ fn project_ssh_key(key: MSshKey) -> ProjectSshKey {
             .collect(),
         created_at: key.created_at,
         last_used_at: key.last_used_at,
+        created_by,
     }
 }
 
@@ -57,7 +58,18 @@ pub async fn get_project_ssh_keys(
     require_ssh(&state.config)?;
     let keys = gradient_db::ssh_keys::of_project(&db.web_db, project.id).await?;
 
-    Ok(ok_json(keys.into_iter().map(project_ssh_key).collect()))
+    let creators =
+        gradient_db::users::usernames_by_id(&db.web_db, keys.iter().map(|key| key.created_by))
+            .await?;
+
+    Ok(ok_json(
+        keys.into_iter()
+            .map(|key| {
+                let created_by = key.created_by.and_then(|id| creators.get(&id).cloned());
+                project_ssh_key(key, created_by)
+            })
+            .collect(),
+    ))
 }
 
 #[utoipa::path(
@@ -113,6 +125,7 @@ pub async fn add_project_ssh_key(
             permission: Some(permission),
             created_at: now(),
             last_used_at: None,
+            created_by: Some(user.id),
         },
     )
     .await
@@ -129,7 +142,7 @@ pub async fn add_project_ssh_key(
         )
         .await;
 
-    Ok(ok_json(project_ssh_key(inserted)))
+    Ok(ok_json(project_ssh_key(inserted, Some(user.username))))
 }
 
 #[utoipa::path(

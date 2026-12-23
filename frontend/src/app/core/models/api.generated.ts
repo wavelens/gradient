@@ -162,6 +162,7 @@ export interface ApiKeyInfo {
   expires_at?: string | null;
   revoked_at?: string | null;
   allowed_ips: string[];
+  created_by?: string | null;
 }
 
 export interface ApiKeyPermissionsResponse {
@@ -1953,6 +1954,17 @@ export interface JobPhaseView {
   bytes: number;
 }
 
+export interface KeyOrWorkerWithAccessToProjectOrCache {
+  kind: ResourceKind;
+  id: string;
+  name: string;
+  team?: TeamNameAndDisplayName | null;
+  created_by?: string | null;
+  created_at: string;
+  last_used_at?: string | null;
+  managed: boolean;
+}
+
 export interface LabelledPoint {
   bucket_start: string;
   count: number;
@@ -2716,6 +2728,7 @@ export interface ProjectSshKey {
   permissions: string[];
   created_at: string;
   last_used_at?: string | null;
+  created_by?: string | null;
 }
 
 export interface ProjectStoredBytes {
@@ -2920,6 +2933,8 @@ export interface RepositoryGrantResponse {
 export type RepositoryGrantSource = "admin" | "upgrade" | "state_file" | "write_access" | "auto_add_project";
 
 export type RequestKind = "project" | "cache";
+
+export type ResourceKind = "api_key" | "ssh_key" | "worker" | "team_worker";
 
 export interface RetiredPublicKeyEntry {
   public_key: string;

@@ -86,6 +86,8 @@ pub struct ApiKeyInfo {
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
     pub allowed_ips: Vec<String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
