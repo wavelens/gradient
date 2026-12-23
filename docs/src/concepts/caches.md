@@ -90,11 +90,11 @@ An HTTP upstream cache holds at most one stored credential. Stored credentials a
 - Upstream URLs don't allow a username, password, or query. Add, edit, and state apply reject such URLs.
 - Workers never receive an upstream cache with credentials. Only the server can query such an upstream cache, for example pull-through and **Test**.
 
-Previous releases stored the username and password in the URL. The server changes these stored URLs once at startup.
+Releases before 2.1 stored the username and password in the URL. The upgrade to 2.1 changed these stored URLs once.
 
-- The username and password disappear from HTTP URLs. Both move to encrypted `basic` credentials.
-- Moved `http://` URLs keep working. The server logs contain one warning.
-- Stored URLs that contain a query go inactive.
+- The username and password of HTTP URLs moved to encrypted `basic` credentials.
+- Moved `http://` URLs kept working. The server logs contain one warning.
+- Stored URLs with a query became inactive. A later upgrade removed the username, password and query from inactive URLs.
 - Upstream caches with stored credentials and a username in the URL become inactive.
 - Gradient Proto URLs that contain a user name or password become inactive.
 - Warnings in the server log show only the upstream cache ID.

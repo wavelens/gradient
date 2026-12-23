@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use git2::ErrorClass;
 use gradient_sources::SubmoduleFetch;
+use gradient_types::input::redact_credentials;
 use gradient_types::{RepositoryLocation, RepositoryUrl};
 use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
 use gradient_wire::types::JobContext;
@@ -61,7 +62,7 @@ impl<'a> WorkSource<'a> {
 fn parse_repository(repository: &str) -> Result<RepositoryUrl, BuildError> {
     repository
         .parse()
-        .with_context(|| format!("job repository `{repository}`"))
+        .with_context(|| format!("job repository `{}`", redact_credentials(repository)))
         .map_err(BuildError::permanent)
 }
 

@@ -15,7 +15,7 @@ use gradient_db::git_host_connection_repository_grants::GitHostConnectionReposit
 use gradient_db::lookup::by_id;
 use gradient_git_host::reporter::{CiReporter, parse_owner_repo};
 use gradient_git_host::{BranchCommit, CommitFile, CommitIdent};
-use gradient_types::input::{InputError, vec_to_hex};
+use gradient_types::input::{InputError, redact_credentials, vec_to_hex};
 use gradient_types::{
     ECommit, EEvaluation, EExecJob, EProject, ExecJobId, GitHostConnectionId, MCommit, MTask,
     RepositoryUrl,
@@ -95,7 +95,7 @@ pub async fn open_from_patch(
     let (owner, repo) = parse_owner_repo(&request.task.repository).ok_or_else(|| {
         PullRequestError::Forge(anyhow!(
             "cannot read owner and repository from {}",
-            request.task.repository
+            redact_credentials(&request.task.repository)
         ))
     })?;
     let connection = request

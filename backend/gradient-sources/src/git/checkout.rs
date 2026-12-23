@@ -17,6 +17,7 @@ use super::submodules::{fetch_submodules_into_repository, list_submodules_in_tre
 use anyhow::{Context, Result};
 use git2::{Commit, Direction, ObjectType, Oid, Remote, Repository, Tree};
 use gradient_types::RepositoryUrl;
+use gradient_types::input::redact_credentials;
 use gradient_util::http_base_url::{
     remove_user_name_and_password_from_urls_in_error_text,
     upstream_cache_url_for_display_without_username_password_query_and_fragment,
@@ -186,12 +187,13 @@ pub(super) fn fetch_commit_by_object_id_from_url_into_repository<'repo>(
     url: &str,
     oid: Oid,
 ) -> Result<Commit<'repo>> {
+    let shown_url = redact_credentials(url);
     Origin::new(repo, url)
-        .with_context(|| format!("invalid repository URL {url}"))?
+        .with_context(|| format!("invalid repository URL {shown_url}"))?
         .fetch_commit(oid)
-        .with_context(|| format!("fetch commit {oid} from {url}"))?;
+        .with_context(|| format!("fetch commit {oid} from {shown_url}"))?;
     repo.find_commit(oid)
-        .with_context(|| format!("commit {oid} not in the fetch from {url}"))
+        .with_context(|| format!("commit {oid} not in the fetch from {shown_url}"))
 }
 
 fn check_out_into(

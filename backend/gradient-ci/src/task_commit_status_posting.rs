@@ -25,6 +25,7 @@ use gradient_git_host::reporter::{
     CiReport, CiReporter, CiStatus, CommitStatusId, GithubAppReporter,
 };
 use gradient_types::ids::TaskCommitStatusPostAttemptId;
+use gradient_types::input::redact_credentials;
 use gradient_types::*;
 use std::sync::Arc;
 use std::time::Instant;
@@ -38,7 +39,10 @@ pub enum CommitStatusTestSendError {
     ConnectionCannotReportStatus { name: String },
     #[error("This task has no evaluated commit yet. Run an evaluation first.")]
     NoEvaluatedCommit,
-    #[error("Can't read owner and repository from {repository}")]
+    #[error(
+        "Can't read owner and repository from {}",
+        redact_credentials(repository)
+    )]
     RepositoryUnparsable { repository: String },
     #[error("{0}")]
     GitHostConnectionCannotActOnTaskRepository(GitHostConnectionRepositoryGrantError),

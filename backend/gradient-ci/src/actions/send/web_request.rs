@@ -34,6 +34,10 @@ pub(crate) async fn execute_send_web_request(
             req = req.header("X-Gradient-Signature", signature);
         }
     }
-    let resp = req.send().await.context("send HTTP request")?;
+    let resp = req
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("send HTTP request")?;
     action_result_from_http_response("Web request target", resp).await
 }

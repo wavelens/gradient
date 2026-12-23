@@ -5,6 +5,7 @@
  */
 
 use gradient_types::ids::TaskId;
+use gradient_types::input::redact_credentials;
 use gradient_util::http_validation::DestinationUrlRejectedError;
 use thiserror::Error;
 
@@ -14,7 +15,7 @@ pub enum ActionError {
     TaskNotFound { id: TaskId },
     #[error("invalid evaluation_id")]
     InvalidEvaluationId,
-    #[error("could not parse owner/repo from {repository}")]
+    #[error("could not parse owner/repo from {}", redact_credentials(repository))]
     RepositoryUnparsable { repository: String },
     #[error("The pull request branch {branch} does not match the rules for git branch names")]
     InvalidPullRequestBranchName { branch: String },

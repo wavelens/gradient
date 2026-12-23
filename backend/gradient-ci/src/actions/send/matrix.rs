@@ -88,6 +88,7 @@ pub(crate) async fn post_matrix_message(
         .json(&body)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("send to Matrix")?;
     action_result_from_http_response("Matrix", resp).await
 }
