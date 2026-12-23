@@ -74,6 +74,7 @@ import {
   MessageService,
   DrawerDirective,
   SkeletonComponent,
+  lockScroll,
 } from '@gradient/ui/ui';
 import { BuildProgressComponent, EvalStatusBadgeComponent, InputFetchListComponent, LiveStatusComponent, ThunkProgressComponent, WaitingNoticeComponent } from '@shared/ui';
 import { abortBuildConfirm, buildStatusNameFromStatusCode, abortedWithoutBuildsTitle, abortEvaluationConfirm, buildAbortTargetLine, evaluationAbortTarget, buildDurationTextForEvaluation, buildPhase, buildOutcomeLabel, buildPhaseFinished, buildStatusToShowInEvaluation, canAbortBuild, canPrioritizeBuild, canRetryBuild, commitLabel, getAbortedEvaluationExplanationWithReplacementId, getArtefactsMenuItemDisabledReason, getClosureMenuItemDisabledReason, getDownloadLogMenuItemDisabledReason, getSbomDownloadMenuItemDisabledReason, showJobMenuItemDisabledReason, evaluationDuration, getEvaluationTriggerLabel, getKeyKindLabel, isPendingBuildStatus, isRunningEvaluationStatus, phaseProgress, thunkProgress, waitingAccessFrom, getEvaluationMessageSourceLabel, removeNixErrorInternalsFromEvaluationMessage, PHASE_COLOR, type StatusPhase } from '@shared/evaluation';
@@ -326,9 +327,10 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
   private pointerOver: 'builds' | 'log' | null = null;
   private readonly DRAIN_MS = 250;
 
+  private releaseScrollLock: () => void = () => undefined;
+
   ngOnInit(): void {
-    document.documentElement.style.overflow = 'hidden';
-    document.body.style.overflow = 'hidden';
+    this.releaseScrollLock = lockScroll();
     this.projectName = this.route.snapshot.paramMap.get('project') || '';
     this.evaluationId = this.route.snapshot.paramMap.get('evaluationId') || '';
     const query = this.route.snapshot.queryParamMap;
@@ -344,8 +346,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
-    document.documentElement.style.overflow = '';
-    document.body.style.overflow = '';
+    this.releaseScrollLock();
     this.stopLiveUpdates();
     this.stopActiveStream();
   }

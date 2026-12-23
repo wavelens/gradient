@@ -23,6 +23,7 @@ import {
   LoadStateComponent,
   LoadingSpinnerComponent,
   TabSwitchComponent,
+  lockScroll,
 } from '@gradient/ui/ui';
 import { Subscription } from 'rxjs';
 import { formatBytes, packageNameFromDerivationPath, plural } from '@shared/text';
@@ -133,9 +134,10 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
   private isPanning = false;
   private panStart = { x: 0, y: 0, tx: 0, ty: 0 };
 
+  private releaseScrollLock: () => void = () => undefined;
+
   ngOnInit(): void {
-    document.documentElement.style.overflow = 'hidden';
-    document.body.style.overflow = 'hidden';
+    this.releaseScrollLock = lockScroll();
     this.projectName = this.route.snapshot.paramMap.get('project') || '';
     this.kind = this.route.snapshot.paramMap.get('kind') || 'build';
     this.id = this.route.snapshot.paramMap.get('id') || '';
@@ -145,8 +147,7 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
-    document.documentElement.style.overflow = '';
-    document.body.style.overflow = '';
+    this.releaseScrollLock();
     this.graphLoadSub?.unsubscribe();
   }
 
