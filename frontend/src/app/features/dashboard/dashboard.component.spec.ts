@@ -35,7 +35,7 @@ function configure(rail: RailStub | Observable<RailStub>, pendingRequests = 0, r
     providers: [
       provideRouter([{ path: '', component: DashboardComponent }]),
       { provide: PendingUserDecisionsService, useValue: { count: () => pendingRequests } },
-      { provide: StarsService, useValue: { set: () => of(true), changed$: NEVER } },
+      { provide: StarsService, useValue: { set: () => of(true), changed$: NEVER, list: () => of({ projects: [], tasks: [], caches: [] }) } },
       { provide: DashboardService, useValue: service },
       { provide: AuthService, useValue: { user: signal(null), isAuthenticated: () => true } },
       { provide: ConfigService, useValue: { createProject: 'everyone', canCreate: () => canCreateProject } },
@@ -94,11 +94,11 @@ describe('DashboardComponent', () => {
     expect(root.querySelector('#add-repository-url')).toBeNull();
   });
 
-  it('leads to the create project page while the user has caches but no project', () => {
+  it('keeps the dashboard while the user has caches but no project', () => {
     const root = render({ projects: [], caches: [{ name: 'c', display_name: 'C', starred: false, nar_count: 0 }] });
-    expect(root.querySelector('app-dashboard-stats')).toBeNull();
-    expect(root.querySelector('app-dashboard-task-table')).toBeNull();
-    expect(root.querySelector('[data-testid="dashboard-start"] a[href="/projects/new"]')).not.toBeNull();
+    expect(root.querySelector('app-dashboard-stats')).not.toBeNull();
+    expect(root.querySelector('app-dashboard-task-table')).not.toBeNull();
+    expect(root.querySelector('[data-testid="dashboard-start"]')).toBeNull();
   });
 
   it('loads the router blocks alongside the rail instead of waiting for it', () => {

@@ -8,7 +8,8 @@ import { ChangeDetectionStrategy, Component, OnInit, computed, inject, output, s
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { NgTemplateOutlet } from '@angular/common';
 import { RouterLink } from '@angular/router';
-import { Observable, filter, tap } from 'rxjs';
+import { Observable, catchError, filter, map, of, switchMap, tap } from 'rxjs';
+import { AuthService } from '@core/services/auth.service';
 import { DashboardService } from '@core/services/dashboard.service';
 import { StarsService } from '@core/services/stars.service';
 import { EvaluationStatus, Rail, RailProject } from '@core/models';
@@ -37,6 +38,8 @@ export class DashboardRailComponent implements OnInit {
   protected readonly formatEntityLabel = formatEntityLabel;
   protected readonly maxRowsPerDashboardRailCard = maxRowsPerDashboardRailCard;
   private dashboard = inject(DashboardService);
+  private auth = inject(AuthService);
+  private stars = inject(StarsService);
   rail = signal<Rail | null>(null);
   protected projectsCardEntries = computed(() => starredFirstEntriesLimitedToMaxRowsPerCard(this.rail()?.projects ?? []));
   protected cachesCardEntries = computed(() => starredFirstEntriesLimitedToMaxRowsPerCard(this.rail()?.caches ?? []));
@@ -63,7 +66,7 @@ export class DashboardRailComponent implements OnInit {
   }
 
   constructor() {
-    inject(StarsService).changed$
+    this.stars.changed$
       .pipe(filter((target) => target.kind !== 'task'), takeUntilDestroyed())
       .subscribe(() => this.load());
   }
@@ -72,13 +75,18 @@ export class DashboardRailComponent implements OnInit {
     this.load();
   }
 
-  reloadSilentlyKeepingContentOnError(): Observable<Rail> {
+  reloadSilentlyKeepingContentOnError(): Observable<boolean> {
     return this.dashboard.rail().pipe(
       tap((r) => {
         this.rail.set(r);
         this.failed.set(false);
-        this.empty.emit(r.projects.length === 0);
       }),
+      switchMap((r) =>
+        r.projects.length || r.caches.length || this.auth.user()?.superuser
+          ? of(false)
+          : this.stars.list().pipe(map((stars) => stars.tasks.length === 0), catchError(() => of(false))),
+      ),
+      tap((empty) => this.empty.emit(empty)),
     );
   }
 

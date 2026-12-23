@@ -10,19 +10,22 @@ import { provideRouter } from '@angular/router';
 import { NEVER, Observable, Subject, of, tap, throwError } from 'rxjs';
 import { DashboardRailComponent } from './dashboard-rail.component';
 import { DashboardService } from '@core/services/dashboard.service';
+import { AuthService } from '@core/services/auth.service';
 import { StarsService } from '@core/services/stars.service';
 import { Rail, RailCache, RailProject, StarTarget } from '@core/models';
 import { TooltipDirective } from '@gradient/ui/ui';
 
-function mount(rail: () => Observable<Rail>) {
+function mount(rail: () => Observable<Rail>, { superuser = false, starredTasks = 0 } = {}) {
   const changed = new Subject<StarTarget>();
   TestBed.configureTestingModule({
     imports: [DashboardRailComponent],
     providers: [
       provideRouter([]),
       { provide: DashboardService, useValue: { rail: vi.fn(rail) } },
+      { provide: AuthService, useValue: { user: () => ({ superuser }) } },
       { provide: StarsService, useValue: {
         changed$: changed,
+        list: () => of({ projects: [], caches: [], tasks: Array.from({ length: starredTasks }, () => ({ project: 'p', task: 't' })) }),
         set: (target: StarTarget) => of(true).pipe(tap(() => changed.next(target))),
       } },
     ],
@@ -133,9 +136,12 @@ describe('DashboardRailComponent', () => {
     expect(mount(() => of({ projects: [], caches: [] })).empty).toEqual([true]);
   });
 
-  it('keeps onboarding for a user who only sees caches', () => {
-    const rail: Rail = { projects: [], caches: [createRailCacheFixture('main')] };
-    expect(mount(() => of(rail)).empty).toEqual([true]);
+  it.each([
+    ['a cache', { projects: [], caches: [createRailCacheFixture('main')] }, {}],
+    ['a starred task of a public project', { projects: [], caches: [] }, { starredTasks: 1 }],
+    ['the rights of a superuser', { projects: [], caches: [] }, { superuser: true }],
+  ] as [string, Rail, object][])('keeps the dashboard for a user without a project but with %s', (_, rail, user) => {
+    expect(mount(() => of(rail), user).empty).toEqual([false]);
   });
 
   it('leaves a failed load to the page banner and shows the rail after a new load', () => {
