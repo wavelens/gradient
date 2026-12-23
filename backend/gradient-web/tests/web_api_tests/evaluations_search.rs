@@ -295,6 +295,28 @@ async fn test_list_task_evaluations_before_cursor_returns_older_evaluations_with
         paged,
         [same_time_lower_id, older_higher_id].map(|id| id.to_string())
     );
+
+    let requested: Value = server
+        .get(&format!(
+            "/api/v1/tasks/{}/{}/evaluations?evaluation_ids={older_higher_id},not-an-id,{newer_lower_id}",
+            project.name, task.name
+        ))
+        .add_header(
+            "Authorization",
+            format!("Bearer {}", make_token(session_id)),
+        )
+        .await
+        .json();
+    let requested: Vec<&str> = requested["message"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        requested,
+        [newer_lower_id.to_string(), older_higher_id.to_string()]
+    );
     drop(server);
     test_db.finish().await;
 }

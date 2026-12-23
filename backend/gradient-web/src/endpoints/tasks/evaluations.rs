@@ -395,7 +395,7 @@ async fn evaluate_commit(
     operation_id = "getTaskEvaluations",
     tag = "tasks",
     summary = "List and search evaluations",
-    description = "Returns the `keep_evaluations` most recent evaluations for the task,\nnewest first. The `commit`, `status` and `attr` filters combine (AND) to\nanswer \"has this attribute at this commit been evaluated, and is it still\nrunning?\" without walking the whole history.\n\n`attr` matches an evaluation's **wildcard**, not its entry points. The\nwildcard is set when the evaluation row is created, so the filter answers\nwhile the evaluation is still `Queued` or `EvaluatingFlake`; entry points\ndo not exist until derivations have resolved. The flip side is that a\nmatch means the attribute was *in scope*, not that it exists in the flake\nor that it built - read `/tasks/{project}/{task}/entry-points` for that.",
+    description = "Returns the `keep_evaluations` most recent evaluations for the task,\nnewest first. The `commit`, `status` and `attr` filters combine (AND) to\nanswer \"has this attribute at this commit been evaluated, and is it still\nrunning?\" without walking the whole history.\n\n`attr` matches an evaluation's **wildcard**, not its entry points. The\nwildcard is set when the evaluation row is created, so the filter answers\nwhile the evaluation is still `Queued` or `EvaluatingFlake`; entry points\ndo not exist until derivations have resolved. The flip side is that a\nmatch means the attribute was *in scope*, not that it exists in the flake\nor that it built - read `/tasks/{project}/{task}/entry-points` for that.\n\n`evaluation_ids` is a comma-separated list of evaluation UUIDs. The endpoint can restrict the response to those evaluations and exclude IDs of other tasks and invalid IDs.",
     params(TaskPath, EvaluationsQuery),
     responses((status = OK, description = "List of evaluation summaries", body = Vec<EvaluationSummary>), WebError)
 )]
@@ -440,6 +440,14 @@ pub async fn get_task_evaluations(
 
     if let Some(status) = params.status.as_deref() {
         filter.statuses = Some(parse_status_filter(status)?);
+    }
+
+    if let Some(ids) = params.evaluation_ids.as_deref() {
+        filter.evaluation_ids = Some(
+            ids.split(',')
+                .filter_map(|id| id.trim().parse().ok())
+                .collect(),
+        );
     }
 
     let evaluations = match attr {
@@ -527,6 +535,7 @@ pub struct EvaluationsQuery {
     pub commit: Option<String>,
     pub status: Option<String>,
     pub attr: Option<String>,
+    pub evaluation_ids: Option<String>,
 }
 
 #[derive(Deserialize, Debug, utoipa::IntoParams)]

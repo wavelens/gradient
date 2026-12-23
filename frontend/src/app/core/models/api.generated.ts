@@ -1339,6 +1339,7 @@ export interface ExecJobLog {
   offset: number;
   log: string;
   total_bytes: number;
+  next_offset: number;
 }
 
 export interface ExecJobMetricsResponse {
@@ -1878,6 +1879,13 @@ export interface InviteTokenRequest {
   token: string;
 }
 
+export interface JobCountsResponse {
+  pending: number;
+  other_pending: number;
+  running: number;
+  other_running: number;
+}
+
 export interface JobDerivationView {
   build?: string | null;
   derivation_build: string;
@@ -1930,12 +1938,6 @@ export interface Latest {
   commit: string;
   created_at: string;
   waiting_reason?: WaitingReason | null;
-}
-
-export interface LatestAssignmentForEvaluationResponse {
-  dispatched_job_id?: string | null;
-  evaluation_id: string;
-  project_name: string;
 }
 
 export interface ListResponse_GroupResource {
@@ -2506,6 +2508,13 @@ export interface PendingInvitationItem {
   role: string;
   created_at: string;
   expires_at: string;
+}
+
+export interface PendingJobDetail {
+  pending_job?: PendingJobSummary | null;
+  dispatched_job_id?: string | null;
+  evaluation_id: string;
+  project_name: string;
 }
 
 export type PendingJobSummary = JobEvaluationNames & {

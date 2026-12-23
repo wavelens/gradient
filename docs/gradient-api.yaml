@@ -2209,6 +2209,33 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/board/jobs/counts:
+    get:
+      tags:
+      - board
+      summary: Number of pending and running jobs
+      description: Counts of jobs with no worker (`pending`) and jobs that currently have a worker (`running`) for projects that the caller can view. Fields `other_pending` and `other_running` count the same jobs in all other projects.
+      operationId: getBoardJobCounts
+      responses:
+        '200':
+          description: Job counts
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/JobCountsResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
   /api/v1/board/jobs/decisions:
     get:
       tags:
@@ -2372,8 +2399,8 @@ paths:
     get:
       tags:
       - board
-      summary: Latest assignment of a pending job
-      description: Resolve the ID of the pending job page (for an exec job, a shared build, or an evaluation) after the job left the pending list. Use `dispatched_job_id` for the latest assignment of that job, or null when the job was never assigned. `evaluation_id` and `project_name` identify that evaluation. Return `404` for a job outside the caller's project.
+      summary: Pending job or its latest assignment
+      description: Look up a job by the ID from the pending jobs page. The job is either an exec job, a shared build, or an evaluation. The `pending_job` field holds the job only while no worker has it and is null otherwise. Read `dispatched_job_id` for the latest assignment of that job. The field is null if the job never had an assignment. The `evaluation_id` and `project_name` fields identify that evaluation. Return `404` for jobs in projects the caller can't view.
       operationId: getBoardPendingJobAssignment
       parameters:
       - name: id
@@ -2384,7 +2411,7 @@ paths:
           format: uuid
       responses:
         '200':
-          description: Latest Allocation and Evaluation
+          description: Pending job or latest assignment
           content:
             application/json:
               schema:
@@ -2396,7 +2423,7 @@ paths:
                   error:
                     type: boolean
                   message:
-                    $ref: '#/components/schemas/LatestAssignmentForEvaluationResponse'
+                    $ref: '#/components/schemas/PendingJobDetail'
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -3675,6 +3702,8 @@ paths:
         so first matches and a running count appear immediately. Each line is a
         `LogSearchHit`; the final frame is a `LogSearchDone` carrying `total_matches`.
         Matches are per-line substrings (no multi-line matches).
+
+        A stream can carry up to 10000 hits. `total_matches` also counts the later matches.
 
         **Access:** Same as `GET /builds/{build}/log`.
       operationId: searchBuildLog
@@ -7734,7 +7763,7 @@ paths:
       - exec-jobs
       summary: Get exec job log
       description: |-
-        Returns the program output of one attempt, the latest attempt unless `attempt` names its number. `node` picks the node of a multi-node job by its index, node 0 by default. `offset` is the number of bytes the caller already holds: the answer then carries only the bytes after it and `offset` in the answer says where `log` starts (0 when the requested offset is past the end or inside a character, so the caller replaces its copy). `total_bytes` is the full log size to pass as the next `offset`. Empty log before the first attempt. Answers 404 for an attempt number the node does not have and for a node index the job does not have.
+        Returns the program output of one attempt, the latest attempt unless `attempt` names its number. `node` picks the node of a multi-node job by its index, node 0 by default. `offset` is the number of bytes the caller already holds: the answer then carries only the bytes after it and `offset` in the answer says where `log` starts (0 when the requested offset is past the end or inside a character, so the caller replaces its copy). `limit` is the maximum number of bytes of `log` in one answer, without it the answer holds everything after the offset. `next_offset` is the `offset` for the next request and `total_bytes` is the full log size: the caller has everything when both are equal. Empty log before the first attempt. Answers 404 for an attempt number the node does not have and for a node index the job does not have.
 
         **Access:** Public projects, or members of the project.
       operationId: getExecJobLog
@@ -7758,6 +7787,12 @@ paths:
           format: int32
           minimum: 0
       - name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+      - name: limit
         in: query
         required: false
         schema:
@@ -13197,6 +13232,8 @@ paths:
         do not exist until derivations have resolved. The flip side is that a
         match means the attribute was *in scope*, not that it exists in the flake
         or that it built - read `/tasks/{project}/{task}/entry-points` for that.
+
+        `evaluation_ids` is a comma-separated list of evaluation UUIDs. The endpoint can restrict the response to those evaluations and exclude IDs of other tasks and invalid IDs.
       operationId: getTaskEvaluations
       parameters:
       - name: project
@@ -13232,6 +13269,11 @@ paths:
         schema:
           type: string
       - name: attr
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: evaluation_ids
         in: query
         required: false
         schema:
@@ -21956,6 +21998,7 @@ components:
       - offset
       - log
       - total_bytes
+      - next_offset
       properties:
         offset:
           type: integer
@@ -21963,6 +22006,9 @@ components:
         log:
           type: string
         total_bytes:
+          type: integer
+          minimum: 0
+        next_offset:
           type: integer
           minimum: 0
     ExecJobMetricsResponse:
@@ -23608,6 +23654,30 @@ components:
       properties:
         token:
           type: string
+    JobCountsResponse:
+      type: object
+      required:
+      - pending
+      - other_pending
+      - running
+      - other_running
+      properties:
+        pending:
+          type: integer
+          format: int64
+          minimum: 0
+        other_pending:
+          type: integer
+          format: int64
+          minimum: 0
+        running:
+          type: integer
+          format: int64
+          minimum: 0
+        other_running:
+          type: integer
+          format: int64
+          minimum: 0
     JobDerivationView:
       type: object
       required:
@@ -23759,22 +23829,6 @@ components:
           oneOf:
           - $ref: '#/components/schemas/WaitingReason'
           - type: 'null'
-    LatestAssignmentForEvaluationResponse:
-      type: object
-      required:
-      - evaluation_id
-      - project_name
-      properties:
-        dispatched_job_id:
-          type:
-          - string
-          - 'null'
-          format: uuid
-        evaluation_id:
-          type: string
-          format: uuid
-        project_name:
-          type: string
     ListResponse_GroupResource:
       type: object
       required:
@@ -25092,6 +25146,7 @@ components:
           - integer
           - 'null'
           format: int32
+          description: Omitted fields leave the local priority unchanged. JSON null can clear the local priority.
         max_storage_gb:
           type:
           - integer
@@ -25504,6 +25559,26 @@ components:
         expires_at:
           type: string
           format: date-time
+    PendingJobDetail:
+      type: object
+      required:
+      - evaluation_id
+      - project_name
+      properties:
+        pending_job:
+          oneOf:
+          - $ref: '#/components/schemas/PendingJobSummary'
+          - type: 'null'
+        dispatched_job_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        evaluation_id:
+          type: string
+          format: uuid
+        project_name:
+          type: string
     PendingJobSummary:
       allOf:
       - $ref: '#/components/schemas/JobEvaluationNames'

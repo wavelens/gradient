@@ -89,6 +89,7 @@ pub struct TaskEvaluationFilter {
     pub older_than: Option<MEvaluation>,
     pub commits: Option<Vec<CommitId>>,
     pub statuses: Option<Vec<EvaluationStatus>>,
+    pub evaluation_ids: Option<Vec<EvaluationId>>,
 }
 
 fn older_than(cursor: &MEvaluation) -> Condition {
@@ -117,6 +118,9 @@ pub async fn page_of_task<C: ConnectionTrait>(
     }
     if let Some(statuses) = filter.statuses {
         query = query.filter(CEvaluation::Status.is_in(statuses));
+    }
+    if let Some(ids) = filter.evaluation_ids {
+        query = query.filter(CEvaluation::Id.is_in(ids));
     }
 
     query
