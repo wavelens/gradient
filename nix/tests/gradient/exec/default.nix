@@ -115,6 +115,7 @@
 
     networking = {
       nameservers = [ nodes.server.networking.primaryIPAddress ];
+      firewall.allowedTCPPorts = [ 7000 ];
       useDHCP = false;
       interfaces.eth1.ipv4.routes = [{
         address = guestSubnets.${peer};
@@ -323,7 +324,7 @@ in {
             };
 
             "web.exec.test" = {
-              listen = [{ addr = "0.0.0.0"; port = 8080; }];
+              listen = map (addr: { inherit addr; port = 8080; }) [ "0.0.0.0" "[::]" ];
               locations."/".extraConfig = ''
                 default_type text/plain;
                 return 200 "served to the guest\n";
@@ -398,6 +399,6 @@ in {
       STOPPER_ID = "${workerIds.stopper}"
       STOPPER_IPV6_GUEST_SUBNET_CIDR = "${guestIpv6SubnetsByWorkerNode.stopper}"
       RESTART_AGENT_PORT = ${toString restartAgentPort}
-    '' + builtins.readFile ./test.py;
+    '' + builtins.readFile ../../harness/journal_search.py + builtins.readFile ./test.py;
   });
 }

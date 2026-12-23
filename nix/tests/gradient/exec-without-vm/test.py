@@ -40,7 +40,17 @@ for program in ["gradient-upload", "gradient-phase", "gradient", "bash", "setsid
 cgroup = machine.succeed(f"systemctl show -P ControlGroup {UNIT}").strip()
 machine.succeed(as_worker(f"grep -q oom_kill '/sys/fs/cgroup{cgroup}/memory.events'"))
 
-machine.fail(as_worker("systemctl stop sshd.service"))
+OTHER_UNIT = "systemd-journald.service"
+for verb, unit in [
+    ("stop", OTHER_UNIT),
+    ("restart", UNIT),
+    ("start", "gradient-host-agent@0.service"),
+    ("start", f"gradient-host-agent@{INSTANCE}0.service"),
+]:
+    refused = machine.fail(as_worker(f"systemctl --no-ask-password {verb} {unit} 2>&1"))
+    assert "authentication required" in refused.lower() or "access denied" in refused.lower(), f"{verb} {unit}: {refused}"
+for unit in [OTHER_UNIT, UNIT]:
+    machine.succeed(f"systemctl is-active {unit}")
 machine.succeed(as_worker(f"systemctl stop {UNIT}"))
 machine.fail(f"systemctl is-active {UNIT}")
 machine.fail(f"test -e {SOCKET}")

@@ -12,7 +12,7 @@
 # declared port and a refused forward, secrets from the project store, a repository sops file
 # and the worker sops files with masked output and a secret name in two sources, a phase, an
 # uploaded output with a range download, the tree patch, the job token behind `gradient build`
-# and its revocation, a two-node job across both workers on routed guest subnets, a custom
+# and its revocation, addresses a guest cannot connect to, a two-node job across both workers on routed guest subnets, a custom
 # image booted cold on the worker that allows custom images with the program started in the
 # flake directory, a custom image without the guest agent, a guest booted cold with its own
 # CPUs, memory and `/work` disk size and a guest size no worker can hold. Not covered: the
@@ -23,18 +23,19 @@
 import ipaddress
 import json
 import re
-import shlex
 import time
+import tomllib
 
 API = "http://gradient.local/api/v1"
 GUESTS = "/var/lib/gradient-worker/guests"
 GUEST_UNIT = re.compile(r"gradient-guest@[0-9a-f]{32}\.service")
 WORKERS = [stopper, keeper]
 NAMES = [
-    "fetch", "silent", "abort", "long-stop", "fail", "long-keep", "lost", "interactive", "terminal",
+    "fetch", "tcp-connect-test", "silent", "abort", "long-stop", "fail", "long-keep", "lost", "interactive", "terminal",
     "secrets", "clash", "outputs", "pair", "sized", "shared", "toolarge", "manual", "after-manual",
 ]
 GUEST_SUBNETS = [ipaddress.ip_network("10.233.0.0/16"), ipaddress.ip_network("10.234.0.0/16")]
+BLOCKED_GUEST_DESTINATIONS = ["10.99.0.1:8080", "169.254.169.254:8080", "2001:db8:1::99:8080", "10.233.0.1:7000"]
 IMAGE_NAMES = ["trainer", "noagent"]
 NO_GUEST_AGENT = "guest image has no gradient agent, import the gradient.guest module"
 OUTPUT_BYTES = 3000000
@@ -92,10 +93,10 @@ def wait_for(what, check, timeout=300):
     raise Exception(f"{what}: not within {timeout}s\n{fleet_tail()}")
 
 
-def api(method, path, body=None):
+def api(method, path, body=None, bearer=None):
     cmd = f"curl -sS -X {method} {API}/{path}"
-    if token:
-        cmd += f" -H 'Authorization: Bearer {token}'"
+    if bearer or token:
+        cmd += f" -H 'Authorization: Bearer {bearer or token}'"
     if body is not None:
         cmd += f" -H 'Content-Type: application/json' -d '{json.dumps(body)}'"
     reply = json.loads(server.succeed(cmd))
@@ -327,8 +328,14 @@ def guest_of_job(node, job_id):
         "done; true").strip()
 
 
-def main_pid(node, guest):
-    return node.succeed(f"systemctl show -P MainPID gradient-guest-{guest}.service").strip()
+def guest_unit_name(guest):
+    return f"gradient-guest@{guest}.service"
+
+
+def get_main_pid(node, guest):
+    pid = int(node.succeed(f"systemctl show -P MainPID {guest_unit_name(guest)}"))
+    assert pid > 0, f"{guest_unit_name(guest)} on {node.name} has no main process"
+    return pid
 
 
 start_all()
@@ -358,6 +365,16 @@ server.succeed(
     f"--no-check-sigs {PROGRAMS} {TRAINER_INPUTS}"
 )
 server.succeed("chown -R nginx:nginx /srv/upstream")
+
+banner("Phase 3b: the worker host reaches every address that is blocked for its guests")
+server.succeed("ip addr add 10.99.0.1/32 dev eth1 && ip addr add 169.254.169.254/32 dev eth1")
+server.succeed("ip -6 addr add 2001:db8:1::99/64 dev eth1 nodad")
+server_address = server.succeed("ip -4 -o addr show dev eth1 | awk '$4 ~ /^192[.]168[.]1[.]/ { print $4; exit }'").strip().split("/")[0]
+stopper.succeed(f"ip route add 10.99.0.1 via {server_address} && ip route add 169.254.169.254 via {server_address}")
+stopper.succeed("systemd-run --unit host-listener $(command -v socat) TCP-LISTEN:7000,fork,reuseaddr SYSTEM:'echo open'")
+for destination in BLOCKED_GUEST_DESTINATIONS:
+    host, port = destination.rsplit(":", 1)
+    stopper.wait_until_succeeds(f"timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}'", timeout=60)
 
 banner("Phase 4: push the repository with the exec apps")
 server.wait_for_open_port(80)
@@ -415,6 +432,11 @@ assert get_text_after_prefix_in_each_line(output, "ipv6-link-local ") == [], f"f
 assert get_text_after_prefix_in_each_line(output, "ipv6-gateway-ping-exit ") == ["1"], \
     f"guest fetch got a response from the IPv6 gateway, or ping failed to run:\n{output}"
 
+banner("Phase 7a: a guest reaches the allowed server and no blocked address")
+wait_status("tcp-connect-test", "completed")
+connections = [line for line in job_log("tcp-connect-test").splitlines() if line.startswith(("open ", "closed "))]
+assert connections == ["open web.exec.test:8080"] + [f"closed {d}" for d in BLOCKED_GUEST_DESTINATIONS], connections
+
 banner("Phase 7b: a job reports a phase, uploads outputs and builds with its job token")
 produced = wait_status("outputs", "completed")
 assert end_reasons(produced) == ["completed"], json.dumps(produced)
@@ -425,7 +447,7 @@ assert len(produced["started_evaluations"]) == 1, json.dumps(produced)
 assert "::gradient-phase:: epoch-1" in job_log("outputs"), job_log("outputs")
 
 outputs = {entry["path"]: entry for entry in api("GET", f"exec/{JOBS['outputs']}/outputs")}
-assert outputs.keys() == {"model/w.bin", "gradient/tree.patch"}, json.dumps(outputs)
+assert outputs.keys() == {"model/w.bin", "cli.toml", "gradient/tree.patch"}, json.dumps(outputs)
 assert outputs["model/w.bin"]["size"] == OUTPUT_BYTES, json.dumps(outputs)
 
 status, headers = download(f"exec/{JOBS['outputs']}/outputs/model/w.bin", "/tmp/w.part", "-H 'Range: bytes=0-9'")
@@ -438,6 +460,14 @@ assert status == "200", f"tree patch download answered {status}:\n{headers}"
 patch = server.succeed("cat /tmp/tree.patch")
 assert "+++ b/README" in patch and "+++ b/new.txt" in patch, patch
 assert "w.bin" not in patch, patch
+
+status, headers = download(f"exec/{JOBS['outputs']}/outputs/cli.toml", "/tmp/cli.toml")
+assert status == "200", f"cli.toml download answered {status}:\n{headers}"
+job_token = tomllib.loads(server.succeed("cat /tmp/cli.toml"))["AuthToken"]
+assert job_token.startswith("GRJ_"), "the job had no job token"
+status = server.succeed(
+    f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Authorization: Bearer {job_token}' {API}/tasks/project/task")
+assert status == "401", f"the token of the finished job answered {status}"
 
 banner("Phase 7c: a two-node job runs on both workers and node 1 reaches the master")
 pair = wait_status("pair", "completed")
@@ -527,19 +557,24 @@ banner("Phase 8: a silent program times out")
 silent = wait_status("silent", "failed")
 assert end_reasons(silent) == ["timeout"], json.dumps(silent)
 assert "program produced no output for 5s (maxSilent exceeded)" in job_log("silent"), job_log("silent")
+wait_for("the guest of the silent job is gone", lambda: not guest_of_job(stopper, JOBS["silent"]), timeout=60)
 
 banner("Phase 9: an aborted job stops")
 wait_running("abort", 3)
+abort_guest = guest_of_job(stopper, JOBS["abort"])
+stopper.succeed(f"systemctl is-active {guest_unit_name(abort_guest)}")
 api("POST", f"exec/{JOBS['abort']}/abort")
 aborted = wait_status("abort", "aborted", timeout=120)
 assert end_reasons(aborted) == ["aborted"], json.dumps(aborted)
+stopper.wait_until_fails(f"systemctl is-active --quiet {guest_unit_name(abort_guest)}", timeout=60)
 
 banner("Phase 10: a worker stopping its guests stops the guest of a running job")
 wait_running("long-stop", 5)
 stop_guest = guest_of_job(stopper, JOBS["long-stop"])
 assert stop_guest, "no guest state names the long-stop job"
+stopper.succeed(f"systemctl is-active {guest_unit_name(stop_guest)}")
 stopper.succeed("systemctl restart gradient-worker.service")
-stopper.wait_until_fails(f"systemctl is-active --quiet gradient-guest-{stop_guest}.service", timeout=60)
+stopper.wait_until_fails(f"systemctl is-active --quiet {guest_unit_name(stop_guest)}", timeout=60)
 
 banner("Phase 11: a failing job uses its retry")
 failed = wait_status("fail", "failed")
@@ -553,7 +588,7 @@ wait_running("lost", 5)
 keep_guest = guest_of_job(keeper, JOBS["long-keep"])
 lost_guest = guest_of_job(keeper, JOBS["lost"])
 assert keep_guest and lost_guest, f"guests of the kept jobs: {keep_guest!r} {lost_guest!r}"
-pid = main_pid(keeper, keep_guest)
+pid = get_main_pid(keeper, keep_guest)
 keeper.succeed("systemctl stop gradient-worker.service")
 restart = keeper.succeed(
     f"printf 'CONNECT {RESTART_AGENT_PORT}\\n' | timeout 90 socat STDIO,ignoreeof UNIX-CONNECT:{GUESTS}/{lost_guest}/vsock.sock")
@@ -561,7 +596,7 @@ assert "restarted" in restart, f"the lost guest did not restart its agent: {rest
 keeper.succeed("systemctl start gradient-worker.service")
 keeper.wait_until_succeeds(
     "journalctl -u gradient-worker --no-pager | grep -q 'resuming an exec job in its guest'", timeout=60)
-assert main_pid(keeper, keep_guest) == pid, "the kept guest unit changed its main process"
+assert get_main_pid(keeper, keep_guest) == pid, "the kept guest unit changed its main process"
 
 kept = wait_status("long-keep", "completed")
 assert end_reasons(kept) == ["completed"], json.dumps(kept)
@@ -601,11 +636,13 @@ for login in [job_login, "project/task@localhost"]:
     assert lines[-3:] == ["gateway-42", "gradient", "/work"], f"{login}: {lines}"
 
 worker_systems = [node.succeed("readlink -f /run/current-system").strip() for node in WORKERS]
-probe = "; ".join(f"test -e {system} && echo visible || echo hidden" for system in worker_systems)
+probe = "; ".join(
+    f"test -e {system} && echo visible || echo hidden"
+    for system in [*worker_systems, "$(readlink -f /run/current-system)"])
 lines = server.succeed(f"printf '{probe}\\nexit\\n' | {SSH} -T '{job_login}' shell").splitlines()
-assert lines[-2:] == ["hidden", "hidden"], f"the guest sees the host store: {lines}"
+assert lines[-3:] == ["hidden", "hidden", "visible"], f"the guest sees the host store or not its own: {lines}"
 
-replaced = "echo \"replaced:$(for p in $(ls /nix/.rw-store/upper); do test -e /nix/.ro-store/nix/store/$p && echo -n \" $p\"; done)\""
+replaced = "test -d /nix/.rw-store/upper && echo \"replaced:$(for p in $(ls /nix/.rw-store/upper); do test -e /nix/.ro-store/nix/store/$p && echo -n \" $p\"; done)\""
 lines = server.succeed(f"printf '{replaced}\\nexit\\n' | {SSH} -T '{job_login}' shell").splitlines()
 assert lines[-1] == "replaced:", f"the program import replaced paths of the store image: {lines}"
 
@@ -613,12 +650,32 @@ forward = f"{SSH} -o ExitOnForwardFailure=yes -N -f -L {{local}}:127.0.0.1:{{por
 server.succeed(forward.format(local=18080, port=8080))
 served = server.succeed("curl -fsS --max-time 30 http://127.0.0.1:18080/flake.nix")
 assert "apps" in served, served
+listening = "until (exec 3<>/dev/tcp/127.0.0.1/9090) 2>/dev/null; do sleep 1; done; echo listening"
+lines = server.succeed(f"printf '{listening}\\nexit\\n' | timeout 60 {SSH} -T '{job_login}' shell").splitlines()
+assert lines[-1] == "listening", f"nothing listens on the undeclared port: {lines}"
 server.succeed(forward.format(local=19090, port=9090))
 server.fail("curl -fsS --max-time 5 http://127.0.0.1:19090/")
 server.succeed("pkill -x ssh")
 
 refused = server.fail(f"{SSH} '{job_login}' true 2>&1")
 assert "only the command shell is supported" in refused, refused
+
+for job_id, message in [
+    ("00000000-0000-0000-0000-000000000000", "does not exist in this project"),
+    (JOBS["fetch"], "the exec job is not running"),
+]:
+    refused = server.fail(f"{SSH} -T 'project/{job_id}@localhost' shell 2>&1 < /dev/null")
+    assert message in refused, refused
+
+account = {"username": "stranger", "password": "SecureTest123!"}
+api("POST", "auth/basic/register", {**account, "name": "Stranger", "email": "stranger@gradient.local"})
+stranger = api("POST", "auth/basic/login", {"loginname": account["username"], "password": account["password"]})
+stranger_key = server.succeed(
+    "ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/stranger && cat /root/.ssh/stranger.pub").strip()
+api("POST", "user/ssh-keys", {"name": "vm", "public_key": stranger_key}, bearer=stranger)
+stranger_ssh = SSH.replace("/root/.ssh/gradient", "/root/.ssh/stranger")
+refused = server.fail(f"{stranger_ssh} -T '{job_login}' shell 2>&1 < /dev/null")
+assert "Permission denied (publickey)" in refused, refused
 
 api("POST", f"exec/{JOBS['interactive']}/abort")
 assert end_reasons(wait_status("interactive", "aborted", timeout=120)) == ["aborted"]
@@ -642,6 +699,8 @@ counts = {mask: output.count(mask) for mask in expected}
 assert counts == expected, f"masks {counts} in the secrets log:\n{output}"
 for value in ["api-token-value-1", "s3cr3t-value", "lab-value-123"]:
     assert value not in output, f"{value} left the guest unmasked:\n{output}"
+    for node, unit in [(server, "gradient-server"), (stopper, "gradient-worker")]:
+        assert count_unit_lines_with_text(node, unit, value) == 0, f"{value} is in the journal of {node.name}"
 
 clash = wait_status("clash", "failed")
 assert clash["attempts"] == [], json.dumps(clash)
@@ -651,8 +710,8 @@ assert clash["message"] == expected_message, json.dumps(clash)
 banner("Phase 16: the workers settle on one paused warm guest")
 for node in WORKERS:
     wait_for(f"{node.name} settles on one paused warm guest", lambda: one_paused_guest(node))
-status, _ = keeper.execute("journalctl -u gradient-worker --no-pager | grep -q 'warm guest target changed'")
-assert status != 0, "keeper with maxPreWarm = 0 changed its warm target"
+assert count_unit_lines_with_text(keeper, "gradient-worker", "warm guest target changed") == 0, \
+    "keeper with maxPreWarm = 0 changed its warm target"
 
 banner("Phase 17: push the custom images into a flake directory of a second repository")
 watch_wanted_roots()

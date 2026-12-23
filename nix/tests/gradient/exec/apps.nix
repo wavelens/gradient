@@ -46,7 +46,18 @@ in {
     ${sleep} 120
   '';
 
+  tcp-connect-test = pkgs.writeShellScript "exec-tcp-connect-test" ''
+    for target in "$@"; do
+      if ${pkgs.coreutils}/bin/timeout 5 ${pkgs.bash}/bin/bash -c 'exec 3<>"/dev/tcp/$0/$1"' "''${target%:*}" "''${target##*:}" 2> /dev/null; then
+        echo "open $target"
+      else
+        echo "closed $target"
+      fi
+    done
+  '';
+
   interactive = pkgs.writeShellScript "exec-interactive" ''
+    ${pkgs.python3}/bin/python3 -m http.server 9090 --bind 127.0.0.1 --directory /work &
     exec ${pkgs.python3}/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /work
   '';
 
@@ -74,6 +85,7 @@ in {
     gradient-phase epoch-1 <(echo state-1)
     ${pkgs.coreutils}/bin/head -c 3000000 /dev/urandom > /tmp/w.bin
     gradient-upload /tmp/w.bin model/w.bin
+    gradient-upload /home/gradient/.config/gradient/config.toml cli.toml
     echo changed >> README
     echo new > new.txt
     gradient build --no-link --background packages.x86_64-linux.hello

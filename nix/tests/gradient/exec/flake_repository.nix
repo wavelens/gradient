@@ -19,6 +19,11 @@
   in {
     apps.x86_64-linux = {
       fetch = app "fetch" { labels = [ "stop" ]; network = true; };
+      tcp-connect-test = app "tcp-connect-test" {
+        labels = [ "stop" ];
+        network = true;
+        args = [ "web.exec.test:8080" "10.99.0.1:8080" "169.254.169.254:8080" "2001:db8:1::99:8080" "10.233.0.1:7000" ];
+      };
       silent = app "silent" { labels = [ "stop" ]; maxSilent = 5; };
       abort = app "abort" { labels = [ "stop" ]; };
       long-stop = app "long-stop" { labels = [ "stop" ]; };
