@@ -10,7 +10,7 @@ use crate::executor::input_fetch::{
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 #[cfg(feature = "exec")]
 use gradient_vm::AddressLease;
 use gradient_wire::messages::{
@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::config::WorkerConfig;
+use crate::connection_state::Side;
 use crate::exec::exec_messages::{ExecInbox, GuestChannelCommand};
 #[cfg(feature = "exec")]
 use crate::exec::job::lease_guest_address;
@@ -180,6 +181,7 @@ async fn stop_budget_elapsed(deadline: Option<tokio::time::Instant>) {
 pub(super) struct MessageLoopState {
     writer: ProtoWriter,
     jobs: Arc<WorkerJobs>,
+    side: Side,
     holds: ClusterHolds,
     channels: ClusterChannels,
     session_slots: SessionSlots,
@@ -203,6 +205,7 @@ impl MessageLoopState {
     pub(super) fn new(
         writer: ProtoWriter,
         jobs: &Arc<WorkerJobs>,
+        side: Side,
         session_slots: SessionSlots,
         config: WorkerConfig,
         executor: JobExecutor,
@@ -213,6 +216,7 @@ impl MessageLoopState {
         Self {
             writer,
             jobs: Arc::clone(jobs),
+            side,
             holds: ClusterHolds::default(),
             channels,
             session_slots,
@@ -1193,6 +1197,9 @@ impl MessageLoopState {
 
     async fn on_auth_challenge(&mut self, peers: Vec<String>) -> Result<()> {
         debug!(
+        if self.side == Side::Inbound {
+            bail!("The server opened this connection, so the worker doesn't send tokens.");
+        }
             ?peers,
             "mid-connection AuthChallenge - sending AuthResponse"
         );
@@ -1470,6 +1477,7 @@ mod tests {
         let state = MessageLoopState::new(
             writer,
             &jobs,
+            Side::Outbound,
             session_slots,
             config,
             executor,
@@ -1540,6 +1548,30 @@ mod tests {
     }
 
     #[tokio::test]
+    #[tokio::test]
+    async fn only_a_server_the_worker_connected_to_receives_its_tokens() {
+        for (side, receives_tokens) in [(Side::Outbound, true), (Side::Inbound, false)] {
+            let (mut state, mut server, _slot_counts, _gcroots) =
+                start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                    &[],
+                    *PROTO_VERSIONS.end(),
+                )
+                .await;
+            state.side = side;
+            state.config.peers = Some(format!("*:{}", "a".repeat(64)));
+
+            let answered = state
+                .route(ServerMessage::AuthChallenge {
+                    peers: vec!["peer-1".to_owned()],
+                })
+                .await;
+
+            assert_eq!(answered.is_ok(), receives_tokens, "{side:?}");
+            let sent = read_messages_until_end_marker(&state, &mut server).await;
+            assert_eq!(!sent.is_empty(), receives_tokens, "{side:?}: {sent:?}");
+        }
+    }
+
     async fn an_abort_job_ends_a_job_waiting_for_its_inputs_without_a_report() {
         let (mut state, _server, _slot_counts, _gcroots) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(

@@ -22,7 +22,7 @@ use gradient_wire::traits::WorkerStore;
 use tracing::{info, warn};
 
 use crate::config::WorkerConfig;
-use crate::connection_state::{Connected, Disconnected};
+use crate::connection_state::{Connected, Disconnected, Side};
 #[cfg(feature = "exec")]
 use crate::exec::reattach::ResumedJob;
 use crate::executor::{JobExecutor, WorkerEvaluator};
@@ -83,6 +83,7 @@ impl Worker<Connected> {
             executor,
             conn_state: Connected {
                 conn,
+                side: Side::Inbound,
                 http_client_for_git_urls_limited_to_allowed_destinations,
             },
             _marker: PhantomData,
@@ -131,6 +132,7 @@ impl Worker<Disconnected> {
         .await?;
         Ok(Connected {
             conn,
+            side: Side::Outbound,
             http_client_for_git_urls_limited_to_allowed_destinations,
         })
     }
@@ -165,6 +167,7 @@ impl Worker<Connected> {
             conn_state:
                 Connected {
                     conn,
+                    side,
                     http_client_for_git_urls_limited_to_allowed_destinations,
                 },
             ..
@@ -180,6 +183,7 @@ impl Worker<Connected> {
             });
         let mut state = message_loop::MessageLoopState::new(
             writer,
+            side,
             &jobs,
             session_slots,
             config.clone(),
@@ -272,12 +276,6 @@ fn resume_exec_job(jobs: &Arc<WorkerJobs>, executor: &JobExecutor, resumed: Resu
             })
         },
     );
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Side {
-    Outbound,
-    Inbound,
 }
 
 async fn perform_setup(
