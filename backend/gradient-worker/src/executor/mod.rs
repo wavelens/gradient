@@ -11,8 +11,9 @@ mod built_derivations_awaiting_output_upload;
 mod capped_regular_file_below_trusted_root_reader;
 pub mod compress;
 mod dependencies;
-mod download;
+pub(crate) mod download;
 pub mod eval;
+pub(crate) mod eval_cache_cleanup_by_size;
 mod eval_cache_sharing;
 pub mod eval_cache_sync;
 mod eval_derivation_report_batches;
@@ -57,6 +58,7 @@ use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
 use crate::nix::store::LocalNixStore;
 use crate::proto::progress::{Progress, Tally};
 use crate::proto::{credentials::JobCredentials, job::JobUpdater};
+use crate::traits::FsDrvReader;
 use crate::worker::cluster::ClusterStart;
 use gradient_wire::messages::CachedPath;
 use gradient_wire::traits::WorkerStore;
@@ -98,7 +100,9 @@ pub(crate) async fn push_paths(
     guard.record(clamp_to_u32(paths.len()), 0);
     let (paths, sizes): (Vec<String>, Vec<Option<u64>>) = paths.iter().cloned().unzip();
     let cache_entries = query_fetched_paths(updater, paths, sizes).await?;
-    upload_all(updater, pair_with_store(cache_entries, store), None).await?;
+    upload_all(updater, pair_with_store(cache_entries, store), None)
+        .await
+        .map_err(failure::classify_upload_failure)?;
     Ok(())
 }
 
@@ -235,7 +239,9 @@ async fn push_inputs(
     let cache_entries = query_fetched_paths(&updater, input_paths, sizes).await?;
     let mut push = updater.phase(JobPhase::PushInputs);
     push.record(clamp_to_u32(cache_entries.len()), 0);
-    upload_all(&updater, pair_with_store(cache_entries, &store), None).await?;
+    upload_all(&updater, pair_with_store(cache_entries, &store), None)
+        .await
+        .map_err(failure::classify_upload_failure)?;
     Ok(())
 }
 
@@ -510,7 +516,7 @@ impl JobExecutor {
             return self.evaluate_steps(&job, None, updater, &abort).await;
         }
 
-        let fetched = self.fetch_flake(&job, updater, credentials, &abort).await?;
+        let fetched = self.fetch_flake(&job, updater, credentials).await?;
         updater
             .report_fetch_result(
                 Some(fetched.source_path.clone()),
@@ -518,6 +524,7 @@ impl JobExecutor {
                 fetched.resolved_channel_pins.clone(),
             )
             .await?;
+        let _gc_root_handles = self.protect_sources_from_gc(&fetched).await;
         let push = push_inputs(
             updater.concurrent(),
             Arc::clone(&self.store),
@@ -549,9 +556,11 @@ impl JobExecutor {
         let evaluator = self
             .evaluator
             .evaluator_for_single_evaluation_job_with_own_statistics();
+        let drv_reader = FsDrvReader::new(self.gcroots.clone());
         let context = eval_split::SplitContext {
             evaluator: &evaluator,
             store: &self.store,
+            drv_reader: &drv_reader,
             job,
             abort,
         };
@@ -559,7 +568,7 @@ impl JobExecutor {
             return eval_split::run_companion(context, updater).await;
         }
 
-        let fetched = self.fetch_flake(job, updater, credentials, abort).await?;
+        let fetched = self.fetch_flake(job, updater, credentials).await?;
         updater
             .report_fetch_result(
                 Some(fetched.source_path.clone()),
@@ -572,6 +581,7 @@ impl JobExecutor {
             updater.report_evaluating_flake().await?;
         }
 
+        let _gc_root_handles = self.protect_sources_from_gc(&fetched).await;
         let push = push_inputs(
             updater.concurrent(),
             Arc::clone(&self.store),
@@ -579,6 +589,14 @@ impl JobExecutor {
         );
         let _g = updater.phase(JobPhase::EvalDerivations);
         eval_split::run_primary(context, &fetched.source_path, push, updater).await
+    }
+
+    async fn protect_sources_from_gc(&self, fetched: &fetch::FetchOutcome) -> Vec<GcRootHandle> {
+        let mut gc_root_handles = vec![self.gcroots.add(&fetched.source_path).await];
+        for path in &fetched.input_paths {
+            gc_root_handles.push(self.gcroots.add(path).await);
+        }
+        gc_root_handles
     }
 
     async fn evaluate_steps(
@@ -607,6 +625,7 @@ impl JobExecutor {
                         &self
                             .evaluator
                             .evaluator_for_single_evaluation_job_with_own_statistics(),
+                        &FsDrvReader::new(self.gcroots.clone()),
                         job,
                         local_flake_path,
                         updater,
@@ -624,11 +643,12 @@ impl JobExecutor {
         job: &FlakeJob,
         updater: &mut JobUpdater,
         credentials: &JobCredentials,
-        abort: &AbortSignal,
     ) -> Result<fetch::FetchOutcome> {
         let _fetch = updater.phase(JobPhase::Fetch);
         if let Some(src) = eval::required_local_source(&job.source) {
-            crate::proto::prefetch::ensure_path(&self.store, src, updater).await?;
+            crate::proto::prefetch::ensure_path(&self.store, src, updater)
+                .await
+                .map_err(|e| failure::classify_prefetch_error(src, e))?;
         }
 
         fetch::fetch_repository(
@@ -636,7 +656,6 @@ impl JobExecutor {
             updater as &mut dyn gradient_wire::traits::JobReporter,
             credentials,
             &*self.store,
-            abort.clone(),
         )
         .await
     }
@@ -837,6 +856,9 @@ impl JobExecutor {
             self.host,
         )
         .await?;
+        for o in &built.outputs {
+            gc_handles.push(self.gcroots.add(&o.store_path).await);
+        }
         if !built.substituted {
             self.locally_built_unuploaded_derivations
                 .record_built_derivation(&build.drv_path, Some(built.metrics.clone()));
@@ -853,9 +875,6 @@ impl JobExecutor {
         if !built.substituted {
             self.locally_built_unuploaded_derivations
                 .record_built_derivation(&build.drv_path, None);
-        }
-        for o in &built.outputs {
-            gc_handles.push(self.gcroots.add(&o.store_path).await);
         }
         Ok(built
             .outputs
@@ -1032,7 +1051,11 @@ mod tests {
             Err(anyhow::anyhow!("acquire daemon connection: no such file"))
         }
 
-        async fn add_nar(&self, _name: &str, _nar: Vec<u8>) -> Result<String> {
+        async fn add_nar(
+            &self,
+            _name: &str,
+            _nar: gradient_wire::traits::FinishedNarArchive,
+        ) -> Result<String> {
             Err(anyhow::anyhow!("acquire daemon connection: no such file"))
         }
 

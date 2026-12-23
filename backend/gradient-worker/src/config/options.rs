@@ -94,12 +94,17 @@ pub struct WorkerConfig {
     /// Set it to `null` to accept every server; avoid that in a production setup.
     pub accepted_server_tokens_file: Option<PathBuf>,
 
-    /// Seconds without an assigned job after which the worker drains and exits. `null` keeps it
-    /// running.
+    /// Workers stop accepting new jobs and exit with code 0 after this many seconds with no
+    /// assigned jobs. Completed jobs with unsent results count as assigned. Use this option on
+    /// hosts that are discarded after exit. The systemd unit doesn't restart the worker. Workers
+    /// keep running with `null`.
     pub idle_timeout: Option<u64>,
 
-    /// Seconds after start after which the worker drains, finishes its running jobs and exits.
-    /// `null` keeps it running.
+    /// Number of seconds from start before the worker can drain, complete running jobs and exit
+    /// with code 0. The worker discards running jobs if the worker loses the server connection at
+    /// that point. The server queues them again. Hosts that get destroyed after exit can use this
+    /// option. The systemd unit doesn't restart the worker. With `null`, the worker can run
+    /// forever.
     pub max_lifetime: Option<u64>,
 
     /// Run configuration checks from flags and environment variables, then exit. Exit with code 0
@@ -287,6 +292,10 @@ pub struct EvalArgs {
     /// `null` uses {file}`<services.gradient.worker.baseDir>/eval-cache`.
     pub cache_dir: Option<String>,
 
+    /// Maximum total size (MiB) of the evaluation cache on disk for this worker. Every 15 minutes, the worker can check the size and delete the least recently used files. Files that were used within the last hour stay. Set `0` to disable the limit.
+    #[arg(default_value_t = 10 * 1024)]
+    pub max_eval_cache_mb: u64,
+
     /// Whether to share the eval cache with other workers through the server. Evaluations pull
     /// the segments of other workers first and upload new rows as segments while they run.
     #[arg(default_value_t = true)]
@@ -296,6 +305,14 @@ pub struct EvalArgs {
     /// Subprocesses leave the pool largest first while the total exceeds the ceiling.
     /// Conflicts with {option}`services.gradient.worker.system.minFreeRamMb`.
     pub max_memory: Option<NonZeroU64>,
+
+    /// The maximum time, in seconds, for one evaluator subprocess to compute one request. One
+    /// request can target one attribute or a group of attributes. The limit doesn't include wait
+    /// time for imported builds and input downloads. The worker stops a subprocess over the limit,
+    /// evaluates the attributes of the group one by one and reports an attribute over the limit as
+    /// a failure. Use `0` to disable the limit.
+    #[arg(default_value_t = 3600)]
+    pub request_timeout: u64,
 
     /// Maximum encoded size in bytes for each outbound batch of EvalResult messages, from 4 KiB to 4 MiB. EvalResult batches carry discovered derivations and inline .drv files up to this limit. Derivations with a .drv file larger than this limit use the normal path for NAR uploads instead of inline in EvalResult. Smaller chunks can prevent a bulk evaluation report from delaying control traffic on slow or high-latency links.
     #[arg(

@@ -20,9 +20,15 @@ use tracing::{debug, trace, warn};
 use super::live_thunks::LiveThunks;
 use super::lock;
 use super::memory::{MemoryGuard, REAP_COOLDOWN, REAPER_INTERVAL, pressured, rss_of_pid, victim};
-use super::transport::{EvalWorker, SpawnConfig};
+use super::transport::{EvalWorker, EvalWorkerCrash, SpawnConfig};
 
 const PRESSURE_BACKOFF: Duration = Duration::from_millis(200);
+
+const START_RETRY_PAUSES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(5)];
+
+const MAX_WORKER_AGE: Duration = Duration::from_secs(60 * 60);
+
+const IDLE_WORKER_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug)]
 pub(super) struct EvalWorkerPool {
@@ -67,10 +73,6 @@ impl EvalWorkerPool {
         self.max
     }
 
-    pub(super) fn max_rss(&self) -> u64 {
-        self.max_rss
-    }
-
     pub(super) fn live_thunks(&self) -> Arc<LiveThunks> {
         Arc::clone(&self.thunks)
     }
@@ -83,7 +85,23 @@ impl EvalWorkerPool {
         self.under_pressure.store(pressured, Ordering::Relaxed);
     }
 
-    pub(super) async fn acquire(&self) -> Result<PooledEvalWorker> {
+    pub(super) async fn acquire_with_retries(&self) -> Result<PooledEvalWorker> {
+        for pause in START_RETRY_PAUSES {
+            match self.acquire().await {
+                Err(error) if error.is::<EvalWorkerCrash>() => {
+                    warn!(
+                        error = %format!("{error:#}"),
+                        "A new evaluator failed to start. Trying again after a pause."
+                    );
+                    tokio::time::sleep(pause).await;
+                }
+                acquired => return acquired,
+            }
+        }
+        self.acquire().await
+    }
+
+    async fn acquire(&self) -> Result<PooledEvalWorker> {
         let permit = Arc::clone(&self.semaphore)
             .acquire_owned()
             .await
@@ -111,7 +129,7 @@ impl EvalWorkerPool {
                         Arc::clone(&self.thunks),
                     )
                     .await
-                    .context("spawn fresh eval worker")?;
+                    .context(EvalWorkerCrash("spawn fresh eval worker".into()))?;
                 }
             }
         };
@@ -120,6 +138,7 @@ impl EvalWorkerPool {
             worker: Some(worker),
             idle: Arc::clone(&self.idle),
             healthy: true,
+            max_rss: self.max_rss,
             shutting_down: Arc::clone(&self.shutting_down),
             _in_use: in_use,
             _permit: permit,
@@ -151,10 +170,13 @@ impl EvalWorkerPool {
     }
 
     pub(super) async fn release_idle(&self) {
-        let drained: Vec<EvalWorker> = {
-            let mut idle = lock(&self.idle);
-            std::mem::take(&mut *idle)
-        };
+        self.shutdown_idle_evaluators(Duration::ZERO).await;
+    }
+
+    async fn shutdown_idle_evaluators(&self, min_idle: Duration) {
+        let drained: Vec<EvalWorker> = lock(&self.idle)
+            .extract_if(.., |worker| worker.idle_since.elapsed() >= min_idle)
+            .collect();
         if drained.is_empty() {
             return;
         }
@@ -193,8 +215,8 @@ enum Disposition {
     Kill,
 }
 
-fn dispose(shutting_down: bool, healthy: bool) -> Disposition {
-    match (shutting_down, healthy) {
+fn dispose(ends: bool, healthy: bool) -> Disposition {
+    match (ends, healthy) {
         (true, true) => Disposition::GracefulShutdown,
         (false, true) => Disposition::ReturnToIdle,
         (_, false) => Disposition::Kill,
@@ -205,6 +227,7 @@ pub(super) struct PooledEvalWorker {
     worker: Option<EvalWorker>,
     idle: Arc<Mutex<Vec<EvalWorker>>>,
     healthy: bool,
+    max_rss: u64,
     shutting_down: Arc<AtomicBool>,
     _in_use: EvaluatorInUseGuard,
     _permit: OwnedSemaphorePermit,
@@ -254,22 +277,27 @@ impl DerefMut for PooledEvalWorker {
 
 impl Drop for PooledEvalWorker {
     fn drop(&mut self) {
-        let Some(worker) = self.worker.take() else {
+        let Some(mut worker) = self.worker.take() else {
             return;
         };
 
         let healthy = self.healthy && !worker.in_flight();
-        match dispose(self.shutting_down.load(Ordering::SeqCst), healthy) {
+        let ends = self.shutting_down.load(Ordering::SeqCst)
+            || worker.has_failed_import_or_fetch
+            || worker.started_at.elapsed() >= MAX_WORKER_AGE
+            || worker.rss_bytes() > self.max_rss;
+        match dispose(ends, healthy) {
             Disposition::GracefulShutdown => {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    trace!("pool shutting down; gracefully terminating eval worker");
+                    trace!("gracefully terminating eval worker");
                     handle.spawn(worker.shutdown());
                 } else {
-                    trace!("pool shutting down; no tokio runtime - killing eval worker via Drop");
+                    trace!("no tokio runtime - killing eval worker via Drop");
                     drop(worker);
                 }
             }
             Disposition::ReturnToIdle => {
+                worker.idle_since = Instant::now();
                 lock(&self.idle).push(worker);
             }
             Disposition::Kill => {
@@ -277,6 +305,17 @@ impl Drop for PooledEvalWorker {
                 drop(worker);
             }
         }
+    }
+}
+
+pub(super) async fn stop_idle_evaluators(pool: Weak<EvalWorkerPool>) {
+    let mut interval = tokio::time::interval(IDLE_WORKER_LIFETIME / 5);
+    loop {
+        interval.tick().await;
+        let Some(pool) = pool.upgrade() else {
+            return;
+        };
+        pool.shutdown_idle_evaluators(IDLE_WORKER_LIFETIME).await;
     }
 }
 
@@ -340,6 +379,7 @@ pub(super) async fn reap_loop(pool: Weak<EvalWorkerPool>, guard: MemoryGuard) {
             available_mb = available / (1024 * 1024),
             "reaping the eval subprocess that can recover the memory guard"
         );
+        lock(&pool.live).remove(&pid);
         if let Err(err) = kill(Pid::from_raw(pid as i32), Signal::SIGKILL) {
             debug!(pid, %err, "eval subprocess already gone before the reap");
         }
@@ -349,7 +389,6 @@ pub(super) async fn reap_loop(pool: Weak<EvalWorkerPool>, guard: MemoryGuard) {
 }
 
 /// Cap the pool at 16 workers, each subprocess with up to `max_rss` resident.
-/// Cap the pool at 16 subprocesses, each holding up to `max_rss` resident.
 pub fn default_workers() -> NonZeroUsize {
     let cores = std::thread::available_parallelism().map_or(4, NonZeroUsize::get);
     NonZeroUsize::new(cores.min(16)).unwrap_or(NonZeroUsize::MIN)
@@ -378,6 +417,12 @@ pub(super) mod tests {
         w
     }
 
+    pub(in crate::pool) fn crashing_worker() -> EvalWorker {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("head -c 1 >/dev/null; kill -9 $$");
+        EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh")
+    }
+
     const GIB: u64 = 1024 * 1024 * 1024;
 
     fn pool(workers: usize, guard: MemoryGuard) -> EvalWorkerPool {
@@ -392,6 +437,7 @@ pub(super) mod tests {
                 fetch_through_parent: false,
                 eval_mode: crate::nix_eval::EvalMode::PureEvalOn,
                 remove_worker_credentials: false,
+                request_timeout: None,
             },
             Arc::default(),
         )
@@ -405,7 +451,7 @@ pub(super) mod tests {
         assert_eq!(dispose(false, false), Disposition::Kill);
     }
 
-    fn silent_worker() -> EvalWorker {
+    pub(in crate::pool) fn silent_worker() -> EvalWorker {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("cat >/dev/null");
         EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh")
@@ -474,6 +520,43 @@ pub(super) mod tests {
             "a worker dropped with a request in flight has an unread response \
              on the wire and must not be returned to the pool"
         );
+    }
+
+    #[tokio::test]
+    async fn a_worker_past_its_maximum_age_is_not_reused() {
+        let pool = pool(1, MemoryGuard::None);
+        let mut old = fake_worker();
+        old.started_at = Instant::now().checked_sub(MAX_WORKER_AGE).unwrap();
+        pool.push_for_test(old);
+
+        drop(pool.acquire().await.expect("acquire"));
+
+        assert_eq!(pool.idle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_worker_with_a_failed_import_or_fetch_is_not_reused() {
+        let pool = pool(1, MemoryGuard::None);
+        let mut failed = fake_worker();
+        failed.has_failed_import_or_fetch = true;
+        pool.push_for_test(failed);
+
+        drop(pool.acquire().await.expect("acquire"));
+
+        assert_eq!(pool.idle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn only_workers_idle_for_long_are_stopped() {
+        let pool = pool(2, MemoryGuard::None);
+        let mut unused = fake_worker();
+        unused.idle_since = Instant::now().checked_sub(IDLE_WORKER_LIFETIME).unwrap();
+        pool.push_for_test(unused);
+        pool.push_for_test(fake_worker());
+
+        pool.shutdown_idle_evaluators(IDLE_WORKER_LIFETIME).await;
+
+        assert_eq!(pool.idle_count(), 1);
     }
 
     #[tokio::test]

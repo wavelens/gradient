@@ -36,6 +36,7 @@ pub async fn run_eval_driver(
             fetch_through_parent: false,
             eval_mode: EvalMode::PureEvalOn,
             remove_worker_credentials: false,
+            request_timeout: None,
         },
         live,
         Arc::default(),

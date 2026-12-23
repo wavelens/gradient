@@ -8,7 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::dependencies::{EvalDependencySource, Imports};
 use super::eval_cache_sharing::{EVAL_CACHE_FLUSH_INTERVAL, share_eval_cache};
@@ -85,9 +85,39 @@ fn corrupt_eval_cache(msg: &str) -> Option<CorruptEvalCache> {
     eval_cache_fingerprint_from_error(msg).map(|fingerprint| CorruptEvalCache { fingerprint })
 }
 
-fn recognise_corrupt_cache(error: anyhow::Error) -> anyhow::Error {
+async fn find_own_corrupt_cache_error(
+    resolver: &dyn DerivationResolver,
+    job: &FlakeJob,
+    local_flake_path: Option<&str>,
+    messages: Vec<&str>,
+) -> Option<CorruptEvalCache> {
+    let named: Vec<CorruptEvalCache> = messages
+        .into_iter()
+        .filter_map(corrupt_eval_cache)
+        .collect();
+    if named.is_empty() {
+        return None;
+    }
+
+    let own = async {
+        let eval_target = build_job_eval_target(job, local_flake_path).await?;
+        resolver.fingerprint(&eval_target).await
+    }
+    .await
+    .inspect_err(|e| debug!(error = %e, "no fingerprint to compare a corrupt eval-cache with"))
+    .ok()
+    .flatten()?;
+    named.into_iter().find(|corrupt| corrupt.fingerprint == own)
+}
+
+async fn recognise_corrupt_cache(
+    resolver: &dyn DerivationResolver,
+    job: &FlakeJob,
+    local_flake_path: Option<&str>,
+    error: anyhow::Error,
+) -> anyhow::Error {
     let message = format!("{error:#}");
-    match corrupt_eval_cache(&message) {
+    match find_own_corrupt_cache_error(resolver, job, local_flake_path, vec![&message]).await {
         Some(corrupt) => anyhow::Error::new(corrupt).context(message),
         None => error,
     }
@@ -133,16 +163,30 @@ fn explicit_attr_set(wildcards: &[String]) -> HashSet<String> {
         .collect()
 }
 
-fn unmatched_target_errors(wildcards: &[String], failed: &[AttrError]) -> Vec<String> {
-    let mut errors: Vec<String> = explicit_attr_set(wildcards)
+fn missing_target_messages(
+    targets: HashSet<String>,
+    found: &[String],
+    failed: &[AttrError],
+) -> Vec<String> {
+    let contains = |set: &str, attr: &str| {
+        attr.strip_prefix(set)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    let mut messages: Vec<String> = targets
         .into_iter()
-        .filter(|attr| !failed.iter().any(|error| &error.attr == attr))
-        .map(|attr| format!("target '{attr}' matched no derivations in the flake"))
+        .filter(|target| !found.iter().any(|attr| contains(target, attr)))
+        .filter(|target| {
+            !failed
+                .iter()
+                .any(|error| contains(&error.attr, target) || contains(target, &error.attr))
+        })
+        .map(|target| format!("target '{target}' matched no derivations in the flake"))
         .collect();
-    errors.sort_unstable();
-    errors
+    messages.sort_unstable();
+    messages
 }
 
+const MAX_INDIVIDUAL_ATTRIBUTE_ERRORS: usize = 1000;
 const DRV_READ_CONCURRENCY: usize = 256;
 const KNOWN_QUERIES_IN_FLIGHT: usize = 8;
 
@@ -166,6 +210,7 @@ impl WorkerEvaluator {
         eval_cache_dir: String,
         eval_cache_share: bool,
         eval_metrics: bool,
+        request_timeout: Option<Duration>,
     ) -> Self {
         let resolver = Arc::new(WorkerPoolResolver::new(
             fork_workers.get(),
@@ -174,6 +219,7 @@ impl WorkerEvaluator {
             eval_cache_dir,
             gradient_util::trace_file::active_dir().map(|dir| dir.to_string_lossy().into_owned()),
             eval_metrics,
+            request_timeout,
         ));
 
         Self {
@@ -219,6 +265,7 @@ pub fn required_local_source(source: &FlakeSource) -> Option<&str> {
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn evaluate_derivations(
     evaluator: &WorkerEvaluator,
+    drv_reader: &FsDrvReader,
     job: &FlakeJob,
     local_flake_path: Option<&str>,
     updater: &mut JobUpdater,
@@ -241,7 +288,7 @@ pub async fn evaluate_derivations(
         thunks,
         evaluate_derivations_with(
             &*evaluator.resolver,
-            &FsDrvReader,
+            drv_reader,
             job,
             local_flake_path,
             updater,
@@ -598,14 +645,14 @@ pub(super) async fn walk_and_publish(
 
 #[derive(Default)]
 struct FoundAttrs {
-    attrs: usize,
+    names: Vec<String>,
     roots: Vec<Root>,
     failed: Vec<AttrError>,
 }
 
 impl FoundAttrs {
     fn take(&mut self, (attr, resolved): ResolvedDerivation) -> Vec<Root> {
-        self.attrs += 1;
+        self.names.push(attr.clone());
         match resolved {
             Ok(Resolved {
                 drv_path,
@@ -727,6 +774,10 @@ impl<'a> ClosureWalker<'a> {
             match next {
                 Some(attr) => {
                     for root in found.take(attr) {
+                        self.imports
+                            .drv_reader
+                            .keep_derivation_file(&root.drv_path)
+                            .await;
                         self.add_root(root);
                     }
                 }
@@ -997,13 +1048,22 @@ pub(super) async fn report_failed_attrs(
     updater: &mut dyn JobReporter,
     failed: &[AttrError],
 ) -> Result<()> {
-    for AttrError { attr, message } in failed {
+    for AttrError { attr, message } in failed.iter().take(MAX_INDIVIDUAL_ATTRIBUTE_ERRORS) {
         updater
             .send_eval_message(
                 EvalMessageLevel::Error,
                 &attr_eval_source(attr),
                 &format!("failed to evaluate '{attr}': {message}"),
             )
+            .await?;
+    }
+    let hidden = failed.len().saturating_sub(MAX_INDIVIDUAL_ATTRIBUTE_ERRORS);
+    if hidden > 0 {
+        let message = format!(
+            "{hidden} more attributes failed. The list can stop after {MAX_INDIVIDUAL_ATTRIBUTE_ERRORS} errors."
+        );
+        updater
+            .send_eval_message(EvalMessageLevel::Error, "nix-eval", &message)
             .await?;
     }
     Ok(())
@@ -1105,6 +1165,10 @@ pub async fn evaluate_derivations_with(
         Ok(listed) => listed,
         Err(e) if e.is::<crate::executor::failure::JobAborted>() => return Err(e),
         Err(e) => {
+            let e = recognise_corrupt_cache(resolver, job, local_flake_path, e).await;
+            if corrupt_cache_in(&e).is_some() {
+                return Err(e);
+            }
             let err_msg = format!("list_flake_derivations failed: {:#}", e);
             warn!(error = %err_msg, "reporting eval error to server");
             let _ = updater
@@ -1114,12 +1178,36 @@ pub async fn evaluate_derivations_with(
         }
     };
 
+    let failed = listed.errors.iter().chain(&streamed.found.failed);
+    check_own_corrupt_cache_error(resolver, job, local_flake_path, failed).await?;
     finish_evaluation(updater, job, listed, streamed.found, streamed.rest).await
+}
+
+async fn check_own_corrupt_cache_error(
+    resolver: &dyn DerivationResolver,
+    job: &FlakeJob,
+    local_flake_path: Option<&str>,
+    failed: impl IntoIterator<Item = &AttrError>,
+) -> Result<()> {
+    let messages = failed.into_iter().map(|e| e.message.as_str()).collect();
+    match find_own_corrupt_cache_error(resolver, job, local_flake_path, messages).await {
+        Some(corrupt) => {
+            warn!(fingerprint = %corrupt.fingerprint, "eval-cache corrupt; failing for self-heal");
+            Err(anyhow::Error::new(corrupt))
+        }
+        None => Ok(()),
+    }
 }
 
 pub(super) enum Listing {
     Wildcards,
     Given(Vec<ShardSpec>),
+}
+
+pub(super) struct EvaluationPlan {
+    pub(super) shards: Vec<ShardSpec>,
+    pub(super) errors: Vec<AttrError>,
+    pub(super) missing_target_messages: Vec<String>,
 }
 
 pub(super) struct ShardOutcome {
@@ -1134,20 +1222,28 @@ pub(super) async fn plan_shards_with(
     local_flake_path: Option<&str>,
     reporter: &dyn JobReporter,
     abort: &super::AbortSignal,
-) -> Result<(Vec<ShardSpec>, Vec<AttrError>)> {
+) -> Result<EvaluationPlan> {
     let imports = Imports::new(reporter, drv_reader, abort.clone());
     let dependencies = EvalDependencySource::new(imports);
     let eval_target = build_job_eval_target(job, local_flake_path).await?;
     let planned = resolver.plan_shards(&eval_target, job.wildcards.clone(), &dependencies);
 
-    let (shards, errors) = unless_aborted(&mut abort.clone(), planned)
-        .await
-        .map_err(recognise_corrupt_cache)?;
-    if let Some(corrupt) = errors.iter().find_map(|e| corrupt_eval_cache(&e.message)) {
-        return Err(anyhow::Error::new(corrupt));
-    }
+    let (shards, errors) = match unless_aborted(&mut abort.clone(), planned).await {
+        Ok(planned) => planned,
+        Err(e) => return Err(recognise_corrupt_cache(resolver, job, local_flake_path, e).await),
+    };
+    check_own_corrupt_cache_error(resolver, job, local_flake_path, &errors).await?;
 
-    Ok((shards, errors))
+    let planned: Vec<String> = shards.iter().map(|shard| shard.pattern.clone()).collect();
+    Ok(EvaluationPlan {
+        missing_target_messages: missing_target_messages(
+            explicit_attr_set(&job.wildcards),
+            &planned,
+            &errors,
+        ),
+        shards,
+        errors,
+    })
 }
 
 pub(super) async fn evaluate_shard_with(
@@ -1159,6 +1255,8 @@ pub(super) async fn evaluate_shard_with(
     abort: &super::AbortSignal,
     shards: Vec<ShardSpec>,
 ) -> Result<ShardOutcome> {
+    let mut targets = explicit_attr_set(&job.wildcards);
+    let patterns: HashSet<String> = shards.iter().map(|shard| shard.pattern.clone()).collect();
     let listing = Listing::Given(shards);
     let streamed = discover_and_walk(
         resolver,
@@ -1171,12 +1269,24 @@ pub(super) async fn evaluate_shard_with(
     )
     .await?;
     let FlakeDiscovery {
-        warnings,
+        mut warnings,
         errors,
         deferred,
-    } = streamed.listed.map_err(recognise_corrupt_cache)?;
+    } = match streamed.listed {
+        Ok(listed) => listed,
+        Err(e) => return Err(recognise_corrupt_cache(resolver, job, local_flake_path, e).await),
+    };
     let mut failed = errors;
     failed.extend(streamed.found.failed);
+    check_own_corrupt_cache_error(resolver, job, local_flake_path, &failed).await?;
+    if deferred.is_empty() {
+        targets.retain(|target| patterns.contains(target));
+        warnings.extend(missing_target_messages(
+            targets,
+            &streamed.found.names,
+            &failed,
+        ));
+    }
     report_rest(updater, failed, warnings, Vec::new(), streamed.rest).await?;
 
     Ok(ShardOutcome {
@@ -1291,18 +1401,20 @@ async fn finish_evaluation(
     rest: Vec<DiscoveredDerivation>,
 ) -> Result<EvalOutcome> {
     let FlakeDiscovery {
-        warnings,
+        mut warnings,
         errors: mut failed,
         ..
     } = listed;
     failed.extend(found.failed);
-    let errors = if found.attrs == 0 {
+    let missing = missing_target_messages(explicit_attr_set(&job.wildcards), &found.names, &failed);
+    let errors = if found.names.is_empty() {
         warn!("no derivations found for evaluation");
-        unmatched_target_errors(&job.wildcards, &failed)
+        missing
     } else {
         if found.roots.is_empty() {
             warn!("all attr resolutions failed");
         }
+        warnings.extend(missing);
         Vec::new()
     };
     report_rest(updater, failed, warnings, errors, rest).await?;
@@ -1319,11 +1431,6 @@ async fn report_rest(
     errors: Vec<String>,
     rest: Vec<DiscoveredDerivation>,
 ) -> Result<()> {
-    if let Some(corrupt) = failed.iter().find_map(|e| corrupt_eval_cache(&e.message)) {
-        warn!(fingerprint = %corrupt.fingerprint, "eval-cache corrupt; failing for self-heal");
-        return Err(anyhow::Error::new(corrupt));
-    }
-
     report_failed_attrs(updater, &failed).await?;
     warnings.sort_unstable();
     warnings.dedup();
@@ -1405,10 +1512,25 @@ mod tests {
                  (in '/var/lib/gradient-worker/eval-cache/eval-cache-v6/{fp}.sqlite')"
             ),
         };
-        let resolver = FakeDerivationResolver::new().with_flake_errors(repo, vec![corrupt]);
+        let resolver = FakeDerivationResolver::new()
+            .with_fingerprint(fp)
+            .with_flake_errors(repo, vec![corrupt.clone()]);
         let drv_reader = FakeDrvReader::new();
         let job = make_flake_job(repo);
         let mut reporter = RecordingJobReporter::new();
+        let foreign = FakeDerivationResolver::new()
+            .with_fingerprint("0123")
+            .with_flake_errors(repo, vec![corrupt]);
+        evaluate_derivations_with(
+            &foreign,
+            &drv_reader,
+            &job,
+            None,
+            &mut RecordingJobReporter::new(),
+            &mut never_abort(),
+        )
+        .await
+        .expect("an error text that names the cache of another evaluation is an attribute error");
 
         let err = evaluate_derivations_with(
             &resolver,
@@ -1441,11 +1563,12 @@ mod tests {
         for suffix in ["", "-wal"] {
             std::fs::write(format!("{file}{suffix}"), b"garbage").expect("cache file");
         }
-        let resolver = FakeDerivationResolver::new();
+        let resolver = FakeDerivationResolver::new().with_fingerprint(fp);
         let listed = anyhow::anyhow!(
             "database disk image is malformed (in '/var/cache/eval-cache-v6/{fp}.sqlite')"
         );
-        let error = recognise_corrupt_cache(listed);
+        let job = make_flake_job("https://example.com/repo");
+        let error = recognise_corrupt_cache(&resolver, &job, None, listed).await;
 
         let corrupt = corrupt_cache_in(&error).expect("a typed corrupt cache");
         drop_corrupt_cache(&resolver, cache_dir, corrupt).await;
@@ -1457,17 +1580,82 @@ mod tests {
 
     #[test]
     fn unmatched_explicit_target_errors_but_wildcard_is_silent() {
+        let missing = |target: &str, found: &[String]| {
+            missing_target_messages(explicit_attr_set(&[target.to_owned()]), found, &[])
+        };
+        let found = ["packages.x86_64-linux.uxc".to_owned()];
         assert_eq!(
-            unmatched_target_errors(&["packages.x86_64-linux.uxc".to_string()], &[]),
-            vec![
-                "target 'packages.x86_64-linux.uxc' matched no derivations in the flake"
-                    .to_string()
-            ]
+            missing("packages.x86_64-linux.uxc", &[]),
+            ["target 'packages.x86_64-linux.uxc' matched no derivations in the flake"]
         );
-        assert!(unmatched_target_errors(&["packages.x86_64-linux.*".to_string()], &[]).is_empty());
-        assert!(unmatched_target_errors(&["packages.x86_64-linux.**".to_string()], &[]).is_empty());
-        assert!(unmatched_target_errors(&["packages.x86_64-*.hello".to_string()], &[]).is_empty());
-        assert!(unmatched_target_errors(&["!nixosConfigurations.foo".to_string()], &[]).is_empty());
+        assert_eq!(missing("packages.x86_64-linux.ux", &found).len(), 1);
+        assert!(missing("packages.x86_64-linux.uxc", &found).is_empty());
+        assert!(missing("packages.x86_64-linux", &found).is_empty());
+        for silent in [
+            "packages.x86_64-linux.*",
+            "packages.x86_64-linux.**",
+            "packages.x86_64-*.hello",
+            "!nixosConfigurations.foo",
+        ] {
+            assert!(missing(silent, &[]).is_empty(), "{silent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_named_target_that_disappeared_is_a_warning_when_another_target_exists() {
+        let repo = "https://example.com/repo";
+        let resolver =
+            FakeDerivationResolver::new().with_flake_attrs(repo, vec!["packages.app".into()]);
+        let mut job = make_flake_job(repo);
+        job.wildcards = vec!["packages.app".into(), "checks.test".into()];
+        let mut reporter = RecordingJobReporter::new();
+
+        evaluate_derivations_with(
+            &resolver,
+            &FakeDrvReader::new(),
+            &job,
+            None,
+            &mut reporter,
+            &mut never_abort(),
+        )
+        .await
+        .expect("the evaluation ends");
+
+        let Some(ReportedEvent::EvalResult {
+            warnings, errors, ..
+        }) = reporter.last_eval_result()
+        else {
+            panic!("no evaluation result was reported");
+        };
+        assert_eq!(
+            warnings,
+            ["target 'checks.test' matched no derivations in the flake"]
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[tokio::test]
+    async fn the_errors_of_very_many_attributes_are_summed_up() {
+        let failed: Vec<AttrError> = (0..MAX_INDIVIDUAL_ATTRIBUTE_ERRORS + 7)
+            .map(|n| AttrError {
+                attr: format!("packages.p{n}"),
+                message: "broken".into(),
+            })
+            .collect();
+        let mut reporter = RecordingJobReporter::new();
+
+        report_failed_attrs(&mut reporter, &failed).await.unwrap();
+
+        let messages: Vec<String> = reporter
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                ReportedEvent::EvalMessage { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages.len(), MAX_INDIVIDUAL_ATTRIBUTE_ERRORS + 1);
+        assert!(messages.last().unwrap().starts_with("7 more attributes"));
     }
 
     #[test]
@@ -1476,10 +1664,8 @@ mod tests {
             attr: "packages.x86_64-linux.broken".into(),
             message: "error: undefined variable".into(),
         }];
-        assert!(
-            unmatched_target_errors(&["packages.x86_64-linux.broken".to_string()], &failed)
-                .is_empty()
-        );
+        let targets = explicit_attr_set(&["packages.x86_64-linux.broken".to_string()]);
+        assert!(missing_target_messages(targets, &[], &failed).is_empty());
     }
 
     fn make_flake_job(repo: &str) -> FlakeJob {

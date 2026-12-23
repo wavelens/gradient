@@ -55,6 +55,22 @@ The sections for each release cover only the work that admins do after an upgrad
 - This release replaced `exec.noSwap` with `exec.useSwap`, off by default. Guests and the worker service no longer use swap. The kernel can kill guests and evaluations under memory pressure instead. Remove `exec.noSwap` from the configuration. Set `exec.useSwap = true` for the old behaviour. Workers without exec jobs keep swap available.
 - Guest network filters now also drop the reserved ranges `192.0.0.0/24`, `192.0.2.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24` and the Azure platform address `168.63.129.16`. Use `exec.allow.blockedGlobalIPv4Networks` to block more public networks.
 
+### Worker Failures
+
+- **Full disks:** Workers with less than 2 GiB of free disk space don't accept new jobs. The board worker page can display "disk full". Older workers continue to run and report no free disk space.
+- **Failed attempts:** Builds that fail because of a worker go to a different worker on the next attempt. The first worker can take them again after 30 minutes, or when no other worker can run them.
+- **Eval cache size:** Workers keep at most 10 GiB of eval cache on disk. Change that limit in `services.gradient.worker.eval.maxEvalCacheMb`.
+- **Guest disk space:** The default of `exec.guestDiskMb` can now follow the free disk space. Workers measure free space before the start of each guest, not only at worker startup.
+- **Nix build logs:** Worker hosts use this module to delete files in `/nix/var/log/nix/drvs` after 30 days. Separate copies of each log remain on the server.
+- **Retried evaluations:** Evaluations can start again after an outage of a Git host, the network or a worker. Earlier versions marked those evaluations as failed. `build.maxAttempts` can limit the attempts.
+- **Targets without a match:** Evaluations can show a warning for a named target the flake no longer has. An evaluation without any match can only fail.
+- **Excluded attributes:** Evaluations now skip attributes that a wildcard excludes with `!path`. An error in an excluded attribute can no longer fail the evaluation. The exclusion of an attribute set now also covers the derivations inside that set.
+- **Evaluation time limit:** An evaluation request can take up to one hour. Attributes that exceed the limit fail. Set the limit with `services.gradient.worker.eval.requestTimeout`. The value `0` disables the limit.
+- **Load errors of a flake:** The task page can show one error for a flake that cannot load. Earlier versions repeated the error for each attribute.
+- **Store paths in app settings:** Store paths in settings of an exec app, such as `env` or `args`, now fail the evaluation of the app. Jobs never had these paths before. Use the path inside the program instead.
+- **Local evaluations:** Invocations of `gradient eval` no longer write `flake.lock`. Run `nix flake lock` first for inputs without a pinned revision.
+- **Worker startup errors:** Workers fail to start when the token files are unreadable or the listener address is already in use. Earlier versions logged a warning and continued.
+
 ### PostgreSQL 19
 
 - PostgreSQL 19 or later is the minimum for Gradient. The server cannot start on PostgreSQL 18.
@@ -110,6 +126,12 @@ The sections for each release cover only the work that admins do after an upgrad
 ### Setup URL for the GitHub App
 
 GitHub can send the browser to `/admin/git-host-connections` after installation of an App that was registered before this release. Only instance admins can open that page. Open the settings for the GitHub App. Change **Setup URL** in **General** to `https://gradient.example.com/github-app/installed`. All users then return to **Connect repository** after installation.
+
+### Server Settings
+
+- **Mail over TLS:** `email.smtp.useTls` now switches to TLS with `STARTTLS` on every port except 465. Mail on the default port 587 failed before. Attempts to send mail fail after 60 seconds without an answer from the mail server.
+- **Missing settings:** The server refuses to start with OIDC, SCIM or email enabled and a required setting without a value. Earlier versions started without that feature.
+- **Passwords in repository URLs:** The server rejects new repository URLs and new flake input URLs with a password. The API and webhooks no longer show passwords of existing repository URLs. Move the login to the HTTPS logins of the project.
 
 ### Session Lifetime
 
@@ -195,6 +217,15 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Private inputs need the type `git+https://` or `git+ssh://`. Types such as `github:` and `gitlab:` have no login on a worker and only reach public repositories.
 - A certificate authority from `http.sslCAInfo` in the Git config of the host no longer applies. Set the environment variable `GIT_SSL_CAINFO` for the worker instead.
 - Evaluations fail for `path:` inputs that point outside the Nix store and for local submodules of a remote repository.
+- **Private addresses:** Workers reject flake inputs and `builtin:fetchurl` downloads whose hosts resolve to private addresses. Projects that include inputs from internal Git servers or internal web servers must add those hosts to `outbound.allowedNonPublicNetworkTargets` before the upgrade. Pull requests from forks that await approval get no exception.
+- **Download limits:** Workers stop downloading flake inputs after one hour or 64 GiB. Workers stop build jobs one hour after the build timeout and that hour includes downloads and uploads. Builds that hit the time limit stay failed until a user retry.
+- **Optional filter:** `services.gradient.worker.allowedPrivateNetworks` can block connections from the worker, the Nix daemon and exec jobs without a VM to private addresses not in the list. The default `null` blocks nothing.
+
+### Limits for Git Repositories
+
+- **Repository limits:** A checkout can hold at most 2,000,000 files, 16 GiB in total, 2 GiB per file and 1,000 submodules. Larger repositories fail with an error naming the limit.
+- **Git connections:** The server can terminate Git operations at 120 seconds or 2 GiB. Each project can use at most 8 of the 64 parallel operations.
+- **Input updates:** A single update can target at most 500 flake inputs. Wildcards skip inputs that the updater can't support. Evaluation lists those inputs as warnings. The updater does not accept Git options `lfs`, `exportIgnore` and `verifyCommit`.
 
 ### Command Line Client
 

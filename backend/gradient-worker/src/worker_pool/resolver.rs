@@ -21,6 +21,7 @@ use gradient_util::sync::Mutex;
 use gradient_wire::types::License;
 use gradient_wire::types::NixEvaluationFetchUrlAccess;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::eval_stats::{EvalStatsAccumulator, EvalStatsTotals};
 use super::exec_app::exec_spec;
@@ -80,7 +81,7 @@ fn map_wire_fetch_url_access_to_ipc_access_and_filter_remote_scheme_prefixes(
             })
             .collect(),
     };
-    gradient_eval::ipc::NixEvaluationFetchUrlAccess {
+    gradient_eval::ipc::NixEvaluationFetchUrlAccess::LockedInputsAndUrlPrefixes {
         allowed_uri_prefixes,
         extra_allowed_uri_prefixes,
     }
@@ -134,6 +135,7 @@ impl WorkerPoolResolver {
         eval_cache_dir: String,
         trace_dir: Option<String>,
         eval_metrics: bool,
+        request_timeout: Option<Duration>,
     ) -> Self {
         let config = EvalPoolConfig {
             workers: pool_size,
@@ -143,6 +145,7 @@ impl WorkerPoolResolver {
             trace_dir,
             metrics: eval_metrics,
             fetch_through_parent: true,
+            request_timeout,
         };
         Self {
             pool: EvalPool::new(config.clone()),
@@ -175,12 +178,6 @@ impl WorkerPoolResolver {
         self.pool.shutdown().await;
     }
 
-    pub async fn fingerprint(&self, eval_target: &FlakeEvalTarget) -> Result<Option<String>> {
-        self.pool
-            .fingerprint(&eval_target_to_flake_eval_target(eval_target))
-            .await
-    }
-
     pub fn take_eval_stats(&self) -> EvalStatsTotals {
         let acc = std::mem::take(&mut *self.stats.lock());
         acc.finish()
@@ -196,6 +193,12 @@ impl WorkerPoolResolver {
 
 #[async_trait]
 impl DerivationResolver for WorkerPoolResolver {
+    async fn fingerprint(&self, eval_target: &FlakeEvalTarget) -> Result<Option<String>> {
+        self.pool
+            .fingerprint(&eval_target_to_flake_eval_target(eval_target))
+            .await
+    }
+
     async fn list_flake_derivations(
         &self,
         eval_target: &FlakeEvalTarget,
@@ -348,12 +351,19 @@ mod tests {
             },
         );
 
-        assert_eq!(unrestricted.allowed_uri_prefixes, schemes);
-        assert_eq!(unrestricted.extra_allowed_uri_prefixes, schemes);
-        assert_eq!(restricted.allowed_uri_prefixes, schemes);
         assert_eq!(
-            restricted.extra_allowed_uri_prefixes,
-            vec!["https://example.com/".to_owned()]
+            unrestricted,
+            gradient_eval::ipc::NixEvaluationFetchUrlAccess::LockedInputsAndUrlPrefixes {
+                allowed_uri_prefixes: schemes.clone(),
+                extra_allowed_uri_prefixes: schemes.clone(),
+            }
+        );
+        assert_eq!(
+            restricted,
+            gradient_eval::ipc::NixEvaluationFetchUrlAccess::LockedInputsAndUrlPrefixes {
+                allowed_uri_prefixes: schemes,
+                extra_allowed_uri_prefixes: vec!["https://example.com/".to_owned()],
+            }
         );
     }
 
@@ -366,6 +376,7 @@ mod tests {
             String::new(),
             None,
             false,
+            None,
         );
         let first = shared.evaluation_resolver_with_own_statistics();
         let second = shared.evaluation_resolver_with_own_statistics();

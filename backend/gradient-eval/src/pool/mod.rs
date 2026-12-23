@@ -15,9 +15,10 @@ mod workers;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use tracing::warn;
 
 use crate::ipc::{AttrError, DiscoveryShard, FlakeEvalTarget, ResolvedItem};
 use crate::nix_eval::EvalMode;
@@ -26,8 +27,8 @@ use self::fan_out::{
     DiscoveryCall, MAX_CRASH_ATTEMPTS, crashed_listing, discovery_calls, entry_point_of,
     pooled_fan_out,
 };
-use self::transport::{Listing, SpawnConfig};
-use self::workers::EvalWorkerPool;
+use self::transport::{EvalErrorResponse, Listing, SpawnConfig};
+use self::workers::{EvalWorkerPool, PooledEvalWorker};
 
 pub use self::dependencies::{EvalDependencies, RefuseDependencies};
 pub use self::download::{DownloadSink, forward_nix_log};
@@ -35,7 +36,7 @@ pub use self::driver::run_eval_driver;
 pub use self::fan_out::{CallStats, Discovery, FoundItems};
 pub use self::live_thunks::LiveThunks;
 pub use self::memory::{MemoryGuard, memory_guard_bytes, min_free_ram_guard, total_memory_bytes};
-pub use self::transport::EvalWorker;
+pub use self::transport::{EvalWorker, EvalWorkerCrash};
 pub use self::workers::default_workers;
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -51,6 +52,7 @@ pub struct EvalPoolConfig {
     pub trace_dir: Option<String>,
     pub metrics: bool,
     pub fetch_through_parent: bool,
+    pub request_timeout: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -73,6 +75,7 @@ impl EvalPool {
                 fetch_through_parent: config.fetch_through_parent,
                 eval_mode: EvalMode::PureEvalOn,
                 remove_worker_credentials: false,
+                request_timeout: config.request_timeout,
             },
             thunks,
         ));
@@ -84,6 +87,11 @@ impl EvalPool {
                 reason = "a Weak on the pool, ending with it"
             )]
             tokio::spawn(workers::reap_loop(weak, guard));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a Weak on the pool, ending with it"
+            )]
+            tokio::spawn(workers::stop_idle_evaluators(Arc::downgrade(&workers)));
         }
         Arc::new(Self {
             workers,
@@ -202,15 +210,25 @@ impl EvalPool {
         wildcards: Vec<String>,
         dependencies: &dyn EvalDependencies,
     ) -> Result<(Vec<DiscoveryShard>, Vec<AttrError>)> {
-        let mut worker = self.workers.acquire().await?;
-        match worker
-            .plan(eval_target.clone(), wildcards, dependencies)
-            .await
-        {
-            Ok(planned) => Ok(planned),
-            Err(e) => {
-                worker.mark_dead();
-                Err(e)
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut worker = self.workers.acquire_with_retries().await?;
+            match worker
+                .plan(eval_target.clone(), wildcards.clone(), dependencies)
+                .await
+            {
+                Ok(planned) => return Ok(planned),
+                Err(e) => {
+                    worker.mark_dead();
+                    if attempt >= MAX_CRASH_ATTEMPTS || !e.is::<EvalWorkerCrash>() {
+                        return Err(e);
+                    }
+                    warn!(
+                        error = %format!("{e:#}"),
+                        "The evaluator crashed while it planned the evaluation. Trying again with a new process."
+                    );
+                }
             }
         }
     }
@@ -318,8 +336,10 @@ impl EvalPool {
     ) -> Result<(Listing, Option<CallStats>)> {
         let mut attempt = 0;
         loop {
+            let worker = self.workers.acquire_with_retries().await?;
             match self
                 .list_once(
+                    worker,
                     eval_target,
                     call.clone(),
                     patterns,
@@ -329,6 +349,16 @@ impl EvalPool {
                 .await
             {
                 Ok((listing, stats)) => return Ok((listing, Some(stats))),
+                Err(flake_error) if flake_error.is::<EvalErrorResponse>() => {
+                    attempt += 1;
+                    if attempt >= MAX_CRASH_ATTEMPTS {
+                        return Err(flake_error);
+                    }
+                    warn!(
+                        error = %format!("{flake_error:#}"),
+                        "The evaluator failed to load the flake. Retry with a new process."
+                    );
+                }
                 Err(crash) => {
                     attempt += 1;
                     if let Some(listing) = crashed_listing(&call, attempt, &crash) {
@@ -344,6 +374,7 @@ impl EvalPool {
 
     async fn list_once(
         &self,
+        mut worker: PooledEvalWorker,
         eval_target: &FlakeEvalTarget,
         call: DiscoveryCall,
         patterns: &[String],
@@ -352,7 +383,6 @@ impl EvalPool {
     ) -> Result<(Listing, CallStats)> {
         let pattern = call.wildcards.first().cloned().unwrap_or_default();
         let bucket = entry_point_of(&pattern, patterns);
-        let mut worker = self.workers.acquire().await?;
         let first_call = worker.is_fresh();
         let started = Instant::now();
         match worker
@@ -372,9 +402,6 @@ impl EvalPool {
                     self.workers
                         .live_thunks()
                         .commit(worker.spawned_pid(), delta.nr_thunks);
-                }
-                if rss > self.workers.max_rss() {
-                    worker.mark_dead();
                 }
                 let attrs = listing
                     .items
@@ -403,7 +430,7 @@ impl EvalPool {
     }
 
     pub async fn fingerprint(&self, eval_target: &FlakeEvalTarget) -> Result<Option<String>> {
-        let mut worker = self.workers.acquire().await?;
+        let mut worker = self.workers.acquire_with_retries().await?;
         match worker.fingerprint(eval_target.clone()).await {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -435,7 +462,8 @@ mod tests {
     use super::*;
     use crate::ipc::{EvalResponse, placeholder_repo_eval_target};
     use crate::pool::workers::tests::{
-        replying_worker, replying_worker_sequence, replying_worker_times,
+        crashing_worker, replying_worker, replying_worker_sequence, replying_worker_times,
+        silent_worker,
     };
 
     fn pool(workers: usize) -> Arc<EvalPool> {
@@ -447,6 +475,7 @@ mod tests {
             trace_dir: None,
             metrics: false,
             fetch_through_parent: false,
+            request_timeout: None,
         })
     }
 
@@ -475,6 +504,90 @@ mod tests {
             pattern: "legacyPackages.x86_64-linux.python3Packages.*".into(),
             only: Some(vec!["numpy".into()]),
         }
+    }
+
+    #[tokio::test]
+    async fn a_crash_while_planning_is_tried_again_but_a_nix_error_is_not() {
+        let pool = pool(1);
+        let target = placeholder_repo_eval_target();
+        let plan = || pool.plan(&target, vec![], &RefuseDependencies("the test"));
+
+        pool.workers.push_for_test(crashing_worker());
+        let push_after_first_checkout = async {
+            assert_eq!(pool.workers.idle_count(), 0);
+            pool.workers.push_for_test(replying_worker(
+                &EvalResponse::PlanOk {
+                    shards: vec![python_set()],
+                    errors: vec![],
+                },
+                "plan-after-crash",
+            ));
+        };
+        let (planned, ()) = tokio::join!(plan(), push_after_first_checkout);
+        assert_eq!(planned.expect("plan").0, vec![python_set()]);
+
+        pool.workers.release_idle().await;
+        pool.workers.push_for_test(replying_worker_times(
+            &EvalResponse::Err {
+                message: "syntax error".into(),
+            },
+            "plan-nix-error",
+            1,
+        ));
+        let error = plan().await.expect_err("a Nix error ends the plan");
+        assert_eq!(error.to_string(), "eval worker: syntax error");
+    }
+
+    #[tokio::test]
+    async fn an_attribute_over_the_time_limit_fails_without_a_second_try() {
+        let pool = pool(1);
+        let mut silent = silent_worker();
+        silent.request_timeout = Some(Duration::from_millis(100));
+        pool.workers.push_for_test(silent);
+
+        let discovery = pool
+            .list_attrs(
+                &placeholder_repo_eval_target(),
+                vec!["hydraJobs.endless".into()],
+                &RefuseDependencies("the test"),
+                &|_| {},
+            )
+            .await
+            .expect("only the attribute fails");
+
+        assert_eq!(discovery.errors.len(), 1, "{:?}", discovery.errors);
+        assert_eq!(discovery.errors[0].attr, "hydraJobs.endless");
+        assert!(
+            discovery.errors[0].message.contains("eval.request_timeout"),
+            "{:?}",
+            discovery.errors
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flake_that_does_not_load_is_one_error_after_a_second_try() {
+        let pool = pool(1);
+        for tag in ["load-error-1", "load-error-2"] {
+            pool.workers.push_for_test(replying_worker(
+                &EvalResponse::Err {
+                    message: "syntax error".into(),
+                },
+                tag,
+            ));
+        }
+
+        let failed = pool
+            .list_attrs(
+                &placeholder_repo_eval_target(),
+                vec!["hydraJobs.a".into()],
+                &RefuseDependencies("the test"),
+                &|_| {},
+            )
+            .await;
+
+        let error = failed.err().expect("the whole flake fails");
+        assert_eq!(error.to_string(), "eval worker: syntax error");
+        assert_eq!(pool.workers.idle_count(), 0);
     }
 
     #[tokio::test]

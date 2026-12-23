@@ -115,30 +115,23 @@ pub fn run_eval_worker(
         fetch_hook,
         nix_computed_flake_lock_check,
     ) {
-        Ok(e) => Some(e),
+        Ok(evaluator) => evaluator,
         Err(e) => {
-            error!(
-                error = format!("{e:#}"),
-                "eval worker: NixEvaluator init failed"
-            );
-            None
+            return pipe.frames.send(&EvalResponse::Err {
+                message: format!("{e:#}"),
+            });
         }
     };
-    if let Some(last) = evaluator
-        .as_ref()
-        .and_then(|ev| read_stats(ev, collect_stats))
-    {
+    pipe.frames.send(&EvalResponse::Ready)?;
+    if let Some(last) = read_stats(&evaluator, collect_stats) {
         pipe.frames.set_baseline(last);
     }
     let pipe = &*pipe;
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
 
     std::thread::scope(|scope| {
-        if let Some(reader) = evaluator
-            .as_ref()
-            .filter(|_| collect_stats)
-            .map(NixEvaluator::stats_reader)
-        {
+        if collect_stats {
+            let reader = evaluator.stats_reader();
             scope.spawn(move || tick_stats(&pipe.frames, reader, &stopped));
         }
         let answered = answer_requests(pipe, &evaluator, collect_stats);
@@ -188,7 +181,7 @@ fn read_stats(ev: &NixEvaluator, collect_stats: bool) -> Option<nix_bindings::Ev
 
 fn answer_requests<R: Read, W: Write>(
     pipe: &ParentPipe<R, W>,
-    evaluator: &Option<NixEvaluator>,
+    ev: &NixEvaluator,
     collect_stats: bool,
 ) -> std::io::Result<()> {
     let frames = &pipe.frames;
@@ -224,7 +217,7 @@ fn answer_requests<R: Read, W: Write>(
             EvalRequest::Plan {
                 eval_target,
                 wildcards,
-            } => with_evaluator(evaluator, |ev| {
+            } => {
                 // Warnings from priming the prefix attrset are resurfacing in every shard.
                 // Per-attr eval errors are captured here, because a thrown shard root
                 // is leaving no shard for a later `List` to re-hit.
@@ -233,13 +226,13 @@ fn answer_requests<R: Read, W: Write>(
                     walkers.with(ev, &eval_target, |walker| walker.plan_shards(&wildcards));
                 frames.end(None);
                 or_err(planned.map(|(shards, errors)| EvalResponse::PlanOk { shards, errors }))
-            }),
+            }
             EvalRequest::List {
                 eval_target,
                 wildcards,
                 only,
                 run_overrides,
-            } => with_evaluator(evaluator, |ev| {
+            } => {
                 frames.begin();
                 // The derivation path is resolved where the attribute was forced, so a member
                 // is evaluated in the same subprocess.
@@ -269,47 +262,34 @@ fn answer_requests<R: Read, W: Write>(
                         stats,
                     }),
                 )
-            }),
+            }
             EvalRequest::FetchInput {
                 request,
                 git_subprocess_environment,
                 allowed_fetch_uri_prefixes,
-            } => with_evaluator(evaluator, |ev| {
+            } => or_err(
+                ev.set_restrict_eval_and_allowed_uris(Some(&allowed_fetch_uri_prefixes))
+                    .and_then(|()| ev.fetch_tree(&request, &git_subprocess_environment))
+                    .map(|response| EvalResponse::FetchOk { response }),
+            ),
+            EvalRequest::Fingerprint { eval_target } => {
+                let allowed_uris = eval_target
+                    .nix_evaluation_fetch_url_access
+                    .nix_allowed_uris_from_locked_flake_input_fetch_urls_and_extra_prefixes(
+                        Vec::new(),
+                    );
                 or_err(
-                    ev.set_restrict_eval_and_allowed_uris(&allowed_fetch_uri_prefixes)
-                        .and_then(|()| ev.fetch_tree(&request, &git_subprocess_environment))
-                        .map(|response| EvalResponse::FetchOk { response }),
+                    ev.set_restrict_eval_and_allowed_uris(allowed_uris.as_deref())
+                        .and_then(|()| {
+                            ev.fingerprint(&eval_target.repository, &eval_target.input_overrides)
+                        })
+                        .map(|fingerprint| EvalResponse::FingerprintOk { fingerprint }),
                 )
-            }),
-            EvalRequest::Fingerprint { eval_target } => with_evaluator(evaluator, |ev| {
-                or_err(
-                    ev.set_restrict_eval_and_allowed_uris(
-                        &eval_target
-                            .nix_evaluation_fetch_url_access
-                            .extra_allowed_uri_prefixes,
-                    )
-                    .and_then(|()| {
-                        ev.fingerprint(&eval_target.repository, &eval_target.input_overrides)
-                    })
-                    .map(|fingerprint| EvalResponse::FingerprintOk { fingerprint }),
-                )
-            }),
+            }
         };
 
         trace!(kind = response_kind(&resp), "eval worker sending response");
         frames.send(&resp)?;
-    }
-}
-
-fn with_evaluator<'ev>(
-    evaluator: &'ev Option<NixEvaluator>,
-    f: impl FnOnce(&'ev NixEvaluator) -> EvalResponse,
-) -> EvalResponse {
-    match evaluator {
-        Some(ev) => f(ev),
-        None => EvalResponse::Err {
-            message: "evaluator not initialized".to_string(),
-        },
     }
 }
 
@@ -320,7 +300,7 @@ fn or_err(result: anyhow::Result<EvalResponse>) -> EvalResponse {
 }
 
 /// Input overrides, fetch URL access and the full evaluation target define the cache key. Pooled workers never pass old locked flakes or looser fetch restrictions to a new target.
-type CachedWalker<'ev> = (FlakeEvalTarget, Vec<String>, FlakeWalker<'ev>);
+type CachedWalker<'ev> = (FlakeEvalTarget, Option<Vec<String>>, FlakeWalker<'ev>);
 
 struct WalkerCache<'ev> {
     entry: Option<CachedWalker<'ev>>,
@@ -339,7 +319,9 @@ impl<'ev> WalkerCache<'ev> {
         if stale {
             self.entry = None;
             let access = &eval_target.nix_evaluation_fetch_url_access;
-            ev.set_restrict_eval_and_allowed_uris(&access.extra_allowed_uri_prefixes)?;
+            let while_locking = access
+                .nix_allowed_uris_from_locked_flake_input_fetch_urls_and_extra_prefixes(Vec::new());
+            ev.set_restrict_eval_and_allowed_uris(while_locking.as_deref())?;
             let walker = ev.walker(&eval_target.repository, &eval_target.input_overrides)?;
             let allowed_uris = access
                 .nix_allowed_uris_from_locked_flake_input_fetch_urls_and_extra_prefixes(
@@ -349,7 +331,7 @@ impl<'ev> WalkerCache<'ev> {
         }
 
         let (_, allowed_uris, walker) = self.entry.as_ref().expect("entry just ensured");
-        ev.set_restrict_eval_and_allowed_uris(allowed_uris)?;
+        ev.set_restrict_eval_and_allowed_uris(allowed_uris.as_deref())?;
         Ok(walker)
     }
 
@@ -409,6 +391,7 @@ fn resolve_item(
 
 fn response_kind(resp: &EvalResponse) -> String {
     match resp {
+        EvalResponse::Ready => "Ready".to_owned(),
         EvalResponse::PlanOk { shards, .. } => format!("PlanOk({} shards)", shards.len()),
         EvalResponse::ListOk { items, .. } => format!("ListOk({} items)", items.len()),
         EvalResponse::FingerprintOk { fingerprint } => {

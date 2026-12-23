@@ -19,8 +19,9 @@ flowchart LR
 ## Subprocess IPC
 
 - **Frames:** each frame start with a `u32` little-endian length prefix, followed by an rkyv payload (`gradient-eval/src/ipc.rs`).
-- **Version byte:** before the first frame, subprocesses write `EVAL_IPC_VERSION` (currently 19). A binary swapped mid-evaluation then fail the handshake instead of sending undecodable frames.
+- **Version byte:** before the first frame, subprocesses write `EVAL_IPC_VERSION`. A binary swapped mid-evaluation then fail the handshake instead of sending undecodable frames.
 - **Fetch byte:** parents reply with one byte. Subprocesses given `1` ask the parent for [missing inputs](#missing-inputs). Subprocesses given `0` let Nix download them.
+- **Start:** subprocesses send `Ready` after the setup of the Nix evaluator, or the error of a failed setup. The parent can retry a failed start after 1 and 5 seconds.
 - **Responses:** each request pair with one response. `Stats` ticks and [build requests](#import-from-derivation) can arrive before that response. `List` responses carry the derivation path of every attribute found, resolved in the subprocess that forced the attribute.
 - **Shards:** `Plan` can split each include at its first wildcard.
     - With more segments after the wildcard, each child receive a sub-pattern (`packages.**.hello` -> `packages.x86_64-linux.hello`).
@@ -132,6 +133,14 @@ Evaluation memory is guarded at three layers.
 - `worker.system.minFreeRamMb` and `worker.eval.maxMemory` are alternatives. A worker with both set fail at startup.
 - Evaluation subprocesses run with `oom_score_adj = 600` as the kernel's last resort.
 
+## Time Limit and Retries
+
+- `worker.eval.requestTimeout` can limit the time of one request. Build and input download time doesn't count toward the limit.
+- The parent can kill a subprocess over the limit and split the batch. A single attribute over the limit fail without a retry.
+- Subprocesses exit after a failed import or a failed input download. Nix can hold such a failure in memory.
+- Subprocesses also exit after 1 hour, or after 5 minutes without requests.
+- A flake with a load error get one retry in a fresh subprocess. The whole evaluation then fail with one error.
+
 ## Shared Eval Cache
 
 Workers place one SQLite file per flake fingerprint in the eval cache directory. The file name is `eval-cache-v6/<fp>.sqlite`. Rows move between workers as segments. Segments hold zstd-compressed batches of rows. Segments become separate objects on the server (`gradient-worker/src/executor/eval_cache_sharing.rs`).
@@ -164,7 +173,7 @@ flowchart LR
 | Record | One `eval_cache_store` row per cache and fingerprint, plus one `EvalCacheCompact` pending delivery, delayed by 15 min |
 | Compact | All listed segments merged into new segments of at most 8 MiB, without `Missing` rows under a complete attribute set. Then removal of only the listed keys. The other writable caches of the project each receive a copy of every new segment |
 | Pull | A listing of every readable cache. Segments sent as presigned URLs, or inline as `EvalCacheChunk` streams |
-| Heal | `CorruptEvalCache`: removal of the fingerprint's segments, `purged_at` set. A second corruption within one hour: evaluation `Failed` |
+| Heal | `CorruptEvalCache`: removal of the fingerprint's segments, `purged_at` set. A second corruption within one hour: evaluation `Failed`. A fingerprint without segments: up to `build.maxAttempts` attempts |
 
 ## Compared to nix-eval-jobs
 

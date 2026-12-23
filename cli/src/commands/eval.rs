@@ -8,7 +8,9 @@ use crate::commands::attr_spec;
 use crate::output::{ExitKind, Output};
 use clap::Args;
 use etcetera::base_strategy::{BaseStrategy, choose_base_strategy};
-use gradient_eval::ipc::{FlakeEvalTarget, License, ResolvedItem};
+use gradient_eval::ipc::{
+    FlakeEvalTarget, License, NixEvaluationFetchUrlAccess, ResolvedItem,
+};
 use gradient_eval::pool::{
     EvalPool, EvalPoolConfig, MemoryGuard, RefuseDependencies, default_workers,
 };
@@ -109,6 +111,7 @@ async fn evaluate(
         trace_dir: None,
         metrics: false,
         fetch_through_parent: false,
+        request_timeout: None,
     });
 
     let out = Output::new(false);
@@ -120,7 +123,7 @@ async fn evaluate(
     let eval_target = FlakeEvalTarget {
         repository: flake_ref,
         input_overrides: Vec::new(),
-        nix_evaluation_fetch_url_access: Default::default(),
+        nix_evaluation_fetch_url_access: NixEvaluationFetchUrlAccess::NoUrlLimit,
     };
     let evaluated = if all_concrete(&wildcards) {
         pool.list_attrs(&eval_target, wildcards, &dependencies, &found)

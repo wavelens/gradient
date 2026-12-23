@@ -14,7 +14,7 @@ use crate::stats::{AttrCost, StatsDelta};
 
 /// The version must be bumped whenever the frame layout or a type's rkyv shape changes.
 /// A mismatch can only happen when the binary is replaced mid-run.
-pub const EVAL_IPC_VERSION: u8 = 20;
+pub const EVAL_IPC_VERSION: u8 = 21;
 
 pub const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 
@@ -57,39 +57,50 @@ impl From<crate::wildcard_walk::Shard> for DiscoveryShard {
 }
 
 #[derive(
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
-    Serialize,
-    Deserialize,
+    Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize, Serialize, Deserialize,
 )]
 #[rkyv(derive(Debug))]
-pub struct NixEvaluationFetchUrlAccess {
-    #[serde(default)]
-    pub allowed_uri_prefixes: Vec<String>,
-    #[serde(default)]
-    pub extra_allowed_uri_prefixes: Vec<String>,
+pub enum NixEvaluationFetchUrlAccess {
+    NoUrlLimit,
+    LockedInputsAndUrlPrefixes {
+        allowed_uri_prefixes: Vec<String>,
+        extra_allowed_uri_prefixes: Vec<String>,
+    },
+}
+
+impl Default for NixEvaluationFetchUrlAccess {
+    fn default() -> Self {
+        Self::LockedInputsAndUrlPrefixes {
+            allowed_uri_prefixes: Vec::new(),
+            extra_allowed_uri_prefixes: Vec::new(),
+        }
+    }
 }
 
 impl NixEvaluationFetchUrlAccess {
     pub fn nix_allowed_uris_from_locked_flake_input_fetch_urls_and_extra_prefixes(
         &self,
         locked_input_fetch_urls: Vec<String>,
-    ) -> Vec<String> {
-        locked_input_fetch_urls
-            .into_iter()
-            .filter(|url| {
-                self.allowed_uri_prefixes
-                    .iter()
-                    .any(|prefix| url.starts_with(prefix.as_str()))
-            })
-            .chain(self.extra_allowed_uri_prefixes.iter().cloned())
-            .collect()
+    ) -> Option<Vec<String>> {
+        let Self::LockedInputsAndUrlPrefixes {
+            allowed_uri_prefixes,
+            extra_allowed_uri_prefixes,
+        } = self
+        else {
+            return None;
+        };
+
+        Some(
+            locked_input_fetch_urls
+                .into_iter()
+                .filter(|url| {
+                    allowed_uri_prefixes
+                        .iter()
+                        .any(|prefix| url.starts_with(prefix.as_str()))
+                })
+                .chain(extra_allowed_uri_prefixes.iter().cloned())
+                .collect(),
+        )
     }
 }
 
@@ -159,6 +170,7 @@ pub enum EvalRequest {
 #[rkyv(derive(Debug))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EvalResponse {
+    Ready,
     PlanOk {
         shards: Vec<DiscoveryShard>,
         errors: Vec<AttrError>,
@@ -315,26 +327,31 @@ mod tests {
 
     #[test]
     fn locked_input_fetch_urls_filter_allowed_uris() {
-        let access = NixEvaluationFetchUrlAccess {
+        let locked = vec![
+            "github:o/r/rev".to_owned(),
+            "path:/run/x".to_owned(),
+            "git+file:///srv/repo".to_owned(),
+            "git+https://example.com/r".to_owned(),
+        ];
+        let access = NixEvaluationFetchUrlAccess::LockedInputsAndUrlPrefixes {
             allowed_uri_prefixes: vec!["github:".into(), "git+https:".into()],
             extra_allowed_uri_prefixes: vec!["https://example.com/".into()],
         };
 
-        let allowed = access
-            .nix_allowed_uris_from_locked_flake_input_fetch_urls_and_extra_prefixes(vec![
-                "github:o/r/rev".into(),
-                "path:/run/x".into(),
-                "git+file:///srv/repo".into(),
-                "git+https://example.com/r".into(),
-            ]);
-
         assert_eq!(
-            allowed,
-            vec![
+            access.nix_allowed_uris_from_locked_flake_input_fetch_urls_and_extra_prefixes(
+                locked.clone()
+            ),
+            Some(vec![
                 "github:o/r/rev".to_owned(),
                 "git+https://example.com/r".to_owned(),
                 "https://example.com/".to_owned(),
-            ]
+            ])
+        );
+        assert_eq!(
+            NixEvaluationFetchUrlAccess::NoUrlLimit
+                .nix_allowed_uris_from_locked_flake_input_fetch_urls_and_extra_prefixes(locked),
+            None
         );
     }
 

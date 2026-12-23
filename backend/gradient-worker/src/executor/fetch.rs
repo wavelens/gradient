@@ -26,14 +26,13 @@ use gradient_wire::types::{
 };
 use tracing::{debug, info, warn};
 
-use super::AbortSignal;
 use super::capped_regular_file_below_trusted_root_reader::{
     SizeCappedNoFollowReadError, open_regular_file_below_root_and_read_at_most_max_bytes,
 };
 use super::dependencies::{InputSource, NoProgress};
+use super::failure::BuildError;
 use super::progress_report::ChangeReporter;
 use super::source::AddedFile;
-use crate::error::WorkerError;
 use crate::proto::credentials::JobCredentials;
 use gradient_sources::legacy_flake::ExistingNixFiles;
 
@@ -89,11 +88,9 @@ pub async fn fetch_repository(
     updater: &mut dyn JobReporter,
     credentials: &JobCredentials,
     store: &dyn WorkerStore,
-    abort: AbortSignal,
 ) -> Result<FetchOutcome> {
     let source = ValidatedFlakeSource::of(&job.source)?;
-    fetch_flake_inputs_from_validated_job_source(job, source, updater, credentials, store, abort)
-        .await
+    fetch_flake_inputs_from_validated_job_source(job, source, updater, credentials, store).await
 }
 
 async fn fetch_flake_inputs_from_validated_job_source(
@@ -102,7 +99,6 @@ async fn fetch_flake_inputs_from_validated_job_source(
     updater: &mut dyn JobReporter,
     credentials: &JobCredentials,
     store: &dyn WorkerStore,
-    abort: AbortSignal,
 ) -> Result<FetchOutcome> {
     let git_credentials = credentials.git_credentials_for_clone_and_fetch();
     let fetched = clone_job_repository_and_update_inputs_with_git_credentials(
@@ -111,7 +107,6 @@ async fn fetch_flake_inputs_from_validated_job_source(
         updater,
         &git_credentials,
         store,
-        abort,
     )
     .await;
     if let Some(ssh) = &git_credentials.ssh_git_private_key_and_known_hosts {
@@ -138,12 +133,7 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
     updater: &mut dyn JobReporter,
     git_credentials: &GitOperationCredentials,
     store: &dyn WorkerStore,
-    mut abort: AbortSignal,
 ) -> Result<FetchOutcome> {
-    if abort.is_aborted() {
-        anyhow::bail!("job aborted");
-    }
-
     updater.report_fetching().await?;
 
     let (source_path, flake_root, lock, _checkout, generated_flake_pins) = match source {
@@ -162,24 +152,16 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
 
             let git_credentials_for_clone = git_credentials.clone();
             let commit_for_clone = commit.clone();
-            let clone_task = tokio::task::spawn_blocking(move || {
+            let fetched = gradient_sources::run_cancellable_git_operation(move || {
                 gradient_sources::fetch_commit_into_new_bare_temporary_repository(
                     &url,
                     &commit_for_clone,
                     submodules,
                     &git_credentials_for_clone,
                 )
-            });
-
-            let fetched = tokio::select! {
-                biased;
-                () = abort.aborted() => {
-                    anyhow::bail!("job aborted during git clone");
-                }
-                result = clone_task => {
-                    result.context("fetch task panicked")??
-                }
-            };
+            })
+            .await
+            .context("fetch task panicked")??;
             let repository_path = fetched.repository().path().to_string_lossy().into_owned();
             let submodule_commits_by_path = fetched.submodule_commits_by_path().clone();
             let flake_root = flake_root(Path::new(&commit), job.flake_dir.as_deref())?;
@@ -211,14 +193,8 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
                 None => {
                     let lock = parse_and_validate_optional_flake_lock(lock_bytes, job)?;
                     if let Some(spec) = &job.input_update
-                        && let Some(updated) = run_input_update(
-                            spec,
-                            lock.as_ref(),
-                            git_credentials,
-                            updater,
-                            &mut abort,
-                        )
-                        .await?
+                        && let Some(updated) =
+                            run_input_update(spec, lock.as_ref(), git_credentials, updater).await?
                     {
                         let (lock, added) = validate_updated_flake_lock(updated, job)?;
                         (lock, added, None)
@@ -284,15 +260,7 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
         ),
     };
 
-    for msg in &warnings {
-        updater
-            .send_eval_message(
-                gradient_wire::types::EvalMessageLevel::Warning,
-                "fetch",
-                msg,
-            )
-            .await?;
-    }
+    send_fetch_warnings(updater, &warnings).await?;
 
     if !applied_overrides.is_empty() {
         info!(
@@ -312,17 +280,9 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
     let sink = updater.eval_progress_sink();
     let fetched = {
         let source = InputSource::new(&*updater);
-        fetch_inputs(inputs, store, &source, &*sink, &mut abort).await?
+        fetch_inputs(inputs, store, &source, &*sink).await?
     };
-    for msg in &fetched.warnings {
-        updater
-            .send_eval_message(
-                gradient_wire::types::EvalMessageLevel::Warning,
-                "fetch",
-                msg,
-            )
-            .await?;
-    }
+    send_fetch_warnings(updater, &fetched.warnings).await?;
     let mut input_paths = fetched.paths;
     input_paths.push(source_path.clone());
     require_present(store, &input_paths).await?;
@@ -657,11 +617,14 @@ impl InputProgressSink for BoardRow {
     }
 }
 
-struct ResolveBoard(Arc<InputBoard>);
+struct ResolveBoard {
+    inputs: Arc<InputBoard>,
+    omitted_input_warnings: Mutex<Vec<String>>,
+}
 
 impl ResolveBoard {
     fn progress(&self) -> Option<EvalProgress> {
-        let inputs = self.0.snapshot();
+        let inputs = self.inputs.snapshot();
         (!inputs.is_empty()).then_some(EvalProgress::Fetching { inputs })
     }
 }
@@ -671,13 +634,13 @@ impl gradient_sources::flake_lock::ResolveProgress for ResolveBoard {
         let queued = inputs
             .iter()
             .map(|name| (name.clone(), InputFetchState::Queued));
-        *self.0.rows.lock() = InputBoard::rows(queued);
+        *self.inputs.rows.lock() = InputBoard::rows(queued);
     }
 
     fn started(&self, index: usize) -> Arc<dyn InputProgressSink> {
-        self.0.set_state(index, InputFetchState::Fetching);
+        self.inputs.set_state(index, InputFetchState::Fetching);
         Arc::new(BoardRow {
-            board: Arc::clone(&self.0),
+            board: Arc::clone(&self.inputs),
             index,
         })
     }
@@ -688,7 +651,13 @@ impl gradient_sources::flake_lock::ResolveProgress for ResolveBoard {
         } else {
             InputFetchState::Failed
         };
-        self.0.set_state(index, state);
+        self.inputs.set_state(index, state);
+    }
+
+    fn input_skipped(&self, input: &str, reason: &anyhow::Error) {
+        self.omitted_input_warnings
+            .lock()
+            .push(skipped_input_warning(input, reason));
     }
 }
 
@@ -698,7 +667,6 @@ async fn fetch_inputs(
     store: &dyn WorkerStore,
     source: &InputSource<'_>,
     sink: &dyn EvalProgressSink,
-    abort: &mut AbortSignal,
 ) -> Result<FetchedInputs> {
     let paths: Vec<String> = inputs.iter().map(|i| i.store_path.clone()).collect();
     let missing: HashSet<String> = missing_paths(store, &paths).await?.into_iter().collect();
@@ -747,9 +715,7 @@ async fn fetch_inputs(
     };
     let mut reporter = ChangeReporter::default();
     let fetched = tokio::select! {
-        biased;
-        () = abort.aborted() => anyhow::bail!(WorkerError::FlakeInputFetchAborted),
-        fetched = fetches => fetched,
+        biased;        fetched = fetches => fetched,
         never = reporter.run(sink, snapshot) => match never {},
     };
     reporter.flush(sink, &snapshot).await;
@@ -782,27 +748,27 @@ async fn run_input_update(
     lock: Option<&ValidatedFlakeLock>,
     git_credentials: &GitOperationCredentials,
     updater: &mut dyn JobReporter,
-    abort: &mut AbortSignal,
 ) -> Result<Option<Vec<u8>>> {
     let Some(lock) = lock else {
         anyhow::bail!("input update: flake.lock missing from commit");
     };
     let lock_bytes = lock.raw_lock_file_bytes();
     if spec.discover_only {
-        let declared = declared_inputs_from_lock(lock.parsed_json_value())?;
-        let mut matched: Vec<String> = spec
+        let wildcards: Vec<gradient_sources::flake_lock::InputName> = spec
             .inputs
             .iter()
-            .filter(|p| gradient_util::glob::is_pattern(p))
-            .flat_map(|p| {
-                declared
-                    .iter()
-                    .filter(move |d| gradient_wildcard::candidate_matches_wildcard_pattern(p, d))
-                    .cloned()
-            })
+            .filter(|input| gradient_util::glob::is_pattern(input))
+            .cloned()
+            .map(Into::into)
             .collect();
+        let mut omitted_input_warnings = Vec::new();
+        let mut matched = gradient_sources::flake_lock::select_supported_inputs(
+            lock_bytes,
+            &wildcards,
+            |input, reason| omitted_input_warnings.push(skipped_input_warning(input, &reason)),
+        )?;
         matched.sort();
-        matched.dedup();
+        send_fetch_warnings(updater, &omitted_input_warnings).await?;
         return updater.report_input_expansion(matched).await.map(|()| None);
     }
 
@@ -813,9 +779,10 @@ async fn run_input_update(
     )?;
     report_input_sources(&spec.inputs, lock_bytes, updater).await;
     let sink = updater.eval_progress_sink();
-    let Some(patch) =
-        resolve_newest_revisions(spec, lock_bytes, git_credentials, &*sink, abort).await?
-    else {
+    let (patch, omitted_input_warnings) =
+        resolve_newest_revisions(spec, lock_bytes, git_credentials, &*sink).await?;
+    send_fetch_warnings(updater, &omitted_input_warnings).await?;
+    let Some(patch) = patch else {
         return Ok(None);
     };
 
@@ -875,43 +842,60 @@ async fn resolve_newest_revisions(
     lock: &[u8],
     git_credentials: &GitOperationCredentials,
     sink: &dyn EvalProgressSink,
-    abort: &mut AbortSignal,
-) -> Result<Option<gradient_sources::flake_lock::Patch>> {
+) -> Result<(Option<gradient_sources::flake_lock::Patch>, Vec<String>)> {
     use gradient_sources::flake_lock::PatchGenerator as _;
 
-    let resolver = gradient_sources::flake_lock::HttpRevisionResolver::new(
-        gradient_worker_client::http::download_client().clone(),
-    )
-    .with_git_credentials(git_credentials.clone());
+    let resolver = gradient_sources::flake_lock::HttpRevisionResolver::new(git_credentials.clone());
     let generator = gradient_sources::flake_lock::FlakeLockGenerator::new(resolver);
     let tracked: Vec<gradient_sources::flake_lock::InputName> =
         spec.inputs.iter().cloned().map(Into::into).collect();
 
-    let board = ResolveBoard(InputBoard::new(Vec::new()));
+    let board = ResolveBoard {
+        inputs: InputBoard::new(Vec::new()),
+        omitted_input_warnings: Mutex::default(),
+    };
     let snapshot = || board.progress();
     let mut reporter = ChangeReporter::default();
     let patch = tokio::select! {
-        biased;
-        () = abort.aborted() => anyhow::bail!(WorkerError::FlakeInputFetchAborted),
-        patch = generator.produce(lock, &tracked, &board) => patch,
+        biased;        patch = generator.produce(lock, &tracked, &board) => patch,
         never = reporter.run(sink, snapshot) => match never {},
     };
     reporter.flush(sink, &snapshot).await;
-    patch.context("run the flake.lock update generator")
+    let patch = patch.context("run the flake.lock update generator")?;
+    Ok((patch, board.omitted_input_warnings.into_inner()))
+}
+
+fn skipped_input_warning(input: &str, reason: &anyhow::Error) -> String {
+    format!("skipping flake input '{input}': {reason:#}")
+}
+
+async fn send_fetch_warnings(updater: &mut dyn JobReporter, warnings: &[String]) -> Result<()> {
+    for message in warnings {
+        updater
+            .send_eval_message(
+                gradient_wire::types::EvalMessageLevel::Warning,
+                "fetch",
+                message,
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 async fn require_present(store: &dyn WorkerStore, paths: &[String]) -> Result<()> {
     let missing = missing_paths(store, paths).await?;
     if !missing.is_empty() {
-        anyhow::bail!("not in the local store: {}", missing.join(", "));
+        let missing = anyhow::anyhow!("not in the local store: {}", missing.join(", "));
+        return Err(BuildError::transient(missing).into());
     }
     Ok(())
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(paths = paths.len()))]
 async fn missing_paths(store: &dyn WorkerStore, paths: &[String]) -> Result<Vec<String>> {
-    let valid =
-        futures::future::try_join_all(paths.iter().map(|path| store.has_path(path))).await?;
+    let valid = futures::future::try_join_all(paths.iter().map(|path| store.has_path(path)))
+        .await
+        .map_err(BuildError::transient)?;
     Ok(paths
         .iter()
         .zip(valid)
@@ -1060,24 +1044,14 @@ mod tests {
         }
     }
 
-    fn no_abort() -> AbortSignal {
-        AbortSignal::never()
-    }
-
     #[tokio::test]
     async fn fetch_reports_fetching_and_succeeds() {
         let job = make_flake_job();
         let credentials = crate::proto::credentials::JobCredentials::default();
         let mut reporter = RecordingJobReporter::new();
 
-        let result = fetch_repository(
-            &job,
-            &mut reporter,
-            &credentials,
-            &FakeWorkerStore::new(),
-            no_abort(),
-        )
-        .await;
+        let result =
+            fetch_repository(&job, &mut reporter, &credentials, &FakeWorkerStore::new()).await;
 
         assert_eq!(reporter.len(), 1);
         assert!(matches!(reporter.events()[0], ReportedEvent::Fetching));
@@ -1103,14 +1077,8 @@ mod tests {
         };
         let credentials = crate::proto::credentials::JobCredentials::default();
         let mut reporter = RecordingJobReporter::new();
-        let result = fetch_repository(
-            &job,
-            &mut reporter,
-            &credentials,
-            &FakeWorkerStore::new(),
-            no_abort(),
-        )
-        .await;
+        let result =
+            fetch_repository(&job, &mut reporter, &credentials, &FakeWorkerStore::new()).await;
         let msg = format!("{:?}", result.err());
         assert!(
             !msg.contains("requires FlakeSource::Repository"),
@@ -1188,15 +1156,8 @@ mod tests {
             },
             other => ValidatedFlakeSource::of(other)?,
         };
-        fetch_flake_inputs_from_validated_job_source(
-            job,
-            source,
-            reporter,
-            credentials,
-            store,
-            no_abort(),
-        )
-        .await
+        fetch_flake_inputs_from_validated_job_source(job, source, reporter, credentials, store)
+            .await
     }
 
     async fn fetch(job: &FlakeJob, store: &FakeWorkerStore) -> Result<FetchOutcome> {
@@ -1224,14 +1185,8 @@ mod tests {
             };
             let mut reporter = RecordingJobReporter::new();
             let store = FakeWorkerStore::new();
-            let result = fetch_repository(
-                &job,
-                &mut reporter,
-                &JobCredentials::default(),
-                &store,
-                no_abort(),
-            )
-            .await;
+            let result =
+                fetch_repository(&job, &mut reporter, &JobCredentials::default(), &store).await;
             assert!(result.is_err(), "{url}");
             assert_eq!(reporter.len(), 0, "{url}");
         }
@@ -1893,17 +1848,9 @@ mod tests {
         reporter: &RecordingJobReporter,
         store: &FakeWorkerStore,
         inputs: Vec<LockedInput>,
-        abort: &mut AbortSignal,
     ) -> Result<FetchedInputs> {
         let source = InputSource::new(reporter);
-        fetch_inputs(
-            inputs,
-            store,
-            &source,
-            &*reporter.eval_progress_sink(),
-            abort,
-        )
-        .await
+        fetch_inputs(inputs, store, &source, &*reporter.eval_progress_sink()).await
     }
 
     fn rows(progress: Option<EvalProgress>) -> Vec<(String, InputFetchState, u64, u64)> {
@@ -1930,7 +1877,6 @@ mod tests {
             &reporter,
             &FakeWorkerStore::default(),
             vec![input("a", "a"), input("b", "bad")],
-            &mut no_abort(),
         )
         .await
         .unwrap();
@@ -1961,7 +1907,10 @@ mod tests {
     fn resolving_inputs_fill_the_input_board() {
         use gradient_sources::flake_lock::ResolveProgress as _;
 
-        let board = ResolveBoard(InputBoard::new(Vec::new()));
+        let board = ResolveBoard {
+            inputs: InputBoard::new(Vec::new()),
+            omitted_input_warnings: Mutex::default(),
+        };
         assert_eq!(board.progress(), None);
 
         board.queued(&["a".to_owned(), "b".to_owned(), "c".to_owned()]);
@@ -1986,7 +1935,7 @@ mod tests {
         let reporter = RecordingJobReporter::new();
         let store =
             FakeWorkerStore::new().with_present_path(valid_nix_store_path_for_repository_name("a"));
-        let fetched = fetch_with(&reporter, &store, vec![input("a", "a")], &mut no_abort())
+        let fetched = fetch_with(&reporter, &store, vec![input("a", "a")])
             .await
             .unwrap();
 
@@ -2004,14 +1953,9 @@ mod tests {
             .with_input_progress(40, Some(90));
         let store =
             FakeWorkerStore::new().with_present_path(valid_nix_store_path_for_repository_name("a"));
-        let fetched = fetch_with(
-            &reporter,
-            &store,
-            vec![input("a", "a"), input("b", "b")],
-            &mut no_abort(),
-        )
-        .await
-        .unwrap();
+        let fetched = fetch_with(&reporter, &store, vec![input("a", "a"), input("b", "b")])
+            .await
+            .unwrap();
 
         assert_eq!(
             rows(fetched.progress),
@@ -2036,7 +1980,6 @@ mod tests {
             &reporter,
             &FakeWorkerStore::default(),
             vec![input("systems", "systems"), input("systems_2", "systems")],
-            &mut no_abort(),
         )
         .await
         .unwrap();
@@ -2046,28 +1989,6 @@ mod tests {
             vec![valid_nix_store_path_for_repository_name("systems")]
         );
         assert_eq!(reporter.input_requests().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn an_abort_stops_the_fetch() {
-        let reporter = RecordingJobReporter::new();
-        let (tx, mut rx) = AbortSignal::channel();
-        tx.send(true).unwrap();
-        let err = fetch_with(
-            &reporter,
-            &FakeWorkerStore::default(),
-            vec![input("a", "a")],
-            &mut rx,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(
-                err.downcast_ref::<WorkerError>(),
-                Some(WorkerError::FlakeInputFetchAborted)
-            ),
-            "{err}"
-        );
     }
 
     const CHANNEL_URL: &str = "https://channels.example.com/nixos-unstable/nixexprs.tar.xz";

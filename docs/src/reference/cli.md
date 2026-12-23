@@ -408,7 +408,9 @@ gradient eval .#hello                              # a concrete attribute, as fa
 gradient eval 'github:NixOS/patchelf#hydraJobs.*'  # any flake ref before the #
 ```
 
-Local flakes in a Git checkout behave like `nix eval .`. Only tracked files reach the store.
+Local flakes in a Git checkout behave like `nix eval .`. Only tracked files reach the store. This command doesn't write `flake.lock`. New inputs with no pinned revision need `nix flake lock` first.
+
+The Nix settings of the current user apply. Gradient does not add restrictions on URLs, unlike evaluations on a worker.
 
 | Flag | Default | Behavior |
 |---|---|---|

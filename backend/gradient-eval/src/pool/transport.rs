@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
@@ -36,6 +37,8 @@ const EVAL_WORKER_OOM_SCORE_ADJ: &str = "600";
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
+const EVALUATOR_READY_TIMEOUT: Duration = Duration::from_secs(120);
+
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 const MAX_STDERR_LINES: usize = 20;
@@ -50,6 +53,7 @@ pub(super) struct SpawnConfig {
     pub(super) fetch_through_parent: bool,
     pub(super) eval_mode: EvalMode,
     pub(super) remove_worker_credentials: bool,
+    pub(super) request_timeout: Option<Duration>,
 }
 
 const NIX_CONFIG_WITHOUT_LOGINS: &str = "\naccess-tokens =\nnetrc-file = /dev/null\n";
@@ -141,6 +145,33 @@ impl std::fmt::Display for EvalErrorResponse {
 
 impl std::error::Error for EvalErrorResponse {}
 
+#[derive(Debug)]
+pub struct EvalWorkerCrash(pub String);
+
+impl std::fmt::Display for EvalWorkerCrash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EvalWorkerCrash {}
+
+#[derive(Debug)]
+pub struct EvalTimeout(Duration);
+
+impl std::fmt::Display for EvalTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The evaluator stopped after {} seconds without a result. The limit is the worker \
+             option `eval.request_timeout`.",
+            self.0.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for EvalTimeout {}
+
 #[derive(Debug, Default)]
 pub(super) struct Listing {
     pub(super) items: Vec<ResolvedItem>,
@@ -158,6 +189,10 @@ pub struct EvalWorker {
     /// request's answer.
     in_flight: bool,
     served: bool,
+    pub(super) request_timeout: Option<Duration>,
+    pub(super) has_failed_import_or_fetch: bool,
+    pub(super) started_at: Instant,
+    pub(super) idle_since: Instant,
     pid_guard: PidGuard,
     thunks: Arc<LiveThunks>,
     downloads: DownloadSlot,
@@ -187,6 +222,7 @@ impl EvalWorker {
             fetch_through_parent: false,
             eval_mode,
             remove_worker_credentials: true,
+            request_timeout: None,
         };
         Self::spawn(&spawn, Arc::default(), Arc::default()).await
     }
@@ -235,6 +271,8 @@ impl EvalWorker {
             ])
             .await
             .context("tell the eval worker how to fetch inputs")?;
+        worker.wait_for_nix_setup().await?;
+        worker.request_timeout = config.request_timeout;
 
         // Register the pid after the handshake: a kill mid-handshake is a spawn error, not an
         // attribute error.
@@ -270,6 +308,10 @@ impl EvalWorker {
             stdout,
             in_flight: false,
             served: false,
+            request_timeout: None,
+            has_failed_import_or_fetch: false,
+            started_at: Instant::now(),
+            idle_since: Instant::now(),
             pid_guard: PidGuard { live: None, pid },
             thunks,
             downloads,
@@ -290,6 +332,27 @@ impl EvalWorker {
             version[0]
         );
         Ok(())
+    }
+
+    async fn wait_for_nix_setup(&mut self) -> Result<()> {
+        match tokio::time::timeout(EVALUATOR_READY_TIMEOUT, self.recv_frame())
+            .await
+            .context("the setup of the Nix evaluator timed out")??
+        {
+            EvalResponse::Ready => Ok(()),
+            EvalResponse::Err { message } => {
+                anyhow::bail!("The Nix evaluator failed to start: {message}")
+            }
+            other => anyhow::bail!("eval worker: unexpected first message: {other:?}"),
+        }
+    }
+
+    fn was_killed_by_memory_guard(&self) -> bool {
+        self.pid_guard
+            .live
+            .as_ref()
+            .zip(self.pid_guard.pid)
+            .is_some_and(|(live, pid)| !lock(live).contains(&pid))
     }
 
     pub(super) fn pid(&self) -> Option<u32> {
@@ -316,39 +379,50 @@ impl EvalWorker {
         self.in_flight = true;
         trace!(pid = self.child.id(), ?req, "sending eval worker request");
         let payload = encode_request(req).context("encode eval worker request")?;
-        self.stdin
-            .write_all(&u32::try_from(payload.len())?.to_le_bytes())
+        let len = u32::try_from(payload.len())?.to_le_bytes();
+        let written = async {
+            self.stdin.write_all(&len).await?;
+            self.stdin.write_all(&payload).await?;
+            self.stdin.flush().await
+        };
+        written
             .await
-            .context("write to eval worker stdin")?;
-        self.stdin
-            .write_all(&payload)
-            .await
-            .context("write to eval worker stdin")?;
-        self.stdin.flush().await.context("flush eval worker stdin")
+            .map_err(|e| EvalWorkerCrash(format!("write to eval worker stdin: {e}")).into())
     }
 
     async fn recv(&mut self, dependencies: &dyn EvalDependencies) -> Result<EvalResponse> {
+        let mut time_left = self.request_timeout;
         loop {
-            match self.recv_frame().await? {
+            let started = Instant::now();
+            let received = match time_left {
+                None => self.recv_frame().await?,
+                Some(left) => tokio::time::timeout(left, self.recv_frame())
+                    .await
+                    .map_err(|_| EvalTimeout(self.request_timeout.unwrap_or_default()))??,
+            };
+            time_left = time_left.map(|left| left.saturating_sub(started.elapsed()));
+            match received {
                 EvalResponse::Stats { delta } => {
                     self.thunks.tick(self.spawned_pid(), delta.nr_thunks)
                 }
                 EvalResponse::NeedsBuild { derived_paths } => {
                     let error = tokio::select! {
                         built = dependencies.build_imports(derived_paths) => built.err(),
-                        status = self.child.wait() => anyhow::bail!(exited_during("an import", status)),
+                        status = self.child.wait() => return Err(exited_during("an import", status).into()),
                     };
+                    self.has_failed_import_or_fetch |= error.is_some();
                     self.send(&EvalRequest::BuildDone { error }).await?;
                 }
                 EvalResponse::NeedsInput { request } => {
                     let fetched = tokio::select! {
                         fetched = dependencies.fetch_input(request) => fetched,
-                        status = self.child.wait() => anyhow::bail!(exited_during("an input fetch", status)),
+                        status = self.child.wait() => return Err(exited_during("an input fetch", status).into()),
                     };
                     let (response, error) = match fetched {
                         Ok(response) => (Some(response), None),
                         Err(error) => (None, Some(error)),
                     };
+                    self.has_failed_import_or_fetch |= error.is_some();
                     self.send(&EvalRequest::InputDone { response, error })
                         .await?;
                 }
@@ -360,7 +434,8 @@ impl EvalWorker {
     async fn recv_frame(&mut self) -> Result<EvalResponse> {
         let mut len_buf = [0u8; 4];
         if let Err(e) = self.stdout.read_exact(&mut len_buf).await {
-            anyhow::bail!("eval worker closed pipe ({})", self.describe_death(e).await);
+            let death = self.describe_death(e).await;
+            return Err(EvalWorkerCrash(format!("eval worker closed pipe ({death})")).into());
         }
 
         let len = u32::from_le_bytes(len_buf);
@@ -373,7 +448,7 @@ impl EvalWorker {
         self.stdout
             .read_exact(&mut payload)
             .await
-            .context("read eval worker response frame")?;
+            .map_err(|e| EvalWorkerCrash(format!("read eval worker response frame: {e}")))?;
 
         trace!(
             pid = self.child.id(),
@@ -416,8 +491,19 @@ impl EvalWorker {
         dependencies: &dyn EvalDependencies,
         extract: impl FnOnce(EvalResponse) -> std::result::Result<T, Box<EvalResponse>>,
     ) -> Result<T> {
-        self.send(&req).await?;
-        let resp = self.recv(dependencies).await?;
+        let exchanged = async {
+            self.send(&req).await?;
+            self.recv(dependencies).await
+        }
+        .await;
+        let resp = exchanged.map_err(|error| {
+            if error.is::<EvalWorkerCrash>() && self.was_killed_by_memory_guard() {
+                EvalWorkerCrash("the memory guard of the worker stopped the evaluator".into())
+                    .into()
+            } else {
+                error
+            }
+        })?;
         self.in_flight = false;
         match extract(resp) {
             Ok(v) => Ok(v),
@@ -605,11 +691,11 @@ impl EvalWorker {
     }
 }
 
-fn exited_during(what: &str, status: std::io::Result<std::process::ExitStatus>) -> String {
-    format!(
+fn exited_during(what: &str, status: std::io::Result<std::process::ExitStatus>) -> EvalWorkerCrash {
+    EvalWorkerCrash(format!(
         "eval worker exited during {what}: {}",
         status.map_or_else(|e| e.to_string(), |s| s.to_string())
-    )
+    ))
 }
 
 fn forward_stderr(
@@ -652,6 +738,93 @@ mod tests {
     struct RecordingDependencies {
         builds: Mutex<Vec<Vec<String>>>,
         inputs: Mutex<Vec<String>>,
+    }
+
+    struct SlowBuilds(Duration);
+
+    #[async_trait::async_trait]
+    impl EvalDependencies for SlowBuilds {
+        async fn build_imports(&self, _derived_paths: Vec<String>) -> Result<(), String> {
+            tokio::time::sleep(self.0).await;
+            Ok(())
+        }
+
+        async fn fetch_input(&self, _request: String) -> Result<String, String> {
+            unreachable!()
+        }
+    }
+
+    fn worker_running(script: &str) -> EvalWorker {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(script);
+        EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh")
+    }
+
+    fn worker_printing(tag: &str, response: &EvalResponse) -> EvalWorker {
+        let frame = temp_file(tag, &framed(&encode_response(response).unwrap()));
+        worker_running(&format!("cat '{}'; cat >/dev/null", frame.display()))
+    }
+
+    #[tokio::test]
+    async fn a_failed_nix_setup_reports_the_nix_error() {
+        worker_printing("setup-ready", &EvalResponse::Ready)
+            .wait_for_nix_setup()
+            .await
+            .expect("ready");
+
+        let message = "cannot connect to socket".to_owned();
+        let error = worker_printing("setup-error", &EvalResponse::Err { message })
+            .wait_for_nix_setup()
+            .await
+            .expect_err("the setup failed");
+        assert!(
+            error.to_string().contains("cannot connect to socket"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_evaluator_killed_by_the_memory_guard_names_the_guard() {
+        let mut worker = worker_running("head -c 1 >/dev/null; kill -9 $$");
+        worker.pid_guard.live = Some(Arc::default());
+
+        let error = worker
+            .plan(
+                placeholder_repo_eval_target(),
+                vec![],
+                &RefuseDependencies("a test"),
+            )
+            .await
+            .expect_err("the evaluator is gone");
+
+        assert!(error.is::<EvalWorkerCrash>());
+        assert!(error.to_string().contains("memory guard"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_request_timeout_leaves_out_the_wait_for_builds() {
+        let answer = EvalRequest::BuildDone { error: None };
+        let (mut worker, _) = asking_worker(
+            "slow-build",
+            &plan_request(),
+            &EvalResponse::NeedsBuild {
+                derived_paths: vec!["/nix/store/aaaa-src.drv^out".into()],
+            },
+            framed(&encode_request(&answer).unwrap()).len(),
+            &plan_ok(),
+        );
+        let limit = Duration::from_secs(1);
+        worker.request_timeout = Some(limit);
+
+        worker
+            .plan(
+                placeholder_repo_eval_target(),
+                vec![],
+                &SlowBuilds(limit * 2),
+            )
+            .await
+            .expect("only the evaluation counts");
+        assert!(!worker.has_failed_import_or_fetch);
     }
 
     #[async_trait::async_trait]
@@ -752,6 +925,7 @@ mod tests {
             .expect("the final frame after the build request");
 
         assert!(shards.is_empty() && errors.is_empty());
+        assert!(worker.has_failed_import_or_fetch);
         assert_eq!(
             dependencies.builds.into_inner().unwrap_or_default(),
             vec![vec!["/nix/store/aaaa-src.drv^out".to_string()]]
@@ -899,6 +1073,7 @@ mod tests {
                     fetch_through_parent: false,
                     eval_mode: EvalMode::PureEvalOn,
                     remove_worker_credentials,
+                    request_timeout: None,
                 },
             )
             .as_std()
@@ -927,6 +1102,7 @@ mod tests {
                 fetch_through_parent: false,
                 eval_mode: EvalMode::PureEvalOn,
                 remove_worker_credentials: false,
+                request_timeout: None,
             },
         );
         let args: Vec<String> = plain
@@ -956,6 +1132,7 @@ mod tests {
                 fetch_through_parent: true,
                 eval_mode: EvalMode::PureEvalOn,
                 remove_worker_credentials: false,
+                request_timeout: None,
             },
         );
         let args: Vec<String> = metrics

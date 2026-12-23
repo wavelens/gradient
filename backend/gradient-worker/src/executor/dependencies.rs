@@ -179,12 +179,14 @@ impl<'a> InputSource<'a> {
     ) -> Result<String, String> {
         let allowed = AllowedFetchRequest::parse(&request).map_err(|e| e.to_string())?;
         let request = allowed.get_canonical_fetch_request_json();
-        let store_path = allowed.store_path().map(str::to_owned);
-        let key = store_path.clone().unwrap_or_else(|| request.clone());
+        let store_path = allowed
+            .store_path()
+            .filter(|_| cache_fully_answers_request(&request))
+            .map(str::to_owned);
         let fetch = self
             .in_flight
             .lock()
-            .entry(key)
+            .entry(request.clone())
             .or_insert_with(|| {
                 fetch_input(self.reporter, request, store_path, progress)
                     .boxed()
@@ -227,6 +229,14 @@ async fn fetch_input(
         }
         InputOutcome::Failed { message } | InputOutcome::Unplaced { message } => Err(message),
     }
+}
+
+fn cache_fully_answers_request(request: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(request).is_ok_and(|request| {
+        request["builtin"] != "fetchTree"
+            || request["args"]["type"] == "file"
+            || !request["args"]["lastModified"].is_null()
+    })
 }
 
 async fn in_cache(reporter: &dyn JobReporter, path: &str) -> bool {
@@ -504,8 +514,24 @@ mod tests {
 
     fn request() -> String {
         format!(
-            r#"{{"builtin":"fetchTree","args":{{"type":"tarball","url":"https://example.com/x.tar.gz"}},"storePath":"{INPUT}"}}"#
+            r#"{{"builtin":"fetchTree","args":{{"lastModified":7,"type":"tarball","url":"https://example.com/x.tar.gz"}},"storePath":"{INPUT}"}}"#
         )
+    }
+
+    #[tokio::test]
+    async fn a_cached_tree_without_its_modification_time_is_fetched() {
+        let reporter = RecordingJobReporter::new()
+            .with_cached_paths(vec![INPUT.into()])
+            .with_input_outcome(INPUT, fetched());
+        let reader = reader();
+        let source =
+            EvalDependencySource::new(Imports::new(&reporter, &reader, AbortSignal::never()));
+        let request = request().replace(r#""lastModified":7,"#, "");
+
+        let answer = source.fetch_input(request.clone()).await;
+
+        assert!(answer.is_ok_and(|answer| answer.contains("attrs")));
+        assert_eq!(reporter.input_requests(), vec![request]);
     }
 
     fn fetched() -> InputOutcome {

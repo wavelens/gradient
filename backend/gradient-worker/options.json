@@ -138,7 +138,7 @@
     "flag": "idle-timeout",
     "env": "GRADIENT_WORKER_IDLE_TIMEOUT",
     "type": "Option<u64>",
-    "description": "Seconds without an assigned job after which the worker drains and exits. `null` keeps it\nrunning.",
+    "description": "Workers stop accepting new jobs and exit with code 0 after this many seconds with no\nassigned jobs. Completed jobs with unsent results count as assigned. Use this option on\nhosts that are discarded after exit. The systemd unit doesn't restart the worker. Workers\nkeep running with `null`.",
     "default": null,
     "values": []
   },
@@ -148,7 +148,7 @@
     "flag": "max-lifetime",
     "env": "GRADIENT_WORKER_MAX_LIFETIME",
     "type": "Option<u64>",
-    "description": "Seconds after start after which the worker drains, finishes its running jobs and exits.\n`null` keeps it running.",
+    "description": "Number of seconds from start before the worker can drain, complete running jobs and exit\nwith code 0. The worker discards running jobs if the worker loses the server connection at\nthat point. The server queues them again. Hosts that get destroyed after exit can use this\noption. The systemd unit doesn't restart the worker. With `null`, the worker can run\nforever.",
     "default": null,
     "values": []
   },
@@ -401,6 +401,16 @@
   },
   {
     "group": "eval",
+    "field": "max_eval_cache_mb",
+    "flag": "eval-max-eval-cache-mb",
+    "env": "GRADIENT_WORKER_EVAL_MAX_EVAL_CACHE_MB",
+    "type": "u64",
+    "description": "Maximum total size (MiB) of the evaluation cache on disk for this worker. Every 15 minutes, the worker can check the size and delete the least recently used files. Files that were used within the last hour stay. Set `0` to disable the limit.",
+    "default": "10240",
+    "values": []
+  },
+  {
+    "group": "eval",
     "field": "cache_share",
     "flag": "eval-cache-share",
     "env": "GRADIENT_WORKER_EVAL_CACHE_SHARE",
@@ -420,6 +430,16 @@
     "type": "Option<NonZeroU64>",
     "description": "Ceiling in MiB for the resident memory of all evaluation subprocesses together.\nSubprocesses leave the pool largest first while the total exceeds the ceiling.\nConflicts with {option}`services.gradient.worker.system.minFreeRamMb`.",
     "default": null,
+    "values": []
+  },
+  {
+    "group": "eval",
+    "field": "request_timeout",
+    "flag": "eval-request-timeout",
+    "env": "GRADIENT_WORKER_EVAL_REQUEST_TIMEOUT",
+    "type": "u64",
+    "description": "The maximum time, in seconds, for one evaluator subprocess to compute one request. One\nrequest can target one attribute or a group of attributes. The limit doesn't include wait\ntime for imported builds and input downloads. The worker stops a subprocess over the limit,\nevaluates the attributes of the group one by one and reports an attribute over the limit as\na failure. Use `0` to disable the limit.",
+    "default": "3600",
     "values": []
   },
   {
@@ -631,7 +651,7 @@
     "flag": "exec-guest-disk-mb",
     "env": "GRADIENT_WORKER_EXEC_GUEST_DISK_MB",
     "type": "Option<u64>",
-    "description": "Disk space in MB the {file}`/work` disks of the running guests share. An exec job\nwaits until its `diskMb` fits. `null` uses 80 % of the free space in\n{file}`<services.gradient.worker.baseDir>/guests` when the worker starts.",
+    "description": "The disk capacity (MB) that the {file}`/work` disks of running guests share. Exec jobs wait until that `diskMb` can fit. `null` can use 80 % of the free space on {file}`<services.gradient.worker.baseDir>/guests`. The system measures the free space again before each guest starts. Space already used by running guests can count as free.",
     "default": null,
     "values": []
   },

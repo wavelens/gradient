@@ -13,7 +13,7 @@ use crate::ipc::{AttrError, DiscoveryShard, ResolvedItem};
 use crate::stats::{AttrCost, StatsDelta};
 use crate::wildcard_walk::{parse_pattern, segments_to_pattern};
 
-use super::transport::Listing;
+use super::transport::{EvalTimeout, Listing};
 
 pub const MAX_CRASH_ATTEMPTS: u32 = 2;
 
@@ -113,6 +113,7 @@ pub(super) fn crashed_listing(
 ) -> Option<Listing> {
     let pattern = call.wildcards.first()?;
     let mut listing = Listing::default();
+    let timeout = crash.downcast_ref::<EvalTimeout>();
     let attr = match call.only.as_deref() {
         Some([]) => return None,
         Some(names @ [_, _, ..]) => {
@@ -122,13 +123,16 @@ pub(super) fn crashed_listing(
             });
             return Some(listing);
         }
-        _ if attempt < MAX_CRASH_ATTEMPTS => return None,
+        _ if attempt < MAX_CRASH_ATTEMPTS && timeout.is_none() => return None,
         Some([name]) => member_attr(pattern, name),
         None => pattern.clone(),
     };
     listing.errors.push(AttrError {
         attr,
-        message: format!("evaluator crashed while listing this attribute: {crash:#}"),
+        message: timeout.map_or_else(
+            || format!("evaluator crashed while listing this attribute: {crash:#}"),
+            EvalTimeout::to_string,
+        ),
     });
     Some(listing)
 }
