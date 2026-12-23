@@ -111,7 +111,7 @@ pub(super) async fn apply_state_to_database(
     if let Some(other) = server_with_other_state {
         tracing::warn!(
             host = %other.host_name,
-            "A running server on this host has a different state file. This server kept all entries that its own state file does not declare. Give every server on this database the same state file."
+            "Another server with a different state file is active. This server kept all entries that its own state file doesn't declare. Specify the same state file for all servers on this database."
         );
     } else {
         app.unmark_removed_entities(config, settings.delete_state, &state_users)
