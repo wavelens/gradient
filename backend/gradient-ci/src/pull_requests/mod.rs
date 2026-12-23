@@ -24,8 +24,8 @@ use sea_orm::{ConnectionTrait, DbErr};
 
 pub use apply::{patch_paths, patched_files};
 pub use branch::default_branch_name;
+pub use gradient_wire::types::MAX_PULL_REQUEST_PATCH_BYTES;
 
-pub const MAX_PULL_REQUEST_PATCH_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PULL_REQUEST_PATCH_FILE_COUNT: usize = 1000;
 pub const MAX_PULL_REQUEST_PATCH_FILE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PULL_REQUEST_PATCH_WRITTEN_FILES_TOTAL_BYTES: usize = 32 * 1024 * 1024;

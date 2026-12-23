@@ -20,6 +20,7 @@ mod system_usage_sampler;
 mod terminal;
 mod tree_patch;
 mod upload;
+mod vsock;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -57,6 +58,11 @@ enum Command {
         path: Option<String>,
     },
     Shutdown,
+    #[command(hide = true)]
+    TreePatch {
+        work: PathBuf,
+        start_commit: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -80,6 +86,10 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Shutdown) => tokio::time::timeout(SHUTDOWN_TIMEOUT, post("/shutdown", None))
             .await
             .context("the guest agent did not answer the shutdown in time")?,
+        Some(Command::TreePatch { work, start_commit }) => {
+            tree_patch::write_patch_and_left_out_files(&work, &start_commit)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

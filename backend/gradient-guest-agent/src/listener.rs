@@ -5,11 +5,13 @@
  */
 
 use std::os::fd::FromRawFd;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use futures::FutureExt;
 use futures::future::OptionFuture;
 use gradient_util::shutdown::Shutdown;
 use gradient_wire::guest::{
@@ -34,9 +36,11 @@ use crate::setup::{PreparedJob, prepare};
 use crate::shell::ShellContext;
 use crate::system_usage_sampler::sample_and_send_exec_metrics_windows_until_shutdown;
 use crate::terminal::{ProgramTerminal, SERIAL_CONSOLE, resize_console};
+use crate::vsock::accept_host_connection;
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
+const PROTOCOL_VERSION_AGREEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 const SYSTEMD_FIRST_FD: std::os::fd::RawFd = 3;
 
 #[derive(Clone, Debug, Default)]
@@ -133,10 +137,9 @@ pub async fn listen(
         .context("listen on the agent vsock port")?;
     tracing::info!(port = AGENT_VSOCK_PORT, "waiting for the worker");
     accept_workers(agent, || async {
-        listener
-            .accept()
+        accept_host_connection(&listener)
             .await
-            .map(|(stream, peer)| (stream, peer.to_string()))
+            .map(|stream| (stream, "host".to_owned()))
     })
     .await
 }
@@ -210,7 +213,12 @@ async fn serve_connection<S>(agent: Arc<Agent>, stream: S) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut conn = GuestConnection::agree(stream).await?;
+    let mut conn = tokio::time::timeout(
+        PROTOCOL_VERSION_AGREEMENT_TIMEOUT,
+        GuestConnection::agree(stream),
+    )
+    .await
+    .context("agree on the protocol version")??;
     let sends_job_secrets = conn.version() >= GUEST_JOB_SECRETS_SINCE;
     conn.send(&AgentToWorker::Ready {
         agent_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -320,42 +328,42 @@ fn start_job(agent: &Arc<Agent>, job: Box<RunJob>) -> Option<AgentToWorker> {
 
     let job_agent = Arc::clone(agent);
     agent.tasks.spawn(async move {
-        let agent = job_agent;
-        let outcome = match prepare_until_stopped(&job, &agent).await {
-            Ok(prepared) => {
-                agent.keep_shell_context(ShellContext::of(
-                    &prepared.program,
-                    &job.groups,
-                    prepared.redactor.clone(),
-                    ExecAgentLocation::current().clone(),
-                ));
-                let (started, started_rx) = oneshot::channel();
-                let mark_started = async {
-                    if let Ok(terminal) = started_rx.await {
-                        if let Some(terminal) = terminal {
-                            agent.keep_program_terminal(terminal);
-                        }
-                        agent.progress.send_modify(|p| p.started = true);
-                    }
-                };
-                let (code, ()) = tokio::join!(
-                    run(
-                        prepared,
-                        &agent.http,
-                        started,
-                        agent.http.program_stop.token()
-                    ),
-                    mark_started
-                );
-                Outcome::Exited(code)
-            }
-            Err(message) => Outcome::SetupFailed(message),
-        };
+        let outcome = AssertUnwindSafe(prepare_and_run(&job, &job_agent))
+            .catch_unwind()
+            .await
+            .unwrap_or(Outcome::Lost);
         tracing::info!(?outcome, "job ended");
-        agent.progress.send_modify(|p| p.outcome = Some(outcome));
-        agent.http.output.lock().await.close();
+        job_agent
+            .progress
+            .send_modify(|p| p.outcome = Some(outcome));
+        job_agent.http.output.lock().await.close();
     });
     None
+}
+
+async fn prepare_and_run(job: &RunJob, agent: &Agent) -> Outcome {
+    let prepared = match prepare_until_stopped(job, agent).await {
+        Ok(prepared) => prepared,
+        Err(message) => return Outcome::SetupFailed(message),
+    };
+    agent.keep_shell_context(ShellContext::of(
+        &prepared.program,
+        &job.groups,
+        prepared.redactor.clone(),
+        ExecAgentLocation::current().clone(),
+    ));
+    let (started, started_rx) = oneshot::channel();
+    let mark_started = async {
+        if let Ok(terminal) = started_rx.await {
+            if let Some(terminal) = terminal {
+                agent.keep_program_terminal(terminal);
+            }
+            agent.progress.send_modify(|p| p.started = true);
+        }
+    };
+    let stop = agent.http.program_stop.token();
+    let (code, ()) = tokio::join!(run(prepared, &agent.http, started, stop), mark_started);
+    Outcome::Exited(code)
 }
 
 fn spawn_streamer(

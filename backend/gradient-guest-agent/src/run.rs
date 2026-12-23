@@ -16,7 +16,7 @@ use gradient_redact::{SecretRedactor, StreamRedactor};
 use gradient_wire::guest::RunJob;
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
-use nix::unistd::{Gid, Group, Pid, Uid, User, setgid, setgroups, setuid};
+use nix::unistd::{Gid, Group, Pid, Uid, User, fchown, setgid, setgroups, setuid};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -91,7 +91,12 @@ pub fn as_program_user(
             rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
         }
         match &user {
-            Some(Ok(user)) => user.drop_root_privileges(),
+            Some(Ok(user)) => {
+                let owner = Some(user.uid);
+                fchown(rustix::stdio::stdout(), owner, None)?;
+                fchown(rustix::stdio::stderr(), owner, None)?;
+                user.drop_root_privileges()
+            }
             Some(Err(errno)) => Err((*errno).into()),
             None => Ok(()),
         }

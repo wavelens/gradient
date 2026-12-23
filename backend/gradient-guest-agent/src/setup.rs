@@ -28,6 +28,7 @@ use crate::context::{context_env, context_json};
 use crate::exec_agent_location::ExecAgentLocation;
 use crate::redaction::job_redactor;
 use crate::run::{WORK_DIR, program_command};
+use crate::vsock::accept_host_connection;
 
 pub const PROGRAM_USER: &str = "gradient";
 const CONTEXT_FILE: &str = "/run/gradient/context.json";
@@ -419,7 +420,7 @@ fn open_device_pty(name: &str) -> Result<DevicePty> {
 }
 
 async fn relay_pty(vsock: VsockListener, mut pty: DevicePty) {
-    while let Ok((stream, _)) = vsock.accept().await {
+    while let Ok(stream) = accept_host_connection(&vsock).await {
         let (mut from_host, mut to_host) = tokio::io::split(stream);
         tokio::select! {
             _ = tokio::io::copy(&mut pty.from_device, &mut to_host) => {}
@@ -430,7 +431,7 @@ async fn relay_pty(vsock: VsockListener, mut pty: DevicePty) {
 
 async fn relay_tcp(vsock: VsockListener, tcp: TcpListener, tasks: Shutdown) {
     while let Ok((mut local, _)) = tcp.accept().await {
-        let Ok((mut host, _)) = vsock.accept().await else {
+        let Ok(mut host) = accept_host_connection(&vsock).await else {
             return;
         };
         tasks.spawn(async move {

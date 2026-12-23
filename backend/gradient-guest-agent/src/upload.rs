@@ -9,14 +9,17 @@ use std::convert::Infallible;
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use gradient_wire::guest::{AgentToWorker, GUEST_UPLOADS_SINCE};
 use gradient_wire::types::{TREE_PATCH_OUTPUT, check_output_path};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+const MAX_UPLOAD_ATTEMPTS: u32 = 3;
+const WORKER_RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub fn output_refusal(path: &str) -> Option<String> {
     if path == TREE_PATCH_OUTPUT {
@@ -52,35 +55,40 @@ pub struct LinkedWorker {
 #[derive(Default)]
 pub struct WorkerLink {
     next_generation: AtomicU64,
-    current: Mutex<Option<LinkedWorker>>,
+    current: watch::Sender<Option<LinkedWorker>>,
 }
 
 impl WorkerLink {
     pub fn connect(&self, outgoing: mpsc::Sender<AgentToWorker>, version: u16) -> u64 {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        *self.lock() = Some(LinkedWorker {
+        self.current.send_replace(Some(LinkedWorker {
             generation,
             version,
             outgoing,
-        });
+        }));
         generation
     }
 
     pub fn disconnect(&self, generation: u64) {
-        let mut current = self.lock();
-        if current.as_ref().map(|worker| worker.generation) == Some(generation) {
-            *current = None;
-        }
+        self.current.send_if_modified(|current| {
+            current
+                .take_if(|worker| worker.generation == generation)
+                .is_some()
+        });
     }
 
     pub fn current(&self) -> Option<LinkedWorker> {
-        self.lock().clone()
+        self.current.borrow().clone()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<LinkedWorker>> {
-        self.current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub async fn current_or_wait_for_reconnect(&self) -> Option<LinkedWorker> {
+        let mut current = self.current.subscribe();
+        let connected = current.wait_for(Option::is_some);
+        tokio::time::timeout(WORKER_RECONNECT_TIMEOUT, connected)
+            .await
+            .ok()?
+            .ok()?
+            .clone()
     }
 }
 
@@ -103,7 +111,10 @@ impl UploadSender {
         size: u64,
         body: impl Stream<Item = Result<Bytes, E>>,
     ) -> Result<(), UploadFailure> {
-        let worker = link.current().ok_or(UploadFailure::Lost)?;
+        let worker = link
+            .current_or_wait_for_reconnect()
+            .await
+            .ok_or(UploadFailure::Lost)?;
         if worker.version < GUEST_UPLOADS_SINCE {
             return Err(UploadFailure::Refused(
                 "the worker does not accept outputs from this guest".to_owned(),
@@ -137,9 +148,15 @@ impl UploadSender {
         path: &str,
         data: Bytes,
     ) -> Result<(), UploadFailure> {
-        let size = data.len() as u64;
-        let body = futures::stream::once(async { Ok::<_, Infallible>(data) });
-        self.upload(link, path, size, body).await
+        let mut attempts_left = MAX_UPLOAD_ATTEMPTS;
+        loop {
+            attempts_left -= 1;
+            let body = futures::stream::iter([Ok::<_, Infallible>(data.clone())]);
+            match self.upload(link, path, data.len() as u64, body).await {
+                Err(UploadFailure::Lost) if attempts_left > 0 => {}
+                settled => return settled,
+            }
+        }
     }
 
     pub fn settled(&self, upload_id: u64, error: Option<String>) {
@@ -223,6 +240,36 @@ mod tests {
             Some("gradient/tree.patch is written by Gradient")
         );
         assert_eq!(output_refusal("gradient/continue.json"), None);
+    }
+
+    #[tokio::test]
+    async fn a_file_of_the_agent_is_uploaded_again_over_the_next_connection() {
+        let link = WorkerLink::default();
+        let uploads = UploadSender::default();
+        let answer_end = |mut sent: mpsc::Receiver<AgentToWorker>| async move {
+            loop {
+                if let Some(AgentToWorker::UploadEnd { upload_id }) = sent.recv().await {
+                    return upload_id;
+                }
+            }
+        };
+
+        let worker = async {
+            tokio::task::yield_now().await;
+            let (outgoing, sent) = mpsc::channel(8);
+            let generation = link.connect(outgoing, *GUEST_PROTO_VERSIONS.end());
+            answer_end(sent).await;
+            link.disconnect(generation);
+            uploads.connection_lost(generation);
+            tokio::task::yield_now().await;
+            let (outgoing, sent) = mpsc::channel(8);
+            link.connect(outgoing, *GUEST_PROTO_VERSIONS.end());
+            uploads.settled(answer_end(sent).await, None);
+        };
+        let upload = uploads.upload_bytes(&link, TREE_PATCH_OUTPUT, Bytes::from_static(b"abc"));
+
+        let (uploaded, ()) = tokio::join!(upload, worker);
+        assert_eq!(uploaded, Ok(()));
     }
 
     #[tokio::test]

@@ -10,14 +10,17 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path as UrlPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use bytes::Bytes;
 use gradient_redact::SecretRedactor;
 use gradient_wire::guest::{AgentToWorker, GUEST_SHUTDOWN_SINCE};
-use gradient_wire::types::{CONTINUE_OUTPUT, MAX_CONTINUE_FILE_BYTES, PhaseRefusal, check_phase};
+use gradient_wire::types::{
+    CONTINUE_OUTPUT, MAX_CONTINUE_FILE_BYTES, MAX_PULL_REQUEST_PATCH_BYTES, PhaseRefusal,
+    check_phase,
+};
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
@@ -89,7 +92,10 @@ fn router(state: Arc<HttpState>) -> Router {
     Router::new()
         .route("/phases", post(post_phase))
         .route("/outputs/{*path}", post(post_output))
-        .route("/redact", post(post_redact))
+        .route(
+            "/redact",
+            post(post_redact).layer(DefaultBodyLimit::max(MAX_PULL_REQUEST_PATCH_BYTES)),
+        )
         .route("/shutdown", post(post_shutdown))
         .with_state(state)
 }
@@ -119,13 +125,9 @@ async fn post_phase(
     let Some(redactor) = state.redactor() else {
         return refusal(StatusCode::SERVICE_UNAVAILABLE, NO_JOB);
     };
-    let Some(worker) = state.link.current() else {
-        return refusal(StatusCode::SERVICE_UNAVAILABLE, UploadFailure::Lost);
-    };
     if !state.program_stop.record_program_phase(finish_on_abort) {
         return refusal(StatusCode::CONFLICT, ABORTED_AT_PHASE_END);
     }
-    let payload = redactor.redact(&payload);
     if let Err(e) = state
         .output
         .lock()
@@ -135,18 +137,18 @@ async fn post_phase(
     {
         tracing::warn!(error = %e, "cannot keep the phase marker");
     }
-    match worker
-        .outgoing
-        .send(AgentToWorker::Phase {
-            name,
-            payload,
-            finish_on_abort,
-        })
-        .await
-    {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => refusal(StatusCode::SERVICE_UNAVAILABLE, UploadFailure::Lost),
+    let phase = AgentToWorker::Phase {
+        name,
+        payload: redactor.redact(&payload),
+        finish_on_abort,
+    };
+    while let Some(worker) = state.link.current_or_wait_for_reconnect().await {
+        if worker.outgoing.send(phase.clone()).await.is_ok() {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        state.link.disconnect(worker.generation);
     }
+    refusal(StatusCode::SERVICE_UNAVAILABLE, UploadFailure::Lost)
 }
 
 async fn post_output(
@@ -380,6 +382,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_phase_without_a_worker_protects_the_program_at_once_and_waits_for_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = job_state(&dir).await;
+        let (outgoing, mut sent) = mpsc::channel(4);
+
+        let phase = answer(
+            Arc::clone(&state),
+            "/phases?name=migrate&finish_on_abort=true",
+            b"",
+        );
+        let worker = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            state.program_stop.request_stop_after_phase();
+            assert!(!state.program_stop.token().is_cancelled());
+            state.link.connect(outgoing, *GUEST_PROTO_VERSIONS.end());
+            sent.recv().await
+        };
+
+        let ((status, _), received) = tokio::join!(phase, worker);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(matches!(received, Some(AgentToWorker::Phase { .. })));
+    }
+
+    #[tokio::test]
     async fn the_phase_after_a_finished_phase_is_refused_once_a_stop_was_requested() {
         let dir = tempfile::tempdir().unwrap();
         let state = job_state(&dir).await;
@@ -456,5 +482,16 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(&body[..], b"+token = \"[secret:wandb-token]\"\n");
+    }
+
+    #[tokio::test]
+    async fn the_redact_endpoint_accepts_the_largest_patch_of_a_pull_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = job_state(&dir).await;
+        let patch: &'static [u8] = vec![b'x'; MAX_PULL_REQUEST_PATCH_BYTES].leak();
+
+        let (status, _) = answer(state, "/redact", patch).await;
+
+        assert_eq!(status, StatusCode::OK);
     }
 }
