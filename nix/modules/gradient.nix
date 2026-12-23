@@ -65,6 +65,19 @@
   proxyMaxBodyBytes = lib.max cfg.http.maxRequestSize
     (lib.max cfg.nar.maxUploadSize cfg.http.maxSourceUploadSize);
 
+  gradient_path_prefixes = [ "/api/" "/cache/" "/channel/" ] ++ lib.optional cfg.scim.enable "/scim/";
+
+  # Loopback entries for proxies on this host appear in the default `http.trustedProxies` list. Exclude them here. Otherwise, local clients of the proxy can choose their own address freely.
+  nonLoopbackTrustedProxies = lib.filter (range: !(lib.hasPrefix "127." range || lib.hasPrefix "::1" range)) cfg.http.trustedProxies;
+
+  caddyHandleBlock = { path, scheme ? "http", maxBodyBytes ? null }: ''
+    handle ${path} {
+      ${lib.optionalString (maxBodyBytes != null) "request_body {\n    max_size ${toString maxBodyBytes}\n  }"}
+      reverse_proxy ${scheme}://${cfg.listenAddr}:${toString cfg.port}${lib.optionalString (nonLoopbackTrustedProxies != [ ])
+        " {\n    trusted_proxies ${toString nonLoopbackTrustedProxies}\n  }"}
+    }
+  '';
+
   # Rate limiting and the audit log use X-Forwarded-For from this proxy. Replace the value from the client in nginx. Don't append to it.
   serverLocation = extraConfig: {
     proxyPass = "http://${cfg.listenAddr}:${toString cfg.port}";
@@ -854,13 +867,24 @@ in {
           http2 = true;
           http3 = lib.mkDefault cfg.useQuic;
           extraConfig = lib.concatLines (
-            lib.mapAttrsToList (name: value: "add_header ${name} \"${value}\" always;") securityHeaders
+            lib.optionals (nonLoopbackTrustedProxies != [ ]) (map (range: "set_real_ip_from ${range};") nonLoopbackTrustedProxies ++ [
+              "real_ip_header X-Forwarded-For;"
+              "real_ip_recursive on;"
+            ])
+            ++ lib.mapAttrsToList (name: value: "add_header ${name} \"${value}\" always;") securityHeaders
             ++ lib.optionals cfg.frontend.enable [
               "add_header Content-Security-Policy $gradient_content_security_policy;"
               "add_header Cache-Control $gradient_cache_control;"
             ]
           );
-          locations = {
+          locations = lib.genAttrs gradient_path_prefixes (_: serverLocation ''
+            client_max_body_size ${toString proxyMaxBodyBytes};
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_connect_timeout 1h;
+            proxy_send_timeout 1h;
+            proxy_read_timeout 1h;
+          '') // {
             "/" = lib.mkIf cfg.frontend.enable {
               root = frontendRoot;
               tryFiles = "$uri $uri/ /index.html";
@@ -870,15 +894,6 @@ in {
               root = frontendRoot;
               tryFiles = "$uri =404";
             };
-
-            "/api/" = serverLocation ''
-              client_max_body_size ${toString proxyMaxBodyBytes};
-              proxy_buffering off;
-              proxy_request_buffering off;
-              proxy_connect_timeout 1h;
-              proxy_send_timeout 1h;
-              proxy_read_timeout 1h;
-            '';
 
             "/proto" = lib.mkIf (cfg.proto.discoverable && cfg.proto.public) (serverLocation ''
               proxy_buffer_size 256k;
@@ -905,24 +920,6 @@ in {
                 client_max_body_size 0;
               '';
             };
-
-            "/cache/" = serverLocation ''
-              client_max_body_size ${toString proxyMaxBodyBytes};
-              proxy_buffering off;
-              proxy_request_buffering off;
-              proxy_connect_timeout 1h;
-              proxy_send_timeout 1h;
-              proxy_read_timeout 1h;
-            '';
-
-            "/channel/" = serverLocation ''
-              client_max_body_size ${toString proxyMaxBodyBytes};
-              proxy_buffering off;
-              proxy_request_buffering off;
-              proxy_connect_timeout 1h;
-              proxy_send_timeout 1h;
-              proxy_read_timeout 1h;
-            '';
           };
         };
       };
@@ -935,29 +932,9 @@ in {
             header {
               ${lib.concatLines (lib.mapAttrsToList (name: value: "?${name} \"${value}\"") securityHeaders)}
             }
-            request_body {
-              max_size ${toString proxyMaxBodyBytes}
-            }
-            handle /api/* {
-              reverse_proxy http://${cfg.listenAddr}:${toString cfg.port}
-            }
-            handle /cache/* {
-              reverse_proxy http://${cfg.listenAddr}:${toString cfg.port}
-            }
-            handle /channel/* {
-              reverse_proxy http://${cfg.listenAddr}:${toString cfg.port}
-            }
-            ${lib.optionalString cfg.ssh.enable ''
-              handle /nix.remote.* {
-                reverse_proxy h2c://${cfg.listenAddr}:${toString cfg.port}
-              }
-            ''}
-            ${lib.optionalString (cfg.proto.discoverable && cfg.proto.public) ''
-              handle /proto {
-                reverse_proxy http://${cfg.listenAddr}:${toString cfg.port}
-              }
-            ''}
-
+            ${lib.concatMapStrings (prefix: caddyHandleBlock { path = "${prefix}*"; maxBodyBytes = proxyMaxBodyBytes; }) gradient_path_prefixes}
+            ${lib.optionalString cfg.ssh.enable (caddyHandleBlock { path = "/nix.remote.*"; scheme = "h2c"; })}
+            ${lib.optionalString (cfg.proto.discoverable && cfg.proto.public) (caddyHandleBlock { path = "/proto"; })}
             ${
               if cfg.frontend.enable then
                 ''

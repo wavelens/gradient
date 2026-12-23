@@ -166,13 +166,17 @@ The server will handle the API, the worker protocol and the cache. A reverse pro
 
 === "TLS terminated upstream"
 
-    A load balancer or Cloudflare can terminate TLS and pass plain HTTP to Gradient.
+    A load balancer or Cloudflare can terminate TLS and pass plain HTTP to Gradient. Add its addresses to `http.trustedProxies`. Without them all visitors share the address of the load balancer for rate limits and the audit log.
 
     ```nix
-    services.gradient.reverseProxy.nginx.manageTls = false; # (1)!
+    services.gradient = {
+      reverseProxy.nginx.manageTls = false; # (1)!
+      http.trustedProxies = [ "10.0.0.10/32" ]; # (2)!
+    };
     ```
 
     1.  With this setting, nginx will request no certificate. `useTls` will stay `true`, and Gradient will still emit `https://` links and secure cookies.
+    2.  Address ranges of the load balancer. nginx and Caddy only read the client address from the `X-Forwarded-For` header for those addresses.
 
 === "Own proxy"
 
@@ -182,7 +186,8 @@ The server will handle the API, the worker protocol and the cache. A reverse pro
 
     | Path | Target |
     |---|---|
-    | `/api/`, `/proto`, `/cache/` | Gradient server, with WebSocket upgrades and no request or response buffering |
+    | `/api/`, `/proto`, `/cache/`, `/channel/`, `/scim/` | Gradient server, with WebSocket upgrades and no request or response buffering |
+    | `/nix.remote.NixRemote/`, `/nix.remote.Scheduler/` | Gradient server over HTTP/2 without TLS (gRPC), without a body size limit, only for [Build over SSH](../guides/build-over-ssh.md) |
     | everything else | static files from `${pkgs.gradient-frontend}/share/gradient-frontend` |
 
 !!! warning

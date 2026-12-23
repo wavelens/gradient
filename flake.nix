@@ -95,6 +95,7 @@
       reuse = import ./nix/tests/reuse.nix { inherit pkgs; inherit (pkgs) lib; };
     } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
       invalid-exec-subnet = import ./nix/tests/invalid-exec-subnet/check.nix { inherit pkgs; inherit (pkgs) lib; };
+      nginx-caddy-config-checks = import ./nix/tests/nginx-caddy-config-checks/check.nix { inherit pkgs; inherit (pkgs) lib; };
     };
 
     packages = rec {

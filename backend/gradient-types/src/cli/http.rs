@@ -25,7 +25,8 @@ pub struct HttpArgs {
     pub max_source_upload_size: NonZeroUsize,
 
     /// CIDR ranges of peers allowed to set `X-Forwarded-For`. The defaults trust a reverse
-    /// proxy on the same host.
+    /// proxy on the same host. Add the addresses of a load balancer in front of the built-in
+    /// nginx or Caddy as well. Both ignore loopback ranges from this list for their own clients.
     #[arg(value_delimiter = ',', default_value = "127.0.0.1/8,::1/128")]
     pub trusted_proxies: Vec<String>,
 

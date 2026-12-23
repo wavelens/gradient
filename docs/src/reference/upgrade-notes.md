@@ -194,6 +194,12 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Endless restarts of the service no longer happen. The service has a limited number of retries, reports each target that failed and stays failed until the next timer run.
 - Upgrade the server before the machines. The new service needs an endpoint of this release.
 
+### Built-in Reverse Proxies
+
+- The nginx and Caddy setups of the NixOS module now forward `/scim/` with `scim.enable = true`. Own proxies need this path too.
+- Both now read the client address from the `X-Forwarded-For` header of load balancers in `http.trustedProxies`.
+- The body size limit of Caddy no longer applies to builds over SSH.
+
 ## 2.1
 
 ### Storage Backlog Limit

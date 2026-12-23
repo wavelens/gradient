@@ -150,7 +150,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `http.localIps` | list of string | `[ "192.168.0.0/16" "172.16.0.0/12" "100.64.0.0/10" "10.0.0.0/8" "fc00::/7" ]` | `GRADIENT_HTTP_LOCAL_IPS` | Clients in these CIDR ranges receive a cache's `local_priority`, if set and non-zero. |
 | `http.maxRequestSize` | positive int | `2097152` | `GRADIENT_HTTP_MAX_REQUEST_SIZE` | Maximum HTTP request body size in bytes for most endpoints, to keep an unbounded body from exhausting server memory. Build request blob uploads use a fixed 20 MiB cap. |
 | `http.maxSourceUploadSize` | positive int | `536870912` | `GRADIENT_HTTP_MAX_SOURCE_UPLOAD_SIZE` | Maximum size in bytes of a source upload to `POST /build-requests/source` (as sent by `gradient build`) and of a chunked manifest in total. The built-in reverse proxies raise their body size limit to fit it. |
-| `http.trustedProxies` | list of string | `[ "127.0.0.1/8" "::1/128" ]` | `GRADIENT_HTTP_TRUSTED_PROXIES` | CIDR ranges of peers allowed to set `X-Forwarded-For`. The defaults trust a reverse proxy on the same host. |
+| `http.trustedProxies` | list of string | `[ "127.0.0.1/8" "::1/128" ]` | `GRADIENT_HTTP_TRUSTED_PROXIES` | CIDR ranges of peers allowed to set `X-Forwarded-For`. The defaults trust a reverse proxy on the same host. Add the addresses of a load balancer in front of the built-in nginx or Caddy as well. Both ignore loopback ranges from this list for their own clients. |
 
 ## `log`
 

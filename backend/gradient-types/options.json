@@ -453,7 +453,7 @@
     "flag": "http-trusted-proxies",
     "env": "GRADIENT_HTTP_TRUSTED_PROXIES",
     "type": "Vec<String>",
-    "description": "CIDR ranges of peers allowed to set `X-Forwarded-For`. The defaults trust a reverse\nproxy on the same host.",
+    "description": "CIDR ranges of peers allowed to set `X-Forwarded-For`. The defaults trust a reverse\nproxy on the same host. Add the addresses of a load balancer in front of the built-in\nnginx or Caddy as well. Both ignore loopback ranges from this list for their own clients.",
     "default": "127.0.0.1/8,::1/128",
     "values": []
   },
