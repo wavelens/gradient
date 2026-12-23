@@ -94,6 +94,9 @@ pub enum Commands {
         /// Cache name
         #[arg(add = ArgValueCompleter::new(completion::complete_caches))]
         name: String,
+        /// Continue without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Build a netrc entry locally for a cache and install it into a netrc file.
     /// No request is sent to the server - bring your own API key (issued via the
@@ -142,6 +145,9 @@ pub enum Commands {
         /// Cache name
         #[arg(add = ArgValueCompleter::new(completion::complete_caches))]
         name: String,
+        /// Continue without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Make a public cache private again.
     #[command(add = McpToolMayRunCommand)]
@@ -369,7 +375,14 @@ pub async fn handle(cmd: Commands, out: Output) {
             }
         }
 
-        Commands::RotateKey { name } => {
+        Commands::RotateKey { name, yes } => {
+            if !confirm_change(
+                &format!("Replace the signing key of cache \"{name}\"?"),
+                yes,
+                out,
+            ) {
+                return;
+            }
             let client = client_from_config(out);
             match client.caches().rotate_cache_signing_key(&name).await {
                 Ok(key) => {
@@ -439,7 +452,14 @@ pub async fn handle(cmd: Commands, out: Output) {
                 Err(e) => out.fail(e),
             }
         }
-        Commands::Publish { name } => {
+        Commands::Publish { name, yes } => {
+            if !confirm_change(
+                &format!("Let anyone read cache \"{name}\" without a login?"),
+                yes,
+                out,
+            ) {
+                return;
+            }
             let client = client_from_config(out);
             match client.caches().make_cache_public(&name).await {
                 Ok(_) => {

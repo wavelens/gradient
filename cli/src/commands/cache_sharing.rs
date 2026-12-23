@@ -6,7 +6,7 @@
 
 use crate::commands::completion;
 use crate::commands::mcp_command_run_decisions::McpToolCommandPermission::McpToolMayRunCommand;
-use crate::input::client_from_config;
+use crate::input::{client_from_config, confirm_change};
 use crate::output::Output;
 use clap::Subcommand;
 use clap_complete::engine::ArgValueCompleter;
@@ -58,6 +58,9 @@ pub enum CacheUserCommands {
         cache: String,
         /// Username of the user
         user: String,
+        /// Continue without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -134,6 +137,9 @@ pub enum CacheRoleCommand {
         cache: String,
         /// Role ID
         role_id: String,
+        /// Delete without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -176,6 +182,9 @@ pub enum CacheTeamCommand {
         cache: String,
         /// Team name
         team: String,
+        /// Continue without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -268,7 +277,14 @@ pub async fn handle_cache_user_commands(cmd: CacheUserCommands, out: Output) {
                 Err(e) => out.fail(e),
             }
         }
-        CacheUserCommands::Remove { cache, user } => {
+        CacheUserCommands::Remove { cache, user, yes } => {
+            if !confirm_change(
+                &format!("Remove member '{user}' from cache \"{cache}\"?"),
+                yes,
+                out,
+            ) {
+                return;
+            }
             match caches
                 .delete_cache_member(&cache, RemoveMemberRequest { user })
                 .await
@@ -396,7 +412,18 @@ pub async fn apply_cache_role_command(cmd: CacheRoleCommand, out: Output) {
                 Err(e) => out.fail(e),
             }
         }
-        CacheRoleCommand::Delete { cache, role_id } => {
+        CacheRoleCommand::Delete {
+            cache,
+            role_id,
+            yes,
+        } => {
+            if !confirm_change(
+                &format!("Delete role {role_id} of cache \"{cache}\"?"),
+                yes,
+                out,
+            ) {
+                return;
+            }
             match caches.delete_custom_role(&cache, &role_id).await {
                 Ok(_) => {
                     out.ok(&serde_json::json!({"deleted": true}));
@@ -456,7 +483,14 @@ pub async fn execute_cache_team_command(cmd: CacheTeamCommand, out: Output) {
                 Err(e) => out.fail(e),
             }
         }
-        CacheTeamCommand::Remove { cache, team } => {
+        CacheTeamCommand::Remove { cache, team, yes } => {
+            if !confirm_change(
+                &format!("Remove team '{team}' from cache \"{cache}\"?"),
+                yes,
+                out,
+            ) {
+                return;
+            }
             match caches.remove_team_grant(&cache, &team).await {
                 Ok(_) => {
                     out.ok(&serde_json::json!({"removed": true}));

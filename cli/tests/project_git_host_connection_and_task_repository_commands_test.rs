@@ -386,6 +386,7 @@ async fn test_git_host_connection_delete_and_deliveries_by_uuid_skip_the_name_lo
             "project",
             "git-host-connection",
             "delete",
+            "--yes",
             OTHER_CONNECTION,
             "--owner",
             "instance",
@@ -499,7 +500,7 @@ async fn test_repository_grant_create_list_and_delete_by_uuid_for_a_team_connect
         true,
         &[
             &forgejo_repository_grant_arguments_prefix[..],
-            &["delete", REPOSITORY_GRANT_UUID],
+            &["delete", "--yes", REPOSITORY_GRANT_UUID],
         ]
         .concat(),
     )

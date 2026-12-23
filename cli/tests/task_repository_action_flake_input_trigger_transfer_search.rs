@@ -448,7 +448,8 @@ async fn test_action_delete_by_name_looks_up_and_deletes_by_uuid() {
         .await;
 
     let home = home_with(&server);
-    run_gradient_json_with_temp_home(&home, &["task", "action", "delete", "deploy-hook"]).success();
+    run_gradient_json_with_temp_home(&home, &["task", "action", "delete", "deploy-hook", "--yes"])
+        .success();
 }
 
 #[tokio::test]

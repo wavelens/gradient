@@ -11,7 +11,7 @@ use crate::commands::mcp_command_run_decisions::{
     McpToolCommandPermission::McpToolMayRunCommand,
     UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES,
 };
-use crate::input::client_from_config;
+use crate::input::{client_from_config, confirm_change};
 use crate::output::{ExitKind, Output};
 use clap::{Args, Subcommand};
 use connector::Client;
@@ -76,6 +76,9 @@ pub enum ApiKeySubcommands<OwnerArgs: Args> {
         owner: OwnerArgs,
         /// API key name or ID
         key: String,
+        /// Continue without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Replace the API key with a new one and print it once. The old key stops working.
     #[command(add = UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES)]
@@ -92,6 +95,9 @@ pub enum ApiKeySubcommands<OwnerArgs: Args> {
         owner: OwnerArgs,
         /// API key name or ID
         key: String,
+        /// Delete without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -229,9 +235,12 @@ pub async fn run_api_key_subcommand<OwnerArgs: Args>(
                 Err(e) => out.fail(e),
             }
         }
-        ApiKeySubcommands::Revoke { owner, key } => {
+        ApiKeySubcommands::Revoke { owner, key, yes } => {
             let owner = owner_of(&owner);
             let key = find_api_key_by_id_or_name(&client, &owner, &key, out).await;
+            if !confirm_change(&format!("Revoke API key '{}'?", key.name), yes, out) {
+                return;
+            }
             match keys.revoke(&owner, &key.id).await {
                 Ok(message) => {
                     out.ok(&serde_json::json!({"revoked": true, "id": key.id, "message": message}));
@@ -248,9 +257,12 @@ pub async fn run_api_key_subcommand<OwnerArgs: Args>(
                 Err(e) => out.fail(e),
             }
         }
-        ApiKeySubcommands::Delete { owner, key } => {
+        ApiKeySubcommands::Delete { owner, key, yes } => {
             let owner = owner_of(&owner);
             let key = find_api_key_by_id_or_name(&client, &owner, &key, out).await;
+            if !confirm_change(&format!("Delete API key '{}'?", key.name), yes, out) {
+                return;
+            }
             match keys.delete(&owner, &key.id).await {
                 Ok(message) => {
                     out.ok(&serde_json::json!({"deleted": true, "id": key.id, "message": message}));

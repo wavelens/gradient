@@ -133,7 +133,14 @@ async fn logged_in_user_api_key_revoke_resolves_the_name_to_the_id() {
     run_gradient_with_temp_home_stdin_and_args(
         &home,
         "",
-        &["--json", "logged-in-user", "api-keys", "revoke", "ci"],
+        &[
+            "--json",
+            "logged-in-user",
+            "api-keys",
+            "revoke",
+            "ci",
+            "--yes",
+        ],
     )
     .success()
     .stdout(predicate::str::contains("\"revoked\":true"));
@@ -459,4 +466,61 @@ async fn project_delete_without_a_terminal_requires_yes() {
         .stderr(predicate::str::contains("--yes"));
     run_gradient_with_temp_home_stdin_and_args(&home, "", &["project", "delete", "--yes"])
         .success();
+}
+
+#[tokio::test]
+async fn commands_that_delete_or_expose_data_change_nothing_without_yes() {
+    const ID: &str = "00000000-0000-0000-0000-000000000001";
+    let server = MockServer::start().await;
+    let keys = json!([{
+        "id": ID, "name": "ci", "managed": false, "permissions": [], "cache_permissions": [],
+        "projects": [], "caches": [],
+        "created_at": "2026-01-01T00:00:00", "allowed_ips": []
+    }]);
+    for keys_path in [
+        "/api/v1/user/keys",
+        "/api/v1/projects/proj/api-keys",
+        "/api/v1/caches/prod/api-keys",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(keys_path))
+            .respond_with(ok(keys.clone()))
+            .mount(&server)
+            .await;
+    }
+    let home = temp_home_with_wiremock_gradient_config_token_and_project(&server);
+
+    for command in [
+        "cache rotate-key prod",
+        "cache publish prod",
+        &format!("cache upstream delete prod {ID}"),
+        "cache user remove prod alice",
+        &format!("cache role delete prod {ID}"),
+        "cache team remove prod ops",
+        "cache api-keys revoke prod ci",
+        "cache api-keys delete prod ci",
+        "project api-keys revoke ci",
+        "project api-keys delete ci",
+        "project user remove alice",
+        "project make-public",
+        &format!("project login-ssh-keys delete {ID}"),
+        "project secret delete TOKEN",
+        "project team-grant remove ops",
+        "project git-host-connection delete forgejo",
+        "team members remove ops alice",
+        "logged-in-user api-keys revoke ci",
+        "logged-in-user api-keys delete ci",
+        &format!("logged-in-user ssh-public-keys delete {ID}"),
+        "--task proj/web task action delete deploy",
+        &format!("--task proj/web task trigger delete {ID}"),
+        "--task proj/web task flake-input delete nixpkgs",
+    ] {
+        let args: Vec<&str> = command.split(' ').collect();
+        run_gradient_with_temp_home_stdin_and_args(&home, "y\n", &args)
+            .code(2)
+            .stderr(predicate::str::contains("Specify --yes"));
+    }
+
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|request| request.method == "GET"));
 }

@@ -150,6 +150,9 @@ pub enum TeamMembersCommands {
         team: String,
         /// Username
         user: String,
+        /// Continue without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -493,15 +496,24 @@ async fn handle_members(cmd: TeamMembersCommands, client: &connector::Client, ou
             .update_team_member_role(&team, TeamMemberRequest { user, role })
             .await
             .map(|_| (serde_json::json!({"updated": true}), "Role changed.".into())),
-        TeamMembersCommands::Remove { team, user } => teams
-            .remove_team_member(&team, RemoveTeamMemberRequest { user })
-            .await
-            .map(|_| {
-                (
-                    serde_json::json!({"removed": true}),
-                    "Removed the member.".into(),
-                )
-            }),
+        TeamMembersCommands::Remove { team, user, yes } => {
+            if !confirm_change(
+                &format!("Remove member '{user}' from team '{team}'?"),
+                yes,
+                out,
+            ) {
+                return;
+            }
+            teams
+                .remove_team_member(&team, RemoveTeamMemberRequest { user })
+                .await
+                .map(|_| {
+                    (
+                        serde_json::json!({"removed": true}),
+                        "Removed the member.".into(),
+                    )
+                })
+        }
     };
     report(result, out);
 }

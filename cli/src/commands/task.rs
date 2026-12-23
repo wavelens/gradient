@@ -270,6 +270,9 @@ pub enum TaskActionCommands {
     Delete {
         /// Action name or UUID
         action: String,
+        /// Delete without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// List past deliveries of the action
     #[command(add = McpToolMayRunCommand)]
@@ -339,6 +342,9 @@ pub enum FlakeInputCommands {
     Delete {
         /// Name of the flake input, or the UUID of the override
         input: String,
+        /// Delete without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -380,6 +386,9 @@ pub enum TaskTriggerCommands {
     Delete {
         /// Trigger UUID
         trigger: String,
+        /// Delete without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Fire the trigger now against the task's current head commit.
     #[command(add = McpToolMayRunCommand)]

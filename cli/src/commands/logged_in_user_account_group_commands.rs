@@ -6,7 +6,7 @@
 
 use crate::config::*;
 use crate::error::{CliError, FileAction};
-use crate::input::{ask_for_input, ask_for_password, client_from_config};
+use crate::input::{ask_for_input, ask_for_password, client_from_config, confirm_change};
 use crate::output::{ExitKind, Output};
 use clap::Subcommand;
 use connector::Client;
@@ -76,6 +76,9 @@ pub enum SshKeyCommands {
     Delete {
         /// SSH key ID from `list`
         id: String,
+        /// Delete without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -133,11 +136,17 @@ pub enum LoggedInUserApiKeyCommands {
     Revoke {
         /// API key name or ID
         key: String,
+        /// Continue without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Delete API key
     Delete {
         /// API key name or ID
         key: String,
+        /// Delete without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// List the permissions that an API key can grant
     Permissions,
@@ -236,13 +245,18 @@ pub async fn handle(cmd: Commands, out: Output) {
                     Err(e) => out.fail(e),
                 }
             }
-            SshKeyCommands::Delete { id } => match user.delete_user_ssh_key(&id).await {
-                Ok(_) => {
-                    out.ok(&serde_json::json!({"deleted": true, "id": id}));
-                    out.human("SSH key deleted.");
+            SshKeyCommands::Delete { id, yes } => {
+                if !confirm_change(&format!("Delete SSH key {id}?"), yes, out) {
+                    return;
                 }
-                Err(e) => out.fail(e),
-            },
+                match user.delete_user_ssh_key(&id).await {
+                    Ok(_) => {
+                        out.ok(&serde_json::json!({"deleted": true, "id": id}));
+                        out.human("SSH key deleted.");
+                    }
+                    Err(e) => out.fail(e),
+                }
+            }
         },
 
         Commands::ApiKeys { cmd } => {
@@ -319,8 +333,11 @@ pub async fn handle(cmd: Commands, out: Output) {
                         Err(e) => out.fail(e),
                     }
                 }
-                LoggedInUserApiKeyCommands::Revoke { key } => {
+                LoggedInUserApiKeyCommands::Revoke { key, yes } => {
                     let key = find_user_api_key_by_id_or_name(&client, &key, out).await;
+                    if !confirm_change(&format!("Revoke API key '{}'?", key.name), yes, out) {
+                        return;
+                    }
                     match user.revoke_key(&key.id).await {
                         Ok(message) => {
                             out.ok(&serde_json::json!({"revoked": true, "id": key.id, "message": message}));
@@ -329,8 +346,11 @@ pub async fn handle(cmd: Commands, out: Output) {
                         Err(e) => out.fail(e),
                     }
                 }
-                LoggedInUserApiKeyCommands::Delete { key } => {
+                LoggedInUserApiKeyCommands::Delete { key, yes } => {
                     let key = find_user_api_key_by_id_or_name(&client, &key, out).await;
+                    if !confirm_change(&format!("Delete API key '{}'?", key.name), yes, out) {
+                        return;
+                    }
                     match user.delete_api_key_by_name(&key.name).await {
                         Ok(message) => {
                             out.ok(&serde_json::json!({"deleted": true, "id": key.id, "message": message}));

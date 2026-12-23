@@ -135,7 +135,11 @@ pub enum Commands {
     ShowSopsRecipient,
     /// Allow visitors to view selected projects without login.
     #[command(add = McpToolMayRunCommand)]
-    MakePublic,
+    MakePublic {
+        /// Continue without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
     /// Restrict the selected project to its members.
     #[command(add = McpToolMayRunCommand)]
     MakeProjectPrivate,
@@ -186,6 +190,9 @@ pub enum UserCommands {
         /// Username
         #[arg(add = ArgValueCompleter::new(completion::complete_project_users))]
         user: String,
+        /// Continue without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -217,6 +224,9 @@ pub enum ProjectSshKeyCommands {
     Delete {
         /// SSH key ID from `list`
         id: String,
+        /// Delete without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -269,6 +279,9 @@ pub enum ProjectSecretCommands {
     Delete {
         /// Secret name
         name: String,
+        /// Delete without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -343,6 +356,9 @@ pub enum ProjectTeamGrantCommands {
     Remove {
         /// Team name
         team: String,
+        /// Continue without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -627,7 +643,14 @@ pub async fn handle(cmd: Commands, out: Output) {
                     }
                 }
 
-                UserCommands::Remove { user } => {
+                UserCommands::Remove { user, yes } => {
+                    if !confirm_change(
+                        &format!("Remove member '{user}' from project '{project}'?"),
+                        yes,
+                        out,
+                    ) {
+                        return;
+                    }
                     match client
                         .projects()
                         .remove_user(&project, RemoveMemberRequest { user })
@@ -709,7 +732,14 @@ pub async fn handle(cmd: Commands, out: Output) {
                     }
                     Err(e) => out.fail(e),
                 },
-                ProjectSshKeyCommands::Delete { id } => {
+                ProjectSshKeyCommands::Delete { id, yes } => {
+                    if !confirm_change(
+                        &format!("Delete SSH key {id} of project '{project}'?"),
+                        yes,
+                        out,
+                    ) {
+                        return;
+                    }
                     match projects.delete_login_ssh_key(&project, &id).await {
                         Ok(message) => {
                             out.ok(
@@ -842,7 +872,14 @@ pub async fn handle(cmd: Commands, out: Output) {
                     }
                 }
 
-                ProjectSecretCommands::Delete { name } => {
+                ProjectSecretCommands::Delete { name, yes } => {
+                    if !confirm_change(
+                        &format!("Delete secret '{name}' of project '{project}'?"),
+                        yes,
+                        out,
+                    ) {
+                        return;
+                    }
                     match projects.delete_project_secret(&project, &name).await {
                         Ok(_) => {
                             out.ok(&serde_json::json!({"deleted": true, "name": name}));
@@ -924,8 +961,15 @@ pub async fn handle(cmd: Commands, out: Output) {
             }
         }
 
-        Commands::MakePublic => {
+        Commands::MakePublic { yes } => {
             let project = selected_project(out);
+            if !confirm_change(
+                &format!("Let anyone view project \"{project}\" without a login?"),
+                yes,
+                out,
+            ) {
+                return;
+            }
             let client = client_from_config(out);
             match client.projects().make_project_public(&project).await {
                 Ok(_) => {
@@ -1012,7 +1056,14 @@ pub async fn handle(cmd: Commands, out: Output) {
                         )
                         .await
                 }
-                ProjectTeamGrantCommands::Remove { team } => {
+                ProjectTeamGrantCommands::Remove { team, yes } => {
+                    if !confirm_change(
+                        &format!("Remove team '{team}' from project '{project}'?"),
+                        yes,
+                        out,
+                    ) {
+                        return;
+                    }
                     projects.remove_project_team_grant(&project, &team).await
                 }
             };

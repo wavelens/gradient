@@ -9,7 +9,7 @@ use crate::commands::mcp_command_run_decisions::{
     UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES,
 };
 use crate::commands::task::{CommandLineTrigger, parse_trigger_value, trigger_config_from_cli};
-use crate::input::{client_from_config, selected_project};
+use crate::input::{client_from_config, confirm_change, selected_project};
 use crate::output::{ExitKind, Output};
 use clap::{ArgGroup, Args, Subcommand};
 use connector::Client;
@@ -166,6 +166,9 @@ pub enum GitHostConnectionSubcommands {
     Delete {
         /// Connection name or UUID
         connection: String,
+        /// Delete without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// List the latest 50 webhook deliveries that reached the connection, newest first.
     #[command(add = McpToolMayRunCommand)]
@@ -222,6 +225,9 @@ pub enum GitHostConnectionRepositoryGrantSubcommands {
     Delete {
         /// UUID of the repository grant
         repository_grant_uuid: GitHostConnectionRepositoryGrantId,
+        /// Delete without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -461,7 +467,15 @@ async fn run_repository_grant_subcommand_for_resolved_connection(
 
         GitHostConnectionRepositoryGrantSubcommands::Delete {
             repository_grant_uuid,
+            yes,
         } => {
+            if !confirm_change(
+                &format!("Delete repository grant {repository_grant_uuid}?"),
+                yes,
+                out,
+            ) {
+                return;
+            }
             let deleted = connections
                 .delete_repository_grant(owner, id, &repository_grant_uuid)
                 .await
@@ -662,7 +676,14 @@ pub async fn run_git_host_connection_subcommand(
             }
         }
 
-        GitHostConnectionSubcommands::Delete { connection } => {
+        GitHostConnectionSubcommands::Delete { connection, yes } => {
+            if !confirm_change(
+                &format!("Delete Git host connection '{connection}'?"),
+                yes,
+                out,
+            ) {
+                return;
+            }
             let id = resolve_git_host_connection_uuid_from_name_or_uuid(
                 &client,
                 &owner,

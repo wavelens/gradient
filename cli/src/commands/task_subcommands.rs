@@ -11,7 +11,7 @@ use crate::commands::task::{
     FlakeInputCommands, TaskActionCommands, TaskChannelCommands, TaskRepositoryCommands,
     TaskTriggerCommands,
 };
-use crate::input::{client_from_config, selected_task};
+use crate::input::{client_from_config, confirm_change, selected_task};
 use crate::output::{Color, ExitKind, Output};
 use connector::Client;
 use connector::api::{
@@ -413,7 +413,14 @@ pub async fn run_gradient_task_action_subcommand(cmd: TaskActionCommands, out: O
             out.human("Updated action.");
         }
 
-        TaskActionCommands::Delete { action } => {
+        TaskActionCommands::Delete { action, yes } => {
+            if !confirm_change(
+                &format!("Delete action '{action}' of task '{project}/{task}'?"),
+                yes,
+                out,
+            ) {
+                return;
+            }
             let id =
                 find_task_action_uuid_by_reference(&client, &project, &task, &action, out).await;
             let deleted = actions
@@ -582,7 +589,16 @@ pub async fn run_flake_input_subcommand(cmd: FlakeInputCommands, out: Output) {
             out.human("Updated the overrides for flake inputs.");
         }
 
-        FlakeInputCommands::Delete { input } => {
+        FlakeInputCommands::Delete { input, yes } => {
+            if !confirm_change(
+                &format!(
+                    "Delete the override of flake input '{input}' in task '{project}/{task}'?"
+                ),
+                yes,
+                out,
+            ) {
+                return;
+            }
             let id =
                 find_override_uuid_by_input_name_or_uuid(&client, &project, &task, &input, out)
                     .await;
@@ -687,7 +703,14 @@ pub async fn run_task_trigger_subcommand(cmd: TaskTriggerCommands, out: Output) 
             print_generated_post_request_trigger_secret_with_warning(out, &updated);
         }
 
-        TaskTriggerCommands::Delete { trigger } => {
+        TaskTriggerCommands::Delete { trigger, yes } => {
+            if !confirm_change(
+                &format!("Delete trigger {trigger} of task '{project}/{task}'?"),
+                yes,
+                out,
+            ) {
+                return;
+            }
             tasks
                 .delete_trigger(&project, &task, &trigger)
                 .await

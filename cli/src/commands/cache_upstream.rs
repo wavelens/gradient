@@ -10,7 +10,7 @@ use crate::commands::mcp_command_run_decisions::{
     UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES,
 };
 use crate::error::CliError;
-use crate::input::client_from_config;
+use crate::input::{client_from_config, confirm_change};
 use crate::output::{ExitKind, Output};
 use clap::{Args, Subcommand};
 use clap_complete::engine::ArgValueCompleter;
@@ -184,6 +184,9 @@ pub enum CacheUpstreamCommands {
         cache: String,
         /// Upstream cache ID
         id: String,
+        /// Delete without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Test the connection to an external upstream cache with HTTP/1.1 and HTTP/2 for a Nix binary cache and with a handshake of the Gradient protocol for a cache on another Gradient server.
     #[command(add = McpToolMayRunCommand)]
@@ -331,7 +334,14 @@ pub async fn handle(cmd: CacheUpstreamCommands, out: Output) {
                 Err(e) => out.fail(e),
             }
         }
-        CacheUpstreamCommands::Delete { cache, id } => {
+        CacheUpstreamCommands::Delete { cache, id, yes } => {
+            if !confirm_change(
+                &format!("Delete upstream cache {id} of cache \"{cache}\"?"),
+                yes,
+                out,
+            ) {
+                return;
+            }
             match caches.delete_upstream_cache(&cache, &id).await {
                 Ok(_) => {
                     out.ok(&serde_json::json!({"deleted": true}));
