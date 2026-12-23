@@ -859,6 +859,49 @@ async fn list_deliveries_404_on_unknown_action() {
 }
 
 #[tokio::test]
+async fn state_file_task_refuses_action_changes() {
+    let session_id = SessionId::now_v7();
+    let auth = format!("Bearer {}", make_token(session_id));
+    let action = format!("{}/{}", BASE_URL, action_id());
+    let new_action = json!({
+        "name": "hook",
+        "config": { "type": "send_web_request", "url": "https://example.com/hook" },
+        "events": ["build.completed"],
+    });
+
+    for (method, url, body) in [
+        (axum::http::Method::POST, BASE_URL, new_action),
+        (
+            axum::http::Method::PATCH,
+            &action,
+            json!({ "active": false }),
+        ),
+        (axum::http::Method::DELETE, &action, Value::Null),
+    ] {
+        let managed_task = gradient_entity::task::Model {
+            managed: true,
+            ..task()
+        };
+        let db = with_given_task_edit(with_auth(mock_db(), session_id), managed_task);
+        let res = make_test_server(db.into_connection())
+            .method(method.clone(), url)
+            .add_header("authorization", &auth)
+            .json(&body)
+            .await;
+
+        res.assert_status_forbidden();
+        let body: Value = res.json();
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("state-managed Task"),
+            "{method}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn delete_returns_404_when_unknown() {
     let session_id = SessionId::now_v7();
     let token = make_token(session_id);

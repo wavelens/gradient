@@ -16,7 +16,7 @@ use crate::extractors::JsonBody;
 use crate::extractors::Query;
 use crate::helpers::{OptionExt, ok_json};
 use crate::resource::Resource;
-use crate::scope::{Member, Requires, TaskScope, can};
+use crate::scope::{Member, Requires, RequiresUnmanaged, TaskScope, can};
 use anyhow::Context;
 use axum::Json;
 use axum::extract::State;
@@ -219,7 +219,7 @@ pub async fn create_action(
         task: proj,
         user,
         ..
-    }: TaskScope<Requires<can::ManageActions>>,
+    }: TaskScope<RequiresUnmanaged<can::ManageActions>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
     JsonBody(body): JsonBody<CreateActionRequest>,
@@ -349,7 +349,7 @@ pub async fn update_action(
         task: proj,
         params,
         ..
-    }: TaskScope<Requires<can::ManageActions>>,
+    }: TaskScope<RequiresUnmanaged<can::ManageActions>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
     JsonBody(body): JsonBody<UpdateActionRequest>,
@@ -467,7 +467,7 @@ pub async fn delete_action(
         db,
         params,
         ..
-    }: TaskScope<Requires<can::ManageActions>>,
+    }: TaskScope<RequiresUnmanaged<can::ManageActions>>,
     audit: Audit,
 ) -> WebResult<Json<BaseResponse<DeletedResponse>>> {
     let id: TaskActionId = params.param("id")?;
