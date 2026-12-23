@@ -161,11 +161,11 @@ async fn graph_nodes<C: ConnectionTrait>(
     derivations: &[DerivationId],
     drv_by_id: &HashMap<DerivationId, MDerivation>,
 ) -> WebResult<Vec<DependencyGraphNode>> {
-    let builds: HashMap<DerivationId, BuildJobId> =
+    let builds: HashMap<DerivationId, MBuildJob> =
         gradient_db::build_jobs::of_derivations_in_evaluation(db, evaluation, derivations)
             .await?
             .into_iter()
-            .map(|j| (j.derivation, j.id))
+            .map(|j| (j.derivation, j))
             .collect();
 
     let shared_builds =
@@ -178,14 +178,20 @@ async fn graph_nodes<C: ConnectionTrait>(
         .iter()
         .filter_map(|id| {
             let drv = drv_by_id.get(id)?;
+            let build = builds.get(id);
             let shared_build = shared_builds.get(id);
             let attempt = shared_build.and_then(|b| attempts.get(&b.id));
             Some(DependencyGraphNode {
                 id: *id,
-                build: builds.get(id).copied(),
+                build: build.map(|job| job.id),
                 name: drv.name.clone(),
                 path: drv.drv_path(),
-                status: shared_build.map(|b| format!("{:?}", b.status)),
+                status: shared_build.map(|shared| {
+                    let status = build.map_or(shared.status.for_api(), |job| {
+                        gradient_db::build_jobs::build_status(job, shared)
+                    });
+                    format!("{status:?}")
+                }),
                 build_time_ms: attempt.and_then(|a| a.duration_ms()),
                 build_started_at: attempt.and_then(|a| a.build_started_at),
             })
@@ -199,7 +205,7 @@ async fn graph_nodes<C: ConnectionTrait>(
     operation_id = "getBuildGraph",
     tag = "builds",
     summary = "Get dependency graph",
-    description = "Return the dependency graph for the derivation of the specified build. The derivation is the root. The server can build this graph with a breadth-first search over recorded derivation dependencies. The search can stop at 500 nodes or `max_depth`. Nodes in `truncated_node_ids` have truncated edges. Node ids are\nderivation UUIDs; `build` is the build of the same evaluation, or null for a\nderivation that evaluation does not list. Each edge `source -> target` means\n`source` must be built before `target`.\n\n`direction=same_evaluation_dependents` walks the other way: the root plus every build of the same evaluation that needs it, directly or through other builds.\n\n**Access:** Accessible to members of any project whose evaluation references this derivation (a derivation is built once and shared across projects via cache reachability). See `docs/src/concepts/overview.md#shared-builds`.",
+    description = "Return the dependency graph for the derivation of the specified build. The derivation is the root. The server can build this graph with a breadth-first search over recorded derivation dependencies. The search can stop at 500 nodes or `max_depth`. Nodes in `truncated_node_ids` have truncated edges. Node ids are\nderivation UUIDs; `build` is the build of the same evaluation, or null for a\nderivation that evaluation does not list. Each edge `source -> target` means\n`source` must be built before `target`.\n\n`direction=same_evaluation_dependents` walks the other way: the root plus every build of the same evaluation that needs it, directly or through other builds.\n\nA node's `status` is the build status in this evaluation. Finished evaluations keep the status from their end time. That status doesn't change when later evaluations build the same derivation again. Derivations with no build in this evaluation show the status of the shared build.\n\n**Access:** Accessible to members of any project whose evaluation references this derivation (a derivation is built once and shared across projects via cache reachability). See `docs/src/concepts/overview.md#shared-builds`.",
     params(("build" = BuildJobId, Path), BuildGraphQuery),
     responses((status = OK, description = "Dependency graph", body = BuildGraph), WebError)
 )]
@@ -276,6 +282,7 @@ mod tests {
             derivation: root,
             derivation_build: root_build.id,
             created_at: gradient_types::now(),
+            status_at_evaluation_end: Some(BuildStatus::FailedPermanent),
             ..Default::default()
         };
 
@@ -317,7 +324,12 @@ mod tests {
         assert_eq!(
             reached,
             [
-                (root, Some(root_job.id), Some("Completed"), Some(7_000)),
+                (
+                    root,
+                    Some(root_job.id),
+                    Some("FailedPermanent"),
+                    Some(7_000)
+                ),
                 (input, None, Some("Substituted"), None),
                 (interior, None, None, None),
             ]
