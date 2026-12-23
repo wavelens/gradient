@@ -63,6 +63,7 @@ export class AutoCompleteComponent implements ControlValueAccessor, OnDestroy {
   private field = inject(FormFieldComponent, { optional: true });
   private onChange: (value: string) => void = () => {};
   protected onTouched: () => void = () => {};
+  private lastReportedValue = '';
 
   protected options = computed(() => this.suggestions().map(toSuggestion));
   protected expanded = computed(() => this.open() && this.options().length > 0);
@@ -71,6 +72,7 @@ export class AutoCompleteComponent implements ControlValueAccessor, OnDestroy {
 
   writeValue(value: string): void {
     const modelValue = value ?? '';
+    this.lastReportedValue = modelValue;
     this.text.set(this.options().find((o) => o.value === modelValue)?.label ?? modelValue);
   }
 
@@ -98,7 +100,8 @@ export class AutoCompleteComponent implements ControlValueAccessor, OnDestroy {
   protected onInput(event: Event): void {
     const query = (event.target as HTMLInputElement).value;
     this.text.set(query);
-    if (!this.forceSelection()) this.onChange(query);
+    if (!this.forceSelection()) this.report(query);
+    else if (this.lastReportedValue) this.report('');
     this.activeIndex.set(-1);
     this.completeMethod.emit({ query });
     this.open.set(true);
@@ -132,6 +135,7 @@ export class AutoCompleteComponent implements ControlValueAccessor, OnDestroy {
         this.pick(active);
         return;
       }
+      if (this.pickExactMatch()) return;
       this.open.set(false);
       this.enter.emit();
     }
@@ -139,11 +143,25 @@ export class AutoCompleteComponent implements ControlValueAccessor, OnDestroy {
 
   protected pick(suggestion: AutoCompleteSuggestion): void {
     this.text.set(suggestion.label);
-    this.onChange(suggestion.value);
+    this.report(suggestion.value);
     this.open.set(false);
   }
 
+  private pickExactMatch(): boolean {
+    if (!this.forceSelection() || this.lastReportedValue) return false;
+    const typed = this.text().trim();
+    const match = typed && this.options().find((option) => option.value === typed || option.label === typed);
+    if (match) this.pick(match);
+    return !!match;
+  }
+
+  private report(value: string): void {
+    this.lastReportedValue = value;
+    this.onChange(value);
+  }
+
   protected onBlur(): void {
+    this.pickExactMatch();
     this.open.set(false);
     this.onTouched();
   }

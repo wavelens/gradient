@@ -171,10 +171,9 @@ export class CacheSubscriptionsComponent implements OnInit {
         this.availableCaches = caches;
         if (!this.showSubscribeDialog()) return;
         this.onCacheSearch({ query: preselected || this.newCacheName });
-        if (preselected) this.newCacheName = preselected;
+        if (caches.some((cache) => cache.name === preselected)) this.newCacheName = preselected;
       },
       error: (error: unknown) => {
-        if (preselected) this.newCacheName = preselected;
         this.errorMessage.set(apiErrorMessage(error, "Couldn't load the caches that this project can subscribe to."));
       },
     });

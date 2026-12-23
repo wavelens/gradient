@@ -73,7 +73,7 @@ function setup(access: AccessState, query: Record<string, string> = {}): Compone
               subscription({}),
               subscription({ id: 'c2', name: 'staging', display_name: 'Staging Cache', status: 'pending' }),
             ]),
-          getSubscribableCaches: () => of([]),
+          getSubscribableCaches: () => of(['nixpkgs', 'shared-two', 'fresh'].map((name) => subscribable({ name }))),
           subscribeCache,
           unsubscribeCache,
           setCacheSubscriptionSignOutputs,
@@ -232,6 +232,16 @@ describe('CacheSubscriptionsComponent - create cache', () => {
     await settled(fixture);
     expect(fixture.componentInstance.showSubscribeDialog()).toBe(true);
     expect(fixture.componentInstance.newCacheName).toBe('nixpkgs');
+  });
+
+  it('ignores a cache name in the address that the project cannot subscribe to', async () => {
+    const fixture = setup({ managed: false, canEdit: true, canTrigger: true }, { subscribe: '../../../exec/1/run?' });
+    await settled(fixture);
+    const cmp = fixture.componentInstance;
+    expect(cmp.showSubscribeDialog()).toBe(true);
+    expect(cmp.newCacheName).toBe('');
+    cmp.subscribeCache();
+    expect(subscribeCache).not.toHaveBeenCalled();
   });
 
   it('drops the picked cache from the address and lists the caches this project can subscribe to', async () => {

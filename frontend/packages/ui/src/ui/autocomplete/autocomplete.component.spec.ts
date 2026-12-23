@@ -19,6 +19,7 @@ import { AutoCompleteComponent, AutoCompleteSuggestion } from './autocomplete.co
       [suggestions]="suggestions()"
       (completeMethod)="queries.set(queries().concat($event.query))"
       (enter)="entered.set(entered() + 1)"
+      [forceSelection]="onlySuggestions()"
       [ngModel]="name()"
       (ngModelChange)="name.set($event)"
     ></gr-autocomplete>
@@ -28,6 +29,7 @@ class HostComponent {
   suggestions = signal<(string | AutoCompleteSuggestion)[]>([]);
   queries = signal<string[]>([]);
   entered = signal(0);
+  onlySuggestions = signal(false);
   name = signal('');
 }
 
@@ -49,6 +51,40 @@ async function render() {
 const options = () => Array.from(document.querySelectorAll('.gr-autocomplete__option')) as HTMLElement[];
 
 describe('AutoCompleteComponent', () => {
+  describe('with forceSelection', () => {
+    async function renderOnlySuggestions() {
+      const rendered = await render();
+      rendered.fixture.componentInstance.onlySuggestions.set(true);
+      rendered.fixture.componentInstance.suggestions.set([{ label: 'Main Cache (main)', value: 'main' }]);
+      rendered.fixture.detectChanges();
+      return { ...rendered, name: () => rendered.fixture.componentInstance.name() };
+    }
+
+    it('never reports typed text that no suggestion holds', async () => {
+      const { input, type, name } = await renderOnlySuggestions();
+      type('../../exec/1/run?');
+      input().dispatchEvent(new Event('blur'));
+      expect(name()).toBe('');
+    });
+
+    it('drops the picked value once the text changes', async () => {
+      const { input, type, name } = await renderOnlySuggestions();
+      type('main');
+      input().dispatchEvent(new Event('blur'));
+      expect(name()).toBe('main');
+      type('mai');
+      expect(name()).toBe('');
+    });
+
+    it('picks a fully typed name on Enter', async () => {
+      const { fixture, input, type, name } = await renderOnlySuggestions();
+      type('main');
+      input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+      expect(name()).toBe('main');
+      expect(fixture.componentInstance.entered()).toBe(0);
+    });
+  });
+
   it('asks the caller to complete on every keystroke', async () => {
     const { fixture, type } = await render();
     type('my');

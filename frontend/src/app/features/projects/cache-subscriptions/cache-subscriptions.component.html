@@ -100,7 +100,7 @@
       [suggestions]="cacheSuggestions()"
       (completeMethod)="onCacheSearch($event)"
       placeholder="e.g. my-cache"
-      [forceSelection]="false"
+      forceSelection
       (enter)="subscribeCache()"
     />
   </gr-form-field>
