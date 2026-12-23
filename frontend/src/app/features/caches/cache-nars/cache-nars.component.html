@@ -105,7 +105,7 @@
         }
         @for (row of rows(); track row.hash) {
           <tr class="is-clickable" (click)="show(row)">
-            <td class="package-name-cell-break-anywhere">{{ row.package }}</td>
+            <td class="package-name-cell-break-anywhere">{{ row.package }}@if (!row.signed) { <gr-badge severity="neutral" data-testid="unsigned-badge">Unsigned</gr-badge>}</td>
             <td class="package-nix-store-hash" [title]="row.hash"><code class="mono">{{ row.hash }}</code></td>
             <td class="num">{{ formatBytes(row.nar_size) }}</td>
             <td class="num">{{ formatBytes(row.file_size) }}</td>

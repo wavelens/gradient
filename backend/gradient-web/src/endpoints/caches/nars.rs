@@ -6,7 +6,8 @@
 use super::helpers::{content_variant_served_by_cache, delete_nar_from_cache};
 use super::refusal::CacheRefusal;
 use crate::access::{
-    Caller, ProjectItemAccessRequirement, ProjectItemLocation, can_access_project_resource,
+    Caller, ProjectItemAccessRequirement, ProjectItemLocation, caller_cache_mask,
+    can_access_project_resource,
 };
 use crate::api_spec::CachePath;
 use crate::audit::Audit;
@@ -14,6 +15,7 @@ use crate::authorization::ApiKeyContext;
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::{OptionExt, ok_json};
+use crate::permissions::{CachePermission, cache_mask_grants};
 use crate::resource::Resource;
 use crate::scope::{CacheScope, Readable, Requires, RequiresOrApiKey, can};
 use crate::store_paths::{original_text, stored_hash};
@@ -84,7 +86,10 @@ fn build_nar_detail_from_cached_path_row_with_signature_references_pinning_user_
         created_at: path.created_at,
         last_fetched_at: signature.last_fetched_at,
         fetch_count: signature.fetch_count,
-        signed: signature.signature.is_some(),
+        signed: signature
+            .signature
+            .or(signature.previous_signing_key_signature)
+            .is_some(),
         pinned_at: signature.pinned_at,
         pinned_by_username,
         retaining_project_tasks,
@@ -168,12 +173,18 @@ type PaginatedNarSummary = Paginated<NarSummary>;
     operation_id = "listCacheNars",
     tag = "caches",
     summary = "List cached NARs",
-    description = "Return a paginated list of NARs (cached store paths) with a current signature from this cache. Use `pinned=true` to list pinned paths only. Use `pinned=false` to list unpinned paths only. Public caches allow anonymous access. Other caches require `readStore`.",
+    description = "Return a paginated list of the NARs (cached store paths) that this cache signed. Callers with `writeStore` also get unsigned paths, marked with `signed: false`. Use `pinned=true` to list pinned paths only and `pinned=false` to list unpinned paths only. The name of the pinning user is only visible with `viewCache`. Public caches allow anonymous access. Other caches require `readStore`.",
     params(CachePath, NarListQuery, PaginationParams),
     responses((status = OK, description = "Paginated NAR list", body = PaginatedNarSummary), WebError)
 )]
 pub async fn list(
-    CacheScope { cache, db, .. }: CacheScope<Readable>,
+    CacheScope {
+        cache,
+        db,
+        user,
+        api_key,
+        ..
+    }: CacheScope<Readable>,
     Query(q): Query<NarListQuery>,
     Query(pagination): Query<PaginationParams>,
 ) -> WebResult<Json<BaseResponse<Paginated<NarSummary>>>> {
@@ -208,11 +219,15 @@ pub async fn list(
         },
         None => None,
     };
+    let caller = Caller::from_user_and_api_key(&user, api_key.as_ref());
+    let cache_mask = caller_cache_mask(&db.web_db, caller, cache.id, api_key.as_ref()).await?;
+    let can_view_cache = cache_mask_grants(cache_mask, CachePermission::ViewCache);
     let filter = NarFilter {
         cache: cache.id,
         hash_prefix: hash_prefix.as_deref(),
         package: q.package.as_deref().filter(|s| !s.is_empty()),
         pinned: q.pinned,
+        include_unsigned_paths: cache_mask_grants(cache_mask, CachePermission::WriteStore),
     };
 
     let total = gradient_db::cached_paths::count_in_cache(&db.web_db, filter).await?;
@@ -224,6 +239,7 @@ pub async fn list(
     .map(|item| NarSummary {
         hash: original_text(&mapper, item.hash),
         store_path: original_text(&mapper, item.store_path),
+        pinned_by_username: item.pinned_by_username.filter(|_| can_view_cache),
         ..item
     })
     .collect();
@@ -242,7 +258,7 @@ pub async fn list(
     operation_id = "getCacheNar",
     tag = "caches",
     summary = "Get NAR detail",
-    description = "Returns full metadata for a NAR signed by this cache, including references,\nderiver, content-addressed flag, fetch count, and signature presence.\nPublic caches allow anonymous access; otherwise requires `readStore`.",
+    description = "Returns full metadata for a NAR signed by this cache, including references,\nderiver, content-addressed flag, fetch count, and signature presence.\nThe name of the pinning user is only visible with `viewCache`.\nPublic caches allow anonymous access; otherwise requires `readStore`.",
     params(CachePath, ("hash" = String, Path)),
     responses((status = OK, description = "NAR detail", body = NarDetail), WebError)
 )]
@@ -273,7 +289,12 @@ pub async fn show(
         .split_whitespace()
         .map(str::to_owned)
         .collect();
-    let pinned_by_username = match sig.pinned_by_user_id {
+    let caller = Caller::from_user_and_api_key(&user, api_key.as_ref());
+    let cache_mask = caller_cache_mask(&db.web_db, caller, cache.id, api_key.as_ref()).await?;
+    let pinned_by_user_id = sig
+        .pinned_by_user_id
+        .filter(|_| cache_mask_grants(cache_mask, CachePermission::ViewCache));
+    let pinned_by_username = match pinned_by_user_id {
         Some(user) => by_id::<EUser, _>(&db.web_db, user)
             .await?
             .map(|user| user.username),
@@ -281,13 +302,8 @@ pub async fn show(
     };
     let holders =
         gradient_db::cached_paths::projects_and_tasks_for_store_path(&db.web_db, &hash).await?;
-    let retaining_project_tasks = viewable_project_tasks(
-        &db,
-        Caller::from_user_and_api_key(&user, api_key.as_ref()),
-        api_key.as_ref(),
-        holders.pairs,
-    )
-    .await?;
+    let retaining_project_tasks =
+        viewable_project_tasks(&db, caller, api_key.as_ref(), holders.pairs).await?;
     Ok(ok_json(build_nar_detail_from_cached_path_row_with_signature_references_pinning_user_and_store_path_mapper(
         cp,
         sig,
@@ -409,16 +425,28 @@ pub async fn remove_cache_nar_pin(
     operation_id = "getCacheNarStats",
     tag = "caches",
     summary = "NAR aggregate statistics",
-    description = "Returns aggregate counts and sizes for all NARs signed by this cache.\nPublic caches allow anonymous access; otherwise requires `readStore`.",
+    description = "Returns aggregate counts and sizes for all NARs signed by this cache.\nCallers with `writeStore` also get unsigned paths counted.\nPublic caches allow anonymous access; otherwise requires `readStore`.",
     params(CachePath),
     responses((status = OK, description = "NAR aggregates", body = NarStats), WebError)
 )]
 pub async fn stats(
-    CacheScope { cache, db, .. }: CacheScope<Readable>,
+    CacheScope {
+        cache,
+        db,
+        user,
+        api_key,
+        ..
+    }: CacheScope<Readable>,
 ) -> WebResult<Json<BaseResponse<NarStats>>> {
-    let row = gradient_db::cached_paths::totals_of_cache(&db.web_db, cache.id)
-        .await?
-        .context("stats query returned no row")?;
+    let caller = Caller::from_user_and_api_key(&user, api_key.as_ref());
+    let cache_mask = caller_cache_mask(&db.web_db, caller, cache.id, api_key.as_ref()).await?;
+    let row = gradient_db::cached_paths::totals_of_cache(
+        &db.web_db,
+        cache.id,
+        cache_mask_grants(cache_mask, CachePermission::WriteStore),
+    )
+    .await?
+    .context("stats query returned no row")?;
 
     Ok(ok_json(NarStats::from(row)))
 }
@@ -543,6 +571,7 @@ mod viewable_project_tasks_tests {
             targets: Default::default(),
             allowed_ips: Vec::new(),
             job_binding: None,
+            api_key_id: None,
             project_or_cache_key_id: None,
         }
     }

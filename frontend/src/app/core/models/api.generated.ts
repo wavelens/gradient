@@ -2226,6 +2226,7 @@ export interface NarSummary {
   last_fetched_at?: string | null;
   pinned_at?: string | null;
   pinned_by_username?: string | null;
+  signed: boolean;
 }
 
 export interface NarUploadForm {

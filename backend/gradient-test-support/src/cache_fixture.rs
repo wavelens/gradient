@@ -385,6 +385,7 @@ pub async fn public_cache_list_one_signed_nar() -> Arc<ServerState> {
     nar_row.insert("last_fetched_at", Value::ChronoDateTime(Some(test_date())));
     nar_row.insert("pinned_at", Value::ChronoDateTime(Some(test_date())));
     nar_row.insert("pinned_by_username", Value::String(Some("alice".into())));
+    nar_row.insert("signed", Value::Bool(Some(true)));
 
     let db = mock_db()
         .append_query_results([vec![cache_row()]])

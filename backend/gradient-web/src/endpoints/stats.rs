@@ -105,19 +105,38 @@ async fn aggregate_storage<C: sea_orm::ConnectionTrait>(
     operation_id = "getCacheStats",
     tag = "caches",
     summary = "Get cache statistics",
-    description = "Returns bandwidth and hit statistics for the cache. Visible to anyone for public caches, and to cache members or members of any project subscribed to a private cache (matching `GET /caches/{cache}`); other callers receive `404`.",
+    description = "Returns bandwidth and hit statistics for the cache. Totals of stored paths include unsigned paths only for callers with `writeStore`. Visible to anyone for public caches, and to cache members or members of any project subscribed to a private cache (matching `GET /caches/{cache}`); other callers receive `404`.",
     params(CachePath, TrafficParams),
     responses((status = OK, description = "Cache statistics", body = CacheStatsResponse), WebError)
 )]
 pub async fn get_cache_stats(
-    CacheScope { cache, .. }: CacheScope<Readable>,
+    CacheScope {
+        cache,
+        user,
+        api_key,
+        ..
+    }: CacheScope<Readable>,
     state: State<Arc<ServerState>>,
     Query(TrafficParams { traffic }): Query<TrafficParams>,
 ) -> WebResult<Json<BaseResponse<CacheStatsResponse>>> {
     let sent = traffic.metric();
-    let totals = gradient_db::cached_paths::totals_of_cache(&state.web_db, cache.id)
-        .await
-        .map_err(WebError::from)?;
+    let cache_mask = crate::access::caller_cache_mask(
+        &state.web_db,
+        crate::access::Caller::from_user_and_api_key(&user, api_key.as_ref()),
+        cache.id,
+        api_key.as_ref(),
+    )
+    .await?;
+    let totals = gradient_db::cached_paths::totals_of_cache(
+        &state.web_db,
+        cache.id,
+        crate::permissions::cache_mask_grants(
+            cache_mask,
+            crate::permissions::CachePermission::WriteStore,
+        ),
+    )
+    .await
+    .map_err(WebError::from)?;
 
     let (storage_minutes, storage_hours, storage_days, storage_weeks, minutes, hours, days, weeks) =
         tokio::try_join!(

@@ -170,6 +170,15 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Paths that a project recorded before remain after a later switch of `trust.isolateProjects` from off to on. Set this option before the upgrade on instances with no trust between users.
 - A project in `trust.isolateProjects = true` can use only its own paths, paths from caches that the project can read and .drv files or content-addressed paths. The server checked those .drv files and content-addressed paths against the contents.
 
+- Members of other projects can no longer read a shared build in `trust.isolateProjects = true`. Diagnostic reports leave out jobs, failure messages and stored paths of other projects.
+
+### Cache Contents and Download Links
+
+- The path list and the statistics of a cache contain only signed paths. Users with `writeStore` also see unsigned paths.
+- The name of the user who pinned a path is only visible with `viewCache`.
+- Download links with a 1-hour token fail after the creator of the link loses access to the build. Links from before the upgrade are invalid.
+- Files of a task with signing off are only available to users with a role in the project, even in public projects.
+
 ### Storage Cleanup
 
 - The server now writes an id into the NAR storage (file `nars/storage-id`) and into the database. Cleanup deletes nothing when the ids differ or the file is missing. An unmounted volume or wrong storage settings can't empty the database.

@@ -23,6 +23,7 @@ const NAR = {
   file_size: 512,
   created_at: '2026-10-05T10:00:00',
   last_fetched_at: null,
+  signed: true,
 };
 const PAGE: Paginated<NarSummary[]> = { items: [NAR], total: 1, page: 1, per_page: 50 };
 
@@ -175,6 +176,14 @@ describe('CacheNarsComponent delete', () => {
     fixture.componentInstance.askDelete(NAR);
     expect(service.deleteCacheNar).not.toHaveBeenCalled();
     expect(fixture.componentInstance.rows()).toEqual([NAR]);
+  });
+});
+
+describe('CacheNarsComponent signing', () => {
+  it('marks only the unsigned rows', () => {
+    const items = [NAR, { ...NAR, hash: 'def456', signed: false }];
+    const { root } = render(() => of({ ...PAGE, items, total: 2 }));
+    expect(root.querySelectorAll('[data-testid="unsigned-badge"]')).toHaveLength(1);
   });
 });
 

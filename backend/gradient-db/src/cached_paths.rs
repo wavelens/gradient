@@ -61,15 +61,30 @@ crate::sql! {
          SET last_fetched_at = $1, fetch_count = fetch_count + 1 \
          WHERE cache = $2 AND store_path_hash = $3",
         params = [Now, CacheId, CachedPathHash];
+}
 
-    NAR_STATS = "SELECT COUNT(*) AS total_nars, \
+const FETCHABLE_PATH_SQL: &str = "coalesce(cps.signature, cps.previous_signing_key_signature) IS NOT NULL \
+     AND EXISTS (SELECT 1 FROM cache served_cache WHERE served_cache.id = cps.cache AND served_cache.active)";
+
+fn nar_stats_sql(where_sql: &str) -> String {
+    format!(
+        "SELECT COUNT(*) AS total_nars, \
                 COALESCE(SUM(cp.nar_size),0)::bigint AS total_nar_size, \
                 COALESCE(SUM(COALESCE(cp.file_size, cp.nar_size)),0)::bigint AS total_file_size, \
                 MAX(cp.created_at) AS last_uploaded_at, \
                 MIN(cps.last_fetched_at) AS oldest_fetched_at \
          FROM cached_path_signature cps \
          JOIN cached_path cp ON cp.id = cps.cached_path \
-         WHERE cps.cache = $1",
+         WHERE {where_sql}"
+    )
+}
+
+crate::sql_fn! {
+    NAR_STATS = || nar_stats_sql("cps.cache = $1"),
+        params = [CacheId],
+        tier = Bulk;
+
+    SIGNED_PATH_STATS = || nar_stats_sql(&format!("cps.cache = $1 AND {FETCHABLE_PATH_SQL}")),
         params = [CacheId],
         tier = Bulk;
 }
@@ -212,8 +227,14 @@ pub struct CacheTotals {
 pub async fn totals_of_cache<C: ConnectionTrait>(
     db: &C,
     cache: CacheId,
+    include_unsigned_paths: bool,
 ) -> Result<Option<CacheTotals>, DbErr> {
-    CacheTotals::find_by_statement(NAR_STATS.bind([Value::Uuid(Some(cache.into_inner()))]))
+    let stats = if include_unsigned_paths {
+        &NAR_STATS
+    } else {
+        &SIGNED_PATH_STATS
+    };
+    CacheTotals::find_by_statement(stats.bind([Value::Uuid(Some(cache.into_inner()))]))
         .one(db)
         .await
 }
@@ -237,7 +258,8 @@ fn nars_select_sql(
     format!(
         "SELECT cp.hash, cp.hash || '-' || cp.package AS store_path, cp.package, \
                 cp.nar_size, COALESCE(cp.file_size, cp.nar_size) AS file_size, cp.created_at, cps.last_fetched_at, \
-                cps.pinned_at, u.username AS pinned_by_username \
+                cps.pinned_at, u.username AS pinned_by_username, \
+                coalesce(cps.signature, cps.previous_signing_key_signature) IS NOT NULL AS signed \
          FROM cached_path_signature cps \
          JOIN cached_path cp ON cp.id = cps.cached_path \
          LEFT JOIN \"user\" u ON u.id = cps.pinned_by_user_id \
@@ -250,13 +272,13 @@ fn nars_select_sql(
 // The package filter is a substring match that no index can answer. The cache scan is the plan, not
 // a missing index.
 crate::sql_fn! {
-    NARS_LIST_COUNT = || nars_count_sql("cps.cache = $1 AND cp.hash LIKE $2 AND cp.package LIKE $3"),
+    NARS_LIST_COUNT = || nars_count_sql(&format!("cps.cache = $1 AND cp.hash LIKE $2 AND cp.package LIKE $3 AND {FETCHABLE_PATH_SQL}")),
         params = [CacheId, Text("abc%"), Text("%hello%")],
         tier = Bulk,
         budget = crate::sql::Budget::bulk().seq_scan_allowed();
 
     NARS_LIST_SELECT = || nars_select_sql(
-        "cps.cache = $1 AND cp.hash LIKE $2 AND cp.package LIKE $3",
+        &format!("cps.cache = $1 AND cp.hash LIKE $2 AND cp.package LIKE $3 AND {FETCHABLE_PATH_SQL}"),
         "cp.created_at",
         "DESC",
         4,
@@ -273,6 +295,7 @@ pub struct NarFilter<'a> {
     pub hash_prefix: Option<&'a str>,
     pub package: Option<&'a str>,
     pub pinned: Option<bool>,
+    pub include_unsigned_paths: bool,
 }
 
 impl NarFilter<'_> {
@@ -294,6 +317,9 @@ impl NarFilter<'_> {
             Some(true) => where_clauses.push("cps.pinned_at IS NOT NULL".to_string()),
             Some(false) => where_clauses.push("cps.pinned_at IS NULL".to_string()),
             None => {}
+        }
+        if !self.include_unsigned_paths {
+            where_clauses.push(FETCHABLE_PATH_SQL.to_string());
         }
 
         (where_clauses.join(" AND "), values)
@@ -534,6 +560,65 @@ mod tests {
             vec!["1".to_owned()],
             "A signature row in the cache counts as one fetch."
         );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn unsigned_paths_are_listed_and_counted_only_for_callers_that_may_see_them() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        crate::rows::insert::<EUser, _>(&conn, rows::user())
+            .await
+            .expect("the owner is written");
+        let cache = crate::rows::insert::<ECache, _>(&conn, rows::cache())
+            .await
+            .expect("the cache is written")
+            .id;
+        db.execute(&format!(
+            "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_hash, nar_size, created_at) \
+             SELECT uuidv7(), h, h, h, 'sha256:file', 'sha256:nar', 1, now() \
+             FROM unnest(ARRAY['signed', 'rotating', 'unsigned']) h; \
+             INSERT INTO cached_path_signature (id, cached_path, cache, signature, previous_signing_key_signature, fetch_count, created_at) \
+             SELECT uuidv7(), id, '{cache}', \
+                    CASE hash WHEN 'signed' THEN decode('00', 'hex') END, \
+                    CASE hash WHEN 'rotating' THEN decode('00', 'hex') END, 0, now() \
+             FROM cached_path",
+        ))
+        .await;
+        let listed = async |include_unsigned_paths| {
+            let filter = || NarFilter {
+                cache,
+                hash_prefix: None,
+                package: None,
+                pinned: None,
+                include_unsigned_paths,
+            };
+            let mut paths: Vec<(String, bool)> =
+                page_in_cache(&conn, filter(), NarOrder::CreatedAt, true, 10, 0)
+                    .await
+                    .expect("list")
+                    .into_iter()
+                    .map(|path| (path.hash, path.signed))
+                    .collect();
+            paths.sort_unstable();
+            let count = count_in_cache(&conn, filter()).await.expect("count");
+            let totals = totals_of_cache(&conn, cache, include_unsigned_paths)
+                .await
+                .expect("totals")
+                .expect("row");
+            assert_eq!(count, paths.len() as u64);
+            assert_eq!(totals.total_nars, paths.len() as i64);
+            paths
+        };
+
+        let signed = [("rotating".to_owned(), true), ("signed".to_owned(), true)];
+        assert_eq!(listed(false).await, signed);
+        assert_eq!(
+            listed(true).await,
+            [&signed[..], &[("unsigned".to_owned(), false)]].concat()
+        );
+        db.execute("UPDATE cache SET active = false").await;
+        assert_eq!(listed(false).await, []);
         db.finish().await;
     }
 

@@ -19,6 +19,7 @@ const unpinnedCacheNar: NarSummary = {
   file_size: 512,
   created_at: '2026-10-05T10:00:00',
   last_fetched_at: null,
+  signed: true,
 };
 const pinnedNarSummary: NarSummary = { ...unpinnedCacheNar, pinned_at: '2026-10-06T10:00:00', pinned_by_username: 'alice' };
 

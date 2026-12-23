@@ -122,6 +122,7 @@ mod tests {
             last_fetched_at: None,
             pinned_at: None,
             pinned_by_username: None,
+            signed: true,
         }
     }
 

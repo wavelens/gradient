@@ -25,6 +25,7 @@ pub struct NarSummary {
     pub last_fetched_at: Option<NaiveDateTime>,
     pub pinned_at: Option<NaiveDateTime>,
     pub pinned_by_username: Option<String>,
+    pub signed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize, utoipa::ToSchema)]
