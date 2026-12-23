@@ -72,8 +72,11 @@ impl ReportFileWriter {
                     .map(|value| change.apply(&mut self.redactor, &self.mapper, column, value));
             }
         }
-        self.manifest
-            .push(manifest_row(spec, &self.opts, self.superuser, rows.len()));
+        let mut manifest = manifest_row(spec, &self.opts, self.superuser, rows.len());
+        if self.config.trust.isolate_projects && !self.superuser {
+            manifest.filter = format!("{}, data of other projects removed", manifest.filter);
+        }
+        self.manifest.push(manifest);
         if spec.has_free_text() {
             self.pending.push((spec, rows));
             return Ok(());

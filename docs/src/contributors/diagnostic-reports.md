@@ -76,6 +76,7 @@ The `report_manifest` table records, for each table, how many rows existed and h
 | Workers of this evaluation | `worker_connection` and `worker_sample`, from worker creation until finish or until the report |
 
 - Check the `scope` column before trusting any count.
+- Reports in `trust.isolateProjects = true` leave out jobs, failure messages and stored paths of other projects. The `filter` column then holds `data of other projects removed`. Reports for superusers with `include_instance` keep this data.
 - `worker_connection` and `worker_sample` carry no project. Their telemetry rows describe the worker itself.
 - Under a fleet of team workers, `worker_registration` stays empty. Worker names live in `team_worker`.
 

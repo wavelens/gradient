@@ -7,6 +7,7 @@
 mod config_snapshot;
 mod extract;
 mod guarantee;
+mod isolation;
 mod json_values;
 mod logs;
 mod redact;
@@ -74,7 +75,10 @@ pub async fn generate_report(
             .await?
     };
     for spec in requested_tables(&opts) {
-        let rows = fetch_rows(&snapshot, spec, &access).await?;
+        let mut rows = fetch_rows(&snapshot, spec, &access).await?;
+        if ctx.config.trust.isolate_projects && !access.superuser {
+            isolation::remove_other_projects(&snapshot, &access, spec, &mut rows).await?;
+        }
         writer = run_blocking(move || {
             writer.write_table(spec, rows)?;
             Ok(writer)

@@ -459,7 +459,7 @@ fn project_trusts_content_producer_sql(producer: &str, project: &str) -> String 
 
 pub const ISOLATE_PROJECTS_SETTING_NAME: &str = "gradient.isolate_projects";
 
-fn project_isolation_enabled_sql() -> String {
+pub(crate) fn project_isolation_enabled_sql() -> String {
     format!(
         "coalesce(nullif(current_setting('{ISOLATE_PROJECTS_SETTING_NAME}', true), '')::boolean, true)"
     )
@@ -484,6 +484,32 @@ fn project_trusts_signed_public_cache_on_shared_instance_sql(variant: &str) -> S
             AND coalesce(trust_public_signed.signature, trust_public_signed.previous_signing_key_signature) IS NOT NULL))",
         isolated = project_isolation_enabled_sql(),
     )
+}
+
+crate::sql_fn! {
+    TRUSTED_PATH_IDS = || format!(
+        "SELECT cp.id FROM cached_path cp WHERE cp.id = ANY($1::uuid[]) AND {trusted}",
+        trusted = project_trusts_content_variant_exists_sql("cp.id", "$2::uuid"),
+    ),
+        params = [CachedPathIds(64), ProjectId];
+}
+
+pub async fn trusted_path_ids<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+    paths: &[CachedPathId],
+) -> Result<std::collections::HashSet<CachedPathId>, DbErr> {
+    let mut trusted = std::collections::HashSet::new();
+    for chunk in paths.chunks(crate::IN_CHUNK_SIZE) {
+        let ids: Vec<uuid::Uuid> = chunk.iter().map(|id| id.into_inner()).collect();
+        for row in db
+            .query_all_raw(TRUSTED_PATH_IDS.bind([ids.into(), project.into()]))
+            .await?
+        {
+            trusted.insert(CachedPathId::new(row.try_get("", "id")?));
+        }
+    }
+    Ok(trusted)
 }
 
 pub fn project_trusts_content_variant_exists_sql(variant: &str, project: &str) -> String {
