@@ -47,6 +47,7 @@ async fn prod_cache(server: &MockServer) {
                 "active": true,
                 "can_edit": true,
                 "permissions": ["manageCacheSettings"],
+                "public_caches_using_login": [],
                 "managed": false,
                 "public": false,
                 "public_key": "prod:key",

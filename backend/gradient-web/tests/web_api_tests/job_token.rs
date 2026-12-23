@@ -142,15 +142,15 @@ async fn send_evaluation_request_with_job_token_for_parent_exec_job(
         ..Default::default()
     }];
     let db = db
-        .append_query_results([vec![evaluation_row]])
+        .append_query_results([vec![evaluation_row.clone()]])
         .append_query_results([vec![task()]])
         .append_query_results([vec![project()]])
-        .append_query_results([access.clone()])
+        .append_query_results([access])
         .append_query_results([vec![admin_role()]]);
     let db = match route {
         "builds" => db
-            .append_query_results([access])
-            .append_query_results([vec![admin_role()]]),
+            .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
+            .append_query_results([vec![evaluation_row]]),
         "" => (0..5).fold(db, |db, _| {
             db.append_query_results([Vec::<BTreeMap<String, Value>>::new()])
         }),

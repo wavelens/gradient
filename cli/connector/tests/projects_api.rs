@@ -167,7 +167,7 @@ async fn get_readiness_decodes_team_without_workers_and_pending_cache_subscripti
                 "ready": false,
                 "subscriptions": [{
                     "id": "00000000-0000-0000-0000-000000000003", "name": "main",
-                    "display_name": "Main", "mode": "ReadWrite", "status": "pending",
+                    "display_name": "Main", "public": false, "mode": "ReadWrite", "status": "pending",
                     "managed": false, "sign_outputs": true, "approvers": ["admin"]
                 }]
             },
