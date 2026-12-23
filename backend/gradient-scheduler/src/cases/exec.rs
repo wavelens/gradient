@@ -1346,6 +1346,12 @@ async fn dispatched_continuation(case: &SchedulerCase) -> Assignment {
 async fn a_queued_continuation_is_dispatched_as_an_eval_job_of_its_evaluation() {
     let e1 = EvaluationId::now_v7();
     let case = with_queued_continuation(e1).await;
+    case.db
+        .execute(
+            "UPDATE evaluation SET repository = 'https://example.com/r?dir=nix/hosts', \
+             flake_source = '/nix/store/00000000000000000000000000000000-source'",
+        )
+        .await;
 
     let assignment = dispatched_continuation(&case).await;
 
@@ -1353,6 +1359,11 @@ async fn a_queued_continuation_is_dispatched_as_an_eval_job_of_its_evaluation() 
     let Job::Flake(flake) = &assignment.job else {
         panic!("after 1: a flake job")
     };
+    assert_eq!(
+        flake.flake_dir.as_deref(),
+        Some("nix/hosts"),
+        "after 1: the flake directory"
+    );
     assert_eq!(
         flake.wildcards,
         vec![CONTINUED_ATTR.to_owned()],

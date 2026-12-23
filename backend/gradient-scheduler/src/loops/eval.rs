@@ -205,6 +205,7 @@ fn continuation_eval_job(
     job.run_overrides = pending.job.run_overrides.clone();
     job.nix_evaluation_fetch_url_access = pending.job.nix_evaluation_fetch_url_access.clone();
     job.nix_channels = pending.job.nix_channels.clone();
+    job.flake_dir = pending.job.flake_dir.clone();
     Some(PendingEvalJob {
         job,
         shared_direct_input_store_paths_with_probe_words_and_nar_sizes: maps
