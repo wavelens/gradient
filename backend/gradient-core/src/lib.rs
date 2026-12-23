@@ -485,6 +485,7 @@ pub async fn init_state(
         &gradient_state::StateCheckSettings {
             delete_state: cli.state.delete,
             email_enabled: cli.email.enable,
+            serve_url: cli.server.serve_url.clone(),
             instance_base_url: cli.gitea_app_config().map(|app| app.instance_base_url),
         },
         &gradient_state::LocalServerState {

@@ -202,6 +202,7 @@ mod tests {
             credentials_dir: dir,
             host_name: "host",
             email_enabled: false,
+            serve_url: "",
             user_url_destination_allowlist: &Default::default(),
         };
         app.apply_project_git_https_credentials(&HashMap::from([(project.name.clone(), project)]))

@@ -108,6 +108,7 @@ mod tests {
             credentials_dir: credentials,
             host_name: "host",
             email_enabled: false,
+            serve_url: "",
             user_url_destination_allowlist: &Default::default(),
         };
         app.apply_project_secrets(&HashMap::from([(project.name.clone(), project)]))

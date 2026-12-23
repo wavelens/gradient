@@ -91,6 +91,7 @@ impl TemporaryCredentialsDirectoryAndCryptSecretWithStateApply {
             &StateCheckSettings {
                 delete_state,
                 email_enabled: false,
+                serve_url: "https://gradient.example.com".into(),
                 instance_base_url: None,
             },
             server,

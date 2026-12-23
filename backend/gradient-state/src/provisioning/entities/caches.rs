@@ -74,11 +74,6 @@ impl<'a> StateApplicator<'a> {
 
             let public_key = general_purpose::STANDARD.encode(&key_bytes[key_bytes.len() - 32..]);
 
-            let encrypted_signing_key = self.encrypt_to_b64(
-                signing_key,
-                &format!("signing key for cache '{}'", state_cache.name),
-            )?;
-
             let declared_id = parse_optional_uuid_string_as_typed_id::<CacheId>(
                 "Cache",
                 &state_cache.name,
@@ -109,6 +104,9 @@ impl<'a> StateApplicator<'a> {
             let now = now();
 
             let cache_id = if let Some(existing) = existing_cache {
+                let existing = self
+                    .apply_signing_key(existing, signing_key, public_key)
+                    .await?;
                 let mut cache_model: cache::ActiveModel = existing.clone().into();
                 cache_model.name = Set(state_cache.name.clone());
                 cache_model.display_name = Set(state_cache.display_name.clone());
@@ -118,8 +116,6 @@ impl<'a> StateApplicator<'a> {
                 cache_model.local_priority = Set(state_cache.local_priority);
                 cache_model.max_storage_gb = Set(state_cache.max_storage_gb);
                 cache_model.pull_through = Set(state_cache.pull_through);
-                cache_model.public_key = Set(public_key.clone());
-                cache_model.private_key = Set(encrypted_signing_key.clone());
                 cache_model.created_by = Set(created_by_id);
                 cache_model.public = Set(state_cache.public);
                 cache_model.managed = Set(true);
@@ -139,7 +135,10 @@ impl<'a> StateApplicator<'a> {
                     priority: state_cache.priority,
                     local_priority: state_cache.local_priority,
                     public_key,
-                    private_key: encrypted_signing_key,
+                    private_key: self.encrypt_to_b64(
+                        signing_key,
+                        &format!("signing key for cache '{}'", state_cache.name),
+                    )?,
                     public: state_cache.public,
                     created_by: created_by_id,
                     created_at: now,
@@ -201,6 +200,43 @@ impl<'a> StateApplicator<'a> {
         }
 
         Ok(transitions)
+    }
+
+    async fn apply_signing_key(
+        &self,
+        cache: cache::Model,
+        signing_key: &str,
+        public_key: String,
+    ) -> Result<cache::Model, DynError> {
+        let stored = gradient_sources::decrypt_signing_key(self.crypt_secret_file, cache.clone());
+        if cache.public_key == public_key
+            && stored.is_ok_and(|stored| stored.expose() == signing_key)
+        {
+            return Ok(cache);
+        }
+        let private_key = self.encrypt_to_b64(
+            signing_key,
+            &format!("signing key for cache '{}'", cache.name),
+        )?;
+        let retired_public_key = gradient_sources::format_cache_public_key(
+            self.crypt_secret_file,
+            cache.clone(),
+            self.serve_url.to_owned(),
+        )?;
+        if retired_public_key.ends_with(&format!(":{public_key}")) {
+            let mut same_key: cache::ActiveModel = cache.into();
+            same_key.private_key = Set(private_key);
+            same_key.public_key = Set(public_key);
+            return Ok(same_key.update(self.db).await?);
+        }
+        tracing::info!(cache = %cache.name, "Rotated the signing key of the managed cache");
+        Ok(gradient_db::caches::insert_old_cache_key_row_replace_key_pair_and_move_signatures_to_previous_column(
+            self.db,
+            cache,
+            retired_public_key,
+            (private_key, public_key),
+        )
+        .await?)
     }
 
     async fn apply_cache_subscriptions(
@@ -584,7 +620,6 @@ impl<'a> StateApplicator<'a> {
         members: Option<&[StateCacheMemberEntry]>,
         state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<(), DynError> {
-        let mut declared_role_names: HashSet<String> = HashSet::new();
         for entry in roles {
             if matches!(entry.name.as_str(), "Admin" | "Write" | "View") {
                 return Err(format!(
@@ -634,8 +669,6 @@ impl<'a> StateApplicator<'a> {
                 active.insert(self.db).await?;
                 tracing::info!(cache = %cache_name, role = %entry.name, "Created managed cache role");
             }
-
-            declared_role_names.insert(entry.name.clone());
         }
 
         let mut declared_members: HashSet<UserId> = HashSet::new();
@@ -693,31 +726,6 @@ impl<'a> StateApplicator<'a> {
             }
 
             declared_members.insert(user_id);
-        }
-
-        let managed_roles = ECacheRole::find()
-            .filter(CCacheRole::Cache.eq(cache_id))
-            .filter(CCacheRole::Managed.eq(true))
-            .all(self.db)
-            .await?;
-
-        let mut roles_to_delete: Vec<RoleId> = Vec::new();
-        for row in &managed_roles {
-            if !declared_role_names.contains(&row.name) {
-                roles_to_delete.push(row.id);
-            }
-        }
-
-        if !roles_to_delete.is_empty() {
-            for &role_id in &roles_to_delete {
-                ECacheUser::delete_many()
-                    .filter(CCacheUser::Cache.eq(cache_id))
-                    .filter(CCacheUser::Role.eq(role_id))
-                    .exec(self.db)
-                    .await?;
-                ECacheRole::delete_by_id(role_id).exec(self.db).await?;
-                tracing::info!(cache = %cache_name, %role_id, "Deleted managed cache role no longer in state");
-            }
         }
 
         if members.is_none() {
@@ -790,6 +798,7 @@ mod tests {
             credentials_dir: Path::new(""),
             host_name: "host",
             email_enabled: false,
+            serve_url: "",
             user_url_destination_allowlist: &Default::default(),
         };
 
@@ -883,6 +892,7 @@ mod tests {
             credentials_dir: Path::new(""),
             host_name: "host",
             email_enabled: false,
+            serve_url: "",
             user_url_destination_allowlist: &Default::default(),
         };
 
@@ -945,6 +955,7 @@ mod tests {
             credentials_dir: Path::new(""),
             host_name: "host",
             email_enabled: false,
+            serve_url: "",
             user_url_destination_allowlist: &Default::default(),
         };
 
@@ -1036,6 +1047,7 @@ mod tests {
             credentials_dir: Path::new(""),
             host_name: "host",
             email_enabled: false,
+            serve_url: "",
             user_url_destination_allowlist: &Default::default(),
         };
         app.apply_upstream_caches(cache.id, &cache.name, upstreams)
@@ -1251,6 +1263,7 @@ mod tests {
             credentials_dir: Path::new(""),
             host_name: "host",
             email_enabled: false,
+            serve_url: "",
             user_url_destination_allowlist: &Default::default(),
         };
 
@@ -1332,6 +1345,7 @@ mod tests {
             credentials_dir,
             host_name: "host",
             email_enabled: false,
+            serve_url: "",
             user_url_destination_allowlist: &Default::default(),
         };
         let result = app

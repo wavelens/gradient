@@ -107,6 +107,7 @@ async fn apply(db: &DatabaseConnection, tasks: &HashMap<String, StateTask>) -> R
         credentials_dir: &credentials_dir,
         host_name: "host",
         email_enabled: false,
+        serve_url: "",
         user_url_destination_allowlist: &Default::default(),
     };
     let state_users = [(rows::user().username, rows::user().id)]

@@ -1701,6 +1701,7 @@ mod declared_task_trigger_application_tests {
                 credentials_dir: self.dir.path(),
                 host_name: "host",
                 email_enabled: false,
+                serve_url: "",
                 user_url_destination_allowlist: &Default::default(),
             };
             app.apply_task_triggers("test-project", task, triggers)
@@ -2028,6 +2029,7 @@ mod declared_task_git_host_connection_application_tests {
             credentials_dir: dir.path(),
             host_name: "host",
             email_enabled: false,
+            serve_url: "",
             user_url_destination_allowlist: &Default::default(),
         };
         let state_task: StateTask = serde_json::from_value(serde_json::json!({

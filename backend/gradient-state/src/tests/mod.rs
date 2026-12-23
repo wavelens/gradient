@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+mod apply_state_twice_below_parent_tests;
 mod apply_user_identity_tests;
 mod declared_and_team_worker_state_removal_tests;
 mod fixtures;

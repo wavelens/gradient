@@ -51,6 +51,7 @@ pub(super) async fn apply_state_to_database(
         credentials_dir,
         host_name: &server.host_name,
         email_enabled: settings.email_enabled,
+        serve_url: &settings.serve_url,
         user_url_destination_allowlist,
     };
 
@@ -131,5 +132,6 @@ struct StateApplicator<'a> {
     credentials_dir: &'a Path,
     host_name: &'a str,
     email_enabled: bool,
+    serve_url: &'a str,
     user_url_destination_allowlist: &'a gradient_util::http_validation::UserUrlDestinationAllowlist,
 }

@@ -385,6 +385,7 @@ mod tests {
             credentials_dir: Path::new(""),
             host_name: "host",
             email_enabled: false,
+            serve_url: "",
             user_url_destination_allowlist: &Default::default(),
         };
         app.apply_git_host_connections(

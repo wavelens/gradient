@@ -21,6 +21,7 @@ use std::path::Path;
 pub struct StateCheckSettings {
     pub delete_state: bool,
     pub email_enabled: bool,
+    pub serve_url: String,
     pub instance_base_url: Option<String>,
 }
 
