@@ -10,7 +10,7 @@ use crate::authorization::{
     WebSocketUpgradeCredentialRecheckRequestExtractor,
 };
 use crate::endpoints::live::{
-    STREAM_ACCESS_ENDED_CLOSE_REASON, send_websocket_message_to_browser_with_timeout,
+    close_reason_text, send_websocket_message_to_browser_with_timeout,
     stream_access_lost_close_frame,
 };
 use crate::error::{WebError, WebResult};
@@ -27,6 +27,7 @@ use gradient_db::WebDb;
 use gradient_db::exec_jobs::reads::job_uses_secrets;
 use gradient_pool::guest_channels::{GuestChannelEvent, GuestChannelHandle};
 use gradient_scheduler::{GuestChannelOpened, Scheduler};
+use gradient_types::events::access_recheck::AccessCloseReason;
 use gradient_types::*;
 use gradient_util::shutdown::{CancellationToken, Shutdown};
 use gradient_wire::types::GuestChannelKind;
@@ -297,7 +298,7 @@ async fn pipe_terminal<Si, St, E>(
     mut sink: Si,
     mut stream: St,
     opened: GuestChannelOpened,
-    access_lost: impl Future<Output = ()>,
+    access_lost: impl Future<Output = AccessCloseReason>,
     cancel: CancellationToken,
 ) where
     Si: Sink<Message> + Unpin,
@@ -308,15 +309,15 @@ async fn pipe_terminal<Si, St, E>(
     let closed = loop {
         tokio::select! {
             _ = cancel.cancelled() => return,
-            _ = &mut access_lost => {
+            reason = &mut access_lost => {
                 let closed = TerminalEvent::Closed {
                     exit_code: None,
-                    message: Some(STREAM_ACCESS_ENDED_CLOSE_REASON.into()),
+                    message: Some(close_reason_text(reason).into()),
                 };
                 send_terminal_closed_message_then_websocket_close_frame(
                     &mut sink,
                     &closed,
-                    stream_access_lost_close_frame(),
+                    stream_access_lost_close_frame(reason),
                 )
                 .await;
                 return;
@@ -465,7 +466,7 @@ mod tests {
                 sink,
                 client,
                 GuestChannelOpened { handle, events },
-                std::future::ready(()),
+                std::future::ready(AccessCloseReason::Refused),
                 CancellationToken::new(),
             ),
         )
@@ -474,10 +475,13 @@ mod tests {
 
         let closed = TerminalEvent::Closed {
             exit_code: None,
-            message: Some(STREAM_ACCESS_ENDED_CLOSE_REASON.into()),
+            message: Some(close_reason_text(AccessCloseReason::Refused).into()),
         };
         assert_eq!(sent.next().await, Some(closed_frame(&closed)));
-        assert_eq!(sent.next().await, Some(stream_access_lost_close_frame()));
+        assert_eq!(
+            sent.next().await,
+            Some(stream_access_lost_close_frame(AccessCloseReason::Refused))
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -508,7 +512,7 @@ mod tests {
                 sink,
                 client,
                 GuestChannelOpened { handle, events },
-                std::future::pending::<()>(),
+                std::future::pending::<AccessCloseReason>(),
                 CancellationToken::new(),
             ),
         )

@@ -9,8 +9,7 @@ use crate::gateway::{TerminalSize, run_forward, run_shell};
 use crate::gateway_user::{GatewayTarget, gateway_shell_kind};
 use crate::roots::Roots;
 use crate::session::{Session, SshHandles};
-use gradient_types::events::access_recheck::wait_until_access_check_fails;
-use gradient_util::shutdown::CancellationToken;
+use gradient_types::events::access_recheck::{AccessRecheckResult, wait_until_access_check_fails};
 use russh::keys::PrivateKey;
 use russh::server::{
     Auth, ChannelOpenHandle, Handle, Msg, Session as SshSession, VerifiedPublicKey,
@@ -143,18 +142,12 @@ async fn recheck_connection_access_and_disconnect_if_changed(
         || {
             let session = Arc::clone(&session);
             let fingerprint = fingerprint.clone();
-            async move {
-                recheck_session_ssh_key_login_from_database_and_cancel_token_on_change_or_error(
-                    &session,
-                    &fingerprint,
-                )
-                .await
-            }
+            async move { recheck_ssh_key_login(&session, &fingerprint).await }
         },
     );
     tokio::select! {
         () = session.closed.cancelled() => return,
-        () = access_lost => {}
+        _ = access_lost => session.closed.cancel(),
     }
     let _ = connection
         .disconnect(
@@ -165,22 +158,18 @@ async fn recheck_connection_access_and_disconnect_if_changed(
         .await;
 }
 
-pub(crate) async fn recheck_session_ssh_key_login_from_database_and_cancel_token_on_change_or_error(
+pub(crate) async fn recheck_ssh_key_login(
     session: &Session,
     fingerprint: &str,
-) -> bool {
+) -> AccessRecheckResult {
     match check_session_access_still_matches_login(session, fingerprint).await {
-        Ok(true) => return true,
-        Ok(false) => {}
+        Ok(true) => AccessRecheckResult::Allowed,
+        Ok(false) => AccessRecheckResult::Refused,
         Err(error) => {
-            tracing::warn!(
-                %error,
-                "Access recheck of the SSH session failed. Closing the connection."
-            );
+            tracing::warn!(%error, "Access recheck of the SSH session failed");
+            AccessRecheckResult::Unavailable
         }
     }
-    session.closed.cancel();
-    false
 }
 
 impl Drop for Connection {

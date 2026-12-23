@@ -184,16 +184,14 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
                         else {
                             return Err(WebError::invalid_credentials());
                         };
-                        match check_session_access_still_matches_api_key(
+                        check_session_access_still_matches_api_key(
                             &project_store_backend_for_access_recheck,
                             identity,
                             key.project_mask(project),
                         )
-                        .await
-                        {
-                            Ok(true) => Ok(()),
-                            _ => Err(WebError::invalid_credentials()),
-                        }
+                        .await?
+                        .then_some(())
+                        .ok_or_else(WebError::invalid_credentials)
                     }
                 },
             );

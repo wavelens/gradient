@@ -20,6 +20,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures::{Sink, Stream};
 use gradient_core::ServerState;
+use gradient_types::events::access_recheck::AccessCloseReason;
 use gradient_types::events::{Envelope, Event, EventRx, evaluation};
 use gradient_types::*;
 use gradient_util::shutdown::CancellationToken;
@@ -97,7 +98,7 @@ pub async fn live_stream<S, E, F, L>(
     mut rx: EventRx,
     mut select: F,
     lagged: L,
-    access_lost: impl Future<Output = ()> + Send,
+    access_lost: impl Future<Output = AccessCloseReason> + Send,
     cancel: CancellationToken,
 ) where
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Send,
@@ -114,10 +115,10 @@ pub async fn live_stream<S, E, F, L>(
     loop {
         let text = tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = &mut access_lost => {
+            reason = &mut access_lost => {
                 send_websocket_message_to_browser_with_timeout(
                     &mut sink,
-                    stream_access_lost_close_frame(),
+                    stream_access_lost_close_frame(reason),
                 )
                 .await;
                 break;
@@ -156,12 +157,22 @@ pub async fn live_stream<S, E, F, L>(
     }
 }
 
-pub const STREAM_ACCESS_ENDED_CLOSE_REASON: &str = "Access to this stream ended.";
+pub fn close_reason_text(reason: AccessCloseReason) -> &'static str {
+    match reason {
+        AccessCloseReason::Refused => "Access to this stream ended.",
+        AccessCloseReason::CheckUnavailable => {
+            "The server failed to verify access to this stream. Reconnect."
+        }
+    }
+}
 
-pub fn stream_access_lost_close_frame() -> Message {
+pub fn stream_access_lost_close_frame(reason: AccessCloseReason) -> Message {
     Message::Close(Some(CloseFrame {
-        code: close_code::POLICY,
-        reason: STREAM_ACCESS_ENDED_CLOSE_REASON.into(),
+        code: match reason {
+            AccessCloseReason::Refused => close_code::POLICY,
+            AccessCloseReason::CheckUnavailable => close_code::AGAIN,
+        },
+        reason: close_reason_text(reason).into(),
     }))
 }
 
@@ -657,7 +668,7 @@ mod tests {
             skip_lag,
             async move {
                 let _held = (held, bus);
-                std::future::pending::<()>().await;
+                std::future::pending::<AccessCloseReason>().await
             },
             CancellationToken::new(),
         ));
@@ -758,7 +769,7 @@ mod tests {
             skip_lag,
             async move {
                 let _held = (permit, bus);
-                std::future::pending::<()>().await;
+                std::future::pending::<AccessCloseReason>().await
             },
             CancellationToken::new(),
         ));

@@ -637,6 +637,7 @@ mod tests {
     use gradient_fixtures::mock::{empty_db, mock_db};
     use gradient_test_support::state::TestState;
     use gradient_types::CacheId;
+    use gradient_types::events::access_recheck::AccessRecheckResult;
     use harmonia_protocol::daemon::wire::types2::{BuildResultInner, SuccessStatus};
     use harmonia_store_path::StorePath;
     use sea_orm::{DatabaseConnection, Value};
@@ -848,21 +849,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn access_recheck_database_error_closes_session_and_next_drv_query_does_not_read_cache_paths_or_reach_drv_trust_check_and_transaction_log_has_only_ssh_key_lookup()
-     {
+    async fn a_database_error_during_the_access_recheck_keeps_the_session_open() {
         let db = mock_db()
             .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())])
             .into_connection();
-        let session = session_in(TestState::new().web_db(db.clone())).await;
+        let session = session_in(TestState::new().web_db(db)).await;
 
-        assert!(
-            !crate::server::recheck_session_ssh_key_login_from_database_and_cancel_token_on_change_or_error(
-                &session,
-                "SHA256:known",
-            )
-            .await
+        assert_eq!(
+            crate::server::recheck_ssh_key_login(&session, "SHA256:known").await,
+            AccessRecheckResult::Unavailable
         );
-        assert!(session.closed.is_cancelled());
+        assert!(!session.closed.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_answers_the_next_drv_query_without_reading_the_database() {
+        let db = mock_db().into_connection();
+        let session = session_in(TestState::new().web_db(db.clone())).await;
+        session.closed.cancel();
 
         let (_server, mut client) = connect(session).await;
         let drv = StorePath::from_base_path(&format!("{HASH}-hello.drv")).expect("path");
@@ -873,8 +877,7 @@ mod tests {
         assert!(info.map_or(true, |info| info.is_none()));
 
         let log = db.into_transaction_log();
-        assert_eq!(log.len(), 1, "{log:?}");
-        assert!(format!("{log:?}").contains("ssh_key"), "{log:?}");
+        assert!(log.is_empty(), "{log:?}");
     }
 
     #[test]

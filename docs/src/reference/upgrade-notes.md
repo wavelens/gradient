@@ -171,6 +171,11 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Instances with SCIM treat these sign-ins as **Remember me** sign-ins. Their sessions end after 30 days without use and at the latest 90 days after sign-in.
 - Before, these sessions ended after 24 hours without use or when the browser closed.
 
+### Open Connections and Events
+
+- Live streams, terminals, gRPC store calls and SSH sessions stay open during short database outages. Access checks repeat for two minutes. After that, connections close. WebSocket clients receive close code `1013` instead of `1008`.
+- Events `cache.nar.fetched` and `cache.narinfo.served` no longer appear in the event stream. Download counts remain in the cache statistics.
+
 ### Storage Backend
 
 - Use `storage.backend` to select NAR storage. The values are `file` (default), `s3`, or `nix-store`.

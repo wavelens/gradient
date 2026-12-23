@@ -15,7 +15,9 @@ use futures::future::BoxFuture;
 use gradient_db::WebDb;
 use gradient_db::lookup::by_id;
 use gradient_types::events::EventRx;
-use gradient_types::events::access_recheck::wait_until_access_check_fails;
+use gradient_types::events::access_recheck::{
+    AccessCloseReason, AccessRecheckResult, wait_until_access_check_fails,
+};
 use gradient_types::*;
 use gradient_util::debounce::Debounce;
 use std::future::Future;
@@ -67,7 +69,7 @@ struct OpenWebSocketCallerRecheckInputs {
     anonymous_caller_websocket_slot_permit: Option<OwnedSemaphorePermit>,
 }
 
-/// WebSocket connections stay open only while callers hold access rights. Guards recheck credentials and the access rules of the handler every minute and after every audit event for access changes. All failures end the stream. Database errors count as failures.
+/// WebSocket connections stay open only while callers hold access rights. Guards recheck credentials and the access rules of the handler every minute and after every audit event for access changes. A refusal ends the stream. Checks that fail with a database error repeat for 2 minutes.
 pub struct WebSocketAuthorizationRecheck {
     audit_events: EventRx,
     caller_user_id: Option<UserId>,
@@ -187,53 +189,70 @@ impl WebSocketAuthorizationRecheck {
         .watch_caller_access_with_recheck(superuser_permission_check_http_method, recheck)
     }
 
-    pub async fn wait_until_access_lost(self) {
+    pub async fn wait_until_access_lost(self) -> AccessCloseReason {
         let _anonymous_caller_websocket_slot_permit = self.anonymous_caller_websocket_slot_permit;
         let credential_access_recheck_inputs = &self.credential_and_handler_access_check;
         wait_until_access_check_fails(self.audit_events, self.caller_user_id, move || {
             credential_access_recheck_inputs.is_credential_and_access_still_allowed()
         })
-        .await;
+        .await
     }
 }
 
 impl AlreadyOpenConnectionCredentialAndHandlerAccessRecheckInputs {
-    async fn is_credential_and_access_still_allowed(&self) -> bool {
+    async fn is_credential_and_access_still_allowed(&self) -> AccessRecheckResult {
+        web_error_to_check_result(self.check_credential_and_access().await)
+    }
+
+    async fn check_credential_and_access(&self) -> WebResult<()> {
         let Some(token) = &self.token else {
-            return (self.recheck)(None, None).await.is_ok();
+            return (self.recheck)(None, None).await;
         };
         let dependencies = &self.dependencies;
-        let Ok(decoded) = decode_jwt(
+        let decoded = decode_jwt(
             &dependencies.web_db,
             &dependencies.jwt_secret,
             &dependencies.last_used_stamps,
             token.clone(),
         )
         .await
-        else {
-            return false;
-        };
+        .map_err(|status| {
+            if status.is_server_error() {
+                WebError::Internal(anyhow::anyhow!("credential check failed with {status}"))
+            } else {
+                WebError::invalid_credentials()
+            }
+        })?;
         let api_key = decoded.api_key_context().cloned();
         if api_key
             .as_ref()
             .is_some_and(|key| !ip_allowed(self.client_ip, &key.allowed_ips))
         {
-            return false;
+            return Err(WebError::invalid_credentials());
         }
         let Some(user_id) = decoded.user_id() else {
-            return (self.recheck)(None, api_key).await.is_ok();
+            return (self.recheck)(None, api_key).await;
         };
-        let Ok(Some(user)) = by_id::<EUser, _>(&dependencies.web_db, user_id).await else {
-            return false;
-        };
-        if !user.active {
-            return false;
-        }
+        let user = by_id::<EUser, _>(&dependencies.web_db, user_id)
+            .await?
+            .filter(|user| user.active)
+            .ok_or_else(WebError::invalid_credentials)?;
         let user = decoded.user_with_superuser_allowed_for_credential(
             user,
             &self.superuser_permission_check_http_method,
         );
-        (self.recheck)(Some(user), api_key).await.is_ok()
+        (self.recheck)(Some(user), api_key).await
+    }
+}
+
+fn web_error_to_check_result(checked: WebResult<()>) -> AccessRecheckResult {
+    match checked {
+        Ok(()) => AccessRecheckResult::Allowed,
+        Err(error) if error.status().is_server_error() => {
+            tracing::warn!(%error, "Access recheck of an open connection failed");
+            AccessRecheckResult::Unavailable
+        }
+        Err(_) => AccessRecheckResult::Refused,
     }
 }
 
@@ -442,11 +461,12 @@ mod tests {
                 async { Ok(()) }
             });
 
-        assert!(
+        assert_eq!(
             guard
                 .credential_and_handler_access_check
                 .is_credential_and_access_still_allowed()
-                .await
+                .await,
+            AccessRecheckResult::Allowed
         );
         assert_eq!(*seen.lock().expect("lock"), Some((None, Some(key.id))));
     }
@@ -465,18 +485,24 @@ mod tests {
             .expect("the stream ends once the key no longer decodes");
     }
 
-    #[tokio::test]
-    async fn a_database_error_during_the_recheck_ends_the_stream() {
+    #[tokio::test(start_paused = true)]
+    async fn the_stream_ends_only_after_repeated_database_errors_during_the_recheck() {
         let session_owner = UserId::now_v7();
-        let db = mock_db().append_query_errors([DbErr::Custom("database unreachable".into())]);
+        let db = mock_db()
+            .append_query_errors((0..100).map(|_| DbErr::Custom("database unreachable".into())));
         let (events, credential) = credential(db, api_key_token(), Some(session_owner));
         let guard =
             credential.watch_caller_access_with_recheck(Method::GET, |_, _| async { Ok(()) });
         events.publish(audited(Action::SessionRevoke, session_owner));
 
-        tokio::time::timeout(Duration::from_secs(5), guard.wait_until_access_lost())
-            .await
-            .expect("a failed recheck must close the socket");
+        let access_lost = guard.wait_until_access_lost();
+        tokio::pin!(access_lost);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(100), &mut access_lost)
+                .await
+                .is_err()
+        );
+        assert_eq!(access_lost.await, AccessCloseReason::CheckUnavailable);
     }
 
     #[tokio::test]
@@ -594,7 +620,7 @@ mod tests {
             .expect("an event on the account of the stream user must trigger a recheck and end the stream");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn several_queued_access_change_audit_events_cause_one_access_check() {
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&calls);
@@ -608,7 +634,7 @@ mod tests {
         }
 
         let ended =
-            tokio::time::timeout(Duration::from_millis(50), guard.wait_until_access_lost()).await;
+            tokio::time::timeout(Duration::from_secs(5), guard.wait_until_access_lost()).await;
         assert!(ended.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }

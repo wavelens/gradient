@@ -444,8 +444,8 @@ async fn stream_snapshots(
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = &mut access_lost => {
-                let _ = sink.send(stream_access_lost_close_frame()).await;
+            reason = &mut access_lost => {
+                let _ = sink.send(stream_access_lost_close_frame(reason)).await;
                 break;
             }
             incoming = stream.next() => match incoming {
