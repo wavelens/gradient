@@ -157,7 +157,13 @@ impl NixEvaluator {
         })
     }
 
-    pub fn set_restrict_eval_and_allowed_uris(&self, allowed_uris: &[String]) -> Result<()> {
+    pub fn set_restrict_eval_and_allowed_uris(
+        &self,
+        allowed_uris: Option<&[String]>,
+    ) -> Result<()> {
+        let Some(allowed_uris) = allowed_uris else {
+            return Ok(());
+        };
         self.state
             .set_evaluator_setting("allowed-uris", &allowed_uris.join(" "))?;
         self.state.set_evaluator_setting("restrict-eval", "true")?;
@@ -470,5 +476,67 @@ mod tests {
             format!("{stale:#}").contains("disallowed input: absolute path input"),
             "{stale:#}"
         );
+    }
+
+    #[test]
+    fn an_exec_app_setting_with_a_store_path_is_refused_by_name() {
+        if let Some(missing_nix_requirement_skip_line) = first_missing_nix_requirement(false) {
+            eprintln!("{missing_nix_requirement_skip_line}");
+            return;
+        }
+        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
+        let read_app = |config: &str| {
+            let app = format!(
+                r#"({}) {{ program = "/bin/check"; meta.gradient = {{ cpus = 2; env.CONFIG = {config}; }}; }}"#,
+                crate::exec_app::EXEC_APP_EXPR
+            );
+            evaluator
+                .state
+                .eval_from_string(&app, "/")
+                .unwrap()
+                .as_string()
+                .unwrap()
+        };
+
+        let with_store_path = read_app(r#"builtins.toFile "config" "x""#);
+        let plain = read_app(r#""x""#);
+
+        assert!(
+            with_store_path.contains(r#"setting \"env\" references a store path"#),
+            "{with_store_path}"
+        );
+        assert!(plain.contains(r#""CONFIG":"x""#), "{plain}");
+    }
+
+    #[test]
+    fn an_evaluation_never_writes_a_missing_flake_lock_entry_to_the_source() {
+        if let Some(missing_nix_requirement_skip_line) = first_missing_nix_requirement(true) {
+            eprintln!("{missing_nix_requirement_skip_line}");
+            return;
+        }
+        let flake = std::env::temp_dir().join(format!(
+            "gradient-eval-unwritten-lock-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(flake.join("sub")).unwrap();
+        std::fs::write(flake.join("sub/file"), "content").unwrap();
+        std::fs::write(
+            flake.join("flake.nix"),
+            r#"{ inputs.s = { url = "path:./sub"; flake = false; }; outputs = { s, ... }: { }; }"#,
+        )
+        .unwrap();
+        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
+
+        let lock = evaluator
+            .lock_flake_with_overrides_and_run_flake_lock_allowlist_check(
+                &format!("path:{}", flake.display()),
+                &[],
+            )
+            .and_then(|locked| locked.export_json().map_err(Into::into));
+        let is_lock_written = flake.join("flake.lock").exists();
+        std::fs::remove_dir_all(&flake).unwrap();
+
+        assert!(lock.unwrap().contains("./sub"));
+        assert!(!is_lock_written);
     }
 }

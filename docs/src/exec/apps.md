@@ -70,6 +70,7 @@ meta.gradient = {
 | `dependsOn` | `[ ]` | Start after the program build and the listed attributes. `null` waits for **Run**, see [Choose the Start](#start) |
 
 - Workers report the labels, devices and limits they allow. Requests outside those limits rule out that worker. Downgrades of a request never happen.
+- Settings such as `env` and `args` can't reference store paths. Error messages show the setting name. Use the path inside the program instead.
 - Lost workers lead to a restart without using a retry. Ten losses in a row fail the job.
 
 ## 3. Choose the Start { #start }

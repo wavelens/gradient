@@ -15,13 +15,17 @@ use crate::strip_nix_store_prefix;
 pub const EXEC_APP_EXPR: &str = r#"app: let
   g = app.meta.gradient or app.passthru.gradient;
   ctx = builtins.getContext app.program;
+  block = removeAttrs g [ "image" "sops" ];
+  withStorePath = builtins.filter (name: builtins.hasContext (builtins.toJSON block.${name})) (builtins.attrNames block);
   problem =
     if !builtins.isAttrs g then "must be an attribute set, not a ${builtins.typeOf g}"
     else if g ? image && !(builtins.isAttrs g.image && g.image ? config.system.build.gradientGuest)
     then "image has no config.system.build.gradientGuest, import the gradient.guest module"
+    else if withStorePath != [ ]
+    then "setting \"${builtins.head withStorePath}\" references a store path that the job does not get. Use that path inside the program instead."
     else null;
 in builtins.unsafeDiscardStringContext (builtins.toJSON (if problem != null then { inherit problem; } else {
-  block = removeAttrs g [ "image" "sops" ];
+  inherit block;
   program = app.program;
   programDrvs = builtins.filter (k: ctx.${k} ? outputs) (builtins.attrNames ctx);
   sops = map (p: {
