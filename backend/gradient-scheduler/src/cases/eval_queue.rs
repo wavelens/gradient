@@ -1464,6 +1464,91 @@ async fn q19_a_fetching_evaluation_of_an_ssh_repository_waits_on_secrets() {
 }
 
 #[tokio::test]
+async fn a_queued_evaluation_with_a_stored_https_credential_waits_on_secrets_and_splits_the_fetch()
+{
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(
+        shape()
+            .evalq(e1)
+            .repository(HTTPS_REPOSITORY_URL_WITH_STORED_PROJECT_CREDENTIAL),
+    )
+    .await;
+    gradient_db::project_git_https_credentials::upsert(
+        &case.db.connection(),
+        case.db.project_of(e1).await,
+        "example.invalid",
+        "x-access-token",
+        "encrypted".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    case.connect(W1, w_network_eval()).await;
+
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (
+            EvaluationStatus::Waiting,
+            Some(WaitingReason::eval_workers(EvalCapability::Secrets, 1)),
+        ),
+        "after 1: evaluation(E1)"
+    );
+    case.check("step 1").await;
+
+    case.connect(W2, w_network_secrets()).await;
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (EvaluationStatus::Queued, None),
+        "after 2: evaluation(E1)"
+    );
+    case.assign_queued_evals().await;
+    let fetch = case.request_job(W2, JobKind::Flake).await;
+    assert_eq!(
+        fetch.map(|job| job.job_id().to_owned()),
+        Some(eval_key(e1)),
+        "after 2: W2 fetches for W1"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_queued_evaluation_without_project_credentials_does_not_wait_on_secrets() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(
+        shape()
+            .evalq(e1)
+            .repository(HTTPS_REPOSITORY_URL_WITH_STORED_PROJECT_CREDENTIAL)
+            .mark_not_allowed_project_credentials(),
+    )
+    .await;
+    gradient_db::project_git_https_credentials::upsert(
+        &case.db.connection(),
+        case.db.project_of(e1).await,
+        "example.invalid",
+        "x-access-token",
+        "encrypted".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    case.connect(W1, w_network_eval()).await;
+
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (EvaluationStatus::Queued, None),
+        "after 1: evaluation(E1)"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn q20_a_build_without_an_upstream_answer_waits_for_the_upstream_caches() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(

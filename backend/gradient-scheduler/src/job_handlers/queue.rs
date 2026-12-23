@@ -139,9 +139,12 @@ impl Scheduler {
             .flatten()
     }
 
-    pub async fn has_idle_eval_only_worker(&self) -> bool {
-        self.call(|reply| SchedulerMsg::HasIdleEvalOnlyWorker { reply })
-            .await
-            .unwrap_or(false)
+    pub async fn has_idle_eval_only_worker(&self, fetch_needs_secrets: bool) -> bool {
+        self.call(|reply| SchedulerMsg::HasIdleEvalOnlyWorker {
+            fetch_needs_secrets,
+            reply,
+        })
+        .await
+        .unwrap_or(false)
     }
 }

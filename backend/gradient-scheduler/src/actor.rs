@@ -505,6 +505,7 @@ pub enum SchedulerMsg {
         reply: RpcReplyPort<()>,
     },
     HasIdleEvalOnlyWorker {
+        fetch_needs_secrets: bool,
         reply: RpcReplyPort<bool>,
     },
     Workers {
@@ -3180,8 +3181,11 @@ impl CoreActor {
                 core.tracker.rerank_pending_builds(update);
                 let _ = reply.send(());
             }
-            SchedulerMsg::HasIdleEvalOnlyWorker { reply } => {
-                let _ = reply.send(core.pool.has_idle_eval_only_worker());
+            SchedulerMsg::HasIdleEvalOnlyWorker {
+                fetch_needs_secrets,
+                reply,
+            } => {
+                let _ = reply.send(core.pool.has_idle_eval_only_worker(fetch_needs_secrets));
             }
             SchedulerMsg::Workers { reply } => {
                 let _ = reply.send(core.pool.all_workers());

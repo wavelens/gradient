@@ -714,10 +714,12 @@ impl WorkerPool {
         })
     }
 
-    pub fn has_idle_eval_only_worker(&self) -> bool {
+    pub fn has_idle_eval_only_worker(&self, fetch_needs_secrets: bool) -> bool {
         self.workers.values().any(|slot| match slot {
             WorkerSlot::Active(w) => {
-                w.capabilities.eval && !w.capabilities.network && w.assigned_jobs.is_empty()
+                let can_fetch = w.capabilities.network
+                    && (!fetch_needs_secrets || w.capabilities.secrets);
+                w.capabilities.eval && !can_fetch && w.assigned_jobs.is_empty()
             }
             WorkerSlot::Draining(_) => false,
         })
@@ -1210,8 +1212,12 @@ mod tests {
             port().0,
         );
         assert!(
-            !pool.has_idle_eval_only_worker(),
+            !pool.has_idle_eval_only_worker(false),
             "only a network worker present"
+        );
+        assert!(
+            pool.has_idle_eval_only_worker(true),
+            "a network worker without secrets can't fetch a private repository"
         );
 
         pool.register(
@@ -1221,13 +1227,13 @@ mod tests {
             port().0,
         );
         assert!(
-            pool.has_idle_eval_only_worker(),
+            pool.has_idle_eval_only_worker(false),
             "idle eval-only worker present"
         );
 
         pool.assign_job("e1", "j1", JobKind::Flake, 0, 0, None);
         assert!(
-            !pool.has_idle_eval_only_worker(),
+            !pool.has_idle_eval_only_worker(false),
             "eval-only worker is busy"
         );
     }
@@ -1243,7 +1249,7 @@ mod tests {
         );
         pool.mark_draining("e1");
         assert!(
-            !pool.has_idle_eval_only_worker(),
+            !pool.has_idle_eval_only_worker(false),
             "draining worker excluded"
         );
     }

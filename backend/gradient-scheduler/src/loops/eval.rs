@@ -32,7 +32,9 @@ use crate::Scheduler;
 use crate::cluster::{Membership, Route};
 use crate::full_caches::park_on_full_caches;
 use crate::instance::EvalHistory;
-use crate::job_handlers::input::fetch_needs_secrets_capability;
+use crate::job_handlers::input::{
+    evaluation_fetch_needs_secrets_capability, fetch_needs_secrets_capability,
+};
 use crate::jobs::{PendingEvalJob, PendingJob, continuation_job_key};
 use crate::pending_job_input_store_paths::{
     PendingJobInputStorePath,
@@ -117,7 +119,8 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
     }
 
     let maps = assign_evaluation_maps(scheduler, &evals).await?;
-    let split_fetch = scheduler.has_idle_eval_only_worker().await;
+    let has_idle_worker_without_network = scheduler.has_idle_eval_only_worker(false).await;
+    let has_idle_worker_without_secrets = scheduler.has_idle_eval_only_worker(true).await;
     let eval_history = scheduler.scoring.eval_history.load();
 
     for eval in evals {
@@ -125,7 +128,22 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
             continue;
         };
         let single = matches!(members.as_slice(), [(0, _, Route::Single)]);
-        let split_fetch = split_fetch && single;
+        let fetch_needs_secrets = eval
+            .task
+            .and_then(|task| maps.projects.get(&task))
+            .is_some_and(|project| {
+                evaluation_fetch_needs_secrets_capability(
+                    *project,
+                    &eval,
+                    &maps.project_ids_and_repository_hosts_with_https_git_credential,
+                )
+            });
+        let split_fetch = single
+            && if fetch_needs_secrets {
+                has_idle_worker_without_secrets
+            } else {
+                has_idle_worker_without_network
+            };
         let Some(pending) = assemble_eval_job(&eval, &maps, split_fetch, &eval_history) else {
             continue;
         };

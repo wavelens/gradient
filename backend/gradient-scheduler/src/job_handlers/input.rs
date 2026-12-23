@@ -11,6 +11,8 @@ use anyhow::{Context, Result};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_pool::session_port::SessionSignal;
 use gradient_pool::{InputRequest, WorkerCaps, WorkerInfo, WorkerJob};
+use gradient_types::https_git_url_host::https_host_from_repository_url;
+use gradient_types::input::check_repository_url_is_ssh;
 use gradient_types::*;
 use gradient_wire::types::{FlakeJob, InputOutcome};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -534,6 +536,20 @@ pub(crate) fn fetch_needs_secrets_capability(
     pairs: &HashSet<(ProjectId, String)>,
 ) -> bool {
     url_is_ssh || https_git_host.is_some_and(|host| pairs.contains(&(project, host.to_owned())))
+}
+
+pub(crate) fn evaluation_fetch_needs_secrets_capability(
+    project: ProjectId,
+    eval: &MEvaluation,
+    pairs: &HashSet<(ProjectId, String)>,
+) -> bool {
+    eval.allows_project_credentials_and_privileged_actions
+        && fetch_needs_secrets_capability(
+            project,
+            check_repository_url_is_ssh(&eval.repository),
+            https_host_from_repository_url(&eval.repository).as_deref(),
+            pairs,
+        )
 }
 
 fn has_unpinned_channel_url(job: &FlakeJob, url: &str) -> bool {
