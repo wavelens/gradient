@@ -22,7 +22,7 @@ services.gradient.state = {
 |---|---|---|---|
 | `api_keys` | attrs of submodule | `{ }` | API keys, one entry per key name. |
 | `caches` | attrs of submodule | `{ }` | Caches, one entry per cache name. |
-| `delete` | bool | `true` | Delete users, roles, projects, caches and workers that no longer appear in the declaration. Use `false` to keep them in the database. Users and workers become inactive. Both values delete undeclared API keys. Exceptions appear in [Removal](../concepts/declarative-state.md#removal). |
+| `delete` | bool | `true` | Delete users, roles, projects, tasks, caches, teams, workers and connections to Git hosts that no longer appear in the declaration. Use `false` to keep them in the database. Users and workers become inactive. Both values delete undeclared API keys. Exceptions appear in [Removal](../concepts/declarative-state.md#removal). |
 | `git_host_connections` | attrs of submodule | `{ }` | Connections to Git hosts. One entry per connection. |
 | `projects` | attrs of submodule | `{ }` | Projects, one entry per project name. |
 | `roles` | attrs of submodule | `{ }` | Custom roles, one entry per role name. |

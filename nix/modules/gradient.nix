@@ -154,6 +154,9 @@
       "gradient_git_host_connection_${label}_token:${connection.access_token_file}"
   ) cfg.state.git_host_connections);
   localWorker = cfg.worker.enable && cfg.localWorker;
+  gradientSynchronousCommit = let
+    value = config.services.postgresql.settings.synchronous_commit or "off";
+  in if lib.isBool value then (if value then "on" else "off") else value;
 
   identityHash = builtins.hashString "sha256" "gradient-local-worker:${config.networking.hostName}";
   localIdentity = lib.concatStringsSep "-" [
@@ -666,6 +669,9 @@ in {
       );
       message = "services.gradient.nixStore.gcrootsDir is \"${toString cfg.nixStore.gcrootsDir}\". Put this directory below /nix/var/nix/gcroots/, not at /nix/var/nix/gcroots/ itself and leave out `..` path segments. Otherwise the garbage collector for Nix can ignore roots in that directory and remove cached store paths.";
     } {
+      assertion = cfg.storage.backend == "nix-store" -> !cfg.trust.isolateProjects;
+      message = "`trust.isolateProjects` cannot work with `storage.backend = \"nix-store\"`, because all projects share the Nix store of the server host. Use the `file` or `s3` backend.";
+    } {
       assertion = cfg.proto.federate -> cfg.proto.discoverable;
       message = "proto.federate requires proto.discoverable to be enabled";
     } {
@@ -694,6 +700,10 @@ in {
       };
 
       services = {
+        postgresql-setup.script = lib.mkIf cfg.postgres.enable (lib.mkAfter ''
+          psql -d postgres -v ON_ERROR_STOP=1 -c "ALTER ROLE gradient SET synchronous_commit = '${gradientSynchronousCommit}'"
+        '');
+
         gradient-local-worker-token = lib.mkIf localWorker {
           description = "Gradient local worker credentials";
           requiredBy = [ "gradient-worker.service" ];
@@ -984,7 +994,6 @@ in {
           wal_compression = lib.mkDefault "zstd";
           wal_buffers = lib.mkDefault "64MB";
           checkpoint_timeout = lib.mkDefault "15min";
-          synchronous_commit = lib.mkDefault "off";
         } // lib.optionalAttrs (cfg.postgres.sharedBuffers != null) {
           shared_buffers = cfg.postgres.sharedBuffers;
         } // lib.optionalAttrs (cfg.postgres.effectiveCacheSize != null) {

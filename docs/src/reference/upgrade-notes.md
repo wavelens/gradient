@@ -52,7 +52,8 @@ The sections for each release cover only the work that admins do after an upgrad
 - NixOS and nix-darwin builds now check worker settings with `gradient-worker --validate`. Invalid settings fail the system build. Use the `services.gradient.worker.validate` option to turn off this check.
 - `exec.subnet.v4` and `exec.subnet.v6` need zero in every host bit. The worker can no longer accept `10.233.0.7/16`. Write `10.233.0.0/16` instead.
 - End `exec.subnet.v6` with `0` or `::`. An example is `fd00:ec2:6::/64`.
-- This release replaced `exec.noSwap` with `exec.useSwap`, off by default. Guests and the worker service no longer use swap. The kernel can kill guests and evaluations under memory pressure instead. Remove `exec.noSwap` from the configuration. Set `exec.useSwap = true` for the old behaviour.
+- This release replaced `exec.noSwap` with `exec.useSwap`, off by default. Guests and the worker service no longer use swap. The kernel can kill guests and evaluations under memory pressure instead. Remove `exec.noSwap` from the configuration. Set `exec.useSwap = true` for the old behaviour. Workers without exec jobs keep swap available.
+- Guest network filters now also drop the reserved ranges `192.0.0.0/24`, `192.0.2.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24` and the Azure platform address `168.63.129.16`. Use `exec.allow.blockedGlobalIPv4Networks` to block more public networks.
 
 ### PostgreSQL 19
 
@@ -61,6 +62,7 @@ The sections for each release cover only the work that admins do after an upgrad
 - NixOS installations keep one data directory per major version. The result of a package switch alone is an empty database. Stop `gradient-server.service` first. Convert the old data directory with `pg_upgrade`. See [Upgrading PostgreSQL](https://nixos.org/manual/nixos/stable/#module-services-postgres-upgrading) in the NixOS manual.
 - The lock capacity per `max_locks_per_transaction` unit is half in PostgreSQL 19. The module default is `2048`, up from `1024`. Use at least `512` for an external database, twice the previous `256`.
 - The module default for `autovacuum_max_parallel_workers` is `2`. See [Postgres Sizing](configuration.md#postgres-sizing).
+- The module sets `synchronous_commit = off` only for the role `gradient`. Other databases on the same PostgreSQL server use the PostgreSQL default again. An own value in `services.postgresql.settings.synchronous_commit` applies to all databases, `gradient` included.
 - Standalone containers and VMs convert PostgreSQL 18 data at first start. The old data is in `/var/lib/postgresql/18`. Delete that directory once the instance is up.
 
 ### Pull Request Branch Filters
@@ -115,6 +117,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - The upgrade removed option `s3.enable`. S3 users need to set `storage.backend = "s3"`. Hosts that still set `s3.enable` fail at evaluation time.
 - NixOS hosts fail the system evaluation when `s3.bucket` has a value and `storage.backend` is `file` or `nix-store`. Other hosts refuse to start the server.
 - The server does not start after a change to `storage.backend` while cached paths stay in the database. Only a switch from `file` to `nix-store` on the same host and `baseDir` can preserve those paths.
+- NixOS hosts fail the system evaluation when `storage.backend` is `nix-store` and `trust.isolateProjects` is `true`. Use the `file` or `s3` backend for isolated projects.
 
 ### Stored Paths Between Projects
 
@@ -135,6 +138,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Two entries with the same name fail validation. References such as `tasks.<name>.project` use the declared name, not the attribute name.
 - Errors in the `config` of a task action now fail the build. Unknown fields such as `token` in place of `token_file` are errors too.
 - Tasks with a `send_mail` action need `services.gradient.email.enable = true`.
+- The server does not start when a user created a team named `server` and the local worker needs that name. Rename the team, or declare `teams.server` in the state file to manage the existing team there.
 - Connections with `oauth2_sign_in = true` need `services.gradient.giteaApp.enable = true`.
 
 ### Paths of Secret Files

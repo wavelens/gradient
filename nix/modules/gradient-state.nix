@@ -1528,7 +1528,7 @@
         type = types.bool;
         default = true;
         description = ''
-          Whether the server can delete users, roles, projects, caches and workers that are no longer declared. Those items stay in the database with `false`. Users and workers become inactive. Users lose superuser privileges.
+          Whether the server can delete users, roles, projects, tasks, caches, teams, workers and connections to Git hosts that are no longer declared. Those items stay in the database with `false`. Users and workers become inactive. Users lose superuser privileges.
 
           Two exceptions stay in the database with `true`. One exception is a user who created a project, task, task action, cache, Webhook, or a connection to a Git host that is still present. The other exception is a role that members or teams still have.
 

@@ -85,7 +85,7 @@ The command outputs two values: the `API token` for clients (`Authorization: Bea
 
 ## Rename
 
-State entries match database rows by name. Entries with a changed `name` and no `id` delete the old entity and create a new one. Caches lose all stored paths in that case.
+State entries match database rows by name. Entries with a changed `name` and no `id` delete the old entity and create a new one. Renamed caches start empty. Clients can't retrieve paths from the old cache.
 
 Projects, caches and tasks accept an `id` with the UUID of an existing entity. Find that UUID in the danger zone of the settings page. That UUID is in the `GET /api/v1/admin/state` export. Use an `id` with a changed `name` to rename the entity in place.
 
@@ -109,7 +109,7 @@ services.gradient.state.caches.some-cache = {
 
 ## Removal
 
-`services.gradient.state.delete` controls removal of users, roles, projects, caches and workers that no longer exist in the configuration. It's enabled by default. Disabling it leaves those entities in the database and editable in the UI. Users and workers become inactive and users lose their superuser rights. API keys removed from the configuration are always deleted.
+`services.gradient.state.delete` controls removal of users, roles, projects, tasks, caches, teams, workers and connections to Git hosts that no longer exist in the configuration. It's enabled by default. Disabling it leaves those entities in the database and editable in the UI. Users and workers become inactive and users lose their superuser rights. API keys removed from the configuration are always deleted.
 
 Only the objects listed here fall under this option. Entries inside a declared object (cache roles, triggers, actions, secrets) always follow the declaration, even with `delete = false` enabled.
 

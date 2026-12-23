@@ -52,7 +52,7 @@ With `postgres.enable`, host-independent defaults come from `mkDefault` entries.
 | `wal_compression` | `zstd` | Shrinks the full page images in the write-ahead log |
 | `wal_buffers` | `64MB` | Keeps large graph writes from flushing the write-ahead log mid-transaction |
 | `checkpoint_timeout` | `15min` | Fewer checkpoints mean fewer full page images after each one |
-| `synchronous_commit` | `off` | A commit no longer waits for the disk. A database crash loses at most the last second of commits, with no corruption |
+| `synchronous_commit` | `off` | Commits of the `gradient` role no longer wait for the disk. A database crash can lose at most the last second of commits and cause no corruption. The module sets the value for this role only. Other databases on the same server keep the PostgreSQL default |
 
 RAM-dependent settings live in module options.
 

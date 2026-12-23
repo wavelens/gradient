@@ -86,6 +86,7 @@ let
     map (a: a.message) (lib.filter (a: !a.assertion) (evaluateGradientSystemConfig settings).assertions);
 
   defaultSystemConfig = evaluateGradientSystemConfig { };
+  postgresSystemConfig = evaluateGradientSystemConfig { postgres.enable = true; };
 
   githubConnectionAutoAddTaskDefaults = settings: (evaluateGradientStateModuleWithState {
     git_host_connections.github-acme = {
@@ -202,6 +203,12 @@ assert lib.any (lib.hasInfix "nixStore.gcrootsDir") (evaluateGradientSystemAsser
   storage.backend = "nix-store";
   nixStore.gcrootsDir = "/var/lib/gradient/roots";
 });
+assert lib.all (backend: lib.any (lib.hasInfix "trust.isolateProjects") (evaluateGradientSystemAssertionMessages {
+  storage = { inherit backend; };
+  trust.isolateProjects = true;
+}) == (backend == "nix-store")) [ "file" "s3" "nix-store" ];
+assert !(postgresSystemConfig.services.postgresql.settings ? synchronous_commit);
+assert lib.hasInfix "ALTER ROLE gradient SET synchronous_commit = 'off'" postgresSystemConfig.systemd.services.postgresql-setup.script;
 assert !lib.any (lib.hasInfix "nixStore.gcrootsDir") (evaluateGradientSystemAssertionMessages {
   storage.backend = "nix-store";
 });
