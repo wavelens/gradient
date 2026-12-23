@@ -9,10 +9,12 @@ use crate::session::{Session, SessionIdentity};
 use gradient_db::Hold;
 use gradient_db::build_request_task::{acquire_task_lock, ensure_build_request_task};
 use gradient_db::lookup::by_id;
+use gradient_db::upload_reference_check::project_allowed_hashes;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_graph::derivation_closure_input_addressed_output_verification::{
     DerivationClosureCheckReadFilesAndHashModulosForClientPathEqualToStoredPath,
     DerivationFileInBuildRequestClosure, DrvSource,
+    INPUT_DRV_STORE_PATH_COUNT_PER_STORED_HASH_MODULO_DATABASE_QUERY,
     load_stored_derivation_hash_modulo_text_by_store_path_for_chunk, normalize_store_paths,
     read_transitive_input_derivations_checking_input_addressed_output_paths,
 };
@@ -28,7 +30,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
     QueryOrder, Select, TransactionTrait,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub const BUILD_LOG_MESSAGE_BUFFER_SIZE_PER_SSH_CLIENT: usize = 4096;
@@ -55,10 +57,66 @@ pub(crate) struct VerifiedProjectDrvSource<'a> {
     pub(crate) session: &'a Session,
 }
 
+impl VerifiedProjectDrvSource<'_> {
+    async fn allowed_store_paths(&self, paths: &[String]) -> anyhow::Result<Vec<String>> {
+        let db = &self.session.handles.db;
+        if !db.config.trust.isolate_projects || paths.is_empty() {
+            return Ok(paths.to_vec());
+        }
+        let hashes = paths
+            .iter()
+            .map(|path| Ok(StorePath::parse_stored(path)?.hash().to_owned()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let allowed =
+            project_allowed_hashes(&db.web_db, self.session.project.id, hashes.clone()).await?;
+        Ok(paths
+            .iter()
+            .zip(hashes)
+            .filter(|(_, hash)| allowed.contains(hash))
+            .map(|(path, _)| path.clone())
+            .collect())
+    }
+
+    async fn reject_unstored_input_sources<D: DerivationFileInBuildRequestClosure>(
+        &self,
+        read: &[(String, D)],
+    ) -> anyhow::Result<()> {
+        let needed: Vec<(&String, String)> = read
+            .iter()
+            .flat_map(|(drv, record)| {
+                let sources = record.stored_derivation().input_sources;
+                sources.into_iter().map(move |source| (drv, source))
+            })
+            .collect();
+        let sources: BTreeSet<String> = needed.iter().map(|(_, source)| source.clone()).collect();
+        let sources: Vec<String> = sources.into_iter().collect();
+        let mut allowed = HashSet::new();
+        for chunk in
+            sources.chunks(INPUT_DRV_STORE_PATH_COUNT_PER_STORED_HASH_MODULO_DATABASE_QUERY)
+        {
+            allowed.extend(self.allowed_store_paths(chunk).await?);
+        }
+        if let Some((drv, source)) = needed.iter().find(|(_, source)| !allowed.contains(source)) {
+            anyhow::bail!(
+                "{drv} needs {source}, but project {project} did not store {source} and none of its caches contain it. Copy {source} first.",
+                project = self.session.project.name
+            );
+        }
+        Ok(())
+    }
+}
+
 impl DrvSource for VerifiedProjectDrvSource<'_> {
     type Drv = StorePathVerifiedDerivationRecord;
 
     async fn read(&self, drv_path: &str) -> anyhow::Result<Option<Self::Drv>> {
+        if self
+            .allowed_store_paths(&[drv_path.to_owned()])
+            .await?
+            .is_empty()
+        {
+            return Ok(None);
+        }
         let db = &self.session.handles.db;
         load_verified_trusted_derivation_record(
             &db.web_db,
@@ -76,7 +134,7 @@ impl DrvSource for VerifiedProjectDrvSource<'_> {
     ) -> anyhow::Result<HashMap<String, String>> {
         load_stored_derivation_hash_modulo_text_by_store_path_for_chunk(
             &self.session.handles.db.web_db,
-            drv_paths,
+            &self.allowed_store_paths(drv_paths).await?,
         )
         .await
     }
@@ -141,7 +199,13 @@ pub async fn start(session: &Session, drv_paths: &[String]) -> anyhow::Result<St
     );
 
     let drv_paths = normalize_store_paths(drv_paths)?;
-    let closure = closure(&VerifiedProjectDrvSource { session }, &drv_paths).await?;
+    let source = VerifiedProjectDrvSource { session };
+    let closure = closure(&source, &drv_paths).await?;
+    source
+        .reject_unstored_input_sources(
+            &closure.read_stored_derivation_path_and_derivation_file_record_pairs,
+        )
+        .await?;
     let evaluation = add_to_user_evaluation(session, &closure, &drv_paths).await?;
 
     let requested: HashSet<&str> = drv_paths.iter().map(String::as_str).collect();
@@ -866,8 +930,13 @@ mod tests {
         }
 
         async fn open_ssh_session_for_project(&self, project: ProjectId) -> Session {
+            self.open_ssh_session(project, false).await
+        }
+
+        async fn open_ssh_session(&self, project: ProjectId, isolated: bool) -> Session {
             let state = TestState::new()
                 .web_db(self.db.connection())
+                .config(move |config| config.trust.isolate_projects = isolated)
                 .nar_storage(
                     gradient_storage::NarStore::local(&self.nar_storage_dir)
                         .expect("local NAR storage"),
@@ -912,6 +981,43 @@ mod tests {
         );
         assert!(e.to_string().contains("copy it first"), "{e}");
         stored.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn rejects_other_project_paths_when_isolated() {
+        let stored =
+            TestDatabaseWithOneProjectBuiltContentVariantAndLocalNarStorage::new(DEP_ATERM).await;
+        stored
+            .db
+            .execute("UPDATE cached_path SET server_computed_store_path = true")
+            .await;
+        let root = DEP_PATH.trim().to_owned();
+        let mut using_root_as_source = drv(&[]);
+        using_root_as_source.input_sources = vec![root.clone()];
+        let requested: Vec<_> = fake(&[("a", using_root_as_source)])
+            .drvs
+            .into_iter()
+            .collect();
+
+        let mut accepted = Vec::new();
+        for (project, isolated) in [
+            (stored.trusting, true),
+            (stored.other, true),
+            (stored.other, false),
+        ] {
+            let session = stored.open_ssh_session(project, isolated).await;
+            let source = VerifiedProjectDrvSource { session: &session };
+            accepted.push((
+                closure(&source, std::slice::from_ref(&root)).await.is_ok(),
+                source
+                    .reject_unstored_input_sources(&requested)
+                    .await
+                    .is_ok(),
+            ));
+        }
+        stored.db.finish().await;
+
+        assert_eq!(accepted, [(true, true), (false, false), (true, true)]);
     }
 
     #[tokio::test]

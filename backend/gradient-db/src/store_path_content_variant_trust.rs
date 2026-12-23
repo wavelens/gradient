@@ -618,12 +618,26 @@ fn build_sql_test_for_project_trusts_content_variant_with_read_cache_row_conditi
     read_cache_rows_counted_for_content_variant_trust_sql_condition: Option<&str>,
 ) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM store_path_content_producer trust_producer \
-          WHERE trust_producer.cached_path = {variant} AND {trusted}) \
-          OR {cache_project_reads_holds_row_for_copy} \
-          OR {all_projects_trust} OR {signed_public})",
+        "({project_copy} OR {all_projects_trust} OR {signed_public})",
         all_projects_trust = all_projects_trust_content_variant_sql(variant),
         signed_public = project_trusts_signed_public_cache_on_shared_instance_sql(variant),
+        project_copy = project_trusts_content_variant_copy_sql(
+            variant,
+            project,
+            read_cache_rows_counted_for_content_variant_trust_sql_condition,
+        ),
+    )
+}
+
+pub(crate) fn project_trusts_content_variant_copy_sql(
+    variant: &str,
+    project: &str,
+    read_cache_rows_counted_for_content_variant_trust_sql_condition: Option<&str>,
+) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM store_path_content_producer trust_producer \
+          WHERE trust_producer.cached_path = {variant} AND {trusted}) \
+          OR {cache_project_reads_holds_row_for_copy})",
         trusted = project_trusts_content_producer_sql("trust_producer", project),
         cache_project_reads_holds_row_for_copy =
             project_reads_cache_content_variant_with_any_signature_exists_sql(

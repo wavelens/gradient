@@ -27,6 +27,9 @@ use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_db::caches::capacity::admission_bytes;
 use gradient_db::chunked_upload_queries::{ChunkedUploadKey, UploadKind, find_chunked_upload};
+use gradient_db::upload_reference_check::{
+    UploadDestination, first_unreadable_reference_for_uploader,
+};
 use gradient_entity::store_path_content_producer::CacheUploadChannel;
 use gradient_graph::Graph;
 use gradient_proto::import::{ImportInput, StoredContentProducer};
@@ -66,7 +69,7 @@ pub struct NarUploadForm {
     operation_id = "uploadCacheNar",
     tag = "caches",
     summary = "Upload a NAR to a cache",
-    description = "Uploads a single NAR (its bytes plus narinfo metadata) to this cache.\nRequires `writeStore`. The server validates the byte length against the\ndeclared `file_size`, stores the blob and records the cached path.\nUploads sign the path for this cache. Re-uploading an existing store path\nreuses the cached path and only adds this cache's signature.\nAn upload can register the path again even after removal from this cache.\nResponses without a signature for that path in the cache contain `signed: false`.\nCaches with a separate signed copy of that path send 409.\n\nThe route's body limit is `GRADIENT_NAR_MAX_UPLOAD_SIZE` (default 512 MiB).\nThe bundled reverse proxy additionally caps each request body at 100 MiB,\nso NARs above that must use the chunked endpoints\n(`PUT .../nars/{hash}/chunk` + `POST .../nars/{hash}/finalize`).\n\nDeclared `file_size` plus 10 MiB over free storage on the cache or instance -> 409 upload rejection from the server.",
+    description = "Uploads a single NAR (its bytes plus narinfo metadata) to this cache.\nRequires `writeStore`. The server validates the byte length against the\ndeclared `file_size`, stores the blob and records the cached path.\nUploads sign the path for this cache. Re-uploading an existing store path\nreuses the cached path and only adds this cache's signature.\nAn upload can register the path again even after removal from this cache.\nResponses without a signature for that path in the cache contain `signed: false`.\nCaches with a separate signed copy of that path send 409.\n\nThe route's body limit is `GRADIENT_NAR_MAX_UPLOAD_SIZE` (default 512 MiB).\nThe bundled reverse proxy additionally caps each request body at 100 MiB,\nso NARs above that must use the chunked endpoints\n(`PUT .../nars/{hash}/chunk` + `POST .../nars/{hash}/finalize`).\n\nDeclared `file_size` plus 10 MiB over free storage on the cache or instance -> 409 upload rejection from the server.\n\nUploads fail with 409 when `trust.isolateProjects` is on and the path refers to a path that this cache does not contain and no public cache signed. Upload the referenced path first.",
     params(CachePath),
     request_body(content = NarUploadForm, content_type = "multipart/form-data"),
     responses((status = CREATED, description = "NAR stored", body = StoredNar), WebError)
@@ -111,6 +114,9 @@ pub async fn nars_upload(
             upload.admission_bytes(state.config.nar_store_kind),
         )
         .await?;
+        upload
+            .refuse_upload_when_reference_missing(&state, cache.id)
+            .await?;
         let temporary = state
             .nar_storage
             .stream_reader_to_temporary_upload(
@@ -341,6 +347,31 @@ impl MappedUpload {
         })
     }
 
+    async fn refuse_upload_when_reference_missing(
+        &self,
+        state: &ServerState,
+        cache: CacheId,
+    ) -> WebResult<()> {
+        if !state.config.trust.isolate_projects {
+            return Ok(());
+        }
+        let missing = first_unreadable_reference_for_uploader(
+            &state.web_db,
+            UploadDestination::Cache(cache),
+            &self.stored_hash,
+            self.stated.references(),
+        )
+        .await?;
+        match missing {
+            Some(position) => Err(CacheRefusal::ReferencedPathNotStored {
+                store_path: self.client_path.clone(),
+                reference: self.claimed_store_path_references[position].clone(),
+            }
+            .into()),
+            None => Ok(()),
+        }
+    }
+
     fn admission_bytes(&self, kind: NarStoreKind) -> u64 {
         let nar_size = u64::try_from(self.narinfo.nar_size).unwrap_or_default();
         admission_bytes(kind, self.file_size, nar_size)
@@ -488,7 +519,7 @@ pub async fn nar_chunk(
     operation_id = "finalizeCacheNarUpload",
     tag = "caches",
     summary = "Finalize a chunked NAR upload",
-    description = "Validate a fully staged NAR against the matching narinfo.\nRequire a staged byte length of `file_size`.\nImport the NAR exactly like a single upload.\nDiscard the staged upload.\nRequire `writeStore`.\n\nFinalize requests fail with 409 when the declared `file_size` plus 10 MiB go over free storage of the cache or the instance.",
+    description = "Validate a fully staged NAR against the matching narinfo.\nRequire a staged byte length of `file_size`.\nImport the NAR exactly like a single upload.\nDiscard the staged upload.\nRequire `writeStore`.\n\nFinalize requests fail with 409 when the declared `file_size` plus 10 MiB go over free storage of the cache or the instance.\n\nUploads fail with 409 when `trust.isolateProjects` is on and the path refers to a path that this cache does not contain and no public cache signed. Upload the referenced path first.",
     params(CachePath, ("hash" = String, Path)),
     request_body = NarinfoPart,
     responses((status = CREATED, description = "NAR stored", body = StoredNar), WebError)
@@ -519,6 +550,9 @@ pub async fn nar_finalize(
         upload.admission_bytes(state.config.nar_store_kind),
     )
     .await?;
+    upload
+        .refuse_upload_when_reference_missing(&state, cache.id)
+        .await?;
 
     let key = ChunkedUploadKey {
         kind: UploadKind::Nar,

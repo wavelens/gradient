@@ -4,12 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use futures::future::{FutureExt as _, join_all};
 use harmonia_file_nar::NarByteStream;
 use harmonia_store_path::StorePath;
 use harmonia_store_remote::DaemonStore as _;
@@ -17,6 +18,7 @@ use harmonia_store_remote::UnkeyedValidPathInfo;
 use harmonia_store_remote::pool::{ConnectionPool, PoolConfig};
 use harmonia_utils_hash::Sha256;
 use harmonia_utils_hash::fmt::HashFormat as _;
+use tokio::sync::oneshot;
 
 use crate::commands::cache_upload::{UploadArgs, store_hash_of, upload_bytes};
 use crate::error::{CliError, FileAction};
@@ -125,6 +127,33 @@ async fn query_path_meta(
     Ok(found)
 }
 
+fn order_paths_by_references(closure: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    let mut ordered = Vec::with_capacity(closure.len());
+    let mut entered: HashSet<&str> = HashSet::new();
+    for start in closure.keys() {
+        let mut pending = vec![(start.as_str(), false)];
+        while let Some((path, references_done)) = pending.pop() {
+            if references_done {
+                ordered.push(path.to_owned());
+                continue;
+            }
+            if !entered.insert(path) {
+                continue;
+            }
+            pending.push((path, true));
+            pending.extend(
+                closure
+                    .get(path)
+                    .into_iter()
+                    .flatten()
+                    .filter(|reference| closure.contains_key(*reference))
+                    .map(|reference| (reference.as_str(), false)),
+            );
+        }
+    }
+    ordered
+}
+
 /// Uploading the raw NAR instead would make the worker's zstd import fail with "Unknown frame
 /// descriptor".
 async fn compress_store_path_nar(store_path: &Path) -> io::Result<(Vec<u8>, String, i64)> {
@@ -188,7 +217,7 @@ pub async fn upload_paths(args: &UploadArgs, out: Output) {
         .into_iter()
         .collect();
     let count = found.len();
-    let (missing, present): (Vec<_>, Vec<_>) = found
+    let (mut missing, present): (BTreeMap<_, _>, BTreeMap<_, _>) = found
         .into_iter()
         .partition(|(path, _)| missing.contains(store_hash_of(path)));
     if missing.is_empty() {
@@ -201,13 +230,31 @@ pub async fn upload_paths(args: &UploadArgs, out: Output) {
     }
 
     let total = missing.len();
-    let mut uploads = futures::stream::iter(missing.into_iter().map(|(store_path, meta)| {
-        let (client, cache) = (client.clone(), args.cache.clone());
-        tokio::spawn(async move {
-            out.step_start(format!("Uploading {store_path}"));
-            let uploaded = upload_store_path(&client, &cache, &store_path, meta).await;
-            uploaded.map(|()| store_path)
+    let missing_path_references: BTreeMap<String, Vec<String>> = missing
+        .iter()
+        .map(|(path, meta)| {
+            let references = meta.references.iter().map(|r| store_path_of_base(r));
+            (path.clone(), references.collect())
         })
+        .collect();
+    let mut path_upload_futures = HashMap::new();
+    let ordered = order_paths_by_references(&missing_path_references);
+    let mut uploads = futures::stream::iter(ordered.into_iter().filter_map(|store_path| {
+        let meta = missing.remove(&store_path)?;
+        let referenced_uploads: Vec<_> = missing_path_references[&store_path]
+            .iter()
+            .filter_map(|reference| path_upload_futures.get(reference).cloned())
+            .collect();
+        let (finished, upload) = oneshot::channel::<()>();
+        path_upload_futures.insert(store_path.clone(), upload.shared());
+        let (client, cache) = (client.clone(), args.cache.clone());
+        Some(tokio::spawn(async move {
+            join_all(referenced_uploads).await;
+            out.step_start(format!("Uploading {store_path}"));
+            upload_store_path(&client, &cache, &store_path, meta).await?;
+            let _ = finished.send(());
+            Ok::<_, CliError>(store_path)
+        }))
     }))
     .buffer_unordered(MAX_CONCURRENT_STORE_UPLOADS);
     let mut uploaded = Vec::with_capacity(total);
@@ -244,6 +291,18 @@ mod tests {
 
         let err = resolve_store_path(&arg).expect_err("a path outside the store is rejected");
         assert!(err.to_string().contains("not in /nix/store"), "{err}");
+    }
+
+    #[test]
+    fn each_path_comes_after_the_paths_it_refers_to() {
+        let closure = BTreeMap::from([
+            ("a".to_owned(), vec!["a".to_owned(), "c".to_owned()]),
+            ("b".to_owned(), vec![]),
+            ("c".to_owned(), vec!["d".to_owned(), "b".to_owned()]),
+            ("d".to_owned(), vec!["b".to_owned()]),
+        ]);
+
+        assert_eq!(order_paths_by_references(&closure), ["b", "d", "c", "a"]);
     }
 
     #[test]

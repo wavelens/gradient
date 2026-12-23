@@ -8,9 +8,7 @@ use crate::commands::attr_spec;
 use crate::output::{ExitKind, Output};
 use clap::Args;
 use etcetera::base_strategy::{BaseStrategy, choose_base_strategy};
-use gradient_eval::ipc::{
-    FlakeEvalTarget, License, NixEvaluationFetchUrlAccess, ResolvedItem,
-};
+use gradient_eval::ipc::{FlakeEvalTarget, License, NixEvaluationFetchUrlAccess, ResolvedItem};
 use gradient_eval::pool::{
     EvalPool, EvalPoolConfig, MemoryGuard, RefuseDependencies, default_workers,
 };

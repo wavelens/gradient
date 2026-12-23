@@ -9,6 +9,9 @@ use crate::store_paths::StoredPathInfo;
 use async_compression::Level;
 use async_compression::tokio::write::ZstdEncoder;
 use gradient_db::caches::upload_capacity::UploadReservation;
+use gradient_db::upload_reference_check::{
+    UploadDestination, first_unreadable_reference_for_uploader,
+};
 use gradient_entity::cached_path::join_sorted_deduplicated_references_with_spaces;
 use gradient_entity::store_path_content_producer::CacheUploadChannel;
 use gradient_graph::{NarCommit, NarCommitContent};
@@ -146,6 +149,22 @@ pub async fn commit(
     pending: Pending,
 ) -> anyhow::Result<()> {
     let handles = &session.handles;
+    if handles.db.config.trust.isolate_projects
+        && let Some(position) = first_unreadable_reference_for_uploader(
+            &handles.db.web_db,
+            UploadDestination::Project(session.project.id),
+            info.path.hash(),
+            info.stated.references(),
+        )
+        .await?
+    {
+        anyhow::bail!(
+            "{} refers to {reference}, but project {} can't read {reference}, or {reference} isn't stored. Copy {reference} first.",
+            info.original,
+            session.project.name,
+            reference = info.claimed_store_path_references[position],
+        );
+    }
     let signed = match pending {
         Pending::Known(cached_path) => {
             let producer = get_ssh_nar_upload_stored_content_producer(session);
@@ -873,6 +892,43 @@ mod tests {
             log.len(),
             3,
             "No records with only a check of the storage limit and two lookups: {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_project_ssh_copy_names_missing_path() {
+        let state = TestState::new()
+            .web_db(mock_database_with_no_cached_path_and_no_producer_cache())
+            .config(|config| config.trust.isolate_projects = true)
+            .build();
+        let upload_admission = Arc::clone(&state.memory.upload_admission);
+        let session = session_with_upload_admission(
+            state,
+            mask_from(&[Permission::TriggerEvaluation]),
+            upload_admission,
+        )
+        .await;
+        let own = format!("{EXAMPLE_ORIGINAL_HASH}-hello");
+        let other = format!("{OTHER_ORIGINAL_HASH}-bash");
+        let nar = single_file_nar(
+            format!("/nix/store/{other} /nix/store/{own}").as_bytes(),
+            true,
+        );
+        let info = stored_path_info_for_ssh_upload_with_references_and_store_path_mapper(
+            Arc::new(IdentityMapping),
+            &own,
+            &nar,
+            &[&other, &own],
+            None,
+        );
+
+        let refused = import(&session, &info, nar.as_slice())
+            .await
+            .expect_err("the referenced path has no stored copy");
+
+        assert!(
+            refused.to_string().contains(&format!("Copy {other} first")),
+            "{refused}"
         );
     }
 

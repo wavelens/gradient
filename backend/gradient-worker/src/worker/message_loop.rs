@@ -1550,6 +1550,7 @@ mod tests {
                 &self,
                 _: String,
                 _: gradient_eval::nix_eval::EvalMode,
+                _: bool,
                 _: Vec<(String, String)>,
                 _: Option<&str>,
                 _: Arc<dyn gradient_eval::pool::DownloadSink>,
@@ -1568,6 +1569,7 @@ mod tests {
         let (started, mut downloads) = tokio::sync::mpsc::unbounded_channel();
         state.downloader = Arc::new(Endless(started));
         state.on_fetch_input(InputFetchJob {
+            hide_other_evaluations: false,
             fetch_id: "f1".into(),
             project: "p1".into(),
             request: r#"{"builtin":"fetchTarball","args":{"url":"http://127.0.0.1/a.tar.gz"}}"#

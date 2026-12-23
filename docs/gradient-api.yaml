@@ -4884,6 +4884,8 @@ paths:
         (`PUT .../nars/{hash}/chunk` + `POST .../nars/{hash}/finalize`).
 
         Declared `file_size` plus 10 MiB over free storage on the cache or instance -> 409 upload rejection from the server.
+
+        Uploads fail with 409 when `trust.isolateProjects` is on and the path refers to a path that this cache does not contain and no public cache signed. Upload the referenced path first.
       operationId: uploadCacheNar
       parameters:
       - name: cache
@@ -5173,6 +5175,8 @@ paths:
         Require `writeStore`.
 
         Finalize requests fail with 409 when the declared `file_size` plus 10 MiB go over free storage of the cache or the instance.
+
+        Uploads fail with 409 when `trust.isolateProjects` is on and the path refers to a path that this cache does not contain and no public cache signed. Upload the referenced path first.
       operationId: finalizeCacheNarUpload
       parameters:
       - name: cache

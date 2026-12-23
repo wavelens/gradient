@@ -86,6 +86,7 @@ pub mod tasks;
 pub mod teams;
 pub mod triggers;
 pub mod unapproved_fork_store_paths;
+pub mod upload_reference_check;
 pub mod upload_sessions;
 pub mod user_identities;
 pub mod users;

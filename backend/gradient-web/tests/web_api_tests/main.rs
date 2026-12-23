@@ -130,6 +130,7 @@ mod team_grants;
 mod team_members;
 mod team_workers;
 mod teams;
+mod test_cache_upload_refused_until_referenced_path_uploaded;
 mod test_upstream_cache_fetches_open_no_loopback_connection_and_return_no_body_when_allow_list_is_empty;
 mod triggers;
 mod upstream_caches_public;

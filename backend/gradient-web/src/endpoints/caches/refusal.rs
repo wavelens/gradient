@@ -128,6 +128,13 @@ pub(crate) enum CacheRefusal {
         "This cache already has a signed copy of {store_path} with other content. Delete that copy from the cache before the upload."
     )]
     SignedCopyDiffers { store_path: String },
+    #[error(
+        "References in {store_path} include {reference}, but this cache doesn't contain {reference}. Upload {reference} first."
+    )]
+    ReferencedPathNotStored {
+        store_path: String,
+        reference: String,
+    },
 }
 
 pub(crate) async fn refuse_upload_when_nar_size_exceeds_free_storage(
@@ -164,9 +171,9 @@ impl Refusal for CacheRefusal {
             | Self::MaximumUpstreamCacheCountReached => RefusalStatus::Forbidden,
             Self::SignaturePending | Self::NotRecorded(_) => RefusalStatus::NotFound,
             Self::NarTooLarge { .. } => RefusalStatus::PayloadTooLarge,
-            Self::CacheStorageLimitReachedForUpload { .. } | Self::SignedCopyDiffers { .. } => {
-                RefusalStatus::Conflict
-            }
+            Self::CacheStorageLimitReachedForUpload { .. }
+            | Self::SignedCopyDiffers { .. }
+            | Self::ReferencedPathNotStored { .. } => RefusalStatus::Conflict,
             Self::ConnectionCapacityReached | Self::TooManyConnectionsFromIp => {
                 RefusalStatus::ServiceUnavailable
             }

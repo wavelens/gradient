@@ -427,7 +427,7 @@ impl Scheduler {
                     "The download of the input took longer than {} minutes.",
                     seconds.div_ceil(60)
                 );
-                let waiters = taken.map(|(_, waiters)| waiters).unwrap_or_default();
+                let waiters = taken.map(|wait| wait.waiters).unwrap_or_default();
                 self.answer_inputs(waiters, InputOutcome::Failed { message })
                     .await;
                 continue;

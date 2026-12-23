@@ -177,6 +177,8 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Instances whose users don't trust each other set `trust.isolateProjects = true`.
 - Paths that a project recorded before remain after a later switch of `trust.isolateProjects` from off to on. Set this option before the upgrade on instances with no trust between users.
 - A project in `trust.isolateProjects = true` can use only its own paths, paths from caches that the project can read and .drv files or content-addressed paths. The server checked those .drv files and content-addressed paths against the contents.
+- Uploads to caches and copies over SSH need to send referenced paths first with `trust.isolateProjects = true`. The server refuses a path with a reference to an unknown path. Old versions of the `gradient` CLI upload in alphabetical order. Upgrade the CLI on such instances.
+- Build requests over SSH can only name `.drv` files and input sources that the project stored or can read from a cache with `trust.isolateProjects = true`.
 - Members of other projects can no longer read a shared build in `trust.isolateProjects = true`. Diagnostic reports leave out jobs, failure messages and stored paths of other projects.
 
 ### Cache Contents and Download Links
