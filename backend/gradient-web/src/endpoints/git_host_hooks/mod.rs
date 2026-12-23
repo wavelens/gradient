@@ -51,6 +51,7 @@ use crate::client_ip::{OptionalPeer, resolve_client_ip};
 use crate::error::{WebError, WebResult};
 use crate::helpers::ok_json;
 use delivery_log::DeliveryLog;
+pub(crate) use delivery_log::{SkippedTaskEntry, tasks_in_other_projects};
 use refusal::GitHostHookRefusal;
 
 use crate::audit::{Audit, RequestInfo};

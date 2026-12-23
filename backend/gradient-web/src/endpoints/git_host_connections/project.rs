@@ -278,7 +278,7 @@ pub async fn delete_project_git_host_connection(
     operation_id = "listProjectGitHostConnectionDeliveries",
     tag = "git-host-connections",
     summary = "List incoming webhook deliveries",
-    description = "List the latest 50 webhook deliveries that reached the connection, newest first. Show the HTTP status and result that Gradient returned.",
+    description = "List the latest 50 webhook deliveries that reached the connection, newest first. Show the HTTP status and result that Gradient returned. Deliveries on a shared connection appear only for repositories of tasks that the caller can view.",
     params(ProjectPath, ("id" = GitHostConnectionId, Path)),
     responses((status = OK, description = "Deliveries, newest first", body = Vec<IncomingWebhookDeliveryResponse>), WebError)
 )]
@@ -298,6 +298,7 @@ pub async fn list_project_git_host_connection_deliveries(
             &db.web_db,
             &GitHostConnectionReaderScope::new(&user, api_key.as_ref()),
             &connection,
+            false,
         )
         .await?,
     ))

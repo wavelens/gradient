@@ -246,6 +246,7 @@ pub async fn list_instance_git_host_connection_deliveries(
             &GitHostConnectionReaderScope::new(&user, None),
             Owner::Instance,
             id,
+            true,
         )
         .await?,
     ))

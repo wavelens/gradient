@@ -4,18 +4,46 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::IncomingWebhookResponse;
 use super::installation::repo_identity;
+use super::{IncomingWebhookResponse, SkippedTask, TaskEvaluationNotStartedReason};
 use crate::error::WebResult;
 use gradient_db::WebDb;
 use gradient_entity::incoming_webhook_delivery::{DeliveryResult, Model};
 use gradient_types::{
-    EGitHostConnection, GitHostConnectionId, IncomingWebhookDeliveryId, MTask, ProjectId,
+    EGitHostConnection, GitHostConnectionId, IncomingWebhookDeliveryId, MTask, ProjectId, TaskId,
 };
 use sea_orm::{ConnectionTrait, DbErr};
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 const MAX_EVENT_NAME_LENGTH: usize = 64;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SkippedTaskEntry {
+    pub(crate) task: TaskId,
+    pub(crate) reason: TaskEvaluationNotStartedReason,
+}
+
+impl SkippedTaskEntry {
+    fn list_as_json(skipped: &[SkippedTask]) -> Option<serde_json::Value> {
+        let entries: Vec<Self> = skipped
+            .iter()
+            .map(|task| Self {
+                task: task.task_id,
+                reason: task.reason,
+            })
+            .collect();
+        (!entries.is_empty()).then(|| serde_json::json!(entries))
+    }
+
+    pub(crate) fn list_of(delivery: &Model) -> Vec<Self> {
+        delivery
+            .skipped_tasks
+            .as_ref()
+            .and_then(|json| Vec::deserialize(json).ok())
+            .unwrap_or_default()
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DeliveryLog {
@@ -87,20 +115,17 @@ fn entry(event: Option<&str>, result: &WebResult<IncomingWebhookResponse>) -> Mo
             created_at: now,
             ..Default::default()
         },
-        Ok(response) => {
-            let (result, detail) = outcome(response);
-            Model {
-                event: truncated_webhook_event_name(&response.event),
-                status_code: 200,
-                result,
-                detail,
-                repository: response.repository_urls.first().cloned(),
-                tasks_scanned: i32::try_from(response.tasks_scanned).unwrap_or(i32::MAX),
-                queued: i32::try_from(response.queued.len()).unwrap_or(i32::MAX),
-                created_at: now,
-                ..Default::default()
-            }
-        }
+        Ok(response) => Model {
+            event: truncated_webhook_event_name(&response.event),
+            status_code: 200,
+            result: outcome(response),
+            skipped_tasks: SkippedTaskEntry::list_as_json(&response.skipped),
+            repository: response.repository_urls.first().cloned(),
+            tasks_scanned: i32::try_from(response.tasks_scanned).unwrap_or(i32::MAX),
+            queued: i32::try_from(response.queued.len()).unwrap_or(i32::MAX),
+            created_at: now,
+            ..Default::default()
+        },
     }
 }
 
@@ -151,12 +176,16 @@ fn task_list_visible_to_connection(
         .iter()
         .partition(|task| Some(task.project) == connection_project);
     let mut labels: Vec<String> = own.iter().map(|task| task.name.clone()).collect();
-    match other.len() {
-        0 => {}
-        1 => labels.push("1 task in another project".to_owned()),
-        n => labels.push(format!("{n} tasks in other projects")),
-    }
+    labels.extend(tasks_in_other_projects(other.len()));
     labels.join(", ")
+}
+
+pub(crate) fn tasks_in_other_projects(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 task in another project".to_owned()),
+        n => Some(format!("{n} tasks in other projects")),
+    }
 }
 
 fn describe_tasks_tracking_repository(
@@ -199,23 +228,17 @@ fn truncated_webhook_event_name(event: &str) -> String {
     event.chars().take(MAX_EVENT_NAME_LENGTH).collect()
 }
 
-fn outcome(response: &IncomingWebhookResponse) -> (DeliveryResult, Option<String>) {
+fn outcome(response: &IncomingWebhookResponse) -> DeliveryResult {
     if !response.queued.is_empty() {
-        return (DeliveryResult::Queued, None);
+        return DeliveryResult::Queued;
     }
     if !response.skipped.is_empty() {
-        let reasons = response
-            .skipped
-            .iter()
-            .map(|s| format!("{}: {}", s.task_name, s.reason_text))
-            .collect::<Vec<_>>()
-            .join("; ");
-        return (DeliveryResult::Skipped, Some(reasons));
+        return DeliveryResult::Skipped;
     }
     if response.repository_urls.is_empty() {
-        return (DeliveryResult::Ignored, None);
+        return DeliveryResult::Ignored;
     }
-    (DeliveryResult::NoMatchingTask, None)
+    DeliveryResult::NoMatchingTask
 }
 
 #[cfg(test)]
@@ -359,9 +382,13 @@ mod tests {
         };
         let entry = entry(None, &Ok(response(&["https://host/acme/app"], outcome)));
         assert_eq!(entry.result, DeliveryResult::Skipped);
+        assert_eq!(entry.detail, None);
+        let skipped = SkippedTaskEntry::list_of(&entry);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].task, task.id);
         assert_eq!(
-            entry.detail.as_deref(),
-            Some("main: The task already evaluated this commit.")
+            skipped[0].reason,
+            crate::endpoints::git_host_hooks::TaskEvaluationNotStartedReason::SameCommit
         );
     }
 

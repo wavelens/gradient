@@ -1838,6 +1838,178 @@ async fn an_api_key_pinned_to_a_project_reads_only_that_project_on_a_shared_conn
     s.db.finish().await;
 }
 
+async fn insert_nonmember_project_task_with_connection(
+    s: &RealTestDatabaseHttpServerAndBearerAuthHeader,
+    connection: GitHostConnectionId,
+) -> TaskId {
+    let conn = s.db.connection();
+    let (project, task) = (ProjectId::now_v7(), TaskId::now_v7());
+    gradient_db::rows::insert::<project::Entity, _>(
+        &conn,
+        project::Model {
+            id: project,
+            name: "hidden-project".into(),
+            ..rows::project()
+        },
+    )
+    .await
+    .unwrap();
+    gradient_db::rows::insert::<task::Entity, _>(
+        &conn,
+        task::Model {
+            id: task,
+            project,
+            name: "hidden-task".into(),
+            repository: "https://gitea.example.com/acme/hidden".into(),
+            git_host_connection: Some(connection),
+            ..rows::task()
+        },
+    )
+    .await
+    .unwrap();
+    task
+}
+
+async fn insert_push_webhook_delivery(
+    s: &RealTestDatabaseHttpServerAndBearerAuthHeader,
+    connection: GitHostConnectionId,
+    repository: &str,
+    skipped_tasks: &[TaskId],
+) {
+    let skipped: Vec<Value> = skipped_tasks
+        .iter()
+        .map(|task| json!({ "task": task, "reason": "same_commit" }))
+        .collect();
+    gradient_db::rows::insert::<incoming_webhook_delivery::Entity, _>(
+        &s.db.connection(),
+        incoming_webhook_delivery::Model {
+            id: IncomingWebhookDeliveryId::now_v7(),
+            git_host_connection: connection,
+            event: "push".into(),
+            status_code: 200,
+            result: DeliveryResult::Skipped,
+            repository: Some(format!("https://gitea.example.com/{repository}")),
+            skipped_tasks: Some(Value::from(skipped)),
+            created_at: test_date(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn project_member_deliveries_and_skipped_tasks_only_cover_visible_projects() {
+    let s = create_test_database_with_project_membership_for_role(rows::view_role()).await;
+    let shared = insert_test_git_host_connection(
+        &s,
+        make_instance_gitea_connection_for_task_repository_host(),
+    )
+    .await;
+    s.db.execute(&format!(
+        "UPDATE task SET repository = 'https://gitea.example.com/acme/app', git_host_connection = '{}'",
+        shared.id
+    ))
+    .await;
+    gradient_db::rows::insert::<gradient_entity::git_host_connection_repository_grant::Entity, _>(
+        &s.db.connection(),
+        gradient_entity::git_host_connection_repository_grant::Model {
+            id: GitHostConnectionRepositoryGrantId::now_v7(),
+            git_host_connection: shared.id,
+            project: project_id(),
+            repository_owner: "acme".into(),
+            created_at: test_date(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let hidden = insert_nonmember_project_task_with_connection(&s, shared.id).await;
+    let own = gradient_fixtures::ids::task_id();
+    insert_push_webhook_delivery(&s, shared.id, "acme/app", &[own, hidden]).await;
+    insert_push_webhook_delivery(&s, shared.id, "acme/hidden", &[hidden]).await;
+    let mut answers = Vec::new();
+    for path in [
+        format!(
+            "{TEST_PROJECT_GIT_HOST_CONNECTIONS_PATH}/{}/deliveries",
+            shared.id
+        ),
+        TEST_PROJECT_GIT_HOST_CONNECTIONS_PATH.to_owned(),
+        "/api/v1/tasks/test-project/test-task/repository".to_owned(),
+    ] {
+        let answer = s
+            .server
+            .get(&path)
+            .add_header("authorization", &s.auth)
+            .await;
+        answer.assert_status_ok();
+        answers.push(answer.json::<Value>()["message"].clone());
+    }
+
+    let deliveries = answers[0].as_array().unwrap();
+    assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+    let detail = deliveries[0]["detail"].as_str().unwrap();
+    assert!(detail.starts_with("test-task: "), "{detail}");
+    assert_eq!(answers[1][0]["last_delivery"]["detail"], detail);
+    for answer in &answers {
+        assert!(answer.to_string().contains(detail), "{answer}");
+        assert!(!answer.to_string().contains("hidden"), "{answer}");
+    }
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn deliveries_filtered_by_project_access() {
+    for (role, repositories) in [
+        (TeamRole::Admin, vec!["acme/app", "acme/hidden"]),
+        (TeamRole::Member, vec!["acme/app"]),
+    ] {
+        let s = create_test_database_with_project_membership_for_role(rows::view_role()).await;
+        seed_platform_team_with_test_user_role_as_project_owner(&s, role).await;
+        let connection = insert_test_git_host_connection(
+            &s,
+            git_host_connection::Model {
+                owner_team: Some(team_id()),
+                ..make_instance_gitea_connection_for_task_repository_host()
+            },
+        )
+        .await;
+        s.db.execute(&format!(
+            "UPDATE task SET repository = 'https://gitea.example.com/acme/app', git_host_connection = '{}'",
+            connection.id
+        ))
+        .await;
+        let hidden = insert_nonmember_project_task_with_connection(&s, connection.id).await;
+        insert_push_webhook_delivery(&s, connection.id, "acme/app", &[]).await;
+        insert_push_webhook_delivery(&s, connection.id, "acme/hidden", &[hidden]).await;
+
+        let answer = s
+            .server
+            .get(&format!(
+                "/api/v1/teams/platform/git-host-connections/{}/deliveries",
+                connection.id
+            ))
+            .add_header("authorization", &s.auth)
+            .await;
+
+        answer.assert_status_ok();
+        let mut listed: Vec<String> = answer.json::<Value>()["message"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row["repository"]
+                    .as_str()
+                    .unwrap()
+                    .replace("https://gitea.example.com/", "")
+            })
+            .collect();
+        listed.sort();
+        assert_eq!(listed, repositories);
+        s.db.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn project_members_can_list_deliveries_of_a_team_connection_the_project_uses() {
     let s = create_test_database_with_project_membership_for_role(rows::view_role()).await;

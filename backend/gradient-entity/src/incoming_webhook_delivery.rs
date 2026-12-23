@@ -22,6 +22,8 @@ pub struct Model {
     pub result: DeliveryResult,
     #[sea_orm(column_type = "Text", nullable)]
     pub detail: Option<String>,
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub skipped_tasks: Option<Json>,
     pub repository: Option<String>,
     pub tasks_scanned: i32,
     pub queued: i32,

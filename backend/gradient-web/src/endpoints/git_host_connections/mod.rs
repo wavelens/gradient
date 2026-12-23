@@ -17,8 +17,8 @@ pub mod team;
 
 pub(crate) use refusal::GitHostConnectionRefusal;
 pub(crate) use summaries::{
-    ConnectionToSummarize, GitHostConnectionReaderScope, SummaryOptions,
-    VisibleWebhookDeliveryRepositoryUrlsByGitHostConnection, summaries, summaries_of_owner,
+    ConnectionToSummarize, GitHostConnectionReaderScope, ReaderWebhookVisibility, SummaryOptions,
+    summaries, summaries_of_owner,
 };
 
 use crate::access::{Caller, ProjectAccess, load_project};
@@ -801,27 +801,37 @@ pub(crate) async fn deliveries(
     reader: &GitHostConnectionReaderScope<'_>,
     owner: GitHostConnectionOwnerByDatabaseId,
     id: GitHostConnectionId,
+    can_manage: bool,
 ) -> WebResult<Vec<IncomingWebhookDeliveryResponse>> {
     let connection = load_of_owner(db, owner, id).await?;
-    deliveries_of_connection(db, reader, &connection).await
+    deliveries_of_connection(db, reader, &connection, can_manage).await
 }
 
 pub(crate) async fn deliveries_of_connection(
     db: &impl sea_orm::ConnectionTrait,
     reader: &GitHostConnectionReaderScope<'_>,
     connection: &MGitHostConnection,
+    can_manage: bool,
 ) -> WebResult<Vec<IncomingWebhookDeliveryResponse>> {
-    let limits =
-        VisibleWebhookDeliveryRepositoryUrlsByGitHostConnection::of(db, reader, &[connection])
-            .await?;
-    Ok(
-        gradient_db::incoming_deliveries::of_connection(db, connection.id, DELIVERY_LIST_LIMIT)
+    let projects_with_tasks =
+        connections::task_counts_by_connection_and_project(db, &[connection.id])
             .await?
             .into_iter()
-            .filter(|delivery| limits.allow(delivery))
-            .map(Into::into)
-            .collect(),
+            .map(|(_, project, _)| project)
+            .collect();
+    ReaderWebhookVisibility::of(
+        db,
+        reader,
+        vec![(connection, can_manage)],
+        projects_with_tasks,
     )
+    .await?
+    .visible_delivery_responses(
+        db,
+        gradient_db::incoming_deliveries::of_connection(db, connection.id, DELIVERY_LIST_LIMIT)
+            .await?,
+    )
+    .await
 }
 
 pub(crate) async fn tasks_using_connection_visible_to_reader(

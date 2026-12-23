@@ -281,7 +281,7 @@ pub async fn delete_team_git_host_connection_repository_grant(
     operation_id = "listTeamGitHostConnectionDeliveries",
     tag = "git-host-connections",
     summary = "List incoming webhook deliveries",
-    description = "List the latest 50 webhook deliveries that reached the connection, newest first. Show the HTTP status and result that Gradient returned.",
+    description = "List the latest 50 webhook deliveries that reached the connection, newest first. Show the HTTP status and result that Gradient returned. Team admins see all deliveries. Other members see only deliveries for repositories of tasks that they can view.",
     params(TeamPath, ("id" = GitHostConnectionId, Path)),
     responses((status = OK, description = "Delivery, newest first", body = Vec<IncomingWebhookDeliveryResponse>), WebError)
 )]
@@ -289,18 +289,21 @@ pub async fn list_team_git_host_connection_deliveries(
     TeamScope {
         team,
         user,
+        role,
         api_key,
         db,
         params,
         ..
     }: TeamScope<Member>,
 ) -> WebResult<Json<BaseResponse<Vec<IncomingWebhookDeliveryResponse>>>> {
+    let can_manage = user.superuser || role == Some(TeamRole::Admin);
     Ok(ok_json(
         super::deliveries(
             &db.web_db,
             &GitHostConnectionReaderScope::new(&user, api_key.as_ref()),
             Owner::Team(team.id),
             params.param("id")?,
+            can_manage,
         )
         .await?,
     ))

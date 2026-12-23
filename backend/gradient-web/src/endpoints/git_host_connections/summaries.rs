@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! A project-scoped API key can reference only tasks in those projects. The same key can reference only webhook deliveries for repositories in those projects on shared connections.
+//! Readers see webhook deliveries on a shared connection only for repositories of tasks in projects that they can view. Admins of the connection see all deliveries.
 
 use super::{GitHostConnectionSummary, IncomingWebhookDeliveryResponse, name_owner, webhook_url};
 use crate::authorization::ApiKeyContext;
@@ -12,7 +12,7 @@ use crate::endpoints::git_host_connections::github_repository_grant::{
     linked_account_can_grant, user_has_github_login,
 };
 use crate::endpoints::git_host_connections::repository_fit_for_git_host_connection;
-use crate::endpoints::git_host_hooks::repo_identity;
+use crate::endpoints::git_host_hooks::{SkippedTaskEntry, repo_identity, tasks_in_other_projects};
 use crate::endpoints::tasks::repository::task_commit_status_post_attempt_from_row_with_details_only_for_task_editor;
 use crate::error::WebResult;
 use crate::permissions::{Permission, mask_grants};
@@ -33,15 +33,6 @@ impl<'a> GitHostConnectionReaderScope<'a> {
             user,
             visible_project_ids: api_key.and_then(ApiKeyContext::visible_project_ids),
         }
-    }
-
-    fn sees_every_delivery_of(&self, connection: &MGitHostConnection) -> bool {
-        self.visible_project_ids.as_ref().is_none_or(|visible| {
-            matches!(
-                GitHostConnectionOwnerByDatabaseId::of(connection),
-                GitHostConnectionOwnerByDatabaseId::Project(owner) if visible.contains(&owner)
-            )
-        })
     }
 }
 
@@ -84,43 +75,56 @@ pub(crate) async fn project_names_visible_to_reader(
         .collect())
 }
 
-pub(crate) struct VisibleWebhookDeliveryRepositoryUrlsByGitHostConnection(
-    HashMap<GitHostConnectionId, HashSet<String>>,
-);
+pub(crate) struct ReaderWebhookVisibility {
+    project_names: HashMap<ProjectId, String>,
+    limited_to_repositories: HashMap<GitHostConnectionId, HashSet<String>>,
+}
 
-impl VisibleWebhookDeliveryRepositoryUrlsByGitHostConnection {
+impl ReaderWebhookVisibility {
     pub(crate) async fn of(
         db: &impl sea_orm::ConnectionTrait,
         reader: &GitHostConnectionReaderScope<'_>,
-        connections: &[&MGitHostConnection],
+        connections: Vec<(&MGitHostConnection, bool)>,
+        mut projects: Vec<ProjectId>,
     ) -> WebResult<Self> {
-        let mut limits: HashMap<GitHostConnectionId, HashSet<String>> = connections
-            .iter()
-            .filter(|connection| !reader.sees_every_delivery_of(connection))
-            .map(|connection| (connection.id, HashSet::new()))
-            .collect();
-        if let Some(visible) = &reader.visible_project_ids
-            && !limits.is_empty()
-        {
-            let limited: Vec<GitHostConnectionId> = limits.keys().copied().collect();
-            for project in visible {
-                for (connection, repository) in
-                    connections::repositories_of_project_tasks_by_connection(db, *project, &limited)
-                        .await?
-                {
-                    if let (Some(repositories), Some(identity)) =
-                        (limits.get_mut(&connection), repo_identity(&repository))
-                    {
-                        repositories.insert(identity);
+        projects.extend(connections.iter().filter_map(|(row, _)| row.project));
+        let project_names = project_names_visible_to_reader(db, reader, projects).await?;
+        let mut limited_to_repositories: HashMap<GitHostConnectionId, HashSet<String>> =
+            connections
+                .iter()
+                .filter(|(connection, can_manage)| match connection.project {
+                    Some(owner) => !project_names.contains_key(&owner),
+                    None => {
+                        reader.visible_project_ids.is_some()
+                            || !(*can_manage || reader.user.superuser)
                     }
-                }
+                })
+                .map(|(connection, _)| (connection.id, HashSet::new()))
+                .collect();
+        let limited: Vec<GitHostConnectionId> = limited_to_repositories.keys().copied().collect();
+        let projects: Vec<ProjectId> = project_names.keys().copied().collect();
+        for (connection, repository) in
+            connections::repositories_of_project_tasks_by_connection(db, &projects, &limited)
+                .await?
+        {
+            if let (Some(repositories), Some(identity)) = (
+                limited_to_repositories.get_mut(&connection),
+                repo_identity(&repository),
+            ) {
+                repositories.insert(identity);
             }
         }
-        Ok(Self(limits))
+        Ok(Self {
+            project_names,
+            limited_to_repositories,
+        })
     }
 
-    pub(crate) fn allow(&self, delivery: &incoming_webhook_delivery::Model) -> bool {
-        match self.0.get(&delivery.git_host_connection) {
+    fn allow(&self, delivery: &incoming_webhook_delivery::Model) -> bool {
+        match self
+            .limited_to_repositories
+            .get(&delivery.git_host_connection)
+        {
             None => true,
             Some(repositories) => delivery
                 .repository
@@ -128,6 +132,58 @@ impl VisibleWebhookDeliveryRepositoryUrlsByGitHostConnection {
                 .and_then(repo_identity)
                 .is_some_and(|identity| repositories.contains(&identity)),
         }
+    }
+
+    pub(crate) async fn visible_delivery_responses(
+        &self,
+        db: &impl sea_orm::ConnectionTrait,
+        deliveries: Vec<incoming_webhook_delivery::Model>,
+    ) -> WebResult<Vec<IncomingWebhookDeliveryResponse>> {
+        let visible: Vec<(incoming_webhook_delivery::Model, Vec<SkippedTaskEntry>)> = deliveries
+            .into_iter()
+            .filter(|delivery| self.allow(delivery))
+            .map(|delivery| {
+                let skipped = SkippedTaskEntry::list_of(&delivery);
+                (delivery, skipped)
+            })
+            .collect();
+        let task_ids: Vec<TaskId> = visible
+            .iter()
+            .flat_map(|(_, skipped)| skipped.iter().map(|entry| entry.task))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let tasks: HashMap<TaskId, MTask> = gradient_db::tasks::with_ids(db, &task_ids)
+            .await?
+            .into_iter()
+            .map(|task| (task.id, task))
+            .collect();
+        Ok(visible
+            .into_iter()
+            .map(|(delivery, skipped)| {
+                let detail = self.skipped_tasks_text(&skipped, &tasks);
+                let mut response = IncomingWebhookDeliveryResponse::from(delivery);
+                response.detail = response.detail.or(detail);
+                response
+            })
+            .collect())
+    }
+
+    fn skipped_tasks_text(
+        &self,
+        skipped: &[SkippedTaskEntry],
+        tasks: &HashMap<TaskId, MTask>,
+    ) -> Option<String> {
+        let (visible, hidden): (Vec<_>, Vec<_>) = skipped
+            .iter()
+            .filter_map(|entry| Some((entry, tasks.get(&entry.task)?)))
+            .partition(|(_, task)| self.project_names.contains_key(&task.project));
+        let mut parts: Vec<String> = visible
+            .into_iter()
+            .map(|(entry, task)| format!("{}: {}", task.name, entry.reason.text()))
+            .collect();
+        parts.extend(tasks_in_other_projects(hidden.len()));
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 }
 
@@ -150,17 +206,23 @@ pub(crate) async fn summaries(
     let ids: Vec<GitHostConnectionId> = rows.iter().map(|row| row.connection.id).collect();
 
     let counts = connections::task_counts_by_connection_and_project(db, &ids).await?;
-    let visible_projects =
-        project_names_visible_to_reader(db, reader, counts.iter().map(|(_, project, _)| *project))
-            .await?;
+    let visibility = ReaderWebhookVisibility::of(
+        db,
+        reader,
+        rows.iter()
+            .map(|row| (&row.connection, row.can_manage))
+            .collect(),
+        counts.iter().map(|(_, project, _)| *project).collect(),
+    )
+    .await?;
     let mut task_counts: HashMap<GitHostConnectionId, u64> = HashMap::new();
     for (connection, project, count) in counts {
-        if visible_projects.contains_key(&project) {
+        if visibility.project_names.contains_key(&project) {
             *task_counts.entry(connection).or_default() += u64::try_from(count).unwrap_or(0);
         }
     }
 
-    let visible_project_ids: Vec<ProjectId> = visible_projects.keys().copied().collect();
+    let visible_project_ids: Vec<ProjectId> = visibility.project_names.keys().copied().collect();
     let mut status_posts: HashMap<GitHostConnectionId, _> =
         connections::newest_commit_status_post_attempt_per_connection(
             db,
@@ -172,25 +234,31 @@ pub(crate) async fn summaries(
         .filter_map(|post| Some((post.git_host_connection?, post)))
         .collect();
 
-    let connection_refs: Vec<&MGitHostConnection> =
-        rows.iter().map(|row| &row.connection).collect();
-    let limits =
-        VisibleWebhookDeliveryRepositoryUrlsByGitHostConnection::of(db, reader, &connection_refs)
-            .await?;
-    let mut last_deliveries: HashMap<GitHostConnectionId, incoming_webhook_delivery::Model> =
+    let mut newest_visible: HashMap<GitHostConnectionId, incoming_webhook_delivery::Model> =
         HashMap::new();
     for delivery in gradient_db::incoming_deliveries::newest_per_connection_and_repository(db, &ids)
         .await?
         .into_iter()
-        .filter(|delivery| limits.allow(delivery))
+        .filter(|delivery| visibility.allow(delivery))
     {
-        let newer = last_deliveries
+        let newer = newest_visible
             .get(&delivery.git_host_connection)
             .is_none_or(|known| known.created_at < delivery.created_at);
         if newer {
-            last_deliveries.insert(delivery.git_host_connection, delivery);
+            newest_visible.insert(delivery.git_host_connection, delivery);
         }
     }
+    let (delivering_connections, deliveries): (Vec<GitHostConnectionId>, Vec<_>) =
+        newest_visible.into_iter().unzip();
+    let mut last_deliveries: HashMap<GitHostConnectionId, IncomingWebhookDeliveryResponse> =
+        delivering_connections
+            .into_iter()
+            .zip(
+                visibility
+                    .visible_delivery_responses(db, deliveries)
+                    .await?,
+            )
+            .collect();
 
     let auto_add_project_names = project_names_visible_to_reader(
         db,
@@ -238,9 +306,7 @@ pub(crate) async fn summaries(
             access_token_expires_at: connection.access_token_expires_at,
             access_token_refreshes_automatically: connection.encrypted_refresh_token.is_some(),
             oauth2_sign_in: connection.oauth2_sign_in,
-            last_delivery: last_deliveries
-                .remove(&connection.id)
-                .map(IncomingWebhookDeliveryResponse::from),
+            last_delivery: last_deliveries.remove(&connection.id),
             refused_signature_count: connection.refused_signature_count,
             last_refused_signature_at: connection.last_refused_signature_at,
             last_status_post: status_posts.remove(&connection.id).map(|post| {

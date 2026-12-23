@@ -231,17 +231,17 @@ pub async fn task_counts_by_connection_and_project<C: ConnectionTrait>(
 
 pub async fn repositories_of_project_tasks_by_connection<C: ConnectionTrait>(
     db: &C,
-    project: ProjectId,
+    projects: &[ProjectId],
     connections: &[GitHostConnectionId],
 ) -> Result<Vec<(GitHostConnectionId, String)>, DbErr> {
-    if connections.is_empty() {
+    if connections.is_empty() || projects.is_empty() {
         return Ok(Vec::new());
     }
     ETask::find()
         .select_only()
         .column(CTask::GitHostConnection)
         .column(CTask::Repository)
-        .filter(CTask::Project.eq(project))
+        .filter(CTask::Project.is_in(projects.iter().copied()))
         .filter(CTask::GitHostConnection.is_in(connections.iter().copied()))
         .into_tuple()
         .all(db)

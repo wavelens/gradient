@@ -91,16 +91,12 @@ pub struct TaskRepositoryConnectionAndCommitStatusPatchRequest {
 
 async fn recent_incoming_webhook_deliveries_for_task_repository(
     db: &impl sea_orm::ConnectionTrait,
-    connection: GitHostConnectionId,
+    reader: &connections::GitHostConnectionReaderScope<'_>,
+    connection: &MGitHostConnection,
     task_repository: &str,
 ) -> WebResult<Vec<IncomingWebhookDeliveryResponse>> {
     let task_identity = repo_identity(task_repository);
-    let deliveries = gradient_db::incoming_deliveries::of_connection(
-        db,
-        connection,
-        connections::DELIVERY_LIST_LIMIT,
-    )
-    .await?;
+    let deliveries = connections::deliveries_of_connection(db, reader, connection, false).await?;
     Ok(deliveries
         .into_iter()
         .filter(|d| match (&d.repository, &task_identity) {
@@ -108,7 +104,6 @@ async fn recent_incoming_webhook_deliveries_for_task_repository(
             _ => true,
         })
         .take(RECENT_DELIVERY_LIST_LIMIT)
-        .map(Into::into)
         .collect())
 }
 
@@ -153,9 +148,10 @@ async fn repository_response(
     let can_edit_task = permitted(Permission::EditTask);
     let can_manage_integrations = permitted(Permission::ManageIntegrations);
 
+    let reader = connections::GitHostConnectionReaderScope::new(user, api_key);
     let available_connections = connections::project::available_summaries(
         &db.web_db,
-        &connections::GitHostConnectionReaderScope::new(user, api_key),
+        &reader,
         &connections::SummaryOptions {
             serve_url: &db.config.server.serve_url,
             repository: Some(&task.repository),
@@ -168,18 +164,23 @@ async fn repository_response(
     let git_host_connection = task
         .git_host_connection
         .and_then(|id| available_connections.iter().find(|c| c.id == id).cloned());
+    let selected_row = match &git_host_connection {
+        Some(selected) => {
+            gradient_db::lookup::by_id::<EGitHostConnection, _>(&db.web_db, selected.id).await?
+        }
+        None => None,
+    };
     let (recent_deliveries, connection_has_access_token, total_task_count_for_connection) =
-        match &git_host_connection {
+        match &selected_row {
             Some(selected) => (
                 recent_incoming_webhook_deliveries_for_task_repository(
                     &db.web_db,
-                    selected.id,
+                    &reader,
+                    selected,
                     &task.repository,
                 )
                 .await?,
-                gradient_db::lookup::by_id::<EGitHostConnection, _>(&db.web_db, selected.id)
-                    .await?
-                    .is_some_and(|row| row.access_token.is_some()),
+                selected.access_token.is_some(),
                 gradient_db::git_host_connections::task_counts_by_connection_and_project(
                     &db.web_db,
                     &[selected.id],

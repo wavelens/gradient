@@ -12,6 +12,15 @@ use crate::context::CiContext;
 use anyhow::{Context, Result};
 use serde_json::Value as JsonValue;
 
+fn redact_url_in_error(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        url.set_path("");
+        url.set_query(None);
+        url.set_fragment(None);
+    }
+    error
+}
+
 pub(crate) async fn execute_send_web_request(
     ctx: &CiContext,
     event: &str,
@@ -37,7 +46,7 @@ pub(crate) async fn execute_send_web_request(
     let resp = req
         .send()
         .await
-        .map_err(reqwest::Error::without_url)
+        .map_err(redact_url_in_error)
         .context("send HTTP request")?;
     action_result_from_http_response("Web request target", resp).await
 }

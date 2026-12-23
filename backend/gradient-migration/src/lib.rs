@@ -72,6 +72,7 @@ mod m20270310_000000_nix_add_event_owner_id_to_pending_delivery;
 mod m20270311_000000_nix_add_report_indexes_to_dispatched_job_and_phase_event;
 mod m20270312_000000_worker_limit_phase_name_length;
 mod m20270313_000000_git_hosts_add_taken_address_remove_url_logins;
+mod m20270314_000000_git_hosts_add_skipped_tasks_to_webhook_delivery;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -231,6 +232,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270311_000000_nix_add_report_indexes_to_dispatched_job_and_phase_event::Migration),
             Box::new(m20270312_000000_worker_limit_phase_name_length::Migration),
             Box::new(m20270313_000000_git_hosts_add_taken_address_remove_url_logins::Migration),
+            Box::new(m20270314_000000_git_hosts_add_skipped_tasks_to_webhook_delivery::Migration),
         ]
     }
 }
