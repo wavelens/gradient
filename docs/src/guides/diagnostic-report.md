@@ -32,16 +32,20 @@ A diagnostic report is a single SQLite file that describes a stuck or failed eva
 |---|---|---|
 | Include identities | off | Off: repository URLs, project, task, user and worker names become tokens such as `repo-a1b2` |
 | Include package names | on | Off: package names in store paths and attributes become tokens |
-| Include build logs | off | On: the full log of every failed or aborted attempt |
-| Include instance context | on | Workers, upstream caches and the server settings. The `manageWorkers` permission is required |
+| Include build logs | off | On: the end of the log of every failed or aborted attempt, up to 2 MiB each |
+| Include instance context | on | Workers and upstream caches of the project and the server settings. The `manageWorkers` permission is required. Superusers also export the workers and upstream caches of the whole instance and the reason for each worker choice |
 | Include exec jobs | off | On: the evaluation's exec jobs with attempts, phases, output file names and pull requests. Environment variables and arguments stay out |
 
 - The options work as query parameters in the API: `anonymize_identities`, `anonymize_packages`, `include_logs`, `include_instance`, `include_exec`.
 - In the API, `include_logs` defaults to on.
 - Within one report, one name always produces the same token.
 - Dependencies remain readable.
-- No one can link two reports to each other.
-- Store hashes remain in the file, so a reader can check a path against public caches.
+- Name tokens differ between two reports. IDs and store hashes stay the same and two reports of one instance can still be matched.
+- Store hashes also allow a check of each path against public caches.
+- Names shorter than three characters and other spellings of a name can remain in build logs. Read the logs before publishing a report.
+- All logs of a report share a limit of 32 MiB.
+- One user can generate one report at a time. One server can generate two.
+- API keys need the `viewProject` permission for the project, even for a public project.
 
 !!! note "Never in the File"
     API keys, sessions, passwords, worker tokens, upstream cache keys and Git host credentials stay out of the file entirely. The tool does not redact them; it omits them.

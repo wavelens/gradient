@@ -221,6 +221,15 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 
 - Calls to webhooks, task actions and commit statuses now have their own 16 workers. At most four calls at the same time are possible for each project. The health list of the board has a new entry `external-delivery`.
 
+### Diagnostic Reports
+
+- Diagnostic reports now export only data of the evaluation, its project and the caches readable by the member. Only superusers get data of the whole instance.
+- Names of projects, tasks, workers, users and packages are now also replaced in build logs, commit messages and error texts. Names shorter than three characters stay unchanged.
+- Exec jobs in a report now contain only a fixed list of fields.
+- A log keeps its last 2 MiB. All logs of one report share a limit of 32 MiB.
+- One user can generate one report at a time. One server can generate two. Further requests get status `429`.
+- API keys need the `viewProject` permission for the project, even for a public project.
+
 ## 2.1
 
 ### Storage Backlog Limit

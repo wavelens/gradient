@@ -25,9 +25,11 @@ flowchart LR
 ## Anonymisation
 
 - Stable pseudonyms, not deletion. Equal inputs map to the same token within one report (`repo-a1b2`, `worker-7f3c`). Dependency reasoning will still work.
-- A fresh salt per report. Two reports of one instance cannot be correlated. The salt is never written.
-- Free text (build logs, commit messages) is rewritten against every pseudonym in one pass, shared across all logs.
-- The rewrite cost will grow with the report size, not size times package count.
+- A fresh salt per report. Tokens from two reports never match. The salt is never written.
+- IDs, timestamps and store hashes stay unchanged. Two reports of one instance can be matched through them.
+- Free text such as build logs, commit messages and error texts is rewritten after the export of all tables. All names are known at that point.
+- Known names include members, workers and tasks that only appear in logs. Names shorter than three characters stay in free text.
+- URLs lose user names, passwords, queries and fragments.
 - Nix store **hashes always stay**. They are one-way and let a maintainer check a path against a public cache.
 
 | API parameter | Default without the parameter |
@@ -45,9 +47,17 @@ Dialog calls always carry every value explicitly.
 - No export contains API keys, sessions, device-authorization records, worker token hashes, upstream cache keys, password hashes or Git host credentials. These fields stay absent from the output rather than redacted.
 - The extractor names every exported column. A secret column added to a table later cannot appear in exports, because the extractor never picks it up.
 - The `cached_path_signature` export holds only a flag that a signature exists. The signature value itself cannot appear.
-- Job specs in the `exec_job` export come without `env` and `args`.
+- `cached_path_signature` has rows for the caches of the project and for caches readable by the requester. `cached_path.signatures_in_other_caches` is the count of the other rows.
+- `exec_job.requirement` and `exec_job.spec` contain only the fields listed in `tables.rs`. `env`, `args` and fields added later stay out.
+- `dispatched_job.candidates` and `dispatched_job.instance_context` name workers of other projects and their load. Only superusers can export them.
 - Only the payload size of an exec phase is part of `exec_job_phase`.
 - Tokens for exec jobs stay out entirely.
+
+## Limits
+
+- All tables of a report come from one read-only database snapshot. Each query has a limit of 120 seconds.
+- A log keeps its last 2 MiB. All logs together have a limit of 32 MiB. The `build_log` filter in `report_manifest` has the counts of shortened, unreadable and left out logs.
+- One user can generate one report at a time. One server can generate two. Other requests get status `429`.
 
 ## Scope
 
@@ -57,11 +67,11 @@ The `report_manifest` table records, for each table, how many rows existed and h
 |---|---|
 | This evaluation only | The evaluation's own rows in `dispatched_job` and `dispatched_job_phase` |
 | Cluster jobs of this evaluation | `cluster_job`, `cluster_member` and `cluster_attempt` for every cluster job holding the evaluation, a shared build or an exec job. Members from other evaluations are part of the export |
-| This evaluation's exec jobs, with `include_exec` | `exec_job`, `exec_job_attempt`, `exec_job_phase`, `exec_job_continuation`, `exec_job_output`, `exec_job_pull_request` |
+| This evaluation's exec jobs, with `include_exec` | `exec_job`, `exec_job_attempt`, `exec_job_phase`, `exec_job_metric`, `exec_job_continuation`, `exec_job_output`, `exec_job_pull_request` |
 | Shared builds | `build_attempt`, `phase_event`, `derivation`, `derivation_build`, `derivation_output`, `derivation_dependency`. Rows created for other evaluations of the same derivation, including older attempts |
-| Whole instance | `worker_registration`, `team_worker`, `upstream_metric` |
-| Whole instance, while this evaluation ran | `message_timing` |
-| This project | `team_project` |
+| This project, for superusers the whole instance | `worker_registration`, `team_worker`, `upstream_metric` |
+| Whole instance while this evaluation ran, only for superusers | `message_timing`, empty in other reports |
+| This project | `team_project`, `cache_upstream`, `upstream_narinfo` |
 | This evaluation's derivations, while it ran | `derivation_metric` |
 | Workers of this evaluation | `worker_connection` and `worker_sample`, from worker creation until finish or until the report |
 
@@ -80,7 +90,7 @@ The start counters count edges. The far end of every edge is in the file. An abs
 | `store_path_reference` | The references of every exported store path |
 | `path_closure_completeness` | Every exported store path and every path such a store path references. `is_missing` is an integer |
 | `derivation_input_source` | Input sources of the exported derivations |
-| `cached_path` | Those derivations' outputs, `.drv` files and input sources **and every path they reference** |
+| `cached_path` | Those derivations' outputs, `.drv` files and input sources |
 | `build_job` | The evaluation's jobs **and every job an exported attempt was running under** |
 
 - One hop is enough. The `blocking_deps` counter will count one per build edge and read the dependency's own shared build, outputs and cached paths.
@@ -209,7 +219,7 @@ vendor-registry: Queued, waiting on inputs_recorded, blocking_deps = 1
 
 ## Schema Versions
 
-- The inspector can read one schema only, version 21. The inspector can reject any other version with an error naming the expected and the actual version.
+- The inspector can read one schema only. The inspector can reject any other version with an error naming the expected and the actual version.
 - A schema bump requires two changes in lockstep: `SCHEMA_VERSION` in `backend/gradient-report/src/schema.rs` and `SUPPORTED_SCHEMA` in `nix/tools/report-inspector/gradient_report/db.py`.
 - While these two values differ, the inspector package cannot be evaluated.
 - Schema versions move independently of releases. Version 1.3.0 contained the jump from 12 to 16.
@@ -218,3 +228,4 @@ vendor-registry: Queued, waiting on inputs_recorded, blocking_deps = 1
 - Reports older than schema 19 lack the `team_worker` table.
 - Reports older than schema 20 lack the `derivation_metric` table, `worker_elapsed_ms` and estimates.
 - Reports older than schema 21 lack `build_cores` and `input_pnames` in `derivation_metric`.
+- Reports older than schema 26 lack `signatures_in_other_caches` in `cached_path` and can hold data of other projects.
