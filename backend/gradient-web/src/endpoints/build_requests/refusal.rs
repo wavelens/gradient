@@ -62,6 +62,12 @@ pub(crate) enum BuildRequestRefusal {
     EmptySourceUpload,
     #[error("every writable cache of the project is full")]
     CacheStorageFull,
+    #[error(
+        "There are already {limit} pending build requests for this exec job. Wait for one request to finish."
+    )]
+    TooManyUnfinishedBuildRequests { limit: u32 },
+    #[error("A build request from an exec job can nest up to {limit} levels.")]
+    BuildRequestTooDeep { limit: u32 },
 }
 
 impl Refusal for BuildRequestRefusal {
@@ -69,7 +75,9 @@ impl Refusal for BuildRequestRefusal {
         match self {
             Self::UploadSessionAlreadyDispatched
             | Self::BlobsStillMissing { .. }
-            | Self::CacheStorageFull => RefusalStatus::Conflict,
+            | Self::CacheStorageFull
+            | Self::TooManyUnfinishedBuildRequests { .. }
+            | Self::BuildRequestTooDeep { .. } => RefusalStatus::Conflict,
             Self::UploadSessionExpired => RefusalStatus::Gone,
             Self::ManifestSizeOverflow
             | Self::ManifestTooLarge { .. }

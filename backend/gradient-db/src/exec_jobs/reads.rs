@@ -16,8 +16,8 @@ use gradient_types::{
     ExecJobAttemptId, ExecJobId, MExecJob, MExecJobAttempt, ProjectId, TaskId,
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType, QueryFilter,
-    QueryOrder, QueryResult, QuerySelect, RelationTrait, Value,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType, PaginatorTrait,
+    QueryFilter, QueryOrder, QueryResult, QuerySelect, RelationTrait, Value,
 };
 use std::collections::BTreeMap;
 
@@ -89,6 +89,35 @@ crate::sql! {
          ev.created_at FROM evaluation ev JOIN task t ON t.id = ev.task \
          WHERE ev.parent_exec_job = $1 ORDER BY ev.created_at",
         params = [NewUuid];
+    PARENT_JOB_LEVELS = "WITH RECURSIVE job_chain(id, level) AS ( \
+         SELECT $1::uuid, 1 \
+         UNION ALL SELECT ev.parent_exec_job, c.level + 1 FROM job_chain c \
+         JOIN exec_job j ON j.id = c.id JOIN evaluation ev ON ev.id = j.evaluation \
+         WHERE ev.parent_exec_job IS NOT NULL AND c.level < 100) \
+         SELECT max(level)::int8 AS levels FROM job_chain",
+        params = [NewUuid];
+}
+
+pub async fn count_parent_job_levels<C: ConnectionTrait>(
+    db: &C,
+    job: ExecJobId,
+) -> Result<u64, DbErr> {
+    let row = db
+        .query_one_raw(PARENT_JOB_LEVELS.bind([Value::Uuid(Some(job.into_inner()))]))
+        .await?;
+    let levels: i64 = row.map_or(Ok(0), |row| row.try_get("", "levels"))?;
+    Ok(levels.unsigned_abs())
+}
+
+pub async fn count_unfinished_exec_job_evaluations<C: ConnectionTrait>(
+    db: &C,
+    job: ExecJobId,
+) -> Result<u64, DbErr> {
+    EEvaluation::find()
+        .filter(CEvaluation::ParentExecJob.eq(job))
+        .filter(CEvaluation::Status.is_in(EvaluationStatus::ACTIVE))
+        .count(db)
+        .await
 }
 
 pub async fn open_of_evaluation<C: ConnectionTrait>(
@@ -296,6 +325,53 @@ mod tests {
             ]
         );
         assert_eq!(jobs[1].job.id, master, "the pair is listed under node 0");
+    }
+
+    #[tokio::test]
+    async fn nested_build_requests_and_unfinished_evaluations_of_a_job_are_counted() {
+        let (outer, inner) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(outer)
+            .derivation(&format!("{}-outer.drv", "a".repeat(32)))
+            .entry_point("outer")
+            .evaluation(inner)
+            .derivation(&format!("{}-inner.drv", "b".repeat(32)))
+            .entry_point("inner")
+            .into_database()
+            .await;
+        let conn = db.connection();
+        let (outer_job, inner_job) = (ExecJobId::now_v7(), ExecJobId::now_v7());
+        for (evaluation, job) in [(outer, outer_job), (inner, inner_job)] {
+            db.execute(&format!(
+                "INSERT INTO exec_job (id, evaluation, entry_point, program_derivation, \
+                 requirement, spec, retries_left, status, created_at) \
+                 SELECT '{job}', e.evaluation, e.id, e.derivation, '{{}}'::jsonb, '{{}}'::jsonb, \
+                 3, 0, now() AT TIME ZONE 'UTC' FROM entry_point e \
+                 WHERE e.evaluation = '{evaluation}'"
+            ))
+            .await;
+        }
+        let update = async |change: &str| {
+            db.execute(&format!(
+                "UPDATE evaluation SET {change} WHERE id = '{inner}'"
+            ))
+            .await
+        };
+
+        update(&format!("parent_exec_job = '{outer_job}', status = 0")).await;
+        assert_eq!(count_parent_job_levels(&conn, outer_job).await.unwrap(), 1);
+        assert_eq!(count_parent_job_levels(&conn, inner_job).await.unwrap(), 2);
+        let unfinished = async |job| {
+            count_unfinished_exec_job_evaluations(&conn, job)
+                .await
+                .unwrap()
+        };
+        assert_eq!(unfinished(outer_job).await, 1);
+        assert_eq!(unfinished(inner_job).await, 0);
+
+        update("status = 5").await;
+        assert_eq!(unfinished(outer_job).await, 0);
+        db.finish().await;
     }
 
     #[tokio::test]

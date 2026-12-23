@@ -24,6 +24,9 @@ pub use gradient_api_types::{
 use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_db::caches::capacity::project_caches_all_full;
+use gradient_db::exec_jobs::reads::{
+    count_parent_job_levels, count_unfinished_exec_job_evaluations,
+};
 use gradient_db::lookup::by_id;
 use gradient_entity::evaluation::RunOptions;
 use gradient_entity::store_path_content_producer::CacheUploadChannel;
@@ -39,11 +42,12 @@ use gradient_types::input::{
     InputError, check_flake_input_override, check_manifest_path, decode_blake3_hex, hex_to_vec,
 };
 use gradient_types::{
-    BaseResponse, ECache, EEvaluation, EExecJob, EProject, EUploadSession, MCommit, MEvaluation,
-    MEvaluationFlakeInputOverride, MProject, MUploadSession, MUser, OriginalStorePath,
+    BaseResponse, BuildArgs, ECache, EEvaluation, EExecJob, EProject, EUploadSession, MCommit,
+    MEvaluation, MEvaluationFlakeInputOverride, MProject, MUploadSession, MUser, OriginalStorePath,
     RepositoryUrl, StorePath, StorePathMapper, now,
 };
-use sea_orm::{ConnectionTrait, TransactionTrait};
+use sea_orm::sea_query::LockType;
+use sea_orm::{ConnectionTrait, EntityTrait, QuerySelect, TransactionTrait};
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::fs;
@@ -292,12 +296,36 @@ async fn parent_exec_job_evaluation_allows_project_credentials<C: ConnectionTrai
     db: &C,
     job: gradient_types::ExecJobId,
 ) -> Result<bool, sea_orm::DbErr> {
-    let Some(job) = by_id::<EExecJob, _>(db, job).await? else {
+    let Some(job) = EExecJob::find_by_id(job)
+        .lock(LockType::NoKeyUpdate)
+        .one(db)
+        .await?
+    else {
         return Ok(false);
     };
     Ok(by_id::<EEvaluation, _>(db, job.evaluation)
         .await?
         .is_some_and(|evaluation| evaluation.allows_project_credentials_and_privileged_actions))
+}
+
+async fn refuse_when_build_limits_reached<C: ConnectionTrait>(
+    db: &C,
+    limits: &BuildArgs,
+    job: gradient_types::ExecJobId,
+    allows_project_credentials: bool,
+) -> WebResult<()> {
+    let depth = match allows_project_credentials {
+        true => limits.max_build_request_depth.get(),
+        false => 1,
+    };
+    if count_parent_job_levels(db, job).await? > u64::from(depth) {
+        return Err(BuildRequestRefusal::BuildRequestTooDeep { limit: depth }.into());
+    }
+    let limit = limits.max_unfinished_build_requests_per_exec_job.get();
+    if count_unfinished_exec_job_evaluations(db, job).await? >= u64::from(limit) {
+        return Err(BuildRequestRefusal::TooManyUnfinishedBuildRequests { limit }.into());
+    }
+    Ok(())
 }
 
 pub(super) async fn queue_build_request<C: ConnectionTrait>(
@@ -334,7 +362,11 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
     .await?;
 
     let allows_project_credentials_and_privileged_actions = match source.parent_exec_job {
-        Some(job) => parent_exec_job_evaluation_allows_project_credentials(tx, job).await?,
+        Some(job) => {
+            let allowed = parent_exec_job_evaluation_allows_project_credentials(tx, job).await?;
+            refuse_when_build_limits_reached(tx, &config.build, job, allowed).await?;
+            allowed
+        }
         None => true,
     };
     let (base_repository, base_commit_hash) = source.base.unzip();

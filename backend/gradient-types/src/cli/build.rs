@@ -34,4 +34,11 @@ pub struct BuildArgs {
     /// `0` to disable the timeout.
     #[arg(default_value = "3600")]
     pub default_max_silent_secs: u64,
+    /// Unfinished evaluations that one exec job can start through build requests.
+    #[arg(default_value = "10")]
+    pub max_unfinished_build_requests_per_exec_job: NonZeroU32,
+    /// Nested levels of build requests from exec jobs. Jobs of an unapproved fork pull request
+    /// can start one level.
+    #[arg(default_value = "3")]
+    pub max_build_request_depth: NonZeroU32,
 }

@@ -16,7 +16,7 @@ use gradient_test_support::web::{make_test_server, signed_in};
 use gradient_types::consts::BASE_ROLE_WRITE_ID;
 use sea_orm::MockExecResult;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn dispatch_url(session: UploadSessionId) -> String {
     format!("/api/v1/build-requests/{}/dispatch", session)
@@ -321,6 +321,8 @@ async fn dispatched_parent(
                 ..Default::default()
             }]])
             .append_query_results([vec![parent_evaluation]])
+            .append_query_results([vec![count_row("levels", 1)]])
+            .append_query_results([vec![count_row("num_items", 0)]])
         }
         None => db,
     };
@@ -391,6 +393,79 @@ async fn exec_job_build_request_without_project_credentials_creates_evaluation_w
         inserted["allows_project_credentials_and_privileged_actions"],
         sea_orm::Value::Bool(Some(false))
     );
+}
+
+fn count_row(column: &'static str, count: i64) -> BTreeMap<&'static str, sea_orm::Value> {
+    BTreeMap::from([(column, count.into())])
+}
+
+#[tokio::test]
+async fn build_requests_of_a_job_stop_at_the_depth_limit_and_the_count_limit() {
+    let cases = [
+        (true, 3, 9, StatusCode::OK),
+        (true, 3, 10, StatusCode::CONFLICT),
+        (true, 4, 0, StatusCode::CONFLICT),
+        (false, 1, 0, StatusCode::OK),
+        (false, 2, 0, StatusCode::CONFLICT),
+    ];
+    for (allowed, levels, unfinished, expected) in cases {
+        let (upload, task_id) = (UploadSessionId::now_v7(), TaskId::now_v7());
+        let commit = build_request_commit();
+        let evaluation = queued_evaluation(task_id, commit.id);
+        let parent_evaluation = gradient_entity::evaluation::Model {
+            allows_project_credentials_and_privileged_actions: allowed,
+            ..evaluation.clone()
+        };
+        let parent_job = gradient_entity::exec_job::Model {
+            id: job_id(),
+            evaluation: parent_evaluation.id,
+            ..Default::default()
+        };
+        let dispatched = gradient_entity::upload_session::Model {
+            dispatched_at: Some(Utc::now().naive_utc()),
+            ..upload_session(upload, vec![], false, false)
+        };
+        let executed = || MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let task = model_to_row_with_was_inserted(build_request_task(task_id), true);
+        let mut db = job_token_auth()
+            .append_query_results([vec![upload_session(upload, vec![], false, false)]])
+            .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
+            .append_query_results([vec![write_role()]])
+            .append_query_results([vec![gradient_fixtures::rows::project()]])
+            .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
+            .append_query_results([vec![task]])
+            .append_query_results([vec![commit]])
+            .append_query_results([vec![parent_job]])
+            .append_query_results([vec![parent_evaluation]])
+            .append_query_results([vec![count_row("levels", levels)]]);
+        if expected == StatusCode::OK || unfinished > 0 {
+            db = db.append_query_results([vec![count_row("num_items", unfinished)]]);
+        }
+        let db = db
+            .append_exec_results([executed()])
+            .append_query_results([vec![evaluation]])
+            .append_exec_results([executed()])
+            .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
+            .append_query_results([vec![dispatched]])
+            .append_exec_results([executed()])
+            .into_connection();
+
+        let res = make_test_server(db)
+            .post(&dispatch_url(upload))
+            .add_header("authorization", JOB_TOKEN)
+            .json(&json!({}))
+            .await;
+
+        assert_eq!(
+            res.status_code(),
+            expected,
+            "allowed = {allowed}, levels = {levels}, unfinished = {unfinished}: {}",
+            res.text()
+        );
+    }
 }
 
 #[tokio::test]

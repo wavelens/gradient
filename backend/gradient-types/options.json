@@ -960,6 +960,26 @@
     "values": []
   },
   {
+    "group": "build",
+    "field": "max_unfinished_build_requests_per_exec_job",
+    "flag": "build-max-unfinished-build-requests-per-exec-job",
+    "env": "GRADIENT_BUILD_MAX_UNFINISHED_BUILD_REQUESTS_PER_EXEC_JOB",
+    "type": "NonZeroU32",
+    "description": "Unfinished evaluations that one exec job can start through build requests.",
+    "default": "10",
+    "values": []
+  },
+  {
+    "group": "build",
+    "field": "max_build_request_depth",
+    "flag": "build-max-build-request-depth",
+    "env": "GRADIENT_BUILD_MAX_BUILD_REQUEST_DEPTH",
+    "type": "NonZeroU32",
+    "description": "Nested levels of build requests from exec jobs. Jobs of an unapproved fork pull request\ncan start one level.",
+    "default": "3",
+    "values": []
+  },
+  {
     "group": "scheduler",
     "field": "scoring_policy",
     "flag": "scheduler-scoring-policy",

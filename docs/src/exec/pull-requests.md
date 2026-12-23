@@ -32,6 +32,7 @@ All attempts start with their own job token. The `gradient` CLI in the guest can
 - Job tokens act with the rights of the user behind the evaluation, else the task creator.
 - Tokens end with the attempt. Job pages list each token with its expiry, never its value.
 - Logs show the token as `[secret:job-token]`.
+- Build requests from jobs have limits. `build.maxUnfinishedBuildRequestsPerExecJob` (10) limits unfinished ones. `build.maxBuildRequestDepth` (3) limits nested ones. Jobs of unapproved forks can start one level.
 - Changed trees reach the workers through `gradient build`, see [Build Before Pushing](../guides/build-before-push.md). Job pages link each such evaluation.
 
 ## 2. Pick a Way
