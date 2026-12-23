@@ -24,6 +24,7 @@ pub struct Model {
     pub ip: Option<String>,
     pub remember_me: bool,
     pub is_cli_device_sign_in_session: bool,
+    pub is_expiry_fixed: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -54,6 +55,9 @@ impl Model {
     }
 
     pub fn absolute_session_end_time(&self) -> NaiveDateTime {
+        if self.is_expiry_fixed {
+            return self.expires_at;
+        }
         self.created_at + Self::maximum_total_session_age(self.is_cli_device_sign_in_session)
     }
 
@@ -91,6 +95,7 @@ impl std::fmt::Debug for Model {
                 "is_cli_device_sign_in_session",
                 &self.is_cli_device_sign_in_session,
             )
+            .field("is_expiry_fixed", &self.is_expiry_fixed)
             .finish()
     }
 }
@@ -115,6 +120,18 @@ mod tests {
             ..Default::default()
         };
         (session, now)
+    }
+
+    #[test]
+    fn use_of_a_session_with_fixed_expiry_never_extends_it() {
+        let (session, now) = session_signed_in_ago(TimeDelta::hours(23), false);
+        let session = Model {
+            is_expiry_fixed: true,
+            ..session
+        };
+        assert!(session.is_usable_at(now));
+        assert!(!session.has_passed_half_validity_at(now));
+        assert_eq!(session.expiry_after_renewal_at(now), session.expires_at);
     }
 
     #[test]

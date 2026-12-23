@@ -111,16 +111,44 @@ pub fn session_claims(jwt_secret: &SecretString, headers: &HeaderMap) -> Option<
     verify_claims(jwt_secret, extract_bearer_or_cookie(headers)?).ok()
 }
 
-pub const EXTERNAL_LOGIN_IS_REMEMBERED: bool = true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLifetime {
+    OneDayIdleTimeout,
+    RememberMeThirtyDays,
+    FixedOneDay,
+}
 
-pub fn jwt_cookie(token: &str, remember_me: bool, use_tls: bool) -> String {
+impl SessionLifetime {
+    pub fn from_remember_me(remember_me: bool) -> Self {
+        if remember_me {
+            Self::RememberMeThirtyDays
+        } else {
+            Self::OneDayIdleTimeout
+        }
+    }
+
+    fn valid_duration(self) -> Duration {
+        MSession::sign_in_session_valid_duration(self == Self::RememberMeThirtyDays)
+    }
+}
+
+/// SCIM alone reports the people that the identity provider removed. Without SCIM, their sessions need to expire on their own.
+pub fn external_sign_in_session_duration(scim: Option<&ScimConfig>) -> SessionLifetime {
+    match scim {
+        Some(_) => SessionLifetime::RememberMeThirtyDays,
+        None => SessionLifetime::FixedOneDay,
+    }
+}
+
+pub fn jwt_cookie(token: &str, lifetime: SessionLifetime, use_tls: bool) -> String {
     let secure = if use_tls { "; Secure" } else { "" };
     let base = format!("jwt_token={token}; HttpOnly{secure}; SameSite=Strict; Path=/");
-    if remember_me {
-        let max_age = MSession::sign_in_session_valid_duration(true).num_seconds();
-        format!("{base}; Max-Age={max_age}")
-    } else {
-        base
+    match lifetime {
+        SessionLifetime::OneDayIdleTimeout => base,
+        SessionLifetime::RememberMeThirtyDays | SessionLifetime::FixedOneDay => {
+            let max_age = lifetime.valid_duration().num_seconds();
+            format!("{base}; Max-Age={max_age}")
+        }
     }
 }
 
@@ -139,7 +167,7 @@ pub(crate) async fn create_session_and_token<C: sea_orm::ConnectionTrait>(
     db: &C,
     jwt_secret: &SecretString,
     user_id: UserId,
-    remember_me: bool,
+    lifetime: SessionLifetime,
     is_cli_device_sign_in_session: bool,
     user_agent: Option<String>,
     ip: Option<String>,
@@ -150,14 +178,17 @@ pub(crate) async fn create_session_and_token<C: sea_orm::ConnectionTrait>(
         user_id,
         created_at: now,
         expires_at: now
-            + MSession::sign_in_session_valid_duration(remember_me).min(
-                MSession::maximum_total_session_age(is_cli_device_sign_in_session),
-            ),
+            + lifetime
+                .valid_duration()
+                .min(MSession::maximum_total_session_age(
+                    is_cli_device_sign_in_session,
+                )),
         last_used_at: now,
         user_agent,
         ip,
-        remember_me,
+        remember_me: lifetime == SessionLifetime::RememberMeThirtyDays,
         is_cli_device_sign_in_session,
+        is_expiry_fixed: lifetime == SessionLifetime::FixedOneDay,
         ..Default::default()
     };
 
@@ -175,7 +206,7 @@ pub async fn create_session_and_token_with_locked_authorization_recheck(
     jwt_secret: &SecretString,
     user_id: UserId,
     fact: VerifiedFactForSessionOrCredentialCreation,
-    remember_me: bool,
+    lifetime: SessionLifetime,
     is_cli_device_sign_in_session: bool,
     request: &crate::audit::RequestInfo,
 ) -> Result<(SessionId, String), WebError> {
@@ -192,7 +223,7 @@ pub async fn create_session_and_token_with_locked_authorization_recheck(
                     tx,
                     &jwt_secret,
                     user_id,
-                    remember_me,
+                    lifetime,
                     is_cli_device_sign_in_session,
                     user_agent,
                     ip,
@@ -230,7 +261,8 @@ pub(super) async fn extend_session_and_return_set_cookie_if_due(
         .inspect_err(|_| warn!(session = %session.id, "failed to extend session expiry"))
         .ok()?;
 
-    HeaderValue::from_str(&jwt_cookie(&token, session.remember_me, use_tls)).ok()
+    let lifetime = SessionLifetime::from_remember_me(session.remember_me);
+    HeaderValue::from_str(&jwt_cookie(&token, lifetime, use_tls)).ok()
 }
 
 pub async fn renew_session_expiry_and_sign_token(

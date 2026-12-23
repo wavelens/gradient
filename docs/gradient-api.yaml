@@ -1880,7 +1880,7 @@ paths:
       tags:
       - auth
       summary: Renew session
-      description: Extend the expiry of the caller session to 24 hours from now. Use 30 days for a `remember_me` session instead. Send back a new signed JWT for that session. Previous tokens keep working until their own expiry. Bearer clients such as the CLI call this endpoint to stay signed in while they work. Browser cookies refresh automatically. Renewal never extends a session past its hard deadline of 30 days after browser sign-in of the CLI, or 90 days for other sessions. Sign in again after that.
+      description: Extend the expiry of the caller session to 24 hours from now. Use 30 days for a `remember_me` session instead. Send back a new signed JWT for that session. Previous tokens keep working until their own expiry. Bearer clients such as the CLI call this endpoint to stay signed in while they work. Browser cookies refresh automatically. Renewal never extends a session past its hard deadline of 30 days after browser sign-in of the CLI, or 90 days for other sessions. Sessions from OIDC or a login provider on instances without SCIM keep their end one day after sign-in. Sign in again after that.
       operationId: renewSession
       responses:
         '200':

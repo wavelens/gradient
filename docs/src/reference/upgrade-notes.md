@@ -167,7 +167,8 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 
 ### Session Lifetime
 
-- Sign-ins through OIDC or a login provider now count as **Remember me** sign-ins. Their sessions end after 30 days without use and at the latest 90 days after sign-in.
+- Sessions from OIDC or a login provider end one day after sign-in on instances without SCIM. Use of the session does not extend that time.
+- Instances with SCIM treat these sign-ins as **Remember me** sign-ins. Their sessions end after 30 days without use and at the latest 90 days after sign-in.
 - Before, these sessions ended after 24 hours without use or when the browser closed.
 
 ### Storage Backend

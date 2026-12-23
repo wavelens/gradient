@@ -20,7 +20,7 @@ flowchart LR
 
 | Token | Format | Lifetime | Minted by |
 |---|---|---|---|
-| Session JWT | HS256 with `GRADIENT_SECRETS_JWT_FILE`. Claims `{ exp, iat, id, jti }`, where `jti` names the `session` row | 24 h, or 30 days with `remember_me` and for every OIDC or login provider sign-in | `create_session_and_token` |
+| Session JWT | HS256 with `GRADIENT_SECRETS_JWT_FILE`. Claims `{ exp, iat, id, jti }`, where `jti` names the `session` row | 24 h after last use, or 30 days with `remember_me`. OIDC and login provider sign-ins: 30 days with SCIM, else one day after sign-in without renewal (`is_expiry_fixed`) | `create_session_and_token` |
 | API key | 64 random alphanumeric characters, stored as SHA-256 hex, returned with a `GRAD` prefix | Governed by `expires_at`, or no expiry | API key endpoints |
 | Download token | HS256 JWT with `derivation`, `evaluation`, `user_id` and `api_key_id` claims. Each download checks the access of that user and API key again | 1 h | `encode_download_token` |
 

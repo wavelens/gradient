@@ -73,6 +73,8 @@ Each [team](../concepts/teams.md) can follow one provider group. Team grants the
 
 SCIM provisioning is optional. The identity provider can create, update and disable Gradient accounts before anyone signs in for the first time. Group changes take effect immediately.
 
+Only SCIM can report people that the identity provider removed. Instances without SCIM end each session from an external sign-in one day after sign-in. API keys, SSH keys and CLI sessions stay valid until an admin deactivates the account.
+
 ```nix
 services.gradient.scim = {
   enable = true;

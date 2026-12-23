@@ -589,6 +589,7 @@ async fn inactive_user_session_returns_403() {
         ip: None,
         remember_me: false,
         is_cli_device_sign_in_session: false,
+        is_expiry_fixed: false,
     };
     let db = mock_db()
         .append_query_results([vec![session.clone()]])

@@ -95,10 +95,11 @@ async fn insert_account_linked_to(test_db: &TestDatabase, issuer: &str) {
         .unwrap();
 }
 
-async fn assert_one_remembered_session_with_persistent_cookie(
+async fn assert_one_session_with_persistent_cookie(
     test_db: &TestDatabase,
     response: &TestResponse,
-) {
+    max_age_in_seconds: u32,
+) -> session::Model {
     response.assert_status(StatusCode::FOUND);
     let session_cookie = response
         .headers()
@@ -107,14 +108,23 @@ async fn assert_one_remembered_session_with_persistent_cookie(
         .map(|cookie| cookie.to_str().unwrap().to_owned())
         .find(|cookie| cookie.starts_with("jwt_token="))
         .expect("sign-in set no session cookie");
-    assert!(session_cookie.contains("Max-Age=2592000"));
-    let sessions = test_db.rows::<session::Entity>().await;
+    assert!(session_cookie.ends_with(&format!("; Max-Age={max_age_in_seconds}")));
+    let mut sessions = test_db.rows::<session::Entity>().await;
     assert_eq!(sessions.len(), 1);
-    assert!(sessions[0].remember_me);
+    sessions.remove(0)
+}
+
+fn assert_ends_one_day_after_sign_in(session: &session::Model) {
+    assert!(!session.remember_me);
+    assert!(session.is_expiry_fixed);
+    assert_eq!(
+        session.expires_at - session.created_at,
+        chrono::TimeDelta::days(1)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn oidc_callback_sets_persistent_session_cookie_and_stores_remembered_session_row() {
+async fn oidc_sign_in_lasts_one_day_without_scim() {
     let base = start_fake_openid_connect_server().await;
     let test_db = TestDatabase::create().await;
     insert_account_linked_to(&test_db, &base).await;
@@ -128,7 +138,8 @@ async fn oidc_callback_sets_persistent_session_cookie_and_stores_remembered_sess
         .add_header(header::COOKIE, signed_oidc_csrf_cookie_header())
         .await;
 
-    assert_one_remembered_session_with_persistent_cookie(&test_db, &response).await;
+    let session = assert_one_session_with_persistent_cookie(&test_db, &response, 86_400).await;
+    assert_ends_one_day_after_sign_in(&session);
     test_db.finish().await;
 }
 
@@ -165,7 +176,34 @@ async fn mismatched_state_or_nonce_creates_no_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn provider_callback_sets_persistent_session_cookie_and_stores_remembered_session_row() {
+async fn oidc_sign_in_is_remembered_with_scim() {
+    let base = start_fake_openid_connect_server().await;
+    let test_db = TestDatabase::create().await;
+    insert_account_linked_to(&test_db, &base).await;
+    let scim_token = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(scim_token.path(), "scim-test-token").unwrap();
+    let server = TestState::new()
+        .web_db(test_db.connection())
+        .cli(|cli| {
+            enable_fake_oidc(cli, base);
+            cli.scim.enable = true;
+            cli.scim.token_file = Some(scim_token.path().to_string_lossy().into_owned());
+        })
+        .server();
+
+    let response = server
+        .get(OIDC_CALLBACK_PATH_WITH_QUERY)
+        .add_header(header::COOKIE, signed_oidc_csrf_cookie_header())
+        .await;
+
+    let session = assert_one_session_with_persistent_cookie(&test_db, &response, 2_592_000).await;
+    assert!(session.remember_me);
+    assert!(!session.is_expiry_fixed);
+    test_db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_sign_in_lasts_one_day_without_scim() {
     let test_db = TestDatabase::create().await;
     insert_account_linked_to(&test_db, PROVIDER_ISSUER).await;
     let server = TestState::new()
@@ -178,6 +216,7 @@ async fn provider_callback_sets_persistent_session_cookie_and_stores_remembered_
         .add_header(header::COOKIE, login_csrf_cookie())
         .await;
 
-    assert_one_remembered_session_with_persistent_cookie(&test_db, &response).await;
+    let session = assert_one_session_with_persistent_cookie(&test_db, &response, 86_400).await;
+    assert_ends_one_day_after_sign_in(&session);
     test_db.finish().await;
 }

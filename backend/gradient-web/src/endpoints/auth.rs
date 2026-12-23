@@ -6,10 +6,11 @@
 
 use crate::audit::Audit;
 use crate::authorization::{
-    EXTERNAL_LOGIN_IS_REMEMBERED, clear_jwt_token_cookie, cookie_value,
+    SessionLifetime, clear_jwt_token_cookie, cookie_value,
     create_session_and_token_with_locked_authorization_recheck,
-    credential_insert_error_to_http_error, jwt_cookie, oidc_login_create, oidc_login_verify,
-    renew_session_expiry_and_sign_token, session_claims, update_last_login,
+    credential_insert_error_to_http_error, external_sign_in_session_duration, jwt_cookie,
+    oidc_login_create, oidc_login_verify, renew_session_expiry_and_sign_token, session_claims,
+    update_last_login,
 };
 use crate::error::{ErrorCode, WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
@@ -380,12 +381,13 @@ pub(crate) async fn post_basic_login(
         .password
         .clone()
         .ok_or_else(WebError::invalid_credentials)?;
+    let lifetime = SessionLifetime::from_remember_me(body.remember_me);
     let (_session_id, token) = create_session_and_token_with_locked_authorization_recheck(
         &state.web_db,
         &state.jwt_secret,
         user.id,
         VerifiedFactForSessionOrCredentialCreation::PasswordHashStillEqual(verified_hash),
-        body.remember_me,
+        lifetime,
         false,
         audit.info(),
     )
@@ -405,7 +407,7 @@ pub(crate) async fn post_basic_login(
         )
         .await;
 
-    let cookie = jwt_cookie(&token, body.remember_me, use_tls);
+    let cookie = jwt_cookie(&token, lifetime, use_tls);
     let res = BaseResponse {
         error: false,
         message: token,
@@ -463,12 +465,14 @@ pub async fn get_oauth_authorize(
     let (user, identity_link) = oidc_login_verify(&state, code, state_query, csrf)
         .await
         .map_err(oidc_failure("oauth_authorize_callback"))?;
+    let lifetime = external_sign_in_session_duration(state.config.scim.as_ref());
     let token = create_oidc_login_session_and_token_with_login_success_audit_log(
         &state.web_db,
         &state.jwt_secret,
         &audit,
         user.id,
         identity_link,
+        lifetime,
     )
     .await?;
 
@@ -502,13 +506,14 @@ async fn create_oidc_login_session_and_token_with_login_success_audit_log(
     audit: &Audit,
     user: UserId,
     identity_link: VerifiedFactForSessionOrCredentialCreation,
+    lifetime: SessionLifetime,
 ) -> WebResult<String> {
     let (_session_id, token) = create_session_and_token_with_locked_authorization_recheck(
         web_db,
         jwt_secret,
         user,
         identity_link,
-        EXTERNAL_LOGIN_IS_REMEMBERED,
+        lifetime,
         false,
         audit.info(),
     )
@@ -625,16 +630,18 @@ pub async fn get_oidc_callback(
     let (user, identity_link) = oidc_login_verify(&state, code, state_query, csrf)
         .await
         .map_err(oidc_failure("oidc_callback"))?;
+    let lifetime = external_sign_in_session_duration(state.config.scim.as_ref());
     let token = create_oidc_login_session_and_token_with_login_success_audit_log(
         &state.web_db,
         &state.jwt_secret,
         &audit,
         user.id,
         identity_link,
+        lifetime,
     )
     .await?;
 
-    let session_cookie = jwt_cookie(&token, EXTERNAL_LOGIN_IS_REMEMBERED, use_tls);
+    let session_cookie = jwt_cookie(&token, lifetime, use_tls);
     let clear_csrf = csrf_clear_cookie(OIDC_CSRF_COOKIE, use_tls);
 
     Response::builder()
@@ -653,7 +660,7 @@ pub async fn get_oidc_callback(
     operation_id = "renewSession",
     tag = "auth",
     summary = "Renew session",
-    description = "Extend the expiry of the caller session to 24 hours from now. Use 30 days for a `remember_me` session instead. Send back a new signed JWT for that session. Previous tokens keep working until their own expiry. Bearer clients such as the CLI call this endpoint to stay signed in while they work. Browser cookies refresh automatically. Renewal never extends a session past its hard deadline of 30 days after browser sign-in of the CLI, or 90 days for other sessions. Sign in again after that.",
+    description = "Extend the expiry of the caller session to 24 hours from now. Use 30 days for a `remember_me` session instead. Send back a new signed JWT for that session. Previous tokens keep working until their own expiry. Bearer clients such as the CLI call this endpoint to stay signed in while they work. Browser cookies refresh automatically. Renewal never extends a session past its hard deadline of 30 days after browser sign-in of the CLI, or 90 days for other sessions. Sessions from OIDC or a login provider on instances without SCIM keep their end one day after sign-in. Sign in again after that.",
     responses((status = OK, description = "New session token", body = String, content_type = "application/json"), WebError)
 )]
 pub async fn post_session_renew(
@@ -1057,7 +1064,7 @@ pub async fn post_cli_device_poll(
         &state.jwt_secret,
         user_id,
         VerifiedFactForSessionOrCredentialCreation::ExistingSignInSession(approving_session),
-        true,
+        SessionLifetime::RememberMeThirtyDays,
         true,
         audit.info(),
     )
@@ -1256,7 +1263,7 @@ mod tests {
 
     #[test]
     fn jwt_cookie_no_tls_no_remember() {
-        let cookie = jwt_cookie("mytoken", false, false);
+        let cookie = jwt_cookie("mytoken", SessionLifetime::OneDayIdleTimeout, false);
         assert!(cookie.contains("jwt_token=mytoken"));
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Strict"));
@@ -1267,14 +1274,14 @@ mod tests {
 
     #[test]
     fn jwt_cookie_tls_adds_secure() {
-        let cookie = jwt_cookie("mytoken", false, true);
+        let cookie = jwt_cookie("mytoken", SessionLifetime::OneDayIdleTimeout, true);
         assert!(cookie.contains("; Secure"));
         assert!(!cookie.contains("Max-Age"));
     }
 
     #[test]
     fn jwt_cookie_remember_adds_max_age() {
-        let cookie = jwt_cookie("mytoken", true, false);
+        let cookie = jwt_cookie("mytoken", SessionLifetime::RememberMeThirtyDays, false);
         assert!(cookie.contains("Max-Age=2592000"));
         assert!(!cookie.contains("Secure"));
     }

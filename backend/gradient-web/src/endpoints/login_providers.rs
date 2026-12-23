@@ -7,10 +7,10 @@
 use super::auth::{csrf_clear_cookie, csrf_set_cookie};
 use crate::audit::Audit;
 use crate::authorization::{
-    ConnectRefusal, EXTERNAL_LOGIN_IS_REMEMBERED, PasswordLogin, ProviderCallback, ProviderPurpose,
+    ConnectRefusal, PasswordLogin, ProviderCallback, ProviderPurpose, SessionLifetime,
     can_disconnect, connect_identity, cookie_value,
-    create_session_and_token_with_locked_authorization_recheck, jwt_cookie, provider_authorize,
-    provider_callback, session_claims, sign_in_external,
+    create_session_and_token_with_locked_authorization_recheck, external_sign_in_session_duration,
+    jwt_cookie, provider_authorize, provider_callback, session_claims, sign_in_external,
 };
 use crate::error::{WebError, WebResult};
 use crate::extractors::{Path, Query};
@@ -136,6 +136,7 @@ pub async fn get_provider_callback(
 ) -> WebResult<Response> {
     let provider = find_provider(&state.login_methods(), &provider)?;
     let use_tls = state.config.server.use_tls;
+    let lifetime = external_sign_in_session_duration(state.config.scim.as_ref());
     let outcome: Result<(String, Option<String>), &'static str> = async {
         let (Some(code), Some(state_query), Some(csrf)) = (
             query.get("code"),
@@ -167,6 +168,7 @@ pub async fn get_provider_callback(
                     PasswordLogin::of(&state.login_methods()),
                     &audit,
                     identity,
+                    lifetime,
                 )
                 .await?;
                 Ok(("/account/oidc-callback".to_owned(), Some(token)))
@@ -197,10 +199,7 @@ pub async fn get_provider_callback(
         .header("Location", location)
         .header("Set-Cookie", csrf_clear_cookie(LOGIN_CSRF_COOKIE, use_tls));
     if let Some(token) = session_token {
-        response = response.header(
-            "Set-Cookie",
-            jwt_cookie(&token, EXTERNAL_LOGIN_IS_REMEMBERED, use_tls),
-        );
+        response = response.header("Set-Cookie", jwt_cookie(&token, lifetime, use_tls));
     }
     response
         .body(Body::empty())
@@ -225,6 +224,7 @@ async fn sign_in(
     password_login: PasswordLogin,
     audit: &Audit,
     identity: ExternalIdentity,
+    lifetime: SessionLifetime,
 ) -> Result<String, &'static str> {
     let identity_link = VerifiedFactForSessionOrCredentialCreation::ExternalLoginLink {
         issuer: identity.issuer.clone(),
@@ -239,7 +239,7 @@ async fn sign_in(
         jwt_secret,
         user.id,
         identity_link,
-        EXTERNAL_LOGIN_IS_REMEMBERED,
+        lifetime,
         false,
         audit.info(),
     )
