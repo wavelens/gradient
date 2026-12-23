@@ -31,13 +31,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 const INSTRUCTIONS: &str = "Access to a Gradient CI instance. Start from `list_projects` or \
 `list_tasks`, drill into a task with `list_evaluations`, then `list_builds` on an evaluation. To \
 diagnose a failure, fetch the derivation's output with `get_build_log`, or locate a message in a long \
-log with `search_build_log`. Arguments named `project`, `task`, `evaluation` and `build` take the \
-name or UUID as shown by the listing tools; `project` defaults to the project selected in the user's \
-Gradient CLI configuration.";
+log with `search_build_log`. Arguments named `project` and `task` take the name or UUID as shown by the \
+listing tools. Arguments named `evaluation` and `build` take only the UUID. `project` defaults to the \
+project selected in the user's Gradient CLI configuration.";
 
 const CONTROL_INSTRUCTIONS: &str = "The control tools are enabled. `start_evaluation` can queue an \
 evaluation and return its UUID. `watch_evaluation` can block until completion or timeout and return \
@@ -83,19 +84,19 @@ pub struct StartArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct EvaluationArgs {
     /// Evaluation UUID.
-    evaluation: String,
+    evaluation: Uuid,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct BuildArgs {
     /// Build UUID.
-    build: String,
+    build: Uuid,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct BuildLogArgs {
     /// Build UUID.
-    build: String,
+    build: Uuid,
     /// First log line to return, 1-based inclusive. 1 is the default.
     start: Option<u64>,
     /// Last log line to return, inclusive. The end of the log is the default.
@@ -107,7 +108,7 @@ pub struct BuildLogArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct LogSearchArgs {
     /// Build UUID.
-    build: String,
+    build: Uuid,
     /// Substring to search the log for.
     query: String,
     /// Match case-sensitively. false is the default.
@@ -125,7 +126,7 @@ pub struct WatchArgs {
     /// Project name or UUID. The selected project is the default.
     project: Option<String>,
     /// Evaluation UUID. The task's latest evaluation is the default.
-    evaluation: Option<String>,
+    evaluation: Option<Uuid>,
     /// Seconds to wait for the evaluation to finish. 600 is the default, 3600 the maximum.
     timeout_seconds: Option<u64>,
 }
@@ -340,7 +341,7 @@ impl GradientMcp {
             self.renew_session_token_and_get_api_client()
                 .await
                 .evals()
-                .get(&args.evaluation)
+                .get(&args.evaluation.to_string())
                 .await,
         )
     }
@@ -354,7 +355,7 @@ impl GradientMcp {
             self.renew_session_token_and_get_api_client()
                 .await
                 .evals()
-                .builds(&args.evaluation)
+                .builds(&args.evaluation.to_string())
                 .await,
         )
     }
@@ -368,7 +369,7 @@ impl GradientMcp {
             self.renew_session_token_and_get_api_client()
                 .await
                 .builds()
-                .get(&args.build)
+                .get(&args.build.to_string())
                 .await,
         )
     }
@@ -382,17 +383,18 @@ impl GradientMcp {
         Parameters(args): Parameters<BuildLogArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let start = args.start.unwrap_or(1);
+        let build = args.build.to_string();
         let client = self.renew_session_token_and_get_api_client().await;
         let builds = client.builds();
         let log = match (args.start, args.end) {
             (None, None) => {
                 builds
-                    .get_build_log_without_color_codes(&args.build, args.attempt)
+                    .get_build_log_without_color_codes(&build, args.attempt)
                     .await
             }
             _ => {
                 builds
-                    .log_lines(&args.build, start, args.end, args.attempt)
+                    .log_lines(&build, start, args.end, args.attempt)
                     .await
             }
         };
@@ -411,7 +413,7 @@ impl GradientMcp {
             .await
             .builds()
             .log_search(
-                &args.build,
+                &args.build.to_string(),
                 &args.query,
                 args.case_sensitive.unwrap_or(false),
                 args.attempt,
@@ -464,7 +466,7 @@ impl GradientMcp {
             self.renew_session_token_and_get_api_client()
                 .await
                 .evals()
-                .abort(&args.evaluation, false)
+                .abort(&args.evaluation.to_string(), false)
                 .await,
         )
     }
@@ -584,7 +586,7 @@ impl GradientMcp {
 impl GradientMcp {
     async fn watch(&self, project: String, args: WatchArgs) -> Result<WatchReport, CallToolResult> {
         let evaluation = match args.evaluation {
-            Some(evaluation) => evaluation,
+            Some(evaluation) => evaluation.to_string(),
             None => self.latest_evaluation(&project, &args.task).await?,
         };
         let timeout = Duration::from_secs(

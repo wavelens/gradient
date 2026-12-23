@@ -8,14 +8,9 @@ pub struct ServerApi<'a>(pub(crate) &'a Client);
 
 impl ServerApi<'_> {
     pub async fn get_config(&self) -> Result<ServerConfig, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            reqwest::Method::GET,
-            "config",
-            false,
-        )?;
+        let req = self
+            .0
+            .unauthenticated_request(reqwest::Method::GET, &["config"])?;
         http::decode(req.send().await?).await
     }
 }

@@ -75,12 +75,15 @@ fn parse_page_url(input: &str) -> Option<TaskOrEvaluationReference> {
             },
         ),
         [project, "log", evaluation] => {
+            uuid::Uuid::parse_str(evaluation).ok()?;
             let build = query
                 .into_iter()
                 .flat_map(|q| q.split('&'))
                 .find_map(|pair| pair.strip_prefix("build="))
                 .filter(|b| !b.is_empty())
-                .map(str::to_owned);
+                .map(|build| uuid::Uuid::parse_str(build).map(|_| build.to_owned()))
+                .transpose()
+                .ok()?;
             Some(TaskOrEvaluationReference::ProjectEvaluationLogPage {
                 project: (*project).to_owned(),
                 evaluation: (*evaluation).to_owned(),
@@ -213,12 +216,12 @@ mod tests {
         );
         assert_eq!(
             parse(&format!(
-                "https://ci.example/project/infra/log/{id}?tab=x&build=b1"
+                "https://ci.example/project/infra/log/{id}?tab=x&build={id}"
             )),
             Ref::ProjectEvaluationLogPage {
                 project: "infra".into(),
                 evaluation: id.into(),
-                build: Some("b1".into())
+                build: Some(id.into())
             }
         );
         assert_eq!(
@@ -239,6 +242,8 @@ mod tests {
             "infra/master@not-a-hash",
             "a/b/c",
             "https://ci.example/caches/main",
+            "https://ci.example/project/p/log/e",
+            "https://ci.example/project/p/log/01900000-0000-7000-8000-000000000001?build=../caches",
         ] {
             assert!(input.parse::<Ref>().is_err(), "{input} parsed");
         }
@@ -249,10 +254,10 @@ mod tests {
         let id = "01900000-0000-7000-8000-000000000001";
         assert_eq!(parse(id).to_build_uuid().unwrap(), id);
         assert_eq!(
-            parse("https://ci.example/project/p/log/e?build=b")
+            parse(&format!("https://ci.example/project/p/log/{id}?build={id}"))
                 .to_build_uuid()
                 .unwrap(),
-            "b"
+            id
         );
         assert!(parse("p/t").to_build_uuid().is_err());
     }

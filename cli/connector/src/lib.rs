@@ -33,6 +33,7 @@ pub use http::{DownloadedBinaryFile, LiveUpdateEvent};
 
 pub use gradient_api_types as api;
 
+use reqwest::{Method, RequestBuilder};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,12 +55,53 @@ impl Client {
         ClientBuilder::default()
     }
 
-    pub(crate) fn http(&self) -> &reqwest::Client {
-        &self.inner.http
+    pub(crate) fn request(
+        &self,
+        method: Method,
+        path_segments: &[&str],
+    ) -> Result<RequestBuilder, ConnectorError> {
+        self.token().ok_or(ConnectorError::Unauthorized)?;
+        self.unauthenticated_request(method, path_segments)
     }
-    pub(crate) fn stream_http(&self) -> &reqwest::Client {
-        &self.inner.stream_http
+
+    pub(crate) fn unauthenticated_request(
+        &self,
+        method: Method,
+        path_segments: &[&str],
+    ) -> Result<RequestBuilder, ConnectorError> {
+        self.build_request_with_token(&self.inner.http, method, path_segments)
     }
+
+    pub(crate) fn authenticated_request_without_time_limit(
+        &self,
+        method: Method,
+        path_segments: &[&str],
+    ) -> Result<RequestBuilder, ConnectorError> {
+        self.token().ok_or(ConnectorError::Unauthorized)?;
+        self.unauthenticated_request_without_time_limit(method, path_segments)
+    }
+
+    pub(crate) fn unauthenticated_request_without_time_limit(
+        &self,
+        method: Method,
+        path_segments: &[&str],
+    ) -> Result<RequestBuilder, ConnectorError> {
+        self.build_request_with_token(&self.inner.stream_http, method, path_segments)
+    }
+
+    fn build_request_with_token(
+        &self,
+        http: &reqwest::Client,
+        method: Method,
+        path_segments: &[&str],
+    ) -> Result<RequestBuilder, ConnectorError> {
+        let request = http.request(method, http::join_api_url(self.base_url(), path_segments)?);
+        Ok(match self.token() {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        })
+    }
+
     pub(crate) fn transfer_no_progress_timer(&self) -> http::TransferNoProgressTimer {
         http::TransferNoProgressTimer::new(self.inner.timeout)
     }
@@ -139,18 +181,11 @@ impl Client {
 
     pub(crate) async fn send_authenticated_request<T: serde::de::DeserializeOwned>(
         &self,
-        method: reqwest::Method,
-        endpoint: &str,
+        method: Method,
+        path_segments: &[&str],
         body: Option<&(impl serde::Serialize + ?Sized)>,
     ) -> Result<T, ConnectorError> {
-        let mut req = http::request(
-            self.http(),
-            self.base_url(),
-            self.token(),
-            method,
-            endpoint,
-            true,
-        )?;
+        let mut req = self.request(method, path_segments)?;
         if let Some(body) = body {
             req = req.json(body);
         }
@@ -159,22 +194,16 @@ impl Client {
 
     pub(crate) async fn fetch_all_pages_and_total_count<T: serde::de::DeserializeOwned>(
         &self,
-        endpoint: &str,
+        path_segments: &[&str],
     ) -> Result<(Vec<T>, u64), ConnectorError> {
         const PER_PAGE: u32 = 100;
 
         let mut items = Vec::new();
         let mut page = 1u32;
         loop {
-            let req = http::request(
-                self.http(),
-                self.base_url(),
-                self.token(),
-                reqwest::Method::GET,
-                endpoint,
-                true,
-            )?
-            .query(&[("page", page), ("per_page", PER_PAGE)]);
+            let req = self
+                .request(Method::GET, path_segments)?
+                .query(&[("page", page), ("per_page", PER_PAGE)]);
             let batch: api::Paginated<T> = http::decode(req.send().await?).await?;
             let received = batch.items.len();
             items.extend(batch.items);
@@ -186,14 +215,7 @@ impl Client {
     }
 
     pub async fn health(&self) -> Result<String, ConnectorError> {
-        let req = http::request(
-            self.http(),
-            self.base_url(),
-            self.token(),
-            reqwest::Method::GET,
-            "health",
-            false,
-        )?;
+        let req = self.unauthenticated_request(Method::GET, &["health"])?;
         http::decode(req.send().await?).await
     }
 }

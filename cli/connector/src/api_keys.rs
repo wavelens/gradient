@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{ApiKeyInfo, CreateApiKeyRequest, PatchApiKeyRequest};
-use crate::http::encode_url_component;
 use crate::{Client, ConnectorError, http};
 use reqwest::{Method, RequestBuilder};
 use serde::de::DeserializeOwned;
@@ -14,12 +13,12 @@ pub enum ProjectOrCacheOwner {
 }
 
 impl ProjectOrCacheOwner {
-    fn api_keys_path_prefix(&self) -> String {
+    fn api_keys_path_prefix(&self) -> Vec<&str> {
         match self {
             Self::Project(project) => {
-                format!("projects/{}/api-keys", encode_url_component(project))
+                vec!["projects", project, "api-keys"]
             }
-            Self::Cache(cache) => format!("caches/{}/api-keys", encode_url_component(cache)),
+            Self::Cache(cache) => vec!["caches", cache, "api-keys"],
         }
     }
 }
@@ -31,15 +30,11 @@ impl OwnedApiKeysApi<'_> {
         &self,
         method: Method,
         owner: &ProjectOrCacheOwner,
-        suffix: &str,
+        path_segments: &[&str],
     ) -> Result<RequestBuilder, ConnectorError> {
-        http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
+        self.0.request(
             method,
-            &format!("{}{suffix}", owner.api_keys_path_prefix()),
-            true,
+            &[&owner.api_keys_path_prefix(), path_segments].concat(),
         )
     }
 
@@ -47,15 +42,11 @@ impl OwnedApiKeysApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    fn key_suffix(api_id: &str, action: &str) -> String {
-        format!("/{}{action}", encode_url_component(api_id))
-    }
-
     pub async fn list(
         &self,
         owner: &ProjectOrCacheOwner,
     ) -> Result<Vec<ApiKeyInfo>, ConnectorError> {
-        Self::send(self.request(Method::GET, owner, "")?).await
+        Self::send(self.request(Method::GET, owner, &[])?).await
     }
 
     pub async fn create(
@@ -63,7 +54,7 @@ impl OwnedApiKeysApi<'_> {
         owner: &ProjectOrCacheOwner,
         body: CreateApiKeyRequest,
     ) -> Result<String, ConnectorError> {
-        Self::send(self.request(Method::POST, owner, "")?.json(&body)).await
+        Self::send(self.request(Method::POST, owner, &[])?.json(&body)).await
     }
 
     pub async fn edit(
@@ -72,11 +63,7 @@ impl OwnedApiKeysApi<'_> {
         api_id: &str,
         body: PatchApiKeyRequest,
     ) -> Result<ApiKeyInfo, ConnectorError> {
-        Self::send(
-            self.request(Method::PATCH, owner, &Self::key_suffix(api_id, ""))?
-                .json(&body),
-        )
-        .await
+        Self::send(self.request(Method::PATCH, owner, &[api_id])?.json(&body)).await
     }
 
     pub async fn revoke(
@@ -84,7 +71,7 @@ impl OwnedApiKeysApi<'_> {
         owner: &ProjectOrCacheOwner,
         api_id: &str,
     ) -> Result<String, ConnectorError> {
-        Self::send(self.request(Method::POST, owner, &Self::key_suffix(api_id, "/revoke"))?).await
+        Self::send(self.request(Method::POST, owner, &[api_id, "revoke"])?).await
     }
 
     pub async fn regenerate(
@@ -92,12 +79,7 @@ impl OwnedApiKeysApi<'_> {
         owner: &ProjectOrCacheOwner,
         api_id: &str,
     ) -> Result<String, ConnectorError> {
-        Self::send(self.request(
-            Method::POST,
-            owner,
-            &Self::key_suffix(api_id, "/regenerate"),
-        )?)
-        .await
+        Self::send(self.request(Method::POST, owner, &[api_id, "regenerate"])?).await
     }
 
     pub async fn delete(
@@ -105,6 +87,6 @@ impl OwnedApiKeysApi<'_> {
         owner: &ProjectOrCacheOwner,
         api_id: &str,
     ) -> Result<String, ConnectorError> {
-        Self::send(self.request(Method::DELETE, owner, &Self::key_suffix(api_id, ""))?).await
+        Self::send(self.request(Method::DELETE, owner, &[api_id])?).await
     }
 }

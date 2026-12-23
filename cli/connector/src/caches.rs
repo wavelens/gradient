@@ -10,7 +10,6 @@ use crate::api::{
     PendingInvitationItem, RemoveMemberRequest, RevokeInvitationRequest, RoleListResponse,
     RoleResponse, SubscriptionRequestItem, TeamGrantEntry, UpstreamCacheItem, UpstreamTestResponse,
 };
-use crate::http::encode_url_component;
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -30,7 +29,7 @@ pub struct CachesApi<'a>(pub(crate) &'a Client);
 
 impl CachesApi<'_> {
     pub async fn list(&self) -> Result<Paginated<Cache>, ConnectorError> {
-        let (items, total) = self.0.fetch_all_pages_and_total_count("caches").await?;
+        let (items, total) = self.0.fetch_all_pages_and_total_count(&["caches"]).await?;
         Ok(Paginated {
             per_page: u64::try_from(items.len()).unwrap_or(u64::MAX),
             page: 1,
@@ -43,40 +42,20 @@ impl CachesApi<'_> {
         &self,
         body: MakeCacheRequest,
     ) -> Result<CreatedEntityResponse, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::PUT,
-            "caches",
-            true,
-        )?
-        .json(&body);
+        let req = self.0.request(Method::PUT, &["caches"])?.json(&body);
         http::decode(req.send().await?).await
     }
 
     pub async fn available(&self, name: &str) -> Result<bool, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            "caches/available",
-            true,
-        )?
-        .query(&[("name", name)]);
+        let req = self
+            .0
+            .request(Method::GET, &["caches", "available"])?
+            .query(&[("name", name)]);
         http::decode(req.send().await?).await
     }
 
     pub async fn get(&self, cache: &str) -> Result<CacheResponse, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            &format!("caches/{}", encode_url_component(cache)),
-            true,
-        )?;
+        let req = self.0.request(Method::GET, &["caches", cache])?;
         http::decode(req.send().await?).await
     }
 
@@ -85,51 +64,27 @@ impl CachesApi<'_> {
         cache: &str,
         body: PatchCacheRequest,
     ) -> Result<String, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::PATCH,
-            &format!("caches/{}", encode_url_component(cache)),
-            true,
-        )?
-        .json(&body);
+        let req = self
+            .0
+            .request(Method::PATCH, &["caches", cache])?
+            .json(&body);
         http::decode(req.send().await?).await
     }
 
     pub async fn delete(&self, cache: &str) -> Result<String, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::DELETE,
-            &format!("caches/{}", encode_url_component(cache)),
-            true,
-        )?;
+        let req = self.0.request(Method::DELETE, &["caches", cache])?;
         http::decode(req.send().await?).await
     }
 
     pub async fn key(&self, cache: &str) -> Result<String, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            &format!("caches/{}/key", encode_url_component(cache)),
-            true,
-        )?;
+        let req = self.0.request(Method::GET, &["caches", cache, "key"])?;
         http::decode(req.send().await?).await
     }
 
     pub async fn public_key(&self, cache: &str) -> Result<String, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            &format!("caches/{}/public-key", encode_url_component(cache)),
-            true,
-        )?;
+        let req = self
+            .0
+            .request(Method::GET, &["caches", cache, "public-key"])?;
         http::decode(req.send().await?).await
     }
 
@@ -137,21 +92,14 @@ impl CachesApi<'_> {
         self.0
             .send_authenticated_request(
                 Method::POST,
-                &format!("caches/{cache}/key/rotate"),
+                &["caches", cache, "key", "rotate"],
                 None::<&()>,
             )
             .await
     }
 
     pub async fn stats(&self, cache: &str) -> Result<CacheStatsResponse, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            &format!("caches/{}/stats", encode_url_component(cache)),
-            true,
-        )?;
+        let req = self.0.request(Method::GET, &["caches", cache, "stats"])?;
         http::decode(req.send().await?).await
     }
 
@@ -159,14 +107,9 @@ impl CachesApi<'_> {
         &self,
         cache: &str,
     ) -> Result<Vec<UpstreamCacheItem>, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            &format!("caches/{}/upstream-caches", encode_url_component(cache)),
-            true,
-        )?;
+        let req = self
+            .0
+            .request(Method::GET, &["caches", cache, "upstream-caches"])?;
         http::decode(req.send().await?).await
     }
 
@@ -175,15 +118,10 @@ impl CachesApi<'_> {
         cache: &str,
         body: AddUpstreamRequest,
     ) -> Result<CacheUpstreamId, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::PUT,
-            &format!("caches/{}/upstream-caches", encode_url_component(cache)),
-            true,
-        )?
-        .json(&body);
+        let req = self
+            .0
+            .request(Method::PUT, &["caches", cache, "upstream-caches"])?
+            .json(&body);
         http::decode(req.send().await?).await
     }
 
@@ -193,19 +131,10 @@ impl CachesApi<'_> {
         id: &str,
         body: PatchUpstreamRequest,
     ) -> Result<String, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::PATCH,
-            &format!(
-                "caches/{}/upstream-caches/{}",
-                encode_url_component(cache),
-                encode_url_component(id)
-            ),
-            true,
-        )?
-        .json(&body);
+        let req = self
+            .0
+            .request(Method::PATCH, &["caches", cache, "upstream-caches", id])?
+            .json(&body);
         http::decode(req.send().await?).await
     }
 
@@ -214,18 +143,9 @@ impl CachesApi<'_> {
         cache: &str,
         id: &str,
     ) -> Result<String, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::DELETE,
-            &format!(
-                "caches/{}/upstream-caches/{}",
-                encode_url_component(cache),
-                encode_url_component(id)
-            ),
-            true,
-        )?;
+        let req = self
+            .0
+            .request(Method::DELETE, &["caches", cache, "upstream-caches", id])?;
         http::decode(req.send().await?).await
     }
 
@@ -237,11 +157,7 @@ impl CachesApi<'_> {
         self.0
             .send_authenticated_request(
                 Method::POST,
-                &format!(
-                    "caches/{}/upstream-caches/{}/test",
-                    encode_url_component(cache),
-                    encode_url_component(id)
-                ),
+                &["caches", cache, "upstream-caches", id, "test"],
                 None::<&()>,
             )
             .await
@@ -249,51 +165,31 @@ impl CachesApi<'_> {
 
     pub async fn activate_cache(&self, cache: &str) -> Result<String, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::POST,
-                &format!("caches/{}/active", encode_url_component(cache)),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::POST, &["caches", cache, "active"], None::<&()>)
             .await
     }
 
     pub async fn deactivate_cache(&self, cache: &str) -> Result<String, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::DELETE,
-                &format!("caches/{}/active", encode_url_component(cache)),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::DELETE, &["caches", cache, "active"], None::<&()>)
             .await
     }
 
     pub async fn make_cache_public(&self, cache: &str) -> Result<String, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::POST,
-                &format!("caches/{}/public", encode_url_component(cache)),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::POST, &["caches", cache, "public"], None::<&()>)
             .await
     }
 
     pub async fn make_cache_private(&self, cache: &str) -> Result<String, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::DELETE,
-                &format!("caches/{}/public", encode_url_component(cache)),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::DELETE, &["caches", cache, "public"], None::<&()>)
             .await
     }
 
     pub async fn list_members(&self, cache: &str) -> Result<Vec<MemberItem>, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::GET,
-                &format!("caches/{}/members", encode_url_component(cache)),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::GET, &["caches", cache, "members"], None::<&()>)
             .await
     }
 
@@ -303,11 +199,7 @@ impl CachesApi<'_> {
         body: AddMemberRequest,
     ) -> Result<String, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::POST,
-                &format!("caches/{}/members", encode_url_component(cache)),
-                Some(&body),
-            )
+            .send_authenticated_request(Method::POST, &["caches", cache, "members"], Some(&body))
             .await
     }
 
@@ -317,11 +209,7 @@ impl CachesApi<'_> {
         body: ChangeMemberRoleRequest,
     ) -> Result<String, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::PATCH,
-                &format!("caches/{}/members", encode_url_component(cache)),
-                Some(&body),
-            )
+            .send_authenticated_request(Method::PATCH, &["caches", cache, "members"], Some(&body))
             .await
     }
 
@@ -331,11 +219,7 @@ impl CachesApi<'_> {
         body: RemoveMemberRequest,
     ) -> Result<String, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::DELETE,
-                &format!("caches/{}/members", encode_url_component(cache)),
-                Some(&body),
-            )
+            .send_authenticated_request(Method::DELETE, &["caches", cache, "members"], Some(&body))
             .await
     }
 
@@ -344,11 +228,7 @@ impl CachesApi<'_> {
         cache: &str,
     ) -> Result<Vec<PendingInvitationItem>, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::GET,
-                &format!("caches/{}/invitations", encode_url_component(cache)),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::GET, &["caches", cache, "invitations"], None::<&()>)
             .await
     }
 
@@ -360,7 +240,7 @@ impl CachesApi<'_> {
         self.0
             .send_authenticated_request(
                 Method::DELETE,
-                &format!("caches/{}/invitations", encode_url_component(cache)),
+                &["caches", cache, "invitations"],
                 Some(&body),
             )
             .await
@@ -371,11 +251,7 @@ impl CachesApi<'_> {
         cache: &str,
     ) -> Result<RoleListResponse<CacheRoleOwner>, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::GET,
-                &format!("caches/{}/roles", encode_url_component(cache)),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::GET, &["caches", cache, "roles"], None::<&()>)
             .await
     }
 
@@ -385,15 +261,7 @@ impl CachesApi<'_> {
         role: &str,
     ) -> Result<RoleResponse<CacheRoleOwner>, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::GET,
-                &format!(
-                    "caches/{}/roles/{}",
-                    encode_url_component(cache),
-                    encode_url_component(role)
-                ),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::GET, &["caches", cache, "roles", role], None::<&()>)
             .await
     }
 
@@ -403,11 +271,7 @@ impl CachesApi<'_> {
         body: CreateRoleRequest,
     ) -> Result<RoleResponse<CacheRoleOwner>, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::POST,
-                &format!("caches/{}/roles", encode_url_component(cache)),
-                Some(&body),
-            )
+            .send_authenticated_request(Method::POST, &["caches", cache, "roles"], Some(&body))
             .await
     }
 
@@ -420,11 +284,7 @@ impl CachesApi<'_> {
         self.0
             .send_authenticated_request(
                 Method::PATCH,
-                &format!(
-                    "caches/{}/roles/{}",
-                    encode_url_component(cache),
-                    encode_url_component(role)
-                ),
+                &["caches", cache, "roles", role],
                 Some(&body),
             )
             .await
@@ -438,11 +298,7 @@ impl CachesApi<'_> {
         self.0
             .send_authenticated_request(
                 Method::DELETE,
-                &format!(
-                    "caches/{}/roles/{}",
-                    encode_url_component(cache),
-                    encode_url_component(role)
-                ),
+                &["caches", cache, "roles", role],
                 None::<&()>,
             )
             .await
@@ -453,11 +309,7 @@ impl CachesApi<'_> {
         cache: &str,
     ) -> Result<Vec<TeamGrantEntry>, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::GET,
-                &format!("caches/{}/teams", encode_url_component(cache)),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::GET, &["caches", cache, "teams"], None::<&()>)
             .await
     }
 
@@ -467,11 +319,7 @@ impl CachesApi<'_> {
         body: GrantCacheRequest,
     ) -> Result<String, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::POST,
-                &format!("caches/{}/teams", encode_url_component(cache)),
-                Some(&body),
-            )
+            .send_authenticated_request(Method::POST, &["caches", cache, "teams"], Some(&body))
             .await
     }
 
@@ -484,11 +332,7 @@ impl CachesApi<'_> {
         self.0
             .send_authenticated_request(
                 Method::PATCH,
-                &format!(
-                    "caches/{}/teams/{}",
-                    encode_url_component(cache),
-                    encode_url_component(team)
-                ),
+                &["caches", cache, "teams", team],
                 Some(&body),
             )
             .await
@@ -502,11 +346,7 @@ impl CachesApi<'_> {
         self.0
             .send_authenticated_request(
                 Method::DELETE,
-                &format!(
-                    "caches/{}/teams/{}",
-                    encode_url_component(cache),
-                    encode_url_component(team)
-                ),
+                &["caches", cache, "teams", team],
                 None::<&()>,
             )
             .await
@@ -517,11 +357,7 @@ impl CachesApi<'_> {
         cache: &str,
     ) -> Result<CacheSubscribersResponse, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::GET,
-                &format!("caches/{}/subscribers", encode_url_component(cache)),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::GET, &["caches", cache, "subscribers"], None::<&()>)
             .await
     }
 
@@ -532,10 +368,7 @@ impl CachesApi<'_> {
         self.0
             .send_authenticated_request(
                 Method::GET,
-                &format!(
-                    "caches/{}/subscription-requests",
-                    encode_url_component(cache)
-                ),
+                &["caches", cache, "subscription-requests"],
                 None::<&()>,
             )
             .await
@@ -549,11 +382,7 @@ impl CachesApi<'_> {
         self.0
             .send_authenticated_request(
                 Method::POST,
-                &format!(
-                    "caches/{}/subscription-requests/{}",
-                    encode_url_component(cache),
-                    encode_url_component(project)
-                ),
+                &["caches", cache, "subscription-requests", project],
                 None::<&()>,
             )
             .await
@@ -567,11 +396,7 @@ impl CachesApi<'_> {
         self.0
             .send_authenticated_request(
                 Method::DELETE,
-                &format!(
-                    "caches/{}/subscription-requests/{}",
-                    encode_url_component(cache),
-                    encode_url_component(project)
-                ),
+                &["caches", cache, "subscription-requests", project],
                 None::<&()>,
             )
             .await
@@ -604,31 +429,17 @@ impl CachesApi<'_> {
         if let Some(v) = q.per_page {
             qs.push(("per_page", v.to_string()));
         }
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            &format!("caches/{}/nars", encode_url_component(cache)),
-            true,
-        )?
-        .query(&qs);
+        let req = self
+            .0
+            .request(Method::GET, &["caches", cache, "nars"])?
+            .query(&qs);
         http::decode(req.send().await?).await
     }
 
     pub async fn nar_show(&self, cache: &str, hash: &str) -> Result<NarDetail, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            &format!(
-                "caches/{}/nars/{}",
-                encode_url_component(cache),
-                encode_url_component(hash)
-            ),
-            true,
-        )?;
+        let req = self
+            .0
+            .request(Method::GET, &["caches", cache, "nars", hash])?;
         http::decode(req.send().await?).await
     }
 
@@ -638,15 +449,10 @@ impl CachesApi<'_> {
         hash: &str,
         include_referenced_paths: bool,
     ) -> Result<CachedPathPinStateChangeCount, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::POST,
-            &format!("caches/{cache}/nars/{hash}/pin"),
-            true,
-        )?
-        .query(&[("include_referenced_paths", include_referenced_paths)]);
+        let req = self
+            .0
+            .request(Method::POST, &["caches", cache, "nars", hash, "pin"])?
+            .query(&[("include_referenced_paths", include_referenced_paths)]);
         http::decode(req.send().await?).await
     }
 
@@ -656,27 +462,17 @@ impl CachesApi<'_> {
         hash: &str,
         include_referenced_paths: bool,
     ) -> Result<CachedPathPinStateChangeCount, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::DELETE,
-            &format!("caches/{cache}/nars/{hash}/pin"),
-            true,
-        )?
-        .query(&[("include_referenced_paths", include_referenced_paths)]);
+        let req = self
+            .0
+            .request(Method::DELETE, &["caches", cache, "nars", hash, "pin"])?
+            .query(&[("include_referenced_paths", include_referenced_paths)]);
         http::decode(req.send().await?).await
     }
 
     pub async fn nars_stats(&self, cache: &str) -> Result<NarStats, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            &format!("caches/{}/nars/stats", encode_url_component(cache)),
-            true,
-        )?;
+        let req = self
+            .0
+            .request(Method::GET, &["caches", cache, "nars", "stats"])?;
         http::decode(req.send().await?).await
     }
 
@@ -691,22 +487,16 @@ impl CachesApi<'_> {
     ) -> Result<u64, ConnectorError> {
         let timer = self.0.transfer_no_progress_timer();
         let resp = http::send_upload(&timer, || {
-            Ok(http::request(
-                self.0.stream_http(),
-                self.0.base_url(),
-                self.0.token(),
-                Method::PUT,
-                &format!(
-                    "caches/{}/nars/{}/chunk?offset={}",
-                    encode_url_component(cache),
-                    encode_url_component(store_hash),
-                    encode_url_component(offset)
-                ),
-                true,
-            )?
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .header(reqwest::header::CONTENT_LENGTH, chunk.len())
-            .body(timer.request_body_stream_from_bytes_recording_progress(chunk.clone())))
+            Ok(self
+                .0
+                .authenticated_request_without_time_limit(
+                    Method::PUT,
+                    &["caches", cache, "nars", store_hash, "chunk"],
+                )?
+                .query(&[("offset", offset)])
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .header(reqwest::header::CONTENT_LENGTH, chunk.len())
+                .body(timer.request_body_stream_from_bytes_recording_progress(chunk.clone())))
         })
         .await?;
         let received: ChunkReceived = http::decode(resp).await?;
@@ -720,19 +510,13 @@ impl CachesApi<'_> {
         narinfo: NarinfoPart,
     ) -> Result<(), ConnectorError> {
         let resp = http::send_upload(&self.0.transfer_no_progress_timer(), || {
-            Ok(http::request(
-                self.0.http(),
-                self.0.base_url(),
-                self.0.token(),
-                Method::POST,
-                &format!(
-                    "caches/{}/nars/{}/finalize",
-                    encode_url_component(cache),
-                    encode_url_component(store_hash)
-                ),
-                true,
-            )?
-            .json(&narinfo))
+            Ok(self
+                .0
+                .request(
+                    Method::POST,
+                    &["caches", cache, "nars", store_hash, "finalize"],
+                )?
+                .json(&narinfo))
         })
         .await?;
         let _: serde_json::Value = http::decode(resp).await?;
@@ -740,18 +524,9 @@ impl CachesApi<'_> {
     }
 
     pub async fn nar_delete(&self, cache: &str, hash: &str) -> Result<(), ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::DELETE,
-            &format!(
-                "caches/{}/nars/{}",
-                encode_url_component(cache),
-                encode_url_component(hash)
-            ),
-            true,
-        )?;
+        let req = self
+            .0
+            .request(Method::DELETE, &["caches", cache, "nars", hash])?;
         let resp = req.send().await?;
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {

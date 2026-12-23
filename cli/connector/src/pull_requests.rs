@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{CreatePullRequestRequest, PullRequestResponse};
-use crate::http::encode_url_component;
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
 use std::time::Duration;
@@ -16,19 +15,10 @@ impl PullRequestsApi<'_> {
         task: &str,
         body: CreatePullRequestRequest,
     ) -> Result<PullRequestResponse, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::POST,
-            &format!(
-                "tasks/{}/{}/pull-requests",
-                encode_url_component(project),
-                encode_url_component(task)
-            ),
-            true,
-        )?
-        .json(&body);
+        let req = self
+            .0
+            .request(Method::POST, &["tasks", project, task, "pull-requests"])?
+            .json(&body);
         http::decode(req.send().await?).await
     }
 }

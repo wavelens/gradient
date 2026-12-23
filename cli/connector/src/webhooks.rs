@@ -5,7 +5,6 @@ use crate::api::{
     CreateWebhookRequest, CreateWebhookResponse, DeletedResponse, DeliveryDetail, DeliveryListItem,
     RotatedSecret, UpdateWebhookRequest, WebhookDeliveryId, WebhookResponse,
 };
-use crate::http::encode_url_component;
 use crate::{Client, ConnectorError, http};
 use reqwest::{Method, RequestBuilder};
 use serde::de::DeserializeOwned;
@@ -19,14 +18,14 @@ pub enum WebhookResource {
 }
 
 impl WebhookResource {
-    fn webhooks_path_prefix(&self) -> String {
+    fn webhooks_path_prefix(&self) -> Vec<&str> {
         match self {
             Self::Project(project) => {
-                format!("projects/{}/webhooks", encode_url_component(project))
+                vec!["projects", project, "webhooks"]
             }
-            Self::Team(team) => format!("teams/{}/webhooks", encode_url_component(team)),
-            Self::Cache(cache) => format!("caches/{}/webhooks", encode_url_component(cache)),
-            Self::Instance => "admin/webhooks".to_owned(),
+            Self::Team(team) => vec!["teams", team, "webhooks"],
+            Self::Cache(cache) => vec!["caches", cache, "webhooks"],
+            Self::Instance => vec!["admin", "webhooks"],
         }
     }
 }
@@ -38,15 +37,11 @@ impl WebhooksApi<'_> {
         &self,
         method: Method,
         owner: &WebhookResource,
-        suffix: &str,
+        path_segments: &[&str],
     ) -> Result<RequestBuilder, ConnectorError> {
-        http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
+        self.0.request(
             method,
-            &format!("{}{suffix}", owner.webhooks_path_prefix()),
-            true,
+            &[&owner.webhooks_path_prefix(), path_segments].concat(),
         )
     }
 
@@ -58,7 +53,7 @@ impl WebhooksApi<'_> {
         &self,
         owner: &WebhookResource,
     ) -> Result<Vec<WebhookResponse>, ConnectorError> {
-        Self::send(self.request(Method::GET, owner, "")?).await
+        Self::send(self.request(Method::GET, owner, &[])?).await
     }
 
     pub async fn create(
@@ -66,7 +61,7 @@ impl WebhooksApi<'_> {
         owner: &WebhookResource,
         body: CreateWebhookRequest,
     ) -> Result<CreateWebhookResponse, ConnectorError> {
-        Self::send(self.request(Method::POST, owner, "")?.json(&body)).await
+        Self::send(self.request(Method::POST, owner, &[])?.json(&body)).await
     }
 
     pub async fn get(
@@ -74,12 +69,7 @@ impl WebhooksApi<'_> {
         owner: &WebhookResource,
         id: &str,
     ) -> Result<WebhookResponse, ConnectorError> {
-        Self::send(self.request(
-            Method::GET,
-            owner,
-            &format!("/{}", encode_url_component(id)),
-        )?)
-        .await
+        Self::send(self.request(Method::GET, owner, &[id])?).await
     }
 
     pub async fn update(
@@ -88,15 +78,7 @@ impl WebhooksApi<'_> {
         id: &str,
         body: UpdateWebhookRequest,
     ) -> Result<WebhookResponse, ConnectorError> {
-        Self::send(
-            self.request(
-                Method::PATCH,
-                owner,
-                &format!("/{}", encode_url_component(id)),
-            )?
-            .json(&body),
-        )
-        .await
+        Self::send(self.request(Method::PATCH, owner, &[id])?.json(&body)).await
     }
 
     pub async fn delete(
@@ -104,12 +86,7 @@ impl WebhooksApi<'_> {
         owner: &WebhookResource,
         id: &str,
     ) -> Result<DeletedResponse, ConnectorError> {
-        Self::send(self.request(
-            Method::DELETE,
-            owner,
-            &format!("/{}", encode_url_component(id)),
-        )?)
-        .await
+        Self::send(self.request(Method::DELETE, owner, &[id])?).await
     }
 
     pub async fn list_webhook_delivery_attempts(
@@ -119,11 +96,7 @@ impl WebhooksApi<'_> {
         limit: Option<u64>,
         offset: Option<u64>,
     ) -> Result<Vec<DeliveryListItem<WebhookDeliveryId>>, ConnectorError> {
-        let mut req = self.request(
-            Method::GET,
-            owner,
-            &format!("/{}/deliveries", encode_url_component(id)),
-        )?;
+        let mut req = self.request(Method::GET, owner, &[id, "deliveries"])?;
         if let Some(limit) = limit {
             req = req.query(&[("limit", limit)]);
         }
@@ -139,16 +112,7 @@ impl WebhooksApi<'_> {
         id: &str,
         delivery_id: &str,
     ) -> Result<DeliveryDetail<WebhookDeliveryId>, ConnectorError> {
-        Self::send(self.request(
-            Method::GET,
-            owner,
-            &format!(
-                "/{}/deliveries/{}",
-                encode_url_component(id),
-                encode_url_component(delivery_id)
-            ),
-        )?)
-        .await
+        Self::send(self.request(Method::GET, owner, &[id, "deliveries", delivery_id])?).await
     }
 
     pub async fn rotate_webhook_signing_secret(
@@ -156,12 +120,7 @@ impl WebhooksApi<'_> {
         owner: &WebhookResource,
         id: &str,
     ) -> Result<RotatedSecret, ConnectorError> {
-        Self::send(self.request(
-            Method::POST,
-            owner,
-            &format!("/{}/rotate-secret", encode_url_component(id)),
-        )?)
-        .await
+        Self::send(self.request(Method::POST, owner, &[id, "rotate-secret"])?).await
     }
 
     pub async fn send_webhook_test_ping(
@@ -169,11 +128,6 @@ impl WebhooksApi<'_> {
         owner: &WebhookResource,
         id: &str,
     ) -> Result<DeliveryListItem<WebhookDeliveryId>, ConnectorError> {
-        Self::send(self.request(
-            Method::POST,
-            owner,
-            &format!("/{}/test", encode_url_component(id)),
-        )?)
-        .await
+        Self::send(self.request(Method::POST, owner, &[id, "test"])?).await
     }
 }

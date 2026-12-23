@@ -13,15 +13,7 @@ impl SearchApi<'_> {
         q: &str,
         limit: Option<u64>,
     ) -> Result<Vec<SearchHit>, ConnectorError> {
-        let mut req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            "search",
-            true,
-        )?
-        .query(&[("q", q)]);
+        let mut req = self.0.request(Method::GET, &["search"])?.query(&[("q", q)]);
         if let Some(limit) = limit {
             req = req.query(&[("limit", limit)]);
         }

@@ -7,7 +7,6 @@ use crate::api::{
     GitHostConnectionTaskResponse, GitHostConnectionTestResponse, IncomingWebhookDeliveryResponse,
     PatchGitHostConnectionRequest, RepositoryGrantResponse,
 };
-use crate::http::encode_url_component;
 use crate::{Client, ConnectorError, http};
 use reqwest::{Method, RequestBuilder};
 use serde::de::DeserializeOwned;
@@ -22,16 +21,13 @@ pub enum GitHostConnectionSetOwner {
 }
 
 impl GitHostConnectionSetOwner {
-    fn git_host_connections_path_prefix(&self) -> String {
+    fn git_host_connections_path_prefix(&self) -> Vec<&str> {
         match self {
-            Self::Instance => "admin/git-host-connections".to_owned(),
+            Self::Instance => vec!["admin", "git-host-connections"],
             Self::Team(team) => {
-                format!("teams/{}/git-host-connections", encode_url_component(team))
+                vec!["teams", team, "git-host-connections"]
             }
-            Self::Project(project) => format!(
-                "projects/{}/git-host-connections",
-                encode_url_component(project)
-            ),
+            Self::Project(project) => vec!["projects", project, "git-host-connections"],
         }
     }
 }
@@ -78,15 +74,11 @@ impl GitHostConnections<'_> {
         &self,
         method: Method,
         owner: &GitHostConnectionSetOwner,
-        suffix: &str,
+        path_segments: &[&str],
     ) -> Result<RequestBuilder, ConnectorError> {
-        http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
+        self.0.request(
             method,
-            &format!("{}{suffix}", owner.git_host_connections_path_prefix()),
-            true,
+            &[&owner.git_host_connections_path_prefix(), path_segments].concat(),
         )
     }
 
@@ -98,7 +90,7 @@ impl GitHostConnections<'_> {
         &self,
         owner: &GitHostConnectionSetOwner,
     ) -> Result<Vec<GitHostConnectionSummary>, ConnectorError> {
-        Self::send(self.request(Method::GET, owner, "")?).await
+        Self::send(self.request(Method::GET, owner, &[])?).await
     }
 
     pub async fn create(
@@ -106,7 +98,7 @@ impl GitHostConnections<'_> {
         owner: &GitHostConnectionSetOwner,
         body: &CreateGitHostConnectionRequest,
     ) -> Result<GitHostConnectionResponse, ConnectorError> {
-        Self::send(self.request(Method::PUT, owner, "")?.json(body)).await
+        Self::send(self.request(Method::PUT, owner, &[])?.json(body)).await
     }
 
     pub async fn get(
@@ -114,12 +106,7 @@ impl GitHostConnections<'_> {
         owner: &GitHostConnectionSetOwner,
         id: &str,
     ) -> Result<GitHostConnectionResponse, ConnectorError> {
-        Self::send(self.request(
-            Method::GET,
-            owner,
-            &format!("/{}", encode_url_component(id)),
-        )?)
-        .await
+        Self::send(self.request(Method::GET, owner, &[id])?).await
     }
 
     pub async fn update(
@@ -128,15 +115,7 @@ impl GitHostConnections<'_> {
         id: &str,
         body: &PatchGitHostConnectionRequest,
     ) -> Result<GitHostConnectionResponse, ConnectorError> {
-        Self::send(
-            self.request(
-                Method::PATCH,
-                owner,
-                &format!("/{}", encode_url_component(id)),
-            )?
-            .json(body),
-        )
-        .await
+        Self::send(self.request(Method::PATCH, owner, &[id])?.json(body)).await
     }
 
     pub async fn delete(
@@ -144,12 +123,7 @@ impl GitHostConnections<'_> {
         owner: &GitHostConnectionSetOwner,
         id: &str,
     ) -> Result<bool, ConnectorError> {
-        Self::send(self.request(
-            Method::DELETE,
-            owner,
-            &format!("/{}", encode_url_component(id)),
-        )?)
-        .await
+        Self::send(self.request(Method::DELETE, owner, &[id])?).await
     }
 
     pub async fn check(
@@ -157,12 +131,7 @@ impl GitHostConnections<'_> {
         owner: &GitHostConnectionSetOwner,
         id: &str,
     ) -> Result<GitHostConnectionTestResponse, ConnectorError> {
-        Self::send(self.request(
-            Method::POST,
-            owner,
-            &format!("/{}/test", encode_url_component(id)),
-        )?)
-        .await
+        Self::send(self.request(Method::POST, owner, &[id, "test"])?).await
     }
 
     pub async fn list_tasks(
@@ -170,12 +139,7 @@ impl GitHostConnections<'_> {
         owner: &GitHostConnectionSetOwner,
         id: &str,
     ) -> Result<Vec<GitHostConnectionTaskResponse>, ConnectorError> {
-        Self::send(self.request(
-            Method::GET,
-            owner,
-            &format!("/{}/tasks", encode_url_component(id)),
-        )?)
-        .await
+        Self::send(self.request(Method::GET, owner, &[id, "tasks"])?).await
     }
 
     pub async fn list_latest_webhook_deliveries_for_git_host_connection(
@@ -183,12 +147,7 @@ impl GitHostConnections<'_> {
         owner: &GitHostConnectionSetOwner,
         id: &str,
     ) -> Result<Vec<IncomingWebhookDeliveryResponse>, ConnectorError> {
-        Self::send(self.request(
-            Method::GET,
-            owner,
-            &format!("/{}/deliveries", encode_url_component(id)),
-        )?)
-        .await
+        Self::send(self.request(Method::GET, owner, &[id, "deliveries"])?).await
     }
 
     pub async fn list_repository_grants_for_git_host_connection(
@@ -196,12 +155,7 @@ impl GitHostConnections<'_> {
         owner: &GitHostConnectionSetOwner,
         id: &str,
     ) -> Result<Vec<RepositoryGrantResponse>, ConnectorError> {
-        Self::send(self.request(
-            Method::GET,
-            owner,
-            &format!("/{}/repository-grants", encode_url_component(id)),
-        )?)
-        .await
+        Self::send(self.request(Method::GET, owner, &[id, "repository-grants"])?).await
     }
 
     pub async fn create_repository_grant(
@@ -211,12 +165,8 @@ impl GitHostConnections<'_> {
         body: &CreateRepositoryGrantRequest,
     ) -> Result<RepositoryGrantResponse, ConnectorError> {
         Self::send(
-            self.request(
-                Method::PUT,
-                owner,
-                &format!("/{}/repository-grants", encode_url_component(id)),
-            )?
-            .json(body),
+            self.request(Method::PUT, owner, &[id, "repository-grants"])?
+                .json(body),
         )
         .await
     }
@@ -230,11 +180,11 @@ impl GitHostConnections<'_> {
         Self::send(self.request(
             Method::DELETE,
             owner,
-            &format!(
-                "/{}/repository-grants/{}",
-                encode_url_component(id),
-                repository_grant_uuid.0
-            ),
+            &[
+                id,
+                "repository-grants",
+                &repository_grant_uuid.0.to_string(),
+            ],
         )?)
         .await
     }

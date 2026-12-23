@@ -204,7 +204,9 @@ fn mcp_exposes_no_mutating_tools() {
 async fn mcp_get_build_log_sends_the_configured_token() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/api/v1/builds/build-1/log"))
+        .and(path(
+            "/api/v1/builds/c1d2969a-9525-44fb-9ae8-464494b0c774/log",
+        ))
         .and(header("Authorization", "Bearer seeded-token"))
         .and(query_param("format", "plain"))
         .respond_with(
@@ -225,7 +227,7 @@ async fn mcp_get_build_log_sends_the_configured_token() {
         "jsonrpc": "2.0",
         "id": 2,
         "method": "tools/call",
-        "params": {"name": "get_build_log", "arguments": {"build": "build-1"}}
+        "params": {"name": "get_build_log", "arguments": {"build": "c1d2969a-9525-44fb-9ae8-464494b0c774"}}
     }));
 
     let responses = session(&home, &requests);
@@ -242,11 +244,40 @@ async fn mcp_get_build_log_sends_the_configured_token() {
 }
 
 #[tokio::test]
+async fn a_build_argument_cannot_reach_another_route() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"error": false, "message": "main:signing-key"})),
+        )
+        .mount(&server)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    server_config(&home, &server);
+
+    for name in ["get_build_log", "get_build"] {
+        let responses = session(
+            &home,
+            &call(name, json!({"build": "../caches/main/key?x="})),
+        );
+        assert!(
+            !response(&responses, 2).to_string().contains("signing-key"),
+            "{responses:#?}"
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn mcp_get_build_log_saves_a_long_log_to_a_temp_file() {
     let log = (1..=11).map(|n| format!("line {n}\n")).collect::<String>();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/api/v1/builds/build-1/log"))
+        .and(path(
+            "/api/v1/builds/c1d2969a-9525-44fb-9ae8-464494b0c774/log",
+        ))
         .and(query_param("format", "plain"))
         .respond_with(
             ResponseTemplate::new(200)
@@ -266,7 +297,7 @@ async fn mcp_get_build_log_saves_a_long_log_to_a_temp_file() {
         "jsonrpc": "2.0",
         "id": 2,
         "method": "tools/call",
-        "params": {"name": "get_build_log", "arguments": {"build": "build-1"}}
+        "params": {"name": "get_build_log", "arguments": {"build": "c1d2969a-9525-44fb-9ae8-464494b0c774"}}
     }));
 
     let responses = session(&home, &requests);
@@ -446,7 +477,7 @@ async fn mcp_start_evaluation_returns_the_new_evaluation() {
 async fn mcp_abort_evaluation_sends_the_abort_method() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/api/v1/evals/eval-1"))
+        .and(path("/api/v1/evals/41f80ae0-5f47-4c0d-8064-2259f3993872"))
         .and(body_json(json!({"method": "abort"})))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "error": false, "message": "Success"
@@ -460,7 +491,10 @@ async fn mcp_abort_evaluation_sends_the_abort_method() {
     let responses = session_with(
         &home,
         &["mcp", "--control"],
-        &call("abort_evaluation", json!({"evaluation": "eval-1"})),
+        &call(
+            "abort_evaluation",
+            json!({"evaluation": "41f80ae0-5f47-4c0d-8064-2259f3993872"}),
+        ),
     );
 
     assert_eq!(response(&responses, 2)["result"]["isError"], json!(false));
@@ -497,7 +531,7 @@ fn entry_point(attr: &str, status: &str) -> Value {
 
 async fn mount_eval(server: &MockServer, status: &str) {
     Mock::given(method("GET"))
-        .and(path("/api/v1/evals/eval-1"))
+        .and(path("/api/v1/evals/41f80ae0-5f47-4c0d-8064-2259f3993872"))
         .respond_with(ResponseTemplate::new(200).set_body_json(eval_body(status)))
         .mount(server)
         .await;
@@ -506,7 +540,10 @@ async fn mount_eval(server: &MockServer, status: &str) {
 async fn mount_entry_points(server: &MockServer, offset: &str, items: Vec<Value>, total: u64) {
     Mock::given(method("GET"))
         .and(path("/api/v1/tasks/proj/nightly/entry-points"))
-        .and(query_param("evaluation_id", "eval-1"))
+        .and(query_param(
+            "evaluation_id",
+            "41f80ae0-5f47-4c0d-8064-2259f3993872",
+        ))
         .and(query_param("offset", offset))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "error": false,
@@ -541,7 +578,10 @@ async fn mcp_watch_evaluation_reports_entry_points_of_a_finished_run() {
     let home = TempDir::new().unwrap();
     server_config(&home, &server);
 
-    let report = watch_report(&home, json!({"task": "nightly", "evaluation": "eval-1"}));
+    let report = watch_report(
+        &home,
+        json!({"task": "nightly", "evaluation": "41f80ae0-5f47-4c0d-8064-2259f3993872"}),
+    );
 
     assert_eq!(report["finished"], json!(true), "{report:#}");
     assert_eq!(report["status"], "Failed");
@@ -559,7 +599,7 @@ async fn mcp_watch_evaluation_returns_unfinished_on_timeout() {
 
     let report = watch_report(
         &home,
-        json!({"task": "nightly", "evaluation": "eval-1", "timeout_seconds": 1}),
+        json!({"task": "nightly", "evaluation": "41f80ae0-5f47-4c0d-8064-2259f3993872", "timeout_seconds": 1}),
     );
 
     assert_eq!(report["finished"], json!(false), "{report:#}");
@@ -578,7 +618,10 @@ async fn mcp_watch_evaluation_pages_through_entry_points() {
     let home = TempDir::new().unwrap();
     server_config(&home, &server);
 
-    let report = watch_report(&home, json!({"task": "nightly", "evaluation": "eval-1"}));
+    let report = watch_report(
+        &home,
+        json!({"task": "nightly", "evaluation": "41f80ae0-5f47-4c0d-8064-2259f3993872"}),
+    );
 
     assert_eq!(report["entry_points"].as_array().unwrap().len(), 501);
     assert_eq!(report["entry_points"][500]["attr"], "last");
@@ -616,7 +659,7 @@ async fn mcp_watch_evaluation_caps_a_huge_timeout() {
 
     let report = watch_report(
         &home,
-        json!({"task": "nightly", "evaluation": "eval-1", "timeout_seconds": u64::MAX}),
+        json!({"task": "nightly", "evaluation": "41f80ae0-5f47-4c0d-8064-2259f3993872", "timeout_seconds": u64::MAX}),
     );
 
     assert_eq!(report["finished"], json!(true), "{report:#}");
@@ -627,7 +670,7 @@ async fn mcp_watch_evaluation_caps_a_huge_timeout() {
 async fn mcp_watch_evaluation_fails_fast_on_an_unknown_evaluation() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/api/v1/evals/eval-1"))
+        .and(path("/api/v1/evals/41f80ae0-5f47-4c0d-8064-2259f3993872"))
         .respond_with(ResponseTemplate::new(404).set_body_json(json!({
             "error": true, "message": "Evaluation not found"
         })))
@@ -642,7 +685,7 @@ async fn mcp_watch_evaluation_fails_fast_on_an_unknown_evaluation() {
         &["mcp", "--control"],
         &call(
             "watch_evaluation",
-            json!({"task": "nightly", "evaluation": "eval-1"}),
+            json!({"task": "nightly", "evaluation": "41f80ae0-5f47-4c0d-8064-2259f3993872"}),
         ),
     );
 
@@ -668,7 +711,7 @@ async fn mcp_watch_evaluation_fails_fast_on_a_task_that_does_not_own_the_evaluat
         &["mcp", "--control"],
         &call(
             "watch_evaluation",
-            json!({"task": "other", "evaluation": "eval-1"}),
+            json!({"task": "other", "evaluation": "41f80ae0-5f47-4c0d-8064-2259f3993872"}),
         ),
     );
 

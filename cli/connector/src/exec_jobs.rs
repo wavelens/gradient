@@ -5,7 +5,6 @@ use crate::api::{
     AbortJobRequest, ExecJobLog, ExecJobOutputView, ExecJobPullRequestView, ExecJobResponse,
     ExecJobSummary,
 };
-use crate::http::encode_url_component;
 use crate::http::io_error;
 use crate::{Client, ConnectorError, http};
 use futures::{SinkExt, Stream, StreamExt};
@@ -22,43 +21,32 @@ impl ExecJobsApi<'_> {
         &self,
         evaluation: &str,
     ) -> Result<Vec<ExecJobSummary>, ConnectorError> {
-        self.get_json(&format!("evals/{}/exec", encode_url_component(evaluation)))
-            .await
+        self.get_json(&["evals", evaluation, "exec"]).await
     }
 
     pub async fn get(&self, job: &str) -> Result<ExecJobResponse, ConnectorError> {
-        self.get_json(&format!("exec/{}", encode_url_component(job)))
-            .await
+        self.get_json(&["exec", job]).await
     }
 
     pub async fn log(&self, job: &str, offset: usize) -> Result<ExecJobLog, ConnectorError> {
-        self.get_json(&format!(
-            "exec/{}/log?offset={}",
-            encode_url_component(job),
-            encode_url_component(offset)
-        ))
-        .await
+        let req = self
+            .0
+            .unauthenticated_request(Method::GET, &["exec", job, "log"])?
+            .query(&[("offset", offset)]);
+        http::decode(req.send().await?).await
     }
 
     pub async fn abort(&self, job: &str, force: bool) -> Result<String, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::POST,
-            &format!("exec/{}/abort", encode_url_component(job)),
-            true,
-        )?
-        .json(&AbortJobRequest { force });
+        let req = self
+            .0
+            .request(Method::POST, &["exec", job, "abort"])?
+            .json(&AbortJobRequest { force });
         http::decode(req.send().await?).await
     }
 
     pub async fn attach_program_terminal(&self, job: &str) -> Result<GuestSocket, ConnectorError> {
-        self.open_guest_socket(&format!(
-            "exec/{}/shell?attach=true",
-            encode_url_component(job)
-        ))
-        .await
+        self.open_guest_socket(&["exec", job, "shell"], &[("attach", "true".to_owned())])
+            .await
     }
 
     pub async fn open_port_forward(
@@ -66,12 +54,8 @@ impl ExecJobsApi<'_> {
         job: &str,
         port: u16,
     ) -> Result<GuestSocket, ConnectorError> {
-        self.open_guest_socket(&format!(
-            "exec/{}/forward?port={}",
-            encode_url_component(job),
-            encode_url_component(port)
-        ))
-        .await
+        self.open_guest_socket(&["exec", job, "forward"], &[("port", port.to_string())])
+            .await
     }
 
     pub async fn list_output_files(
@@ -79,15 +63,10 @@ impl ExecJobsApi<'_> {
         job: &str,
         node: Option<u32>,
     ) -> Result<Vec<ExecJobOutputView>, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            &format!("exec/{}/outputs", encode_url_component(job)),
-            true,
-        )?
-        .query(&node.map(|node| vec![("node", node)]).unwrap_or_default());
+        let req = self
+            .0
+            .request(Method::GET, &["exec", job, "outputs"])?
+            .query(&node.map(|node| vec![("node", node)]).unwrap_or_default());
         http::decode(req.send().await?).await
     }
 
@@ -98,23 +77,11 @@ impl ExecJobsApi<'_> {
         node: Option<u32>,
     ) -> Result<impl Stream<Item = Result<bytes::Bytes, ConnectorError>> + use<>, ConnectorError>
     {
-        let token = self.0.token().ok_or(ConnectorError::Unauthorized)?;
-        let mut url = reqwest::Url::parse(&http::build_url(
-            self.0.base_url(),
-            &format!("exec/{}/outputs", encode_url_component(job)),
-        ))
-        .map_err(io_error)?;
-        url.path_segments_mut()
-            .map_err(|()| io_error(std::fmt::Error))?
-            .push(path);
-        if let Some(node) = node {
-            url.query_pairs_mut().append_pair("node", &node.to_string());
-        }
+        let query = node.map(|node| ("node", node));
         let res = self
             .0
-            .stream_http()
-            .get(url)
-            .bearer_auth(token)
+            .authenticated_request_without_time_limit(Method::GET, &["exec", job, "outputs", path])?
+            .query(query.as_slice())
             .send()
             .await?;
         let status = res.status();
@@ -139,11 +106,7 @@ impl ExecJobsApi<'_> {
     ) -> Result<String, ConnectorError> {
         let method = if keep { Method::POST } else { Method::DELETE };
         self.0
-            .send_authenticated_request(
-                method,
-                &format!("exec/{}/keep-vm-running", encode_url_component(job)),
-                None::<&()>,
-            )
+            .send_authenticated_request(method, &["exec", job, "keep-vm-running"], None::<&()>)
             .await
     }
 
@@ -152,11 +115,7 @@ impl ExecJobsApi<'_> {
         job: &str,
     ) -> Result<Vec<ExecJobPullRequestView>, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::GET,
-                &format!("exec/{}/pull-requests", encode_url_component(job)),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::GET, &["exec", job, "pull-requests"], None::<&()>)
             .await
     }
 
@@ -165,32 +124,26 @@ impl ExecJobsApi<'_> {
         job: &str,
         node: Option<u32>,
     ) -> Result<GuestSocket, ConnectorError> {
-        let query = node.map(|node| format!("?node={node}")).unwrap_or_default();
-        self.open_guest_socket(&format!(
-            "exec/{}/console{query}",
-            encode_url_component(job)
-        ))
-        .await
+        let query = node.map(|node| ("node", node.to_string()));
+        self.open_guest_socket(&["exec", job, "console"], query.as_slice())
+            .await
     }
 
-    async fn open_guest_socket(&self, endpoint: &str) -> Result<GuestSocket, ConnectorError> {
+    async fn open_guest_socket(
+        &self,
+        path_segments: &[&str],
+        query: &[(&str, String)],
+    ) -> Result<GuestSocket, ConnectorError> {
         self.0.token().ok_or(ConnectorError::Unauthorized)?;
-        let socket = http::open_api_websocket(self.0, endpoint).await?;
+        let socket = http::open_api_websocket(self.0, path_segments, query).await?;
         Ok(GuestSocket { socket })
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(
         &self,
-        endpoint: &str,
+        path_segments: &[&str],
     ) -> Result<T, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            endpoint,
-            false,
-        )?;
+        let req = self.0.unauthenticated_request(Method::GET, path_segments)?;
         http::decode(req.send().await?).await
     }
 }

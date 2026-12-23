@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{GitHostConnectionId, TaskCommitStatusPostAttempt, TaskRepositoryResponse};
-use crate::http::encode_url_component;
 use crate::{Client, ConnectorError, http};
 use reqwest::{Method, RequestBuilder};
 
@@ -14,19 +13,11 @@ impl TaskRepositoryConnectionApi<'_> {
         method: Method,
         project: &str,
         task: &str,
-        rest: &str,
+        path_segments: &[&str],
     ) -> Result<RequestBuilder, ConnectorError> {
-        http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
+        self.0.request(
             method,
-            &format!(
-                "tasks/{}/{}/repository{rest}",
-                encode_url_component(project),
-                encode_url_component(task)
-            ),
-            true,
+            &[&["tasks", project, task, "repository"], path_segments].concat(),
         )
     }
 
@@ -35,7 +26,7 @@ impl TaskRepositoryConnectionApi<'_> {
         project: &str,
         task: &str,
     ) -> Result<TaskRepositoryResponse, ConnectorError> {
-        let req = self.request(Method::GET, project, task, "")?;
+        let req = self.request(Method::GET, project, task, &[])?;
         http::decode(req.send().await?).await
     }
 
@@ -56,7 +47,7 @@ impl TaskRepositoryConnectionApi<'_> {
         if let Some(report_status) = report_status {
             body.insert("report_status".to_owned(), report_status.into());
         }
-        let req = self.request(Method::PATCH, project, task, "")?.json(&body);
+        let req = self.request(Method::PATCH, project, task, &[])?.json(&body);
         http::decode(req.send().await?).await
     }
 
@@ -65,7 +56,7 @@ impl TaskRepositoryConnectionApi<'_> {
         project: &str,
         task: &str,
     ) -> Result<TaskCommitStatusPostAttempt, ConnectorError> {
-        let req = self.request(Method::POST, project, task, "/status-test")?;
+        let req = self.request(Method::POST, project, task, &["status-test"])?;
         http::decode(req.send().await?).await
     }
 
@@ -74,7 +65,7 @@ impl TaskRepositoryConnectionApi<'_> {
         project: &str,
         task: &str,
     ) -> Result<String, ConnectorError> {
-        let req = self.request(Method::POST, project, task, "/install-deploy-key")?;
+        let req = self.request(Method::POST, project, task, &["install-deploy-key"])?;
         http::decode(req.send().await?).await
     }
 
@@ -83,7 +74,7 @@ impl TaskRepositoryConnectionApi<'_> {
         project: &str,
         task: &str,
     ) -> Result<String, ConnectorError> {
-        let req = self.request(Method::POST, project, task, "/install-webhook")?;
+        let req = self.request(Method::POST, project, task, &["install-webhook"])?;
         http::decode(req.send().await?).await
     }
 }

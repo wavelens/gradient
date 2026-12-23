@@ -5,7 +5,6 @@ use crate::api::{
     CreateFlakeInputOverrideRequest, DeletedResponse, FlakeInputOverrideOut,
     UpdateFlakeInputOverrideRequest,
 };
-use crate::http::encode_url_component;
 use crate::{Client, ConnectorError, http};
 use reqwest::{Method, RequestBuilder};
 
@@ -17,19 +16,11 @@ impl TaskFlakeInputOverridesApi<'_> {
         method: Method,
         project: &str,
         task: &str,
-        rest: &str,
+        path_segments: &[&str],
     ) -> Result<RequestBuilder, ConnectorError> {
-        http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
+        self.0.request(
             method,
-            &format!(
-                "tasks/{}/{}/flake-inputs{rest}",
-                encode_url_component(project),
-                encode_url_component(task)
-            ),
-            true,
+            &[&["tasks", project, task, "flake-inputs"], path_segments].concat(),
         )
     }
 
@@ -38,7 +29,7 @@ impl TaskFlakeInputOverridesApi<'_> {
         project: &str,
         task: &str,
     ) -> Result<Vec<FlakeInputOverrideOut>, ConnectorError> {
-        let req = self.request(Method::GET, project, task, "")?;
+        let req = self.request(Method::GET, project, task, &[])?;
         http::decode(req.send().await?).await
     }
 
@@ -48,7 +39,7 @@ impl TaskFlakeInputOverridesApi<'_> {
         task: &str,
         body: &CreateFlakeInputOverrideRequest,
     ) -> Result<FlakeInputOverrideOut, ConnectorError> {
-        let req = self.request(Method::POST, project, task, "")?.json(body);
+        let req = self.request(Method::POST, project, task, &[])?.json(body);
         http::decode(req.send().await?).await
     }
 
@@ -58,12 +49,7 @@ impl TaskFlakeInputOverridesApi<'_> {
         task: &str,
         id: &str,
     ) -> Result<FlakeInputOverrideOut, ConnectorError> {
-        let req = self.request(
-            Method::GET,
-            project,
-            task,
-            &format!("/{}", encode_url_component(id)),
-        )?;
+        let req = self.request(Method::GET, project, task, &[id])?;
         http::decode(req.send().await?).await
     }
 
@@ -80,12 +66,7 @@ impl TaskFlakeInputOverridesApi<'_> {
             url: url.map(|url| url.map(str::to_owned)),
         };
         let req = self
-            .request(
-                Method::PATCH,
-                project,
-                task,
-                &format!("/{}", encode_url_component(id)),
-            )?
+            .request(Method::PATCH, project, task, &[id])?
             .json(&body);
         http::decode(req.send().await?).await
     }
@@ -96,12 +77,7 @@ impl TaskFlakeInputOverridesApi<'_> {
         task: &str,
         id: &str,
     ) -> Result<DeletedResponse, ConnectorError> {
-        let req = self.request(
-            Method::DELETE,
-            project,
-            task,
-            &format!("/{}", encode_url_component(id)),
-        )?;
+        let req = self.request(Method::DELETE, project, task, &[id])?;
         http::decode(req.send().await?).await
     }
 }

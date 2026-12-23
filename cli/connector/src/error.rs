@@ -16,6 +16,7 @@ pub enum ConnectorError {
     Decode(serde_json::Error),
     Io(std::io::Error),
     InvalidTaskEvaluationOrBuildArgument(String),
+    InvalidPathSegment(String),
 }
 
 impl fmt::Display for ConnectorError {
@@ -32,6 +33,7 @@ impl fmt::Display for ConnectorError {
             Self::Decode(e) => write!(f, "decode error: {}", e),
             Self::Io(e) => write!(f, "io error: {}", e),
             Self::InvalidTaskEvaluationOrBuildArgument(message) => f.write_str(message),
+            Self::InvalidPathSegment(segment) => write!(f, "Cannot use `{segment}` as a name or UUID."),
         }
     }
 }

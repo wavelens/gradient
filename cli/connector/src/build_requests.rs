@@ -5,7 +5,6 @@ use crate::api::{
     BlobsResponse, ChunkReceived, DispatchRequest, DispatchResponse, ManifestRequest,
     ManifestResponse, SourceFinalize,
 };
-use crate::http::encode_url_component;
 use crate::{Client, ConnectorError, http};
 use bytes::Bytes;
 use reqwest::Method;
@@ -18,15 +17,10 @@ impl BuildRequestsApi<'_> {
         &self,
         body: ManifestRequest,
     ) -> Result<ManifestResponse, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::POST,
-            "build-requests/manifest",
-            true,
-        )?
-        .json(&body);
+        let req = self
+            .0
+            .request(Method::POST, &["build-requests", "manifest"])?
+            .json(&body);
         http::decode(req.send().await?).await
     }
 
@@ -46,15 +40,13 @@ impl BuildRequestsApi<'_> {
                 form.part(hash, part)
             },
         );
-        let req = http::request(
-            self.0.stream_http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::POST,
-            &format!("build-requests/{}/blobs", encode_url_component(session)),
-            true,
-        )?
-        .multipart(form);
+        let req = self
+            .0
+            .authenticated_request_without_time_limit(
+                Method::POST,
+                &["build-requests", session, "blobs"],
+            )?
+            .multipart(form);
         let res = timer
             .send_request_and_timeout_when_no_progress_for_idle_limit(req)
             .await?;
@@ -69,22 +61,17 @@ impl BuildRequestsApi<'_> {
         chunk: Bytes,
     ) -> Result<u64, ConnectorError> {
         let timer = self.0.transfer_no_progress_timer();
-        let req = http::request(
-            self.0.stream_http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::PUT,
-            &format!(
-                "build-requests/source/{}/chunk?offset={}&project={}",
-                encode_url_component(upload),
-                encode_url_component(offset),
-                encode_url_component(project)
-            ),
-            true,
-        )?
-        .header(CONTENT_TYPE, "application/octet-stream")
-        .header(CONTENT_LENGTH, chunk.len())
-        .body(timer.request_body_stream_from_bytes_recording_progress(chunk));
+        let req = self
+            .0
+            .authenticated_request_without_time_limit(
+                Method::PUT,
+                &["build-requests", "source", upload, "chunk"],
+            )?
+            .query(&[("offset", offset)])
+            .query(&[("project", project)])
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(CONTENT_LENGTH, chunk.len())
+            .body(timer.request_body_stream_from_bytes_recording_progress(chunk));
         let res = timer
             .send_request_and_timeout_when_no_progress_for_idle_limit(req)
             .await?;
@@ -98,19 +85,14 @@ impl BuildRequestsApi<'_> {
         project: &str,
         body: SourceFinalize,
     ) -> Result<DispatchResponse, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::POST,
-            &format!(
-                "build-requests/source/{}/finalize?project={}",
-                encode_url_component(upload),
-                encode_url_component(project)
-            ),
-            true,
-        )?
-        .json(&body);
+        let req = self
+            .0
+            .request(
+                Method::POST,
+                &["build-requests", "source", upload, "finalize"],
+            )?
+            .query(&[("project", project)])
+            .json(&body);
         http::decode(req.send().await?).await
     }
 
@@ -119,15 +101,10 @@ impl BuildRequestsApi<'_> {
         session: &str,
         body: DispatchRequest,
     ) -> Result<DispatchResponse, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::POST,
-            &format!("build-requests/{}/dispatch", encode_url_component(session)),
-            true,
-        )?
-        .json(&body);
+        let req = self
+            .0
+            .request(Method::POST, &["build-requests", session, "dispatch"])?
+            .json(&body);
         http::decode(req.send().await?).await
     }
 }

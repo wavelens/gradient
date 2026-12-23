@@ -6,7 +6,6 @@ use crate::api::{
     EffectiveConfigOption, GithubAppManifestRequest, GithubAppManifestResponse, ManifestResult,
     SetDrainingRequest, StartDeepGcResponse, UpdateWorkerRequest,
 };
-use crate::http::encode_url_component;
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
 
@@ -14,14 +13,7 @@ pub struct AdminApi<'a>(pub(crate) &'a Client);
 
 impl AdminApi<'_> {
     pub async fn workers(&self) -> Result<Vec<AdminWorkerListEntry>, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            "admin/workers",
-            true,
-        )?;
+        let req = self.0.request(Method::GET, &["admin", "workers"])?;
         http::decode(req.send().await?).await
     }
 
@@ -30,11 +22,7 @@ impl AdminApi<'_> {
         worker: &str,
     ) -> Result<AdminWorkerListEntry, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::GET,
-                &format!("admin/workers/{}", encode_url_component(worker)),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::GET, &["admin", "workers", worker], None::<&()>)
             .await
     }
 
@@ -46,7 +34,7 @@ impl AdminApi<'_> {
         self.0
             .send_authenticated_request(
                 Method::PATCH,
-                &format!("admin/workers/{worker}"),
+                &["admin", "workers", worker],
                 Some(&UpdateWorkerRequest {
                     draining: Some(draining),
                 }),
@@ -58,7 +46,7 @@ impl AdminApi<'_> {
         &self,
     ) -> Result<Vec<EffectiveConfigOption>, ConnectorError> {
         self.0
-            .send_authenticated_request(Method::GET, "admin/config", None::<&()>)
+            .send_authenticated_request(Method::GET, &["admin", "config"], None::<&()>)
             .await
     }
 
@@ -66,19 +54,14 @@ impl AdminApi<'_> {
         &self,
     ) -> Result<AdminStorageResponse, ConnectorError> {
         self.0
-            .send_authenticated_request(Method::GET, "admin/storage", None::<&()>)
+            .send_authenticated_request(Method::GET, &["admin", "storage"], None::<&()>)
             .await
     }
 
     pub async fn request_gc_round(&self) -> Result<(), ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::POST,
-            "admin/maintenance/gc",
-            true,
-        )?;
+        let req = self
+            .0
+            .request(Method::POST, &["admin", "maintenance", "gc"])?;
         http::decode_raw_string(req.send().await?).await.map(drop)
     }
 
@@ -86,15 +69,10 @@ impl AdminApi<'_> {
         &self,
         format: &str,
     ) -> Result<String, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            "admin/state",
-            true,
-        )?
-        .query(&[("format", format)]);
+        let req = self
+            .0
+            .request(Method::GET, &["admin", "state"])?
+            .query(&[("format", format)]);
         let res = req.send().await?;
         let is_json = res
             .headers()
@@ -115,7 +93,7 @@ impl AdminApi<'_> {
         self.0
             .send_authenticated_request(
                 Method::POST,
-                "admin/draining",
+                &["admin", "draining"],
                 Some(&SetDrainingRequest { enabled }),
             )
             .await
@@ -123,23 +101,23 @@ impl AdminApi<'_> {
 
     pub async fn request_deep_gc_round(&self) -> Result<StartDeepGcResponse, ConnectorError> {
         self.0
-            .send_authenticated_request(Method::POST, "admin/maintenance/deep-gc", None::<&()>)
+            .send_authenticated_request(
+                Method::POST,
+                &["admin", "maintenance", "deep-gc"],
+                None::<&()>,
+            )
             .await
     }
 
     pub async fn list_admin_background_tasks(&self) -> Result<Vec<AdminTaskDto>, ConnectorError> {
         self.0
-            .send_authenticated_request(Method::GET, "admin/tasks", None::<&()>)
+            .send_authenticated_request(Method::GET, &["admin", "tasks"], None::<&()>)
             .await
     }
 
     pub async fn get_admin_task_by_id(&self, task: &str) -> Result<AdminTaskDto, ConnectorError> {
         self.0
-            .send_authenticated_request(
-                Method::GET,
-                &format!("admin/tasks/{}", encode_url_component(task)),
-                None::<&()>,
-            )
+            .send_authenticated_request(Method::GET, &["admin", "tasks", task], None::<&()>)
             .await
     }
 
@@ -152,27 +130,17 @@ impl AdminApi<'_> {
             host: host.map(str::to_owned),
             organization: organization.map(str::to_owned),
         };
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::POST,
-            "admin/github-app/manifest",
-            true,
-        )?
-        .json(&body);
+        let req = self
+            .0
+            .request(Method::POST, &["admin", "github-app", "manifest"])?
+            .json(&body);
         http::decode(req.send().await?).await
     }
 
     pub async fn github_app_credentials(&self) -> Result<ManifestResult, ConnectorError> {
-        let req = http::request(
-            self.0.http(),
-            self.0.base_url(),
-            self.0.token(),
-            Method::GET,
-            "admin/github-app/credentials",
-            true,
-        )?;
+        let req = self
+            .0
+            .request(Method::GET, &["admin", "github-app", "credentials"])?;
         http::decode(req.send().await?).await
     }
 }

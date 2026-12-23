@@ -6,7 +6,7 @@ use crate::auth::CliPollOutcome;
 use crate::{Client, ConnectorError};
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
-use reqwest::{Method, RequestBuilder, Response};
+use reqwest::{RequestBuilder, Response};
 use reqwest_streams::JsonStreamResponse;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -44,11 +44,11 @@ pub(crate) async fn decode<T: DeserializeOwned>(res: Response) -> Result<T, Conn
         return Err(ConnectorError::Unauthorized);
     }
 
-    if let Ok(env) = serde_json::from_slice::<Envelope<T>>(&bytes)
-        && !env.error
-    {
-        return Ok(env.message);
-    }
+    let envelope_error = match serde_json::from_slice::<Envelope<T>>(&bytes) {
+        Ok(env) if !env.error => return Ok(env.message),
+        Ok(_) => None,
+        Err(e) => Some(e),
+    };
 
     if let Ok(env) = serde_json::from_slice::<ErrorResponseBody>(&bytes) {
         return Err(match env.code.as_str() {
@@ -67,9 +67,12 @@ pub(crate) async fn decode<T: DeserializeOwned>(res: Response) -> Result<T, Conn
         });
     }
 
-    Err(ConnectorError::Api {
-        status,
-        message: String::from_utf8_lossy(&bytes).into_owned(),
+    Err(match envelope_error {
+        Some(e) if status.is_success() => ConnectorError::Decode(e),
+        _ => ConnectorError::Api {
+            status,
+            message: String::from_utf8_lossy(&bytes).into_owned(),
+        },
     })
 }
 
@@ -210,17 +213,18 @@ impl TransferNoProgressTimer {
     }
 }
 
-pub(crate) fn build_url(base: &str, path: &str) -> String {
-    format!(
-        "{}/api/v1/{}",
-        base.trim_end_matches('/'),
-        path.trim_start_matches('/')
+pub(crate) fn join_api_url(base: &str, segments: &[&str]) -> Result<String, ConnectorError> {
+    segments.iter().try_fold(
+        format!("{}/api/v1", base.trim_end_matches('/')),
+        |url, segment| match *segment {
+            "" | "." | ".." => Err(ConnectorError::InvalidPathSegment((*segment).to_owned())),
+            segment => Ok(format!("{url}/{}", encode_url_component(segment))),
+        },
     )
 }
 
-pub(crate) fn encode_url_component(value: impl std::fmt::Display) -> String {
+fn encode_url_component(value: &str) -> String {
     value
-        .to_string()
         .bytes()
         .map(|byte| match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
@@ -276,24 +280,6 @@ pub(crate) async fn decode_raw_string(res: Response) -> Result<String, Connector
     Ok(res.text().await?)
 }
 
-pub(crate) fn request(
-    http: &reqwest::Client,
-    base_url: &str,
-    token: Option<&str>,
-    method: Method,
-    endpoint: &str,
-    auth_required: bool,
-) -> Result<RequestBuilder, ConnectorError> {
-    if auth_required && token.is_none() {
-        return Err(ConnectorError::Unauthorized);
-    }
-    let mut rb = http.request(method, build_url(base_url, endpoint));
-    if let Some(t) = token {
-        rb = rb.header("Authorization", format!("Bearer {}", t));
-    }
-    Ok(rb)
-}
-
 pub(crate) async fn decode_downloaded_file(
     res: Response,
 ) -> Result<DownloadedBinaryFile, ConnectorError> {
@@ -327,10 +313,12 @@ fn content_disposition_filename(header: &str) -> Option<String> {
 
 pub(crate) async fn open_api_websocket(
     client: &Client,
-    endpoint: &str,
+    path_segments: &[&str],
+    query: &[(&str, String)],
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, ConnectorError> {
-    let url = websocket_url(&build_url(client.base_url(), endpoint));
-    let mut request = url.into_client_request().map_err(io_error)?;
+    let url = websocket_url(&join_api_url(client.base_url(), path_segments)?);
+    let url = reqwest::Url::parse_with_params(&url, query).map_err(io_error)?;
+    let mut request = url.as_str().into_client_request().map_err(io_error)?;
     if let Some(token) = client.token() {
         let bearer = HeaderValue::from_str(&format!("Bearer {token}")).map_err(io_error)?;
         request.headers_mut().insert("Authorization", bearer);
@@ -345,9 +333,9 @@ pub(crate) async fn open_api_websocket(
 
 pub(crate) async fn open_live_events_websocket_stream(
     client: &Client,
-    endpoint: &str,
+    path_segments: &[&str],
 ) -> Result<impl Stream<Item = Result<LiveUpdateEvent, ConnectorError>> + use<>, ConnectorError> {
-    let socket = open_api_websocket(client, endpoint).await?;
+    let socket = open_api_websocket(client, path_segments, &[]).await?;
     Ok(socket.filter_map(|message| {
         std::future::ready(match message {
             Ok(Message::Text(text)) => Some(serde_json::from_str(&text).map_err(Into::into)),
@@ -375,11 +363,25 @@ mod tests {
 
     #[test]
     fn a_user_supplied_name_stays_one_url_component() {
-        assert_eq!(encode_url_component("web-app_1.x~"), "web-app_1.x~");
-        assert_eq!(encode_url_component("a/b?c#d"), "a%2Fb%3Fc%23d");
-        assert_eq!(encode_url_component("x&y=1 z"), "x%26y%3D1%20z");
-        assert_eq!(encode_url_component("ü"), "%C3%BC");
-        assert_eq!(encode_url_component(42), "42");
+        let url = |segment| join_api_url("https://ci.example/", &["builds", segment, "log"]).ok();
+        let expected = |segment| Some(format!("https://ci.example/api/v1/builds/{segment}/log"));
+        assert_eq!(url("web-app_1.x~"), expected("web-app_1.x~"));
+        assert_eq!(url("a/b?c#d"), expected("a%2Fb%3Fc%23d"));
+        assert_eq!(url("x&y=1 z"), expected("x%26y%3D1%20z"));
+        assert_eq!(url("ü"), expected("%C3%BC"));
+        assert_eq!(url("../../admin"), expected("..%2F..%2Fadmin"));
+        assert_eq!(url("%2e%2e"), expected("%252e%252e"));
+        assert_eq!(url(".\t."), expected(".%09."));
+    }
+
+    #[test]
+    fn a_name_the_url_parser_would_drop_is_refused() {
+        for segment in ["", ".", ".."] {
+            assert!(matches!(
+                join_api_url("https://ci.example", &["builds", segment]),
+                Err(ConnectorError::InvalidPathSegment(refused)) if refused == segment
+            ));
+        }
     }
 
     #[test]
