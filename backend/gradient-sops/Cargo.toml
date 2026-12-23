@@ -26,6 +26,7 @@ base64 = { workspace = true }
 bech32 = { workspace = true }
 curve25519-dalek = { workspace = true }
 hex = { workspace = true }
+serde = { workspace = true }
 sha2 = { workspace = true }
 ssh-key = { workspace = true }
 thiserror = { workspace = true }

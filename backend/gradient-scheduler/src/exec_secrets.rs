@@ -9,7 +9,7 @@ use std::fmt;
 
 use gradient_ci::actions::decrypt_secret_with_file;
 use gradient_pool::{DeviceCount, WorkerInfo};
-use gradient_sops::{SopsError, SopsKey, decrypt_file};
+use gradient_sops::{SopsError, SopsKey, SopsSecrets, decrypt_file};
 use gradient_types::exec::{ExecRequirement, ExecSpec};
 use gradient_types::{EProject, ProjectId, RuntimeConfig, SecretBytes};
 use sea_orm::{ConnectionTrait, EntityTrait};
@@ -133,17 +133,11 @@ pub async fn resolve_secret_names(
     }
 
     let stored = gradient_db::project_secrets::names(db, project).await?;
-    let mut repo = Vec::with_capacity(spec.sops.len());
-    if !spec.sops.is_empty() {
-        let key = project_sops_key(db, config, project).await?;
-        for file in &spec.sops {
-            let secrets = decrypt_file(&file.path, &file.ciphertext, &key)?;
-            repo.push((
-                file.path.clone(),
-                secrets.names().map(str::to_owned).collect(),
-            ));
-        }
-    }
+    let repo: Vec<_> = decrypt_job_sops_files(db, config, project, spec)
+        .await?
+        .into_iter()
+        .map(|(path, secrets)| (path, secrets.names().map(str::to_owned).collect()))
+        .collect();
 
     resolve_sources(&spec.secrets, &stored, &repo)
 }
@@ -174,9 +168,7 @@ pub async fn server_secret_values(
         return Ok(values);
     }
 
-    let key = project_sops_key(db, config, project).await?;
-    for file in &spec.sops {
-        let secrets = decrypt_file(&file.path, &file.ciphertext, &key)?;
+    for (_, secrets) in decrypt_job_sops_files(db, config, project, spec).await? {
         missing.retain(|name| match secrets.get(name) {
             Some(value) => {
                 values.push((name.clone(), SecretBytes::from(value)));
@@ -192,6 +184,31 @@ pub async fn server_secret_values(
     let order = |name: &String| names.iter().position(|n| n == name);
     values.sort_by_key(|(name, _)| order(name));
     Ok(values)
+}
+
+async fn decrypt_job_sops_files(
+    db: &impl ConnectionTrait,
+    config: &RuntimeConfig,
+    project: ProjectId,
+    spec: &ExecSpec,
+) -> Result<Vec<(String, SopsSecrets)>, SecretResolutionError> {
+    if spec.sops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = project_sops_key(db, config, project).await?;
+    let files = spec.sops.clone();
+    let decrypted = tokio::task::spawn_blocking(move || {
+        files
+            .into_iter()
+            .map(|file| {
+                let secrets = decrypt_file(&file.path, &file.ciphertext, &key)?;
+                Ok((file.path, secrets))
+            })
+            .collect::<Result<_, SopsError>>()
+    })
+    .await
+    .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))?;
+    Ok(decrypted)
 }
 
 async fn project_sops_key(

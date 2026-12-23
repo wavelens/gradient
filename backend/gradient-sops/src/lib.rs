@@ -132,6 +132,34 @@ mod tests {
     }
 
     #[test]
+    fn aliases_that_repeat_much_content_are_refused() {
+        let nodes = format!(
+            "a: &a [{}]\nb: [{}]\n",
+            "x,".repeat(5000),
+            "*a,".repeat(5000)
+        );
+        let text = format!("a: &a {}\nb: [{}]\n", "x".repeat(5000), "*a,".repeat(5000));
+        for content in [nodes, text] {
+            let err = decrypt_file("a.yaml", content.as_bytes(), &ed25519())
+                .err()
+                .expect("refused");
+            assert!(err.to_string().contains("YAML aliases repeat"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_a_mac_over_encrypted_values_only_decrypts() {
+        let secrets = decrypt_file(
+            "a.yaml",
+            include_bytes!("../tests/fixtures/mac_only_encrypted.yaml"),
+            &ed25519(),
+        )
+        .expect("decrypts");
+        assert_eq!(secrets.get("wandb-token"), Some(b"s3cr3t-value".as_slice()));
+        assert_eq!(secrets.get("note_unencrypted"), Some(b"hello".as_slice()));
+    }
+
+    #[test]
     fn encrypted_comments_are_refused_with_a_message() {
         let err = decrypt_file(
             "c.yaml",

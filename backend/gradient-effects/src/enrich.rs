@@ -10,6 +10,7 @@
 use anyhow::{Context, Result};
 use gradient_ci::reporting::eval_kind_str;
 use gradient_types::events::Event;
+use gradient_types::flake_url::remove_url_password;
 use gradient_types::*;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use std::collections::{HashMap, HashSet};
@@ -108,9 +109,10 @@ pub async fn fill_event_fields_in_batch<C: ConnectionTrait>(
                 let scope = scopes.get(&e.evaluation_id)?;
                 e.task = Some(scope.task);
                 e.project = Some(scope.project);
-                e.repository = mappers
-                    .get(&scope.project)
-                    .map(|mapper| mapper.outbound_if_store_path(&scope.evaluation.repository));
+                e.repository = mappers.get(&scope.project).map(|mapper| {
+                    mapper
+                        .outbound_if_store_path(&remove_url_password(&scope.evaluation.repository))
+                });
                 e.evaluation_kind = Some(eval_kind_str(scope.evaluation.kind).to_owned());
                 e.allows_project_credentials_and_privileged_actions = scope
                     .evaluation

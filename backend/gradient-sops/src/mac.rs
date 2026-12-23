@@ -13,7 +13,7 @@ use aes_gcm::{AesGcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use gradient_secret::SecretBytes;
-use sha2::{Digest as _, Sha512};
+use sha2::{Digest as _, Sha256, Sha512};
 use yaml_serde::{Mapping, Value};
 
 use crate::SopsError;
@@ -85,11 +85,15 @@ impl<'a> DocumentWalk<'a> {
         data_key: &[u8],
         mac_only_encrypted: bool,
     ) -> Result<Self, SopsError> {
+        let hasher = match mac_only_encrypted {
+            true => Sha512::new().chain_update(Sha256::digest(b"sops")),
+            false => Sha512::new(),
+        };
         Ok(Self {
             file,
             cipher: cipher(file, data_key)?,
             mac_only_encrypted,
-            hasher: Sha512::new(),
+            hasher,
         })
     }
 

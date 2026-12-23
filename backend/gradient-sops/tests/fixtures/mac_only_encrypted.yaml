@@ -1,0 +1,20 @@
+wandb-token: ENC[AES256_GCM,data:+P8jAi60/LtOjRaR,iv:z/MSn9J5BEY8yf+fnqcjenO4kQh5LR04JkMyq0VydSs=,tag:UrXTHwqWfmX4xlgYfxtMOA==,type:str]
+nested:
+    inner: ENC[AES256_GCM,data:BA==,iv:Kck3l9daPnVz4u1KRKzrLp/hukRMkEWrOaUSXvE/Tb0=,tag:RP9Jz418dViFVze/4mSOhQ==,type:str]
+note_unencrypted: hello
+sops:
+    age:
+        - enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBlN3ZtMWZUYVBubWJIdWJU
+            MEd1YU5MZk5Fdy96Q2JadmNCZ0poRVdBN3lrCitBcG1DZkRDaWNlMENlblJIRFBI
+            UWZ2MGFiSHRyMityWUdsOTJ0QUQ0Q2cKLS0tIGJ5U0hiVnNiSzFJcFJDbU1Tdkpu
+            Ty92Zk1hRm80cDVKMFN5SE14KzN0Y2sKU8uJjAcrGCuIxZIJN25XEuDeGDHjx2dU
+            5n9uf/+ktdhZGzaNd38Xo1BJQ8zlLUWuK9utwb4n+82gQ1V/XXYQIw==
+            -----END AGE ENCRYPTED FILE-----
+          recipient: age1mx6jeruhqrpedefl2rkurf4ayuaesf2k9srr8wg0jykvnww9gywq0lyp4w
+    lastmodified: "2026-12-23T18:23:51Z"
+    mac: ENC[AES256_GCM,data:SFA3mzRpbACwOuHgC+5GI3kh/8M2km5NYY577zDQBVbeKF5itwf0jG3inyJDHWpiSQvKjFUR0zYhZb7/goLrOL40CWY9isb0rB9z11i5WjFje6sGYC4NzhCDqpLwm8NY/X7cPg1XSeHTq/wLQnFY6L5BUR+gi0FozK2EnWJe2LQ=,iv:IFJSIVIyePCzsQ3anlWrtkCEq0tkLqWJeokmaXnffKI=,tag:AB3t82RliX9rTw6n4CQS5w==,type:str]
+    mac_only_encrypted: true
+    unencrypted_suffix: _unencrypted
+    version: 3.13.3
