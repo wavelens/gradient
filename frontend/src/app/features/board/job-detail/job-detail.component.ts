@@ -47,7 +47,7 @@ import { Title } from '@angular/platform-browser';
 import { composeTitle } from '@core/title/gradient-title-strategy';
 import { JobTimelineComponent } from './job-timeline.component';
 import { JobResourceUsageComponent } from './job-resource-usage.component';
-import { BUILD_KIND, EXEC_KIND, evaluationJobCommitLabel, jobKindName, jobSubjectLabel, pendingJobPageId } from '../job-kind';
+import { BUILD_KIND, EXEC_KIND, evaluationJobCommitLabel, jobKindName, jobSubjectLabel } from '../job-kind';
 import { workerDisplayNameOrNotSharedLabel } from '../worker-label';
 import { scoringRuleClassNameToReadableLabel, schedulerScoreDecimalPipeDigitsFormat } from '../scoring-rule-label';
 import { abortExecJobConfirm } from '@features/exec-jobs/exec-job-status';
@@ -801,30 +801,24 @@ export class BoardJobDetailComponent implements OnInit {
   }
 
   private lookUpPendingJob(id: string): Observable<unknown> {
-    return this.board.getPendingJobs().pipe(
-      switchMap((r) => {
-        if (this.jobId !== id) return EMPTY;
-        const match = r.jobs.find((p) => pendingJobPageId(p) === id);
-        if (match) {
-          this.pending.set(match);
+    return this.board.getPendingJobByPageId(id).pipe(
+      catchError((error: unknown) => {
+        const status = (error as { status?: number } | null)?.status;
+        return status === 400 || status === 404 ? of(null) : throwError(() => error);
+      }),
+      tap((found) => {
+        if (this.jobId !== id) return;
+        if (found?.pending_job) {
+          this.pending.set(found.pending_job);
           this.pendingLookup.set('pending');
-          return EMPTY;
+          return;
         }
-        return this.board.getLatestAssignmentForEvaluation(id).pipe(
-          catchError((error: unknown) => {
-            const status = (error as { status?: number } | null)?.status;
-            return status === 400 || status === 404 ? of(null) : throwError(() => error);
-          }),
-          tap((latest) => {
-            if (this.jobId !== id) return;
-            if (latest?.dispatched_job_id) {
-              void this.router.navigateByUrl(links.boardJob(latest.dispatched_job_id), { replaceUrl: true });
-              return;
-            }
-            this.pendingJobEvaluationLink.set(latest ? { project: latest.project_name, evaluation: latest.evaluation_id } : null);
-            this.pendingLookup.set(this.pending() ? 'left' : 'not-found');
-          }),
-        );
+        if (found?.dispatched_job_id) {
+          void this.router.navigateByUrl(links.boardJob(found.dispatched_job_id), { replaceUrl: true });
+          return;
+        }
+        this.pendingJobEvaluationLink.set(found ? { project: found.project_name, evaluation: found.evaluation_id } : null);
+        this.pendingLookup.set(this.pending() ? 'left' : 'not-found');
       }),
     );
   }

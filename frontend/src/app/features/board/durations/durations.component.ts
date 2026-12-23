@@ -82,7 +82,7 @@ export class BoardDurationsComponent implements OnInit {
   }
 
   private load(): void {
-    this.board.query('builds.duration_ms', 'hour').pipe(this.first.track()).subscribe((p) => this.build.set(p));
+    this.board.getHourlyMetricPoints('builds.duration_ms').pipe(this.first.track()).subscribe((p) => this.build.set(p));
     this.board.getDurationsHeatmap(24).pipe(this.first.track()).subscribe((h) => this.heatmap.set(h));
   }
 }

@@ -81,9 +81,9 @@ export class BoardThroughputComponent implements OnInit {
 
   private load(): void {
     forkJoin({
-      created: this.board.query('builds.created', 'hour'),
-      completed: this.board.query('builds.completed', 'hour'),
-      failed: this.board.query('builds.failed', 'hour'),
+      created: this.board.getHourlyMetricPoints('builds.created'),
+      completed: this.board.getHourlyMetricPoints('builds.completed'),
+      failed: this.board.getHourlyMetricPoints('builds.failed'),
     })
       .pipe(this.first.track())
       .subscribe(({ created, completed, failed }) => {
@@ -97,8 +97,8 @@ export class BoardThroughputComponent implements OnInit {
       });
 
     forkJoin({
-      completed: this.board.query('evals.completed', 'hour'),
-      failed: this.board.query('evals.failed', 'hour'),
+      completed: this.board.getHourlyMetricPoints('evals.completed'),
+      failed: this.board.getHourlyMetricPoints('evals.failed'),
     })
       .pipe(this.first.track())
       .subscribe(({ completed, failed }) => {

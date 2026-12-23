@@ -25,7 +25,7 @@ function setup(summary: Observable<ScoringSummary> = of(SUMMARY)) {
     providers: [
       {
         provide: BoardService,
-        useValue: { query: () => of([]), getScoringSummary: () => summary, getScoringRules: () => of([]) },
+        useValue: { getHourlyMetricPoints: () => of([]), getScoringSummary: () => summary, getScoringRules: () => of([]) },
       },
     ],
   });

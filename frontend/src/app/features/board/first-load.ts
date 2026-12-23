@@ -7,6 +7,7 @@
 import { Signal, inject, signal } from '@angular/core';
 import { EMPTY, MonoTypeOperatorFunction, catchError, defer, finalize, tap } from 'rxjs';
 import { NotifyService } from '@core/services/notify.service';
+import { giveUpAfterTimeout } from '@shared/paging';
 
 export const requestFailedText = "Couldn't load";
 
@@ -63,23 +64,25 @@ export function firstLoad(): FirstLoad {
     track<T>(): MonoTypeOperatorFunction<T> {
       return (source) =>
         defer(() => {
+          let settled = false;
           pending += 1;
-          return source;
-        }).pipe(
-          tap(() => {
-            hasReceivedDataSinceRestart = true;
-            hasReceivedDataThisLoadRound = true;
-            if (!loading()) received.set(true);
-          }),
-          catchError((failure: unknown) => {
-            loadRoundFailure = failure;
-            return EMPTY;
-          }),
-          finalize(() => {
-            pending -= 1;
-            if (pending === 0) finishLoadRound();
-          })
-        );
+          return giveUpAfterTimeout(source).pipe(
+            tap(() => {
+              hasReceivedDataSinceRestart = true;
+              hasReceivedDataThisLoadRound = true;
+              if (!loading()) received.set(true);
+            }),
+            catchError((failure: unknown) => {
+              loadRoundFailure = failure;
+              return EMPTY;
+            }),
+            tap({ complete: () => (settled = true) }),
+            finalize(() => {
+              pending -= 1;
+              if (settled && pending === 0) finishLoadRound();
+            }),
+          );
+        });
     },
   };
 }

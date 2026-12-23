@@ -105,16 +105,26 @@ describe('BoardService', () => {
     expect(result).toEqual([sampleEval]);
   });
 
-  it('getLatestAssignmentForEvaluation() GETs the pending job lookup and unwraps it', () => {
-    const lookup = { dispatched_job_id: 'job-2', evaluation_id: 'eval-1', project_name: 'acme' };
+  it('getPendingJobByPageId() GETs the pending job lookup and unwraps it', () => {
+    const lookup = { pending_job: null, dispatched_job_id: 'job-2', evaluation_id: 'eval-1', project_name: 'acme' };
     let result: unknown;
-    service.getLatestAssignmentForEvaluation('build-1').subscribe((v) => (result = v));
+    service.getPendingJobByPageId('build-1').subscribe((v) => (result = v));
 
     const req = httpMock.expectOne(`${apiUrl}/board/jobs/pending/build-1`);
     expect(req.request.method).toBe('GET');
     req.flush({ error: false, message: lookup });
 
     expect(result).toEqual(lookup);
+  });
+
+  it('getHourlyMetricPoints() asks for the last 24 hours only', () => {
+    service.getHourlyMetricPoints('builds.completed').subscribe();
+
+    const req = httpMock.expectOne((r) => r.url.startsWith(`${apiUrl}/metrics/query?`));
+    const params = new URL(req.request.url, 'http://localhost').searchParams;
+    expect(params.get('metric')).toBe('builds.completed');
+    expect((Date.now() - Date.parse(params.get('from')!)) / 3_600_000).toBeCloseTo(24, 2);
+    req.flush({ error: false, message: [] });
   });
 
   it('getExpensive() GETs the jobs endpoint with the window and keeps worker names', () => {

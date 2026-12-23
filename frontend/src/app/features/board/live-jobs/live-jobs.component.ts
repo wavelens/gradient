@@ -7,7 +7,7 @@
 import { Component, OnInit, inject, signal, computed, ChangeDetectionStrategy } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { CommonModule } from '@angular/common';
-import { Subject, switchMap } from 'rxjs';
+import { Subject } from 'rxjs';
 import { FormsModule } from '@angular/forms';
 import { Router, RouterModule, UrlTree } from '@angular/router';
 import { BoardService } from '@core/services/board.service';
@@ -21,6 +21,7 @@ import { workerDisplayNameOrNotSharedLabel } from '../worker-label';
 import { schedulerScoreDecimalPipeDigitsFormat } from '../scoring-rule-label';
 import { BoardRow, JobKindName, collapseClusters, evaluationJobCommitLabel, jobKindName, jobSubjectLabel } from '../job-kind';
 import { DispatchedJobSummary, PendingJobSummary, AssignDecisionView } from '@core/models';
+import { reloadOneAtATime } from '@shared/paging';
 import { links, oneOf, queryParamSignal } from '@shared/routing';
 import { type WaitingExplanation, explainWaiting, waitingAccessFrom } from '@shared/evaluation';
 import { plural, RelativeTimePipe, ServerTimestampToLocalDateTimePipe, serverTime } from '@shared/text';
@@ -354,16 +355,16 @@ export class BoardLiveJobsComponent implements OnInit {
 
   constructor() {
     this.runningJobsFetchRequest$
-      .pipe(switchMap(() => this.board.getAssignedJobs().pipe(this.assignedJobsPanelFirstLoad.track())), takeUntilDestroyed())
+      .pipe(reloadOneAtATime(() => this.board.getAssignedJobs().pipe(this.assignedJobsPanelFirstLoad.track())), takeUntilDestroyed())
       .subscribe((r) => {
         this.jobs.set(r.jobs);
         this.otherRunning.set(r.other_running);
       });
     this.assignmentDecisionFetchTrigger
-      .pipe(switchMap(() => this.board.getAssignmentDecisions().pipe(this.assignedJobsPanelFirstLoad.track())), takeUntilDestroyed())
+      .pipe(reloadOneAtATime(() => this.board.getAssignmentDecisions().pipe(this.assignedJobsPanelFirstLoad.track())), takeUntilDestroyed())
       .subscribe((d) => this.decisions.set(d));
     this.pendingJobsFetchSubject
-      .pipe(switchMap(() => this.board.getPendingJobs().pipe(this.pendingJobsFirstLoad.track())), takeUntilDestroyed())
+      .pipe(reloadOneAtATime(() => this.board.getPendingJobs().pipe(this.pendingJobsFirstLoad.track())), takeUntilDestroyed())
       .subscribe((r) => {
         this.pendingJobs.set(r.jobs);
         this.otherPending.set(r.other_pending);

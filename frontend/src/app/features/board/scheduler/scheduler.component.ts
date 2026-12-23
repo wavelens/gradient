@@ -141,8 +141,8 @@ export class BoardSchedulerComponent implements OnInit {
   }
 
   private load(): void {
-    this.board.query('dispatch.wait_ms', 'hour').pipe(this.first.track()).subscribe((p) => this.wait.set(p));
-    this.board.query('deps.wait_ms', 'hour').pipe(this.first.track()).subscribe((p) => this.deps.set(p));
+    this.board.getHourlyMetricPoints('dispatch.wait_ms').pipe(this.first.track()).subscribe((p) => this.wait.set(p));
+    this.board.getHourlyMetricPoints('deps.wait_ms').pipe(this.first.track()).subscribe((p) => this.deps.set(p));
     this.board.getScoringSummary(24).pipe(this.first.track()).subscribe((s) => this.summary.set(s));
     this.board
       .getScoringRules()

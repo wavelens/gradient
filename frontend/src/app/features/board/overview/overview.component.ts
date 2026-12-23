@@ -6,9 +6,12 @@
 
 import { Component, OnInit, computed, inject, signal, ChangeDetectionStrategy } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { Observable, Subject, merge, tap } from 'rxjs';
 import { BoardService } from '@core/services/board.service';
 import { CardGridComponent, LoadStateComponent, StatCardComponent } from '@gradient/ui/ui';
 import { LiveStatusComponent, MetricChartComponent, NoticeBannersComponent } from '@shared/ui';
+import { reloadOneAtATime } from '@shared/paging';
 import { firstLoad, requestFailedText } from '../first-load';
 import { subscribeToBoardSocketWithReload } from '../board-socket';
 import { MetricPoint } from '@core/models';
@@ -31,7 +34,7 @@ const formatJobCountWithHiddenJobs = (shown: number, hidden: number): number | s
       <gr-card-grid class="kpis" min="180px">
         <gr-stat-card compact label="Connected workers" valueExplanation="Total number of worker machines across all projects with a current connection to the server." [value]="workers() ?? failed" />
         <gr-stat-card compact label="Pending jobs" valueExplanation="Jobs in the scheduler queue with no worker assigned yet plus evaluations that have not started make up this number in projects you can view." [value]="pending() ?? failed" />
-        <gr-stat-card compact label="Running jobs" valueExplanation="Jobs that the scheduler assigned to a worker and that have no finish time yet, in projects you can view. The count can reach 500 at most." [value]="active() ?? failed" />
+        <gr-stat-card compact label="Running jobs" valueExplanation="Jobs that the scheduler assigned to a worker and that have no finish time yet, in projects you can view." [value]="active() ?? failed" />
       </gr-card-grid>
 
       <gr-metric-chart
@@ -63,6 +66,22 @@ export class BoardOverviewComponent implements OnInit {
     metricPointsTo24HourChartSeries([{ name: 'completed', points: this.completed() ?? [], pick: (p) => p.count, missing: 0 }]),
   );
 
+  private countsReload = new Subject<void>();
+
+  constructor() {
+    this.countsReload.pipe(reloadOneAtATime(() => this.requestCounts()), takeUntilDestroyed()).subscribe();
+  }
+
+  private requestCounts(): Observable<unknown> {
+    return merge(
+      this.board.getWorkers().pipe(this.first.track(), tap((workers) => this.workers.set(workers.length))),
+      this.board.getJobCounts().pipe(this.first.track(), tap((counts) => {
+        this.pending.set(formatJobCountWithHiddenJobs(counts.pending, counts.other_pending));
+        this.active.set(formatJobCountWithHiddenJobs(counts.running, counts.other_running));
+      })),
+    );
+  }
+
   ngOnInit(): void {
     this.load();
   }
@@ -75,14 +94,12 @@ export class BoardOverviewComponent implements OnInit {
   private load(): void {
     this.loadCounts();
     this.board
-      .query('builds.completed', 'hour')
+      .getHourlyMetricPoints('builds.completed')
       .pipe(this.first.track())
       .subscribe((points) => this.completed.set(points));
   }
 
   private loadCounts(): void {
-    this.board.getWorkers().pipe(this.first.track()).subscribe((w) => this.workers.set(w.length));
-    this.board.getPendingJobs().pipe(this.first.track()).subscribe((r) => this.pending.set(formatJobCountWithHiddenJobs(r.jobs.length, r.other_pending)));
-    this.board.getAssignedJobs().pipe(this.first.track()).subscribe((r) => this.active.set(formatJobCountWithHiddenJobs(r.jobs.length, r.other_running)));
+    this.countsReload.next();
   }
 }

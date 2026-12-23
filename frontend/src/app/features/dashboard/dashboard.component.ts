@@ -84,8 +84,9 @@ export class DashboardComponent {
         replaceUrl: true,
       });
     }
-    for (const section of [this.stats, this.tasks, this.activity, this.rail]) {
-      runReloadIntervalWhileTabVisible(() => section()?.reloadSilentlyKeepingContentOnError() ?? EMPTY);
+    runReloadIntervalWhileTabVisible(() => this.tasks()?.reloadSilentlyKeepingContentOnError() ?? EMPTY);
+    for (const section of [this.stats, this.rail]) {
+      runReloadIntervalWhileTabVisible(() => section()?.reloadSilentlyKeepingContentOnError() ?? EMPTY, 5 * 60_000);
     }
   }
 }

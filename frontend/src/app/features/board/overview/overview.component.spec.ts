@@ -19,9 +19,8 @@ function setup(completed = of([{ bucket_start: '2026-11-09T10:00:00Z', count: 3 
         provide: BoardService,
         useValue: {
           getWorkers: () => throwError(() => new Error('Internal server error')),
-          getPendingJobs: () => of({ jobs: [], other_pending: 0 }),
-          getAssignedJobs: () => of({ jobs: [{}], other_running: 1 }),
-          query: () => completed,
+          getJobCounts: () => of({ pending: 0, other_pending: 0, running: 1, other_running: 1 }),
+          getHourlyMetricPoints: () => completed,
         },
       },
     ],

@@ -17,7 +17,7 @@ import { ExecJobsService } from '@core/services/exec-jobs.service';
 import { AuthService } from '@core/services/auth.service';
 import { NotifyService } from '@core/services/notify.service';
 import { ProjectsService } from '@core/services/projects.service';
-import { BoardExecJob, PendingJobSummary, ProjectReadinessResponse } from '@core/models';
+import { BoardExecJob, PendingJobDetail, PendingJobSummary, ProjectReadinessResponse } from '@core/models';
 import { formatDuration } from '@shared/text';
 
 const projectReadinessWithoutWritableCacheSubscription: ProjectReadinessResponse = {
@@ -179,8 +179,7 @@ function setup(board: Partial<BoardService> = {}, id = 'job-1', pending = false)
         provide: BoardService,
         useValue: {
           getJob: () => of(DETAIL),
-          getPendingJobs: () => of({ jobs: [], other_pending: 0 }),
-          getLatestAssignmentForEvaluation: () => throwError(() => ({ status: 404 })),
+          getPendingJobByPageId: () => throwError(() => ({ status: 404 })),
           getScoringRules: () => of([]),
           ...board,
         },
@@ -393,7 +392,7 @@ describe('BoardJobDetailComponent - back link', () => {
 describe('BoardJobDetailComponent - pending route', () => {
   it('renders a limited pending view from the pending list without asking for an assigned job', () => {
     const getJob = vi.fn(() => of(DETAIL));
-    const el = setup({ getJob, getPendingJobs: () => of({ jobs: [PENDING], other_pending: 0 }) }, 'b9', true)
+    const el = setup({ getJob, getPendingJobByPageId: () => of({ pending_job: PENDING, dispatched_job_id: null, evaluation_id: 'e1', project_name: 'sandbox' }) }, 'b9', true)
       .nativeElement as HTMLElement;
     expect(getJob).not.toHaveBeenCalled();
     expect(el.querySelector('h1')?.textContent).toBe('hello-2.12.1');
@@ -405,16 +404,16 @@ describe('BoardJobDetailComponent - pending route', () => {
   });
 
   it('leaves out the dependency step when nothing has to build first', () => {
-    const el = setup({ getPendingJobs: () => of({ jobs: [{ ...PENDING, dependency_count: 0 }], other_pending: 0 }) }, 'b9', true)
+    const el = setup({ getPendingJobByPageId: () => of({ pending_job: { ...PENDING, dependency_count: 0 }, dispatched_job_id: null, evaluation_id: 'e1', project_name: 'sandbox' }) }, 'b9', true)
       .nativeElement as HTMLElement;
     expect(el.querySelector('section.timeline')?.textContent).not.toContain('Dependencies');
   });
 
   it('reports an assigned job id the server does not know as missing, without a retry', () => {
-    const getPendingJobs = vi.fn(() => of({ jobs: [PENDING], other_pending: 0 }));
-    const el = setup({ getJob: () => throwError(() => ({ status: 404 })), getPendingJobs }, 'e1')
+    const getPendingJobByPageId = vi.fn((): Observable<PendingJobDetail> => of({ pending_job: PENDING, dispatched_job_id: null, evaluation_id: 'e1', project_name: 'sandbox' }));
+    const el = setup({ getJob: () => throwError(() => ({ status: 404 })), getPendingJobByPageId }, 'e1')
       .nativeElement as HTMLElement;
-    expect(getPendingJobs).not.toHaveBeenCalled();
+    expect(getPendingJobByPageId).not.toHaveBeenCalled();
     expect(el.textContent).toContain('Not found or access denied');
     expect(el.textContent).not.toContain('Try Again');
   });
@@ -442,7 +441,7 @@ describe('BoardJobDetailComponent - pending route', () => {
       waiting_reason: { kind: 'no_cache' },
       permissions: ['manageSubscriptions'],
     };
-    const el = setup({ getPendingJobs: () => of({ jobs: [pending], other_pending: 0 }) }, 'e1', true)
+    const el = setup({ getPendingJobByPageId: () => of({ pending_job: pending, dispatched_job_id: null, evaluation_id: 'e1', project_name: 'sandbox' }) }, 'e1', true)
       .nativeElement as HTMLElement;
 
     expect(el.querySelector('gr-waiting-notice')?.textContent).toContain('No writable cache');
@@ -456,7 +455,7 @@ describe('BoardJobDetailComponent - pending route', () => {
   });
 
   it('names an id that is neither pending nor running as not found, with a heading', () => {
-    const el = setup({ getPendingJobs: () => of({ jobs: [], other_pending: 0 }) }, 'missing', true)
+    const el = setup({}, 'missing', true)
       .nativeElement as HTMLElement;
     expect(el.querySelector('h1')?.textContent).toBe('Job not found');
     expect(el.textContent).not.toContain('Not found or access denied');
@@ -464,27 +463,25 @@ describe('BoardJobDetailComponent - pending route', () => {
 
   it('names a malformed pending id the server rejects as not found, without a retry', () => {
     const el = setup({
-      getPendingJobs: () => of({ jobs: [], other_pending: 0 }),
-      getLatestAssignmentForEvaluation: () => throwError(() => ({ status: 400, message: 'Invalid URL: UUID parsing failed' })),
+      getPendingJobByPageId: () => throwError(() => ({ status: 400, message: 'Invalid URL: UUID parsing failed' })),
     }, 'not-a-job-id', true).nativeElement as HTMLElement;
     expect(el.querySelector('h1')?.textContent).toBe('Job not found');
     expect(el.textContent).not.toContain('Try Again');
   });
 
   it('opens the latest assignment when a worker has already taken the job', () => {
-    const getLatestAssignmentForEvaluation = vi.fn(() => of({ dispatched_job_id: 'job-7', evaluation_id: 'e1', project_name: 'sandbox' }));
-    const fixture = setup({ getPendingJobs: () => of({ jobs: [], other_pending: 0 }), getLatestAssignmentForEvaluation }, 'b9', true);
+    const getPendingJobByPageId = vi.fn(() => of({ pending_job: null, dispatched_job_id: 'job-7', evaluation_id: 'e1', project_name: 'sandbox' }));
+    const fixture = setup({ getPendingJobByPageId }, 'b9', true);
     const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl');
     fixture.componentInstance.reload();
-    expect(getLatestAssignmentForEvaluation).toHaveBeenCalledWith('b9');
+    expect(getPendingJobByPageId).toHaveBeenCalledWith('b9');
     expect(String(navigate.mock.calls[0]?.[0])).toBe('/board/jobs/job-7');
     expect(navigate.mock.calls[0]?.[1]).toEqual({ replaceUrl: true });
   });
 
   it('links the evaluation of a job that left the queue without an assignment', () => {
     const el = setup({
-      getPendingJobs: () => of({ jobs: [], other_pending: 0 }),
-      getLatestAssignmentForEvaluation: () => of({ dispatched_job_id: null, evaluation_id: 'e1', project_name: 'sandbox' }),
+      getPendingJobByPageId: () => of({ pending_job: null, dispatched_job_id: null, evaluation_id: 'e1', project_name: 'sandbox' }),
     }, 'e1', true).nativeElement as HTMLElement;
     expect(el.querySelector('h1')?.textContent).toBe('Job not found');
     expect(el.querySelector('a.open-evaluation')?.getAttribute('href')).toBe('/project/sandbox/log/e1');
@@ -492,14 +489,8 @@ describe('BoardJobDetailComponent - pending route', () => {
 
   it('shows the commit of a pending evaluation job', () => {
     const pending: PendingJobSummary = { ...PENDING, kind: 0, build_id: null, subject: 'https://example.com/r.git', commit: 'abcdef1234567', commit_message: 'Fix the build' };
-    const el = setup({ getPendingJobs: () => of({ jobs: [pending], other_pending: 0 }) }, 'e1', true).nativeElement as HTMLElement;
+    const el = setup({ getPendingJobByPageId: () => of({ pending_job: pending, dispatched_job_id: null, evaluation_id: 'e1', project_name: 'sandbox' }) }, 'e1', true).nativeElement as HTMLElement;
     expect(el.querySelector('section.ids .commit')?.textContent).toBe('abcdef12 Fix the build');
-  });
-
-  it('does not match a pending build of the same evaluation for an evaluation id', () => {
-    const el = setup({ getPendingJobs: () => of({ jobs: [PENDING], other_pending: 0 }) }, 'e1', true)
-      .nativeElement as HTMLElement;
-    expect(el.querySelector('h1')?.textContent).toBe('Job not found');
   });
 });
 
@@ -509,15 +500,15 @@ describe('BoardJobDetailComponent - pending refresh', () => {
   it('keeps asking while the job waits and marks it once it left the queue', () => {
     vi.useFakeTimers();
     const waiting: PendingJobSummary = { ...PENDING, project_name: 'sandbox', waiting_reason: { kind: 'no_cache' } };
-    const getPendingJobs = vi.fn(() => of({ jobs: [waiting], other_pending: 0 }));
-    const fixture = setup({ getPendingJobs }, 'b9', true);
+    const getPendingJobByPageId = vi.fn((): Observable<PendingJobDetail> => of({ pending_job: waiting, dispatched_job_id: null, evaluation_id: 'e1', project_name: 'sandbox' }));
+    const fixture = setup({ getPendingJobByPageId }, 'b9', true);
     const el = fixture.nativeElement as HTMLElement;
     expect(el.querySelector('gr-waiting-notice')).toBeTruthy();
 
     vi.advanceTimersByTime(5_000);
-    expect(getPendingJobs).toHaveBeenCalledTimes(2);
+    expect(getPendingJobByPageId).toHaveBeenCalledTimes(2);
 
-    getPendingJobs.mockReturnValue(of({ jobs: [], other_pending: 0 }));
+    getPendingJobByPageId.mockReturnValue(of({ pending_job: null, dispatched_job_id: null, evaluation_id: 'e1', project_name: 'sandbox' }));
     vi.advanceTimersByTime(5_000);
     fixture.detectChanges();
     expect(el.querySelector('.head .left-queue')?.textContent?.trim()).toBe('Left the queue');
@@ -526,7 +517,7 @@ describe('BoardJobDetailComponent - pending refresh', () => {
     expect(Array.from(el.querySelectorAll('section.ids a')).map((a) => a.getAttribute('href'))).toContain('/project/sandbox/log/e1');
 
     vi.advanceTimersByTime(15_000);
-    expect(getPendingJobs).toHaveBeenCalledTimes(3);
+    expect(getPendingJobByPageId).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -783,7 +774,7 @@ describe('BoardJobDetailComponent - exec jobs', () => {
 
   it('finds a pending exec job by its exec job id', () => {
     const pending: PendingJobSummary = { ...PENDING, kind: 2, build_id: null, subject: EXEC_JOB.entry_point, exec_job: EXEC_JOB };
-    const el = setup({ getPendingJobs: () => of({ jobs: [PENDING, pending], other_pending: 0 }) }, 'x1', true)
+    const el = setup({ getPendingJobByPageId: () => of({ pending_job: pending, dispatched_job_id: null, evaluation_id: 'e1', project_name: 'sandbox' }) }, 'x1', true)
       .nativeElement as HTMLElement;
     expect(el.querySelector('.head .kind')?.textContent?.trim()).toBe('exec');
     expect(el.querySelector('.exec-link')?.textContent?.trim()).toBe('apps.x86_64-linux.train (node 1)');
@@ -900,7 +891,7 @@ describe('BoardJobDetailComponent - #636', () => {
     TestBed.overrideProvider(BoardService, {
       useValue: {
         getJob: () => of(job),
-        getPendingJobs: () => of({ jobs: [], other_pending: 0 }),
+        getPendingJobByPageId: () => throwError(() => ({ status: 404 })),
         getScoringRules: () => of([{ rule: 'WaitTimeRule', description: 'w' }, { rule: 'QosRule', description: 'q' }]),
       },
     });
@@ -912,7 +903,7 @@ describe('BoardJobDetailComponent - #636', () => {
   });
 
   it('names the pending job by what it works on', () => {
-    const el = setup({ getPendingJobs: () => of({ jobs: [PENDING], other_pending: 0 }) }, 'b9', true).nativeElement as HTMLElement;
+    const el = setup({ getPendingJobByPageId: () => of({ pending_job: PENDING, dispatched_job_id: null, evaluation_id: 'e1', project_name: 'sandbox' }) }, 'b9', true).nativeElement as HTMLElement;
     expect(el.textContent).toContain('hello-2.12.1');
   });
 });
@@ -943,7 +934,7 @@ describe('BoardJobDetailComponent - display names', () => {
       task: 'execstates',
       task_display_name: 'Exec States Task',
     };
-    const el = setup({ getPendingJobs: () => of({ jobs: [pending], other_pending: 0 }) }, 'e1', true).nativeElement as HTMLElement;
+    const el = setup({ getPendingJobByPageId: () => of({ pending_job: pending, dispatched_job_id: null, evaluation_id: 'e1', project_name: 'sandbox' }) }, 'e1', true).nativeElement as HTMLElement;
     const ids = el.querySelector('section.ids')?.textContent ?? '';
     expect(ids).toContain('Sandbox');
     expect(ids).toContain('Exec States Task');

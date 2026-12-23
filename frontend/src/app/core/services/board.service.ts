@@ -13,7 +13,8 @@ import {
   RuleDescription,
   DispatchedJobsResponse,
   PendingJobsResponse,
-  LatestAssignmentForEvaluationResponse,
+  PendingJobDetail,
+  JobCountsResponse,
   AssignDecisionView,
   BoardWorker,
   WorkerLoad,
@@ -179,8 +180,12 @@ export class BoardService {
     return this.api.get<PendingJobsResponse>(apiPath`board/jobs/pending`);
   }
 
-  getLatestAssignmentForEvaluation(id: string): Observable<LatestAssignmentForEvaluationResponse> {
-    return this.api.get<LatestAssignmentForEvaluationResponse>(apiPath`board/jobs/pending/${id}`);
+  getJobCounts(): Observable<JobCountsResponse> {
+    return this.api.get<JobCountsResponse>(apiPath`board/jobs/counts`);
+  }
+
+  getPendingJobByPageId(id: string): Observable<PendingJobDetail> {
+    return this.api.get<PendingJobDetail>(apiPath`board/jobs/pending/${id}`);
   }
 
   /// Recent assignment decisions with every candidate's score, including the
@@ -279,7 +284,8 @@ export class BoardService {
     return this.api.get<FlakeGraphNode[]>(apiPath`evals/${evaluationId}/flake-graph`);
   }
 
-  query(metric: string, granularity = 'hour', project?: string): Observable<MetricPoint[]> {
-    return this.api.get<MetricPoint[]>(appendQueryParams(apiPath`metrics/query`, { metric, granularity, project: project || undefined }));
+  getHourlyMetricPoints(metric: string): Observable<MetricPoint[]> {
+    const from = new Date(Date.now() - 24 * 3_600_000).toISOString();
+    return this.api.get<MetricPoint[]>(appendQueryParams(apiPath`metrics/query`, { metric, granularity: 'hour', from }));
   }
 }

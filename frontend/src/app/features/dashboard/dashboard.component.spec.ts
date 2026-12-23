@@ -121,15 +121,17 @@ describe('DashboardComponent', () => {
     expect(root.querySelector('[data-testid="pending-invitations-and-access-requests-banner"]')?.textContent?.replace(/\s+/g, ' ')).toContain('1 request needs a decision');
   });
 
-  it('reloads stats, tasks, activity and rail while the tab stays open', () => {
+  it('reloads the tasks every 15 seconds, stats and rail every five minutes and the activity never', () => {
     vi.useFakeTimers();
     try {
       render({ projects: [{ name: 'p', display_name: 'P', starred: false, tier: 'member', status: null, task_count: 1 }], caches: [] });
       vi.advanceTimersByTime(15_000);
-      expect(service.stats).toHaveBeenCalledTimes(2);
       expect(service.tasks).toHaveBeenCalledTimes(2);
+      expect(service.stats).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(285_000);
+      expect(service.stats).toHaveBeenCalledTimes(2);
       expect(service.rail).toHaveBeenCalledTimes(2);
-      expect(service.activity).toHaveBeenCalledTimes(2);
+      expect(service.activity).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }

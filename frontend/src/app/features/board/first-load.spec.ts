@@ -52,6 +52,17 @@ describe('firstLoad', () => {
     expect(load.received()).toBe(true);
   });
 
+  it('stays loading when a request is cancelled before it answered', () => {
+    const load = firstLoad();
+    const cancelled = new Subject<number>().pipe(load.track()).subscribe();
+    cancelled.unsubscribe();
+    expect(load.loading()).toBe(true);
+
+    of(1).pipe(load.track()).subscribe();
+    expect(load.loading()).toBe(false);
+    expect(load.received()).toBe(true);
+  });
+
   it('clears on a failed request too, so an error is not hidden by a spinner', () => {
     const load = firstLoad();
     throwError(() => new Error('down'))

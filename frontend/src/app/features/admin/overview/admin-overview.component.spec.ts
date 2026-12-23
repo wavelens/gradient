@@ -14,7 +14,7 @@ import { NotifyService } from '@core/services/notify.service';
 import { AuthService } from '@core/services/auth.service';
 import { UserService } from '@core/services/user.service';
 import { ConfirmService, type ConfirmRequest } from '@shared/confirm';
-import { AdminStorageResponse, AdminTaskDto, AdminWorkerListEntry, BoardHealth, PendingJobsResponse } from '@core/models';
+import { AdminStorageResponse, AdminTaskDto, AdminWorkerListEntry, BoardHealth, JobCountsResponse } from '@core/models';
 
 const HEALTH = { draining: false } as BoardHealth;
 
@@ -49,7 +49,7 @@ const REQUEST_PROVIDERS = [
     useValue: { getRequestsAwaitingUserDecision: () => of({ invites: [{}], subscription_requests: [{}, {}], team_requests: [{}] }) },
   },
 ];
-const PENDING = { jobs: [{}, {}], other_pending: 3 } as unknown as PendingJobsResponse;
+const COUNTS: JobCountsResponse = { pending: 2, other_pending: 3, running: 0, other_running: 0 };
 
 let confirm: ReturnType<typeof vi.fn>;
 let startDeepGc: ReturnType<typeof vi.fn>;
@@ -67,7 +67,7 @@ function setup(
     providers: [
       provideRouter([]),
       ...REQUEST_PROVIDERS,
-      { provide: BoardService, useValue: { getHealth: () => of(health), getPendingJobs: () => of(PENDING) } },
+      { provide: BoardService, useValue: { getHealth: () => of(health), getJobCounts: () => of(COUNTS) } },
       { provide: ConfirmService, useValue: { confirm } },
       {
         provide: AdminService,
@@ -131,14 +131,35 @@ describe('AdminStatusTilesWithMaintenanceActionsComponent', () => {
     });
   });
 
-  it('reports a failed load and loads again on Try Again', () => {
+  it('keeps the tiles and the task list when the draining state fails to load', () => {
+    TestBed.configureTestingModule({
+      imports: [AdminStatusTilesWithMaintenanceActionsComponent],
+      providers: [
+        provideRouter([]),
+        ...REQUEST_PROVIDERS,
+        { provide: BoardService, useValue: { getHealth: () => throwError(() => new Error('health failed')), getJobCounts: () => of(COUNTS) } },
+        {
+          provide: AdminService,
+          useValue: { listTasks: () => of([]), listWorkers: () => of(WORKERS), getDiskAndStorageUsageByCacheProjectAndTask: () => of(STORAGE) },
+        },
+      ],
+    });
+    const fixture = TestBed.createComponent(AdminStatusTilesWithMaintenanceActionsComponent);
+    fixture.detectChanges();
+    const text = (fixture.nativeElement as HTMLElement).textContent;
+    expect(text).toContain('Failed to load the draining state');
+    expect(text).toContain('No admin tasks yet.');
+    expect(tile(fixture, 'Pending Jobs').textContent).toContain('5');
+  });
+
+  it('names the tile that failed to load, keeps the others and loads again on Retry', () => {
     const listWorkers = vi.fn().mockReturnValueOnce(throwError(() => new Error('workers failed'))).mockReturnValue(of(WORKERS));
     TestBed.configureTestingModule({
       imports: [AdminStatusTilesWithMaintenanceActionsComponent],
       providers: [
         provideRouter([]),
         ...REQUEST_PROVIDERS,
-        { provide: BoardService, useValue: { getHealth: () => of(HEALTH), getPendingJobs: () => of(PENDING) } },
+        { provide: BoardService, useValue: { getHealth: () => of(HEALTH), getJobCounts: () => of(COUNTS) } },
         {
           provide: AdminService,
           useValue: { listTasks: () => of([]), listWorkers, getDiskAndStorageUsageByCacheProjectAndTask: () => of(STORAGE) },
@@ -148,11 +169,13 @@ describe('AdminStatusTilesWithMaintenanceActionsComponent', () => {
     const fixture = TestBed.createComponent(AdminStatusTilesWithMaintenanceActionsComponent);
     fixture.detectChanges();
     const root = fixture.nativeElement as HTMLElement;
-    expect(root.textContent).toContain('Failed to load admin overview');
-    root.querySelector<HTMLButtonElement>('.gr-load-state__error button')?.click();
+    expect(root.textContent).toContain("Couldn't load workers.");
+    expect(tile(fixture, 'Free Disk Space').textContent).toContain('2.0 KiB');
+    Array.from(root.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Retry')?.click();
     fixture.detectChanges();
     expect(listWorkers).toHaveBeenCalledTimes(2);
-    expect(root.textContent).toContain('Maintenance');
+    expect(root.textContent).not.toContain("Couldn't load");
+    expect(tile(fixture, 'Connected workers').textContent).toContain('2 of 3');
   });
 
   describe('task table', () => {
@@ -257,7 +280,7 @@ describe('AdminStatusTilesWithMaintenanceActionsComponent - admin tasks', () => 
       providers: [
         provideRouter([]),
         ...REQUEST_PROVIDERS,
-        { provide: BoardService, useValue: { getHealth: () => of(HEALTH), getPendingJobs: () => of(PENDING) } },
+        { provide: BoardService, useValue: { getHealth: () => of(HEALTH), getJobCounts: () => of(COUNTS) } },
         {
           provide: AdminService,
           useValue: { listTasks, listWorkers: () => of(WORKERS), getDiskAndStorageUsageByCacheProjectAndTask: () => of(STORAGE) },
