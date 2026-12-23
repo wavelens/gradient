@@ -8,6 +8,7 @@ import { Component, OnInit, computed, inject, signal, ChangeDetectionStrategy } 
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
+import { Subscription } from 'rxjs';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { CachesService } from '@core/services/caches.service';
 import { NotifyService } from '@core/services/notify.service';
@@ -106,6 +107,7 @@ export class CacheNarsComponent implements OnInit {
   statsError = signal<unknown>(null);
   readonly placeholders = Array.from({ length: 10 });
   loadError = signal<unknown>(null);
+  private rowsRequest?: Subscription;
 
   selected = signal<NarSummary | null>(null);
   private storePathDetailsDrawerOpenedForHashQuery: string | null = null;
@@ -118,6 +120,7 @@ export class CacheNarsComponent implements OnInit {
 
   ngOnInit(): void {
     this.cacheName = this.route.snapshot.paramMap.get('cache') || '';
+    this.loadStats();
     this.route.queryParamMap.subscribe((q) => {
       const hash = q.get('hash') || undefined;
       const pkg = q.get('package') || undefined;
@@ -136,7 +139,8 @@ export class CacheNarsComponent implements OnInit {
     if (!this.cacheName) return;
     this.loading.set(true);
     this.loadError.set(null);
-    this.cachesService.getCacheNars(this.cacheName, {
+    this.rowsRequest?.unsubscribe();
+    this.rowsRequest = this.cachesService.getCacheNars(this.cacheName, {
       ...this.filter(),
       pinned: this.pinnedStateFilter() === 'all' ? undefined : this.pinnedStateFilter() === 'pinned',
       sort: this.sort(),
@@ -156,10 +160,10 @@ export class CacheNarsComponent implements OnInit {
         this.loading.set(false);
       },
     });
-    this.loadStats();
   }
 
   loadStats(): void {
+    if (!this.cacheName) return;
     this.cachesService.getCacheNarStats(this.cacheName).subscribe({
       next: (s) => {
         this.stats.set(s);

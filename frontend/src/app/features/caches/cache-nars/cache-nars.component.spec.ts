@@ -8,7 +8,7 @@ import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
-import { BehaviorSubject, EMPTY, NEVER, Observable, of, throwError } from 'rxjs';
+import { BehaviorSubject, EMPTY, NEVER, Observable, Subject, of, throwError } from 'rxjs';
 import { ConfirmRequest, ConfirmService } from '@shared/confirm';
 import { CacheNarsComponent } from './cache-nars.component';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
@@ -87,6 +87,18 @@ describe('CacheNarsComponent loading', () => {
     expect(root.querySelector('tbody')?.textContent).toContain('abc123');
     expect(root.querySelector('tbody gr-skeleton')).toBeNull();
     expect(root.querySelector('gr-table')?.getAttribute('aria-busy')).toBe('true');
+  });
+
+  it('ignores the late answer of an older filter and loads the statistics once', () => {
+    const slow = new Subject<typeof PAGE>();
+    let calls = 0;
+    const stats = vi.fn(() => NEVER);
+    const { fixture, query } = render(() => (++calls === 2 ? slow : of(PAGE)), stats);
+    query.next(convertToParamMap({ package: 'hello' }));
+    query.next(convertToParamMap({}));
+    slow.next({ ...PAGE, items: [], total: 0 });
+    expect(fixture.componentInstance.rows()).toEqual([NAR]);
+    expect(stats).toHaveBeenCalledTimes(1);
   });
 
   it('replaces stale rows with the error when a reload fails, and loads again on Try Again', () => {

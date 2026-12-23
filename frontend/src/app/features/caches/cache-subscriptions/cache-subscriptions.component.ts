@@ -118,7 +118,7 @@ export class CacheSubscriptionRequestsComponent implements OnInit {
       return;
     }
     this.deciding.set(request.project);
-    this.cachesService.approveSubscriptionRequest(this.cacheName, request.project).subscribe({
+    this.cachesService.approveSubscriptionRequest(this.cacheName, request.project, request.mode).subscribe({
       next: () => {
         this.deciding.set(null);
         this.onApproved();

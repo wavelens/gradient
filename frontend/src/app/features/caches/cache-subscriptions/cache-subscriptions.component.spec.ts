@@ -135,7 +135,7 @@ describe('CacheSubscriptionRequestsComponent', () => {
     const { fixture, approve, confirm } = setup([readOnlyRequest]);
     buttonByText(fixture.nativeElement, 'Approve')?.click();
     expect(confirm).not.toHaveBeenCalled();
-    expect(approve).toHaveBeenCalledWith('prod', 'wavelens');
+    expect(approve).toHaveBeenCalledWith('prod', 'wavelens', 'ReadOnly');
   });
 
   it('opens an approve dialog for a request that may push, showing the requested mode', () => {

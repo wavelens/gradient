@@ -5,7 +5,7 @@
  */
 
 import { Injectable, inject } from '@angular/core';
-import { Observable, tap } from 'rxjs';
+import { EMPTY, Observable, expand, map, reduce, tap } from 'rxjs';
 import { ApiService } from './api.service';
 import { apiPath, appendQueryParams } from './api-path';
 import { AuthService } from './auth.service';
@@ -62,6 +62,15 @@ export class CachesService {
 
   getCaches(page = 1, perPage = 50): Observable<Paginated<Cache[]>> {
     return this.api.get<Paginated<Cache[]>>(apiPath`caches?page=${page}&per_page=${perPage}`);
+  }
+
+  getAllCaches(): Observable<Cache[]> {
+    const perPage = 100;
+    return this.getCaches(1, perPage).pipe(
+      expand((paginated) => (paginated.page * perPage < paginated.total ? this.getCaches(paginated.page + 1, perPage) : EMPTY)),
+      map((paginated) => paginated.items),
+      reduce((all, items) => [...all, ...items], [] as Cache[]),
+    );
   }
 
   getCache(cache: string): Observable<CacheResponse> {
@@ -194,8 +203,8 @@ export class CachesService {
     return this.api.get<SubscriptionRequestItem[]>(apiPath`caches/${cache}/subscription-requests`);
   }
 
-  approveSubscriptionRequest(cache: string, project: string, mode?: CacheSubscriptionMode): Observable<string> {
-    return this.api.post<string>(apiPath`caches/${cache}/subscription-requests/${project}`, mode ? { mode } : {});
+  approveSubscriptionRequest(cache: string, project: string, mode: CacheSubscriptionMode): Observable<string> {
+    return this.api.post<string>(apiPath`caches/${cache}/subscription-requests/${project}`, { mode });
   }
 
   denySubscriptionRequest(cache: string, project: string): Observable<string> {

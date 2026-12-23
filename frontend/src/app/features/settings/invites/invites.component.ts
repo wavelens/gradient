@@ -152,7 +152,7 @@ export class RequestsPageComponent implements OnInit {
 
   approveSubscriptionRequestAndRemoveRow(request: SubscriptionRequestItem): void {
     this.requestKeyWithDecisionInProgress.set(this.getCacheSubscriptionRequestRowKey(request));
-    this.caches.approveSubscriptionRequest(request.cache, request.project).subscribe({
+    this.caches.approveSubscriptionRequest(request.cache, request.project, request.mode).subscribe({
       next: () => {
         this.requestKeyWithDecisionInProgress.set(null);
         this.notify.success('Subscription request approved');

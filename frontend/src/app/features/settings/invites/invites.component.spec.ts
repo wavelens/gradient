@@ -175,7 +175,7 @@ describe('RequestsPageComponent - requests', () => {
     const root = fixture.nativeElement as HTMLElement;
     sectionButton(root, '[data-testid="cache-subscription-request-list"]', 'Approve').click();
     fixture.detectChanges();
-    expect(approveSubscriptionRequest).toHaveBeenCalledWith('main', 'shop');
+    expect(approveSubscriptionRequest).toHaveBeenCalledWith('main', 'shop', 'ReadOnly');
     expect(notify.success).toHaveBeenCalledWith('Subscription request approved');
     expect(root.querySelector('[data-testid="cache-subscription-request-list"]')).toBeNull();
     expect(TestBed.inject(PendingUserDecisionsService).count()).toBe(2);
