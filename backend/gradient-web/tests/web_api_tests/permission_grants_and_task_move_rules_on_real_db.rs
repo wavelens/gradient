@@ -1103,3 +1103,38 @@ async fn moving_running_evaluation_task_gives_409_and_task_stays() {
     );
     instance.db.finish().await;
 }
+
+#[tokio::test]
+async fn cache_patch_with_null_local_priority_clears_the_stored_value() {
+    let (instance, _carol) = create_test_instance_with_caller_and_carol_and_start_server().await;
+    insert(
+        &instance.db,
+        cache::Model {
+            local_priority: Some(10),
+            ..rows::cache()
+        },
+    )
+    .await;
+    insert(&instance.db, rows::cache_member(BASE_CACHE_ROLE_ADMIN_ID)).await;
+
+    let mut stored = Vec::new();
+    for body in [json!({ "priority": 30 }), json!({ "local_priority": null })] {
+        send_json_request_with_user_bearer_token(
+            &instance,
+            axum::http::Method::PATCH,
+            "/api/v1/caches/test-cache",
+            body,
+        )
+        .await
+        .assert_status_ok();
+        let cache = cache::Entity::find()
+            .one(&instance.db.connection())
+            .await
+            .unwrap()
+            .unwrap();
+        stored.push((cache.priority, cache.local_priority));
+    }
+
+    assert_eq!(stored, [(30, Some(10)), (30, None)]);
+    instance.db.finish().await;
+}

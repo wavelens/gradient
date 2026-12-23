@@ -461,7 +461,7 @@ pub async fn patch_cache(
     }
 
     if let Some(local_priority) = body.local_priority {
-        acache.local_priority = Set(Some(local_priority));
+        acache.local_priority = Set(local_priority);
     }
 
     if let Some(pull_through) = body.pull_through {

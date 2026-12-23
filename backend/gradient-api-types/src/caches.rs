@@ -86,8 +86,13 @@ pub struct PatchCacheRequest {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub local_priority: Option<i32>,
+    /// Omitted fields leave the local priority unchanged. JSON null can clear the local priority.
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_optional_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub local_priority: Option<Option<i32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_storage_gb: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
