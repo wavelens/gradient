@@ -88,6 +88,14 @@ export class AuthService {
       .pipe(finalize(() => this.loadingSignal.set(false)));
   }
 
+  verifyEmail(token: string) {
+    return this.api.get<string>(apiPath`auth/verify-email?token=${token}`);
+  }
+
+  resendVerificationEmail(username: string) {
+    return this.api.post<string>(apiPath`auth/resend-verification`, { username });
+  }
+
   /**
    * Check if username is available
    */

@@ -9,9 +9,9 @@ import { CommonModule } from '@angular/common';
 import { FormBuilder, FormGroup, ReactiveFormsModule, Validators } from '@angular/forms';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 import { AuthService } from '@core/services/auth.service';
-import { ApiError } from '@core/services/api.service';
+import { ApiError, apiErrorMessage } from '@core/services/api.service';
 import { ConfigService } from '@core/services/config.service';
-import { take } from 'rxjs';
+import { finalize, take } from 'rxjs';
 import { environment } from '@environments/environment';
 import {
   ButtonComponent,
@@ -70,6 +70,8 @@ export class LoginComponent {
   readonly usernameFromRegistration = this.route.snapshot.queryParamMap.get('registered');
   protected readonly nextPagePathAfterSignIn = readInAppNextPathFromRouteSnapshot(this.route.snapshot);
   loading = signal(false);
+  unverifiedLoginName = signal<string | null>(null);
+  verificationEmailSent = signal(false);
   showPassword = signal(false);
   get oidcEnabled() { return this.config.oidcEnabled; }
   get logoUrl() { return this.config.logoUrl; }
@@ -109,6 +111,8 @@ export class LoginComponent {
     }
     this.loading.set(true);
     this.errorMessage.set(null);
+    this.unverifiedLoginName.set(null);
+    this.verificationEmailSent.set(false);
 
     const { username, password, rememberMe } = this.loginForm.value;
 
@@ -120,10 +124,23 @@ export class LoginComponent {
       error: (error) => {
         this.loading.set(false);
         this.errorMessage.set(getSignInErrorBannerText(error));
+        if (error instanceof ApiError && error.code === 'email_not_verified') this.unverifiedLoginName.set(username);
         const password = this.host.nativeElement.querySelector<HTMLInputElement>('#password');
         password?.focus();
         password?.select();
       },
+    });
+  }
+
+  resendVerificationEmail(username: string): void {
+    this.loading.set(true);
+    this.authService.resendVerificationEmail(username).pipe(finalize(() => this.loading.set(false))).subscribe({
+      next: () => {
+        this.errorMessage.set(null);
+        this.unverifiedLoginName.set(null);
+        this.verificationEmailSent.set(true);
+      },
+      error: (error: unknown) => this.errorMessage.set(apiErrorMessage(error, "Couldn't send the verification email.")),
     });
   }
 

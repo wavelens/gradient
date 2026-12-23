@@ -61,6 +61,12 @@ export const routes: Routes = [
           import('./features/auth/register/register.component').then((m) => m.RegisterComponent),
       },
       {
+        path: 'verify-email',
+        title: 'Email Address',
+        loadComponent: () =>
+          import('./features/auth/verify-email/verify-email.component').then((m) => m.VerifyEmailComponent),
+      },
+      {
         path: 'oidc-callback',
         loadComponent: () =>
           import('./features/auth/oidc-callback/oidc-callback.component').then(

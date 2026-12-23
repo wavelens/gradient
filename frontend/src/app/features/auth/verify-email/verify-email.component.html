@@ -1,0 +1,24 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<div class="auth-container">
+  <div class="auth-card">
+    <div class="auth-header">
+      <gr-logo class="auth-logo" [src]="logoUrl" />
+      <h1>Email Address</h1>
+    </div>
+
+    @if (verified()) {
+      <gr-message-banner type="success">Email address verified.</gr-message-banner>
+      <a grButton class="w-full" label="Sign In" [routerLink]="links.login()"></a>
+    } @else if (errorMessage()) {
+      <gr-message-banner type="error">{{ errorMessage() }}</gr-message-banner>
+      <a grButton class="w-full" label="Sign In to Get a New Email" [routerLink]="links.login()"></a>
+    } @else {
+      <gr-loading-spinner message="Verifying email address..." />
+    }
+  </div>
+</div>

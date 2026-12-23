@@ -13,7 +13,23 @@
     </div>
 
     @if (errorMessage()) {
-      <gr-message-banner type="error">{{ errorMessage() }}</gr-message-banner>
+      <gr-message-banner type="error">
+        {{ errorMessage() }}
+        @if (unverifiedLoginName(); as username) {
+          <button
+            grButton
+            type="button"
+            size="small"
+            severity="secondary"
+            icon="mail"
+            label="Send Email Again"
+            [disabled]="loading()"
+            (click)="resendVerificationEmail(username)"
+          ></button>
+        }
+      </gr-message-banner>
+    } @else if (verificationEmailSent()) {
+      <gr-message-banner type="success">Verification email sent. Open its link, then sign in.</gr-message-banner>
     } @else if (signInReason === 'deleted') {
       <gr-message-banner type="success">Account deleted.</gr-message-banner>
     } @else if (signInReason === 'expired') {

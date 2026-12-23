@@ -36,6 +36,24 @@ function setup(
 }
 
 describe('LoginComponent', () => {
+  it('sends the verification email again after a sign-in refused for an unverified email address', () => {
+    const fixture = setup({ loginProviders: [], passwordLoginEnabled: true });
+    const root = fixture.nativeElement as HTMLElement;
+    const resendVerificationEmail = vi.fn(() => of('sent'));
+    Object.assign(TestBed.inject(AuthService), {
+      login: () => throwError(() => new ApiError('Email not verified.', 400, 'email_not_verified')),
+      resendVerificationEmail,
+    });
+    fixture.componentInstance.loginForm.setValue({ username: 'alice@example.com', password: 'secret', rememberMe: false });
+    fixture.componentInstance.onSubmit();
+    fixture.detectChanges();
+    Array.from(root.querySelectorAll('button')).find((button) => button.textContent?.includes('Send Email Again'))!.click();
+    fixture.detectChanges();
+    expect(resendVerificationEmail).toHaveBeenCalledWith('alice@example.com');
+    expect(root.textContent).toContain('Verification email sent.');
+    expect(root.textContent).not.toContain('Send Email Again');
+  });
+
   it('shows one button per login provider', () => {
     const fixture = setup({ loginProviders: [EXAMPLE], passwordLoginEnabled: true });
     expect(fixture.nativeElement.textContent).toContain('Sign in with Example');
