@@ -49,7 +49,10 @@ pub(super) struct SpawnConfig {
     pub(super) metrics: bool,
     pub(super) fetch_through_parent: bool,
     pub(super) eval_mode: EvalMode,
+    pub(super) remove_worker_credentials: bool,
 }
+
+const NIX_CONFIG_WITHOUT_LOGINS: &str = "\naccess-tokens =\nnetrc-file = /dev/null\n";
 
 /// The subprocess is this binary re-executed, so the flags and the cache home form the contract
 /// with `run_eval_worker`.
@@ -65,6 +68,15 @@ fn eval_subprocess_command(exe: &Path, config: &SpawnConfig) -> Command {
     command.env("NIX_CACHE_HOME", &config.cache_dir);
     if let Some(dir) = &config.trace_dir {
         command.env("GRADIENT_WORKER_LOG_TRACE_DIR", dir);
+    }
+    if config.remove_worker_credentials {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "NIX_CONFIG is a variable of Nix, not an option of Gradient."
+        )]
+        let mut nix_config = std::env::var_os("NIX_CONFIG").unwrap_or_default();
+        nix_config.push(NIX_CONFIG_WITHOUT_LOGINS);
+        command.env("NIX_CONFIG", nix_config);
     }
     for &(k, v) in eval_worker_stats_env(config.metrics) {
         command.env(k, v);
@@ -174,6 +186,7 @@ impl EvalWorker {
             metrics: false,
             fetch_through_parent: false,
             eval_mode,
+            remove_worker_credentials: true,
         };
         Self::spawn(&spawn, Arc::default(), Arc::default()).await
     }
@@ -875,6 +888,35 @@ mod tests {
     }
 
     #[test]
+    fn only_the_fetch_subprocess_clears_nix_logins_of_the_host() {
+        let nix_config = |remove_worker_credentials| {
+            eval_subprocess_command(
+                Path::new("/usr/bin/gradient"),
+                &SpawnConfig {
+                    cache_dir: "/tmp/cache".into(),
+                    trace_dir: None,
+                    metrics: false,
+                    fetch_through_parent: false,
+                    eval_mode: EvalMode::PureEvalOn,
+                    remove_worker_credentials,
+                },
+            )
+            .as_std()
+            .get_envs()
+            .find(|(name, _)| *name == "NIX_CONFIG")
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_string_lossy().into_owned())
+        };
+
+        let cleared = nix_config(true).unwrap();
+        assert!(
+            cleared.ends_with("\naccess-tokens =\nnetrc-file = /dev/null\n"),
+            "{cleared}"
+        );
+        assert_ne!(nix_config(false), Some(cleared));
+    }
+
+    #[test]
     fn the_spawned_command_asks_for_the_eval_subprocess() {
         let plain = eval_subprocess_command(
             Path::new("/usr/bin/gradient"),
@@ -884,6 +926,7 @@ mod tests {
                 metrics: false,
                 fetch_through_parent: false,
                 eval_mode: EvalMode::PureEvalOn,
+                remove_worker_credentials: false,
             },
         );
         let args: Vec<String> = plain
@@ -912,6 +955,7 @@ mod tests {
                 metrics: true,
                 fetch_through_parent: true,
                 eval_mode: EvalMode::PureEvalOn,
+                remove_worker_credentials: false,
             },
         );
         let args: Vec<String> = metrics

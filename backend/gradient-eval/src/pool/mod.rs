@@ -72,6 +72,7 @@ impl EvalPool {
                 metrics: config.metrics,
                 fetch_through_parent: config.fetch_through_parent,
                 eval_mode: EvalMode::PureEvalOn,
+                remove_worker_credentials: false,
             },
             thunks,
         ));

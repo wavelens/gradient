@@ -131,6 +131,14 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - In `services.gradient.state.delete = false`, workers that are no longer declared stay in the database as inactive workers. Earlier versions deleted them.
 - State files with unknown fields fail validation and all unknown fields appear in the output. The server ignored most of them before.
 
+### Flake Inputs on Workers
+
+- Flake inputs no longer use logins of the worker host. Workers ignore `access-tokens` in `nix.conf`, netrc files, SSH keys, SSH agents, `ssh_config`, Git config and `.hgrc` of the host for flake inputs.
+- Private inputs need the SSH key or the HTTPS credentials of the project and a worker with the `secrets` capability. Add them to the project before the upgrade.
+- Private inputs need the type `git+https://` or `git+ssh://`. Types such as `github:` and `gitlab:` have no login on a worker and only reach public repositories.
+- A certificate authority from `http.sslCAInfo` in the Git config of the host no longer applies. Set the environment variable `GIT_SSL_CAINFO` for the worker instead.
+- Evaluations fail for `path:` inputs that point outside the Nix store and for local submodules of a remote repository.
+
 ## 2.1
 
 ### Storage Backlog Limit

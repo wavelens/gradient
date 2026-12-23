@@ -369,6 +369,73 @@ mod tests {
         );
     }
 
+    fn nix_output(args: &[&str], path: &std::path::Path) -> String {
+        let output = std::process::Command::new("nix")
+            .args(["--extra-experimental-features", "nix-command"])
+            .args(args)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn evaluator_with_fetch_hook_refuses_host_files_before_nix_hashes_them() {
+        if let Some(missing_nix_requirement_skip_line) = first_missing_nix_requirement(true) {
+            eprintln!("{missing_nix_requirement_skip_line}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("gradient-eval-host-{}", std::process::id()));
+        let flake = dir.join("flake");
+        std::fs::create_dir_all(&flake).unwrap();
+        let host_file = dir.join("host-file");
+        std::fs::write(&host_file, "host content").unwrap();
+        let wrong_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D";
+        let host_url = format!("path:{}?narHash={wrong_hash}", host_file.display());
+        std::fs::write(
+            flake.join("flake.nix"),
+            format!(
+                r#"{{ inputs.s = {{ url = "{host_url}"; flake = false; }}; outputs = {{ s, ... }}: {{ }}; }}"#
+            ),
+        )
+        .unwrap();
+        let flake_hash = nix_output(&["hash", "path"], &flake)
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+        let stored_flake = nix_output(&["store", "add-path", "--name", "source"], &flake);
+        std::fs::remove_dir_all(&flake).unwrap();
+        let hook: FetchHook = Box::new(|_| Err("The fetch hook received a request.".to_owned()));
+        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, Some(hook), None).unwrap();
+
+        let root = evaluator
+            .walker(&format!("path:{stored_flake}"), &[])
+            .map(drop)
+            .expect_err("refused");
+        let get_flake = |url: &str| {
+            evaluator
+                .state
+                .eval_from_string(&format!("builtins.getFlake \"{url}\""), "/")
+                .expect_err("refused")
+        };
+        let direct = get_flake(&host_url);
+        let nested = get_flake(&format!("path:{stored_flake}?narHash={flake_hash}"));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        for error in [
+            format!("{root:#}"),
+            format!("{direct:#}"),
+            format!("{nested:#}"),
+        ] {
+            assert!(
+                error.contains("The path is not inside a valid path of the Nix store."),
+                "{error}"
+            );
+            assert!(!error.contains("hash mismatch"), "{error}");
+        }
+    }
+
     #[test]
     fn a_flake_nix_only_path_input_naming_a_host_file_is_readable_without_the_lock_check_and_refused_with_the_allowlist_check()
      {

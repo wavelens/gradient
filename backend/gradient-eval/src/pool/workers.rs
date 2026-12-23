@@ -356,6 +356,7 @@ pub(super) mod tests {
                 metrics: true,
                 fetch_through_parent: false,
                 eval_mode: crate::nix_eval::EvalMode::PureEvalOn,
+                remove_worker_credentials: false,
             },
             Arc::default(),
         )

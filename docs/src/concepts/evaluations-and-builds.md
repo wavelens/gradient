@@ -83,6 +83,15 @@ The server can only mark a build as Completed, when stored copies of every neede
 - New evaluations can requeue all the failed builds that they need. The task option **Rebuild failed builds in each new evaluation** (`retry_failed_builds`, on by default) can instead leave builds with a build error in the failed state until a retry. Timeouts and transient failures still run again in each new evaluation.
 - Within one evaluation, transient failures such as worker loss get up to `build.maxAttempts` attempts in total (admin setting, default 3). A timeout can end the build in that evaluation without more attempts.
 
+## Flake Inputs
+
+Workers fetch the inputs of a flake without any login of their own host. Only the SSH key and the HTTPS credentials of the [project](projects-and-tasks.md) give access to a private input. A worker needs the `secrets` [capability](workers.md) to receive them.
+
+- Private inputs need the type `git+https://` or `git+ssh://`. Types such as `github:` and `gitlab:` only reach public repositories.
+- Workers ignore `access-tokens`, netrc files, SSH keys, SSH agents, `ssh_config` and Git config of the host for these fetches.
+- `path:` type inputs can only point to paths in the Nix store. Files and folders on a worker cause evaluation to fail. Relative paths in the repository still work.
+- Submodules of a remote repository can't point to a local repository of the worker.
+
 ## Imported Derivations
 
 Import from derivation (IFD) allow a flake to read a derivation's output during evaluation.

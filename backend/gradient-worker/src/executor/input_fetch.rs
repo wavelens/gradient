@@ -50,8 +50,10 @@ const NIX_FETCH_SSH_PRIVATE_KEY_FILE_NAME: &str = "key";
 const FETCH_SSH_TEMPORARY_KNOWN_HOSTS_FILE_NAME: &str = "known_hosts";
 const NIX_FETCH_SSH_LOG_FILE_NAME: &str = "ssh.log";
 const NIX_FETCH_GIT_CREDENTIAL_STORE_FILE_NAME: &str = "git-credentials";
+const NIX_FETCH_MERCURIAL_CONFIG_FILE_NAME: &str = "hgrc";
+const ALLOWED_GIT_PROTOCOLS: &str = "https:http:ssh:git";
 
-struct NixInputFetchGitCredentials {
+struct FetchTempDirEnv {
     directory: tempfile::TempDir,
     environment: Vec<(String, String)>,
 }
@@ -280,11 +282,10 @@ async fn fetch_and_push(
     report: &dyn FetchReport,
     binpath_ssh: &str,
 ) -> Result<String> {
-    let credentials = create_private_input_fetch_credentials_environment(job, binpath_ssh).await?;
-    let environment = credentials
-        .as_ref()
-        .map(|credentials| credentials.environment.clone())
-        .unwrap_or_default();
+    let FetchTempDirEnv {
+        directory,
+        environment,
+    } = fetch_credentials_environment(job, binpath_ssh).await?;
     let canonical = request.get_canonical_fetch_request_json();
     let (fetch_request, eval_mode) =
         match job.needs_pure_eval_off && request.is_tarball_fetch_tree_without_nar_hash() {
@@ -306,9 +307,9 @@ async fn fetch_and_push(
         downloaded = download => downloaded,
         never = report_progress(totals, report) => match never {},
     };
-    if let Some(credentials) = &credentials {
+    if job.ssh_key.is_some() {
         let observations = read_host_key_observations_from_temp_files_after_nix_input_fetch(
-            credentials.directory.path(),
+            directory.path(),
             &job.ssh_host_keys,
         )
         .await;
@@ -407,26 +408,29 @@ fn checked_store_path(request: &AllowedFetchRequest, response: &str) -> Result<S
     Ok(fetched.to_owned())
 }
 
-async fn create_private_input_fetch_credentials_environment(
+async fn fetch_credentials_environment(
     job: &InputFetchJob,
     binpath_ssh: &str,
-) -> Result<Option<NixInputFetchGitCredentials>> {
-    if job.ssh_key.is_none() && job.https_git_credentials.is_empty() {
-        return Ok(None);
-    }
+) -> Result<FetchTempDirEnv> {
     let directory = tempfile::tempdir()
         .context("Create a temporary directory for SSH keys, host keys and git credentials")?;
-    let mut environment = Vec::new();
-    if let Some(key) = &job.ssh_key {
-        let command = write_known_hosts_and_build_nix_fetch_ssh_command(
-            directory.path(),
-            key.expose(),
-            &job.ssh_host_keys,
-            binpath_ssh,
-        )
-        .await?;
-        environment.push(("GIT_SSH_COMMAND".to_owned(), command));
-    }
+    let ssh_options = write_ssh_files_and_get_options(
+        directory.path(),
+        job.ssh_key.as_ref().map(SecretString::expose),
+        &job.ssh_host_keys,
+    )
+    .await?;
+    let ssh_command = format!("{binpath_ssh} {ssh_options}");
+    let mercurial_config = directory.path().join(NIX_FETCH_MERCURIAL_CONFIG_FILE_NAME);
+    tokio::fs::write(&mercurial_config, format!("[ui]\nssh = {ssh_command}\n"))
+        .await
+        .context("Write the Mercurial config file")?;
+    let mut environment = isolated_fetch_env(
+        directory.path(),
+        &mercurial_config,
+        ssh_command,
+        ssh_options,
+    );
     if !job.https_git_credentials.is_empty() {
         let store = write_git_credential_store_file_to_private_dir(
             directory.path(),
@@ -435,10 +439,31 @@ async fn create_private_input_fetch_credentials_environment(
         .await?;
         environment.extend(git_credential_store_environment_variables(&store));
     }
-    Ok(Some(NixInputFetchGitCredentials {
+    Ok(FetchTempDirEnv {
         directory,
         environment,
-    }))
+    })
+}
+
+fn isolated_fetch_env(
+    home: &Path,
+    mercurial_config: &Path,
+    ssh_command: String,
+    ssh_options: String,
+) -> Vec<(String, String)> {
+    [
+        ("HOME", home.to_string_lossy().into_owned()),
+        ("GIT_CONFIG_NOSYSTEM", "1".to_owned()),
+        ("GIT_CONFIG_GLOBAL", "/dev/null".to_owned()),
+        ("GIT_TERMINAL_PROMPT", "0".to_owned()),
+        ("GIT_ALLOW_PROTOCOL", ALLOWED_GIT_PROTOCOLS.to_owned()),
+        ("GIT_SSH_COMMAND", ssh_command),
+        ("NIX_SSHOPTS", ssh_options),
+        ("HGRCPATH", mercurial_config.to_string_lossy().into_owned()),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value))
+    .collect()
 }
 
 async fn create_new_owner_only_file_with_secret(path: &Path, secret: &str) -> std::io::Result<()> {
@@ -503,7 +528,6 @@ fn git_credential_store_environment_variables(store: &Path) -> Vec<(String, Stri
         ),
         ("GIT_CONFIG_KEY_2", "credential.useHttpPath".to_owned()),
         ("GIT_CONFIG_VALUE_2", "false".to_owned()),
-        ("GIT_TERMINAL_PROMPT", "0".to_owned()),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value))
@@ -514,19 +538,24 @@ fn quote_for_posix_shell(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
-async fn write_known_hosts_and_build_nix_fetch_ssh_command(
+async fn write_ssh_files_and_get_options(
     dir: &Path,
-    key: &str,
+    key: Option<&str>,
     host_keys: &[GitServerSshHostKey],
-    binpath_ssh: &str,
 ) -> Result<String> {
-    let key_path = dir.join(NIX_FETCH_SSH_PRIVATE_KEY_FILE_NAME);
     let known_hosts = dir.join(FETCH_SSH_TEMPORARY_KNOWN_HOSTS_FILE_NAME);
     let log = dir.join(NIX_FETCH_SSH_LOG_FILE_NAME);
 
-    create_new_owner_only_file_with_secret(&key_path, key)
-        .await
-        .context("Write SSH key file")?;
+    let identity = match key {
+        Some(key) => {
+            let path = dir.join(NIX_FETCH_SSH_PRIVATE_KEY_FILE_NAME);
+            create_new_owner_only_file_with_secret(&path, key)
+                .await
+                .context("Write SSH key file")?;
+            format!("-i {}", path.display())
+        }
+        None => "-o IdentityFile=none".to_owned(),
+    };
     let lines: String = host_keys
         .iter()
         .map(|key| format_known_hosts_line_for_saved_git_server_host_key(key) + "\n")
@@ -535,13 +564,11 @@ async fn write_known_hosts_and_build_nix_fetch_ssh_command(
         .await
         .context("Write the known_hosts file")?;
 
-    let ssh_command = format!(
-        "{binpath_ssh} -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -o FingerprintHash=sha256 -E {}",
-        key_path.display(),
+    Ok(format!(
+        "-F /dev/null {identity} -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -o FingerprintHash=sha256 -E {}",
         known_hosts.display(),
         log.display()
-    );
-    Ok(ssh_command)
+    ))
 }
 
 fn format_known_hosts_line_for_saved_git_server_host_key(key: &GitServerSshHostKey) -> String {
@@ -706,6 +733,15 @@ mod tests {
         private_key: Option<String>,
         known_hosts: Option<String>,
         git_credential_store: Option<(String, u32)>,
+        mercurial_config: Option<String>,
+    }
+
+    fn value_of_variable<'a>(environment: &'a [(String, String)], name: &str) -> &'a str {
+        environment
+            .iter()
+            .find(|(variable, _)| variable == name)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default()
     }
 
     fn read_owner_only_file_with_mode(path: &str) -> Option<(String, u32)> {
@@ -780,6 +816,8 @@ mod tests {
                 private_key,
                 known_hosts,
                 git_credential_store,
+                mercurial_config: variable("HGRCPATH")
+                    .and_then(|path| std::fs::read_to_string(path).ok()),
             });
             for &(id, done, expected) in &self.transfers {
                 sink.transfer(id, done, expected);
@@ -1097,13 +1135,13 @@ mod tests {
             private_key,
             known_hosts,
             git_credential_store,
+            ..
         } = &seen[0];
-        let [(name, command)] = environment.as_slice() else {
-            panic!("only the ssh command: {environment:?}");
-        };
-        assert_eq!(name, "GIT_SSH_COMMAND");
-        assert!(command.starts_with("/bin/ssh -i "), "{command}");
+        let command = value_of_variable(environment, "GIT_SSH_COMMAND");
+        assert!(command.starts_with("/bin/ssh -F /dev/null "), "{command}");
         for option in [
+            "-o IdentitiesOnly=yes",
+            "-o IdentityAgent=none",
             "-o UserKnownHostsFile=",
             "-o GlobalKnownHostsFile=/dev/null",
             "-o StrictHostKeyChecking=accept-new",
@@ -1118,17 +1156,97 @@ mod tests {
             )
         );
         assert_eq!(*git_credential_store, None);
-        assert_eq!(
-            seen[1],
-            FakeInputDownloaderDownloadRecord::default(),
-            "no key, no ssh command"
-        );
+        assert_eq!(seen[1].private_key, None);
+        assert_eq!(seen[1].known_hosts, seen[0].known_hosts);
         assert!(report.received_host_key_observations.lock().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn fetch_with_https_credential_uses_temporary_credential_store_file_and_without_credentials_sets_no_env_vars()
-     {
+    async fn fetch_without_project_credentials_uses_no_login_of_the_worker_host() {
+        let downloader = FakeDownloader::answering(FETCHED);
+
+        fetch_input(
+            job(None),
+            &downloader,
+            &RecordedReport::default(),
+            "/bin/ssh",
+        )
+        .await;
+
+        let seen = downloader.seen.lock();
+        let environment = &seen[0].environment;
+        let value = |name| value_of_variable(environment, name);
+        let command = value("GIT_SSH_COMMAND");
+        for option in [
+            "/bin/ssh -F /dev/null ",
+            " -o IdentityFile=none ",
+            "-o IdentitiesOnly=yes",
+            "-o IdentityAgent=none",
+        ] {
+            assert!(command.contains(option), "{option} in {command}");
+        }
+        assert_eq!(command, format!("/bin/ssh {}", value("NIX_SSHOPTS")));
+        assert_eq!(
+            seen[0].mercurial_config,
+            Some(format!("[ui]\nssh = {command}\n"))
+        );
+        assert_eq!(value("GIT_CONFIG_NOSYSTEM"), "1");
+        assert_eq!(value("GIT_CONFIG_GLOBAL"), "/dev/null");
+        assert_eq!(value("GIT_TERMINAL_PROMPT"), "0");
+        assert_eq!(value("GIT_ALLOW_PROTOCOL"), "https:http:ssh:git");
+        assert!(!value("HOME").is_empty());
+        assert!(
+            !Path::new(value("HOME")).exists(),
+            "removed after the fetch"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_without_ssh_key_reports_no_learned_host_keys() {
+        let downloader = FakeDownloader {
+            known_hosts_line_to_append: Some("new.example.org ssh-ed25519 AAAAlearned\n".into()),
+            ..FakeDownloader::answering(FETCHED)
+        };
+        let report = RecordedReport::default();
+
+        fetch_input(job(None), &downloader, &report, "ssh").await;
+
+        assert!(report.received_host_key_observations.lock().is_empty());
+    }
+
+    #[test]
+    fn ssh_accepts_the_options_and_offers_no_key_of_the_host() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let options = runtime
+            .block_on(write_ssh_files_and_get_options(directory.path(), None, &[]))
+            .unwrap();
+        let output = match std::process::Command::new("ssh")
+            .args(options.split_whitespace())
+            .args(["-G", "git.example.org"])
+            .output()
+        {
+            Ok(output) => output,
+            Err(_) => return eprintln!("skipped: no ssh binary in PATH"),
+        };
+        let settings = String::from_utf8_lossy(&output.stdout);
+
+        assert!(output.status.success(), "{output:?}");
+        let identities: Vec<&str> = settings
+            .lines()
+            .filter(|line| line.starts_with("identit"))
+            .collect();
+        assert!(identities.contains(&"identityagent none"), "{identities:?}");
+        assert!(identities.contains(&"identitiesonly yes"), "{identities:?}");
+        assert!(identities.contains(&"identityfile none"), "{identities:?}");
+        assert!(
+            !identities.iter().any(|line| line.contains("/.ssh/")),
+            "{identities:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_with_https_credential_uses_temporary_credential_store_file() {
         let downloader = FakeDownloader::answering(FETCHED);
         let report = RecordedReport::default();
         let with_credential = InputFetchJob {
@@ -1152,10 +1270,7 @@ mod tests {
 
         let seen = downloader.seen.lock();
         let environment = &seen[0].environment;
-        let helper = environment
-            .get(4)
-            .map(|(_, value)| value.as_str())
-            .unwrap_or_default();
+        let helper = value_of_variable(environment, "GIT_CONFIG_VALUE_1");
         let store = helper
             .strip_prefix("store --file='")
             .and_then(|path| path.strip_suffix('\''))
@@ -1168,11 +1283,10 @@ mod tests {
             ("GIT_CONFIG_VALUE_1", helper),
             ("GIT_CONFIG_KEY_2", "credential.useHttpPath"),
             ("GIT_CONFIG_VALUE_2", "false"),
-            ("GIT_TERMINAL_PROMPT", "0"),
         ]
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .into();
-        assert_eq!(*environment, expected);
+        assert!(environment.ends_with(&expected), "{environment:?}");
         assert!(
             store.ends_with(NIX_FETCH_GIT_CREDENTIAL_STORE_FILE_NAME),
             "{helper}"
@@ -1192,7 +1306,11 @@ mod tests {
             ))
         );
         assert!(!Path::new(store).exists(), "removed after the fetch");
-        assert_eq!(seen[1], FakeInputDownloaderDownloadRecord::default());
+        assert_eq!(seen[1].git_credential_store, None);
+        assert_eq!(
+            value_of_variable(&seen[1].environment, "GIT_CONFIG_COUNT"),
+            ""
+        );
     }
 
     #[test]
