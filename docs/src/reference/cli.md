@@ -48,16 +48,16 @@ gradient login https://gradient.example.com
 
 - `gradient login` opens a browser window for login confirmation.
 - Pass `--no-browser` to get the login URL printed in the terminal instead.
-- For scripts, use `--username` and `--password` to log in without a browser.
+- For scripts, use `--username` and pipe the password into `gradient login`. Other users on the machine can see the value of `--password` in the process list.
 - With multiple projects available, the CLI asks which one to select.
 - Settings live in `~/.config/gradient/accounts.toml` (or `$XDG_CONFIG_HOME/gradient`). Only the owner can read the file, since it holds the login tokens.
 - `gradient config <key> [value]` reads or writes one of `server`, `authtoken`, `selectedproject`, `selectedtask` for the current account.
 - `GRADIENT_SERVER` and `GRADIENT_TOKEN` replace the saved server and token. Use them in a CI job with no config file, for example. A saved token can go only to the server that stored it. Pass `GRADIENT_TOKEN` too with another `GRADIENT_SERVER`. `gradient config server <url>` with another server can also clear the saved token.
+- `gradient config authtoken <token>` needs a saved server address. Run `gradient config server <url>` first.
 - Tokens in the output of `gradient config authtoken` show only the first and last characters (example: `GRAD…1234`).
 - Add `--json` to any command for machine-readable output with all prompts disabled.
 - Without a terminal on stdin, or with `--json`, commands never open `$EDITOR`: pass every required field as a flag, otherwise the command fails and names the missing flag.
-- Delete commands ask for confirmation in the terminal. Pass `--yes` (`-y`) to skip the prompt. The delete command fails without `--yes` when there's no terminal or `--json` is present.
-- The `edit` commands open the current values in `$EDITOR` without a field flag. Use any flag to change only those fields and keep the rest untouched. The description can stay empty.
+- `gradient pr open`, `gradient download` and commands that delete, remove or revoke something ask for confirmation in the terminal. Commands that replace a cache signing key or make a project or cache public ask too. Pass `--yes` (`-y`) to skip the prompt. These commands fail without `--yes` if there is no terminal or `--json` is present.- The `edit` commands open the current values in `$EDITOR` without a field flag. Use any flag to change only those fields and keep the rest untouched. The description can stay empty.
 - A server behind a private CA works once the CA certificate is in the system trust store, e.g. `security.pki.certificateFiles` on NixOS.
 
 ## Multiple Accounts
@@ -72,14 +72,14 @@ gradient account switch work
 ```
 
 - Pass `--account <NAME>` or set `GRADIENT_ACCOUNT` to run one command with another account.
-- A `config.toml` from an older CLI version becomes the account `default`. The CLI only reads it and never changes it, so an older CLI version keeps working with it.
+- Current CLI versions read the old CLI version's `config.toml` as account `default`. The only change to that file is file mode `0600`.
 - If saved accounts exist but none is the default, for example after `gradient account remove` deleted the default one, commands fail until you run `gradient account switch <NAME>` or pass `--account <NAME>`.
 
 | Command | Options | Description |
 |---|---|---|
 | `gradient account list` | - | List saved accounts, the default one marked with `*` |
 | `gradient account switch [NAME]` | - | Switch the account used by later commands. Without a name, pick one from the list |
-| `gradient account remove <NAME>` | - | Delete a saved account and its login token |
+| `gradient account remove <NAME>` | - | Remove the saved account and its login token from this machine. Login tokens remain valid on the server. Run `gradient logout` first to invalidate the token. |
 
 ## Account
 
@@ -99,12 +99,12 @@ gradient account switch work
 |---|---|---|
 | `gradient logged-in-user ssh-public-keys list` | - | List SSH keys for the Nix daemon |
 | `gradient logged-in-user ssh-public-keys add <NAME> [PUBLIC_KEY]` | `--file <FILE>` | Add an SSH public key. Provide the key inline or use `--file`. |
-| `gradient logged-in-user ssh-public-keys delete <ID>` | - | Delete SSH key |
+| `gradient logged-in-user ssh-public-keys delete <ID>` | `--yes` | Delete SSH key |
 | `gradient logged-in-user api-keys list` | - | Show a list of API keys. |
 | `gradient logged-in-user api-keys create <NAME>` | `--permission <PERMISSION>`, `--cache-permission <PERMISSION>`, `--expires-in-days <DAYS>`, `--project-permission <NAME:PERMISSIONS>`, `--named-cache-permission <NAME:PERMISSIONS>`, `--allowed-ip <IP>` | Create an API key and output it once. |
 | `gradient logged-in-user api-keys edit <KEY>` | `--name <NAME>`, `--permission <PERMISSION>`, `--cache-permission <PERMISSION>`, `--project-permission <NAME:PERMISSIONS>`, `--named-cache-permission <NAME:PERMISSIONS>`, `--allowed-ip <IP>` | Change an API key. The given permissions, cache permissions, project or cache entries, or IP addresses replace the current ones. |
-| `gradient logged-in-user api-keys revoke <KEY>` | - | Revoke an API key. The API key can remain in the list for the audit trail. |
-| `gradient logged-in-user api-keys delete <KEY>` | - | Delete API Key |
+| `gradient logged-in-user api-keys revoke <KEY>` | `--yes` | Revoke an API key. The API key can remain in the list for the audit trail. |
+| `gradient logged-in-user api-keys delete <KEY>` | `--yes` | Delete API Key |
 | `gradient logged-in-user api-keys permissions` | - | List the permissions that an API key can grant. |
 | `gradient logged-in-user active-login-sessions list` | `--page <PAGE>`, `--per-page <PER_PAGE>` | List active login sessions |
 | `gradient logged-in-user active-login-sessions revoke <ID>` | - | Revoke the session and sign out of that device. |
@@ -128,7 +128,7 @@ gradient account switch work
 | `gradient project delete` | `--yes` | Remove the selected project |
 | `gradient project user list` | - | Show all project members |
 | `gradient project user add <USER> [ROLE]` | - | Grant a user access to the project |
-| `gradient project user remove <USER>` | - | Revoke a user's access to the project |
+| `gradient project user remove <USER>` | `--yes` | Revoke a user's access to the project |
 | `gradient project ssh show` | - | Print the public SSH key used for repository access |
 | `gradient project ssh recreate` | - | Generate a new SSH key pair and print the new public key |
 | `gradient project cache list` | - | Show all caches the project subscribes to |
@@ -137,27 +137,27 @@ gradient account switch work
 | `gradient project api-keys list` | - | List the API keys |
 | `gradient project api-keys create <NAME>` | `--permission <PERMISSION>`, `--named-cache-permission <NAME:PERMISSIONS>`, `--expires-in-days <DAYS>`, `--allowed-ip <IP>` | Create an API key and print it once. The API can't show the key again. |
 | `gradient project api-keys edit <KEY>` | `--name <NAME>`, `--permission <PERMISSION>`, `--named-cache-permission <NAME:PERMISSIONS>`, `--allowed-ip <IP>` | Edit the API key. The given permissions, cache entries or IP addresses replace the current ones. |
-| `gradient project api-keys revoke <KEY>` | - | Revoke the API key. Revoked keys remain in the list for the audit trail. |
+| `gradient project api-keys revoke <KEY>` | `--yes` | Revoke the API key. Revoked keys remain in the list for the audit trail. |
 | `gradient project api-keys regenerate <KEY>` | - | Replace the API key with a new one and print it once. The old key stops working. |
-| `gradient project api-keys delete <KEY>` | - | Delete the API key |
+| `gradient project api-keys delete <KEY>` | `--yes` | Delete the API key |
 | `gradient project login-ssh-keys list` | - | List the SSH keys |
 | `gradient project login-ssh-keys add <NAME> <PUBLIC_KEY>` | - | Add an SSH public key |
-| `gradient project login-ssh-keys delete <ID>` | - | Delete an SSH key |
+| `gradient project login-ssh-keys delete <ID>` | `--yes` | Delete an SSH key |
 | `gradient project secret list` | - | List secret names for the selected project. No values appear. |
 | `gradient project secret show <NAME>` | - | Show who last set a secret and when. |
 | `gradient project secret set <NAME>` | `--value <VALUE>` | Create or replace a secret. The command can read from piped stdin or a hidden prompt when `--value` is absent. |
-| `gradient project secret delete <NAME>` | - | Delete secret |
+| `gradient project secret delete <NAME>` | `--yes` | Delete secret |
 | `gradient project channel list` | - | List the Nix channels of the selected project with their URLs. |
 | `gradient project channel add <NAME> <URL>` | - | Add a Nix channel. The name works in lookup paths like `<nixpkgs>`. The project needs Nix channels turned on. |
 | `gradient project channel update <NAME> <URL>` | - | Change the URL of a Nix channel. |
 | `gradient project channel remove <NAME>` | - | Remove a Nix channel. Channels from the declarative state stay. |
 | `gradient project show-sops-recipient` | - | Print the SOPS recipient to encrypt the repository's sops files for |
-| `gradient project make-public` | - | Allow users to view selected projects without login. |
+| `gradient project make-public` | `--yes` | Allow users to view selected projects without login. |
 | `gradient project make-project-private` | - | Restrict selected projects to their members |
 | `gradient project team-grant list` | - | List the teams that have access to a project, including pending requests. |
 | `gradient project team-grant add <TEAM>` | `--role <ROLE>`, `--users`, `--workers` | Grant access to the team. A user without admin permissions for the team can send a request to a team admin. |
 | `gradient project team-grant edit <TEAM>` | `--role <ROLE>`, `--users <BOOL>`, `--workers <BOOL>` | Change roles or access for team grants |
-| `gradient project team-grant remove <TEAM>` | - | Delete the team grant or withdraw the pending request. |
+| `gradient project team-grant remove <TEAM>` | `--yes` | Delete the team grant or withdraw the pending request. |
 | `gradient project pending-membership-invitation list` | - | List pending membership invitations for a project. |
 | `gradient project pending-membership-invitation revoke <USER>` | - | Cancel Pending Invitations for a User |
 | `gradient project webhook <VERB>` | see [Webhooks](#webhooks) | Manage webhooks for the selected project. See [Webhooks](#webhooks). |
@@ -167,9 +167,9 @@ gradient account switch work
 | `gradient project git-host-connection test <CONNECTION>` | - | Sign in to the Git host with the stored access token. Print the account or the error from the host. |
 | `gradient project git-host-connection tasks <CONNECTION>` | - | List the tasks that use the connection, with their repository and commit status setting. |
 | `gradient project git-host-connection edit <CONNECTION>` | Flags of `create`, all optional | Edit the connection. Omitted flags keep their current values. Leave `--access-token`, `--base-url`, `--allowed-repository-hosts` or `--allowed-ips` empty to clear the value. Changes to `--host-type` or to the scheme, host or port of `--base-url` delete the stored access token, OAuth refresh token and webhook secret. A new `--access-token` and a new `--secret` in the same edit remain stored. A new access token does not keep the old webhook secret. Runs of the edit command only print a new webhook secret one time, if the server generated one during that edit. |
-| `gradient project git-host-connection delete <CONNECTION>` | - | Delete a connection. Tasks that use the connection stop reporting commit status. |
+| `gradient project git-host-connection delete <CONNECTION>` | `--yes` | Delete a connection. Tasks that use the connection stop reporting commit status. |
 | `gradient project git-host-connection deliveries <CONNECTION>` | - | List the latest 50 webhook deliveries for the connection, newest first. |
-| `gradient project git-host-connection repository-grants <CONNECTION> list\|create\|delete` | `--repository-owner <OWNER>`, `--repository-name <NAME>` or `--all-repositories` (`create`), `<REPOSITORY_GRANT_UUID>` (`delete`) | List, create and delete repository grants for instance connections or team connections. Tasks in the selected project can use that connection through the grant. A newly created grant can link the matching tasks in the project. These tasks are unmanaged, have no connection and have the repositories for the grant. Create requests that take over a grant from the state file or an upgrade don't link tasks. Specify `--repository-owner` and exactly one of `--repository-name` (a single repository) or `--all-repositories` (all repositories of an owner) for `create`. A request with no option or with both options is invalid. |
+| `gradient project git-host-connection repository-grants <CONNECTION> list\|create\|delete` | `--repository-owner <OWNER>`, `--repository-name <NAME>` or `--all-repositories` (`create`), `<REPOSITORY_GRANT_UUID>` and `--yes` (`delete`) | List, create and delete repository grants for instance connections or team connections. Tasks in the selected project can use that connection through the grant. A newly created grant can link the matching tasks in the project. These tasks are unmanaged, have no connection and have the repositories for the grant. Create requests that take over a grant from the state file or an upgrade don't link tasks. Specify `--repository-owner` and exactly one of `--repository-name` (a single repository) or `--all-repositories` (all repositories of an owner) for `create`. A request with no option or with both options is invalid. |
 | `gradient task select <TASK>` | - | Choose the task that later commands target, within the selected project |
 | `gradient task show` | - | Display the selected task, its last evaluation and its builds |
 | `gradient task log` | - | Stream logs from the last evaluation of the selected task |
@@ -189,7 +189,7 @@ gradient account switch work
 | `gradient task action show <ACTION>` | - | Print one action by name or UUID |
 | `gradient task action create --name <NAME> --config <JSON>` | `--events <EVENTS>`, `--inactive` | Create an action from JSON settings. Command output: the token for the new send_web_request action, one time only. |
 | `gradient task action edit <ACTION>` | `--name <NAME>`, `--config <JSON>`, `--events <EVENTS>`, `--active <BOOL>` | Change the action. Omitted flags keep their current values. |
-| `gradient task action delete <ACTION>` | - | Delete action |
+| `gradient task action delete <ACTION>` | `--yes` | Delete action |
 | `gradient task action deliveries <ACTION>` | `--limit <LIMIT>`, `--offset <OFFSET>` | List past deliveries of an action |
 | `gradient task action delivery <ACTION> <DELIVERY>` | - | Print one delivery, with request body and response body |
 | `gradient task action test <ACTION>` | - | Run an action right away with a test event. Actions for the Git host only check the connection. |
@@ -197,12 +197,12 @@ gradient account switch work
 | `gradient task flake-input show <INPUT>` | - | Print one override by input name or UUID. |
 | `gradient task flake-input create <INPUT_NAME>` | `--url <URL>` | Override the flake input. Omit `--url` to update the input and keep the original URL. |
 | `gradient task flake-input edit <INPUT>` | `--new-name <NEW_NAME>`, `--url <URL>`, `--clear-url` | Rename the override or change its URL. |
-| `gradient task flake-input delete <INPUT>` | - | Delete override |
+| `gradient task flake-input delete <INPUT>` | `--yes` | Delete override |
 | `gradient task trigger list` | - | List the triggers of the selected task. |
 | `gradient task trigger show <TRIGGER>` | - | Print one trigger |
 | `gradient task trigger create --config <JSON>` | `--inactive` | Create Trigger from JSON Configuration |
 | `gradient task trigger edit <TRIGGER>` | `--config <JSON>`, `--active <BOOL>` | Change the trigger. Omitted flags keep their current values. |
-| `gradient task trigger delete <TRIGGER>` | - | Delete a trigger |
+| `gradient task trigger delete <TRIGGER>` | `--yes` | Delete a trigger |
 | `gradient task trigger test <TRIGGER>` | - | Fire the trigger now against the current head commit of the task. |
 | `gradient task trigger default <TRIGGER>` | - | Set the trigger to default. Manual evaluations use that branch. |
 | `gradient task trigger rotate-trigger-secret <TRIGGER>` | - | Replace the secret of a `post_request` trigger and print the new secret once. |
@@ -221,7 +221,7 @@ gradient account switch work
 | `gradient run [TARGET]` | `--no-shell`, `--cpus <CPUS>`, `--memory <MB>`, `--network`, `--labels <LABELS>`, `--timeout <TIMEOUT>`, `--system <SYSTEM>`, `--attach <JOB_ID>`, `-L, --forward <[LOCAL:]PORT>` | Run the flake program on an exec worker and stream the program output to this terminal, see [Run a Program from the CLI](../exec/run.md) |
 | `gradient watch <EVALUATION>` | - | Show live build logs and status of an evaluation in a full-screen view. Print a status line like `gradient evaluation wait` and exit if there's no terminal or `--json`. |
 | `gradient logs <EVALUATION>` | `--exit-code` | Print complete logs for every build in an evaluation. `--exit-code` can exit with the evaluation result, like `gradient evaluation wait`. |
-| `gradient download [FLAKE_REF]` | `--evaluation <EVALUATION>`, `--products <PRODUCTS>`, `--out <OUT>` | Download evaluation artefacts |
+| `gradient download [FLAKE_REF]` | `--evaluation <EVALUATION>`, `--products <PRODUCTS>`, `--out <OUT>`, `--yes` | Download evaluation artefacts |
 | `gradient builds graph <ID>` | `--interactive` | Show a build's dependency graph |
 | `gradient builds log <ID>` | `--interactive`, `--lines <LINES>`, `--search <SEARCH>`, `--case` | View a build's log |
 | `gradient builds retry <ID>` | - | Queue a failed, timed-out, aborted or dependency-failed build again, with the builds that failed only because of it |
@@ -249,8 +249,9 @@ gradient account switch work
 
 | Command | Options | Description |
 |---|---|---|
-| `gradient pr open [PATH]...` | `--title <TITLE>`, `--body <FILE>`, `--branch <NAME>`, `--base <REF>` | Open or update a pull request from the working tree changes of the listed paths, all paths by default |
+| `gradient pr open [PATH]...` | `--title <TITLE>`, `--body <FILE>`, `--branch <NAME>`, `--base <REF>`, `--yes` | Open or update a pull request from the working tree changes of the listed paths, all paths by default |
 
+- Before upload, the command can print every file in the patch and ask for confirmation. Pass `--yes` in scripts. Exec jobs upload without a prompt.
 - Start commit: `GRADIENT_COMMIT` inside an exec job, else the merge base of `HEAD` and `origin/<base>`.
 - Pull requests use the connection to the Git host of the selected task. See [Open Pull Requests](../exec/pull-requests.md).
 
@@ -263,13 +264,13 @@ gradient account switch work
 | `gradient cache edit <NAME>` | `--display-name <DISPLAY_NAME>`, `--description <DESCRIPTION>`, `--priority <PRIORITY>`, `--max-storage-gb <MAX_STORAGE_GB>` | Change settings of an existing cache |
 | `gradient cache delete <NAME>` | `--yes` | Remove a cache |
 | `gradient cache show <NAME>` | - | Print the public key of a cache |
-| `gradient cache rotate-key <NAME>` | - | Replace the cache signing key and print the new public key. Store paths keep the old signature until the next rotation. |
+| `gradient cache rotate-key <NAME>` | `--yes` | Replace the cache signing key and print the new public key. Store paths keep the old signature until the next rotation. |
 | `gradient cache api-keys list <CACHE>` | - | List the API keys |
 | `gradient cache api-keys create <CACHE> <NAME>` | `--permission <PERMISSION>`, `--named-cache-permission <NAME:PERMISSIONS>`, `--expires-in-days <DAYS>`, `--allowed-ip <IP>` | Create an API key and print it once. The API can't show the key again. |
 | `gradient cache api-keys edit <CACHE> <KEY>` | `--name <NAME>`, `--permission <PERMISSION>`, `--named-cache-permission <NAME:PERMISSIONS>`, `--allowed-ip <IP>` | Edit the API key. The given permissions, cache entries or IP addresses replace the current ones. |
-| `gradient cache api-keys revoke <CACHE> <KEY>` | - | Revoke the API key. Revoked keys remain in the list for the audit trail. |
+| `gradient cache api-keys revoke <CACHE> <KEY>` | `--yes` | Revoke the API key. Revoked keys remain in the list for the audit trail. |
 | `gradient cache api-keys regenerate <CACHE> <KEY>` | - | Replace the API key with a new one and print it once. The old key stops working. |
-| `gradient cache api-keys delete <CACHE> <KEY>` | - | Delete the API key |
+| `gradient cache api-keys delete <CACHE> <KEY>` | `--yes` | Delete the API key |
 | `gradient cache install-netrc --server <SERVER> --cache <CACHE>` | `--server <SERVER>`, `--token <TOKEN>`, `--cache <CACHE>`, `--netrc-file <NETRC_FILE>` | Write a netrc entry for a cache from an existing API key. The server is not contacted. Run as root to write `/etc/nix/netrc` |
 | `gradient cache nar list <CACHE>` | `--hash <HASH>`, `--package <PACKAGE>`, `--sort <SORT>`, `--order <ORDER>`, `--pinned <PINNED>`, `--page <PAGE>`, `--per-page <PER_PAGE>`, `--interactive` | List the NARs stored in a cache |
 | `gradient cache nar show <CACHE> <HASH>` | - | Print the full metadata of one NAR |
@@ -277,17 +278,17 @@ gradient account switch work
 | `gradient cache nar pin <CACHE> <HASH>` | `--include-referenced-paths` | Pin that NAR. Garbage collection for the cache can then keep that NAR regardless of `gc.narTtlHours` or retained evaluations. Specify `--include-referenced-paths` to also pin every path in this cache that the NAR transitively references |
 | `gradient cache nar unpin <CACHE> <HASH>` | `--include-referenced-paths` | Remove a pin from a NAR. Use `--include-referenced-paths` to unpin all paths in its closure too |
 | `gradient cache nar stats <CACHE>` | - | Print aggregate statistics over all NARs in a cache |
-| `gradient cache upload <CACHE> [PATHS]...` | `--nar-file <NAR_FILE>`, `--narinfo <NARINFO>`, `--no-closure` | Upload one or more NARs to a cache |
+| `gradient cache upload <CACHE> [PATHS]...` | `--nar-file <NAR_FILE>`, `--narinfo <NARINFO>`, `--no-closure` | Upload one or more NARs to a cache. Uploads exclude NARs that are already in the cache. |
 | `gradient cache enable <NAME>` | - | Enable a cache that was disabled. |
 | `gradient cache disable <NAME>` | - | Turn off the cache. The Nix client and builds no longer use the cache. |
-| `gradient cache publish <NAME>`, `gradient cache unpublish <NAME>` | - | Allow cache access without login, or make the cache private again. |
+| `gradient cache publish <NAME>`, `gradient cache unpublish <NAME>` | `--yes` (`publish`) | Allow cache access without login, or make the cache private again. |
 | `gradient cache subscribers <NAME>` | - | List projects that subscribe to the cache. |
-| `gradient cache user list\|add\|edit\|remove <CACHE> [USER] [ROLE]` | - | List, invite, change roles for, or remove cache users. |
+| `gradient cache user list\|add\|edit\|remove <CACHE> [USER] [ROLE]` | `--yes` (`remove`) | List, invite, change roles for, or remove cache users. |
 | `gradient cache invitation list\|revoke <CACHE> [USER]` | - | List or revoke pending invitations in the cache. |
-| `gradient cache role list\|show\|create\|edit\|delete <CACHE>` | `--name <NAME>`, `--role-permission-names <PERMISSIONS>` | Manage custom roles. The `list` outputs also include the permissions that a role can use. |
-| `gradient cache team list\|add\|edit\|remove <CACHE> [TEAM] [ROLE]` | - | Manage the teams that can access the cache and their roles. |
+| `gradient cache role list\|show\|create\|edit\|delete <CACHE>` | `--name <NAME>`, `--role-permission-names <PERMISSIONS>`, `--yes` (`delete`) | Manage custom roles. The `list` outputs also include the permissions that a role can use. |
+| `gradient cache team list\|add\|edit\|remove <CACHE> [TEAM] [ROLE]` | `--yes` (`remove`) | Manage the teams that can access the cache and their roles. |
 | `gradient cache request list\|approve\|deny <CACHE> [PROJECT]` | - | List, approve, or deny requests from projects to subscribe to the cache. |
-| `gradient cache upstream list\|add\|edit\|delete\|test <CACHE> [ID]` | `--display-name <NAME>`, `--internal-cache-name <CACHE>`, `--url <URL>`, `--public-key <KEY>`, `--http1-only`, `--never-copy-to-cache`, `--remote-cache-name <CACHE>`, `--api-key <KEY>`, `--cache-access-mode <MODE>`, `--active <BOOL>`, `--basic-auth-user <USER>`, `--basic-auth-password-file <PATH>`, `--bearer-token-file <PATH>`, `--remove-credential` | Manage upstream caches. `add` can take `--internal-cache-name` for a cache on this server. The same command can take `--url` with `--public-key` for a Nix binary cache and `--url` with `--remote-cache-name` for another Gradient server. `add` and `edit` can set the credential for a Nix binary cache with `--basic-auth-user` and `--basic-auth-password-file`, or with `--bearer-token-file`. Read the secret from a file. Use `edit --remove-credential` to delete the stored upstream credential. Use `list` to show the credential type. Use `add --never-copy-to-cache` or `edit --never-copy-to-cache <BOOL>` to keep the paths of a Nix binary cache out of the Gradient cache. Use `edit --remote-cache-name` to point a Gradient Proto upstream cache at another cache on the same server. `test` can probe HTTP/1.1 and HTTP/2 of a Nix binary cache and the handshake of another Gradient server. |
+| `gradient cache upstream list\|add\|edit\|delete\|test <CACHE> [ID]` | `--display-name <NAME>`, `--internal-cache-name <CACHE>`, `--url <URL>`, `--public-key <KEY>`, `--http1-only`, `--never-copy-to-cache`, `--remote-cache-name <CACHE>`, `--api-key <KEY>`, `--cache-access-mode <MODE>`, `--active <BOOL>`, `--basic-auth-user <USER>`, `--basic-auth-password-file <PATH>`, `--bearer-token-file <PATH>`, `--remove-credential`, `--yes` (`delete`) | Manage upstream caches. `add` can take `--internal-cache-name` for a cache on this server. The same command can take `--url` with `--public-key` for a Nix binary cache and `--url` with `--remote-cache-name` for another Gradient server. `add` and `edit` can set the credential for a Nix binary cache with `--basic-auth-user` and `--basic-auth-password-file`, or with `--bearer-token-file`. Read the secret from a file. Use `edit --remove-credential` to delete the stored upstream credential. Use `list` to show the credential type. Use `add --never-copy-to-cache` or `edit --never-copy-to-cache <BOOL>` to keep the paths of a Nix binary cache out of the Gradient cache. Use `edit --remote-cache-name` to point a Gradient Proto upstream cache at another cache on the same server. `test` can probe HTTP/1.1 and HTTP/2 of a Nix binary cache and the handshake of another Gradient server. |
 | `gradient cache webhook <VERB> <CACHE>` | see [Webhooks](#webhooks) | Manage webhooks for the cache. See [Webhooks](#webhooks) |
 
 ## Workers
@@ -356,7 +357,7 @@ These commands act on the whole instance. They need a superuser account. AI agen
 | `gradient team members list <TEAM>` | - | Show the members of a team |
 | `gradient team members add <TEAM> <USER>` | `--role <ROLE>` | Invite a user, `member` by default. A superuser adds the user right away |
 | `gradient team members edit <TEAM> <USER>` | `--role <ROLE>` | Change the role of a member |
-| `gradient team members remove <TEAM> <USER>` | - | Remove a member |
+| `gradient team members remove <TEAM> <USER>` | `--yes` | Remove a member |
 | `gradient team pending-invitations list <TEAM>` | - | Show the invitations not accepted yet |
 | `gradient team pending-invitations withdraw <TEAM> <USER>` | - | Withdraw the invitation of a user |
 | `gradient team grant-requests list <TEAM>` | - | Show the projects and caches asking to grant the team access |
@@ -391,6 +392,8 @@ Add `-i` to switch a command from plain output to a full-screen view. This flag 
 ## Download Filters
 
 An interactive choice of evaluation and build products in `gradient download`. `--evaluation` and `--products all` (or `1,3-5`) are skipping the pickers. A positional `'#packages.x86_64-linux.app'` (comma-separated for more) can select by attribute instead of `--products`.
+
+The files go to the current directory if `--out` is absent. The command can then display the file names and prompt for confirmation, unless the files come from the interactive picker. Pass `--yes` in scripts.
 
 Artifacts from different entry points that share a file name go into separate folders. Folder names derive from the attribute of each entry point (for example `packages.x86_64-linux.app/`).
 

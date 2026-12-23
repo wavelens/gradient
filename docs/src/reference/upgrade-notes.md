@@ -139,6 +139,19 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - A certificate authority from `http.sslCAInfo` in the Git config of the host no longer applies. Set the environment variable `GIT_SSL_CAINFO` for the worker instead.
 - Evaluations fail for `path:` inputs that point outside the Nix store and for local submodules of a remote repository.
 
+### Command Line Client
+
+- Upgrade the server before the CLI. `gradient cache upload` of CLI 2.2 needs a 2.2 server.
+- Scripts require `--yes` for commands that delete members, team grants, connections, triggers, actions, SSH keys, secrets and cache roles. Commands that revoke or delete API keys need the same flag. So do `gradient cache rotate-key`, `gradient cache publish`, `gradient project make-public` and `gradient pr open` outside exec jobs. `gradient download` with `--products` or attributes needs `--yes` or `--out`.
+- `gradient run` can exit with 0 only for completed jobs. Failed or aborted jobs exit with 1, even if the program itself exited with 0. Ctrl-C can abort the evaluation or unfinished jobs.
+- Log and event commands reconnect after a lost connection. Clients that read the log API get an interrupted response instead of a clean exit when the server can't read the log.
+- The JSON output changed for three commands. `gradient cache upload --json` prints one object with the lists `uploaded` and `already_in_cache`. `gradient project cache add --json` and `gradient task trigger test --json` print the answer of the server.
+- Changes to a task start a new evaluation only for evaluation settings such as the repository or the wildcard. Changes to the display name or the description start no evaluation.
+- The static CLI can upload the whole source on each `gradient build`. Failed result downloads make the command exit with 1.
+- `gradient project create` and `gradient task create` print only the ID on standard output. Hints go to standard error.
+- Accounts without a stored server address fail in `gradient config authtoken`. Servers with a plain-text `http://` address trigger a CLI warning.
+- `--output-file` and `--output-file-path` replace existing files only after the download is complete. `gradient evaluation report` can create files readable only by the owner.
+
 ## 2.1
 
 ### Storage Backlog Limit

@@ -17,7 +17,7 @@ Any [Model Context Protocol](https://modelcontextprotocol.io) client, such as Cl
 gradient login https://gradient.example.com
 ```
 
-Tool calls execute with the identity of the logged-in user. Each call has access only to that user's projects. To set a default project for commands that accept one, run `gradient project select <name>`. The server uses the default account. To connect an assistant to another account, start it with `gradient --account <name> mcp`.
+Tool calls execute with the identity of the logged-in user. Each call has access only to that user's projects. To set a default project for commands that accept one, run `gradient project select <name>`. The server uses the default account. To connect an assistant to another account, start it with `gradient --account <name> mcp`. The MCP server keeps the account from its start. A later `gradient account switch` applies after a restart of the MCP server.
 
 ## 2. Add the Server to the Client
 

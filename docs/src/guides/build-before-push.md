@@ -21,8 +21,9 @@ gradient build .#hello
 ```
 
 - The CLI uploads all tracked files, including uncommitted changes.
-- Symlinks to tracked files in the repository upload the contents of those files. Symlinks that point outside the repository stop the build with an error. Symlinks to directories, Git submodules, and broken symlinks stay out of the upload, with a warning.
-- Files without changes skip a second upload.
+- Symlinks to files in the repository upload the contents of those files, but only for files tracked by Git. Other symlinks to files in the repository trigger a warning and stay out of the upload. Symlinks that point outside the repository stop the build with an error. Symlinks to directories, Git submodules and broken symlinks stay out of the upload, with a warning.
+- Uploads use the contents of the working tree. Files with Git filters such as git-crypt or Git LFS get uploaded in decrypted or expanded form, with a warning.
+- The CLI uploads the source as one archive on each build.
 - A worker evaluates the upload as the project's `build-request` task.
 - Workers produce the build results.
 - Logs stream until every build finishes.

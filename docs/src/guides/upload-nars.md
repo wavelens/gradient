@@ -27,6 +27,7 @@ gradient cache upload main $(readlink -f result)
 ```
 
 - The CLI will upload the path together with the full runtime closure, dependencies first.
+- Uploads exclude NARs that are already in the cache.
 - `--no-closure` will upload only the named paths.
 - Paths are full store paths.
 - `readlink -f` can resolve a `result` link.
