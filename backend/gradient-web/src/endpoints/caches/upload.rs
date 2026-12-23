@@ -108,9 +108,9 @@ pub async fn nars_upload(
         .await?;
         drop(permit);
         refuse_upload_when_nar_size_exceeds_free_storage(
-            &state.web_db,
+            &state,
             &cache,
-            state.config.cache.max_storage_gb,
+            &user,
             upload.admission_bytes(state.config.nar_store_kind),
         )
         .await?;
@@ -464,20 +464,19 @@ fn parse_upload_path_to_store_hash(segment: &str, mapper: &StorePathMapper) -> W
     responses((status = OK, description = "Chunk staged", body = ChunkReceived), WebError)
 )]
 pub async fn nar_chunk(
-    CacheScope { cache, params, .. }: CacheScope<RequiresOrApiKey<can::WriteStore>>,
+    CacheScope {
+        cache,
+        user,
+        params,
+        ..
+    }: CacheScope<RequiresOrApiKey<can::WriteStore>>,
     state: State<Arc<ServerState>>,
     Query(NarChunkQuery { offset }): Query<NarChunkQuery>,
     body: Bytes,
 ) -> WebResult<impl IntoResponse> {
     let cache = ensure_cache_enabled(cache)?;
     if offset == 0 {
-        refuse_upload_when_nar_size_exceeds_free_storage(
-            &state.web_db,
-            &cache,
-            state.config.cache.max_storage_gb,
-            0,
-        )
-        .await?;
+        refuse_upload_when_nar_size_exceeds_free_storage(&state, &cache, &user, 0).await?;
     }
     let store_hash = parse_upload_path_to_store_hash(
         &params.param::<String>("hash")?,
@@ -544,9 +543,9 @@ pub async fn nar_finalize(
         return Err(CacheRefusal::UrlPathStoreHashNarInfoStorePathHashMismatch.into());
     }
     refuse_upload_when_nar_size_exceeds_free_storage(
-        &state.web_db,
+        &state,
         &cache,
-        state.config.cache.max_storage_gb,
+        &user,
         upload.admission_bytes(state.config.nar_store_kind),
     )
     .await?;

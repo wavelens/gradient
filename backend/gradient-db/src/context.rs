@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc};
 
@@ -555,11 +556,30 @@ pub struct Wakeups {
     pub postgres_notify: crate::notifications::Listener,
     pub eval_assign: Arc<Notify>,
     pub run_cache_maintenance_now: Arc<Notify>,
+    pub last_early_cleanup_start: Arc<Mutex<Option<Instant>>>,
     pub run_storage_maintenance_now: Arc<Notify>,
     pub run_signature_sweep_now: Arc<Notify>,
     pub run_signature_backfill_now: Arc<Notify>,
     pub run_signature_placeholder_insert_now: Arc<Notify>,
     pub create_untracked_repository_tasks: Arc<Notify>,
+}
+
+const MIN_CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
+
+impl Wakeups {
+    pub fn start_cleanup_if_storage_low(&self, free_bytes: i64, limit_gb: u32) {
+        if free_bytes >= crate::caches::capacity::min_free_bytes(limit_gb) {
+            return;
+        }
+        let mut last_start = self
+            .last_early_cleanup_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last_start.is_none_or(|at| at.elapsed() >= MIN_CLEANUP_INTERVAL) {
+            *last_start = Some(Instant::now());
+            self.run_cache_maintenance_now.notify_one();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -825,6 +845,29 @@ impl DbContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn low_storage_starts_the_cleanup_once_per_interval() {
+        use futures::FutureExt as _;
+        const GB: i64 = 1024 * 1024 * 1024;
+        let wake = Wakeups::default();
+        let started = || {
+            wake.run_cache_maintenance_now
+                .notified()
+                .now_or_never()
+                .is_some()
+        };
+
+        wake.start_cleanup_if_storage_low(11 * GB, 100);
+        wake.start_cleanup_if_storage_low(-GB, 0);
+        assert!(!started(), "enough free storage or no limit");
+
+        wake.start_cleanup_if_storage_low(9 * GB, 100);
+        assert!(started(), "less than a tenth is free");
+
+        wake.clone().start_cleanup_if_storage_low(GB, 100);
+        assert!(!started(), "a clone waits for the interval");
+    }
 
     fn publish_skipped_build(
         writer: &TransactionSkippedBuilds,

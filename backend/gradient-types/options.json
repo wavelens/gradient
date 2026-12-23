@@ -771,6 +771,16 @@
   },
   {
     "group": "cache",
+    "field": "max_user_storage_gb",
+    "flag": "cache-max-user-storage-gb",
+    "env": "GRADIENT_CACHE_MAX_USER_STORAGE_GB",
+    "type": "u32",
+    "description": "Storage limit for the uploads of one user account (GB). Every stored path that the user\nuploaded counts until the server deletes the file, also after the deletion of the cache. An\nupload with a key of a cache counts for the user who created that cache. An upload with a key\nof a project counts for the user who created that project. Build outputs from workers do not\ncount. Use `0` to disable this limit.",
+    "default": "0",
+    "values": []
+  },
+  {
+    "group": "cache",
     "field": "sign_sweep_interval_secs",
     "flag": "cache-sign-sweep-interval-secs",
     "env": "GRADIENT_CACHE_SIGN_SWEEP_INTERVAL_SECS",

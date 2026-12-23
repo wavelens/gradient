@@ -241,6 +241,7 @@ pub(super) async fn ensure_nar_fits_free_storage(
     FreeBytesForUploads::default()
         .admit_upload_to_project_writable_caches(
             &db.worker_db,
+            &db.wake,
             project,
             db.config.cache.max_storage_gb,
             meta.nar_size,

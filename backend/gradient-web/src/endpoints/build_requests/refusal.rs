@@ -66,6 +66,8 @@ pub(crate) enum BuildRequestRefusal {
     EmptySourceUpload,
     #[error("every writable cache of the project is full")]
     CacheStorageFull,
+    #[error("{}", gradient_db::caches::capacity::UPLOAD_STORAGE_LIMIT_ERROR)]
+    UploadStorageLimitReachedForUser,
     #[error(
         "There are already {limit} pending build requests for this exec job. Wait for one request to finish."
     )]
@@ -88,6 +90,7 @@ impl Refusal for BuildRequestRefusal {
             Self::UploadSessionAlreadyDispatched
             | Self::BlobsStillMissing { .. }
             | Self::CacheStorageFull
+            | Self::UploadStorageLimitReachedForUser
             | Self::TooManyUnfinishedBuildRequests { .. }
             | Self::BuildRequestTooDeep { .. } => RefusalStatus::Conflict,
             Self::UploadSessionExpired => RefusalStatus::Gone,

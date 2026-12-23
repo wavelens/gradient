@@ -4,16 +4,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::Wakeups;
 use gradient_entity::cache::Model as MCache;
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_types::NarStoreKind;
-use gradient_types::ids::{CacheId, ProjectId};
+use gradient_types::ids::{CacheId, ProjectId, UserId};
 use sea_orm::sea_query::{Alias, Expr};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 use std::time::{Duration, Instant};
 
 pub const STORAGE_HEADROOM_BYTES: i64 = 10 * 1024 * 1024;
 const FREE_BYTES_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(60);
+pub const UPLOAD_STORAGE_LIMIT_ERROR: &str = "Your uploads reached the storage limit per user, and this upload does not fit. Delete stored paths from your caches first. Deleted paths count until the next clean-up, up to a day after the upload.";
 
 /// Postgres is widening `SUM(int8)` to `NUMERIC`.
 /// A `NUMERIC` sum is failing to decode into `Option<i64>`.
@@ -32,6 +34,12 @@ pub fn admission_bytes(kind: NarStoreKind, declared_file_size: u64, nar_size: u6
 }
 
 const BYTES_PER_GB: i64 = 1024 * 1024 * 1024;
+const MIN_FREE_STORAGE_PERCENT: i64 = 10;
+
+pub(crate) fn min_free_bytes(limit_gb: u32) -> i64 {
+    limit_to_bytes(i64::from(limit_gb))
+        .map_or(i64::MIN, |limit| limit / 100 * MIN_FREE_STORAGE_PERCENT)
+}
 
 fn limit_to_bytes(max_storage_gb: i64) -> Option<i64> {
     if max_storage_gb <= 0 {
@@ -76,6 +84,36 @@ pub async fn instance_used_bytes<C: ConnectionTrait>(db: &C) -> Result<i64, sea_
         .await?
         .flatten();
     Ok(sum.unwrap_or(0))
+}
+
+pub async fn sum_user_file_bytes<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+) -> Result<i64, sea_orm::DbErr> {
+    use gradient_entity::cached_path::{Column as CCP, Entity as ECP};
+    let sum: Option<i64> = ECP::find()
+        .select_only()
+        .column_as(file_size_sum_bigint(), "total")
+        .filter(CCP::StorageLimitUser.eq(user))
+        .into_tuple()
+        .one(db)
+        .await?
+        .flatten();
+    Ok(sum.unwrap_or(0))
+}
+
+pub async fn upload_fits_storage_limit<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+    user_limit_gb: u32,
+    declared: u64,
+) -> Result<bool, sea_orm::DbErr> {
+    let Some(limit) = limit_to_bytes(i64::from(user_limit_gb)) else {
+        return Ok(true);
+    };
+    let declared = i64::try_from(declared).unwrap_or(i64::MAX);
+    let used = sum_user_file_bytes(db, user).await?;
+    Ok(used < limit && used.saturating_add(declared) <= limit)
 }
 
 pub async fn project_writable_caches<C: ConnectionTrait>(
@@ -123,6 +161,10 @@ pub(super) struct CacheFreeBytes {
 }
 
 impl FreeStorageBytesSnapshot {
+    pub fn instance_free(&self) -> i64 {
+        self.instance_free
+    }
+
     pub(super) fn has_room_for(&self, declared: i64) -> bool {
         declared
             .checked_add(STORAGE_HEADROOM_BYTES)
@@ -234,6 +276,7 @@ impl FreeBytesForUploads {
     pub async fn admit_upload_to_project_writable_caches<C: ConnectionTrait>(
         &mut self,
         db: &C,
+        wake: &Wakeups,
         project: ProjectId,
         instance_limit_gb: u32,
         declared: u64,
@@ -244,7 +287,12 @@ impl FreeBytesForUploads {
             .filter(FreeStorageBytesSnapshot::is_recent);
         let snapshot = match fresh {
             Some(snapshot) => snapshot,
-            None => read_project_writable_caches_free_bytes(db, project, instance_limit_gb).await?,
+            None => {
+                let read =
+                    read_project_writable_caches_free_bytes(db, project, instance_limit_gb).await?;
+                wake.start_cleanup_if_storage_low(read.instance_free, instance_limit_gb);
+                read
+            }
         };
         let snapshot = self.snapshot.insert(snapshot);
         if snapshot.try_reserve_upload_bytes_in_instance_and_cache_with_headroom(declared) {
@@ -377,11 +425,23 @@ mod tests {
         let project = ProjectId::now_v7();
 
         let first = session
-            .admit_upload_to_project_writable_caches(&connection, project, 0, 60 * MIB)
+            .admit_upload_to_project_writable_caches(
+                &connection,
+                &Wakeups::default(),
+                project,
+                0,
+                60 * MIB,
+            )
             .await
             .unwrap();
         let second = session
-            .admit_upload_to_project_writable_caches(&connection, project, 0, 60 * MIB)
+            .admit_upload_to_project_writable_caches(
+                &connection,
+                &Wakeups::default(),
+                project,
+                0,
+                60 * MIB,
+            )
             .await
             .unwrap();
 
@@ -440,7 +500,13 @@ mod tests {
         };
 
         let refusal = job
-            .admit_upload_to_project_writable_caches(&connection, project, 0, 60 * MIB)
+            .admit_upload_to_project_writable_caches(
+                &connection,
+                &Wakeups::default(),
+                project,
+                0,
+                60 * MIB,
+            )
             .await
             .unwrap();
 

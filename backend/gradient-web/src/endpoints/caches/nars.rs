@@ -777,6 +777,7 @@ mod pinning_cached_paths_tests {
         let deletable = gradient_db::maintenance::gc::scan_deletable_path_hashes(
             &db.worker_db,
             gradient_types::now() + chrono::Duration::days(1),
+            gradient_types::now() + chrono::Duration::days(1),
         )
         .await
         .expect("Garbage collection scan");
@@ -910,6 +911,7 @@ mod pinning_cached_paths_tests {
             .expect("Test removed pin");
         let deletable = gradient_db::maintenance::gc::scan_deletable_path_hashes(
             &db.worker_db,
+            gradient_types::now() + chrono::Duration::days(1),
             gradient_types::now() + chrono::Duration::days(1),
         )
         .await

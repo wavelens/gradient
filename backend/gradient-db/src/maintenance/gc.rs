@@ -99,6 +99,16 @@ fn order_referrers_first(
     ordered
 }
 
+pub fn cached_path_delete_condition(unused_since: &str, deletable_before: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM cached_path_signature s WHERE s.cached_path = cp.id)
+         AND (cp.created_at < {unused_since}
+              OR (cp.storage_limit_user IS NOT NULL AND cp.created_at < {deletable_before}
+                  AND NOT EXISTS (SELECT 1 FROM store_path_content_producer p
+                                  WHERE p.cached_path = cp.id AND p.cache IS NULL)))"
+    )
+}
+
 fn scan_deletable_path_hashes_sql() -> String {
     format!(
         "WITH RECURSIVE
@@ -109,9 +119,7 @@ fn scan_deletable_path_hashes_sql() -> String {
                             WHERE s.cached_path = cp.id
                               AND s.pinned_at IS NULL
                               AND coalesce(s.last_fetched_at, s.created_at) < $1)
-                    OR (cp.created_at < $1
-                        AND NOT EXISTS (SELECT 1 FROM cached_path_signature s
-                                        WHERE s.cached_path = cp.id)))
+                    OR ({unclaimed}))
                AND NOT EXISTS (SELECT 1 FROM derivation d WHERE d.hash = cp.hash)
                AND NOT EXISTS (SELECT 1 FROM derivation_input_source s WHERE s.hash = cp.hash)),
          non_root_derivations_producing_cached_path_hash AS MATERIALIZED (
@@ -130,6 +138,7 @@ fn scan_deletable_path_hashes_sql() -> String {
              SELECT 1 FROM derivation_output o
              JOIN reachable_non_root_derivations r ON r.derivation = o.derivation
              WHERE o.hash = c.hash)",
+        unclaimed = cached_path_delete_condition("$1", "$2"),
         output_root = derivation_is_garbage_collection_root_predicate("o.derivation"),
         reachability = build_gc_root_reachability_cte_bodies(
             "reachable_non_root_derivations",
@@ -140,7 +149,7 @@ fn scan_deletable_path_hashes_sql() -> String {
 
 crate::sql_fn! {
     SCAN_DELETABLE_PATH_HASHES = scan_deletable_path_hashes_sql,
-        params = [Now],
+        params = [Now, Now],
         tier = Sweep,
         budget = crate::sql::Budget::sweep().buffers(1_500_000)
             .because("read all cached paths and their cache claims before a scan can name a dead path"),
@@ -150,6 +159,7 @@ crate::sql_fn! {
 pub async fn scan_deletable_path_hashes<C>(
     db: &C,
     unused_since: NaiveDateTime,
+    deletable_before: NaiveDateTime,
 ) -> Result<Vec<String>, sea_orm::DbErr>
 where
     C: ConnectionTrait
@@ -160,7 +170,10 @@ where
     let walk = crate::graph::walks::begin_walk(db, &SCAN_DELETABLE_PATH_HASHES).await?;
     let rows = walk
         .query_all_raw(
-            SCAN_DELETABLE_PATH_HASHES.bind([sea_orm::Value::ChronoDateTime(Some(unused_since))]),
+            SCAN_DELETABLE_PATH_HASHES.bind(
+                [unused_since, deletable_before]
+                    .map(|cutoff| sea_orm::Value::ChronoDateTime(Some(cutoff))),
+            ),
         )
         .await?;
     walk.commit().await?;
@@ -996,7 +1009,7 @@ mod tests {
             .query_all_raw(GC_ORPHAN_CANDIDATES.bind([cutoff()]))
             .await
             .expect("the orphan scan runs"));
-        let mut new_paths = scan_deletable_path_hashes(conn, test_date())
+        let mut new_paths = scan_deletable_path_hashes(conn, test_date(), test_date())
             .await
             .expect("the cached path scan runs");
         new_paths.sort_unstable();

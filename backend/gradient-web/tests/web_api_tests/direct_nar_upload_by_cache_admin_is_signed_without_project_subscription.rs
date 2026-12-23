@@ -67,7 +67,10 @@ async fn direct_nar_upload_by_cache_admin_is_signed_without_project_subscription
         .nar_storage(NarStore::local(nar_dir.path()).expect("a local NAR store"))
         .graph(Arc::clone(&graph))
         .cli(move |cli| cli.secrets.crypt_file = crypt_file)
-        .config(move |config| config.server.base_dir = base_dir_path)
+        .config(move |config| {
+            config.server.base_dir = base_dir_path;
+            config.cache.max_user_storage_gb = 1;
+        })
         .build();
     graph
         .spawn(state.db(), None, None)
@@ -163,6 +166,15 @@ async fn direct_nar_upload_by_cache_admin_is_signed_without_project_subscription
         ),
         (vec!["1".to_owned()], vec!["0".to_owned()], 1),
         "A second upload with other content is refused until the signed copy is deleted. The next upload lifts the removal and gets a signature."
+    );
+
+    db.execute("UPDATE cached_path SET file_size = 1024::bigint * 1024 * 1024")
+        .await;
+    let over_the_user_limit = upload(other_content).await;
+    over_the_user_limit.assert_status(StatusCode::CONFLICT);
+    assert_eq!(
+        over_the_user_limit.json::<serde_json::Value>()["message"],
+        serde_json::json!(gradient_db::caches::capacity::UPLOAD_STORAGE_LIMIT_ERROR)
     );
     drop(server);
     db.finish().await;

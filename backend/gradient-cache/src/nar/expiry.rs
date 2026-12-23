@@ -22,15 +22,21 @@ pub(crate) async fn evict_expired_cached_paths(db: &DbContext, graph: &Graph) ->
         i64::from(db.config.gc.nar_upload_grace_hours),
     );
     let unused_since = scanned_at - chrono::Duration::hours(keep);
-    let expired =
-        gradient_db::maintenance::gc::scan_deletable_path_hashes(&db.worker_db, unused_since)
-            .await
-            .context("select expired cached paths")?;
+    let deletable_before =
+        scanned_at - chrono::Duration::hours(i64::from(db.config.gc.nar_upload_grace_hours));
+    let expired = gradient_db::maintenance::gc::scan_deletable_path_hashes(
+        &db.worker_db,
+        unused_since,
+        deletable_before,
+    )
+    .await
+    .context("select expired cached paths")?;
 
     let (report, failure) = match graph
         .gc(GcRequest::UnusedCacheClaims {
             hashes: expired,
             unused_since,
+            deletable_before,
             scanned_at,
         })
         .await

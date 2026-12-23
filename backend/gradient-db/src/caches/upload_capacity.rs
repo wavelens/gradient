@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use gradient_types::ids::{CacheId, ProjectId};
 use sea_orm::ConnectionTrait;
 
+use crate::Wakeups;
+
 use super::capacity::{
     FreeStorageBytesSnapshot, build_upload_refusal_message_for_full_caches,
     read_project_writable_caches_free_bytes,
@@ -100,6 +102,7 @@ impl UploadCapacity {
     pub async fn reserve_project_upload<C: ConnectionTrait>(
         &self,
         db: &C,
+        wake: &Wakeups,
         project: ProjectId,
         instance_limit_gb: u32,
         declared: u64,
@@ -110,9 +113,10 @@ impl UploadCapacity {
             Some(recent) => recent,
             None => {
                 let before = lock(&self.upload_bytes).clone();
-                read_project_writable_caches_free_bytes(db, project, instance_limit_gb)
-                    .await?
-                    .with_free_bytes_changed_by(|target| before.of(target).stored)
+                let read =
+                    read_project_writable_caches_free_bytes(db, project, instance_limit_gb).await?;
+                wake.start_cleanup_if_storage_low(read.instance_free, instance_limit_gb);
+                read.with_free_bytes_changed_by(|target| before.of(target).stored)
             }
         };
         let free = snapshot.insert(free);
@@ -249,7 +253,8 @@ mod tests {
         .await
         .unwrap();
         let capacity = UploadCapacity::default();
-        let reserve = || capacity.reserve_project_upload(&connection, project, 0, 600 * MIB);
+        let wake = Wakeups::default();
+        let reserve = || capacity.reserve_project_upload(&connection, &wake, project, 0, 600 * MIB);
 
         reserve().await.unwrap().unwrap().mark_stored();
         assert!(reserve().await.unwrap().is_err());

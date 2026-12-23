@@ -8,6 +8,7 @@ use crate::session::Session;
 use crate::store_paths::StoredPathInfo;
 use async_compression::Level;
 use async_compression::tokio::write::ZstdEncoder;
+use gradient_db::caches::capacity::{UPLOAD_STORAGE_LIMIT_ERROR, upload_fits_storage_limit};
 use gradient_db::caches::upload_capacity::UploadReservation;
 use gradient_db::upload_reference_check::{
     UploadDestination, first_unreadable_reference_for_uploader,
@@ -88,10 +89,25 @@ pub async fn stage(
         drop(claim);
         return check_uploaded_nar_matches_stored_path(reader, info, known).await;
     }
+    let user = session
+        .owner
+        .user_id()
+        .unwrap_or(session.project.created_by);
+    anyhow::ensure!(
+        upload_fits_storage_limit(
+            &handles.db.web_db,
+            user,
+            handles.db.config.cache.max_user_storage_gb,
+            info.nar_size,
+        )
+        .await?,
+        UPLOAD_STORAGE_LIMIT_ERROR
+    );
     let reservation = handles
         .upload_capacity
         .reserve_project_upload(
             &handles.db.web_db,
+            &handles.db.wake,
             session.project.id,
             handles.db.config.cache.max_storage_gb,
             info.nar_size,

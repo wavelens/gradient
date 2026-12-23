@@ -621,6 +621,7 @@ impl InboundContext<'_> {
             .or_default()
             .admit_upload_to_project_writable_caches(
                 &db.worker_db,
+                &db.wake,
                 project,
                 db.config.cache.max_storage_gb,
                 size,

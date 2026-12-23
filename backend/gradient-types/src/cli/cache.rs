@@ -30,6 +30,14 @@ pub struct CacheArgs {
     #[arg(default_value_t = 0)]
     pub max_storage_gb: u32,
 
+    /// Storage limit for the uploads of one user account (GB). Every stored path that the user
+    /// uploaded counts until the server deletes the file, also after the deletion of the cache. An
+    /// upload with a key of a cache counts for the user who created that cache. An upload with a key
+    /// of a project counts for the user who created that project. Build outputs from workers do not
+    /// count. Use `0` to disable this limit.
+    #[arg(default_value_t = 0)]
+    pub max_user_storage_gb: u32,
+
     /// Seconds between passes that sign unsigned cache entries. Uploads receive a signature at
     /// once. Only three kinds of rows need this pass. They are subscription placeholders, unsigned
     /// leftovers and published dependency outputs. The cache publishes dependency outputs every

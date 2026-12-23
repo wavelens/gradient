@@ -25,7 +25,7 @@ pub use gradient_api_types::{
 };
 use gradient_core::ServerState;
 use gradient_db::DbContext;
-use gradient_db::caches::capacity::project_caches_all_full;
+use gradient_db::caches::capacity::{project_caches_all_full, upload_fits_storage_limit};
 use gradient_db::exec_jobs::reads::{
     count_parent_job_levels, count_unfinished_exec_job_evaluations,
 };
@@ -197,6 +197,16 @@ pub(super) async fn finalize_build_request(
     .await?;
     let base = options.source.map(parse_base_commit).transpose()?;
     refuse_when_caches_full(&db.web_db, &db.config, project.id).await?;
+    if !upload_fits_storage_limit(
+        &db.web_db,
+        caller.user.id,
+        db.config.cache.max_user_storage_gb,
+        nar.compressed_bytes.len() as u64,
+    )
+    .await?
+    {
+        return Err(BuildRequestRefusal::UploadStorageLimitReachedForUser.into());
+    }
 
     let mapper = db.project_mapper(project.id).await?;
     let stored = stored_source_path(&mapper, &nar.store_path)?;

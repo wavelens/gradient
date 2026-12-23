@@ -97,6 +97,17 @@ gradient_db::sql_fn! {
     CANDIDATE_STORE_PATH_HASHES_STILL_SAFE_TO_DELETE_QUERY = candidate_store_path_hashes_still_safe_to_delete_query,
         params = [CachedPathHashes(64), Now],
         tier = Sweep;
+
+    SELECT_CACHED_PATH_IDS_WITHOUT_CACHE_SIGNATURE_BEFORE_CUTOFF = select_uncached_file_ids_sql,
+        params = [CachedPathHashes(64), Now, Now],
+        tier = Sweep;
+}
+
+fn select_uncached_file_ids_sql() -> String {
+    format!(
+        "SELECT cp.id FROM cached_path cp WHERE cp.hash = ANY($1::text[]) AND {}",
+        gradient_db::maintenance::gc::cached_path_delete_condition("$2", "$3"),
+    )
 }
 
 gradient_db::sql! {
@@ -104,12 +115,6 @@ gradient_db::sql! {
              WHERE s.cached_path = cp.id AND cp.hash = ANY($1::text[]) \
                AND s.pinned_at IS NULL \
                AND coalesce(s.last_fetched_at, s.created_at) < $2",
-        params = [CachedPathHashes(64), Now],
-        tier = Sweep;
-
-    SELECT_CACHED_PATH_IDS_WITHOUT_CACHE_SIGNATURE_BEFORE_CUTOFF = "SELECT cp.id FROM cached_path cp \
-             WHERE cp.hash = ANY($1::text[]) AND cp.created_at < $2 \
-               AND NOT EXISTS (SELECT 1 FROM cached_path_signature s WHERE s.cached_path = cp.id)",
         params = [CachedPathHashes(64), Now],
         tier = Sweep;
 
@@ -173,11 +178,13 @@ impl GcRequest {
             GcRequest::UnusedCacheClaims {
                 hashes,
                 unused_since,
+                deletable_before,
                 scanned_at,
             } => parts(hashes, MAX_GC_BATCH_SIZE, |hashes| {
                 GcRequest::UnusedCacheClaims {
                     hashes,
                     unused_since,
+                    deletable_before,
                     scanned_at,
                 }
             }),
@@ -236,8 +243,9 @@ pub(crate) async fn apply(ctx: &DbContext, req: GcRequest) -> Result<GcReport> {
         GcRequest::UnusedCacheClaims {
             hashes,
             unused_since,
+            deletable_before,
             scanned_at,
-        } => delete_unused_claims(ctx, &hashes, unused_since, scanned_at).await,
+        } => delete_unused_claims(ctx, &hashes, unused_since, deletable_before, scanned_at).await,
         GcRequest::RetireCachedPathsWithMissingNarFiles { ids } => {
             retire_outputs_in_savepoint_and_report_unreferenced_object_storage_keys(
                 ctx,
@@ -384,6 +392,7 @@ async fn delete_unused_claims(
     ctx: &DbContext,
     hashes: &[String],
     unused_since: NaiveDateTime,
+    deletable_before: NaiveDateTime,
     scanned_at: NaiveDateTime,
 ) -> Result<GcReport> {
     let db = &ctx.worker_db;
@@ -393,6 +402,7 @@ async fn delete_unused_claims(
     }
 
     let unused_since = Value::ChronoDateTime(Some(unused_since));
+    let deletable_before = Value::ChronoDateTime(Some(deletable_before));
     let deleted_claim_row_count = db
         .execute_raw(
             GC_DELETE_STALE_CLAIMS.bind([still_stale.clone().into(), unused_since.clone()]),
@@ -403,8 +413,11 @@ async fn delete_unused_claims(
 
     let unclaimed: Vec<CachedPathId> = db
         .query_all_raw(
-            SELECT_CACHED_PATH_IDS_WITHOUT_CACHE_SIGNATURE_BEFORE_CUTOFF
-                .bind([still_stale.into(), unused_since]),
+            SELECT_CACHED_PATH_IDS_WITHOUT_CACHE_SIGNATURE_BEFORE_CUTOFF.bind([
+                still_stale.into(),
+                unused_since,
+                deletable_before,
+            ]),
         )
         .await
         .context("GC: select the paths left without a cache claim")?

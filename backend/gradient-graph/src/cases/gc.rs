@@ -11,7 +11,7 @@ use gradient_db::cached_paths::{
     clear_cache_claim_pin_for_cached_path_hashes,
     set_claim_pin_timestamp_and_user_for_cached_path_hashes,
 };
-use gradient_db::caches::capacity::sum_file_sizes_for_cache;
+use gradient_db::caches::capacity::{sum_file_sizes_for_cache, sum_user_file_bytes};
 use gradient_db::maintenance::gc::scan_deletable_path_hashes;
 use gradient_db::scheduling::build_attempt::latest_attempt_evaluation;
 use gradient_db::scheduling::dependency_graph::EvaluationDerivation;
@@ -19,17 +19,18 @@ use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{self, AttemptOutcome};
 use gradient_entity::cache;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::{CacheId, EvaluationId};
-use gradient_entity::{derivation_build, derivation_metric};
+use gradient_entity::ids::{CacheId, EvaluationId, UserId};
+use gradient_entity::store_path_content_producer::CacheUploadChannel;
+use gradient_entity::{derivation_build, derivation_metric, user};
 use gradient_fixtures::shape::shape;
-use sea_orm::{ConnectionTrait, EntityTrait};
+use sea_orm::{ConnectionTrait, EntityTrait, IntoActiveModel};
 
 use super::{
-    A, A_OUT, B, B_OUT, C, C_OUT, Case, D, F, F_OUT, N, N_OUT, O, O_OUT, O2, O2_OUT, X, X_OUT, Y,
-    Y_OUT, as_set, chain, chain_done, diamond, drv, nar, narinfo, t0, with_attr, with_output,
-    with_references,
+    A, A_OUT, B, B_OUT, C, C_OUT, Case, D, F, F_OUT, N, N_OUT, O, O_OUT, O2, O2_OUT, SOURCE, X,
+    X_OUT, Y, Y_OUT, as_set, chain, chain_done, diamond, drv, nar, narinfo, t0, with_attr,
+    with_output, with_references,
 };
-use crate::messages::{GcReport, GcRequest};
+use crate::messages::{GcReport, GcRequest, NarCommit, StoredContentProducer};
 
 fn older_than_the_scan() -> NaiveDateTime {
     t0() - Duration::hours(48)
@@ -47,7 +48,7 @@ async fn gc_derivations(case: &Case, candidates: &[&str]) -> GcReport {
 }
 
 async fn gc_unused_cache_claims(case: &Case, unused_since: NaiveDateTime) -> GcReport {
-    let hashes = scan_deletable_path_hashes(&case.ctx.worker_db, unused_since)
+    let hashes = scan_deletable_path_hashes(&case.ctx.worker_db, unused_since, unused_since)
         .await
         .expect("the scan runs");
     assert!(
@@ -57,6 +58,7 @@ async fn gc_unused_cache_claims(case: &Case, unused_since: NaiveDateTime) -> GcR
     case.gc(GcRequest::UnusedCacheClaims {
         hashes,
         unused_since,
+        deletable_before: unused_since,
         scanned_at: t0(),
     })
     .await
@@ -68,15 +70,161 @@ async fn gc_evaluations(case: &Case, ids: &[EvaluationId]) -> GcReport {
 
 // Q23, Q24: the scan alone can tell a live path, so C05 and C07 pass its list to the writer.
 async fn paths_the_scan_lists(case: &Case) -> BTreeSet<String> {
-    scan_deletable_path_hashes(&case.ctx.worker_db, gradient_types::now())
-        .await
-        .expect("the scan runs")
-        .into_iter()
-        .collect()
+    scan_deletable_path_hashes(
+        &case.ctx.worker_db,
+        gradient_types::now(),
+        gradient_types::now(),
+    )
+    .await
+    .expect("the scan runs")
+    .into_iter()
+    .collect()
 }
 
 async fn stored(case: &Case, hash: &str) -> bool {
     case.find_cached_path(hash).await.is_some()
+}
+
+#[tokio::test]
+async fn cache_upload_counts_for_its_user_after_cache_deletion_and_goes_after_the_upload_grace() {
+    let e1 = EvaluationId::now_v7();
+    let cache = CacheId::now_v7();
+    let case = Case::start(chain(e1).into_cache(cache).keyed(Case::key())).await;
+    let project = case.db.project_of(e1).await;
+    let user = gradient_fixtures::rows::user().id;
+    case.commit_nar(NarCommit {
+        producer: StoredContentProducer::Upload {
+            caches: vec![cache],
+            user: None,
+            api_key: None,
+            channel: CacheUploadChannel::RestHttpApiUpload,
+        },
+        ..nar(SOURCE, "source")
+    })
+    .await;
+    case.commit_nar(NarCommit {
+        producer: StoredContentProducer::ProjectUserContentUpload {
+            project,
+            user: None,
+            channel: CacheUploadChannel::SshNixStoreUpload,
+            may_be_signed: true,
+        },
+        ..nar(X_OUT, "x")
+    })
+    .await;
+    case.commit_nar(nar(Y_OUT, "y")).await;
+
+    let uploaded = case.cached_path(SOURCE).await.file_size.unwrap_or_default()
+        + case.cached_path(X_OUT).await.file_size.unwrap_or_default();
+    case.sql(&format!("DELETE FROM cache WHERE id = '{cache}'"))
+        .await;
+    let counted = sum_user_file_bytes(&case.ctx.worker_db, user)
+        .await
+        .expect("the sum is read");
+    assert_eq!(
+        counted, uploaded,
+        "after the deletion of the cache: both uploads count, the worker output does not"
+    );
+
+    let now = gradient_types::now();
+    let (unused_since, deletable_before) = (now - Duration::days(14), now - Duration::hours(24));
+    let collect = async || {
+        let hashes =
+            scan_deletable_path_hashes(&case.ctx.worker_db, unused_since, deletable_before)
+                .await
+                .expect("the scan runs");
+        case.gc(GcRequest::UnusedCacheClaims {
+            hashes,
+            unused_since,
+            deletable_before,
+            scanned_at: now,
+        })
+        .await;
+    };
+    collect().await;
+    assert!(
+        stored(&case, SOURCE).await,
+        "within the grace: SOURCE stays"
+    );
+
+    case.sql("UPDATE cached_path SET created_at = created_at - interval '2 days'")
+        .await;
+    collect().await;
+    assert_eq!(
+        (
+            stored(&case, SOURCE).await,
+            stored(&case, X_OUT).await,
+            stored(&case, Y_OUT).await
+        ),
+        (false, true, true),
+        "after the grace: only the upload to the deleted cache goes"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn deleted_file_counts_for_other_cache_owner() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let (c1, c2) = (CacheId::now_v7(), CacheId::now_v7());
+    let case = Case::start(
+        chain(e1)
+            .into_cache(c1)
+            .keyed(Case::key())
+            .evaluation(e2)
+            .into_cache(c2)
+            .keyed(Case::key()),
+    )
+    .await;
+    let first = gradient_fixtures::rows::user();
+    let second = user::Model {
+        id: UserId::now_v7(),
+        username: "second".into(),
+        email: "second@example.com".into(),
+        ..first.clone()
+    };
+    user::Entity::insert(second.clone().into_active_model())
+        .exec(&case.ctx.worker_db)
+        .await
+        .expect("the second user is written");
+    case.sql(&format!(
+        "UPDATE cache SET created_by = '{}' WHERE id = '{c2}'",
+        second.id
+    ))
+    .await;
+    let upload = |cache, hash, name| NarCommit {
+        producer: StoredContentProducer::Upload {
+            caches: vec![cache],
+            user: None,
+            api_key: None,
+            channel: CacheUploadChannel::RestHttpApiUpload,
+        },
+        ..nar(hash, name)
+    };
+    for cache in [c1, c2] {
+        case.commit_nar(upload(cache, SOURCE, "source")).await;
+    }
+    case.commit_nar(upload(c1, X_OUT, "x")).await;
+    let size = case.cached_path(SOURCE).await.file_size.unwrap_or_default();
+    let size_of_x = case.cached_path(X_OUT).await.file_size.unwrap_or_default();
+    let used = async || {
+        let db = &case.ctx.worker_db;
+        let first = sum_user_file_bytes(db, first.id).await.expect("a sum");
+        let second = sum_user_file_bytes(db, second.id).await.expect("a sum");
+        (first, second)
+    };
+    assert_eq!(used().await, (size + size_of_x, 0), "after the uploads");
+
+    case.sql(&format!(
+        "DELETE FROM cached_path_signature WHERE cache = '{c1}'"
+    ))
+    .await;
+
+    assert_eq!(
+        used().await,
+        (size_of_x, size),
+        "after the deletion: X counts until its file is deleted"
+    );
+    case.finish().await;
 }
 
 #[tokio::test]

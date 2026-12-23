@@ -400,6 +400,7 @@ pub enum GcRequest {
     UnusedCacheClaims {
         hashes: Vec<String>,
         unused_since: NaiveDateTime,
+        deletable_before: NaiveDateTime,
         scanned_at: NaiveDateTime,
     },
     /// The storage probe can already detect a missing NAR file, so live paths lose that row too.

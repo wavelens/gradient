@@ -80,11 +80,15 @@ async fn k01_cache_expiry_scan_keeps_drv_file_and_input_source_of_unreachable_wa
         store_path_name_hash_part(B_INPUT_SOURCE_PATCH_STORE_PATH_NAME).to_owned(),
     ]);
     let collect_expired_cached_store_path_hashes = || async {
-        scan_deletable_path_hashes(&case.ctx.worker_db, gradient_types::now())
-            .await
-            .expect("the scan runs")
-            .into_iter()
-            .collect::<BTreeSet<String>>()
+        scan_deletable_path_hashes(
+            &case.ctx.worker_db,
+            gradient_types::now(),
+            gradient_types::now(),
+        )
+        .await
+        .expect("the scan runs")
+        .into_iter()
+        .collect::<BTreeSet<String>>()
     };
 
     let listed = collect_expired_cached_store_path_hashes().await;

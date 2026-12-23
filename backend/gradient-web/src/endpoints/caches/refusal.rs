@@ -7,6 +7,12 @@
 use crate::error::{ErrorCode, WebResult};
 use crate::permissions::CachePermission;
 use crate::refusal::{Refusal, RefusalStatus};
+use crate::scope::UserOrApiKey;
+use gradient_core::ServerState;
+use gradient_db::caches::capacity::{
+    UPLOAD_STORAGE_LIMIT_ERROR, read_cache_free_bytes_snapshot_and_instance_from_database,
+    upload_fits_storage_limit,
+};
 use gradient_types::MCache;
 use gradient_util::upstream_cache_credential::UpstreamCacheCredentialError;
 
@@ -124,6 +130,8 @@ pub(crate) enum CacheRefusal {
         "Cache {cache} has no free space for an upload of {declared} bytes and 10 MiB of headroom within the storage limit of the cache or instance. Delete stored paths before the upload, or raise the storage limit."
     )]
     CacheStorageLimitReachedForUpload { cache: String, declared: u64 },
+    #[error("{UPLOAD_STORAGE_LIMIT_ERROR}")]
+    UploadStorageLimitReachedForUser,
     #[error(
         "This cache already has a signed copy of {store_path} with other content. Delete that copy from the cache before the upload."
     )]
@@ -138,18 +146,26 @@ pub(crate) enum CacheRefusal {
 }
 
 pub(crate) async fn refuse_upload_when_nar_size_exceeds_free_storage(
-    db: &impl sea_orm::ConnectionTrait,
+    state: &ServerState,
     cache: &MCache,
-    instance_limit_gb: u32,
+    uploader: &UserOrApiKey,
     declared: u64,
 ) -> WebResult<()> {
+    let db = &state.web_db;
+    let limits = &state.config.cache;
+    let user = match uploader {
+        UserOrApiKey::User(user) => user.id,
+        UserOrApiKey::ApiKey(_) => cache.created_by,
+    };
+    if !upload_fits_storage_limit(db, user, limits.max_user_storage_gb, declared).await? {
+        return Err(CacheRefusal::UploadStorageLimitReachedForUser.into());
+    }
     let mut snapshot =
-        gradient_db::caches::capacity::read_cache_free_bytes_snapshot_and_instance_from_database(
-            db,
-            cache,
-            instance_limit_gb,
-        )
-        .await?;
+        read_cache_free_bytes_snapshot_and_instance_from_database(db, cache, limits.max_storage_gb)
+            .await?;
+    state
+        .wake
+        .start_cleanup_if_storage_low(snapshot.instance_free(), limits.max_storage_gb);
     if !snapshot.try_reserve_upload_bytes_in_instance_and_cache_with_headroom(declared) {
         return Err(CacheRefusal::CacheStorageLimitReachedForUpload {
             cache: cache.name.clone(),
@@ -172,6 +188,7 @@ impl Refusal for CacheRefusal {
             Self::SignaturePending | Self::NotRecorded(_) => RefusalStatus::NotFound,
             Self::NarTooLarge { .. } => RefusalStatus::PayloadTooLarge,
             Self::CacheStorageLimitReachedForUpload { .. }
+            | Self::UploadStorageLimitReachedForUser
             | Self::SignedCopyDiffers { .. }
             | Self::ReferencedPathNotStored { .. } => RefusalStatus::Conflict,
             Self::ConnectionCapacityReached | Self::TooManyConnectionsFromIp => {

@@ -181,6 +181,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Build requests over SSH can only name `.drv` files and input sources that the project stored or can read from a cache with `trust.isolateProjects = true`.
 - Members of other projects can no longer read a shared build in `trust.isolateProjects = true`. Diagnostic reports leave out jobs, failure messages and stored paths of other projects.
 - Overrides that use store paths for flake inputs need a path that the project stored or can read from a cache in `trust.isolateProjects = true`. The server refuses other store paths with `400`. Overrides from before the switch remain.
+- Shared builds stay shared with `trust.isolateProjects = true` for status, outputs and logs. A public cache can distribute only build logs from public projects. Build measurements and worker names in the statistics come only from projects that users can view.
 - `trust.isolateProjects` does not separate the Nix store of a worker. Projects without trust in each other need their own workers.
 
 ### Cache Contents and Download Links
@@ -218,6 +219,8 @@ ORDER BY cache.name, stored.package;
 - The server now writes an id into the NAR storage (file `nars/storage-id`) and into the database. Cleanup deletes nothing when the ids differ or the file is missing. An unmounted volume or wrong storage settings can't empty the database.
 - The first cleanup after the upgrade needs at least one of the 100 newest stored files. The error in the server log names the file to write after a permanent loss of the stored files.
 - Copy `nars/storage-id` together with the other files to a new NAR storage.
+- `services.gradient.cache.maxUserStorageGb` can limit the storage that the uploads of one user take up. The default `0` sets no limit. Uploads with the key of a cache or project count for its creator. Build outputs of workers do not count.
+- Uploads that no cache holds any more are removable after the upload grace time. A storage clean-up can start early below 10 % free storage under `cache.maxStorageGb`.
 - The server unit now needs the mount of `baseDir`. The server can't start before that mount.
 - The server won't start if both `storage.backend = "nix-store"` and `trust.isolateProjects = true` are active at the same time. All projects share the host's Nix store. Use the `"file"` or `"s3"` backend together with `trust.isolateProjects` instead.
 

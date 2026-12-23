@@ -347,7 +347,7 @@ async fn upsert_cached_paths(
         upserted.push(planned);
     }
     mark_server_computed_store_paths(db, &upserted).await?;
-    insert_cached_paths(db, &upserted).await?;
+    insert_cached_paths(db, commits, &upserted).await?;
     insert_store_path_content_producers(db, &producers).await?;
 
     Ok(upserted)
@@ -652,15 +652,19 @@ gradient_db::sql! {
 INSERT INTO cached_path
     (id, hash, nar_object_storage_key, package, file_hash, file_size, nar_size, nar_hash, ca,
      "references", deriver, debug_info_indexed, server_computed_hashes_and_sizes,
-     server_computed_store_path, created_at)
+     server_computed_store_path, storage_limit_user, created_at)
 SELECT r.id, r.hash, r.nar_object_storage_key, r.package, r.file_hash, r.file_size, r.nar_size,
        r.nar_hash, r.ca, r."references", r.deriver, r.debug_info_indexed,
-       r.server_computed_hashes_and_sizes, r.server_computed_store_path, r.created_at
+       r.server_computed_hashes_and_sizes, r.server_computed_store_path,
+       coalesce(r.uploaded_by_user, c.created_by, p.created_by), r.created_at
 FROM jsonb_to_recordset($1::jsonb) AS r(
     id uuid, hash text, nar_object_storage_key text, package text, file_hash text, file_size bigint,
     nar_size bigint, nar_hash text, ca text, "references" text, deriver text,
     debug_info_indexed boolean, server_computed_hashes_and_sizes boolean,
-    server_computed_store_path boolean, created_at timestamp)
+    server_computed_store_path boolean, uploaded_by_user uuid, upload_cache uuid,
+    uploading_project uuid, created_at timestamp)
+LEFT JOIN cache c ON c.id = r.upload_cache
+LEFT JOIN project p ON p.id = r.uploading_project
 "#,
         params = [Text(r#"[{"id": "00000000-0000-7000-8000-000000000001", "hash": "00000000000000000000000000000000", "nar_object_storage_key": "k", "package": "p", "file_hash": "sha256:f", "file_size": 1, "nar_size": 1, "nar_hash": "sha256:n", "references": "", "debug_info_indexed": false, "server_computed_hashes_and_sizes": true, "server_computed_store_path": false, "created_at": "2026-01-01T00:00:00"}]"#)],
         tier = Bulk;
@@ -700,11 +704,23 @@ async fn mark_server_computed_store_paths(
     Ok(())
 }
 
-async fn insert_cached_paths(db: &WorkerDb, upserted: &[Upserted]) -> anyhow::Result<()> {
+async fn insert_cached_paths(
+    db: &WorkerDb,
+    commits: &[NarCommit],
+    upserted: &[Upserted],
+) -> anyhow::Result<()> {
     let rows: Vec<serde_json::Value> = upserted
         .iter()
-        .filter(|u| u.created)
-        .map(|u| {
+        .zip(commits)
+        .filter(|(u, _)| u.created)
+        .map(|(u, commit)| {
+            let (uploaded_by_user, upload_cache, uploading_project) = match &commit.producer {
+                StoredContentProducer::Worker { .. } => (None, None, None),
+                StoredContentProducer::Upload { user, caches, .. } => (*user, caches.first(), None),
+                StoredContentProducer::ProjectUserContentUpload { user, project, .. } => {
+                    (*user, None, Some(project))
+                }
+            };
             let row = &u.row;
             serde_json::json!({
                 "id": row.id.into_inner(),
@@ -721,6 +737,9 @@ async fn insert_cached_paths(db: &WorkerDb, upserted: &[Upserted]) -> anyhow::Re
                 "debug_info_indexed": row.debug_info_indexed,
                 "server_computed_hashes_and_sizes": row.server_computed_hashes_and_sizes,
                 "server_computed_store_path": row.server_computed_store_path,
+                "uploaded_by_user": uploaded_by_user.map(|id| id.into_inner()),
+                "upload_cache": upload_cache.map(|id| id.into_inner()),
+                "uploading_project": uploading_project.map(|id| id.into_inner()),
                 "created_at": row.created_at,
             })
         })

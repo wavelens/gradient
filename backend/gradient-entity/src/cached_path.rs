@@ -8,7 +8,7 @@ use chrono::NaiveDateTime;
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::CachedPathId;
+use crate::ids::{CachedPathId, UserId};
 
 /// This row is the authoritative narinfo source for anything in our cache. The narinfo fields on
 /// `derivation_output` are only an upstream snapshot for paths not yet pulled.
@@ -30,6 +30,7 @@ pub struct Model {
     pub debug_info_indexed: bool,
     pub server_computed_hashes_and_sizes: bool,
     pub server_computed_store_path: bool,
+    pub storage_limit_user: Option<UserId>,
     pub created_at: NaiveDateTime,
 }
 

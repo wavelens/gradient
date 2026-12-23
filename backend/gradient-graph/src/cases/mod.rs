@@ -1032,6 +1032,7 @@ impl Case {
         self.gc(GcRequest::UnusedCacheClaims {
             hashes: hashes.into_iter().collect(),
             unused_since: chrono::Utc::now().naive_utc() + chrono::Duration::days(1),
+            deletable_before: chrono::Utc::now().naive_utc() + chrono::Duration::days(1),
             scanned_at: shared::t0(),
         })
         .await
