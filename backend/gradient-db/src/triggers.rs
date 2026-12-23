@@ -14,6 +14,8 @@ use sea_orm::{
     IntoActiveModel, QueryFilter, Value, sea_query::Expr,
 };
 
+pub const MAX_TRIGGERS_PER_TASK: usize = 50;
+
 pub async fn of_task<C: ConnectionTrait>(db: &C, task: TaskId) -> Result<Vec<MTaskTrigger>, DbErr> {
     ETaskTrigger::find()
         .filter(CTaskTrigger::Task.eq(task))

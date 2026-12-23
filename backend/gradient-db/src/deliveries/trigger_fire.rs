@@ -5,24 +5,34 @@
  */
 
 use chrono::NaiveDateTime;
-use gradient_types::TaskTriggerId;
+use gradient_types::{TaskId, TaskTriggerId};
 use sea_orm::{ConnectionTrait, DbErr};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
-use super::pending::{PendingDeliveryKind, enqueue_many, enqueue_or_increment_revision};
+use super::pending::{
+    PendingDeliveryKind, enqueue_after, enqueue_many, enqueue_or_increment_revision,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerFire {
     pub trigger: TaskTriggerId,
     pub last_fired_at: Option<NaiveDateTime>,
+    #[serde(default)]
+    pub requires_force_evaluation: bool,
 }
 
 impl TriggerFire {
     pub fn key(&self) -> String {
-        match self.last_fired_at {
-            Some(at) => format!("{}:{at}", self.trigger),
-            None => format!("{}:never", self.trigger),
-        }
+        let last_fired = self
+            .last_fired_at
+            .map_or_else(|| "never".to_owned(), |at| at.to_string());
+        let forced = if self.requires_force_evaluation {
+            ":forced"
+        } else {
+            ""
+        };
+        format!("{}:{last_fired}{forced}", self.trigger)
     }
 }
 
@@ -51,6 +61,41 @@ pub async fn enqueue_or_increment_trigger_fire_for_post_request<C: ConnectionTra
     enqueue_or_increment_revision(db, PendingDeliveryKind::TriggerFire, fire.key(), payload).await
 }
 
+pub async fn enqueue_default_trigger_fire_for_settings_change<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+) -> Result<(), DbErr> {
+    let Some(trigger) = crate::triggers::default_of_task(db, task).await? else {
+        return Ok(());
+    };
+    enqueue_or_increment_trigger_fire_for_post_request(
+        db,
+        &TriggerFire {
+            trigger: trigger.id,
+            last_fired_at: trigger.last_fired_at,
+            requires_force_evaluation: true,
+        },
+    )
+    .await
+}
+
+pub async fn enqueue_delayed_trigger_fire<C: ConnectionTrait>(
+    db: &C,
+    fire: &TriggerFire,
+    delay: Duration,
+) -> Result<(), DbErr> {
+    let payload = serde_json::to_value(fire)
+        .map_err(|e| DbErr::Custom(format!("encode a trigger fire: {e}")))?;
+    enqueue_after(
+        db,
+        PendingDeliveryKind::TriggerFire,
+        fire.key(),
+        payload,
+        delay,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,14 +112,24 @@ mod tests {
         let first = TriggerFire {
             trigger,
             last_fired_at: None,
+            requires_force_evaluation: false,
         };
         let later = TriggerFire {
             trigger,
             last_fired_at: Some(at("2026-05-06 10:00:00")),
+            requires_force_evaluation: false,
         };
 
         assert_eq!(first.key(), format!("{trigger}:never"));
         assert_eq!(later.key(), format!("{trigger}:2026-05-06 10:00:00"));
+        assert_eq!(
+            TriggerFire {
+                requires_force_evaluation: true,
+                ..first
+            }
+            .key(),
+            format!("{trigger}:never:forced")
+        );
     }
 
     #[test]
@@ -82,6 +137,7 @@ mod tests {
         let fire = TriggerFire {
             trigger: TaskTriggerId::now_v7(),
             last_fired_at: Some(at("2026-05-06 10:00:00")),
+            requires_force_evaluation: false,
         };
 
         let payload = serde_json::to_value(fire).unwrap();
@@ -98,10 +154,12 @@ mod tests {
             TriggerFire {
                 trigger: TaskTriggerId::now_v7(),
                 last_fired_at: None,
+                requires_force_evaluation: false,
             },
             TriggerFire {
                 trigger: TaskTriggerId::now_v7(),
                 last_fired_at: Some(at("2026-05-06 10:00:00")),
+                requires_force_evaluation: false,
             },
         ];
         let db = mock_db().append_exec_results([exec_ok()]).into_connection();

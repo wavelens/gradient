@@ -320,6 +320,7 @@ pub(crate) async fn queue_first_evaluation(
         &[TriggerFire {
             trigger: trigger.id,
             last_fired_at: trigger.last_fired_at,
+            requires_force_evaluation: false,
         }],
     )
     .await?;

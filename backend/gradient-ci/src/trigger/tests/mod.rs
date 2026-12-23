@@ -477,7 +477,7 @@ async fn input_update_noop_without_open_pr_action() {
         .append_query_results([Vec::<gradient_entity::task_action::Model>::new()])
         .into_connection();
 
-    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None)
+    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None, None)
         .await
         .unwrap();
     assert_eq!(created, InputUpdateOutcome::NotConfigured);
@@ -491,7 +491,7 @@ async fn input_update_noop_without_tracked_inputs() {
         .append_query_results([Vec::<gradient_entity::task_flake_input_override::Model>::new()])
         .into_connection();
 
-    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None)
+    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None, None)
         .await
         .unwrap();
     assert_eq!(created, InputUpdateOutcome::NotConfigured);
@@ -509,7 +509,7 @@ async fn input_update_pinned_override_blocks_run() {
         )]])
         .into_connection();
 
-    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None)
+    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None, None)
         .await
         .unwrap();
     assert_eq!(created, InputUpdateOutcome::NotConfigured);
@@ -525,6 +525,7 @@ async fn input_update_creates_eval_for_tracked_input() {
         .append_query_results([vec![tracked_override(task.id, "nixpkgs", None)]])
         .append_query_results([Vec::<evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::project::Model>::new()])
+        .append_query_results([vec![task.clone()]])
         .append_query_results([Vec::<evaluation::Model>::new()])
         .append_query_results([vec![gradient_entity::commit::Model {
             id: commit_id,
@@ -539,7 +540,7 @@ async fn input_update_creates_eval_for_tracked_input() {
         }]])
         .into_connection();
 
-    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None)
+    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None, None)
         .await
         .unwrap();
     assert_eq!(created, InputUpdateOutcome::Started(vec![eval_id]));
@@ -558,7 +559,7 @@ async fn input_update_is_not_configured_when_the_newest_branch_evaluation_genera
         .append_query_results([vec![newest]])
         .into_connection();
 
-    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None)
+    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None, None)
         .await
         .unwrap();
     assert_eq!(created, InputUpdateOutcome::NotConfigured);
@@ -626,6 +627,7 @@ async fn fire_input_update(
         task,
         &gradient_types::branch_key::branch("main"),
         head.to_vec(),
+        None,
         None,
     )
     .await

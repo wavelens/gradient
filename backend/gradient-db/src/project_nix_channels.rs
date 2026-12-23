@@ -10,6 +10,8 @@ use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
 };
 
+pub const MAX_CHANNELS_PER_PROJECT: usize = 100;
+
 pub async fn list<C: ConnectionTrait>(
     db: &C,
     project: ProjectId,

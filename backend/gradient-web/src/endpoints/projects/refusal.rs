@@ -46,6 +46,8 @@ pub(crate) enum ProjectRefusal {
         "Nix channels remain off for this project. Turn on `enable_nix_channels` in the project settings first."
     )]
     NixChannelsDisabled,
+    #[error("a project can have at most {maximum} Nix channels")]
+    NixChannelLimitReached { maximum: usize },
     #[error("{reason}")]
     InvalidChannelName { reason: String },
     #[error("{reason}")]
@@ -81,6 +83,7 @@ impl Refusal for ProjectRefusal {
             | Self::ManagedSecret { .. }
             | Self::UnusableSopsKey { .. }
             | Self::NixChannelsDisabled
+            | Self::NixChannelLimitReached { .. }
             | Self::ChannelSetByStateFile { .. } => RefusalStatus::Conflict,
         }
     }

@@ -75,6 +75,7 @@ mod m20270313_000000_git_hosts_add_taken_address_remove_url_logins;
 mod m20270314_000000_git_hosts_add_skipped_tasks_to_webhook_delivery;
 mod m20270315_000000_git_hosts_add_evaluation_excluded_from_task_status;
 mod m20270316_000000_git_hosts_add_token_refresh_and_webhook_test_times;
+mod m20270317_000000_git_hosts_add_automatic_start_count;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -237,6 +238,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270314_000000_git_hosts_add_skipped_tasks_to_webhook_delivery::Migration),
             Box::new(m20270315_000000_git_hosts_add_evaluation_excluded_from_task_status::Migration),
             Box::new(m20270316_000000_git_hosts_add_token_refresh_and_webhook_test_times::Migration),
+            Box::new(m20270317_000000_git_hosts_add_automatic_start_count::Migration),
         ]
     }
 }

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+pub mod automatic_evaluations;
 pub mod branch;
 pub mod counters;
 pub mod current_evaluation;
@@ -15,6 +16,7 @@ pub mod flake_input_overrides;
 pub mod imports;
 pub mod messages;
 pub mod newest_finished_build;
+pub mod requested_commit_evaluations;
 pub mod watchdog;
 
 pub use current_evaluation::{

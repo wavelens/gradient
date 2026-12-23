@@ -10,7 +10,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
     Order, QueryFilter, QueryOrder, QuerySelect,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub async fn of_task<C: ConnectionTrait>(db: &C, task: TaskId) -> Result<Vec<MTaskAction>, DbErr> {
     ETaskAction::find()
@@ -27,6 +27,36 @@ pub async fn has_active_open_pr<C: ConnectionTrait>(db: &C, task: TaskId) -> Res
         .one(db)
         .await?
         .is_some())
+}
+
+pub async fn starts_evaluation_cycle<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    target: TaskId,
+) -> Result<bool, DbErr> {
+    let mut checked = HashSet::new();
+    let mut targets = HashSet::from([target]);
+    while !targets.is_empty() {
+        if targets.contains(&task) {
+            return Ok(true);
+        }
+        checked.extend(targets.iter().copied());
+        targets = ETaskAction::find()
+            .filter(CTaskAction::Task.is_in(targets))
+            .filter(CTaskAction::ActionType.eq(ActionType::StartEvaluation))
+            .all(db)
+            .await?
+            .into_iter()
+            .filter_map(
+                |action| match serde_json::from_value::<ActionConfig>(action.config) {
+                    Ok(ActionConfig::StartEvaluation { task }) => Some(task),
+                    _ => None,
+                },
+            )
+            .filter(|next| !checked.contains(next))
+            .collect();
+    }
+    Ok(false)
 }
 
 pub async fn by_id_in_task<C: ConnectionTrait>(

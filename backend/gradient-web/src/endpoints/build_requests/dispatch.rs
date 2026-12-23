@@ -173,7 +173,7 @@ fn parse_base_commit(source: BaseCommitRequest) -> Result<(String, Vec<u8>), Bui
     Ok((repository.to_string(), commit_hash))
 }
 
-pub(super) fn parent_job(
+pub(crate) fn parent_job(
     principal: Option<Extension<Principal>>,
 ) -> Option<gradient_types::ExecJobId> {
     principal.and_then(|Extension(principal)| principal.job().map(|job| job.job))

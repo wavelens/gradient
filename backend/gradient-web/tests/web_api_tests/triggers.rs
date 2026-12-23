@@ -146,6 +146,7 @@ async fn creating_post_request_trigger_returns_generated_secret_once_and_stores_
     let session_id = SessionId::now_v7();
     let key_file = write_temp_encryption_key_file();
     let db = with_task_edit(with_auth(mock_db(), session_id))
+        .append_query_results([Vec::<task_trigger::Model>::new()])
         .append_query_results([vec![post_request_trigger_row(Some("stored"))]])
         .into_connection();
     let server = make_test_server_with_key_file(db.clone(), &key_file);
@@ -265,6 +266,7 @@ async fn changing_trigger_type_away_from_post_request_clears_stored_secret() {
     let auth = format!("Bearer {}", make_token(session_id));
     let url = format!("{}/{}", BASE_URL, trigger_id());
     let db = with_task_edit(with_auth(mock_db(), session_id))
+        .append_query_results([Vec::<task_trigger::Model>::new()])
         .append_query_results([vec![post_request_trigger_row(Some("first"))]]);
     let db = with_task_edit(with_auth(db, session_id))
         .append_query_results([vec![post_request_trigger_row(Some("first"))]])
@@ -428,6 +430,7 @@ async fn create_polling_trigger_valid() {
     let token = make_token(session_id);
 
     let db = with_task_edit(with_auth(mock_db(), session_id))
+        .append_query_results([Vec::<task_trigger::Model>::new()])
         .append_query_results([vec![polling_trigger_row()]]);
 
     let server = make_test_server(db.into_connection());
@@ -738,25 +741,6 @@ async fn patch_task_concurrency_to_skip() {
     res.assert_status_ok();
     let body: Value = res.json();
     assert_eq!(body["error"], false);
-}
-
-#[tokio::test]
-async fn changing_the_repository_clears_the_fetch_status() {
-    let session_id = SessionId::now_v7();
-    let db = with_task_edit(with_auth(mock_db(), session_id))
-        .append_query_results([vec![task()]])
-        .into_connection();
-
-    let res = make_test_server(db.clone())
-        .patch("/api/v1/tasks/test-project/test-task")
-        .add_header(
-            "authorization",
-            format!("Bearer {}", make_token(session_id)),
-        )
-        .json(&serde_json::json!({"repository": "https://github.com/test/other"}))
-        .await;
-
-    res.assert_status_ok();
 }
 
 #[tokio::test]

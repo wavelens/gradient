@@ -12,6 +12,9 @@ pub fn matches_event(action: &MTaskAction, event: &str) -> bool {
     if action.action_type == ActionType::OpenPr {
         return open_pr_gate_events(action).is_some_and(|evs| evs.contains(&event));
     }
+    if action.action_type == ActionType::StartEvaluation && event.starts_with("build.") {
+        return false;
+    }
     action
         .events
         .as_array()

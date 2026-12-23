@@ -98,6 +98,7 @@ async fn enqueue_post_request_trigger_fire_and_wake_delivery_consumer(
         &TriggerFire {
             trigger: trigger.id,
             last_fired_at: trigger.last_fired_at,
+            requires_force_evaluation: false,
         },
     )
     .await

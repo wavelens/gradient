@@ -105,7 +105,8 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
     task: &MTask,
     input: ApplyInput,
 ) -> Result<ApplyOutcome, ApplyError> {
-    lock_task_row_for_trigger_apply(db, task.id).await?;
+    let locked = lock_task_row_for_trigger_apply(db, task.id).await?;
+    let task = locked.as_ref().unwrap_or(task);
 
     let mut in_flight =
         gradient_db::evaluations::branch::in_flight_on_branch(db, task.id, &input.branch).await?;
@@ -113,8 +114,7 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
     let newest =
         gradient_db::evaluations::branch::newest_on_branch(db, task.id, &input.branch).await?;
 
-    if dedup::skip_for_same_commit(db, task.id, &input, in_flight.as_ref(), newest.as_ref()).await?
-    {
+    if dedup::skip_for_same_commit(db, task, &input, in_flight.as_ref(), newest.as_ref()).await? {
         return Ok(ApplyOutcome::SkippedSameCommit);
     }
 
@@ -174,12 +174,11 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
 pub async fn lock_task_row_for_trigger_apply<C: ConnectionTrait>(
     db: &C,
     task: TaskId,
-) -> Result<(), sea_orm::DbErr> {
+) -> Result<Option<MTask>, sea_orm::DbErr> {
     ETask::find_by_id(task)
         .lock(LockType::NoKeyUpdate)
         .one(db)
-        .await?;
-    Ok(())
+        .await
 }
 
 fn head_commit_asks_to_skip(input: &ApplyInput) -> bool {

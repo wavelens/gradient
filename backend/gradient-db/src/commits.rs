@@ -15,6 +15,19 @@ pub async fn with_hash<C: ConnectionTrait>(db: &C, hash: Vec<u8>) -> Result<Vec<
     ECommit::find().filter(CCommit::Hash.eq(hash)).all(db).await
 }
 
+pub async fn read_stored_commit<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+    hash: &[u8],
+) -> Result<Option<MCommit>, DbErr> {
+    ECommit::find()
+        .filter(CCommit::Project.eq(project))
+        .filter(CCommit::Hash.eq(hash.to_vec()))
+        .filter(CCommit::FetchedAt.is_not_null())
+        .one(db)
+        .await
+}
+
 pub async fn insert<C: ConnectionTrait>(db: &C, commit: MCommit) -> Result<MCommit, DbErr> {
     commit.into_active_model().insert(db).await
 }

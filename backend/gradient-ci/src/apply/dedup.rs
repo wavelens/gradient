@@ -12,12 +12,14 @@ use sea_orm::ConnectionTrait;
 
 pub(super) async fn skip_for_same_commit<C: ConnectionTrait>(
     db: &C,
-    task: TaskId,
+    task: &MTask,
     input: &ApplyInput,
     in_flight: Option<&MEvaluation>,
     newest: Option<&MEvaluation>,
 ) -> Result<bool, sea_orm::DbErr> {
-    let dedup_applies = !input.manual && !input.trigger_type.starts_evaluation_on_evaluated_head();
+    let dedup_applies = !input.manual
+        && !task.force_evaluation
+        && !input.trigger_type.starts_evaluation_on_evaluated_head();
     if !dedup_applies {
         return Ok(false);
     }
@@ -30,5 +32,5 @@ pub(super) async fn skip_for_same_commit<C: ConnectionTrait>(
         }
     }
 
-    is_superseded_by_active_evaluation(db, task, &input.branch, &input.commit_hash).await
+    is_superseded_by_active_evaluation(db, task.id, &input.branch, &input.commit_hash).await
 }

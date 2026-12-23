@@ -11,8 +11,8 @@ use crate::SourceError;
 use gradient_db::evaluations::branch::newest_on_branch;
 use gradient_types::input::vec_to_hex;
 use gradient_types::*;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
-use tracing::{debug, info, instrument, warn};
+use sea_orm::EntityTrait;
+use tracing::{debug, info, instrument};
 
 fn database_error(e: sea_orm::DbErr) -> SourceError {
     SourceError::Database {
@@ -55,14 +55,8 @@ impl TaskGitContext<'_> {
         let head_evaluated = newest_evaluation_commit_hash.as_ref() == Some(&head.commit);
 
         let outcome = if self.task.force_evaluation {
-            if head_evaluated && newest.is_some_and(|e| e.status.is_active()) {
-                debug!("Evaluation of the remote head in progress, skipping forced re-eval");
-                BranchCheckOutcome::RemoteBranchHeadIsNewestEvaluation
-            } else {
-                info!("Force evaluation enabled, updating task");
-                self.clear_force_evaluation().await;
-                BranchCheckOutcome::AdminForcedEvaluationDue
-            }
+            info!("Force evaluation enabled, updating task");
+            BranchCheckOutcome::AdminForcedEvaluationDue
         } else if head_evaluated {
             debug!("Remote hash matches the newest evaluation of the branch, no update needed");
             BranchCheckOutcome::RemoteBranchHeadIsNewestEvaluation
@@ -122,16 +116,5 @@ impl TaskGitContext<'_> {
             .await
             .map_err(database_error)?
             .map(|commit| commit.hash))
-    }
-
-    async fn clear_force_evaluation(&self) {
-        if let Err(e) = ETask::update_many()
-            .col_expr(CTask::ForceEvaluation, Expr::value(false))
-            .filter(CTask::Id.eq(self.task.id))
-            .exec(&self.ctx.worker_db)
-            .await
-        {
-            warn!(error = %e, "failed to clear force_evaluation flag");
-        }
     }
 }

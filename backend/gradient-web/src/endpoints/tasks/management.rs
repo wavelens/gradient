@@ -11,7 +11,7 @@ use super::repository::{
 };
 use super::triggers::{
     build_task_trigger_row_from_config_and_flags, default_new_task_triggers,
-    validate_trigger_config_and_return_config_to_store,
+    refuse_if_too_many_triggers, validate_trigger_config_and_return_config_to_store,
 };
 use crate::access::{Caller, ProjectAccess, caller_project_mask, load_project};
 use crate::api_spec::{ProjectPath, TaskPath};
@@ -35,6 +35,7 @@ use crate::scope::{Member, ProjectScope, Readable, Requires, RequiresUnmanaged, 
 use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_db::WebDb;
+use gradient_db::deliveries::trigger_fire::enqueue_default_trigger_fire_for_settings_change;
 use gradient_db::git_host_connection_repository_grants::load_task_project_and_grants_and_check_given_git_host_connection_for_task_repository_access;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
@@ -311,6 +312,7 @@ pub(crate) async fn create_task_with_triggers(
             .map(|config| validate_trigger_config_and_return_config_to_store(project, config))
             .collect::<WebResult<Vec<_>>>()?,
     };
+    refuse_if_too_many_triggers(trigger_configs.len())?;
 
     let now = gradient_types::now();
     let task = gradient_db::tasks::insert(
@@ -597,9 +599,14 @@ pub async fn patch_task(
         atask.last_fetch_ok_at = Set(None);
         atask.last_fetch_error = Set(None);
     }
-    gradient_db::tasks::update(&state.web_db, atask)
+    let transaction = state.web_db.begin().await?;
+    let task = gradient_db::tasks::update(&transaction, atask)
         .await
         .map_err(|e| WebError::from_db_err(e, Resource::TaskName))?;
+    if evaluation_inputs_changed {
+        enqueue_default_trigger_fire_for_settings_change(&transaction, task.id).await?;
+    }
+    transaction.commit().await?;
     if body.sign_outputs == Some(true) {
         db.wake.run_signature_backfill_now.notify_one();
     }

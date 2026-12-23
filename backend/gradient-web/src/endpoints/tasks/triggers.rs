@@ -26,9 +26,10 @@ use gradient_ci::trigger::InputUpdateOutcome;
 use gradient_ci::{ApplyInput, ApplyOutcome, apply_trigger};
 use gradient_core::ServerState;
 use gradient_db::DbContext;
+use gradient_db::triggers::MAX_TRIGGERS_PER_TASK;
 use gradient_entity::evaluation::WalkMode;
 use gradient_scheduler::Scheduler;
-use gradient_sources::head_commit;
+use gradient_sources::{HeadCommit, head_commit};
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 use gradient_types::triggers::{TriggerConfig, TriggerType};
@@ -354,6 +355,12 @@ pub async fn create(
     JsonBody(body): JsonBody<CreateTriggerRequest>,
 ) -> WebResult<Json<BaseResponse<TriggerOut>>> {
     let config = validate_trigger_config_and_return_config_to_store(&project, body.config)?;
+    refuse_if_too_many_triggers(
+        gradient_db::triggers::of_task(&db.web_db, proj.id)
+            .await?
+            .len()
+            + 1,
+    )?;
     let mut trigger = build_task_trigger_row_from_config_and_flags(
         proj.id,
         &config,
@@ -390,10 +397,33 @@ pub(crate) fn validate_trigger_config_and_return_config_to_store(
     if config.trigger_type() == TriggerType::NixChannelPolling && !project.enable_nix_channels {
         return Err(ProjectRefusal::NixChannelsDisabled.into());
     }
+    if let TriggerConfig::Polling { branch, .. }
+    | TriggerConfig::Time { branch, .. }
+    | TriggerConfig::PostRequest { branch, .. }
+    | TriggerConfig::NixChannelPolling { branch, .. } = &config
+        && let Some(branch) = branch.as_deref().filter(|name| !name.is_empty())
+        && !gradient_sources::git::is_valid_branch_name(branch)
+    {
+        return Err(TaskRefusal::InvalidBranchName {
+            branch: branch.to_owned(),
+        }
+        .into());
+    }
     config
         .validate_path_filter_pattern_limits()
         .and_then(|()| config.validate_and_convert_cron_to_six_fields())
+        .and_then(|config| config.validate_cron_interval().map(|()| config))
         .map_err(|e| TaskRefusal::InvalidTriggerConfig(e.to_string()).into())
+}
+
+pub(crate) fn refuse_if_too_many_triggers(trigger_count: usize) -> WebResult<()> {
+    if trigger_count > MAX_TRIGGERS_PER_TASK {
+        return Err(TaskRefusal::TooManyTriggers {
+            maximum: MAX_TRIGGERS_PER_TASK,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 pub(crate) fn build_task_trigger_row_from_config_and_flags(
@@ -685,16 +715,53 @@ pub async fn fire_now(
         wildcard_override: None,
         counts_as_trigger_run: true,
     };
-    Ok(ok_json(fire(&db, &scheduler, &proj, &row, request).await?))
+    let outcome = db
+        .shutdown
+        .clone()
+        .spawn(async move { fire(&db, &scheduler, &proj, &row, request).await })
+        .await
+        .context("start the evaluation")??;
+    Ok(ok_json(outcome))
 }
 
-pub(super) async fn fire(
+async fn fire(
     db: &DbContext,
     scheduler: &Scheduler,
     task: &MTask,
     trigger: &MTaskTrigger,
     request: FireRequest,
 ) -> WebResult<FireOutcome> {
+    let (branch, head) = load_branch_head(db, task, trigger).await?;
+    let input_update = gradient_ci::trigger::maybe_trigger_input_update(
+        &db.web_db,
+        task,
+        &branch,
+        head.hash.clone(),
+        Some(trigger.id),
+        request.started_by,
+    )
+    .await
+    .context("start the update of the flake inputs")?;
+
+    let outcome = match input_update {
+        InputUpdateOutcome::NotConfigured => {
+            apply_now(db, scheduler, task, trigger, (branch, head), request).await?
+        }
+        InputUpdateOutcome::AlreadyRunning => FireOutcome::InputUpdateRunning,
+        InputUpdateOutcome::Started(evaluation_ids) => {
+            FireOutcome::InputUpdateStarted { evaluation_ids }
+        }
+    };
+    stamp_last_fired(&db.web_db, trigger).await;
+
+    Ok(outcome)
+}
+
+pub(super) async fn load_branch_head(
+    db: &DbContext,
+    task: &MTask,
+    trigger: &MTaskTrigger,
+) -> WebResult<(String, HeadCommit)> {
     let branch = TriggerConfig::parse_row(trigger.trigger_type, &trigger.config)
         .ok()
         .and_then(|cfg| cfg.trigger_branch().map(str::to_owned));
@@ -711,64 +778,36 @@ pub(super) async fn fire(
     {
         tracing::warn!(task_id = %task.id, error = %e, "Failed to record the repository fetch result");
     }
-    let (branch, head) = resolved.map_err(|e| {
+    resolved.map_err(|e| {
         tracing::warn!(task_id = %task.id, trigger_id = %trigger.id, error = %e, "rejecting evaluation: failed to fetch the head commit of the repository");
-        SharedRefusal::repository_state_fetch_failed_from_git_source_error(&e)
-    })?;
-
-    let trigger_id = request.counts_as_trigger_run.then_some(trigger.id);
-    let input_update = gradient_ci::trigger::maybe_trigger_input_update(
-        &db.web_db,
-        task,
-        &branch,
-        head.hash.clone(),
-        trigger_id,
-    )
-    .await
-    .unwrap_or_else(|e| {
-        tracing::warn!(error = %e, trigger_id = %trigger.id, "manual input_update trigger failed");
-        InputUpdateOutcome::NotConfigured
-    });
-
-    let outcome = match input_update {
-        InputUpdateOutcome::NotConfigured => {
-            let input = ApplyInput {
-                trigger_id,
-                trigger_type: trigger.trigger_type,
-                branch,
-                commit_hash: head.hash,
-                commit_message: Some(head.message),
-                author_name: Some(head.author_name),
-                manual: true,
-                honors_skip_marker: false,
-                code_trust: gradient_ci::EvaluationCodeTrust::CodeWithProjectCredentials,
-                repository_override: None,
-                wildcard_override: request.wildcard_override,
-                source_comment: None,
-                started_by: request.started_by,
-                walk_mode: request.walk_mode,
-            };
-            apply_now(db, scheduler, task, input).await?
-        }
-        InputUpdateOutcome::AlreadyRunning => FireOutcome::InputUpdateRunning,
-        InputUpdateOutcome::Started(evaluation_ids) => {
-            FireOutcome::InputUpdateStarted { evaluation_ids }
-        }
-    };
-
-    if request.counts_as_trigger_run {
-        stamp_last_fired(&db.web_db, trigger).await;
-    }
-
-    Ok(outcome)
+        SharedRefusal::repository_state_fetch_failed_from_git_source_error(&e).into()
+    })
 }
 
-async fn apply_now(
+pub(super) async fn apply_now(
     db: &DbContext,
     scheduler: &Scheduler,
     task: &MTask,
-    input: ApplyInput,
+    trigger: &MTaskTrigger,
+    (branch, head): (String, HeadCommit),
+    request: FireRequest,
 ) -> WebResult<FireOutcome> {
+    let input = ApplyInput {
+        trigger_id: request.counts_as_trigger_run.then_some(trigger.id),
+        trigger_type: trigger.trigger_type,
+        branch,
+        commit_hash: head.hash,
+        commit_message: Some(head.message),
+        author_name: Some(head.author_name),
+        manual: true,
+        honors_skip_marker: false,
+        code_trust: gradient_ci::EvaluationCodeTrust::CodeWithProjectCredentials,
+        repository_override: None,
+        wildcard_override: request.wildcard_override,
+        source_comment: None,
+        started_by: request.started_by,
+        walk_mode: request.walk_mode,
+    };
     let outcome = apply_trigger(&db.web_db, &db.events, task, input)
         .await
         .context("apply the trigger")?;

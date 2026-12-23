@@ -450,14 +450,17 @@ impl Observed {
                 trigger.id,
                 trigger.last_fired_at
             );
-            let firing = TriggerFire {
-                trigger: trigger.id,
-                last_fired_at: before,
-            }
-            .key();
+            let firings = [false, true].map(|requires_force_evaluation| {
+                TriggerFire {
+                    trigger: trigger.id,
+                    last_fired_at: before,
+                    requires_force_evaluation,
+                }
+                .key()
+            });
             assert!(
-                rows.delivered_firing(&firing),
-                "S28 after {after}: last_fired_at of trigger {} moved without the delivered firing {firing}",
+                firings.iter().any(|firing| rows.delivered_firing(firing)),
+                "S28 after {after}: last_fired_at of trigger {} moved without one of the delivered firings {firings:?}",
                 trigger.id
             );
         }

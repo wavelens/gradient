@@ -5,12 +5,14 @@
  */
 
 use super::TriggerError;
+use super::new_evaluation::{StartedBy, split_started_by};
+use crate::apply::lock_task_row_for_trigger_apply;
 use gradient_db::lookup::by_id;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_types::*;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
-    QueryFilter,
+    QueryFilter, TransactionSession, TransactionTrait,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,18 +22,13 @@ pub enum InputUpdateOutcome {
     Started(Vec<EvaluationId>),
 }
 
-impl InputUpdateOutcome {
-    pub fn replaces_evaluation(&self) -> bool {
-        !matches!(self, Self::NotConfigured)
-    }
-}
-
-pub async fn maybe_trigger_input_update<C: ConnectionTrait>(
+pub async fn maybe_trigger_input_update<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     task: &MTask,
     task_branch_key: &str,
     base_commit_hash: Vec<u8>,
     trigger: Option<TaskTriggerId>,
+    started_by: Option<StartedBy>,
 ) -> Result<InputUpdateOutcome, TriggerError> {
     let Some(action) = ETaskAction::find()
         .filter(CTaskAction::Task.eq(task.id))
@@ -66,6 +63,32 @@ pub async fn maybe_trigger_input_update<C: ConnectionTrait>(
         return Ok(InputUpdateOutcome::NotConfigured);
     }
 
+    let transaction = db.begin().await?;
+    let outcome = start_input_update(
+        &transaction,
+        task,
+        &base_commit_hash,
+        granularity,
+        tracked,
+        trigger,
+        started_by,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(outcome)
+}
+
+async fn start_input_update<C: ConnectionTrait>(
+    db: &C,
+    task: &MTask,
+    base_commit_hash: &[u8],
+    granularity: PrGranularity,
+    tracked: Vec<String>,
+    trigger: Option<TaskTriggerId>,
+    started_by: Option<StartedBy>,
+) -> Result<InputUpdateOutcome, TriggerError> {
+    lock_task_row_for_trigger_apply(db, task.id).await?;
+
     let active_codes: Vec<i32> = EvaluationStatus::ACTIVE
         .iter()
         .copied()
@@ -99,7 +122,16 @@ pub async fn maybe_trigger_input_update<C: ConnectionTrait>(
             all.extend(globs);
             if !all.is_empty() {
                 created.push(
-                    create_input_update_eval(db, task, base_commit, all, false, trigger).await?,
+                    create_input_update_eval(
+                        db,
+                        task,
+                        base_commit,
+                        all,
+                        false,
+                        trigger,
+                        started_by,
+                    )
+                    .await?,
                 );
             }
         }
@@ -113,13 +145,23 @@ pub async fn maybe_trigger_input_update<C: ConnectionTrait>(
                         vec![lit],
                         false,
                         trigger,
+                        started_by,
                     )
                     .await?,
                 );
             }
             if !globs.is_empty() {
                 created.push(
-                    create_input_update_eval(db, task, base_commit, globs, true, trigger).await?,
+                    create_input_update_eval(
+                        db,
+                        task,
+                        base_commit,
+                        globs,
+                        true,
+                        trigger,
+                        started_by,
+                    )
+                    .await?,
                 );
             }
         }
@@ -161,8 +203,10 @@ pub async fn create_input_update_eval<C: ConnectionTrait>(
     target: Vec<String>,
     discover_only: bool,
     trigger: Option<TaskTriggerId>,
+    started_by: Option<StartedBy>,
 ) -> Result<EvaluationId, TriggerError> {
     let now = gradient_types::now();
+    let (started_by, started_by_api_key_id) = split_started_by(started_by);
     let commit = MCommit {
         id: CommitId::now_v7(),
         ..Default::default()
@@ -183,6 +227,8 @@ pub async fn create_input_update_eval<C: ConnectionTrait>(
         branch: gradient_types::branch_key::NO_BRANCH.to_owned(),
         excluded_from_task_status: true,
         trigger,
+        started_by,
+        started_by_api_key_id,
         only_evaluate: task.only_evaluate,
         allows_project_credentials_and_privileged_actions: true,
         created_at: now,
@@ -241,13 +287,16 @@ pub(super) async fn copy_settings_to_retry<C: ConnectionTrait>(
     Ok(())
 }
 
-pub async fn fan_out_expansion<C: ConnectionTrait>(
+pub async fn fan_out_expansion<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     task: &MTask,
     base_commit: String,
     matched: Vec<String>,
     trigger: Option<TaskTriggerId>,
+    started_by: Option<StartedBy>,
 ) -> Result<Vec<EvaluationId>, TriggerError> {
+    let transaction = db.begin().await?;
+    lock_task_row_for_trigger_apply(&transaction, task.id).await?;
     let active_codes: Vec<i32> = EvaluationStatus::ACTIVE
         .iter()
         .copied()
@@ -257,12 +306,12 @@ pub async fn fan_out_expansion<C: ConnectionTrait>(
         .filter(CEvaluation::Task.eq(task.id))
         .filter(CEvaluation::Kind.eq(EvaluationKind::InputUpdate))
         .filter(CEvaluation::Status.is_in(active_codes))
-        .all(db)
+        .all(&transaction)
         .await?;
     let active_ids: Vec<EvaluationId> = active.iter().map(|e| e.id).collect();
     let active_targets: std::collections::BTreeSet<String> = EEvaluationInputUpdate::find()
         .filter(CEvaluationInputUpdate::Evaluation.is_in(active_ids))
-        .all(db)
+        .all(&transaction)
         .await?
         .into_iter()
         .filter(|s| !s.discover_only)
@@ -277,10 +326,19 @@ pub async fn fan_out_expansion<C: ConnectionTrait>(
             continue;
         }
         created.push(
-            create_input_update_eval(db, task, base_commit.clone(), vec![input], false, trigger)
-                .await?,
+            create_input_update_eval(
+                &transaction,
+                task,
+                base_commit.clone(),
+                vec![input],
+                false,
+                trigger,
+                started_by,
+            )
+            .await?,
         );
     }
+    transaction.commit().await?;
 
     Ok(created)
 }

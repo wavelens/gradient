@@ -455,6 +455,7 @@ impl SchedulerCase {
             &[TriggerFire {
                 trigger,
                 last_fired_at,
+                requires_force_evaluation: false,
             }],
         )
         .await

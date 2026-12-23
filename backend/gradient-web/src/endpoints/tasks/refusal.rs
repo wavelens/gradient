@@ -17,6 +17,10 @@ pub(crate) enum TaskRefusal {
     OverrideExists { input_name: String },
     #[error("{0}")]
     InvalidTriggerConfig(String),
+    #[error("'{branch}' isn't a valid name for a Git branch")]
+    InvalidBranchName { branch: String },
+    #[error("a task can have at most {maximum} triggers")]
+    TooManyTriggers { maximum: usize },
     #[error("trigger is inactive")]
     InactiveTrigger,
     #[error("the default trigger cannot be deleted, make another trigger the default first")]
@@ -92,6 +96,18 @@ pub(crate) enum TaskRefusal {
     UnknownEvaluationStatus { name: String },
     #[error("the task to start belongs to another project")]
     StartTaskInOtherProject,
+    #[error(
+        "That action can start the same task again, either directly or through the start_evaluation action of another task."
+    )]
+    StartEvaluationStartsOwnTask,
+    #[error("start_evaluation actions can't use build events")]
+    EvaluationActionHasNoBuildEvents,
+    #[error(
+        "Other evaluations started {maximum} evaluations in a row. Start the next evaluation manually."
+    )]
+    TooManyEvaluationsInRow { maximum: i16 },
+    #[error("the task already has {maximum} unfinished evaluations of requested commits")]
+    TooManyUnfinishedEvaluations { maximum: u64 },
     #[error("Select a Git host connection first on the repository page for the task.")]
     GitHostConnectionMissing,
     #[error(
@@ -117,6 +133,7 @@ impl Refusal for TaskRefusal {
             | Self::InvalidInputNameStart
             | Self::OverrideExists { .. }
             | Self::InvalidTriggerConfig(_)
+            | Self::InvalidBranchName { .. }
             | Self::InactiveTrigger
             | Self::TriggerSecretReplacementNeedsPostRequestTrigger
             | Self::InvalidRepositoryUrl(_)
@@ -128,6 +145,7 @@ impl Refusal for TaskRefusal {
             | Self::AlreadyInProject
             | Self::InvalidCommitHash
             | Self::StartTaskInOtherProject
+            | Self::StartEvaluationStartsOwnTask
             | Self::InvalidAttr { .. }
             | Self::CommitLookupFailed
             | Self::EvaluationInProgress
@@ -137,6 +155,9 @@ impl Refusal for TaskRefusal {
             | Self::StoredAccessTokenWouldBeSentToNewMatrixHomeserver => RefusalStatus::BadRequest,
             Self::ActionNameTaken
             | Self::DefaultTriggerDeletion
+            | Self::TooManyTriggers { .. }
+            | Self::TooManyEvaluationsInRow { .. }
+            | Self::TooManyUnfinishedEvaluations { .. }
             | Self::TaskUsesGitHostConnectionTargetProjectCannotUse
             | Self::TaskCannotMoveProjectWhileRunningEvaluationsOrExecJobs => {
                 RefusalStatus::Conflict
@@ -147,6 +168,7 @@ impl Refusal for TaskRefusal {
             | Self::InvalidMatrixRoomId
             | Self::SmtpNotConfigured
             | Self::ActionHasNoEvents
+            | Self::EvaluationActionHasNoBuildEvents
             | Self::MissingSecret { .. }
             | Self::NoMailRecipients
             | Self::ActionTypeChange

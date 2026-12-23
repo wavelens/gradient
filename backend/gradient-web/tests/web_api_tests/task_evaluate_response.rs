@@ -5,7 +5,7 @@
  */
 
 use axum::http::StatusCode;
-use gradient_entity::{project, task, task_trigger};
+use gradient_entity::{commit, project, task, task_trigger};
 use gradient_fixtures::ids::{project_id, task_id, user_id};
 use gradient_fixtures::mock::mock_db;
 use gradient_fixtures::rows::{admin_role, live_session, project_member, task, user};
@@ -15,6 +15,7 @@ use gradient_types::SessionId;
 use gradient_types::consts::BASE_ROLE_ADMIN_ID;
 use sea_orm::{MockDatabase, MockExecResult};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 fn authorized_db(session_id: SessionId) -> MockDatabase {
     authorized_db_with_task(session_id, task())
@@ -80,7 +81,12 @@ async fn answers_400_without_raw_git_error_when_commit_cannot_be_fetched() {
         ..task()
     };
     let res = evaluate(
-        authorized_db_with_task(session_id, task),
+        authorized_db_with_task(session_id, task)
+            .append_query_results([Vec::<commit::Model>::new()])
+            .append_query_results([vec![BTreeMap::from([(
+                "num_items",
+                sea_orm::Value::BigInt(Some(0)),
+            )])]]),
         session_id,
         json!({ "commit": "a".repeat(40) }),
     )

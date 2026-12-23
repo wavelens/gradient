@@ -13,6 +13,7 @@ use gradient_types::TaskTriggerId;
 use gradient_types::triggers::next_poll_time_with_jitter;
 
 pub(crate) const HEAD_RESOLVE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+const SKIPPED_EVALUATION_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(crate) fn polling_due(
     trigger_id: TaskTriggerId,
@@ -46,7 +47,9 @@ use gradient_ci::{
     ApplyInput, ApplyOutcome, EvaluationCodeTrust, PathFilterBaseCommit,
     PathFilterCommitComparison, apply_trigger, should_fire_trigger_for_path_filter,
 };
-use gradient_db::deliveries::trigger_fire::{TriggerFire, enqueue_trigger_fires};
+use gradient_db::deliveries::trigger_fire::{
+    TriggerFire, enqueue_delayed_trigger_fire, enqueue_trigger_fires,
+};
 use gradient_db::{DbContext, WorkerDb};
 use gradient_entity::evaluation::WalkMode;
 use gradient_entity::task_trigger as ept;
@@ -54,7 +57,9 @@ use gradient_sources::{
     BranchCheckOutcome, BranchHead, SourceError, TaskUpdateCheck, check_task_updates,
     get_commit_info,
 };
-use gradient_types::triggers::{ChangedFilePathFilter, TriggerConfig, TriggerType};
+use gradient_types::triggers::{
+    ChangedFilePathFilter, MIN_INTERVAL_SECONDS, TriggerConfig, TriggerType,
+};
 use gradient_types::*;
 use gradient_util::supervision::{Pass, PassError};
 use gradient_util::sync::Mutex;
@@ -147,10 +152,33 @@ pub async fn fire(scheduler: &Scheduler, fire: &TriggerFire) -> anyhow::Result<(
         _ => None,
     };
     if let Ok(task_update_check_result) = resolved {
-        apply_resolved_head(scheduler, &trig, &task, &cfg, task_update_check_result).await;
+        let outcome =
+            apply_resolved_head(scheduler, &trig, &task, &cfg, task_update_check_result).await;
+        if fire.requires_force_evaluation
+            && matches!(outcome, Some(ApplyOutcome::SkippedConcurrency))
+        {
+            requeue_trigger_fire_later(&scheduler.db.worker_db, trig.id, now).await?;
+        }
     }
 
     stamp_last_fired(&scheduler.db.worker_db, &trig, rate_limit_reset_at, now).await
+}
+
+async fn requeue_trigger_fire_later(
+    db: &WorkerDb,
+    trigger: TaskTriggerId,
+    now: NaiveDateTime,
+) -> Result<(), sea_orm::DbErr> {
+    enqueue_delayed_trigger_fire(
+        db,
+        &TriggerFire {
+            trigger,
+            last_fired_at: Some(now),
+            requires_force_evaluation: true,
+        },
+        SKIPPED_EVALUATION_RETRY_DELAY,
+    )
+    .await
 }
 
 async fn active_triggers(db: &WorkerDb) -> Result<Vec<ept::Model>, sea_orm::DbErr> {
@@ -220,7 +248,9 @@ fn due_fire(trig: &ept::Model, now: NaiveDateTime) -> Option<TriggerFire> {
             now,
         ),
         TriggerConfig::Time { cron, .. } => {
-            cron_due(&cron, trig.last_fired_at.unwrap_or(trig.created_at), now)
+            trig.last_fired_at.is_none_or(|last_fired_at| {
+                now - last_fired_at >= chrono::Duration::seconds(MIN_INTERVAL_SECONDS.into())
+            }) && cron_due(&cron, trig.last_fired_at.unwrap_or(trig.created_at), now)
         }
         _ => false,
     };
@@ -228,6 +258,7 @@ fn due_fire(trig: &ept::Model, now: NaiveDateTime) -> Option<TriggerFire> {
     due.then_some(TriggerFire {
         trigger: trig.id,
         last_fired_at: trig.last_fired_at,
+        requires_force_evaluation: false,
     })
 }
 
@@ -238,15 +269,16 @@ async fn load_pending_firing(
     let Some(trig) = by_id::<ept::Entity, _>(db, fire.trigger).await? else {
         return Ok(None);
     };
-    let stale =
-        trig.last_fired_at != fire.last_fired_at && trig.trigger_type != TriggerType::PostRequest;
+    let stale = !fire.requires_force_evaluation
+        && trig.last_fired_at != fire.last_fired_at
+        && trig.trigger_type != TriggerType::PostRequest;
     if !trig.active || stale {
         return Ok(None);
     }
     let Some(task) = by_id::<ETask, _>(db, trig.task).await? else {
         return Ok(None);
     };
-    if !task.active {
+    if !task.active || (fire.requires_force_evaluation && !task.force_evaluation) {
         return Ok(None);
     }
 
@@ -259,7 +291,7 @@ async fn apply_resolved_head(
     task: &MTask,
     cfg: &TriggerConfig,
     task_update_check_result: TaskUpdateCheck,
-) {
+) -> Option<ApplyOutcome> {
     let TaskUpdateCheck {
         outcome,
         head,
@@ -267,11 +299,13 @@ async fn apply_resolved_head(
     } = task_update_check_result;
     if matches!(cfg, TriggerConfig::NixChannelPolling { .. }) {
         if outcome == BranchCheckOutcome::AdminForcedEvaluationDue {
-            apply_to_task(scheduler, trig, task, cfg, head).await;
-        } else {
-            poll_channels_and_start_evaluation(scheduler, trig, task, cfg, head).await;
+            return apply_to_task(scheduler, trig, task, cfg, head).await;
         }
-        return;
+        poll_channels_and_start_evaluation(scheduler, trig, task, cfg, head).await;
+        return None;
+    }
+    if outcome == BranchCheckOutcome::AdminForcedEvaluationDue {
+        return apply_to_task(scheduler, trig, task, cfg, head).await;
     }
     let input_update = maybe_trigger_input_update(
         &scheduler.db.worker_db,
@@ -279,23 +313,20 @@ async fn apply_resolved_head(
         &head.branch,
         head.commit.clone(),
         Some(trig.id),
+        None,
     )
     .await
     .unwrap_or_else(|e| {
         warn!(error = %e, trigger_id = %trig.id, "input_update trigger failed");
         InputUpdateOutcome::NotConfigured
     });
-    if input_update.replaces_evaluation() {
-        return;
-    }
-
     if outcome == BranchCheckOutcome::RemoteBranchHeadIsNewestEvaluation
-        && !cfg.trigger_type().starts_evaluation_on_evaluated_head()
+        && (input_update != InputUpdateOutcome::NotConfigured
+            || !cfg.trigger_type().starts_evaluation_on_evaluated_head())
     {
-        return;
+        return None;
     }
-    if outcome != BranchCheckOutcome::AdminForcedEvaluationDue
-        && let Some(filter) = cfg.path_filter()
+    if let Some(filter) = cfg.path_filter()
         && let Some(base) = newest_evaluation_commit_hash
         && !trigger_path_filter_allows_head_commit(
             scheduler,
@@ -310,9 +341,9 @@ async fn apply_resolved_head(
         .await
     {
         info!(task = %task.name, trigger_id = %trig.id, "Skip evaluation because no changed files match the path filter of the trigger.");
-        return;
+        return None;
     }
-    apply_to_task(scheduler, trig, task, cfg, head).await;
+    apply_to_task(scheduler, trig, task, cfg, head).await
 }
 
 async fn trigger_path_filter_allows_head_commit(
@@ -392,7 +423,7 @@ pub(crate) async fn apply_to_task(
     task: &MTask,
     cfg: &TriggerConfig,
     head: BranchHead,
-) -> bool {
+) -> Option<ApplyOutcome> {
     let metadata = commit_metadata(&scheduler.db, task, &head.commit).await;
     let missing_metadata = metadata.is_none();
     let (message, author) = metadata.unzip();
@@ -419,12 +450,12 @@ pub(crate) async fn apply_to_task(
     )
     .await;
 
-    match outcome {
+    match &outcome {
         Ok(ApplyOutcome::Created {
             evaluation,
             aborted_evaluations,
         }) => {
-            for (aborted_id, hard_abort) in aborted_evaluations {
+            for &(aborted_id, hard_abort) in aborted_evaluations {
                 scheduler
                     .stop_aborted_evaluation(aborted_id, hard_abort)
                     .await;
@@ -438,18 +469,16 @@ pub(crate) async fn apply_to_task(
                 );
             }
             info!(task = %task.name, trigger_id = %trig.id, evaluation_id = %evaluation.id, "trigger created evaluation");
-            scheduler.db.record_evaluation_created(&evaluation).await;
-            true
+            scheduler.db.record_evaluation_created(evaluation).await;
         }
         Ok(other) => {
             debug!(task = %task.name, trigger_id = %trig.id, ?other, "trigger applied without creating eval");
-            false
         }
         Err(e) => {
             error!(error = %e, trigger_id = %trig.id, "trigger application failed");
-            false
         }
     }
+    outcome.ok()
 }
 
 fn trigger_config_honors_skip_marker(cfg: &TriggerConfig) -> bool {
@@ -681,6 +710,21 @@ mod tests {
         ];
         assert!(honoring.iter().all(trigger_config_honors_skip_marker));
         assert!(!ignoring.iter().any(trigger_config_honors_skip_marker));
+    }
+
+    #[test]
+    fn a_stored_cron_trigger_for_every_second_fires_at_most_every_ten_seconds() {
+        let now = dt("2026-05-06 10:00:00");
+        let fired_seconds_ago = |seconds: i64| ept::Model {
+            id: tid(),
+            trigger_type: TriggerType::Time,
+            config: serde_json::json!({ "cron": "* * * * * *" }),
+            active: true,
+            last_fired_at: Some(now - chrono::Duration::seconds(seconds)),
+            ..Default::default()
+        };
+        assert_eq!(due_fire(&fired_seconds_ago(9), now), None);
+        assert!(due_fire(&fired_seconds_ago(10), now).is_some());
     }
 
     #[test]

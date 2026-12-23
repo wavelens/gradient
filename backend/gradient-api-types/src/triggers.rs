@@ -140,12 +140,16 @@ impl ChangedFilePathFilter {
     }
 }
 
+pub const MIN_INTERVAL_SECONDS: u32 = 10;
+
 #[derive(Debug, Error)]
 pub enum TriggerConfigError {
     #[error("polling interval_secs must be at least 10")]
     PollingIntervalTooSmall,
     #[error("invalid cron expression: {0}")]
     InvalidCron(String),
+    #[error("cron schedule can't fire more often than every {min_seconds} seconds")]
+    CronFrequencyTooHigh { min_seconds: u32 },
     #[error("patterns of a path filter can't be empty")]
     EmptyPathFilterPattern,
     #[error("The pattern '{0}' for the path filter needs to be relative to the repository root")]
@@ -187,7 +191,7 @@ impl TriggerConfig {
     pub fn validate(&self) -> Result<(), TriggerConfigError> {
         match self {
             Self::Polling { interval_secs, .. } | Self::NixChannelPolling { interval_secs, .. }
-                if *interval_secs < 10 =>
+                if *interval_secs < MIN_INTERVAL_SECONDS =>
             {
                 return Err(TriggerConfigError::PollingIntervalTooSmall);
             }
@@ -223,6 +227,26 @@ impl TriggerConfig {
         {
             return Err(TriggerConfigError::PathFilterPatternTooLong {
                 max_length: MAX_TRIGGER_PATH_FILTER_PATTERN_CHARACTER_COUNT,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn validate_cron_interval(&self) -> Result<(), TriggerConfigError> {
+        let Self::Time { cron, .. } = self else {
+            return Ok(());
+        };
+        let schedule = cron
+            .parse::<cron::Schedule>()
+            .map_err(|e| TriggerConfigError::InvalidCron(e.to_string()))?;
+        let fire_times: Vec<_> = schedule.upcoming(chrono::Utc).take(100).collect();
+        let shortest = chrono::Duration::seconds(MIN_INTERVAL_SECONDS.into());
+        if fire_times
+            .windows(2)
+            .any(|pair| pair[1] - pair[0] < shortest)
+        {
+            return Err(TriggerConfigError::CronFrequencyTooHigh {
+                min_seconds: MIN_INTERVAL_SECONDS,
             });
         }
         Ok(())

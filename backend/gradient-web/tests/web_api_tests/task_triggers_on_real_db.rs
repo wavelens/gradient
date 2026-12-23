@@ -116,6 +116,180 @@ fn configs(rows: &[task_trigger::Model]) -> Vec<(TriggerConfig, bool)> {
 }
 
 #[tokio::test]
+async fn triggers_above_the_limits_are_refused() {
+    let s = seeded(BASE_ROLE_ADMIN_ID).await;
+    let hourly = json!({ "type": "time", "cron": "0 * * * *" });
+    let refused = [
+        (
+            json!([{ "type": "time", "cron": "* * * * * *" }]),
+            "every 10 seconds",
+        ),
+        (
+            json!([{ "type": "time", "cron": "0,5 0 3 * * *" }]),
+            "every 10 seconds",
+        ),
+        (
+            json!([{ "type": "polling", "interval_secs": 60, "branch": "a..b" }]),
+            "valid name",
+        ),
+        (json!(vec![hourly.clone(); 51]), "at most 50 triggers"),
+    ];
+    for (triggers, message) in refused {
+        let res = s
+            .server
+            .put("/api/v1/tasks/test-project")
+            .add_header("authorization", &s.auth)
+            .json(&new_task(Some(triggers)))
+            .await;
+        assert!(res.status_code().is_client_error());
+        assert!(res.text().contains(message), "{}", res.text());
+    }
+    assert!(s.db.rows::<task::Entity>().await.is_empty());
+
+    s.server
+        .put("/api/v1/tasks/test-project")
+        .add_header("authorization", &s.auth)
+        .json(&new_task(Some(json!(vec![hourly.clone(); 50]))))
+        .await
+        .assert_status_ok();
+    s.server
+        .post("/api/v1/tasks/test-project/app/triggers")
+        .add_header("authorization", &s.auth)
+        .json(&json!({ "config": hourly }))
+        .await
+        .assert_status_conflict();
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn evaluations_of_a_requested_commit_are_reused_and_limited() {
+    let s = seeded(BASE_ROLE_ADMIN_ID).await;
+    let conn = s.db.connection();
+    gradient_db::rows::insert::<task::Entity, _>(&conn, rows::task())
+        .await
+        .unwrap();
+    for byte in 1..=51u8 {
+        gradient_db::commits::insert(
+            &conn,
+            gradient_types::MCommit {
+                id: CommitId::now_v7(),
+                message: "stored".into(),
+                hash: vec![byte; 20],
+                author_name: "author".into(),
+                project: Some(project_id()),
+                fetched_at: Some(test_date()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let evaluate = |byte: u8| {
+        s.server
+            .post("/api/v1/tasks/test-project/test-task/evaluate")
+            .add_header("authorization", &s.auth)
+            .json(&json!({ "commit": format!("{byte:02x}").repeat(20) }))
+    };
+
+    let first = evaluate(1).await.json::<Value>();
+    let second = evaluate(1).await.json::<Value>();
+    assert_eq!(first["message"]["id"], second["message"]["id"], "{second}");
+    for byte in 2..=50 {
+        evaluate(byte).await.assert_status_ok();
+    }
+    let refused = evaluate(51).await;
+
+    refused.assert_status_conflict();
+    assert!(refused.text().contains("50 unfinished"));
+    assert_eq!(
+        s.db.rows::<gradient_entity::evaluation::Entity>()
+            .await
+            .len(),
+        50
+    );
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn start_evaluation_actions_refuse_cycles_and_build_events() {
+    let s = seeded(BASE_ROLE_ADMIN_ID).await;
+    let conn = s.db.connection();
+    let second = TaskId::now_v7();
+    gradient_db::rows::insert::<task::Entity, _>(&conn, rows::task())
+        .await
+        .unwrap();
+    gradient_db::rows::insert::<task::Entity, _>(
+        &conn,
+        task::Model {
+            id: second,
+            name: "second".into(),
+            ..rows::task()
+        },
+    )
+    .await
+    .unwrap();
+    let create = |owner: &str, target: TaskId, event: &str| {
+        s.server
+            .post(&format!("/api/v1/tasks/test-project/{owner}/actions"))
+            .add_header("authorization", &s.auth)
+            .json(&json!({
+                "name": format!("start-{target}"),
+                "config": { "type": "start_evaluation", "task": target },
+                "events": [event],
+            }))
+    };
+
+    let own = create("test-task", task_id(), "evaluation.completed").await;
+    own.assert_status_bad_request();
+    assert!(own.text().contains("start the same task again"));
+    create("test-task", second, "build.completed")
+        .await
+        .assert_status_unprocessable_entity();
+    create("test-task", second, "evaluation.completed")
+        .await
+        .assert_status_ok();
+    create("second", task_id(), "evaluation.completed")
+        .await
+        .assert_status_bad_request();
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_repository_change_clears_the_fetch_error_and_queues_an_evaluation_for_a_push_only_task()
+{
+    let s = seeded(BASE_ROLE_ADMIN_ID).await;
+    s.server
+        .put("/api/v1/tasks/test-project")
+        .add_header("authorization", &s.auth)
+        .json(&new_task(Some(
+            json!([{ "type": "polling", "interval_secs": 60 }]),
+        )))
+        .await
+        .assert_status_ok();
+    s.db.execute("DELETE FROM pending_delivery").await;
+    s.db.execute("UPDATE task_trigger SET trigger_type = 1, config = '{}'")
+        .await;
+    s.db.execute("UPDATE task SET last_fetch_error = 'not found'")
+        .await;
+
+    s.server
+        .patch("/api/v1/tasks/test-project/app")
+        .add_header("authorization", &s.auth)
+        .json(&json!({ "repository": "https://github.com/test/other" }))
+        .await
+        .assert_status_ok();
+
+    let trigger = s.db.rows::<task_trigger::Entity>().await.remove(0);
+    let queued =
+        s.db.rows::<gradient_entity::pending_delivery::Entity>()
+            .await;
+    let keys: Vec<_> = queued.iter().map(|row| row.key.clone()).collect();
+    assert_eq!(keys, [format!("{}:never:forced", trigger.id)]);
+    assert_eq!(s.db.rows::<task::Entity>().await[0].last_fetch_error, None);
+    s.db.finish().await;
+}
+
+#[tokio::test]
 async fn creating_a_task_with_triggers_stores_exactly_those_triggers() {
     let s = seeded(BASE_ROLE_ADMIN_ID).await;
     let triggers = json!([

@@ -319,12 +319,16 @@ impl Scheduler {
             }
         };
 
+        use gradient_ci::StartedBy;
         match gradient_ci::trigger::fan_out_expansion(
             db,
             &task,
             sidecar.base_commit,
             matched,
             eval.trigger,
+            eval.started_by
+                .map(StartedBy::User)
+                .or(eval.started_by_api_key_id.map(StartedBy::ApiKey)),
         )
         .await
         {

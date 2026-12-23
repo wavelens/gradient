@@ -53,6 +53,7 @@ async fn t01_a_due_polling_trigger_gets_a_single_undelivered_firing() {
     let firing = TriggerFire {
         trigger: t1,
         last_fired_at: None,
+        requires_force_evaluation: false,
     };
     assert_eq!(
         (
@@ -112,6 +113,7 @@ async fn t02_two_instances_firing_a_due_trigger_leave_a_single_delivery() {
     let key = TriggerFire {
         trigger: t1,
         last_fired_at: None,
+        requires_force_evaluation: false,
     }
     .key();
     let firings: Vec<_> = case
@@ -169,6 +171,7 @@ async fn t03_only_the_due_time_trigger_fires() {
     let key = TriggerFire {
         trigger: t4,
         last_fired_at: case.trigger(t4).await.last_fired_at,
+        requires_force_evaluation: false,
     }
     .key();
 
@@ -1319,7 +1322,7 @@ async fn t20_a_poll_of_the_default_branch_and_a_push_to_it_abort_each_other() {
 }
 
 #[tokio::test]
-async fn t21_a_flake_update_task_fires_only_its_input_update() {
+async fn t21_a_flake_update_task_evaluates_a_new_head_next_to_its_input_update() {
     let (e0, t1) = (EvaluationId::now_v7(), TaskTriggerId::now_v7());
     let repo = GitRepo::new();
     let c0 = repo.commit("c0");
@@ -1345,10 +1348,81 @@ async fn t21_a_flake_update_task_fires_only_its_input_update() {
     let kinds: Vec<_> = fresh.iter().map(|e| (e.kind, e.trigger)).collect();
     assert_eq!(
         kinds,
-        vec![(EvaluationKind::InputUpdate, Some(t1))],
+        vec![
+            (EvaluationKind::InputUpdate, Some(t1)),
+            (EvaluationKind::Normal, Some(t1)),
+        ],
         "{fresh:?}"
     );
     case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn t40_a_flake_update_task_fires_only_its_input_update_on_an_evaluated_head() {
+    let (e0, t1) = (EvaluationId::now_v7(), TaskTriggerId::now_v7());
+    let repo = GitRepo::new();
+    let c0 = repo.commit("c0");
+    repo.push("main", &c0);
+    let case = SchedulerCase::start(
+        polled(
+            e0,
+            t1,
+            &repo,
+            &c0,
+            EvaluationStatus::Completed,
+            ConcurrencyPolicy::SoftAbort,
+        )
+        .flake_update_pull_request(&["nixpkgs"]),
+    )
+    .await;
+
+    case.fire_once().await;
+    case.deliver_trigger_fires().await;
+
+    let fresh = evaluations_besides(&case, &[e0]).await;
+    let kinds: Vec<_> = fresh.iter().map(|e| (e.kind, e.trigger)).collect();
+    assert_eq!(kinds, vec![(EvaluationKind::InputUpdate, Some(t1))]);
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn t41_a_settings_change_evaluates_the_same_head_again_after_the_running_evaluation() {
+    let (e0, t1) = (EvaluationId::now_v7(), TaskTriggerId::now_v7());
+    let repo = GitRepo::new();
+    let c0 = repo.commit("c0");
+    repo.push("main", &c0);
+    let case = SchedulerCase::start(
+        polled(
+            e0,
+            t1,
+            &repo,
+            &c0,
+            EvaluationStatus::EvaluatingDerivation,
+            ConcurrencyPolicy::Skip,
+        )
+        .task_option(|t| t.force_evaluation = true),
+    )
+    .await;
+    let task = case.trigger(t1).await.task;
+    let db = &case.scheduler.db.worker_db;
+    gradient_db::deliveries::trigger_fire::enqueue_default_trigger_fire_for_settings_change(
+        db, task,
+    )
+    .await
+    .expect("the firing is queued");
+
+    case.deliver_trigger_fires().await;
+
+    assert!(evaluations_besides(&case, &[e0]).await.is_empty());
+    let waiting = case.deliveries().await;
+    assert!(
+        waiting.iter().any(|row| row.delivered_at.is_none()),
+        "a later firing is queued, got {waiting:?}"
+    );
 
     case.finish().await;
 }
@@ -1668,6 +1742,7 @@ async fn t30_a_post_request_while_a_firing_is_in_flight_creates_another_firing_a
     let fire = TriggerFire {
         trigger: t1,
         last_fired_at: None,
+        requires_force_evaluation: false,
     };
 
     for _ in 0..2 {
@@ -1754,6 +1829,7 @@ async fn t31_post_request_trigger_with_src_include_paths_on_docs_only_head_commi
     let fire = TriggerFire {
         trigger: t1,
         last_fired_at: None,
+        requires_force_evaluation: false,
     };
 
     enqueue_or_increment_trigger_fire_for_post_request(db, &fire)
@@ -1772,6 +1848,7 @@ async fn t31_post_request_trigger_with_src_include_paths_on_docs_only_head_commi
     let fire = TriggerFire {
         trigger: t1,
         last_fired_at: case.trigger(t1).await.last_fired_at,
+        requires_force_evaluation: false,
     };
     enqueue_or_increment_trigger_fire_for_post_request(db, &fire)
         .await

@@ -129,6 +129,14 @@ pub enum StartedBy {
     ApiKey(gradient_types::ids::ApiId),
 }
 
+pub(super) fn split_started_by(started_by: Option<StartedBy>) -> (Option<UserId>, Option<ApiId>) {
+    match started_by {
+        Some(StartedBy::User(user)) => (Some(user), None),
+        Some(StartedBy::ApiKey(key)) => (None, Some(key)),
+        None => (None, None),
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "arg-heavy; refactor tracked in #503"
@@ -166,11 +174,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
     };
 
     let now = gradient_types::now();
-    let (started_by, started_by_api_key_id) = match started_by {
-        Some(StartedBy::User(user)) => (Some(user), None),
-        Some(StartedBy::ApiKey(key)) => (None, Some(key)),
-        None => (None, None),
-    };
+    let (started_by, started_by_api_key_id) = split_started_by(started_by);
 
     let message = commit_message.unwrap_or_default();
     let commit =
@@ -229,6 +233,9 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
     let mut atask: ATask = task.clone().into();
     atask.last_check_at = Set(*NULL_TIME);
     atask.last_evaluation = Set(Some(evaluation.id));
+    if task.force_evaluation && !excluded_from_task_status {
+        atask.force_evaluation = Set(false);
+    }
     atask.update(db).await?;
 
     Ok(evaluation)

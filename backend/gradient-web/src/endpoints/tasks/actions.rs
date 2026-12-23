@@ -74,17 +74,16 @@ async fn validate_mail_teams(db: &WebDb, project: ProjectId, cfg: &ActionConfig)
     Ok(())
 }
 
-async fn validate_start_target(
-    db: &WebDb,
-    project: ProjectId,
-    cfg: &ActionConfig,
-) -> WebResult<()> {
+async fn validate_start_target(db: &WebDb, owner: &MTask, cfg: &ActionConfig) -> WebResult<()> {
     let ActionConfig::StartEvaluation { task } = cfg else {
         return Ok(());
     };
     let target = gradient_db::lookup::by_id::<ETask, _>(db, *task).await?;
-    if target.is_none_or(|target| target.project != project) {
+    if target.is_none_or(|target| target.project != owner.project) {
         return Err(TaskRefusal::StartTaskInOtherProject.into());
+    }
+    if gradient_db::actions::starts_evaluation_cycle(db, owner.id, *task).await? {
+        return Err(TaskRefusal::StartEvaluationStartsOwnTask.into());
     }
     Ok(())
 }
@@ -120,6 +119,11 @@ fn validate_task_action_events_for_type(
     match (fixed_events, events.is_empty()) {
         (true, false) => Err(TaskRefusal::CustomEventsNotAllowed),
         (false, true) => Err(TaskRefusal::ActionHasNoEvents),
+        _ if action_type == ActionType::StartEvaluation
+            && events.iter().any(|event| event.starts_with("build.")) =>
+        {
+            Err(TaskRefusal::EvaluationActionHasNoBuildEvents)
+        }
         _ => Ok(()),
     }
 }
@@ -234,7 +238,7 @@ pub async fn create_action(
         state.user_supplied_url_http_client.allowlist(),
     )?;
     validate_mail_teams(&state.web_db, project.id, &body.config).await?;
-    validate_start_target(&state.web_db, project.id, &body.config).await?;
+    validate_start_target(&state.web_db, &proj, &body.config).await?;
     if matches!(
         body.config,
         ActionConfig::SendMatrixMessage {
@@ -369,7 +373,7 @@ pub async fn update_action(
 
         validate_destination(new_cfg, state.user_supplied_url_http_client.allowlist())?;
         validate_mail_teams(&state.web_db, project.id, new_cfg).await?;
-        validate_start_target(&state.web_db, project.id, new_cfg).await?;
+        validate_start_target(&state.web_db, &proj, new_cfg).await?;
         match new_cfg {
             ActionConfig::SendMail { recipients, .. } if recipients.is_empty() => {
                 return Err(TaskRefusal::NoMailRecipients.into());

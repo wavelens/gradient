@@ -693,6 +693,12 @@ pub(crate) fn build_trigger_config(t: &StateTrigger) -> Result<TriggerConfig, Tr
     }
     let config = TriggerConfig::parse_row(t.trigger_type, &serde_json::Value::Object(config))?;
     config.validate_path_filter_pattern_limits()?;
+    if let Err(error) = config.validate_cron_interval() {
+        tracing::warn!(
+            %error,
+            "The cron schedule of a trigger in the state file can fire more often than the allowed frequency. The server skips runs that start too early."
+        );
+    }
     Ok(config)
 }
 

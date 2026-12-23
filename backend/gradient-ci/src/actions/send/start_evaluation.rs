@@ -9,13 +9,17 @@ use crate::actions::ExecutorOk;
 use crate::context::CiContext;
 use crate::{EvaluationCodeTrust, trigger_evaluation};
 use anyhow::{Context, Result, anyhow, bail};
+use gradient_db::evaluations::automatic_evaluations::{
+    MAX_CONSECUTIVE_AUTO_STARTS, consecutive_auto_start_count_for_next_evaluation,
+    write_evaluation_start_fields,
+};
 use gradient_db::lookup::by_id;
 use gradient_entity::evaluation::WalkMode;
 use gradient_sources::HeadCommit;
 use gradient_types::branch_key::NO_BRANCH;
-use gradient_types::{CEvaluation, EEvaluation, ETask, ExecJobId, MEvaluation, MTask, TaskId};
-use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait};
+use gradient_types::triggers::TriggerConfig;
+use gradient_types::{ETask, EvaluationId, ExecJobId, MEvaluation, MTask, TaskId};
+use sea_orm::{ConnectionTrait, TransactionTrait};
 use serde_json::Value as JsonValue;
 
 pub(crate) async fn execute_start_evaluation(
@@ -25,7 +29,22 @@ pub(crate) async fn execute_start_evaluation(
     target: TaskId,
 ) -> Result<ExecutorOk> {
     let task = task_to_start(ctx, action_task, target).await?;
-    let (_, head) = gradient_sources::head_commit(&ctx.db, &task, None)
+    if !task.active {
+        return Ok(conflict_result("the task to start is paused"));
+    }
+    let auto_start_count = match source_evaluation_id(payload) {
+        Some(source) => consecutive_auto_start_count_for_next_evaluation(&ctx.db.worker_db, source)
+            .await
+            .context("load the evaluation of the event")?,
+        None => Some(1),
+    };
+    let Some(auto_start_count) = auto_start_count else {
+        return Ok(conflict_result(&format!(
+            "Other evaluations started {MAX_CONSECUTIVE_AUTO_STARTS} evaluations in a row. Start the next evaluation manually."
+        )));
+    };
+    let branch = default_trigger_branch(ctx, target).await?;
+    let (_, head) = gradient_sources::head_commit(&ctx.db, &task, branch.as_deref())
         .await
         .context("resolve the head commit of the task to start")?;
     let parent = parent_job_of(payload);
@@ -36,7 +55,7 @@ pub(crate) async fn execute_start_evaluation(
         .begin()
         .await
         .context("begin the evaluation start")?;
-    let evaluation = queue_evaluation(&txn, &task, head, parent).await?;
+    let evaluation = queue_evaluation(&txn, &task, head, auto_start_count, parent).await?;
     txn.commit().await.context("commit the evaluation start")?;
 
     ctx.db.record_evaluation_created(&evaluation).await;
@@ -44,6 +63,22 @@ pub(crate) async fn execute_start_evaluation(
         status_code: Some(200),
         response_body: Some(serde_json::json!({ "evaluation": evaluation.id }).to_string()),
     })
+}
+
+fn conflict_result(reason: &str) -> ExecutorOk {
+    ExecutorOk {
+        status_code: Some(409),
+        response_body: Some(serde_json::json!({ "error": reason }).to_string()),
+    }
+}
+
+async fn default_trigger_branch(ctx: &CiContext, task: TaskId) -> Result<Option<String>> {
+    let trigger = gradient_db::triggers::default_of_task(&ctx.db.worker_db, task)
+        .await
+        .context("load the default trigger of the task to start")?;
+    Ok(trigger
+        .and_then(|trigger| TriggerConfig::parse_row(trigger.trigger_type, &trigger.config).ok())
+        .and_then(|config| config.trigger_branch().map(str::to_owned)))
 }
 
 async fn task_to_start(ctx: &CiContext, action_task: TaskId, target: TaskId) -> Result<MTask> {
@@ -61,6 +96,14 @@ async fn task_to_start(ctx: &CiContext, action_task: TaskId, target: TaskId) -> 
     Ok(task)
 }
 
+fn source_evaluation_id(payload: &JsonValue) -> Option<EvaluationId> {
+    payload
+        .get("evaluation_id")
+        .or_else(|| payload.get("evaluation"))
+        .and_then(JsonValue::as_str)
+        .and_then(|evaluation| evaluation.parse().ok())
+}
+
 fn parent_job_of(payload: &JsonValue) -> Option<ExecJobId> {
     payload
         .get("job")
@@ -72,6 +115,7 @@ pub(crate) async fn queue_evaluation<C: ConnectionTrait>(
     db: &C,
     task: &MTask,
     head: HeadCommit,
+    auto_start_count: i16,
     parent: Option<ExecJobId>,
 ) -> Result<MEvaluation> {
     let evaluation = trigger_evaluation(
@@ -94,13 +138,8 @@ pub(crate) async fn queue_evaluation<C: ConnectionTrait>(
     .await
     .map_err(|e| anyhow!("queue the evaluation: {e}"))?;
 
-    if let Some(parent) = parent {
-        EEvaluation::update_many()
-            .col_expr(CEvaluation::ParentExecJob, Expr::value(parent))
-            .filter(CEvaluation::Id.eq(evaluation.id))
-            .exec(db)
-            .await
-            .context("record the parent exec job")?;
-    }
+    write_evaluation_start_fields(db, evaluation.id, auto_start_count, parent)
+        .await
+        .context("record what started the evaluation")?;
     Ok(evaluation)
 }

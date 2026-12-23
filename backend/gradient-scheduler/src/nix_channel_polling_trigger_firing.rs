@@ -19,6 +19,7 @@ use tracing::{debug, warn};
 
 use super::Scheduler;
 use super::trigger_firing::{HEAD_RESOLVE_BUDGET, apply_to_task};
+use gradient_ci::ApplyOutcome;
 
 pub(crate) async fn poll_channels_and_start_evaluation(
     scheduler: &Scheduler,
@@ -71,7 +72,10 @@ pub(crate) async fn poll_channels_and_start_evaluation(
         .collect();
 
     if any_channel_advanced(&stored, &observed)
-        && !apply_to_task(scheduler, trig, task, cfg, head).await
+        && !matches!(
+            apply_to_task(scheduler, trig, task, cfg, head).await,
+            Some(ApplyOutcome::Created { .. })
+        )
     {
         debug!(task = %task.name, trigger_id = %trig.id, "Nix channel versions stay unstored until an evaluation starts");
         return;

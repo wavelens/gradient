@@ -121,6 +121,7 @@ async fn start_input_update(
         &head.branch,
         head.commit,
         Some(trig.id),
+        None,
     )
     .await;
     touch_trigger_last_fired(&ci.db.web_db, trig).await;

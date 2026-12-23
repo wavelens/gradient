@@ -18,7 +18,7 @@ fn on_branch(task: TaskId, branch: &str) -> Condition {
         .add(CEvaluation::Branch.eq(branch))
 }
 
-fn active() -> Condition {
+pub(super) fn active() -> Condition {
     let codes: Vec<i32> = EvaluationStatus::ACTIVE
         .iter()
         .copied()

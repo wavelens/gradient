@@ -703,7 +703,7 @@ fn start_evaluation_queues_with_the_parent_job() {
             author_name: "a".into(),
         };
 
-        super::send::queue_evaluation(&db, &task, head, Some(job))
+        super::send::queue_evaluation(&db, &task, head, 3, Some(job))
             .await
             .unwrap();
 
@@ -740,6 +740,53 @@ fn start_evaluation_queues_with_the_parent_job() {
             "{parent:?}"
         );
     });
+}
+
+#[test]
+fn start_evaluation_stops_at_a_paused_task_and_after_ten_automatic_starts() {
+    use gradient_types::{EvaluationId, MEvaluation, MTask, TaskId};
+
+    run(async {
+        let task = |active| MTask {
+            id: TaskId::now_v7(),
+            active,
+            ..Default::default()
+        };
+        let (owner, paused, active) = (task(true), task(false), task(true));
+        let source = MEvaluation {
+            id: EvaluationId::now_v7(),
+            prior_auto_start_count: 10,
+            ..Default::default()
+        };
+        let ctx = make_ctx_with(
+            mock_db()
+                .append_query_results([vec![owner.clone()]])
+                .append_query_results([vec![paused.clone()]])
+                .append_query_results([vec![owner.clone()]])
+                .append_query_results([vec![active.clone()]])
+                .append_query_results([vec![source.clone()]]),
+        );
+        let event = json!({ "evaluation_id": source.id });
+
+        for (target, reason) in [(paused.id, "is paused"), (active.id, "10 evaluations")] {
+            let refused = super::send::execute_start_evaluation(&ctx, &event, owner.id, target)
+                .await
+                .unwrap();
+            assert_eq!(refused.status_code, Some(409));
+            assert!(refused.response_body.unwrap().contains(reason));
+        }
+    });
+}
+
+#[test]
+fn start_evaluation_ignores_events_of_single_builds() {
+    let action = action_with(
+        ActionType::StartEvaluation,
+        vec!["build.completed", "evaluation.completed"],
+    );
+
+    assert!(!matches_event(&action, "build.completed"));
+    assert!(matches_event(&action, "evaluation.completed"));
 }
 
 #[test]

@@ -240,10 +240,15 @@ pub async fn finished_evaluations_of_task_created_before<C: ConnectionTrait>(
         .await
         .context("query finished evaluations of task")?;
 
+    let statuses: Vec<_> = finished.iter().map(|e| e.status).collect();
+    let newest_completed = first_completed_index(&statuses);
     Ok(finished
         .into_iter()
-        .skip(1)
-        .filter(|evaluation| evaluation.created_at < before)
+        .enumerate()
+        .filter(|(position, evaluation)| {
+            *position != 0 && Some(*position) != newest_completed && evaluation.created_at < before
+        })
+        .map(|(_, evaluation)| evaluation)
         .collect())
 }
 
@@ -381,6 +386,12 @@ pub async fn settle_after_delete(
     Ok((adopted.pairs.len(), changes))
 }
 
+fn first_completed_index(newest_first: &[EvaluationStatus]) -> Option<usize> {
+    newest_first
+        .iter()
+        .position(|status| *status == EvaluationStatus::Completed)
+}
+
 fn evaluations_to_gc(newest_first: &[EvaluationStatus], keep: usize) -> Vec<usize> {
     let terminal: Vec<usize> = (0..newest_first.len())
         .filter(|&i| newest_first[i].is_terminal())
@@ -390,10 +401,7 @@ fn evaluations_to_gc(newest_first: &[EvaluationStatus], keep: usize) -> Vec<usiz
         return Vec::new();
     }
 
-    let newest_completed = terminal
-        .iter()
-        .copied()
-        .find(|&i| newest_first[i] == EvaluationStatus::Completed);
+    let newest_completed = first_completed_index(newest_first);
     let (aborted, rest): (Vec<usize>, Vec<usize>) = terminal
         .into_iter()
         .rev()
@@ -694,9 +702,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_delete_before_a_date_spares_running_and_the_newest_finished_evaluation() {
+    async fn a_delete_before_a_date_spares_running_newest_finished_and_newest_completed_evaluations()
+     {
         let day = |n: i64| gradient_fixtures::test_date() + ChronoDuration::days(n);
-        let [running, oldest, older, newest] = std::array::from_fn(|_| EvaluationId::now_v7());
+        let [running, oldest, older, newest_completed, newest] =
+            std::array::from_fn(|_| EvaluationId::now_v7());
         let db = gradient_fixtures::shape::shape()
             .evaluation(running)
             .evaluation_option(|e| e.created_at = day(0))
@@ -708,10 +718,14 @@ mod tests {
             .same_task_as(running)
             .evaluation_status(Completed)
             .evaluation_option(|e| e.created_at = day(2))
-            .evaluation(newest)
+            .evaluation(newest_completed)
             .same_task_as(running)
             .evaluation_status(Completed)
             .evaluation_option(|e| e.created_at = day(3))
+            .evaluation(newest)
+            .same_task_as(running)
+            .evaluation_status(Failed)
+            .evaluation_option(|e| e.created_at = day(4))
             .into_database()
             .await;
         let conn = db.connection();

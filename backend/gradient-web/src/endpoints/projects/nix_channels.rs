@@ -18,6 +18,7 @@ pub use gradient_api_types::{
     AddNixChannelRequest, PatchProjectNixChannelRequest, ProjectNixChannelSummary,
 };
 use gradient_core::ServerState;
+use gradient_db::project_nix_channels::MAX_CHANNELS_PER_PROJECT;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 use gradient_types::nix_channel::{
@@ -150,6 +151,13 @@ pub async fn add_project_nix_channel(
         reason: e.to_string(),
     })?;
     let url = validate_channel_url(&body.url, state.user_supplied_url_http_client.allowlist())?;
+    let stored = gradient_db::project_nix_channels::list(&db.web_db, project.id).await?;
+    if stored.len() >= MAX_CHANNELS_PER_PROJECT {
+        return Err(ProjectRefusal::NixChannelLimitReached {
+            maximum: MAX_CHANNELS_PER_PROJECT,
+        }
+        .into());
+    }
     let channel = gradient_db::project_nix_channels::insert(
         &db.web_db,
         project.id,

@@ -5,7 +5,7 @@
  */
 
 use super::refusal::TaskRefusal;
-use super::triggers::{FireOutcome, FireRequest, fire};
+use super::triggers::{FireOutcome, FireRequest, apply_now, load_branch_head};
 use super::{
     BuildStatusCounts, EntryPointSummary, EvaluationSummary, EvaluationTriggerSummary,
     FailedAttributeSummary, PaginatedEntryPoints, QueueSummary, TaskDetailsResponse,
@@ -16,7 +16,8 @@ use crate::access::{
 };
 use crate::api_spec::{Binary, TaskPath};
 use crate::audit::Audit;
-use crate::authorization::{MaybeApiKey, MaybeUser};
+use crate::authorization::{MaybeApiKey, MaybeUser, Principal};
+use crate::endpoints::build_requests::dispatch::parent_job;
 use crate::endpoints::evals::types::{
     load_aborted_by_names, load_started_by_keys,
     new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration,
@@ -40,7 +41,15 @@ use axum::{Extension, Json};
 use gradient_ci::StartedBy;
 use gradient_core::{InstanceMemory, ServerState};
 use gradient_db::evaluations::TaskEvaluationFilter;
-use gradient_db::lookup::{by_ids, get_any_task_by_name};
+use gradient_db::evaluations::automatic_evaluations::{
+    MAX_CONSECUTIVE_AUTO_STARTS, consecutive_auto_start_count_for_next_evaluation,
+    write_evaluation_start_fields,
+};
+use gradient_db::evaluations::requested_commit_evaluations::{
+    MAX_ACTIVE_COMMIT_RUNS_PER_TASK, count_unfinished_requested_commit_evaluations,
+    find_unfinished_evaluation_for_same_wildcard_walk_mode,
+};
+use gradient_db::lookup::{by_id, by_ids, get_any_task_by_name};
 use gradient_db::task_board::dep_counts::FailedDependency;
 use gradient_db::{DbContext, WebDb};
 use gradient_entity::build::BuildStatus;
@@ -55,7 +64,7 @@ use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 use gradient_types::input::{hex_to_vec, vec_to_hex};
 use gradient_types::*;
-use sea_orm::Iterable;
+use sea_orm::{ConnectionTrait, Iterable, TransactionTrait};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -250,7 +259,7 @@ fn first_line_truncated(s: &str, max: usize) -> Option<String> {
     operation_id = "triggerEvaluation",
     tag = "tasks",
     summary = "Trigger evaluation",
-    description = "Start an evaluation on the branch for the default trigger of the task. The fields in the response give the evaluation UUID in `message.id`, the task as `project/task` in `message.name`, and the evaluation page in `message.url`. The caller can track the run through `GET /evals/{id}` or the `GET /evals/{id}/live` stream. This run counts as manual. It does not record the default trigger and does not change the `last_fired_at` of that trigger. Outcomes for running evaluations follow the concurrency policy of the task.\nA `commit` instead evaluates that commit alongside the task's own runs.\n`POST /evals/{evaluation}/retry` re-runs the failed builds of a finished\nevaluation.\n\nThe endpoint can return `400` with `code: \"repository_unreachable\"` if it cannot fetch the repository. The causes can be DNS failure, authentication failure, an unreachable host or an invalid URL. The message can give a fixed hint. The server logs record the underlying git error.",
+    description = "Start an evaluation on the branch for the default trigger of the task. The fields in the response give the evaluation UUID in `message.id`, the task as `project/task` in `message.name`, and the evaluation page in `message.url`. The caller can track the run through `GET /evals/{id}` or the `GET /evals/{id}/live` stream. This run counts as manual. It does not record the default trigger and does not change the `last_fired_at` of that trigger. Outcomes for running evaluations follow the concurrency policy of the task.\nA `commit` instead evaluates that commit alongside the task's own runs.\n`POST /evals/{evaluation}/retry` re-runs the failed builds of a finished\nevaluation.\n\nEvaluations that a job token starts count as automatic starts. Automatic starts can run up to 10 times in a row. Requests for a commit return an incomplete evaluation with the same commit, wildcard and walk mode when any incomplete evaluations match. Tasks can have up to 50 incomplete evaluations of requested commits.\n\nThe endpoint can return `400` with `code: \"repository_unreachable\"` if it cannot fetch the repository. The causes can be DNS failure, authentication failure, an unreachable host or an invalid URL. The message can give a fixed hint. The server logs record the underlying git error.",
     params(TaskPath),
     request_body = Option<EvaluateRequest>,
     responses((status = OK, description = "Evaluation started", body = CreatedEntityResponse), WebError)
@@ -264,6 +273,7 @@ pub async fn post_task_evaluate(
         ..
     }: TaskScope<RequiresOrApiKey<can::TriggerEvaluation>>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
+    principal: Option<Extension<Principal>>,
     body: Option<Json<Option<EvaluateRequest>>>,
 ) -> WebResult<Json<BaseResponse<CreatedEntityResponse>>> {
     let body = body.and_then(|Json(b)| b).unwrap_or_default();
@@ -274,23 +284,48 @@ pub async fn post_task_evaluate(
         UserOrApiKey::ApiKey(key) => StartedBy::ApiKey(key),
     };
 
-    let evaluation = match body.commit.as_deref() {
-        Some(commit) => evaluate_commit(&db, &task, started_by, commit, attr, walk_mode).await?,
-        None => {
-            let request = FireRequest {
-                started_by: Some(started_by),
-                walk_mode,
-                wildcard_override: attr,
-                counts_as_trigger_run: false,
-            };
-            evaluate_default_trigger(&db, &scheduler, &task, request).await?
-        }
+    let auto_start_count = match parent_job(principal) {
+        Some(job) => next_auto_start_count(&db.web_db, job).await?,
+        None => 0,
     };
+    let frontend_url = db.config.server.frontend_url.clone();
+    let task_name = task.name.clone();
+    let evaluation = db
+        .shutdown
+        .clone()
+        .spawn(async move {
+            match body.commit.as_deref() {
+                Some(commit) => {
+                    evaluate_commit(
+                        &db,
+                        &task,
+                        started_by,
+                        commit,
+                        attr,
+                        walk_mode,
+                        auto_start_count,
+                    )
+                    .await
+                }
+                None => {
+                    let request = FireRequest {
+                        started_by: Some(started_by),
+                        walk_mode,
+                        wildcard_override: attr,
+                        counts_as_trigger_run: false,
+                    };
+                    evaluate_default_trigger(&db, &scheduler, &task, request, auto_start_count)
+                        .await
+                }
+            }
+        })
+        .await
+        .context("start the evaluation")??;
 
     Ok(ok_json(build_created_evaluation_response(
-        &db.config.server.frontend_url,
+        &frontend_url,
         &project.name,
-        &task.name,
+        &task_name,
         evaluation,
     )))
 }
@@ -320,23 +355,71 @@ fn parse_evaluate_attr(attr: Option<&str>) -> WebResult<Option<String>> {
     .transpose()
 }
 
+async fn next_auto_start_count(db: &WebDb, job: ExecJobId) -> WebResult<i16> {
+    let Some(job) = by_id::<EExecJob, _>(db, job).await? else {
+        return Ok(1);
+    };
+    consecutive_auto_start_count_for_next_evaluation(db, job.evaluation)
+        .await?
+        .ok_or_else(|| {
+            TaskRefusal::TooManyEvaluationsInRow {
+                maximum: MAX_CONSECUTIVE_AUTO_STARTS,
+            }
+            .into()
+        })
+}
+
 async fn evaluate_default_trigger(
     db: &DbContext,
     scheduler: &Scheduler,
     task: &MTask,
     request: FireRequest,
+    auto_start_count: i16,
 ) -> WebResult<EvaluationId> {
     let trigger = gradient_db::triggers::default_of_task(&db.web_db, task.id)
         .await?
         .context("the task has no default trigger")?;
 
-    match fire(db, scheduler, task, &trigger, request).await? {
-        FireOutcome::Created { evaluation_id } => Ok(evaluation_id),
-        FireOutcome::InputUpdateStarted { evaluation_ids } if !evaluation_ids.is_empty() => {
-            Ok(evaluation_ids[0])
+    let (branch, head) = load_branch_head(db, task, &trigger).await?;
+    if request.wildcard_override.is_none()
+        && let Err(error) = gradient_ci::trigger::maybe_trigger_input_update(
+            &db.web_db,
+            task,
+            &branch,
+            head.hash.clone(),
+            None,
+            request.started_by,
+        )
+        .await
+    {
+        tracing::warn!(%error, task_id = %task.id, "manual input_update trigger failed");
+    }
+
+    match apply_now(db, scheduler, task, &trigger, (branch, head), request).await? {
+        FireOutcome::Created { evaluation_id } => {
+            if auto_start_count > 0 {
+                write_evaluation_start_fields(&db.web_db, evaluation_id, auto_start_count, None)
+                    .await?;
+            }
+            Ok(evaluation_id)
         }
         _ => Err(TaskRefusal::EvaluationInProgress.into()),
     }
+}
+
+async fn refuse_at_unfinished_evaluation_limit<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+) -> WebResult<()> {
+    if count_unfinished_requested_commit_evaluations(db, task).await?
+        >= MAX_ACTIVE_COMMIT_RUNS_PER_TASK
+    {
+        return Err(TaskRefusal::TooManyUnfinishedEvaluations {
+            maximum: MAX_ACTIVE_COMMIT_RUNS_PER_TASK,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 // A pinned run is an out-of-band request, typically from a deployment tool. Marking it
@@ -348,23 +431,54 @@ async fn evaluate_commit(
     commit: &str,
     attr: Option<String>,
     walk_mode: WalkMode,
+    auto_start_count: i16,
 ) -> WebResult<EvaluationId> {
     let commit_hash = hex_to_vec(commit)
         .ok()
         .filter(|h| h.len() == COMMIT_HASH_BYTES)
         .ok_or(TaskRefusal::InvalidCommitHash)?;
 
-    let commit = get_commit_info(db, task, &commit_hash).await.map_err(|e| {
-        tracing::warn!(task_id = %task.id, error = %e, "rejecting evaluation because fetching the requested commit failed");
-        TaskRefusal::CommitLookupFailed
-    })?;
+    let (message, author_name) = match gradient_db::commits::read_stored_commit(
+        &db.web_db,
+        task.project,
+        &commit_hash,
+    )
+    .await?
+    {
+        Some(stored) => (stored.message, stored.author_name),
+        None => {
+            refuse_at_unfinished_evaluation_limit(&db.web_db, task.id).await?;
+            let fetched = get_commit_info(db, task, &commit_hash).await.map_err(|e| {
+                tracing::warn!(task_id = %task.id, error = %e, "rejecting evaluation because fetching the requested commit failed");
+                TaskRefusal::CommitLookupFailed
+            })?;
+            (fetched.message, fetched.author_name)
+        }
+    };
+
+    let transaction = db.web_db.begin().await?;
+    let task = gradient_ci::lock_task_row_for_trigger_apply(&transaction, task.id)
+        .await?
+        .or_not_found(Resource::Task)?;
+    let unfinished = find_unfinished_evaluation_for_same_wildcard_walk_mode(
+        &transaction,
+        task.id,
+        &commit_hash,
+        attr.as_deref().unwrap_or(&task.wildcard),
+        walk_mode,
+    )
+    .await?;
+    if let Some(unfinished) = unfinished {
+        return Ok(unfinished.id);
+    }
+    refuse_at_unfinished_evaluation_limit(&transaction, task.id).await?;
 
     let eval = gradient_ci::trigger_evaluation(
-        &db.web_db,
-        task,
+        &transaction,
+        &task,
         commit_hash,
-        Some(commit.message),
-        Some(commit.author_name),
+        Some(message),
+        Some(author_name),
         None,
         true,
         branch_key::NO_BRANCH.to_owned(),
@@ -383,6 +497,10 @@ async fn evaluate_commit(
         }
         gradient_ci::TriggerError::Db(db_err) => WebError::from(db_err),
     })?;
+    if auto_start_count > 0 {
+        write_evaluation_start_fields(&transaction, eval.id, auto_start_count, None).await?;
+    }
+    transaction.commit().await?;
 
     db.record_evaluation_created(&eval).await;
 
