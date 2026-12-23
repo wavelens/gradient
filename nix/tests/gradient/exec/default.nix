@@ -179,6 +179,7 @@
           nodes = 2;
           mounts = [ "scratch" "repos" ];
           inherit customImages;
+          blockedGlobalIPv4Networks = [ "9.9.9.0/24" ];
           blockedGlobalIPv6Networks = lib.mkIf (guestIpv6SubnetsByWorkerNode ? ${name}) [ "2001:db8:1::/64" ];
           allowedPrivateNetworks = [
             "${guestSubnets.${peer}}/16"

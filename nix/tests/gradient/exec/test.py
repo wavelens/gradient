@@ -35,7 +35,7 @@ NAMES = [
     "secrets", "clash", "outputs", "pair", "sized", "shared", "toolarge", "manual", "after-manual",
 ]
 GUEST_SUBNETS = [ipaddress.ip_network("10.233.0.0/16"), ipaddress.ip_network("10.234.0.0/16")]
-BLOCKED_GUEST_DESTINATIONS = ["10.99.0.1:8080", "169.254.169.254:8080", "2001:db8:1::99:8080", "10.233.0.1:7000"]
+BLOCKED_GUEST_DESTINATIONS = ["10.99.0.1:8080", "169.254.169.254:8080", "9.9.9.9:8080", "203.0.113.9:8080", "2001:db8:1::99:8080", "10.233.0.1:7000"]
 IMAGE_NAMES = ["trainer", "noagent"]
 NO_GUEST_AGENT = "guest image has no gradient agent, import the gradient.guest module"
 OUTPUT_BYTES = 3000000
@@ -367,10 +367,11 @@ server.succeed(
 server.succeed("chown -R nginx:nginx /srv/upstream")
 
 banner("Phase 3b: the worker host reaches every address that is blocked for its guests")
-server.succeed("ip addr add 10.99.0.1/32 dev eth1 && ip addr add 169.254.169.254/32 dev eth1")
+IPV4_DESTINATIONS_ON_SERVER = ["10.99.0.1", "169.254.169.254", "9.9.9.9", "203.0.113.9"]
+server.succeed(" && ".join(f"ip addr add {address}/32 dev eth1" for address in IPV4_DESTINATIONS_ON_SERVER))
 server.succeed("ip -6 addr add 2001:db8:1::99/64 dev eth1 nodad")
 server_address = server.succeed("ip -4 -o addr show dev eth1 | awk '$4 ~ /^192[.]168[.]1[.]/ { print $4; exit }'").strip().split("/")[0]
-stopper.succeed(f"ip route add 10.99.0.1 via {server_address} && ip route add 169.254.169.254 via {server_address}")
+stopper.succeed(" && ".join(f"ip route add {address} via {server_address}" for address in IPV4_DESTINATIONS_ON_SERVER))
 stopper.succeed("systemd-run --unit host-listener $(command -v socat) TCP-LISTEN:7000,fork,reuseaddr SYSTEM:'echo open'")
 for destination in BLOCKED_GUEST_DESTINATIONS:
     host, port = destination.rsplit(":", 1)

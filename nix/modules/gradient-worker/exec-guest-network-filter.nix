@@ -4,15 +4,21 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-{ lib, bridge, bridgeAddress, dnsForwarderOn, allowedPrivateNetworks, guestConnectableHostTcpPorts, guestsHaveIpv6, blockedGlobalIPv6Networks }: let
+{ lib, bridge, bridgeAddress, dnsForwarderOn, allowedPrivateNetworks, guestConnectableHostTcpPorts, guestsHaveIpv6, blockedGlobalIPv4Networks, blockedGlobalIPv6Networks }: let
   blockedIpv4 = [
     "0.0.0.0/8"
     "10.0.0.0/8"
     "100.64.0.0/10"
     "127.0.0.0/8"
     "169.254.0.0/16"
+    "168.63.129.16/32"
     "172.16.0.0/12"
+    "192.0.0.0/24"
+    "192.0.2.0/24"
     "192.168.0.0/16"
+    "198.18.0.0/15"
+    "198.51.100.0/24"
+    "203.0.113.0/24"
     "224.0.0.0/4"
     "240.0.0.0/4"
   ];
@@ -66,6 +72,7 @@ in {
         iifname != "${bridge}" accept
         oifname "${bridge}" drop
         ct direction reply ct state established accept
+        ${lib.optionalString (blockedGlobalIPv4Networks != [ ]) "ip daddr ${formatSet blockedGlobalIPv4Networks} drop"}
         ${lib.optionalString (allowV4Nets != [ ]) "ip daddr ${formatSet allowV4Nets} accept"}
         ip daddr ${formatSet blockedIpv4} drop${ruleLines ipv6Rules}
       }

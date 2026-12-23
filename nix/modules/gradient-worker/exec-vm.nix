@@ -23,6 +23,9 @@
   hasDevice = source: lib.any (device: device.${source} != null && device.${source} != [ ]) exec.devices;
 in {
   config = lib.mkIf (cfg.enable && cfg.capabilities.exec && !exec.runWithoutVm && exec.subnet.v4 != null) {
+    warnings = lib.optional (exec.subnet.v6 != null && exec.allow.network && exec.allow.blockedGlobalIPv6Networks == [ ])
+      "services.gradient.worker.exec: `subnet.v6` configured, but `allow.blockedGlobalIPv6Networks` empty. Guests can reach every host with a global IPv6 address. Hosts in the worker network are no exception. List the global IPv6 prefixes for that network.";
+
     security.polkit = {
       enable = true;
       extraConfig = ''
@@ -43,7 +46,7 @@ in {
       guestFilter = import ./exec-guest-network-filter.nix {
         inherit lib;
         inherit (exec) bridge;
-        inherit (exec.allow) allowedPrivateNetworks blockedGlobalIPv6Networks guestConnectableHostTcpPorts;
+        inherit (exec.allow) allowedPrivateNetworks blockedGlobalIPv4Networks blockedGlobalIPv6Networks guestConnectableHostTcpPorts;
         bridgeAddress = bridgeIPv4;
         dnsForwarderOn = guestDnsForwarder;
         guestsHaveIpv6 = exec.subnet.v6 != null;

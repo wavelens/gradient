@@ -68,7 +68,7 @@ services.gradient.worker = {
 - Guests on the network get one IPv6 address each from ``exec.subnet.v6``, in addition to their IPv4 address. The host offset of the IPv6 address in ``exec.subnet.v6`` is the same as the host offset of the IPv4 address in ``exec.subnet.v4``. The first host address is the gateway address of the bridge.
 - Guests get a static IPv6 address and a default route via the gateway. Guests have no link-local address and ignore router advertisements. Guests reach the internet through IPv6 masquerade on the host.
 - Use ``exec.allow.blockedGlobalIPv6Networks`` to list global IPv6 networks that guests cannot reach. Include the LAN prefix of the host in this list.
-- With `exec.subnet.v6` set, this option has no default and needs a value. Write `[ ]` to block nothing. A missing value stops the NixOS evaluation with the message below. Without `exec.subnet.v6` the option has no effect.
+- Networks blocked by `exec.allow.blockedGlobalIPv6Networks` have no exceptions. The NixOS build shows a warning when `exec.subnet.v6` has a value and this list is empty.
 
 ```nix
 # configuration.nix
@@ -92,7 +92,7 @@ The guest image is too old for IPv6. The protocol of the guest agent in this ima
 ## 3. Limit the Guest Network { #guest-network }
 
 - Networked guests reach the internet through NAT on the host.
-- Filter rules drop traffic from guests on the worker to other guests. The same rules drop traffic to private, shared, link-local, loopback, multicast, and reserved IPv4 ranges. The same rules drop traffic to all ports on the host. The endpoint `169.254.169.254` for cloud metadata is part of the link-local range. Filter rules drop this address unless `exec.allow.allowedPrivateNetworks` includes that address.
+- Filter rules drop traffic from guests on the worker to other guests. The same rules drop traffic to private, shared, link-local, loopback, multicast, and reserved IPv4 ranges. The reserved ranges include the platform address `168.63.129.16` of Azure. The same rules drop traffic to all ports on the host. The endpoint `169.254.169.254` for cloud metadata is part of the link-local range. Filter rules drop this address unless `exec.allow.allowedPrivateNetworks` includes that address.
 - A guest can respond to connections that arrive from outside. One example is a connection from another node in a multi-node job. Filter rules allow the replies to those connections, even when the destination is a private address. Only replies travel this path. A guest can't send its own traffic to a dropped range, even over connections that opened while the guest tables were missing.
 - DNS forwarding is on when ``exec.nameservers`` is empty. Filter rules allow DNS queries to the bridge address in that case.
 - Filter rules drop VLAN frames from guests. A guest can't ping the bridge address over IPv4 or IPv6.
@@ -101,11 +101,12 @@ The guest image is too old for IPv6. The protocol of the guest agent in this ima
 - Guests send DNS queries over IPv4 only.
 - Guests send traffic only with a MAC address, IPv4 address, and IPv6 address from the lease of the guest.
 
-Two options reopen a single target.
+Two options reopen a single target. A third option blocks more networks.
 
 | Option | Default | Effect |
 |---|---|---|
 | `exec.allow.allowedPrivateNetworks` | `[ ]` | IPv4 and IPv6 networks in CIDR form that guests can still reach. IPv6 entries apply only with `exec.subnet.v6`. Guests on one worker never reach each other, even with their own subnet in the list |
+| `exec.allow.blockedGlobalIPv4Networks` | `[ ]` | Public IPv4 networks in CIDR form that guests can't reach, even with the same network in `exec.allow.allowedPrivateNetworks` |
 | `exec.allow.guestConnectableHostTcpPorts` | `[ ]` | TCP ports of the worker host that guests can reach. The module also opens them in the host firewall for `exec.bridge`. TCP only |
 
 ```nix

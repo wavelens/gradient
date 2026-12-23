@@ -170,6 +170,7 @@ in {
       };
 
       allow = let
+        ipv4CidrRegex = "[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}";
         ipv6CidrRegex = "[0-9a-fA-F:]*:[0-9a-fA-F:]*/[0-9]{1,3}";
       in {
         ports = lib.mkOption {
@@ -186,7 +187,7 @@ in {
         };
 
         allowedPrivateNetworks = lib.mkOption {
-          type = lib.types.listOf (lib.types.strMatching "[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}|${ipv6CidrRegex}");
+          type = lib.types.listOf (lib.types.strMatching "${ipv4CidrRegex}|${ipv6CidrRegex}");
           default = [ ];
           example = [ "10.234.0.0/16" "192.168.10.5/32" "fd00:ec2:7::/64" ];
           description = ''
@@ -197,6 +198,15 @@ in {
             Add the guest subnets of other workers for multi-node jobs.
             Add private hosts that the job needs.
             Guests on this worker cannot reach each other, even if those subnets appear in the list.
+          '';
+        };
+
+        blockedGlobalIPv4Networks = lib.mkOption {
+          type = lib.types.listOf (lib.types.strMatching ipv4CidrRegex);
+          default = [ ];
+          example = [ "198.51.100.0/24" ];
+          description = ''
+            Public IPv4 networks that guests can't reach (for example, public addresses in the worker's network). Private and reserved ranges stay blocked at all times.
           '';
         };
 

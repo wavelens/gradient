@@ -112,7 +112,7 @@ in {
             RestartSec = 10;
             KillMode = "mixed";
             LimitNOFILE = 65535;
-            MemorySwapMax = lib.mkIf (!cfg.exec.useSwap) 0;
+            MemorySwapMax = lib.mkIf (cfg.capabilities.exec && !exec.useSwap) 0;
             RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX" ];
             RestrictNamespaces = true;
             RestrictRealtime = true;
