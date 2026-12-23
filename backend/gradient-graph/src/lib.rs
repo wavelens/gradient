@@ -31,6 +31,7 @@ mod self_heal;
 pub mod testing;
 mod transition;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -84,6 +85,7 @@ pub struct Graph {
     build_dispatch_writer: watch::Sender<Option<ActorRef<BuildDispatchMsg>>>,
     events: OnceLock<EventBus>,
     ctx: OnceLock<DbContext>,
+    consistency_check_count: AtomicU64,
     publish_failure_page_size_and_waiting_parent_builds:
         Mutex<PublishFailurePageSizeAndWaitingParentBuilds>,
     #[cfg(feature = "stub")]
@@ -108,6 +110,7 @@ enum PageOutcome {
 }
 
 const MAX_PARENT_BUILDS_LISTED_IN_FAILED_PAGE_WARNING: usize = 20;
+const FULL_RECOUNT_EVERY_CHECKS: u64 = 72;
 
 impl std::fmt::Debug for Graph {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -122,6 +125,7 @@ impl Graph {
             build_dispatch_writer: watch::channel(None).0,
             events: OnceLock::new(),
             ctx: OnceLock::new(),
+            consistency_check_count: AtomicU64::new(0),
             publish_failure_page_size_and_waiting_parent_builds: Default::default(),
             #[cfg(feature = "stub")]
             stub: false,
@@ -135,6 +139,7 @@ impl Graph {
             build_dispatch_writer: watch::channel(None).0,
             events: OnceLock::new(),
             ctx: OnceLock::new(),
+            consistency_check_count: AtomicU64::new(0),
             publish_failure_page_size_and_waiting_parent_builds: Default::default(),
             stub: true,
         })
@@ -745,10 +750,12 @@ impl Graph {
     }
 
     pub async fn run_consistency_checks(&self) -> anyhow::Result<ConsistencyReport> {
-        self.run_consistency_check_steps_from_progress(
-            ConsistencyCheckRepairScopeChunkProgress::default(),
-        )
-        .await
+        let earlier_checks = self.consistency_check_count.fetch_add(1, Ordering::Relaxed);
+        let mut progress = ConsistencyCheckRepairScopeChunkProgress::default();
+        progress.recount_missing_runtime_deps =
+            (earlier_checks + 1).is_multiple_of(FULL_RECOUNT_EVERY_CHECKS);
+        self.run_consistency_check_steps_from_progress(progress)
+            .await
     }
 
     #[cfg(test)]

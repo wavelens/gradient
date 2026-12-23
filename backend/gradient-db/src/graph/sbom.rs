@@ -138,7 +138,7 @@ crate::sql! {
         params = [EvaluationId, DerivationId];
     DERIVATION_NAMES = "SELECT DISTINCT ON (o.hash) o.hash, d.name, d.pname \
         FROM derivation_output o JOIN derivation d ON d.id = o.derivation \
-        WHERE o.hash = ANY($1) ORDER BY o.hash, d.pname IS NULL",
+        WHERE o.hash = ANY($1) ORDER BY o.hash, d.pname IS NULL, d.id",
         params = [CachedPathHashes(64)];
 }
 

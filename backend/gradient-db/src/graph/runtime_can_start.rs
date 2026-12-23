@@ -734,6 +734,20 @@ where
     .await
 }
 
+pub async fn recount_all_missing_runtime_deps<C>(db: &C) -> Result<u64, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction> + crate::HasOpenTransaction,
+{
+    let walk = crate::graph::walks::begin_walk(db, &RECOUNT_MISSING_RUNTIME_DEPS).await?;
+    let changed = walk
+        .execute_raw(RECOUNT_MISSING_RUNTIME_DEPS.stmt())
+        .await?
+        .rows_affected();
+    walk.commit().await?;
+
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -903,6 +917,46 @@ mod tests {
 
         assert_eq!((rewritten, repaired), (4, [0, 0, 1, 1]));
         assert_eq!(rewritten_again, 0);
+    }
+
+    #[tokio::test]
+    async fn mutual_missing_paths_keep_waiting_after_drift_recount_and_clear_on_unconditional_recount()
+     {
+        let (first, second) = ("5".repeat(32), "6".repeat(32));
+        let path = |c: &str| format!("/nix/store/{}-chain.drv", c.repeat(32));
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .derivation(&path("5"))
+            .output(&first)
+            .cached_path(&first, "first")
+            .derivation(&path("6"))
+            .output(&second)
+            .cached_path(&second, "second")
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "INSERT INTO store_path_reference (referrer, referenced) \
+             VALUES ('{first}', '{second}'), ('{second}', '{first}'); \
+             INSERT INTO path_closure_completeness (hash, missing_references, is_missing) \
+             VALUES ('{first}', 1, true), ('{second}', 1, true) \
+             ON CONFLICT (hash) DO UPDATE SET missing_references = 1, is_missing = true; \
+             UPDATE derivation_build SET missing_runtime_deps = 1"
+        ))
+        .await;
+        let waiting = "SELECT missing_runtime_deps::text FROM derivation_build";
+
+        recount_missing_runtime_deps(&db.connection())
+            .await
+            .unwrap();
+        let after_drift_check = db.texts(waiting).await;
+        recount_all_missing_runtime_deps(&db.connection())
+            .await
+            .unwrap();
+        let after_full_recount = db.texts(waiting).await;
+        db.finish().await;
+
+        assert_eq!(after_drift_check, ["1", "1"]);
+        assert_eq!(after_full_recount, ["0", "0"]);
     }
 
     #[tokio::test]

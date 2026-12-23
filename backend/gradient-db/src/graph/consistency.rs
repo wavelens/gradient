@@ -7,8 +7,8 @@
 //! The sweep is the only backstop for the moved columns.
 //! `GRADIENT_METRICS_GRAPH_CONSISTENCY_INTERVAL_SECS = 0` is leaving them with none.
 //! A table-wide recount runs only after its drift check finds a counter its direct inputs contradict.
-//! Skipping it is only correct without cycles: on a cycle, stuck counters agree with their inputs
-//! and the recount never runs to fix them.
+//! A stalled counter can match its inputs on a cycle.
+//! A full recount of the runtime dependencies without the drift check repairs those counters at a slow interval.
 
 use crate::graph::can_start::{SWEEP_CHUNKS_PER_TRANSACTION, SWEEP_LOCK_CHUNK};
 use crate::graph::reachability::BUILD_SCAN_BATCH_SIZE;
@@ -175,6 +175,7 @@ impl Default for OpenBuildAdoptionPhase {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsistencyCheckRepairScopeChunkProgress {
+    pub recount_missing_runtime_deps: bool,
     covered_derivation_ids: Vec<DerivationId>,
     adopt_unnamed_builds_phase: OpenBuildAdoptionPhase,
     open_builds_scanned_per_transaction: usize,
@@ -196,6 +197,7 @@ impl ConsistencyCheckRepairScopeChunkProgress {
         open_builds_scanned_per_transaction: usize,
     ) -> Self {
         Self {
+            recount_missing_runtime_deps: false,
             covered_derivation_ids: Vec::new(),
             adopt_unnamed_builds_phase: OpenBuildAdoptionPhase::default(),
             open_builds_scanned_per_transaction,
@@ -326,8 +328,11 @@ pub async fn run_one_consistency_check_step(
                 crate::graph::needed_outputs::extend_unneeded_outputs(db).await?;
         }
         Step::RecountMissingRuntimeDeps => {
-            report.runtime_drift =
-                crate::graph::runtime_can_start::recount_missing_runtime_deps(db).await? as i64;
+            report.runtime_drift = if progress.recount_missing_runtime_deps {
+                crate::graph::runtime_can_start::recount_all_missing_runtime_deps(db).await?
+            } else {
+                crate::graph::runtime_can_start::recount_missing_runtime_deps(db).await?
+            } as i64;
         }
         Step::ReadRepairScope => {
             progress.covered_derivation_ids = crate::graph::can_start::can_start_scope(db).await?;
