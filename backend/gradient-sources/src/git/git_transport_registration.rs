@@ -16,6 +16,7 @@ use super::guarded_git_network_connections::{
 use super::ssh;
 use super::url::{GIT_PROTOCOL_DEFAULT_PORT, parse_git_protocol_url};
 use crate::SourceError;
+use git2::ConfigLevel;
 use git2::transport::{Service, SmartSubtransport, SmartSubtransportStream, Transport};
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use std::io::{self, Read, Write};
@@ -25,9 +26,10 @@ use tokio::net::TcpStream;
 
 type TransportFromRemoteFunction = fn(&git2::Remote<'_>) -> Result<Transport, git2::Error>;
 
-pub fn register_git_transports_once() {
+pub fn initialize_libgit2_once() {
     static REGISTER: Once = Once::new();
     REGISTER.call_once(|| {
+        clear_machine_git_config();
         let ssh_transports =
             ssh::SCHEMES.map(|scheme| (scheme, ssh::transport as TransportFromRemoteFunction));
         let git_and_http_transports = [
@@ -51,6 +53,19 @@ pub fn register_git_transports_once() {
             }
         }
     });
+}
+
+fn clear_machine_git_config() {
+    for level in [
+        ConfigLevel::ProgramData,
+        ConfigLevel::System,
+        ConfigLevel::XDG,
+        ConfigLevel::Global,
+    ] {
+        if let Err(error) = unsafe { git2::opts::set_search_path(level, "") } {
+            tracing::error!(%error, ?level, "failed to turn off the Git config of the machine");
+        }
+    }
 }
 
 fn create_smart_transport_for_git_remote(
@@ -149,5 +164,25 @@ impl Write for GitProtocolTcpStreamWithStallTimeout {
 
     fn flush(&mut self) -> io::Result<()> {
         block_on_git_network_runtime_from_blocking_thread(self.0.flush())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libgit2_searches_no_git_config_of_the_machine() {
+        initialize_libgit2_once();
+        for level in [
+            ConfigLevel::ProgramData,
+            ConfigLevel::System,
+            ConfigLevel::XDG,
+            ConfigLevel::Global,
+        ] {
+            let path = unsafe { git2::opts::get_search_path(level) }.unwrap();
+            assert_eq!(path.as_c_str(), c"", "{level:?}");
+        }
+        assert!(git2::Config::find_global().is_err());
     }
 }

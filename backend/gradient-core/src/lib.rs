@@ -140,7 +140,7 @@ pub fn build_http_client_for_user_supplied_urls_from_runtime_config_and_set_as_p
     )
     .map_err(|e| InitError::HttpClient(e.into()))?;
     gradient_sources::set_default_git_http_client(client.clone());
-    gradient_sources::register_git_transports_once();
+    gradient_sources::initialize_libgit2_once();
     Ok(client)
 }
 

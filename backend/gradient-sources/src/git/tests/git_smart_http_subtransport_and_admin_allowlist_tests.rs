@@ -21,7 +21,7 @@ use crate::git::git_credentials::{
     run_blocking_libgit2_operation_with_git_credentials,
 };
 use crate::git::git_network_limits::BlockingGitFetchOperationLimits;
-use crate::git::git_transport_registration::register_git_transports_once;
+use crate::git::git_transport_registration::initialize_libgit2_once;
 use crate::git::guarded_git_network_connections::set_guarded_git_client_to_allow_loopback_for_tests;
 use crate::git::remote::{branch_head, list_remote_refs};
 use futures::future::BoxFuture;
@@ -845,7 +845,7 @@ fn test_write_to_request_stream_over_body_limit_fails_and_keeps_body_unchanged()
 
 #[test]
 fn test_push_with_user_and_password_in_url_updates_branch() {
-    register_git_transports_once();
+    initialize_libgit2_once();
     set_guarded_git_client_to_allow_loopback_for_tests();
     let server_directory = tempfile::TempDir::new().unwrap();
     let server_repository = create_bare_git_repository_with_head_at_main(server_directory.path());

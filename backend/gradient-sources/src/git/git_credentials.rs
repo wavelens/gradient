@@ -7,7 +7,7 @@
 use super::git_network_limits::{
     BlockingGitFetchOperationLimits, CURRENT_THREAD_BLOCKING_LIBGIT2_FETCH_LIMITS,
 };
-use super::git_transport_registration::register_git_transports_once;
+use super::git_transport_registration::initialize_libgit2_once;
 use super::guarded_git_network_connections::clone_git_http_client_or_public_client;
 use super::ssh::SshGitPrivateKeyKnownHostsAndObservations;
 use crate::SourceError;
@@ -69,7 +69,7 @@ pub(crate) fn run_blocking_libgit2_operation_with_git_credentials<T, E: From<Sou
     limits: BlockingGitFetchOperationLimits,
     operation: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
-    register_git_transports_once();
+    initialize_libgit2_once();
     let previous = CURRENT_THREAD_BLOCKING_LIBGIT2_FETCH_LIMITS.replace(Some(limits));
     let _restore = Restore(&CURRENT_THREAD_BLOCKING_LIBGIT2_FETCH_LIMITS, previous);
     let previous_error = CURRENT_THREAD_GIT_TRANSPORT_ERROR.take();

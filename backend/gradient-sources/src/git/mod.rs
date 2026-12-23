@@ -40,7 +40,7 @@ pub use context::{
     save_observed_project_ssh_host_keys,
 };
 pub use git_credentials::{GitOperationCredentials, HttpsGitCredential};
-pub use git_transport_registration::register_git_transports_once;
+pub use git_transport_registration::initialize_libgit2_once;
 pub use github_read_token::{add_server_read_credential, add_worker_read_credential};
 pub use guarded_git_network_connections::set_default_git_http_client;
 pub use remote::BranchHead;
