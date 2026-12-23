@@ -26,13 +26,12 @@ pub(crate) fn parse_forward(raw: &str) -> Result<PortForward, String> {
         .ok_or_else(|| "Pass PORT or LOCAL:PORT (ports 1-65535).".to_owned())
 }
 
-pub(crate) async fn start(
-    client: &connector::Client,
-    job: &str,
+pub(crate) async fn open_local_listeners(
     forwards: &[PortForward],
     out: Output,
-) {
-    for forward in forwards {
+) -> Vec<(PortForward, TcpListener)> {
+    let mut listeners = Vec::with_capacity(forwards.len());
+    for &forward in forwards {
         let listener = TcpListener::bind(("127.0.0.1", forward.local))
             .await
             .unwrap_or_else(|e| {
@@ -41,6 +40,18 @@ pub(crate) async fn start(
                     format!("Can't listen on 127.0.0.1:{}: {e}", forward.local),
                 )
             });
+        listeners.push((forward, listener));
+    }
+    listeners
+}
+
+pub(crate) fn start(
+    client: &connector::Client,
+    job: &str,
+    listeners: Vec<(PortForward, TcpListener)>,
+    out: Output,
+) {
+    for (forward, listener) in listeners {
         out.progress(format!(
             "Forwarding 127.0.0.1:{} to port {} of the job.",
             forward.local, forward.guest

@@ -16,11 +16,13 @@ use crate::tui::watch::eval_is_terminal;
 use clap::Args;
 use connector::api::{ExecJobStatus, ExecJobSummary, RunOptions};
 use std::io::IsTerminal;
+use std::process::exit;
 use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_TARGET: &str = ".#default";
 const LAST_MESSAGES_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const INTERRUPTED_EXIT_CODE: i32 = 130;
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
@@ -74,6 +76,7 @@ pub async fn handle_run(args: RunArgs, out: Output) {
         run_terminal::reattach(&client, job, &args.forwards, out).await;
     }
 
+    let listeners = run_forward::open_local_listeners(&args.forwards, out).await;
     let wants_terminal = !args.no_shell && !out.is_json() && has_terminal();
     let params = BuildParams {
         target: Some(
@@ -86,11 +89,15 @@ pub async fn handle_run(args: RunArgs, out: Output) {
         run: Some(run_options(&args, wants_terminal)),
     };
     let (client, started) = submit_build_request(params, false, out).await;
+    let mut interrupted = std::pin::pin!(tokio::signal::ctrl_c());
     let evaluation = started.evaluation.to_string();
     out.progress(format!("Evaluation: {evaluation}"));
 
-    let jobs = follow_builds_until_started(&client, &evaluation, out).await;
-    if !args.forwards.is_empty() {
+    let jobs = tokio::select! {
+        jobs = follow_builds_until_started(&client, &evaluation, out) => jobs,
+        _ = &mut interrupted => abort_evaluation(&client, &evaluation, out).await,
+    };
+    if !listeners.is_empty() {
         if jobs.len() > 1 {
             for job in &jobs {
                 let _ = client.exec_jobs().abort(&job.id.to_string(), true).await;
@@ -100,16 +107,24 @@ pub async fn handle_run(args: RunArgs, out: Output) {
                 "Each port forward needs exactly one matching job. This run found several.",
             );
         }
-        run_forward::start(&client, &jobs[0].id.to_string(), &args.forwards, out).await;
+        run_forward::start(&client, &jobs[0].id.to_string(), listeners, out);
     }
     match run_mode(wants_terminal, jobs.len()) {
         RunMode::Interactive if !has_finished(jobs[0].status) => {
             run_terminal::attach(&client, &jobs[0].id.to_string(), out).await
         }
         RunMode::Interactive | RunMode::Logs => {
-            run_logs::follow(&client, &evaluation, jobs, out).await
+            run_logs::follow(&client, &evaluation, jobs, interrupted, out).await
         }
     }
+}
+
+async fn abort_evaluation(client: &connector::Client, evaluation: &str, out: Output) -> ! {
+    out.progress(format!("Aborting evaluation {evaluation}..."));
+    if let Err(e) = client.evals().abort(evaluation, false).await {
+        out.progress(format!("Failed to abort evaluation {evaluation}: {e}"));
+    }
+    exit(INTERRUPTED_EXIT_CODE)
 }
 
 #[expect(
@@ -158,6 +173,7 @@ async fn follow_builds_until_started(
     if !builds_followed {
         let _ = tokio::time::timeout(LAST_MESSAGES_WAIT, &mut builds).await;
     }
+    let _ = client.evals().abort(evaluation, false).await;
     out.err(ExitKind::Api, failure)
 }
 

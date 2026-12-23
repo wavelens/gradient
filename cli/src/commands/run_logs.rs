@@ -5,15 +5,17 @@
  */
 
 use crate::commands::poll_evaluation_until_finished::retry_read;
-use crate::commands::run::{first_failure, has_finished, has_started, job_exit_code};
+use crate::commands::run::{
+    INTERRUPTED_EXIT_CODE, first_failure, has_finished, has_started, job_exit_code,
+};
 use crate::logfmt::{StreamingTerminalEscapeSequenceFilter, stdout_filter_mode};
 use crate::output::{ExitKind, Output};
 use connector::api::{ExecJobStatus, ExecJobSummary};
+use std::pin::Pin;
 use std::process::exit;
 use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
-const INTERRUPTED_EXIT_CODE: i32 = 130;
 
 struct FollowedJob {
     id: String,
@@ -28,6 +30,7 @@ pub(crate) async fn follow(
     client: &connector::Client,
     evaluation: &str,
     jobs: Vec<ExecJobSummary>,
+    mut interrupted: Pin<&mut impl Future>,
     out: Output,
 ) -> ! {
     let exec_jobs = client.exec_jobs();
@@ -37,7 +40,6 @@ pub(crate) async fn follow(
         .map(|job| FollowedJob::new(job, prefixed))
         .collect();
     let mut exit_codes = Vec::new();
-    let mut interrupted = std::pin::pin!(tokio::signal::ctrl_c());
     loop {
         let statuses = tokio::select! {
             statuses = retry_read(|| exec_jobs.of_evaluation(evaluation), out) => {

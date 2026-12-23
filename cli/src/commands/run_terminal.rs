@@ -35,6 +35,7 @@ pub(crate) async fn reattach(
     forwards: &[PortForward],
     out: Output,
 ) -> ! {
+    let listeners = run_forward::open_local_listeners(forwards, out).await;
     let exec_jobs = client.exec_jobs();
     let mut announced = false;
     loop {
@@ -46,7 +47,7 @@ pub(crate) async fn reattach(
             exit(job_exit_code(current.status, current.program_exit_code));
         }
         if current.status == ExecJobStatus::Running {
-            run_forward::start(client, job, forwards, out).await;
+            run_forward::start(client, job, listeners, out);
             attach(client, job, out).await;
         }
         if !announced {
