@@ -6,9 +6,7 @@
 
 import { ApplicationConfig, APP_INITIALIZER, provideBrowserGlobalErrorListeners, inject } from '@angular/core';
 import {
-  RedirectCommand,
   RouteReuseStrategy,
-  Router,
   provideRouter,
   TitleStrategy,
   withInMemoryScrolling,
@@ -23,7 +21,7 @@ import { ConfigService } from '@core/services/config.service';
 import { GradientTitleStrategy } from '@core/title/gradient-title-strategy';
 import { ParamReuseStrategy } from '@core/routing/param-reuse-strategy';
 import { provideScrollToTopOnPageChange } from '@core/routing/scroll-to-top';
-import { ApiError } from '@core/services/api.service';
+import { reloadOnMissingScript } from '@core/routing/reload-on-missing-script';
 
 export const appConfig: ApplicationConfig = {
   providers: [
@@ -32,11 +30,7 @@ export const appConfig: ApplicationConfig = {
       routes,
       withRouterConfig({ paramsInheritanceStrategy: 'always' }),
       withInMemoryScrolling(),
-      withNavigationErrorHandler(({ error, url }) => {
-        if (error instanceof ApiError && error.unreachable) return;
-        const router = inject(Router);
-        return new RedirectCommand(router.createUrlTree(['/error/500'], { queryParams: { from: url } }), { browserUrl: url });
-      }),
+      withNavigationErrorHandler(reloadOnMissingScript),
     ),
     provideScrollToTopOnPageChange(),
     { provide: TitleStrategy, useClass: GradientTitleStrategy },

@@ -19,6 +19,7 @@ import {
   workerInProjectGuard,
 } from '@core/guards/entity.guards';
 import { unsavedChangesGuard } from '@core/guards/unsaved-changes.guard';
+import { ErrorPageComponent } from './features/errors/error-page/error-page.component';
 import { taskAccessResolver } from '@core/resolvers/task-access.resolver';
 import { cacheAccessResolver, shouldRefetchCacheRecordOnCacheNameOrCacheRecordPageChange } from '@core/resolvers/cache-access.resolver';
 import { projectAccessResolver } from '@core/resolvers/project-access.resolver';
@@ -623,51 +624,44 @@ export const routes: Routes = [
     path: 'error/403',
     title: (route) => (route.queryParamMap.get('only') === 'admin' ? 'Admin Only' : 'Access Denied'),
     data: { code: 403 },
-    loadComponent: () =>
-      import('./features/errors/error-page/error-page.component').then((m) => m.ErrorPageComponent),
+    component: ErrorPageComponent,
   },
   {
     path: 'error/404',
     title: (route) =>
       route.queryParamMap.has('kind') && !inject(AuthService).user()?.superuser ? 'Not Found or Access Denied' : 'Page Not Found',
     data: { code: 404 },
-    loadComponent: () =>
-      import('./features/errors/error-page/error-page.component').then((m) => m.ErrorPageComponent),
+    component: ErrorPageComponent,
   },
   {
     path: 'error/429',
     title: 'Too Many Requests',
     data: { code: 429 },
-    loadComponent: () =>
-      import('./features/errors/error-page/error-page.component').then((m) => m.ErrorPageComponent),
+    component: ErrorPageComponent,
   },
   {
     path: 'error/500',
     title: 'Internal Server Error',
     data: { code: 500 },
-    loadComponent: () =>
-      import('./features/errors/error-page/error-page.component').then((m) => m.ErrorPageComponent),
+    component: ErrorPageComponent,
   },
   {
     path: 'error/502',
     title: 'Bad Gateway',
     data: { code: 502 },
-    loadComponent: () =>
-      import('./features/errors/error-page/error-page.component').then((m) => m.ErrorPageComponent),
+    component: ErrorPageComponent,
   },
   {
     path: 'error/503',
     title: 'Service Unavailable',
     data: { code: 503 },
-    loadComponent: () =>
-      import('./features/errors/error-page/error-page.component').then((m) => m.ErrorPageComponent),
+    component: ErrorPageComponent,
   },
   {
     path: 'error/504',
     title: 'Gateway Timeout',
     data: { code: 504 },
-    loadComponent: () =>
-      import('./features/errors/error-page/error-page.component').then((m) => m.ErrorPageComponent),
+    component: ErrorPageComponent,
   },
 
   // 404 fallback
@@ -675,7 +669,6 @@ export const routes: Routes = [
     path: '**',
     title: 'Page Not Found',
     data: { code: 404 },
-    loadComponent: () =>
-      import('./features/errors/error-page/error-page.component').then((m) => m.ErrorPageComponent),
+    component: ErrorPageComponent,
   },
 ];
