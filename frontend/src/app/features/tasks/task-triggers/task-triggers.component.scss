@@ -59,13 +59,24 @@
   gap: $spacing-sm;
 }
 
-.fire-success {
+.fire-success,
+.fire-skipped {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  color: var(--gr-status-success);
   font-size: $font-size-sm;
+}
 
+.fire-success {
+  color: var(--gr-status-success);
+
+  a {
+    color: inherit;
+  }
+}
+
+.fire-skipped {
+  color: var(--gr-text-secondary);
 }
 
 .repository-status-check-summary {

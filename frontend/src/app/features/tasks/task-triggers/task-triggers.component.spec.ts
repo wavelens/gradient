@@ -309,11 +309,28 @@ describe('TaskTriggersComponent - write failures', () => {
 
   it('shows the new last fired time after Fire Now', () => {
     const fixture = setup(writer);
-    failingService(fixture)['fireNow'] = () => of('ok');
+    failingService(fixture)['fireNow'] = () => of({ outcome: 'Created', evaluation_id: 'e1' });
     list.mockReturnValue(of([{ ...trigger, last_fired_at: new Date(Date.now() - 1000).toISOString().replace('Z', '') }]));
     fixture.componentInstance.fireNow('t1');
     fixture.detectChanges();
     expect((fixture.nativeElement as HTMLElement).textContent).toMatch(/Last fired: just now/);
+  });
+
+  it.each([
+    [{ outcome: 'Created', evaluation_id: 'e1' }, 'Evaluation queued', 'e1'],
+    [{ outcome: 'InputUpdateStarted', evaluation_ids: ['e2'] }, 'Input update started', 'e2'],
+    [{ outcome: 'SkippedConcurrency' }, 'Nothing started: an evaluation is still in progress', null],
+    [{ outcome: 'InputUpdateRunning' }, 'Nothing started: an input update is still in progress', null],
+    [{ outcome: 'SkippedSameCommit' }, 'Nothing started: commit already evaluated', null],
+  ])('says what Fire Now started: %j', (outcome, text, evaluation) => {
+    const fixture = setup(writer);
+    failingService(fixture)['fireNow'] = () => of(outcome);
+    fixture.componentInstance.fireNow('t1');
+    fixture.detectChanges();
+    const status = (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>('.trigger-actions [role="status"], [role="status"].fire-success, [role="status"].fire-skipped')!;
+    expect(status.textContent).toContain(text);
+    expect(status.classList.contains('fire-success')).toBe(evaluation !== null);
+    expect(status.querySelector('a')?.getAttribute('href')?.endsWith(`eval=${evaluation}`) ?? null).toBe(evaluation === null ? null : true);
   });
 
   it('reports a failed make default', () => {

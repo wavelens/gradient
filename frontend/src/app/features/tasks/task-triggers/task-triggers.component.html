@@ -62,11 +62,18 @@
                   @if (nextPoll(trigger); as next) {
                     <span>{{ next }}</span>
                   }
-                  @if (fireSuccessId() === trigger.id) {
-                    <span class="fire-success">
-                      <gr-icon name="check_circle" size="sm" />
-                      Evaluation queued
-                    </span>
+                  @if (manualTriggerResult(); as result) {
+                    @if (result.triggerId === trigger.id) {
+                      @let fired = describeFireOutcome(result.outcome);
+                      <span role="status" [class.fire-success]="fired.evaluationId" [class.fire-skipped]="!fired.evaluationId">
+                        <gr-icon [name]="fired.evaluationId ? 'check_circle' : 'info'" size="sm" />
+                        @if (fired.evaluationId) {
+                          <a [routerLink]="links.task(projectName, taskName, fired.evaluationId)">{{ fired.text }}</a>
+                        } @else {
+                          {{ fired.text }}
+                        }
+                      </span>
+                    }
                   }
                 </div>
               </div>

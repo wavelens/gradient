@@ -39,6 +39,7 @@ import {
   TriggerConfig,
   ChangedFilePathFilter,
   CreateTriggerRequest,
+  FireOutcome,
   UpdateTriggerRequest,
   TaskRepositoryResponse,
 } from '@core/models';
@@ -103,6 +104,21 @@ function getPathFilterSummaryParts(filter: ChangedFilePathFilter): string[] {
   if (filter.include_paths?.length) parts.push(`include paths: ${filter.include_paths.join(', ')}`);
   if (filter.exclude_paths?.length) parts.push(`exclude paths: ${filter.exclude_paths.join(', ')}`);
   return parts;
+}
+
+function describeFireOutcome(outcome: FireOutcome): { text: string; evaluationId?: string } {
+  switch (outcome.outcome) {
+    case 'Created':
+      return { text: 'Evaluation queued', evaluationId: outcome.evaluation_id };
+    case 'InputUpdateStarted':
+      return { text: 'Input update started', evaluationId: outcome.evaluation_ids[0] };
+    case 'SkippedConcurrency':
+      return { text: 'Nothing started: an evaluation is still in progress' };
+    case 'InputUpdateRunning':
+      return { text: 'Nothing started: an input update is still in progress' };
+    case 'SkippedSameCommit':
+      return { text: 'Nothing started: commit already evaluated' };
+  }
 }
 
 @Component({
@@ -173,7 +189,8 @@ export class TaskTriggersComponent implements OnInit {
   makingDefaultId = signal<string | null>(null);
   triggerIdWithSecretBeingReplaced = signal<string | null>(null);
   firingId = signal<string | null>(null);
-  fireSuccessId = signal<string | null>(null);
+  manualTriggerResult = signal<{ triggerId: string; outcome: FireOutcome } | null>(null);
+  protected readonly describeFireOutcome = describeFireOutcome;
 
   projectName = '';
   taskName = '';
@@ -535,15 +552,12 @@ export class TaskTriggersComponent implements OnInit {
 
   fireNow(id: string): void {
     this.firingId.set(id);
-    this.fireSuccessId.set(null);
+    this.manualTriggerResult.set(null);
     this.triggersService.fireNow(this.projectName, this.taskName, id).subscribe({
-      next: () => {
+      next: (outcome) => {
         this.firingId.set(null);
-        this.fireSuccessId.set(id);
+        this.manualTriggerResult.set({ triggerId: id, outcome });
         this.loadTriggers();
-        setTimeout(() => {
-          if (this.fireSuccessId() === id) this.fireSuccessId.set(null);
-        }, 3000);
       },
       error: (error: unknown) => {
         this.firingId.set(null);
