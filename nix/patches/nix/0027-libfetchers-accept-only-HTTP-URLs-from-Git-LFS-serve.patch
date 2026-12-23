@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Wuitz <dennis.wuitz@wavelens.io>
+Date: Wed, 23 Dec 2026 17:30:38 +0100
+Subject: [PATCH 27/27] libfetchers: accept only HTTP URLs from Git LFS servers
+
+The LFS server of a repository returned a download URL for each file. Nix
+passed that URL to the file transfer without checking it. The file
+transfer accepted `file` and `s3` URLs. A server can return a path on the
+fetching machine. Nix then fetched the contents of that path as part of
+the source tree. An error about a hash mismatch also shows the hash of
+that file. URLs from the server now have to be `http` or `https` for Nix
+to accept them.
+---
+ doc/manual/rl-next/git-lfs-download-urls.md           |  5 +++++
+ src/libfetchers-tests/git-lfs-fetch.cc                |  8 ++++++++
+ src/libfetchers/git-lfs-fetch.cc                      | 11 ++++++++++-
+ src/libfetchers/include/nix/fetchers/git-lfs-fetch.hh |  2 ++
+ 4 files changed, 25 insertions(+), 1 deletion(-)
+ create mode 100644 doc/manual/rl-next/git-lfs-download-urls.md
+
+diff --git a/doc/manual/rl-next/git-lfs-download-urls.md b/doc/manual/rl-next/git-lfs-download-urls.md
+new file mode 100644
+index 0000000..0d2e414
+--- /dev/null
++++ b/doc/manual/rl-next/git-lfs-download-urls.md
+@@ -0,0 +1,5 @@
++---
++synopsis: "Git LFS servers can only return HTTP URLs"
++---
++
++Nix can only accept `http` and `https` download URLs from the server for Git LFS. Earlier versions let the server point to a file on the machine with a `file` URL.
+diff --git a/src/libfetchers-tests/git-lfs-fetch.cc b/src/libfetchers-tests/git-lfs-fetch.cc
+index d01a431..bcfcaaa 100644
+--- a/src/libfetchers-tests/git-lfs-fetch.cc
++++ b/src/libfetchers-tests/git-lfs-fetch.cc
+@@ -25,4 +25,12 @@ INSTANTIATE_TEST_SUITE_P(
+         std::pair{"https://git-server.com//", "https://git-server.com//.git/info/lfs"},
+         std::pair{"https://git-server.com/foo/bar/", "https://git-server.com/foo/bar.git/info/lfs"}));
+ 
++TEST(GitLFS, serverUrlsMustUseHttp)
++{
++    EXPECT_NO_THROW(requireHttpUrl("https://git-server.com/objects/1"));
++    EXPECT_NO_THROW(requireHttpUrl("http://git-server.com/objects/1"));
++    for (auto url : {"file:///etc/passwd", "FILE:///etc/passwd", "s3://bucket/key", "/etc/passwd", "ftp://host/file", ""})
++        EXPECT_THROW(requireHttpUrl(url), Error) << url;
++}
++
+ } // namespace nix::lfs
+diff --git a/src/libfetchers/git-lfs-fetch.cc b/src/libfetchers/git-lfs-fetch.cc
+index 6571427..94bb589 100644
+--- a/src/libfetchers/git-lfs-fetch.cc
++++ b/src/libfetchers/git-lfs-fetch.cc
+@@ -22,6 +22,12 @@
+ 
+ namespace nix::lfs {
+ 
++void requireHttpUrl(const std::string & url)
++{
++    if (!hasPrefix(url, "https://") && !hasPrefix(url, "http://"))
++        throw Error("The server for Git LFS returned the URL '%s'. Only http and https URLs are allowed.", url);
++}
++
+ static void downloadToSink(
+     const std::string & url,
+     const std::optional<std::string> & authHeader,
+@@ -29,6 +35,7 @@ static void downloadToSink(
+     std::string sha256Expected,
+     size_t sizeExpected)
+ {
++    requireHttpUrl(url);
+     FileTransferRequest request(VerbatimURL{url});
+     Headers headers;
+     if (authHeader.has_value())
+@@ -90,7 +97,9 @@ LfsApiInfo getLfsApi(ParsedURL url)
+         if (authIt == headerIt->end())
+             throw Error("no Authorization in git-lfs-authenticate response");
+ 
+-        return {queryResp.at("href").get<std::string>(), authIt->get<std::string>()};
++        auto endpoint = queryResp.at("href").get<std::string>();
++        requireHttpUrl(endpoint);
++        return {std::move(endpoint), authIt->get<std::string>()};
+     }
+ 
+     /**
+diff --git a/src/libfetchers/include/nix/fetchers/git-lfs-fetch.hh b/src/libfetchers/include/nix/fetchers/git-lfs-fetch.hh
+index 444e0a6..e32b5e2 100644
+--- a/src/libfetchers/include/nix/fetchers/git-lfs-fetch.hh
++++ b/src/libfetchers/include/nix/fetchers/git-lfs-fetch.hh
+@@ -51,4 +51,6 @@ struct LfsApiInfo
+ 
+ LfsApiInfo getLfsApi(ParsedURL url);
+ 
++void requireHttpUrl(const std::string & url);
++
+ } // namespace nix::lfs
+-- 
+2.56.1
+

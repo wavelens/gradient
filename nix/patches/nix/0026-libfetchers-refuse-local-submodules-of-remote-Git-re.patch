@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Wuitz <dennis.wuitz@wavelens.io>
+Date: Wed, 23 Dec 2026 17:30:38 +0100
+Subject: [PATCH 26/27] libfetchers: refuse local submodules of remote Git
+ repositories
+
+The Git fetcher resolved every submodule URL in .gitmodules, including
+local ones. A repository fetched over the network could specify a
+repository on the fetching machine, for example `url = /srv/private`.
+Those files landed in the source tree. Git itself does not allow this by
+default. Local repositories can still have their own local submodules.
+---
+ doc/manual/rl-next/git-local-submodules.md |  7 ++
+ src/libfetchers-tests/git.cc               | 85 ++++++++++++++++++++++
+ src/libfetchers/git.cc                     |  8 ++
+ 3 files changed, 100 insertions(+)
+ create mode 100644 doc/manual/rl-next/git-local-submodules.md
+
+diff --git a/doc/manual/rl-next/git-local-submodules.md b/doc/manual/rl-next/git-local-submodules.md
+new file mode 100644
+index 0000000..e575612
+--- /dev/null
++++ b/doc/manual/rl-next/git-local-submodules.md
+@@ -0,0 +1,7 @@
++---
++synopsis: "Remote Git repositories can no longer have local submodules"
++---
++
++A Git repository fetched from a remote URL can no longer have submodules with local URLs such as `/srv/repo` or
++`file:///srv/repo`. Nix used to read such submodules from the machine that fetched the repository.
++Local repositories can still have local submodules.
+diff --git a/src/libfetchers-tests/git.cc b/src/libfetchers-tests/git.cc
+index 5550b14..72b59eb 100644
+--- a/src/libfetchers-tests/git.cc
++++ b/src/libfetchers-tests/git.cc
+@@ -5,7 +5,11 @@
+ #include "nix/fetchers/git-utils.hh"
+ #include "nix/util/url.hh"
+ 
++#include "nix/util/environment-variables.hh"
++#include "nix/util/users.hh"
++
+ #include <git2.h>
++#include <gmock/gmock.h>
+ #include <gtest/gtest.h>
+ 
+ #include <filesystem>
+@@ -199,4 +203,85 @@ TEST_F(GitTest, submodulePeriodSupport)
+     ASSERT_EQ(accessor->readFile(CanonPath("deps/sub/lib.txt")), "hello from submodule\n");
+ }
+ 
++TEST_F(GitTest, remoteRepositoryCannotHaveLocalSubmodule)
++{
++    auto submodulePath = tmpDir / "submodule";
++    git_oid submoduleRev{};
++    {
++        git_repository * raw = nullptr;
++        CHECK_LIBGIT(git_repository_init(&raw, submodulePath.string().c_str(), /*is_bare=*/0));
++        RepoHandle sub(raw);
++        writeFile(submodulePath / "lib.txt", "hello from submodule\n");
++        commitAll(sub.get(), "init sub");
++        CHECK_LIBGIT(git_reference_name_to_id(&submoduleRev, sub.get(), "HEAD"));
++    }
++
++    setEnv("NIX_CACHE_HOME", (tmpDir / "cache").string().c_str());
++    Finally restoreCacheHome([] { unsetenv("NIX_CACHE_HOME"); });
++
++    auto store = [] {
++        auto cfg = make_ref<DummyStoreConfig>(StoreReference::Params{});
++        cfg->readOnly = false;
++        return cfg->openStore();
++    }();
++    auto settings = fetchers::Settings{};
++
++    for (auto & submoduleUrl : {submodulePath.string(), "file://" + submodulePath.string()}) {
++        auto repoPath = tmpDir / "repo";
++        std::filesystem::remove_all(repoPath);
++        git_oid rev{};
++        {
++            git_repository * raw = nullptr;
++            CHECK_LIBGIT(git_repository_init(&raw, repoPath.string().c_str(), /*is_bare=*/0));
++            RepoHandle super(raw);
++            writeFile(repoPath / ".gitmodules", "[submodule \"sub\"]\n\tpath = sub\n\turl = " + submoduleUrl + "\n");
++            commitAll(super.get(), "init super");
++
++            git_index * rawIndex = nullptr;
++            CHECK_LIBGIT(git_repository_index(&rawIndex, super.get()));
++            IndexHandle index(rawIndex);
++            git_index_entry gitlink{};
++            gitlink.mode = GIT_FILEMODE_COMMIT;
++            gitlink.path = "sub";
++            gitlink.id = submoduleRev;
++            CHECK_LIBGIT(git_index_add(index.get(), &gitlink));
++            CHECK_LIBGIT(git_index_write(index.get()));
++            createDirs(repoPath / "sub");
++            {
++                git_repository * rawSub = nullptr;
++                CHECK_LIBGIT(git_clone(
++                    &rawSub, submodulePath.string().c_str(), (repoPath / "sub").string().c_str(), /*options=*/nullptr));
++                RepoHandle sub(rawSub);
++            }
++            commitAll(super.get(), "add submodule");
++            CHECK_LIBGIT(git_reference_name_to_id(&rev, super.get(), "HEAD"));
++        }
++
++        std::string url = "https://example.invalid/repo";
++        auto cachePath = getCacheDir() / "gitv3" / hashString(HashAlgorithm::SHA256, url).to_string(HashFormat::Nix32, false);
++        {
++            createDirs(cachePath.parent_path());
++            std::filesystem::remove_all(cachePath);
++            git_repository * raw = nullptr;
++            git_clone_options options = GIT_CLONE_OPTIONS_INIT;
++            options.bare = 1;
++            CHECK_LIBGIT(git_clone(&raw, repoPath.string().c_str(), cachePath.string().c_str(), &options));
++            RepoHandle cached(raw);
++        }
++
++        auto input = fetchers::Input::fromAttrs({
++            {"type", "git"},
++            {"url", url},
++            {"rev", std::string(git_oid_tostr_s(&rev))},
++            {"submodules", Explicit{true}},
++        });
++        try {
++            input.getAccessor(settings, *store);
++            ADD_FAILURE() << submoduleUrl << " was read";
++        } catch (Error & e) {
++            EXPECT_THAT(e.what(), testing::HasSubstr("which is only allowed for local repositories"));
++        }
++    }
++}
++
+ } // namespace nix::fetchers
+diff --git a/src/libfetchers/git.cc b/src/libfetchers/git.cc
+index 1dfe6d1..22bb628 100644
+--- a/src/libfetchers/git.cc
++++ b/src/libfetchers/git.cc
+@@ -998,6 +998,14 @@ struct GitInputScheme : InputScheme
+                 attrs.insert_or_assign("lfs", Explicit<bool>{smudgeLfs});
+                 attrs.insert_or_assign("allRefs", Explicit<bool>{true});
+                 auto submoduleInput = fetchers::Input::fromAttrs(std::move(attrs));
++                auto superUrl = getStrAttr(input.attrs, "url");
++                auto submoduleUrl = getStrAttr(submoduleInput.attrs, "url");
++                if (parseURL(submoduleUrl).scheme == "file" && parseURL(superUrl).scheme != "file")
++                    throw Error(
++                        "Git repository '%s' has a submodule at '%s' with the local URL '%s', which is only allowed for local repositories",
++                        superUrl,
++                        submodule.path,
++                        submoduleUrl);
+                 auto [submoduleAccessor, submoduleInput2] = submoduleInput.getAccessor(settings, store);
+                 submoduleAccessor->setPathDisplay("«" + submoduleInput.to_string() + "»");
+                 mounts.insert_or_assign(submodule.path, submoduleAccessor);
+-- 
+2.56.1
+

@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Wuitz <dennis.wuitz@wavelens.io>
+Date: Wed, 23 Dec 2026 17:30:38 +0100
+Subject: [PATCH 25/27] libfetchers: refuse local paths outside the store with
+ a fetch hook
+
+Programs that set fetchers::Settings::fetchHook control fetching during
+evaluation, but inputs of type `path` never reach the hook. Hash checks
+run only after the copy, so any flake can use
+`path:/some/file?narHash=...` to copy files from the machine into the
+store, including through nested flakes and builtins.getFlake.
+
+With the hook set, the path fetcher now resolves symlinks and rejects
+paths that aren't inside a valid store path before copying anything.
+---
+ doc/manual/rl-next/c-api-fetch-hook.md        |   1 +
+ src/libexpr-c/nix_api_expr.h                  |   3 +
+ src/libfetchers-tests/meson.build             |   1 +
+ src/libfetchers-tests/path.cc                 | 122 ++++++++++++++++++
+ .../include/nix/fetchers/fetch-settings.hh    |   4 +
+ src/libfetchers/path.cc                       |  16 ++-
+ 6 files changed, 146 insertions(+), 1 deletion(-)
+ create mode 100644 src/libfetchers-tests/path.cc
+
+diff --git a/doc/manual/rl-next/c-api-fetch-hook.md b/doc/manual/rl-next/c-api-fetch-hook.md
+index b503dfc..ec33df7 100644
+--- a/doc/manual/rl-next/c-api-fetch-hook.md
++++ b/doc/manual/rl-next/c-api-fetch-hook.md
+@@ -6,4 +6,5 @@ The new function `nix_eval_state_builder_set_fetch_hook()` in `nix_api_expr.h` i
+ inputs an evaluation needs and does not find in the store: the inputs of `fetchTree` other than `path`, and the
+ downloads of `fetchurl` and `fetchTarball`.
+ The callback receives the fetch request as JSON and answers with the store path it added.
++Callbacks make Nix reject out-of-store `path` inputs.
+ In C++, the same hook is `fetchers::Settings::fetchHook`.
+diff --git a/src/libexpr-c/nix_api_expr.h b/src/libexpr-c/nix_api_expr.h
+index 3296515..05fa62f 100644
+--- a/src/libexpr-c/nix_api_expr.h
++++ b/src/libexpr-c/nix_api_expr.h
+@@ -299,6 +299,9 @@ typedef nix_err (*nix_fetch_hook)(
+  * The hook replaces the built-in fetchers for every input except `path`, and the download of
+  * `fetchurl` and `fetchTarball`. user_data must stay valid as long as the state built from this builder.
+  *
++ * The hook doesn't receive `path` type inputs. Calls to this function make Nix reject `path` inputs whose
++ * resolved path is not inside a valid store path before copying anything.
++ *
+  * @param[out] context Optional, stores error information
+  * @param[in] builder The builder to modify.
+  * @param[in] hook The callback that fetches the input.
+diff --git a/src/libfetchers-tests/meson.build b/src/libfetchers-tests/meson.build
+index 75f9b43..baafcbc 100644
+--- a/src/libfetchers-tests/meson.build
++++ b/src/libfetchers-tests/meson.build
+@@ -60,6 +60,7 @@ sources = files(
+   'input.cc',
+   'merkle-tar-adapter.cc',
+   'nix_api_fetchers.cc',
++  'path.cc',
+   'public-key.cc',
+ )
+ 
+diff --git a/src/libfetchers-tests/path.cc b/src/libfetchers-tests/path.cc
+new file mode 100644
+index 0000000..40319c3
+--- /dev/null
++++ b/src/libfetchers-tests/path.cc
+@@ -0,0 +1,122 @@
++#include <gmock/gmock.h>
++#include <gtest/gtest.h>
++
++#include "nix/fetchers/fetch-settings.hh"
++#include "nix/fetchers/fetchers.hh"
++#include "nix/store/globals.hh"
++#include "nix/store/store-open.hh"
++#include "nix/util/archive.hh"
++#include "nix/util/configuration.hh"
++#include "nix/util/file-system.hh"
++
++#ifndef _WIN32
++
++namespace nix {
++
++class PathInputTest : public ::testing::Test
++{
++protected:
++    std::filesystem::path dir = std::filesystem::canonical(createTempDir());
++    AutoDelete delDir{dir, /*recursive=*/true};
++    std::filesystem::path outside = dir / "outside";
++    std::shared_ptr<Store> store;
++    fetchers::Settings settings;
++
++    static void SetUpTestSuite()
++    {
++        initLibStore(/*loadConfig=*/false);
++    }
++
++    void SetUp() override
++    {
++        experimentalFeatureSettings.set("experimental-features", "flakes");
++        writeFile(outside, "outside");
++        store = openStore(
++            "local",
++            {{"store", (dir / "store").string()},
++             {"state", (dir / "state").string()},
++             {"log", (dir / "log").string()}});
++        settings.fetchHook = [](const std::string &) -> std::string { throw Error("the hook was called"); };
++    }
++
++    fetchers::Input input(const std::filesystem::path & path)
++    {
++        return fetchers::Input::fromAttrs({
++            {"type", "path"},
++            {"path", path.string()},
++            {"narHash", "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
++        });
++    }
++
++    std::filesystem::path addTree(std::string name)
++    {
++        auto tree = dir / ("tree-of-" + name);
++        createDirs(tree / "sub");
++        writeFile(tree / "sub" / "file", "inside");
++        createSymlink("/", tree / "root");
++        createSymlink(outside.string(), tree / "file");
++        auto source = sinkToSource([&](Sink & sink) { dumpPath(tree.string(), sink); });
++        return store->printStorePath(store->addToStoreFromDump(*source, name));
++    }
++
++    void expectRefusedWithoutCopy(const std::filesystem::path & path)
++    {
++        auto before = store->queryAllValidPaths();
++        try {
++            input(path).getAccessor(settings, *store);
++            ADD_FAILURE() << path << " was read";
++        } catch (Error & e) {
++            EXPECT_THAT(e.what(), testing::HasSubstr("not inside a valid path of the Nix store"));
++        }
++        EXPECT_EQ(store->queryAllValidPaths(), before);
++    }
++};
++
++TEST_F(PathInputTest, hookRefusesPathOutsideStore)
++{
++    expectRefusedWithoutCopy(outside);
++    expectRefusedWithoutCopy(dir);
++    expectRefusedWithoutCopy(dir / "missing");
++}
++
++TEST_F(PathInputTest, hookRefusesSymlinkOutOfStorePath)
++{
++    for (auto & name : {"source", "tree"}) {
++        auto tree = addTree(name);
++        expectRefusedWithoutCopy(tree / "file");
++        expectRefusedWithoutCopy(tree / "root" / outside.relative_path());
++    }
++}
++
++TEST_F(PathInputTest, hookRefusesInvalidStorePath)
++{
++    auto storeDir = std::filesystem::path{store->storeDir};
++    expectRefusedWithoutCopy(storeDir);
++    expectRefusedWithoutCopy(storeDir / ".links");
++
++    auto invalid = storeDir / "ffffffffffffffffffffffffffffffff-source";
++    writeFile(invalid, "unregistered");
++    expectRefusedWithoutCopy(invalid);
++}
++
++TEST_F(PathInputTest, hookAllowsStorePaths)
++{
++    for (auto & name : {"source", "tree"}) {
++        auto tree = addTree(name);
++        auto whole = fetchers::Input::fromAttrs({{"type", "path"}, {"path", tree.string()}});
++        EXPECT_EQ(whole.getAccessor(settings, *store).first->readFile(CanonPath("sub/file")), "inside");
++        auto part = fetchers::Input::fromAttrs({{"type", "path"}, {"path", (tree / "sub").string()}});
++        EXPECT_EQ(part.getAccessor(settings, *store).first->readFile(CanonPath("file")), "inside");
++    }
++}
++
++TEST_F(PathInputTest, pathOutsideStoreIsReadWithoutHook)
++{
++    settings.fetchHook = nullptr;
++    auto plain = fetchers::Input::fromAttrs({{"type", "path"}, {"path", outside.string()}});
++    EXPECT_EQ(plain.getAccessor(settings, *store).first->readFile(CanonPath::root), "outside");
++}
++
++} // namespace nix
++
++#endif
+diff --git a/src/libfetchers/include/nix/fetchers/fetch-settings.hh b/src/libfetchers/include/nix/fetchers/fetch-settings.hh
+index ee765e6..99e2d78 100644
+--- a/src/libfetchers/include/nix/fetchers/fetch-settings.hh
++++ b/src/libfetchers/include/nix/fetchers/fetch-settings.hh
+@@ -169,6 +169,10 @@ struct Settings : public Config
+      * Fetches an input that is not in the store instead of the built-in
+      * fetchers. Takes and returns a JSON request and response; on return
+      * the response's `storePath` is valid. Throws `Error` on failure.
++     *
++     * Inputs of type `path` don't reach the hook. A set hook makes Nix refuse
++     * `path` inputs whose resolved path isn't inside a valid store path. Those
++     * refusals happen before any copy.
+      */
+     std::function<std::string(const std::string & requestJson)> fetchHook;
+ 
+diff --git a/src/libfetchers/path.cc b/src/libfetchers/path.cc
+index 5c7693b..1b43837 100644
+--- a/src/libfetchers/path.cc
++++ b/src/libfetchers/path.cc
+@@ -139,6 +139,18 @@ struct PathInputScheme : InputScheme
+         throw Error("cannot fetch input '%s' because it uses a relative path", input.to_string());
+     }
+ 
++    static void ensurePathInStore(Store & store, const std::filesystem::path & path)
++    {
++        auto resolved = std::filesystem::weakly_canonical(path).string();
++        if (store.isInStore(resolved)) {
++            auto storePath =
++                store.maybeParseStorePath(resolved.substr(0, resolved.find('/', store.storeDir.size() + 1)));
++            if (storePath && store.isValidPath(*storePath))
++                return;
++        }
++        throw Error("Cannot access the path '%s'. The path is not inside a valid path of the Nix store.", path.string());
++    }
++
+     std::pair<ref<SourceAccessor>, Input>
+     getAccessor(const Settings & settings, Store & store, const Input & _input) const override
+     {
+@@ -147,7 +159,9 @@ struct PathInputScheme : InputScheme
+ 
+         auto absPath = getAbsPath(input);
+ 
+-        // FIXME: check whether access to 'path' is allowed.
++        if (settings.fetchHook)
++            ensurePathInStore(store, absPath);
++
+         auto storePath = store.maybeParseStorePath(absPath.string());
+ 
+         if (storePath)
+-- 
+2.56.1
+
