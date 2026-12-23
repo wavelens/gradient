@@ -231,7 +231,7 @@ gradient account switch work
 | `gradient builds closure <ID>` | `--runtime-closure` | Show the dependency closure of a build and the size of each store path. `--runtime-closure` shows the paths that the output references at runtime instead. |
 | `gradient builds sbom <ID>` | `--output-file <PATH>` | Save the CycloneDX SBOM of the build, with its runtime and build-time dependencies. Default file: the name from the server in the current directory. |
 | `gradient builds follow <ID>` | - | Print live status and progress events for a build. With `--json`, each event is one line of JSON. |
-| `gradient evaluation retry <EVALUATION>` | - | Start a new evaluation of the same commit. If the previous evaluation did not finish listing its entry points, evaluate from the start. Otherwise keep the entry points and rebuild only the failed builds. Print the UUID of the new evaluation. |
+| `gradient evaluation retry <EVALUATION>` | - | Start a new evaluation of the same commit. If the previous evaluation has error messages or did not finish listing its entry points, evaluate from the start. Otherwise keep the entry points and rebuild only the failed builds. Print the UUID of the new evaluation. |
 | `gradient evaluation abort <EVALUATION>` | `--force` | Abort a running evaluation. `--force`: Stop at once, also a job in a phase started with `gradient-phase --abort finish` |
 | `gradient evaluation prioritize <EVALUATION>` | - | Distribute all builds of the running evaluation ahead of other jobs. Superuser only. |
 | `gradient evaluation summary <EVALUATION>` | - | Show failed builds with the packages that they block, the attributes that failed evaluation and the packages that were fixed since the last evaluation. |

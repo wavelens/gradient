@@ -211,6 +211,35 @@ pub async fn create_input_update_eval<C: ConnectionTrait>(
     Ok(evaluation.id)
 }
 
+pub(super) async fn copy_settings_to_retry<C: ConnectionTrait>(
+    db: &C,
+    previous: EvaluationId,
+    retry: EvaluationId,
+) -> Result<(), DbErr> {
+    let Some(settings) = EEvaluationInputUpdate::find()
+        .filter(CEvaluationInputUpdate::Evaluation.eq(previous))
+        .one(db)
+        .await?
+    else {
+        return Ok(());
+    };
+
+    let now = gradient_types::now();
+    MEvaluationInputUpdate {
+        id: EvaluationInputUpdateId::now_v7(),
+        evaluation: retry,
+        candidate_lock: None,
+        bumped_inputs: None,
+        created_at: now,
+        updated_at: now,
+        ..settings
+    }
+    .into_active_model()
+    .insert(db)
+    .await?;
+    Ok(())
+}
+
 pub async fn fan_out_expansion<C: ConnectionTrait>(
     db: &C,
     task: &MTask,

@@ -7410,7 +7410,7 @@ paths:
       - evals
       summary: Retry evaluation
       description: |-
-        Start a new evaluation for the same commit without another fetch or evaluation. Put the UUID in `message`. Completed evaluations stay immutable. Status, duration and logs stay intact. Set `retry_of` to the completed evaluation.
+        Start a new evaluation for the same commit. The new evaluation can reuse the entry points from the completed evaluation without extra fetching or evaluation. Retries evaluate the flake again from the start if the previous evaluation stopped early or ended with error messages. Put the UUID in `message`. Completed evaluations stay immutable. Status, duration and logs stay unchanged. Set `retry_of` to the completed evaluation.
 
         The new evaluation can requeue every build from the completed evaluation that failed, timed out, was canceled, or failed because of dependencies. Reproducible builder failures go back in the queue too, regardless of the `retry_failed_builds` value on the task. Reuse every build that already succeeded.
 

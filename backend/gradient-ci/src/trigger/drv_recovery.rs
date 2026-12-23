@@ -5,13 +5,13 @@
  */
 
 use super::TriggerError;
-use super::flake_snapshot::snapshot_flake_input_overrides;
+use super::flake_snapshot::copy_evaluation_input_overrides;
 use super::new_evaluation::{copy_channel_pins, link_to_previous};
 use crate::abort::{AbortKind, abort_evaluation_without_report};
 use gradient_db::status::{
     EvaluationAbortReasonWithUserIdAndReplacementId, stamp_superseded_by_on_aborted_evaluations,
 };
-use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus, RunOptions};
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel};
@@ -60,6 +60,7 @@ pub async fn trigger_drv_recovery<C: ConnectionTrait>(
         flake_generated: stuck.flake_generated,
         commit_was_branch_head: stuck.commit_was_branch_head,
         gitlab_pipeline_id: stuck.gitlab_pipeline_id,
+        run_options: stuck.run_options.as_ref().map(RunOptions::unwatched_copy),
         ..Default::default()
     }
     .into_active_model();
@@ -69,7 +70,7 @@ pub async fn trigger_drv_recovery<C: ConnectionTrait>(
     copy_channel_pins(db, stuck.id, new_eval_id).await?;
     stamp_superseded_by_on_aborted_evaluations(db, &[stuck.id], new_eval.id).await?;
 
-    snapshot_flake_input_overrides(db, task.id, new_eval.id).await?;
+    copy_evaluation_input_overrides(db, stuck.id, new_eval_id).await?;
 
     let mut atask: ATask = task.clone().into();
     atask.last_evaluation = Set(Some(new_eval_id));

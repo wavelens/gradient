@@ -9,7 +9,7 @@ use crate::DbContext;
 use crate::evaluations::EvaluationItemFailureAndAbortFlags;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
-use sea_orm::{ColumnTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter};
 use tracing::info;
 
 /// The counters are only answering "not yet".
@@ -71,7 +71,7 @@ pub async fn check_evaluation_done(
         return Ok(());
     }
 
-    let eval_errors = eval_error_count(ctx, evaluation_id).await?;
+    let eval_errors = count_evaluation_errors(&ctx.worker_db, evaluation_id).await?;
     let target = if shared_builds.failed || exec_jobs.failed || eval_errors > 0 {
         EvaluationStatus::Failed
     } else if shared_builds.aborted || exec_jobs.aborted {
@@ -93,7 +93,7 @@ pub async fn check_evaluation_done(
 }
 
 pub async fn settle_without_builds(ctx: &DbContext, eval: MEvaluation) -> Result<(), DbErr> {
-    let target = if eval_error_count(ctx, eval.id).await? == 0 {
+    let target = if count_evaluation_errors(&ctx.worker_db, eval.id).await? == 0 {
         EvaluationStatus::Completed
     } else {
         EvaluationStatus::Failed
@@ -103,13 +103,16 @@ pub async fn settle_without_builds(ctx: &DbContext, eval: MEvaluation) -> Result
     Ok(())
 }
 
-async fn eval_error_count(ctx: &DbContext, evaluation_id: EvaluationId) -> Result<u64, DbErr> {
+pub async fn count_evaluation_errors<C: ConnectionTrait>(
+    db: &C,
+    evaluation_id: EvaluationId,
+) -> Result<u64, DbErr> {
     EEvaluationMessage::find()
         .filter(CEvaluationMessage::Evaluation.eq(evaluation_id))
         .filter(
             CEvaluationMessage::Level.eq(gradient_entity::evaluation_message::MessageLevel::Error),
         )
-        .count(&ctx.worker_db)
+        .count(db)
         .await
 }
 

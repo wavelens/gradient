@@ -9,6 +9,28 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter,
 };
 
+pub(super) async fn copy_evaluation_input_overrides<C: ConnectionTrait>(
+    db: &C,
+    from: EvaluationId,
+    to: EvaluationId,
+) -> Result<(), sea_orm::DbErr> {
+    let overrides: Vec<MEvaluationFlakeInputOverride> = EEvaluationFlakeInputOverride::find()
+        .filter(CEvaluationFlakeInputOverride::Evaluation.eq(from))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|input_override| MEvaluationFlakeInputOverride {
+            id: EvaluationFlakeInputOverrideId::now_v7(),
+            evaluation: to,
+            ..input_override
+        })
+        .collect();
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    gradient_db::evaluations::flake_input_overrides::insert_many(db, overrides).await
+}
+
 pub(super) async fn snapshot_flake_input_overrides<C: ConnectionTrait>(
     txn: &C,
     task_id: gradient_entity::ids::TaskId,

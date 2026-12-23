@@ -28,7 +28,8 @@ pub use derivation_build_status::{
 };
 pub use effects::{TransitionChange, collapse_transitions, emit_transition_effects};
 pub use eval_finalize::{
-    check_evaluation_done, finalize_evals_for_derivations, settle_without_builds,
+    check_evaluation_done, count_evaluation_errors, finalize_evals_for_derivations,
+    settle_without_builds,
 };
 pub use evaluation_build::{
     BuildRefusal, abort_build_for_all_evaluations, abort_evaluation_build, retry_evaluation_build,

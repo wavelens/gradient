@@ -9,9 +9,9 @@ mod fixtures;
 use super::*;
 use crate::EvaluationCodeTrust;
 use crate::apply::tests::fixtures::{with_eval_worker, with_writable_cache};
-use fixtures::{make_entry_point, make_eval, make_shared_build, make_task};
+use fixtures::{make_entry_point, make_eval, make_shared_build, make_task, no_evaluation_errors};
 use gradient_entity::build::BuildStatus;
-use gradient_entity::evaluation::{self, EvaluationStatus, WalkMode};
+use gradient_entity::evaluation::{self, EvaluationStatus, RunOptions, WalkMode};
 use gradient_fixtures::mock::{mock_db, raw_statements};
 use gradient_types::*;
 use sea_orm::MockExecResult;
@@ -253,6 +253,7 @@ async fn restart_with_all_cached_inserts_completed_eval() {
 
     let db = mock_db()
         .append_query_results([Vec::<evaluation::Model>::new()])
+        .append_query_results([no_evaluation_errors()])
         .append_query_results([prev_entry_points])
         .append_query_results([shared_builds])
         .append_query_results([vec![inserted_eval]])
@@ -319,6 +320,7 @@ async fn restart_with_one_failed_inserts_a_manual_retry_eval_and_inherits_the_na
 
     let db = mock_db()
         .append_query_results([Vec::<evaluation::Model>::new()])
+        .append_query_results([no_evaluation_errors()])
         .append_query_results([prev_entry_points])
         .append_query_results([shared_builds])
         .append_query_results([vec![inserted_eval]])
@@ -784,6 +786,82 @@ async fn retry_evaluation_after_walk_completed_takes_over_only_previous_evaluati
 }
 
 #[tokio::test]
+async fn a_retry_after_evaluation_errors_evaluates_again_and_keeps_the_input_update() {
+    use gradient_entity::evaluation::EvaluationKind;
+    use gradient_entity::evaluation_message::{self, MessageLevel};
+    use gradient_fixtures::shape::shape;
+    use sea_orm::{ActiveModelTrait, IntoActiveModel};
+
+    for previous_kind in [EvaluationKind::Normal, EvaluationKind::InputUpdate] {
+        let previous = EvaluationId::now_v7();
+        let db = shape()
+            .evaluation(previous)
+            .evaluation_status(EvaluationStatus::Failed)
+            .evaluation_kind(previous_kind)
+            .input_update("c0", "flake_lock", &["nixpkgs"], false)
+            .derivation("/nix/store/ha0saq7jii2jnvfl38w79v0qy21chwgh-a.drv")
+            .job()
+            .entry_point("packages.x86_64-linux.a")
+            .into_database()
+            .await;
+        let conn = db.connection();
+        evaluation_message::Model {
+            id: EvaluationMessageId::now_v7(),
+            evaluation: previous,
+            level: MessageLevel::Error,
+            message: "attribute 'b' missing".into(),
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .expect("an error message of the previous evaluation");
+        let task = db
+            .find::<gradient_entity::task::Entity>(db.task_of(previous).await)
+            .await
+            .expect("the task");
+        let previous_evaluation = db
+            .find::<evaluation::Entity>(previous)
+            .await
+            .expect("the previous evaluation");
+
+        let retry = trigger_evaluation_retry(
+            &conn,
+            &task,
+            &previous_evaluation,
+            gradient_fixtures::rows::user().id,
+            EvaluationId::now_v7(),
+        )
+        .await
+        .expect("the retry is created");
+
+        assert_eq!(retry.status, EvaluationStatus::Queued, "{previous_kind:?}");
+        assert!(db.entry_points(retry.id).await.is_empty());
+        let updated_inputs: Vec<_> = db
+            .rows::<gradient_entity::evaluation_input_update::Entity>()
+            .await
+            .into_iter()
+            .filter(|update| update.evaluation == retry.id)
+            .map(|update| (update.base_commit, update.target_inputs))
+            .collect();
+        match previous_kind {
+            EvaluationKind::InputUpdate => {
+                assert_eq!(retry.kind, EvaluationKind::InputUpdate);
+                assert_eq!(
+                    updated_inputs,
+                    [("c0".to_owned(), serde_json::json!(["nixpkgs"]))]
+                );
+            }
+            _ => {
+                assert_eq!(retry.kind, EvaluationKind::Retry);
+                assert!(updated_inputs.is_empty(), "{updated_inputs:?}");
+            }
+        }
+        db.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn retry_and_drv_recovery_keep_the_generated_flake_and_its_channel_pins() {
     use gradient_fixtures::shape::shape;
     use sea_orm::{ActiveModelTrait, IntoActiveModel};
@@ -795,10 +873,27 @@ async fn retry_and_drv_recovery_keep_the_generated_flake_and_its_channel_pins() 
         .evaluation_option(|e| {
             e.flake_generated = true;
             e.commit_was_branch_head = true;
+            e.run_options = Some(RunOptions {
+                interactive: true,
+                cpus: Some(4),
+                ..Default::default()
+            });
         })
         .into_database()
         .await;
     let conn = db.connection();
+    let input_override = MEvaluationFlakeInputOverride {
+        id: EvaluationFlakeInputOverrideId::now_v7(),
+        evaluation: previous,
+        input_name: "nixpkgs".into(),
+        url: Some("github:NixOS/nixpkgs/nixos-unstable".into()),
+    };
+    input_override
+        .clone()
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .expect("the input override of the previous evaluation");
     let pin = MEvaluationChannelPin {
         evaluation: previous,
         name: "nixpkgs".into(),
@@ -830,12 +925,26 @@ async fn retry_and_drv_recovery_keep_the_generated_flake_and_its_channel_pins() 
     )
     .await
     .expect("the retry is created");
-    let recovery = trigger_drv_recovery(&conn, &task, &retry)
+    let recovery = trigger_drv_recovery(&conn, &task, &previous_evaluation)
         .await
         .expect("the recovery is created");
 
     let pins = db.rows::<EEvaluationChannelPin>().await;
+    let overrides = db.rows::<EEvaluationFlakeInputOverride>().await;
     for copy in [&retry, &recovery] {
+        let copied: Vec<_> = overrides
+            .iter()
+            .filter(|o| o.evaluation == copy.id)
+            .map(|o| (&o.input_name, &o.url))
+            .collect();
+        assert_eq!(
+            copied,
+            [(&input_override.input_name, &input_override.url)],
+            "{:?}",
+            copy.kind
+        );
+        let options = copy.run_options.as_ref().expect("the run options");
+        assert_eq!((options.interactive, options.cpus), (false, Some(4)));
         assert!(copy.flake_generated, "{:?}", copy.kind);
         assert!(copy.commit_was_branch_head, "{:?}", copy.kind);
         let copied: Vec<&MEvaluationChannelPin> =

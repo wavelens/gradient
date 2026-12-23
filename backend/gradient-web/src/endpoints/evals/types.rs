@@ -104,9 +104,12 @@ pub fn new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration
         abort_reason: evaluation.abort_reason,
         aborted_by,
         superseded_by: evaluation.superseded_by,
-        retry_of: evaluation
-            .previous
-            .filter(|_| evaluation.kind == EvaluationKind::Retry),
+        retry_of: evaluation.previous.filter(|_| {
+            matches!(
+                evaluation.kind,
+                EvaluationKind::Retry | EvaluationKind::InputUpdate
+            )
+        }),
         phase_started_at: EvaluationPhaseStartTimestamps {
             fetch: evaluation.fetch_started_at,
             eval_flake: evaluation.eval_flake_started_at,

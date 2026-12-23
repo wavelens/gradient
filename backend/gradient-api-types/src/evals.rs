@@ -237,6 +237,13 @@ pub struct RunOptions {
 }
 
 impl RunOptions {
+    pub fn unwatched_copy(&self) -> Self {
+        Self {
+            interactive: false,
+            ..self.clone()
+        }
+    }
+
     pub fn exec_block(&self) -> serde_json::Value {
         let mut block = serde_json::Map::new();
         let mut set = |key: &str, value: Option<serde_json::Value>| {

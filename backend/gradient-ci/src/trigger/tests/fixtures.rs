@@ -50,6 +50,10 @@ pub fn make_entry_point(eval_id: EvaluationId, derivation: DerivationId) -> MEnt
     }
 }
 
+pub fn no_evaluation_errors() -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+    vec![[("num_items", sea_orm::Value::BigInt(Some(0)))].into()]
+}
+
 pub fn make_shared_build(derivation: DerivationId, status: BuildStatus) -> MDerivationBuild {
     MDerivationBuild {
         id: DerivationBuildId::now_v7(),

@@ -7,10 +7,12 @@
 mod entry_points;
 
 use super::TriggerError;
-use super::flake_snapshot::snapshot_flake_input_overrides;
+use super::flake_snapshot::copy_evaluation_input_overrides;
+use super::input_update::copy_settings_to_retry;
 use super::new_evaluation::{copy_channel_pins, ensure_no_active_evaluation, link_to_previous};
+use gradient_db::status::count_evaluation_errors;
 use gradient_entity::build::BuildStatus;
-use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus, RunOptions};
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
@@ -18,10 +20,10 @@ use sea_orm::{
     IntoActiveModel, QueryFilter, TransactionTrait,
 };
 
-/// Retries of an evaluation that completed the walk don't run the walk again. They copy the entry
-/// points and inherit the names from the previous evaluation. Those entry points are the start of
-/// graph repair. Retries of an evaluation that did not complete the walk start in Queued and
-/// evaluate again from the beginning. Partial entry points stay in the previous evaluation.
+/// Retries don't rerun the walk for evaluations that finished the walk without error messages.
+/// These retries copy entry points and inherit their names from the previous evaluation. Those
+/// entry points serve as starting points for graph repair. Other retries start in Queued and
+/// evaluate from scratch. Partial entry points remain in the previous evaluation.
 /// Callers pick the ID of the new evaluation and hold that evaluation until graph repair for the
 /// retry is complete. Without that hold, inherited builds still need a requeue. The scheduler can
 /// then close the new evaluation as Failed.
@@ -37,7 +39,10 @@ where
 {
     ensure_no_active_evaluation(db, task.id, &prev_eval.branch).await?;
 
-    let retry_must_walk_again = !previous_evaluation_entry_points_are_complete(prev_eval);
+    let retry_must_walk_again = !previous_evaluation_entry_points_are_complete(prev_eval)
+        || count_evaluation_errors(db, prev_eval.id).await? > 0;
+    let retry_walks_after_input_update =
+        retry_must_walk_again && prev_eval.kind == EvaluationKind::InputUpdate;
     let entry_points_from_previous_evaluation = if retry_must_walk_again {
         Vec::new()
     } else {
@@ -66,7 +71,11 @@ where
         wildcard: prev_eval.wildcard.clone(),
         branch: prev_eval.branch.clone(),
         status: initial_status,
-        kind: EvaluationKind::Retry,
+        kind: match retry_walks_after_input_update {
+            true => EvaluationKind::InputUpdate,
+            false => EvaluationKind::Retry,
+        },
+        concurrent: retry_walks_after_input_update,
         previous: Some(prev_eval.id),
         created_at: now,
         updated_at: now,
@@ -82,6 +91,10 @@ where
         finished_at: (initial_status == EvaluationStatus::Completed).then_some(now),
         flake_generated: prev_eval.flake_generated,
         commit_was_branch_head: prev_eval.commit_was_branch_head,
+        run_options: prev_eval
+            .run_options
+            .as_ref()
+            .map(RunOptions::unwatched_copy),
         ..Default::default()
     }
     .into_active_model();
@@ -90,8 +103,11 @@ where
     let new_eval = aevaluation.insert(&txn).await?;
     link_to_previous(&txn, &new_eval).await?;
     copy_channel_pins(&txn, prev_eval.id, new_eval_id).await?;
+    if retry_walks_after_input_update {
+        copy_settings_to_retry(&txn, prev_eval.id, new_eval_id).await?;
+    }
 
-    snapshot_flake_input_overrides(&txn, task.id, new_eval.id).await?;
+    copy_evaluation_input_overrides(&txn, prev_eval.id, new_eval_id).await?;
 
     if !retry_must_walk_again {
         entry_points::copy_entry_points(
