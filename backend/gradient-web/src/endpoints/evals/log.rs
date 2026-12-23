@@ -5,7 +5,7 @@
  */
 
 use crate::access::{Caller, ProjectItemAccessRequirement};
-use crate::authorization::MaybeApiKey;
+use crate::authorization::{MaybeApiKey, MaybeUser};
 use crate::error::WebError;
 use crate::extractors::Path;
 use async_stream::stream;
@@ -110,14 +110,14 @@ async fn read_new_lines(
 )]
 pub async fn post_evaluation_builds(
     state: State<Arc<ServerState>>,
-    Extension(user): Extension<MUser>,
+    Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(evaluation_id): Path<EvaluationId>,
 ) -> Result<StreamBodyAs<'static>, WebError> {
     let ctx = EvalAccessContext::load(
         &state.web_db,
         evaluation_id,
-        Caller::User(&user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::ProjectMemberOnlyViewProject,
     )

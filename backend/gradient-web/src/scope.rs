@@ -8,7 +8,7 @@ use crate::access::{
     CacheAccess, Caller, ProjectAccess, TaskAccess, TeamAccess, load_cache, load_project,
     load_task, load_team,
 };
-use crate::authorization::{ApiKeyContext, MaybeApiKey, MaybeUser};
+use crate::authorization::{ApiKeyContext, JobPrincipal, MaybeApiKey, MaybeUser, Principal};
 use crate::error::{WebError, WebResult};
 use crate::permissions::{CachePermission, Permission};
 use crate::refusal::{Refusal, RefusalStatus};
@@ -17,7 +17,7 @@ use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
 use gradient_core::ServerState;
 use gradient_db::DbContext;
-use gradient_types::{ApiId, MCache, MProject, MTask, MTeam, MUser, TeamRole};
+use gradient_types::{ApiId, ExecJobId, MCache, MProject, MTask, MTeam, MUser, TeamRole, UserId};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::str::FromStr;
@@ -102,12 +102,37 @@ impl RequestUser for Option<MUser> {
 }
 
 #[derive(Clone, Debug)]
-pub enum UserOrApiKey {
+pub enum WorkCaller {
     User(Box<MUser>),
     ApiKey(ApiId),
+    Job(JobPrincipal),
 }
 
-impl RequestUser for UserOrApiKey {
+impl WorkCaller {
+    pub fn user_id(&self) -> Option<UserId> {
+        match self {
+            Self::User(user) => Some(user.id),
+            Self::ApiKey(_) | Self::Job(_) => None,
+        }
+    }
+
+    pub fn job_id(&self) -> Option<ExecJobId> {
+        match self {
+            Self::Job(job) => Some(job.job),
+            Self::User(_) | Self::ApiKey(_) => None,
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for WorkCaller {
+    type Rejection = WebError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> WebResult<Self> {
+        Self::from_parts(parts)
+    }
+}
+
+impl RequestUser for WorkCaller {
     fn from_parts(parts: &Parts) -> WebResult<Self> {
         let user = parts
             .extensions
@@ -115,6 +140,9 @@ impl RequestUser for UserOrApiKey {
             .or_else(|| parts.extensions.get::<MaybeUser>()?.0.as_ref());
         if let Some(user) = user {
             return Ok(Self::User(Box::new(user.clone())));
+        }
+        if let Some(Principal::Job(job)) = parts.extensions.get() {
+            return Ok(Self::Job(*job));
         }
         extension::<MaybeApiKey>(parts)?
             .0
@@ -126,8 +154,8 @@ impl RequestUser for UserOrApiKey {
     fn caller<'a>(&'a self, api_key: Option<&'a ApiKeyContext>) -> Caller<'a> {
         match (self, api_key) {
             (Self::User(user), _) => Caller::User(user),
-            (Self::ApiKey(_), Some(key)) => Caller::ApiKey(key),
-            (Self::ApiKey(_), None) => Caller::Anon,
+            (Self::ApiKey(_) | Self::Job(_), Some(key)) => Caller::ApiKey(key),
+            (Self::ApiKey(_) | Self::Job(_), None) => Caller::Anon,
         }
     }
 }
@@ -236,7 +264,7 @@ pub struct Admin;
 pub struct AdminUnmanaged;
 pub struct Requires<P>(PhantomData<P>);
 pub struct RequiresUnmanaged<P>(PhantomData<P>);
-pub struct RequiresOrApiKey<P>(PhantomData<P>);
+pub struct RequiresOrJobToken<P>(PhantomData<P>);
 
 pub trait ProjectRule: Send + Sync + 'static {
     type User: RequestUser;
@@ -273,8 +301,8 @@ impl<P: RequiredPermission> ProjectRule for RequiresUnmanaged<P> {
     };
 }
 
-impl<P: RequiredPermission> ProjectRule for RequiresOrApiKey<P> {
-    type User = UserOrApiKey;
+impl<P: RequiredPermission> ProjectRule for RequiresOrJobToken<P> {
+    type User = WorkCaller;
     const ACCESS: ProjectAccess = ProjectAccess::Require {
         permission: P::PERMISSION,
         reject_managed: false,
@@ -312,8 +340,8 @@ impl<P: RequiredPermission> TaskRule for RequiresUnmanaged<P> {
     };
 }
 
-impl<P: RequiredPermission> TaskRule for RequiresOrApiKey<P> {
-    type User = UserOrApiKey;
+impl<P: RequiredPermission> TaskRule for RequiresOrJobToken<P> {
+    type User = WorkCaller;
     const ACCESS: TaskAccess = TaskAccess::Require {
         permission: P::PERMISSION,
         reject_managed: false,
@@ -353,8 +381,8 @@ impl<P: RequiredCachePermission> CacheRule for RequiresUnmanaged<P> {
     };
 }
 
-impl<P: RequiredCachePermission> CacheRule for RequiresOrApiKey<P> {
-    type User = UserOrApiKey;
+impl<P: RequiredCachePermission> CacheRule for RequiresOrJobToken<P> {
+    type User = WorkCaller;
     const ACCESS: CacheAccess = CacheAccess::Require {
         permission: P::PERMISSION,
         reject_managed: false,

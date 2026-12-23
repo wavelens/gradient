@@ -14,7 +14,7 @@ use gradient_entity::ids::{
 use gradient_entity::{
     entry_point, exec_job, exec_job_attempt, exec_job_output, exec_job_phase, project_access, role,
 };
-use gradient_fixtures::ids::{project_id, task_id, user_id};
+use gradient_fixtures::ids::{project_id, task_id};
 use gradient_fixtures::mock::mock_db;
 use gradient_fixtures::rows::{
     eval_at, project, public_project, superuser, task, user, view_role, write_role,
@@ -445,22 +445,18 @@ async fn job_token_reading_exec_job_of_another_task_in_public_project_gets_404()
         name: "nightly".into(),
         ..task()
     };
-    let db = mock_db()
-        .append_query_results([vec![BTreeMap::from([
-            ("job", sea_orm::Value::from(Uuid::from_u128(0x7b))),
-            ("attempt", sea_orm::Value::from(Uuid::from_u128(0xa2))),
-            ("project", sea_orm::Value::from(project_id().into_inner())),
-            ("task", sea_orm::Value::from(task_id().into_inner())),
-            ("project_name", sea_orm::Value::from("infra")),
-            ("task_name", sea_orm::Value::from("master")),
-            ("acting_user", sea_orm::Value::from(user_id().into_inner())),
-            (
-                "allows_project_credentials_and_privileged_actions",
-                sea_orm::Value::from(true),
-            ),
-            ("is_from_fork_pull_request", sea_orm::Value::from(false)),
-        ])]])
-        .append_query_results([vec![user()]]);
+    let db = mock_db().append_query_results([vec![BTreeMap::from([
+        ("job", sea_orm::Value::from(Uuid::from_u128(0x7b))),
+        ("attempt", sea_orm::Value::from(Uuid::from_u128(0xa2))),
+        ("project", sea_orm::Value::from(project_id().into_inner())),
+        ("task", sea_orm::Value::from(task_id().into_inner())),
+        ("project_name", sea_orm::Value::from("infra")),
+        ("task_name", sea_orm::Value::from("master")),
+        (
+            "allows_project_credentials_and_privileged_actions",
+            sea_orm::Value::from(true),
+        ),
+    ])]]);
     let db = append_exec_job_of_task_with_status_to_mock_database(
         db,
         ExecJobStatus::Running,

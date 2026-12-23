@@ -56,6 +56,7 @@ pub enum SessionOwner {
     User(MUser),
     ProjectSshKey(MSshKey),
     ProjectApiKey(MApi),
+    ExecJob(ExecJobId, Box<MEvaluation>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -63,6 +64,7 @@ pub enum SessionIdentity {
     User(UserId),
     ProjectSshKey(SshKeyId),
     ProjectApiKey(ApiId),
+    ExecJob(ExecJobId),
 }
 
 impl SessionOwner {
@@ -71,27 +73,35 @@ impl SessionOwner {
             Self::User(user) => SessionIdentity::User(user.id),
             Self::ProjectSshKey(key) => SessionIdentity::ProjectSshKey(key.id),
             Self::ProjectApiKey(key) => SessionIdentity::ProjectApiKey(key.id),
+            Self::ExecJob(job, _) => SessionIdentity::ExecJob(*job),
         }
     }
 
     pub fn user_id(&self) -> Option<UserId> {
         match self {
             Self::User(user) => Some(user.id),
-            Self::ProjectSshKey(_) | Self::ProjectApiKey(_) => None,
+            Self::ProjectSshKey(_) | Self::ProjectApiKey(_) | Self::ExecJob(..) => None,
         }
     }
 
     pub fn project_ssh_key_id(&self) -> Option<SshKeyId> {
         match self {
             Self::ProjectSshKey(key) => Some(key.id),
-            Self::User(_) | Self::ProjectApiKey(_) => None,
+            Self::User(_) | Self::ProjectApiKey(_) | Self::ExecJob(..) => None,
         }
     }
 
     pub fn api_key_id(&self) -> Option<ApiId> {
         match self {
             Self::ProjectApiKey(key) => Some(key.id),
-            Self::User(_) | Self::ProjectSshKey(_) => None,
+            Self::User(_) | Self::ProjectSshKey(_) | Self::ExecJob(..) => None,
+        }
+    }
+
+    pub fn exec_job(&self) -> Option<(ExecJobId, &MEvaluation)> {
+        match self {
+            Self::ExecJob(job, evaluation) => Some((*job, evaluation)),
+            Self::User(_) | Self::ProjectSshKey(_) | Self::ProjectApiKey(_) => None,
         }
     }
 
@@ -100,6 +110,7 @@ impl SessionOwner {
             Self::User(user) => &user.name,
             Self::ProjectSshKey(key) => &key.name,
             Self::ProjectApiKey(key) => &key.name,
+            Self::ExecJob(..) => "exec job",
         }
     }
 }
@@ -116,6 +127,7 @@ impl SessionIdentity {
             Self::User(user) => user.into_inner(),
             Self::ProjectSshKey(key) => key.into_inner(),
             Self::ProjectApiKey(key) => key.into_inner(),
+            Self::ExecJob(job) => job.into_inner(),
         }
     }
 }

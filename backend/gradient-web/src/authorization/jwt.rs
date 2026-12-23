@@ -353,11 +353,7 @@ async fn decode_job_token(db: &WebDb, raw: &str) -> Result<DecodedRequest, Statu
         project_or_cache_key_id: None,
     };
 
-    Ok(DecodedRequest::Job {
-        user_id: job.acting_user,
-        context,
-        job,
-    })
+    Ok(DecodedRequest::Job { context, job })
 }
 
 pub fn encode_download_token(

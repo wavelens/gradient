@@ -125,15 +125,24 @@ pub(super) fn evaluation_repository_url(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartedBy {
-    User(gradient_types::ids::UserId),
-    ApiKey(gradient_types::ids::ApiId),
+    User(UserId),
+    ApiKey(ApiId),
 }
 
-pub(super) fn split_started_by(started_by: Option<StartedBy>) -> (Option<UserId>, Option<ApiId>) {
-    match started_by {
-        Some(StartedBy::User(user)) => (Some(user), None),
-        Some(StartedBy::ApiKey(key)) => (None, Some(key)),
-        None => (None, None),
+impl StartedBy {
+    pub fn started_by(evaluation: &MEvaluation) -> Option<Self> {
+        evaluation
+            .started_by
+            .map(Self::User)
+            .or(evaluation.started_by_api_key_id.map(Self::ApiKey))
+    }
+
+    pub fn split_started_by(started_by: Option<Self>) -> (Option<UserId>, Option<ApiId>) {
+        match started_by {
+            Some(Self::User(user)) => (Some(user), None),
+            Some(Self::ApiKey(key)) => (None, Some(key)),
+            None => (None, None),
+        }
     }
 }
 
@@ -175,7 +184,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
     };
 
     let now = gradient_types::now();
-    let (started_by, started_by_api_key_id) = split_started_by(started_by);
+    let (started_by, started_by_api_key_id) = StartedBy::split_started_by(started_by);
 
     let message = commit_message.unwrap_or_default();
     let commit =

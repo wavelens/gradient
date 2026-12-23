@@ -6,6 +6,7 @@
 
 use super::nodes::{aggregate_status, nodes_of};
 use super::tokens::JobTokenRow;
+use crate::lookup::by_id;
 use chrono::NaiveDateTime;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
@@ -13,7 +14,7 @@ use gradient_entity::exec_job_attempt::AttemptEndReason;
 use gradient_types::{
     CEvaluation, CExecJob, CExecJobAttempt, CExecJobPhase, DispatchedJobId, EEntryPoint,
     EEvaluation, EExecJob, EExecJobAttempt, EExecJobPhase, ETask, EntryPointId, EvaluationId,
-    ExecJobAttemptId, ExecJobId, MExecJob, MExecJobAttempt, ProjectId, TaskId,
+    ExecJobAttemptId, ExecJobId, MEvaluation, MExecJob, MExecJobAttempt, ProjectId, TaskId,
 };
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType, PaginatorTrait,
@@ -132,6 +133,16 @@ pub async fn open_of_evaluation<C: ConnectionTrait>(
         .into_tuple()
         .all(db)
         .await
+}
+
+pub async fn evaluation_of_job<C: ConnectionTrait>(
+    db: &C,
+    job: ExecJobId,
+) -> Result<Option<MEvaluation>, DbErr> {
+    let Some(job) = by_id::<EExecJob, _>(db, job).await? else {
+        return Ok(None);
+    };
+    by_id::<EEvaluation, _>(db, job.evaluation).await
 }
 
 pub async fn latest_running_of_task<C: ConnectionTrait>(

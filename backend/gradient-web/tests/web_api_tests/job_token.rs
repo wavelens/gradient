@@ -7,14 +7,10 @@
 use axum::http::{Method, StatusCode};
 use base64::Engine;
 use gradient_entity::ids::EvaluationId;
-use gradient_entity::project_access;
-use gradient_fixtures::ids::{commit_id, project_id, task_id, user_id};
+use gradient_fixtures::ids::{commit_id, project_id, task_id};
 use gradient_fixtures::mock::mock_db;
-use gradient_fixtures::rows::{
-    admin_role, cache, eval_at, project, public_project, queued_evaluation, task, user,
-};
+use gradient_fixtures::rows::{cache, eval_at, project, public_project, queued_evaluation, task};
 use gradient_test_support::web::make_test_server;
-use gradient_types::consts::BASE_ROLE_VIEW_ID;
 use gradient_types::ids::{BuildJobId, DerivationBuildId, ExecJobId, TaskId};
 use sea_orm::{MockDatabase, Value};
 use serde_json::Value as Json;
@@ -33,7 +29,6 @@ fn resolved_token(
         ("task", Value::from(task_id().into_inner())),
         ("project_name", Value::from("infra")),
         ("task_name", Value::from("master")),
-        ("acting_user", Value::from(user_id().into_inner())),
         (
             "allows_project_credentials_and_privileged_actions",
             Value::from(allows_project_credentials_and_privileged_actions),
@@ -58,8 +53,7 @@ const JOB_TOKEN_PROJECT_CREDENTIAL_ROUTES: [&str; 2] = [
 #[tokio::test]
 async fn test_job_token_without_project_credentials_gets_403_on_evaluate_and_pull_requests() {
     for route in JOB_TOKEN_PROJECT_CREDENTIAL_ROUTES {
-        let db = append_resolved_job_token_without_project_credentials(mock_db())
-            .append_query_results([vec![user()]]);
+        let db = append_resolved_job_token_without_project_credentials(mock_db());
         let server = make_test_server(db.into_connection());
 
         let res = server
@@ -79,8 +73,7 @@ async fn test_job_token_without_project_credentials_gets_403_on_evaluate_and_pul
 
 #[tokio::test]
 async fn job_token_without_project_credentials_reaches_build_request_routes() {
-    let db = append_resolved_job_token_without_project_credentials(mock_db())
-        .append_query_results([vec![user()]]);
+    let db = append_resolved_job_token_without_project_credentials(mock_db());
     let server = make_test_server(db.into_connection());
 
     let res = server
@@ -97,7 +90,7 @@ async fn job_token_without_project_credentials_reaches_build_request_routes() {
 async fn job_token_for_evaluation_with_project_credentials_reaches_evaluate_and_pull_requests_routes()
  {
     for route in JOB_TOKEN_PROJECT_CREDENTIAL_ROUTES {
-        let db = with_job_token(mock_db()).append_query_results([vec![user()]]);
+        let db = with_job_token(mock_db());
         let server = make_test_server(db.into_connection());
 
         let res = server
@@ -129,29 +122,12 @@ async fn send_evaluation_request_with_job_token_for_parent_exec_job(
         ..eval_at(evaluation, 0)
     };
     let db = append_resolved_job_token_without_project_credentials(mock_db());
-    let db = if method == Method::POST {
-        db.append_query_results([vec![evaluation_row.clone()]])
-            .append_query_results([vec![user()]])
-    } else {
-        db.append_query_results([vec![user()]])
-            .append_query_results([vec![evaluation_row.clone()]])
-    };
-    let access = vec![project_access::Model {
-        project: project_id(),
-        user: user_id(),
-        role: admin_role().id,
-        ..Default::default()
-    }];
     let db = db
         .append_query_results([vec![evaluation_row.clone()]])
+        .append_query_results([vec![evaluation_row]])
         .append_query_results([vec![task()]])
-        .append_query_results([vec![project()]])
-        .append_query_results([access])
-        .append_query_results([vec![admin_role()]]);
+        .append_query_results([vec![project()]]);
     let db = match route {
-        "builds" => db
-            .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
-            .append_query_results([vec![evaluation_row]]),
         "" => (0..5).fold(db, |db, _| {
             db.append_query_results([Vec::<BTreeMap<String, Value>>::new()])
         }),
@@ -214,7 +190,7 @@ fn assert_refused_by_scope(status: StatusCode, body: &Json) {
 
 #[tokio::test]
 async fn a_job_token_reads_its_own_task() {
-    let db = with_job_token(mock_db()).append_query_results([vec![user()]]);
+    let db = with_job_token(mock_db());
     let server = make_test_server(db.into_connection());
 
     let res = server
@@ -256,7 +232,7 @@ async fn a_job_token_is_refused_on_exec_job_terminals() {
 
 #[tokio::test]
 async fn a_job_token_on_an_optional_route_outside_its_scope_is_refused() {
-    let db = with_job_token(mock_db()).append_query_results([vec![user()]]);
+    let db = with_job_token(mock_db());
     let server = make_test_server(db.into_connection());
 
     let res = server
@@ -286,8 +262,7 @@ async fn a_revoked_job_token_is_unauthorized() {
 
 #[tokio::test]
 async fn entry_point_downloads_refuses_query_exec_job_token_without_project_credentials_with_403() {
-    let db = append_resolved_job_token_without_project_credentials(mock_db())
-        .append_query_results([vec![user()]]);
+    let db = append_resolved_job_token_without_project_credentials(mock_db());
     let server = make_test_server(db.into_connection());
     let token = TOKEN.trim_start_matches("Bearer ");
 
@@ -312,17 +287,10 @@ fn mock_database_with_private_cache_job_token_and_project_access_for_project_cre
         .append_query_results([vec![resolved_token(
             allows_project_credentials_and_privileged_actions,
         )]])
-        .append_query_results([vec![user()]])
         .append_query_results([vec![BTreeMap::from([(
             "project",
             Value::from(project_id().into_inner()),
         )])]])
-        .append_query_results([vec![project_access::Model {
-            project: project_id(),
-            user: user_id(),
-            role: BASE_ROLE_VIEW_ID,
-            team: None,
-        }]])
 }
 
 async fn get_nix_cache_info_status_using_job_token_password(db: MockDatabase) -> StatusCode {
@@ -376,7 +344,6 @@ fn make_evaluation_for_other_task(
 async fn job_token_read_evaluation_of_other_task_by_id_returns_not_found() {
     let (evaluation, other_task) = make_evaluation_for_other_task(None);
     let db = with_job_token(mock_db())
-        .append_query_results([vec![user()]])
         .append_query_results([vec![evaluation.clone()]])
         .append_query_results([vec![other_task]])
         .append_query_results([vec![public_project()]]);
@@ -415,7 +382,7 @@ fn add_build_job_for_other_task_evaluation_in_public_project_to_mock_database(
 #[tokio::test]
 async fn job_token_read_build_by_id_of_other_task_in_public_project_returns_not_found() {
     let (db, build_id) = add_build_job_for_other_task_evaluation_in_public_project_to_mock_database(
-        with_job_token(mock_db()).append_query_results([vec![user()]]),
+        with_job_token(mock_db()),
     );
     let server = make_test_server(db.into_connection());
 
@@ -430,7 +397,7 @@ async fn job_token_read_build_by_id_of_other_task_in_public_project_returns_not_
 #[tokio::test]
 async fn job_token_streaming_build_log_of_other_task_in_public_project_returns_not_found() {
     let (db, build_id) = add_build_job_for_other_task_evaluation_in_public_project_to_mock_database(
-        with_job_token(mock_db()).append_query_results([vec![user()]]),
+        with_job_token(mock_db()),
     );
     let server = make_test_server(db.into_connection());
 
@@ -446,7 +413,6 @@ async fn job_token_streaming_build_log_of_other_task_in_public_project_returns_n
 async fn job_token_streaming_evaluation_logs_of_another_task_in_public_project_returns_not_found() {
     let (evaluation, other_task) = make_evaluation_for_other_task(None);
     let db = with_job_token(mock_db())
-        .append_query_results([vec![user()]])
         .append_query_results([vec![evaluation.clone()]])
         .append_query_results([vec![other_task]])
         .append_query_results([vec![public_project()]]);
@@ -465,7 +431,6 @@ async fn job_token_reads_evaluation_of_other_task_requested_by_its_exec_job() {
     let token_job = ExecJobId::new(Uuid::from_u128(0x7a));
     let (evaluation, other_task) = make_evaluation_for_other_task(Some(token_job));
     let db = with_job_token(mock_db())
-        .append_query_results([vec![user()]])
         .append_query_results([vec![evaluation.clone()]])
         .append_query_results([vec![other_task]])
         .append_query_results([vec![public_project()]])
@@ -483,7 +448,7 @@ async fn job_token_reads_evaluation_of_other_task_requested_by_its_exec_job() {
 #[tokio::test]
 async fn job_token_is_rejected_when_listing_project_tasks() {
     for path in ["/api/v1/tasks/infra", "/api/v1/tasks/infra/available"] {
-        let db = with_job_token(mock_db()).append_query_results([vec![user()]]);
+        let db = with_job_token(mock_db());
         let server = make_test_server(db.into_connection());
 
         let res = server.get(path).add_header("Authorization", TOKEN).await;
@@ -494,7 +459,7 @@ async fn job_token_is_rejected_when_listing_project_tasks() {
 
 #[tokio::test]
 async fn job_token_in_query_parameter_is_refused_on_another_task_badge_route() {
-    let db = with_job_token(mock_db()).append_query_results([vec![user()]]);
+    let db = with_job_token(mock_db());
     let server = make_test_server(db.into_connection());
     let raw_token = TOKEN.trim_start_matches("Bearer ");
 
@@ -509,7 +474,7 @@ async fn job_token_in_query_parameter_is_refused_on_another_task_badge_route() {
 
 #[tokio::test]
 async fn job_token_in_query_parameter_is_refused_on_another_task_entry_point_download() {
-    let db = with_job_token(mock_db()).append_query_results([vec![user()]]);
+    let db = with_job_token(mock_db());
     let server = make_test_server(db.into_connection());
     let raw_token = TOKEN.trim_start_matches("Bearer ");
 

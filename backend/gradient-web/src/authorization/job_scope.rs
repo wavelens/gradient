@@ -221,7 +221,7 @@ fn params_name_the_job(params: &[(&str, &str)], job: &ResolvedJobToken) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_types::{ExecJobAttemptId, ExecJobId, ProjectId, TaskId, UserId};
+    use gradient_types::{ExecJobAttemptId, ExecJobId, ProjectId, TaskId};
 
     fn job() -> ResolvedJobToken {
         ResolvedJobToken {
@@ -231,7 +231,6 @@ mod tests {
             task: TaskId::now_v7(),
             project_name: "infra".into(),
             task_name: "master".into(),
-            acting_user: UserId::now_v7(),
             allows_project_credentials_and_privileged_actions: true,
             is_from_fork_pull_request: false,
         }

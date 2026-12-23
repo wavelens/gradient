@@ -312,6 +312,11 @@ ORDER BY cache.name, stored.package;
 - Sign-ins with an unconfirmed email address now get the code `email_not_verified`.
 - Requests for a new verification email get the same response for every account.
 
+### Job Tokens and Project Keys
+
+- Job tokens act as the project. A job can continue after the person who started the evaluation left the project. That person's rights outside the project no longer apply. Deactivation of an account revokes the tokens of running jobs that the person started.
+- An API key of a project can read the private caches that the project can read. Downloads need no separate cache permission on the key.
+
 ### Flake Inputs on Workers
 
 - Flake inputs no longer use logins of the worker host. Workers ignore `access-tokens` in `nix.conf`, netrc files, SSH keys, SSH agents, `ssh_config`, Git config and `.hgrc` of the host for flake inputs.

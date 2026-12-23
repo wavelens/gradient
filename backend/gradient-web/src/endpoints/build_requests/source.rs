@@ -4,13 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::caller::BuildCaller;
-use super::dispatch::{
-    BuildRequestOptions, DispatchResponse, check_build_request_before_archive,
-    finalize_build_request,
-};
+use super::dispatch::{BuildRequestOptions, DispatchResponse, finalize_build_request};
 use super::refusal::BuildRequestRefusal;
-use crate::access::{Caller, ProjectAccess, load_project};
+use crate::access::{ProjectAccess, load_project};
 use crate::api_spec::Binary;
 use crate::authorization::MaybeApiKey;
 use crate::endpoints::ChunkReceived;
@@ -20,7 +16,8 @@ use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Path, Query};
 use crate::helpers::ok_json;
 use crate::permissions::Permission;
-use crate::upload_body::{UploadBody, into_async_read, upload_error_to_http};
+use crate::scope::{RequestUser as _, WorkCaller};
+use anyhow::Context;
 use axum::Extension;
 use axum::Json;
 use axum::body::Body;
@@ -31,7 +28,7 @@ use gradient_db::chunked_upload_queries::{
     ChunkedUploadKey, UploadKind, delete_chunked_upload_if_try_id_matches, find_chunked_upload,
     sum_received_bytes,
 };
-use gradient_storage::NarStore;
+use gradient_storage::source_nar::source_nar_from_bytes;
 use gradient_types::BaseResponse;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -63,7 +60,7 @@ pub struct SourceQuery {
 )]
 pub async fn post_source(
     state: State<Arc<ServerState>>,
-    caller: BuildCaller,
+    sender: WorkCaller,
     Extension(api_key): Extension<MaybeApiKey>,
     Query(query): Query<SourceQuery>,
     UploadBody {
@@ -72,8 +69,8 @@ pub async fn post_source(
 ) -> WebResult<Json<BaseResponse<DispatchResponse>>> {
     let db = state.db();
     let project = load_project(
-        &db,
-        Caller::User(&caller.user),
+        &state.0.db(),
+        sender.caller(api_key.as_ref()),
         api_key.as_ref(),
         query.project,
         ProjectAccess::Require {
@@ -150,7 +147,28 @@ async fn read_source_upload(
     if size == 0 {
         return Err(BuildRequestRefusal::EmptyNarField.into());
     }
-    Ok((chunk, size, target))
+
+    let nar = source_nar_from_bytes(nar_bytes)
+        .await
+        .context("read source NAR")?;
+
+    let response = finalize_build_request(
+        &state.db(),
+        &state.graph,
+        &project,
+        &sender,
+        &nar,
+        BuildRequestOptions {
+            target,
+            input_overrides: Vec::new(),
+            run: None,
+            source: None,
+            session: None,
+        },
+    )
+    .await?;
+
+    Ok(ok_json(response))
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -160,10 +178,14 @@ pub struct SourceChunkQuery {
     project: String,
 }
 
-fn source_upload_key<'a>(caller: &BuildCaller, upload: &'a str) -> ChunkedUploadKey<'a> {
+fn source_upload_key<'a>(sender: &WorkCaller, upload: &'a str) -> ChunkedUploadKey<'a> {
     ChunkedUploadKey {
         kind: UploadKind::Source,
-        owner: caller.partial_upload_id(),
+        owner: match sender {
+            WorkCaller::User(user) => user.id.into_inner(),
+            WorkCaller::ApiKey(key) => key.into_inner(),
+            WorkCaller::Job(job) => job.job.into_inner(),
+        },
         name: upload,
     }
 }
@@ -188,7 +210,7 @@ fn require_safe_upload_id(upload: &str) -> WebResult<()> {
 )]
 pub async fn source_chunk(
     state: State<Arc<ServerState>>,
-    caller: BuildCaller,
+    sender: WorkCaller,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(upload): Path<String>,
     Query(SourceChunkQuery { offset, project }): Query<SourceChunkQuery>,
@@ -207,7 +229,7 @@ pub async fn source_chunk(
 
     load_project(
         &state.0.db(),
-        Caller::User(&caller.user),
+        sender.caller(api_key.as_ref()),
         api_key.as_ref(),
         project,
         ProjectAccess::Require {
@@ -217,13 +239,12 @@ pub async fn source_chunk(
     )
     .await?;
 
-    let key = source_upload_key(&caller, &upload);
+    let key = source_upload_key(&sender, &upload);
     let staged = find_chunked_upload(&state.web_db, key)
         .await?
         .map_or(0, |staged| staged.received_bytes);
-    let staged_by_owner = sum_received_bytes(&state.web_db, UploadKind::Source, key.owner).await?;
-    let max_end = max.saturating_sub(staged_by_owner.saturating_sub(staged));
-    if stated_end > max_end {
+    let staged_by_sender = sum_received_bytes(&state.web_db, UploadKind::Source, key.owner).await?;
+    if staged_by_sender.saturating_sub(staged).saturating_add(end) > max {
         return Err(BuildRequestRefusal::StagedSourceUploadsTooLarge { max }.into());
     }
     let received = write_chunk_at_offset(
@@ -252,7 +273,7 @@ pub async fn source_chunk(
 )]
 pub async fn source_finalize(
     state: State<Arc<ServerState>>,
-    caller: BuildCaller,
+    sender: WorkCaller,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(upload): Path<String>,
     Query(query): Query<SourceQuery>,
@@ -262,8 +283,8 @@ pub async fn source_finalize(
 
     let db = state.db();
     let project = load_project(
-        &db,
-        Caller::User(&caller.user),
+        &state.0.db(),
+        sender.caller(api_key.as_ref()),
         api_key.as_ref(),
         query.project,
         ProjectAccess::Require {
@@ -273,13 +294,12 @@ pub async fn source_finalize(
     )
     .await?;
 
-    let key = source_upload_key(&caller, &upload);
-    let not_staged = || BuildRequestRefusal::NoStagedSourceUpload {
-        reason: "no chunks arrived for this upload".into(),
-    };
-    let staged = find_chunked_upload(&state.web_db, key)
-        .await?
-        .ok_or_else(not_staged)?;
+    let key = source_upload_key(&sender, &upload);
+    let staged = find_chunked_upload(&state.web_db, key).await?.ok_or(
+        BuildRequestRefusal::NoStagedSourceUpload {
+            reason: "no chunks arrived for this upload".into(),
+        },
+    )?;
     if staged.received_bytes == 0 {
         return Err(BuildRequestRefusal::EmptySourceUpload.into());
     }
@@ -293,6 +313,8 @@ pub async fn source_finalize(
     let options = check_build_request_before_archive(
         &db,
         &project,
+        &sender,
+        &nar,
         BuildRequestOptions {
             target: body.target,
             input_overrides,

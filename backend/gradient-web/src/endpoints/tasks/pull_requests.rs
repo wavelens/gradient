@@ -8,14 +8,13 @@ use super::evaluations::COMMIT_HASH_BYTES;
 use super::refusal::TaskRefusal;
 use crate::api_spec::TaskPath;
 use crate::audit::Audit;
-use crate::authorization::Principal;
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::helpers::ok_json;
 use crate::refusal::{Refusal, RefusalStatus};
-use crate::scope::{Requires, TaskScope, can};
+use crate::scope::{RequiresOrJobToken, TaskScope, can};
+use axum::Json;
 use axum::extract::State;
-use axum::{Extension, Json};
 pub use gradient_api_types::{CreatePullRequestRequest, PullRequestResponse};
 use gradient_ci::pull_requests::{
     PatchPullRequest, PullRequestError, default_branch_name, evaluation_commit_of_job,
@@ -81,12 +80,11 @@ impl Refusal for PullRequestError {
 )]
 pub async fn post_task_pull_request(
     State(state): State<Arc<ServerState>>,
-    TaskScope { task, db, .. }: TaskScope<Requires<can::TriggerEvaluation>>,
-    principal: Option<Extension<Principal>>,
+    TaskScope { task, user, db, .. }: TaskScope<RequiresOrJobToken<can::TriggerEvaluation>>,
     audit: Audit,
     JsonBody(body): JsonBody<CreatePullRequestRequest>,
 ) -> WebResult<Json<BaseResponse<PullRequestResponse>>> {
-    let job = principal.and_then(|Extension(principal)| principal.job().map(|job| job.job));
+    let job = user.job_id();
     if let Some(branch) = &body.branch {
         check_branch_name_has_safe_ref_characters(branch)?;
     }

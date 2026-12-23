@@ -226,9 +226,10 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
 }
 
 fn project_store_identity(user: Option<UserId>, key: &ApiKeyContext) -> Option<SessionIdentity> {
-    match (user, key.project_or_cache_key_id) {
-        (Some(user), None) => Some(SessionIdentity::User(user)),
-        (None, Some(key)) => Some(SessionIdentity::ProjectApiKey(key)),
+    match (user, key.project_or_cache_key_id, key.job_binding) {
+        (Some(user), None, None) => Some(SessionIdentity::User(user)),
+        (None, Some(key), None) => Some(SessionIdentity::ProjectApiKey(key)),
+        (None, None, Some(job)) => Some(SessionIdentity::ExecJob(job.exec_job)),
         _ => None,
     }
 }
@@ -282,8 +283,7 @@ mod tests {
     use gradient_fixtures::rows::{project, user};
     use gradient_scheduler::Scheduler;
     use gradient_test_support::state::TestState;
-    use gradient_types::ids::RoleId;
-    use gradient_types::{ApiId, ApiKeyProjectCachePermissionId, ProjectId};
+    use gradient_types::{ApiId, ApiKeyProjectCachePermissionId, ExecJobId, ProjectId};
     use sea_orm::{DatabaseConnection, MockDatabase, Value};
     use std::collections::BTreeMap;
     use std::time::Duration;
@@ -349,7 +349,6 @@ mod tests {
             ("task", Value::from(task_id().into_inner())),
             ("project_name", Value::from("test-project")),
             ("task_name", Value::from("master")),
-            ("acting_user", Value::from(user_id().into_inner())),
             (
                 "allows_project_credentials_and_privileged_actions",
                 Value::from(allows_project_credentials_and_privileged_actions),
@@ -358,31 +357,28 @@ mod tests {
         ])
     }
 
-    fn add_project_store_access_rows_for_job_token_user_to_mock_database(
+    fn add_project_store_access_rows_for_job_token_to_mock_database(
         db: MockDatabase,
     ) -> MockDatabase {
-        let role = gradient_entity::role::Model {
-            id: RoleId::now_v7(),
-            permission: i64::MAX,
+        let evaluation = gradient_fixtures::rows::queued_evaluation(
+            task_id(),
+            gradient_fixtures::ids::commit_id(),
+        );
+        let job = gradient_entity::exec_job::Model {
+            id: ExecJobId::new(Uuid::from_u128(0x7a)),
+            evaluation: evaluation.id,
             ..Default::default()
         };
-        let access = gradient_entity::project_access::Model {
-            project: project_id(),
-            user: user_id(),
-            role: role.id,
-            ..Default::default()
-        };
-        db.append_query_results([vec![user()]])
+        db.append_query_results([vec![job]])
+            .append_query_results([vec![evaluation]])
             .append_query_results([vec![project()]])
-            .append_query_results([vec![access]])
-            .append_query_results([vec![role]])
             .append_query_results([Vec::<BTreeMap<&str, Value>>::new()])
     }
 
     fn mock_database_queued_with_accepted_job_token_store_start_rows_and_project_credentials_and_privileged_actions_flag(
         allows_project_credentials_and_privileged_actions: bool,
     ) -> MockDatabase {
-        add_project_store_access_rows_for_job_token_user_to_mock_database(
+        add_project_store_access_rows_for_job_token_to_mock_database(
             mock_db().append_query_results([vec![mocked_job_token_resolving_database_row(
                 allows_project_credentials_and_privileged_actions,
             )]]),
@@ -390,9 +386,8 @@ mod tests {
     }
 
     fn append_unchanged_access_recheck_rows_to_mock_database(db: MockDatabase) -> MockDatabase {
-        add_project_store_access_rows_for_job_token_user_to_mock_database(
-            db.append_query_results([vec![mocked_job_token_resolving_database_row(true)]])
-                .append_query_results([vec![user()]]),
+        add_project_store_access_rows_for_job_token_to_mock_database(
+            db.append_query_results([vec![mocked_job_token_resolving_database_row(true)]]),
         )
     }
 
@@ -510,17 +505,16 @@ mod tests {
                     .is_err()
             );
         }
-        assert_eq!(db.into_transaction_log().len(), 6 + 3 * 7);
+        assert_eq!(db.into_transaction_log().len(), 5 + 3 * 5);
     }
 
     #[tokio::test(start_paused = true)]
     async fn grpc_store_call_closes_when_job_token_project_differs_at_next_access_recheck() {
         let mut job_token_row_of_other_project = mocked_job_token_resolving_database_row(true);
         job_token_row_of_other_project.insert("project", Value::from(Uuid::now_v7()));
-        let db = add_project_store_access_rows_for_job_token_user_to_mock_database(
+        let db = add_project_store_access_rows_for_job_token_to_mock_database(
             mock_database_queued_with_accepted_job_token_store_start_rows_and_project_credentials_and_privileged_actions_flag(true)
-                .append_query_results([vec![job_token_row_of_other_project]])
-                .append_query_results([vec![user()]]),
+                .append_query_results([vec![job_token_row_of_other_project]]),
         )
         .into_connection();
         let mut call = authenticate_job_token_call_on_grpc_store_with_mock_database(db)

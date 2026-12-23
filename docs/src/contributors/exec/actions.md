@@ -34,11 +34,12 @@ flowchart LR
 | Part | Value |
 |---|---|
 | Principal | `Principal::Job(JobPrincipal { job, attempt, project, task })` as a request extension |
-| Acting user | `COALESCE(evaluation.started_by, task.created_by)` |
+| User | None. Permission checks read no user row. |
+| Starter of new evaluations | The person who started the parent evaluation, copied into `started_by` of new evaluations for the notifications and the lists. |
 | Mask | `job_mask()`: `ViewProject` and `TriggerEvaluation` |
 | Project pin | `ApiKeyContext.project = Some(job.project)` |
 
-- Permission checks narrow to the read and trigger rights of the acting user.
+- Job tokens reach the private caches that their project can read and nothing else outside the project.
 - `job_scope` can add a `403` with `job tokens only reach their own project and task`. Without the scope check, the project pin alone can answer `404`.
 - `authorize` and `authorize_optional` both call `job_scope`. Job tokens on a public route of another project Never fall back to anonymous reads.
 - Job evaluations without project credentials (`allows_project_credentials_and_privileged_actions`) reach only the routes for build requests through `job_scope`. Such evaluations also reach `POST /evals/{id}/builds`, `GET /evals/{id}`, `GET /evals/{id}/artefacts` if their own build request started them (`evaluation.parent_exec_job`). That middleware can return `job tokens without project credentials for evaluations reach only build requests and the evaluations that those build requests started` for `403`. Token resolvers read a flag from the evaluation row. Downloads for badges and entrypoints that use `?token=`, Basic auth on cache routes, and the gRPC store reject those tokens through `reject_job_token_without_project_credentials_or_privileged_actions`.

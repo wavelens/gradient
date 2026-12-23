@@ -5,7 +5,7 @@
  */
 
 use super::TriggerError;
-use super::new_evaluation::{StartedBy, split_started_by};
+use super::new_evaluation::StartedBy;
 use crate::apply::lock_task_row_for_trigger_apply;
 use gradient_db::lookup::by_id;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
@@ -185,7 +185,7 @@ pub async fn create_input_update_eval<C: ConnectionTrait>(
     started_by: Option<StartedBy>,
 ) -> Result<EvaluationId, TriggerError> {
     let now = gradient_types::now();
-    let (started_by, started_by_api_key_id) = split_started_by(started_by);
+    let (started_by, started_by_api_key_id) = StartedBy::split_started_by(started_by);
     let commit = MCommit {
         id: CommitId::now_v7(),
         ..Default::default()

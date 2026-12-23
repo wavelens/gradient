@@ -6,16 +6,16 @@
 
 use super::caller::BuildCaller;
 use super::refusal::BuildRequestRefusal;
-use crate::access::has_permission;
+use crate::access::caller_project_mask;
 use crate::api_spec::Binary;
 use crate::authorization::MaybeApiKey;
 use crate::error::{WebError, WebResult, is_unique_violation};
 use crate::extractors::Path;
 use crate::helpers::ok_json;
 use crate::lookup::require;
-use crate::permissions::Permission;
+use crate::permissions::{Permission, mask_grants};
 use crate::resource::Resource;
-use crate::upload_body::{UploadBody, upload_error_to_http};
+use crate::scope::{RequestUser as _, WorkCaller};
 use anyhow::Context;
 use axum::Extension;
 use axum::Json;
@@ -51,7 +51,7 @@ struct VerifiedBlob {
 )]
 pub async fn post_blobs(
     state: State<Arc<ServerState>>,
-    caller: BuildCaller,
+    sender: WorkCaller,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(session_id): Path<UploadSessionId>,
     UploadBody {
@@ -61,15 +61,14 @@ pub async fn post_blobs(
 ) -> WebResult<Json<BaseResponse<BlobsResponse>>> {
     let session = require::<EUploadSession>(&state.web_db, session_id).await?;
 
-    if !has_permission(
+    let permissions = caller_project_mask(
         &state.web_db,
-        caller.user.id,
+        sender.caller(api_key.as_ref()),
         session.project,
-        Permission::TriggerEvaluation,
         api_key.as_ref(),
     )
-    .await?
-    {
+    .await?;
+    if !mask_grants(permissions, Permission::TriggerEvaluation) {
         return Err(WebError::not_found(Resource::UploadSession));
     }
 

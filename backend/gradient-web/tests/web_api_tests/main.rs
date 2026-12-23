@@ -76,6 +76,7 @@ mod http_upstream_cache_credential_tests;
 mod internal_cache_upstream_link_requires_read_store_and_write_store_permissions;
 mod ip_allowlist;
 mod job_token;
+mod job_token_real_db;
 mod last_used_stamp;
 mod live_stream_disconnect;
 mod login_providers;

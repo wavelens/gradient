@@ -101,8 +101,8 @@ impl<'a> Caller<'a> {
     ) -> Self {
         match (user, api_key) {
             (Some(user), _) => Caller::User(user),
-            (None, Some(key)) if key.project_or_cache_key_id.is_some() => Caller::ApiKey(key),
-            (None, _) => Caller::Anon,
+            (None, Some(key)) => Caller::ApiKey(key),
+            (None, None) => Caller::Anon,
         }
     }
 
@@ -379,6 +379,7 @@ pub async fn load_cache(
                     Caller::Anon => false,
                     Caller::ApiKey(key) => {
                         cache_mask_grants(key.cache_mask(cache.id), CachePermission::ViewCache)
+                            || is_cache_readable_by_key_projects(&db.web_db, key, cache.id).await?
                     }
                     Caller::User(user) => {
                         can_view_cache(&db.web_db, user.id, cache.id, api_key).await?
@@ -551,22 +552,36 @@ async fn is_cache_project_subscriber(
     {
         return Ok(false);
     }
-    let allowed: Vec<ProjectId> =
-        gradient_db::projects::caches::project_ids_with_read_access_to_cache(db, cache_id)
-            .await?
-            .into_iter()
-            .filter(|project| {
-                api_key.is_none_or(|key| {
-                    mask_grants(key.project_mask(*project), Permission::ViewProject)
-                })
-            })
-            .collect();
+    let mut allowed =
+        gradient_db::projects::caches::project_ids_with_read_access_to_cache(db, cache_id).await?;
+    if let Some(key) = api_key {
+        allowed.retain(|project| mask_grants(key.project_mask(*project), Permission::ViewProject));
+    }
     if allowed.is_empty() {
         return Ok(false);
     }
 
     let member = gradient_db::projects::access_of_user_in(db, user_id, allowed).await?;
     Ok(member.is_some())
+}
+
+async fn is_cache_readable_by_key_projects(
+    db: &WebDb,
+    key: &ApiKeyContext,
+    cache_id: CacheId,
+) -> WebResult<bool> {
+    if key
+        .visible_project_ids()
+        .is_some_and(|projects| projects.is_empty())
+    {
+        return Ok(false);
+    }
+    Ok(
+        gradient_db::projects::caches::project_ids_with_read_access_to_cache(db, cache_id)
+            .await?
+            .into_iter()
+            .any(|project| mask_grants(key.project_mask(project), Permission::ViewProject)),
+    )
 }
 
 pub async fn effective_cache_mask(
@@ -663,6 +678,9 @@ pub(crate) async fn can_read_store(
 ) -> WebResult<bool> {
     let mask = match caller {
         Caller::Anon => None,
+        Caller::ApiKey(key) if is_cache_readable_by_key_projects(db, key, cache_id).await? => {
+            return Ok(true);
+        }
         Caller::ApiKey(key) => Some(key.cache_mask(cache_id)),
         Caller::User(user) => effective_cache_mask(db, user.id, cache_id, api_key).await?,
     };

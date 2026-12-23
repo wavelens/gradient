@@ -189,7 +189,7 @@ The single-job rules above don't apply to multi-node jobs. `exec_verdict` can de
 | Attempt close | `attempts::close` can revoke the tokens of the attempt in the same statement batch |
 
 - Tokens expire `timeout + 3600 s` after dispatch. 30 days cover the case with no timeout.
-- New attempts get a fresh token. Route scope and the acting user live in [Exec Actions](actions.md#job-principal).
+- New attempts get a fresh token. Route scope and the rights of a token live in [Exec Actions](actions.md#job-principal).
 
 ### Phases
 

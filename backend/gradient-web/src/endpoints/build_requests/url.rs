@@ -10,13 +10,14 @@ use super::dispatch::{
     queue_build_request, refuse_when_caches_full,
 };
 use super::refusal::BuildRequestRefusal;
-use crate::access::{Caller, ProjectAccess, load_project};
+use crate::access::{ProjectAccess, load_project};
 use crate::authorization::MaybeApiKey;
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::helpers::ok_json;
 use crate::permissions::Permission;
 use crate::refusal::SharedRefusal;
+use crate::scope::{RequestUser as _, WorkCaller};
 use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_core::ServerState;
@@ -57,13 +58,13 @@ pub struct UrlRequest {
 )]
 pub async fn post_url(
     state: State<Arc<ServerState>>,
-    caller: BuildCaller,
+    sender: WorkCaller,
     Extension(api_key): Extension<MaybeApiKey>,
     JsonBody(body): JsonBody<UrlRequest>,
 ) -> WebResult<Json<BaseResponse<DispatchResponse>>> {
     let project = load_project(
         &state.0.db(),
-        Caller::User(&caller.user),
+        sender.caller(api_key.as_ref()),
         api_key.as_ref(),
         body.project,
         ProjectAccess::Require {
@@ -142,7 +143,7 @@ pub async fn post_url(
         &tx,
         &state.0.config,
         &project,
-        &caller,
+        &sender,
         BuildRequestSource {
             repository: repository_url.to_string(),
             commit_hash,

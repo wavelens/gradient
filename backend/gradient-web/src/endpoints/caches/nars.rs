@@ -17,7 +17,7 @@ use crate::extractors::{JsonBody, Query};
 use crate::helpers::{OptionExt, ok_json};
 use crate::permissions::{CachePermission, cache_mask_grants};
 use crate::resource::Resource;
-use crate::scope::{CacheScope, Readable, Requires, RequiresOrApiKey, can};
+use crate::scope::{CacheScope, Readable, Requires, RequiresOrJobToken, can};
 use crate::store_paths::{original_text, stored_hash};
 use anyhow::Context;
 use axum::Json;
@@ -485,7 +485,7 @@ pub async fn available(
     responses((status = OK, description = "Missing hashes", body = MissingNarsResponse), WebError)
 )]
 pub async fn find_missing_nars(
-    CacheScope { cache, db, .. }: CacheScope<RequiresOrApiKey<can::WriteStore>>,
+    CacheScope { cache, db, .. }: CacheScope<RequiresOrJobToken<can::WriteStore>>,
     JsonBody(MissingNarsRequest { hashes }): JsonBody<MissingNarsRequest>,
 ) -> WebResult<Json<BaseResponse<MissingNarsResponse>>> {
     if hashes.len() > MAX_HASHES_PER_MISSING_REQUEST {

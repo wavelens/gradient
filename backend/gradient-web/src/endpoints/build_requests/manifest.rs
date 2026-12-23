@@ -6,12 +6,13 @@
 
 use super::caller::BuildCaller;
 use super::refusal::BuildRequestRefusal;
-use crate::access::{Caller, ProjectAccess, load_project};
+use crate::access::{ProjectAccess, load_project};
 use crate::authorization::MaybeApiKey;
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::helpers::ok_json;
 use crate::permissions::Permission;
+use crate::scope::{RequestUser as _, WorkCaller};
 use anyhow::Context;
 use axum::Extension;
 use axum::extract::{Json, State};
@@ -37,13 +38,13 @@ use std::sync::Arc;
 )]
 pub async fn post_manifest(
     state: State<Arc<ServerState>>,
-    caller: BuildCaller,
+    sender: WorkCaller,
     Extension(api_key): Extension<MaybeApiKey>,
     JsonBody(body): JsonBody<ManifestRequest>,
 ) -> WebResult<Json<BaseResponse<ManifestResponse>>> {
     let project = load_project(
         &state.0.db(),
-        Caller::User(&caller.user),
+        sender.caller(api_key.as_ref()),
         api_key.as_ref(),
         body.project.clone(),
         ProjectAccess::Require {

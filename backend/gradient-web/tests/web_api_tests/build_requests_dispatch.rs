@@ -259,10 +259,8 @@ pub(crate) fn job_id() -> ExecJobId {
     ExecJobId::new(uuid::Uuid::from_u128(0x7a))
 }
 
-pub(crate) fn job_token_auth(
-    allows_project_credentials_and_privileged_actions: bool,
-) -> sea_orm::MockDatabase {
-    use gradient_fixtures::ids::{project_id, task_id, user_id};
+fn job_token_auth() -> sea_orm::MockDatabase {
+    use gradient_fixtures::ids::{project_id, task_id};
     use sea_orm::Value as Column;
 
     let resolved = std::collections::BTreeMap::from([
@@ -272,16 +270,17 @@ pub(crate) fn job_token_auth(
         ("task", Column::from(task_id().into_inner())),
         ("project_name", Column::from("test-project")),
         ("task_name", Column::from("test-task")),
-        ("acting_user", Column::from(user_id().into_inner())),
         (
             "allows_project_credentials_and_privileged_actions",
             Column::from(allows_project_credentials_and_privileged_actions),
         ),
         ("is_from_fork_pull_request", Column::from(true)),
     ]);
-    gradient_fixtures::mock::mock_db()
-        .append_query_results([vec![resolved]])
-        .append_query_results([vec![gradient_fixtures::rows::user()]])
+    gradient_fixtures::mock::mock_db().append_query_results([vec![resolved]])
+}
+
+fn starter() -> UserId {
+    UserId::new(uuid::Uuid::from_u128(0x5a))
 }
 
 async fn dispatched_parent(
@@ -301,20 +300,29 @@ async fn dispatched_parent(
         last_insert_id: 0,
         rows_affected: 1,
     };
+    let db = db.append_query_results([vec![upload_session(upload, vec![], false, false)]]);
+    let db = match parent_exec_job_allows_project_credentials_and_privileged_actions {
+        Some(_) => db,
+        None => db
+            .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
+            .append_query_results([vec![write_role()]]),
+    };
     let db = db
-        .append_query_results([vec![upload_session(upload, vec![], false, false)]])
-        .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
-        .append_query_results([vec![write_role()]])
         .append_query_results([vec![gradient_fixtures::rows::project()]])
         .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
         .append_query_results([vec![model_to_row_with_was_inserted(
             build_request_task(task_id),
             true,
-        )]])
-        .append_query_results([vec![commit_model.clone()]]);
-    let db = match from_job {
-        true => db
-            .append_query_results([vec![gradient_entity::exec_job::Model {
+        )]]);
+    let db = match parent_exec_job_allows_project_credentials_and_privileged_actions {
+        Some(allowed) => {
+            let parent_evaluation = gradient_entity::evaluation::Model {
+                allows_project_credentials_and_privileged_actions: allowed,
+                is_from_fork_pull_request: true,
+                started_by: Some(starter()),
+                ..queued_evaluation(task_id, commit_model.id)
+            };
+            db.append_query_results([vec![gradient_entity::exec_job::Model {
                 id: job_id(),
                 ..Default::default()
             }]])
@@ -323,6 +331,7 @@ async fn dispatched_parent(
         false => db,
     };
     let db = db
+        .append_query_results([vec![commit_model.clone()]])
         .append_exec_results([executed()])
         .append_query_results([vec![queued_evaluation(task_id, commit_model.id)]])
         .append_exec_results([executed()])
@@ -368,6 +377,10 @@ async fn a_build_request_from_a_job_names_its_parent_job() {
         sea_orm::Value::Uuid(Some(job_id().into_inner()))
     );
     assert_eq!(
+        from_job["started_by"],
+        sea_orm::Value::Uuid(Some(starter().into_inner()))
+    );
+    assert_eq!(
         from_job["allows_project_credentials_and_privileged_actions"],
         sea_orm::Value::Bool(Some(true))
     );
@@ -383,6 +396,10 @@ async fn a_build_request_from_a_job_names_its_parent_job() {
     assert_eq!(
         from_user["is_from_fork_pull_request"],
         sea_orm::Value::Bool(Some(false))
+    );
+    assert_eq!(
+        from_user["started_by"],
+        sea_orm::Value::Uuid(Some(gradient_fixtures::ids::user_id().into_inner()))
     );
     assert_eq!(
         from_user["allows_project_credentials_and_privileged_actions"],

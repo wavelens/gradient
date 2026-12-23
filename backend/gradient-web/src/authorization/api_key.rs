@@ -184,7 +184,6 @@ pub enum DecodedRequest {
         context: ApiKeyContext,
     },
     Job {
-        user_id: UserId,
         context: ApiKeyContext,
         job: ResolvedJobToken,
     },
@@ -195,7 +194,7 @@ impl DecodedRequest {
         match self {
             DecodedRequest::Session { session } => Some(session.user_id),
             DecodedRequest::ApiKey { owner, .. } => owner.user(),
-            DecodedRequest::Job { user_id, .. } => Some(*user_id),
+            DecodedRequest::Job { .. } => None,
         }
     }
 
@@ -281,7 +280,6 @@ mod tests {
     #[test]
     fn a_job_token_never_acts_as_superuser() {
         let job = DecodedRequest::Job {
-            user_id: UserId::now_v7(),
             context: full_key(),
             job: ResolvedJobToken {
                 job: ExecJobId::now_v7(),
@@ -290,7 +288,6 @@ mod tests {
                 task: TaskId::now_v7(),
                 project_name: "infra".into(),
                 task_name: "master".into(),
-                acting_user: UserId::now_v7(),
                 allows_project_credentials_and_privileged_actions: true,
                 is_from_fork_pull_request: false,
             },

@@ -222,6 +222,9 @@ async fn load_project_store_backend_record_for_api_key(
             .await?
             .filter(|key| key.is_usable_at(now()))
             .map(SessionOwner::ProjectApiKey),
+        SessionIdentity::ExecJob(job) => gradient_db::exec_jobs::reads::evaluation_of_job(db, job)
+            .await?
+            .map(|evaluation| SessionOwner::ExecJob(job, Box::new(evaluation))),
         SessionIdentity::ProjectSshKey(_) => None,
     };
     let Some(owner) = owner else {
@@ -244,6 +247,7 @@ async fn load_project_store_backend_record_for_api_key(
         SessionOwner::ProjectApiKey(key) if key.owned_by_project == Some(project.id) => {
             key_project_mask
         }
+        SessionOwner::ExecJob(..) => key_project_mask,
         SessionOwner::ProjectApiKey(_) | SessionOwner::ProjectSshKey(_) => return Ok(None),
     };
     if !mask_grants(permissions, Permission::ViewProject) {

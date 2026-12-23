@@ -13,8 +13,7 @@ use crate::endpoints::upload_chunk::{delete_stored_chunks, write_chunk_at_offset
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::ok_json;
-use crate::scope::{CacheScope, RequiresOrApiKey, UserOrApiKey, can};
-use crate::upload_body::{UploadBody, into_async_read, upload_error_to_http};
+use crate::scope::{CacheScope, RequiresOrJobToken, WorkCaller, can};
 use anyhow::Context;
 use axum::Extension;
 use axum::body::Body;
@@ -78,7 +77,7 @@ pub struct NarUploadForm {
     responses((status = CREATED, description = "NAR stored", body = StoredNar), WebError)
 )]
 pub async fn nars_upload(
-    CacheScope { cache, user, .. }: CacheScope<RequiresOrApiKey<can::WriteStore>>,
+    CacheScope { cache, user, .. }: CacheScope<RequiresOrJobToken<can::WriteStore>>,
     credential: Option<Extension<RateLimitBucketOwner>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
@@ -423,15 +422,12 @@ pub struct NarChunkQuery {
 
 fn build_rest_upload_producer_record(
     cache: CacheId,
-    uploader: &UserOrApiKey,
+    uploader: &WorkCaller,
     credential: Option<Extension<RateLimitBucketOwner>>,
 ) -> StoredContentProducer {
     StoredContentProducer::Upload {
         caches: vec![cache],
-        user: match uploader {
-            UserOrApiKey::User(user) => Some(user.id),
-            UserOrApiKey::ApiKey(_) => None,
-        },
+        user: uploader.user_id(),
         api_key: match credential {
             Some(Extension(RateLimitBucketOwner::ApiKey(key))) => Some(key),
             _ => None,
@@ -459,12 +455,7 @@ fn parse_upload_path_to_store_hash(segment: &str, mapper: &StorePathMapper) -> W
     responses((status = OK, description = "Chunk staged", body = ChunkReceived), WebError)
 )]
 pub async fn nar_chunk(
-    CacheScope {
-        cache,
-        user,
-        params,
-        ..
-    }: CacheScope<RequiresOrApiKey<can::WriteStore>>,
+    CacheScope { cache, params, .. }: CacheScope<RequiresOrJobToken<can::WriteStore>>,
     state: State<Arc<ServerState>>,
     Query(NarChunkQuery { offset }): Query<NarChunkQuery>,
     UploadBody {
@@ -520,7 +511,7 @@ pub async fn nar_finalize(
         user,
         params,
         ..
-    }: CacheScope<RequiresOrApiKey<can::WriteStore>>,
+    }: CacheScope<RequiresOrJobToken<can::WriteStore>>,
     credential: Option<Extension<RateLimitBucketOwner>>,
     state: State<Arc<ServerState>>,
     audit: Audit,

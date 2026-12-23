@@ -16,10 +16,7 @@ use crate::access::{
 };
 use crate::api_spec::{Binary, TaskPath};
 use crate::audit::Audit;
-use crate::authorization::{MaybeApiKey, MaybeUser, Principal};
-use crate::client_ip::ClientIp;
-use crate::endpoints::build_requests::dispatch::parent_job;
-use crate::endpoints::builds::downloads::{downloadable_outputs, find_and_serve_file};
+use crate::authorization::{MaybeApiKey, MaybeUser};
 use crate::endpoints::evals::types::{
     load_aborted_by_names, load_started_by_keys,
     new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration,
@@ -32,7 +29,7 @@ use crate::helpers::{CreatedEntityResponse, OptionExt, ok_json};
 use crate::lookup::require;
 use crate::refusal::SharedRefusal;
 use crate::resource::Resource;
-use crate::scope::{Readable, Requires, RequiresOrApiKey, TaskScope, UserOrApiKey, can};
+use crate::scope::{Readable, Requires, RequiresOrJobToken, TaskScope, WorkCaller, can};
 use crate::store_paths::original_text;
 use anyhow::Context;
 use axum::extract::State;
@@ -49,6 +46,7 @@ use gradient_db::evaluations::requested_commit_evaluations::{
     MAX_ACTIVE_COMMIT_RUNS_PER_TASK, count_unfinished_requested_commit_evaluations,
     find_unfinished_evaluation_for_same_wildcard_walk_mode,
 };
+use gradient_db::exec_jobs::reads::evaluation_of_job;
 use gradient_db::lookup::{by_id, by_ids, get_any_task_by_name};
 use gradient_db::task_board::dep_counts::FailedDependency;
 use gradient_db::{DbContext, WebDb};
@@ -270,23 +268,25 @@ pub async fn post_task_evaluate(
         user,
         db,
         ..
-    }: TaskScope<RequiresOrApiKey<can::TriggerEvaluation>>,
+    }: TaskScope<RequiresOrJobToken<can::TriggerEvaluation>>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
-    principal: Option<Extension<Principal>>,
     body: Option<Json<Option<EvaluateRequest>>>,
 ) -> WebResult<Json<BaseResponse<CreatedEntityResponse>>> {
     let body = body.and_then(|Json(b)| b).unwrap_or_default();
     let attr = parse_evaluate_attr(body.attr.as_deref())?;
     let walk_mode = body.walk.unwrap_or_default();
-    let started_by = match user {
-        UserOrApiKey::User(user) => StartedBy::User(user.id),
-        UserOrApiKey::ApiKey(key) => StartedBy::ApiKey(key),
-    };
-
-    let auto_start_count = match parent_job(principal) {
+    let auto_start_count = match user.job_id() {
         Some(job) => next_auto_start_count(&db.web_db, job).await?,
         None => 0,
     };
+    let started_by = match user {
+        WorkCaller::User(user) => Some(StartedBy::User(user.id)),
+        WorkCaller::ApiKey(key) => Some(StartedBy::ApiKey(key)),
+        WorkCaller::Job(job) => evaluation_of_job(&db.web_db, job.job)
+            .await?
+            .and_then(|evaluation| StartedBy::started_by(&evaluation)),
+    };
+
     let frontend_url = db.config.server.frontend_url.clone();
     let task_name = task.name.clone();
     let evaluation = db
@@ -308,7 +308,7 @@ pub async fn post_task_evaluate(
                 }
                 None => {
                     let request = FireRequest {
-                        started_by: Some(started_by),
+                        started_by,
                         walk_mode,
                         wildcard_override: attr,
                         counts_as_trigger_run: false,
@@ -426,7 +426,7 @@ async fn refuse_at_unfinished_evaluation_limit<C: ConnectionTrait>(
 async fn evaluate_commit(
     db: &DbContext,
     task: &MTask,
-    started_by: StartedBy,
+    started_by: Option<StartedBy>,
     commit: &str,
     attr: Option<String>,
     walk_mode: WalkMode,
@@ -484,7 +484,7 @@ async fn evaluate_commit(
         None,
         attr,
         None,
-        Some(started_by),
+        started_by,
         walk_mode,
         false,
         &gradient_ci::EvaluationCodeTrust::CodeWithProjectCredentials,
@@ -1101,9 +1101,9 @@ pub async fn get_entry_point_download(
     let is_anonymous = matches!(caller, Caller::Anon);
     let found = get_any_task_by_name(&state.db(), project, task)
         .await?
-        .filter(|(project, _)| project.public || !is_anonymous);
+        .filter(|(project, _)| project.public || maybe_user.is_some() || api_key.0.is_some());
     let Some((project, task)) = found else {
-        return Err(if is_anonymous {
+        return Err(if maybe_user.is_none() && api_key.0.is_none() {
             SharedRefusal::AuthorizationRequired.into()
         } else {
             WebError::not_found(Resource::Task)

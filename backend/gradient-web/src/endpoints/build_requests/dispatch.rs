@@ -7,15 +7,15 @@
 use super::caller::BuildCaller;
 use super::refusal::BuildRequestRefusal;
 use super::types::ManifestEntry;
-use crate::access::has_permission;
-use crate::authorization::{MaybeApiKey, Principal};
-use crate::endpoints::caches::admit::admit;
+use crate::access::caller_project_mask;
+use crate::authorization::MaybeApiKey;
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Path};
 use crate::helpers::ok_json;
 use crate::lookup::require;
-use crate::permissions::Permission;
+use crate::permissions::{Permission, mask_grants};
 use crate::resource::Resource;
+use crate::scope::{RequestUser as _, WorkCaller};
 use anyhow::Context;
 use axum::Extension;
 use axum::Json;
@@ -23,6 +23,7 @@ use axum::extract::State;
 pub use gradient_api_types::{
     BaseCommitRequest, DispatchRequest, DispatchResponse, InputOverrideBody,
 };
+use gradient_ci::StartedBy;
 use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_db::caches::capacity::{project_caches_all_full, upload_fits_storage_limit};
@@ -46,9 +47,9 @@ use gradient_types::input::{
     decode_blake3_hex, hex_to_vec,
 };
 use gradient_types::{
-    BaseResponse, BuildArgs, ECache, EExecJob, EProject, EUploadSession, MCommit, MEvaluation,
-    MEvaluationFlakeInputOverride, MProject, MUploadSession, OriginalStorePath, RepositoryUrl,
-    StorePath, StorePathMapper, now,
+    BaseResponse, BuildArgs, ECache, EEvaluation, EExecJob, EProject, EUploadSession, MCommit,
+    MEvaluation, MEvaluationFlakeInputOverride, MProject, MUploadSession, OriginalStorePath,
+    RepositoryUrl, StorePath, StorePathMapper, now,
 };
 use sea_orm::sea_query::LockType;
 use sea_orm::{ConnectionTrait, EntityTrait, QuerySelect, TransactionTrait};
@@ -72,22 +73,21 @@ pub(super) const COMMIT_HASH_BYTES: usize = 20;
 )]
 pub async fn post_dispatch(
     state: State<Arc<ServerState>>,
-    caller: BuildCaller,
+    sender: WorkCaller,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(session_id): Path<UploadSessionId>,
     JsonBody(body): JsonBody<DispatchRequest>,
 ) -> WebResult<Json<BaseResponse<DispatchResponse>>> {
     let session = require::<EUploadSession>(&state.web_db, session_id).await?;
 
-    if !has_permission(
+    let permissions = caller_project_mask(
         &state.web_db,
-        caller.user.id,
+        sender.caller(api_key.as_ref()),
         session.project,
-        Permission::TriggerEvaluation,
         api_key.as_ref(),
     )
-    .await?
-    {
+    .await?;
+    if !mask_grants(permissions, Permission::TriggerEvaluation) {
         return Err(WebError::not_found(Resource::UploadSession));
     }
 
@@ -124,6 +124,8 @@ pub async fn post_dispatch(
     let options = check_build_request_before_archive(
         &db,
         &project,
+        &sender,
+        &nar,
         BuildRequestOptions {
             target: body.target,
             input_overrides,
@@ -183,23 +185,11 @@ fn parse_base_commit(source: BaseCommitRequest) -> Result<(String, Vec<u8>), Bui
     Ok((repository.to_string(), commit_hash))
 }
 
-pub(crate) fn parent_job(
-    principal: Option<Extension<Principal>>,
-) -> Option<gradient_types::ExecJobId> {
-    principal.and_then(|Extension(principal)| principal.job().map(|job| job.job))
-}
-
-pub(super) struct AcceptedBuildRequestOptions {
-    target: Option<String>,
-    input_overrides: Vec<(String, String)>,
-    run: Option<RunOptions>,
-    base: Option<(String, Vec<u8>)>,
-    session: Option<MUploadSession>,
-}
-
-pub(super) async fn check_build_request_before_archive(
+pub(super) async fn finalize_build_request(
     db: &DbContext,
     project: &MProject,
+    sender: &WorkCaller,
+    nar: &SourceNar,
     options: BuildRequestOptions,
 ) -> WebResult<AcceptedBuildRequestOptions> {
     for (input_name, url) in &options.input_overrides {
@@ -277,7 +267,7 @@ pub(super) async fn finalize_build_request<R: AsyncRead + Send + Unpin>(
             ca: None,
             producer: StoredContentProducer::ProjectUserContentUpload {
                 project: project.id,
-                user: Some(caller.user.id),
+                user: sender.user_id(),
                 channel: CacheUploadChannel::RestHttpApiUpload,
                 may_be_signed: false,
             },
@@ -291,7 +281,7 @@ pub(super) async fn finalize_build_request<R: AsyncRead + Send + Unpin>(
         &tx,
         &db.config,
         project,
-        caller,
+        sender,
         BuildRequestSource {
             repository: stored.full(),
             commit_hash: vec![0; 20],
@@ -299,7 +289,7 @@ pub(super) async fn finalize_build_request<R: AsyncRead + Send + Unpin>(
             target: options.target,
             input_overrides: options.input_overrides,
             run_options: options.run,
-            base: options.base,
+            base,
         },
     )
     .await?;
@@ -343,6 +333,36 @@ pub(super) struct BuildRequestSource {
     pub base: Option<(String, Vec<u8>)>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BuildRequestTrust {
+    allows_project_credentials_and_privileged_actions: bool,
+    is_from_fork_pull_request: bool,
+}
+
+impl BuildRequestTrust {
+    fn from_parent_evaluation(parent: Option<&MEvaluation>) -> Self {
+        Self {
+            allows_project_credentials_and_privileged_actions: parent
+                .is_some_and(|parent| parent.allows_project_credentials_and_privileged_actions),
+            is_from_fork_pull_request: parent.is_none_or(|parent| parent.is_from_fork_pull_request),
+        }
+    }
+}
+
+async fn load_evaluation_with_job_lock<C: ConnectionTrait>(
+    db: &C,
+    job: gradient_types::ExecJobId,
+) -> Result<Option<MEvaluation>, sea_orm::DbErr> {
+    let Some(job) = EExecJob::find_by_id(job)
+        .lock(LockType::NoKeyUpdate)
+        .one(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    by_id::<EEvaluation, _>(db, job.evaluation).await
+}
+
 async fn refuse_when_build_limits_reached<C: ConnectionTrait>(
     db: &C,
     limits: &BuildArgs,
@@ -371,7 +391,7 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
     tx: &C,
     config: &RuntimeConfig,
     project: &MProject,
-    caller: &BuildCaller,
+    sender: &WorkCaller,
     source: BuildRequestSource,
 ) -> WebResult<DispatchResponse> {
     let task = gradient_db::build_request_task::ensure_build_request_task(
@@ -387,30 +407,45 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| task.wildcard.clone());
 
+    let author_name = match sender {
+        WorkCaller::User(user) => user.name.clone(),
+        WorkCaller::ApiKey(_) => "API key".to_owned(),
+        WorkCaller::Job(_) => "exec job".to_owned(),
+    };
     let commit = gradient_db::commits::insert(
         tx,
         MCommit {
             id: CommitId::now_v7(),
             message: source.commit_message,
             hash: source.commit_hash,
-            author: Some(caller.user.id),
-            author_name: caller.user.name.clone(),
+            author: sender.user_id(),
+            author_name,
             ..Default::default()
         },
     )
     .await?;
 
-    let allows_project_credentials_and_privileged_actions =
-        caller.allows_project_credentials_and_privileged_actions();
-    if let Some(job) = caller.parent_exec_job() {
-        refuse_when_build_limits_reached(
-            tx,
-            &config.build,
-            job,
-            allows_project_credentials_and_privileged_actions,
-        )
-        .await?;
-    }
+    let trusted = BuildRequestTrust {
+        allows_project_credentials_and_privileged_actions: true,
+        is_from_fork_pull_request: false,
+    };
+    let (started_by, trust) = match sender {
+        WorkCaller::User(user) => (Some(StartedBy::User(user.id)), trusted),
+        WorkCaller::ApiKey(key) => (Some(StartedBy::ApiKey(*key)), trusted),
+        WorkCaller::Job(job) => {
+            let parent = load_evaluation_with_job_lock(tx, job.job).await?;
+            let trust = BuildRequestTrust::from_parent_evaluation(parent.as_ref());
+            refuse_when_build_limits_reached(
+                tx,
+                &config.build,
+                job.job,
+                trust.allows_project_credentials_and_privileged_actions,
+            )
+            .await?;
+            (parent.as_ref().and_then(StartedBy::started_by), trust)
+        }
+    };
+    let (started_by, started_by_api_key_id) = StartedBy::split_started_by(started_by);
     let (base_repository, base_commit_hash) = source.base.unzip();
     let now_ts = now();
     let evaluation = gradient_db::evaluations::insert(
@@ -424,10 +459,13 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
             status: gradient_entity::evaluation::EvaluationStatus::Queued,
             concurrent: true,
             branch: gradient_types::branch_key::NO_BRANCH.to_owned(),
-            parent_exec_job: caller.parent_exec_job(),
+            parent_exec_job: sender.job_id(),
+            started_by,
+            started_by_api_key_id,
             run_options: source.run_options,
-            allows_project_credentials_and_privileged_actions,
-            is_from_fork_pull_request: caller.is_from_fork_pull_request(),
+            allows_project_credentials_and_privileged_actions: trust
+                .allows_project_credentials_and_privileged_actions,
+            is_from_fork_pull_request: trust.is_from_fork_pull_request,
             base_repository,
             base_commit_hash,
             created_at: now_ts,

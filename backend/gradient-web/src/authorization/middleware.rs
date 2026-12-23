@@ -302,6 +302,9 @@ pub async fn authorize(
     let Some(user_id) = user_id else {
         parts.extensions.insert(MaybeUser(None));
         parts.extensions.insert(MaybeApiKey::from(&decoded));
+        if let Some(principal) = decoded.principal() {
+            parts.extensions.insert(principal);
+        }
         parts.extensions.insert(decoded.rate_limit_bucket());
         parts.extensions.insert(ClientIp(client_ip));
         return Ok(next.run(Request::from_parts(parts, body)).await);
