@@ -47,17 +47,26 @@ def curl(method, path, token=None, body=None, headers=None):
         cmd += f" -H 'Content-Type: application/json' -d '{body}'"
     for h in headers or []:
         cmd += f" -H '{h}'"
-    return machine.succeed(cmd)
+    text, _, http_status = machine.succeed(cmd + " -w '\\n%{http_code}'").rpartition("\n")
+    return text, int(http_status)
 
 
-def api(method, path, token=None, body=None, expect_error=False):
-    out = curl(method, path, token=token, body=body)
-    j = json.loads(out)
-    if expect_error:
-        assert j.get("error") is True, f"{method} {path}: expected error, got {out}"
-    else:
-        assert j.get("error") is False, f"{method} {path}: {j.get('message')}"
-    return j.get("message")
+def api(method, path, token=None, body=None):
+    text, http_status = curl(method, path, token=token, body=body)
+    j = json.loads(text)
+    assert (http_status, j["error"]) == (200, False), f"{method} {path}: {http_status} {text}"
+    return j["message"]
+
+
+def expect_api_refusal(http_status, method, path, token=None, body=None, missing=None):
+    text, answered = curl(method, path, token=token, body=body)
+    j = json.loads(text)
+    assert (answered, j["error"]) == (http_status, True), \
+        f"{method} {path}: expected a refusal with {http_status}, got {answered} {text}"
+    assert j["message"] != "Not Found", f"{method} {path}: no such route"
+    if missing:
+        assert j["missing_permissions"] == [missing], f"{method} {path}: {text}"
+    return j["message"]
 
 
 def cli(args):
@@ -100,14 +109,14 @@ api("POST", "auth/basic/register", body=json.dumps({
     "username": "operator", "name": "Operator User",
     "email": "operator@gradient.local", "password": "SecureTest123!",
 }))
-api("POST", "auth/basic/register", expect_error=True, body=json.dumps({
+expect_api_refusal(409, "POST", "auth/basic/register", body=json.dumps({
     "username": "operator", "name": "Operator User",
     "email": "operator@gradient.local", "password": "SecureTest123!",
 }))
-api("POST", "auth/check-username", expect_error=True,
+expect_api_refusal(200, "POST", "auth/check-username",
     body=json.dumps({"username": "operator"}))  # now taken
 
-api("GET", "projects", expect_error=True)  # no token -> rejected
+expect_api_refusal(401, "GET", "projects")  # no token -> rejected
 
 token = api("POST", "auth/basic/login", body=json.dumps({
     "loginname": "operator", "password": "SecureTest123!",
@@ -134,7 +143,7 @@ assert team_token, "second-user login returned empty token"
 
 # Public/unauthenticated-ish reads.
 print(machine.succeed(f"curl -sS {API}/config -i"))
-machine.execute(f"curl -sS {API}/metrics -o /dev/null -w '%{{http_code}}'")
+status("GET", "metrics", code=404)  # no metrics token configured
 
 # ── Phase 2: user + api keys ──────────────────────────────────────────────────
 banner("Phase 2: user + api keys")
@@ -152,22 +161,23 @@ api("GET", "user/search?q=operator", token=token)
 key_token = api("POST", "user/keys", token=token, body=json.dumps({
     "name": "ci-key", "permissions": ["viewProject"]}))
 assert key_token.startswith("GRAD"), key_token
-api("POST", "user/keys", token=token, expect_error=True,
+expect_api_refusal(409, "POST", "user/keys", token=token,
     body=json.dumps({"name": "ci-key", "permissions": ["viewProject"]}))  # duplicate name
-api("POST", "user/keys", token=token, expect_error=True,
+expect_api_refusal(400, "POST", "user/keys", token=token,
     body=json.dumps({"name": "no-perms", "permissions": []}))  # empty permission mask
 keys = api("GET", "user/keys", token=token)
 key_id = next(k["id"] for k in keys if k["name"] == "ci-key")
 # The created key authorizes API calls just like a session token.
 api("GET", "projects", token=key_token)
 api("POST", f"user/keys/{key_id}/revoke", token=token)
+expect_api_refusal(401, "GET", "projects", token=key_token)
 api("DELETE", "user/keys", token=token, body=json.dumps({"name": "ci-key"}))
 
 # ── Phase 3: projects (direct + CLI) ─────────────────────────────────────
 banner("Phase 3: projects")
 project_id = api("PUT", "projects", token=token, body=json.dumps({
     "name": "myproject", "display_name": "My Project", "description": "desc"}))["id"]
-api("PUT", "projects", token=token, expect_error=True, body=json.dumps({
+expect_api_refusal(409, "PUT", "projects", token=token, body=json.dumps({
     "name": "myproject", "display_name": "Dup", "description": "d"}))  # duplicate name
 assert api("GET", "projects/myproject", token=token)["id"] == project_id
 projects = api("GET", "projects", token=token)["items"]
@@ -186,7 +196,7 @@ api("GET", "projects/myproject/subscribe", token=token)
 
 role_id = api("POST", "projects/myproject/roles", token=token, body=json.dumps({
     "name": "viewers", "permissions": ["viewProject"]}))["id"]
-api("POST", "projects/myproject/roles", token=token, expect_error=True,
+expect_api_refusal(409, "POST", "projects/myproject/roles", token=token,
     body=json.dumps({"name": "viewers", "permissions": ["viewProject"]}))  # duplicate name
 api("GET", "projects/myproject/roles", token=token)
 api("GET", f"projects/myproject/roles/{role_id}", token=token)
@@ -198,7 +208,7 @@ api("DELETE", f"projects/myproject/roles/{role_id}", token=token)
 # username; "View"/"Write" are built-in roles.
 api("POST", "projects/myproject/users", token=token,
     body=json.dumps({"user": member, "role": "View"}))
-api("POST", "projects/myproject/users", token=token, expect_error=True,
+expect_api_refusal(409, "POST", "projects/myproject/users", token=token,
     body=json.dumps({"user": member, "role": "View"}))  # already invited
 assert not any(m["id"] == member for m in api("GET", "projects/myproject/users", token=token)), \
     "an invitation must not create the membership"
@@ -229,7 +239,7 @@ cli("project list")
 cli("project select cliproject")
 cli("project show")
 cli("project delete --yes")
-api("GET", "projects/cliproject", token=token, expect_error=True)  # gone
+expect_api_refusal(404, "GET", "projects/cliproject", token=token)  # gone
 machine.succeed(f"{CLI} project select myproject")
 
 # ── Phase 4: tasks (direct + CLI) ──────────────────────────────────────────
@@ -237,10 +247,10 @@ banner("Phase 4: tasks")
 proj_id = api("PUT", "tasks/myproject", token=token, body=json.dumps({
     "name": "mytask", "display_name": "My Task", "description": "d",
     "repository": "git@github.com:Wavelens/Gradient.git", "wildcard": "packages.*"}))["id"]
-api("PUT", "tasks/myproject", token=token, expect_error=True, body=json.dumps({
+expect_api_refusal(409, "PUT", "tasks/myproject", token=token, body=json.dumps({
     "name": "mytask", "display_name": "Dup", "description": "d",
     "repository": "git@github.com:Wavelens/Gradient.git", "wildcard": "packages.*"}))  # duplicate name
-api("PUT", "tasks/myproject", token=token, expect_error=True, body=json.dumps({
+expect_api_refusal(400, "PUT", "tasks/myproject", token=token, body=json.dumps({
     "name": "build-request", "display_name": "Reserved", "description": "d",
     "repository": "git@github.com:Wavelens/Gradient.git", "wildcard": "packages.*"}))  # reserved name
 assert api("GET", "tasks/myproject/mytask", token=token)["id"] == proj_id
@@ -253,9 +263,9 @@ fresh = api("GET", "tasks/myproject/mytask", token=token)
 assert fresh["keep_evaluations"] == 5, fresh
 api("PATCH", "tasks/myproject/mytask", token=token,
     body=json.dumps({"keep_evaluations": fresh["keep_evaluations"]}))
-api("PATCH", "tasks/myproject/mytask", token=token, expect_error=True,
+expect_api_refusal(400, "PATCH", "tasks/myproject/mytask", token=token,
     body=json.dumps({"keep_evaluations": 6}))  # above the server maximum
-api("PATCH", "tasks/myproject/mytask", token=token, expect_error=True,
+expect_api_refusal(400, "PATCH", "tasks/myproject/mytask", token=token,
     body=json.dumps({"keep_evaluations": 0}))  # below the floor
 api("GET", "tasks/myproject/available", token=token)
 api("GET", "tasks/myproject/mytask/details", token=token)
@@ -273,11 +283,10 @@ api("GET", "tasks/myproject/mytask/triggers", token=token)
 api("GET", "tasks/myproject/mytask/actions", token=token)
 api("POST", "tasks/myproject/mytask/active", token=token)   # enable
 api("DELETE", "tasks/myproject/mytask/active", token=token)  # disable
-# These reach out to / depend on a completed evaluation or return non-JSON
-# (SVG badge); just confirm the endpoints respond rather than asserting a body.
-machine.execute(f"curl -sS -X POST -H 'Authorization: Bearer {token}' {API}/tasks/myproject/mytask/check-repository")
-machine.execute(f"curl -sS -H 'Authorization: Bearer {token}' {API}/tasks/myproject/mytask/flake-inputs")
-machine.execute(f"curl -sS -H 'Authorization: Bearer {token}' {API}/tasks/myproject/mytask/badge")
+expect_api_refusal(400, "POST", "tasks/myproject/mytask/check-repository", token=token)  # no internet in the test
+assert api("GET", "tasks/myproject/mytask/flake-inputs", token=token) == []
+badge, http_status = curl("GET", "tasks/myproject/mytask/badge", token=token)
+assert http_status == 200 and "unknown" in badge, f"{http_status} {badge}"
 
 # CLI: create/list/show/delete a second task under the selected project.
 machine.succeed(f"{CLI} task select mytask")
@@ -288,7 +297,7 @@ cli("task list")
 machine.succeed(f"{CLI} task select clitask")
 cli("task show")
 cli("task delete --yes")
-api("GET", "tasks/myproject/clitask", token=token, expect_error=True)
+expect_api_refusal(404, "GET", "tasks/myproject/clitask", token=token)
 machine.succeed(f"{CLI} task select mytask")
 
 # Task transfer: move a throwaway task to a second project owned by the caller.
@@ -300,7 +309,7 @@ api("PUT", "tasks/myproject", token=token, body=json.dumps({
 api("POST", "tasks/myproject/transferme/transfer", token=token,
     body=json.dumps({"project": "destproject"}))
 api("GET", "tasks/destproject/transferme", token=token)               # now under destproject
-api("GET", "tasks/myproject/transferme", token=token, expect_error=True)  # gone from myproject
+expect_api_refusal(404, "GET", "tasks/myproject/transferme", token=token)  # gone from myproject
 
 # ── Phase 5: workers (direct + CLI) ───────────────────────────────────────────
 banner("Phase 5: workers")
@@ -326,7 +335,7 @@ assert not any(w["worker_id"] == cli_worker
 banner("Phase 6: caches")
 api("PUT", "caches", token=token, body=json.dumps({
     "name": "maincache", "display_name": "Main", "description": "d", "priority": 10}))
-api("PUT", "caches", token=token, expect_error=True, body=json.dumps({
+expect_api_refusal(409, "PUT", "caches", token=token, body=json.dumps({
     "name": "maincache", "display_name": "Dup", "description": "d", "priority": 10}))  # duplicate name
 api("GET", "caches/maincache", token=token)
 assert any(c["name"] == "maincache" for c in api("GET", "caches", token=token)["items"])
@@ -341,14 +350,14 @@ api("GET", "caches/maincache/upstream-caches", token=token)
 api("PATCH", "caches/maincache", token=token, body=json.dumps({"priority": 20}))
 # Subscribe the project so the cache is usable in project context.
 api("POST", "projects/myproject/subscribe/maincache", token=token)
-api("POST", "projects/myproject/subscribe/maincache", token=token, expect_error=True)  # already subscribed
+expect_api_refusal(409, "POST", "projects/myproject/subscribe/maincache", token=token)  # already subscribed
 
 cli("cache create --name clicache --display-name 'CLI Cache' --description d --priority 5")
 api("GET", "caches/clicache", token=token)
 cli("cache list")
 cli("cache show clicache")
 cli("cache delete clicache --yes")
-api("GET", "caches/clicache", token=token, expect_error=True)
+expect_api_refusal(404, "GET", "caches/clicache", token=token)
 
 # ── Phase 6b: cache sub-resources (members, roles, upstream caches, subscription) ───
 banner("Phase 6b: cache members / roles / upstream caches")
@@ -356,7 +365,7 @@ banner("Phase 6b: cache members / roles / upstream caches")
 # built-in cache roles).
 api("POST", "caches/maincache/members", token=token,
     body=json.dumps({"user": member, "role": "View"}))
-api("POST", "caches/maincache/members", token=token, expect_error=True,
+expect_api_refusal(409, "POST", "caches/maincache/members", token=token,
     body=json.dumps({"user": member, "role": "View"}))  # already invited
 assert not any(m["id"] == member for m in api("GET", "caches/maincache/members", token=token)), \
     "a cache invitation must not create the membership"
@@ -374,7 +383,7 @@ assert not any(m["id"] == member for m in api("GET", "caches/maincache/members",
 # Custom cache role lifecycle.
 crole_id = api("POST", "caches/maincache/roles", token=token, body=json.dumps({
     "name": "cacheviewers", "permissions": ["viewCache"]}))["id"]
-api("POST", "caches/maincache/roles", token=token, expect_error=True,
+expect_api_refusal(409, "POST", "caches/maincache/roles", token=token,
     body=json.dumps({"name": "cacheviewers", "permissions": ["viewCache"]}))  # duplicate name
 api("GET", f"caches/maincache/roles/{crole_id}", token=token)
 api("PATCH", f"caches/maincache/roles/{crole_id}", token=token,
@@ -471,11 +480,11 @@ api("DELETE", "caches/maincache/active", token=token)
 # ── Phase 8: build-dependent endpoints (no builds present) ────────────────────
 banner("Phase 8: build-dependent endpoints respond on empty state")
 missing = "00000000-0000-0000-0000-0000000000ff"
-api("GET", f"evals/{missing}", token=token, expect_error=True)
-api("GET", f"evals/{missing}/builds", token=token, expect_error=True)
-api("GET", f"builds/{missing}", token=token, expect_error=True)
-api("GET", f"builds/{missing}/graph", token=token, expect_error=True)
-api("GET", f"commits/{missing}", token=token, expect_error=True)
+expect_api_refusal(404, "GET", f"evals/{missing}", token=token)
+expect_api_refusal(404, "GET", f"evals/{missing}/builds", token=token)
+expect_api_refusal(404, "GET", f"builds/{missing}", token=token)
+expect_api_refusal(404, "GET", f"builds/{missing}/graph", token=token)
+expect_api_refusal(404, "GET", f"commits/{missing}", token=token)
 
 # ── Phase 8b: permissions (multi-actor) ───────────────────────────────────────
 # The second user acts with their own token (obtained in phase 1). The built-in
@@ -484,31 +493,38 @@ api("GET", f"commits/{missing}", token=token, expect_error=True)
 banner("Phase 8b: permissions (multi-actor)")
 
 # Non-member cannot read a private project.
-api("GET", "projects/myproject", token=team_token, expect_error=True)
+expect_api_refusal(404, "GET", "projects/myproject", token=team_token)
 
 # Operator invites "View". A pending invitation grants nothing on its own - the
 # access arrives with the acceptance - after which the member can read but not
 # manage.
 api("POST", "projects/myproject/users", token=token, body=json.dumps({"user": member, "role": "View"}))
-api("GET", "projects/myproject", token=team_token, expect_error=True)   # still nothing
+expect_api_refusal(404, "GET", "projects/myproject", token=team_token)   # still nothing
 accept_invite("project", "myproject", team_token)
 api("GET", "projects/myproject", token=team_token)                                    # ViewProject granted
-api("PATCH", "projects/myproject", token=team_token, expect_error=True,
+expect_api_refusal(403, "PATCH", "projects/myproject", token=team_token, missing="manageProjectSettings",
     body=json.dumps({"display_name": "hijack"}))                              # no ManageProjectSettings
-api("PUT", "tasks/myproject", token=team_token, expect_error=True, body=json.dumps({
+expect_api_refusal(403, "PUT", "tasks/myproject", token=team_token, missing="createTask", body=json.dumps({
     "name": "sneak", "display_name": "x", "description": "d",
     "repository": "git@github.com:Wavelens/Gradient.git", "wildcard": "packages.*"}))  # no CreateTask
-api("POST", "projects/myproject/users", token=team_token, expect_error=True,
+expect_api_refusal(403, "POST", "projects/myproject/users", token=team_token, missing="manageMembers",
     body=json.dumps({"user": "operator", "role": "View"}))                    # no ManageMembers
-api("DELETE", "projects/myproject", token=team_token, expect_error=True)              # no DeleteProject
+expect_api_refusal(403, "DELETE", "projects/myproject", token=team_token, missing="deleteProject")
 
 # Promote to "Admin": the same mutation now succeeds.
 api("PATCH", "projects/myproject/users", token=token, body=json.dumps({"user": member, "role": "Admin"}))
 api("PATCH", "projects/myproject", token=team_token, body=json.dumps({"display_name": "Admin Edit OK"}))
 
+# The operator can change the project settings, a viewProject key of the same user can't.
+view_key = api("POST", "user/keys", token=token, body=json.dumps({"name": "view-key", "permissions": ["viewProject"]}))
+api("GET", "projects/myproject", token=view_key)
+expect_api_refusal(403, "PATCH", "projects/myproject", token=view_key, missing="manageProjectSettings",
+    body=json.dumps({"display_name": "hijack"}))
+api("PATCH", "projects/myproject", token=token, body=json.dumps({"display_name": "Operator Edit OK"}))
+
 # Remove the member; read access is revoked again.
 api("DELETE", "projects/myproject/users", token=token, body=json.dumps({"user": member}))
-api("GET", "projects/myproject", token=team_token, expect_error=True)
+expect_api_refusal(404, "GET", "projects/myproject", token=team_token)
 
 # ── Phase 8c: admin state export (superuser) ──────────────────────────────────
 # The export endpoint mirrors the live system back into a declarative
@@ -608,9 +624,10 @@ sa_workers = api("GET", "projects/stateproject/workers", token=sa_token)
 team_worker = next(w for w in sa_workers if w["worker_id"] == team_worker_id)
 assert team_worker["team"] == "stateteam", team_worker
 
-api("PATCH", f"projects/stateproject/workers/{team_worker_id}", token=sa_token, expect_error=True,
-    body=json.dumps({"active": False}))
-api("DELETE", f"projects/stateproject/workers/{team_worker_id}", token=sa_token, expect_error=True)
+for method, change in [("PATCH", json.dumps({"active": False})), ("DELETE", None)]:
+    refused = expect_api_refusal(
+        409, method, f"projects/stateproject/workers/{team_worker_id}", token=sa_token, body=change)
+    assert refused == "team workers are managed on the team page", refused
 
 team_workers = api("GET", "teams/stateteam/workers", token=sa_token)
 assert [w["worker_id"] for w in team_workers] == [team_worker_id], team_workers
@@ -652,8 +669,7 @@ assert patch_code == "403", patch_code
 api("DELETE", "teams/runtimeteam/members", token=sa_token, body=json.dumps({"user": "statemember"}))
 status("GET", "projects/teamproject", token=member_token, code=404)
 
-out = curl("DELETE", "teams/runtimeteam/members", token=sa_token, body=json.dumps({"user": "stateadmin"}))
-assert json.loads(out)["error"] is True, out
+expect_api_refusal(409, "DELETE", "teams/runtimeteam/members", token=sa_token, body=json.dumps({"user": "stateadmin"}))
 
 api("PUT", "projects", token=member_token, body=json.dumps({
     "name": "memberproject", "display_name": "Member Project", "description": ""}))
@@ -691,7 +707,7 @@ assert not team_connections["state-status"]["receives_events"], team_connections
 # mask is enforced (a settings mutation is rejected).
 state_key = "GRADstatecitokenrawvalue"
 api("GET", "projects/stateproject", token=state_key)  # viewProject granted -> authorizes
-api("PATCH", "projects/stateproject", token=state_key, expect_error=True,
+expect_api_refusal(403, "PATCH", "projects/stateproject", token=state_key, missing="manageProjectSettings",
     body=json.dumps({"display_name": "hijack"}))  # mask lacks ManageProjectSettings
 
 # ── Phase 8e: ssh-ng ─────────────────────────────────────────────────────────
@@ -701,7 +717,7 @@ pub = machine.succeed(
     "mkdir -p /root/.ssh && ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/gradient && cat /root/.ssh/gradient.pub"
 ).strip()
 api("POST", "user/ssh-keys", token=token, body=json.dumps({"name": "vm", "public_key": pub}))
-api("POST", "user/ssh-keys", token=token, expect_error=True,
+expect_api_refusal(409, "POST", "user/ssh-keys", token=token,
     body=json.dumps({"name": "again", "public_key": pub}))  # one key, one user
 ssh = "ssh -p 2222 -i /root/.ssh/gradient -o StrictHostKeyChecking=no -o BatchMode=yes"
 machine.succeed(
@@ -710,7 +726,8 @@ machine.succeed(
 )
 refused = machine.fail(f"{ssh} myproject@localhost nix-store --serve --write 2>&1")
 assert "ssh-ng://" in refused, refused
-machine.fail(f"{ssh} unknownproject@localhost nix-daemon --stdio < /dev/null")
+refused = machine.fail(f"{ssh} unknownproject@localhost nix-daemon --stdio 2>&1 < /dev/null")
+assert "Permission denied (publickey)" in refused, refused
 assert api("GET", "user/ssh-keys", token=token)[0]["last_used_at"] is not None
 
 # state project can't read back its ssh-ng upload. Round trip via myproject signed cache.
@@ -722,7 +739,8 @@ sa_ssh = "NIX_SSHOPTS='-p 2222 -i /root/.ssh/gradient-sa -o StrictHostKeyCheckin
 nix = "nix --extra-experimental-features nix-command"
 copied = machine.succeed("echo ssh-copy > /tmp/ssh-copy && nix-store --add /tmp/ssh-copy").strip()
 machine.succeed(f"{sa_ssh} {nix} copy --to ssh-ng://stateproject@localhost {copied}")
-machine.fail(f"{sa_ssh} {nix} path-info --store ssh-ng://stateproject@localhost {copied}")
+refused = machine.fail(f"{sa_ssh} {nix} path-info --store ssh-ng://stateproject@localhost {copied} 2>&1")
+assert "is not valid" in refused, refused
 api("POST", "caches/maincache/active", token=token)
 user_ssh = sa_ssh.replace("gradient-sa", "gradient")
 store = "ssh-ng://myproject@localhost"
@@ -735,6 +753,7 @@ machine.succeed(f"grep -q ssh-copy {copied}")
 # ── Phase 9: logout ───────────────────────────────────────────────────────────
 banner("Phase 9: logout")
 api("POST", "auth/logout", token=token)
+expect_api_refusal(401, "GET", "projects", token=token)
 
 # ── Phase 10: a forged X-Forwarded-For header shares the client's rate limit ──
 banner("Phase 10: a forged X-Forwarded-For header shares the client's rate limit")
