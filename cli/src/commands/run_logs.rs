@@ -30,23 +30,33 @@ pub(crate) async fn follow(
     client: &connector::Client,
     evaluation: &str,
     jobs: Vec<ExecJobSummary>,
-    mut interrupted: Pin<&mut impl Future>,
+    interrupted: Pin<&mut impl Future>,
     out: Output,
 ) -> ! {
-    let exec_jobs = client.exec_jobs();
     let prefixed = jobs.len() > 1;
     let mut followed: Vec<FollowedJob> = jobs
         .iter()
         .map(|job| FollowedJob::new(job, prefixed))
         .collect();
+    tokio::select! {
+        never = print_until_done_and_exit(client, evaluation, &mut followed, out) => never,
+        _ = interrupted => abort_unfinished(client, &followed, out).await,
+    }
+}
+
+async fn print_until_done_and_exit(
+    client: &connector::Client,
+    evaluation: &str,
+    followed: &mut [FollowedJob],
+    out: Output,
+) -> ! {
+    let exec_jobs = client.exec_jobs();
+    let prefixed = followed.len() > 1;
     let mut exit_codes = Vec::new();
     loop {
-        let statuses = tokio::select! {
-            statuses = retry_read(|| exec_jobs.of_evaluation(evaluation), out) => {
-                statuses.unwrap_or_else(|e| out.fail(e))
-            }
-            _ = &mut interrupted => abort_unfinished(client, &followed, out).await,
-        };
+        let statuses = retry_read(|| exec_jobs.of_evaluation(evaluation), out)
+            .await
+            .unwrap_or_else(|e| out.fail(e));
         for job in followed.iter_mut().filter(|job| !job.finished) {
             let Some(summary) = statuses.iter().find(|s| s.id.to_string() == job.id) else {
                 out.err(
@@ -65,10 +75,7 @@ pub(crate) async fn follow(
         if followed.iter().all(|job| job.finished) {
             exit(first_failure(&exit_codes));
         }
-        tokio::select! {
-            () = tokio::time::sleep(POLL_INTERVAL) => {}
-            _ = &mut interrupted => abort_unfinished(client, &followed, out).await,
-        }
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
