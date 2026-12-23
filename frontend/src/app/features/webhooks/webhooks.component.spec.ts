@@ -248,7 +248,7 @@ describe('WebhooksComponent', () => {
   it.each([
     { scope: 'project', hint: 'e.g. build.*, evaluation.*' },
     { scope: 'cache', hint: 'e.g. cache.*, team.grant.*' },
-    { scope: 'team', hint: 'e.g. team.*' },
+    { scope: 'team', hint: 'e.g. team.worker.*, team.webhook.*' },
     { scope: 'instance', hint: 'e.g. build.*, cache.nar.*' },
   ])('suggests globs the $scope scope can receive', ({ scope, hint }) => {
     const { fixture, component } = setup({ webhookScope: scope }, { [scope]: 'main' });
@@ -271,6 +271,12 @@ describe('WebhooksComponent', () => {
     fixture.detectChanges();
     const legends = Array.from(document.querySelectorAll('.gr-dialog legend')).map((legend) => legend.textContent?.trim());
     expect(legends).toEqual(groups);
+  });
+
+  it('offers a team only the events that reach team webhooks', () => {
+    const offered = ['worker.demand', 'team.worker.create', 'team.webhook.create', 'team.create', 'team.member.add', 'team.role.create']
+      .filter((name) => eventNameMatchesAnyPrefix(name, eventNamePrefixesByNotificationScope.team));
+    expect(offered).toEqual(['worker.demand', 'team.worker.create', 'team.webhook.create']);
   });
 
   it('leaves out of the project scope the creation and deletion of the project itself', () => {

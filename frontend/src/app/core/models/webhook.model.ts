@@ -19,7 +19,7 @@ export const eventNamePrefixesByNotificationScope: Record<Exclude<WebhookScopeRe
     'project.update', 'project.star', 'project.unstar', 'project.member', 'project.invitation', 'project.role', 'project.webhook',
   ],
   cache: ['cache', 'team.grant', 'team.request'],
-  team: ['team'],
+  team: ['team.worker', 'team.webhook', 'worker.demand'],
 };
 
 export function webhooksBase(scope: WebhookScopeRef): ApiPath {
