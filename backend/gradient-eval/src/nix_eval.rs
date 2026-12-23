@@ -292,50 +292,9 @@ mod tests {
         }
     }
 
-    fn first_missing_nix_requirement(
-        also_run_nix_command_line_binary: bool,
-    ) -> Option<&'static str> {
-        use std::os::unix::ffi::OsStringExt;
-        use std::path::PathBuf;
-
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "PATH, NIX_REMOTE, NIX_STATE_DIR and NIX_DAEMON_SOCKET_PATH are variables of nix."
-        )]
-        let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-        let path = var("PATH").unwrap_or_default();
-        if also_run_nix_command_line_binary
-            && !std::env::split_paths(&path).any(|dir| dir.join("nix").is_file())
-        {
-            return Some("skipped: no nix binary in PATH");
-        }
-        if var("NIX_REMOTE").is_some() {
-            return None;
-        }
-        let state_dir =
-            var("NIX_STATE_DIR").map_or_else(|| PathBuf::from("/nix/var/nix"), PathBuf::from);
-        let daemon_socket = var("NIX_DAEMON_SOCKET_PATH")
-            .map_or_else(|| state_dir.join("daemon-socket/socket"), PathBuf::from);
-        let state_dir_writable = std::ffi::CString::new(state_dir.into_os_string().into_vec())
-            .is_ok_and(
-            |state_dir| unsafe { libc::access(state_dir.as_ptr(), libc::R_OK | libc::W_OK) } == 0,
-        );
-        if daemon_socket.exists() || state_dir_writable {
-            None
-        } else {
-            Some(
-                "skipped: This user can't open the Nix store (no daemon socket, no write access to the Nix state directory)",
-            )
-        }
-    }
-
     #[test]
     fn flake_ref_to_string_renders_locked_git_scp_like_and_remote_mercurial_urls_with_scheme_from_allowed_remote_scheme_list_for_restrict_eval_allowed_uris()
      {
-        if let Some(missing_nix_requirement_skip_line) = first_missing_nix_requirement(false) {
-            eprintln!("{missing_nix_requirement_skip_line}");
-            return;
-        }
         let ev = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
         let exported = serde_json::json!({
             "lockFile": { "nodes": {
@@ -382,10 +341,6 @@ mod tests {
 
     #[test]
     fn evaluator_with_fetch_hook_refuses_host_files_before_nix_hashes_them() {
-        if let Some(missing_nix_requirement_skip_line) = first_missing_nix_requirement(true) {
-            eprintln!("{missing_nix_requirement_skip_line}");
-            return;
-        }
         let dir = std::env::temp_dir().join(format!("gradient-eval-host-{}", std::process::id()));
         let flake = dir.join("flake");
         std::fs::create_dir_all(&flake).unwrap();
@@ -439,10 +394,6 @@ mod tests {
     #[test]
     fn a_flake_nix_only_path_input_naming_a_host_file_is_readable_without_the_lock_check_and_refused_with_the_allowlist_check()
      {
-        if let Some(missing_nix_requirement_skip_line) = first_missing_nix_requirement(true) {
-            eprintln!("{missing_nix_requirement_skip_line}");
-            return;
-        }
         let dir = std::env::temp_dir().join(format!("gradient-eval-lock-{}", std::process::id()));
         let flake = dir.join("flake");
         std::fs::create_dir_all(&flake).unwrap();

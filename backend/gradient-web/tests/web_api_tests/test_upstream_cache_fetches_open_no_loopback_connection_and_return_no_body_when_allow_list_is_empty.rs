@@ -225,20 +225,9 @@ async fn empty_admin_allow_list_refuses_http_upstream_cache_whose_host_name_reso
     assert!(stored.is_empty(), "{stored:?}");
 }
 
-fn does_localhost_with_trailing_dot_resolve() -> bool {
-    use std::net::ToSocketAddrs;
-    ("localhost.", 0)
-        .to_socket_addrs()
-        .is_ok_and(|mut addresses| addresses.next().is_some())
-}
-
 #[tokio::test]
 async fn control_case_admin_allow_list_with_loopback_range_stores_the_normalised_gradient_proto_upstream_url()
  {
-    if !does_localhost_with_trailing_dot_resolve() {
-        eprintln!("skipped: hostname localhost. cannot resolve on this host");
-        return;
-    }
     let (status, _, stored) =
         start_web_server_with_allowlist_send_create_upstream_cache_request_and_return_status_and_stored_urls_for_kind(
             vec!["127.0.0.0/8".into()],

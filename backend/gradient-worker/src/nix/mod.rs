@@ -31,22 +31,9 @@ pub fn check_flake_lock_with_allowlist(
 mod tests {
     use gradient_eval::nix_eval::NixEvaluator;
 
-    fn nix_executable_exists_in_path() -> bool {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "PATH is an operating system variable."
-        )]
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        std::env::split_paths(&path).any(|dir| dir.join("nix").is_file())
-    }
-
     #[test]
     fn flake_nix_only_path_input_missing_from_flake_lock_is_refused_by_allowlist_check_before_output_evaluation()
      {
-        if !nix_executable_exists_in_path() {
-            eprintln!("skipped: no nix binary in PATH");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let flake = dir.path().join("flake");
         std::fs::create_dir_all(&flake).unwrap();

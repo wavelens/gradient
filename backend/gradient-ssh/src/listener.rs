@@ -56,8 +56,14 @@ mod tests {
 
         match TcpStream::connect(("::1", port)).await {
             Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => {
-                eprintln!(
-                    "IPv6 part doesn't run because this host has no ::1 loopback address ({error})"
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "only this test reads the variable"
+                )]
+                let skip = std::env::var_os("GRADIENT_SKIP_IPV6_TEST").is_some();
+                assert!(
+                    skip,
+                    "This host has no IPv6 loopback address ::1. Set GRADIENT_SKIP_IPV6_TEST to skip this test."
                 );
                 return;
             }

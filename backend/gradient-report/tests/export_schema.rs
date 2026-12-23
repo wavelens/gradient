@@ -9,22 +9,10 @@
     reason = "schema export builds its statement from a table name the test owns"
 )]
 
-//! A mock connection is replaying canned rows without asking Postgres. This test is checking the
-//! hand-written export SQL against a real schema. Point `GRADIENT_REPORT_TEST_DB` at a migrated
-//! database to opt in. The commands below are setting one up.
-//!
-//! ```text
-//! initdb -D "$PGDATA" -U postgres --auth=trust && pg_ctl -D "$PGDATA" start
-//! createdb -U postgres report_test
-//! DATABASE_URL=postgres://postgres@localhost/report_test \
-//!   cargo run -p gradient-migration -- up
-//! GRADIENT_REPORT_TEST_DB=postgres://postgres@localhost/report_test \
-//!   cargo test -p gradient-report --test export_schema
-//! ```
-
+use gradient_fixtures::database::TestDatabase;
 use gradient_report::{eval_scope_tables, fetch_rows, instance_tables};
 use sea_orm::prelude::Uuid;
-use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 const LOG_SQL: [(&str, &str); 2] = [
     (
@@ -40,47 +28,34 @@ const LOG_SQL: [(&str, &str); 2] = [
     ),
 ];
 
-#[test]
-fn every_export_query_runs_against_the_migrated_schema() {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test picks its database from the environment"
-    )]
-    let Ok(url) = std::env::var("GRADIENT_REPORT_TEST_DB") else {
-        eprintln!("skipped: set GRADIENT_REPORT_TEST_DB to a migrated database");
-        return;
-    };
+#[tokio::test]
+async fn every_export_query_runs_against_the_migrated_schema() {
+    let database = TestDatabase::create().await;
+    let db = database.connection();
+    // An id matching nothing is still type-checking every predicate. That half broke before
+    // because `uuid = text` is not an operator.
+    let scope = Uuid::now_v7();
+    let mut failures = Vec::new();
 
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime")
-        .block_on(async move {
-            let db = Database::connect(url).await.expect("connect");
-            // An id matching nothing is still type-checking every predicate. That half broke before
-            // because `uuid = text` is not an operator.
-            let scope = Uuid::now_v7();
-            let mut failures = Vec::new();
+    for spec in eval_scope_tables().iter().chain(instance_tables()) {
+        if let Err(e) = fetch_rows(&db, spec, scope).await {
+            failures.push(format!("{}: {e:#}", spec.name));
+        }
+    }
 
-            for spec in eval_scope_tables().iter().chain(instance_tables()) {
-                if let Err(e) = fetch_rows(&db, spec, scope).await {
-                    failures.push(format!("{}: {e:#}", spec.name));
-                }
-            }
+    for (name, sql) in LOG_SQL {
+        let result = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                sql,
+                [sea_orm::Value::Uuid(Some(scope))],
+            ))
+            .await;
+        if let Err(e) = result {
+            failures.push(format!("{name}: {e:#}"));
+        }
+    }
 
-            for (name, sql) in LOG_SQL {
-                let result = db
-                    .query_all_raw(Statement::from_sql_and_values(
-                        DatabaseBackend::Postgres,
-                        sql,
-                        [sea_orm::Value::Uuid(Some(scope))],
-                    ))
-                    .await;
-                if let Err(e) = result {
-                    failures.push(format!("{name}: {e:#}"));
-                }
-            }
-
-            assert!(failures.is_empty(), "{}", failures.join("\n"));
-        });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    database.finish().await;
 }

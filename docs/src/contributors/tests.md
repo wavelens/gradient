@@ -47,6 +47,7 @@ Test structure and the patterns new tests follow. The source tree is the catalog
     A full `cargo test` or `cargo nextest` run over the backend workspace can exhaust the memory of a typical workstation. The Nix checks are the supported path.
 
 - The cargo suites exist as checks and not as the packages' check phase. `nix build .#gradient` can only build the binary.
+- Backend tests fail without `nix`, a writable Nix store, `virtiofsd` or `mkfs.ext4`. The dev shell and the `unittest` check provide the tools.
 - The `[profile.test]` profile compiles tests unoptimised and without the full DWARF of a released binary. Dependencies remain optimised through `[profile.dev.package."*"]`.
 - Each folder under `nix/tests/gradient/` becomes a check named `gradient-<folder>`, with no extra wiring required.
 - VM tests write NARs to local disk. S3 storage has no VM test.

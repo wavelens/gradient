@@ -223,14 +223,6 @@ fn a_channel_named_root_gets_a_free_node_key() {
     assert!(ValidatedFlakeLock::parse(serde_json::to_vec(&lock).unwrap(), None).is_ok());
 }
 
-fn nix_is_usable() -> bool {
-    Command::new("nix")
-        .args(NIX_FEATURES)
-        .args(["eval", "--expr", "1"])
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
 fn serve_file_over_http(bytes: Vec<u8>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -337,10 +329,6 @@ fn eval_flake_attr_json_restricted(
 
 #[test]
 fn generated_flake_evaluates_with_nix_under_pure_and_restricted_evaluation() {
-    if !nix_is_usable() {
-        eprintln!("skipped: no usable nix binary");
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let channel_files = [(
         "default.nix",
@@ -508,10 +496,6 @@ fn generated_flake_evaluates_with_nix_under_pure_and_restricted_evaluation() {
 
 #[test]
 fn escaped_channel_name_and_url_read_back_unchanged_in_nix() {
-    if !nix_is_usable() {
-        eprintln!("skipped: no usable nix binary");
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let url = "https://example.com/a\"b${c}\\d.tar.xz";
     let flake = dir.path().join("flake.nix");

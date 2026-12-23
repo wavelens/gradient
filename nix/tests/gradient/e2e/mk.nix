@@ -2726,6 +2726,36 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             assert count_unit_lines_with_text(node, unit, searched_password_form) == 0, \
                 f"password for git credentials over HTTPS can appear in journal of {node.name}"
 
+    banner("Phase 10o2: A flake input that names a host file and is missing from the lock is refused")
+    host_file_input = server.succeed(
+        "printf host-content > /root/host-file"
+        f" && {NIX} --extra-experimental-features nix-command hash path /root/host-file"
+    ).strip().replace("+", "%2B").replace("=", "%3D")
+    host_file_flake = (
+        '{ inputs.extra = { url = "path:/root/host-file?narHash=' + host_file_input
+        + '"; flake = false; }; outputs = { extra, ... }: throw "outputs evaluated"; }'
+    )
+    empty_lock = '{"nodes":{"root":{}},"root":"root","version":7}'
+    server.succeed(
+        f"printf %s {shlex.quote(host_file_flake)} > {https_flake}/flake.nix"
+        f" && printf %s {shlex.quote(empty_lock)} > {https_flake}/flake.lock"
+        f" && {GIT} -C {https_flake} commit -qam host-file"
+        f" && {GIT} -C {https_flake} push -q /srv/git-https/private.git HEAD"
+        " && chown -R git:git /srv/git-https"
+        f' && {CURL} -sf -X POST -H "Authorization: Bearer {token}" '
+        f'-H "Content-Type: application/json" -d \'{{}}\' {API}/tasks/project/private-https/evaluate'
+    )
+    refused_evals = f"{https_evals} AND e.created_at = (SELECT max(e.created_at) {https_evals})"
+    poll(f"SELECT count(*) {https_evals};", "2", "the flake with the host file input did not start an evaluation")
+    poll(f"SELECT e.status::text {refused_evals};", "6",
+         "the evaluation of the flake with the host file input did not fail", timeout=300)
+    refusal = sql(
+        "SELECT string_agg(message, chr(10)) FROM evaluation_message"
+        f" WHERE evaluation IN (SELECT e.id {refused_evals});"
+    )
+    assert "Rejected flake.lock input `extra`" in refusal, refusal
+    assert "outputs evaluated" not in refusal, refusal
+
     if requires("Phase 10p", "distinct-upstream-workers"):
         banner("Phase 10p: Worker protocol skew check (minimum supported protocol 67)")
         min_worker_protocol_version = 67

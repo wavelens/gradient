@@ -11,6 +11,7 @@
 , git
 , installShellFiles
 , llvmPackages
+, nss_wrapper
 , gradient-nix
 , libgit2
 , libssh2
@@ -23,6 +24,7 @@
 , python3
 , sqlite
 , stdenv
+, virtiofsd
 , xz
 , zlib
 , zstd
@@ -184,7 +186,8 @@ craneLib.buildPackage (commonArgs // rec {
       cargoNextestExtraArgs = "--no-fail-fast --retries 2";
       doInstallCargoArtifacts = false;
 
-      nativeCheckInputs = [ cacert e2fsprogs git postgresql_19 postgresqlTestHook python3 ];
+      nativeCheckInputs = [ cacert e2fsprogs git gradient-nix postgresql_19 postgresqlTestHook python3 ]
+        ++ lib.optional stdenv.hostPlatform.isLinux virtiofsd;
       postgresqlTestUserOptions = "LOGIN CREATEDB";
       postgresqlExtraSettings = ''
         fsync = off
@@ -198,6 +201,15 @@ craneLib.buildPackage (commonArgs // rec {
       '';
       preCheck = ''
         ln -s ${testStore} ./test-store
+        export HOME=$TMPDIR/home NIX_CONFIG="experimental-features = nix-command flakes"
+        for directory in STORE STATE LOG CONF; do
+          export NIX_"$directory"_DIR=$TMPDIR/nix/$directory
+        done
+      '' + lib.optionalString stdenv.hostPlatform.isLinux ''
+        # The Nix sandbox cannot resolve `localhost.` with a trailing dot. Tests use this name to reach
+        # the loopback address without the check for the literal name `localhost`.
+        printf "%s localhost localhost.\n" 127.0.0.1 ::1 > $TMPDIR/hosts
+        export NSS_WRAPPER_HOSTS=$TMPDIR/hosts LD_PRELOAD=${nss_wrapper}/lib/libnss_wrapper.so
       '';
 
       postCheck = ''

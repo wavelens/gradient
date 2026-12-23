@@ -1849,26 +1849,6 @@ mod tests {
     #[tokio::test]
     async fn spawn_virtiofsd_creates_vhost_user_socket_while_child_is_running_for_directory_descriptor()
      {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "PATH is a host variable. The test can find the virtiofsd binary through PATH."
-        )]
-        let virtiofsd_binary_path = std::env::var_os("PATH").and_then(|path| {
-            std::env::split_paths(&path)
-                .map(|directory| directory.join("virtiofsd"))
-                .find(|candidate| candidate.is_file())
-        });
-        let can_create_user_namespace =
-            !std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
-                .is_ok_and(|limit| limit.trim() == "0");
-        let Some(virtiofsd_binary_path) =
-            virtiofsd_binary_path.filter(|_| can_create_user_namespace)
-        else {
-            eprintln!(
-                "Skip: no virtiofsd in the host PATH, or the host does not allow user namespaces."
-            );
-            return;
-        };
         let temp = tempfile::tempdir().unwrap();
         let shared = temp.path().join("shared");
         std::fs::create_dir(&shared).unwrap();
@@ -1885,7 +1865,7 @@ mod tests {
         );
 
         let mut child = spawn_virtiofsd(
-            virtiofsd_binary_path.to_str().unwrap(),
+            "virtiofsd",
             &socket,
             "scratch",
             &virtiofsd_shared_directory_descriptor,

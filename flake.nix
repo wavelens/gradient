@@ -132,6 +132,7 @@
         cargo-deny
         # cargo-llvm-cov
         cargo-nextest
+        e2fsprogs
         pkg-config
         rustc
         rustfmt
@@ -151,7 +152,7 @@
         sqlite
         postgresql_19
         zstd
-      ];
+      ] ++ lib.optional stdenv.hostPlatform.isLinux virtiofsd;
 
       nativeBuildInputs = [
         gradient-nix.dev

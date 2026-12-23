@@ -190,13 +190,6 @@ mod tests {
         StorePathMapper::for_cache(Arc::new(IdentityMapping), CacheId::nil())
     }
 
-    fn does_localhost_with_trailing_dot_resolve() -> bool {
-        use std::net::ToSocketAddrs;
-        ("localhost.", 0)
-            .to_socket_addrs()
-            .is_ok_and(|mut addresses| addresses.next().is_some())
-    }
-
     async fn pull_from_loopback_upstream(
         allowlist: &UserUrlDestinationAllowlist,
         upstream_host_names_or_ip_literals: &[&str],
@@ -243,10 +236,6 @@ mod tests {
     #[tokio::test]
     async fn control_case_allow_list_with_loopback_range_connects_to_upstream_named_localhost_resolving_to_loopback()
      {
-        if !does_localhost_with_trailing_dot_resolve() {
-            eprintln!("skipped: hostname localhost. cannot resolve on this host");
-            return;
-        }
         let allowlist =
             UserUrlDestinationAllowlist::parse(&["127.0.0.0/8".to_owned()]).expect("allowlist");
         assert_eq!(
