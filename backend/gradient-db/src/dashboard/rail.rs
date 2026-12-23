@@ -7,6 +7,7 @@
 use super::NON_PR;
 use super::stars::user_value;
 use super::tasks::eval_status;
+use crate::evaluations::current_evaluation::task_current_evaluation_subquery_sql;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
 use sea_orm::{ConnectionTrait, DbErr, QueryResult};
@@ -34,6 +35,7 @@ fn severity_rank_sql(column: &str) -> String {
 
 fn rail_projects_sql() -> String {
     let severity = severity_rank_sql("latest.status");
+    let current = task_current_evaluation_subquery_sql("t.id");
     format!(
         "WITH viewer AS (SELECT project FROM project_access WHERE \"user\" = $1 \
             UNION SELECT s.project FROM user_project_star s JOIN project sp ON sp.id = s.project \
@@ -44,20 +46,18 @@ fn rail_projects_sql() -> String {
             EXISTS (SELECT 1 FROM project_access ta WHERE ta.project = p.id AND ta.\"user\" = $1 AND ta.via_team) AS team, \
             (SELECT count(*) FROM evaluation e JOIN task t ON t.id = e.task LEFT JOIN task_trigger tt ON tt.id = e.\"trigger\" \
                 WHERE t.project = p.id AND {NON_PR} AND e.created_at > now() - interval '14 days')::bigint AS recent_14d, \
-            (SELECT latest.status FROM (SELECT DISTINCT ON (e.task) e.status FROM evaluation e \
-                JOIN task t ON t.id = e.task LEFT JOIN task_trigger tt ON tt.id = e.\"trigger\" \
-                WHERE t.project = p.id AND {NON_PR} ORDER BY e.task, e.created_at DESC) latest \
-                ORDER BY {severity} LIMIT 1) AS status, \
+            (SELECT latest.status FROM task t CROSS JOIN LATERAL ({current}) latest \
+                WHERE t.project = p.id ORDER BY {severity} LIMIT 1) AS status, \
             (SELECT count(*) FROM task t WHERE t.project = p.id)::bigint AS task_count \
         FROM viewer v JOIN project p ON p.id = v.project ORDER BY lower(p.display_name), p.name"
     )
 }
 
 fn rail_tasks_sql() -> String {
+    let current = task_current_evaluation_subquery_sql("t.id");
     format!(
-        "SELECT t.project, t.name, t.display_name, (SELECT e.status FROM evaluation e LEFT JOIN task_trigger tt ON tt.id = e.\"trigger\" \
-            WHERE e.task = t.id AND {NON_PR} ORDER BY e.created_at DESC LIMIT 1) AS status \
-        FROM task t WHERE t.project IN (SELECT s.project FROM user_project_star s JOIN project p ON p.id = s.project \
+        "SELECT t.project, t.name, t.display_name, latest.status \
+        FROM task t LEFT JOIN LATERAL ({current}) latest ON true WHERE t.project IN (SELECT s.project FROM user_project_star s JOIN project p ON p.id = s.project \
             WHERE s.\"user\" = $1 AND (p.public OR EXISTS (SELECT 1 FROM project_access pu \
             WHERE pu.project = p.id AND pu.\"user\" = $1))) ORDER BY lower(t.display_name), t.name"
     )
@@ -208,28 +208,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_status_reads_the_latest_evaluation_of_each_task() {
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
+    async fn status_reads_the_branch_head_and_not_a_later_rerun_of_an_older_commit() {
+        use sea_orm::{ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, sea_query::Expr};
 
-        let (older_failed, newer_completed) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let [old, head, rerun] = [(); 3].map(|()| EvaluationId::now_v7());
         let db = gradient_fixtures::shape::shape()
-            .evaluation(older_failed)
+            .evaluation(old)
             .evaluation_status(EvaluationStatus::Failed)
-            .evaluation(newer_completed)
-            .same_task_as(older_failed)
+            .evaluation(head)
+            .same_task_as(old)
             .evaluation_status(EvaluationStatus::Completed)
+            .evaluation(rerun)
+            .same_task_as(old)
+            .evaluation_status(EvaluationStatus::Failed)
             .into_database()
             .await;
         let conn = db.connection();
+        for (evaluation, hours_ago) in [(old, 2), (head, 1)] {
+            EEvaluation::update_many()
+                .col_expr(
+                    CEvaluation::CreatedAt,
+                    Expr::cust(format!("created_at - interval '{hours_ago} hour'")),
+                )
+                .filter(CEvaluation::Id.eq(evaluation))
+                .exec(&conn)
+                .await
+                .expect("the evaluation is moved back");
+        }
+        let old_commit = db
+            .find::<EEvaluation>(old)
+            .await
+            .expect("the old run")
+            .commit;
         EEvaluation::update_many()
-            .col_expr(
-                CEvaluation::CreatedAt,
-                Expr::cust("created_at - interval '1 hour'"),
-            )
-            .filter(CEvaluation::Id.eq(older_failed))
+            .col_expr(CEvaluation::Commit, Expr::value(old_commit))
+            .filter(CEvaluation::Id.eq(rerun))
             .exec(&conn)
             .await
-            .expect("the failed evaluation is moved back");
+            .expect("the rerun points at the old commit");
         let project = db.rows::<EProject>().await[0].id;
         crate::rows::insert::<ERole, _>(&conn, gradient_fixtures::rows::admin_role())
             .await
@@ -246,12 +262,31 @@ mod tests {
         .await
         .expect("the member is written");
 
-        let rows = rail_projects(&conn, member.user)
+        gradient_entity::user_project_star::Entity::insert(
+            gradient_entity::user_project_star::Model {
+                user: member.user,
+                project,
+                created_at: gradient_types::now(),
+            }
+            .into_active_model(),
+        )
+        .exec_without_returning(&conn)
+        .await
+        .expect("the star is written");
+
+        let projects = rail_projects(&conn, member.user)
             .await
-            .expect("the rail query runs");
+            .expect("the project query answers");
+        let tasks = rail_tasks(&conn, member.user)
+            .await
+            .expect("the task query answers");
 
         assert_eq!(
-            rows.iter().map(|row| row.status).collect::<Vec<_>>(),
+            projects.iter().map(|row| row.status).collect::<Vec<_>>(),
+            [Some(EvaluationStatus::Completed)]
+        );
+        assert_eq!(
+            tasks.iter().map(|row| row.status).collect::<Vec<_>>(),
             [Some(EvaluationStatus::Completed)]
         );
         db.finish().await;
