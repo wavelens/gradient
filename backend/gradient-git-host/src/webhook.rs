@@ -5,6 +5,7 @@
  */
 
 use gradient_types::RepositoryUrl;
+use gradient_types::input::redact_credentials;
 use serde::Deserialize;
 use tracing::warn;
 
@@ -501,10 +502,11 @@ pub(crate) fn parse_allowed_fork_repository_clone_url(
     url: &str,
     git_host: &str,
 ) -> Option<RepositoryUrl> {
+    let url = redact_credentials(url);
     match url.parse() {
         Ok(parsed) => Some(parsed),
         Err(e) => {
-            warn!(error = %e, url, git_host, "ignore fork clone URL that is not an allowed repository URL");
+            warn!(error = %e, %url, git_host, "ignore fork clone URL that is not an allowed repository URL");
             None
         }
     }

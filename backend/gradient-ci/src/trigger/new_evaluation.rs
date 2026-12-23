@@ -12,6 +12,7 @@ use gradient_db::projects::caches::project_has_writable_cache;
 use gradient_db::projects::workers::project_has_eval_capable_worker_registration;
 use gradient_entity::evaluation::{EvaluationStatus, WalkMode};
 use gradient_types::consts::NULL_TIME;
+use gradient_types::input::redact_credentials;
 use gradient_types::waiting_reason::WaitingReason;
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
@@ -94,10 +95,10 @@ pub(super) fn fork_repository_url_if_same_host_and_port(
                 && repository.git_server_port() == fork.git_server_port()
         });
     if on_task_host {
-        let fork_url = fork.git_connection_url();
+        let fork_url = redact_credentials(fork.git_connection_url()).into_owned();
         return Some(match task.repository.split_once('?') {
             Some((_, task_options)) => format!("{fork_url}?{task_options}"),
-            None => fork_url.to_owned(),
+            None => fork_url,
         });
     }
     tracing::warn!(
@@ -106,6 +107,20 @@ pub(super) fn fork_repository_url_if_same_host_and_port(
         "Ignore the clone URL of a fork on a different host than the task repository."
     );
     None
+}
+
+pub(super) fn evaluation_repository_url(
+    task: &MTask,
+    fork: Option<RepositoryUrl>,
+    code_trust: &EvaluationCodeTrust,
+) -> String {
+    match fork_repository_url_if_same_host_and_port(task, fork) {
+        Some(fork_url) => fork_url,
+        None if code_trust.allows_project_credentials_and_privileged_actions() => {
+            task.repository.clone()
+        }
+        None => redact_credentials(&task.repository).into_owned(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,8 +191,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
     let aevaluation = MEvaluation {
         id: EvaluationId::now_v7(),
         task: Some(task.id),
-        repository: fork_repository_url_if_same_host_and_port(task, repository_override)
-            .unwrap_or_else(|| task.repository.clone()),
+        repository: evaluation_repository_url(task, repository_override, code_trust),
         commit: commit.id,
         wildcard: wildcard_override.unwrap_or_else(|| task.wildcard.clone()),
         status,

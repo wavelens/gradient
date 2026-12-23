@@ -731,6 +731,36 @@ fn a_fork_is_evaluated_with_the_directory_and_submodules_of_the_task() {
     );
 }
 
+#[test]
+fn unapproved_fork_code_never_gets_the_login_of_the_task_url() {
+    let mut task = make_task();
+    task.repository = "https://ci:s3cret@git.example.com/o/r?dir=nix&submodules=1".into();
+    let url = |fork: Option<&str>, code_trust| {
+        new_evaluation::evaluation_repository_url(
+            &task,
+            fork.map(|url| url.parse().unwrap()),
+            &code_trust,
+        )
+    };
+    let unapproved = EvaluationCodeTrust::UntrustedForkPullRequestCodeWithoutApproval;
+    assert_eq!(
+        url(None, unapproved.clone()),
+        "https://git.example.com/o/r?dir=nix&submodules=1"
+    );
+    assert_eq!(
+        url(Some("https://other.example.com/f/r"), unapproved.clone()),
+        "https://git.example.com/o/r?dir=nix&submodules=1"
+    );
+    assert_eq!(
+        url(Some("https://x:y@git.example.com/f/r"), unapproved),
+        "https://git.example.com/f/r?dir=nix&submodules=1"
+    );
+    assert_eq!(
+        url(None, EvaluationCodeTrust::CodeWithProjectCredentials),
+        task.repository
+    );
+}
+
 #[tokio::test]
 async fn retry_evaluation_after_walk_completed_takes_over_only_previous_evaluation_build_jobs() {
     use gradient_fixtures::shape::shape;
