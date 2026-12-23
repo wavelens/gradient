@@ -5,6 +5,8 @@
  */
 
 { lib, pkgs, cfg }: let
+  secretFilePathType = import ../secret-file-path-type.nix { inherit lib; };
+
   linuxOnlyWorkerOptionPaths = [
     [ "exec" "image" ]
     [ "exec" "devices" ]
@@ -132,7 +134,7 @@ in {
     packages.gradient = lib.mkPackageOption pkgs "gradient" { };
 
     peersFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      type = lib.types.nullOr secretFilePathType;
       default = null;
       description = ''
         File of peer tokens for challenge-response authentication with the server,
@@ -151,7 +153,7 @@ in {
     };
 
     acceptedServerTokensFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      type = lib.types.nullOr secretFilePathType;
       default = null;
       description = ''
         File of token hashes required from connecting servers,

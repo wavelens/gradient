@@ -54,7 +54,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `database.maxConnections` | positive int | `16` | `GRADIENT_DATABASE_MAX_CONNECTIONS` | Maximum connections of the scheduler and worker pool. Server processes each open up to the sum of `database.maxConnections`, `database.cache.maxConnections` and `database.web.maxConnections`. PostgreSQL's `max_connections` must accommodate that sum. The scheduler opens 2 more connections in a separate pool for refreshing waiting evaluations. `max_connections` must also accommodate them. |
 | `database.minConnections` | unsigned int | `2` | `GRADIENT_DATABASE_MIN_CONNECTIONS` | Minimum connections kept open in the scheduler and worker pool. |
 | `database.url` | string | `"postgresql://gradient@localhost/gradient?host=/run/postgresql"` | `GRADIENT_DATABASE_URL` | Use a connection URL for PostgreSQL without a password. Files in the Nix store are world-readable and contain the connection URL. Use `database.urlFile` for a URL with a password. |
-| `database.urlFile` | path | derived | `GRADIENT_DATABASE_URL_FILE` | File containing the PostgreSQL connection URL, taking precedence over `database.url`. |
+| `database.urlFile` | null or path not in the Nix store | `null` | `GRADIENT_DATABASE_URL_FILE` | File containing the PostgreSQL connection URL, taking precedence over `database.url`. |
 | `database.web.maxConnections` | positive int | `8` | `GRADIENT_DATABASE_WEB_MAX_CONNECTIONS` | Maximum connections of the HTTP API pool. |
 | `database.web.minConnections` | unsigned int | `1` | `GRADIENT_DATABASE_WEB_MIN_CONNECTIONS` | Minimum connections kept open in the HTTP API pool. |
 
@@ -67,7 +67,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `email.from.name` | string | `"Gradient"` | `GRADIENT_EMAIL_FROM_NAME` | Sender display name. |
 | `email.requireVerification` | bool | `false` | `GRADIENT_EMAIL_REQUIRE_VERIFICATION` | Whether to enable email verification for new accounts. |
 | `email.smtp.host` | string | - | `GRADIENT_EMAIL_SMTP_HOST` | SMTP server host name. |
-| `email.smtp.passwordFile` | path | - | `GRADIENT_EMAIL_SMTP_PASSWORD_FILE` | File containing the SMTP password. |
+| `email.smtp.passwordFile` | path not in the Nix store | - | `GRADIENT_EMAIL_SMTP_PASSWORD_FILE` | File containing the SMTP password. |
 | `email.smtp.port` | port | `587` | `GRADIENT_EMAIL_SMTP_PORT` | SMTP server port. |
 | `email.smtp.useTls` | bool | `true` | `GRADIENT_EMAIL_SMTP_USE_TLS` | Whether to enable TLS for SMTP. |
 | `email.smtp.username` | string | - | `GRADIENT_EMAIL_SMTP_USERNAME` | SMTP user name. |
@@ -114,7 +114,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
 | `giteaApp.clientId` | string | - | `GRADIENT_GITEA_APP_CLIENT_ID` | The client ID of the OAuth2 application. |
-| `giteaApp.clientSecretFile` | path | - | `GRADIENT_GITEA_APP_CLIENT_SECRET_FILE` | File for the client secret of an OAuth2 application. Register the application on the Git host with redirect URI `<serveUrl>/api/v1/git-host-connections/oauth/callback`. |
+| `giteaApp.clientSecretFile` | path not in the Nix store | - | `GRADIENT_GITEA_APP_CLIENT_SECRET_FILE` | File for the client secret of an OAuth2 application. Register the application on the Git host with redirect URI `<serveUrl>/api/v1/git-host-connections/oauth/callback`. |
 | `giteaApp.enable` | bool | `false` | - | Whether to enable an OAuth2 application for Gitea or Forgejo that project members can use for one-click connection to a Git host. |
 | `giteaApp.gitHostType` | one of `gitea` `forgejo` | `"forgejo"` | `GRADIENT_GITEA_APP_GIT_HOST_TYPE` | Software to host Git on an instance. Gitea and Forgejo share one API, so this value can only affect UI labels. |
 | `giteaApp.instanceBaseUrl` | string | - | `GRADIENT_GITEA_APP_INSTANCE_BASE_URL` | Base URL of the Gitea or Forgejo instance that has the OAuth2 application registered. |
@@ -123,7 +123,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
-| `github.accessTokenFile` | null or path | `null` | `GRADIENT_GITHUB_ACCESS_TOKEN_FILE` | File with a GitHub access token for read requests from the Gradient server to github.com. Those read requests cover repository polling and commit details. Gradient can only use this token, when no HTTPS credentials for github.com exist in the project. The installation of the GitHub App for tasks must provide no token. Workers never receive this token. Use a fine-grained token with read-only access to public repositories. Set `null` to send anonymous requests. GitHub can allow only 60 anonymous requests per hour. |
+| `github.accessTokenFile` | null or path not in the Nix store | `null` | `GRADIENT_GITHUB_ACCESS_TOKEN_FILE` | File with a GitHub access token for read requests from the Gradient server to github.com. Those read requests cover repository polling and commit details. Gradient can only use this token, when no HTTPS credentials for github.com exist in the project. The installation of the GitHub App for tasks must provide no token. Workers never receive this token. Use a fine-grained token with read-only access to public repositories. Set `null` to send anonymous requests. GitHub can allow only 60 anonymous requests per hour. |
 
 ## `githubApp`
 
@@ -131,8 +131,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 |---|---|---|---|---|
 | `githubApp.enable` | bool | `false` | - | Whether to enable the GitHub App integration for webhooks and CI status reports. |
 | `githubApp.id` | positive int | - | `GRADIENT_GITHUB_APP_ID` | GitHub App ID, shown on the App's settings page. |
-| `githubApp.privateKeyFile` | path | - | `GRADIENT_GITHUB_APP_PRIVATE_KEY_FILE` | File containing the GitHub App's RS256 private key in PEM format. |
-| `githubApp.webhookSecretFile` | path | - | `GRADIENT_GITHUB_APP_WEBHOOK_SECRET_FILE` | File containing the secret for verifying GitHub App webhook payloads. It must match the secret set on the App's webhook settings page. |
+| `githubApp.privateKeyFile` | path not in the Nix store | - | `GRADIENT_GITHUB_APP_PRIVATE_KEY_FILE` | File containing the GitHub App's RS256 private key in PEM format. |
+| `githubApp.webhookSecretFile` | path not in the Nix store | - | `GRADIENT_GITHUB_APP_WEBHOOK_SECRET_FILE` | File containing the secret for verifying GitHub App webhook payloads. It must match the secret set on the App's webhook settings page. |
 
 ## `gradientCi`
 
@@ -180,7 +180,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `metrics.retention.rawDays` | unsigned int | `14` | `GRADIENT_METRICS_RETENTION_RAW_DAYS` | Days to keep raw phase and worker samples and the per-minute cache and upstream traffic counters. Set it to `0` to keep them forever. |
 | `metrics.retention.rollupDays` | unsigned int | `400` | `GRADIENT_METRICS_RETENTION_ROLLUP_DAYS` | Days to keep minute and hour rollups. Day and week rollups stay forever. Set it to `0` to keep every rollup forever. |
 | `metrics.rollupIntervalSecs` | positive int | `60` | `GRADIENT_METRICS_ROLLUP_INTERVAL_SECS` | Seconds between metric rollup passes. |
-| `metrics.tokenFile` | null or path | `null` | `GRADIENT_METRICS_TOKEN_FILE` | File containing the bearer token required to scrape `GET /metrics`. Set it to `null` to disable the endpoint. |
+| `metrics.tokenFile` | null or path not in the Nix store | `null` | `GRADIENT_METRICS_TOKEN_FILE` | File containing the bearer token required to scrape `GET /metrics`. Set it to `null` to disable the endpoint. |
 | `metrics.workerSampleIntervalSecs` | positive int | `15` | `GRADIENT_METRICS_WORKER_SAMPLE_INTERVAL_SECS` | Seconds between worker metric samples. |
 
 ## `nar`
@@ -211,7 +211,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
 | `oidc.clientId` | string | - | `GRADIENT_OIDC_CLIENT_ID` | OIDC client ID. |
-| `oidc.clientSecretFile` | path | - | `GRADIENT_OIDC_CLIENT_SECRET_FILE` | File containing the OIDC client secret. |
+| `oidc.clientSecretFile` | path not in the Nix store | - | `GRADIENT_OIDC_CLIENT_SECRET_FILE` | File containing the OIDC client secret. |
 | `oidc.discoveryUrl` | string | - | `GRADIENT_OIDC_DISCOVERY_URL` | OIDC discovery URL. |
 | `oidc.enable` | bool | `false` | `GRADIENT_OIDC_ENABLE` | Whether to enable OIDC. |
 | `oidc.required` | bool | `false` | `GRADIENT_OIDC_REQUIRED` | Whether to enable OIDC as the only login method. |
@@ -299,7 +299,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `s3.readTimeoutSecs` | unsigned int | `60` | `GRADIENT_S3_READ_TIMEOUT_SECS` | The number of seconds that pass without progress before an S3 request can fail. Bytes of the request body that were sent, response headers and response data that was received all count as progress. Uploads and downloads of any size continue when progress is present. |
 | `s3.region` | string | `"us-east-1"` | `GRADIENT_S3_REGION` | Region of the S3 bucket. |
 | `s3.retryTimeoutSecs` | unsigned int | `250` | `GRADIENT_S3_RETRY_TIMEOUT_SECS` | S3 retries no longer start after this many seconds from the first attempt. Set a value greater than `(maxRetries + 1) * readTimeoutSecs` to keep retrying requests that fail due to lack of progress. Retries reuse the original credentials. Keep this value below 5 minutes as well. |
-| `s3.secretAccessKeyFile` | null or path | `null` | `GRADIENT_S3_SECRET_ACCESS_KEY_FILE` | File containing the AWS secret access key. Set it to `null` to use instance credentials. |
+| `s3.secretAccessKeyFile` | null or path not in the Nix store | `null` | `GRADIENT_S3_SECRET_ACCESS_KEY_FILE` | File containing the AWS secret access key. Set it to `null` to use instance credentials. |
 | `s3.virtualHostedStyle` | bool | `false` | `GRADIENT_S3_VIRTUAL_HOSTED_STYLE` | Whether to address a custom `s3.endpoint` virtual-hosted style (`https://<bucket>.<endpoint>/key`) instead of path style (`https://<endpoint>/<bucket>/key`). MinIO, Garage and most self-hosted services need path style. It has no effect without a custom endpoint. |
 
 ## `scheduler`
@@ -319,14 +319,14 @@ SPDX-License-Identifier: AGPL-3.0-only
 |---|---|---|---|---|
 | `scim.enable` | bool | `false` | `GRADIENT_SCIM_ENABLE` | Whether to enable SCIM provisioning. |
 | `scim.hardDelete` | bool | `false` | `GRADIENT_SCIM_HARD_DELETE` | Whether to enable deleting users on SCIM `DELETE` instead of disabling them. |
-| `scim.tokenFile` | path | - | `GRADIENT_SCIM_TOKEN_FILE` | File containing the SCIM bearer token. |
+| `scim.tokenFile` | path not in the Nix store | - | `GRADIENT_SCIM_TOKEN_FILE` | File containing the SCIM bearer token. |
 
 ## `secrets`
 
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
-| `secrets.cryptFile` | path | - | `GRADIENT_SECRETS_CRYPT_FILE` | File containing the key used to encrypt secrets in the database. |
-| `secrets.jwtFile` | path | - | `GRADIENT_SECRETS_JWT_FILE` | File containing the secret used to sign JWTs. |
+| `secrets.cryptFile` | path not in the Nix store | - | `GRADIENT_SECRETS_CRYPT_FILE` | File containing the key used to encrypt secrets in the database. |
+| `secrets.jwtFile` | path not in the Nix store | - | `GRADIENT_SECRETS_JWT_FILE` | File containing the secret used to sign JWTs. |
 
 ## `sentry`
 
@@ -340,7 +340,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
 | `ssh.enable` | bool | `false` | `GRADIENT_SSH_ENABLE` | Whether to enable Nix daemon via SSH for `ssh-ng://` substituters, `nix copy` and `nixos-rebuild --build-host`, plus gRPC on web port for same `grpc://` store of nix-grpc-store (project API key in `token-file`). |
-| `ssh.hostKeyFile` | null or path | `null` | `GRADIENT_SSH_HOST_KEY_FILE` | File containing the OpenSSH private host key. Set it to `null` to generate an ed25519 key in `baseDir` on first start. Several server instances on one database need the same key file. Otherwise SSH clients see a changed host key when they reach another instance. |
+| `ssh.hostKeyFile` | null or path not in the Nix store | `null` | `GRADIENT_SSH_HOST_KEY_FILE` | File containing the OpenSSH private host key. Set it to `null` to generate an ed25519 key in `baseDir` on first start. Several server instances on one database need the same key file. Otherwise SSH clients see a changed host key when they reach another instance. |
 | `ssh.listenAddresses` | list of string | `[ "::" ]` | `GRADIENT_SSH_LISTEN_ADDRESSES` | IP addresses for the SSH server to listen on. IPv6 addresses also accept IPv4 clients. The default `::` thus means listening on every address of both families. |
 | `ssh.openFirewall` | bool | `false` | - | Whether to enable the SSH port in the firewall. |
 | `ssh.port` | port | `2222` | `GRADIENT_SSH_PORT` | Port for the SSH server to listen on. |
@@ -370,7 +370,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
-| `worker.acceptedServerTokensFile` | null or path | `null` | `GRADIENT_WORKER_ACCEPTED_SERVER_TOKENS_FILE` | File of token hashes required from connecting servers, with `peer_id:hash` per line and `#` starting a comment. A hash is an argon2 PHC string or the lowercase SHA-256 hex digest of the token itself, for example from `printf %s "$TOKEN" \| sha256sum`. Peer ID `*` matches any peer. The worker reads this file only with `GRADIENT_WORKER_DISCOVERABLE`. Use `null` to accept every server. This value needs `worker.allowDiscoverableWithoutAcceptedServerTokensFile`. |
+| `worker.acceptedServerTokensFile` | null or path not in the Nix store | `null` | `GRADIENT_WORKER_ACCEPTED_SERVER_TOKENS_FILE` | File of token hashes required from connecting servers, with `peer_id:hash` per line and `#` starting a comment. A hash is an argon2 PHC string or the lowercase SHA-256 hex digest of the token itself, for example from `printf %s "$TOKEN" \| sha256sum`. Peer ID `*` matches any peer. The worker reads this file only with `GRADIENT_WORKER_DISCOVERABLE`. Use `null` to accept every server. This value needs `worker.allowDiscoverableWithoutAcceptedServerTokensFile`. |
 | `worker.allowDiscoverableWithoutAcceptedServerTokensFile` | bool | `false` | - | Set `worker.discoverable` and leave `worker.acceptedServerTokensFile` unset to accept every server that can connect. This setting is for closed networks only. |
 | `worker.baseDir` | path | `"/var/lib/gradient-worker"` | `GRADIENT_WORKER_BASE_DIR` | Directory holding the worker's state. |
 | `worker.discoverable` | bool | `false` | `GRADIENT_WORKER_DISCOVERABLE` | Whether to enable incoming server connections on `/proto`. |
@@ -383,7 +383,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `worker.idleTimeout` | null or (unsigned int) | `null` | `GRADIENT_WORKER_IDLE_TIMEOUT` | Seconds without an assigned job after which the worker drains and exits. `null` keeps it running. |
 | `worker.listenAddr` | string | `"127.0.0.1"` | `GRADIENT_WORKER_LISTEN_ADDR` | IP address the worker listens on for incoming server connections. |
 | `worker.maxLifetime` | null or (unsigned int) | `null` | `GRADIENT_WORKER_MAX_LIFETIME` | Seconds after start after which the worker drains, finishes its running jobs and exits. `null` keeps it running. |
-| `worker.peersFile` | null or path | `null` | `GRADIENT_WORKER_PEERS_FILE` | File of peer tokens for challenge-response authentication with the server, with `peer_id:token` per line and `#` starting a comment. ``` <uuid>:<token> *:<token> ``` Use peer ID `*` to match any UUID in the server's challenge. Tokens are 48 byte random secrets, for example from `openssl rand -base64 48`. Register them via the API through `POST /api/v1/projects/{project}/workers`. Set it to `null` for open mode without authentication; avoid that in a production setup. |
+| `worker.peersFile` | null or path not in the Nix store | `null` | `GRADIENT_WORKER_PEERS_FILE` | File of peer tokens for challenge-response authentication with the server, with `peer_id:token` per line and `#` starting a comment. ``` <uuid>:<token> *:<token> ``` Use peer ID `*` to match any UUID in the server's challenge. Tokens are 48 byte random secrets, for example from `openssl rand -base64 48`. Register them via the API through `POST /api/v1/projects/{project}/workers`. Set it to `null` for open mode without authentication; avoid that in a production setup. |
 | `worker.port` | port | `3100` | `GRADIENT_WORKER_PORT` | Port the worker listens on for incoming server connections. |
 | `worker.releaseGuestTaps` | null or string | `null` | `GRADIENT_WORKER_RELEASE_GUEST_TAPS` | Release the tap for the guest with this id after exit of the root supervisor and after a force-kill (internal - do not set manually). |
 | `worker.serverUrl` | null or string | `null` | `GRADIENT_WORKER_SERVER_URL` | WebSocket URL of the Gradient server's `/proto` endpoint. `null` skips the outbound connection, leaving only incoming server connections through `worker.discoverable`. |
@@ -473,7 +473,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `worker.exec.sops.files` | list of (submodule) | `[ ]` | `GRADIENT_WORKER_EXEC_SOPS_FILES` | Sops files that the worker can decrypt with `worker.exec.sops.keyFile`. Exec jobs fetch top-level values from a file by name, but only for jobs of projects in `projects` of that file. Values never reach the server. |
 | `worker.exec.sops.files.*.path` | path | - | - | Path of the sops file on the worker host. |
 | `worker.exec.sops.files.*.projects` | value "all" (singular enum) or list of string matching the pattern [0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12} | - | - | Projects with jobs that can use this entry: `"all"`, or a list of project UUIDs. This entry is not present for jobs in projects outside the list. |
-| `worker.exec.sops.keyFile` | null or path | `null` | `GRADIENT_WORKER_EXEC_SOPS_KEY_FILE` | SSH private key decrypting `worker.exec.sops.files`, an Ed25519 or RSA key. The age recipient derives from it. The worker reads it through a systemd credential, and `systemctl reload gradient-worker` decrypts the files again. `null` decrypts no file. |
+| `worker.exec.sops.keyFile` | null or path not in the Nix store | `null` | `GRADIENT_WORKER_EXEC_SOPS_KEY_FILE` | SSH private key decrypting `worker.exec.sops.files`, an Ed25519 or RSA key. The age recipient derives from it. The worker reads it through a systemd credential, and `systemctl reload gradient-worker` decrypts the files again. `null` decrypts no file. |
 | `worker.exec.stopGuestsWithWorker` | bool | `true` | `GRADIENT_WORKER_EXEC_STOP_GUESTS_WITH_WORKER` | Whether stopping or restarting the worker stops every guest. The server queues the exec jobs of stopped guests again without using a retry. `false` keeps guests running across a worker restart and the restarted worker reattaches to them. |
 | `worker.exec.subnet` | (submodule) or string convertible to it | `{ }` | - | Guest bridge subnets. Set `v4` and optionally `v6`. |
 | `worker.exec.subnet.v4` | null or string | `null` | `GRADIENT_WORKER_EXEC_SUBNET_V4` | IPv4 subnet for `worker.exec.bridge`. Set this option when `worker.capabilities.exec` is on. Choose a subnet without overlap with other networks on the host. The bridge address is the first host address. Guests with network access get the lowest unused address after the bridge address. Exec jobs that span multiple nodes need a separate subnet on each Exec worker in the zone. |

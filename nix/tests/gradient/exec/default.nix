@@ -135,11 +135,14 @@
     environment = {
       systemPackages = [ pkgs.curl pkgs.jq pkgs.socat ];
 
-      etc."gradient/secrets/worker_peers" = {
-        mode = "0600";
-        user = "gradient-worker";
-        group = "gradient-worker";
-        text = "*:${workerToken}";
+      etc = {
+        "gradient/secrets/sops_key".source = "${sopsFixtures}/ed25519";
+        "gradient/secrets/worker_peers" = {
+          mode = "0600";
+          user = "gradient-worker";
+          group = "gradient-worker";
+          text = "*:${workerToken}";
+        };
       };
     };
 
@@ -194,7 +197,7 @@ in {
 
     nodes = {
       server = { config, pkgs, lib, ... }: {
-        imports = [ ../../../modules/gradient.nix ];
+        imports = [ ../../../modules/gradient.nix ../../harness/server-secrets.nix ];
 
         virtualisation = {
           cores = 2;
@@ -241,11 +244,6 @@ in {
             proto.public = true;
             outbound.allowedNonPublicNetworkTargets = [ "server" ];
             ssh.enable = true;
-            secrets = {
-              jwtFile = toString (pkgs.writeText "jwtSecret" "b68a8eaa8ebcff23ebaba1bd74ecb8a2eb7ba959570ff8842f148207524c7b8d731d7a1998584105e951599221f9dcd20e41223be17275ca70ab6f7e6ecafa8d4");
-              cryptFile = toString (pkgs.writeText "cryptSecret" "aW52YWxpZC1pbnZhbGlkLWludmFsaWQK");
-            };
-
             state = {
               users.admin = {
                 email = "admin@example.com";
@@ -375,7 +373,7 @@ in {
             { path = "${sopsFixtures}/worker.yaml"; projects = "all"; }
             { path = "${clashSops}"; projects = "all"; }
           ];
-          keyFile = "${sopsFixtures}/ed25519";
+          keyFile = "/etc/gradient/secrets/sops_key";
         };
       };
       keeper = execWorker {

@@ -8,7 +8,7 @@
   nixpkgsTarball = import ../harness/nixpkgs-tarball.nix { inherit pkgs; inherit (self.inputs) nixpkgs; };
 in
 { pkgs, lib, ... }: {
-  imports = [ ../../modules/gradient.nix ./capture-module.nix ];
+  imports = [ ../../modules/gradient.nix ../harness/server-secrets.nix ./capture-module.nix ];
 
   nix.settings.substituters = lib.mkForce [ ];
   networking.hosts."127.0.0.1" = [ "gradient.local" ];
@@ -70,10 +70,6 @@ in
       database.url = "postgresql://gradient@127.0.0.1/gradient";
       domain = "gradient.local";
       proto.public = true;
-      secrets = {
-        jwtFile = toString (pkgs.writeText "jwtSecret" "b68a8eaa8ebcff23ebaba1bd74ecb8a2eb7ba959570ff8842f148207524c7b8d731d7a1998584105e951599221f9dcd20e41223be17275ca70ab6f7e6ecafa8d4");
-        cryptFile = toString (pkgs.writeText "cryptSecret" "aW52YWxpZC1pbnZhbGlkLWludmFsaWQK");
-      };
       log.traceDir = "/var/lib/gradient/trace";
       state = {
         users.admin = {

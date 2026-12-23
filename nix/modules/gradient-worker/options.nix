@@ -228,7 +228,7 @@ in {
       };
 
       sops.keyFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.path;
+        type = lib.types.nullOr (import ../secret-file-path-type.nix { inherit lib; });
         default = null;
         example = "/etc/ssh/ssh_host_ed25519_key";
         description = ''

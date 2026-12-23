@@ -6,6 +6,7 @@
 
 { lib, pkgs, config, ... }: let
   cfg = config.services.gradient;
+  secretFilePathType = import ./secret-file-path-type.nix { inherit lib; };
   serverOptions = import ./options.nix {
     inherit lib;
     specs = builtins.fromJSON (builtins.readFile ../../backend/gradient-types/options.json);
@@ -331,12 +332,12 @@ in {
 
       secrets = {
         jwtFile = lib.mkOption {
-          type = lib.types.path;
+          type = secretFilePathType;
           description = "File containing the secret used to sign JWTs.";
         };
 
         cryptFile = lib.mkOption {
-          type = lib.types.path;
+          type = secretFilePathType;
           description = "File containing the key used to encrypt secrets in the database.";
         };
       };
@@ -405,9 +406,8 @@ in {
         };
 
         urlFile = lib.mkOption {
-          type = lib.types.path;
-          default = pkgs.writeText "database_url" cfg.database.url;
-          defaultText = lib.literalExpression "pkgs.writeText \"database_url\" config.services.gradient.database.url;";
+          type = lib.types.nullOr secretFilePathType;
+          default = null;
           example = "/etc/gradient/database_url";
           description = ''
             File containing the PostgreSQL connection URL, taking precedence over
@@ -435,7 +435,7 @@ in {
 
       metrics = {
         tokenFile = lib.mkOption {
-          type = lib.types.nullOr lib.types.path;
+          type = lib.types.nullOr secretFilePathType;
           default = null;
           description = ''
             File containing the bearer token required to scrape `GET /metrics`. Set it to `null` to
@@ -505,7 +505,7 @@ in {
         };
 
         clientSecretFile = lib.mkOption {
-          type = lib.types.path;
+          type = secretFilePathType;
           description = "File containing the OIDC client secret.";
         };
 
@@ -517,7 +517,7 @@ in {
 
       scim = {
         tokenFile = lib.mkOption {
-          type = lib.types.path;
+          type = secretFilePathType;
           description = "File containing the SCIM bearer token.";
         };
       };
@@ -535,7 +535,7 @@ in {
           };
 
           passwordFile = lib.mkOption {
-            type = lib.types.path;
+            type = secretFilePathType;
             description = "File containing the SMTP password.";
           };
         };
@@ -550,7 +550,7 @@ in {
       };
 
       github.accessTokenFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.path;
+        type = lib.types.nullOr secretFilePathType;
         default = null;
         description = ''
           File with a GitHub access token for read requests from the Gradient server to github.com.
@@ -572,12 +572,12 @@ in {
         };
 
         privateKeyFile = lib.mkOption {
-          type = lib.types.path;
+          type = secretFilePathType;
           description = "File containing the GitHub App's RS256 private key in PEM format.";
         };
 
         webhookSecretFile = lib.mkOption {
-          type = lib.types.path;
+          type = secretFilePathType;
           description = ''
             File containing the secret for verifying GitHub App webhook payloads. It must match the
             secret set on the App's webhook settings page.
@@ -600,7 +600,7 @@ in {
         };
 
         clientSecretFile = lib.mkOption {
-          type = lib.types.path;
+          type = secretFilePathType;
           description = "File for the client secret of an OAuth2 application. Register the application on the Git host with redirect URI `<serveUrl>/api/v1/git-host-connections/oauth/callback`.";
         };
       };
@@ -609,7 +609,7 @@ in {
         enable = lib.mkEnableOption "Nix daemon via SSH for `ssh-ng://` substituters, `nix copy` and `nixos-rebuild --build-host`, plus gRPC on web port for same `grpc://` store of nix-grpc-store (project API key in `token-file`)";
 
         hostKeyFile = lib.mkOption {
-          type = lib.types.nullOr lib.types.path;
+          type = lib.types.nullOr secretFilePathType;
           default = null;
           description = ''
             File containing the OpenSSH private host key. Set it to `null` to generate an ed25519
@@ -624,7 +624,7 @@ in {
 
       s3 = {
         secretAccessKeyFile = lib.mkOption {
-          type = lib.types.nullOr lib.types.path;
+          type = lib.types.nullOr secretFilePathType;
           default = null;
           description = ''
             File containing the AWS secret access key. Set it to `null` to use instance credentials.
@@ -636,7 +636,16 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = [{
+    assertions = let
+      send_mail_tasks = lib.attrNames (lib.filterAttrs (_: task: lib.any (action: action.type == "send_mail") task.actions) cfg.state.tasks);
+      oauth2GitHostNames = lib.attrNames (lib.filterAttrs (_: connection: connection.oauth2_sign_in) cfg.state.git_host_connections);
+    in [{
+      assertion = send_mail_tasks == [ ] || cfg.email.enable;
+      message = "services.gradient.state.tasks: Tasks ${lib.concatStringsSep ", " send_mail_tasks} have a `send_mail` action. This action needs `services.gradient.email.enable = true`.";
+    } {
+      assertion = oauth2GitHostNames == [ ] || cfg.giteaApp.enable;
+      message = "services.gradient.state.git_host_connections: Connections ${lib.concatStringsSep ", " oauth2GitHostNames} have `oauth2_sign_in = true`. This sign-in needs `services.gradient.giteaApp.enable = true`.";
+    } {
       assertion = cfg.postgres.enable -> lib.versionAtLeast config.services.postgresql.package.version "19";
       message = "Gradient needs PostgreSQL 19 or newer, but services.postgresql.package is version ${config.services.postgresql.package.version}. Convert the data directory with pg_upgrade, then set services.postgresql.package = pkgs.postgresql_19. The Upgrade Notes of Gradient 2.2 list the steps.";
     } {
@@ -759,7 +768,7 @@ in {
             SystemCallFilter = [ "@system-service" "~@privileged" ];
             WorkingDirectory = cfg.baseDir;
             LoadCredential = [
-              "gradient_database_url:${cfg.database.urlFile}"
+              "gradient_database_url:${if cfg.database.urlFile != null then cfg.database.urlFile else pkgs.writeText "database_url" cfg.database.url}"
               "gradient_crypt_secret:${cfg.secrets.cryptFile}"
               "gradient_jwt_secret:${cfg.secrets.jwtFile}"
               "gradient_state:${validatedStateJsonFile}"

@@ -61,9 +61,13 @@ assert import ../../harness/contract.nix { inherit lib; topology = topo; workers
 
     nodes = {
       server = { pkgs, ... }: {
-        imports = [ ../../../modules/gradient.nix ];
+        imports = [ ../../../modules/gradient.nix ../../harness/server-secrets.nix ];
 
-        environment.systemPackages = [ pkgs.curl pkgs.git pkgs.jq ];
+        environment = {
+          systemPackages = [ pkgs.curl pkgs.git pkgs.jq ];
+          etc."gradient/secrets/worker_token".text = workerToken;
+        };
+
         nix.gc.automatic = false;
 
         services = {
@@ -79,11 +83,6 @@ assert import ../../harness/contract.nix { inherit lib; topology = topo; workers
             log.level.default = "debug";
             outbound.allowedNonPublicNetworkTargets = [ "server" "upstream" ];
             storage.backend = "nix-store";
-
-            secrets = {
-              jwtFile = toString (pkgs.writeText "jwt-secret" "8f3c0e5b2d7a49e1b6c4f0a3d9e2b7c5a1f8e6d4c2b0a9f7e5d3c1b9a7f5e3d1c9b7a5f3e1d9c7b5a3f1e9d7c5b3a1");
-              cryptFile = toString (pkgs.writeText "crypt-secret" "aW52YWxpZC1pbnZhbGlkLWludmFsaWQK");
-            };
 
             state = {
               users.admin = {
@@ -133,7 +132,7 @@ assert import ../../harness/contract.nix { inherit lib; topology = topo; workers
               workers = lib.mapAttrs (_: id: {
                 worker_id = id;
                 projects = [ "project" ];
-                token_file = toString (pkgs.writeText "worker-token" workerToken);
+                token_file = "/etc/gradient/secrets/worker_token";
                 created_by = "admin";
               }) topo.upstreamPeers;
             };

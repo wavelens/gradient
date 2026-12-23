@@ -53,13 +53,20 @@
   };
 
   instanceModule = { pkgs, ... }: {
-    imports = [ ../../../modules/gradient.nix ];
+    imports = [ ../../../modules/gradient.nix ../../harness/server-secrets.nix ];
 
     nix.settings.substituters = lib.mkForce [ ];
 
-    environment.etc."gradient/database_url" = {
-      mode = "0600";
-      text = "postgresql://gradient@server/gradient";
+    environment.etc = {
+      "gradient/database_url" = {
+        mode = "0600";
+        text = "postgresql://gradient@server/gradient";
+      };
+
+      "gradient/secrets/worker_token".text = workerToken;
+      "gradient/secrets/gitea_token".text = "fake-gitea-token";
+      "gradient/secrets/s3_secret".text = s3SecretAccessKey;
+      "gradient/secrets/ssh_host_key".source = "${sshHostKey}/key";
     };
 
     services.gradient = {
@@ -72,11 +79,6 @@
       outbound.allowedNonPublicNetworkTargets = [ "server" ];
       database.urlFile = "/etc/gradient/database_url";
 
-      secrets = {
-        jwtFile = toString (pkgs.writeText "jwt-secret" "8f3c0e5b2d7a49e1b6c4f0a3d9e2b7c5a1f8e6d4c2b0a9f7e5d3c1b9a7f5e3d1c9b7a5f3e1d9c7b5a3f1e9d7c5b3a1");
-        cryptFile = toString (pkgs.writeText "crypt-secret" "aW52YWxpZC1pbnZhbGlkLWludmFsaWQK");
-      };
-
       storage.backend = "s3";
 
       s3 = {
@@ -84,12 +86,12 @@
         region = "garage";
         endpoint = "http://server:3900";
         accessKeyId = s3AccessKeyId;
-        secretAccessKeyFile = pkgs.writeText "s3-secret" s3SecretAccessKey;
+        secretAccessKeyFile = "/etc/gradient/secrets/s3_secret";
       };
 
       ssh = {
         enable = true;
-        hostKeyFile = "${sshHostKey}/key";
+        hostKeyFile = "/etc/gradient/secrets/ssh_host_key";
       };
 
       state = {
@@ -116,7 +118,7 @@
           owner = "project/project";
           git_host_type = "gitea";
           base_url = "http://server:3001";
-          access_token_file = toString (pkgs.writeText "forge-token" "fake-gitea-token");
+          access_token_file = "/etc/gradient/secrets/gitea_token";
           receives_events = false;
           reports_status = true;
           created_by = "admin";
@@ -145,7 +147,7 @@
         workers = lib.mapAttrs (_: id: {
           worker_id = id;
           projects = [ "project" ];
-          token_file = toString (pkgs.writeText "worker-token" workerToken);
+          token_file = "/etc/gradient/secrets/worker_token";
           created_by = "admin";
         }) topo.upstreamPeers;
       };

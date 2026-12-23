@@ -5,6 +5,8 @@
  */
 
 { lib, config, ... }: with lib; let
+  secretFilePathType = import ./secret-file-path-type.nix { inherit lib; };
+
   upstreamType = types.submodule {
     options = {
       type = mkOption {
@@ -701,7 +703,7 @@
       };
 
       secret_file = mkOption {
-        type = types.nullOr types.path;
+        type = types.nullOr secretFilePathType;
         default = null;
         description = ''
           A file with the HMAC signing secret for webhooks from the Git host. Gradient loads this file as a systemd credential and stores the secret in encrypted form.
@@ -726,7 +728,7 @@
       };
 
       access_token_file = mkOption {
-        type = types.nullOr types.path;
+        type = types.nullOr secretFilePathType;
         default = null;
         description = ''
           File for a Git host API token. Commit status reports and pull requests use this token. Gradient can load this file as a systemd credential and save the file in encrypted form. GitHub connections get their credentials from {option}`services.gradient.githubApp` instead.
@@ -858,7 +860,7 @@
       };
 
       secret_file = mkOption {
-        type = types.nullOr types.path;
+        type = types.nullOr secretFilePathType;
         default = null;
         description = ''
           This file is the source of the secret for this trigger. The sender of a POST request can prove the secret with `Authorization: Bearer <secret>` (HMAC signature headers for GitHub, Gitea, and Forgejo) or `X-Gitlab-Token`. Gradient can read this file as a systemd credential and store the secret in encrypted form. This file is mandatory for the post_request type. Other types don't accept the file. An empty file can make state apply fail. Generate a secret with {command}`openssl rand -hex 32`.
@@ -1360,7 +1362,7 @@
       };
 
       token_file = mkOption {
-        type = types.path;
+        type = secretFilePathType;
         description = "File containing the worker's authentication token.";
       };
 
@@ -1729,7 +1731,17 @@ in
       map (project: { cache = cacheName; project = project.name; })
         (filter (project: project.mode == "ReadOnly" && project.sign_outputs == true) cache.projects)
     ) config.services.gradient.state.caches);
-  in upstreamCacheNullFieldAssertions ++ map (b: {
+    directSecretFields = [ "token" "access_token" "webhook_url" ];
+    taskActionSecretAssertions = flatten (mapAttrsToList (taskName: task: map ({ name, config, ... }: let
+      option = "services.gradient.state.tasks.${taskName}.actions.${name}.config";
+    in map (field: {
+      assertion = config.${field} or null == null;
+      message = "${option}: `${field}` puts a secret in the world-readable Nix store. Write the secret to a file and set `${field}_file`.";
+    }) directSecretFields ++ map (field: {
+      assertion = config.${field} or null == null || secretFilePathType.check config.${field};
+      message = "${option}.${field}: this needs to be a string that holds an absolute path outside the Nix store.";
+    }) (map (field: "${field}_file") directSecretFields)) task.actions) config.services.gradient.state.tasks);
+  in upstreamCacheNullFieldAssertions ++ taskActionSecretAssertions ++ map (b: {
     assertion = false;
     message = ''
       services.gradient.state.tasks.${b.task}.flake_input_overrides.${b.input}: \

@@ -18,24 +18,29 @@
     -----END OPENSSH PRIVATE KEY-----
   '';
   stateSigningKey = pkgs.writeText "state-cache-key" "22yRW7p/hxuPRWJh9pcfGH0oXPk2MFUuG0wIA1rfq1BvDbvMqzMZS+er/BE8ucbxNSG5KZ8B0ELO4TJal8mZlw==";
-  stateWorkerToken = pkgs.writeText "state-worker-token" "C9ve6tvVONhtbRzFks56HQlYQotlRmXel/5NFLk/HjbSFGc+IZjCGfxegW2NKpY5";
-  stateIntSecret = pkgs.writeText "state-int-secret" "C9ve6tvVONhtbRzFks56HQlYQotlRmXel/5NFLk/HjbSFGc+IZjCGfxegW2NKpY5";
   stateApiKeyRaw = "statecitokenrawvalue";
   stateApiKeyHash = pkgs.writeText "state-api-key" (builtins.hashString "sha256" stateApiKeyRaw);
 in {
-  imports = [ ../../../modules/gradient.nix ];
+  imports = [ ../../../modules/gradient.nix ../../harness/server-secrets.nix ];
 
   networking.hosts = {
     "127.0.0.1" = [ "gradient.local" ];
     "203.0.113.10" = [ "cache.example.com" "mirror.example.com" ];
   };
 
-  environment.systemPackages = with pkgs; [
-    curl
-    jq
-    gradient-cli
-    openssh
-  ];
+  environment = {
+    systemPackages = with pkgs; [
+      curl
+      jq
+      gradient-cli
+      openssh
+    ];
+
+    etc = {
+      "gradient/secrets/worker_token".text = "C9ve6tvVONhtbRzFks56HQlYQotlRmXel/5NFLk/HjbSFGc+IZjCGfxegW2NKpY5";
+      "gradient/secrets/git_host_connection".text = "C9ve6tvVONhtbRzFks56HQlYQotlRmXel/5NFLk/HjbSFGc+IZjCGfxegW2NKpY5";
+    };
+  };
 
   services = {
     gradient = {
@@ -44,10 +49,6 @@ in {
       postgres.enable = true;
       domain = "gradient.local";
       useTls = false;
-      secrets = {
-        jwtFile =toString (pkgs.writeText "jwtSecret" "b68a8eaa8ebcff23ebaba1bd74ecb8a2eb7ba959570ff8842f148207524c7b8d731d7a1998584105e951599221f9dcd20e41223be17275ca70ab6f7e6ecafa8d4f8905623866edb2b344bd15de52ccece395b3546e2f00644eb2679cf7bdaa156fd75cc5f47c34448cba19d903e68015b1ad3c8e9d04862de0a2c525b6676779012919fa9551c4746f9323ab207aedae86c28ada67c901cae821eef97b69ca4ebe1260de31add34d8265f17d9c547e3bbabe284d9cadcc22063ee625b104592403368090642a41967f8ada5791cb09703d0762a3175d0fe06ec37822e9e41d0a623a6349901749673735fdb94f2c268ac08a24216efb058feced6e785f34185a");
-        cryptFile = toString (pkgs.writeText "cryptSecret" "aW52YWxpZC1pbnZhbGlkLWludmFsaWQK");
-      };
       log.level.default = "debug";
       # The value is below the per-task default.
       # A new task must start at this maximum rather than above it (#561).
@@ -133,7 +134,7 @@ in {
           stateworker = {
             worker_id = "a0000000-0000-0000-0000-0000000000aa";
             projects = [ "stateproject" ];
-            token_file = toString stateWorkerToken;
+            token_file = "/etc/gradient/secrets/worker_token";
             display_name = "State Worker";
             created_by = "stateadmin";
             enable_secrets = false;
@@ -142,7 +143,7 @@ in {
           stateteamworker = {
             worker_id = "a0000000-0000-0000-0000-0000000000bb";
             team = "stateteam";
-            token_file = toString stateWorkerToken;
+            token_file = "/etc/gradient/secrets/worker_token";
             display_name = "State Team Worker";
             created_by = "stateadmin";
           };
@@ -158,14 +159,14 @@ in {
             owner = "project/stateproject";
             git_host_type = "gitea";
             base_url = "https://gitea.example.com";
-            secret_file = toString stateIntSecret;
+            secret_file = "/etc/gradient/secrets/git_host_connection";
             created_by = "stateadmin";
           };
           state-status = {
             owner = "team/stateteam";
             git_host_type = "gitea";
             base_url = "https://gitea.example.com";
-            access_token_file = toString stateIntSecret;
+            access_token_file = "/etc/gradient/secrets/git_host_connection";
             receives_events = false;
             reports_status = true;
             created_by = "stateadmin";

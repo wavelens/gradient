@@ -130,6 +130,17 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Users that only became disabled because the option was off at the previous startup lose their accounts when `services.gradient.state.delete` is on.
 - In `services.gradient.state.delete = false`, workers that are no longer declared stay in the database as inactive workers. Earlier versions deleted them.
 - State files with unknown fields fail validation and all unknown fields appear in the output. The server ignored most of them before.
+- Two entries with the same name fail validation. References such as `tasks.<name>.project` use the declared name, not the attribute name.
+- Errors in the `config` of a task action now fail the build. Unknown fields such as `token` in place of `token_file` are errors too.
+- Tasks with a `send_mail` action need `services.gradient.email.enable = true`.
+- Connections with `oauth2_sign_in = true` need `services.gradient.giteaApp.enable = true`.
+
+### Paths of Secret Files
+
+- Options for secret files such as `secrets.cryptFile` refuse Nix path literals (`./crypt.key`) and store paths. Both leave the secret readable for every local user.
+- Write the path as a string outside the Nix store, for example `"/run/secrets/gradient-crypt"`.
+- Replace every secret that was in the Nix store before the upgrade.
+- The same rule applies to `peersFile`, `acceptedServerTokensFile` and `exec.sops.keyFile` of the worker.
 
 ### Response Headers
 

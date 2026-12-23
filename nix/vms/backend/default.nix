@@ -46,6 +46,7 @@
   nodes.machine = { config, pkgs, lib, ... }: {
     imports = [
       ../../modules/gradient.nix
+      ../../tests/harness/server-secrets.nix
     ];
 
     networking = {
@@ -80,10 +81,6 @@
         postgres.enable = true;
         frontend.enable = false;
         registration.enable = true;
-        secrets = {
-          jwtFile = toString (pkgs.writeText "jwtSecret" "8a2eb7ba959570ff8842f148207524c7b8d731d7a1998584105e951599221f9d");
-          cryptFile = toString (pkgs.writeText "cryptSecret" "aW52YWxpZC1pbnZhbGlkLWludmFsaWQK");
-        };
       };
 
       postgresql = {

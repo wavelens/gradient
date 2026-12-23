@@ -105,7 +105,45 @@ let
       inherit wildcard;
     };
   };
+
+  taskWithAction = type: config: {
+    tasks.web = {
+      project = "acme";
+      repository = "https://example.com/acme/web.git";
+      created_by = "admin";
+      actions = [ { name = "notify"; inherit type config; } ];
+    };
+  };
+
+  jwtFileOption = jwtFile: (evaluateGradientSystemConfig { secrets = { inherit jwtFile; }; }).services.gradient.secrets.jwtFile;
+
+  giteaConnection = {
+    git_host_type = "gitea";
+    owner = "project/acme";
+    created_by = "admin";
+    base_url = "https://gitea.example.com";
+  };
 in
+assert jwtFileOption "/run/secrets/jwt" == "/run/secrets/jwt";
+assert lib.all (file: throws (jwtFileOption file)) [ ./check.nix "${./check.nix}" (pkgs.writeText "jwt" "x") "jwt" ];
+assert throws (evaluateGradientStateModuleWithState {
+  git_host_connections.gitea-acme = giteaConnection // { access_token_file = ./check.nix; };
+}).services.gradient.state.git_host_connections.gitea-acme.access_token_file;
+assert lib.hasInfix "/nix/store/" (lib.findFirst (lib.hasPrefix "gradient_database_url:") ""
+  defaultSystemConfig.systemd.services.gradient-server.serviceConfig.LoadCredential);
+assert failedAssertionMessages (taskWithAction "send_web_request" { url = "https://example.org"; token_file = "/run/secrets/token"; }) == [ ];
+assert failsWith (taskWithAction "send_web_request" { url = "https://example.org"; token = "abc"; })
+  [ "tasks.web.actions.notify.config" "`token_file`" ];
+assert failsWith (taskWithAction "send_slack_message" { webhook_url = "https://hooks.example.org/x"; }) [ "`webhook_url_file`" ];
+assert failsWith (taskWithAction "send_matrix_message" { access_token_file = ./check.nix; }) [ "config.access_token_file" ];
+assert lib.any (lib.hasInfix "email.enable") (evaluateGradientSystemAssertionMessages {
+  state = taskWithAction "send_mail" { recipients = [ "ops@example.org" ]; };
+});
+assert lib.any (lib.hasInfix "giteaApp.enable") (evaluateGradientSystemAssertionMessages {
+  state.git_host_connections.gitea-acme = giteaConnection // { oauth2_sign_in = true; };
+});
+assert !lib.any (message: lib.hasInfix "email.enable" message || lib.hasInfix "giteaApp.enable" message)
+  (evaluateGradientSystemAssertionMessages { });
 assert failedAssertionMessages (taskWithWildcard [ "packages.x86_64-linux.*" ]) == [ ];
 assert failsWith (taskWithWildcard "packages.x86_64-linux.*,checks.x86_64-linux.*")
   [ "services.gradient.state.tasks.web.wildcard" "list of patterns" ];

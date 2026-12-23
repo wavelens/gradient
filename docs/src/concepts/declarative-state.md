@@ -44,7 +44,7 @@ State declarations can be checked while the NixOS configuration builds. Enable t
 
 ## Secrets
 
-The Nix store never uses secret material. Each `*_file` option points to a path on the server, commonly managed with sops-nix or agenix. The server loads these files at startup.
+The Nix store never uses secret material. Every `*_file` option holds a path on the server as a string, commonly managed with sops-nix or agenix. The server loads these files at startup.
 
 | Option | Content | Generate |
 |---|---|---|
