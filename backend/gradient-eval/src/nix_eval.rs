@@ -393,10 +393,6 @@ mod tests {
 
     #[test]
     fn an_exec_app_takes_sops_files_of_its_own_flake_only() {
-        if let Some(missing_nix_requirement_skip_line) = first_missing_nix_requirement(true) {
-            eprintln!("{missing_nix_requirement_skip_line}");
-            return;
-        }
         let dir = std::env::temp_dir().join(format!("gradient-eval-sops-{}", std::process::id()));
         let (flake, other) = (dir.join("flake"), dir.join("other"));
         for source in [&flake, &other] {
@@ -521,10 +517,6 @@ mod tests {
 
     #[test]
     fn an_exec_app_setting_with_a_store_path_is_refused_by_name() {
-        if let Some(missing_nix_requirement_skip_line) = first_missing_nix_requirement(false) {
-            eprintln!("{missing_nix_requirement_skip_line}");
-            return;
-        }
         let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
         let read_app = |config: &str| {
             let app = format!(
@@ -551,10 +543,6 @@ mod tests {
 
     #[test]
     fn an_evaluation_never_writes_a_missing_flake_lock_entry_to_the_source() {
-        if let Some(missing_nix_requirement_skip_line) = first_missing_nix_requirement(true) {
-            eprintln!("{missing_nix_requirement_skip_line}");
-            return;
-        }
         let flake = std::env::temp_dir().join(format!(
             "gradient-eval-unwritten-lock-{}",
             std::process::id()
