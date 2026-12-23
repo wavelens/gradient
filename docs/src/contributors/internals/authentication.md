@@ -22,7 +22,7 @@ flowchart LR
 |---|---|---|---|
 | Session JWT | HS256 with `GRADIENT_SECRETS_JWT_FILE`. Claims `{ exp, iat, id, jti }`, where `jti` names the `session` row | 24 h, or 30 days with `remember_me` and for every OIDC or login provider sign-in | `create_session_and_token` |
 | API key | 64 random alphanumeric characters, stored as SHA-256 hex, returned with a `GRAD` prefix | Governed by `expires_at`, or no expiry | API key endpoints |
-| Download token | HS256 JWT with `derivation` and `evaluation` claims | 1 h | `encode_download_token` |
+| Download token | HS256 JWT with `derivation`, `evaluation`, `user_id` and `api_key_id` claims. Each download checks the access of that user and API key again | 1 h | `encode_download_token` |
 
 - Requests verify the session row for revocation and expiry.
 - API key rows carry `expires_at`, `revoked_at`, `allowed_ips`, a permission mask and an optional project or cache pin.

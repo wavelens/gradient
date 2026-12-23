@@ -131,6 +131,28 @@ pub async fn evals_referencing_derivations<C: ConnectionTrait>(
     Ok(all)
 }
 
+crate::sql_fn! {
+    PROJECTS_WITH_BUILD_JOB = || format!(
+        "SELECT DISTINCT t.project FROM build_job bj \
+         JOIN evaluation e ON e.id = bj.evaluation \
+         JOIN task t ON t.id = e.task \
+         WHERE bj.derivation = $1 AND NOT {isolated}",
+        isolated = crate::store_path_content_variant_trust::project_isolation_enabled_sql(),
+    ),
+        params = [DerivationId];
+}
+
+pub async fn projects_with_build_job<C: ConnectionTrait>(
+    db: &C,
+    derivation: DerivationId,
+) -> Result<Vec<ProjectId>, DbErr> {
+    db.query_all_raw(PROJECTS_WITH_BUILD_JOB.bind([derivation.into()]))
+        .await?
+        .iter()
+        .map(|row| row.try_get::<uuid::Uuid>("", "project").map(ProjectId::new))
+        .collect()
+}
+
 pub async fn build_jobs_for_derivation<C: ConnectionTrait>(
     db: &C,
     derivation: DerivationId,
@@ -323,6 +345,31 @@ mod tests {
                     jobs[&derivation].iter().map(|j| j.evaluation).collect();
                 assert_eq!(order, [older, newer], "inserted as {inserted:?}");
             }
+            db.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn projects_that_share_a_build_are_only_listed_without_isolation() {
+        use crate::store_path_content_variant_trust::ISOLATE_PROJECTS_SETTING_NAME;
+        let (first, second) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        for (isolated, listed) in [(false, 2), (true, 0)] {
+            let db = gradient_fixtures::database::TestDatabase::create_on(
+                sea_orm::sqlx::postgres::PgConnectOptions::new()
+                    .options([(ISOLATE_PROJECTS_SETTING_NAME, isolated)]),
+            )
+            .await;
+            let given = [first, second]
+                .into_iter()
+                .fold(shape(), |given, e| given.evaluation(e).derivation(A).job());
+            given.insert_into(&db.connection()).await;
+            let derivation = db.derivation(A).await.id;
+
+            let projects = projects_with_build_job(&db.connection(), derivation)
+                .await
+                .expect("projects");
+
+            assert_eq!(projects.len(), listed, "isolated = {isolated}");
             db.finish().await;
         }
     }

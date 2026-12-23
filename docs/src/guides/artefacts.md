@@ -86,7 +86,8 @@ Public projects serve files without credentials. Private projects support two li
 | `/builds/<build>/download/<file>?token=<token>` | 1 hour | Sharing a file of a specific build |
 
 - For fixed links, create a dedicated API key. Pin it to the project, grant only `viewProject`, and restrict it with `allowed_ips` where the setup permits.
-- For short-lived links, request a 1-hour token from `GET /builds/<build>/download-token`. Links on the **Build Artefacts** page already include this token.
+- For short-lived links, request a 1-hour token from `GET /builds/<build>/download-token`. Links on the **Build Artefacts** page already include this token. The token also ends once its creator loses access to the build.
+- Files of a task with signing off need a role in the project, even in a public project.
 
 !!! warning
     A token inside a URL ends up in shell histories and proxy logs. Use the 1-hour token for links shared with people.

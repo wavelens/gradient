@@ -140,8 +140,8 @@ The `cache-maintenance` pass in `gradient-cache/src/schedule.rs` can run every `
 
 | Endpoint | Rule |
 |---|---|
-| `GET /builds/{build}`, `/log`, `/graph`, `/closure`, `/downloads` | The project must be public, the requester must belong to the build's project, or the requester must belong to any project with a `build_job` for the same derivation (`BuildAccessContext::load`, `gradient-web/src/endpoints/builds/mod.rs`) |
-| `GET /builds/{build}/download/{filename}` | The same rule as above, or a download token for the derivation |
+| `GET /builds/{build}`, `/log`, `/graph`, `/closure`, `/downloads` | The project must be public, the requester must belong to the build's project, or the requester must belong to any project with a `build_job` for the same derivation (`BuildAccessContext::load`, `gradient-web/src/endpoints/builds/mod.rs`). The last case is not available in `trust.isolateProjects = true` |
+| `GET /builds/{build}/download/{filename}` | The same rule as above, or a download token whose creator still meets that rule. Files of a task with `sign_outputs = false` need a role in the project (`downloadable_outputs`, `gradient-web/src/endpoints/builds/downloads.rs`) |
 | Narinfo, NAR, `ls` and `serve` on `/cache/{cache}` | The active cache must hold a signed `cached_path_signature` row for the path. `cache_can_sign_content_variant_sql_condition` must also hold for that row (`cached_path_by_store_hash_subquery_sql`, `gradient-db/src/store_path_content_variant_reader_choice.rs`) |
 | `GET /cache/{cache}/log/{drv}` | The cache can serve the log only if the cache can hand out an output of that derivation under the same rule (`build_attempt_that_produced_derivation_output_served_by_cache` in `gradient-db/src/cached_paths.rs`). Requests fall through to the upstream caches (`caches/build_log.rs`) otherwise |
 

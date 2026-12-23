@@ -8,8 +8,6 @@ use crate::refusal::{Refusal, RefusalStatus};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum BuildReadRefusal {
-    #[error("Invalid download token")]
-    InvalidDownloadToken,
     #[error("range must look like L120-L130")]
     MalformedRange,
     #[error("invalid range {0}")]
@@ -19,7 +17,6 @@ pub(crate) enum BuildReadRefusal {
 impl Refusal for BuildReadRefusal {
     fn status(&self) -> RefusalStatus {
         match self {
-            Self::InvalidDownloadToken => RefusalStatus::Unauthorized,
             Self::MalformedRange | Self::InvalidRangeBound(_) => RefusalStatus::BadRequest,
         }
     }

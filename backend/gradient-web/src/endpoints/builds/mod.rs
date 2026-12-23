@@ -52,6 +52,7 @@ pub(super) struct BuildAccessContext {
     pub build_job: MBuildJob,
     pub shared_build: MDerivationBuild,
     pub evaluation: MEvaluation,
+    pub task: MTask,
     pub project: MProject,
 }
 
@@ -86,17 +87,15 @@ impl BuildAccessContext {
             WebError::data_inconsistency(Resource::Evaluation)
         })?;
 
-        let project_id = by_id::<ETask, _>(db, task_id)
-            .await?
-            .ok_or_else(|| {
-                tracing::warn!(
-                    %task_id,
-                    evaluation_id = %evaluation.id,
-                    "Task not found for evaluation",
-                );
-                WebError::data_inconsistency(Resource::Evaluation)
-            })?
-            .project;
+        let task = by_id::<ETask, _>(db, task_id).await?.ok_or_else(|| {
+            tracing::warn!(
+                %task_id,
+                evaluation_id = %evaluation.id,
+                "Task not found for evaluation",
+            );
+            WebError::data_inconsistency(Resource::Evaluation)
+        })?;
+        let project_id = task.project;
 
         let project = by_id::<EProject, _>(db, project_id).await?.ok_or_else(|| {
             tracing::warn!(%project_id, "Project not found");
@@ -107,6 +106,7 @@ impl BuildAccessContext {
             build_job,
             shared_build,
             evaluation,
+            task,
             project,
         })
     }
@@ -154,24 +154,9 @@ async fn reachable_projects_accessible(
     api_key: Option<&ApiKeyContext>,
     derivation: DerivationId,
 ) -> WebResult<bool> {
-    let jobs = gradient_db::graph::reachability::build_jobs_for_derivation(db, derivation).await?;
-    if jobs.is_empty() {
-        return Ok(false);
-    }
-
-    let eval_ids: Vec<EvaluationId> = jobs.into_iter().map(|j| j.evaluation).collect();
-    let evals = gradient_db::evaluations::with_ids(db, &eval_ids).await?;
-
-    let task_ids: Vec<TaskId> = evals.iter().filter_map(|ev| ev.task).collect();
-    let project_ids: std::collections::HashSet<ProjectId> =
-        gradient_db::tasks::with_ids(db, &task_ids)
-            .await?
-            .into_iter()
-            .map(|t| t.project)
-            .collect();
-
-    for project_id in project_ids {
-        if can_view_project(db, user.id, project_id, api_key).await? {
+    for project in gradient_db::graph::reachability::projects_with_build_job(db, derivation).await?
+    {
+        if can_view_project(db, user.id, project, api_key).await? {
             return Ok(true);
         }
     }

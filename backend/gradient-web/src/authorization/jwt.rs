@@ -42,6 +42,8 @@ pub struct DownloadClaims {
     pub iat: usize,
     pub derivation: DerivationId,
     pub evaluation: EvaluationId,
+    pub user_id: UserId,
+    pub api_key_id: Option<ApiId>,
 }
 
 fn unix_seconds(time: chrono::DateTime<Utc>) -> Result<usize, StatusCode> {
@@ -295,18 +297,9 @@ async fn decode_api_key(
     }
 
     let owner = api_key.owner().ok_or(StatusCode::UNAUTHORIZED)?;
-    let targets = gradient_db::api_keys::target_masks(db, api_key.id)
+    let context = load_api_key_access(db, &api_key, owner)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut context = ApiKeyContext::from_stored_key(&api_key, targets);
-    if let Some(allowed) = gradient_db::api_keys::get_owner_projects_and_caches(db, owner)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    {
-        context.all_projects_mask = 0;
-        context.all_caches_mask = 0;
-        context.targets.retain_project_and_cache_ids(&allowed);
-    }
     let key = api_key.id;
 
     if last_used_stamps.due(api_key.id.into_inner(), Instant::now())
@@ -320,6 +313,21 @@ async fn decode_api_key(
         key,
         context,
     })
+}
+
+pub(crate) async fn load_api_key_access(
+    db: &WebDb,
+    api_key: &MApi,
+    owner: ApiKeyOwner,
+) -> Result<ApiKeyContext, sea_orm::DbErr> {
+    let targets = gradient_db::api_keys::target_masks(db, api_key.id).await?;
+    let mut context = ApiKeyContext::from_stored_key(api_key, targets);
+    if let Some(allowed) = gradient_db::api_keys::get_owner_projects_and_caches(db, owner).await? {
+        context.all_projects_mask = 0;
+        context.all_caches_mask = 0;
+        context.targets.retain_project_and_cache_ids(&allowed);
+    }
+    Ok(context)
 }
 
 async fn decode_job_token(db: &WebDb, raw: &str) -> Result<DecodedRequest, StatusCode> {
@@ -337,6 +345,7 @@ async fn decode_job_token(db: &WebDb, raw: &str) -> Result<DecodedRequest, Statu
             caches: Default::default(),
         },
         allowed_ips: Vec::new(),
+        api_key_id: None,
         job_binding: Some(JobTokenTaskAndExecJobIds {
             task: job.task,
             exec_job: job.job,
@@ -355,6 +364,8 @@ pub fn encode_download_token(
     jwt_secret: &SecretString,
     derivation: DerivationId,
     evaluation: EvaluationId,
+    user_id: UserId,
+    api_key_id: Option<ApiId>,
 ) -> Result<String, StatusCode> {
     let now = Utc::now();
     let exp = unix_seconds(now + Duration::hours(1))?;
@@ -364,16 +375,15 @@ pub fn encode_download_token(
         exp,
         derivation,
         evaluation,
+        user_id,
+        api_key_id,
     };
 
     sign_claims(jwt_secret, &claim).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-pub async fn decode_download_token(
-    jwt_secret: &SecretString,
-    token: String,
-) -> Result<DownloadClaims, StatusCode> {
-    verify_claims(jwt_secret, &token).map_err(|_| StatusCode::UNAUTHORIZED)
+pub fn decode_download_token(jwt_secret: &SecretString, token: &str) -> Option<DownloadClaims> {
+    verify_claims(jwt_secret, token).ok()
 }
 
 pub fn generate_api_key() -> String {

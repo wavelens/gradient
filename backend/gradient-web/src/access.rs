@@ -1310,6 +1310,7 @@ mod tests {
             all_caches_mask: 0,
             targets,
             allowed_ips: Vec::new(),
+            api_key_id: None,
             project_or_cache_key_id: None,
             job_binding: None,
         }

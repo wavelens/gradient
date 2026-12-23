@@ -18,13 +18,13 @@ use crate::api_spec::{Binary, TaskPath};
 use crate::audit::Audit;
 use crate::authorization::{MaybeApiKey, MaybeUser, Principal};
 use crate::endpoints::build_requests::dispatch::parent_job;
+use crate::endpoints::builds::downloads::{downloadable_outputs, find_and_serve_file};
 use crate::endpoints::evals::types::{
     load_aborted_by_names, load_started_by_keys,
     new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration,
 };
 use crate::endpoints::evals::{live_progress, live_progress_status};
 use crate::endpoints::tasks::build_task_details_response_from_task_row_queue_summary_last_evaluations_triggers_and_caller_permission_mask;
-use crate::endpoints::{archive_headers, build_product_headers, reader_to_stream_body};
 use crate::error::{WebError, WebResult};
 use crate::extractors::{Path, Query};
 use crate::helpers::{CreatedEntityResponse, OptionExt, ok_json};
@@ -35,9 +35,7 @@ use crate::scope::{Readable, Requires, RequiresOrApiKey, TaskScope, UserOrApiKey
 use crate::store_paths::original_text;
 use anyhow::Context;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::http::header::CONTENT_LENGTH;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::{Extension, Json};
 use gradient_ci::StartedBy;
 use gradient_core::{InstanceMemory, ServerState};
@@ -58,8 +56,6 @@ use gradient_entity::evaluation::{EvaluationStatus, WalkMode};
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_scheduler::Scheduler;
 use gradient_sources::get_commit_info;
-use gradient_storage::NarStore;
-use gradient_storage::nar_extract::{ContentReader, ExtractError, read_path_as_stream};
 use gradient_types::branch_key;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
@@ -1067,121 +1063,13 @@ pub struct EntryPointDownloadQuery {
     pub filename: String,
 }
 
-async fn serve_hydra_artifact(
-    web_db: &WebDb,
-    nar_storage: &NarStore,
-    project: ProjectId,
-    build_outputs: Vec<MDerivationOutput>,
-    filename: &str,
-) -> WebResult<Option<Response>> {
-    let output_ids: Vec<DerivationOutputId> = build_outputs.iter().map(|o| o.id).collect();
-    if output_ids.is_empty() {
-        return Ok(None);
-    }
-
-    let rows = match gradient_db::build_products::of_outputs(web_db, &output_ids).await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to query build_product rows for artifact serve");
-            return Ok(None);
-        }
-    };
-    let output_hashes: Vec<String> = build_outputs
-        .iter()
-        .filter_map(|o| o.hash.clone())
-        .collect();
-    let highest_ranked_trusted_content_variant_by_store_path_hash =
-        gradient_db::store_path_content_variant_reader_choice::highest_ranked_trusted_content_variant_by_store_path_hash_for_project(
-            web_db,
-            project,
-            &output_hashes,
-        )
-        .await?;
-
-    for product in rows {
-        let product_name = &product.name;
-        let path_basename = std::path::Path::new(&product.path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if product_name != filename && path_basename != filename {
-            continue;
-        }
-
-        let output = build_outputs
-            .iter()
-            .find(|o| o.id == product.derivation_output);
-        let Some(output_path) = output.and_then(MDerivationOutput::store_path) else {
-            tracing::warn!(%filename, "build_product references an unknown or unrealised output");
-            continue;
-        };
-        let Some(variant) =
-            highest_ranked_trusted_content_variant_by_store_path_hash.get(output_path.hash())
-        else {
-            continue;
-        };
-        let output_root = output_path.full();
-
-        let prefix = format!("{}/", output_root);
-        let rel = product
-            .path
-            .strip_prefix(&prefix)
-            .map(str::to_owned)
-            .unwrap_or_else(|| product.path.trim_start_matches('/').to_owned());
-
-        let reader = match nar_storage
-            .open_uncompressed(&variant.nar_object_storage_key)
-            .await
-        {
-            Ok(Some(s)) => s,
-            Ok(None) => continue,
-            Err(e) => {
-                tracing::warn!(output_path = %output_root, error = %e, "Failed to fetch NAR from nar_storage");
-                continue;
-            }
-        };
-
-        match read_path_as_stream(reader, &rel).await {
-            Ok(ContentReader::File { reader, size, .. }) => {
-                return Ok(Some(
-                    (
-                        StatusCode::OK,
-                        build_product_headers(filename, &product.subtype),
-                        [(CONTENT_LENGTH, size)],
-                        reader_to_stream_body(reader),
-                    )
-                        .into_response(),
-                ));
-            }
-            Ok(ContentReader::Directory { tar_zst }) => {
-                let archive_name = format!("{}.tar.zst", filename);
-                return Ok(Some(
-                    (
-                        StatusCode::OK,
-                        archive_headers(&archive_name),
-                        reader_to_stream_body(tar_zst),
-                    )
-                        .into_response(),
-                ));
-            }
-            Err(ExtractError::NotFound) => continue,
-            Err(e) => {
-                tracing::error!(output_path = %output_root, %rel, error = %e, "Failed to extract path from NAR");
-                return Err(anyhow::anyhow!("Failed to extract path from NAR").into());
-            }
-        }
-    }
-
-    Ok(None)
-}
-
 #[utoipa::path(
     get,
     path = "/tasks/{project}/{task}/entry-point-downloads",
     operation_id = "downloadEntryPointOutput",
     tag = "tasks",
     summary = "Download newest-commit entry point build output",
-    description = "Download the file specified by `nix-support/hydra-build-products` from the build of the specified entry point. The file is part of the current evaluation of the task. This evaluation is the latest run for the latest commit on the branch. Pull request evaluations, evaluations for pinned commits, evaluations for only some attributes and input updates never count. If no such evaluation is available, or the entry point or file is missing in that evaluation, return `404`.\n\nAuthentication:\n- **Public projects** - no credentials required.\n- **Private projects** - supply `?token=GRADxxxx` (API key), **or**\n  authenticate via `Authorization: Bearer` header / `jwt_token` session cookie.\n\nThe `eval` value may contain double-quoted Nix attribute segments\n(e.g. `packages.\"x86_64-linux\".hello`). URL-encode `\"` as `%22`.",
+    description = "Download the file specified by `nix-support/hydra-build-products` from the build of the specified entry point. The file is part of the current evaluation of the task. This evaluation is the latest run for the latest commit on the branch. Pull request evaluations, evaluations for pinned commits, evaluations for only some attributes and input updates never count. If no such evaluation is available, or the entry point or file is missing in that evaluation, return `404`.\n\nAuthentication:\n- **Public projects** - no credentials required, except for a task with\n  signing off, whose files require a role in the project.\n- **Private projects** - supply `?token=GRADxxxx` (API key), **or**\n  authenticate via `Authorization: Bearer` header / `jwt_token` session cookie.\n\nThe `eval` value may contain double-quoted Nix attribute segments\n(e.g. `packages.\"x86_64-linux\".hello`). URL-encode `\"` as `%22`.",
     params(("project" = String, Path), ("task" = String, Path), EntryPointDownloadQuery),
     responses((status = OK, description = "File contents with appropriate `Content-Type` and `Content-Disposition` headers.", body = Binary, content_type = "application/octet-stream"), WebError)
 )]
@@ -1235,10 +1123,17 @@ pub async fn get_entry_point_download(
         return Err(WebError::not_found(Resource::File));
     }
 
-    let build_outputs =
-        gradient_db::derivation_outputs::of_derivation(&state.web_db, ep.derivation).await?;
+    let build_outputs = downloadable_outputs(
+        &state.web_db,
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
+        api_key.as_ref(),
+        &project,
+        &task,
+        ep.derivation,
+    )
+    .await?;
 
-    match serve_hydra_artifact(
+    find_and_serve_file(
         &state.web_db,
         &state.nar_storage,
         project.id,
@@ -1246,10 +1141,7 @@ pub async fn get_entry_point_download(
         &params.filename,
     )
     .await?
-    {
-        Some(response) => Ok(response),
-        None => Err(WebError::not_found(Resource::File)),
-    }
+    .ok_or_else(|| WebError::not_found(Resource::File))
 }
 
 #[cfg(test)]
@@ -1299,6 +1191,7 @@ mod entry_point_build_product_nar_file_download_tests {
     use gradient_fixtures::store_path_content_variants::{
         BUILD_A, FIRST_KEY, SECOND_KEY, SHARED, two_variants_of_one_hash_and_one_untrusted_hash,
     };
+    use gradient_storage::NarStore;
     use gradient_test_support::cache_fixture::create_temp_directory_with_one_file_and_get_zstd_compressed_nar;
 
     #[tokio::test]
@@ -1341,7 +1234,7 @@ mod entry_point_build_product_nar_file_download_tests {
 
         let mut downloaded_report_texts = Vec::new();
         for project in [readers.project_a, readers.project_b] {
-            let response = serve_hydra_artifact(
+            let response = find_and_serve_file(
                 &web_db,
                 &nar_storage,
                 project,

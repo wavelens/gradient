@@ -24,6 +24,7 @@ pub struct ApiKeyContext {
     pub targets: ApiKeyTargetMasks,
     pub allowed_ips: Vec<String>,
     pub job_binding: Option<JobTokenTaskAndExecJobIds>,
+    pub api_key_id: Option<ApiId>,
     pub project_or_cache_key_id: Option<ApiId>,
 }
 
@@ -53,6 +54,7 @@ impl ApiKeyContext {
             targets,
             allowed_ips: key.allowed_ips.clone().unwrap_or_default(),
             job_binding: None,
+            api_key_id: Some(key.id),
             project_or_cache_key_id: key
                 .owner()
                 .filter(|owner| owner.user().is_none())
@@ -266,6 +268,7 @@ mod tests {
             targets: ApiKeyTargetMasks::default(),
             allowed_ips: Vec::new(),
             job_binding: None,
+            api_key_id: None,
             project_or_cache_key_id: None,
         }
     }

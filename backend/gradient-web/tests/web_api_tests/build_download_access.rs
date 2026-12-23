@@ -24,9 +24,6 @@ use uuid::Uuid;
 fn build_job_id() -> BuildJobId {
     BuildJobId::new(Uuid::from_u128(0xb1))
 }
-fn other_build_job_id() -> BuildJobId {
-    BuildJobId::new(Uuid::from_u128(0xb2))
-}
 fn derivation_id() -> DerivationId {
     DerivationId::new(Uuid::from_u128(0xd1))
 }
@@ -38,9 +35,6 @@ fn eval_id() -> EvaluationId {
 }
 fn other_eval_id() -> EvaluationId {
     EvaluationId::new(Uuid::from_u128(0xe2))
-}
-fn other_task_id() -> TaskId {
-    TaskId::new(Uuid::from_u128(0x72))
 }
 fn other_project_id() -> ProjectId {
     ProjectId::new(Uuid::from_u128(0x92))
@@ -76,6 +70,7 @@ fn task(id: TaskId, project: ProjectId) -> gradient_entity::task::Model {
     gradient_entity::task::Model {
         id,
         project,
+        sign_outputs: true,
         ..Default::default()
     }
 }
@@ -94,6 +89,17 @@ fn with_session(db: MockDatabase, session: SessionId) -> MockDatabase {
         .append_query_results([vec![user()]])
 }
 
+fn with_token_creator_in_project(db: MockDatabase) -> MockDatabase {
+    with_private_build(db.append_query_results([vec![user()]]))
+        .append_query_results([vec![gradient_entity::project_user::Model {
+            id: ProjectUserId::new(Uuid::from_u128(0x51)),
+            project: project_id(),
+            user: user_id(),
+            role: gradient_types::consts::BASE_ROLE_VIEW_ID,
+        }]])
+        .append_query_results([vec![view_role()]])
+}
+
 fn no_outputs(db: MockDatabase) -> MockDatabase {
     db.append_query_results([Vec::<gradient_entity::derivation_output::Model>::new()])
 }
@@ -105,6 +111,7 @@ fn download_token(derivation: DerivationId, evaluation: EvaluationId) -> String 
         "exp": (now + Duration::hours(1)).timestamp(),
         "derivation": derivation,
         "evaluation": evaluation,
+        "user_id": user_id(),
     });
     encode(
         &Header::default(),
@@ -124,12 +131,10 @@ async fn a_member_of_a_project_that_built_the_derivation_downloads_without_a_tok
     let session = SessionId::now_v7();
     let db = with_private_build(with_session(mock_db(), session))
         .append_query_results([Vec::<gradient_entity::project_user::Model>::new()])
-        .append_query_results([vec![build_job(other_build_job_id(), other_eval_id())]])
-        .append_query_results([vec![gradient_entity::evaluation::Model {
-            task: Some(other_task_id()),
-            ..eval_at(other_eval_id(), 0)
-        }]])
-        .append_query_results([vec![task(other_task_id(), other_project_id())]])
+        .append_query_results([vec![std::collections::BTreeMap::from([(
+            "project",
+            sea_orm::Value::from(other_project_id()),
+        )])]])
         .append_query_results([vec![gradient_entity::project_user::Model {
             id: ProjectUserId::new(Uuid::from_u128(0x51)),
             project: other_project_id(),
@@ -161,7 +166,7 @@ async fn an_anonymous_caller_without_a_token_is_refused_on_a_private_project() {
 
 #[tokio::test]
 async fn a_token_for_the_derivation_admits_an_anonymous_caller() {
-    let db = no_outputs(with_private_build(mock_db()));
+    let db = no_outputs(with_token_creator_in_project(mock_db()));
     let server = make_test_server(db.into_connection());
 
     let res = server
@@ -173,6 +178,84 @@ async fn a_token_for_the_derivation_admits_an_anonymous_caller() {
 
     res.assert_status_not_found();
     assert_eq!(message(&res), "File not found");
+}
+
+#[tokio::test]
+async fn a_token_stops_working_when_its_creator_leaves_the_project_or_is_deactivated() {
+    let left = with_private_build(mock_db().append_query_results([vec![user()]]))
+        .append_query_results([Vec::<gradient_entity::project_user::Model>::new()])
+        .append_query_results([Vec::<
+            std::collections::BTreeMap<&'static str, sea_orm::Value>,
+        >::new()]);
+    let deactivated = mock_db().append_query_results([vec![gradient_entity::user::Model {
+        active: false,
+        ..user()
+    }]]);
+    for db in [left, deactivated] {
+        let server = make_test_server(db.into_connection());
+
+        let res = server
+            .get(&download_url(Some(&download_token(
+                derivation_id(),
+                eval_id(),
+            ))))
+            .await;
+
+        res.assert_status_not_found();
+        assert_eq!(message(&res), "Build not found");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_token_is_refused_before_any_database_read() {
+    let server = make_test_server(mock_db().into_connection());
+
+    let res = server.get(&download_url(Some("no-token"))).await;
+
+    res.assert_status_not_found();
+    assert_eq!(message(&res), "Build not found");
+}
+
+#[tokio::test]
+async fn files_of_a_task_with_signing_off_are_hidden_from_callers_without_a_role() {
+    use gradient_fixtures::shape::shape;
+    use gradient_test_support::state::TestState;
+
+    let evaluation = EvaluationId::now_v7();
+    let drv = format!("{}-image.drv", "a".repeat(32));
+    let db = shape()
+        .evaluation(evaluation)
+        .derivation(&drv)
+        .output(&"1".repeat(32))
+        .job()
+        .into_database()
+        .await;
+    db.execute(
+        "UPDATE project SET public = true; \
+         INSERT INTO build_product (id, derivation_output, file_type, subtype, name, path, created_at) \
+         SELECT uuidv7(), id, 'file', 'iso', 'image.iso', '/nix/store/x/image.iso', now() \
+         FROM derivation_output",
+    )
+    .await;
+    let build = db.job(evaluation, &drv).await.unwrap().id;
+
+    for (sign_outputs, listed) in [(true, 1), (false, 0)] {
+        db.execute(&format!("UPDATE task SET sign_outputs = {sign_outputs}"))
+            .await;
+        let state = TestState::new()
+            .web_db(db.connection())
+            .worker_db(db.connection())
+            .cache_db(db.connection())
+            .build();
+        let server = axum_test::TestServer::new(gradient_web::create_router(state).unwrap());
+        let res = server
+            .get(&format!("/api/v1/builds/{build}/downloads"))
+            .await;
+        res.assert_status_ok();
+        let body: Value = res.json();
+        assert_eq!(body["message"].as_array().unwrap().len(), listed);
+    }
+    db.finish().await;
 }
 
 #[tokio::test]
@@ -245,7 +328,7 @@ async fn build_download_serves_content_variant_trusted_by_build_project() {
 
 #[tokio::test]
 async fn a_token_for_another_derivation_is_refused() {
-    let db = with_private_build(mock_db());
+    let db = with_token_creator_in_project(mock_db());
     let server = make_test_server(db.into_connection());
     let other = DerivationId::new(Uuid::from_u128(0xd9));
 
@@ -259,7 +342,7 @@ async fn a_token_for_another_derivation_is_refused() {
 
 #[tokio::test]
 async fn download_token_from_other_evaluation_for_same_derivation_is_refused() {
-    let db = no_outputs(with_private_build(mock_db()));
+    let db = no_outputs(with_token_creator_in_project(mock_db()));
     let server = make_test_server(db.into_connection());
 
     let res = server
