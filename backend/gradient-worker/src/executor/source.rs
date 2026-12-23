@@ -57,6 +57,13 @@ pub(crate) async fn add_directory_to_store(
     path: &str,
     added: Vec<AddedFile>,
 ) -> Result<String> {
+    let metadata = tokio::fs::symlink_metadata(path)
+        .await
+        .with_context(|| format!("open {path}"))?;
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "The uploaded source {path} is not a directory."
+    );
     let root = LocalDirectorySource(PathBuf::from(path));
     let nar = run_cancellable_git_operation(move || {
         HashingNarWriter::write_to_temporary_file(|nar| {
@@ -498,6 +505,26 @@ mod tests {
         git(repo, &["commit", "-q", "-m", "init"]);
 
         dir
+    }
+
+    #[tokio::test]
+    async fn only_a_directory_is_added_as_an_uploaded_source() {
+        let dir = fixture();
+        let link = dir.path().join("root-link");
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        let store = gradient_test_support::fakes::worker_store::FakeWorkerStore::new();
+
+        let error = add_directory_to_store(&store, link.to_str().unwrap(), Vec::new())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().ends_with("is not a directory."),
+            "{error}"
+        );
+
+        add_directory_to_store(&store, dir.path().join("a").to_str().unwrap(), Vec::new())
+            .await
+            .unwrap();
     }
 
     #[test]

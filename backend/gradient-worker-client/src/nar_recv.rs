@@ -152,6 +152,11 @@ impl Sink {
         match self {
             Sink::Disk { writer, .. } => writer.append(offset, data).await,
             Sink::Memory(buf) => {
+                anyhow::ensure!(
+                    offset == buf.len() as u64,
+                    "offset {offset} does not match length {}",
+                    buf.len()
+                );
                 buf.extend_from_slice(data);
                 Ok(())
             }
@@ -1003,6 +1008,26 @@ mod tests {
 
     async fn final_chunk_at(r: &NarReceiver, job: &str, path: &str, offset: u64, data: &[u8]) {
         r.accept_chunk(job, path, chunk(offset, data, true)).await;
+    }
+
+    #[tokio::test]
+    async fn a_chunk_at_the_wrong_offset_fails_the_transfer_in_memory() {
+        let r = NarReceiver::new();
+        let pending = r.register("j", "/nix/store/x");
+        r.accept_chunk("j", "/nix/store/x", chunk(0, b"abc", false))
+            .await;
+        final_chunk_at(&r, "j", "/nix/store/x", 6, b"ghi").await;
+
+        let error = tokio::time::timeout(BACKGROUND_DISK_WORK_TIMEOUT, r.await_pending(pending))
+            .await
+            .expect("the transfer ends")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("offset 6 does not match length 3"),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]
