@@ -160,15 +160,67 @@ impl StoreFeaturesBeyondDaemonProtocol for TestStoreWithOneStorePathAndNar {
         Ok((*drv_path == fake_store_known_build_log_drv_store_path())
             .then(|| Bytes::from(fake_store_known_derivation_build_log_bytes())))
     }
+
+    async fn query_paths_info(
+        &mut self,
+        paths: &StorePathSet,
+    ) -> DaemonResult<HashMap<StorePath, UnkeyedValidPathInfo>> {
+        let known = fake_store_known_store_path();
+        Ok(paths
+            .contains(&known)
+            .then(|| (known, known_store_path_info()))
+            .into_iter()
+            .collect())
+    }
+
+    async fn query_hash_parts_with_paths(
+        &mut self,
+        hashes: &[StorePathHash],
+    ) -> DaemonResult<HashSet<StorePathHash>> {
+        let known = *fake_store_known_store_path().hash();
+        Ok(hashes
+            .iter()
+            .copied()
+            .filter(|hash| *hash == known)
+            .collect())
+    }
+
+    async fn nar_readers_from_paths(
+        &mut self,
+        paths: &[StorePath],
+    ) -> DaemonResult<BoxStream<'static, DaemonResult<Pin<Box<dyn AsyncBufRead + Send>>>>> {
+        let readers: Vec<_> = paths
+            .iter()
+            .map(|_| {
+                Ok(
+                    Box::pin(Cursor::new(fake_store_known_store_path_nar_bytes()))
+                        as Pin<Box<dyn AsyncBufRead + Send>>,
+                )
+            })
+            .collect();
+        Ok(futures::stream::iter(readers).boxed())
+    }
 }
 
-struct FakeBackend(Journal);
+struct FakeBackend {
+    journal: Journal,
+    build_quota: Arc<BuildQuota>,
+}
+
+impl FakeBackend {
+    fn new(max_builds: usize) -> Self {
+        Self {
+            journal: Journal::new(),
+            build_quota: Arc::new(BuildQuota::new(max_builds)),
+        }
+    }
+}
 
 impl Backend for FakeBackend {
     type Handler = TestStoreWithOneStorePathAndNar;
 
     fn journal(&self) -> &Journal {
-        &self.0
+        &self.journal
     }
 
     fn handler(self: &Arc<Self>, _conn: ConnInfo) -> Self::Handler {
@@ -200,6 +252,7 @@ impl GrpcCallCredentialChecker for FixedBearerTokenTestCredentialChecker {
             Some(value) if value == expected => Ok(AuthenticatedGrpcCallWithOpenCallSlotGuard {
                 project_nix_store_backend: Arc::clone(&self.0),
                 open_call_slot_permit: (),
+                build_quota: Arc::clone(&self.0.build_quota),
                 caller_lost_access_future: Box::pin(futures::future::pending()),
             }),
             _ => Err(Status::unauthenticated("bearer token")),
@@ -233,6 +286,7 @@ impl GrpcCallCredentialChecker for FixedBearerTokenOneCallSlotTestCredentialChec
         Ok(AuthenticatedGrpcCallWithOpenCallSlotGuard {
             project_nix_store_backend: call.project_nix_store_backend,
             open_call_slot_permit,
+            build_quota: call.build_quota,
             caller_lost_access_future: Box::pin(futures::future::pending()),
         })
     }
@@ -279,7 +333,7 @@ async fn start_nix_store_server_with_caller_lost_access_sender_on_random_port_an
     let (server, channel) =
         start_nix_store_server_with_credential_checker_on_random_port_and_connect(
             FixedBearerTokenOneShotSenderTestCredentialChecker {
-                backend: Arc::new(FakeBackend(Journal::new())),
+                backend: Arc::new(FakeBackend::new(16)),
                 caller_lost_access_receiver: std::sync::Mutex::new(Some(
                     caller_lost_access_receiver,
                 )),
@@ -292,7 +346,7 @@ async fn start_nix_store_server_with_caller_lost_access_sender_on_random_port_an
 async fn start_nix_store_server_on_random_port_and_connect()
 -> (JoinSet<Result<(), tonic::transport::Error>>, Channel) {
     start_nix_store_server_with_credential_checker_on_random_port_and_connect(
-        FixedBearerTokenTestCredentialChecker(Arc::new(FakeBackend(Journal::new()))),
+        FixedBearerTokenTestCredentialChecker(Arc::new(FakeBackend::new(16))),
     )
     .await
 }
@@ -375,7 +429,7 @@ impl http_body::Body for EmptyRequestBodyThatNeverEnds {
 #[tokio::test]
 async fn unauthenticated_call_with_never_ending_body_is_refused_without_reading_body() {
     let service = AuthenticatedNixGrpcStoreService::new(Arc::new(
-        FixedBearerTokenTestCredentialChecker(Arc::new(FakeBackend(Journal::new()))),
+        FixedBearerTokenTestCredentialChecker(Arc::new(FakeBackend::new(16))),
     ));
     let request = http::Request::builder()
         .method("POST")
@@ -463,7 +517,7 @@ async fn streaming_response_body_holds_open_call_slot_until_dropped() {
     let (_server, channel) =
         start_nix_store_server_with_credential_checker_on_random_port_and_connect(
             FixedBearerTokenOneCallSlotTestCredentialChecker {
-                backend: Arc::new(FakeBackend(Journal::new())),
+                backend: Arc::new(FakeBackend::new(16)),
                 call_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             },
         )
@@ -688,12 +742,81 @@ async fn schedule_rpc_answers_cached_when_all_outputs_in_store_and_assigned_othe
                 msg: Some(sched_msg::Msg::Assigned(Assigned {
                     drv_path: "missing.drv".into(),
                     worker_addr: String::new(),
-                    assign_id: 2,
+                    assign_id: 1,
                     worker_system: String::new(),
                 })),
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn schedule_assigns_next_derivation_only_after_a_build_slot_is_free() {
+    let (_server, channel) =
+        start_nix_store_server_with_credential_checker_on_random_port_and_connect(
+            FixedBearerTokenTestCredentialChecker(Arc::new(FakeBackend::new(1))),
+        )
+        .await;
+    let mut client = SchedulerClient::new(channel);
+    let batch = |msgs: Vec<client_msg::Msg>| ClientMsgs {
+        msgs: msgs
+            .into_iter()
+            .map(|msg| ClientMsg { msg: Some(msg) })
+            .collect(),
+    };
+    let want = |drv_path: &str| {
+        client_msg::Msg::Want(Want {
+            drv_path: drv_path.into(),
+            ..Want::default()
+        })
+    };
+    let (batches, received) = futures::channel::mpsc::unbounded();
+    batches
+        .unbounded_send(batch(vec![want("first.drv"), want("second.drv")]))
+        .expect("send wants");
+    let mut answers = client
+        .schedule(wrap_message_in_request_with_accepted_bearer_token(received))
+        .await
+        .expect("schedule")
+        .into_inner();
+    let assigned = |answer: SchedMsgs| -> Vec<String> {
+        answer
+            .msgs
+            .into_iter()
+            .map(|answer| match answer.msg {
+                Some(sched_msg::Msg::Assigned(assigned)) => assigned.drv_path,
+                other => panic!("not assigned: {other:?}"),
+            })
+            .collect()
+    };
+
+    let first = answers.message().await.expect("answer").expect("batch");
+    assert_eq!(assigned(first), ["first.drv"]);
+    let waiting = tokio::time::timeout(Duration::from_millis(200), answers.message()).await;
+    assert!(waiting.is_err(), "{waiting:?}");
+
+    batches
+        .unbounded_send(batch(vec![client_msg::Msg::Cancel(Cancel {
+            drv_path: "first.drv".into(),
+        })]))
+        .expect("send cancel");
+    let second = answers.message().await.expect("answer").expect("batch");
+    assert_eq!(assigned(second), ["second.drv"]);
+}
+
+#[tokio::test]
+async fn request_with_too_many_store_paths_is_refused() {
+    let (_server, channel) = start_nix_store_server_on_random_port_and_connect().await;
+    let mut client = NixRemoteClient::new(channel);
+    let status = client
+        .query_path_infos(wrap_message_in_request_with_accepted_bearer_token(
+            QueryPathInfosRequest {
+                paths: vec![fake_store_known_store_path().to_string(); MAX_REQUEST_PATHS + 1],
+            },
+        ))
+        .await
+        .expect_err("refused");
+    assert_eq!(status.code(), Code::InvalidArgument);
 }
 
 #[tokio::test]

@@ -18,6 +18,16 @@ pub fn disable_nagle(stream: &TcpStream) {
     }
 }
 
+pub fn enable_keepalive(stream: &TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15))
+        .with_retries(4);
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        warn!(error = %e, "failed to enable TCP keepalive");
+    }
+}
+
 /// A lost network closes nothing. The kernel then keeps the connection for about fifteen minutes,
 /// and the worker keeps waiting on it. The server drops a silent worker after the same two minutes.
 /// Workers also wait up to this limit for a busy server to read queued job reports before the

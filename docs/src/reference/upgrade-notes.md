@@ -237,6 +237,13 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - **Download limits:** Workers stop downloading flake inputs after one hour or 64 GiB. Workers stop build jobs one hour after the build timeout and that hour includes downloads and uploads. Builds that hit the time limit stay failed until a user retry.
 - **Optional filter:** `services.gradient.worker.allowedPrivateNetworks` can block connections from the worker, the Nix daemon and exec jobs without a VM to private addresses not in the list. The default `null` blocks nothing.
 
+### Limits for ssh-ng and gRPC
+
+- **Storage limits:** The **Max Storage** limits apply to all parallel uploads of a project together. The instance-wide limit also applies to projects without a writable cache.
+- **Silent uploads:** The server ends an upload over ssh-ng or gRPC after 5 minutes without data.
+- **Builds and requests over gRPC:** API keys can have up to 24 concurrent builds over gRPC. Further builds wait for a free slot. A request can specify up to 50000 store paths.
+- **Downloads over ssh-ng and gRPC:** Downloads now count as a fetch of the path. Caches keep such paths longer. The user's traffic also includes these downloads.
+
 ### Limits for Git Repositories
 
 - **Repository limits:** A checkout can hold at most 2,000,000 files, 16 GiB in total, 2 GiB per file and 1,000 submodules. Larger repositories fail with an error naming the limit.

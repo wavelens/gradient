@@ -11,10 +11,12 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType, QueryFilter,
     QuerySelect, RelationTrait, Select, Value,
 };
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServedPath {
+    pub id: CachedPathId,
     pub hash: String,
     pub package: String,
     pub nar_hash: String,
@@ -61,18 +63,18 @@ struct ServedHash {
 }
 
 crate::sql_fn! {
-    SERVED_PATH = || format!(
+    SERVED_PATHS = || format!(
         "SELECT chosen.id, chosen.hash, chosen.package, chosen.nar_hash, chosen.nar_size, chosen.nar_object_storage_key, \
                 chosen.deriver, chosen.ca, chosen.\"references\", c.name AS cache_name, s.signature, \
                 s.previous_signing_key_signature \
-         FROM cache c \
+         FROM unnest($1::text[]) wanted(hash) \
+         JOIN cache c ON c.id = ANY($2) \
          CROSS JOIN LATERAL ({choice}) chosen \
          JOIN cached_path_signature s ON s.cached_path = chosen.id AND s.cache = c.id \
-         WHERE c.id = ANY($2) \
          ORDER BY c.name",
-        choice = cached_path_by_store_hash_subquery_sql("$1::text", "c.id"),
+        choice = cached_path_by_store_hash_subquery_sql("wanted.hash", "c.id"),
     ),
-        params = [CachedPathHash, CacheIds(4)];
+        params = [CachedPathHashes(64), CacheIds(4)];
 
     SERVED_HASHES = || format!(
         "SELECT DISTINCT chosen.hash FROM unnest($1::text[]) wanted(hash) \
@@ -166,37 +168,52 @@ pub async fn served_path<C: ConnectionTrait>(
     caches: &[CacheId],
     hash: &str,
 ) -> Result<Option<ServedPath>, DbErr> {
-    if caches.is_empty() {
-        return Ok(None);
+    let mut paths = served_paths(db, caches, &[hash.to_owned()]).await?;
+    Ok(paths.remove(hash))
+}
+
+pub async fn served_paths<C: ConnectionTrait>(
+    db: &C,
+    caches: &[CacheId],
+    hashes: &[String],
+) -> Result<HashMap<String, ServedPath>, DbErr> {
+    if caches.is_empty() || hashes.is_empty() {
+        return Ok(HashMap::new());
     }
 
-    let rows = ServedRow::find_by_statement(SERVED_PATH.bind([hash.into(), cache_ids(caches)]))
-        .all(db)
-        .await?;
+    let rows = crate::fetch_in_chunks(hashes, |chunk| async move {
+        ServedRow::find_by_statement(SERVED_PATHS.bind([chunk.into(), cache_ids(caches)]))
+            .all(db)
+            .await
+    })
+    .await?;
 
-    let mut rows = rows.into_iter();
-    let Some(mut first) = rows.next() else {
-        return Ok(None);
-    };
+    let mut paths: HashMap<String, ServedPath> = HashMap::new();
+    for mut row in rows {
+        let signatures = row.take_present_cache_signatures();
+        match paths.entry(row.hash.clone()) {
+            Entry::Occupied(mut path) if path.get().id == row.id => {
+                path.get_mut().signatures.extend(signatures);
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(path) => {
+                path.insert(ServedPath {
+                    id: row.id,
+                    hash: row.hash,
+                    package: row.package,
+                    nar_hash: row.nar_hash,
+                    nar_size: row.nar_size,
+                    nar_object_storage_key: row.nar_object_storage_key,
+                    deriver: row.deriver,
+                    ca: row.ca,
+                    signatures,
+                    referenced_store_paths: crate::graph::runtime_closure::tokens(row.references),
+                });
+            }
+        }
+    }
 
-    let variant = first.id;
-    let mut path = ServedPath {
-        signatures: first.take_present_cache_signatures(),
-        referenced_store_paths: crate::graph::runtime_closure::tokens(first.references),
-        hash: first.hash,
-        package: first.package,
-        nar_hash: first.nar_hash,
-        nar_size: first.nar_size,
-        nar_object_storage_key: first.nar_object_storage_key,
-        deriver: first.deriver,
-        ca: first.ca,
-    };
-    path.signatures.extend(
-        rows.filter(|r| r.id == variant)
-            .flat_map(|mut r| r.take_present_cache_signatures()),
-    );
-
-    Ok(Some(path))
+    Ok(paths)
 }
 
 pub async fn served_hashes<C: ConnectionTrait>(
@@ -374,6 +391,37 @@ mod tests {
             1,
             "The cache can supply the hash of the only variant that it signed, even when zero subscribed projects trust a producer."
         );
+        readers.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn served_paths_answers_each_hash_like_a_single_lookup() {
+        use gradient_fixtures::store_path_content_variants::{
+            SHARED, two_variants_of_one_hash_and_one_untrusted_hash,
+        };
+        let readers = two_variants_of_one_hash_and_one_untrusted_hash().await;
+        let caches = [readers.cache_one, readers.cache_two];
+        let conn = readers.db.connection();
+        let untrusted = "33333333333333333333333333333333";
+        let absent = "44444444444444444444444444444444";
+
+        let together = served_paths(
+            &conn,
+            &caches,
+            &[SHARED, untrusted, absent].map(str::to_owned),
+        )
+        .await
+        .expect("query");
+
+        assert_eq!(together.len(), 2);
+        for hash in [SHARED, untrusted] {
+            let alone = served_path(&conn, &caches, hash)
+                .await
+                .expect("query")
+                .expect("served");
+            assert_eq!(together[hash].id, alone.id);
+            assert_eq!(together[hash].signatures, alone.signatures);
+        }
         readers.db.finish().await;
     }
 

@@ -934,6 +934,7 @@ in {
                 grpc_set_header X-Forwarded-For $remote_addr;
                 grpc_read_timeout 1d;
                 grpc_send_timeout 1d;
+                client_body_timeout 1d;
                 client_max_body_size 0;
               '';
             };

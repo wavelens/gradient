@@ -7,7 +7,9 @@
 use std::io;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use zstd::stream::raw::{Decoder, Encoder, InBuffer, Operation as _, OutBuffer};
-use zstd::zstd_safe::{CCtx, DCtx};
+use zstd::zstd_safe::{CCtx, DCtx, DParameter};
+
+const MAX_CLIENT_WINDOW_LOG: u32 = 23;
 
 pub struct ZstdStreamCompressor(Encoder<'static>);
 
@@ -45,8 +47,10 @@ pub struct ZstdStreamPieceDecompressor {
 
 impl ZstdStreamPieceDecompressor {
     pub fn new() -> io::Result<Self> {
+        let mut decoder = Decoder::new()?;
+        decoder.set_parameter(DParameter::WindowLogMax(MAX_CLIENT_WINDOW_LOG))?;
         Ok(Self {
-            decoder: Decoder::new()?,
+            decoder,
             output: vec![0; DCtx::out_size()].into_boxed_slice(),
         })
     }
@@ -74,6 +78,27 @@ impl ZstdStreamPieceDecompressor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zstd::zstd_safe::CParameter;
+
+    #[tokio::test]
+    async fn stream_with_window_above_the_limit_is_refused() {
+        for (window_log, accepted) in [
+            (MAX_CLIENT_WINDOW_LOG, true),
+            (MAX_CLIENT_WINDOW_LOG + 1, false),
+        ] {
+            let mut compressor = ZstdStreamCompressor::new().unwrap();
+            compressor
+                .0
+                .set_parameter(CParameter::WindowLog(window_log))
+                .unwrap();
+            let piece = compressor.compress(b"data").unwrap();
+            let decompressed = ZstdStreamPieceDecompressor::new()
+                .unwrap()
+                .decompress_piece_to_async_writer(&piece, &mut Vec::new())
+                .await;
+            assert_eq!(decompressed.is_ok(), accepted);
+        }
+    }
 
     #[tokio::test]
     async fn every_piece_decodes_as_soon_as_it_arrives() {

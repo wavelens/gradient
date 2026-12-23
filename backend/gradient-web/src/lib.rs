@@ -631,6 +631,7 @@ pub fn create_router_with_scheduler(
             trusted_proxies: state.config.network.trusted_proxies.clone(),
             handles: gradient_ssh::SshHandles::from_state(&state, scheduler),
             concurrent_open_grpc_call_limiter_per_credential: Default::default(),
+            build_quotas: Default::default(),
         };
         app = authenticated_nix_grpc_store_routes::add_grpc_nix_store_service_routes_to_router(
             app,
@@ -674,6 +675,7 @@ fn tuned_listener(
     use axum::serve::ListenerExt;
     fn tap(stream: &mut tokio::net::TcpStream) {
         gradient_util::net::disable_nagle(stream);
+        gradient_util::net::enable_keepalive(stream);
     }
     listener.tap_io(tap as fn(&mut tokio::net::TcpStream))
 }

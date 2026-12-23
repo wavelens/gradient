@@ -19,7 +19,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, StatusCode};
 use governor::middleware::NoOpMiddleware;
 use gradient_daemon::grpc_store_server::{
-    AuthenticatedGrpcCallWithOpenCallSlotGuard, AuthenticatedNixGrpcStoreService,
+    AuthenticatedGrpcCallWithOpenCallSlotGuard, AuthenticatedNixGrpcStoreService, BuildQuota,
     GrpcCallCredentialChecker,
 };
 use gradient_ssh::{
@@ -28,15 +28,18 @@ use gradient_ssh::{
 };
 use gradient_types::UserId;
 use ipnet::IpNet;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::OwnedSemaphorePermit;
+use tokio_util::sync::DropGuard;
 use tonic::{Extensions, Status};
 use tower_governor::governor::GovernorConfig;
 use tower_governor::key_extractor::KeyExtractor;
 use tower_governor::{GovernorError, GovernorLayer};
 
 const MAX_CONCURRENT_GRPC_STORE_CALLS_PER_API_KEY: usize = 32;
+const MAX_CONCURRENT_BUILDS_PER_API_KEY: usize = 24;
 
 pub(crate) type OpenGrpcStoreCallLimitByCredential = OpenSlotLimitPerKey<RateLimitBucketOwner>;
 
@@ -59,22 +62,44 @@ impl OpenGrpcStoreCallLimitByCredential {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct OwnerBuildQuotas(Mutex<HashMap<RateLimitBucketOwner, Weak<BuildQuota>>>);
+
+impl OwnerBuildQuotas {
+    fn get_or_create_build_quota(&self, owner: RateLimitBucketOwner) -> Arc<BuildQuota> {
+        let mut quotas = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(quota) = quotas.get(&owner).and_then(Weak::upgrade) {
+            return quota;
+        }
+        quotas.retain(|_, quota| quota.strong_count() > 0);
+        let quota = Arc::new(BuildQuota::new(MAX_CONCURRENT_BUILDS_PER_API_KEY));
+        quotas.insert(owner, Arc::downgrade(&quota));
+        quota
+    }
+}
+
+pub struct CallSlotAndSession {
+    _call_slot: OwnedSemaphorePermit,
+    _close_session: DropGuard,
+}
+
 pub struct GrpcCallerAuthenticator {
     pub(crate) credential_recheck_dependencies: WebSocketCredentialRecheckDependencies,
     pub(crate) trusted_proxies: Vec<IpNet>,
     pub(crate) handles: SshHandles,
     pub(crate) concurrent_open_grpc_call_limiter_per_credential: OpenGrpcStoreCallLimitByCredential,
+    pub(crate) build_quotas: OwnerBuildQuotas,
 }
 
 impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
     type Backend = SshBackend;
-    type OpenCallSlotPermit = OwnedSemaphorePermit;
+    type OpenCallSlotPermit = CallSlotAndSession;
 
     async fn check_call_credentials_and_return_store_backend(
         &self,
         headers: &HeaderMap,
         extensions: &Extensions,
-    ) -> Result<AuthenticatedGrpcCallWithOpenCallSlotGuard<SshBackend, OwnedSemaphorePermit>, Status>
+    ) -> Result<AuthenticatedGrpcCallWithOpenCallSlotGuard<SshBackend, CallSlotAndSession>, Status>
     {
         let token = bearer_token(headers).ok_or_else(|| {
             Status::unauthenticated(SharedRefusal::AuthorizationRequired.to_string())
@@ -119,7 +144,7 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
                 SharedRefusal::SourceIpNotAllowed.to_string(),
             ));
         }
-        let open_call_slot_permit = self
+        let call_slot = self
             .concurrent_open_grpc_call_limiter_per_credential
             .take_open_call_slot_for_credential_or_fail_with_resource_exhausted(
                 decoded.rate_limit_bucket(),
@@ -173,8 +198,18 @@ impl GrpcCallCredentialChecker for GrpcCallerAuthenticator {
         let project_store_backend_to_close_session_on_access_loss =
             Arc::clone(&project_nix_store_backend);
         Ok(AuthenticatedGrpcCallWithOpenCallSlotGuard {
+            open_call_slot_permit: CallSlotAndSession {
+                _call_slot: call_slot,
+                _close_session: project_nix_store_backend
+                    .session()
+                    .closed
+                    .clone()
+                    .drop_guard(),
+            },
+            build_quota: self
+                .build_quotas
+                .get_or_create_build_quota(decoded.rate_limit_bucket()),
             project_nix_store_backend,
-            open_call_slot_permit,
             caller_lost_access_future: Box::pin(async move {
                 open_grpc_store_call_access_recheck_guard
                     .wait_until_access_lost()
@@ -264,6 +299,7 @@ mod tests {
             trusted_proxies: state.config.network.trusted_proxies.clone(),
             handles: SshHandles::from_state(&state, scheduler),
             concurrent_open_grpc_call_limiter_per_credential: Default::default(),
+            build_quotas: Default::default(),
         }
     }
 
@@ -282,7 +318,7 @@ mod tests {
         authenticator: &GrpcCallerAuthenticator,
         token: Option<&str>,
         client_ip: &str,
-    ) -> Result<AuthenticatedGrpcCallWithOpenCallSlotGuard<SshBackend, OwnedSemaphorePermit>, Status>
+    ) -> Result<AuthenticatedGrpcCallWithOpenCallSlotGuard<SshBackend, CallSlotAndSession>, Status>
     {
         let mut headers = HeaderMap::new();
         if let Some(token) = token {
@@ -359,7 +395,7 @@ mod tests {
 
     async fn authenticate_job_token_at_grpc_store_with_mocked_rows_and_evaluation_flag(
         allows_project_credentials_and_privileged_actions: bool,
-    ) -> Result<AuthenticatedGrpcCallWithOpenCallSlotGuard<SshBackend, OwnedSemaphorePermit>, Status>
+    ) -> Result<AuthenticatedGrpcCallWithOpenCallSlotGuard<SshBackend, CallSlotAndSession>, Status>
     {
         authenticate_job_token_call_on_grpc_store_with_mock_database(
             mock_database_queued_with_accepted_job_token_store_start_rows_and_project_credentials_and_privileged_actions_flag(
@@ -372,7 +408,7 @@ mod tests {
 
     async fn authenticate_job_token_call_on_grpc_store_with_mock_database(
         db: DatabaseConnection,
-    ) -> Result<AuthenticatedGrpcCallWithOpenCallSlotGuard<SshBackend, OwnedSemaphorePermit>, Status>
+    ) -> Result<AuthenticatedGrpcCallWithOpenCallSlotGuard<SshBackend, CallSlotAndSession>, Status>
     {
         check_bearer_token_from_client_ip_with_authenticator(
             &grpc_caller_authenticator_from_test_state(TestState::new().web_db(db)),
@@ -399,6 +435,29 @@ mod tests {
         let accepted =
             authenticate_job_token_at_grpc_store_with_mocked_rows_and_evaluation_flag(true).await;
         assert!(accepted.is_ok(), "{:?}", accepted.err());
+    }
+
+    #[tokio::test]
+    async fn end_of_grpc_call_closes_its_store_session() {
+        let accepted =
+            authenticate_job_token_at_grpc_store_with_mocked_rows_and_evaluation_flag(true)
+                .await
+                .expect("accepted");
+        let closed = accepted.project_nix_store_backend.session().closed.clone();
+        assert!(!closed.is_cancelled());
+        drop(accepted.open_call_slot_permit);
+        assert!(closed.is_cancelled());
+    }
+
+    #[test]
+    fn calls_of_one_api_key_share_a_build_quota() {
+        let quotas = OwnerBuildQuotas::default();
+        let owner = || RateLimitBucketOwner::User(user_id());
+        let first = quotas.get_or_create_build_quota(owner());
+        assert!(Arc::ptr_eq(
+            &first,
+            &quotas.get_or_create_build_quota(owner())
+        ));
     }
 
     #[tokio::test(start_paused = true)]

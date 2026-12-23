@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+mod build_quota;
 mod nix_worker_protocol_payload_serialization;
 mod zstd_stream_compression;
 
@@ -21,9 +22,11 @@ pub mod proto {
 use crate::backend::Backend;
 use crate::server::{next_conn, serve_stream};
 use crate::store_features_beyond_nix_daemon_protocol::StoreFeaturesBeyondDaemonProtocol;
+pub use build_quota::BuildQuota;
 use bytes::Bytes;
+use futures::future::Either;
 use futures::stream::BoxStream;
-use futures::{Stream, StreamExt as _, TryStreamExt as _};
+use futures::{FutureExt as _, Stream, StreamExt as _, TryStreamExt as _};
 use harmonia_protocol::ProtocolVersion;
 use harmonia_protocol::daemon::wire::parse_add_multiple_to_store;
 use harmonia_protocol::daemon::wire::types2::{BuildMode, BuildResult, BuildResultInner};
@@ -44,6 +47,7 @@ use proto::build_derivation_chunk::Event;
 use proto::nix_remote_server::{NixRemote, NixRemoteServer};
 use proto::scheduler_server::{Scheduler, SchedulerServer};
 use proto::*;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::future::{Future, poll_fn, ready};
 use std::pin::{Pin, pin};
@@ -60,11 +64,14 @@ use zstd_stream_compression::{ZstdStreamCompressor, ZstdStreamPieceDecompressor}
 const UNCOMPRESSED_NAR_BYTES_PER_FETCH_NARS_FRAME: usize = 256 * 1024;
 const UNCOMPRESSED_BUILD_LOG_BYTES_PER_GET_BUILD_LOG_CHUNK: usize = 256 * 1024;
 const MAX_DECODED_GRPC_MESSAGE_SIZE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REQUEST_PATHS: usize = 50_000;
+const MAX_WAITING_DERIVATIONS: usize = 50_000;
 const API_KEY_PROJECT_ACCESS_RECHECK_NOT_CONFIRMED_PERMISSION_DENIED_MESSAGE: &str = "The server ended the call. The server could not confirm that this API key can still access the project (access changed, key revoked, or check failed). Start a new call.";
 
 pub struct AuthenticatedGrpcCallWithOpenCallSlotGuard<B, P> {
     pub project_nix_store_backend: Arc<B>,
     pub open_call_slot_permit: P,
+    pub build_quota: Arc<BuildQuota>,
     pub caller_lost_access_future: futures::future::BoxFuture<'static, ()>,
 }
 
@@ -103,6 +110,22 @@ impl<B: Send + Sync + 'static> AuthenticatedCallStoreBackend<B> {
                 )
             })
     }
+}
+
+fn read_build_quota_from_extensions(extensions: &Extensions) -> Result<Arc<BuildQuota>, Status> {
+    extensions
+        .get::<Arc<BuildQuota>>()
+        .cloned()
+        .ok_or_else(|| Status::internal("The gRPC call has no build limit."))
+}
+
+fn check_request_path_count(paths: usize) -> Result<(), Status> {
+    if paths > MAX_REQUEST_PATHS {
+        return Err(Status::invalid_argument(format!(
+            "a request can hold at most {MAX_REQUEST_PATHS} store paths"
+        )));
+    }
+    Ok(())
 }
 
 fn project_access_recheck_not_confirmed_permission_denied_status() -> Status {
@@ -221,6 +244,7 @@ where
                 .insert(AuthenticatedCallStoreBackend(
                     call.project_nix_store_backend,
                 ));
+            request.extensions_mut().insert(call.build_quota);
             poll_fn(|context| inner.poll_ready(context)).await?;
             let response = tokio::select! {
                 response = inner.call(request) => response?,
@@ -366,21 +390,17 @@ fn log_message_to_build_derivation_event(message: LogMessage) -> Option<Event> {
     }
 }
 
-async fn get_output_path_infos_for_finished_build_derivation<S: DaemonStore>(
+async fn get_path_info_reply<S: StoreFeaturesBeyondDaemonProtocol>(
     store: &mut S,
-    result: &BuildResult,
+    paths: &StorePathSet,
 ) -> Result<Vec<PathInfo>, Status> {
-    let BuildResultInner::Success(success) = &result.inner else {
-        return Ok(Vec::new());
-    };
-    let mut infos = Vec::new();
-    for realisation in success.built_outputs.values() {
-        let path = &realisation.out_path;
-        let info = finish_result_log_discarding_messages_and_turn_daemon_error_into_grpc_status(
-            store.query_path_info(path),
-        )
-        .await?;
-        if let Some(info) = info {
+    let mut infos_by_path = store
+        .query_paths_info(paths)
+        .await
+        .map_err(nix_daemon_error_to_grpc_status)?;
+    let mut infos = Vec::with_capacity(infos_by_path.len());
+    for path in paths {
+        if let Some(info) = infos_by_path.remove(path) {
             infos.push(PathInfo {
                 path: path.to_string(),
                 info: serialize_unkeyed_valid_path_info_to_worker_protocol_1_16_bytes(&info)
@@ -391,40 +411,72 @@ async fn get_output_path_infos_for_finished_build_derivation<S: DaemonStore>(
     Ok(infos)
 }
 
-async fn answer_want_message<S: DaemonStore>(
+async fn get_output_path_infos_for_finished_build_derivation<
+    S: StoreFeaturesBeyondDaemonProtocol,
+>(
     store: &mut S,
-    want: Want,
-    assign_id: u64,
-) -> Result<SchedMsg, Status> {
-    let mut cached = !want.out_keys.is_empty();
-    for key in &want.out_keys {
+    result: &BuildResult,
+) -> Result<Vec<PathInfo>, Status> {
+    let BuildResultInner::Success(success) = &result.inner else {
+        return Ok(Vec::new());
+    };
+    let outputs = success
+        .built_outputs
+        .values()
+        .map(|realisation| realisation.out_path.clone())
+        .collect();
+    get_path_info_reply(store, &outputs).await
+}
+
+fn assigned_message(drv_path: String, assign_id: u64) -> SchedMsg {
+    SchedMsg {
+        msg: Some(sched_msg::Msg::Assigned(Assigned {
+            drv_path,
+            worker_addr: String::new(),
+            assign_id,
+            worker_system: String::new(),
+        })),
+    }
+}
+
+async fn answer_cached_wants<S: StoreFeaturesBeyondDaemonProtocol>(
+    store: &mut S,
+    wants: Vec<Want>,
+) -> Result<(Vec<SchedMsg>, Vec<String>), Status> {
+    check_request_path_count(wants.iter().map(|want| want.out_keys.len()).sum())?;
+    let mut hashes_by_key: HashMap<&str, StorePathHash> = HashMap::new();
+    for key in wants.iter().flat_map(|want| &want.out_keys) {
         let hash = key
             .strip_suffix(".narinfo")
             .unwrap_or(key)
             .parse::<StorePathHash>()
             .map_err(|e| Status::invalid_argument(format!("{key}: {e}")))?;
-        let path = finish_result_log_discarding_messages_and_turn_daemon_error_into_grpc_status(
-            store.query_path_from_hash_part(&hash),
-        )
-        .await?;
-        if path.is_none() {
-            cached = false;
-            break;
-        }
+        hashes_by_key.insert(key, hash);
     }
-    let msg = if cached {
-        sched_msg::Msg::Cached(Cached {
-            drv_path: want.drv_path,
-        })
-    } else {
-        sched_msg::Msg::Assigned(Assigned {
-            drv_path: want.drv_path,
-            worker_addr: String::new(),
-            assign_id,
-            worker_system: String::new(),
-        })
+    let hashes: HashSet<StorePathHash> = hashes_by_key.values().copied().collect();
+    let hashes: Vec<StorePathHash> = hashes.into_iter().collect();
+    let present = store
+        .query_hash_parts_with_paths(&hashes)
+        .await
+        .map_err(nix_daemon_error_to_grpc_status)?;
+    let is_present = |key: &String| {
+        hashes_by_key
+            .get(key.as_str())
+            .is_some_and(|hash| present.contains(hash))
     };
-    Ok(SchedMsg { msg: Some(msg) })
+    let (cached, unbuilt): (Vec<&Want>, Vec<&Want>) = wants
+        .iter()
+        .partition(|want| !want.out_keys.is_empty() && want.out_keys.iter().all(is_present));
+    let answers = cached
+        .into_iter()
+        .map(|want| SchedMsg {
+            msg: Some(sched_msg::Msg::Cached(Cached {
+                drv_path: want.drv_path.clone(),
+            })),
+        })
+        .collect();
+    let unbuilt = unbuilt.into_iter().map(|w| w.drv_path.clone()).collect();
+    Ok((answers, unbuilt))
 }
 
 #[tonic::async_trait]
@@ -508,27 +560,18 @@ impl<C: GrpcCallCredentialChecker> NixRemote for AuthenticatedNixGrpcStoreServic
         request: Request<QueryPathInfosRequest>,
     ) -> Result<Response<QueryPathInfosReply>, Status> {
         let (_, extensions, message) = request.into_parts();
+        check_request_path_count(message.paths.len())?;
         let mut store =
             Self::handshake_nix_daemon_with_store_backend_from_request_extensions_and_return_nix_store(
                 &extensions,
             )
             .await?;
-        let mut infos = Vec::new();
-        for base_name in message.paths {
-            let path = parse_store_path_base_name_from_grpc_request(&base_name)?;
-            let info =
-                finish_result_log_discarding_messages_and_turn_daemon_error_into_grpc_status(
-                    store.query_path_info(&path),
-                )
-                .await?;
-            if let Some(info) = info {
-                infos.push(PathInfo {
-                    path: base_name,
-                    info: serialize_unkeyed_valid_path_info_to_worker_protocol_1_16_bytes(&info)
-                        .await?,
-                });
-            }
-        }
+        let paths = message
+            .paths
+            .iter()
+            .map(|path| parse_store_path_base_name_from_grpc_request(path))
+            .collect::<Result<StorePathSet, _>>()?;
+        let infos = get_path_info_reply(&mut store, &paths).await?;
         Ok(Response::new(QueryPathInfosReply { infos }))
     }
 
@@ -537,6 +580,7 @@ impl<C: GrpcCallCredentialChecker> NixRemote for AuthenticatedNixGrpcStoreServic
         request: Request<FetchNarsRequest>,
     ) -> Result<Response<Self::FetchNarsStream>, Status> {
         let (_, extensions, message) = request.into_parts();
+        check_request_path_count(message.paths.len())?;
         let mut store =
             Self::handshake_nix_daemon_with_store_backend_from_request_extensions_and_return_nix_store(
                 &extensions,
@@ -547,16 +591,18 @@ impl<C: GrpcCallCredentialChecker> NixRemote for AuthenticatedNixGrpcStoreServic
             .iter()
             .map(|path| parse_store_path_base_name_from_grpc_request(path))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut nars = store
+            .nar_readers_from_paths(&paths)
+            .await
+            .map_err(nix_daemon_error_to_grpc_status)?;
         Ok(Response::new(
             async_stream::try_stream! {
                 let mut compressor = ZstdStreamCompressor::new()?;
                 let mut buffer = vec![0; UNCOMPRESSED_NAR_BYTES_PER_FETCH_NARS_FRAME];
-                for (path_index, path) in (0u32..).zip(&paths) {
-                    let nar = finish_result_log_discarding_messages_and_turn_daemon_error_into_grpc_status(
-                        store.nar_from_path(path),
-                    )
-                    .await?;
-                    let mut nar = pin!(nar);
+                let mut path_indexes = 0u32..;
+                while let Some(nar) = nars.next().await {
+                    let mut nar = nar.map_err(nix_daemon_error_to_grpc_status)?;
+                    let path_index = path_indexes.next().unwrap_or_default();
                     loop {
                         let read = nar.read(&mut buffer).await?;
                         if read == 0 {
@@ -597,8 +643,10 @@ impl<C: GrpcCallCredentialChecker> NixRemote for AuthenticatedNixGrpcStoreServic
                 &extensions,
             )
             .await?;
+        let build_quota = read_build_quota_from_extensions(&extensions)?;
         Ok(Response::new(
             async_stream::try_stream! {
+                let _build_permit = build_quota.acquire_build_permit(&message.drv_path).await;
                 let result = {
                     let mut log = pin!(store.build_derivation(&drv_path, &drv, mode));
                     while let Some(message) = log.next().await {
@@ -623,6 +671,7 @@ impl<C: GrpcCallCredentialChecker> NixRemote for AuthenticatedNixGrpcStoreServic
         request: Request<QueryMissingRequest>,
     ) -> Result<Response<QueryMissingReply>, Status> {
         let (_, extensions, message) = request.into_parts();
+        check_request_path_count(message.targets.len())?;
         let mut store =
             Self::handshake_nix_daemon_with_store_backend_from_request_extensions_and_return_nix_store(
                 &extensions,
@@ -710,16 +759,59 @@ impl<C: GrpcCallCredentialChecker> Scheduler for AuthenticatedNixGrpcStoreServic
                 &extensions,
             )
             .await?;
+        let build_quota = read_build_quota_from_extensions(&extensions)?;
         Ok(Response::new(
             async_stream::try_stream! {
                 let mut assign_ids = 1u64..;
-                while let Some(batch) = batches.message().await? {
+                let mut waiting: VecDeque<String> = VecDeque::new();
+                let mut client_finished = false;
+                while !(client_finished && waiting.is_empty()) {
+                    let next_waiting = waiting.front().cloned().unwrap_or_default();
+                    let event = tokio::select! {
+                        batch = batches.message(),
+                            if !client_finished && waiting.len() < MAX_WAITING_DERIVATIONS =>
+                            Either::Left(batch),
+                        () = build_quota.reserve_build_slot(&next_waiting), if !waiting.is_empty() =>
+                            Either::Right(()),
+                    };
                     let mut answers = Vec::new();
-                    for message in batch.msgs {
-                        if let Some(client_msg::Msg::Want(want)) = message.msg {
-                            let assign_id = assign_ids.next().unwrap_or_default();
-                            answers.push(answer_want_message(&mut store, want, assign_id).await?);
+                    match event {
+                        Either::Left(batch) => {
+                            let Some(batch) = batch? else {
+                                client_finished = true;
+                                continue;
+                            };
+                            let mut wants = Vec::new();
+                            for message in batch.msgs {
+                                match message.msg {
+                                    Some(client_msg::Msg::Want(want)) => wants.push(want),
+                                    Some(client_msg::Msg::Cancel(cancelled)) => {
+                                        wants.retain(|want| want.drv_path != cancelled.drv_path);
+                                        waiting.retain(|drv_path| *drv_path != cancelled.drv_path);
+                                        build_quota.release_reserved_build(&cancelled.drv_path);
+                                    }
+                                    None => {}
+                                }
+                            }
+                            let (cached, unbuilt) = answer_cached_wants(&mut store, wants).await?;
+                            answers = cached;
+                            waiting.extend(unbuilt);
                         }
+                        Either::Right(()) => {
+                            waiting.pop_front();
+                            answers.push(assigned_message(
+                                next_waiting,
+                                assign_ids.next().unwrap_or_default(),
+                            ));
+                        }
+                    }
+                    while let Some(drv_path) = waiting.front()
+                        && build_quota.reserve_build_slot(drv_path).now_or_never().is_some()
+                    {
+                        answers.push(assigned_message(
+                            waiting.pop_front().unwrap_or_default(),
+                            assign_ids.next().unwrap_or_default(),
+                        ));
                     }
                     if !answers.is_empty() {
                         yield SchedMsgs { msgs: answers };

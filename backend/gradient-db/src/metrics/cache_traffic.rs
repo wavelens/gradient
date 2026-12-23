@@ -30,10 +30,16 @@ pub struct Traffic {
     pub nars: i64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProjectPathTraffic {
+    pub all: Traffic,
+    pub users: Traffic,
+}
+
 #[derive(Debug, Default)]
 pub struct CacheTraffic {
     buckets: Mutex<HashMap<(CacheId, NaiveDateTime), Traffic>>,
-    worker_downloads: Mutex<HashMap<(NaiveDateTime, ProjectId, CachedPathId), Traffic>>,
+    project_downloads: Mutex<HashMap<(NaiveDateTime, ProjectId, CachedPathId), ProjectPathTraffic>>,
     upstream_metrics: Mutex<HashMap<(NaiveDateTime, String), UpstreamAccum>>,
 }
 
@@ -68,11 +74,27 @@ impl CacheTraffic {
         bucket: NaiveDateTime,
         bytes: i64,
     ) {
-        self.worker_downloads
+        self.project_downloads
             .lock()
             .entry((bucket, project, content_variant))
             .or_default()
+            .all
             .add(bytes);
+    }
+
+    pub fn record_user_download(
+        &self,
+        project: ProjectId,
+        content_variant: CachedPathId,
+        bucket: NaiveDateTime,
+        bytes: i64,
+    ) {
+        let mut downloads = self.project_downloads.lock();
+        let traffic = downloads
+            .entry((bucket, project, content_variant))
+            .or_default();
+        traffic.all.add(bytes);
+        traffic.users.add(bytes);
     }
 
     pub fn record_upstream_accum(
@@ -97,11 +119,11 @@ impl CacheTraffic {
             .collect()
     }
 
-    pub fn take_worker_downloads(
+    pub fn take_project_downloads(
         &self,
-    ) -> HashMap<NaiveDateTime, Vec<(ProjectId, CachedPathId, Traffic)>> {
+    ) -> HashMap<NaiveDateTime, Vec<(ProjectId, CachedPathId, ProjectPathTraffic)>> {
         let mut by_bucket: HashMap<NaiveDateTime, Vec<_>> = HashMap::new();
-        for ((bucket, project, content_variant), traffic) in self.worker_downloads.lock().drain() {
+        for ((bucket, project, content_variant), traffic) in self.project_downloads.lock().drain() {
             by_bucket
                 .entry(bucket)
                 .or_default()
@@ -135,13 +157,20 @@ pub async fn flush(ctx: &DbContext, traffic: &CacheTraffic) {
             warn!(error = %e, %cache, "cache metric flush failed");
         }
     }
-    for (bucket, downloads) in traffic.take_worker_downloads() {
+    for (bucket, downloads) in traffic.take_project_downloads() {
         if let Err(e) = ctx
             .worker_db
-            .execute_raw(add_worker_download_traffic_stmt(bucket, downloads))
+            .execute_raw(update_last_fetched_at_stmt(&downloads))
             .await
         {
-            warn!(error = %e, "cache metric flush of worker downloads failed");
+            warn!(error = %e, "update of the last download time of cached paths failed");
+        }
+        if let Err(e) = ctx
+            .worker_db
+            .execute_raw(add_project_download_traffic_stmt(bucket, downloads))
+            .await
+        {
+            warn!(error = %e, "cache metric flush of project downloads failed");
         }
     }
     for (bucket, by_url) in traffic.drain_minute_metrics() {
@@ -205,10 +234,26 @@ crate::sql! {
 }
 
 crate::sql_fn! {
-    ADD_WORKER_DOWNLOAD_TRAFFIC = || format!(
+    UPDATE_LAST_FETCHED_AT = || format!(
+        r#"UPDATE cached_path_signature signature SET last_fetched_at = now() AT TIME ZONE 'utc'
+           FROM (
+               SELECT DISTINCT fetched.id
+               FROM unnest($1::uuid[], $2::uuid[]) AS download(project, cached_path)
+               JOIN cached_path_signature fetched ON fetched.cached_path = download.cached_path
+               WHERE (fetched.last_fetched_at IS NULL
+                      OR fetched.last_fetched_at < now() AT TIME ZONE 'utc' - interval '1 hour')
+                 AND EXISTS ({reads} AND trust_read.cache = fetched.cache)
+           ) stale
+           WHERE signature.id = stale.id"#,
+        reads = reading_subscription("download.project"),
+    ),
+        params = [RepeatedProjectIds(16), CachedPathIds(16)];
+
+    ADD_PROJECT_DOWNLOAD_TRAFFIC = || format!(
         r#"INSERT INTO cache_metric (id, cache, bucket_time, bytes_sent, nar_count, external_bytes_sent, external_nar_count)
-           SELECT uuidv7(), served_from.cache, $5, sum(download.bytes), sum(download.nars), 0, 0
-           FROM unnest($1::uuid[], $2::uuid[], $3::int8[], $4::int8[]) AS download(project, cached_path, bytes, nars)
+           SELECT uuidv7(), served_from.cache, $7, sum(download.bytes), sum(download.nars), sum(download.user_bytes), sum(download.user_nars)
+           FROM unnest($1::uuid[], $2::uuid[], $3::int8[], $4::int8[], $5::int8[], $6::int8[])
+                AS download(project, cached_path, bytes, nars, user_bytes, user_nars)
            CROSS JOIN LATERAL (
                SELECT signature.cache FROM cached_path_signature signature
                JOIN cache ON cache.id = signature.cache AND cache.active
@@ -219,10 +264,12 @@ crate::sql_fn! {
            GROUP BY served_from.cache
            ON CONFLICT (cache, bucket_time)
            DO UPDATE SET bytes_sent = cache_metric.bytes_sent + EXCLUDED.bytes_sent,
-                         nar_count  = cache_metric.nar_count  + EXCLUDED.nar_count"#,
+                         nar_count  = cache_metric.nar_count  + EXCLUDED.nar_count,
+                         external_bytes_sent = cache_metric.external_bytes_sent + EXCLUDED.external_bytes_sent,
+                         external_nar_count  = cache_metric.external_nar_count  + EXCLUDED.external_nar_count"#,
         reads = reading_subscription("download.project"),
     ),
-        params = [RepeatedProjectIds(16), CachedPathIds(16), Ints(4096, 16), Ints(1, 16), Now];
+        params = [RepeatedProjectIds(16), CachedPathIds(16), Ints(4096, 16), Ints(1, 16), Ints(4096, 16), Ints(1, 16), Now];
 }
 
 fn add_traffic_stmt(cache: CacheId, bucket: NaiveDateTime, traffic: Traffic) -> Statement {
@@ -237,23 +284,38 @@ fn add_traffic_stmt(cache: CacheId, bucket: NaiveDateTime, traffic: Traffic) -> 
     ])
 }
 
-fn add_worker_download_traffic_stmt(
-    bucket: NaiveDateTime,
-    downloads: Vec<(ProjectId, CachedPathId, Traffic)>,
+fn update_last_fetched_at_stmt(
+    downloads: &[(ProjectId, CachedPathId, ProjectPathTraffic)],
 ) -> Statement {
-    let (mut projects, mut content_variants, mut bytes, mut nars) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (projects, content_variants): (Vec<Uuid>, Vec<Uuid>) = downloads
+        .iter()
+        .map(|(project, content_variant, _)| (project.into_inner(), content_variant.into_inner()))
+        .unzip();
+    UPDATE_LAST_FETCHED_AT.bind([projects.into(), content_variants.into()])
+}
+
+fn add_project_download_traffic_stmt(
+    bucket: NaiveDateTime,
+    downloads: Vec<(ProjectId, CachedPathId, ProjectPathTraffic)>,
+) -> Statement {
+    let (mut projects, mut content_variants) = (Vec::new(), Vec::new());
+    let (mut bytes, mut nars) = (Vec::new(), Vec::new());
+    let (mut user_bytes, mut user_nars) = (Vec::new(), Vec::new());
     for (project, content_variant, traffic) in downloads {
         projects.push(project.into_inner());
         content_variants.push(content_variant.into_inner());
-        bytes.push(traffic.bytes);
-        nars.push(traffic.nars);
+        bytes.push(traffic.all.bytes);
+        nars.push(traffic.all.nars);
+        user_bytes.push(traffic.users.bytes);
+        user_nars.push(traffic.users.nars);
     }
-    ADD_WORKER_DOWNLOAD_TRAFFIC.bind([
+    ADD_PROJECT_DOWNLOAD_TRAFFIC.bind([
         projects.into(),
         content_variants.into(),
         bytes.into(),
         nars.into(),
+        user_bytes.into(),
+        user_nars.into(),
         sea_orm::Value::ChronoDateTime(Some(bucket)),
     ])
 }
@@ -366,22 +428,82 @@ mod tests {
         traffic.record_worker_download(project, content_variant, bucket(34), 100);
         traffic.record_worker_download(project, content_variant, bucket(34), 50);
 
-        assert!(traffic.take().is_empty(), "no user download was recorded");
+        traffic.record_user_download(project, content_variant, bucket(34), 7);
+
+        assert!(traffic.take().is_empty(), "no HTTP download was recorded");
         assert_eq!(
-            traffic.take_worker_downloads(),
+            traffic.take_project_downloads(),
             HashMap::from([(
                 bucket(34),
                 vec![(
                     project,
                     content_variant,
-                    Traffic {
-                        bytes: 150,
-                        nars: 2
+                    ProjectPathTraffic {
+                        all: Traffic {
+                            bytes: 157,
+                            nars: 3
+                        },
+                        users: Traffic { bytes: 7, nars: 1 },
                     }
                 )]
             )])
         );
-        assert!(traffic.take_worker_downloads().is_empty());
+        assert!(traffic.take_project_downloads().is_empty());
+    }
+
+    #[tokio::test]
+    async fn download_over_project_store_updates_last_fetched_at_only_in_caches_project_reads() {
+        use gradient_fixtures::store_path_content_variants::{
+            UNTRUSTED, two_variants_of_one_hash_and_one_untrusted_hash,
+        };
+
+        let readers = two_variants_of_one_hash_and_one_untrusted_hash().await;
+        let db = &readers.db;
+        db.execute(&format!(
+            "INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at) \
+             SELECT uuidv7(), id, '{two}'::uuid, 0, now() FROM cached_path WHERE hash = '{UNTRUSTED}'; \
+             DELETE FROM project_cache WHERE project = '{project}'; \
+             INSERT INTO project_cache (id, project, cache, mode) \
+             VALUES (uuidv7(), '{project}', '{one}', 0), (uuidv7(), '{project}', '{two}', 2)",
+            one = readers.cache_one,
+            two = readers.cache_two,
+            project = readers.project_a,
+        ))
+        .await;
+        let id = db
+            .texts(&format!(
+                "SELECT id::text FROM cached_path WHERE hash = '{UNTRUSTED}'"
+            ))
+            .await;
+        let content_variant = CachedPathId::new(id[0].parse().expect("uuid"));
+        let (ctx, _pool) = crate::test_ctx::ctx(db.connection()).await;
+        let traffic = CacheTraffic::new();
+        let fetched_caches = format!(
+            "SELECT cache::text FROM cached_path_signature \
+             WHERE last_fetched_at > now() - interval '1 minute' AND cached_path = '{content_variant}'"
+        );
+
+        traffic.record_user_download(readers.project_a, content_variant, bucket(34), 9);
+        flush(&ctx, &traffic).await;
+        assert_eq!(
+            db.texts(&fetched_caches).await,
+            vec![readers.cache_one.to_string()]
+        );
+        assert_eq!(
+            db.texts("SELECT concat_ws(' ', bytes_sent, external_bytes_sent, external_nar_count) FROM cache_metric")
+                .await,
+            vec!["9 9 1".to_owned()]
+        );
+
+        let half_an_hour_ago = "SELECT count(*)::text FROM cached_path_signature \
+             WHERE last_fetched_at < now() - interval '20 minutes'";
+        db.execute("UPDATE cached_path_signature SET last_fetched_at = now() - interval '30 minutes' WHERE last_fetched_at IS NOT NULL")
+            .await;
+        traffic.record_worker_download(readers.project_a, content_variant, bucket(35), 9);
+        flush(&ctx, &traffic).await;
+        assert_eq!(db.texts(half_an_hour_ago).await, vec!["1".to_owned()]);
+        crate::test_ctx::settle(ctx).await;
+        readers.db.finish().await;
     }
 
     #[tokio::test]
