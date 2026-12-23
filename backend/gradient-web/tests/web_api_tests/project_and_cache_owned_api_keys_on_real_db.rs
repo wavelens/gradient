@@ -546,7 +546,8 @@ async fn a_cache_key_holds_only_its_cache() {
 }
 
 #[tokio::test]
-async fn a_member_cannot_regenerate_a_project_key_holding_permissions_the_member_lacks() {
+async fn a_member_cannot_regenerate_or_change_addresses_of_a_project_key_holding_permissions_the_member_lacks()
+ {
     let instance = instance_with_project_key().await;
     let writer = insert(
         &instance.db,
@@ -592,6 +593,33 @@ async fn a_member_cannot_regenerate_a_project_key_holding_permissions_the_member
             .add_header("authorization", auth)
     };
 
+    let allow_every_address = |auth: String| {
+        instance
+            .server
+            .patch(&format!(
+                "/api/v1/projects/test-project/api-keys/{}",
+                push_key.id
+            ))
+            .json(&json!({ "allowed_ips": [] }))
+            .add_header("authorization", auth)
+    };
+    let limit_address = instance
+        .server
+        .patch(&format!(
+            "/api/v1/projects/test-project/api-keys/{}",
+            push_key.id
+        ))
+        .json(&json!({ "allowed_ips": ["203.0.113.7"] }))
+        .add_header("authorization", instance.admin.clone())
+        .await;
+    limit_address.assert_status_ok();
+
+    allow_every_address(writer.clone())
+        .await
+        .assert_status_forbidden();
+    allow_every_address(instance.admin.clone())
+        .await
+        .assert_status_ok();
     regenerate(writer).await.assert_status_forbidden();
     regenerate(instance.admin.clone()).await.assert_status_ok();
     instance.db.finish().await;

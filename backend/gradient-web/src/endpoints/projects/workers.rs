@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::access::{check_use_secrets_permission, has_permission};
+use crate::access::{has_permission, require_permission};
 use crate::api_spec::ProjectPath;
 use crate::audit::{Audit, changed_fields};
 use crate::extractors::JsonBody;
@@ -174,7 +174,14 @@ pub async fn post_project_worker(
     JsonBody(body): JsonBody<RegisterWorkerRequest>,
 ) -> WebResult<Json<BaseResponse<WorkerRegistrationResponse>>> {
     if body.enable_secrets {
-        check_use_secrets_permission(&state.web_db, &user, api_key.as_ref(), project.id).await?;
+        require_permission(
+            &state.web_db,
+            &user,
+            api_key.as_ref(),
+            project.id,
+            Permission::UseSecrets,
+        )
+        .await?;
     }
     if let Some(url) = body.url.as_deref().filter(|u| !u.trim().is_empty()) {
         gradient_util::http_validation::validate_worker_websocket_url(
@@ -490,7 +497,14 @@ pub async fn patch_project_worker(
         return Err(SharedRefusal::WorkerManagedByState.into());
     }
     if body.enable_secrets == Some(true) && !reg.enable_secrets {
-        check_use_secrets_permission(&db.web_db, &user, api_key.as_ref(), project.id).await?;
+        require_permission(
+            &db.web_db,
+            &user,
+            api_key.as_ref(),
+            project.id,
+            Permission::UseSecrets,
+        )
+        .await?;
     }
 
     let fields = changed_fields([

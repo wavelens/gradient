@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::access::{Caller, ProjectItemAccessRequirement, check_use_secrets_permission};
+use crate::access::{Caller, ProjectItemAccessRequirement, require_permission};
 use crate::authorization::{
     ApiKeyContext, MaybeApiKey, WebSocketAuthorizationRecheck,
     WebSocketUpgradeCredentialRecheckRequestExtractor,
@@ -88,7 +88,14 @@ async fn check_job_terminal_access(
     )
     .await?;
     if job_uses_secrets(&context.detail.job) {
-        check_use_secrets_permission(db, user, api_key, context.project.id).await?;
+        require_permission(
+            db,
+            user,
+            api_key,
+            context.project.id,
+            Permission::UseSecrets,
+        )
+        .await?;
     }
     Ok(())
 }

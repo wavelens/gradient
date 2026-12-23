@@ -574,6 +574,14 @@ pub(crate) async fn update_api_key(
         return Err(SharedRefusal::StateManaged(Change::Modify, Resource::ApiKey).into());
     }
 
+    let allowed_ips = normalize_allowed_ips(body.allowed_ips)?;
+    if allowed_ips
+        .as_deref()
+        .is_some_and(|ips| ips != api_key.allowed_ips.as_deref().unwrap_or_default())
+    {
+        ensure_editor_holds_key_permissions(db, editor, owner, &api_key).await?;
+    }
+
     let previous_mask = api_key.permission;
     let previous_cache_mask = api_key.cache_permission;
     let previous_targets = gradient_db::api_keys::target_masks(&db.web_db, api_id).await?;
@@ -627,7 +635,7 @@ pub(crate) async fn update_api_key(
     }
     active.permission = Set(new_mask);
     active.cache_permission = Set(new_cache_mask);
-    if let Some(canon) = normalize_allowed_ips(body.allowed_ips)? {
+    if let Some(canon) = allowed_ips {
         active.allowed_ips = Set(if canon.is_empty() { None } else { Some(canon) });
     }
 

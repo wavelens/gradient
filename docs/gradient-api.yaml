@@ -12983,7 +12983,7 @@ paths:
       tags:
       - actions
       summary: Fire action now (synthetic test)
-      description: Run an action right now with a synthetic test event and no event matching. Skip the action run for `open_pr` actions. Run a connectivity check against the task repository instead. No changes occur. Git hosts reject pull requests against placeholder commits. All tests go into the delivery history of the action. Store the connectivity check there as event `test.connectivity`. Return 400 for an invalid action configuration. Return 502 for an unreachable receiver or a rejected request. The message can include the reason.
+      description: Run an action right now with a synthetic test event and no event matching. Skip the action run for `open_pr` actions. Run a connectivity check against the task repository instead. No changes occur. Git hosts reject pull requests against placeholder commits. All tests go into the delivery history of the action. Store the connectivity check there as event `test.connectivity`. Return 400 for an invalid action configuration. Return 502 for an unreachable receiver or a rejected request. The message can include the reason. A `start_evaluation` action starts a real evaluation. This test needs the `triggerEvaluation` permission and an active action.
       operationId: testTaskAction
       parameters:
       - name: project
@@ -13338,7 +13338,7 @@ paths:
       tags:
       - tasks
       summary: Duplicate task
-      description: Create a copy of a task with a new `name` and `display_name`. Task settings, exec settings, triggers, and actions carry over to the copy. All triggers in the copy run with `branch`. Requests need create-task permission in the project. Requests for state-managed projects fail. Return the UUID, the name, and the URL of the web page for the new task.
+      description: Create a copy of a task with a new `name` and `display_name`. Task settings, exec settings, triggers, and actions carry over to the copy. All triggers in the copy run with `branch`. Requests need create-task permission in the project. A copy of a task with triggers also needs the manage-triggers permission, a copy of a task with actions the manage-actions permission. Requests for state-managed projects fail. Return the UUID, the name, and the URL of the web page for the new task.
       operationId: duplicateTask
       parameters:
       - name: project

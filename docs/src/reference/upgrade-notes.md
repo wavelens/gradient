@@ -345,6 +345,9 @@ ORDER BY cache.name, stored.package;
 - Only a team Admin can enable access for team members or team workers inside an existing grant.
 - Deactivation of an account deletes its sessions, API keys and SSH keys. A changed password in the state file deletes them too. A later activation can't restore them.
 - Project keys, cache keys and project SSH keys now store the user who created them. `GET /projects/{project}/access/keys-and-workers` and `GET /caches/{cache}/access/keys` can list them after a person leaves. Older keys have no creator.
+- Actions that start an evaluation need the `triggerEvaluation` permission for every change and test. Tests of such an action fail while the action is inactive.
+- A copy of a task with triggers or actions also needs `manageTriggers` or `manageActions`.
+- A change to the allowed IP addresses of a project key or cache key needs every permission of that key.
 - **Revoke All Access** also ends the sessions, deletes the keys and removes the superuser flag. Superusers can't use the button on their own account.
 - A changed signing key of a cache in the state file replaces the signatures of stored paths.
 

@@ -7,6 +7,7 @@
 use super::DeletedResponse;
 use super::refusal::TaskRefusal;
 use super::repository::check_git_host_connection_fits_task;
+use crate::access::require_permission;
 use crate::api_spec::TaskPath;
 use crate::audit::Audit;
 use crate::endpoints::git_host_connections::GitHostConnectionRefusal;
@@ -17,6 +18,7 @@ use crate::error::{ErrorCode, WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::extractors::Query;
 use crate::helpers::{OptionExt, ok_json};
+use crate::permissions::Permission;
 use crate::resource::Resource;
 use crate::scope::{Member, Requires, RequiresUnmanaged, TaskScope, can};
 use anyhow::Context;
@@ -305,12 +307,23 @@ pub async fn create_action(
         project,
         task: proj,
         user,
+        api_key,
         ..
     }: TaskScope<RequiresUnmanaged<can::ManageActions>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
     JsonBody(body): JsonBody<CreateActionRequest>,
 ) -> WebResult<Json<BaseResponse<CreateActionResponse>>> {
+    if body.config.action_type() == ActionType::StartEvaluation {
+        require_permission(
+            &state.web_db,
+            &user,
+            api_key.as_ref(),
+            project.id,
+            Permission::TriggerEvaluation,
+        )
+        .await?;
+    }
     if matches!(body.config, ActionConfig::SendMail { .. }) && !state.email.is_enabled() {
         return Err(TaskRefusal::SmtpNotConfigured.into());
     }
@@ -430,6 +443,8 @@ pub async fn update_action(
     TaskScope {
         project,
         task: proj,
+        user,
+        api_key,
         params,
         ..
     }: TaskScope<RequiresUnmanaged<can::ManageActions>>,
@@ -444,6 +459,16 @@ pub async fn update_action(
         .or_not_found(Resource::Action)?;
 
     let existing_type = row.action_type;
+    if existing_type == ActionType::StartEvaluation {
+        require_permission(
+            &state.web_db,
+            &user,
+            api_key.as_ref(),
+            project.id,
+            Permission::TriggerEvaluation,
+        )
+        .await?;
+    }
 
     if let Some(ref new_cfg) = body.config {
         if new_cfg.action_type() != existing_type {
@@ -603,13 +628,17 @@ pub async fn delete_action(
     operation_id = "testTaskAction",
     tag = "actions",
     summary = "Fire action now (synthetic test)",
-    description = "Run an action right now with a synthetic test event and no event matching. Skip the action run for `open_pr` actions. Run a connectivity check against the task repository instead. No changes occur. Git hosts reject pull requests against placeholder commits. All tests go into the delivery history of the action. Store the connectivity check there as event `test.connectivity`. Return 400 for an invalid action configuration. Return 502 for an unreachable receiver or a rejected request. The message can include the reason.",
+    description = "Run an action right now with a synthetic test event and no event matching. Skip the action run for `open_pr` actions. Run a connectivity check against the task repository instead. No changes occur. Git hosts reject pull requests against placeholder commits. All tests go into the delivery history of the action. Store the connectivity check there as event `test.connectivity`. Return 400 for an invalid action configuration. Return 502 for an unreachable receiver or a rejected request. The message can include the reason. A `start_evaluation` action starts a real evaluation. This test needs the `triggerEvaluation` permission and an active action.",
     params(TaskPath, ("id" = TaskActionId, Path)),
     responses((status = OK, description = "Action fired", body = serde_json::Value), WebError)
 )]
 pub async fn test_action(
     TaskScope {
-        task: proj, params, ..
+        task: proj,
+        user,
+        api_key,
+        params,
+        ..
     }: TaskScope<Requires<can::ManageActions>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
@@ -636,6 +665,19 @@ pub async fn test_action(
 
     record_action_updated_event(&audit, proj.project, &action, "test", true.into()).await;
     let action_type = action.action_type;
+    if action_type == ActionType::StartEvaluation {
+        require_permission(
+            &state.web_db,
+            &user,
+            api_key.as_ref(),
+            proj.project,
+            Permission::TriggerEvaluation,
+        )
+        .await?;
+        if !action.active {
+            return Err(TaskRefusal::ActionSwitchedOff.into());
+        }
+    }
 
     // Git hosts reject pull requests for the placeholder owner, repository, and commit that synthetic tests use. The open_pr action can only check connectivity.
     if action_type == ActionType::OpenPr {

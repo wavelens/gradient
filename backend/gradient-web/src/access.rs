@@ -478,16 +478,17 @@ pub async fn has_permission(
     )
 }
 
-pub async fn check_use_secrets_permission(
+pub async fn require_permission(
     db: &WebDb,
     user: &MUser,
     api_key: Option<&ApiKeyContext>,
     project: ProjectId,
+    permission: Permission,
 ) -> WebResult<()> {
-    if has_permission(db, user.id, project, Permission::UseSecrets, api_key).await? {
+    if has_permission(db, user.id, project, permission, api_key).await? {
         return Ok(());
     }
-    Err(AccessRefusal::MissingProjectPermission(Permission::UseSecrets).into())
+    Err(AccessRefusal::MissingProjectPermission(permission).into())
 }
 
 pub async fn check_secret_use_permission(
@@ -497,7 +498,7 @@ pub async fn check_secret_use_permission(
     project: ProjectId,
 ) -> WebResult<()> {
     if gradient_db::project_secrets::can_receive_secrets(db, project).await? {
-        check_use_secrets_permission(db, user, api_key, project).await?;
+        require_permission(db, user, api_key, project, Permission::UseSecrets).await?;
     }
     Ok(())
 }

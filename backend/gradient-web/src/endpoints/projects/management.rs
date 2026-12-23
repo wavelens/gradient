@@ -5,8 +5,8 @@
  */
 
 use crate::access::{
-    AccessRefusal, Caller, caller_project_mask, has_permission, key_limited_project_mask,
-    load_caller_project_permissions_and_require_can_grant,
+    AccessRefusal, Caller, caller_project_mask, key_limited_project_mask,
+    load_caller_project_permissions_and_require_can_grant, require_permission,
 };
 use crate::api_spec::ProjectPath;
 use crate::audit::{Audit, changed_fields};
@@ -525,7 +525,7 @@ pub async fn get_project(
     operation_id = "patchProject",
     tag = "projects",
     summary = "Update project",
-    description = "Update one or more fields of a project. The API can't edit managed projects. API calls need an admin role for the project. Changes to `owner_team` also need the `manageMembers` permission. Callers need Admin permission in the new team. Callers also need all permissions of the team's default role for members on team projects. Only a signed-in session of a team Admin or a superuser can set `owner_team`. A key for the API can't set it.",
+    description = "Update one or more fields of a project. The API can't edit managed projects. API calls need an admin role for the project. Changes to `owner_team` also need the `manageMembers` permission. Callers need Admin permission in the new team. Callers also need all permissions of the team's default role for members on team projects. They also need `manageWorkers` and `useSecrets` in the project if the new team gives its workers to every new project. Only a signed-in session of a team Admin or a superuser can set `owner_team`. A key for the API can't set it.",
     params(ProjectPath),
     request_body = PatchProjectRequest,
     responses((status = OK, description = "Updated", body = String, content_type = "application/json"), WebError)
@@ -545,19 +545,14 @@ pub async fn patch_project(
     let owner_team = match &body.owner_team {
         None => None,
         Some(owner_team) => {
-            if !has_permission(
+            require_permission(
                 &db.web_db,
-                user.id,
+                &user,
+                api_key.as_ref(),
                 project.id,
                 Permission::ManageMembers,
-                api_key.as_ref(),
             )
-            .await?
-            {
-                return Err(
-                    AccessRefusal::MissingProjectPermission(Permission::ManageMembers).into(),
-                );
-            }
+            .await?;
             Some(match owner_team.as_deref() {
                 Some(name) => {
                     let new_project_owner_team_id =
@@ -588,6 +583,26 @@ pub async fn patch_project(
                             .await?,
                         )
                         .await?;
+                    }
+                    if new_project_owner_team.new_project_workers
+                        && gradient_db::teams::grants::project_grant(
+                            &db.web_db,
+                            new_project_owner_team_id,
+                            project.id,
+                        )
+                        .await?
+                        .is_none()
+                    {
+                        for permission in [Permission::ManageWorkers, Permission::UseSecrets] {
+                            require_permission(
+                                &db.web_db,
+                                &user,
+                                api_key.as_ref(),
+                                project.id,
+                                permission,
+                            )
+                            .await?;
+                        }
                     }
                     Some(new_project_owner_team_id)
                 }

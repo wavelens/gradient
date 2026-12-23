@@ -12,8 +12,9 @@ use gradient_entity::team_project::TeamGrantSource;
 use gradient_entity::team_user::TeamRole;
 use gradient_entity::{
     api, cache, cache_invitation, cache_role, cache_user, commit, evaluation, pending_delivery,
-    project, project_invitation, project_user, role, task, team, team_cache, team_cache_request,
-    team_invitation, team_project, team_project_request, team_user, user, worker_registration,
+    project, project_invitation, project_user, role, task, task_action, team, team_cache,
+    team_cache_request, team_invitation, team_project, team_project_request, team_user, user,
+    worker_registration,
 };
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::ids::{cache_id, commit_id, project_id};
@@ -785,6 +786,55 @@ async fn team_admin_with_custom_project_role_gets_403_when_setting_owner_team_wi
     );
     assert!(read_all_project_team_grants(&instance).await.is_empty());
     instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn setting_owner_team_with_worker_grant_needs_manage_workers_or_use_secrets() {
+    let settings = [
+        Permission::ViewProject,
+        Permission::ManageProjectSettings,
+        Permission::ManageMembers,
+    ];
+    for (extra, status) in [
+        (vec![], StatusCode::FORBIDDEN),
+        (vec![Permission::ManageWorkers], StatusCode::FORBIDDEN),
+        (vec![Permission::UseSecrets], StatusCode::FORBIDDEN),
+        (
+            vec![Permission::ManageWorkers, Permission::UseSecrets],
+            StatusCode::OK,
+        ),
+    ] {
+        let (instance, _carol) =
+            create_test_instance_with_caller_and_carol_and_start_server().await;
+        insert_project_and_caller_role_and_add_calling_user_as_member_returning_role(
+            &instance,
+            &[settings.as_slice(), &extra].concat(),
+        )
+        .await;
+        insert(
+            &instance.db,
+            team::Model {
+                new_project_workers: true,
+                ..rows::team()
+            },
+        )
+        .await;
+        insert(&instance.db, rows::team_member(TeamRole::Admin)).await;
+
+        send_json_request_with_user_bearer_token(
+            &instance,
+            axum::http::Method::PATCH,
+            "/api/v1/projects/test-project",
+            json!({ "owner_team": "platform" }),
+        )
+        .await
+        .assert_status(status);
+        assert_eq!(
+            read_all_project_team_grants(&instance).await.is_empty(),
+            status == StatusCode::FORBIDDEN
+        );
+        instance.db.finish().await;
+    }
 }
 
 async fn insert_platform_team_project_owned_by_platform_team_with_admin_owner_grant(
@@ -1575,6 +1625,11 @@ async fn exec_task_change_statuses(role: RoleId, with_secrets: bool) -> Vec<Stat
         ),
         (
             Method::POST,
+            format!("{task}/duplicate"),
+            json!({ "name": "copy", "display_name": "Copy", "branch": "main" }),
+        ),
+        (
+            Method::POST,
             format!("{task}/transfer"),
             json!({ "project": "target-project" }),
         ),
@@ -1605,7 +1660,7 @@ async fn exec_task_changes_need_use_secrets_only_in_projects_with_secrets() {
         exec_task_change_statuses(BASE_ROLE_ADMIN_ID, true),
     );
 
-    assert_eq!(write_with_secrets, [StatusCode::FORBIDDEN; 5]);
+    assert_eq!(write_with_secrets, [StatusCode::FORBIDDEN; 6]);
     assert!(
         write_without_secrets.iter().all(StatusCode::is_success),
         "{write_without_secrets:?}"
@@ -1708,5 +1763,82 @@ async fn sharing_team_workers_with_a_project_needs_use_secrets() {
     .await;
     turned_on.assert_status(StatusCode::FORBIDDEN);
     assert!(!read_all_project_team_grants(&instance).await[0].includes_workers);
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn copies_of_triggers_and_actions_and_starts_of_evaluations_need_their_own_permissions() {
+    use axum::http::Method;
+    let (instance, _carol) = create_test_instance_with_caller_and_carol_and_start_server().await;
+    let caller_role = insert_project_and_caller_role_and_add_calling_user_as_member_returning_role(
+        &instance,
+        &[
+            Permission::ViewProject,
+            Permission::CreateTask,
+            Permission::ManageActions,
+        ],
+    )
+    .await;
+    let task = insert(&instance.db, rows::task()).await;
+    let start = insert(
+        &instance.db,
+        task_action::Model {
+            id: TaskActionId::now_v7(),
+            task: task.id,
+            name: "start".into(),
+            action_type: gradient_types::actions::ActionType::StartEvaluation,
+            config: json!({ "type": "start_evaluation", "task": task.id }),
+            events: json!(["evaluation.completed"]),
+            active: false,
+            created_at: gradient_types::now(),
+            updated_at: gradient_types::now(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let path = "/api/v1/tasks/test-project/test-task";
+    let statuses = async || {
+        let mut statuses = Vec::new();
+        for (method, path, body) in [
+            (
+                Method::POST,
+                format!("{path}/duplicate"),
+                json!({ "name": "copy", "display_name": "Copy", "branch": "main" }),
+            ),
+            (
+                Method::PATCH,
+                format!("{path}/actions/{}", start.id),
+                json!({ "name": "renamed" }),
+            ),
+            (
+                Method::POST,
+                format!("{path}/actions/{}/test", start.id),
+                Value::Null,
+            ),
+        ] {
+            statuses.push(
+                send_json_request_with_user_bearer_token(&instance, method, &path, body)
+                    .await
+                    .status_code(),
+            );
+        }
+        statuses
+    };
+
+    assert_eq!(statuses().await, [StatusCode::FORBIDDEN; 3]);
+    let mut stronger = caller_role.into_active_model();
+    stronger.permission = sea_orm::Set(rows::write_role().permission);
+    stronger
+        .update(&instance.db.connection())
+        .await
+        .expect("the role is changed");
+    assert_eq!(
+        statuses().await,
+        [
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ]
+    );
     instance.db.finish().await;
 }

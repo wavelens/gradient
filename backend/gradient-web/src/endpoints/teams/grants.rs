@@ -6,9 +6,9 @@
 
 use super::refusal::TeamRefusal;
 use crate::access::{
-    AccessRefusal, Caller, ProjectAccess, check_use_secrets_permission,
-    ensure_cache_permissions_are_subset_of_caller_permissions, has_cache_permission,
-    has_permission, load_caller_project_permissions_and_require_can_grant, load_project,
+    Caller, ProjectAccess, ensure_cache_permissions_are_subset_of_caller_permissions,
+    has_cache_permission, has_permission, load_caller_project_permissions_and_require_can_grant,
+    load_project, require_permission,
 };
 use crate::api_spec::{CachePath, ProjectPath};
 use crate::audit::Audit;
@@ -281,21 +281,23 @@ pub async fn post_project_team(
         },
     )
     .await?;
-    if body.users
-        && body.workers
-        && !has_permission(
+    if body.workers {
+        require_permission(
             &state.web_db,
-            user.id,
+            &user,
+            api_key.as_ref(),
             project.id,
             Permission::ManageWorkers,
-            api_key.as_ref(),
         )
-        .await?
-    {
-        return Err(AccessRefusal::MissingProjectPermission(Permission::ManageWorkers).into());
-    }
-    if body.workers {
-        check_use_secrets_permission(&state.web_db, &user, api_key.as_ref(), project.id).await?;
+        .await?;
+        require_permission(
+            &state.web_db,
+            &user,
+            api_key.as_ref(),
+            project.id,
+            Permission::UseSecrets,
+        )
+        .await?;
     }
 
     let team = find_team(&state.web_db, &body.team).await?;
@@ -413,17 +415,14 @@ pub async fn patch_project_team(
     )
     .await?;
     for &permission in &permissions[1..] {
-        if !has_permission(
+        require_permission(
             &state.web_db,
-            user.id,
+            &user,
+            api_key.as_ref(),
             project.id,
             permission,
-            api_key.as_ref(),
         )
-        .await?
-        {
-            return Err(SharedRefusal::MissingPermission.into());
-        }
+        .await?;
     }
     let team = find_team(&state.web_db, &team).await?;
     let grant = gradient_db::teams::grants::project_grant(&state.web_db, team.id, project.id)
@@ -441,7 +440,14 @@ pub async fn patch_project_team(
     let turns_on_users = users && !grant.includes_users;
     let turns_on_workers = workers && !grant.includes_workers;
     if turns_on_workers {
-        check_use_secrets_permission(&state.web_db, &user, api_key.as_ref(), project.id).await?;
+        require_permission(
+            &state.web_db,
+            &user,
+            api_key.as_ref(),
+            project.id,
+            Permission::UseSecrets,
+        )
+        .await?;
     }
     if (turns_on_users || turns_on_workers)
         && !caller_has_team_admin_authority_without_api_key(

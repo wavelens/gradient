@@ -15,6 +15,7 @@ use super::triggers::{
 };
 use crate::access::{
     Caller, ProjectAccess, caller_project_mask, check_secret_use_permission, load_project,
+    require_permission,
 };
 use crate::api_spec::{ProjectPath, TaskPath};
 use crate::audit::{Audit, changed_fields};
@@ -871,7 +872,7 @@ pub async fn check_project_repository_can_be_cloned(
     operation_id = "duplicateTask",
     tag = "tasks",
     summary = "Duplicate task",
-    description = "Create a copy of a task with a new `name` and `display_name`. Task settings, exec settings, triggers, and actions carry over to the copy. All triggers in the copy run with `branch`. Requests need create-task permission in the project. Requests for state-managed projects fail. Return the UUID, the name, and the URL of the web page for the new task.",
+    description = "Create a copy of a task with a new `name` and `display_name`. Task settings, exec settings, triggers, and actions carry over to the copy. All triggers in the copy run with `branch`. Requests need create-task permission in the project. A copy of a task with triggers also needs the manage-triggers permission, a copy of a task with actions the manage-actions permission. A copy of a task with enabled exec jobs also needs the use-secrets permission in a project with secrets. Requests for state-managed projects fail. Return the UUID, the name, and the URL of the web page for the new task.",
     params(TaskPath),
     request_body = DuplicateTaskRequest,
     responses((status = OK, description = "Created a copy of the task.", body = CreatedEntityResponse), WebError)
@@ -882,6 +883,7 @@ pub async fn duplicate_task(
         project,
         task,
         user,
+        api_key,
         db,
         ..
     }: TaskScope<Requires<can::CreateTask>>,
@@ -926,6 +928,21 @@ pub async fn duplicate_task(
     };
     let triggers = gradient_db::triggers::of_task(&db.web_db, source_id).await?;
     let actions = gradient_db::actions::of_task(&db.web_db, source_id).await?;
+    let starts_evaluations = actions
+        .iter()
+        .any(|action| action.action_type == gradient_types::actions::ActionType::StartEvaluation);
+    for (copied, permission) in [
+        (!triggers.is_empty(), Permission::ManageTriggers),
+        (!actions.is_empty(), Permission::ManageActions),
+        (starts_evaluations, Permission::TriggerEvaluation),
+    ] {
+        if copied {
+            require_permission(&db.web_db, &user, api_key.as_ref(), project.id, permission).await?;
+        }
+    }
+    if copy.exec_enabled {
+        check_secret_use_permission(&db.web_db, &user, api_key.as_ref(), project.id).await?;
+    }
 
     let txn = db.web_db.begin().await?;
     let copy = gradient_db::tasks::insert(&txn, copy)

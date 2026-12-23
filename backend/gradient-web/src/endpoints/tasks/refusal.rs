@@ -97,6 +97,8 @@ pub(crate) enum TaskRefusal {
     ActionNameTaken,
     #[error("action_type cannot be changed")]
     ActionTypeChange,
+    #[error("The action is not active. Turn the action on before a test.")]
+    ActionSwitchedOff,
     #[error("open_pr actions cannot carry custom events")]
     CustomEventsNotAllowed,
     #[error("regenerate-token is only valid for send_web_request actions")]
@@ -204,6 +206,7 @@ impl Refusal for TaskRefusal {
             | Self::TooManyMailRecipients { .. }
             | Self::SubjectTemplateTooLong { .. }
             | Self::ActionTypeChange
+            | Self::ActionSwitchedOff
             | Self::CustomEventsNotAllowed
             | Self::TokenRegenerationNotSupported
             | Self::ProvisionTokenMissing
