@@ -307,11 +307,13 @@ impl InputDrv {
     }
 }
 
-fn parse_input_drvs(s: &str) -> Result<(Vec<InputDrv>, &str)> {
+const MAX_DYNAMIC_DERIVATION_DEPTH: usize = 32;
+
+fn parse_input_drvs(s: &str, max_depth: usize) -> Result<(Vec<InputDrv>, &str)> {
     parse_list(s, "inputDrvs", |s| {
         let s = expect(s, '(', "'(' for inputDrv entry")?;
         let (path, r) = parse_string(s)?;
-        let ((outputs, produced), r) = parse_wanted_outputs(comma(r)?)?;
+        let ((outputs, produced), r) = parse_wanted_outputs(comma(r)?, 0, max_depth)?;
         let r = expect(r, ')', "')' to close inputDrv entry")?;
         let input = InputDrv {
             path,
@@ -324,16 +326,20 @@ fn parse_input_drvs(s: &str) -> Result<(Vec<InputDrv>, &str)> {
 
 type WantedOutputs = (Vec<String>, Vec<ProducedDrv>);
 
-fn parse_wanted_outputs(s: &str) -> Result<(WantedOutputs, &str)> {
+fn parse_wanted_outputs(s: &str, depth: usize, max_depth: usize) -> Result<(WantedOutputs, &str)> {
     let Some(s) = s.trim_start().strip_prefix('(') else {
         let (outputs, r) = parse_string_list(s)?;
         return Ok(((outputs, Vec::new()), r));
     };
+    anyhow::ensure!(
+        depth < max_depth,
+        "Dynamic derivations in this derivation file nest deeper than the format allows. The limit is {max_depth}."
+    );
     let (outputs, r) = parse_string_list(s)?;
     let (produced, r) = parse_list(comma(r)?, "produced derivations", |s| {
         let s = expect(s, '(', "'(' for a produced derivation")?;
         let (output, r) = parse_string(s)?;
-        let ((outputs, produced), r) = parse_wanted_outputs(comma(r)?)?;
+        let ((outputs, produced), r) = parse_wanted_outputs(comma(r)?, depth + 1, max_depth)?;
         let r = expect(r, ')', "')' to close a produced derivation")?;
         let drv = ProducedDrv {
             output,
@@ -370,9 +376,9 @@ fn parse_env(s: &str) -> Result<(HashMap<String, String>, &str)> {
     Ok((environment, r))
 }
 
-fn strip_header(content: &str) -> Result<&str> {
+fn strip_header(content: &str) -> Result<(&str, usize)> {
     if let Some(s) = content.strip_prefix("Derive(") {
-        return Ok(s);
+        return Ok((s, 0));
     }
     let s = content.strip_prefix("DrvWithVersion(").ok_or_else(|| {
         anyhow!("not a derivation file: does not start with 'Derive(' or 'DrvWithVersion('")
@@ -382,7 +388,7 @@ fn strip_header(content: &str) -> Result<&str> {
         version == "xp-dyn-drv",
         "unsupported derivation version '{version}'"
     );
-    comma(r)
+    Ok((comma(r)?, MAX_DYNAMIC_DERIVATION_DEPTH))
 }
 
 pub fn parse_drv(content: &[u8]) -> Result<Derivation> {
@@ -390,7 +396,7 @@ pub fn parse_drv(content: &[u8]) -> Result<Derivation> {
         .map_err(|e| anyhow!("drv is not valid UTF-8: {}", e))?
         .trim();
 
-    let mut s = strip_header(content)?;
+    let (mut s, max_depth) = strip_header(content)?;
 
     let (outputs, r) = parse_outputs(s)?;
     let mut names = std::collections::HashSet::with_capacity(outputs.len());
@@ -398,7 +404,7 @@ pub fn parse_drv(content: &[u8]) -> Result<Derivation> {
         anyhow::bail!("There are multiple entries for output {name} in the derivation file.");
     }
     s = comma(r)?;
-    let (input_derivations, r) = parse_input_drvs(s)?;
+    let (input_derivations, r) = parse_input_drvs(s, max_depth)?;
     s = comma(r)?;
     let (input_sources, r) = parse_string_list(s)?;
     s = comma(r)?;
@@ -586,6 +592,25 @@ mod tests {
         );
         assert_eq!(drv.outputs[0].hash_algo, "r:sha256");
         assert_eq!(drv.environment["name"], "myapp-0.1.0");
+    }
+
+    fn derivation_with_nested_inputs(header: &str, depth: usize) -> String {
+        format!(
+            "{header}[],[(\"/nix/store/dddddddddddddddddddddddddddddddd-a.drv\",{}[\"out\"]{})],[],\"x\",\"b\",[],[])",
+            "([],[(\"o\",".repeat(depth),
+            ")])".repeat(depth)
+        )
+    }
+
+    #[test]
+    fn deeply_nested_dynamic_derivations_are_rejected() {
+        let dynamic = r#"DrvWithVersion("xp-dyn-drv","#;
+        parse_drv(derivation_with_nested_inputs(dynamic, 32).as_bytes()).unwrap();
+        for (header, depth) in [(dynamic, 33), (dynamic, 1_000_000), ("Derive(", 1)] {
+            let error =
+                parse_drv(derivation_with_nested_inputs(header, depth).as_bytes()).unwrap_err();
+            assert!(error.to_string().contains("nest deeper"), "{error}");
+        }
     }
 
     #[test]
