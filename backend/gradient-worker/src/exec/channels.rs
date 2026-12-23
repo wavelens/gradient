@@ -7,11 +7,13 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use gradient_redact::{SecretRedactor, StreamRedactor};
+use gradient_util::error_cause_chain_formatting::truncate_error_text;
 use gradient_wire::guest::{
     GUEST_CHANNEL_OUTPUT_FLOW_CONTROL_AGENT_SINCE, GUEST_CHANNELS_AGENT_SINCE,
-    GUEST_CONSOLE_RESIZE_SINCE, GuestSecret, WorkerToAgent,
+    GUEST_CONSOLE_RESIZE_SINCE, GUEST_JOB_SECRETS_SINCE, GuestSecret, WorkerToAgent,
 };
 use gradient_wire::messages::{GUEST_CHANNEL_CHUNK, GuestChannelKind};
+use tracing::warn;
 
 use super::exec_messages::{GuestChannelCommand, GuestChannelReadBytesByChannelId};
 
@@ -22,6 +24,10 @@ const SSH_DISABLED: &str = "the exec job was started with ssh = false";
 const NO_PROGRAM_TERMINAL: &str = "program has no terminal, set ssh = true";
 const AGENT_TOO_OLD: &str =
     "the guest agent is too old for shells, the next attempt gets a new guest";
+const NO_SECRETS_TO_MASK: &str =
+    "the guest agent is too old to mask secrets on the console after a worker restart";
+const MAX_JOB_SECRETS: usize = 4096;
+const MAX_JOB_SECRET_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MuxAction {
@@ -59,7 +65,7 @@ pub struct GuestChannelMux {
     console_viewers: Vec<u64>,
     scrollback: ConsoleScrollback,
     console_redactor: StreamRedactor,
-    append_only_guest_secrets_masked_in_console_output: Vec<GuestSecret>,
+    console_waiters: Option<Vec<u64>>,
 }
 
 impl GuestChannelMux {
@@ -72,23 +78,57 @@ impl GuestChannelMux {
             console_viewers: Vec::new(),
             scrollback: ConsoleScrollback::default(),
             console_redactor: SecretRedactor::default().stream(),
-            append_only_guest_secrets_masked_in_console_output: Vec::new(),
+            console_waiters: None,
+        }
+    }
+
+    pub fn wait_for_job_secrets(self) -> Self {
+        Self {
+            console_waiters: Some(Vec::new()),
+            ..self
         }
     }
 
     pub fn mask_console(&mut self, secrets: &[GuestSecret]) {
-        let masked = &mut self.append_only_guest_secrets_masked_in_console_output;
-        for secret in secrets {
-            if !masked.contains(secret) {
-                masked.push(secret.clone());
-            }
-        }
         self.console_redactor = SecretRedactor::new(
-            masked
+            secrets
                 .iter()
                 .map(|secret| (secret.name.as_str(), secret.value.expose())),
         )
         .stream();
+    }
+
+    pub fn open_console_once(&mut self, secrets: &[GuestSecret]) -> Vec<MuxAction> {
+        let Some(waiters) = self.console_waiters.take() else {
+            return Vec::new();
+        };
+        let bytes: usize = secrets
+            .iter()
+            .map(|secret| secret.name.len() + secret.value.expose().len())
+            .sum();
+        if secrets.len() > MAX_JOB_SECRETS || bytes > MAX_JOB_SECRET_BYTES {
+            warn!(
+                secrets = secrets.len(),
+                bytes, "the guest agent sent too many secrets to mask, the console stays closed"
+            );
+            self.console_waiters = Some(waiters);
+            return Vec::new();
+        }
+        self.mask_console(secrets);
+        waiters
+            .into_iter()
+            .flat_map(|channel_id| self.open_waiting_console(channel_id))
+            .collect()
+    }
+
+    fn open_waiting_console(&mut self, channel_id: u64) -> Vec<MuxAction> {
+        let Some(route) = self.routes.remove(&channel_id) else {
+            return Vec::new();
+        };
+        let mut actions = self.open_console(channel_id);
+        self.routes.insert(channel_id, route);
+        actions.extend(self.resize_console_for_holder(channel_id));
+        actions
     }
 
     pub fn on_command(&mut self, command: GuestChannelCommand) -> Vec<MuxAction> {
@@ -122,7 +162,7 @@ impl GuestChannelMux {
 
     pub fn on_agent_data(&mut self, channel_id: u64, data: Vec<u8>) -> Vec<MuxAction> {
         match self.routes.get(&channel_id) {
-            Some(Route::Agent { .. }) => vec![MuxAction::ToServerData { channel_id, data }],
+            Some(Route::Agent { .. }) => data_actions(channel_id, &data),
             Some(Route::Console { .. }) | None => Vec::new(),
         }
     }
@@ -140,7 +180,7 @@ impl GuestChannelMux {
         vec![MuxAction::ToServerClose {
             channel_id,
             exit_code,
-            message,
+            message: message.as_deref().map(truncate_error_text),
         }]
     }
 
@@ -241,6 +281,18 @@ impl GuestChannelMux {
     }
 
     fn open_console(&mut self, channel_id: u64) -> Vec<MuxAction> {
+        if let Some(waiters) = &mut self.console_waiters {
+            if self.agent_version < GUEST_JOB_SECRETS_SINCE {
+                return vec![server_close(
+                    channel_id,
+                    Some(NO_SECRETS_TO_MASK.to_owned()),
+                )];
+            }
+            waiters.push(channel_id);
+            self.routes
+                .insert(channel_id, Route::Console { size: None });
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         if self.console_viewers.is_empty() {
             actions.push(MuxAction::ConnectConsole);
@@ -764,14 +816,27 @@ mod tests {
     }
 
     #[test]
-    fn the_guest_cannot_remove_a_masked_secret() {
-        let mut mux = mux();
-        mux.mask_console(&[GuestSecret {
-            name: "wandb-token".into(),
-            value: b"s3cr3t-value".to_vec().into(),
-        }]);
-        mux.mask_console(&[]);
-        mux.on_command(open(1, GuestChannelKind::Console));
+    fn a_console_after_a_worker_restart_waits_for_the_secrets_of_the_job() {
+        let mut mux = GuestChannelMux::new(false, Vec::new(), GUEST_CONSOLE_RESIZE_SINCE)
+            .wait_for_job_secrets();
+        assert!(
+            mux.on_command(open(1, GuestChannelKind::Console))
+                .is_empty()
+        );
+        assert!(mux.on_command(resize(1, 120)).is_empty());
+        mux.on_command(open(2, GuestChannelKind::Console));
+        mux.on_command(GuestChannelCommand::Close { channel_id: 2 });
+
+        let mut opened = vec![MuxAction::ConnectConsole];
+        opened.extend(console_resized(120));
+        assert_eq!(
+            mux.open_console_once(&[GuestSecret {
+                name: "wandb-token".into(),
+                value: b"s3cr3t-value".to_vec().into(),
+            }]),
+            opened
+        );
+        assert!(mux.open_console_once(&[]).is_empty());
 
         let seen: Vec<u8> = mux
             .on_console_output(b"tok s3cr3t-value\n")
@@ -786,6 +851,50 @@ mod tests {
             .collect();
 
         assert_eq!(seen, b"tok [secret:wandb-token]\n");
+    }
+
+    #[test]
+    fn the_console_stays_closed_without_a_list_of_secrets_that_fits() {
+        let mut old = GuestChannelMux::new(false, Vec::new(), GUEST_JOB_SECRETS_SINCE - 1)
+            .wait_for_job_secrets();
+        assert_eq!(
+            old.on_command(open(1, GuestChannelKind::Console)),
+            refused(1, NO_SECRETS_TO_MASK)
+        );
+
+        let mut flooded = mux().wait_for_job_secrets();
+        flooded.on_command(open(1, GuestChannelKind::Console));
+        let secret = GuestSecret {
+            name: "big".into(),
+            value: vec![b'a'; MAX_JOB_SECRET_BYTES].into(),
+        };
+        assert!(flooded.open_console_once(&[secret]).is_empty());
+        assert!(
+            flooded
+                .on_command(open(2, GuestChannelKind::Console))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn guest_data_and_close_messages_above_the_frame_size_are_cut() {
+        let mut mux = mux();
+        mux.on_command(open(4, new_shell()));
+
+        let sizes: Vec<usize> = mux
+            .on_agent_data(4, vec![0; GUEST_CHANNEL_CHUNK + 1])
+            .iter()
+            .map(|action| match action {
+                MuxAction::ToServerData { data, .. } => data.len(),
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(sizes, [GUEST_CHANNEL_CHUNK, 1]);
+
+        let closed = mux.on_agent_close(4, None, Some("e".repeat(1 << 20)));
+        assert!(
+            matches!(&closed[..], [MuxAction::ToServerClose { message: Some(message), .. }] if message.len() < 9000)
+        );
     }
 
     #[test]

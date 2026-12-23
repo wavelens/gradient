@@ -343,11 +343,12 @@ pub struct GuestReceiver<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> GuestReceiver<S> {
     pub async fn recv<T: Proto>(&mut self) -> Result<Option<T>> {
+        self.incoming().next().await.transpose()
+    }
+
+    pub fn incoming<T: Proto>(&mut self) -> impl Stream<Item = Result<T>> + Unpin + '_ {
         let version = self.version;
-        match self.frames.next().await {
-            Some(frame) => Ok(Some(from_bytes(frame?.freeze(), version)?)),
-            None => Ok(None),
-        }
+        (&mut self.frames).map(move |frame| Ok(from_bytes(frame?.freeze(), version)?))
     }
 }
 

@@ -17,6 +17,7 @@ use super::exec_messages::ExecInbox;
 use super::guest_console_oom_kill_reporter::{
     GuestKernelOutOfMemoryKillLogScanner, OutOfMemoryDetection,
 };
+use super::guest_report_counts::GuestReportCounts;
 use super::host::ExecHost;
 use super::job::{GuestJob, finish, unix_now, unless_aborted};
 use super::job_channels::JobChannels;
@@ -108,7 +109,8 @@ async fn follow_again(
         .attach(updater.log.accepted())
         .await
         .map_err(BuildError::transient)?;
-    let mux = GuestChannelMux::new(stored.ssh, stored.ports.clone(), agent.version());
+    let mux = GuestChannelMux::new(stored.ssh, stored.ports.clone(), agent.version())
+        .wait_for_job_secrets();
     let mut job = GuestJob {
         watchdog: resumed_watchdog(stored),
         abort,
@@ -131,6 +133,7 @@ async fn follow_again(
                 guest.state().size.memory_mb,
             ),
         ),
+        report_counts: GuestReportCounts::default(),
     };
     finish(&mut agent, updater, &mut job).await
 }

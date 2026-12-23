@@ -21,7 +21,7 @@ use axum::{Extension, Json};
 use gradient_core::ServerState;
 use gradient_sources::resolve_remote_ref;
 use gradient_types::flake_url::has_url_password;
-use gradient_types::input::{InputError, check_flake_input_override, hex_to_vec, vec_to_hex};
+use gradient_types::input::{InputError, check_flake_input_override, hex_to_vec};
 use gradient_types::{BaseResponse, MUser, RepositoryUrl};
 use sea_orm::TransactionTrait;
 use serde::Deserialize;
@@ -124,10 +124,6 @@ pub async fn post_url(
         }
     };
 
-    let repository = repository_url
-        .with_rev(&vec_to_hex(&commit_hash))
-        .map_err(repository_url_parse_error_to_invalid_repository_url_refusal)?
-        .to_string();
     refuse_when_caches_full(&state.web_db, &state.0.config, project.id).await?;
 
     let tx = state.web_db.inner().begin().await?;
@@ -138,7 +134,7 @@ pub async fn post_url(
         &project,
         &user,
         BuildRequestSource {
-            repository,
+            repository: repository_url.to_string(),
             commit_hash,
             commit_message: format!("Build request {url}@{label}"),
             target: body.target,

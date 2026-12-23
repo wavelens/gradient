@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use futures::future::BoxFuture;
-use gradient_wire::types::GuestSize;
+use gradient_wire::types::{GuestSize, check_output_path};
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinSet;
 use tracing::debug;
@@ -55,6 +55,11 @@ impl GuestUploads {
     pub async fn start(&mut self, upload_id: u64, path: String, size: u64) -> Result<()> {
         if self.open.len() >= MAX_OPEN_UPLOADS_PER_JOB {
             bail!("Upload {upload_id} rejected: {MAX_OPEN_UPLOADS_PER_JOB} uploads already open");
+        }
+        if let Err(e) = check_output_path(&path) {
+            self.open
+                .insert(upload_id, StagedUpload::Failed(e.to_string()));
+            return Err(e.into());
         }
         let free = self
             .guest_upload_bytes_limit

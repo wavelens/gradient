@@ -195,6 +195,7 @@ The single-job rules above don't apply to multi-node jobs. `exec_verdict` can de
 
 - Programs post phases to the agent with `gradient-phase`. Agents append `::gradient-phase:: <name>` to the output log. They send `Phase` afterwards.
 - Names hold 1 to 128 printable characters. Payloads cap at 65536 bytes. A call to `SecretRedactor::redact` can process each payload.
+- Workers accept 10000 phases and 64 MiB of phase data per attempt. The job log gets one line about dropped phases.
 - The scheduler can put the last phase into `JobContext.last_phase` of the next attempt.
 
 ### Abort at the End of a Phase
@@ -427,7 +428,8 @@ The agent `gradient-guest-agent` can accept the worker on vsock port 7000. Frame
 - `GRADIENT_*` variables win over app `env` of the same name.
 - Output from programs can land in `/run/gradient/output.log`. Only the last 64 MiB stay.
 - `127.0.0.1:7777` handles `POST /phases?name=<name>&finish_on_abort=<bool>`, `POST /outputs/{*path}` and `POST /redact`. `gradient-phase`, `gradient-upload` and `gradient pr open` hit those routes.
-- Timeouts belong to the worker watchdog. Workers send `Kill` and log the timeout line.
+- Timeouts belong to the worker watchdog. Workers log the timeout line, send `Kill` and wait up to 10 minutes for open uploads, the post-script and `Exited`.
+- Workers queue up to 64 messages for the guest agent. They treat the agent as gone if it reads no message for 10 seconds.
 
 ### Guest Channels
 
@@ -475,6 +477,7 @@ flowchart LR
 | Replay | New clients get the last 64 KiB of `console.log` first. Clients lose the connection after 5 s of no reads |
 | Viewers | The worker keeps its own 64 KiB scrollback for each new viewer. The oldest viewer holds the input |
 | Read-only | Later viewers get a read-only notice once. The next viewer takes the input when the holder leaves |
+| Worker restart | The console waits for `JobSecrets` from the agent. Agents older than guest protocol 2 get no console |
 | Old guests | Guests without `console.sock` close the console channel with `this guest has no console socket` |
 
 | Close | Effect |

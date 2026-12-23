@@ -41,7 +41,7 @@ impl StopAtPhaseRequest {
 
     pub async fn forward(agent: &mut AgentClient) -> Result<()> {
         match agent.version() >= GUEST_STOP_AFTER_PHASE_SINCE {
-            true => agent.send(&WorkerToAgent::StopAfterPhase).await,
+            true => agent.send(WorkerToAgent::StopAfterPhase).await,
             false => agent.kill().await,
         }
     }

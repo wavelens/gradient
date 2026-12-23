@@ -12,6 +12,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use gradient_types::RepositoryLocation;
 use gradient_types::secret::SecretString;
+use gradient_util::error_cause_chain_formatting::truncate_error_text;
 use gradient_vm::{
     AddressLease, BudgetHold, DeviceConfig, DeviceHold, GUEST_BOOT_TIMEOUT, Guest, GuestBootError,
     GuestStorePassthrough, GuestSupervisorHostConfigurationError, MountConfig, NO_GUEST_BUDGET,
@@ -22,8 +23,9 @@ use gradient_wire::guest::{
     GuestNetwork, GuestSecret, RunJob, WorkerToAgent,
 };
 use gradient_wire::types::{
-    BuildFailureKind, DeviceRequest, ExecJob, ExecMetrics, GuestSize, UploadObject, check_phase,
+    BuildFailureKind, DeviceRequest, ExecJob, ExecMetrics, GuestSize, UploadObject,
 };
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -37,6 +39,7 @@ use super::exec_messages::ExecInbox;
 use super::guest_console_oom_kill_reporter::{
     GuestKernelOutOfMemoryKillLogScanner, OutOfMemoryDetection,
 };
+use super::guest_report_counts::GuestReportCounts;
 use super::host::{ExecHost, ExecJobLocation, VmHostResources};
 use super::image_files::{ensure_image_files_in_closure, resolve_image_files};
 use super::inventory::device_requests;
@@ -60,7 +63,7 @@ use crate::worker::cluster::ClusterStart;
 
 pub(super) const STORE_DIR: &str = "/nix/store/";
 const EXEC_KEY_PREFIX: &str = "exec:";
-const KILL_GRACE: Duration = Duration::from_secs(15);
+const PROGRAM_STOP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const NO_FREE_ADDRESS: &str = "No free guest addresses in `exec.subnet.v4`";
 const WORK_STAGING: &str = "work-staging";
 pub(super) const WORK_DISK_IMAGE: &str = "work.img";
@@ -425,6 +428,7 @@ pub struct GuestJob {
     pub keep_vm_running: KeepVmRunning,
     pub stop_at_phase_end: StopAtPhaseRequest,
     pub out_of_memory: OutOfMemoryDetection,
+    pub report_counts: GuestReportCounts,
 }
 
 pub async fn finish<R: ExecReport>(
@@ -440,25 +444,33 @@ pub async fn finish<R: ExecReport>(
             reporter,
         )
         .await;
-    if !matches!(followed, Followed::LeftRunning) {
-        let exit_code = match followed {
-            Followed::Exited(code) => Some(code),
-            _ => None,
-        };
-        job.channels.end(exit_code, agent, reporter).await;
-    }
-    let stop = match followed {
+    let (exit_code, outcome) = match followed {
         Followed::Exited(code) if code != 0 && job.stop_at_phase_end.requested() => {
-            return Err(Stop::Aborted.into_error());
+            (Some(code), Err(Stop::Aborted.into_error()))
         }
-        Followed::Exited(code) => return exit_result(code).map_err(anyhow::Error::from),
-        Followed::Ended(e) => return Err(e.into()),
-        Followed::LeftRunning => {
-            info!("the worker stops and leaves the exec job running in its guest");
-            return std::future::pending().await;
-        }
-        Followed::Stopped(stop) => stop,
+        Followed::Exited(code) => (Some(code), exit_result(code).map_err(anyhow::Error::from)),
+        Followed::Ended(e) => (None, Err(e.into())),
+        Followed::Stopped(stop) => (
+            stop_program(stop, agent, reporter, job).await,
+            Err(stop.into_error()),
+        ),
+        Followed::LeftRunning => leave_in_guest().await,
     };
+    job.channels.end(exit_code, agent, reporter).await;
+    outcome
+}
+
+async fn leave_in_guest<T>() -> T {
+    info!("the worker stops and leaves the exec job running in its guest");
+    std::future::pending().await
+}
+
+async fn stop_program<R: ExecReport>(
+    stop: Stop,
+    agent: &mut AgentClient,
+    reporter: &mut R,
+    job: &mut GuestJob,
+) -> Option<i32> {
     if let Some(line) = stop.log_line()
         && let Err(e) = reporter.note(&line).await
     {
@@ -466,11 +478,37 @@ pub async fn finish<R: ExecReport>(
     }
     if let Err(e) = agent.kill().await {
         warn!(error = %e, "could not ask the guest agent to stop the program");
+        return None;
     }
-    if stop != Stop::Aborted {
-        drain_until_exit(agent, reporter).await;
+    match stop {
+        Stop::Aborted => None,
+        _ => wait_for_exit_after_stop(agent, reporter, job).await,
     }
-    Err(stop.into_error())
+}
+
+async fn wait_for_exit_after_stop<R: ExecReport>(
+    agent: &mut AgentClient,
+    reporter: &mut R,
+    job: &mut GuestJob,
+) -> Option<i32> {
+    job.watchdog = Watchdog::new(Instant::now(), Some(PROGRAM_STOP_TIMEOUT), None);
+    job.keep_vm_running = KeepVmRunning::new(watch::channel(false).1, false, None);
+    match follow(agent, reporter, job).await {
+        Followed::Exited(code) => Some(code),
+        Followed::LeftRunning => leave_in_guest().await,
+        Followed::Stopped(Stop::Aborted) => None,
+        Followed::Stopped(_) => {
+            warn!(
+                "the program did not exit within {}s of the kill",
+                PROGRAM_STOP_TIMEOUT.as_secs()
+            );
+            None
+        }
+        Followed::Ended(e) => {
+            warn!(error = %e, "lost the guest agent after the kill");
+            None
+        }
+    }
 }
 
 pub async fn follow<R: ExecReport>(
@@ -487,35 +525,43 @@ pub async fn follow<R: ExecReport>(
         keep_vm_running,
         stop_at_phase_end,
         out_of_memory,
+        report_counts,
     } = job;
     let mut exited = None;
     loop {
         if let Some(code) = exited
             && !keep_vm_running.requested()
         {
-            return Followed::Exited(code);
+            tokio::select! {
+                () = abort.aborted() => return Followed::Stopped(Stop::Aborted),
+                () = answer_open_uploads(agent, uploads) => return Followed::Exited(code),
+            }
         }
         watchdog
             .update_vm_pinned_and_restart_max_silent_timer_on_unpin(keep_vm_running.requested());
-        let watched = tokio::select! {
-            biased;
-            () = leave_running.cancelled() => return Followed::LeftRunning,
-            () = keep_vm_running.changed() => continue,
-            () = stop_at_phase_end.arrived() => {
-                if let Err(e) = StopAtPhaseRequest::forward(agent).await {
-                    warn!(error = %e, "could not ask the guest agent to stop after the phase");
+        let watched = match watchdog.try_next(abort) {
+            _ if leave_running.is_cancelled() => return Followed::LeftRunning,
+            Some(stopped) => stopped,
+            None => tokio::select! {
+                biased;
+                () = leave_running.cancelled() => return Followed::LeftRunning,
+                () = keep_vm_running.changed() => continue,
+                () = stop_at_phase_end.arrived() => {
+                    if let Err(e) = StopAtPhaseRequest::forward(agent).await {
+                        warn!(error = %e, "could not ask the guest agent to stop after the phase");
+                    }
+                    continue;
                 }
-                continue;
-            }
-            event = channels.next_event() => {
-                channels.handle(event, agent, reporter).await;
-                continue;
-            }
-            Some((upload_id, error)) = uploads.next_settled() => {
-                answer_upload(agent, upload_id, error).await;
-                continue;
-            }
-            watched = async { watchdog.next(&mut agent.messages(), abort).await } => watched,
+                event = channels.next_event() => {
+                    channels.handle(event, agent, reporter).await;
+                    continue;
+                }
+                Some((upload_id, error)) = uploads.next_settled() => {
+                    answer_upload(agent, upload_id, error).await;
+                    continue;
+                }
+                watched = async { watchdog.next(&mut agent.messages(), abort).await } => watched,
+            },
         };
         let message = match watched {
             Watched::Item(Ok(message)) => message,
@@ -546,7 +592,7 @@ pub async fn follow<R: ExecReport>(
         ) {
             watchdog.saw_output();
         }
-        match forward(message, reporter).await {
+        match forward(message, reporter, report_counts).await {
             Ok(None) => {}
             Ok(Some(Followed::Exited(code))) => {
                 tokio::select! {
@@ -651,9 +697,8 @@ async fn take_side_message<R: ExecReport>(
                 .await;
         }
         AgentToWorker::JobSecrets { secrets, token } => {
-            channels.mask_console(&named_secrets_to_hide_in_exec_job_console_output(
-                &secrets, &token,
-            ));
+            let secrets = named_secrets_to_hide_in_exec_job_console_output(&secrets, &token);
+            channels.open_console_once(&secrets, agent, reporter).await;
         }
         AgentToWorker::UploadStart {
             upload_id,
@@ -687,7 +732,7 @@ async fn answer_open_uploads(agent: &mut AgentClient, uploads: &mut GuestUploads
 
 async fn answer_upload(agent: &mut AgentClient, upload_id: u64, error: Option<String>) {
     let settled = WorkerToAgent::UploadSettled { upload_id, error };
-    if let Err(e) = agent.send(&settled).await {
+    if let Err(e) = agent.send(settled).await {
         warn!(upload_id, error = %e, "could not tell the guest agent an upload settled");
     }
 }
@@ -704,6 +749,7 @@ pub fn exit_result(code: i32) -> Result<(), BuildError> {
 async fn forward<R: ExecReport>(
     message: AgentToWorker,
     reporter: &mut R,
+    report_counts: &mut GuestReportCounts,
 ) -> Result<Option<Followed>> {
     match message {
         AgentToWorker::Ready { agent_version } => {
@@ -716,13 +762,14 @@ async fn forward<R: ExecReport>(
             name,
             payload,
             finish_on_abort,
-        } => match check_phase(&name, &payload) {
+        } => match report_counts.count_phase_message(&name, &payload) {
             Ok(()) => reporter.phase(name, payload, finish_on_abort).await?,
-            Err(reason) => warn!(%reason, "phase of the program dropped"),
+            Err(Some(note)) => reporter.note(&note).await?,
+            Err(None) => {}
         },
         AgentToWorker::SetupFailed { message } => {
             return Ok(Some(Followed::Ended(BuildError::permanent(anyhow!(
-                message
+                truncate_error_text(&message)
             )))));
         }
         AgentToWorker::JobLost => {
@@ -737,7 +784,11 @@ async fn forward<R: ExecReport>(
         }
         AgentToWorker::JobSecrets { .. } => debug!("job secrets from the guest agent dropped"),
         AgentToWorker::GuestShutdown => debug!("guest shutdown after the program end dropped"),
-        AgentToWorker::ResourceUsageWindow(m) => reporter.send_usage_window(m).await,
+        AgentToWorker::ResourceUsageWindow(m) => {
+            if report_counts.count_window_if_allowed(&m) {
+                reporter.send_usage_window(m).await;
+            }
+        }
         AgentToWorker::UploadStart { upload_id, .. }
         | AgentToWorker::UploadChunk { upload_id, .. }
         | AgentToWorker::UploadEnd { upload_id } => {
@@ -745,22 +796,6 @@ async fn forward<R: ExecReport>(
         }
     }
     Ok(None)
-}
-
-async fn drain_until_exit<R: ExecReport>(agent: &mut AgentClient, reporter: &mut R) {
-    let drain = async {
-        while let Ok(Some(message)) = agent.next().await {
-            if !matches!(forward(message, reporter).await, Ok(None)) {
-                return;
-            }
-        }
-    };
-    if tokio::time::timeout(KILL_GRACE, drain).await.is_err() {
-        warn!(
-            "the program did not exit within {}s of the kill",
-            KILL_GRACE.as_secs()
-        );
-    }
 }
 
 pub(super) struct ExecRun<'a> {
@@ -902,6 +937,7 @@ impl ExecRun<'_> {
                     guest.state().size.memory_mb,
                 ),
             ),
+            report_counts: GuestReportCounts::default(),
         };
         finish(&mut agent, &mut *self.updater, &mut job).await
     }
@@ -1275,6 +1311,7 @@ mod tests {
             out_of_memory: OutOfMemoryDetection::ScanKernelConsoleLog(
                 GuestKernelOutOfMemoryKillLogScanner::new(Path::new(""), 500),
             ),
+            report_counts: GuestReportCounts::default(),
         }
     }
 
@@ -1469,7 +1506,108 @@ mod tests {
                 Reported::Started,
                 Reported::Note("program produced no output for 1s (maxSilent exceeded)".into()),
                 Reported::Output(b"bye".to_vec()),
+                Reported::Exited(143),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn uploads_of_a_program_stopped_by_a_timeout_are_kept() {
+        let (mut agent, mut guest) = connected().await;
+        let fake_agent = async move {
+            let kill = guest.recv::<WorkerToAgent>().await.unwrap();
+            assert_eq!(kill, Some(WorkerToAgent::Kill));
+            for message in [
+                AgentToWorker::UploadStart {
+                    upload_id: 1,
+                    path: "model/w.bin".into(),
+                    size: 3,
+                },
+                AgentToWorker::UploadChunk {
+                    upload_id: 1,
+                    data: b"abc".to_vec(),
+                },
+                AgentToWorker::UploadEnd { upload_id: 1 },
+            ] {
+                guest.send(&message).await.unwrap();
+            }
+            let settled = guest.recv::<WorkerToAgent>().await.unwrap();
+            guest
+                .send(&AgentToWorker::Exited { code: 143 })
+                .await
+                .unwrap();
+            (settled, guest)
+        };
+        let mut recorder = Recorder::default();
+        let uploaded = recorder.1.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = GuestJob {
+            uploads: GuestUploads::new(dir.path().join("outputs"), 1024),
+            ..guest_job(Watchdog::new(
+                Instant::now(),
+                Some(Duration::from_millis(100)),
+                None,
+            ))
+        };
+
+        let (finished, (settled, _guest)) =
+            tokio::join!(finish(&mut agent, &mut recorder, &mut job), fake_agent);
+
+        assert_eq!(
+            finished
+                .unwrap_err()
+                .downcast_ref::<BuildError>()
+                .unwrap()
+                .kind,
+            BuildFailureKind::Timeout
+        );
+        assert_eq!(
+            settled,
+            Some(WorkerToAgent::UploadSettled {
+                upload_id: 1,
+                error: None
+            })
+        );
+        assert_eq!(
+            *uploaded.lock().unwrap(),
+            [("model/w.bin".to_owned(), b"abc".to_vec())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn constant_console_input_does_not_delay_the_total_timeout() {
+        let (mut agent, _guest) = connected().await;
+        let (commands, channels) = job_channels(true);
+        let mut job = GuestJob {
+            channels,
+            ..guest_job(Watchdog::new(
+                Instant::now(),
+                Some(Duration::from_secs(5)),
+                None,
+            ))
+        };
+        let typing = async {
+            loop {
+                let sent = commands.send(GuestChannelCommand::Data {
+                    channel_id: 9,
+                    data: b"x".to_vec(),
+                });
+                if sent.await.is_err() {
+                    return;
+                }
+                tokio::time::advance(Duration::from_millis(100)).await;
+            }
+        };
+        let mut recorder = Recorder::default();
+
+        let followed = tokio::select! {
+            followed = follow(&mut agent, &mut recorder, &mut job) => followed,
+            () = typing => panic!("the job channels closed"),
+        };
+
+        assert!(
+            matches!(followed, Followed::Stopped(Stop::Total(_))),
+            "{followed:?}"
         );
     }
 
@@ -2058,7 +2196,16 @@ mod tests {
 
         assert_eq!(
             reported,
-            [Reported::Phase("small".into()), Reported::Exited(0)]
+            [
+                Reported::Note(
+                    "phase dropped: phase name must be 1 to 128 printable characters".into()
+                ),
+                Reported::Note(
+                    "phase dropped: phase payload is 65537 bytes, the limit is 65536".into()
+                ),
+                Reported::Phase("small".into()),
+                Reported::Exited(0)
+            ]
         );
     }
 
@@ -2080,6 +2227,7 @@ mod tests {
         let followed = forward(
             AgentToWorker::ResourceUsageWindow(window.clone()),
             &mut recorder,
+            &mut GuestReportCounts::default(),
         )
         .await
         .unwrap();

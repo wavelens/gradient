@@ -12,7 +12,7 @@ use gradient_wire::guest::GuestSecret;
 use tokio::sync::watch;
 use tracing::debug;
 
-use super::agent_client::AgentClient;
+use super::agent_client::{AgentClient, MESSAGE_ACCEPT_TIMEOUT};
 use super::channels::{GuestChannelMux, MuxAction};
 use super::exec_messages::{
     GuestChannelCommand, GuestChannelInbox, GuestChannelReadBytesByChannelId,
@@ -53,8 +53,14 @@ impl JobChannels {
         }
     }
 
-    pub fn mask_console(&mut self, secrets: &[GuestSecret]) {
-        self.mux.mask_console(secrets);
+    pub async fn open_console_once<R: ExecReport>(
+        &mut self,
+        secrets: &[GuestSecret],
+        agent: &mut AgentClient,
+        reporter: &mut R,
+    ) {
+        let actions = self.mux.open_console_once(secrets);
+        self.apply(actions, agent, reporter).await;
     }
 
     pub async fn next_event(&mut self) -> ChannelEvent {
@@ -148,7 +154,7 @@ impl JobChannels {
         while let Some(action) = pending.pop_front() {
             match action {
                 MuxAction::ToAgent(message) => {
-                    if let Err(e) = agent.send(&message).await {
+                    if let Err(e) = agent.send(message).await {
                         debug!(error = %e, "a guest channel frame did not reach the agent");
                     }
                 }
@@ -188,10 +194,12 @@ impl JobChannels {
     }
 
     async fn write_console(&mut self, data: &[u8]) -> bool {
-        match self.console.as_mut() {
-            Some(console) => console.write(data).await.is_ok(),
-            None => true,
-        }
+        let Some(console) = self.console.as_mut() else {
+            return true;
+        };
+        tokio::time::timeout(MESSAGE_ACCEPT_TIMEOUT, console.write(data))
+            .await
+            .is_ok_and(|written| written.is_ok())
     }
 }
 

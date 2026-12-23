@@ -51,13 +51,22 @@ impl Watchdog {
         self.silent_limit_paused = pinned;
     }
 
+    pub fn try_next<T>(&self, abort: &AbortSignal) -> Option<Watched<T>> {
+        if abort.is_aborted() {
+            return Some(Watched::Aborted);
+        }
+        self.total
+            .filter(|&total| self.started.elapsed() >= total)
+            .map(Watched::TotalExceeded)
+    }
+
     pub async fn next<S: Stream + Unpin>(
         &mut self,
         stream: &mut S,
         abort: &mut AbortSignal,
     ) -> Watched<S::Item> {
-        if abort.is_aborted() {
-            return Watched::Aborted;
+        if let Some(stopped) = self.try_next(abort) {
+            return stopped;
         }
         let silent = self.silent.filter(|_| !self.silent_limit_paused);
         tokio::select! {

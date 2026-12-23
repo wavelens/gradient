@@ -18,6 +18,7 @@ use super::channels::GuestChannelMux;
 use super::checkout::{WorkSource, checkout_work};
 use super::exec_messages::ExecInbox;
 use super::guest_console_oom_kill_reporter::OutOfMemoryDetection;
+use super::guest_report_counts::GuestReportCounts;
 use super::job::{
     ExecRun, GuestJob, finish, flake_dir_of, named_secrets_to_hide_in_exec_job_console_output,
     program_store_path, unless_aborted,
@@ -167,6 +168,7 @@ impl ExecRun<'_> {
             keep_vm_running: KeepVmRunning::new(inbox.keep_vm_running, false, None),
             stop_at_phase_end: StopAtPhaseRequest::new(inbox.stop_at_phase_end),
             out_of_memory: OutOfMemoryDetection::OomKillInMemoryEvents(memory_events),
+            report_counts: GuestReportCounts::default(),
         };
         finish(&mut agent, &mut *self.updater, &mut job).await
     }

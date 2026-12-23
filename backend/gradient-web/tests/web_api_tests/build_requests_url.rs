@@ -79,7 +79,7 @@ fn mock_database_for_successful_build_request_with_commit_and_evaluation_ids(
         .append_query_results([vec![gradient_entity::evaluation::Model {
             id: evaluation,
             task: Some(task_id()),
-            repository: format!("git+{REPO}?rev={REV}"),
+            repository: REPO.into(),
             commit,
             wildcard: "packages.x86_64-linux.hello".into(),
             concurrent: true,

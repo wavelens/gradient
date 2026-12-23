@@ -17,6 +17,8 @@ pub mod context;
 #[cfg(feature = "exec")]
 pub mod guest_console_oom_kill_reporter;
 #[cfg(feature = "exec")]
+pub mod guest_report_counts;
+#[cfg(feature = "exec")]
 pub mod host;
 #[cfg(feature = "exec")]
 mod image_files;
