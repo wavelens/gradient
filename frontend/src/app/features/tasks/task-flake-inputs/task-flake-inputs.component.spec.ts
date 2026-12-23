@@ -300,7 +300,6 @@ describe('TaskFlakeInputsComponent - validation', () => {
     ['github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567', false],
     ['git+https://host/repo?ref=main&rev=abc', false],
     ['https://host/x.tar.gz?narHash=sha256-abc', false],
-    ['path:/nix/store/abc-source', false],
   ])('warns inline that %s is unpinned: %s and still saves it', (url, warns) => {
     const { fixture, component, create } = withWrites();
     component.startCreate();

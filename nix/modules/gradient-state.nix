@@ -302,16 +302,16 @@
         type = types.nullOr types.str;
         default = null;
         description = ''
-          Flake reference overriding this input. `null` together with `keep_url` force-updates
-          the input from the URL declared in the task's {file}`flake.nix`.
+          Flake reference to replace this input. Keep `null` together with `keep_url`.
         '';
       };
       keep_url = mkOption {
         type = types.bool;
         default = false;
         description = ''
-          Whether to force-update this input from its flake-declared URL. Mutually exclusive with
-          `url`; set exactly one of the two.
+          Pull requests that update flake inputs include this input. The URL is the one declared
+          in {file}`flake.nix`. Normal evaluations use the revision from {file}`flake.lock`.
+          Set either `url` or `keep_url`, not both.
         '';
       };
     };

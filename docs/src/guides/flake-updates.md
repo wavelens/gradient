@@ -16,7 +16,7 @@ Pull requests carry `flake.lock` bumps. Successful builds of the updated flake p
 
 === "UI"
 
-    On the task, go to **Settings -> Flake Inputs -> New Override**. Fill in the **Input Name** and turn on **Force update using the URL declared in flake.nix**.
+    On the task, go to **Settings -> Flake Inputs -> New Override**. Fill in the **Input Name** and turn on **Include in update pull requests (URL from flake.nix)**.
 
 === "Declarative"
 

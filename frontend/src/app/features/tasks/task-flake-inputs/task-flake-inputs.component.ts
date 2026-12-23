@@ -41,7 +41,7 @@ interface FlakeInputFormState {
 const INPUT_NAME_CHARS = /^[A-Za-z0-9_\-*?[\]]+$/;
 const INPUT_NAME_START = /^[A-Za-z_]/;
 const GLOB = /[*?[]/;
-const pinnedNixFlakeUrlRegExp = /[?&](?:rev|narHash)=|^path:\/nix\/store\/|^(?:github|gitlab|sourcehut):[^/?]+\/[^/?]+\/[0-9a-f]{40}(?:[?#]|$)/;
+const pinnedNixFlakeUrlRegExp = /[?&](?:rev|narHash)=|^(?:github|gitlab|sourcehut):[^/?]+\/[^/?]+\/[0-9a-f]{40}(?:[?#]|$)/;
 
 const DEFAULT_FORM: FlakeInputFormState = {
   input_name: '',
@@ -256,7 +256,7 @@ export class TaskFlakeInputsComponent implements OnInit {
   }
 
   modeLabel(override: FlakeInputOverrideOut): string {
-    return override.url === null ? 'Force update' : 'URL override';
+    return override.url === null ? 'Update pull requests' : 'URL override';
   }
 
   isPattern(override: FlakeInputOverrideOut): boolean {

@@ -113,7 +113,7 @@ describe('ActionFormComponent', () => {
     fixture.componentInstance.onTypeChange('open_pr');
     fixture.detectChanges();
     const hint = document.body.querySelector('[data-testid="flake-override-hint"]');
-    expect(hint?.textContent).toContain('Force update using the URL declared in flake.nix');
+    expect(hint?.textContent).toContain('Include in update pull requests (URL from flake.nix)');
     expect(hint?.querySelector('a')?.getAttribute('href')).toBe('/project/acme/task/web/flake-inputs');
   });
 
