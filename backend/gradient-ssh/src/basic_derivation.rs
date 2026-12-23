@@ -6,16 +6,18 @@
 
 use crate::session::Session;
 use crate::store_paths::StoredPathInfo;
+use gradient_graph::derivation_closure_input_addressed_output_verification::check_input_addressed_output_paths;
 use gradient_types::StorePathMapper;
 use gradient_util::nar::single_file_nar;
 use harmonia_protocol::valid_path_info::{UnkeyedValidPathInfo, ValidPathInfo};
 use harmonia_store_aterm::print_derivation_aterm;
 use harmonia_store_content_address::ContentAddress;
 use harmonia_store_derivation::derivation::{BasicDerivation, DerivationInputs, DerivationT};
+use harmonia_store_derivation::derived_path::SingleDerivedPath;
 use harmonia_store_path::{StoreDir, StorePath};
 use harmonia_store_path_info::NarHash;
 use harmonia_utils_hash::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 struct DrvFile {
     path: StorePath,
@@ -52,7 +54,38 @@ fn drv_file(drv: &BasicDerivation) -> anyhow::Result<DrvFile> {
     })
 }
 
+fn check_recomputable_output_paths(drv: &BasicDerivation) -> anyhow::Result<()> {
+    let path = drv_file(drv)?.path;
+    let without_input_derivations = DerivationT {
+        name: drv.name.clone(),
+        outputs: drv.outputs.clone(),
+        inputs: drv
+            .inputs
+            .iter()
+            .cloned()
+            .map(SingleDerivedPath::Opaque)
+            .collect(),
+        platform: drv.platform.clone(),
+        builder: drv.builder.clone(),
+        args: drv.args.clone(),
+        env: drv.env.clone(),
+        structured_attrs: drv.structured_attrs.clone(),
+    };
+    check_input_addressed_output_paths(
+        &HashMap::from([(path, without_input_derivations)]),
+        &HashMap::new(),
+    )
+    .map(|_| ())
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "Gradient can't verify the output path of {} without its input derivations. Copy the .drv file to Gradient with its inputs and build the .drv path.",
+            drv.name
+        )
+    })
+}
+
 pub async fn import(session: &Session, drv: &BasicDerivation) -> anyhow::Result<String> {
+    check_recomputable_output_paths(drv)?;
     let (info, nar) = stored_drv(drv, &session.mapper)?;
     crate::ingest::import(session, &info, nar.as_slice()).await?;
     Ok(info.path.full())
@@ -86,10 +119,37 @@ fn stored_drv(
 mod tests {
     use super::*;
     use harmonia_store_aterm::parse_derivation_aterm;
-    use harmonia_store_derivation::derived_path::SingleDerivedPath;
 
     const ATERM: &[u8] = include_bytes!("../testdata/go-modules.drv");
     const PATH: &str = include_str!("../testdata/go-modules.drv.path");
+
+    #[test]
+    fn a_derivation_without_its_input_derivations_is_refused_with_the_way_to_build_it() {
+        let named = |aterm: &[u8], name: &str| BasicDerivation {
+            name: name.parse().expect("name"),
+            ..basic(aterm)
+        };
+        let dep = named(
+            include_bytes!("../testdata/input-addressed-dep.drv"),
+            drv_name(include_str!("../testdata/input-addressed-dep.drv.path")),
+        );
+        let top = named(
+            include_bytes!("../testdata/input-addressed-top.drv"),
+            drv_name(include_str!("../testdata/input-addressed-top.drv.path")),
+        );
+
+        check_recomputable_output_paths(&basic(ATERM)).expect("fixed output");
+        check_recomputable_output_paths(&dep).expect("no input derivations");
+        let refused = check_recomputable_output_paths(&top)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("build the .drv path"), "{refused}");
+    }
+
+    fn drv_name(path: &str) -> &str {
+        let (_, name) = path.trim().split_once('-').expect("name");
+        name.trim_end_matches(".drv")
+    }
 
     fn basic(aterm: &[u8]) -> BasicDerivation {
         let drv = parse_derivation_aterm(
