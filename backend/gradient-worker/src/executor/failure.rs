@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::panic::AssertUnwindSafe;
+
+use anyhow::anyhow;
+use futures::FutureExt;
 use gradient_derivation::FileToAddByHand;
 use gradient_wire::messages::{BuildFailureKind, BuildMetrics};
 use gradient_worker_client::connection::{Unresponsive, WriterUnavailable};
@@ -80,6 +84,25 @@ impl BuildError {
             JobAborted(format!("build aborted by server: {drv_path}")).into(),
         )
     }
+}
+
+pub(crate) async fn run_job_catching_panic<T>(
+    job: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    AssertUnwindSafe(job)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|panic| {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("panic without a message");
+            Err(
+                BuildError::permanent(anyhow!("the worker hit an internal error: {message}"))
+                    .into(),
+            )
+        })
 }
 
 #[derive(Debug)]
@@ -264,6 +287,19 @@ pub(crate) fn failure_metrics(e: &anyhow::Error) -> Option<BuildMetrics> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_panic_of_a_job_is_a_permanent_failure_with_its_message() {
+        let failed = run_job_catching_panic::<()>(async { panic!("index {} is gone", 3) })
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            failed.to_string(),
+            "the worker hit an internal error: index 3 is gone"
+        );
+        assert_eq!(wire_failure(&failed).0, BuildFailureKind::Permanent);
+    }
 
     #[test]
     fn classify_and_looks_like_oom() {

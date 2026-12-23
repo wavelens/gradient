@@ -26,7 +26,7 @@ use super::job_channels::JobChannels;
 use super::keep_vm::KeepVmRunning;
 use super::stop_at_phase::StopAtPhaseRequest;
 use super::uploads::{GuestUploads, guest_upload_staging_bytes_from_requested_disk_mb};
-use crate::executor::failure::BuildError;
+use crate::executor::failure::{BuildError, run_job_catching_panic};
 use crate::executor::watchdog::Watchdog;
 use crate::proto::credentials::JobCredentials;
 
@@ -126,9 +126,8 @@ impl ExecRun<'_> {
         inbox: ExecInbox,
     ) -> Result<()> {
         let attempt = units.new_attempt();
-        let outcome = self
-            .run_on_attempt(units, &attempt, credentials, inbox)
-            .await;
+        let outcome =
+            run_job_catching_panic(self.run_on_attempt(units, &attempt, credentials, inbox)).await;
         units.stop_attempt(&attempt).await;
         outcome
     }

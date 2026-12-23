@@ -31,6 +31,7 @@ use crate::count::clamp_to_u32;
 use crate::exec::exec_messages::ExecInbox;
 use crate::exec::exec_messages::{GuestChannelCommand, GuestChannelReadBytesByChannelId};
 use crate::executor::AbortSignal;
+use crate::executor::failure::run_job_catching_panic;
 use crate::executor::timeline::JobTimeline;
 use crate::exit_clock;
 use crate::nix::store::LocalNixStore;
@@ -552,7 +553,7 @@ impl WorkerJobs {
             reason = "reports back on done_tx and aborts through the registry"
         )]
         tokio::spawn(async move {
-            let result = job.await;
+            let result = run_job_catching_panic(job).await;
             if let Some(jobs) = jobs.upgrade() {
                 jobs.mark_work_ended(&job_id);
             }

@@ -26,6 +26,7 @@ use crate::exec::exec_messages::{ExecInbox, GuestChannelCommand};
 #[cfg(feature = "exec")]
 use crate::exec::job::lease_guest_address;
 use crate::executor::eval_split::SplitMember;
+use crate::executor::failure::run_job_catching_panic;
 use crate::executor::timeline::{JobTimeline, TimelineSnapshot};
 use crate::executor::{AbortSignal, EarlyBuildInputs, JobExecutor};
 use crate::exit_clock;
@@ -180,8 +181,8 @@ async fn stop_budget_elapsed(deadline: Option<tokio::time::Instant>) {
 
 pub(super) struct MessageLoopState {
     writer: ProtoWriter,
-    jobs: Arc<WorkerJobs>,
     side: Side,
+    jobs: Arc<WorkerJobs>,
     holds: ClusterHolds,
     channels: ClusterChannels,
     session_slots: SessionSlots,
@@ -204,8 +205,8 @@ pub(super) struct MessageLoopState {
 impl MessageLoopState {
     pub(super) fn new(
         writer: ProtoWriter,
-        jobs: &Arc<WorkerJobs>,
         side: Side,
+        jobs: &Arc<WorkerJobs>,
         session_slots: SessionSlots,
         config: WorkerConfig,
         executor: JobExecutor,
@@ -215,8 +216,8 @@ impl MessageLoopState {
         session_slots.mark_connected();
         Self {
             writer,
-            jobs: Arc::clone(jobs),
             side,
+            jobs: Arc::clone(jobs),
             holds: ClusterHolds::default(),
             channels,
             session_slots,
@@ -996,7 +997,7 @@ impl MessageLoopState {
             reason = "reports back on done_tx and aborts through the registry"
         )]
         tokio::spawn(async move {
-            let result = run_job(
+            let result = run_job_catching_panic(run_job(
                 executor,
                 job,
                 &mut updater,
@@ -1006,7 +1007,7 @@ impl MessageLoopState {
                 exec_inbox,
                 exec_member,
                 early_inputs,
-            )
+            ))
             .await;
             if let Some(jobs) = jobs.upgrade() {
                 jobs.mark_work_ended(&job_id);
@@ -1196,10 +1197,10 @@ impl MessageLoopState {
     }
 
     async fn on_auth_challenge(&mut self, peers: Vec<String>) -> Result<()> {
-        debug!(
         if self.side == Side::Inbound {
             bail!("The server opened this connection, so the worker doesn't send tokens.");
         }
+        debug!(
             ?peers,
             "mid-connection AuthChallenge - sending AuthResponse"
         );
@@ -1476,8 +1477,8 @@ mod tests {
         let jobs = Arc::new(WorkerJobs::new(&config, session_slots.usage()));
         let state = MessageLoopState::new(
             writer,
-            &jobs,
             Side::Outbound,
+            &jobs,
             session_slots,
             config,
             executor,
@@ -1548,7 +1549,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[tokio::test]
     async fn only_a_server_the_worker_connected_to_receives_its_tokens() {
         for (side, receives_tokens) in [(Side::Outbound, true), (Side::Inbound, false)] {
             let (mut state, mut server, _slot_counts, _gcroots) =
@@ -1572,6 +1572,7 @@ mod tests {
         }
     }
 
+    #[tokio::test]
     async fn an_abort_job_ends_a_job_waiting_for_its_inputs_without_a_report() {
         let (mut state, _server, _slot_counts, _gcroots) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(

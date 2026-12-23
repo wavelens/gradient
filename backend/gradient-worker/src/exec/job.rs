@@ -51,7 +51,7 @@ use super::uploads::{
 };
 use super::work_disk::{WorkDiskError, build_work_disk};
 use crate::executor::AbortSignal;
-use crate::executor::failure::{BuildError, JobAborted};
+use crate::executor::failure::{BuildError, JobAborted, run_job_catching_panic};
 use crate::executor::watchdog::{Watchdog, Watched};
 use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
 use crate::nix::store::LocalNixStore;
@@ -256,9 +256,14 @@ pub async fn execute(
         None => run.lease_address(vm)?,
     };
     let (mut guest, budget, image_root) = run.take_guest(vm, source).await?;
-    let outcome = run
-        .run_in_guest(&mut guest, &devices, address.as_ref(), credentials, inbox)
-        .await;
+    let outcome = run_job_catching_panic(run.run_in_guest(
+        &mut guest,
+        &devices,
+        address.as_ref(),
+        credentials,
+        inbox,
+    ))
+    .await;
     vm.pool
         .retire(guest, (devices, image_root, address, budget));
     outcome

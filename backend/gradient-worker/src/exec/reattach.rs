@@ -25,7 +25,7 @@ use super::state::StoredJob;
 use super::stop_at_phase::StopAtPhaseRequest;
 use super::uploads::{GuestUploads, guest_upload_staging_bytes_from_requested_disk_mb};
 use crate::executor::AbortSignal;
-use crate::executor::failure::BuildError;
+use crate::executor::failure::{BuildError, run_job_catching_panic};
 use crate::executor::watchdog::Watchdog;
 use crate::proto::job::JobUpdater;
 
@@ -71,7 +71,8 @@ pub async fn resume(
             },
         stored,
     } = resumed;
-    let outcome = follow_again(host, &guest, &stored, updater, abort, inbox).await;
+    let outcome =
+        run_job_catching_panic(follow_again(host, &guest, &stored, updater, abort, inbox)).await;
     if let Some(vm) = host.vm_resources() {
         vm.pool.retire(guest, (devices, address, budget));
     }
@@ -172,8 +173,8 @@ mod tests {
             usb_bus_ids: Vec::new(),
             per_job_dirs: Vec::new(),
             size: Default::default(),
-        }
             image: None,
+        }
     }
 
     fn stored(sent_to_agent: bool) -> StoredJob {
