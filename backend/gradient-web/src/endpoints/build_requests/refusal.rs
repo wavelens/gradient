@@ -44,6 +44,8 @@ pub(crate) enum BuildRequestRefusal {
     BlobNotExpected { name: String },
     #[error("Failed to read field bytes: {reason}")]
     UnreadableFieldBytes { reason: String },
+    #[error("The size of {name} does not match the size in the manifest")]
+    BlobSizeMismatch { name: String },
     #[error("hash mismatch for {name}")]
     BlobHashMismatch { name: String },
     #[error("Failed to read nar: {reason}")]
@@ -113,6 +115,7 @@ impl Refusal for BuildRequestRefusal {
             | Self::MissingFieldName
             | Self::BlobNotExpected { .. }
             | Self::UnreadableFieldBytes { .. }
+            | Self::BlobSizeMismatch { .. }
             | Self::BlobHashMismatch { .. }
             | Self::UnreadableNar { .. }
             | Self::MissingNarField

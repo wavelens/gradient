@@ -5,6 +5,7 @@
  */
 
 use crate::error::WebResult;
+use crate::refusal::SharedRefusal;
 use axum::body::Bytes;
 use gradient_db::chunked_upload_queries::{
     ChunkedUploadKey, append_chunk_at_offset, delete_chunked_upload_if_try_id_matches,
@@ -13,6 +14,8 @@ use gradient_db::chunked_upload_queries::{
 use gradient_storage::NarStore;
 use sea_orm::ConnectionTrait;
 use uuid::Uuid;
+
+const MAX_CHUNKS_PER_UPLOAD: usize = 10_000;
 
 /// Return the authoritative `received` count. Save nothing for a chunk at an offset that differs
 /// from the byte count already received. Only one request can count for the same offset, even when
@@ -40,8 +43,14 @@ pub(crate) async fn write_chunk_at_offset<C: ConnectionTrait>(
     let Some(upload) = find_chunked_upload(db, key).await? else {
         return Ok(0);
     };
-    if upload.received_bytes != offset {
+    if upload.received_bytes != offset || body.is_empty() {
         return Ok(upload.received_bytes);
+    }
+    if upload.chunk_ids.len() >= MAX_CHUNKS_PER_UPLOAD {
+        return Err(SharedRefusal::TooManyUploadChunks {
+            max: MAX_CHUNKS_PER_UPLOAD,
+        }
+        .into());
     }
     let chunk_id = nar_storage
         .write_upload_chunk(upload.upload_try_id, body)

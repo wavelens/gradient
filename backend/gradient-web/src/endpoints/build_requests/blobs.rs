@@ -21,6 +21,7 @@ use axum::Json;
 use axum::extract::multipart::Field;
 use axum::extract::{Multipart, State};
 pub use gradient_api_types::BlobsResponse;
+use gradient_api_types::ManifestEntry;
 use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_storage::NarStore;
@@ -79,6 +80,9 @@ pub async fn post_blobs(
     let missing: HashSet<String> =
         serde_json::from_value(session.missing.clone()).context("corrupt session.missing JSON")?;
 
+    let manifest: Vec<ManifestEntry> = serde_json::from_value(session.manifest.clone())
+        .context("corrupt session.manifest JSON")?;
+
     let mut uploaded = 0;
     let mut remaining = missing.len();
     while let Some(field) =
@@ -89,7 +93,7 @@ pub async fn post_blobs(
                 reason: e.to_string(),
             })?
     {
-        let blob = verified_blob(field, &missing).await?;
+        let blob = verified_blob(field, &missing, &manifest).await?;
         let name = blob.name.clone();
         store_blob(&state.web_db, &state.nar_storage, session.project, blob).await?;
         let left = gradient_db::upload_sessions::remove_missing_blob_hash_and_count_remaining(
@@ -108,7 +112,11 @@ pub async fn post_blobs(
     }))
 }
 
-async fn verified_blob(field: Field<'_>, missing: &HashSet<String>) -> WebResult<VerifiedBlob> {
+async fn verified_blob(
+    field: Field<'_>,
+    missing: &HashSet<String>,
+    manifest: &[ManifestEntry],
+) -> WebResult<VerifiedBlob> {
     let name = field
         .name()
         .ok_or(BuildRequestRefusal::MissingFieldName)?
@@ -127,6 +135,13 @@ async fn verified_blob(field: Field<'_>, missing: &HashSet<String>) -> WebResult
             reason: e.to_string(),
         })?;
 
+    let size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+    if manifest
+        .iter()
+        .any(|entry| entry.hash == name && entry.size != size)
+    {
+        return Err(BuildRequestRefusal::BlobSizeMismatch { name }.into());
+    }
     if blake3::hash(&data).as_bytes() != &hash {
         return Err(BuildRequestRefusal::BlobHashMismatch { name }.into());
     }

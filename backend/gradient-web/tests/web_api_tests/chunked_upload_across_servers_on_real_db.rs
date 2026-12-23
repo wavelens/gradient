@@ -236,3 +236,45 @@ async fn duplicate_offset_keeps_first_chunk() {
     );
     stop_servers_drop_database(setup).await;
 }
+
+#[tokio::test]
+async fn empty_chunk_after_the_first_one_stores_nothing() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (_, compressed) = example_nar_and_zstd_bytes();
+    let total = compressed.len() as u64;
+
+    let received = [
+        send_nar_chunk(&setup, 0, 0, &compressed).await,
+        send_nar_chunk(&setup, 0, total, &[]).await,
+        send_nar_chunk(&setup, 1, total, &[]).await,
+    ];
+
+    assert_eq!(received, [total; 3]);
+    assert_eq!(
+        count_chunk_files(&setup.nar_dir.path().join("upload-chunks")),
+        1
+    );
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn upload_with_ten_thousand_chunks_accepts_no_further_chunk() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (_, compressed) = example_nar_and_zstd_bytes();
+    let offset = send_nar_chunk(&setup, 0, 0, &compressed).await;
+    setup
+        .db
+        .execute("UPDATE chunked_uploads SET chunk_ids = array_fill(chunk_ids[1], ARRAY[10000])")
+        .await;
+
+    setup.servers[0]
+        .put(&format!(
+            "{}/{UPLOADED_STORE_PATH_HASH}/chunk?offset={offset}",
+            nar_upload_path(&setup)
+        ))
+        .add_header("authorization", setup.authorization.clone())
+        .bytes(b"more".to_vec().into())
+        .await
+        .assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+    stop_servers_drop_database(setup).await;
+}

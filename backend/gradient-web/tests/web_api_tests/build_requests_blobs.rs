@@ -217,3 +217,34 @@ async fn rejects_session_not_found() {
 
     res.assert_status(StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn rejects_blob_with_another_size_than_its_manifest_entry() {
+    let (db, auth) = signed_in();
+    let upload = UploadSessionId::now_v7();
+    let payload = b"a real source file".to_vec();
+    let payload_hex = hex_hash_of(&payload);
+    let session = gradient_entity::upload_session::Model {
+        manifest: serde_json::json!([{ "path": "flake.nix", "hash": payload_hex, "size": 1 }]),
+        ..upload_session(upload, vec![payload_hex.clone()], false, false)
+    };
+    let db = db
+        .append_query_results([vec![session]])
+        .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
+        .append_query_results([vec![write_role()]]);
+
+    let res = make_test_server(db.into_connection())
+        .post(&blobs_url(upload))
+        .add_header("authorization", auth)
+        .multipart(MultipartForm::new().add_part(payload_hex, Part::bytes(payload)))
+        .await;
+
+    res.assert_status(StatusCode::BAD_REQUEST);
+    let body: Value = res.json();
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("does not match the size")),
+        "{body}"
+    );
+}

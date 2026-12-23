@@ -99,6 +99,8 @@ pub enum SharedRefusal {
         input_name: String,
         store_path: String,
     },
+    #[error("An upload can have at most {max} chunks. Send larger chunks.")]
+    TooManyUploadChunks { max: usize },
     #[error("API key not allowed from this source IP")]
     SourceIpNotAllowed,
     #[error("invalid allowed_ips entry '{entry}': {reason}")]
@@ -159,6 +161,7 @@ impl Refusal for SharedRefusal {
             | Self::InvalidAllowedIp { .. }
             | Self::RepositoryStateFetchFailed { .. } => RefusalStatus::BadRequest,
             Self::LastAdmin(_) | Self::WorkerManagedByState => RefusalStatus::Conflict,
+            Self::TooManyUploadChunks { .. } => RefusalStatus::PayloadTooLarge,
             Self::InvalidToken | Self::AuthorizationRequired => RefusalStatus::Unauthorized,
         }
     }

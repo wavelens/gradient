@@ -458,6 +458,13 @@ async fn materialise_staging(
             .context("fetch blob")?
             .with_context(|| format!("blob {} disappeared from storage", entry.hash))?;
 
+        if i64::try_from(data.len()).ok() != Some(entry.size) {
+            return Err(BuildRequestRefusal::BlobSizeMismatch {
+                name: entry.hash.clone(),
+            }
+            .into());
+        }
+
         let target = root.join(&entry.path);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).await.context("create dir")?;
