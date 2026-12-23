@@ -13,6 +13,8 @@ use super::installation::event_repo_matches_task;
 use super::response::{
     QueuedEvaluation, SkippedTask, TaskEvaluationNotStartedReason, WebhookTriggerOutcome,
 };
+use crate::error::WebResult;
+use anyhow::Context;
 use gradient_ci::CiContext;
 use gradient_ci::{
     ApplyError, ApplyInput, ApplyOutcome, EvaluationCodeTrust, PathFilterBaseCommit,
@@ -23,7 +25,7 @@ use gradient_db::lookup::by_id;
 use gradient_db::{DbContext, WebDb};
 use gradient_entity::evaluation::WalkMode;
 use gradient_entity::task_trigger as ept;
-use gradient_git_host::{ParsedMergeGroupEvent, ParsedPushEvent, ReleaseTarget};
+use gradient_git_host::{ParsedMergeGroupEvent, ParsedPushEvent, ParsedReleaseEvent};
 use gradient_scheduler::Scheduler;
 use gradient_types::branch_key;
 use gradient_types::triggers::{TriggerConfig, TriggerType};
@@ -34,6 +36,7 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 pub(super) const CHANGED_PATHS_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const COMMIT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy)]
 enum PushRefKind<'a> {
@@ -63,10 +66,10 @@ pub(super) async fn trigger_push_for_connection(
     scheduler: &Arc<Scheduler>,
     connection_id: GitHostConnectionId,
     push: &ParsedPushEvent,
-) -> WebhookTriggerOutcome {
-    let mut outcome = trigger_task_repository_push(ci, scheduler, connection_id, push).await;
-    outcome.merge(trigger_input_updates_for_push(ci, connection_id, push).await);
-    outcome
+) -> WebResult<WebhookTriggerOutcome> {
+    let mut outcome = trigger_task_repository_push(ci, scheduler, connection_id, push).await?;
+    outcome.merge(trigger_input_updates_for_push(ci, connection_id, push).await?);
+    Ok(outcome)
 }
 
 async fn trigger_task_repository_push(
@@ -74,7 +77,7 @@ async fn trigger_task_repository_push(
     scheduler: &Arc<Scheduler>,
     connection_id: GitHostConnectionId,
     push: &ParsedPushEvent,
-) -> WebhookTriggerOutcome {
+) -> WebResult<WebhookTriggerOutcome> {
     let ref_kind = PushRefKind::of(push);
     let path_filter_base_commit_description = match ref_kind {
         PushRefKind::Branch(_) => Some(PathFilterBaseCommit::NewestEvaluationOnBranch(
@@ -132,7 +135,7 @@ pub(super) async fn trigger_merge_group_for_connection(
     scheduler: &Arc<Scheduler>,
     connection_id: GitHostConnectionId,
     group: &ParsedMergeGroupEvent,
-) -> WebhookTriggerOutcome {
+) -> WebResult<WebhookTriggerOutcome> {
     fan_out_triggers(
         ci,
         scheduler,
@@ -185,7 +188,7 @@ pub(super) async fn trigger_pr_for_connection(
     manual: bool,
     wildcard_override: Option<String>,
     source_comment: Option<serde_json::Value>,
-) -> WebhookTriggerOutcome {
+) -> WebResult<WebhookTriggerOutcome> {
     let action_owned = action.to_string();
     let base_branch_owned = base_branch.map(str::to_string);
     let pull_request_key = approval_ctx.pr_number.map_or_else(
@@ -241,34 +244,22 @@ pub(super) async fn trigger_pr_for_connection(
     .await
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "arg-heavy; refactor tracked in #503"
-)]
 pub(super) async fn trigger_release_for_connection(
     ci: &CiContext,
     scheduler: &Arc<Scheduler>,
     connection_id: GitHostConnectionId,
-    event_repo_urls: &[String],
-    tag: Option<&str>,
-    target: &ReleaseTarget,
-    commit_message: Option<String>,
-    author_name: Option<String>,
-) -> WebhookTriggerOutcome {
-    let commit = match target {
-        ReleaseTarget::Commit(hash) => EventCommit::Known(hash.clone()),
-        ReleaseTarget::Tag(name) => EventCommit::TipOfTag(name.clone()),
-    };
+    release: &ParsedReleaseEvent,
+) -> WebResult<WebhookTriggerOutcome> {
     fan_out_triggers(
         ci,
         scheduler,
         connection_id,
-        event_repo_urls,
+        &release.repository_urls,
         TriggerType::ReporterPush,
-        tag.map_or_else(|| branch_key::NO_BRANCH.to_owned(), branch_key::tag),
-        commit,
-        commit_message,
-        author_name,
+        branch_key::tag(&release.tag),
+        EventCommit::TipOfTag(release.tag.clone()),
+        None,
+        None,
         |cfg| match cfg {
             TriggerConfig::ReporterPush {
                 tags,
@@ -278,11 +269,7 @@ pub(super) async fn trigger_release_for_connection(
                 if !releases_only {
                     return FilterResult::Skip;
                 }
-                let matches = match tag {
-                    Some(t) => glob_matches(tags, t),
-                    None => tags.is_empty(),
-                };
-                if matches {
+                if glob_matches(tags, &release.tag) {
                     FilterResult::Fire
                 } else {
                     FilterResult::SkipFilter(TaskEvaluationNotStartedReason::Filter)
@@ -312,10 +299,16 @@ impl EventCommit {
             Self::Known(hash) => return Some(hash.clone()),
             Self::TipOfTag(tag) => tag,
         };
-        gradient_sources::remote_tag_commit(db, task, tag)
-            .await
-            .inspect_err(|e| warn!(error = %e, task_id = %task.id, tag, "Resolve release tags for the task repository"))
-            .ok()
+        let lookup = gradient_sources::remote_tag_commit(db, task, tag);
+        match tokio::time::timeout(COMMIT_LOOKUP_TIMEOUT, lookup).await {
+            Ok(commit) => commit
+                .inspect_err(|e| warn!(error = %e, task_id = %task.id, tag, "Resolve release tags for the task repository"))
+                .ok(),
+            Err(_) => {
+                warn!(task_id = %task.id, tag, "The Git server didn't answer the request for the commit of the release tag in time.");
+                None
+            }
+        }
     }
 }
 
@@ -348,7 +341,7 @@ async fn fan_out_triggers<F>(
     wildcard_override: Option<String>,
     source_comment: Option<serde_json::Value>,
     path_filter_base_commit_description: Option<PathFilterBaseCommit>,
-) -> WebhookTriggerOutcome
+) -> WebResult<WebhookTriggerOutcome>
 where
     F: Fn(&TriggerConfig) -> FilterResult,
 {
@@ -357,19 +350,14 @@ where
         Some(PathFilterBaseCommit::TargetBranchTip(branch)) => Some(branch.clone()),
         _ => None,
     };
-    let triggers = match gradient_db::triggers::list_active_triggers_of_type_on_tasks_using_git_host_connection(
-        &ci.db.web_db,
-        connection_id,
-        trigger_type,
-    )
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            warn!(error = %e, "Load triggers for connections to Git hosts.");
-            return WebhookTriggerOutcome::default();
-        }
-    };
+    let triggers =
+        gradient_db::triggers::list_active_triggers_of_type_on_tasks_using_git_host_connection(
+            &ci.db.web_db,
+            connection_id,
+            trigger_type,
+        )
+        .await
+        .context("Load triggers for connections to Git hosts.")?;
 
     let source_comment = source_comment.or_else(|| {
         approval_ctx.as_ref().and_then(|c| {
@@ -383,7 +371,7 @@ where
         let Some(cfg) = parse_trigger_config(&trig) else {
             continue;
         };
-        let Some(task) = load_trigger_task(&ci.db.web_db, &trig).await else {
+        let Some(task) = load_trigger_task(&ci.db.web_db, &trig).await? else {
             continue;
         };
 
@@ -541,7 +529,7 @@ where
         )
         .await;
     }
-    outcome
+    Ok(outcome)
 }
 
 pub(super) fn parse_trigger_config(trig: &ept::Model) -> Option<TriggerConfig> {
@@ -554,18 +542,12 @@ pub(super) fn parse_trigger_config(trig: &ept::Model) -> Option<TriggerConfig> {
     }
 }
 
-pub(super) async fn load_trigger_task(db: &WebDb, trig: &ept::Model) -> Option<MTask> {
-    match by_id::<ETask, _>(db, trig.task).await {
-        Ok(Some(p)) => Some(p),
-        Ok(None) => {
-            warn!(trigger_id = %trig.id, task_id = %trig.task, "task not found for trigger");
-            None
-        }
-        Err(e) => {
-            warn!(error = %e, trigger_id = %trig.id, "DB error fetching task for trigger");
-            None
-        }
+pub(super) async fn load_trigger_task(db: &WebDb, trig: &ept::Model) -> WebResult<Option<MTask>> {
+    let task = by_id::<ETask, _>(db, trig.task).await?;
+    if task.is_none() {
+        warn!(trigger_id = %trig.id, task_id = %trig.task, "task not found for trigger");
     }
+    Ok(task)
 }
 
 async fn apply_and_record(

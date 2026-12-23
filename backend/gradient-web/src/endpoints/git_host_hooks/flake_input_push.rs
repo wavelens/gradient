@@ -5,11 +5,13 @@
  */
 
 use super::fanout::{
-    load_trigger_task, parse_trigger_config, project_name_for, push_skipped,
+    COMMIT_LOOKUP_TIMEOUT, load_trigger_task, parse_trigger_config, project_name_for, push_skipped,
     touch_trigger_last_fired,
 };
 use super::installation::{event_repo_matches_task, repo_identity};
 use super::response::{QueuedEvaluation, TaskEvaluationNotStartedReason, WebhookTriggerOutcome};
+use crate::error::WebResult;
+use anyhow::Context;
 use gradient_ci::CiContext;
 use gradient_ci::trigger::{InputUpdateOutcome, maybe_trigger_input_update};
 use gradient_entity::task_trigger as ept;
@@ -22,25 +24,25 @@ pub(super) async fn trigger_input_updates_for_push(
     ci: &CiContext,
     connection_id: GitHostConnectionId,
     push: &ParsedPushEvent,
-) -> WebhookTriggerOutcome {
+) -> WebResult<WebhookTriggerOutcome> {
     let mut outcome = WebhookTriggerOutcome::default();
     if push.is_tag {
-        return outcome;
+        return Ok(outcome);
     }
-    for (trig, task) in input_update_triggers(ci, connection_id, push).await {
-        if !task_follows_pushed_input(ci, &task, push).await {
+    for (trig, task) in input_update_triggers(ci, connection_id, push).await? {
+        if !task_follows_pushed_input(ci, &task, push).await? {
             continue;
         }
         start_input_update(ci, &trig, &task, &mut outcome).await;
     }
-    outcome
+    Ok(outcome)
 }
 
 async fn input_update_triggers(
     ci: &CiContext,
     connection_id: GitHostConnectionId,
     push: &ParsedPushEvent,
-) -> Vec<(ept::Model, MTask)> {
+) -> WebResult<Vec<(ept::Model, MTask)>> {
     let db = &ci.db.web_db;
     let triggers =
         gradient_db::triggers::list_active_triggers_of_type_on_tasks_using_git_host_connection(
@@ -49,10 +51,7 @@ async fn input_update_triggers(
             TriggerType::ReporterPush,
         )
         .await
-        .unwrap_or_else(|e| {
-            warn!(error = %e, "Load triggers for connections to Git hosts.");
-            Vec::new()
-        });
+        .context("Load triggers for connections to Git hosts.")?;
 
     let mut found = Vec::new();
     for trig in triggers {
@@ -66,32 +65,33 @@ async fn input_update_triggers(
         if !includes_inputs {
             continue;
         }
-        let Some(task) = load_trigger_task(db, &trig).await else {
+        let Some(task) = load_trigger_task(db, &trig).await? else {
             continue;
         };
         if task.active && !event_repo_matches_task(&push.repository_urls, &task.repository) {
             found.push((trig, task));
         }
     }
-    found
+    Ok(found)
 }
 
-async fn task_follows_pushed_input(ci: &CiContext, task: &MTask, push: &ParsedPushEvent) -> bool {
-    match gradient_db::flake_input_sources::of_task(&ci.db.web_db, task.id).await {
-        Ok(sources) => sources.iter().any(|source| {
-            input_source_matches_push(
-                &source.repository_url,
-                source.branch.as_deref(),
-                &push.repository_urls,
-                &push.ref_name,
-                push.default_branch.as_deref(),
-            )
-        }),
-        Err(e) => {
-            warn!(error = %e, task_id = %task.id, "Load the saved repository for the flake input");
-            false
-        }
-    }
+async fn task_follows_pushed_input(
+    ci: &CiContext,
+    task: &MTask,
+    push: &ParsedPushEvent,
+) -> WebResult<bool> {
+    let sources = gradient_db::flake_input_sources::of_task(&ci.db.web_db, task.id)
+        .await
+        .context("Load the saved repository for the flake input")?;
+    Ok(sources.iter().any(|source| {
+        input_source_matches_push(
+            &source.repository_url,
+            source.branch.as_deref(),
+            &push.repository_urls,
+            &push.ref_name,
+            push.default_branch.as_deref(),
+        )
+    }))
 }
 
 async fn start_input_update(
@@ -163,9 +163,14 @@ async fn task_head(
     task: &MTask,
 ) -> Option<gradient_sources::BranchHead> {
     let branch = parse_trigger_config(trig).and_then(|cfg| cfg.trigger_branch().map(str::to_owned));
-    match gradient_sources::remote_branch_head(&ci.db, task, branch.as_deref()).await {
-        Ok(head) => Some(head),
-        Err(e) => {
+    let lookup = gradient_sources::remote_branch_head(&ci.db, task, branch.as_deref());
+    match tokio::time::timeout(COMMIT_LOOKUP_TIMEOUT, lookup).await {
+        Ok(Ok(head)) => Some(head),
+        Err(_) => {
+            warn!(task_id = %task.id, "The Git server didn't answer the request for the newest commit of the task branch in time.");
+            None
+        }
+        Ok(Err(e)) => {
             warn!(error = %e, task_id = %task.id, "Resolve the HEAD of the task repository for the push of a flake input.");
             None
         }

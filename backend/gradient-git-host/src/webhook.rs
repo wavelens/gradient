@@ -171,6 +171,7 @@ pub struct GitHubUser {
 
 #[derive(Deserialize)]
 pub struct GitHubReleasePayload {
+    pub action: String,
     pub release: GitHubRelease,
     pub repository: GitHubRepository,
 }
@@ -178,7 +179,6 @@ pub struct GitHubReleasePayload {
 #[derive(Deserialize)]
 pub struct GitHubRelease {
     pub tag_name: String,
-    pub target_commitish: String,
 }
 
 #[derive(Deserialize)]
@@ -278,15 +278,9 @@ pub struct GiteaUser {
 
 #[derive(Deserialize)]
 pub struct GiteaReleasePayload {
-    pub release: GiteaRelease,
+    pub action: String,
+    pub release: GitHubRelease,
     pub repository: GiteaRepository,
-}
-
-#[derive(Deserialize)]
-pub struct GiteaRelease {
-    pub tag_name: String,
-    pub target_commitish: Option<String>,
-    pub sha: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -336,9 +330,9 @@ pub struct GitLabCommit {
 
 #[derive(Deserialize)]
 pub struct GitLabReleasePayload {
+    pub action: String,
     pub project: GitLabProject,
-    pub commit: Option<GitLabCommit>,
-    pub tag: Option<String>,
+    pub tag: String,
 }
 
 #[derive(Deserialize)]
@@ -435,24 +429,16 @@ pub struct ParsedPullRequestEvent {
     pub title: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct ParsedReleaseEvent {
-    pub target: ReleaseTarget,
     pub repository_urls: Vec<String>,
-    pub tag: Option<String>,
+    pub tag: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReleaseTarget {
-    Commit(Vec<u8>),
-    Tag(String),
-}
-
-impl ReleaseTarget {
-    fn of(commit_hash: Option<Vec<u8>>, tag: Option<&str>) -> Option<Self> {
-        commit_hash
-            .map(Self::Commit)
-            .or_else(|| tag.map(|t| Self::Tag(t.to_owned())))
-    }
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReleaseOutcome {
+    Build(ParsedReleaseEvent),
+    Ignored,
 }
 
 pub struct ParsedPullRequestReviewEvent {
@@ -805,7 +791,7 @@ impl ParsedPullRequestEvent {
 }
 
 impl ParsedReleaseEvent {
-    pub fn from_github(body: &[u8]) -> Option<Self> {
+    pub fn from_github(body: &[u8]) -> Option<ReleaseOutcome> {
         let payload: GitHubReleasePayload = match serde_json::from_slice(body) {
             Ok(p) => p,
             Err(e) => {
@@ -813,20 +799,16 @@ impl ParsedReleaseEvent {
                 return None;
             }
         };
-        let commit_hash = decode_sha_hex(
-            &payload.release.target_commitish,
-            "github",
-            "release.target_commitish",
-        );
-        let tag = payload.release.tag_name;
-        Some(Self {
-            target: ReleaseTarget::of(commit_hash, Some(&tag))?,
+        if payload.action != "published" {
+            return Some(ReleaseOutcome::Ignored);
+        }
+        Some(ReleaseOutcome::Build(Self {
             repository_urls: vec![payload.repository.clone_url, payload.repository.ssh_url],
-            tag: Some(tag),
-        })
+            tag: payload.release.tag_name,
+        }))
     }
 
-    pub fn from_gitea(body: &[u8]) -> Option<Self> {
+    pub fn from_gitea(body: &[u8]) -> Option<ReleaseOutcome> {
         let payload: GiteaReleasePayload = match serde_json::from_slice(body) {
             Ok(p) => p,
             Err(e) => {
@@ -834,27 +816,16 @@ impl ParsedReleaseEvent {
                 return None;
             }
         };
-        let commit_hash = payload
-            .release
-            .sha
-            .as_deref()
-            .and_then(|s| decode_sha_hex(s, "gitea", "release.sha"))
-            .or_else(|| {
-                payload
-                    .release
-                    .target_commitish
-                    .as_deref()
-                    .and_then(|s| decode_sha_hex(s, "gitea", "release.target_commitish"))
-            });
-        let tag = payload.release.tag_name;
-        Some(Self {
-            target: ReleaseTarget::of(commit_hash, Some(&tag))?,
+        if payload.action != "published" {
+            return Some(ReleaseOutcome::Ignored);
+        }
+        Some(ReleaseOutcome::Build(Self {
             repository_urls: gitea_repo_urls(&payload.repository),
-            tag: Some(tag),
-        })
+            tag: payload.release.tag_name,
+        }))
     }
 
-    pub fn from_gitlab(body: &[u8]) -> Option<Self> {
+    pub fn from_gitlab(body: &[u8]) -> Option<ReleaseOutcome> {
         let payload: GitLabReleasePayload = match serde_json::from_slice(body) {
             Ok(p) => p,
             Err(e) => {
@@ -862,15 +833,13 @@ impl ParsedReleaseEvent {
                 return None;
             }
         };
-        let commit_hash = payload
-            .commit
-            .as_ref()
-            .and_then(|c| decode_sha_hex(&c.id, "gitlab", "commit.id"));
-        Some(Self {
-            target: ReleaseTarget::of(commit_hash, payload.tag.as_deref())?,
+        if payload.action != "create" {
+            return Some(ReleaseOutcome::Ignored);
+        }
+        Some(ReleaseOutcome::Build(Self {
             repository_urls: gitlab_project_urls(&payload.project),
             tag: payload.tag,
-        })
+        }))
     }
 }
 
@@ -1479,142 +1448,67 @@ mod tests {
     }
 
     #[test]
-    fn parse_github_release_with_sha_target_commitish() {
-        let body = format!(
-            r#"{{
-                "action": "published",
-                "release": {{
-                    "tag_name": "v1.2.3",
-                    "target_commitish": "{VALID_SHA}"
-                }},
-                "repository": {{
-                    "clone_url": "https://github.com/org/repo.git",
-                    "ssh_url": "git@github.com:org/repo.git"
-                }}
-            }}"#
-        );
-        let ev = ParsedReleaseEvent::from_github(body.as_bytes()).unwrap();
-        assert_eq!(ev.tag, Some("v1.2.3".to_string()));
-        assert_eq!(
-            ev.target,
-            ReleaseTarget::Commit(hex::decode(VALID_SHA).unwrap())
-        );
-    }
-
-    #[test]
-    fn a_github_release_targeting_a_branch_resolves_through_its_tag() {
-        let body = r#"{
-            "action": "published",
-            "release": {
-                "tag_name": "v1.2.3",
-                "target_commitish": "main"
-            },
-            "repository": {
-                "clone_url": "https://github.com/org/repo.git",
-                "ssh_url": "git@github.com:org/repo.git"
+    fn published_release_events_name_the_tag_and_other_actions_are_ignored() {
+        type ParseRelease = fn(&[u8]) -> Option<ReleaseOutcome>;
+        let hosts: [(ParseRelease, &str, &[&str], serde_json::Value, &str); 3] = [
+            (
+                ParsedReleaseEvent::from_github,
+                "published",
+                &["edited", "deleted", "unpublished", "prereleased"],
+                serde_json::json!({
+                    "release": { "tag_name": "v1", "target_commitish": VALID_SHA },
+                    "repository": {
+                        "clone_url": "https://git.example.com/org/repo.git",
+                        "ssh_url": "https://git.example.com/org/repo.git"
+                    }
+                }),
+                "github",
+            ),
+            (
+                ParsedReleaseEvent::from_gitea,
+                "published",
+                &["updated", "deleted"],
+                serde_json::json!({
+                    "release": { "tag_name": "v1", "sha": VALID_SHA, "target_commitish": "main" },
+                    "repository": { "clone_url": "https://git.example.com/org/repo.git" }
+                }),
+                "gitea",
+            ),
+            (
+                ParsedReleaseEvent::from_gitlab,
+                "create",
+                &["update", "delete"],
+                serde_json::json!({
+                    "project": { "http_url": "https://git.example.com/org/repo.git" },
+                    "commit": { "id": VALID_SHA },
+                    "tag": "v1"
+                }),
+                "gitlab",
+            ),
+        ];
+        for (parse, published, ignored, mut payload, host) in hosts {
+            payload["action"] = published.into();
+            let Some(ReleaseOutcome::Build(release)) = parse(payload.to_string().as_bytes()) else {
+                panic!("{host}: the published release starts an evaluation");
+            };
+            assert_eq!(release.tag, "v1", "{host}");
+            assert_eq!(
+                release.repository_urls[0],
+                "https://git.example.com/org/repo.git"
+            );
+            for action in ignored {
+                payload["action"] = (*action).into();
+                assert_eq!(
+                    parse(payload.to_string().as_bytes()),
+                    Some(ReleaseOutcome::Ignored),
+                    "{host}: {action}"
+                );
             }
-        }"#;
-        let ev = ParsedReleaseEvent::from_github(body.as_bytes()).unwrap();
-        assert_eq!(ev.target, ReleaseTarget::Tag("v1.2.3".to_owned()));
-        assert_eq!(ev.tag, Some("v1.2.3".to_owned()));
+        }
     }
 
     #[test]
-    fn parse_gitea_release_with_sha_field() {
-        let body = format!(
-            r#"{{
-                "action": "published",
-                "release": {{
-                    "tag_name": "v2.0.0",
-                    "sha": "{VALID_SHA}",
-                    "target_commitish": "main"
-                }},
-                "repository": {{
-                    "clone_url": "https://gitea.example.com/org/repo.git"
-                }}
-            }}"#
-        );
-        let ev = ParsedReleaseEvent::from_gitea(body.as_bytes()).unwrap();
-        assert_eq!(ev.tag, Some("v2.0.0".to_string()));
-        assert_eq!(
-            ev.target,
-            ReleaseTarget::Commit(hex::decode(VALID_SHA).unwrap())
-        );
-    }
-
-    #[test]
-    fn parse_gitea_release_falls_back_to_target_commitish_sha() {
-        let body = format!(
-            r#"{{
-                "action": "published",
-                "release": {{
-                    "tag_name": "v2.1.0",
-                    "target_commitish": "{VALID_SHA}"
-                }},
-                "repository": {{
-                    "clone_url": "https://gitea.example.com/org/repo.git"
-                }}
-            }}"#
-        );
-        let ev = ParsedReleaseEvent::from_gitea(body.as_bytes()).unwrap();
-        assert_eq!(
-            ev.target,
-            ReleaseTarget::Commit(hex::decode(VALID_SHA).unwrap())
-        );
-    }
-
-    #[test]
-    fn a_gitea_release_without_a_sha_resolves_through_its_tag() {
-        let body = r#"{
-            "action": "published",
-            "release": {
-                "tag_name": "v2.2.0",
-                "target_commitish": "main"
-            },
-            "repository": {
-                "clone_url": "https://gitea.example.com/org/repo.git"
-            }
-        }"#;
-        let ev = ParsedReleaseEvent::from_gitea(body.as_bytes()).unwrap();
-        assert_eq!(ev.target, ReleaseTarget::Tag("v2.2.0".to_owned()));
-    }
-
-    #[test]
-    fn parse_gitlab_release_event() {
-        let body = format!(
-            r#"{{
-                "action": "create",
-                "project": {{
-                    "http_url": "https://gitlab.example.com/org/repo.git",
-                    "ssh_url": "git@gitlab.example.com:org/repo.git"
-                }},
-                "commit": {{ "id": "{VALID_SHA}" }},
-                "tag": "v3.0.0"
-            }}"#
-        );
-        let ev = ParsedReleaseEvent::from_gitlab(body.as_bytes()).unwrap();
-        assert_eq!(ev.tag, Some("v3.0.0".to_string()));
-        assert_eq!(
-            ev.target,
-            ReleaseTarget::Commit(hex::decode(VALID_SHA).unwrap())
-        );
-    }
-
-    #[test]
-    fn a_gitlab_release_without_a_commit_resolves_through_its_tag() {
-        let body = r#"{
-            "action": "create",
-            "project": {
-                "http_url": "https://gitlab.example.com/org/repo.git"
-            },
-            "tag": "v3.1.0"
-        }"#;
-        let ev = ParsedReleaseEvent::from_gitlab(body.as_bytes()).unwrap();
-        assert_eq!(ev.target, ReleaseTarget::Tag("v3.1.0".to_owned()));
-    }
-
-    #[test]
-    fn a_gitlab_release_without_a_commit_or_tag_returns_none() {
+    fn a_gitlab_release_without_a_tag_returns_none() {
         let body = r#"{
             "action": "create",
             "project": {

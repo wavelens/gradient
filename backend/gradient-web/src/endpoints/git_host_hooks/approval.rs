@@ -15,11 +15,12 @@ use super::fanout::{
 use super::installation::resolve_github_app_targets;
 use super::payloads::GithubCheckRunRequestedAction;
 use super::response::{TaskEvaluationNotStartedReason, WebhookTriggerOutcome};
+use crate::error::WebResult;
 use gradient_ci::CiContext;
 use gradient_ci::{
     APPROVAL_ACTION_ID, ApplyError, ApplyInput, ApplyOutcome, EvaluationCodeTrust,
     PathFilterBaseCommit, PathFilterCommitComparison, apply_trigger,
-    should_fire_trigger_for_path_filter,
+    lock_task_row_for_trigger_apply, should_fire_trigger_for_path_filter,
 };
 use gradient_db::fork_pull_request_approvals as approvals;
 use gradient_db::lookup::by_id;
@@ -87,9 +88,12 @@ pub(super) async fn store_pending_approval_for_untrusted_fork_pull_request_commi
     pending: MForkPullRequestApproval,
 ) -> Result<(), sea_orm::DbErr> {
     let pr_base_branch_name = pending.pr_base_branch_name.clone();
+    let transaction = db.web_db.begin().await?;
+    lock_task_row_for_trigger_apply(&transaction, pending.task).await?;
     let stored =
         approvals::add_pending_approval_for_pull_request_commit_and_remove_older_pending_approvals(
-            &db.web_db, pending,
+            &transaction,
+            pending,
         )
         .await?;
     let stored = if stored.pr_base_branch_name == pr_base_branch_name {
@@ -99,11 +103,12 @@ pub(super) async fn store_pending_approval_for_untrusted_fork_pull_request_commi
         pending_fork_pull_request_approval_active_model.pr_base_branch_name =
             Set(pr_base_branch_name);
         gradient_db::rows::update::<EForkPullRequestApproval, _>(
-            &db.web_db,
+            &transaction,
             pending_fork_pull_request_approval_active_model,
         )
         .await?
     };
+    transaction.commit().await?;
     db.record(approval_event(
         &stored,
         project,
@@ -120,29 +125,21 @@ pub(super) async fn approve_approval_and_start_approved_commit_evaluation(
     maintainer_login: &str,
     wildcard_override: Option<String>,
     source_comment: Option<serde_json::Value>,
-) -> bool {
+) -> WebResult<bool> {
     let Some(pending) = by_id::<EForkPullRequestApproval, _>(&ci.db.web_db, approval)
-        .await
-        .ok()
-        .flatten()
+        .await?
         .filter(|row| row.approved_at.is_none())
     else {
-        return false;
+        return Ok(false);
     };
-    let Some(task) = by_id::<ETask, _>(&ci.db.web_db, pending.task)
-        .await
-        .ok()
-        .flatten()
-    else {
-        return false;
+    let Some(task) = by_id::<ETask, _>(&ci.db.web_db, pending.task).await? else {
+        return Ok(false);
     };
     let Some(trigger) = by_id::<ETaskTrigger, _>(&ci.db.web_db, pending.trigger)
-        .await
-        .ok()
-        .flatten()
+        .await?
         .filter(|trigger| trigger.active)
     else {
-        return false;
+        return Ok(false);
     };
 
     if let Some(base_branch_name) = pending.pr_base_branch_name.clone()
@@ -203,7 +200,7 @@ pub(super) async fn approve_approval_and_start_approved_commit_evaluation(
         )
         .await
         {
-            Ok(None) => return false,
+            Ok(None) => return Ok(false),
             Ok(Some((approved, applied))) => (Some(approved), Ok(applied)),
             Err(e) => (None, Err(e)),
         };
@@ -230,7 +227,7 @@ pub(super) async fn approve_approval_and_start_approved_commit_evaluation(
             skipped = ?outcome.skipped,
             "The approval is still pending because the evaluation didn't start."
         );
-        return false;
+        return Ok(false);
     };
     ci.db
         .record(approval_event(
@@ -245,7 +242,7 @@ pub(super) async fn approve_approval_and_start_approved_commit_evaluation(
         maintainer = maintainer_login,
         "A maintainer approved the commit in a fork pull request."
     );
-    true
+    Ok(true)
 }
 
 async fn record_approval_approved_without_evaluation_when_no_path_filter_match(
@@ -254,20 +251,12 @@ async fn record_approval_approved_without_evaluation_when_no_path_filter_match(
     trigger: &MTaskTrigger,
     approval: PullRequestApprovalId,
     maintainer_login: &str,
-) -> bool {
-    let approved = match approvals::mark_pull_request_approval_approved(
-        &ci.db.web_db,
-        approval,
-        maintainer_login,
-    )
-    .await
-    {
-        Ok(Some(approved)) => approved,
-        Ok(None) => return false,
-        Err(e) => {
-            warn!(error = %e, %approval, "Mark fork pull request approval as approved");
-            return false;
-        }
+) -> WebResult<bool> {
+    let Some(approved) =
+        approvals::mark_pull_request_approval_approved(&ci.db.web_db, approval, maintainer_login)
+            .await?
+    else {
+        return Ok(false);
     };
     touch_trigger_last_fired(&ci.db.web_db, trigger).await;
     ci.db
@@ -284,7 +273,7 @@ async fn record_approval_approved_without_evaluation_when_no_path_filter_match(
         reason = ?TaskEvaluationNotStartedReason::NoChangedFileMatchesPathFilter,
         "A maintainer approved the commit on a pull request from a fork. The changed files don't match the path filter for triggers. The evaluation doesn't start."
     );
-    true
+    Ok(true)
 }
 
 /// An approval row can remain pending. The same transaction must also create the evaluation. The only exception is a path filter of the trigger with no matching changed file. The caller can then mark the row approved without an evaluation.
@@ -317,83 +306,76 @@ async fn approve_pending_fork_pull_request_approvals_for_reviewed_commit_and_sta
     pr_number: u64,
     commit_hash: &[u8],
     maintainer_login: &str,
-) {
+) -> WebResult<()> {
     for task_id in task_ids {
-        match approvals::get_pending_pull_request_approval_for_task_commit(
+        let Some(pending) = approvals::get_pending_pull_request_approval_for_task_commit(
             &ci.db.web_db,
             *task_id,
             pr_number,
             commit_hash,
         )
-        .await
-        {
-            Ok(Some(pending)) => {
-                approve_approval_and_start_approved_commit_evaluation(
-                    ci,
-                    scheduler,
-                    pending.id,
-                    maintainer_login,
-                    None,
-                    None,
-                )
-                .await;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                warn!(error = %e, %task_id, pr_number, "Loading Pending Approvals for Fork Pull Requests");
-            }
-        }
+        .await?
+        else {
+            continue;
+        };
+        approve_approval_and_start_approved_commit_evaluation(
+            ci,
+            scheduler,
+            pending.id,
+            maintainer_login,
+            None,
+            None,
+        )
+        .await?;
     }
+    Ok(())
 }
 
 pub(super) async fn handle_github_check_run(
     ci: &CiContext,
     scheduler: &Arc<Scheduler>,
     body: &[u8],
-) {
+) -> WebResult<()> {
     let payload: GithubCheckRunRequestedAction = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(e) => {
             warn!(error = %e, "GitHub check_run: failed to parse payload");
-            return;
+            return Ok(());
         }
     };
     if payload.action != "requested_action" {
-        return;
+        return Ok(());
     }
     let Some(action) = payload.requested_action else {
-        return;
+        return Ok(());
     };
     if action.identifier != APPROVAL_ACTION_ID {
-        return;
+        return Ok(());
     }
     let Some(sender) = payload.sender else {
         warn!("GitHub check_run.requested_action: missing sender");
-        return;
+        return Ok(());
     };
     let Some(full_name) = payload.repository.full_name else {
         warn!("GitHub check_run.requested_action: missing repository.full_name");
-        return;
+        return Ok(());
     };
     let Some((owner, repo)) = full_name.split_once('/') else {
         warn!(
             full_name,
             "GitHub check_run.requested_action: malformed repo full_name"
         );
-        return;
+        return Ok(());
     };
 
     let check_id = payload.check_run.id;
-    let Some(approval) = approvals::find_approval_by_check_run_id(&ci.db.web_db, check_id)
-        .await
-        .ok()
-        .flatten()
+    let Some(approval) = approvals::find_approval_by_check_run_id(&ci.db.web_db, check_id).await?
     else {
         warn!(
             check_run_id = check_id,
             "GitHub check_run.requested_action: no fork pull request approval with a matching check run ID"
         );
-        return;
+        return Ok(());
     };
 
     if !login_can_push_to_repository(ci, approval.task, owner, repo, sender.login).await {
@@ -402,7 +384,7 @@ pub(super) async fn handle_github_check_run(
             sender = %sender.login,
             "Rejecting approval click - sender is not a repo writer"
         );
-        return;
+        return Ok(());
     }
 
     approve_approval_and_start_approved_commit_evaluation(
@@ -413,7 +395,8 @@ pub(super) async fn handle_github_check_run(
         None,
         None,
     )
-    .await;
+    .await?;
+    Ok(())
 }
 
 /// The trust probe is failing closed on any error.
@@ -450,47 +433,47 @@ pub(super) async fn handle_pull_request_review(
     connection_id: Option<GitHostConnectionId>,
     body: &[u8],
     client_ip: std::net::IpAddr,
-) {
+) -> WebResult<()> {
     let parsed = match git_host {
         GitHostType::GitHub => ParsedPullRequestReviewEvent::from_github(body),
         GitHostType::Gitea | GitHostType::Forgejo => ParsedPullRequestReviewEvent::from_gitea(body),
-        GitHostType::GitLab => return,
+        GitHostType::GitLab => return Ok(()),
     };
     let Some(review) = parsed else {
-        return;
+        return Ok(());
     };
     if !review.approved {
-        return;
+        return Ok(());
     }
 
     let Some(pr_number) = review.pr_number else {
         warn!("pull_request_review: approval without a PR number");
-        return;
+        return Ok(());
     };
     let Some(reviewer) = review.reviewer else {
         warn!(
             pr_number,
             "pull_request_review: approval without a reviewer"
         );
-        return;
+        return Ok(());
     };
     let Some(owner_repo) = review.repository_full_name else {
         warn!(
             pr_number,
             "pull_request_review: approval without a repository"
         );
-        return;
+        return Ok(());
     };
     let Some((owner, repo)) = owner_repo.rsplit_once('/') else {
         warn!(owner_repo, "pull_request_review: malformed repo full_name");
-        return;
+        return Ok(());
     };
     let Some(approved_commit_source) = review.approved_commit_source else {
         warn!(
             pr_number,
             "pull_request_review: approval names no reviewed commit and no sender ID, nothing approved"
         );
-        return;
+        return Ok(());
     };
 
     let connection_ids: Vec<GitHostConnectionId> = match connection_id {
@@ -498,33 +481,26 @@ pub(super) async fn handle_pull_request_review(
         None => {
             let Some(installation_id) = github_installation_id_from_comment_body(body) else {
                 warn!("pull_request_review (github): no installation_id");
-                return;
+                return Ok(());
             };
             let targets =
-                resolve_github_app_targets(&ci.db.web_db, installation_id, client_ip).await;
+                resolve_github_app_targets(&ci.db.web_db, installation_id, client_ip).await?;
             if targets.is_empty() {
                 warn!(installation_id, %owner_repo, "pull_request_review (github): No connection to the Git host for the installation");
-                return;
+                return Ok(());
             }
             targets
         }
     };
 
     for connection_id in &connection_ids {
-        let task_ids = match load_active_pull_request_tasks_for_event_repository(
+        let task_ids = load_active_pull_request_tasks_for_event_repository(
             &ci.db.web_db,
             *connection_id,
             owner,
             repo,
         )
-        .await
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                warn!(error = %e, "pull_request_review: failed to load task list");
-                continue;
-            }
-        };
+        .await?;
         let Some(probe_task) = first_task_with_reporter(ci, &task_ids).await else {
             continue;
         };
@@ -579,8 +555,9 @@ pub(super) async fn handle_pull_request_review(
             &reviewed_commit,
             &reviewer,
         )
-        .await;
+        .await?;
     }
+    Ok(())
 }
 
 async fn load_sender_newest_undismissed_approving_review_commit(
@@ -735,7 +712,8 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .expect("the approval is processed");
         let second = approve_approval_and_start_approved_commit_evaluation(
             &ci,
             &scheduler,
@@ -744,7 +722,8 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .expect("the approval is processed");
 
         assert!(first);
         assert!(!second);
@@ -815,7 +794,8 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .expect("the approval is processed");
 
         assert!(!skipped);
         assert_eq!(db.rows::<EEvaluation>().await.len(), 1);
@@ -1011,7 +991,8 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .expect("the approval is processed");
 
         assert!(recorded);
         assert!(db.rows::<EEvaluation>().await.is_empty());
@@ -1064,7 +1045,8 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .expect("the approval is processed");
 
         assert!(started);
         assert_eq!(db.rows::<EEvaluation>().await.len(), 1);
@@ -1109,7 +1091,8 @@ mod tests {
                 None,
                 None,
             )
-            .await;
+            .await
+            .expect("the approval is processed");
         std::fs::rename(
             served.path().join("test-org/repo"),
             served.path().join("test-org/removed"),
@@ -1124,7 +1107,8 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .expect("the approval is processed");
 
         assert!(second_project_approval_recorded && started);
         assert_eq!(db.rows::<EEvaluation>().await.len(), 1);

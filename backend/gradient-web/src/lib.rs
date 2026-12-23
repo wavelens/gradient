@@ -36,6 +36,7 @@ mod store_paths;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRef, MatchedPath};
+use axum::response::IntoResponse;
 use axum::{Router, middleware};
 use bytes::Bytes;
 use governor::RateLimiter;
@@ -45,6 +46,7 @@ use governor::state::keyed::ShrinkableKeyedStateStore;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Request, Response};
 use ipnet::IpNet;
+use std::any::Any;
 use std::cell::RefCell;
 use std::hash::Hash;
 use std::net::IpAddr;
@@ -53,6 +55,7 @@ use tower_governor::GovernorLayer;
 use tower_governor::errors::GovernorError;
 use tower_governor::governor::{GovernorConfig, GovernorConfigBuilder};
 use tower_governor::key_extractor::KeyExtractor;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::classify::ServerErrorsFailureClass;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::request_id::{
@@ -65,6 +68,7 @@ use uuid::Uuid;
 use authorization::{RateLimitBucketOwner, WebSocketCredentialRecheckDependencies};
 use endpoints::caches::binary_cache_browser_redirect;
 use endpoints::{handle_404, metrics};
+use error::WebError;
 use gradient_core::{InitError, ServerState};
 use gradient_db::fleet_pass::{FleetPass, OncePerPeriodPass};
 use gradient_db::server_instance::LockedServerInstance;
@@ -102,8 +106,6 @@ async fn acquire_worker_websocket_connection_slot(
     mut req: Request<Body>,
     next: middleware::Next,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse as _;
-
     let Some(slot) = limiter.try_acquire(key.exact_client_ip_address(&req)) else {
         return (
             http::StatusCode::SERVICE_UNAVAILABLE,
@@ -114,6 +116,26 @@ async fn acquire_worker_websocket_connection_slot(
     };
     req.extensions_mut().insert(Arc::new(slot));
     next.run(req).await
+}
+
+async fn warn_lost_webhook(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_owned();
+    let response = next.run(req).await;
+    let status = response.status();
+    if matches!(
+        status,
+        http::StatusCode::PAYLOAD_TOO_LARGE | http::StatusCode::TOO_MANY_REQUESTS
+    ) {
+        tracing::warn!(
+            %status,
+            path,
+            "The server rejected a webhook request. The event is lost unless the sender resends it. Raise http.max_request_size on status 413."
+        );
+    }
+    response
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -442,8 +464,12 @@ pub fn create_router_with_scheduler(
         .route_layer(GovernorLayer::new(rate_limit(Duration::from_secs(2), 15)?));
 
     let (webhook_routes, _) = routes::webhook_routes().split_for_parts();
-    let webhook_routes =
-        webhook_routes.route_layer(GovernorLayer::new(rate_limit(Duration::from_secs(1), 30)?));
+    let webhook_routes = webhook_routes
+        .route_layer(GovernorLayer::new(rate_limit(
+            Duration::from_millis(20),
+            1500,
+        )?))
+        .route_layer(middleware::from_fn(warn_lost_webhook));
 
     let (open_api, _) = routes::open_api().split_for_parts();
     let open_api = open_api.route_layer(GovernorLayer::new(Arc::clone(&caller_limit)));
@@ -459,7 +485,6 @@ pub fn create_router_with_scheduler(
         .merge(auth_sensitive)
         .merge(cli_device_poll_routes)
         .merge(username_availability_api)
-        .merge(webhook_routes)
         .merge(open_api);
     if state.config.server.public_listing {
         let (public_listing_api, _) = routes::public_listing_api().split_for_parts();
@@ -486,7 +511,8 @@ pub fn create_router_with_scheduler(
             Duration::from_millis(20),
             1500,
         )?))
-        .merge(cache_upload_api);
+        .merge(cache_upload_api)
+        .merge(webhook_routes);
     let api = api.route_layer(axum::middleware::from_fn(metrics::track_http_metrics));
     let api = api.layer(DefaultBodyLimit::max(
         state.config.http.max_request_size.get(),
@@ -659,6 +685,9 @@ pub fn create_router_with_scheduler(
                     .get(),
             ),
         )))
+        .layer(CatchPanicLayer::custom(|_: Box<dyn Any + Send>| {
+            WebError::Internal(anyhow::anyhow!("request handler panicked")).into_response()
+        }))
         .layer(cors)
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(trace)

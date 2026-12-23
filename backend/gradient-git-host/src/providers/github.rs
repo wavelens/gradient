@@ -12,7 +12,8 @@ use crate::github_app::verify_github_signature;
 use crate::provider::GitHostProvider;
 use crate::reporter::{CiReporter, GithubReporter};
 use crate::webhook::{
-    ParsedPullRequestEvent, ParsedPushEvent, ParsedReleaseEvent, PushOutcome, WebhookEventKind,
+    ParsedPullRequestEvent, ParsedPushEvent, ParsedReleaseEvent, PushOutcome, ReleaseOutcome,
+    WebhookEventKind,
 };
 use gradient_types::GitHostType;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
@@ -72,7 +73,7 @@ impl GitHostProvider for GithubProvider {
         ParsedPullRequestEvent::from_github(body)
     }
 
-    fn parse_release_event(&self, body: &[u8]) -> Option<ParsedReleaseEvent> {
+    fn parse_release_event(&self, body: &[u8]) -> Option<ReleaseOutcome> {
         ParsedReleaseEvent::from_github(body)
     }
 }

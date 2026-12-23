@@ -12,6 +12,7 @@ use super::fanout::trigger_pr_for_connection;
 use super::installation::{resolve_github_app_targets, task_serves_repository};
 use super::payloads::{CommentPayload, GitlabNoteAttrs};
 use super::response::TaskEvaluationNotStartedReason;
+use crate::error::WebResult;
 use gradient_ci::CiContext;
 use gradient_ci::pull_request_summary::enable_pull_request_summary;
 use gradient_db::WebDb;
@@ -129,10 +130,10 @@ pub(super) async fn handle_issue_comment(
     connection_id: Option<GitHostConnectionId>,
     body: &[u8],
     client_ip: std::net::IpAddr,
-) {
+) -> WebResult<()> {
     let comment_webhook_received_at = gradient_types::now();
     let Some(event) = parse_comment_event(git_host, body) else {
-        return;
+        return Ok(());
     };
     let approval_comment_time = comment_time_used_for_approval_decision(
         event.comment_created_at,
@@ -140,30 +141,30 @@ pub(super) async fn handle_issue_comment(
     );
     let cmd = match parse_gradient_command(&event.comment_body) {
         Some(cmd) => cmd,
-        None => return,
+        None => return Ok(()),
     };
     let Some(pr_number) = event.pr_number else {
         warn!("comment webhook: /gradient command but no PR number");
-        return;
+        return Ok(());
     };
     let Some(sender) = event.sender_login else {
         warn!("comment webhook: /gradient command but no sender");
-        return;
+        return Ok(());
     };
     let Some(owner_repo) = event.owner_repo else {
         warn!("comment webhook: /gradient command but no repo path");
-        return;
+        return Ok(());
     };
     let Some((owner, repo)) = owner_repo.rsplit_once('/') else {
         warn!(owner_repo, "comment webhook: malformed repo path");
-        return;
+        return Ok(());
     };
 
     let Some(connection_ids) =
         resolve_comment_connections(&ci.db.web_db, connection_id, body, &owner_repo, client_ip)
-            .await
+            .await?
     else {
-        return;
+        return Ok(());
     };
 
     let (wildcard_override, wildcard_parse_error) = match resolve_wildcard_override(&cmd) {
@@ -195,13 +196,14 @@ pub(super) async fn handle_issue_comment(
             reaction_target: &reaction_target,
             approval_comment_time,
         };
-        if handle_comment_for_connection(&route).await {
+        if handle_comment_for_connection(&route).await? {
             action_taken = true;
         }
     }
     if !action_taken {
         debug!(pr_number, "The /gradient comment ran no operation.");
     }
+    Ok(())
 }
 
 async fn resolve_comment_connections(
@@ -210,20 +212,20 @@ async fn resolve_comment_connections(
     body: &[u8],
     owner_repo: &str,
     client_ip: std::net::IpAddr,
-) -> Option<Vec<GitHostConnectionId>> {
+) -> WebResult<Option<Vec<GitHostConnectionId>>> {
     if let Some(id) = connection_id {
-        return Some(vec![id]);
+        return Ok(Some(vec![id]));
     }
     let Some(installation_id) = github_installation_id_from_comment_body(body) else {
         warn!("comment webhook (github): no installation_id");
-        return None;
+        return Ok(None);
     };
-    let targets = resolve_github_app_targets(db, installation_id, client_ip).await;
+    let targets = resolve_github_app_targets(db, installation_id, client_ip).await?;
     if targets.is_empty() {
         warn!(installation_id, %owner_repo, "comment webhook (github): the installation has no connection to a Git host");
-        return None;
+        return Ok(None);
     }
-    Some(targets)
+    Ok(Some(targets))
 }
 
 fn resolve_wildcard_override(cmd: &GradientCommand) -> Result<Option<String>, InputError> {
@@ -253,21 +255,14 @@ struct CommentRoute<'a> {
     approval_comment_time: Option<chrono::NaiveDateTime>,
 }
 
-async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> bool {
-    let task_ids = match load_active_pull_request_tasks_for_event_repository(
+async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> WebResult<bool> {
+    let task_ids = load_active_pull_request_tasks_for_event_repository(
         &ctx.ci.db.web_db,
         ctx.connection_id,
         ctx.owner,
         ctx.repo,
     )
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            warn!(error = %e, "comment webhook: failed to load task list");
-            return false;
-        }
-    };
+    .await?;
     let Some(probe_task) = first_task_with_reporter(ctx.ci, &task_ids).await else {
         warn!(
             connection_id = %ctx.connection_id,
@@ -275,7 +270,7 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> bool {
             tasks = task_ids.len(),
             "/gradient comment ignored: no task of this connection reports commit status"
         );
-        return false;
+        return Ok(false);
     };
     let is_maintainer =
         login_can_push_to_repository(ctx.ci, probe_task, ctx.owner, ctx.repo, ctx.sender).await;
@@ -298,7 +293,7 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> bool {
                 sender = %ctx.sender,
                 "Rejecting /gradient command - sender is not a repo writer"
             );
-            return false;
+            return Ok(false);
         }
         PullRequestCommentCommandOutcome::MaintainerWildcardParseError(parse_error) => {
             warn!(error = %parse_error, "/gradient run wildcard rejected");
@@ -311,15 +306,15 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> bool {
                 parse_error,
             )
             .await;
-            return false;
+            return Ok(false);
         }
         PullRequestCommentCommandOutcome::ValidMaintainerCommand => {}
     }
 
     match ctx.cmd {
-        GradientCommand::Summary => return enable_summaries(ctx, &task_ids).await,
+        GradientCommand::Summary => return Ok(enable_summaries(ctx, &task_ids).await),
         GradientCommand::Abort => {
-            return abort_running_evaluations_for_pull_request(ctx, &task_ids).await;
+            return Ok(abort_running_evaluations_for_pull_request(ctx, &task_ids).await);
         }
         GradientCommand::Run { .. } | GradientCommand::Approve { .. } => {}
     }
@@ -331,21 +326,19 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> bool {
             pr_number = ctx.pr_number,
             "/gradient command: failed to fetch pull request head, so nothing released or started."
         );
-        return false;
+        return Ok(false);
     };
     let head_sha = match hex::decode(&snapshot.head_sha) {
         Ok(sha) => sha,
         Err(e) => {
             warn!(error = %e, sha = %snapshot.head_sha, "/gradient command: pull request head SHA is not valid hex");
-            return false;
+            return Ok(false);
         }
     };
-    let Some(pending_commits) =
-        load_pending_maintainer_approval_commit_hashes_for_pull_request_tasks(ctx, &task_ids).await
-    else {
-        return false;
-    };
-    match decide_allowed_comment_action(
+    let pending_commits =
+        load_pending_maintainer_approval_commit_hashes_for_pull_request_tasks(ctx, &task_ids)
+            .await?;
+    Ok(match decide_allowed_comment_action(
         ctx.cmd,
         &head_sha,
         &pending_commits,
@@ -353,9 +346,9 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> bool {
     ) {
         MaintainerCommentCommandDecision::ReleaseEvaluationsWaitingForMaintainerApproval(
             commit,
-        ) => approve_fork_pull_request_commit_and_start_evaluations(ctx, &task_ids, &commit).await,
+        ) => approve_fork_pull_request_commit_and_start_evaluations(ctx, &task_ids, &commit).await?,
         MaintainerCommentCommandDecision::StartPullRequestHeadCommitEvaluation => {
-            run_fresh_evaluation(ctx, probe_task, snapshot, head_sha).await
+            run_fresh_evaluation(ctx, probe_task, snapshot, head_sha).await?
         }
         MaintainerCommentCommandDecision::RefuseAndReplyWithCommandNamingHeadCommit => {
             post_refusal_reply_comment_with_command_naming_head_commit(
@@ -389,7 +382,7 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> bool {
             false
         }
         MaintainerCommentCommandDecision::NoEvaluationWaitsForApproval => false,
-    }
+    })
 }
 
 async fn post_refusal_reply_comment_with_command_naming_head_commit(
@@ -534,29 +527,23 @@ fn decide_approve_comment_without_commit_if_pending_approval_is_at_least_60_seco
 async fn load_pending_maintainer_approval_commit_hashes_for_pull_request_tasks(
     ctx: &CommentRoute<'_>,
     task_ids: &[TaskId],
-) -> Option<Vec<PendingForkPullRequestApprovalCommitAndGradientRecordedAt>> {
+) -> WebResult<Vec<PendingForkPullRequestApprovalCommitAndGradientRecordedAt>> {
     let mut pending_commits = Vec::new();
     for task_id in task_ids {
-        match approvals::get_newest_pending_pull_request_approval_for_task(
+        let pending = approvals::get_newest_pending_pull_request_approval_for_task(
             &ctx.ci.db.web_db,
             *task_id,
             ctx.pr_number,
         )
-        .await
-        {
-            Ok(pending) => pending_commits.extend(pending.map(|pending| {
-                PendingForkPullRequestApprovalCommitAndGradientRecordedAt {
-                    commit_hash: pending.commit_hash,
-                    waiting_commit_recorded_at: pending.created_at,
-                }
-            })),
-            Err(e) => {
-                warn!(error = %e, %task_id, "/gradient command: failed to load pending maintainer approvals for the pull request");
-                return None;
+        .await?;
+        pending_commits.extend(pending.map(|pending| {
+            PendingForkPullRequestApprovalCommitAndGradientRecordedAt {
+                commit_hash: pending.commit_hash,
+                waiting_commit_recorded_at: pending.created_at,
             }
-        }
+        }));
     }
-    Some(pending_commits)
+    Ok(pending_commits)
 }
 
 fn build_reply_comment_for_commit_not_matching_head(
@@ -670,23 +657,18 @@ async fn approve_fork_pull_request_commit_and_start_evaluations(
     ctx: &CommentRoute<'_>,
     task_ids: &[TaskId],
     head_sha: &[u8],
-) -> bool {
+) -> WebResult<bool> {
     let mut started_any = false;
     for task_id in task_ids {
-        let pending = match approvals::get_pending_pull_request_approval_for_task_commit(
+        let Some(pending) = approvals::get_pending_pull_request_approval_for_task_commit(
             &ctx.ci.db.web_db,
             *task_id,
             ctx.pr_number,
             head_sha,
         )
-        .await
-        {
-            Ok(Some(pending)) => pending,
-            Ok(_) => continue,
-            Err(e) => {
-                warn!(error = %e, %task_id, "Failed to start the evaluation pending maintainer approval.");
-                continue;
-            }
+        .await?
+        else {
+            continue;
         };
         started_any |= approve_approval_and_start_approved_commit_evaluation(
             ctx.ci,
@@ -696,9 +678,9 @@ async fn approve_fork_pull_request_commit_and_start_evaluations(
             ctx.wildcard_override.clone(),
             build_source_comment_for_pull_request_command(ctx.reaction_target.as_ref()),
         )
-        .await;
+        .await?;
     }
-    started_any
+    Ok(started_any)
 }
 
 /// Only a comment with the full hash of the head commit can approve that commit on a fork pull request. Commands without the hash leave the decision to the fork gate. Fork commits that need approval wait for approval.
@@ -707,7 +689,7 @@ async fn run_fresh_evaluation(
     probe_task: TaskId,
     snapshot: gradient_ci::PullRequestSnapshot,
     commit_hash: Vec<u8>,
-) -> bool {
+) -> WebResult<bool> {
     let approval_ctx = build_approval_context_for_gradient_run_comment(
         ctx.pr_number,
         &snapshot,
@@ -720,7 +702,7 @@ async fn run_fresh_evaluation(
             pr_number = ctx.pr_number,
             "/gradient run: no repository URL in the comment payload"
         );
-        return false;
+        return Ok(false);
     }
     let outcome = trigger_pr_for_connection(
         ctx.ci,
@@ -738,7 +720,7 @@ async fn run_fresh_evaluation(
         ctx.wildcard_override.clone(),
         build_source_comment_for_pull_request_command(ctx.reaction_target.as_ref()),
     )
-    .await;
+    .await?;
     if outcome.skipped.iter().any(|skipped| {
         matches!(
             skipped.reason,
@@ -761,14 +743,14 @@ async fn run_fresh_evaluation(
             queued = outcome.queued.len(),
             "/gradient run created fresh evaluation"
         );
-        true
+        Ok(true)
     } else {
         debug!(
             connection_id = %ctx.connection_id,
             pr_number = ctx.pr_number,
             "/gradient run: trigger fan-out queued nothing"
         );
-        false
+        Ok(false)
     }
 }
 
@@ -984,10 +966,7 @@ pub(super) fn parse_gradient_command(body: &str) -> Option<GradientCommand> {
         if found.is_some() {
             return None;
         }
-        if trimmed.len() < PREFIX.len() {
-            return None;
-        }
-        let (prefix, rest) = trimmed.split_at(PREFIX.len());
+        let (prefix, rest) = trimmed.split_at_checked(PREFIX.len())?;
         if !prefix.eq_ignore_ascii_case(PREFIX) {
             return None;
         }
@@ -1078,6 +1057,14 @@ mod tests {
     use gradient_types::wildcard::Wildcard;
     use gradient_types::{GitHostType, MTask, TaskId};
     use std::collections::HashMap;
+
+    #[test]
+    fn a_comment_with_a_character_across_the_command_length_is_no_command() {
+        for comment in ["12345678é", "👍👍👍", "Спасибо, выглядит хорошо"]
+        {
+            assert!(parse_gradient_command(comment).is_none(), "{comment}");
+        }
+    }
 
     #[test]
     fn approval_tasks_stay_in_the_event_repository() {

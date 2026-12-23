@@ -872,8 +872,9 @@ mod tests {
             &push.commit_hash,
         )
         .await;
-        let outcome =
-            super::super::route_github_app_push(&ci, &scheduler, &[connection.id], push).await;
+        let outcome = super::super::route_github_app_push(&ci, &scheduler, &[connection.id], push)
+            .await
+            .expect("the push is processed");
 
         let tasks = test_db.rows::<ETask>().await;
         assert_eq!(tasks.len(), 1);

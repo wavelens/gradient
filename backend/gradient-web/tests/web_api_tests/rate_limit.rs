@@ -104,6 +104,15 @@ async fn cache_tier_does_not_throttle_moderate_burst() {
 }
 
 #[tokio::test]
+async fn webhooks_of_one_git_host_arrive_in_a_burst() {
+    let server = TestState::new().server();
+    for i in 1..=200 {
+        let status = server.post("/api/v1/hooks/github").await.status_code();
+        assert_ne!(status, 429, "webhook {i} unexpectedly throttled");
+    }
+}
+
+#[tokio::test]
 async fn cache_upload_tier_outlasts_the_api_burst() {
     let server = TestState::new().server();
 

@@ -15,6 +15,7 @@ use crate::error::WebResult;
 use crate::helpers::OptionExt;
 use crate::permissions::{Permission, mask_grants};
 use crate::resource::Resource;
+use anyhow::Context;
 use gradient_ci::parse_owner_repo;
 use gradient_db::WebDb;
 use gradient_db::lookup::by_id;
@@ -26,29 +27,27 @@ use tracing::{info, warn};
 pub(super) async fn handle_github_installation(
     db: &WebDb,
     body: &[u8],
-) -> Option<MGitHostConnection> {
+) -> WebResult<Option<MGitHostConnection>> {
     let payload: GitHubInstallationPayload = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(e) => {
             warn!(error = %e, "Failed to parse GitHub installation payload");
-            return None;
+            return Ok(None);
         }
     };
     let installation_id = payload.installation.id;
 
     if payload.action == "deleted" {
-        if let Err(e) =
-            gradient_db::git_host_connections::delete_by_github_installation_id(db, installation_id)
-                .await
-        {
-            warn!(error = %e, installation_id, "Failed to delete the Git host connection for the installation of the GitHub App");
-        }
-        return None;
+        gradient_db::git_host_connections::delete_by_github_installation_id(db, installation_id)
+            .await
+            .context(
+                "Failed to delete the Git host connection for the installation of the GitHub App",
+            )?;
+        return Ok(None);
     }
 
     let Some(creator) = gradient_db::access::superusers(db)
-        .await
-        .unwrap_or_default()
+        .await?
         .into_iter()
         .next()
     else {
@@ -56,10 +55,10 @@ pub(super) async fn handle_github_installation(
             installation_id,
             "No instance administrator for the connection to the Git host for the installation of the GitHub App. Skipping."
         );
-        return None;
+        return Ok(None);
     };
     let account_login = payload.installation.account.login.as_str();
-    match crate::endpoints::git_host_connections::save_github_app_installation_and_link_tasks_when_new(
+    let connection = crate::endpoints::git_host_connections::save_github_app_installation_and_link_tasks_when_new(
         db.inner(),
         installation_id,
         Some(account_login),
@@ -67,16 +66,9 @@ pub(super) async fn handle_github_installation(
         Default::default(),
     )
     .await
-    {
-        Ok(connection) => {
-            info!(installation_id, connection = %connection.id, account_login, "Stored a connection to the git host for the installation of the GitHub App.");
-            Some(connection)
-        }
-        Err(e) => {
-            warn!(error = %e, installation_id, "Failed to save the connection to the Git host for the installation of the GitHub App.");
-            None
-        }
-    }
+    .inspect_err(|e| warn!(error = %e, installation_id, "Failed to save the connection to the Git host for the installation of the GitHub App."))?;
+    info!(installation_id, connection = %connection.id, account_login, "Stored a connection to the git host for the installation of the GitHub App.");
+    Ok(Some(connection))
 }
 
 struct InstallationPushPermission<'a> {
@@ -196,36 +188,26 @@ pub(super) async fn resolve_github_app_targets(
     db: &WebDb,
     installation_id: i64,
     client_ip: std::net::IpAddr,
-) -> Vec<GitHostConnectionId> {
+) -> WebResult<Vec<GitHostConnectionId>> {
     use crate::ip_allowlist::is_allowed as ip_allowed;
 
-    let connection = match gradient_db::git_host_connections::by_github_installation_id(
-        db,
-        installation_id,
-    )
-    .await
-    {
-        Ok(Some(connection)) => connection,
-        Ok(None) => {
-            warn!(
-                installation_id,
-                "The webhook of the GitHub App received no handling: no connection to the Git host for that installation."
-            );
-            return Vec::new();
-        }
-        Err(e) => {
-            warn!(error = %e, installation_id, "resolve_github_app_targets: connection lookup failed");
-            return Vec::new();
-        }
+    let Some(connection) =
+        gradient_db::git_host_connections::by_github_installation_id(db, installation_id).await?
+    else {
+        warn!(
+            installation_id,
+            "The webhook of the GitHub App received no handling: no connection to the Git host for that installation."
+        );
+        return Ok(Vec::new());
     };
     if !ip_allowed(
         client_ip,
         connection.allowed_ips.as_deref().unwrap_or_default(),
     ) {
         warn!(installation_id, connection = %connection.id, %client_ip, "GitHub App webhook from a source IP that is not on the allowed_ips list for this connection. Ignore this webhook.");
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    vec![connection.id]
+    Ok(vec![connection.id])
 }
 
 #[cfg(test)]

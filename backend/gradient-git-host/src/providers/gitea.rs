@@ -12,7 +12,8 @@ use crate::github_app::verify_gitea_signature;
 use crate::provider::GitHostProvider;
 use crate::reporter::{CiReporter, GiteaReporter};
 use crate::webhook::{
-    ParsedPullRequestEvent, ParsedPushEvent, ParsedReleaseEvent, PushOutcome, WebhookEventKind,
+    ParsedPullRequestEvent, ParsedPushEvent, ParsedReleaseEvent, PushOutcome, ReleaseOutcome,
+    WebhookEventKind,
 };
 use gradient_types::GitHostType;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
@@ -78,7 +79,7 @@ impl GitHostProvider for GiteaProvider {
         ParsedPullRequestEvent::from_gitea(body)
     }
 
-    fn parse_release_event(&self, body: &[u8]) -> Option<ParsedReleaseEvent> {
+    fn parse_release_event(&self, body: &[u8]) -> Option<ReleaseOutcome> {
         ParsedReleaseEvent::from_gitea(body)
     }
 }

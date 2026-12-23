@@ -12,7 +12,8 @@ use subtle::ConstantTimeEq;
 use crate::provider::GitHostProvider;
 use crate::reporter::{CiReporter, GitlabReporter};
 use crate::webhook::{
-    ParsedPullRequestEvent, ParsedPushEvent, ParsedReleaseEvent, PushOutcome, WebhookEventKind,
+    ParsedPullRequestEvent, ParsedPushEvent, ParsedReleaseEvent, PushOutcome, ReleaseOutcome,
+    WebhookEventKind,
 };
 use gradient_types::GitHostType;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
@@ -69,7 +70,7 @@ impl GitHostProvider for GitlabProvider {
         ParsedPullRequestEvent::from_gitlab(body)
     }
 
-    fn parse_release_event(&self, body: &[u8]) -> Option<ParsedReleaseEvent> {
+    fn parse_release_event(&self, body: &[u8]) -> Option<ReleaseOutcome> {
         ParsedReleaseEvent::from_gitlab(body)
     }
 }

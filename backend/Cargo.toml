@@ -168,7 +168,7 @@ reqwest              = { version = "0.13", default-features = false, features = 
 tonic                = { version = "0.14", default-features = false, features = ["codegen"] }
 tonic-prost          = { version = "0.14", default-features = false }
 tower                = { version = "0.5", default-features = false }
-tower-http           = { version = "0.7", default-features = false, features = ["cors", "request-id", "trace"] }
+tower-http           = { version = "0.7", default-features = false, features = ["catch-panic", "cors", "request-id", "trace"] }
 tower_governor       = { version = "0.8", default-features = false, features = ["axum"] }
 utoipa               = { version = "6", default-features = false, features = ["macros", "chrono", "uuid", "yaml", "preserve_order"] }
 utoipa-axum          = { version = "0.3", default-features = false }

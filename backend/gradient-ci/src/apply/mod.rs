@@ -171,7 +171,7 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
 
 /// Lock the task row first. Two triggers for the same task then apply one after the other. The
 /// duplicate check and the concurrency check see the evaluation that the other trigger created.
-async fn lock_task_row_for_trigger_apply<C: ConnectionTrait>(
+pub async fn lock_task_row_for_trigger_apply<C: ConnectionTrait>(
     db: &C,
     task: TaskId,
 ) -> Result<(), sea_orm::DbErr> {

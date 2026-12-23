@@ -43,6 +43,7 @@ use gradient_scheduler::Scheduler;
 use gradient_types::GitHostType;
 use gradient_types::input::load_secret;
 use gradient_types::*;
+use gradient_util::shutdown::Shutdown;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use tracing::{debug, warn};
@@ -61,7 +62,7 @@ use fanout::{
 };
 use gradient_git_host::{
     MergeGroupOutcome, ParsedMergeGroupEvent, ParsedPullRequestEvent, ParsedPushEvent,
-    ParsedReleaseEvent, PushOutcome,
+    ParsedReleaseEvent, PushOutcome, ReleaseOutcome,
 };
 pub(crate) use installation::repo_identity;
 use installation::{
@@ -92,19 +93,23 @@ pub async fn github_app_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> WebResult<Json<BaseResponse<IncomingWebhookResponse>>> {
-    let mut log = DeliveryLog::default();
-    let result = handle_github_app_webhook(
-        &state.ci(),
-        &state.memory.flake_nix_presence,
-        &scheduler,
-        peer,
-        &headers,
-        &body,
-        &mut log,
-    )
-    .await;
-    log.record(&state.web_db, &result).await;
-    result.map(ok_json)
+    let shutdown = state.shutdown.clone();
+    run_webhook_event(&shutdown, async move {
+        let mut log = DeliveryLog::default();
+        let result = handle_github_app_webhook(
+            &state.ci(),
+            &state.memory.flake_nix_presence,
+            &scheduler,
+            peer,
+            &headers,
+            &body,
+            &mut log,
+        )
+        .await;
+        log.record(&state.web_db, &result).await;
+        result
+    })
+    .await
 }
 
 async fn handle_github_app_webhook(
@@ -159,7 +164,7 @@ async fn handle_github_app_webhook(
             Some(PushOutcome::Ignored) => IncomingWebhookResponse::empty("push"),
             Some(PushOutcome::Build(parsed)) => {
                 let urls = parsed.repository_urls.clone();
-                log.connections = github_app_connections(ci, body, client_ip, "push").await;
+                log.connections = github_app_connections(ci, body, client_ip, "push").await?;
                 add_task_for_untracked_repository(
                     &ci.db,
                     &GitHubAppRepositoryClient::new(&ci.db, flake_nix_presence),
@@ -168,7 +173,8 @@ async fn handle_github_app_webhook(
                     &parsed.commit_hash,
                 )
                 .await;
-                let outcome = route_github_app_push(ci, scheduler, &log.connections, parsed).await;
+                let outcome =
+                    route_github_app_push(ci, scheduler, &log.connections, parsed).await?;
                 IncomingWebhookResponse::new("push", urls, outcome)
             }
         },
@@ -177,7 +183,7 @@ async fn handle_github_app_webhook(
                 return Err(GitHostHookRefusal::MalformedPayload.into());
             };
             let urls = parsed.repository_urls.clone();
-            log.connections = github_app_connections(ci, body, client_ip, "pull_request").await;
+            log.connections = github_app_connections(ci, body, client_ip, "pull_request").await?;
             if can_create_task_for_untracked_repository(&parsed) {
                 add_task_for_untracked_repository(
                     &ci.db,
@@ -188,7 +194,7 @@ async fn handle_github_app_webhook(
                 )
                 .await;
             }
-            let outcome = route_github_app_pr(ci, scheduler, &log.connections, parsed).await;
+            let outcome = route_github_app_pr(ci, scheduler, &log.connections, parsed).await?;
             IncomingWebhookResponse::new("pull_request", urls, outcome)
         }
         "merge_group" => match ParsedMergeGroupEvent::from_github(body) {
@@ -196,23 +202,29 @@ async fn handle_github_app_webhook(
             Some(MergeGroupOutcome::Ignored) => IncomingWebhookResponse::empty("merge_group"),
             Some(MergeGroupOutcome::Build(parsed)) => {
                 let urls = parsed.repository_urls.clone();
-                log.connections = github_app_connections(ci, body, client_ip, "merge_group").await;
+                log.connections =
+                    github_app_connections(ci, body, client_ip, "merge_group").await?;
                 let outcome =
-                    route_github_app_merge_group(ci, scheduler, &log.connections, parsed).await;
+                    route_github_app_merge_group(ci, scheduler, &log.connections, parsed).await?;
                 IncomingWebhookResponse::new("merge_group", urls, outcome)
             }
         },
-        "release" => {
-            let Some(parsed) = ParsedReleaseEvent::from_github(body) else {
-                return Err(GitHostHookRefusal::MalformedPayload.into());
-            };
-            let urls = parsed.repository_urls.clone();
-            log.connections = github_app_connections(ci, body, client_ip, "release").await;
-            let outcome = route_github_app_release(ci, scheduler, &log.connections, parsed).await;
-            IncomingWebhookResponse::new("release", urls, outcome)
-        }
+        "release" => match ParsedReleaseEvent::from_github(body) {
+            None => return Err(GitHostHookRefusal::MalformedPayload.into()),
+            Some(ReleaseOutcome::Ignored) => IncomingWebhookResponse::empty("release"),
+            Some(ReleaseOutcome::Build(release)) => {
+                log.connections = github_app_connections(ci, body, client_ip, "release").await?;
+                let mut outcome = WebhookTriggerOutcome::default();
+                for &connection in &log.connections {
+                    outcome.merge(
+                        trigger_release_for_connection(ci, scheduler, connection, &release).await?,
+                    );
+                }
+                IncomingWebhookResponse::new("release", release.repository_urls, outcome)
+            }
+        },
         "installation" | "installation_repositories" => {
-            if let Some(connection) = handle_github_installation(&ci.db.web_db, body).await
+            if let Some(connection) = handle_github_installation(&ci.db.web_db, body).await?
                 && let Ok(payload) =
                     serde_json::from_slice::<GitHubInstallationRepositoriesPayload>(body)
             {
@@ -240,7 +252,7 @@ async fn handle_github_app_webhook(
             IncomingWebhookResponse::empty(&event)
         }
         "check_run" => {
-            approval::handle_github_check_run(ci, scheduler, body).await;
+            approval::handle_github_check_run(ci, scheduler, body).await?;
             IncomingWebhookResponse::empty(&event)
         }
         "issue_comment" => {
@@ -252,7 +264,7 @@ async fn handle_github_app_webhook(
                 body,
                 client_ip,
             )
-            .await;
+            .await?;
             IncomingWebhookResponse::empty(&event)
         }
         "pull_request_review" => {
@@ -264,7 +276,7 @@ async fn handle_github_app_webhook(
                 body,
                 client_ip,
             )
-            .await;
+            .await?;
             IncomingWebhookResponse::empty(&event)
         }
         other => IncomingWebhookResponse::empty(other),
@@ -293,10 +305,10 @@ async fn github_app_connections(
     body: &[u8],
     client_ip: IpAddr,
     event: &str,
-) -> Vec<GitHostConnectionId> {
+) -> WebResult<Vec<GitHostConnectionId>> {
     let Some(installation_id) = github_installation_id_from_body(body) else {
         warn!(event, "GitHub App webhook: missing installation_id");
-        return Vec::new();
+        return Ok(Vec::new());
     };
     resolve_github_app_targets(&ci.db.web_db, installation_id, client_ip).await
 }
@@ -306,13 +318,13 @@ async fn route_github_app_push(
     scheduler: &Arc<Scheduler>,
     targets: &[GitHostConnectionId],
     parsed: ParsedPushEvent,
-) -> WebhookTriggerOutcome {
+) -> WebResult<WebhookTriggerOutcome> {
     let mut combined = WebhookTriggerOutcome::default();
     for &connection_id in targets {
-        combined.merge(trigger_push_for_connection(ci, scheduler, connection_id, &parsed).await);
+        combined.merge(trigger_push_for_connection(ci, scheduler, connection_id, &parsed).await?);
     }
 
-    combined
+    Ok(combined)
 }
 
 async fn route_github_app_merge_group(
@@ -320,14 +332,15 @@ async fn route_github_app_merge_group(
     scheduler: &Arc<Scheduler>,
     targets: &[GitHostConnectionId],
     parsed: ParsedMergeGroupEvent,
-) -> WebhookTriggerOutcome {
+) -> WebResult<WebhookTriggerOutcome> {
     let mut combined = WebhookTriggerOutcome::default();
     for &connection_id in targets {
-        combined
-            .merge(trigger_merge_group_for_connection(ci, scheduler, connection_id, &parsed).await);
+        combined.merge(
+            trigger_merge_group_for_connection(ci, scheduler, connection_id, &parsed).await?,
+        );
     }
 
-    combined
+    Ok(combined)
 }
 
 async fn route_github_app_pr(
@@ -335,7 +348,7 @@ async fn route_github_app_pr(
     scheduler: &Arc<Scheduler>,
     targets: &[GitHostConnectionId],
     parsed: ParsedPullRequestEvent,
-) -> WebhookTriggerOutcome {
+) -> WebResult<WebhookTriggerOutcome> {
     let approval_ctx = approval::PullRequestApprovalContext::from(&parsed);
     let mut combined = WebhookTriggerOutcome::default();
     for &connection_id in targets {
@@ -356,37 +369,11 @@ async fn route_github_app_pr(
                 None,
                 None,
             )
-            .await,
+            .await?,
         );
     }
 
-    combined
-}
-
-async fn route_github_app_release(
-    ci: &CiContext,
-    scheduler: &Arc<Scheduler>,
-    targets: &[GitHostConnectionId],
-    parsed: ParsedReleaseEvent,
-) -> WebhookTriggerOutcome {
-    let mut combined = WebhookTriggerOutcome::default();
-    for &connection_id in targets {
-        combined.merge(
-            trigger_release_for_connection(
-                ci,
-                scheduler,
-                connection_id,
-                &parsed.repository_urls,
-                parsed.tag.as_deref(),
-                &parsed.target,
-                None,
-                None,
-            )
-            .await,
-        );
-    }
-
-    combined
+    Ok(combined)
 }
 
 #[utoipa::path(
@@ -408,19 +395,34 @@ pub async fn git_host_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> WebResult<Json<BaseResponse<IncomingWebhookResponse>>> {
-    let mut log = DeliveryLog::default();
-    let result = handle_git_host_webhook(
-        &state.ci(),
-        &scheduler,
-        peer,
-        target,
-        &headers,
-        &body,
-        &mut log,
-    )
-    .await;
-    log.record(&state.web_db, &result).await;
-    result.map(ok_json)
+    let shutdown = state.shutdown.clone();
+    run_webhook_event(&shutdown, async move {
+        let mut log = DeliveryLog::default();
+        let result = handle_git_host_webhook(
+            &state.ci(),
+            &scheduler,
+            peer,
+            target,
+            &headers,
+            &body,
+            &mut log,
+        )
+        .await;
+        log.record(&state.web_db, &result).await;
+        result
+    })
+    .await
+}
+
+async fn run_webhook_event(
+    shutdown: &Shutdown,
+    event: impl Future<Output = WebResult<IncomingWebhookResponse>> + Send + 'static,
+) -> WebResult<Json<BaseResponse<IncomingWebhookResponse>>> {
+    shutdown
+        .spawn(event)
+        .await
+        .context("webhook event task failed")?
+        .map(ok_json)
 }
 
 #[utoipa::path(
@@ -442,26 +444,22 @@ pub async fn git_host_connection_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> WebResult<Json<BaseResponse<IncomingWebhookResponse>>> {
-    let ci = state.ci();
-    let mut log = DeliveryLog::default();
-    let result =
-        match gradient_db::lookup::by_id::<EGitHostConnection, _>(&ci.db.web_db, connection)
-            .await
-            .context("internal error")
-        {
-            Ok(Some(connection)) => {
-                verify_webhook_signature_and_ip_allowlist_then_trigger_event_evaluations(
-                    &ci, &scheduler, peer, connection, &headers, &body, &mut log,
-                )
-                .await
-            }
-            Ok(None) => {
-                Err(GitHostHookRefusal::GitHostConnectionNotFoundOrNotReceivingEvents.into())
-            }
-            Err(e) => Err(e.into()),
-        };
-    log.record(&state.web_db, &result).await;
-    result.map(ok_json)
+    let shutdown = state.shutdown.clone();
+    run_webhook_event(&shutdown, async move {
+        let ci = state.ci();
+        let connection =
+            gradient_db::lookup::by_id::<EGitHostConnection, _>(&ci.db.web_db, connection)
+                .await?
+                .ok_or(GitHostHookRefusal::GitHostConnectionNotFoundOrNotReceivingEvents)?;
+        let mut log = DeliveryLog::default();
+        let result = verify_webhook_signature_and_ip_allowlist_then_trigger_event_evaluations(
+            &ci, &scheduler, peer, connection, &headers, &body, &mut log,
+        )
+        .await;
+        log.record(&state.web_db, &result).await;
+        result
+    })
+    .await
 }
 
 async fn handle_git_host_webhook(
@@ -550,6 +548,11 @@ async fn verify_webhook_signature_and_ip_allowlist_then_trigger_event_evaluation
         warn!(error = %e, connection = %connection.id, "Failed to decrypt the webhook secret of the Git host connection");
     })
     .context("internal error")?;
+    if plaintext_secret.expose().trim().is_empty() {
+        warn!(connection = %connection.id, "Git host connection has no webhook secret");
+        log.set_connection_and_event(connection.id, raw_event);
+        return Err(GitHostHookRefusal::SecretNotConfigured.into());
+    }
 
     let signature = first_header(headers, provider.signature_headers());
     if !provider.verify_signature(plaintext_secret.expose(), signature, body) {
@@ -580,7 +583,7 @@ async fn verify_webhook_signature_and_ip_allowlist_then_trigger_event_evaluation
             Some(PushOutcome::Ignored) => IncomingWebhookResponse::empty("push"),
             Some(PushOutcome::Build(parsed)) => {
                 let outcome =
-                    trigger_push_for_connection(ci, scheduler, connection_id, &parsed).await;
+                    trigger_push_for_connection(ci, scheduler, connection_id, &parsed).await?;
                 IncomingWebhookResponse::new("push", parsed.repository_urls, outcome)
             }
         },
@@ -607,27 +610,18 @@ async fn verify_webhook_signature_and_ip_allowlist_then_trigger_event_evaluation
                 None,
                 None,
             )
-            .await;
+            .await?;
             IncomingWebhookResponse::new("pull_request", urls, outcome)
         }
-        WebhookEventKind::Release => {
-            let Some(parsed) = provider.parse_release_event(body) else {
-                return Err(GitHostHookRefusal::MalformedPayload.into());
-            };
-            let urls = parsed.repository_urls.clone();
-            let outcome = trigger_release_for_connection(
-                ci,
-                scheduler,
-                connection_id,
-                &urls,
-                parsed.tag.as_deref(),
-                &parsed.target,
-                None,
-                None,
-            )
-            .await;
-            IncomingWebhookResponse::new("release", urls, outcome)
-        }
+        WebhookEventKind::Release => match provider.parse_release_event(body) {
+            None => return Err(GitHostHookRefusal::MalformedPayload.into()),
+            Some(ReleaseOutcome::Ignored) => IncomingWebhookResponse::empty("release"),
+            Some(ReleaseOutcome::Build(release)) => {
+                let outcome =
+                    trigger_release_for_connection(ci, scheduler, connection_id, &release).await?;
+                IncomingWebhookResponse::new("release", release.repository_urls, outcome)
+            }
+        },
         WebhookEventKind::Comment => {
             commands::handle_issue_comment(
                 ci,
@@ -637,7 +631,7 @@ async fn verify_webhook_signature_and_ip_allowlist_then_trigger_event_evaluation
                 body,
                 client_ip,
             )
-            .await;
+            .await?;
             IncomingWebhookResponse::empty("comment")
         }
         WebhookEventKind::Review => {
@@ -649,7 +643,7 @@ async fn verify_webhook_signature_and_ip_allowlist_then_trigger_event_evaluation
                 body,
                 client_ip,
             )
-            .await;
+            .await?;
             IncomingWebhookResponse::empty("review")
         }
         WebhookEventKind::Unknown(name) => IncomingWebhookResponse::empty(&name),

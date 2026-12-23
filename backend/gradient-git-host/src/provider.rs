@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use crate::reporter::CiReporter;
-use crate::webhook::{ParsedPullRequestEvent, ParsedReleaseEvent, PushOutcome, WebhookEventKind};
+use crate::webhook::{ParsedPullRequestEvent, PushOutcome, ReleaseOutcome, WebhookEventKind};
 use gradient_types::GitHostType;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 
@@ -39,5 +39,5 @@ pub trait GitHostProvider: Send + Sync + std::fmt::Debug {
 
     fn parse_push_event(&self, body: &[u8]) -> Option<PushOutcome>;
     fn parse_pull_request_event(&self, body: &[u8]) -> Option<ParsedPullRequestEvent>;
-    fn parse_release_event(&self, body: &[u8]) -> Option<ParsedReleaseEvent>;
+    fn parse_release_event(&self, body: &[u8]) -> Option<ReleaseOutcome>;
 }

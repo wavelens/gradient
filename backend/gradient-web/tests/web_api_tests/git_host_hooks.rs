@@ -412,6 +412,7 @@ async fn git_host_webhook_no_matching_trigger() {
             test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
         ]])
         .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])
         .into_connection();
 
     let state = make_state(db, Some(crypt_path), None);
@@ -457,7 +458,9 @@ async fn git_host_webhook_push_fires_trigger() {
         )
         .append_query_results([vec![task_row()]])
         .append_query_results([vec![project_row("test-project")]]);
-    let db = apply_trigger_db_chain(db).into_connection();
+    let db = apply_trigger_db_chain(db)
+        .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])
+        .into_connection();
 
     let state = make_state(db, Some(crypt_path), None);
     let router = create_router(state).expect("router");
@@ -824,6 +827,7 @@ async fn post_signed_gitea_push_to_legacy_address_with_git_host_path_for_connect
         .append_query_results([vec![project_row("test-project")]])
         .append_query_results([vec![connection]])
         .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])
         .into_connection();
     let server =
         TestServer::new(create_router(make_state(db, Some(crypt_path), None)).expect("router"));
@@ -909,6 +913,7 @@ async fn git_host_webhook_branch_glob_no_match_skipped() {
         )
         .append_query_results([vec![task_row()]])
         .append_query_results([vec![project_row("test-project")]])
+        .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])
         .into_connection();
 
     let state = make_state(db, Some(crypt_path), None);
@@ -1231,69 +1236,6 @@ async fn git_host_webhook_pr_target_branch_matched_source_branch_skipped() {
 }
 
 #[tokio::test]
-async fn git_host_webhook_release_fires_releases_only_trigger() {
-    let plaintext_secret = "test-secret-plaintext";
-    let crypt_path = temp_secret_file("this-is-a-32-byte-crypt-key!!!!");
-    let ciphertext = encrypt_webhook_secret(&crypt_path, plaintext_secret).expect("encrypt");
-
-    let release_body = format!(
-        r#"{{
-            "action": "published",
-            "release": {{
-                "tag_name": "v1.0.0",
-                "sha": "{VALID_SHA}",
-                "target_commitish": "main"
-            }},
-            "repository": {{
-                "clone_url": "https://gitea.example.com/test-org/repo",
-                "ssh_url": "git@gitea.example.com:test-org/repo.git"
-            }}
-        }}"#
-    );
-
-    let db = mock_db()
-        .append_query_results([vec![project_row("test-project")]])
-        .append_query_results([vec![
-            test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
-        ]])
-        .append_query_results([vec![trigger_row(reporter_push_releases_only_trigger())]])
-        .append_mocked_rows_for_repository_grant_check(
-            test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
-            task_row(),
-            vec![],
-        )
-        .append_query_results([vec![task_row()]])
-        .append_query_results([vec![project_row("test-project")]]);
-    let db = apply_trigger_db_chain(db).into_connection();
-
-    let state = make_state(db, Some(crypt_path), None);
-    let router = create_router(state).expect("router");
-    let server = TestServer::new(router);
-
-    let body_bytes: Vec<u8> = release_body.into_bytes();
-    let sig = gitea_signature(plaintext_secret, &body_bytes);
-
-    let response = server
-        .post("/api/v1/hooks/gitea/test-project/my-hook")
-        .add_header("X-Gitea-Event", "release")
-        .add_header("X-Gitea-Signature", &sig)
-        .bytes(body_bytes.into())
-        .await;
-
-    response.assert_status_ok();
-    let json: Value = response.json();
-    assert_eq!(json["error"], false);
-    let msg = &json["message"];
-    assert_eq!(msg["event"], "release");
-    assert_eq!(msg["tasks_scanned"], 1);
-
-    let queued = msg["queued"].as_array().unwrap();
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0]["task_name"], "test-task");
-    assert!(msg["skipped"].as_array().unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn git_host_webhook_push_does_not_fire_releases_only_trigger() {
     let plaintext_secret = "test-secret-plaintext";
     let crypt_path = temp_secret_file("this-is-a-32-byte-crypt-key!!!!");
@@ -1310,6 +1252,8 @@ async fn git_host_webhook_push_does_not_fire_releases_only_trigger() {
             task_row(),
             vec![],
         )
+        .append_query_results([vec![task_row()]])
+        .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])
         .into_connection();
 
     let state = make_state(db, Some(crypt_path), None);
@@ -1352,7 +1296,9 @@ async fn github_app_webhook_push_fires_trigger() {
         )
         .append_query_results([vec![github_task_row()]])
         .append_query_results([vec![project_row("gh-project")]]);
-    let db = apply_trigger_db_chain(db).into_connection();
+    let db = apply_trigger_db_chain(db)
+        .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])
+        .into_connection();
 
     let state = make_state(db, None, Some(gh_secret_path));
     let router = create_router(state).expect("router");
@@ -1418,7 +1364,9 @@ async fn github_app_webhook_installation() {
     let gh_secret = "github-webhook-secret";
     let gh_secret_path = temp_secret_file(gh_secret);
 
-    let db = empty_db();
+    let db = mock_db()
+        .append_query_results([Vec::<gradient_entity::user::Model>::new()])
+        .into_connection();
 
     let state = make_state(db, None, Some(gh_secret_path));
     let router = create_router(state).expect("router");

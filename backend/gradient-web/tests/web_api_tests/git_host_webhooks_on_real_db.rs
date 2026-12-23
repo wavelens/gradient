@@ -25,6 +25,8 @@ use gradient_types::ids::*;
 use gradient_types::triggers::{ChangedFilePathFilter, TriggerConfig};
 use gradient_types::{GitHostType, branch_key};
 use hmac::{Hmac, KeyInit, Mac};
+use sea_orm::sea_query::Expr;
+use sea_orm::{ConnectionTrait, EntityTrait};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use uuid::Uuid;
@@ -260,6 +262,130 @@ async fn push_webhook_with_wrong_signature_counts_on_the_connection_without_a_de
             .await
             .unwrap();
     assert!(deliveries.is_empty(), "{deliveries:?}");
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn only_a_published_release_starts_an_evaluation_of_the_tagged_commit() {
+    let secret = "webhook-secret-plaintext";
+    let served = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init(served.path().join("test-org/repo")).unwrap();
+    let tagged = commit_files(&repo, "release", &["src/main.rs"]);
+    repo.tag_lightweight("v1", &repo.find_object(tagged, None).unwrap(), false)
+        .unwrap();
+    let head = commit_files(&repo, "later work", &["src/main.rs"]);
+    let (_daemon, daemon_url) =
+        start_git_daemon_on_free_loopback_port_serving_base_directory(served.path());
+    let url = format!("{daemon_url}/test-org/repo");
+    let s =
+        create_test_database_with_user_project_task_gitea_webhook_secret_push_trigger_and_http_server(
+            secret,
+            "http://127.0.0.1",
+            &url,
+            ChangedFilePathFilter::default(),
+            Some(project_id()),
+        )
+        .await;
+    let releases_only = TriggerConfig::ReporterPush {
+        branches: vec![],
+        tags: vec![],
+        releases_only: true,
+        include_flake_inputs: false,
+        path_filter: ChangedFilePathFilter::default(),
+    };
+    task_trigger::Entity::update_many()
+        .col_expr(
+            task_trigger::Column::Config,
+            Expr::value(releases_only.to_db_json()),
+        )
+        .exec(&s.db.connection())
+        .await
+        .unwrap();
+
+    for (action, evaluations) in [("updated", 0), ("deleted", 0), ("published", 1)] {
+        let body = json!({
+            "action": action,
+            "release": { "tag_name": "v1", "target_commitish": head.to_string() },
+            "repository": { "clone_url": url, "ssh_url": url },
+        })
+        .to_string();
+        post_signed_gitea_webhook_with_event_name(
+            &s.server,
+            &format!("/api/v1/hooks/{}", s.connection.id),
+            "release",
+            secret,
+            body.as_bytes(),
+        )
+        .await
+        .assert_status_ok();
+        assert_eq!(
+            s.db.rows::<evaluation::Entity>().await.len(),
+            evaluations,
+            "{action}"
+        );
+    }
+    let commits = s.db.rows::<commit::Entity>().await;
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].hash, tagged.as_bytes());
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_database_error_refuses_the_event_with_status_500() {
+    let secret = "webhook-secret-plaintext";
+    let s =
+        create_test_database_with_user_project_task_gitea_webhook_secret_push_trigger_and_http_server(
+            secret,
+            "https://gitea.example.com",
+            "https://gitea.example.com/test-org/repo",
+            ChangedFilePathFilter::default(),
+            Some(project_id()),
+        )
+        .await;
+    s.db.connection()
+        .execute_unprepared("ALTER TABLE task_trigger RENAME TO task_trigger_moved")
+        .await
+        .unwrap();
+
+    post_signed_gitea_push_webhook(
+        &s.server,
+        &format!("/api/v1/hooks/{}", s.connection.id),
+        secret,
+        GITEA_PUSH_WEBHOOK_JSON_BODY_FOR_MAIN_BRANCH.as_bytes(),
+    )
+    .await
+    .assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+
+    let deliveries =
+        gradient_db::incoming_deliveries::of_connection(&s.db.connection(), s.connection.id, 50)
+            .await
+            .unwrap();
+    assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_connection_with_an_empty_secret_accepts_no_event() {
+    let s =
+        create_test_database_with_user_project_task_gitea_webhook_secret_push_trigger_and_http_server(
+            "",
+            "https://gitea.example.com",
+            "https://gitea.example.com/test-org/repo",
+            ChangedFilePathFilter::default(),
+            Some(project_id()),
+        )
+        .await;
+
+    let res = post_signed_gitea_push_webhook(
+        &s.server,
+        &format!("/api/v1/hooks/{}", s.connection.id),
+        "",
+        GITEA_PUSH_WEBHOOK_JSON_BODY_FOR_MAIN_BRANCH.as_bytes(),
+    )
+    .await;
+
+    assert!(!res.status_code().is_success(), "{}", res.text());
+    assert!(s.db.rows::<evaluation::Entity>().await.is_empty());
     s.db.finish().await;
 }
 
