@@ -2830,7 +2830,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     health = json.loads(api_get(token, "board/health"))["message"]
     names = sorted(l["name"] for l in health["supervised"])
     print(names)
-    for want in ["graph", "effects", "build-dispatch", "eval-dispatch", "trigger-dispatch",
+    for want in ["graph", "effects", "external-delivery", "build-dispatch", "eval-dispatch", "trigger-dispatch",
                  "cache-maintenance", "sign-sweep", "signature-backfill", "debug-index",
                  "eval-cache-sweep", "retention", "rollup", "outbound-connect"]:
         assert want in names, f"{want} missing from supervised loops: {names}"

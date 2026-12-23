@@ -50,6 +50,28 @@ pub enum PendingDeliveryKind {
     ChannelAdvance = 10,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryLocation {
+    Internal,
+    ExternalDelivery,
+}
+
+impl PendingDeliveryKind {
+    pub fn delivery_location(self) -> DeliveryLocation {
+        match self {
+            Self::ActionDelivery | Self::WebhookDelivery | Self::CommitStatusCheckDelivery => {
+                DeliveryLocation::ExternalDelivery
+            }
+            Self::LogFinalize
+            | Self::Event
+            | Self::TriggerFire
+            | Self::EvalCacheCompact
+            | Self::TaskEventCommitStatusPost
+            | Self::ChannelAdvance => DeliveryLocation::Internal,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "pending_delivery")]
 pub struct Model {
@@ -68,6 +90,7 @@ pub struct Model {
     pub last_error: Option<String>,
     pub revision: i32,
     pub claimed_by: Option<ServerInstanceId>,
+    pub event_owner_id: Option<Uuid>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

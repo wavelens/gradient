@@ -41,7 +41,7 @@ pub(crate) async fn read_capped(mut resp: reqwest::Response, max: usize) -> Stri
             Ok(None) | Err(_) => break,
         }
     }
-    truncate(String::from_utf8_lossy(&body).into_owned(), max)
+    truncate(String::from_utf8_lossy(&body).replace('\0', ""), max)
 }
 
 pub(crate) fn truncate(mut s: String, max: usize) -> String {

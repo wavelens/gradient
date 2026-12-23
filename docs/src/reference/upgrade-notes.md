@@ -217,6 +217,10 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Both now read the client address from the `X-Forwarded-For` header of load balancers in `http.trustedProxies`.
 - The body size limit of Caddy no longer applies to builds over SSH.
 
+### Webhooks and Task Actions
+
+- Calls to webhooks, task actions and commit statuses now have their own 16 workers. At most four calls at the same time are possible for each project. The health list of the board has a new entry `external-delivery`.
+
 ## 2.1
 
 ### Storage Backlog Limit

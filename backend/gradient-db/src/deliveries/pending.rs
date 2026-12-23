@@ -6,12 +6,14 @@
 
 use std::time::Duration;
 
-pub use gradient_entity::pending_delivery::PendingDeliveryKind;
+pub use gradient_entity::pending_delivery::{DeliveryLocation, PendingDeliveryKind};
 use gradient_types::ids::{PendingDeliveryId, ServerInstanceId};
 use sea_orm::{ConnectionTrait, DbErr, Value};
 
 pub const MAX_ATTEMPTS: i32 = 6;
 pub const CLAIM_LEASE_SECS: i64 = 600;
+/// The most deliveries of one project, cache or team that call outside services at the same time.
+pub const MAX_CONCURRENT_OUTSIDE_CALLS: i64 = 4;
 
 crate::sql! {
     PENDING_DELIVERY_ENQUEUE = "INSERT INTO pending_delivery (id, kind, key, payload, created_at, next_attempt_at) \
@@ -30,28 +32,49 @@ crate::sql! {
          DO UPDATE SET revision = pending_delivery.revision + 1, payload = EXCLUDED.payload, attempts = 0",
         params = [NewUuid, Int(8), Text("pending-delivery-gate-probe"), Text("{}")];
 
-    PENDING_DELIVERY_ENQUEUE_MANY = "INSERT INTO pending_delivery (id, kind, key, payload, created_at, next_attempt_at) \
-         SELECT r.id, $2::smallint, r.key, r.payload::jsonb, (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC') \
-         FROM unnest($1::uuid[], $3::text[], $4::text[]) AS r(id, key, payload) \
+    PENDING_DELIVERY_ENQUEUE_MANY = "INSERT INTO pending_delivery (id, kind, key, payload, created_at, next_attempt_at, event_owner_id) \
+         SELECT r.id, $2::smallint, r.key, r.payload::jsonb, (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC'), NULLIF(r.event_owner_id, '00000000-0000-0000-0000-000000000000') \
+         FROM unnest($1::uuid[], $3::text[], $4::text[], $5::uuid[]) AS r(id, key, payload, event_owner_id) \
          ON CONFLICT (kind, key) WHERE delivered_at IS NULL AND failed_at IS NULL DO NOTHING",
-        params = [NewUuids(64), Int(3), Texts("pending-delivery-gate-probe", 64), Texts("{}", 64)];
+        params = [NewUuids(64), Int(3), Texts("pending-delivery-gate-probe", 64), Texts("{}", 64), NewUuids(64)];
 
-    PENDING_DELIVERY_CLAIM_DUE = "UPDATE pending_delivery o SET next_attempt_at = (now() AT TIME ZONE 'UTC') + make_interval(secs => $2::int), claimed_by = $3 \
+    CLAIM_DUE_INTERNAL_DELIVERIES = "UPDATE pending_delivery o SET next_attempt_at = (now() AT TIME ZONE 'UTC') + make_interval(secs => $2::int), claimed_by = $3 \
          WHERE o.id IN ( \
              SELECT id FROM pending_delivery \
              WHERE delivered_at IS NULL AND failed_at IS NULL \
                AND next_attempt_at <= (now() AT TIME ZONE 'UTC') \
-               AND kind IN (2, 3, 4, 5, 6, 7, 8, 9, 10) \
+               AND kind IN (2, 4, 6, 7, 8, 10) \
              ORDER BY next_attempt_at, id LIMIT $1 FOR UPDATE SKIP LOCKED) \
          RETURNING o.id, o.kind, o.key, o.payload, o.attempts, o.revision",
         params = [Int(8), Int(CLAIM_LEASE_SECS), NewUuid];
 
-    PENDING_DELIVERY_UPSERT_MANY_UNSETTLED = "INSERT INTO pending_delivery (id, kind, key, payload, created_at, next_attempt_at) \
-         SELECT r.id, $2::smallint, r.key, r.payload::jsonb, (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC') \
-         FROM unnest($1::uuid[], $3::text[], $4::text[]) AS r(id, key, payload) \
+    CLAIM_DUE_EXTERNAL_DELIVERIES = "WITH running AS MATERIALIZED ( \
+             SELECT event_owner_id, count(*) AS deliveries FROM pending_delivery \
+             WHERE delivered_at IS NULL AND failed_at IS NULL AND kind IN (3, 5, 9) \
+               AND claimed_by IS NOT NULL AND next_attempt_at > (now() AT TIME ZONE 'UTC') \
+             GROUP BY event_owner_id), \
+         due AS MATERIALIZED ( \
+             SELECT d.id, COALESCE(r.deliveries, 0) + row_number() OVER ( \
+                 PARTITION BY COALESCE(d.event_owner_id, d.id) ORDER BY d.next_attempt_at, d.id) AS place \
+             FROM pending_delivery d LEFT JOIN running r ON r.event_owner_id = d.event_owner_id \
+             WHERE d.delivered_at IS NULL AND d.failed_at IS NULL AND d.kind IN (3, 5, 9) \
+               AND d.next_attempt_at <= (now() AT TIME ZONE 'UTC')), \
+         picked AS MATERIALIZED ( \
+             SELECT p.id FROM pending_delivery p JOIN due ON due.id = p.id \
+             WHERE due.place <= $4 AND p.delivered_at IS NULL AND p.failed_at IS NULL \
+               AND p.next_attempt_at <= (now() AT TIME ZONE 'UTC') \
+             ORDER BY p.next_attempt_at, p.id LIMIT $1 FOR UPDATE OF p SKIP LOCKED) \
+         UPDATE pending_delivery o SET next_attempt_at = (now() AT TIME ZONE 'UTC') + make_interval(secs => $2::int), claimed_by = $3 \
+         FROM picked WHERE o.id = picked.id \
+         RETURNING o.id, o.kind, o.key, o.payload, o.attempts, o.revision",
+        params = [Int(8), Int(CLAIM_LEASE_SECS), NewUuid, Int(MAX_CONCURRENT_OUTSIDE_CALLS)];
+
+    PENDING_DELIVERY_UPSERT_MANY_UNSETTLED = "INSERT INTO pending_delivery (id, kind, key, payload, created_at, next_attempt_at, event_owner_id) \
+         SELECT r.id, $2::smallint, r.key, r.payload::jsonb, (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC'), NULLIF(r.event_owner_id, '00000000-0000-0000-0000-000000000000') \
+         FROM unnest($1::uuid[], $3::text[], $4::text[], $5::uuid[]) AS r(id, key, payload, event_owner_id) \
          ON CONFLICT (kind, key) WHERE delivered_at IS NULL AND failed_at IS NULL \
          DO UPDATE SET revision = pending_delivery.revision + 1, payload = EXCLUDED.payload, attempts = 0",
-        params = [NewUuids(1), Int(8), Texts("pending-delivery-gate-probe", 1), Texts("{}", 1)];
+        params = [NewUuids(1), Int(8), Texts("pending-delivery-gate-probe", 1), Texts("{}", 1), NewUuids(1)];
 
     /// Attempt count, dead-letter check and next attempt happen in one statement. Any separate write after the read of `attempts` can drop concurrent retries on the same row.
     RECORD_CLAIMED_PENDING_DELIVERY_OUTCOMES = "UPDATE pending_delivery p SET \
@@ -94,6 +117,23 @@ pub struct PendingDelivery {
     pub payload: serde_json::Value,
     pub attempts: i32,
     pub revision: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPendingDelivery {
+    pub key: String,
+    pub payload: serde_json::Value,
+    pub event_owner_id: Option<uuid::Uuid>,
+}
+
+impl From<(String, serde_json::Value)> for NewPendingDelivery {
+    fn from((key, payload): (String, serde_json::Value)) -> Self {
+        Self {
+            key,
+            payload,
+            event_owner_id: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,15 +200,15 @@ pub async fn enqueue_after<C: ConnectionTrait>(
 pub async fn enqueue_many<C: ConnectionTrait>(
     db: &C,
     kind: PendingDeliveryKind,
-    rows: Vec<(String, serde_json::Value)>,
+    rows: Vec<impl Into<NewPendingDelivery>>,
 ) -> Result<(), DbErr> {
     if rows.is_empty() {
         return Ok(());
     }
 
-    let mut rows = rows;
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    rows.dedup_by(|a, b| a.0 == b.0);
+    let mut rows: Vec<NewPendingDelivery> = rows.into_iter().map(Into::into).collect();
+    rows.sort_by(|a, b| a.key.cmp(&b.key));
+    rows.dedup_by(|a, b| a.key == b.key);
 
     db.execute_raw(
         PENDING_DELIVERY_ENQUEUE_MANY.bind(build_pending_delivery_insert_bind_values(kind, rows)),
@@ -182,16 +222,16 @@ pub async fn enqueue_many<C: ConnectionTrait>(
 pub async fn enqueue_or_increment_revision_many<C: ConnectionTrait>(
     db: &C,
     kind: PendingDeliveryKind,
-    rows: Vec<(String, serde_json::Value)>,
+    rows: Vec<impl Into<NewPendingDelivery>>,
 ) -> Result<(), DbErr> {
     if rows.is_empty() {
         return Ok(());
     }
 
-    let mut rows = rows;
+    let mut rows: Vec<NewPendingDelivery> = rows.into_iter().map(Into::into).collect();
     rows.reverse();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    rows.dedup_by(|a, b| a.0 == b.0);
+    rows.sort_by(|a, b| a.key.cmp(&b.key));
+    rows.dedup_by(|a, b| a.key == b.key);
 
     db.execute_raw(
         PENDING_DELIVERY_UPSERT_MANY_UNSETTLED
@@ -204,26 +244,32 @@ pub async fn enqueue_or_increment_revision_many<C: ConnectionTrait>(
 
 fn build_pending_delivery_insert_bind_values(
     kind: PendingDeliveryKind,
-    rows: Vec<(String, serde_json::Value)>,
-) -> [Value; 4] {
+    rows: Vec<NewPendingDelivery>,
+) -> [Value; 5] {
     let ids: Vec<uuid::Uuid> = rows
         .iter()
         .map(|_| PendingDeliveryId::now_v7().into_inner())
         .collect();
+    let owners: Vec<uuid::Uuid> = rows
+        .iter()
+        .map(|row| row.event_owner_id.unwrap_or_default())
+        .collect();
     let (keys, payloads): (Vec<String>, Vec<String>) = rows
         .into_iter()
-        .map(|(key, payload)| (key, payload.to_string()))
+        .map(|row| (row.key, row.payload.to_string()))
         .unzip();
     [
         ids.into(),
         Value::SmallInt(Some(i16::from(kind))),
         keys.into(),
         payloads.into(),
+        owners.into(),
     ]
 }
 
 pub async fn claim_due<C: ConnectionTrait>(
     db: &C,
+    location: DeliveryLocation,
     limit: usize,
     server_instance: ServerInstanceId,
 ) -> Result<Vec<PendingDelivery>, DbErr> {
@@ -231,13 +277,21 @@ pub async fn claim_due<C: ConnectionTrait>(
         return Ok(Vec::new());
     }
 
-    let rows = db
-        .query_all_raw(PENDING_DELIVERY_CLAIM_DUE.bind([
-            Value::BigInt(Some(limit as i64)),
-            Value::BigInt(Some(CLAIM_LEASE_SECS)),
-            Value::Uuid(Some(server_instance.into_inner())),
-        ]))
-        .await?;
+    let limit = Value::BigInt(Some(limit as i64));
+    let lease = Value::BigInt(Some(CLAIM_LEASE_SECS));
+    let claimed_by = Value::Uuid(Some(server_instance.into_inner()));
+    let claim = match location {
+        DeliveryLocation::Internal => {
+            CLAIM_DUE_INTERNAL_DELIVERIES.bind([limit, lease, claimed_by])
+        }
+        DeliveryLocation::ExternalDelivery => CLAIM_DUE_EXTERNAL_DELIVERIES.bind([
+            limit,
+            lease,
+            claimed_by,
+            Value::BigInt(Some(MAX_CONCURRENT_OUTSIDE_CALLS)),
+        ]),
+    };
+    let rows = db.query_all_raw(claim).await?;
 
     rows.iter()
         .map(|r| {
@@ -311,7 +365,7 @@ pub async fn release_dead_instance_claims<C: ConnectionTrait>(
 }
 
 fn truncate_delivery_error_message(error: &str) -> String {
-    error.chars().take(4000).collect()
+    error.chars().filter(|c| *c != '\0').take(4000).collect()
 }
 
 pub async fn pending_counts<C: ConnectionTrait>(db: &C) -> Result<(i64, i64), DbErr> {
@@ -363,12 +417,26 @@ mod tests {
         )
         .await;
 
-        let claimed = claim_due(&conn, 64, ServerInstanceId::now_v7())
-            .await
-            .unwrap();
-        let claimed_again = claim_due(&conn, 64, ServerInstanceId::now_v7())
-            .await
-            .unwrap();
+        let mut claimed = Vec::new();
+        let mut claimed_again = Vec::new();
+        for location in [
+            DeliveryLocation::Internal,
+            DeliveryLocation::ExternalDelivery,
+        ] {
+            let rows = claim_due(&conn, location, 64, ServerInstanceId::now_v7())
+                .await
+                .unwrap();
+            assert!(
+                rows.iter()
+                    .all(|row| row.kind.delivery_location() == location)
+            );
+            claimed.extend(rows);
+            claimed_again.extend(
+                claim_due(&conn, location, 64, ServerInstanceId::now_v7())
+                    .await
+                    .unwrap(),
+            );
+        }
 
         let mut kinds: Vec<i16> = claimed.iter().map(|row| i16::from(row.kind)).collect();
         kinds.sort_unstable();
@@ -389,10 +457,15 @@ mod tests {
         let db = empty_db();
 
         assert!(
-            claim_due(&db, 0, ServerInstanceId::now_v7())
-                .await
-                .unwrap()
-                .is_empty()
+            claim_due(
+                &db,
+                DeliveryLocation::Internal,
+                0,
+                ServerInstanceId::now_v7()
+            )
+            .await
+            .unwrap()
+            .is_empty()
         );
         assert!(db.into_transaction_log().is_empty());
     }
@@ -518,6 +591,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mark_records_an_error_text_with_a_null_character() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        enqueue(
+            &conn,
+            PendingDeliveryKind::ActionDelivery,
+            "a".into(),
+            serde_json::json!({}),
+        )
+        .await
+        .expect("the delivery enters the queue");
+        let claimed = claim_due_rows_or_panic(&conn).await;
+
+        mark(
+            &conn,
+            &[(claimed[0].clone(), Outcome::Retry("500: a\0b".into()))],
+        )
+        .await
+        .expect("mark() recorded the retry");
+
+        let rows = db.rows::<pending_delivery::Entity>().await;
+        assert_eq!(
+            (rows[0].attempts, rows[0].last_error.as_deref()),
+            (1, Some("500: ab"))
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn claim_due_limits_external_deliveries_of_one_owner_and_takes_those_of_others() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        let slow = uuid::Uuid::now_v7();
+        let other = uuid::Uuid::now_v7();
+        let rows = |owner: uuid::Uuid, count: usize| -> Vec<NewPendingDelivery> {
+            (0..count)
+                .map(|n| NewPendingDelivery {
+                    key: format!("{owner}:{n}"),
+                    payload: serde_json::json!({}),
+                    event_owner_id: Some(owner),
+                })
+                .collect()
+        };
+        enqueue_many(&conn, PendingDeliveryKind::WebhookDelivery, rows(slow, 20))
+            .await
+            .expect("the deliveries enter the queue");
+        enqueue_many(&conn, PendingDeliveryKind::WebhookDelivery, rows(other, 1))
+            .await
+            .expect("the delivery enters the queue");
+        let keys_of = |claimed: &[PendingDelivery], owner: uuid::Uuid| {
+            claimed
+                .iter()
+                .filter(|row| row.key.starts_with(&owner.to_string()))
+                .count()
+        };
+        let limit = usize::try_from(MAX_CONCURRENT_OUTSIDE_CALLS).expect("small limit");
+
+        let first = claim_due_rows_or_panic(&conn).await;
+        let while_running = claim_due_rows_or_panic(&conn).await;
+        mark(&conn, &[(first[0].clone(), Outcome::Delivered)])
+            .await
+            .expect("mark() recorded the delivery");
+        let after_one_ended = claim_due_rows_or_panic(&conn).await;
+
+        assert_eq!((keys_of(&first, slow), keys_of(&first, other)), (limit, 1));
+        assert!(while_running.is_empty());
+        assert_eq!(keys_of(&after_one_ended, slow), 1);
+        db.finish().await;
+    }
+
+    #[tokio::test]
     async fn enqueue_or_increment_revision_many_keeps_the_last_payload_of_a_repeated_key() {
         let db = TestDatabase::create().await;
         let conn = db.connection();
@@ -565,9 +709,14 @@ mod tests {
     }
 
     async fn claim_due_rows_or_panic(db: &DatabaseConnection) -> Vec<PendingDelivery> {
-        claim_due(db, 8, ServerInstanceId::now_v7())
-            .await
-            .expect("claim_due leased a due delivery")
+        claim_due(
+            db,
+            DeliveryLocation::ExternalDelivery,
+            8,
+            ServerInstanceId::now_v7(),
+        )
+        .await
+        .expect("claim_due leased a due delivery")
     }
 
     #[tokio::test]

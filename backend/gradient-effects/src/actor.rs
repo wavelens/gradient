@@ -15,8 +15,6 @@ use gradient_util::supervision::SupervisorHealth;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tracing::warn;
 
-pub const HEALTH_NAME: &str = "effects";
-
 pub trait PendingDeliveryStore: Send + Sync + 'static {
     fn claim_due(
         &self,
@@ -46,7 +44,7 @@ pub struct EffectsArgs<S, D> {
     pub hand_off: Arc<D>,
     pub capacity: usize,
     pub tick: Duration,
-    pub health: Option<Arc<SupervisorHealth>>,
+    pub health: Option<(&'static str, Arc<SupervisorHealth>)>,
 }
 
 pub struct EffectsState<S, D> {
@@ -117,6 +115,33 @@ impl<S: PendingDeliveryStore, D: Handoff> Actor for EffectsActor<S, D> {
 
         Ok(())
     }
+
+    async fn post_stop(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        st: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        write_waiting_delivery_outcomes(st).await;
+        Ok(())
+    }
+}
+
+/// Outcomes remain on the list until they reach the database. Lost outcomes make the system resend the same delivery.
+async fn write_waiting_delivery_outcomes<S: PendingDeliveryStore, D>(
+    st: &mut EffectsState<S, D>,
+) -> bool {
+    let waiting = &mut st.delivery_outcomes_waiting_for_database_write;
+    match st.args.store.mark(waiting).await {
+        Ok(()) => {
+            waiting.clear();
+            true
+        }
+        Err(e) => {
+            record(&st.args.health, Err(&e));
+            warn!(error = %e, rows = waiting.len(), "Failed to record the delivery outcome.");
+            false
+        }
+    }
 }
 
 fn schedule_pass<S, D>(myself: &ActorRef<EffectsMsg>, st: &mut EffectsState<S, D>) {
@@ -131,9 +156,8 @@ async fn pass<S: PendingDeliveryStore, D: Handoff>(
     myself: &ActorRef<EffectsMsg>,
     st: &mut EffectsState<S, D>,
 ) {
-    let settled = std::mem::take(&mut st.delivery_outcomes_waiting_for_database_write);
-    if let Err(e) = st.args.store.mark(&settled).await {
-        warn!(error = %e, rows = settled.len(), "Failed to record the delivery outcome.");
+    if !write_waiting_delivery_outcomes(st).await {
+        return;
     }
 
     loop {
@@ -165,11 +189,14 @@ async fn pass<S: PendingDeliveryStore, D: Handoff>(
     record(&st.args.health, Ok(()));
 }
 
-fn record(health: &Option<Arc<SupervisorHealth>>, outcome: Result<(), &anyhow::Error>) {
-    let Some(health) = health else {
+fn record(
+    health: &Option<(&'static str, Arc<SupervisorHealth>)>,
+    outcome: Result<(), &anyhow::Error>,
+) {
+    let Some((name, health)) = health else {
         return;
     };
-    health.with(HEALTH_NAME, |h| match outcome {
+    health.with(name, |h| match outcome {
         Ok(()) => h.last_ok_at = Some(Instant::now()),
         Err(e) => {
             h.pass_errors += 1;
@@ -189,6 +216,7 @@ mod tests {
         rows: Mutex<VecDeque<PendingDelivery>>,
         claims: Mutex<Vec<usize>>,
         marks: Mutex<Vec<Vec<(PendingDeliveryId, Outcome)>>>,
+        failing_marks: Mutex<usize>,
     }
 
     impl Store {
@@ -197,6 +225,7 @@ mod tests {
                 rows: Mutex::new(rows.into_iter().collect()),
                 claims: Mutex::new(Vec::new()),
                 marks: Mutex::new(Vec::new()),
+                failing_marks: Mutex::new(0),
             })
         }
 
@@ -218,6 +247,11 @@ mod tests {
 
         async fn mark(&self, settled: &[(PendingDelivery, Outcome)]) -> anyhow::Result<()> {
             if !settled.is_empty() {
+                let mut failing = self.failing_marks.lock();
+                if *failing > 0 {
+                    *failing -= 1;
+                    anyhow::bail!("the database is gone");
+                }
                 self.marks.lock().push(
                     settled
                         .iter()
@@ -417,5 +451,44 @@ mod tests {
         assert_eq!(store.outcomes(), vec![vec![Outcome::Retry("502".into())]]);
 
         actor.stop_and_wait(None, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_outcome_is_written_by_a_later_pass_after_a_failed_write() {
+        let store = Store::with((0..2).map(row));
+        *store.failing_marks.lock() = 1;
+        let held = Arc::new(Held::default());
+        let actor = spawn(Arc::clone(&store), Arc::clone(&held), 1).await;
+        settle().await;
+
+        finish(&held, Outcome::Delivered);
+        settle().await;
+        assert!(store.outcomes().is_empty());
+        assert!(
+            held.0.lock().is_empty(),
+            "no new delivery starts before the outcome is stored"
+        );
+
+        actor.cast(EffectsMsg::Wake).unwrap();
+        settle().await;
+        assert_eq!(store.outcomes(), vec![vec![Outcome::Delivered]]);
+        assert_eq!(held.0.lock().len(), 1);
+
+        actor.stop_and_wait(None, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stopping_actor_writes_the_outcomes_it_still_holds() {
+        let store = Store::with([row(1)]);
+        *store.failing_marks.lock() = 1;
+        let held = Arc::new(Held::default());
+        let actor = spawn(Arc::clone(&store), Arc::clone(&held), 1).await;
+        settle().await;
+        finish(&held, Outcome::Delivered);
+        settle().await;
+
+        actor.stop_and_wait(None, None).await.unwrap();
+
+        assert_eq!(store.outcomes(), vec![vec![Outcome::Delivered]]);
     }
 }

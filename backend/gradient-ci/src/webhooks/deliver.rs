@@ -44,7 +44,7 @@ pub async fn deliver(
     };
     let success = response_status.is_some_and(|s| (200..300).contains(&s));
 
-    let saved = MWebhookDelivery {
+    let recorded = MWebhookDelivery {
         id: WebhookDeliveryId::now_v7(),
         webhook_id: hook.id,
         event,
@@ -55,16 +55,18 @@ pub async fn deliver(
         success,
         duration_ms,
         delivered_at: gradient_types::now(),
+    };
+    if let Err(e) = (recorded.clone().into_active_model())
+        .insert(&ctx.db.worker_db)
+        .await
+    {
+        warn!(error = %e, webhook = %hook.id, "failed to store the history entry of a webhook delivery");
     }
-    .into_active_model()
-    .insert(&ctx.db.worker_db)
-    .await
-    .context("record a webhook delivery")?;
 
     if success {
         touch_last_fired(ctx, hook.id).await;
     }
-    Ok(saved)
+    Ok(recorded)
 }
 
 async fn post(

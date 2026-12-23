@@ -27,6 +27,7 @@ gradient-types     = { workspace = true }
 gradient-util      = { workspace = true }
 
 anyhow     = { workspace = true }
+futures    = { workspace = true }
 ractor     = { workspace = true }
 sea-orm    = { workspace = true }
 serde_json = { workspace = true }

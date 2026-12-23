@@ -119,14 +119,15 @@ pub async fn run(
         .await
         .map_err(std::io::Error::other)?;
     let scheduler = Arc::new(gradient_scheduler::Scheduler::new(Arc::clone(&state)));
-    state
-        .shutdown
-        .supervise_now(gradient_effects::child_spec(
-            Arc::clone(&state),
-            Arc::clone(&scheduler),
-        ))
-        .await
-        .map_err(std::io::Error::other)?;
+    for deliveries in
+        gradient_effects::delivery_pool_children(Arc::clone(&state), Arc::clone(&scheduler))
+    {
+        state
+            .shutdown
+            .supervise_now(deliveries)
+            .await
+            .map_err(std::io::Error::other)?;
+    }
 
     info!("Starting cache service");
     gradient_cache::start_cache(Arc::clone(&state)).await?;

@@ -205,7 +205,7 @@ async fn probe(listener: &mut PgListener) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deliveries::pending::{PendingDeliveryKind, claim_due, enqueue};
+    use crate::deliveries::pending::{DeliveryLocation, PendingDeliveryKind, claim_due, enqueue};
     use gradient_fixtures::shape::shape;
     use gradient_types::ServerInstanceId;
 
@@ -233,10 +233,15 @@ mod tests {
         let insert_woke = tokio::time::timeout(WAKE_TIMEOUT, deliveries.notified())
             .await
             .is_ok();
-        let claimed = claim_due(&conn, 8, ServerInstanceId::now_v7())
-            .await
-            .expect("the row is claimed")
-            .len();
+        let claimed = claim_due(
+            &conn,
+            DeliveryLocation::Internal,
+            8,
+            ServerInstanceId::now_v7(),
+        )
+        .await
+        .expect("the row is claimed")
+        .len();
         let claim_woke = tokio::time::timeout(Duration::from_millis(500), deliveries.notified())
             .await
             .is_ok();

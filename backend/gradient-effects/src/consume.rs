@@ -20,8 +20,8 @@ use gradient_ci::task_commit_status_posting::{
     task_should_post_commit_statuses,
 };
 use gradient_db::deliveries::pending::{
-    Outcome, PendingDelivery, PendingDeliveryKind, enqueue_many, enqueue_or_increment_revision,
-    enqueue_or_increment_revision_many,
+    NewPendingDelivery, Outcome, PendingDelivery, PendingDeliveryKind, enqueue_many,
+    enqueue_or_increment_revision, enqueue_or_increment_revision_many,
 };
 use gradient_db::deliveries::trigger_fire::TriggerFire;
 use gradient_db::eval_cache::DecodedCompactionJob;
@@ -45,11 +45,15 @@ pub enum ConsumedDeliveryWork {
 }
 
 impl ConsumedDeliveryWork {
-    pub fn first_pending_delivery_id(&self) -> PendingDeliveryId {
+    pub fn pending_deliveries(&self) -> &[PendingDelivery] {
         match self {
-            Self::SinglePendingDelivery(row) => row.id,
-            Self::DatabaseOnlyEventExpansionBatch(rows) => rows[0].id,
+            Self::SinglePendingDelivery(row) => std::slice::from_ref(row),
+            Self::DatabaseOnlyEventExpansionBatch(rows) => rows,
         }
+    }
+
+    pub fn first_pending_delivery_id(&self) -> PendingDeliveryId {
+        self.pending_deliveries()[0].id
     }
 }
 
@@ -217,8 +221,12 @@ fn plan_deliveries(
     hooks: &[MWebhook],
     commit_status: Option<&(TaskId, CommitStatusCheckWithIds)>,
     parent: &str,
-) -> Vec<(PendingDeliveryKind, String, JsonValue)> {
+) -> Vec<(PendingDeliveryKind, NewPendingDelivery)> {
     let name = envelope.event.name();
+    let owner = envelope.event.owner();
+    let event_owner_id = (owner.project.map(ProjectId::into_inner))
+        .or(owner.cache.map(CacheId::into_inner))
+        .or(owner.team.map(TeamId::into_inner));
     let to_commit_status = commit_status.map(|(task, check)| {
         (
             PendingDeliveryKind::CommitStatusCheckDelivery,
@@ -248,7 +256,18 @@ fn plan_deliveries(
             }),
         )
     });
-    to_actions.chain(to_hooks).chain(to_commit_status).collect()
+    to_actions
+        .chain(to_hooks)
+        .chain(to_commit_status)
+        .map(|(kind, key, payload)| {
+            let row = NewPendingDelivery {
+                key,
+                payload,
+                event_owner_id,
+            };
+            (kind, row)
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -264,7 +283,7 @@ impl EventSubscriberCache {
         ci: &CiContext,
         envelope: &Envelope,
         parent: &str,
-    ) -> Result<Vec<(PendingDeliveryKind, String, JsonValue)>> {
+    ) -> Result<Vec<(PendingDeliveryKind, NewPendingDelivery)>> {
         let owner = envelope.event.owner();
         let name = envelope.event.name();
         let content = envelope.event.content();
@@ -380,16 +399,16 @@ async fn enrich_events_plan_enqueue_and_run_reactions(
 /// retried expansion cannot repeat an external call this way.
 async fn insert_planned_deliveries_into_pending_delivery(
     ci: &CiContext,
-    plan: Vec<(PendingDeliveryKind, String, JsonValue)>,
+    plan: Vec<(PendingDeliveryKind, NewPendingDelivery)>,
 ) -> Result<()> {
     if plan.is_empty() {
         return Ok(());
     }
-    let mut by_kind: Vec<(PendingDeliveryKind, Vec<(String, JsonValue)>)> = Vec::new();
-    for (kind, key, payload) in plan {
+    let mut by_kind: Vec<(PendingDeliveryKind, Vec<NewPendingDelivery>)> = Vec::new();
+    for (kind, row) in plan {
         match by_kind.iter_mut().find(|(k, _)| *k == kind) {
-            Some((_, rows)) => rows.push((key, payload)),
-            None => by_kind.push((kind, vec![(key, payload)])),
+            Some((_, rows)) => rows.push(row),
+            None => by_kind.push((kind, vec![row])),
         }
     }
 
@@ -414,7 +433,7 @@ async fn insert_planned_deliveries_into_pending_delivery(
 
 async fn insert_planned_delivery_rows_by_kind(
     txn: &DatabaseTransaction,
-    by_kind: Vec<(PendingDeliveryKind, Vec<(String, JsonValue)>)>,
+    by_kind: Vec<(PendingDeliveryKind, Vec<NewPendingDelivery>)>,
 ) -> Result<()> {
     for (kind, rows) in by_kind {
         match kind {
@@ -884,7 +903,7 @@ mod tests {
             commit_status_check_with_task_id.as_ref(),
             "parent",
         );
-        let kinds: Vec<_> = plan.iter().map(|(kind, _, _)| *kind).collect();
+        let kinds: Vec<_> = plan.iter().map(|(kind, _)| *kind).collect();
         assert_eq!(
             kinds,
             vec![
@@ -896,17 +915,17 @@ mod tests {
         assert!(
             plan[..2]
                 .iter()
-                .all(|(_, key, _)| key.ends_with(":build.completed:parent"))
+                .all(|(_, row)| row.key.ends_with(":build.completed:parent"))
         );
     }
 
     fn planned_delivery_queue_keys_for_kind(
-        plan: &[(PendingDeliveryKind, String, JsonValue)],
+        plan: &[(PendingDeliveryKind, NewPendingDelivery)],
         kind: PendingDeliveryKind,
     ) -> Vec<String> {
         plan.iter()
-            .filter(|(planned, _, _)| *planned == kind)
-            .map(|(_, key, _)| key.clone())
+            .filter(|(planned, _)| *planned == kind)
+            .map(|(_, row)| row.key.clone())
             .collect()
     }
 
@@ -1045,7 +1064,7 @@ mod tests {
         assert!(
             plan_deliveries(&env, &[], &[], None, "parent")
                 .iter()
-                .all(|(kind, _, _)| *kind != PendingDeliveryKind::CommitStatusCheckDelivery)
+                .all(|(kind, _)| *kind != PendingDeliveryKind::CommitStatusCheckDelivery)
         );
     }
 }

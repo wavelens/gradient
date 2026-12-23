@@ -252,7 +252,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_ended_instance_releases_its_claimed_outbox_rows_at_once() {
-        use crate::deliveries::pending::{Outcome, PendingDeliveryKind, claim_due, enqueue, mark};
+        use crate::deliveries::pending::{
+            DeliveryLocation, Outcome, PendingDeliveryKind, claim_due, enqueue, mark,
+        };
         use gradient_entity::pending_delivery::Entity as EPendingDelivery;
 
         let db = shape().into_database().await;
@@ -285,7 +287,7 @@ mod tests {
             .await
             .expect("the row is written");
         }
-        let claimed = claim_due(&conn, 8, dead)
+        let claimed = claim_due(&conn, DeliveryLocation::Internal, 8, dead)
             .await
             .expect("the rows are claimed");
         let delivered = claimed
@@ -304,16 +306,21 @@ mod tests {
         )
         .await
         .expect("the row is written");
-        claim_due(&conn, 8, other)
+        claim_due(&conn, DeliveryLocation::Internal, 8, other)
             .await
             .expect("the row is claimed");
 
         let ended = end_dead_instances(&conn, GRACE, &FreeLockSince::new(Duration::ZERO))
             .await
             .expect("the pass runs");
-        let due_again = claim_due(&conn, 8, ServerInstanceId::now_v7())
-            .await
-            .expect("the claim runs");
+        let due_again = claim_due(
+            &conn,
+            DeliveryLocation::Internal,
+            8,
+            ServerInstanceId::now_v7(),
+        )
+        .await
+        .expect("the claim runs");
         let rows = db.rows::<EPendingDelivery>().await;
         db.finish().await;
 

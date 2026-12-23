@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gradient_core::ServerState;
+use gradient_db::deliveries::pending::DeliveryLocation;
 use gradient_db::notifications::NotifyChannel;
 use gradient_scheduler::Scheduler;
 use gradient_util::supervision::{ChildCtx, ChildSpec};
@@ -22,13 +23,31 @@ use ractor::factory::{DiscardSettings, Factory, FactoryArguments, worker::worker
 use ractor::{Actor, ActorCell, SpawnErr};
 use tracing::warn;
 
-use actor::{EffectsActor, EffectsArgs, EffectsMsg, HEALTH_NAME};
+use actor::{EffectsActor, EffectsArgs, EffectsMsg};
 use deliver::{DbStore, DeliverJob, Deliverer, EffectsCtx, FactoryHandoff};
 
-/// A mass status wave is firing one event per shared build. Unbounded execution exhausted the DB
-/// pool.
-pub const EFFECTS_WORKERS: usize = 8;
-pub const MAX_IN_FLIGHT_PENDING_DELIVERY_ROWS: usize = EFFECTS_WORKERS * 8;
+/// Each kind of delivery has its own workers. Slow outside services cannot delay work inside the server.
+struct WorkerPoolSettings {
+    location: DeliveryLocation,
+    health_name: &'static str,
+    workers: usize,
+    max_in_flight_rows: usize,
+}
+
+const INTERNAL_DELIVERY_POOL_SETTINGS: WorkerPoolSettings = WorkerPoolSettings {
+    location: DeliveryLocation::Internal,
+    health_name: "effects",
+    workers: 8,
+    max_in_flight_rows: 64,
+};
+
+const EXTERNAL_DELIVERY_POOL_SETTINGS: WorkerPoolSettings = WorkerPoolSettings {
+    location: DeliveryLocation::ExternalDelivery,
+    health_name: "external-delivery",
+    workers: 16,
+    max_in_flight_rows: 16,
+};
+
 /// A lost wake is costing this much latency, never a delivery.
 pub const TICK: Duration = Duration::from_secs(30);
 
@@ -41,26 +60,41 @@ type EffectsFactory = Factory<
     DefaultQueue<gradient_types::ids::PendingDeliveryId, DeliverJob>,
 >;
 
-pub fn child_spec(state: Arc<ServerState>, scheduler: Arc<Scheduler>) -> ChildSpec {
-    ChildSpec::Custom {
-        name: HEALTH_NAME,
-        stop_last: false,
-        spawn: Arc::new(move |child: ChildCtx| {
-            let state = Arc::clone(&state);
-            let scheduler = Arc::clone(&scheduler);
-            Box::pin(async move { spawn(state, scheduler, child).await })
-        }),
-    }
+pub fn delivery_pool_children(
+    state: Arc<ServerState>,
+    scheduler: Arc<Scheduler>,
+) -> [ChildSpec; 2] {
+    [
+        INTERNAL_DELIVERY_POOL_SETTINGS,
+        EXTERNAL_DELIVERY_POOL_SETTINGS,
+    ]
+    .map(|pool| {
+        let state = Arc::clone(&state);
+        let scheduler = Arc::clone(&scheduler);
+        let name = pool.health_name;
+        let pool = Arc::new(pool);
+        ChildSpec::Custom {
+            name,
+            stop_last: false,
+            spawn: Arc::new(move |child: ChildCtx| {
+                let state = Arc::clone(&state);
+                let scheduler = Arc::clone(&scheduler);
+                let pool = Arc::clone(&pool);
+                Box::pin(async move { spawn(&pool, state, scheduler, child).await })
+            }),
+        }
+    })
 }
 
 async fn spawn(
+    pool: &WorkerPoolSettings,
     state: Arc<ServerState>,
     scheduler: Arc<Scheduler>,
     child: ChildCtx,
 ) -> Result<ActorCell, SpawnErr> {
     let ctx = EffectsCtx::new(state.ci(), scheduler);
     let (factory, _) = Actor::spawn_linked(
-        Some("effects-workers".to_owned()),
+        None,
         EffectsFactory::default(),
         FactoryArguments {
             worker_builder: Box::new(worker_builder(move |_wid| {
@@ -71,7 +105,7 @@ async fn spawn(
                     (),
                 )
             })),
-            num_initial_workers: EFFECTS_WORKERS,
+            num_initial_workers: pool.workers,
             router: QueuerRouting::default(),
             queue: DefaultQueue::default(),
             discard_handler: None,
@@ -85,16 +119,20 @@ async fn spawn(
     )
     .await?;
 
-    child.health.register(HEALTH_NAME);
+    child.health.register(pool.health_name);
     let (effects, _) = Actor::spawn_linked(
         None,
         EffectsActor::<DbStore, FactoryHandoff>::default(),
         EffectsArgs {
-            store: DbStore::new(state.worker_db.clone(), state.server_instance_id),
+            store: DbStore::new(
+                state.worker_db.clone(),
+                pool.location,
+                state.server_instance_id,
+            ),
             hand_off: Arc::new(FactoryHandoff { factory }),
-            capacity: MAX_IN_FLIGHT_PENDING_DELIVERY_ROWS,
+            capacity: pool.max_in_flight_rows,
             tick: TICK,
-            health: Some(Arc::clone(&child.health)),
+            health: Some((pool.health_name, Arc::clone(&child.health))),
         },
         child.parent,
     )
