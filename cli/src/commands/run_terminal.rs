@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::commands::poll_evaluation_until_finished::retry_read;
 use crate::commands::run::{has_finished, job_exit_code};
 use crate::commands::run_forward::{self, PortForward};
 use crate::output::{ExitKind, Output};
@@ -34,11 +35,10 @@ pub(crate) async fn reattach(
     forwards: &[PortForward],
     out: Output,
 ) -> ! {
+    let exec_jobs = client.exec_jobs();
     let mut announced = false;
     loop {
-        let current = client
-            .exec_jobs()
-            .get(job)
+        let current = retry_read(|| exec_jobs.get(job), out)
             .await
             .unwrap_or_else(|e| out.err(ExitKind::Api, format!("Failed to read jobs: {e}")));
         if has_finished(current.status) {
@@ -102,7 +102,7 @@ pub(crate) async fn attach_terminal_to_job_serial_console(
         TerminalEnd::Closed {
             exit_code: Some(code),
             ..
-        } => exit(code),
+        } => exit(job_exit_code(ExecJobStatus::Completed, Some(code))),
         TerminalEnd::Closed {
             exit_code: None,
             message: Some(message),
@@ -130,7 +130,7 @@ async fn finish(client: &connector::Client, job: &str, end: TerminalEnd, out: Ou
         TerminalEnd::Closed {
             exit_code: Some(code),
             ..
-        } => exit(code),
+        } => exit(job_exit_code(ExecJobStatus::Completed, Some(code))),
         TerminalEnd::Closed {
             exit_code: None,
             message,

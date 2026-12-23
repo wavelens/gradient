@@ -509,10 +509,10 @@ impl CachesApi<'_> {
         store_hash: &str,
         narinfo: NarinfoPart,
     ) -> Result<(), ConnectorError> {
-        let resp = http::send_upload(&self.0.transfer_no_progress_timer(), || {
+        let resp = http::send_upload(&self.0.upload_complete_no_progress_timer(), || {
             Ok(self
                 .0
-                .request(
+                .authenticated_request_without_time_limit(
                     Method::POST,
                     &["caches", cache, "nars", store_hash, "finalize"],
                 )?

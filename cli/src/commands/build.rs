@@ -5,16 +5,15 @@
  */
 
 use crate::commands::attr_spec;
+use crate::commands::poll_evaluation_until_finished::poll_evaluation_until_terminal;
 use crate::error::CliError;
 use crate::input::{client_from_config, selected_project};
 use crate::output::{ExitKind, Output};
-use crate::tui::watch::eval_is_terminal;
 use connector::ConnectorError;
 #[cfg(not(feature = "nix"))]
 use connector::api::ArtefactTree;
 use connector::api::{
-    BaseCommitRequest, DispatchResponse, EvaluationResponse, EvaluationStatus, InputOverrideBody,
-    RunOptions,
+    BaseCommitRequest, DispatchResponse, EvaluationStatus, InputOverrideBody, RunOptions,
 };
 #[cfg(not(feature = "nix"))]
 use std::io::{BufReader, Read};
@@ -54,7 +53,9 @@ pub async fn handle_build(
         out.fail(e);
     }
 
-    let eval = wait_for_terminal(&client, &evaluation, out).await;
+    let eval = poll_evaluation_until_terminal(&client, &evaluation, None, |_| {})
+        .await
+        .unwrap_or_else(|e| out.fail(e));
     if let Some(failure) = failure_message(eval.status, eval.error.as_deref()) {
         out.err(ExitKind::Api, failure);
     }
@@ -388,22 +389,6 @@ async fn start_via_manifest(
                 format!("Failed to start build request: {}", e),
             );
         }
-    }
-}
-
-async fn wait_for_terminal(
-    client: &connector::Client,
-    eval_id: &str,
-    out: Output,
-) -> EvaluationResponse {
-    loop {
-        match client.evals().get(eval_id).await {
-            Ok(e) if eval_is_terminal(e.status) => return e,
-            Ok(_) => {}
-            Err(e) => out.err(ExitKind::Api, format!("Status poll failed: {e}")),
-        }
-
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 }
 

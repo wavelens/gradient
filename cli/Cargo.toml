@@ -31,6 +31,7 @@ gradient-api-types = { path = "../backend/gradient-api-types" }
 gradient-eval      = { path = "../backend/gradient-eval" }
 
 # Async / runtime
+async-stream = { version = "0.3" }
 futures = { version = "0.3" }
 tokio   = { version = "1.50", features = ["macros", "process", "rt-multi-thread", "time", "io-util", "io-std", "signal", "sync"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
@@ -145,6 +146,7 @@ harmonia-utils-hash   = { workspace = true, optional = true }
 zstd                  = { workspace = true, optional = true }
 
 [dev-dependencies]
+tokio      = { workspace = true, features = ["test-util"] }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 tempfile   = { workspace = true }

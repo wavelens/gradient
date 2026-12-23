@@ -19,7 +19,9 @@ pub async fn stream_eval_logs(
     out: Output,
 ) -> Result<(), ConnectorError> {
     let evals = client.evals();
-    let stream = evals.stream_builds(evaluation).await?;
+    let stream = evals
+        .stream_builds(evaluation, |e| out.progress(reconnect_notice(e)))
+        .await?;
     pin_mut!(stream);
 
     let mut seen: HashSet<String> = HashSet::new();
@@ -42,10 +44,15 @@ pub async fn stream_eval_logs(
     outcome
 }
 
-fn print_log(line: &str, filter: &mut logfmt::StreamingTerminalEscapeSequenceFilter, out: Output) {
-    if line.is_empty() {
-        return;
-    }
+pub fn reconnect_notice(error: &ConnectorError) -> String {
+    format!("The log connection failed: {error}. Connecting again...")
+}
+
+pub fn print_log(
+    line: &str,
+    filter: &mut logfmt::StreamingTerminalEscapeSequenceFilter,
+    out: Output,
+) {
     if out.is_json() {
         out.print_serializable_value_as_json_line(
             &serde_json::json!({"error": false, "message": line}),

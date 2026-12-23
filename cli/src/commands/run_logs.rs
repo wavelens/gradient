@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::commands::poll_evaluation_until_finished::retry_read;
 use crate::commands::run::{first_failure, has_finished, has_started, job_exit_code};
 use crate::logfmt::{StreamingTerminalEscapeSequenceFilter, stdout_filter_mode};
-use crate::output::Output;
+use crate::output::{ExitKind, Output};
 use connector::api::{ExecJobStatus, ExecJobSummary};
 use std::process::exit;
 use std::time::Duration;
@@ -29,6 +30,7 @@ pub(crate) async fn follow(
     jobs: Vec<ExecJobSummary>,
     out: Output,
 ) -> ! {
+    let exec_jobs = client.exec_jobs();
     let prefixed = jobs.len() > 1;
     let mut followed: Vec<FollowedJob> = jobs
         .iter()
@@ -37,17 +39,18 @@ pub(crate) async fn follow(
     let mut exit_codes = Vec::new();
     let mut interrupted = std::pin::pin!(tokio::signal::ctrl_c());
     loop {
-        let statuses = client
-            .exec_jobs()
-            .of_evaluation(evaluation)
-            .await
-            .unwrap_or_else(|e| {
-                out.progress(format!("Failed to list exec jobs: {e}"));
-                Vec::new()
-            });
+        let statuses = tokio::select! {
+            statuses = retry_read(|| exec_jobs.of_evaluation(evaluation), out) => {
+                statuses.unwrap_or_else(|e| out.fail(e))
+            }
+            _ = &mut interrupted => abort_unfinished(client, &followed, out).await,
+        };
         for job in followed.iter_mut().filter(|job| !job.finished) {
             let Some(summary) = statuses.iter().find(|s| s.id.to_string() == job.id) else {
-                continue;
+                out.err(
+                    ExitKind::Api,
+                    format!("This exec job disappeared from the server: {}", job.id),
+                );
             };
             if has_started(summary.status) {
                 job.print_new_output(client, out).await;
@@ -92,11 +95,16 @@ impl FollowedJob {
     }
 
     async fn print_new_output(&mut self, client: &connector::Client, out: Output) {
-        let Ok(exec_job_log_after_printed_reply) =
-            client.exec_jobs().log(&self.id, self.printed).await
-        else {
-            return;
-        };
+        let exec_jobs = client.exec_jobs();
+        let exec_job_log_after_printed_reply =
+            retry_read(|| exec_jobs.log(&self.id, self.printed), out)
+                .await
+                .unwrap_or_else(|e| {
+                    out.err(
+                        ExitKind::from(&e),
+                        format!("Failed to read the log of {}: {e}", self.attr),
+                    )
+                });
         if exec_job_log_after_printed_reply.offset != self.printed {
             out.progress(format!("Logs for {} resumed in a new attempt.", self.attr));
         }

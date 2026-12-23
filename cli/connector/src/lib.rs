@@ -29,6 +29,7 @@ pub mod webhooks;
 pub mod workers;
 
 mod http;
+mod log_stream_reader;
 pub use http::{DownloadedBinaryFile, LiveUpdateEvent};
 
 pub use gradient_api_types as api;
@@ -102,8 +103,15 @@ impl Client {
         })
     }
 
+    pub(crate) fn upload_complete_no_progress_timer(&self) -> http::TransferNoProgressTimer {
+        http::TransferNoProgressTimer::new(UPLOAD_COMPLETE_TIMEOUT)
+    }
+
     pub(crate) fn transfer_no_progress_timer(&self) -> http::TransferNoProgressTimer {
-        http::TransferNoProgressTimer::new(self.inner.timeout)
+        http::TransferNoProgressTimer::new(self.timeout())
+    }
+    pub(crate) fn timeout(&self) -> Duration {
+        self.inner.timeout
     }
     pub(crate) fn base_url(&self) -> &str {
         &self.inner.base_url
@@ -219,6 +227,8 @@ impl Client {
         http::decode(req.send().await?).await
     }
 }
+
+const UPLOAD_COMPLETE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Default)]
 pub struct ClientBuilder {

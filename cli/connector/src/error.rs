@@ -19,6 +19,22 @@ pub enum ConnectorError {
     InvalidPathSegment(String),
 }
 
+impl ConnectorError {
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Transport(e) => !e.is_builder(),
+            Self::Api { status, .. } => {
+                status.is_server_error() || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            }
+            Self::Io(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionAborted
+            ),
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for ConnectorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

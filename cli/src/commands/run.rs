@@ -6,6 +6,7 @@
 
 use crate::commands::build::{BuildParams, failure_message, submit_build_request};
 use crate::commands::logstream::stream_eval_logs;
+use crate::commands::poll_evaluation_until_finished::retry_read;
 use crate::commands::run_forward::{self, PortForward, parse_forward};
 use crate::commands::run_waiting::{WaitingLines, ended_before_start};
 use crate::commands::{run_logs, run_terminal};
@@ -166,10 +167,9 @@ async fn wait_until_started(
     lines: &mut WaitingLines,
     out: Output,
 ) -> Result<Vec<ExecJobSummary>, String> {
+    let exec_jobs = client.exec_jobs();
     loop {
-        let jobs = client
-            .exec_jobs()
-            .of_evaluation(evaluation)
+        let jobs = retry_read(|| exec_jobs.of_evaluation(evaluation), out)
             .await
             .map_err(|e| format!("Failed to list exec jobs: {e}"))?;
         if jobs.is_empty() {
@@ -212,10 +212,10 @@ pub(crate) fn has_finished(status: ExecJobStatus) -> bool {
 }
 
 pub(crate) fn job_exit_code(status: ExecJobStatus, program_exit_code: Option<i32>) -> i32 {
-    match (program_exit_code, status) {
-        (Some(code), _) => code,
-        (None, ExecJobStatus::Completed) => 0,
-        (None, _) => 1,
+    match (status, program_exit_code) {
+        (ExecJobStatus::Completed, None | Some(0)) => 0,
+        (_, Some(code @ 1..=255)) => code,
+        _ => 1,
     }
 }
 
@@ -294,7 +294,12 @@ mod tests {
     }
 
     #[test]
-    fn the_program_exit_code_wins_and_a_failure_without_one_is_one() {
+    fn only_a_completed_job_exits_with_zero_and_a_program_exit_code_from_1_to_255_is_kept() {
+        assert_eq!(job_exit_code(ExecJobStatus::Failed, Some(0)), 1);
+        assert_eq!(job_exit_code(ExecJobStatus::Aborted, Some(0)), 1);
+        assert_eq!(job_exit_code(ExecJobStatus::Completed, Some(0)), 0);
+        assert_eq!(job_exit_code(ExecJobStatus::Completed, Some(256)), 1);
+        assert_eq!(job_exit_code(ExecJobStatus::Completed, Some(-1)), 1);
         assert_eq!(job_exit_code(ExecJobStatus::Failed, Some(3)), 3);
         assert_eq!(job_exit_code(ExecJobStatus::Completed, None), 0);
         assert_eq!(job_exit_code(ExecJobStatus::Aborted, None), 1);

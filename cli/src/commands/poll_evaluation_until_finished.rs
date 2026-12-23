@@ -13,11 +13,24 @@ use tokio::time::Instant;
 
 const WATCH_POLL: Duration = Duration::from_secs(5);
 
-fn is_transient(e: &ConnectorError) -> bool {
-    match e {
-        ConnectorError::Transport(_) => true,
-        ConnectorError::Api { status, .. } => status.is_server_error(),
-        _ => false,
+pub async fn retry_read<T, Reply>(
+    read: impl Fn() -> Reply,
+    out: Output,
+) -> Result<T, ConnectorError>
+where
+    Reply: Future<Output = Result<T, ConnectorError>>,
+{
+    let mut notice_shown = false;
+    loop {
+        match read().await {
+            Err(e) if e.is_transient() => {
+                if !std::mem::replace(&mut notice_shown, true) {
+                    out.progress(format!("The server did not answer: {e}. Trying again..."));
+                }
+                tokio::time::sleep(WATCH_POLL).await;
+            }
+            settled => return settled,
+        }
     }
 }
 
@@ -42,7 +55,7 @@ pub async fn poll_evaluation_until_terminal(
                     return polled;
                 }
             }
-            Err(e) if !is_transient(e) => return polled,
+            Err(e) if !e.is_transient() => return polled,
             Err(_) => {}
         }
 

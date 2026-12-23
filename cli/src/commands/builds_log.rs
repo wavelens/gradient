@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::commands::logstream::{print_log, reconnect_notice};
 use crate::error::CliError;
 use crate::input::client_from_config;
 use crate::logfmt::{
@@ -109,20 +110,26 @@ pub async fn handle_log(id: &str, flags: BuildsLogCommandFlags, out: Output) {
         return;
     }
 
-    let stream = match client.builds().log_stream(id).await {
-        Ok(s) => s,
-        Err(e) => out.fail(e),
-    };
-
     if interactive && !out.is_json() {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let notices = tx.clone();
+        let stream = client
+            .builds()
+            .log_stream(id, move |e| {
+                let _ = notices.send(reconnect_notice(e));
+            })
+            .await
+            .unwrap_or_else(|e| out.fail(e));
         tokio::spawn(async move {
             pin_mut!(stream);
             let mut filter = StreamingTerminalEscapeSequenceFilter::new(
                 TerminalColorOrPlainText::KeepSgrColorSequences,
             );
-            while let Some(Ok(chunk)) = stream.next().await {
-                let chunk = filter.filter_text_chunk_holding_incomplete_escape(&chunk);
+            while let Some(item) = stream.next().await {
+                let chunk = match item {
+                    Ok(chunk) => filter.filter_text_chunk_holding_incomplete_escape(&chunk),
+                    Err(e) => e.to_string(),
+                };
                 if chunk.lines().any(|line| tx.send(line.to_owned()).is_err()) {
                     return;
                 }
@@ -134,27 +141,25 @@ pub async fn handle_log(id: &str, flags: BuildsLogCommandFlags, out: Output) {
         });
         crate::tui::run(crate::tui::log_view::LogView::streaming(rx))
             .unwrap_or_else(|e| out.fail(CliError::TerminalUi(e)));
-    } else {
-        pin_mut!(stream);
-        let mut filter = StreamingTerminalEscapeSequenceFilter::new(stdout_filter_mode());
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(line) if line.is_empty() => {}
-                Ok(line) => {
-                    if out.is_json() {
-                        out.print_serializable_value_as_json_line(
-                            &serde_json::json!({"error": false, "message": line}),
-                        );
-                    } else {
-                        out.write_filtered_log_chunk_to_stdout_without_newline_and_flush(
-                            &mut filter,
-                            &line,
-                        );
-                    }
-                }
-                Err(e) => out.fail(e),
-            }
+        return;
+    }
+
+    let stream = client
+        .builds()
+        .log_stream(id, |e| out.progress(reconnect_notice(e)))
+        .await
+        .unwrap_or_else(|e| out.fail(e));
+    pin_mut!(stream);
+    let mut filter = StreamingTerminalEscapeSequenceFilter::new(stdout_filter_mode());
+    let mut failure = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(text) => print_log(&text, &mut filter, out),
+            Err(e) => failure = Some(e),
         }
-        out.write_unfinished_last_line_and_flush(&mut filter);
+    }
+    out.write_unfinished_last_line_and_flush(&mut filter);
+    if let Some(e) = failure {
+        out.fail(e);
     }
 }

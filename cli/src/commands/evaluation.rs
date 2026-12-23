@@ -193,12 +193,8 @@ pub async fn handle(cmd: Commands, out: Output) {
             exit_code,
         } => {
             let evaluation = evaluation_uuid_from_reference(&client, &evaluation, out).await;
-            let events = evals
-                .live(&evaluation)
-                .await
-                .unwrap_or_else(|e| out.fail(e));
             print_live_events_until_finished(
-                events,
+                || evals.live(&evaluation),
                 || async { Ok(eval_is_terminal(evals.get(&evaluation).await?.status)) },
                 out,
             )

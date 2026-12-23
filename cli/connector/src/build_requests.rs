@@ -87,13 +87,18 @@ impl BuildRequestsApi<'_> {
     ) -> Result<DispatchResponse, ConnectorError> {
         let req = self
             .0
-            .request(
+            .authenticated_request_without_time_limit(
                 Method::POST,
                 &["build-requests", "source", upload, "finalize"],
             )?
             .query(&[("project", project)])
             .json(&body);
-        http::decode(req.send().await?).await
+        let res = self
+            .0
+            .upload_complete_no_progress_timer()
+            .send_request_and_timeout_when_no_progress_for_idle_limit(req)
+            .await?;
+        http::decode(res).await
     }
 
     pub async fn start(

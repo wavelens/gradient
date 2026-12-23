@@ -384,6 +384,64 @@ async fn evaluation_wait_names_the_evaluation_that_replaced_an_aborted_one() {
 }
 
 #[tokio::test]
+async fn builds_log_prints_the_streamed_log_once_with_its_unfinished_last_line() {
+    let build = "0191e0c5-7a53-7c42-9d0e-3f6a1b2c4d5e";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/builds/{build}/log")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"error": false, "message": "one\ntwo\nthree"})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/v1/builds/{build}/log")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            "\"\"\n\"one\\ntw\"\n\"o\\nthree\"\n",
+            "application/x-ndjson",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+
+    let assert =
+        build_gradient_command_with_mock_server_config_and_working_directory(&server, dir.path())
+            .args(["builds", "log", build])
+            .assert()
+            .success();
+    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
+    assert_eq!(stdout.trim_end(), "one\ntwo\nthree");
+}
+
+#[tokio::test]
+async fn a_log_piece_of_the_largest_escaped_length_is_shown() {
+    let evaluation = "0191e0c5-7a53-7c42-9d0e-3f6a1b2c4d5f";
+    let control_characters = "\u{1}".repeat(256 * 1024);
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/v1/evals/{evaluation}/builds")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                "{}\n\"end\\n\"\n",
+                serde_json::to_string(&control_characters).unwrap()
+            ),
+            "application/x-ndjson",
+        ))
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+
+    let assert =
+        build_gradient_command_with_mock_server_config_and_working_directory(&server, dir.path())
+            .args(["logs", evaluation])
+            .assert()
+            .success();
+    assert!(String::from_utf8_lossy(&assert.get_output().stdout).contains("end"));
+}
+
+#[tokio::test]
 async fn builds_log_with_attempt_prints_the_log_of_that_attempt() {
     let build = "01a05a38-3276-7252-bc05-c139d9c8a015";
     let server = MockServer::start().await;

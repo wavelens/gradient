@@ -22,6 +22,7 @@ pub enum WatchEvent {
     Builds(Vec<BuildItem>),
     Message(EvaluationMessageResponse),
     Log(String),
+    ReadFailed(String),
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -239,6 +240,13 @@ impl Dashboard {
                 }
             }
             WatchEvent::Log(chunk) => self.push_chunk(chunk),
+            WatchEvent::ReadFailed(error) => {
+                let line = format!("Reading the evaluation failed: {error}");
+                self.push_line(filter_complete_text_for_terminal_output(
+                    &line,
+                    TerminalColorOrPlainText::KeepSgrColorSequences,
+                ));
+            }
         }
     }
 

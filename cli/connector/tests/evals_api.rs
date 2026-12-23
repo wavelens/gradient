@@ -79,10 +79,10 @@ async fn stream_builds_outlives_the_request_timeout() {
         let _ = conn.read(&mut [0u8; 4096]).unwrap();
         let chunk = |s: &str| format!("{:x}\r\n{s}\r\n", s.len());
         let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n";
-        conn.write_all(format!("{head}{}", chunk("\"first\"\n")).as_bytes())
+        conn.write_all(format!("{head}{}", chunk("\"first\\n\"\n")).as_bytes())
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(600));
-        conn.write_all(format!("{}0\r\n\r\n", chunk("\"second\"\n")).as_bytes())
+        conn.write_all(format!("{}0\r\n\r\n", chunk("\"second\\n\"\n")).as_bytes())
             .unwrap();
     });
 
@@ -94,13 +94,13 @@ async fn stream_builds_outlives_the_request_timeout() {
         .unwrap();
     let lines: Vec<String> = client
         .evals()
-        .stream_builds("eval-1")
+        .stream_builds("eval-1", |_| {})
         .await
         .unwrap()
         .map(Result::unwrap)
         .collect()
         .await;
-    assert_eq!(lines, ["first", "second"]);
+    assert_eq!(lines, ["first\n", "second\n"]);
 }
 
 #[expect(
@@ -314,4 +314,28 @@ async fn evaluation_live_websocket_yields_parsed_text_frames_with_bearer_token()
     let (request_path, authorization) = request.await.unwrap();
     assert_eq!(request_path, "/api/v1/evals/eval-1/live");
     assert_eq!(authorization.as_deref(), Some("Bearer t"));
+}
+
+#[tokio::test]
+async fn a_refused_live_connection_is_permanent_and_an_unavailable_server_is_transient() {
+    let server = MockServer::start().await;
+    for (evaluation, status) in [("gone", 404), ("signed-out", 401), ("restarting", 503)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/evals/{evaluation}/live")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+    }
+    let client = build_api_client_for_wiremock_server(&server);
+    let transient = async |evaluation| {
+        client
+            .evals()
+            .live(evaluation)
+            .await
+            .err()
+            .map(|e| e.is_transient())
+    };
+    assert_eq!(transient("gone").await, Some(false));
+    assert_eq!(transient("signed-out").await, Some(false));
+    assert_eq!(transient("restarting").await, Some(true));
 }

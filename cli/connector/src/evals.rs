@@ -38,14 +38,14 @@ impl EvalsApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn stream_builds(
+    pub async fn stream_builds<F: Fn(&ConnectorError)>(
         &self,
         id: &str,
-    ) -> Result<impl Stream<Item = Result<String, ConnectorError>>, ConnectorError> {
-        let req = self
-            .0
-            .authenticated_request_without_time_limit(Method::POST, &["evals", id, "builds"])?;
-        http::json_lines(req.send().await?).await
+        on_reconnect: F,
+    ) -> Result<impl Stream<Item = Result<String, ConnectorError>> + use<F>, ConnectorError> {
+        self.0
+            .stream_log_lines(&["evals", id, "builds"], on_reconnect)
+            .await
     }
 
     pub async fn messages(

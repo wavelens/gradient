@@ -3,7 +3,7 @@
 
 use crate::api::{BuildGraph, BuildProduct, BuildWithOutputs, ClosureGraph};
 use crate::{Client, ConnectorError, DownloadedBinaryFile, LiveUpdateEvent, http};
-use futures::stream::{Stream, StreamExt};
+use futures::stream::Stream;
 use reqwest::Method;
 
 pub struct BuildsApi<'a>(pub(crate) &'a Client);
@@ -34,29 +34,14 @@ impl BuildsApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn log_stream(
+    pub async fn log_stream<F: Fn(&ConnectorError)>(
         &self,
         id: &str,
-    ) -> Result<impl Stream<Item = Result<String, ConnectorError>> + use<>, ConnectorError> {
-        let req = self.0.request(Method::GET, &["builds", id, "log"])?;
-        Ok(
-            futures::stream::once(std::future::ready(Ok(http::decode::<String>(
-                req.send().await?,
-            )
-            .await?)))
-            .chain(
-                http::json_lines(
-                    self.0
-                        .authenticated_request_without_time_limit(
-                            Method::POST,
-                            &["builds", id, "log"],
-                        )?
-                        .send()
-                        .await?,
-                )
-                .await?,
-            ),
-        )
+        on_reconnect: F,
+    ) -> Result<impl Stream<Item = Result<String, ConnectorError>> + use<F>, ConnectorError> {
+        self.0
+            .stream_log_lines(&["builds", id, "log"], on_reconnect)
+            .await
     }
 
     pub async fn log_lines(

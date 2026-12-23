@@ -4,23 +4,30 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::commands::logstream::reconnect_notice;
 use crate::commands::poll_evaluation_until_finished::print_status_changes_and_exit;
 use crate::error::CliError;
 use crate::input::{client_from_config, evaluation_uuid_from_reference, is_interactive};
-use crate::output::{ExitKind, Output};
+use crate::output::Output;
 use crate::tui::watch::{Dashboard, WatchEvent, eval_is_terminal};
-use connector::Client;
+use connector::evals::EvalsApi;
 use connector::task_evaluation_build_reference_parser::TaskOrEvaluationReference;
+use connector::{Client, ConnectorError};
+use futures::future::OptionFuture;
 use futures::{StreamExt, pin_mut};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::{MissedTickBehavior, interval};
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const RECHECK_INTERVAL: Duration = Duration::from_secs(15);
 
 pub async fn handle_watch(reference: &TaskOrEvaluationReference, out: Output) {
     let client = client_from_config(out);
     let eval_id = evaluation_uuid_from_reference(&client, reference, out).await;
 
-    if client.evals().get(&eval_id).await.is_err() {
-        out.err(ExitKind::Api, format!("Unknown evaluation: {eval_id}"));
+    if let Err(e) = client.evals().get(&eval_id).await {
+        out.fail(e);
     }
 
     if !is_interactive(out) {
@@ -36,40 +43,74 @@ pub async fn handle_watch(reference: &TaskOrEvaluationReference, out: Output) {
 }
 
 async fn poll_metadata(client: Client, eval_id: String, tx: UnboundedSender<WatchEvent>) {
-    loop {
-        let evals = client.evals();
-        let terminal = match evals.get(&eval_id).await {
-            Ok(eval) => {
-                let terminal = eval_is_terminal(eval.status);
-                let _ = tx.send(WatchEvent::Eval(Box::new(eval)));
-                terminal
+    let evals = client.evals();
+    let mut events = evals.live(&eval_id).await.ok().map(Box::pin);
+    let mut changed = true;
+    let mut refresh = interval(REFRESH_INTERVAL);
+    let mut recheck = interval(RECHECK_INTERVAL);
+    refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    while !tx.is_closed() {
+        tokio::select! {
+            Some(event) = OptionFuture::from(events.as_mut().map(StreamExt::next)) => match event {
+                Some(Ok(event)) => changed |= !event.event.ends_with(".activity"),
+                Some(Err(_)) | None => events = None,
+            },
+            _ = refresh.tick(), if changed => match read_and_send(&evals, &eval_id, &tx).await {
+                Ok(true) => return,
+                Ok(false) => changed = false,
+                Err(e) if e.is_transient() => {}
+                Err(e) => {
+                    let _ = tx.send(WatchEvent::ReadFailed(e.to_string()));
+                    return;
+                }
+            },
+            _ = recheck.tick() => {
+                changed = true;
+                if events.is_none() {
+                    events = evals.live(&eval_id).await.ok().map(Box::pin);
+                }
             }
-            Err(_) => false,
-        };
-        if let Ok(builds) = evals.builds(&eval_id).await {
-            let _ = tx.send(WatchEvent::Builds(builds.builds));
         }
-        if let Ok(messages) = evals.messages(&eval_id).await {
-            for m in messages {
-                let _ = tx.send(WatchEvent::Message(m));
-            }
-        }
-        if terminal || tx.is_closed() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
+async fn read_and_send(
+    evals: &EvalsApi<'_>,
+    eval_id: &str,
+    tx: &UnboundedSender<WatchEvent>,
+) -> Result<bool, ConnectorError> {
+    let eval = evals.get(eval_id).await?;
+    let terminal = eval_is_terminal(eval.status);
+    let _ = tx.send(WatchEvent::Eval(Box::new(eval)));
+    let _ = tx.send(WatchEvent::Builds(evals.builds(eval_id).await?.builds));
+    for message in evals.messages(eval_id).await? {
+        let _ = tx.send(WatchEvent::Message(message));
+    }
+    Ok(terminal)
+}
+
 async fn stream_logs(client: Client, eval_id: String, tx: UnboundedSender<WatchEvent>) {
+    let notices = tx.clone();
     let evals = client.evals();
-    let stream = match evals.stream_builds(&eval_id).await {
-        Ok(s) => s,
-        Err(_) => return,
+    let stream = evals
+        .stream_builds(&eval_id, move |e| {
+            let _ = notices.send(WatchEvent::Log(format!("{}\n", reconnect_notice(e))));
+        })
+        .await;
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(e) => {
+            let _ = tx.send(WatchEvent::ReadFailed(e.to_string()));
+            return;
+        }
     };
     pin_mut!(stream);
-    while let Some(Ok(line)) = stream.next().await {
-        if tx.send(WatchEvent::Log(line)).is_err() {
+    while let Some(item) = stream.next().await {
+        let event = match item {
+            Ok(text) => WatchEvent::Log(text),
+            Err(e) => WatchEvent::ReadFailed(e.to_string()),
+        };
+        if tx.send(event).is_err() {
             break;
         }
     }

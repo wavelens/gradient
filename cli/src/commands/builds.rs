@@ -173,14 +173,10 @@ pub async fn handle(cmd: Commands, out: Output) {
             );
         }
         Commands::Follow { id } => {
-            let events = client
-                .builds()
-                .live(&id)
-                .await
-                .unwrap_or_else(|e| out.fail(e));
+            let builds = client.builds();
             print_live_events_until_finished(
-                events,
-                || async { Ok(build_is_terminal(client.builds().get(&id).await?.status)) },
+                || builds.live(&id),
+                || async { Ok(build_is_terminal(builds.get(&id).await?.status)) },
                 out,
             )
             .await
