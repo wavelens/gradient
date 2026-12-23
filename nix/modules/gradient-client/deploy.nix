@@ -7,17 +7,24 @@
 { lib, pkgs, config, ... }: let
   cfg = config.system.gradient-deploy;
   deploysMicrovms = builtins.elem "microvm" cfg.type;
-  noRestartExitStatus = 3;
 
-  apiUrl = "${cfg.server}/api/v1";
-
-  liveUrl = let
-    host = lib.removePrefix "http://" (lib.removePrefix "https://" cfg.server);
-    scheme = if lib.hasPrefix "https://" cfg.server then "wss" else "ws";
-  in "${scheme}://${host}/api/v1/tasks/${cfg.task}/live";
-
-  systemPathRegex = "^/nix/store/[a-z0-9]{32}-nixos-system-${cfg.deployFor}-[0-9]{2}\\.[0-9]{2}(\\.[0-9]{8}\\.[a-f0-9]+)?$";
+  quoteAttrPathSegment = name: if lib.hasInfix "." name then "\"${name}\"" else name;
+  hostSystem = {
+    target = "system";
+    attribute = "nixosConfigurations.${quoteAttrPathSegment cfg.deployFor}.config.system.build.toplevel";
+  };
+  runnerForMicrovm = name: {
+    target = "microvm ${name}";
+    attribute = "nixosConfigurations.${quoteAttrPathSegment name}.config.microvm.declaredRunner";
+  };
+  targetAttributes = lib.optional (builtins.elem "system" cfg.type) hostSystem
+    ++ lib.optionals deploysMicrovms (map runnerForMicrovm (lib.unique cfg.microvm.hostnames));
 in {
+  imports = [
+    (lib.mkRemovedOptionModule [ "system" "gradient-deploy" "websockets" ]
+      "The deploy service now always polls the server. Remove this option.")
+  ];
+
   options = {
     system.gradient-deploy = {
       enable = lib.mkEnableOption "pull deployments from Gradient";
@@ -35,7 +42,7 @@ in {
         default = config.networking.hostName;
         defaultText = lib.literalExpression "config.networking.hostName";
         example = "my-server";
-        description = "Name of the system configuration to deploy.";
+        description = "Name of the system below `nixosConfigurations` in the flake.";
       };
 
       microvm = {
@@ -62,7 +69,7 @@ in {
           description = ''
             Retry count for a failed MicroVM deployment. The service can skip MicroVMs that still
             fail after the last retry. The service can then deploy the remaining targets and fail at
-            the end without a restart.
+            the end.
           '';
         };
 
@@ -78,7 +85,7 @@ in {
       };
 
       server = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.strMatching "https?://.+";
         example = "https://gradient.example.com";
         description = "URL of the Gradient server.";
       };
@@ -94,39 +101,31 @@ in {
         description = "Task to deploy from, as `<project>/<task>`.";
       };
 
+      branch = lib.mkOption {
+        type = lib.types.strMatching "[^[:space:]]+";
+        default = "main";
+        example = "production";
+        description = ''
+          Branch to deploy from, without `refs/heads/`. Machines never install runs of pull
+          requests, tags or other branches.
+        '';
+      };
+
       waitForBuild = lib.mkOption {
         type = lib.types.bool;
         default = true;
         description = ''
-          Whether to wait for an in-flight evaluation to produce a deployable build instead of
-          giving up while the newest commit is still in CI.
-
-          Waiting ends once the deployment is built, the evaluation or build has failed, or the
-          target already runs the evaluated system. None of these outcomes fails the unit.
-          {option}`system.gradient-deploy.websockets` controls how progress is observed. Waiting
-          is unbounded, and systemd skips the next trigger while a run is still going.
-        '';
-      };
-
-      websockets = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = ''
-          Whether to follow the task's WebSocket while waiting instead of polling. Disable it when
-          the connection to the server cannot carry a WebSocket upgrade. The service then polls
-          every {option}`system.gradient-deploy.pollIntervalSec`. Only used with
-          {option}`system.gradient-deploy.waitForBuild`.
+          Whether to wait for an evaluation or build in progress. Both choices can install the
+          latest completed build first. Waiting has no time limit. systemd can skip the next timer
+          run while a run is in progress.
         '';
       };
 
       pollIntervalSec = lib.mkOption {
-        type = lib.types.int;
+        type = lib.types.ints.positive;
         default = 60;
         example = 300;
-        description = ''
-          Seconds between checks while waiting with {option}`system.gradient-deploy.websockets`
-          disabled.
-        '';
+        description = "Seconds between two checks while the service waits.";
       };
 
       trustedUsers = lib.mkOption {
@@ -175,7 +174,7 @@ in {
     ];
 
     environment.systemPackages = [
-      (pkgs.writeScriptBin "gradient-update" ''
+      (pkgs.writeShellScriptBin "gradient-update" ''
         systemctl start -v gradient-deploy.service
       '')
     ];
@@ -197,8 +196,8 @@ in {
     systemd = {
       services.gradient-deploy = {
         description = "Gradient Deployment Service";
-        after = [ "network.target" ];
-        wants = [ "network.target" ];
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
         startAt = cfg.dates;
         restartIfChanged = false;
         unitConfig.X-StopOnRemoval = false;
@@ -210,20 +209,15 @@ in {
         // config.nix.envVars
         // config.networking.proxy.envVars
         // {
-          GRADIENT_API_URL = apiUrl;
-          GRADIENT_DEPLOY_FOR = cfg.deployFor;
-          GRADIENT_DEPLOY_TYPES = lib.concatStringsSep " " (lib.unique cfg.type);
-          GRADIENT_LIVE_URL = liveUrl;
+          DEPLOY_TARGETS = builtins.toJSON targetAttributes;
+          GRADIENT_API_URL = "${lib.removeSuffix "/" cfg.server}/api/v1";
+          GRADIENT_DEPLOY_BRANCH = cfg.branch;
           GRADIENT_MICROVM_DEPLOY_RETRIES = toString cfg.microvm.deployRetries;
-          GRADIENT_MICROVM_HOSTNAMES = builtins.toJSON (lib.unique cfg.microvm.hostnames);
           GRADIENT_MICROVM_RETRY_DELAY_SEC = toString cfg.microvm.retryDelaySec;
           GRADIENT_MICROVM_STATE_DIR = cfg.microvm.stateDir;
-          GRADIENT_NO_RESTART_EXIT_STATUS = toString noRestartExitStatus;
           GRADIENT_POLL_INTERVAL_SEC = toString cfg.pollIntervalSec;
-          GRADIENT_SYSTEM_PATH_REGEX = systemPathRegex;
           GRADIENT_TASK = cfg.task;
           GRADIENT_WAIT_FOR_BUILD = if cfg.waitForBuild then "1" else "0";
-          GRADIENT_WEBSOCKETS = if cfg.websockets then "1" else "0";
         };
 
         path = with pkgs; [
@@ -233,20 +227,16 @@ in {
           gzip
           jq
           xz.bin
-        ] ++ lib.optional (cfg.waitForBuild && cfg.websockets) pkgs.websocat
-        ++ [
           config.nix.package.out
         ];
 
         serviceConfig = {
           Type = "oneshot";
-          Restart = "on-failure";
-          RestartSec = 10;
-          RestartPreventExitStatus = noRestartExitStatus;
           User = "root";
           Group = "root";
           LoadCredential = [ "gradient_api_key:${cfg.apiKeyFile}" ];
-          TimeoutStartSec = lib.mkIf cfg.waitForBuild "infinity";
+          StateDirectory = "gradient-deploy";
+          StateDirectoryMode = "0700";
         };
 
         script = builtins.readFile ./deploy.sh;

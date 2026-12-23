@@ -261,7 +261,7 @@ The common items and the scripted protocol peers (`MockProtoServer`, `ProtoPeer`
 ### VM Tests
 
 - **Modules under test get a scripted API.** Some modules only consume the HTTP API (`gradient-client/deploy.nix`). Tests of such modules talk to a stdlib-only stub, steered through the `/control` endpoint.
-- The stub's `/control` endpoint can swap the scripted state and push the matching WebSocket event. The VM needs no Postgres and no builder.
+- The stub's `/control` endpoint can swap the scripted state. The VM needs no Postgres and no builder.
 - **Assert on the database's own accounting.** The e2e test can check plan shapes (`EXPLAIN`: nested loop, no merge join). The test can also bill the round through `pg_stat_statements`. Thresholds stay loose (pathology detectors on a slow VM). The top statements appear in the output.
 - **Two database sessions prove a lock.** The setup can use two FIFO-fed `psql` sessions from a single script. A third connection can poll `pg_stat_activity` for `wait_event_type = 'Lock'` rows. The test can play the same interleaving twice, with and without the lock, and assert the contrast.
     - Waits have a bound. Failures print a `pg_stat_activity` dump.

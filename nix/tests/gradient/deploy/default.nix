@@ -16,19 +16,13 @@
     };
     nix.settings.substituters = lib.mkForce [ ];
 
-    system = {
-      # The test framework is pinning the label to `test`.
-      # The deploy module's `nixos-system-<host>-<version>` match is rejecting that version.
-      # The override is naming both system closures like a real one.
-      nixos.label = lib.mkOverride 10 "25.05.20260907.abcdef1";
-
-      gradient-deploy = {
-        enable = true;
-        server = "http://127.0.0.1:8090";
-        apiKeyFile = "/etc/gradient-deploy-api-key";
-        task = "wavelens/dotfiles";
-        trustedUsers = [ "trusted" ];
-      };
+    system.gradient-deploy = {
+      enable = true;
+      server = "http://127.0.0.1:8090/";
+      apiKeyFile = "/etc/gradient-deploy-api-key";
+      task = "wavelens/dotfiles";
+      pollIntervalSec = 3;
+      trustedUsers = [ "trusted" ];
     };
 
     users.users = {
@@ -45,17 +39,13 @@
       etc."gradient-deploy-api-key".text = "stub-api-key";
     };
 
-    systemd.services = {
-      gradient-stub-api = {
-        description = "Scripted Gradient API for the deploy test";
-        wantedBy = [ "multi-user.target" ];
-        serviceConfig = {
-          ExecStart = "${pkgs.python3}/bin/python3 ${./stub_api.py} 8090";
-          Restart = "always";
-        };
+    systemd.services.gradient-stub-api = {
+      description = "Scripted Gradient API for the deploy test";
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        ExecStart = "${pkgs.python3}/bin/python3 ${./stub_api.py} 8090";
+        Restart = "always";
       };
-
-      gradient-deploy.serviceConfig.Restart = lib.mkForce "no";
     };
   };
 
@@ -128,16 +118,6 @@ in {
       combined = { ... }: {
         imports = [ microvmTarget ];
         system.gradient-deploy.type = lib.mkForce [ "system" "microvm" ];
-      };
-
-      # The same target with the live socket off is covering the fallback for networks without
-      # WebSocket upgrades.
-      poller = { ... }: {
-        imports = [ target ];
-        system.gradient-deploy = {
-          websockets = false;
-          pollIntervalSec = 3;
-        };
       };
     };
 
