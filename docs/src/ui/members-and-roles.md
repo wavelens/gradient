@@ -44,9 +44,13 @@ All teams on the server appear in the Teams tab **Grant Team**. Select a team an
 
 Use **Settings -> Access** (`/settings/access`) to list every project, cache and team the account can access, with the reason for each.
 
-## Revoke All Access
+## Revoke Access or Deactivate Accounts
 
-Instance administrators open **User access** in the user menu of `/admin/users`. Enter a username and select **View access**. This shows every project, cache, and team of that user, with the reason for each. **Revoke All Access** removes all direct roles in projects and caches of that user, all team memberships, and all pending invitations. Memberships from server settings and groups from the identity provider stay.
+Instance administrators open **User access** in the user menu of `/admin/users`. Enter a username and select **View access**. This shows every project, cache, and team of that user, with the reason for each.
+
+**Revoke All Access** deletes all direct roles in the user's projects and caches, all team memberships and all pending invitations to and from the user. Sessions, API keys, SSH keys and instance administrator status end too. Memberships from server settings and groups from the identity provider remain. The user can sign in again afterward.
+
+**Deactivate Account** can block all further sign-ins. The same operation can also remove all sessions, API keys and SSH keys for that user. **Activate Account** can allow sign-in again, but deleted keys don't come back. Only server settings can change accounts that come from there. Neither operation can apply to the current account.
 
 ## Project Roles
 

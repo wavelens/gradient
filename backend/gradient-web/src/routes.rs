@@ -380,6 +380,7 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(user::get_search))
                 .routes(routes!(access::get_own_access))
                 .routes(routes!(access::get_user_access))
+                .routes(routes!(access::set_user_active))
                 .routes(routes!(access::post_revoke_user_access))
                 .routes(routes!(access::get_cache_access))
                 .routes(routes!(access::get_project_access))

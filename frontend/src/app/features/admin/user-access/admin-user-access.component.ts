@@ -33,6 +33,8 @@ export function formatRevokedAccessCountsText(counts: RevokedUserAccessCounts): 
     plural(counts.caches, 'cache'),
     plural(counts.teams, 'team'),
     plural(counts.invitations, 'invitation'),
+    plural(counts.sessions, 'session'),
+    plural(counts.keys, 'key'),
   ].join(', ');
 }
 
@@ -55,6 +57,11 @@ export function formatRevokedAccessCountsText(counts: RevokedUserAccessCounts): 
       [breadcrumb]="breadcrumb()"
       [title]="username() || 'User access'"
     >
+      @if (summary()?.active === false) {
+        <button slot="actions" grButton label="Activate Account" icon="check" severity="secondary" (click)="activateAccount()"></button>
+      } @else if (summary() && username()) {
+        <button slot="actions" grButton label="Deactivate Account" icon="block" severity="danger" (click)="confirmAndDeactivateAccount()"></button>
+      }
       @if (summary() && username()) {
         <button slot="actions" grButton label="Revoke All Access" icon="person_remove" severity="danger" (click)="confirmAndRevokeAllUserAccess()"></button>
       }
@@ -151,7 +158,7 @@ export class AdminUserAccessComponent implements OnInit {
       .confirm({
         title: 'Revoke All Access',
         target: user,
-        consequence: `No direct memberships in projects and caches, no team memberships and no pending invitations remain for ${user}. Memberships from server configuration and identity provider groups remain.`,
+        consequence: `Revoking all access can delete ${user}'s sessions, API keys, SSH keys, status as an instance administrator, direct memberships in projects and caches, memberships in teams and pending invitations. Memberships from server configuration and from groups in the identity provider remain. The account can sign in again until admins deactivate it.`,
         confirmLabel: 'Revoke',
         failure: "Couldn't revoke access",
         severity: 'danger',
@@ -161,5 +168,33 @@ export class AdminUserAccessComponent implements OnInit {
         this.notify.success(`Access revoked: ${formatRevokedAccessCountsText(counts)}`);
         this.load();
       });
+  }
+
+  confirmAndDeactivateAccount(): void {
+    const user = this.username();
+    this.confirm
+      .confirm({
+        title: 'Deactivate Account',
+        target: user,
+        consequence: `Deactivation signs ${user} out. ${user} can no longer sign in. Deactivation deletes the account's sessions, API keys and SSH keys. Re-enabling the account does not restore them.`,
+        confirmLabel: 'Deactivate',
+        failure: "Couldn't deactivate account",
+        severity: 'danger',
+        action: () => this.admin.setUserActive(user, false),
+      })
+      .subscribe((summary) => {
+        this.notify.success('Account deactivated');
+        this.summary.set(summary);
+      });
+  }
+
+  activateAccount(): void {
+    this.admin.setUserActive(this.username(), true).subscribe({
+      next: (summary) => {
+        this.notify.success('Account activated');
+        this.summary.set(summary);
+      },
+      error: (error: unknown) => this.notify.failure("Couldn't activate account", error),
+    });
   }
 }

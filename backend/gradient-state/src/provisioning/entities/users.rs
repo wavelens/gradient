@@ -209,6 +209,8 @@ impl<'a> StateApplicator<'a> {
                 previous_origin = ?existing.account_origin,
                 "A user on the state file took over an account from another origin. The cleanup deleted the password, sessions, API keys, external ID links and SCIM external ID of that account."
             );
+        } else if existing.password != password_hash {
+            gradient_db::users::delete_user_credentials(self.db, existing.id).await?;
         }
         let mut user: AUser = existing.into();
         if can_take_username {

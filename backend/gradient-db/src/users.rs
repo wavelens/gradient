@@ -11,7 +11,7 @@ use sea_orm::sea_query::{Expr, ExprTrait, Func, SimpleExpr};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
     EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
-    TransactionTrait,
+    TransactionSession, TransactionTrait,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -394,6 +394,55 @@ pub async fn lock_user_row_for_update<C: ConnectionTrait>(
     EUser::find_by_id(user).lock_exclusive().one(db).await
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemovedCounts {
+    pub sessions: u64,
+    pub keys: u64,
+}
+
+pub async fn delete_user_credentials<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+) -> Result<RemovedCounts, DbErr> {
+    let sessions = ESession::delete_many()
+        .filter(CSession::UserId.eq(user))
+        .exec(db)
+        .await?
+        .rows_affected;
+    let api_keys = EApi::delete_many()
+        .filter(CApi::OwnedBy.eq(user))
+        .filter(CApi::Managed.eq(false))
+        .exec(db)
+        .await?
+        .rows_affected;
+    let ssh_keys = ESshKey::delete_many()
+        .filter(CSshKey::OwnedBy.eq(user))
+        .exec(db)
+        .await?
+        .rows_affected;
+    crate::exec_jobs::tokens::revoke_of_evaluations_started_by_user(db, user).await?;
+    Ok(RemovedCounts {
+        sessions,
+        keys: api_keys + ssh_keys,
+    })
+}
+
+pub async fn update_user_and_delete_credentials_when_inactive<C>(
+    db: &C,
+    user: AUser,
+) -> Result<MUser, DbErr>
+where
+    C: ConnectionTrait + TransactionTrait,
+{
+    let tx = db.begin().await?;
+    let user = user.update(&tx).await?;
+    if !user.active {
+        delete_user_credentials(&tx, user.id).await?;
+    }
+    tx.commit().await?;
+    Ok(user)
+}
+
 pub async fn revoke_previous_account_holder_access<C: ConnectionTrait>(
     db: &C,
     user: UserId,
@@ -417,19 +466,7 @@ pub async fn revoke_previous_account_holder_access<C: ConnectionTrait>(
         .filter(CUser::Id.eq(user))
         .exec(db)
         .await?;
-    ESession::delete_many()
-        .filter(CSession::UserId.eq(user))
-        .exec(db)
-        .await?;
-    EApi::delete_many()
-        .filter(CApi::OwnedBy.eq(user))
-        .filter(CApi::Managed.eq(false))
-        .exec(db)
-        .await?;
-    ESshKey::delete_many()
-        .filter(CSshKey::OwnedBy.eq(user))
-        .exec(db)
-        .await?;
+    delete_user_credentials(db, user).await?;
     Ok(())
 }
 
@@ -479,10 +516,6 @@ pub async fn clear_user_email<C: ConnectionTrait>(db: &C, user: UserId) -> Resul
     .update(db)
     .await?;
     Ok(())
-}
-
-pub async fn update<C: ConnectionTrait>(db: &C, user: AUser) -> Result<MUser, DbErr> {
-    user.update(db).await
 }
 
 pub async fn delete_by_id<C: ConnectionTrait>(db: &C, id: UserId) -> Result<(), DbErr> {

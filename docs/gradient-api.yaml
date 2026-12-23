@@ -4149,7 +4149,7 @@ paths:
       tags:
       - caches
       summary: List cache access
-      description: List everyone with access to the cache. Include effective role, permissions, and reason (direct membership, team grant, or instance admin status). Direct memberships assign the role. Team grants apply only to people without direct membership.
+      description: List everyone with access to the cache. Include effective role, permissions, and reason (direct membership, team grant, or instance admin status). Direct roles and team grants add up.
       operationId: listCacheAccess
       parameters:
       - name: cache
@@ -6053,6 +6053,7 @@ paths:
       summary: Remove a cache team grant
       description: |-
         Allowed for `manageCacheMembers` on the cache or Admin in the team.
+        This endpoint can't delete grants declared in the state file.
         Without a grant, the pending request is withdrawn instead.
         Callers without team Admin also need all permissions of the grant role.
       operationId: removeCacheTeam
@@ -8916,7 +8917,7 @@ paths:
       tags:
       - projects
       summary: List project access
-      description: List everyone who can access the project. Return the effective role, permissions, and reason (direct membership, team grant, owner team, or instance admin). Use direct membership to set the role. Apply a team grant only to people who don't have direct membership.
+      description: List everyone who can access the project. Return the effective role, permissions, and reason (direct membership, team grant, owner team, or instance admin). Direct roles and team grants add up.
       operationId: listProjectAccess
       parameters:
       - name: project
@@ -11327,6 +11328,7 @@ paths:
       summary: Remove a project team grant
       description: |-
         Allowed for Admin in the team, or on the project for `manageWorkers` when the grant includes only workers and `manageMembers` otherwise. Removing workers aborts their running jobs of the project.
+        This endpoint can't delete grants declared in the state file.
         Without a grant, the pending request is withdrawn instead.
         Callers without team Admin also need all permissions of the grant role.
       operationId: removeProjectTeam
@@ -11365,7 +11367,7 @@ paths:
       - teams
       summary: Change a project team grant
       description: |-
-        Needs the project permission of the changed part. Turning workers on also needs Admin in the team.
+        Needs the project permission of the changed part. Turning on users or workers also needs Admin in the team.
         Role changes require the caller to have every permission of both the current role and the new role.
       operationId: patchProjectTeam
       parameters:
@@ -15607,7 +15609,9 @@ paths:
       tags:
       - teams
       summary: Approve grant request
-      description: Needs Admin in the team. The grant becomes active.
+      description: |-
+        Needs Admin in the team. The grant becomes active.
+        The answer is `403` when the sender can no longer grant this access or the state file manages the project or cache.
       operationId: approveTeamRequest
       parameters:
       - name: team
@@ -16458,6 +16462,8 @@ paths:
         address the authenticated user: a token forwarded to somebody else
         answers `404`, so the mailed link is a convenience and never the trust
         boundary. An expired invitation answers `410` and is discarded.
+        The answer is `403` when the sender can no longer grant this access or
+        the state file manages the project, cache or team.
       operationId: acceptUserInvite
       requestBody:
         content:
@@ -17388,6 +17394,44 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/users/{user}:
+    patch:
+      tags:
+      - user
+      summary: Activate or deactivate user
+      description: This operation can disable or enable an account. Disabling an account can sign the user out and delete all sessions, API keys and SSH keys for that user. Enabling an account again doesn't restore them. Accounts from server configuration get a 403. SCIM providers can change the value again. Only instance admins can perform this operation. Admins can't perform this operation on their own accounts.
+      operationId: patchUser
+      parameters:
+      - name: user
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccessRequest'
+        required: true
+      responses:
+        '200':
+          description: Access summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/UserAccessSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/users/{user}/access:
     get:
       tags:
@@ -17425,7 +17469,18 @@ paths:
       tags:
       - user
       summary: Revoke user access
-      description: Remove direct membership in the user's projects and caches, team memberships, and pending invitations in one transaction. Rows from the server configuration and from groups of the identity provider remain. A rule to keep the last admin does not apply here. A project or cache can have no admin. Only instance administrators.
+      description: |-
+        Delete everything that the user can reach and use to sign in. Use one transaction. The following items are part of the transaction:
+        - Direct memberships in projects and caches
+        - Team memberships
+        - Pending invitations to and from the user
+        - The user's unresolved team requests
+        - Sessions
+        - API keys
+        - SSH keys
+        - The flag for admin status on the instance
+
+        Rows in the server configuration remain. Rows from groups of the identity provider also remain. Projects and caches can remain without an admin. The user can sign in again after that. Disable the account to prevent that. Only instance admins can run this. Admins cannot do this to their own account.
       operationId: revokeUserAccess
       parameters:
       - name: user
@@ -18548,6 +18603,13 @@ components:
       - team
       - owner
       - superuser
+    AccessRequest:
+      type: object
+      required:
+      - active
+      properties:
+        active:
+          type: boolean
     ActionConfig:
       oneOf:
       - type: object
@@ -27217,6 +27279,9 @@ components:
       - caches
       - teams
       - invitations
+      - sessions
+      - keys
+      - superuser
       properties:
         projects:
           type: integer
@@ -27234,6 +27299,16 @@ components:
           type: integer
           format: int64
           minimum: 0
+        sessions:
+          type: integer
+          format: int64
+          minimum: 0
+        keys:
+          type: integer
+          format: int64
+          minimum: 0
+        superuser:
+          type: boolean
     RoleId:
       type: string
       format: uuid
@@ -29488,6 +29563,8 @@ components:
       - caches
       - teams
       properties:
+        active:
+          type: boolean
         superuser:
           type: boolean
         projects:

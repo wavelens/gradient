@@ -233,6 +233,7 @@ async fn scim_patch_user_active_false() {
     let db = mock_db()
         .append_query_results([vec![u.clone()]])
         .append_query_results([vec![disabled]])
+        .append_exec_results(vec![MockExecResult::default(); 4])
         .into_connection();
     let s = scim_server(db);
     let res = s
@@ -297,14 +298,13 @@ async fn scim_database_errors_do_not_reach_the_client() {
 #[tokio::test(flavor = "multi_thread")]
 async fn scim_delete_user_soft_disables() {
     let u = scim_user("erin@example.com", true);
-    // Soft delete is issuing an UPDATE (RETURNING) and never a DELETE exec. Only a query result
-    // is staged, and a stray DELETE would fail with no exec staged.
     let db = mock_db()
         .append_query_results([vec![u.clone()]])
         .append_query_results([vec![user::Model {
             active: false,
             ..u.clone()
         }]])
+        .append_exec_results(vec![MockExecResult::default(); 4])
         .into_connection();
     let s = scim_server(db);
     let res = s

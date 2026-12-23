@@ -11,7 +11,8 @@ use gradient_db::build_request_task::is_build_request_task;
 use gradient_db::git_host_connections::GitHostConnectionOwnerByDatabaseId;
 use gradient_db::rows::delete_row_if_unreferenced;
 use gradient_db::users::{
-    delete_account_identity_links_and_clear_scim_external_id, revoke_previous_account_holder_access,
+    delete_account_identity_links_and_clear_scim_external_id,
+    revoke_previous_account_holder_access, update_user_and_delete_credentials_when_inactive,
 };
 use gradient_entity::*;
 use gradient_types::git_host::GitHostConnectionOwner;
@@ -304,7 +305,7 @@ impl<'a> StateApplicator<'a> {
             active.managed = Set(false);
             active.superuser = Set(false);
             active.active = Set(false);
-            active.update(self.db).await?;
+            update_user_and_delete_credentials_when_inactive(self.db, active).await?;
             tracing::info!(%username, "Deactivated user no longer declared in state");
         }
         Ok(())

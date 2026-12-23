@@ -5,31 +5,51 @@
  */
 
 use crate::api_spec::{CachePath, ProjectPath};
+use crate::audit::Audit;
 use crate::endpoints::membership::cache::CacheOwner;
 use crate::endpoints::membership::project::ProjectOwner;
 use crate::endpoints::membership::{
     MemberTable, Owner, OwnerScope, RoleTable, TeamMembershipRoleGrant, find_user_by_username,
 };
 use crate::error::{WebError, WebResult, require_superuser};
-use crate::extractors::Path;
+use crate::extractors::{JsonBody, Path};
 use crate::helpers::ok_json;
 use crate::permissions::Permission;
 use crate::permissions::PermissionMask;
+use crate::refusal::{Change, Refusal, RefusalStatus, SharedRefusal};
+use crate::resource::Resource;
 use crate::scope::{CacheScope, Member, ProjectScope, Requires, can};
 use axum::extract::State;
 use axum::{Extension, Json};
 pub use gradient_api_types::{
-    AccessReason, PersonAccessReason, PersonWithAccessToProjectOrCache, TeamNameAndDisplayName,
-    UserAccessSummary, UserAccessibleProjectOrCacheRow, UserTeamMembership,
+    AccessReason, AccessRequest, PersonAccessReason, PersonWithAccessToProjectOrCache,
+    TeamNameAndDisplayName, UserAccessSummary, UserAccessibleProjectOrCacheRow, UserTeamMembership,
 };
 use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_db::access::{DirectMembershipsOfUser, RevokedUserAccessCounts};
 use gradient_db::lookup::by_ids;
+use gradient_types::events::EventOwner;
+use gradient_types::events::audit::Action;
 use gradient_types::*;
+use sea_orm::ActiveValue::Set;
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+#[derive(Debug, thiserror::Error)]
+enum AccountAdminActionRefusal {
+    #[error(
+        "You cannot deactivate your own account or revoke its access here. Ask another instance administrator."
+    )]
+    CannotRevokeOwnAccess,
+}
+
+impl Refusal for AccountAdminActionRefusal {
+    fn status(&self) -> RefusalStatus {
+        RefusalStatus::Conflict
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RoleAccess {
@@ -294,6 +314,7 @@ async fn user_access_summary(db: &WebDb, user: &MUser) -> WebResult<UserAccessSu
             .collect();
     teams.sort_by(|a, b| (&a.display_name, &a.name).cmp(&(&b.display_name, &b.name)));
     Ok(UserAccessSummary {
+        active: user.active,
         superuser: user.superuser,
         projects: reachable_by_user::<ProjectOwner>(db, user, &memberships).await?,
         caches: reachable_by_user::<CacheOwner>(db, user, &memberships).await?,
@@ -325,7 +346,7 @@ pub async fn get_project_access(
     operation_id = "listCacheAccess",
     tag = "caches",
     summary = "List cache access",
-    description = "List everyone with access to the cache. Include effective role, permissions, and reason (direct membership, team grant, or instance admin status). Direct memberships assign the role. Team grants apply only to people without direct membership.",
+    description = "List everyone with access to the cache. Include effective role, permissions, and reason (direct membership, team grant, or instance admin status). Direct roles and team grants add up.",
     params(CachePath),
     responses((status = OK, description = "One row per person", body = Vec<PersonWithAccessToProjectOrCache>), WebError)
 )]
@@ -379,17 +400,17 @@ pub async fn get_user_access(
     operation_id = "revokeUserAccess",
     tag = "user",
     summary = "Revoke user access",
-    description = "Remove direct membership in the user's projects and caches, team memberships, and pending invitations in one transaction. Rows from the server configuration and from groups of the identity provider remain. A rule to keep the last admin does not apply here. A project or cache can have no admin. Only instance administrators.",
+    description = "Delete everything that the user can reach and use to sign in. Use one transaction. The following items are part of the transaction:\n- Direct memberships in projects and caches\n- Team memberships\n- Pending invitations to and from the user\n- The user's unresolved team requests\n- Sessions\n- API keys\n- SSH keys\n- The flag for admin status on the instance\n\nRows in the server configuration remain. Rows from groups of the identity provider also remain. Projects and caches can remain without an admin. The user can sign in again after that. Disable the account to prevent that. Only instance admins can run this. Admins cannot do this to their own account.",
     params(("user" = String, Path)),
     responses((status = OK, description = "Number of removed rows", body = RevokedUserAccessCounts), WebError)
 )]
 pub async fn post_revoke_user_access(
     state: State<Arc<ServerState>>,
     Extension(caller): Extension<MUser>,
+    audit: Audit,
     Path(username): Path<String>,
 ) -> WebResult<Json<BaseResponse<RevokedUserAccessCounts>>> {
-    require_superuser(&caller, Permission::WriteSuperuser)?;
-    let user = find_user_by_username(&state.web_db, &username).await?;
+    let user = find_other_user_as_superuser(&state, &caller, &username).await?;
     let tx = state.web_db.inner().begin().await?;
     let revoked =
         gradient_db::access::delete_user_memberships_and_pending_invitations_skipping_configured_rows(
@@ -397,7 +418,68 @@ pub async fn post_revoke_user_access(
         )
         .await?;
     tx.commit().await?;
+    audit
+        .write(
+            Action::UserAccessRemoveAll,
+            EventOwner::default(),
+            serde_json::json!({ "target_user_id": user.id.to_string() }),
+        )
+        .await;
     Ok(ok_json(revoked))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/users/{user}",
+    operation_id = "patchUser",
+    tag = "user",
+    summary = "Activate or deactivate user",
+    description = "This operation can disable or enable an account. Disabling an account can sign the user out and delete all sessions, API keys and SSH keys for that user. Enabling an account again doesn't restore them. Accounts from server configuration get a 403. SCIM providers can change the value again. Only instance admins can perform this operation. Admins can't perform this operation on their own accounts.",
+    params(("user" = String, Path)),
+    request_body = AccessRequest,
+    responses((status = OK, description = "Access summary", body = UserAccessSummary), WebError)
+)]
+pub async fn set_user_active(
+    state: State<Arc<ServerState>>,
+    Extension(caller): Extension<MUser>,
+    audit: Audit,
+    Path(username): Path<String>,
+    JsonBody(body): JsonBody<AccessRequest>,
+) -> WebResult<Json<BaseResponse<UserAccessSummary>>> {
+    let user = find_other_user_as_superuser(&state, &caller, &username).await?;
+    if user.managed && user.account_origin == AccountOrigin::DeclaredInStateFile {
+        return Err(SharedRefusal::StateManaged(Change::Modify, Resource::User).into());
+    }
+    let user = gradient_db::users::update_user_and_delete_credentials_when_inactive(
+        state.web_db.inner(),
+        AUser {
+            id: Set(user.id),
+            active: Set(body.active),
+            ..Default::default()
+        },
+    )
+    .await?;
+    audit
+        .write(
+            Action::AccountActivationChanged,
+            EventOwner::default(),
+            serde_json::json!({ "target_user_id": user.id.to_string(), "active": user.active }),
+        )
+        .await;
+    Ok(ok_json(user_access_summary(&state.web_db, &user).await?))
+}
+
+async fn find_other_user_as_superuser(
+    state: &ServerState,
+    caller: &MUser,
+    username: &str,
+) -> WebResult<MUser> {
+    require_superuser(caller, Permission::WriteSuperuser)?;
+    let user = find_user_by_username(&state.web_db, username).await?;
+    if user.id == caller.id {
+        return Err(AccountAdminActionRefusal::CannotRevokeOwnAccess.into());
+    }
+    Ok(user)
 }
 
 #[cfg(test)]

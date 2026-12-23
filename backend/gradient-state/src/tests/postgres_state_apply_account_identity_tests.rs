@@ -261,6 +261,35 @@ async fn test_apply_removed_state_superuser_with_api_key_with_delete_disabled_de
 }
 
 #[tokio::test]
+async fn only_a_changed_declared_password_deletes_sessions_of_the_declared_user() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    let declared = r#"{ "users": { "root": {
+        "username": "root", "name": "Root", "email": "root@x.io", "password_file": "p"
+    } } }"#;
+    state.write("user", "root", "password", PASSWORD_HASH);
+    state.apply(&db, declared, false).await.unwrap();
+    let root = test_db.rows::<EUser>().await.remove(0);
+    let session = MSession {
+        user_id: root.id,
+        ..gradient_fixtures::rows::live_session(SessionId::now_v7())
+    };
+    gradient_db::rows::insert::<ESession, _>(&db, session)
+        .await
+        .unwrap();
+
+    state.apply(&db, declared, false).await.unwrap();
+    let kept = test_db.rows::<ESession>().await.len();
+    state.write("user", "root", "password", OTHER_PASSWORD_HASH);
+    state.apply(&db, declared, false).await.unwrap();
+
+    assert_eq!(kept, 1);
+    assert!(test_db.rows::<ESession>().await.is_empty());
+    test_db.finish().await;
+}
+
+#[tokio::test]
 async fn test_apply_that_fails_later_leaves_no_user_row() {
     let test_db = TestDatabase::create().await;
     let db = test_db.connection();

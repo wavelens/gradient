@@ -7,7 +7,7 @@
 use axum::http::StatusCode;
 use axum_test::TestServer;
 use gradient_entity::team_user::TeamRole;
-use gradient_entity::{api, project, project_user, team, team_user, user};
+use gradient_entity::{api, project, project_user, session, team, team_user, user};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::rows;
 use gradient_test_support::state::TestState;
@@ -313,6 +313,14 @@ async fn test_instance_admin_revoke_access_removes_project_and_team_memberships_
         },
     )
     .await;
+    insert(
+        &instance.db,
+        session::Model {
+            user_id: instance.carol.id,
+            ..rows::live_session(SessionId::now_v7())
+        },
+    )
+    .await;
     let revoke = || {
         instance
             .server
@@ -332,7 +340,26 @@ async fn test_instance_admin_revoke_access_removes_project_and_team_memberships_
         .update(&instance.db.connection())
         .await
         .expect("the caller becomes an instance admin");
-    revoke().await.assert_status_ok();
+    let revoked = revoke().await;
+    revoked.assert_status_ok();
+    assert_eq!(revoked.json::<Value>()["message"]["sessions"], 1);
+    instance
+        .server
+        .post(&format!(
+            "/api/v1/users/{}/revoke-access",
+            rows::user().username
+        ))
+        .add_header("authorization", instance.auth.clone())
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    let deactivated = instance
+        .server
+        .patch("/api/v1/users/carol")
+        .add_header("authorization", instance.auth.clone())
+        .json(&serde_json::json!({ "active": false }))
+        .await;
+    deactivated.assert_status_ok();
+    assert_eq!(deactivated.json::<Value>()["message"]["active"], false);
 
     let remaining_project_rows = project_user::Entity::find()
         .filter(project_user::Column::User.eq(instance.carol.id))

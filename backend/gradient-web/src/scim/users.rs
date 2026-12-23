@@ -193,9 +193,12 @@ pub async fn replace(
     }
 
     active.active = Set(body.active);
-    let u = gradient_db::users::update(state.web_db.inner(), active)
-        .await
-        .map_err(map_user_database_error_to_scim_error)?;
+    let u = gradient_db::users::update_user_and_delete_credentials_when_inactive(
+        state.web_db.inner(),
+        active,
+    )
+    .await
+    .map_err(map_user_database_error_to_scim_error)?;
     Ok(scim_json(StatusCode::OK, UserResource::from(&u)))
 }
 
@@ -226,7 +229,11 @@ pub async fn patch(
         apply_user_patch(&mut active, op, &username)?;
     }
 
-    let u = gradient_db::users::update(state.web_db.inner(), active).await?;
+    let u = gradient_db::users::update_user_and_delete_credentials_when_inactive(
+        state.web_db.inner(),
+        active,
+    )
+    .await?;
     Ok(scim_json(StatusCode::OK, UserResource::from(&u)))
 }
 
@@ -256,7 +263,11 @@ pub async fn delete(
     } else {
         let mut active: UserActive = u.into();
         active.active = Set(false);
-        gradient_db::users::update(state.web_db.inner(), active).await?;
+        gradient_db::users::update_user_and_delete_credentials_when_inactive(
+            state.web_db.inner(),
+            active,
+        )
+        .await?;
     }
 
     Ok(StatusCode::NO_CONTENT)

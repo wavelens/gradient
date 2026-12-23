@@ -8,6 +8,10 @@ export type AbortReason = "user" | "superseded" | "no_connected_worker_can_build
 
 export type AccessReason = "direct" | "team" | "owner" | "superuser";
 
+export interface AccessRequest {
+  active: boolean;
+}
+
 export type ActionConfig = {
   recipients: string[];
   subject_template?: string | null;
@@ -2932,6 +2936,9 @@ export interface RevokedUserAccessCounts {
   caches: number;
   teams: number;
   invitations: number;
+  sessions: number;
+  keys: number;
+  superuser: boolean;
 }
 
 export type RoleId = string;
@@ -3719,6 +3726,7 @@ export interface UrlRequest {
 }
 
 export interface UserAccessSummary {
+  active?: boolean;
   superuser: boolean;
   projects: UserAccessibleProjectOrCacheRow[];
   caches: UserAccessibleProjectOrCacheRow[];

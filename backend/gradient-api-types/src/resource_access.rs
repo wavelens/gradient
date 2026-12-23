@@ -57,8 +57,15 @@ pub struct UserTeamMembership {
     pub source: TeamMemberSource,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct AccessRequest {
+    pub active: bool,
+}
+
 #[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
 pub struct UserAccessSummary {
+    #[serde(default = "default_true")]
+    pub active: bool,
     pub superuser: bool,
     pub projects: Vec<UserAccessibleProjectOrCacheRow>,
     pub caches: Vec<UserAccessibleProjectOrCacheRow>,

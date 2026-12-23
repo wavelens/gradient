@@ -38,6 +38,8 @@ actions! {
     Register => "register",
     UserDelete => "user.delete",
     UserUpdateAccountSettings => "user.settings.update",
+    UserAccessRemoveAll => "user.access.remove_all",
+    AccountActivationChanged => "user.active.change",
     ApiKeyCreate => "api_key.create",
     ApiKeyUpdate => "api_key.update",
     ApiKeyRevoke => "api_key.revoke",
@@ -188,6 +190,8 @@ impl Action {
                 | Register
                 | UserDelete
                 | UserUpdateAccountSettings
+                | UserAccessRemoveAll
+                | AccountActivationChanged
                 | ApiKeyCreate
                 | ApiKeyUpdate
                 | ApiKeyRevoke

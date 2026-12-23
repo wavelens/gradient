@@ -60,6 +60,28 @@ crate::sql! {
         params = [NewUuid];
 }
 
+crate::sql! {
+    REVOKE_JOB_TOKENS_OF_EVALUATIONS_STARTED_BY_USER = "UPDATE exec_job_token t SET revoked = true \
+         FROM exec_job_attempt a \
+         JOIN exec_job j ON j.id = a.exec_job \
+         JOIN evaluation ev ON ev.id = j.evaluation \
+         WHERE a.id = t.attempt AND NOT t.revoked AND ev.started_by = $1",
+        params = [NewUuid],
+        tier = Sweep;
+}
+
+pub async fn revoke_of_evaluations_started_by_user<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+) -> Result<(), DbErr> {
+    db.execute_raw(
+        REVOKE_JOB_TOKENS_OF_EVALUATIONS_STARTED_BY_USER
+            .bind([Value::Uuid(Some(user.into_inner()))]),
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn insert<C: ConnectionTrait>(
     db: &C,
     attempt: ExecJobAttemptId,

@@ -4,13 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::users::{RemovedCounts, delete_user_credentials};
 use gradient_types::consts::{
     BASE_CACHE_ROLE_ADMIN_ID, BASE_CACHE_ROLE_VIEW_ID, BASE_CACHE_ROLE_WRITE_ID,
     BASE_ROLE_ADMIN_ID, BASE_ROLE_VIEW_ID, BASE_ROLE_WRITE_ID,
 };
 use gradient_types::permissions::PermissionMask;
 use gradient_types::*;
-use sea_orm::sea_query::Query;
+use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -217,6 +218,9 @@ pub struct RevokedUserAccessCounts {
     pub caches: u64,
     pub teams: u64,
     pub invitations: u64,
+    pub sessions: u64,
+    pub keys: u64,
+    pub superuser: bool,
 }
 
 pub async fn delete_user_memberships_and_pending_invitations_skipping_configured_rows<
@@ -226,20 +230,40 @@ pub async fn delete_user_memberships_and_pending_invitations_skipping_configured
     user: UserId,
 ) -> Result<RevokedUserAccessCounts, DbErr> {
     let invitations = EProjectInvitation::delete_many()
-        .filter(CProjectInvitation::User.eq(user))
+        .filter(
+            CProjectInvitation::User
+                .eq(user)
+                .or(CProjectInvitation::InvitedBy.eq(user)),
+        )
         .exec(db)
         .await?
         .rows_affected
         + ECacheInvitation::delete_many()
-            .filter(CCacheInvitation::User.eq(user))
+            .filter(
+                CCacheInvitation::User
+                    .eq(user)
+                    .or(CCacheInvitation::InvitedBy.eq(user)),
+            )
             .exec(db)
             .await?
             .rows_affected
         + ETeamInvitation::delete_many()
-            .filter(CTeamInvitation::User.eq(user))
+            .filter(
+                CTeamInvitation::User
+                    .eq(user)
+                    .or(CTeamInvitation::InvitedBy.eq(user)),
+            )
             .exec(db)
             .await?
             .rows_affected;
+    ETeamProjectRequest::delete_many()
+        .filter(CTeamProjectRequest::RequestedBy.eq(user))
+        .exec(db)
+        .await?;
+    ETeamCacheRequest::delete_many()
+        .filter(CTeamCacheRequest::RequestedBy.eq(user))
+        .exec(db)
+        .await?;
     let projects = EProjectUser::delete_many()
         .filter(CProjectUser::User.eq(user))
         .filter(
@@ -274,11 +298,28 @@ pub async fn delete_user_memberships_and_pending_invitations_skipping_configured
         .exec(db)
         .await?
         .rows_affected;
+    let superuser = EUser::update_many()
+        .col_expr(CUser::Superuser, Expr::value(false))
+        .filter(CUser::Id.eq(user))
+        .filter(CUser::Superuser.eq(true))
+        .filter(
+            CUser::Managed
+                .eq(false)
+                .or(CUser::AccountOrigin.ne(AccountOrigin::DeclaredInStateFile)),
+        )
+        .exec(db)
+        .await?
+        .rows_affected
+        > 0;
+    let RemovedCounts { sessions, keys } = delete_user_credentials(db, user).await?;
     Ok(RevokedUserAccessCounts {
         projects,
         caches,
         teams,
         invitations,
+        sessions,
+        keys,
+        superuser,
     })
 }
 

@@ -15,6 +15,7 @@ import { ConfirmRequest, ConfirmService } from '@shared/confirm';
 import { AdminUserAccessComponent, formatRevokedAccessCountsText } from './admin-user-access.component';
 
 const summary: UserAccessSummary = {
+  active: true,
   superuser: false,
   projects: [{ name: 'acme', display_name: 'Acme', role: 'Write', reasons: [{ kind: 'direct', role: 'Write', applies: true, managed: false }] }],
   caches: [],
@@ -25,7 +26,8 @@ function setup(username: string | null, confirmAnswer: 'confirm' | 'cancel' = 'c
   const params = new BehaviorSubject(convertToParamMap(username ? { username } : {}));
   const admin = {
     getUserAccessToAllProjectsCachesAndTeams: vi.fn(() => of(summary)),
-    removeUserMembershipsAndInvitationsAndReturnCounts: vi.fn(() => of({ projects: 2, caches: 1, teams: 0, invitations: 1 })),
+    removeUserMembershipsAndInvitationsAndReturnCounts: vi.fn(() => of({ projects: 2, caches: 1, teams: 0, invitations: 1, sessions: 3, keys: 1, superuser: false })),
+    setUserActive: vi.fn((_user: string, active: boolean) => of({ ...summary, active })),
   };
   const notify = { success: vi.fn(), failure: vi.fn() };
   const confirm = vi.fn((request: ConfirmRequest): Observable<unknown> => (confirmAnswer === 'confirm' ? request.action() : EMPTY));
@@ -79,7 +81,7 @@ describe('AdminUserAccessComponent', () => {
     fixture.detectChanges();
     expect(confirm.mock.calls[0][0]).toEqual(expect.objectContaining({ target: 'carol', severity: 'danger', failure: "Couldn't revoke access" }));
     expect(admin.removeUserMembershipsAndInvitationsAndReturnCounts).toHaveBeenCalledWith('carol');
-    expect(notify.success).toHaveBeenCalledWith('Access revoked: 2 projects, 1 cache, 0 teams, 1 invitation');
+    expect(notify.success).toHaveBeenCalledWith('Access revoked: 2 projects, 1 cache, 0 teams, 1 invitation, 3 sessions, 1 key');
     expect(admin.getUserAccessToAllProjectsCachesAndTeams).toHaveBeenCalledTimes(2);
   });
 
@@ -90,6 +92,20 @@ describe('AdminUserAccessComponent', () => {
   });
 
   it('counts each kind of removed access in singular or plural', () => {
-    expect(formatRevokedAccessCountsText({ projects: 1, caches: 0, teams: 3, invitations: 0 })).toBe('1 project, 0 caches, 3 teams, 0 invitations');
+    expect(formatRevokedAccessCountsText({ projects: 1, caches: 0, teams: 3, invitations: 0, sessions: 1, keys: 0, superuser: false })).toBe(
+      '1 project, 0 caches, 3 teams, 0 invitations, 1 session, 0 keys',
+    );
+  });
+
+  it('deactivates the account after confirmation and then offers to activate it', () => {
+    const { fixture, admin, button } = setup('carol');
+    button('Deactivate Account')!.click();
+    fixture.detectChanges();
+    expect(admin.setUserActive).toHaveBeenCalledWith('carol', false);
+    expect(button('Deactivate Account')).toBeNull();
+    button('Activate Account')!.click();
+    fixture.detectChanges();
+    expect(admin.setUserActive).toHaveBeenLastCalledWith('carol', true);
+    expect(button('Deactivate Account')).not.toBeNull();
   });
 });
