@@ -505,4 +505,13 @@ describe('LogViewerComponent', () => {
     expect(root.textContent).not.toContain('# epoch-3');
     expect(root.textContent).toContain('after');
   });
+
+  it('carries a colour on to the next lines until the log resets it, also for streamed lines', async () => {
+    const { fixture } = setup();
+    const colours = () => Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('.log-line, [data-line]')).map((line) => line.innerHTML.includes('--gr-status-danger'));
+    await show(fixture, ['plain', '\x1b[31mred', 'still red']);
+    expect(colours()).toEqual([false, true, true]);
+    await show(fixture, ['plain', '\x1b[31mred', 'still red', 'and red\x1b[0m', 'plain']);
+    expect(colours()).toEqual([false, true, true, true, false]);
+  });
 });

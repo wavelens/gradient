@@ -8,7 +8,7 @@
 const COLOUR_ROLES = ['text-primary', 'status-danger', 'status-success', 'status-warning', 'status-info', 'log-magenta', 'log-cyan', 'text-secondary'];
 const BRIGHT_ROLES = ['text-muted', ...COLOUR_ROLES.slice(1, 7), 'text-primary'];
 
-interface CurrentTextStyle {
+export interface CurrentTextStyle {
   bold: boolean;
   dim: boolean;
   italic: boolean;
@@ -17,7 +17,7 @@ interface CurrentTextStyle {
   background: string | null;
 }
 
-const DEFAULT_STYLE: CurrentTextStyle = { bold: false, dim: false, italic: false, underline: false, foreground: null, background: null };
+export const DEFAULT_STYLE: CurrentTextStyle = { bold: false, dim: false, italic: false, underline: false, foreground: null, background: null };
 
 // eslint-disable-next-line no-control-regex -- ESC and BEL delimit terminal escape sequences
 export const anyTerminalEscapeSequencePattern = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[@-Z\\-_])/g;
@@ -111,9 +111,18 @@ function escapePlainTextAndWrapSearchMatchesInMarkTags(text: string, offset: num
   return out + escapeHtmlAmpersandLessThanGreaterThan(text.slice(at));
 }
 
-export function ansiToHtml(text: string, highlightedQuery = ''): string {
+export function textStyleAtLineEnd(line: string, startStyle: CurrentTextStyle): CurrentTextStyle {
+  let style = startStyle;
+  for (const [sequence] of line.matchAll(anyTerminalEscapeSequencePattern)) {
+    const sgr = SGR_PARAMETERS.exec(sequence.slice(1));
+    if (sgr) style = applySgrParametersToTextStyle(style, sgr[1]);
+  }
+  return style;
+}
+
+export function ansiToHtml(text: string, highlightedQuery = '', startStyle = DEFAULT_STYLE): string {
   const runs: { text: string; css: string }[] = [];
-  let style = DEFAULT_STYLE;
+  let style = startStyle;
   let last = 0;
   for (const match of text.matchAll(anyTerminalEscapeSequencePattern)) {
     if (match.index > last) runs.push({ text: text.slice(last, match.index), css: textStyleToCssDeclarations(style) });

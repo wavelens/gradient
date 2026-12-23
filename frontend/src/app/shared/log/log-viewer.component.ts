@@ -25,7 +25,7 @@ import { map } from 'rxjs';
 import type { LogSearchHit } from '@core/models';
 import { DecimalPipe } from '@angular/common';
 import { ButtonComponent, IconComponent, InputDirective, LoadStateComponent, ScrollRegionDirective } from '@gradient/ui/ui';
-import { ansiToHtml } from './ansi';
+import { type CurrentTextStyle, DEFAULT_STYLE, ansiToHtml, textStyleAtLineEnd } from './ansi';
 import { parseLineFragment, removeAnsiEscapeSequences, searchLines, shortenLogLine, windowAround } from './log-window';
 import { apiErrorMessage } from '@core/services/api.service';
 import { NotifyService } from '@core/services/notify.service';
@@ -105,6 +105,7 @@ export class LogViewerComponent implements OnDestroy {
   logLinesRequestError = signal<unknown>(null);
 
   private memory: readonly string[] = [];
+  private lineStartStyles: CurrentTextStyle[] = [];
   private server: ServerLog | null = null;
   private pendingLineNumberFromUrlFragment: number | null = null;
   private windowStart = 1;
@@ -154,6 +155,7 @@ export class LogViewerComponent implements OnDestroy {
     if (this.server || (shown.length > 0 && !extendsLog(shown, next))) this.reset();
     const kept = this.memory.length;
     this.memory = next;
+    this.updateLineStartStyles(Math.max(kept, 1));
     if (kept === 0) {
       this.lineCount.set(next.length);
       if (next.length > 0) void this.showTailOrInitialLine();
@@ -164,9 +166,18 @@ export class LogViewerComponent implements OnDestroy {
     else this.scrollToBottomIfAuto(true);
   }
 
+  private updateLineStartStyles(firstChangedLine: number): void {
+    this.lineStartStyles.length = Math.min(this.lineStartStyles.length, firstChangedLine);
+    this.lineStartStyles[0] ??= DEFAULT_STYLE;
+    for (let n = firstChangedLine; n < this.memory.length; n++) {
+      this.lineStartStyles[n] = textStyleAtLineEnd(this.memory[n - 1], this.lineStartStyles[n - 1]);
+    }
+  }
+
   private reset(): void {
     this.server = null;
     this.memory = [];
+    this.lineStartStyles = [];
     this.lineCount.set(0);
     this.windowStart = 1;
     this.windowLines.set([]);
@@ -205,7 +216,7 @@ export class LogViewerComponent implements OnDestroy {
   private renderLine(text: string, n: number): RenderedLine {
     const shown = shortenLogLine(text);
     const marker = this.marker()(shown);
-    const html = marker === null ? this.sanitizer.bypassSecurityTrustHtml(ansiToHtml(shown, this.highlightedQuery)) : null;
+    const html = marker === null ? this.sanitizer.bypassSecurityTrustHtml(ansiToHtml(shown, this.highlightedQuery, this.lineStartStyles[n - 1])) : null;
     return { n, text, marker, html, startsWithErrorPrefix: nixErrorLinePattern.test(removeAnsiEscapeSequences(shown)) };
   }
 
