@@ -66,6 +66,8 @@ systemd.services."gradient-host-agent@".serviceConfig = {
 - Jobs can call `nix` through the host Nix daemon.
 - Jobs find the system packages of the host, `gradient-upload` and `gradient-phase` on `PATH`.
 - systemd units remove `/work` and the home directory after the job.
+- Leftover directories of jobs disappear at the next boot of the host.
+- Secrets in `args` of the app are visible to all users of the host in the process list. Use `env` or a sops file instead.
 - Worker stops end the running job. Jobs go back to the queue for a new attempt without a retry.
 
 ## Verify Deployment

@@ -74,7 +74,7 @@ gradient-upload model.bin model/weights.bin
 
 | Reserved path | Content |
 |---|---|
-| `gradient/tree.patch` | Diff of `/work` against the commit in `GRADIENT_COMMIT` after the program, new untracked files included. Only Gradient can write the file, see [Open Pull Requests](pull-requests.md) |
+| `gradient/tree.patch` | Diff of `/work` against the commit in `GRADIENT_COMMIT` after the program, new untracked files included. The limit for the diff is 64 MiB. The job log can name files that do not fit. Only Gradient can write the file, see [Open Pull Requests](pull-requests.md) |
 | `gradient/continue.json` | Entry points for the running evaluation, see [Chain Evaluations](chain-evaluations.md) |
 
 ## 3. Metrics { #metrics }

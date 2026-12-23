@@ -78,6 +78,14 @@ The sections for each release cover only the work that admins do after an upgrad
 - **Local evaluations:** Invocations of `gradient eval` no longer write `flake.lock`. Run `nix flake lock` first for inputs without a pinned revision.
 - **Worker startup errors:** Workers fail to start when the token files are unreadable or the listener address is already in use. Earlier versions logged a warning and continued.
 
+### Virtual Machines of Exec Jobs
+
+- **User per guest:** cloud-hypervisor processes now each get their own user `gradient-guest-<id>`. That user can't access the Nix daemon or other guests. Earlier versions used the worker user.
+- **NixOS switch with running guests:** The switch does not stop running guests anymore when `exec.stopGuestsWithWorker` is `false`. New guests use the new configuration.
+- **Devices of guests:** Workers refuse to start when two device entries point to the same host device. A guest can import only the USB devices for its own job. Only jobs with the `kvm` device can start virtual machines inside the guest.
+- **Patch of `/work`:** The file `gradient/tree.patch` can hold up to 64 MiB. The job log can name files that do not fit.
+- **Worker restarts during a job:** Phases and output uploads wait up to 2 minutes for a restarted worker. Earlier versions failed immediately.
+
 ### PostgreSQL 19
 
 - PostgreSQL 19 or later is the minimum for Gradient. The server cannot start on PostgreSQL 18.

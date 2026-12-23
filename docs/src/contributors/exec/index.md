@@ -254,10 +254,11 @@ unit <--> vm["gradient-guest-vm@ID.service"]
 |---|---|
 | Guest unit | Instance `gradient-guest@<id>.service` of the template in the NixOS module at `gradient-guests.slice` (start through D-Bus) |
 | Supervisor | Main process of the unit, `gradient-worker --guest-supervisor <dir>` as root with the worker's group |
-| Guest directory | `/var/lib/gradient-worker/guests/<id>/`, mode `0770` |
-| Files | `state.json`, `console.log`, `serial.sock`, `console.sock`, `api.sock`, `vsock.sock`, `control.sock`, `guest-store.sock`, `writable-store.img`, `work.img`, `mounts/<name>.sock` |
+| Guest directory | `/var/lib/gradient-worker/guests/<id>/`, mode `0710`, group `gradient-guests` |
+| Files | `state.json`, `console.log`, `serial.sock`, `console.sock`, `sockets/api.sock`, `sockets/vsock.sock`, `control.sock`, `guest-store.sock`, `writable-store.img`, `work.img`, `mounts/<name>.sock` |
 
-- All virtiofsd, tap and USB/IP bindings belong to the supervisor. The cloud-hypervisor can run as the worker user inside `gradient-guest-vm@<id>.service`. The two units bind to each other in both directions. The worker process does not include a guest.
+- All virtiofsd, tap and USB/IP bindings belong to the supervisor. cloud-hypervisor can run as the dynamic user `gradient-guest-<id>` inside `gradient-guest-vm@<id>.service`. The two units bind to each other in both directions. The worker process does not include a guest.
+- NixOS switches leave both units of a running guest alone. The next guest can use the new unit files.
 - Workers drive the cloud-hypervisor API, the supervisor control socket and the agent over hybrid vsock.
 - The supervisor can check every request against the devices, mounts and bridges in the unit environment. These values come from the NixOS module, not from the worker.
 - State files hold the unit, the vsock CID, held devices, mounts and a job record without the token.
@@ -319,6 +320,7 @@ Guests never see the host store. Images bring the closure of their own system as
 | Mount | virtiofs at `/mnt/<name>`, `perJob` mounts get `<path>/<guest id>` |
 | Network | Tap `gr-tap-<cid>`, a leased guest address, bridge address as gateway |
 
+- USB devices attach through one vsock connection per device. The supervisor can check that the guest imports only the device of the job.
 - Devices keep their hold until teardown. Held devices don't appear in the advertised inventory.
 - `GuestAddresses` lease the lowest free host above the bridge address of `exec.subnet.v4`. Leases end at guest teardown or at a released cluster hold.
 - A call to `AddressLease::network` adds `GuestNetworkIpv6` together with `exec.subnet.v6`. Guest IPv6 addresses use the IPv6 subnet plus the host offset of the IPv4 lease. The first host in the IPv6 subnet is the gateway.
@@ -390,7 +392,7 @@ Jobs with `meta.gradient.image` boot a guest image of their own. The image is th
 
 ## Guest Agent
 
-The agent `gradient-guest-agent` can accept the worker on vsock port 7000. Frames use the codec of `gradient-wire`, versions agree on `GUEST_PROTO_VERSIONS`.
+The agent `gradient-guest-agent` can accept the worker on vsock port 7000. Frames use the codec of `gradient-wire`, versions agree on `GUEST_PROTO_VERSIONS`. The agent can accept connections from the host only. Connections without a handshake end after 30 seconds.
 
 | Worker to agent | Effect |
 |---|---|
@@ -423,7 +425,7 @@ The agent `gradient-guest-agent` can accept the worker on vsock port 7000. Frame
 5. Configure the network and `/etc/resolv.conf`.
 6. Start the device bridges over vsock and attach USB devices.
 7. Execute `/etc/gradient/pre-script` as root. Start the program as `gradient` in `/work/<RunJob.flake_dir>`. Then run `/etc/gradient/post-script` as root.
-8. Upload the diff of `/work` against the start commit as `gradient/tree.patch`. Untracked files count too. An empty diff triggers no upload.
+8. Upload the diff of `/work` against the start commit as `gradient/tree.patch`. Untracked files count too. An empty diff triggers no upload. The diff can take up to 5 minutes and 64 MiB. A child process of the agent with the user `gradient` can create the diff. Files above the limit stay out of the patch and the job log can list up to 20 of them.
 
 - `GRADIENT_*` variables win over app `env` of the same name.
 - Output from programs can land in `/run/gradient/output.log`. Only the last 64 MiB stay.

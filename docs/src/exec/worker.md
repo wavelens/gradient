@@ -54,7 +54,7 @@ services.gradient.worker = {
 6.  Workers send `allow` and `defaults` to the server. The server can apply both at placement.
 
 !!! warning
-    Polkit rules live in the module file. The worker user can start and stop `gradient-guest@<id>` units and nothing else. Fixed commands and settings for these units come from the module. A root supervisor for each unit can create taps, bind USB devices and run virtiofsd inside a namespace sandbox. These actions apply only to configured devices, mounts and bridges. cloud-hypervisor can run inside `gradient-guest-vm@<id>` as the worker user without capabilities.
+    Polkit rules live in the module file. The worker user can start and stop `gradient-guest@<id>` units and nothing else. Fixed commands and settings for these units come from the module. A root supervisor for each unit can create taps, bind USB devices and run virtiofsd inside a namespace sandbox. These actions apply only to configured devices, mounts and bridges. Cloud-hypervisor processes each get a dedicated system user `gradient-guest-<id>` without capabilities. That user can only access the directory of its own guest. The Nix daemon and the files of the worker stay out of reach.
 
 ## 2. Connect the Network
 
@@ -158,7 +158,7 @@ Turning exec off does not remove the guest table. Delete both with `nft delete t
 | `exec.stopGuestsWithWorker` | Worker restart |
 |---|---|
 | `true` (default) | All guests stop. Running jobs restart in a new attempt without using a retry |
-| `false` | Guests keep going. The restarted worker can reattach and resume the log of the same attempt |
+| `false` | Guests keep going, also during a NixOS switch. The restarted worker can reattach and resume the log of the same attempt |
 
 ## 5. Size the Guest Budget { #guest-size }
 
