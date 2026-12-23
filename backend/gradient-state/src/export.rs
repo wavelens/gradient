@@ -142,6 +142,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         git_host_connections: HashMap::new(),
         teams: HashMap::new(),
         unknown_state_paths: Vec::new(),
+        duplicate_entry_errors: Vec::new(),
     };
 
     for u in &users {

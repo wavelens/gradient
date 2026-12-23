@@ -24,8 +24,7 @@ use gradient_entity::*;
 use gradient_types::triggers::{TriggerConfig, TriggerConfigError, TriggerType};
 use gradient_types::*;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, Iterable,
-    QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter, Set,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -753,18 +752,19 @@ pub(crate) fn build_action_config(
         credentials_dir,
         user_url_destination_allowlist,
     } = *settings;
-    let want = |k: &str| -> Result<&serde_json::Value, DynError> {
-        a.config
-            .get(k)
-            .ok_or_else(|| format!("action '{}' config missing '{}'", a.name, k).into())
-    };
     let encrypt = |plain: &str| -> Result<String, DynError> {
         gradient_ci::actions::encrypt_action_secret(plain, crypt_key)
             .map_err(|e| format!("encrypt action secret: {e}").into())
     };
+    let config = a
+        .parse_raw_json()
+        .map_err(|e| format!("action '{}': {e}", a.name))?;
 
-    match a.action_type.as_str() {
-        "send_mail" => {
+    Ok(match config {
+        StateActionConfig::SendMail {
+            recipients,
+            subject_template,
+        } => {
             if !email_enabled {
                 return Err(format!(
                     "action '{}' in task '{}' is type 'send_mail' but SMTP is not enabled on this server",
@@ -772,116 +772,75 @@ pub(crate) fn build_action_config(
                 )
                 .into());
             }
-            let recipients: Vec<String> = want("recipients")?
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .ok_or_else(|| format!("action '{}': recipients must be a list", a.name))?;
-            if recipients.is_empty() {
-                return Err(format!("action '{}': recipients must be non-empty", a.name).into());
-            }
-            let subject_template = a
-                .config
-                .get("subject_template")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
-            Ok(ActionConfig::SendMail {
+            ActionConfig::SendMail {
                 recipients,
                 subject_template,
-            })
+            }
         }
-        "send_web_request" => {
-            let url = string_field(a, "url")?;
+        StateActionConfig::SendWebRequest { url, token_file } => {
             checked_url(&a.name, &url, user_url_destination_allowlist)?;
-            let token = action_credential(credentials_dir, owner, a, "token")?
+            let token = token_file
+                .map(|file| action_credential(credentials_dir, owner, a, "token", &file))
+                .transpose()?
                 .map(|plain| encrypt(&plain))
                 .transpose()?;
-            Ok(ActionConfig::SendWebRequest { url, token })
+            ActionConfig::SendWebRequest { url, token }
         }
-        "send_matrix_message" => {
-            let homeserver = string_field(a, "homeserver")?;
+        StateActionConfig::SendMatrixMessage {
+            homeserver,
+            room_id,
+            access_token_file,
+        } => {
             checked_url(&a.name, &homeserver, user_url_destination_allowlist)?;
-            let room_id = string_field(a, "room_id")?;
-            if !gradient_types::actions::is_matrix_room_id(&room_id) {
-                return Err(format!(
-                    "action '{}': room_id must be a Matrix room ID like !abc123 or !abc:example.org",
-                    a.name
-                )
-                .into());
-            }
-
-            let plain = action_credential(credentials_dir, owner, a, "access_token")?
-                .ok_or_else(|| format!("action '{}': access_token_file is required", a.name))?;
-            Ok(ActionConfig::SendMatrixMessage {
+            let plain = action_credential(
+                credentials_dir,
+                owner,
+                a,
+                "access_token",
+                &access_token_file,
+            )?;
+            ActionConfig::SendMatrixMessage {
                 homeserver,
                 room_id,
                 access_token: Some(encrypt(&plain)?),
-            })
+            }
         }
-        "send_slack_message" => {
-            let plain = action_credential(credentials_dir, owner, a, "webhook_url")?
-                .ok_or_else(|| format!("action '{}': webhook_url_file is required", a.name))?;
+        StateActionConfig::SendSlackMessage { webhook_url_file } => {
+            let plain =
+                action_credential(credentials_dir, owner, a, "webhook_url", &webhook_url_file)?;
             checked_url(&a.name, &plain, user_url_destination_allowlist)?;
-            Ok(ActionConfig::SendSlackMessage {
+            ActionConfig::SendSlackMessage {
                 webhook_url: Some(encrypt(&plain)?),
-            })
+            }
         }
-        "open_pr" => {
-            let generator: PatchGeneratorKind = parse_action_enum(a, "generator")?;
-            let granularity: PrGranularity = parse_action_enum(a, "granularity")?;
-            let verify_gate: VerifyGate = parse_action_enum(a, "verify_gate")?;
-            let branch_pattern = a
-                .config
-                .get("branch_pattern")
-                .and_then(|v| v.as_str())
-                .unwrap_or("gradient/flake-lock-update")
-                .to_owned();
-            let title_template = a
-                .config
-                .get("title_template")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
-            let body_template = a
-                .config
-                .get("body_template")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
-            let update_existing = a
-                .config
-                .get("update_existing")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            Ok(ActionConfig::OpenPr {
-                generator,
-                granularity,
-                verify_gate,
-                branch_pattern,
-                title_template,
-                body_template,
-                update_existing,
-            })
-        }
-        "start_evaluation" => {
-            let target = string_field(a, "task")?;
+        StateActionConfig::OpenPr {
+            generator,
+            granularity,
+            verify_gate,
+            branch_pattern,
+            title_template,
+            body_template,
+            update_existing,
+        } => ActionConfig::OpenPr {
+            generator: generator.unwrap_or_default(),
+            granularity: granularity.unwrap_or_default(),
+            verify_gate: verify_gate.unwrap_or_default(),
+            branch_pattern: branch_pattern
+                .unwrap_or_else(|| "gradient/flake-lock-update".to_owned()),
+            title_template,
+            body_template,
+            update_existing: update_existing.unwrap_or(true),
+        },
+        StateActionConfig::StartEvaluation { task: target } => {
             let task = *tasks.get(&target).ok_or_else(|| {
                 format!(
                     "action '{}': task '{}' not found in the task's project",
                     a.name, target
                 )
             })?;
-            Ok(ActionConfig::StartEvaluation { task })
+            ActionConfig::StartEvaluation { task }
         }
-        other => Err(format!(
-            "action '{}' has invalid type '{}': expected {}",
-            a.name,
-            other,
-            action_type_names()
-        )
-        .into()),
-    }
+    })
 }
 
 pub(crate) fn check_task_git_host_connection_capabilities(
@@ -954,22 +913,6 @@ async fn task_ids_by_name<C: ConnectionTrait>(
         .collect())
 }
 
-fn action_type_names() -> String {
-    ActionType::iter()
-        .map(ActionType::as_str)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn string_field(a: &StateAction, key: &str) -> Result<String, DynError> {
-    a.config
-        .get(key)
-        .ok_or_else(|| format!("action '{}' config missing '{}'", a.name, key))?
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| format!("action '{}': {} must be a string", a.name, key).into())
-}
-
 fn checked_url(
     action: &str,
     url: &str,
@@ -988,30 +931,16 @@ fn action_credential(
     owner: &ProjectAndTaskNames,
     a: &StateAction,
     field: &str,
-) -> Result<Option<String>, DynError> {
-    if a.config.get(format!("{field}_file")).is_none() {
-        return Ok(None);
-    }
-
+    file: &str,
+) -> Result<String, DynError> {
     let (plain, _) = read_credential(
         credentials_dir,
         "action",
         &format!("{}_{}_{}", owner.project, owner.task, a.name),
         field,
-        &format!("action {field} file"),
+        &format!("action {field} file {file}"),
     )?;
-    Ok(Some(plain.trim().to_owned()))
-}
-
-fn parse_action_enum<T>(a: &StateAction, key: &str) -> Result<T, DynError>
-where
-    T: Default + serde::de::DeserializeOwned,
-{
-    match a.config.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(T::default()),
-        Some(v) => serde_json::from_value(v.clone())
-            .map_err(|e| format!("action '{}': invalid '{}': {}", a.name, key, e).into()),
-    }
+    Ok(plain.trim().to_owned())
 }
 
 #[cfg(test)]
@@ -1353,6 +1282,7 @@ mod action_helper_tests {
             },
             &a,
             "token",
+            "/run/x",
         )
         .unwrap();
         let globex = action_credential(
@@ -1363,12 +1293,13 @@ mod action_helper_tests {
             },
             &a,
             "token",
+            "/run/x",
         )
         .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
-        assert_eq!(acme.as_deref(), Some("acme-token"));
-        assert_eq!(globex.as_deref(), Some("globex-token"));
+        assert_eq!(acme, "acme-token");
+        assert_eq!(globex, "globex-token");
     }
 
     #[test]
@@ -1428,7 +1359,7 @@ mod action_helper_tests {
             },
         )
         .unwrap_err();
-        assert!(err.to_string().contains("invalid type"), "got: {err}");
+        assert!(err.to_string().contains("garbage"), "got: {err}");
     }
 
     #[test]

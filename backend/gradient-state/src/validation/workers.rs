@@ -5,9 +5,17 @@
  */
 
 use super::helpers::{EntityLookup, ErrorCollector};
+use std::collections::HashSet;
 
 pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
+    let mut worker_ids_seen = HashSet::new();
     for worker in lookup.config.workers.values() {
+        if !worker_ids_seen.insert(&worker.worker_id) {
+            errors.push(
+                format!("workers.{}.worker_id", worker.worker_id),
+                "Duplicate worker_id",
+            );
+        }
         match (&worker.team, worker.projects.is_empty()) {
             (Some(_), false) => errors.push(
                 format!("workers.{}.team", worker.worker_id),

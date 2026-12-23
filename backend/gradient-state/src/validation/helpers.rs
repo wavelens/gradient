@@ -24,6 +24,10 @@ impl ErrorCollector {
         });
     }
 
+    pub(super) fn extend(&mut self, errors: impl IntoIterator<Item = ValidationError>) {
+        self.errors.extend(errors);
+    }
+
     pub(super) fn record_input_error_at_field(
         &mut self,
         field: impl Into<String>,

@@ -46,6 +46,7 @@ impl StateConfiguration {
         for path in &self.unknown_state_paths {
             errors.push(path.clone(), "Unknown field".to_owned());
         }
+        errors.extend(self.duplicate_entry_errors.iter().cloned());
         users::validate(&lookup, &mut errors);
         projects::validate(&lookup, &mut errors);
         tasks::validate(&lookup, &mut errors);

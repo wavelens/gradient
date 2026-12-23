@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::validation::ValidationError;
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_git_host::repository_fit::GitHostConnectionAddress;
+use gradient_types::actions::is_matrix_room_id;
 use gradient_types::git_host::{
     AutoAddedTaskDefaults, AutoAddedTaskDefaultsCheckError, GitHostConnectionCapabilities,
     base_url_of_git_host_type_and_base_url, check_auto_added_task_defaults,
@@ -13,6 +15,7 @@ use gradient_types::git_host::{
 use gradient_types::triggers::{ConcurrencyPolicy, TaskKind, TriggerType};
 use gradient_types::{
     DEFAULT_TASK_WILDCARD, GitHostType, NIXOS_CACHE_NAME, NIXOS_CACHE_PUBLIC_KEY, NIXOS_CACHE_URL,
+    PatchGeneratorKind, PrGranularity, VerifyGate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -140,6 +143,63 @@ pub struct StateAction {
     #[serde(default)]
     pub events: Vec<String>,
     pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "type",
+    content = "config",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub(crate) enum StateActionConfig {
+    SendMail {
+        recipients: Vec<String>,
+        subject_template: Option<String>,
+    },
+    SendWebRequest {
+        url: String,
+        token_file: Option<String>,
+    },
+    SendMatrixMessage {
+        homeserver: String,
+        room_id: String,
+        access_token_file: String,
+    },
+    SendSlackMessage {
+        webhook_url_file: String,
+    },
+    OpenPr {
+        generator: Option<PatchGeneratorKind>,
+        granularity: Option<PrGranularity>,
+        verify_gate: Option<VerifyGate>,
+        branch_pattern: Option<String>,
+        title_template: Option<String>,
+        body_template: Option<String>,
+        update_existing: Option<bool>,
+    },
+    StartEvaluation {
+        task: String,
+    },
+}
+
+impl StateAction {
+    pub(crate) fn parse_raw_json(&self) -> Result<StateActionConfig, String> {
+        let config = serde_json::from_value(serde_json::json!({
+            "type": self.action_type,
+            "config": self.config,
+        }))
+        .map_err(|e| e.to_string())?;
+        match &config {
+            StateActionConfig::SendMail { recipients, .. } if recipients.is_empty() => {
+                Err("recipients must be non-empty".to_owned())
+            }
+            StateActionConfig::SendMatrixMessage { room_id, .. } if !is_matrix_room_id(room_id) => {
+                Err("room_id must be a Matrix room ID like !abc123 or !abc:example.org".to_owned())
+            }
+            _ => Ok(config),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -553,6 +613,8 @@ pub struct StateConfiguration {
     pub teams: HashMap<String, StateTeam>,
     #[serde(skip)]
     pub(crate) unknown_state_paths: Vec<String>,
+    #[serde(skip)]
+    pub(crate) duplicate_entry_errors: Vec<ValidationError>,
 }
 
 fn default_true() -> bool {
@@ -593,6 +655,11 @@ impl StateConfiguration {
             &serde_json::from_str(&content)?,
             &config.serialize_state_with_both_upstream_fields()?,
         );
+        let errors = &mut config.duplicate_entry_errors;
+        rekey_by_name_report_duplicates("users", &mut config.users, |u| &u.username, errors);
+        rekey_by_name_report_duplicates("projects", &mut config.projects, |p| &p.name, errors);
+        rekey_by_name_report_duplicates("caches", &mut config.caches, |c| &c.name, errors);
+        rekey_by_name_report_duplicates("teams", &mut config.teams, |t| &t.name, errors);
         Ok(config)
     }
 
@@ -626,6 +693,25 @@ impl StateConfiguration {
             upstream.extend(fields_of_both_types.clone());
         }
         Ok(state)
+    }
+}
+
+fn rekey_by_name_report_duplicates<T>(
+    section: &str,
+    entries: &mut HashMap<String, T>,
+    name: impl Fn(&T) -> &String,
+    errors: &mut Vec<ValidationError>,
+) {
+    let mut by_attribute: Vec<(String, T)> = entries.drain().collect();
+    by_attribute.sort_by(|(a, _), (b, _)| a.cmp(b));
+    for (attribute, entry) in by_attribute {
+        let name = name(&entry).clone();
+        if entries.insert(name.clone(), entry).is_some() {
+            errors.push(ValidationError {
+                field: format!("{section}.{attribute}"),
+                message: format!("Another entry in {section} already has the name '{name}'"),
+            });
+        }
     }
 }
 

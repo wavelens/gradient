@@ -20,7 +20,17 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
     let config = lookup.config;
     let mut pinned_trigger_uuids_across_tasks = HashMap::new();
     let mut task_ids_seen = HashSet::new();
+    let mut names_by_project = HashSet::new();
     for task in config.tasks.values() {
+        if !names_by_project.insert((&task.project, &task.name)) {
+            errors.push(
+                format!("tasks.{}.name", task.name),
+                format!(
+                    "Duplicate task name '{}' in project '{}'",
+                    task.name, task.project
+                ),
+            );
+        }
         errors.record_input_error_at_field(
             format!("tasks.{}.name", task.name),
             check_task_name(&task.name),
@@ -88,6 +98,11 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
                         action.action_type,
                         names.join("/")
                     ),
+                );
+            } else if let Err(e) = action.parse_raw_json() {
+                errors.push(
+                    format!("tasks.{}.actions.{}.config", task.name, action.name),
+                    e,
                 );
             }
 
