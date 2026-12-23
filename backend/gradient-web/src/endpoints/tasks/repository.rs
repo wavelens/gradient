@@ -24,6 +24,7 @@ use crate::endpoints::git_host_connections::{
 };
 use crate::endpoints::git_host_hooks::repo_identity;
 use crate::endpoints::tasks::repository_fetch_status_for_task_row_when_caller_can_edit_task;
+use crate::endpoints::tasks::triggers::replace_default_triggers;
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::helpers::{OptionExt, ok_json};
@@ -564,10 +565,16 @@ pub async fn save_task_repository_connection_and_commit_status(
         return Err(GitHostConnectionRefusal::OpenPullRequestNeedsReportStatus.into());
     }
 
+    let connection_changed = task.git_host_connection != connection.as_ref().map(|row| row.id);
+    let txn = db.web_db.begin().await?;
     let mut active: ATask = task.into();
     active.git_host_connection = Set(connection.as_ref().map(|row| row.id));
     active.report_status = Set(report_status);
-    let task = gradient_db::tasks::update(&db.web_db, active).await?;
+    let task = gradient_db::tasks::update(&txn, active).await?;
+    if connection_changed {
+        replace_default_triggers(&txn, connection.as_ref(), &[task.id]).await?;
+    }
+    txn.commit().await?;
     audit
         .write(
             Action::TaskRepositorySettingsReplaced,

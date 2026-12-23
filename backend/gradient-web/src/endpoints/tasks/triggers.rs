@@ -159,16 +159,29 @@ pub(crate) async fn default_new_task_triggers(
     Ok(default_task_triggers(connection.as_ref()))
 }
 
-pub(crate) async fn replace_default_polling_triggers(
+fn works_without_webhook(config: &TriggerConfig) -> bool {
+    match config {
+        TriggerConfig::Polling { .. }
+        | TriggerConfig::Time { .. }
+        | TriggerConfig::PostRequest { .. } => true,
+        TriggerConfig::ReporterPush { .. }
+        | TriggerConfig::ReporterPullRequest { .. }
+        | TriggerConfig::NixChannelPolling { .. } => false,
+    }
+}
+
+pub(crate) async fn replace_default_triggers(
     db: &impl sea_orm::ConnectionTrait,
-    connection: &MGitHostConnection,
+    connection: Option<&MGitHostConnection>,
     tasks: &[TaskId],
 ) -> Result<(), sea_orm::DbErr> {
-    let polling_defaults = default_task_triggers(None);
-    let replacement = default_task_triggers(Some(connection));
-    if replacement == polling_defaults {
-        return Ok(());
-    }
+    let polling = default_task_triggers(None);
+    let wanted = default_task_triggers(connection);
+    let replaced = if wanted == polling {
+        default_push_and_pull_request_trigger_suggestions()
+    } else {
+        polling.clone()
+    };
     let mut triggers_by_task: HashMap<TaskId, Vec<MTaskTrigger>> = HashMap::new();
     for trigger in gradient_db::triggers::of_tasks(db, tasks).await? {
         triggers_by_task
@@ -179,24 +192,67 @@ pub(crate) async fn replace_default_polling_triggers(
     let now = gradient_types::now();
     for (task, mut triggers) in triggers_by_task {
         triggers.sort_by_key(|trigger| trigger.id);
-        if !are_unedited_defaults(&triggers, &polling_defaults) {
-            continue;
+        let (active, inactive): (Vec<MTaskTrigger>, Vec<MTaskTrigger>) =
+            triggers.into_iter().partition(|trigger| trigger.active);
+        if are_unedited_defaults(&active, &replaced) {
+            for trigger in active {
+                let mut deactivated: ATaskTrigger = trigger.into();
+                deactivated.active = Set(false);
+                deactivated.is_default = Set(false);
+                deactivated.updated_at = Set(now);
+                gradient_db::triggers::update(db, deactivated).await?;
+            }
+            for (position, config) in wanted.iter().enumerate() {
+                enable_or_insert_trigger(db, task, &inactive, config, position == 0, now).await?;
+            }
+        } else if connection.is_none_or(|connection| !connection.receives_events)
+            && triggers_are_webhook_only(&active)
+        {
+            for config in &polling {
+                enable_or_insert_trigger(db, task, &inactive, config, false, now).await?;
+            }
         }
-        for trigger in triggers {
-            let mut deactivated: ATaskTrigger = trigger.into();
-            deactivated.active = Set(false);
-            deactivated.is_default = Set(false);
-            deactivated.updated_at = Set(now);
-            gradient_db::triggers::update(db, deactivated).await?;
+    }
+    Ok(())
+}
+
+fn triggers_are_webhook_only(active: &[MTaskTrigger]) -> bool {
+    let configs: Vec<TriggerConfig> = active
+        .iter()
+        .filter_map(|trigger| TriggerConfig::parse_row(trigger.trigger_type, &trigger.config).ok())
+        .collect();
+    configs.iter().any(|config| {
+        matches!(
+            config,
+            TriggerConfig::ReporterPush { .. } | TriggerConfig::ReporterPullRequest { .. }
+        )
+    }) && !configs.iter().any(works_without_webhook)
+}
+
+async fn enable_or_insert_trigger(
+    db: &impl sea_orm::ConnectionTrait,
+    task: TaskId,
+    inactive: &[MTaskTrigger],
+    config: &TriggerConfig,
+    is_default: bool,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sea_orm::DbErr> {
+    let existing = inactive.iter().find(|trigger| {
+        trigger.encrypted_secret.is_none()
+            && TriggerConfig::parse_row(trigger.trigger_type, &trigger.config)
+                .is_ok_and(|stored| &stored == config)
+    });
+    match existing {
+        Some(trigger) => {
+            let mut activated: ATaskTrigger = trigger.clone().into();
+            activated.active = Set(true);
+            activated.is_default = Set(is_default || trigger.is_default);
+            activated.updated_at = Set(now);
+            gradient_db::triggers::update(db, activated).await?;
         }
-        for (position, config) in replacement.iter().enumerate() {
-            let row = build_task_trigger_row_from_config_and_flags(
-                task,
-                config,
-                true,
-                position == 0,
-                now,
-            );
+        None => {
+            let row =
+                build_task_trigger_row_from_config_and_flags(task, config, true, is_default, now);
             gradient_db::triggers::insert(db, row).await?;
         }
     }

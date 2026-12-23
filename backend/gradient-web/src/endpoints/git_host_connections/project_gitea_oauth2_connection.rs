@@ -556,6 +556,7 @@ async fn create_connection_from_sign_in(
         auto_add_project_id: None,
         auto_add_task_defaults: Default::default(),
         oauth2_sign_in: true,
+        refresh_token_exchange_started_at: None,
     };
     let (created, linked_tasks) =
         super::insert_and_link_fitting_tasks(db.web_db.inner(), connection)

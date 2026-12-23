@@ -83,6 +83,7 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub encrypted_refresh_token: Option<String>,
     pub access_token_expires_at: Option<NaiveDateTime>,
+    pub refresh_token_exchange_started_at: Option<NaiveDateTime>,
     /// Source CIDRs allowed for inbound webhooks. `None` or an empty list is allowing any source.
     #[sea_orm(column_type = "Array(std::sync::Arc::new(ColumnType::Text))", nullable)]
     pub allowed_ips: Option<Vec<String>>,

@@ -23,7 +23,7 @@ use gradient_test_support::git_daemon_and_fork_repository_fixtures::{
 use gradient_test_support::state::TestState;
 use gradient_test_support::web::bearer;
 use gradient_types::ids::*;
-use gradient_types::triggers::{ChangedFilePathFilter, TriggerConfig};
+use gradient_types::triggers::{ChangedFilePathFilter, TriggerConfig, TriggerType};
 use gradient_types::{GitHostType, branch_key};
 use hmac::{Hmac, KeyInit, Mac};
 use sea_orm::sea_query::Expr;
@@ -1968,6 +1968,145 @@ async fn send_installation_created_event(server: &TestServer, secret: &str) {
         .bytes(body.into())
         .await
         .assert_status_ok();
+}
+
+async fn active_trigger_types(db: &TestDatabase) -> Vec<(TriggerType, bool)> {
+    let mut active: Vec<(TriggerType, bool)> = db
+        .rows::<task_trigger::Entity>()
+        .await
+        .into_iter()
+        .filter(|trigger| trigger.active)
+        .map(|trigger| (trigger.trigger_type, trigger.is_default))
+        .collect();
+    active.sort_by_key(|(trigger_type, _)| i16::from(*trigger_type));
+    active
+}
+
+#[tokio::test]
+async fn a_task_polls_while_its_github_app_connection_sends_no_events() {
+    let secret = "github-webhook-secret";
+    let (db, server) = database_and_github_app_server_with_task(false, secret).await;
+    let conn = db.connection();
+    let session = SessionId::now_v7();
+    gradient_db::rows::insert::<gradient_entity::role::Entity, _>(&conn, rows::admin_role())
+        .await
+        .unwrap();
+    gradient_db::rows::insert::<gradient_entity::project_user::Entity, _>(
+        &conn,
+        rows::project_member(rows::admin_role().id),
+    )
+    .await
+    .unwrap();
+    gradient_db::rows::insert::<gradient_entity::session::Entity, _>(
+        &conn,
+        rows::live_session(session),
+    )
+    .await
+    .unwrap();
+    let connection = gradient_db::rows::insert::<git_host_connection::Entity, _>(
+        &conn,
+        git_host_connection::Model {
+            id: GitHostConnectionId::now_v7(),
+            project: Some(project_id()),
+            name: "github".into(),
+            display_name: "GitHub".into(),
+            git_host_type: GitHostType::GitHub,
+            receives_events: true,
+            github_installation_id: Some(9999),
+            created_by: user_id(),
+            created_at: test_date(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let polling = TriggerConfig::Polling {
+        interval_secs: 300,
+        branch: None,
+        path_filter: ChangedFilePathFilter::default(),
+    };
+    gradient_db::triggers::insert(
+        &conn,
+        task_trigger::Model {
+            id: TaskTriggerId::now_v7(),
+            task: task_id(),
+            trigger_type: polling.trigger_type(),
+            config: polling.to_db_json(),
+            active: true,
+            is_default: true,
+            created_at: test_date(),
+            updated_at: test_date(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let attach = async |connection: Value| {
+        server
+            .patch("/api/v1/tasks/test-project/test-task/repository")
+            .add_header("Authorization", bearer(session))
+            .json(&json!({ "git_host_connection": connection }))
+            .await
+            .assert_status_ok();
+    };
+    let repository = json!([{ "full_name": "gh-org/app" }]);
+    let send = async |event: &str, action: &str| {
+        let body = serde_json::to_vec(&json!({
+            "action": action,
+            "installation": { "id": 9999, "account": { "login": "gh-org" } },
+            "repositories_added": if action == "added" { repository.clone() } else { json!([]) },
+            "repositories_removed": if action == "removed" { repository.clone() } else { json!([]) },
+        }))
+        .unwrap();
+        let signature = format!(
+            "sha256={}",
+            compute_gitea_webhook_signature_hex(secret, &body)
+        );
+        server
+            .post("/api/v1/hooks/github")
+            .add_header("X-GitHub-Event", event)
+            .add_header("X-Hub-Signature-256", signature)
+            .bytes(body.into())
+            .await
+            .assert_status_ok();
+    };
+    let polls = vec![(TriggerType::Polling, true)];
+    let waits_for_events = vec![
+        (TriggerType::ReporterPush, true),
+        (TriggerType::ReporterPullRequest, false),
+    ];
+
+    attach(json!(connection.id)).await;
+    assert_eq!(active_trigger_types(&db).await, waits_for_events);
+    attach(Value::Null).await;
+    assert_eq!(active_trigger_types(&db).await, polls);
+    attach(json!(connection.id)).await;
+    send("installation", "suspend").await;
+    assert_eq!(active_trigger_types(&db).await, polls);
+    send("installation", "unsuspend").await;
+    assert_eq!(active_trigger_types(&db).await, waits_for_events);
+    send("installation_repositories", "removed").await;
+    assert_eq!(active_trigger_types(&db).await, polls);
+    send("installation_repositories", "added").await;
+    assert_eq!(active_trigger_types(&db).await, waits_for_events);
+    assert_eq!(db.rows::<task_trigger::Entity>().await.len(), 3);
+
+    db.execute(
+        "UPDATE task_trigger SET config = config || '{\"branches\": [\"main\"]}' \
+         WHERE active AND is_default",
+    )
+    .await;
+    send("installation", "deleted").await;
+    assert_eq!(
+        active_trigger_types(&db).await,
+        vec![
+            (TriggerType::Polling, false),
+            (TriggerType::ReporterPush, true),
+            (TriggerType::ReporterPullRequest, false),
+        ]
+    );
+    assert!(db.rows::<git_host_connection::Entity>().await.is_empty());
+    db.finish().await;
 }
 
 #[tokio::test]

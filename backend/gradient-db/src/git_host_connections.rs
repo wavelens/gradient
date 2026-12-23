@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use chrono::NaiveDateTime;
 use gradient_entity::task_commit_status_post_attempt as post_attempt;
 use gradient_types::*;
 use sea_orm::sea_query::{Condition, Expr, ExprTrait, Query};
@@ -125,23 +126,93 @@ pub async fn by_github_installation_id<C: ConnectionTrait>(
         .await
 }
 
-pub async fn delete_by_github_installation_id<C: ConnectionTrait>(
-    db: &C,
-    installation_id: i64,
-) -> Result<(), DbErr> {
-    EGitHostConnection::delete_many()
-        .filter(CGitHostConnection::GithubInstallationId.eq(installation_id))
-        .exec(db)
-        .await?;
-    Ok(())
-}
-
 pub async fn write_all_columns_of_git_host_connection<C: ConnectionTrait>(
     db: &C,
     connection: MGitHostConnection,
 ) -> Result<MGitHostConnection, DbErr> {
     crate::rows::update::<EGitHostConnection, _>(db, connection.into_active_model().reset_all())
         .await
+}
+
+pub struct EncryptedRefreshedTokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub access_token_expires_at: Option<NaiveDateTime>,
+}
+
+pub async fn try_start_token_refresh<C: ConnectionTrait>(
+    db: &C,
+    connection: &MGitHostConnection,
+    abandoned_if_started_before: NaiveDateTime,
+) -> Result<bool, DbErr> {
+    let updated = EGitHostConnection::update_many()
+        .col_expr(
+            CGitHostConnection::RefreshTokenExchangeStartedAt,
+            Expr::value(gradient_types::now()),
+        )
+        .filter(CGitHostConnection::Id.eq(connection.id))
+        .filter(
+            CGitHostConnection::EncryptedRefreshToken
+                .eq(connection.encrypted_refresh_token.clone()),
+        )
+        .filter(
+            Condition::any()
+                .add(CGitHostConnection::RefreshTokenExchangeStartedAt.is_null())
+                .add(
+                    CGitHostConnection::RefreshTokenExchangeStartedAt
+                        .lt(abandoned_if_started_before),
+                ),
+        )
+        .exec(db)
+        .await?;
+    Ok(updated.rows_affected == 1)
+}
+
+pub async fn store_tokens_if_refresh_unchanged<C: ConnectionTrait>(
+    db: &C,
+    connection: &MGitHostConnection,
+    tokens: EncryptedRefreshedTokens,
+) -> Result<bool, DbErr> {
+    let updated = EGitHostConnection::update_many()
+        .col_expr(
+            CGitHostConnection::AccessToken,
+            Expr::value(tokens.access_token),
+        )
+        .col_expr(
+            CGitHostConnection::EncryptedRefreshToken,
+            Expr::value(tokens.refresh_token),
+        )
+        .col_expr(
+            CGitHostConnection::AccessTokenExpiresAt,
+            Expr::value(tokens.access_token_expires_at),
+        )
+        .col_expr(
+            CGitHostConnection::RefreshTokenExchangeStartedAt,
+            Expr::value(Option::<NaiveDateTime>::None),
+        )
+        .filter(CGitHostConnection::Id.eq(connection.id))
+        .filter(
+            CGitHostConnection::EncryptedRefreshToken
+                .eq(connection.encrypted_refresh_token.clone()),
+        )
+        .exec(db)
+        .await?;
+    Ok(updated.rows_affected == 1)
+}
+
+pub async fn clear_refresh_start<C: ConnectionTrait>(
+    db: &C,
+    connection: GitHostConnectionId,
+) -> Result<(), DbErr> {
+    EGitHostConnection::update_many()
+        .col_expr(
+            CGitHostConnection::RefreshTokenExchangeStartedAt,
+            Expr::value(Option::<NaiveDateTime>::None),
+        )
+        .filter(CGitHostConnection::Id.eq(connection))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 pub async fn count_refused_signature<C: ConnectionTrait>(
@@ -255,6 +326,17 @@ pub async fn tasks_using_connection<C: ConnectionTrait>(
     ETask::find()
         .filter(CTask::GitHostConnection.eq(connection))
         .order_by_asc(CTask::Name)
+        .all(db)
+        .await
+}
+
+pub async fn list_unmanaged_tasks<C: ConnectionTrait>(
+    db: &C,
+    connection: GitHostConnectionId,
+) -> Result<Vec<MTask>, DbErr> {
+    ETask::find()
+        .filter(CTask::GitHostConnection.eq(connection))
+        .filter(CTask::Managed.eq(false))
         .all(db)
         .await
 }

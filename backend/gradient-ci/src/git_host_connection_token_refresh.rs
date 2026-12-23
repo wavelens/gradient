@@ -13,8 +13,9 @@ use gradient_types::*;
 use gradient_util::http_base_url::{
     url_origin_without_credentials, urls_differ_in_scheme_host_or_port,
 };
-use sea_orm::sea_query::LockType;
-use sea_orm::{EntityTrait, QuerySelect, TransactionSession, TransactionTrait};
+use sea_orm::ConnectionTrait;
+
+const MAX_TOKEN_REFRESH_DURATION: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub fn access_token_expires_at_from_lifetime_seconds(
     now: NaiveDateTime,
@@ -105,7 +106,7 @@ fn decrypt_access_token(
 }
 
 pub async fn refresh_and_get_usable_decrypted_access_token_for_task_repository(
-    db: &impl TransactionTrait,
+    db: &impl ConnectionTrait,
     config: &RuntimeConfig,
     http: &gradient_util::http::HttpClientForUserSuppliedUrls,
     allowed: &GitHostConnectionRepositoryAccessProof,
@@ -121,7 +122,7 @@ pub async fn refresh_and_get_usable_decrypted_access_token_for_task_repository(
 
 /// This function is for connection owners with manage permission only. The connection test is one example. The entry point for code for a task is refresh_and_get_usable_decrypted_access_token_for_task_repository. The first step in that function is proof of the task's permission to use this connection for its own repository.
 pub async fn refresh_and_get_usable_decrypted_access_token_for_git_host_connection_owner(
-    db: &impl TransactionTrait,
+    db: &impl ConnectionTrait,
     config: &RuntimeConfig,
     http: &gradient_util::http::HttpClientForUserSuppliedUrls,
     connection: &MGitHostConnection,
@@ -143,70 +144,99 @@ pub async fn refresh_and_get_usable_decrypted_access_token_for_git_host_connecti
         return decrypt_access_token(crypt_file, connection);
     };
 
-    let txn = db.begin().await?;
-    let Some(locked) = EGitHostConnection::find_by_id(connection.id)
-        .lock(LockType::NoKeyUpdate)
-        .one(&txn)
-        .await
-        .context("Lock the connection to the Git host for token refresh.")?
-    else {
-        return Ok(None);
-    };
-    if let Some(refusal) =
-        refusal_for_refresh_token_with_missing_or_different_gitea_oauth_base_url_origin(
-            &locked, app,
-        )
-    {
-        return Err(refusal.into());
-    }
-    if gradient_types::git_host::stored_host_differs(
-        &locked,
-        connection.git_host_type,
-        connection.base_url.as_deref(),
-    ) {
-        return refusal_for_missing_or_different_gitea_oauth_base_url_origin(&locked, app)
-            .map_or(Ok(None), |refusal| Err(refusal.into()));
-    }
-    let now = gradient_types::now();
-    let refresh_token = match locked.encrypted_refresh_token.as_deref() {
-        Some(encrypted)
-            if git_host_connection_has_refresh_token_and_oauth2_access_token_is_expired_or_expires_within_one_minute(
-                &locked, now,
-            ) =>
+    let give_up_at = tokio::time::Instant::now() + MAX_TOKEN_REFRESH_DURATION;
+    let (current, refresh_token) = loop {
+        let Some(current) =
+            gradient_db::lookup::by_id::<EGitHostConnection, _>(db, connection.id).await?
+        else {
+            return Ok(None);
+        };
+        if let Some(refusal) =
+            refusal_for_refresh_token_with_missing_or_different_gitea_oauth_base_url_origin(
+                &current, app,
+            )
         {
-            decrypt_secret_with_file(crypt_file, encrypted)?
+            return Err(refusal.into());
         }
-        _ => {
-            txn.commit().await?;
-            return decrypt_access_token(crypt_file, &locked);
+        if gradient_types::git_host::stored_host_differs(
+            &current,
+            connection.git_host_type,
+            connection.base_url.as_deref(),
+        ) {
+            return refusal_for_missing_or_different_gitea_oauth_base_url_origin(&current, app)
+                .map_or(Ok(None), |refusal| Err(refusal.into()));
         }
+        let now = gradient_types::now();
+        let refresh_token = match current.encrypted_refresh_token.as_deref() {
+            Some(encrypted)
+                if git_host_connection_has_refresh_token_and_oauth2_access_token_is_expired_or_expires_within_one_minute(
+                    &current, now,
+                ) =>
+            {
+                decrypt_secret_with_file(crypt_file, encrypted)?
+            }
+            _ => return decrypt_access_token(crypt_file, &current),
+        };
+        let abandoned_if_started_before = now - MAX_TOKEN_REFRESH_DURATION;
+        if gradient_db::git_host_connections::try_start_token_refresh(
+            db,
+            &current,
+            abandoned_if_started_before,
+        )
+        .await?
+        {
+            break (current, refresh_token);
+        }
+        if tokio::time::Instant::now() >= give_up_at {
+            anyhow::bail!(
+                "Another process has been refreshing the access token for connection {} to the Git host for a long time. Try again later.",
+                connection.id
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     };
 
-    let tokens = get_new_tokens_from_git_host_with_refresh_token(http, app, refresh_token.expose())
-        .await
-        .with_context(|| {
-            format!(
-                "Refresh the OAuth2 access token for connection {id} to a Git host",
-                id = locked.id
-            )
-        })?;
-    let mut refreshed = locked;
-    refreshed.access_token = Some(encrypt_secret_with_file(crypt_file, &tokens.access_token)?);
-    if let Some(rotated) = tokens.refresh_token.as_deref() {
-        refreshed.encrypted_refresh_token = Some(encrypt_secret_with_file(crypt_file, rotated)?);
-    }
-    refreshed.access_token_expires_at =
-        access_token_expires_at_from_lifetime_seconds(now, tokens.expires_in);
-    gradient_db::git_host_connections::write_all_columns_of_git_host_connection(&txn, refreshed)
-        .await
-        .context("Save the refreshed token for the Git host connection.")?;
-    txn.commit().await?;
+    let tokens =
+        match get_new_tokens_from_git_host_with_refresh_token(http, app, refresh_token.expose())
+            .await
+        {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                gradient_db::git_host_connections::clear_refresh_start(db, current.id).await?;
+                return Err(error).with_context(|| {
+                    format!(
+                        "Refresh the OAuth2 access token for connection {id} to a Git host",
+                        id = current.id
+                    )
+                });
+            }
+        };
+    let encrypted_refresh_token = match (&tokens.refresh_token, &current.encrypted_refresh_token) {
+        (Some(rotated), _) => encrypt_secret_with_file(crypt_file, rotated)?,
+        (None, Some(kept)) => kept.clone(),
+        (None, None) => String::new(),
+    };
+    gradient_db::git_host_connections::store_tokens_if_refresh_unchanged(
+        db,
+        &current,
+        gradient_db::git_host_connections::EncryptedRefreshedTokens {
+            access_token: encrypt_secret_with_file(crypt_file, &tokens.access_token)?,
+            refresh_token: encrypted_refresh_token,
+            access_token_expires_at: access_token_expires_at_from_lifetime_seconds(
+                gradient_types::now(),
+                tokens.expires_in,
+            ),
+        },
+    )
+    .await
+    .context("Save the refreshed token for the Git host connection.")?;
     Ok(Some(SecretString::from(tokens.access_token)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::EntityTrait;
 
     fn connection(refresh: Option<&str>, expires_at: Option<NaiveDateTime>) -> MGitHostConnection {
         MGitHostConnection {
@@ -539,13 +569,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repository_grant_insert_during_slow_token_refresh_does_not_wait_for_connection_row_lock()
-     {
+    async fn slow_token_refresh_takes_place_once_and_leaves_the_connection_row_unlocked() {
         use crate::actions::tests::fixtures::make_ci_context_from_worker_and_web_databases;
         use gradient_db::rows;
-        use gradient_entity::{
-            git_host_connection, git_host_connection_repository_grant, project, team, user,
-        };
+        use gradient_entity::{git_host_connection, user};
         use gradient_fixtures::database::TestDatabase;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -580,12 +607,6 @@ mod tests {
         rows::insert::<user::Entity, _>(&db, gradient_fixtures::rows::user())
             .await
             .expect("user");
-        rows::insert::<team::Entity, _>(&db, gradient_fixtures::rows::team())
-            .await
-            .expect("team");
-        let project = rows::insert::<project::Entity, _>(&db, gradient_fixtures::rows::project())
-            .await
-            .expect("project");
         let stored = rows::insert::<git_host_connection::Entity, _>(
             &db,
             git_host_connection::Model {
@@ -607,7 +628,13 @@ mod tests {
         .await
         .expect("connection");
 
-        let (token, repository_grant_row_insert_with_timeout_result) = tokio::join!(
+        let (token, second_token, row_update) = tokio::join!(
+            refresh_and_get_usable_decrypted_access_token_for_git_host_connection_owner(
+                &db,
+                &config,
+                &ctx.db.user_supplied_url_http_client,
+                &stored,
+            ),
             refresh_and_get_usable_decrypted_access_token_for_git_host_connection_owner(
                 &db,
                 &config,
@@ -624,29 +651,28 @@ mod tests {
                 }
                 tokio::time::timeout(
                     std::time::Duration::from_secs(1),
-                    rows::insert::<git_host_connection_repository_grant::Entity, _>(
-                        &db,
-                        git_host_connection_repository_grant::Model {
-                            id: GitHostConnectionRepositoryGrantId::now_v7(),
-                            git_host_connection: stored.id,
-                            project: project.id,
-                            repository_owner: "owner".into(),
-                            created_at: gradient_fixtures::test_date(),
-                            ..Default::default()
-                        },
-                    ),
+                    gradient_db::git_host_connections::count_refused_signature(&db, stored.id),
                 )
                 .await
             }
         );
 
-        repository_grant_row_insert_with_timeout_result
-            .expect("A grant insert completed while refresh held the row lock.")
-            .expect("grant");
-        assert_eq!(
-            token.expect("refresh").expect("access token").expose(),
-            "new-access"
-        );
+        row_update
+            .expect("the row is not locked during the request to the Git host")
+            .expect("the row is updated");
+        for token in [token, second_token] {
+            assert_eq!(
+                token.expect("refresh").expect("access token").expose(),
+                "new-access"
+            );
+        }
+        let saved = EGitHostConnection::find_by_id(stored.id)
+            .one(&db)
+            .await
+            .expect("load")
+            .expect("connection row");
+        assert_eq!(saved.refused_signature_count, 1);
+        assert_eq!(saved.refresh_token_exchange_started_at, None);
         database.finish().await;
     }
 

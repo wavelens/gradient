@@ -5,12 +5,16 @@
  */
 
 use super::delivery_log::tasks_tracking_repository;
-use super::payloads::{GitHubInstallationPayload, GitHubRepository};
+use super::payloads::{
+    GitHubInstallationPayload, GitHubInstallationRepositoriesPayload, GitHubRepository,
+};
 use crate::audit::Audit;
+use crate::endpoints::git_host_connections::delete_connection_and_enable_task_polling;
 use crate::endpoints::git_host_connections::github_repository_grant::{
     GITHUB_LOGIN_ISSUER, GitHubPushGrantInputs, RepositoryPushPermission,
     create_repository_grant_from_github_push_access,
 };
+use crate::endpoints::tasks::triggers::replace_default_triggers;
 use crate::error::WebResult;
 use crate::helpers::OptionExt;
 use crate::permissions::{Permission, mask_grants};
@@ -18,10 +22,12 @@ use crate::resource::Resource;
 use anyhow::Context;
 use gradient_ci::parse_owner_repo;
 use gradient_db::WebDb;
+use gradient_db::git_host_connection_repository_grants::filter_task_ids_by_git_host_connection_repository_grants;
 use gradient_db::lookup::by_id;
 use gradient_git_host::github_app::UserPushAccess;
 use gradient_types::*;
-use sea_orm::{ConnectionTrait, DatabaseConnection};
+use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
+use std::collections::HashSet;
 use tracing::{info, warn};
 
 pub(super) async fn handle_github_installation(
@@ -38,11 +44,18 @@ pub(super) async fn handle_github_installation(
     let installation_id = payload.installation.id;
 
     if payload.action == "deleted" {
-        gradient_db::git_host_connections::delete_by_github_installation_id(db, installation_id)
-            .await
-            .context(
-                "Failed to delete the Git host connection for the installation of the GitHub App",
-            )?;
+        let txn = db.begin().await?;
+        if let Some(connection) =
+            gradient_db::git_host_connections::by_github_installation_id(&txn, installation_id)
+                .await?
+        {
+            delete_connection_and_enable_task_polling(&txn, connection)
+                .await
+                .context(
+                    "Failed to delete the Git host connection for the installation of the GitHub App",
+                )?;
+        }
+        txn.commit().await?;
         return Ok(None);
     }
 
@@ -69,6 +82,48 @@ pub(super) async fn handle_github_installation(
     .inspect_err(|e| warn!(error = %e, installation_id, "Failed to save the connection to the Git host for the installation of the GitHub App."))?;
     info!(installation_id, connection = %connection.id, account_login, "Stored a connection to the git host for the installation of the GitHub App.");
     Ok(Some(connection))
+}
+
+pub(super) async fn switch_task_triggers_for_coverage(
+    db: &WebDb,
+    connection: &MGitHostConnection,
+    payload: &GitHubInstallationRepositoriesPayload,
+) -> WebResult<()> {
+    let (receives_events, repositories) = match payload.action.as_str() {
+        "suspend" => (false, None),
+        "unsuspend" => (true, None),
+        "removed" => (false, Some(&payload.repositories_removed)),
+        "added" => (true, Some(&payload.repositories_added)),
+        "created" => (true, Some(&payload.repositories)),
+        _ => return Ok(()),
+    };
+    let names: Option<HashSet<String>> = repositories.map(|repositories| {
+        repositories
+            .iter()
+            .map(|repository| repository.full_name.to_ascii_lowercase())
+            .collect()
+    });
+    let txn = db.begin().await?;
+    let mut tasks: Vec<TaskId> =
+        gradient_db::git_host_connections::list_unmanaged_tasks(&txn, connection.id)
+            .await?
+            .into_iter()
+            .filter(|task| {
+                names.as_ref().is_none_or(|names| {
+                    repo_identity(&task.repository).is_some_and(|name| names.contains(&name))
+                })
+            })
+            .map(|task| task.id)
+            .collect();
+    if receives_events {
+        let granted =
+            filter_task_ids_by_git_host_connection_repository_grants(&txn, connection.id, &tasks)
+                .await?;
+        tasks.retain(|task| granted.contains(task));
+    }
+    replace_default_triggers(&txn, receives_events.then_some(connection), &tasks).await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 struct InstallationPushPermission<'a> {

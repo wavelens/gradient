@@ -68,6 +68,7 @@ use gradient_git_host::{
 pub(crate) use installation::repo_identity;
 use installation::{
     handle_github_installation, link_installed_repositories, resolve_github_app_targets,
+    switch_task_triggers_for_coverage,
 };
 use payloads::GitHubInstallationRepositoriesPayload;
 pub(crate) use untracked_repository_tasks::CreateUntrackedRepositoryTasks;
@@ -248,6 +249,7 @@ async fn handle_github_app_webhook(
                 && let Ok(payload) =
                     serde_json::from_slice::<GitHubInstallationRepositoriesPayload>(body)
             {
+                switch_task_triggers_for_coverage(&ci.db.web_db, &connection, &payload).await?;
                 let installer = payload.sender_id();
                 let added = payload.repositories_added();
                 let audit = Audit::new(ci.db.clone(), RequestInfo::default());

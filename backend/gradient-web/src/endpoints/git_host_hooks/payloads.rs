@@ -25,11 +25,13 @@ pub(super) struct GitHubAccount {
 
 #[derive(Deserialize)]
 pub(super) struct GitHubInstallationRepositoriesPayload {
-    action: String,
+    pub(super) action: String,
     #[serde(default)]
-    repositories: Vec<GitHubRepository>,
+    pub(super) repositories: Vec<GitHubRepository>,
     #[serde(default)]
-    repositories_added: Vec<GitHubRepository>,
+    pub(super) repositories_added: Vec<GitHubRepository>,
+    #[serde(default)]
+    pub(super) repositories_removed: Vec<GitHubRepository>,
     sender: Option<GitHubSender>,
 }
 

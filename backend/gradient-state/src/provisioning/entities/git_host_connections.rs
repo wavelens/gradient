@@ -225,6 +225,7 @@ impl<'a> StateApplicator<'a> {
                     access_token: encrypted_token,
                     encrypted_refresh_token: None,
                     access_token_expires_at: None,
+                    refresh_token_exchange_started_at: None,
                     allowed_ips: None,
                     allowed_repository_hosts,
                     receives_events: state_connection.receives_events,

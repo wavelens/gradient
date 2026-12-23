@@ -49,7 +49,7 @@ use gradient_types::git_host::{
 };
 use gradient_types::*;
 use gradient_util::http_base_url::ValidatedHttpBaseUrl;
-use sea_orm::TransactionTrait;
+use sea_orm::{TransactionSession, TransactionTrait};
 
 pub(crate) fn repository_fit_for_git_host_connection(
     repository: &str,
@@ -235,7 +235,7 @@ pub(crate) async fn link_fitting_tasks_with_repository_grant(
     let updated =
         connections::link_tasks_to_connection(db, &ids, connection.id, connection.reports_status)
             .await?;
-    crate::endpoints::tasks::triggers::replace_default_polling_triggers(db, connection, &updated)
+    crate::endpoints::tasks::triggers::replace_default_triggers(db, Some(connection), &updated)
         .await?;
     Ok(linked
         .into_iter()
@@ -466,6 +466,7 @@ pub(crate) async fn create(
         access_token,
         encrypted_refresh_token: None,
         access_token_expires_at: None,
+        refresh_token_exchange_started_at: None,
         allowed_ips: normalize_allowed_ips(body.allowed_ips)?.filter(|v| !v.is_empty()),
         allowed_repository_hosts: normalize_allowed_repository_hosts(body.allowed_repository_hosts)
             .map_err(GitHostConnectionRefusal::from)?,
@@ -722,16 +723,28 @@ impl AutoAddSettingsChange {
 }
 
 pub(crate) async fn delete(
-    db: &impl sea_orm::ConnectionTrait,
+    db: &(impl sea_orm::ConnectionTrait + TransactionTrait),
     owner: GitHostConnectionOwnerByDatabaseId,
     id: GitHostConnectionId,
     audit: &Audit,
 ) -> WebResult<()> {
-    let connection = load_of_owner(db, owner, id).await?;
+    let txn = db.begin().await?;
+    let connection = load_of_owner(&txn, owner, id).await?;
     reject_managed(&connection)?;
-    gradient_db::rows::delete::<EGitHostConnection, _>(db, connection.clone()).await?;
+    delete_connection_and_enable_task_polling(&txn, connection.clone()).await?;
+    txn.commit().await?;
     write_audit(audit, Action::GitHostConnectionDelete, &connection).await;
     Ok(())
+}
+
+pub(crate) async fn delete_connection_and_enable_task_polling(
+    txn: &impl sea_orm::ConnectionTrait,
+    connection: MGitHostConnection,
+) -> Result<(), sea_orm::DbErr> {
+    let tasks = connections::list_unmanaged_tasks(txn, connection.id).await?;
+    let ids: Vec<TaskId> = tasks.iter().map(|task| task.id).collect();
+    crate::endpoints::tasks::triggers::replace_default_triggers(txn, None, &ids).await?;
+    gradient_db::rows::delete::<EGitHostConnection, _>(txn, connection).await
 }
 
 async fn sign_in_account(

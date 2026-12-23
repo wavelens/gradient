@@ -255,17 +255,34 @@ pub(crate) async fn create(
 }
 
 pub(crate) async fn delete(
-    db: &impl sea_orm::ConnectionTrait,
+    db: &(impl sea_orm::ConnectionTrait + TransactionTrait),
     owner: GitHostConnectionOwnerByDatabaseId,
     connection: GitHostConnectionId,
     grant: GitHostConnectionRepositoryGrantId,
     audit: &Audit,
 ) -> WebResult<()> {
-    let connection = load_of_owner(db, owner, connection).await?;
-    let grant = grants::find_one_of_connection_by_id(db, connection.id, grant)
+    let txn = db.begin().await?;
+    let connection = load_of_owner(&txn, owner, connection).await?;
+    let grant = grants::find_one_of_connection_by_id(&txn, connection.id, grant)
         .await?
         .or_not_found(Resource::GitHostConnectionRepositoryGrant)?;
-    grants::delete_of_connection_by_id(db, connection.id, grant.id).await?;
+    grants::delete_of_connection_by_id(&txn, connection.id, grant.id).await?;
+    let mut tasks: Vec<TaskId> =
+        gradient_db::git_host_connections::list_unmanaged_tasks(&txn, connection.id)
+            .await?
+            .into_iter()
+            .filter(|task| task.project == grant.project)
+            .map(|task| task.id)
+            .collect();
+    let still_granted = grants::filter_task_ids_by_git_host_connection_repository_grants(
+        &txn,
+        connection.id,
+        &tasks,
+    )
+    .await?;
+    tasks.retain(|task| !still_granted.contains(task));
+    crate::endpoints::tasks::triggers::replace_default_triggers(&txn, None, &tasks).await?;
+    txn.commit().await?;
     write_audit(
         audit,
         Action::GitHostConnectionRepositoryGrantDelete,
