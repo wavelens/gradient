@@ -186,6 +186,14 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Accounts without a stored server address fail in `gradient config authtoken`. Servers with a plain-text `http://` address trigger a CLI warning.
 - `--output-file` and `--output-file-path` replace existing files only after the download is complete. `gradient evaluation report` can create files readable only by the owner.
 
+### Pull Deployment
+
+- Machines with `system.gradient-deploy` install builds from one branch only. The default for the new option `branch` is `main`. Machines that track another branch need this option before the upgrade.
+- Set `deployFor` to a system name inside `nixosConfigurations`. Machines no longer look up store paths by host name. Tasks need to build `nixosConfigurations.<name>.config.system.build.toplevel`.
+- The option `websockets` is gone. Remove it from the configuration. The service now asks the server every `pollIntervalSec` seconds.
+- Endless restarts of the service no longer happen. The service has a limited number of retries, reports each target that failed and stays failed until the next timer run.
+- Upgrade the server before the machines. The new service needs an endpoint of this release.
+
 ## 2.1
 
 ### Storage Backlog Limit

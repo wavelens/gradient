@@ -22,7 +22,9 @@ Set the task's wildcard to the system attribute path so every machine builds its
 nixosConfigurations.*.config.system.build.toplevel
 ```
 
-Each machine resolves to an output named `nixos-system-<hostname>-...`. Keep the host name in the configuration identical to that machine's `deployFor` value.
+Each machine installs the output of the flake attribute `nixosConfigurations.<deployFor>.config.system.build.toplevel`. `deployFor` is the host name by default. Set it when the name in the flake is different.
+
+Only evaluations of the branch in `branch` count, `main` by default. Machines never install builds of pull requests, tags or other branches.
 
 ### MicroVM
 
@@ -77,6 +79,7 @@ system.gradient-deploy = {
   enable = true;
   server = "https://gradient.example.com";
   task = "acme/machines"; # (1)!
+  branch = "main";
   apiKeyFile = "/run/secrets/gradient-deploy-key";
   dates = "04:00"; # (2)!
 };
@@ -94,11 +97,11 @@ journalctl -u gradient-deploy
 
 To run a deployment right away instead of waiting for the timer, use `gradient-update`. The journal shows which system or MicroVM runner was activated or why no deployment ran.
 
-The message `... without a deployment for <name>` means no system matched: the `networking.hostName` of the built configuration did not match `deployFor`.
+The message `no evaluation of branch <branch> in task <task> covers <attribute>` means no evaluation matched. Compare `branch`, `deployFor` and the wildcard of the task.
 
-An `Error:` line in the journal means a failed fetch or activation.
+An `Error:` line in the journal means a failed request, fetch or activation.
 
-A failed MicroVM restart leaves the new runner symlink installed and, like normally, preserves the previous runner under `old`.
+A failed MicroVM restart leaves the new runner symlink installed. The last working runner stays under `old`.
 
 To allow users other than root to run `gradient-update`, list them in `trustedUsers`. Those users can start the deploy service, but they can't stop or change it.
 
@@ -108,31 +111,33 @@ system.gradient-deploy.trustedUsers = [ "alice" ];
 
 ## Run Behavior
 
-Each round evaluates the task's latest evaluation and reacts to the result.
+Runs compare the running system with the latest build of the branch. A failed or incomplete latest build doesn't hide the last completed build.
 
-| Latest deployment target | Action |
+| State | Action |
 |---|---|
-| Already active at the evaluated output | Immediate stop |
-| Built | Fetch from cache and activate |
-| Still building | Wait for the build, then activate |
-| Failed, or evaluation failed | Stop, report in the journal |
-| Host system not fetchable, or activation failed | `Error:` in the journal. Retry after 10 seconds |
-| MicroVM deployment failed | `Error:` in the journal. Retry `microvm.deployRetries` times with a pause of `microvm.retryDelaySec` between retries |
-| MicroVM missing, declarative, not a runner, or still failing after the last retry | Skip the MicroVM. Deploy the host system and the remaining MicroVMs, then fail the unit without a restart |
+| Latest output already active | Stop |
+| Newer completed build | Fetch from the cache and activate |
+| Latest evaluation or build in progress | Install the last completed build, then wait for the newer build |
+| Latest build failed | Stop, report in the journal |
+| No evaluation of the branch covers the target, or the latest evaluation finished without it | `Error:` in the journal, failed unit |
+| Host system not fetchable, or activation failed | 3 retries with a pause of 30 seconds, then a failed unit |
+| MicroVM deployment failed | `microvm.deployRetries` retries with a pause of `microvm.retryDelaySec`, then a failed unit |
+| MicroVM missing, declarative or not a runner | Skip the MicroVM, then a failed unit |
+| Server unreachable | A new request every 10 seconds, a failed unit after 60 requests |
 
-The waiting outcomes keep the unit in a successful state. The waiting service can track the task's live WebSocket. A finished build can turn into an immediate switch.
+One failed target doesn't stop the deployment of the other targets. The next timer run starts again with every target.
 
 | Option | Default | Effect |
 |---|---|---|
 | `type` | `[ "system" ]` | Deploy the host system, imperative MicroVMs, or both |
-| `deployFor` | host name | System output name when `type` contains `"system"` |
+| `branch` | `"main"` | Branch to deploy from |
+| `deployFor` | host name | Name in `nixosConfigurations` when `type` contains `"system"` |
 | `microvm.hostnames` | `[]` | NixOS configuration and host-side MicroVM names to deploy |
 | `microvm.stateDir` | `"/var/lib/microvms"` | Host-side MicroVM state directory |
 | `microvm.deployRetries` | `3` | Retries of a failed MicroVM deployment |
 | `microvm.retryDelaySec` | `120` | Pause before each retry, for a MicroVM that was just restarted to recover |
-| `waitForBuild` | `true` | `false` stops at once if a selected output has not been built yet |
-| `websockets` | `true` | `false` checks every `pollIntervalSec` instead, for networks that block WebSocket upgrades |
-| `pollIntervalSec` | `60` | Check interval without WebSockets |
+| `waitForBuild` | `true` | `false` stops instead of waiting for a newer build |
+| `pollIntervalSec` | `60` | Seconds between two requests during the wait |
 | `randomizedDelaySec` | `"0"` | Spread out deployments across many machines |
 | `trustedUsers` | `[]` | Users who can run `gradient-update` without root |
 
