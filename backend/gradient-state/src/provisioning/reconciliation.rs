@@ -16,6 +16,7 @@ use gradient_db::users::{
 use gradient_entity::*;
 use gradient_types::git_host::GitHostConnectionOwner;
 use gradient_types::*;
+use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter, Set};
 use std::collections::{HashMap, HashSet};
 
@@ -115,6 +116,7 @@ impl<'a> StateApplicator<'a> {
             .collect();
         team_names.extend(&teams_of_other_hosts);
         unmark_managed!(db, team, team_names, name, delete_state, "team");
+        self.make_retained_parent_children_editable().await?;
 
         self.unmark_removed_tasks(&task_keys, &project_name_by_id, delete_state)
             .await?;
@@ -204,7 +206,63 @@ impl<'a> StateApplicator<'a> {
         self.remove_undeclared_accounts(state_users, delete_state)
             .await?;
         self.unmark_removed_roles(config, &project_name_by_id, delete_state)
-            .await
+            .await?;
+        self.remove_undeclared_roles(config, delete_state).await
+    }
+
+    async fn make_retained_parent_children_editable(&self) -> Result<(), DynError> {
+        team_project::Entity::update_many()
+            .col_expr(
+                team_project::Column::GrantSource,
+                Expr::value(TeamGrantSource::Manual),
+            )
+            .filter(team_project::Column::GrantSource.eq(TeamGrantSource::State))
+            .filter(
+                team_project::Column::Project.in_subquery(
+                    Query::select()
+                        .column(project::Column::Id)
+                        .from(project::Entity)
+                        .and_where(project::Column::Managed.eq(false))
+                        .to_owned(),
+                ),
+            )
+            .exec(self.db)
+            .await?;
+        team_cache::Entity::update_many()
+            .col_expr(
+                team_cache::Column::GrantSource,
+                Expr::value(TeamGrantSource::Manual),
+            )
+            .filter(team_cache::Column::GrantSource.eq(TeamGrantSource::State))
+            .filter(
+                team_cache::Column::Cache.in_subquery(
+                    Query::select()
+                        .column(cache::Column::Id)
+                        .from(cache::Entity)
+                        .and_where(cache::Column::Managed.eq(false))
+                        .to_owned(),
+                ),
+            )
+            .exec(self.db)
+            .await?;
+        team_user::Entity::update_many()
+            .col_expr(
+                team_user::Column::Source,
+                Expr::value(TeamMemberSource::Api),
+            )
+            .filter(team_user::Column::Source.eq(TeamMemberSource::State))
+            .filter(
+                team_user::Column::Team.in_subquery(
+                    Query::select()
+                        .column(team::Column::Id)
+                        .from(team::Entity)
+                        .and_where(team::Column::Managed.eq(false))
+                        .to_owned(),
+                ),
+            )
+            .exec(self.db)
+            .await?;
+        Ok(())
     }
 
     async fn remove_undeclared_accounts(
@@ -324,6 +382,61 @@ impl<'a> StateApplicator<'a> {
             active.managed = Set(false);
             active.update(self.db).await?;
             tracing::info!(role = %role_name, "Unmarked managed role");
+        }
+        Ok(())
+    }
+
+    async fn remove_undeclared_roles(
+        &self,
+        config: &StateConfiguration,
+        delete_state: bool,
+    ) -> Result<(), DynError> {
+        let declared: HashSet<(&str, &str)> = config
+            .caches
+            .values()
+            .flat_map(|cache| {
+                cache
+                    .roles
+                    .iter()
+                    .map(|role| (cache.name.as_str(), role.name.as_str()))
+            })
+            .collect();
+        let cache_name_by_id: HashMap<CacheId, String> = cache::Entity::find()
+            .all(self.db)
+            .await?
+            .into_iter()
+            .map(|cache| (cache.id, cache.name))
+            .collect();
+        let managed_roles = cache_role::Entity::find()
+            .filter(cache_role::Column::Managed.eq(true))
+            .all(self.db)
+            .await?;
+        for managed in managed_roles {
+            let Some(cache_name) = managed.cache.and_then(|id| cache_name_by_id.get(&id)) else {
+                continue;
+            };
+            if declared.contains(&(cache_name.as_str(), managed.name.as_str())) {
+                continue;
+            }
+            let role_name = managed.name.clone();
+            if delete_state {
+                if !gradient_db::teams::grants::cache_role_granted_to_a_team(self.db, managed.id)
+                    .await?
+                    && delete_row_if_unreferenced::<cache_role::Entity>(self.db, managed.id).await?
+                {
+                    tracing::info!(cache = %cache_name, role = %role_name, "Deleted managed cache role");
+                    continue;
+                }
+                tracing::warn!(
+                    cache = %cache_name,
+                    role = %role_name,
+                    "Members or teams still use the cache role. Gradient kept the role, but the state file no longer manages it."
+                );
+            }
+            let mut active: cache_role::ActiveModel = managed.into();
+            active.managed = Set(false);
+            active.update(self.db).await?;
+            tracing::info!(cache = %cache_name, role = %role_name, "Unmarked managed cache role");
         }
         Ok(())
     }
@@ -514,6 +627,7 @@ mod managed_git_host_connection_reconciliation_tests {
             credentials_dir: std::path::Path::new(""),
             host_name: "host",
             email_enabled: false,
+            serve_url: "",
             user_url_destination_allowlist: &Default::default(),
         };
         let project_name_by_id = HashMap::from([

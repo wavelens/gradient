@@ -202,6 +202,15 @@ impl<'a> StateApplicator<'a> {
             }
 
             remove_undeclared_project_grants(self.db, project_id, declared).await?;
+            let owner_team = state_project
+                .owner_team
+                .as_deref()
+                .map(|team| lookup_id(team_ids, team, "Team"))
+                .transpose()?;
+            gradient_db::teams::grants::upsert_project_owner_team_grant(
+                self.db, project_id, owner_team,
+            )
+            .await?;
         }
 
         Ok(())

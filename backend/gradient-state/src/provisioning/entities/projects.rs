@@ -98,7 +98,6 @@ impl<'a> StateApplicator<'a> {
             let now = now();
 
             if let Some(existing) = existing_project {
-                let project_id = existing.id;
                 let mut project: project::ActiveModel = existing.into();
                 project.name = Set(state_project.name.clone());
                 project.display_name = Set(state_project.display_name.clone());
@@ -115,10 +114,6 @@ impl<'a> StateApplicator<'a> {
                 project.managed = Set(true);
                 project.owner_team = Set(owner_team);
                 project.update(self.db).await?;
-                gradient_db::teams::grants::upsert_project_owner_team_grant(
-                    self.db, project_id, owner_team,
-                )
-                .await?;
                 tracing::info!(name = %state_project.name, "Updated managed project");
             } else {
                 let project_id = declared_id.unwrap_or_else(ProjectId::now_v7);
