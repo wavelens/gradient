@@ -33,6 +33,50 @@ const W1: &str = "w1";
 const W2: &str = "w2";
 
 #[tokio::test]
+async fn deleting_evaluations_stops_their_jobs_and_unneeded_shared_builds() {
+    let (evaluating, building) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = SchedulerCase::start(
+        shape()
+            .evalq(evaluating)
+            .evaluation(building)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(A)
+            .inputs_recorded()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .build_status(BuildStatus::Queued),
+    )
+    .await;
+    case.evalrun(W1, evaluating).await;
+    let key = eval_key(evaluating);
+    case.report_status(W1, &key, EvaluationStatus::Fetching)
+        .await;
+    case.signals(W1);
+
+    case.scheduler
+        .abort_and_delete_evaluations(vec![evaluating, building], None)
+        .await
+        .unwrap();
+    case.settled().await;
+
+    assert_eq!(
+        case.signals(W1),
+        vec![SessionSignal::Abort {
+            job_id: key,
+            reason: "evaluation aborted".into(),
+        }]
+    );
+    let evaluations = case.db.rows::<gradient_entity::evaluation::Entity>().await;
+    assert!(evaluations.is_empty(), "{evaluations:?}");
+    assert_eq!(case.sb(A).await.status, BuildStatus::Aborted);
+    assert!(!case.sb(A).await.wanted);
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a01_aborting_an_evaluation_with_a_running_eval_job_keeps_it_active_until_confirmed() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1)).await;

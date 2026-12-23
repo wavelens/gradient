@@ -14,7 +14,7 @@ use gradient_db::status::{
 };
 use gradient_entity::evaluation::AbortReason;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_graph::Transition;
+use gradient_graph::{GcRequest, Transition};
 use gradient_types::*;
 use tracing::{info, warn};
 
@@ -64,6 +64,38 @@ impl Scheduler {
             }
             scheduler.refresh_pre_warm().await;
         });
+    }
+
+    pub async fn abort_and_delete_evaluations(
+        self: &Arc<Self>,
+        ids: Vec<EvaluationId>,
+        aborted_by: Option<EvaluationAborter>,
+    ) -> anyhow::Result<()> {
+        let scheduler = Arc::clone(self);
+        self.db
+            .shutdown
+            .spawn(async move {
+                let evaluations =
+                    gradient_db::evaluations::with_ids(&scheduler.db.worker_db, &ids).await?;
+                for evaluation in evaluations {
+                    if !evaluation.status.is_active() {
+                        continue;
+                    }
+                    let id = evaluation.id;
+                    let abort =
+                        EvaluationAbortReasonWithUserIdAndReplacementId::by_user(aborted_by);
+                    mark_evaluation_aborted(&scheduler.db, evaluation, abort).await?;
+                    scheduler.stop_aborted_evaluation(id, true).await;
+                    scheduler.force_abort_evaluation_exec_jobs(id).await;
+                }
+                scheduler
+                    .graph
+                    .gc(GcRequest::Evaluations { ids })
+                    .await
+                    .map_err(|failure| failure.error)?;
+                Ok(())
+            })
+            .await?
     }
 
     pub async fn stop_aborted_evaluation(&self, evaluation: EvaluationId, hard_abort: bool) {

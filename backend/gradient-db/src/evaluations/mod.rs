@@ -177,6 +177,22 @@ pub async fn with_ids<C: ConnectionTrait>(
     .await
 }
 
+pub async fn ids_of_tasks<C: ConnectionTrait>(
+    db: &C,
+    tasks: &[TaskId],
+) -> Result<Vec<EvaluationId>, DbErr> {
+    crate::fetch_in_chunks(tasks, |chunk| async move {
+        EEvaluation::find()
+            .select_only()
+            .column(CEvaluation::Id)
+            .filter(CEvaluation::Task.is_in(chunk))
+            .into_tuple()
+            .all(db)
+            .await
+    })
+    .await
+}
+
 pub async fn insert<C: ConnectionTrait>(
     db: &C,
     evaluation: MEvaluation,

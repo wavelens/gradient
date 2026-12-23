@@ -47,6 +47,8 @@ pub use gradient_api_types::{
 };
 use gradient_core::ServerState;
 use gradient_db::DbContext;
+use gradient_db::status::EvaluationAborter;
+use gradient_scheduler::Scheduler;
 use gradient_sources::{SourceError, resolve_remote_ref};
 use gradient_types::consts::*;
 use gradient_types::input::{
@@ -692,13 +694,19 @@ pub async fn delete_task(
     TaskScope {
         project: project_row,
         task,
+        user,
         db,
         ..
     }: TaskScope<RequiresUnmanaged<can::EditTask>>,
+    Extension(scheduler): Extension<Arc<Scheduler>>,
     audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let task_id = task.id;
     let task_name = task.name.clone();
+    let evaluations = gradient_db::evaluations::ids_of_tasks(&db.web_db, &[task_id]).await?;
+    scheduler
+        .abort_and_delete_evaluations(evaluations, Some(EvaluationAborter::User(user.id)))
+        .await?;
     gradient_db::tasks::delete(&db.web_db, task).await?;
 
     audit.write(Action::TaskDelete, EventOwner::task(project_row.id, task_id), serde_json::json!({ "project_id": project_row.id.to_string(), "task_id": task_id.to_string(), "task_name": task_name, }))

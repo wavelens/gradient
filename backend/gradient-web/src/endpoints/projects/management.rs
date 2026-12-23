@@ -43,6 +43,7 @@ use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_db::lookup::by_id;
 use gradient_db::projects::ProjectEvaluationProgressCounts;
+use gradient_db::status::EvaluationAborter;
 use gradient_db::teams::grants::OwnerTeamGrantChange;
 use gradient_scheduler::Scheduler;
 use gradient_sources::generate_ssh_key;
@@ -695,7 +696,9 @@ pub async fn patch_project(
     responses((status = OK, description = "Deleted", body = String, content_type = "application/json"), WebError)
 )]
 pub async fn delete_project(
-    ProjectScope { project, db, .. }: ProjectScope<RequiresUnmanaged<can::DeleteProject>>,
+    ProjectScope {
+        project, user, db, ..
+    }: ProjectScope<RequiresUnmanaged<can::DeleteProject>>,
     audit: Audit,
     Extension(scheduler): Extension<Arc<Scheduler>>,
 ) -> WebResult<Json<BaseResponse<String>>> {
@@ -703,6 +706,15 @@ pub async fn delete_project(
     let project_name = project.name.clone();
     let workers =
         gradient_db::projects::workers::worker_ids_for_project(&db.web_db, project_id).await?;
+    let tasks: Vec<TaskId> = gradient_db::tasks::of_projects(&db.web_db, vec![project_id])
+        .await?
+        .into_iter()
+        .map(|task| task.id)
+        .collect();
+    let evaluations = gradient_db::evaluations::ids_of_tasks(&db.web_db, &tasks).await?;
+    scheduler
+        .abort_and_delete_evaluations(evaluations, Some(EvaluationAborter::User(user.id)))
+        .await?;
     gradient_db::rows::delete::<EProject, _>(&db.web_db, project).await?;
     for worker_id in &workers {
         scheduler.request_reauth(worker_id).await;
