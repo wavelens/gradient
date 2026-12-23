@@ -1,0 +1,32 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@if (pendingApprovalCommits().length) {
+  <gr-message-banner type="warning">
+    These commits come from forks. Read the changes before you approve. An approved commit can use the project's credentials.
+    <ul class="commits">
+      @for (commit of pendingApprovalCommits(); track commit.id) {
+        <li>
+          <span>
+            Pull request #{{ commit.pr_number }} by {{ commit.author }},
+            <span class="mono" [title]="commit.commit">{{ commitLabel(commit.commit) }}</span>
+            {{ commit.commit_message }}
+            <span class="text-secondary">{{ commit.created_at | relativeTime }}</span>
+          </span>
+          <button
+            grButton
+            label="Approve"
+            icon="check"
+            size="small"
+            [disabled]="sendingCommitId() !== null"
+            [attr.aria-label]="'Approve commit ' + commitLabel(commit.commit) + ' of pull request #' + commit.pr_number"
+            (click)="approve(commit)"
+          ></button>
+        </li>
+      }
+    </ul>
+  </gr-message-banner>
+}

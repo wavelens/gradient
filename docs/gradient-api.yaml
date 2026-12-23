@@ -13672,6 +13672,85 @@ paths:
       security:
       - {}
       - bearerAuth: []
+  /api/v1/tasks/{project}/{task}/pull-request-approvals:
+    get:
+      tags:
+      - tasks
+      summary: Commit List for Pending Approval
+      description: |-
+        List the commits of fork pull requests that wait for maintainer approval before an evaluation can start. Order the results with the latest commit first.
+
+        **Access:** Members with the `triggerEvaluation` permission.
+      operationId: listCommitsWaitingForApproval
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Commits that wait for approval
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PendingForkCommit'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/tasks/{project}/{task}/pull-request-approvals/{approval}/approve:
+    post:
+      tags:
+      - tasks
+      summary: Approve a commit of a fork pull request
+      description: |-
+        Approve one pending commit on a fork pull request and start its evaluation. The evaluation can use the project's credentials. Approval is valid for this commit only.
+
+        **Access:** Members with the `triggerEvaluation` permission.
+      operationId: approvePullRequestCommit
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: approval
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/PullRequestApprovalId'
+      responses:
+        '200':
+          description: Commit approved
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/tasks/{project}/{task}/pull-requests:
     post:
       tags:
@@ -25660,6 +25739,31 @@ components:
           type:
           - boolean
           - 'null'
+    PendingForkCommit:
+      type: object
+      required:
+      - id
+      - pr_number
+      - author
+      - commit
+      - created_at
+      properties:
+        id:
+          $ref: '#/components/schemas/PullRequestApprovalId'
+        pr_number:
+          type: integer
+          format: int64
+        author:
+          type: string
+        commit:
+          type: string
+        commit_message:
+          type:
+          - string
+          - 'null'
+        created_at:
+          type: string
+          format: date-time
     PendingInvitationItem:
       type: object
       required:
@@ -26373,6 +26477,9 @@ components:
         created_at:
           type: string
           format: date-time
+    PullRequestApprovalId:
+      type: string
+      format: uuid
     PullRequestResponse:
       type: object
       required:

@@ -50,6 +50,7 @@ import { injectTaskAccess, injectTaskAccessData } from '@core/resolvers/inject-a
 import { groupEntryPoints } from './entry-point-groups';
 import { firstLine } from '@features/evaluations/evaluation-summary/summary-text';
 import { ExecJobListComponent } from '@features/exec-jobs/exec-job-list/exec-job-list.component';
+import { ForkPullRequestApprovalComponent } from '../fork-pull-request-approval/fork-pull-request-approval.component';
 import { TaskChannelPanelComponent } from '../task-channel-panel/task-channel-panel.component';
 import { TaskSetupStepsComponent } from './task-setup-steps.component';
 import { CopyMenuService, links } from '@shared/routing';
@@ -81,7 +82,7 @@ type RunDialogStartChoice = 'latest-commit' | 'this-commit' | 'failed-builds';
     SegmentedBarComponent, ThunkProgressComponent, UpdatesStoppedWarningComponent, EvalStatusBadgeComponent,
     IconComponent, InViewDirective, PopoverComponent, StatusIconComponent, StarButtonComponent, CopyFieldComponent,
     ExecJobListComponent, WaitingNoticeComponent, EvaluationWildcardComponent,
-    RepositoryFetchBannerComponent, LiveStatusComponent, TaskChannelPanelComponent, TaskSetupStepsComponent,
+    RepositoryFetchBannerComponent, LiveStatusComponent, ForkPullRequestApprovalComponent, TaskChannelPanelComponent, TaskSetupStepsComponent,
   ],
   templateUrl: './task-detail.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,

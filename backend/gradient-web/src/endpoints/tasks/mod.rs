@@ -12,6 +12,7 @@ pub mod flake_inputs;
 pub mod management;
 pub mod metrics;
 pub mod provision;
+pub mod pull_request_approvals;
 pub mod pull_requests;
 mod refusal;
 pub mod repository;

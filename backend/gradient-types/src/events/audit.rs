@@ -101,6 +101,7 @@ actions! {
     TaskActionUpdate => "task.action.update",
     TaskActionDelete => "task.action.delete",
     PullRequestCreateOrUpdateFromPatch => "task.pull_request.open",
+    PullRequestForkCommitApprove => "task.pull_request.approve",
     TaskEvaluationTriggerCreate => "task.trigger.create",
     TaskEvaluationTriggerChanged => "task.trigger.update",
     TaskEvaluationTriggerDelete => "task.trigger.delete",

@@ -270,6 +270,12 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(
                     tasks::evaluations::delete_finished_evaluations_before_date
                 ))
+                .routes(routes!(
+                    tasks::pull_request_approvals::list_commits_waiting_for_approval
+                ))
+                .routes(routes!(
+                    tasks::pull_request_approvals::approve_pull_request_commit
+                ))
                 .routes(limited(
                     routes!(tasks::pull_requests::post_task_pull_request),
                     gradient_ci::pull_requests::MAX_PULL_REQUEST_PATCH_BYTES,

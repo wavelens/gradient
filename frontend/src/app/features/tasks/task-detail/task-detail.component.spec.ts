@@ -166,6 +166,7 @@ function makeTasksService(access: AccessState, overrides: SetupOverrides = {}): 
     startEvaluation: overrides.startEvaluation ?? (() => of({ id: 'ok', name: 'acme/demo', url: '' })),
     abortEvaluation: overrides.abortEvaluation ?? (() => of('ok')),
     downloadReport: overrides.downloadReport ?? (() => NEVER),
+    listCommitsWaitingForApproval: () => of([]),
   } as unknown as TasksService;
 }
 

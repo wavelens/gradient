@@ -2527,6 +2527,15 @@ export interface PatchWorkerRequest {
   draining?: boolean | null;
 }
 
+export interface PendingForkCommit {
+  id: PullRequestApprovalId;
+  pr_number: number;
+  author: string;
+  commit: string;
+  commit_message?: string | null;
+  created_at: string;
+}
+
 export interface PendingInvitationItem {
   user: string;
   name: string;
@@ -2769,6 +2778,8 @@ export interface PublicProjectSummary {
   description: string;
   created_at: string;
 }
+
+export type PullRequestApprovalId = string;
 
 export interface PullRequestResponse {
   url: string;

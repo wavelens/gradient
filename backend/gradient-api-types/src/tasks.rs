@@ -505,6 +505,16 @@ pub struct CreatePullRequestRequest {
     pub commit: Option<String>,
 }
 
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct PendingForkCommit {
+    pub id: PullRequestApprovalId,
+    pub pr_number: i64,
+    pub author: String,
+    pub commit: String,
+    pub commit_message: Option<String>,
+    pub created_at: chrono::NaiveDateTime,
+}
+
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
 pub struct PullRequestResponse {
     pub url: String,

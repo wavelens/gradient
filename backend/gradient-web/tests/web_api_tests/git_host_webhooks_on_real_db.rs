@@ -21,6 +21,7 @@ use gradient_test_support::git_daemon_and_fork_repository_fixtures::{
     start_git_daemon_on_free_loopback_port_serving_base_directory,
 };
 use gradient_test_support::state::TestState;
+use gradient_test_support::web::bearer;
 use gradient_types::ids::*;
 use gradient_types::triggers::{ChangedFilePathFilter, TriggerConfig};
 use gradient_types::{GitHostType, branch_key};
@@ -1350,6 +1351,164 @@ async fn maintainer_posts_abort_comment_on_pull_request_7_aborts_its_running_eva
     s.db.finish().await;
 }
 
+async fn insert_building_evaluation(db: &TestDatabase, branch: String, commit_sha: &str) {
+    let conn = db.connection();
+    let commit = gradient_db::rows::insert::<commit::Entity, _>(
+        &conn,
+        commit::Model {
+            id: CommitId::now_v7(),
+            hash: hex::decode(commit_sha).unwrap(),
+            ..rows::build_request_commit()
+        },
+    )
+    .await
+    .unwrap();
+    gradient_db::rows::insert::<evaluation::Entity, _>(
+        &conn,
+        evaluation::Model {
+            id: EvaluationId::now_v7(),
+            branch,
+            status: evaluation::EvaluationStatus::Building,
+            ..rows::queued_evaluation(task_id(), commit.id)
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn read_evaluation_branches_and_statuses(
+    db: &TestDatabase,
+) -> Vec<(String, evaluation::EvaluationStatus)> {
+    let mut rows: Vec<_> = db
+        .rows::<evaluation::Entity>()
+        .await
+        .into_iter()
+        .map(|row| (row.branch, row.status))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+#[tokio::test]
+async fn a_closed_pull_request_loses_its_approvals_and_its_running_evaluation() {
+    use evaluation::EvaluationStatus::{Aborted, Building};
+
+    let secret = "webhook-secret-plaintext";
+    let s =
+        set_up_test_database_and_mock_gitea_repository_for_pull_request_with_required_approval_and_write_permission(
+            secret, 0,
+        )
+        .await;
+    let head_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    insert_pending_approval_for_pull_request_7_with_commit_and_gradient_recorded_time(
+        &s,
+        head_sha,
+        test_date(),
+    )
+    .await;
+    insert_building_evaluation(&s.db, branch_key::pull_request(7), head_sha).await;
+    insert_building_evaluation(&s.db, branch_key::pull_request(8), &"c".repeat(40)).await;
+
+    post_signed_gitea_webhook_with_event_name(
+        &s.server,
+        &format!("/api/v1/hooks/{}", s.connection.id),
+        "pull_request",
+        secret,
+        build_gitea_pull_request_webhook_json_body(
+            "closed",
+            "external",
+            head_sha,
+            &s.repository_clone_url,
+        )
+        .as_bytes(),
+    )
+    .await
+    .assert_status_ok();
+
+    assert!(
+        read_stored_pull_request_approval_rows(&s.db)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        read_evaluation_branches_and_statuses(&s.db).await,
+        vec![
+            (branch_key::pull_request(7), Aborted),
+            (branch_key::pull_request(8), Building)
+        ]
+    );
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_member_approves_a_listed_fork_commit_once() {
+    let s =
+        set_up_test_database_and_mock_gitea_repository_for_pull_request_with_required_approval_and_write_permission(
+            "webhook-secret-plaintext", 0,
+        )
+        .await;
+    let head_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    insert_pending_approval_for_pull_request_7_with_commit_and_gradient_recorded_time(
+        &s,
+        head_sha,
+        test_date(),
+    )
+    .await;
+    let conn = s.db.connection();
+    let session = SessionId::now_v7();
+    gradient_db::rows::insert::<gradient_entity::session::Entity, _>(
+        &conn,
+        rows::live_session(session),
+    )
+    .await
+    .unwrap();
+    gradient_db::rows::insert::<gradient_entity::role::Entity, _>(&conn, rows::admin_role())
+        .await
+        .unwrap();
+    gradient_db::rows::insert::<gradient_entity::project_user::Entity, _>(
+        &conn,
+        rows::project_member(rows::admin_role().id),
+    )
+    .await
+    .unwrap();
+    let username = rows::user().username;
+    let url = "/api/v1/tasks/test-project/test-task/pull-request-approvals";
+    let list = async || {
+        let res = s
+            .server
+            .get(url)
+            .add_header("Authorization", bearer(session))
+            .await;
+        res.assert_status_ok();
+        res.json::<Value>()["message"].clone()
+    };
+
+    let waiting = list().await;
+    let approval = waiting[0]["id"].as_str().unwrap().to_owned();
+    let mut codes = Vec::new();
+    for _ in 0..2 {
+        let res = s
+            .server
+            .post(&format!("{url}/{approval}/approve"))
+            .add_header("Authorization", bearer(session))
+            .await;
+        codes.push(res.status_code().as_u16());
+    }
+
+    assert_eq!(
+        (&waiting[0]["pr_number"], &waiting[0]["commit"]),
+        (&json!(7), &json!(head_sha))
+    );
+    assert_eq!(codes, vec![200, 404]);
+    assert_eq!(list().await, json!([]));
+    assert_eq!(
+        read_stored_pull_request_approval_rows(&s.db).await,
+        vec![(hex::decode(head_sha).unwrap(), Some(username), true)]
+    );
+    assert_eq!(s.db.rows::<evaluation::Entity>().await.len(), 1);
+    s.db.finish().await;
+}
+
 #[tokio::test]
 async fn approve_comment_with_full_head_hash_approves_five_seconds_after_recorded_commit() {
     let secret = "webhook-secret-plaintext";
@@ -1809,6 +1968,153 @@ async fn send_installation_created_event(server: &TestServer, secret: &str) {
         .bytes(body.into())
         .await
         .assert_status_ok();
+}
+
+#[tokio::test]
+async fn a_dismissed_review_and_a_deleted_merge_queue_branch_stop_their_evaluations() {
+    use evaluation::EvaluationStatus::{Aborted, Building};
+
+    let secret = "github-webhook-secret";
+    let queue_branch = "gh-readonly-queue/main/pr-7-0123";
+    let approved_sha = "b".repeat(40);
+    let (db, server) = database_and_github_app_server_with_task(false, secret).await;
+    let conn = db.connection();
+    let connection = gradient_db::rows::insert::<git_host_connection::Entity, _>(
+        &conn,
+        git_host_connection::Model {
+            id: GitHostConnectionId::now_v7(),
+            project: Some(project_id()),
+            name: "github".into(),
+            display_name: "GitHub".into(),
+            git_host_type: GitHostType::GitHub,
+            receives_events: true,
+            github_installation_id: Some(9999),
+            created_by: user_id(),
+            created_at: test_date(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    db.execute(&format!(
+        "UPDATE task SET git_host_connection = '{}'",
+        connection.id
+    ))
+    .await;
+    let mut trigger_ids = Vec::new();
+    for config in [
+        TriggerConfig::ReporterPullRequest {
+            branches: vec![],
+            actions: vec![],
+            require_approval: true,
+            path_filter: ChangedFilePathFilter::default(),
+        },
+        TriggerConfig::ReporterPush {
+            branches: vec![],
+            tags: vec![],
+            releases_only: false,
+            include_flake_inputs: false,
+            path_filter: ChangedFilePathFilter::default(),
+        },
+    ] {
+        let trigger = gradient_db::triggers::insert(
+            &conn,
+            task_trigger::Model {
+                id: TaskTriggerId::now_v7(),
+                task: task_id(),
+                trigger_type: config.trigger_type(),
+                config: config.to_db_json(),
+                active: true,
+                created_at: test_date(),
+                updated_at: test_date(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        trigger_ids.push(trigger.id);
+    }
+    gradient_db::rows::insert::<gradient_entity::fork_pull_request_approval::Entity, _>(
+        &conn,
+        gradient_entity::fork_pull_request_approval::Model {
+            id: PullRequestApprovalId::now_v7(),
+            task: task_id(),
+            trigger: trigger_ids[0],
+            pr_number: 7,
+            pr_author: "external".into(),
+            commit_hash: hex::decode(&approved_sha).unwrap(),
+            approving_maintainer_login: Some("maintainer".into()),
+            approved_at: Some(test_date()),
+            created_at: test_date(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    insert_building_evaluation(&db, branch_key::branch(queue_branch), &"c".repeat(40)).await;
+    insert_building_evaluation(&db, branch_key::branch("main"), &"d".repeat(40)).await;
+    insert_building_evaluation(&db, branch_key::pull_request(7), &approved_sha).await;
+    let repository = json!({
+        "clone_url": "https://github.com/gh-org/app.git",
+        "ssh_url": "git@github.com:gh-org/app.git",
+        "full_name": "gh-org/app",
+    });
+
+    for (event, mut body) in [
+        (
+            "pull_request_review",
+            json!({
+                "action": "dismissed",
+                "review": {
+                    "state": "dismissed",
+                    "commit_id": approved_sha,
+                    "user": { "login": "maintainer" },
+                },
+                "pull_request": { "number": 7 },
+            }),
+        ),
+        (
+            "merge_group",
+            json!({
+                "action": "destroyed",
+                "reason": "dequeued",
+                "merge_group": {
+                    "head_sha": "c".repeat(40),
+                    "head_ref": format!("refs/heads/{queue_branch}"),
+                    "base_ref": "refs/heads/main",
+                },
+            }),
+        ),
+    ] {
+        body["installation"] = json!({ "id": 9999 });
+        body["repository"] = repository.clone();
+        let body = body.to_string().into_bytes();
+        let signature = format!(
+            "sha256={}",
+            compute_gitea_webhook_signature_hex(secret, &body)
+        );
+        server
+            .post("/api/v1/hooks/github")
+            .add_header("X-GitHub-Event", event)
+            .add_header("X-Hub-Signature-256", signature)
+            .bytes(body.into())
+            .await
+            .assert_status_ok();
+    }
+
+    assert_eq!(
+        read_evaluation_branches_and_statuses(&db).await,
+        vec![
+            (branch_key::pull_request(7), Aborted),
+            (branch_key::branch(queue_branch), Aborted),
+            (branch_key::branch("main"), Building),
+        ]
+    );
+    assert_eq!(
+        read_stored_pull_request_approval_rows(&db).await,
+        vec![(hex::decode(&approved_sha).unwrap(), None, false)]
+    );
+    db.finish().await;
 }
 
 #[tokio::test]

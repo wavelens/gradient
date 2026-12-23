@@ -28,6 +28,7 @@ import {
   RepositoryAccessCheckRequest,
   DuplicateTaskRequest,
   TaskChannelResponse,
+  PendingForkCommit,
 } from '@core/models';
 
 @Injectable({ providedIn: 'root' })
@@ -116,6 +117,14 @@ export class TasksService {
   checkRepository(project: string, task: string, repository: string): Observable<string> {
     const body: CheckRepositoryRequest = { repository };
     return this.api.post<string>(apiPath`tasks/${project}/${task}/check-repository`, body);
+  }
+
+  listCommitsWaitingForApproval(project: string, task: string): Observable<PendingForkCommit[]> {
+    return this.api.get<PendingForkCommit[]>(`tasks/${project}/${task}/pull-request-approvals`);
+  }
+
+  approvePullRequestCommit(project: string, task: string, approval: string): Observable<string> {
+    return this.api.post<string>(`tasks/${project}/${task}/pull-request-approvals/${approval}/approve`);
   }
 
   getTaskChannel(project: string, task: string): Observable<TaskChannelResponse> {

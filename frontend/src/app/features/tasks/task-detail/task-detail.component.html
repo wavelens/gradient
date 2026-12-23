@@ -97,6 +97,10 @@
     </div>
   </div>
 
+  @if (canTrigger()) {
+    <app-fork-pull-request-approval class="pad" [project]="projectName" [task]="taskName" (approved)="loadTaskData()" />
+  }
+
   @if (proj.kind === 'build_and_publish_channel') {
     <app-task-channel-panel class="pad task-info" [project]="projectName" [task]="proj" />
   }
