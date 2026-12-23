@@ -21,7 +21,7 @@ This page can show up to four tabs.
 | Pending | Only for people who can manage members. Open invitations and team grant requests | **Revoke** |
 | Roles | Projects and caches only, members only. Built-in and custom roles | **New Role**: pick a name and single permissions |
 
-Direct roles give a person their role. Team grants apply only to people without a direct role.
+Direct roles and team grants add up. A person has the permissions of all their roles.
 
 ## Invite Member
 

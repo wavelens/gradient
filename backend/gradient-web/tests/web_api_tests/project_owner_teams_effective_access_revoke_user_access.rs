@@ -280,7 +280,7 @@ async fn edited_automatic_owner_team_grant_stays_after_owner_team_removed() {
 }
 
 #[tokio::test]
-async fn direct_project_membership_role_overrides_team_default_role_for_team_owned_project() {
+async fn weaker_direct_role_keeps_team_default_role_for_team_owned_project() {
     let instance = instance_with_team_writing_on_its_projects(true).await;
     create_team_project(&instance).await.assert_status_ok();
     assert_eq!(role_of_carol(&instance).await, "Write");
@@ -294,7 +294,7 @@ async fn direct_project_membership_role_overrides_team_default_role_for_team_own
     res.assert_status_ok();
     assert_eq!(res.json::<Value>()["message"], "User added");
 
-    assert_eq!(role_of_carol(&instance).await, "View");
+    assert_eq!(role_of_carol(&instance).await, "Write");
     instance.db.finish().await;
 }
 

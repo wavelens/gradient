@@ -588,18 +588,20 @@ pub async fn effective_cache_role_and_mask(
     cache_id: CacheId,
     api_key: Option<&ApiKeyContext>,
 ) -> WebResult<Option<CacheRoleAndPermissionMask>> {
-    if let Some(grant) =
-        cache_member_role_and_permission_mask(db, user_id, cache_id, api_key).await?
+    let view = crate::permissions::cache_view_mask();
+    let member = cache_member_role_and_permission_mask(db, user_id, cache_id, api_key).await?;
+    if member
+        .as_ref()
+        .is_some_and(|grant| grant.permissions & view == view)
+        || !is_cache_project_subscriber(db, user_id, cache_id, api_key).await?
     {
-        return Ok(Some(grant));
+        return Ok(member);
     }
-    if is_cache_project_subscriber(db, user_id, cache_id, api_key).await? {
-        return Ok(Some(CacheRoleAndPermissionMask {
-            role: None,
-            permissions: crate::permissions::cache_view_mask(),
-        }));
-    }
-    Ok(None)
+    let (role, permissions) = member.map_or((None, 0), |grant| (grant.role, grant.permissions));
+    Ok(Some(CacheRoleAndPermissionMask {
+        role,
+        permissions: permissions | view,
+    }))
 }
 
 async fn cache_role_mask(

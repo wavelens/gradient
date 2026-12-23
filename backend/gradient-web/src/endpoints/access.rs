@@ -66,7 +66,7 @@ pub(crate) fn compute_person_access_reasons(
         },
         team: Some(grant.team.clone()),
         role: Some(grant.role.name.clone()),
-        applies: direct.is_none(),
+        applies: true,
         managed: grant.source == TeamGrantSource::State,
     });
     let superuser_reason = superuser.then_some(PersonAccessReason {
@@ -87,18 +87,13 @@ pub(crate) fn person_role_and_permission_mask_for_project_or_cache(
     direct: Option<&RoleAccess>,
     teams: &[TeamGrantReachingPerson],
 ) -> (Option<String>, PermissionMask) {
-    match direct {
-        Some(role) => (Some(role.name.clone()), role.permission),
-        None => (
-            teams
-                .iter()
-                .max_by_key(|grant| grant.role.rank)
-                .map(|grant| grant.role.name.clone()),
-            teams
-                .iter()
-                .fold(0, |mask, grant| mask | grant.role.permission),
-        ),
-    }
+    let roles = || teams.iter().map(|grant| &grant.role).chain(direct);
+    (
+        roles()
+            .max_by_key(|role| role.rank)
+            .map(|role| role.name.clone()),
+        roles().fold(0, |mask, role| mask | role.permission),
+    )
 }
 
 pub(crate) async fn team_names<C: ConnectionTrait>(
@@ -312,7 +307,7 @@ async fn user_access_summary(db: &WebDb, user: &MUser) -> WebResult<UserAccessSu
     operation_id = "listProjectAccess",
     tag = "projects",
     summary = "List project access",
-    description = "List everyone who can access the project. Return the effective role, permissions, and reason (direct membership, team grant, owner team, or instance admin). Use direct membership to set the role. Apply a team grant only to people who don't have direct membership.",
+    description = "List everyone who can access the project. Return the effective role, permissions, and reason (direct membership, team grant, owner team, or instance admin). Direct roles and team grants add up.",
     params(ProjectPath),
     responses((status = OK, description = "One row per person", body = Vec<PersonWithAccessToProjectOrCache>), WebError)
 )]
@@ -429,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn a_direct_role_overrides_a_stronger_team_role() {
+    fn a_direct_role_and_a_stronger_team_role_add_up() {
         let view = role("View", 0, 0b001);
         let teams = [grant(
             "alice-team",
@@ -439,7 +434,7 @@ mod tests {
 
         assert_eq!(
             person_role_and_permission_mask_for_project_or_cache(Some(&view), &teams),
-            (Some("View".into()), 0b001)
+            (Some("Admin".into()), 0b111)
         );
         let reasons = compute_person_access_reasons(Some(&view), false, &teams, false);
         assert_eq!(
@@ -447,7 +442,7 @@ mod tests {
                 .iter()
                 .map(|r| (r.kind, r.applies))
                 .collect::<Vec<_>>(),
-            [(AccessReason::Direct, true), (AccessReason::Owner, false)]
+            [(AccessReason::Direct, true), (AccessReason::Owner, true)]
         );
     }
 

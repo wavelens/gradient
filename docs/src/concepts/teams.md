@@ -35,7 +35,7 @@ A grant links one team to one project or cache. Each grant controls one kind of 
 | Project | Workers | Team workers take the project's jobs |
 | Cache | Users with a role | Members receive that cache role |
 
-Set that person's role with direct membership. Team grants apply only to people who don't have direct membership. Remove direct membership to fall back to the team role. Find every person with access and the origin of that access on the **Members** page for a project or cache.
+Roles add up. A person with direct membership and team grants has the permissions of all these roles. A direct role can't limit a team role. Find every person with access and the origin of that access on the **Members** page for a project or cache.
 
 ## Requests
 
@@ -47,7 +47,7 @@ A grant requires consent from two parties: the project or cache, and the team.
 | Member management rights only | A pending request appears on the team page and stays there until a team Admin approves it |
 | Either party | Can revoke the grant |
 
-Activation of the team's workers within an existing grant requires a team Admin.
+Only a team Admin can enable access for team members or team workers inside an existing grant.
 
 ## Team Workers
 

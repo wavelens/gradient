@@ -456,7 +456,7 @@ pub async fn team_cache_grants_reaching_user<C: ConnectionTrait>(
 mod tests {
     use super::*;
     use gradient_fixtures::mock::mock_db;
-    use gradient_types::permissions::{admin_mask, cache_write_mask, view_mask};
+    use gradient_types::permissions::{admin_mask, cache_write_mask};
 
     fn access(role: RoleId) -> MProjectAccess {
         MProjectAccess {
@@ -601,7 +601,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_direct_role_overrides_a_stronger_team_grant() {
+    async fn a_direct_role_and_a_team_grant_add_up() {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
         team_member_with_project(&conn).await;
@@ -626,13 +626,13 @@ mod tests {
             .await
             .expect("the mask reads");
 
-        assert_eq!(with_direct_row, Some(view_mask()));
+        assert_eq!(with_direct_row, Some(admin_mask()));
         assert_eq!(with_team_grant_only, Some(admin_mask()));
         db.finish().await;
     }
 
     #[tokio::test]
-    async fn a_direct_cache_role_overrides_a_stronger_team_grant() {
+    async fn a_direct_cache_role_and_a_team_grant_add_up() {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
         team_member_with_project(&conn).await;
@@ -665,8 +665,8 @@ mod tests {
         .expect("the mask reads")
         .expect("access");
 
-        assert_eq!(grant.role.as_deref(), Some("View"));
-        assert!(grant.permissions & cache_write_mask() != cache_write_mask());
+        assert_eq!(grant.role.as_deref(), Some("Write"));
+        assert_eq!(grant.permissions & cache_write_mask(), cache_write_mask());
         db.finish().await;
     }
 
