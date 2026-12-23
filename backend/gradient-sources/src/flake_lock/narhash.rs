@@ -22,13 +22,19 @@ const MAX_ENTRY_HEADER_BYTES: u64 = 1024 * 1024;
 
 pub async fn nar_hash_of_dir(path: &Path) -> Result<String> {
     let mut stream = harmonia_file_nar::NarByteStream::new(path.to_path_buf());
-    let mut hasher = Sha256::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("read NAR byte stream")?;
-        hasher.update(&chunk);
-    }
-
-    let digest = hasher.finalize();
+    let runtime = tokio::runtime::Handle::current();
+    let digest = run_cancellable_git_operation(move || {
+        runtime.block_on(async {
+            let mut hasher = Sha256::new();
+            while let Some(chunk) = stream.next().await {
+                check_caller_waiting()?;
+                hasher.update(&chunk.context("read NAR byte stream")?);
+            }
+            anyhow::Ok(hasher.finalize())
+        })
+    })
+    .await
+    .context("hash task panicked")??;
 
     Ok(format!(
         "sha256-{}",
@@ -129,8 +135,12 @@ fn extract_targz_stripped(archive: impl Read, dest: &Path) -> Result<()> {
         {
             bail!("tar entry {} outside the source directory", path.display());
         }
-        if entry.header().entry_type().is_hard_link() {
-            bail!("tar entry {} is a hard link", path.display());
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
+            bail!(
+                "tar entry {} is not a regular file, directory or symlink",
+                path.display()
+            );
         }
         check_existing_ancestor_directories_are_not_symlinks(dest, &stripped)?;
 
@@ -263,8 +273,15 @@ mod tests {
     }
 
     #[test]
-    fn a_hard_link_entry_is_rejected() {
-        let (_outer, outcome) = extract(&[(b"repo-abc/link", tar::EntryType::Link, b"")]);
-        assert!(outcome.is_err());
+    fn hard_links_sparse_files_and_devices_are_rejected() {
+        for kind in [
+            tar::EntryType::Link,
+            tar::EntryType::GNUSparse,
+            tar::EntryType::Char,
+            tar::EntryType::Fifo,
+        ] {
+            let (_outer, outcome) = extract(&[(b"repo-abc/link", kind, b"")]);
+            assert!(outcome.is_err(), "{kind:?}");
+        }
     }
 }

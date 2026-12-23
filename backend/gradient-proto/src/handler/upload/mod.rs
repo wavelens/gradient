@@ -612,7 +612,7 @@ impl InboundContext<'_> {
             )
             .await;
         match admitted {
-            Ok(reserved) => reserved.err().map(|reason| {
+            Ok(refusal) => refusal.map(|reason| {
                 if let Some(assignment_id) = self.active.assignment_id(job_id) {
                     self.active.mark_cache_full(job_id, assignment_id);
                 }
