@@ -209,7 +209,7 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
             let (lock, added, generated_flake_pins) = match generated {
                 Some((pins, added)) => (validate_flake_lock(&added, job)?, added, Some(pins)),
                 None => {
-                    let mut lock = parse_and_validate_optional_flake_lock(lock_bytes, job)?;
+                    let lock = parse_and_validate_optional_flake_lock(lock_bytes, job)?;
                     if let Some(spec) = &job.input_update
                         && let Some(updated) = run_input_update(
                             spec,
@@ -220,9 +220,11 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
                         )
                         .await?
                     {
-                        lock = parse_and_validate_optional_flake_lock(Some(updated), job)?;
+                        let (lock, added) = validate_updated_flake_lock(updated, job)?;
+                        (lock, added, None)
+                    } else {
+                        (lock, Vec::new(), None)
                     }
-                    (lock, Vec::new(), None)
                 }
             };
 
@@ -393,12 +395,27 @@ async fn lock_channels_and_generate_flake(
             path: dir.join("flake.nix"),
             contents: flake_nix.into_bytes(),
         },
-        AddedFile {
-            path: dir.join("flake.lock"),
-            contents: gradient_sources::legacy_flake::generate_flake_lock(&pinned).into_bytes(),
-        },
+        flake_lock_entry(
+            job,
+            gradient_sources::legacy_flake::generate_flake_lock(&pinned).into_bytes(),
+        ),
     ];
     Ok(Some((pinned, added)))
+}
+
+fn flake_lock_entry(job: &FlakeJob, contents: Vec<u8>) -> AddedFile {
+    AddedFile {
+        path: Path::new(job.flake_dir.as_deref().unwrap_or("")).join("flake.lock"),
+        contents,
+    }
+}
+
+fn validate_updated_flake_lock(
+    updated: Vec<u8>,
+    job: &FlakeJob,
+) -> Result<(Option<ValidatedFlakeLock>, Vec<AddedFile>)> {
+    let added = vec![flake_lock_entry(job, updated)];
+    Ok((validate_flake_lock(&added, job)?, added))
 }
 
 async fn lock_channels(
@@ -1502,6 +1519,35 @@ mod tests {
 
         outcome.unwrap();
         assert!(reporter.input_requests().is_empty(), "no InputRequest");
+    }
+
+    #[test]
+    fn an_input_update_evaluates_the_source_with_the_updated_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let committed = r#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+        let updated = r#"{"nodes":{"root":{"inputs":{}}},"root":"root","version":7}"#;
+        let sha = committed_repo(
+            tmp.path(),
+            &[("nix/flake.nix", "{}"), ("nix/flake.lock", committed)],
+        );
+        let job = FlakeJob {
+            flake_dir: Some("nix".into()),
+            ..repository_job(tmp.path(), sha.clone())
+        };
+
+        let (lock, added) = validate_updated_flake_lock(updated.as_bytes().to_vec(), &job).unwrap();
+        let nar = super::super::source::nar_of_commit(
+            &tmp.path().to_string_lossy(),
+            &sha,
+            &Default::default(),
+            &added,
+        )
+        .unwrap();
+
+        assert_eq!(lock.unwrap().raw_lock_file_bytes(), updated.as_bytes());
+        let nar = String::from_utf8_lossy(&nar);
+        assert!(nar.contains(updated), "{nar}");
+        assert!(!nar.contains(committed), "{nar}");
     }
 
     #[tokio::test]
