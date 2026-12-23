@@ -215,11 +215,14 @@ fn check_out_into(
     Ok(())
 }
 
-pub fn commit_working_tree(dir: &Path, message: &str) -> Result<String> {
-    let repo = match Repository::open(dir) {
-        Ok(repo) => repo,
-        Err(_) => Repository::init(dir).context("init the repository")?,
-    };
+pub fn open_or_init_repo(dir: &Path) -> Result<Repository> {
+    match Repository::open(dir) {
+        Ok(repo) => Ok(repo),
+        Err(_) => Repository::init(dir).context("init the repository"),
+    }
+}
+
+pub fn commit_working_tree(repo: &Repository, message: &str) -> Result<String> {
     let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
     let mut index = repo.index().context("open the index")?;
     index.clear().context("clear the index")?;

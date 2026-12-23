@@ -431,7 +431,7 @@ pub fn check_manifest_path(path: &str) -> Result<(), InputError> {
 
     let has_invalid_component = path
         .split('/')
-        .any(|segment| matches!(segment, "" | "." | ".."));
+        .any(|segment| matches!(segment, "" | "." | "..") || segment.eq_ignore_ascii_case(".git"));
 
     if has_invalid_component {
         return Err(InputError::ManifestPathInvalidComponent(path.to_string()));
@@ -517,6 +517,16 @@ mod tests {
         assert!(check_manifest_path("../escape").is_err());
         assert!(check_manifest_path("foo/../bar").is_err());
         assert!(check_manifest_path("a/./b").is_err());
+    }
+
+    #[test]
+    fn rejects_git_data_and_accepts_other_git_files() {
+        for path in [".git/config", ".GIT/config", ".git", "module/.git/HEAD"] {
+            assert!(check_manifest_path(path).is_err(), "{path}");
+        }
+        for path in [".gitignore", ".github/ci.yml", "a.git/b"] {
+            assert!(check_manifest_path(path).is_ok(), "{path}");
+        }
     }
 
     #[test]

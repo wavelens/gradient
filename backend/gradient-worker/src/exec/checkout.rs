@@ -80,7 +80,7 @@ pub async fn checkout_work(
                 .map_err(store_path_failure)?;
             checkout_uploaded_tree(work, store_path, base, credentials, updater)
                 .await
-                .map_err(BuildError::transient)
+                .map_err(checkout_failure)
         }
         WorkSource::Git {
             url,
@@ -133,14 +133,30 @@ async fn checkout_uploaded_tree(
         .with_context(|| format!("check out {store_path} into the work directory"))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The uploaded source has an entry `{0}` at its top level. Remove it from the upload.")]
+struct GitEntryInSourceError(String);
+
 fn checkout_uploaded_tree_blocking(
     from: &Path,
     to: &Path,
     stopped: &CancellationToken,
 ) -> Result<String> {
+    reject_top_level_git_entry(from)?;
+    let repo = gradient_sources::open_or_init_repo(to)?;
     remove_entries_except_git(to)?;
     copy_writable_tree(from, to, stopped)?;
-    gradient_sources::commit_working_tree(to, "Files uploaded by gradient run")
+    gradient_sources::commit_working_tree(&repo, "Files uploaded by gradient run")
+}
+
+fn reject_top_level_git_entry(uploaded: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(uploaded)? {
+        let name = entry?.file_name();
+        if name.eq_ignore_ascii_case(".git") {
+            return Err(GitEntryInSourceError(name.to_string_lossy().into_owned()).into());
+        }
+    }
+    Ok(())
 }
 
 fn remove_entries_except_git(dir: &Path) -> std::io::Result<()> {
@@ -210,6 +226,13 @@ fn store_path_failure(error: anyhow::Error) -> BuildError {
         .chain()
         .any(|cause| cause.is::<MissingInputs>() || cause.is::<SubstituteNotOnUpstream>());
     match missing_everywhere {
+        true => BuildError::permanent(error),
+        false => BuildError::transient(error),
+    }
+}
+
+fn checkout_failure(error: anyhow::Error) -> BuildError {
+    match error.is::<GitEntryInSourceError>() {
         true => BuildError::permanent(error),
         false => BuildError::transient(error),
     }
@@ -410,7 +433,11 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         std::fs::write(work.path().join("flake.nix"), "{ }").unwrap();
         std::fs::write(work.path().join("removed-locally"), "x").unwrap();
-        let base = gradient_sources::commit_working_tree(work.path(), "base").unwrap();
+        let base = gradient_sources::commit_working_tree(
+            &gradient_sources::open_or_init_repo(work.path()).unwrap(),
+            "base",
+        )
+        .unwrap();
         let store = tempfile::tempdir().unwrap();
         let edited = store.path().join("flake.nix");
         std::fs::write(&edited, "{ edited = true; }").unwrap();
@@ -442,6 +469,36 @@ mod tests {
         let repo = git2::Repository::open(work.path()).unwrap();
         let head = repo.head().unwrap().peel_to_commit().unwrap();
         assert_eq!((head.id().to_string(), head.parent_count()), (start, 0));
+    }
+
+    #[test]
+    fn uploaded_git_directory_fails_the_job_and_reads_no_file_of_the_worker() {
+        let worker_files = tempfile::tempdir().unwrap();
+        std::fs::write(worker_files.path().join("token"), "worker file").unwrap();
+        for name in [".git", ".Git"] {
+            let store = tempfile::tempdir().unwrap();
+            let uploaded = git2::Repository::init(store.path()).unwrap();
+            uploaded
+                .config()
+                .unwrap()
+                .set_str("core.worktree", worker_files.path().to_str().unwrap())
+                .unwrap();
+            if name != ".git" {
+                std::fs::rename(store.path().join(".git"), store.path().join(name)).unwrap();
+            }
+            let work = tempfile::tempdir().unwrap();
+
+            let error = checkout_uploaded_tree_blocking(
+                store.path(),
+                work.path(),
+                &CancellationToken::new(),
+            )
+            .context("check out")
+            .unwrap_err();
+
+            assert_eq!(checkout_failure(error).kind, BuildFailureKind::Permanent);
+            assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
+        }
     }
 
     #[test]
