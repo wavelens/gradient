@@ -112,7 +112,7 @@ pub async fn get_build_log(
     operation_id = "streamBuildLog",
     tag = "builds",
     summary = "Stream build log",
-    description = "Open a streaming NDJSON response: emit the full existing log first, then\nstream new chunks as they arrive. Close the stream once the build has left\nthe `Building` state. Chunks hold no more than 256 KiB each, split at a\nline end. Empty strings arrive as keepalives at stream start and after\n15 seconds without output. Ignore them.",
+    description = "Open a streaming NDJSON response: emit the full existing log first, then\nstream new chunks as they arrive. Close the stream once the build has left\nthe `Building` state. Chunks hold no more than 256 KiB each, split at a\nline end. Empty strings arrive as keepalives at stream start and after\n15 seconds without output. Ignore them.\n\nServers that can't read the log or the database abort the response instead of\nending it. Connect again to get the log from the start.",
     params(("build" = BuildJobId, Path)),
     responses((status = OK, description = "NDJSON log stream", body = String, content_type = "application/x-ndjson"), WebError)
 )]
@@ -159,6 +159,7 @@ pub(crate) async fn post_build_log(
                 Ok(None) => break,
                 Err(e) => {
                     tracing::warn!(%shared_build_id, error = %e, "build log stream could not load the build");
+                    yield Err(axum::Error::new(e));
                     break;
                 }
             };
@@ -167,15 +168,22 @@ pub(crate) async fn post_build_log(
                 continue;
             }
 
-            let Ok(Some(attempt)) = latest_attempt_id(&state.web_db, shared_build_id).await else {
-                break;
+            let attempt = match latest_attempt_id(&state.web_db, shared_build_id).await {
+                Ok(Some(attempt)) => attempt,
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(%shared_build_id, error = %e, "The stream of the build log failed to load the build attempt");
+                    yield Err(axum::Error::new(e));
+                    break;
+                }
             };
 
             match tail.appended(&state.web_db, state.log_storage.as_ref(), attempt).await {
                 Ok(text) if text.is_empty() => {}
-                Ok(text) => yield text,
+                Ok(text) => yield Ok(text),
                 Err(e) => {
                     tracing::warn!(%shared_build_id, error = %e, "build log stream could not read the log");
+                    yield Err(axum::Error::new(e));
                     break;
                 }
             }
@@ -187,7 +195,7 @@ pub(crate) async fn post_build_log(
     };
 
     let mut response =
-        StreamBodyAs::json_nl(crate::endpoints::log_stream::keepalive_chunks(stream))
+        StreamBodyAs::json_nl_with_errors(crate::endpoints::log_stream::keepalive_chunks(stream))
             .into_response();
 
     response

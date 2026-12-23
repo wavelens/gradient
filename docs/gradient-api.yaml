@@ -3493,6 +3493,9 @@ paths:
         the `Building` state. Chunks hold no more than 256 KiB each, split at a
         line end. Empty strings arrive as keepalives at stream start and after
         15 seconds without output. Ignore them.
+
+        Servers that can't read the log or the database abort the response instead of
+        ending it. Connect again to get the log from the start.
       operationId: streamBuildLog
       parameters:
       - name: build
@@ -7020,6 +7023,9 @@ paths:
         Chunks hold no more than 256 KiB each, split at a line end. Empty strings
         arrive as keepalives at stream start and after 15 seconds without output.
         Ignore them.
+
+        Servers that can't read the log or the database abort the response instead of
+        ending it. Connect again to get the log from the start.
       operationId: streamEvaluationLogs
       parameters:
       - name: evaluation

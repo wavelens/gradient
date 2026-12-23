@@ -12,22 +12,26 @@ pub const KEEPALIVE: Duration = Duration::from_secs(15);
 pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Idle proxies cut a silent stream, and the client drops a chunk above its line cap.
-pub fn keepalive_chunks<S>(inner: S) -> impl Stream<Item = String>
+pub fn keepalive_chunks<S, E>(inner: S) -> impl Stream<Item = Result<String, E>>
 where
-    S: Stream<Item = String>,
+    S: Stream<Item = Result<String, E>>,
 {
     stream! {
-        yield String::new();
+        yield Ok(String::new());
         pin_mut!(inner);
         loop {
             match tokio::time::timeout(KEEPALIVE, inner.next()).await {
-                Ok(Some(chunk)) => {
+                Ok(Some(Ok(chunk))) => {
                     for piece in split_chunk(chunk) {
-                        yield piece;
+                        yield Ok(piece);
                     }
                 }
+                Ok(Some(Err(e))) => {
+                    yield Err(e);
+                    break;
+                }
                 Ok(None) => break,
-                Err(_) => yield String::new(),
+                Err(_) => yield Ok(String::new()),
             }
         }
     }
@@ -90,18 +94,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_silent_stream_sends_empty_keepalives_and_ends_with_its_source() {
-        let (tx, rx) = futures::channel::mpsc::unbounded::<String>();
+    async fn a_silent_stream_sends_empty_keepalives_and_ends_with_the_error_of_its_source() {
+        let (tx, rx) = futures::channel::mpsc::unbounded::<Result<String, String>>();
         let out = keepalive_chunks(rx);
         pin_mut!(out);
 
-        assert_eq!(out.next().await.as_deref(), Some(""));
-        tx.unbounded_send("a> first\n".into()).unwrap();
-        assert_eq!(out.next().await.as_deref(), Some("a> first\n"));
+        assert_eq!(out.next().await, Some(Ok(String::new())));
+        tx.unbounded_send(Ok("a> first\n".into())).unwrap();
+        assert_eq!(out.next().await, Some(Ok("a> first\n".into())));
 
         let quiet_sender = async move {
             tokio::time::sleep(KEEPALIVE * 2 + Duration::from_secs(1)).await;
-            tx.unbounded_send("a> second\n".into()).unwrap();
+            tx.unbounded_send(Ok("a> second\n".into())).unwrap();
+            tx.unbounded_send(Err("log unreadable".into())).unwrap();
             drop(tx);
         };
         let rest = async {
@@ -113,6 +118,15 @@ mod tests {
         };
         let ((), items) = tokio::join!(quiet_sender, rest);
 
-        assert_eq!(items, ["", "", "a> second\n"]);
+        let shown = |text: &str| Ok(text.to_owned());
+        assert_eq!(
+            items,
+            [
+                shown(""),
+                shown(""),
+                shown("a> second\n"),
+                Err("log unreadable".to_owned())
+            ]
+        );
     }
 }

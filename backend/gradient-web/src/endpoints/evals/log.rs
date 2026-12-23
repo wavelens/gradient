@@ -104,7 +104,7 @@ async fn read_new_lines(
     operation_id = "streamEvaluationLogs",
     tag = "evals",
     summary = "Stream evaluation logs",
-    description = "Open a streaming NDJSON response: replay the stored logs of all builds\nfirst, then follow the derivations still building. A derivation-name\nprefix opens each line. Keep the stream open until the evaluation itself\nhas reached Completed, Failed or Aborted, not merely until no build is\npending, so an evaluation without builds yet still has its stream.\nEvaluation-level messages are not part of this stream. Fetch them from\n`GET /evals/{evaluation}/messages`.\n\nChunks hold no more than 256 KiB each, split at a line end. Empty strings\narrive as keepalives at stream start and after 15 seconds without output.\nIgnore them.",
+    description = "Open a streaming NDJSON response: replay the stored logs of all builds\nfirst, then follow the derivations still building. A derivation-name\nprefix opens each line. Keep the stream open until the evaluation itself\nhas reached Completed, Failed or Aborted, not merely until no build is\npending, so an evaluation without builds yet still has its stream.\nEvaluation-level messages are not part of this stream. Fetch them from\n`GET /evals/{evaluation}/messages`.\n\nChunks hold no more than 256 KiB each, split at a line end. Empty strings\narrive as keepalives at stream start and after 15 seconds without output.\nIgnore them.\n\nServers that can't read the log or the database abort the response instead of\nending it. Connect again to get the log from the start.",
     params(("evaluation" = EvaluationId, Path)),
     responses((status = OK, description = "NDJSON log stream", body = String, content_type = "application/x-ndjson"), WebError)
 )]
@@ -134,6 +134,7 @@ pub async fn post_evaluation_builds(
                 Ok(jobs) => jobs,
                 Err(e) => {
                     error!(error = %e, "Failed to query builds");
+                    yield Err(axum::Error::new(e));
                     break;
                 }
             };
@@ -163,9 +164,10 @@ pub async fn post_evaluation_builds(
 
                 match read_new_lines(&state.web_db, &state.log_storage, shared_build.id, entry, finished).await {
                     Ok(lines) if lines.is_empty() => {}
-                    Ok(lines) => yield lines.join("\n") + "\n",
+                    Ok(lines) => yield Ok(lines.join("\n") + "\n"),
                     Err(e) => {
                         warn!(shared_build_id = %shared_build.id, error = %e, "log stream for evaluation failed to read the build log");
+                        yield Err(axum::Error::new(e));
                         break 'poll_evaluation_builds;
                     }
                 }
@@ -175,13 +177,14 @@ pub async fn post_evaluation_builds(
             // The stream must stay open until the evaluation itself has finished. At the start it
             // is still evaluating and is carrying no build_job yet.
             if !any_pending {
-                let still_active = by_id::<EEvaluation, _>(&state.web_db, evaluation.id).await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|e| e.status.is_active());
-                if !still_active {
-                    yield "".to_string();
-                    break;
+                match by_id::<EEvaluation, _>(&state.web_db, evaluation.id).await {
+                    Ok(Some(e)) if e.status.is_active() => {}
+                    Ok(_) => break,
+                    Err(e) => {
+                        error!(error = %e, "Failed to query evaluation status");
+                        yield Err(axum::Error::new(e));
+                        break;
+                    }
                 }
             }
 
@@ -189,7 +192,7 @@ pub async fn post_evaluation_builds(
         }
     };
 
-    Ok(StreamBodyAs::json_nl(
+    Ok(StreamBodyAs::json_nl_with_errors(
         crate::endpoints::log_stream::keepalive_chunks(stream),
     ))
 }
