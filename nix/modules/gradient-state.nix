@@ -134,7 +134,7 @@
         type = types.nullOr secretFilePathType;
         default = null;
         description = ''
-          A file to store a hashed password. Set `null` to create the account without a local password. The first external sign-in can link to that account only if OIDC or another login provider can report a verified email address equal to `email`.
+          A file to store a hashed password. Set `null` to create the account without a local password. That user can sign in only through an identity in `sign_in_identities`.
         '';
       };
 
@@ -142,7 +142,7 @@
         type = types.nullOr types.str;
         default = null;
         description = ''
-          UUID of an existing account to take over. Use ``null`` to map a declared user only to an account with the same username in a previous state file. Accounts from another source (registration, SCIM, external sign-in) fall under state management with this option. Servers without this option skip a declared user with a username or email address on one of those accounts and log an error. Takeovers of accounts from another source remove the password, sessions, API keys not declared here, external ID links and SCIM external ID. New passwords come from the declared password_file. Previous owners then lose all access. Servers create a user with that UUID when no accounts with that UUID exist. State exports include this value only for users already in the state file.
+          UUID of an existing account to take over. Use ``null`` to map a declared user only to an account with the same username in a previous state file. Accounts from another source (registration, SCIM, external sign-in) fall under state management with this option. Servers without this option skip a declared user with a username or email address on one of those accounts and log an error. Takeovers of accounts from another source remove the password, sessions, API keys not declared here, memberships, invitations, external ID links and SCIM external ID. New passwords come from the declared password_file. Previous owners then lose all access. Servers create a user with that UUID when no accounts with that UUID exist. State exports include this value only for users already in the state file.
         '';
       };
 
@@ -156,6 +156,27 @@
         type = types.bool;
         default = false;
         description = "Whether the user is a superuser.";
+      };
+
+      sign_in_identities = mkOption {
+        default = [ ];
+        example = [{
+          issuer = "https://idp.example.com";
+          subject = "248289761001";
+        }];
+        description = "External sign-in identities that belong to this user. Users in the state file can sign in through OIDC or other login providers only with an identity in this list or an existing link. Gradient never links these users by email address. The server logs show the issuer and subject of refused sign-ins.";
+        type = types.listOf (types.submodule {
+          options = {
+            issuer = mkOption {
+              type = types.str;
+              description = "Issuer URL of the login provider (`iss` claim for OIDC).";
+            };
+            subject = mkOption {
+              type = types.str;
+              description = "Stable ID of the user at the login provider (`sub` claim for OIDC).";
+            };
+          };
+        });
       };
     };
   });

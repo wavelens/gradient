@@ -9,15 +9,34 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use url::Url;
 
+/// An email address that the sign-in provider confirmed. A first sign-in with this address can take over an existing account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedEmail(String);
+
+impl VerifiedEmail {
+    pub fn from_verified(address: String, verified: bool) -> Option<Self> {
+        (verified && !address.is_empty()).then_some(Self(address))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverwrittenAccountFields {
+    pub email: bool,
+    pub display_name: bool,
+}
+
 pub struct ExternalIdentity {
     pub issuer: String,
     pub subject: String,
     pub username: String,
-    /// Only a provider-verified address. A verified email address can claim an existing unlinked account. Use None for an unverified address.
-    pub email: Option<String>,
+    pub email: Option<VerifiedEmail>,
     pub name: Option<String>,
     pub groups: Option<Vec<String>>,
-    pub refresh_profile: bool,
+    pub overwritten_fields: OverwrittenAccountFields,
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -7,6 +7,7 @@
 use crate::config::StateConfiguration;
 use crate::provisioning::{DynError, apply_state_to_database};
 use crate::{LocalServerState, StateCheckSettings};
+use gradient_db::user_identities;
 use gradient_db::users::{ValidatedNewUser, insert_user_account};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::rows;
@@ -676,8 +677,7 @@ async fn insert_team_with_member(
 }
 
 #[tokio::test]
-async fn test_take_over_of_scim_account_by_id_removes_sign_in_group_sync_and_scim_group_memberships_and_keeps_api_and_declared_memberships()
- {
+async fn take_over_of_scim_account_by_id_keeps_only_declared_memberships() {
     let test_db = TestDatabase::create().await;
     let db = test_db.connection();
     let carol = insert_user_account(
@@ -694,7 +694,7 @@ async fn test_take_over_of_scim_account_by_id_removes_sign_in_group_sync_and_sci
     .await
     .unwrap();
     insert_team_with_member(&db, "a", &carol, TeamMemberSource::SignInGroupSync).await;
-    let b = insert_team_with_member(&db, "b", &carol, TeamMemberSource::Api).await;
+    insert_team_with_member(&db, "b", &carol, TeamMemberSource::Api).await;
     insert_team_with_member(&db, "c", &carol, TeamMemberSource::ScimGroup).await;
     let e = insert_team_with_member(&db, "e", &carol, TeamMemberSource::SignInGroupSync).await;
     let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
@@ -714,7 +714,7 @@ async fn test_take_over_of_scim_account_by_id_removes_sign_in_group_sync_and_sci
 
     state.apply(&db, &state_json, true).await.unwrap();
 
-    let mut memberships: Vec<(TeamId, TeamMemberSource)> = test_db
+    let memberships: Vec<(TeamId, TeamMemberSource)> = test_db
         .rows::<ETeamUser>()
         .await
         .into_iter()
@@ -723,11 +723,92 @@ async fn test_take_over_of_scim_account_by_id_removes_sign_in_group_sync_and_sci
             (row.team, row.source)
         })
         .collect();
-    memberships.sort_by_key(|(team, _)| *team);
+    assert_eq!(memberships, vec![(e, TeamMemberSource::State)]);
+    test_db.finish().await;
+}
+
+#[tokio::test]
+async fn declared_sign_in_identities_are_linked_exported_and_replaced_per_issuer() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    let declare = |subject: &str| {
+        serde_json::json!({ "users": { "ops": {
+            "username": "ops", "name": "Ops", "email": "ops@corp.io", "superuser": true,
+            "sign_in_identities": [{ "issuer": "https://idp.example.com", "subject": subject }]
+        } } })
+        .to_string()
+    };
+    let links = async || -> Vec<(String, String)> {
+        test_db
+            .rows::<EUserIdentity>()
+            .await
+            .into_iter()
+            .map(|link| (link.issuer, link.subject))
+            .collect()
+    };
+    state.apply(&db, &declare("one"), true).await.unwrap();
     assert_eq!(
-        memberships,
-        vec![(b, TeamMemberSource::Api), (e, TeamMemberSource::State)]
+        links().await,
+        [("https://idp.example.com".into(), "one".into())]
     );
+    let ops = test_db.rows::<EUser>().await.remove(0);
+    user_identities::insert(&db, ops.id, "https://other.example.com", "ops")
+        .await
+        .unwrap();
+    let session = MSession {
+        user_id: ops.id,
+        ..rows::live_session(SessionId::now_v7())
+    };
+    session.into_active_model().insert(&db).await.unwrap();
+
+    state.apply(&db, &declare("one"), true).await.unwrap();
+    assert_eq!(test_db.rows::<ESession>().await.len(), 1);
+    assert_eq!(links().await.len(), 2);
+
+    state.apply(&db, &declare("two"), true).await.unwrap();
+    assert!(test_db.rows::<ESession>().await.is_empty());
+    let mut linked = links().await;
+    linked.sort();
+    assert_eq!(
+        linked,
+        [
+            ("https://idp.example.com".to_owned(), "two".to_owned()),
+            ("https://other.example.com".to_owned(), "ops".to_owned()),
+        ]
+    );
+    let exported = crate::export::export_state(&db).await.unwrap();
+    let exported: Vec<_> = exported.users["ops"]
+        .sign_in_identities
+        .iter()
+        .map(|identity| identity.subject.as_str())
+        .collect();
+    assert_eq!(exported, ["two", "ops"]);
+    test_db.finish().await;
+}
+
+#[tokio::test]
+async fn declared_sign_in_identity_of_another_account_stays_with_that_account() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    let alice =
+        insert_publicly_registered_account_with_password_hash(&db, "alice", "alice@x.io").await;
+    user_identities::insert(&db, alice.id, "https://idp.example.com", "one")
+        .await
+        .unwrap();
+    let state_json = serde_json::json!({ "users": { "ops": {
+        "username": "ops", "name": "Ops", "email": "ops@corp.io",
+        "sign_in_identities": [{ "issuer": "https://idp.example.com", "subject": "one" }]
+    } } });
+
+    TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new()
+        .apply(&db, &state_json.to_string(), true)
+        .await
+        .unwrap();
+
+    let links = test_db.rows::<EUserIdentity>().await;
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].user, alice.id);
     test_db.finish().await;
 }
 

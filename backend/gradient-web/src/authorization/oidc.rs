@@ -9,8 +9,8 @@ use super::jwt::{sign_claims, verify_claims};
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{Duration, Utc};
-use gradient_core::ExternalIdentity;
 use gradient_core::ServerState;
+use gradient_core::{ExternalIdentity, OverwrittenAccountFields, VerifiedEmail};
 use gradient_db::users::VerifiedFactForSessionOrCredentialCreation;
 use gradient_types::input::load_secret;
 use gradient_types::*;
@@ -324,7 +324,10 @@ fn verify_id_token_with_jwks(
 }
 
 fn external_identity(claims: IdTokenClaims) -> ExternalIdentity {
-    let email = claims.email.clone().filter(|_| claims.is_email_verified());
+    let email_verified = claims.is_email_verified();
+    let email = claims
+        .email
+        .and_then(|email| VerifiedEmail::from_verified(email, email_verified));
     let username = claims
         .preferred_username
         .unwrap_or_else(|| claims.sub.clone());
@@ -335,7 +338,10 @@ fn external_identity(claims: IdTokenClaims) -> ExternalIdentity {
         email,
         name: claims.name,
         groups: Some(claims.groups),
-        refresh_profile: true,
+        overwritten_fields: OverwrittenAccountFields {
+            email: true,
+            display_name: true,
+        },
     }
 }
 
@@ -367,7 +373,11 @@ mod tests {
             (serde_json::Value::Null, None),
         ] {
             let identity = external_identity(claims(verified.clone()));
-            assert_eq!(identity.email.as_deref(), expected, "{verified}");
+            assert_eq!(
+                identity.email.as_ref().map(VerifiedEmail::as_str),
+                expected,
+                "{verified}"
+            );
         }
     }
 

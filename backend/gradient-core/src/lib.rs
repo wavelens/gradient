@@ -18,6 +18,7 @@ pub use gradient_graph::Graph;
 pub use gradient_pool::{WorkerJob, WorkerJobPolicy};
 pub use login_provider::{
     AuthorizeRequest, CodeExchange, ExternalIdentity, LoginMethods, LoginProvider, LoginRefusal,
+    OverwrittenAccountFields, VerifiedEmail,
 };
 pub use state_root::{
     AppState, BUILD_PROGRESS_TTL, EVAL_PROGRESS_TTL, EvalMemberThunks, FlakeNixAnswerCache,

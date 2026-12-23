@@ -505,6 +505,27 @@ pub async fn delete_unverified_never_signed_in_account<C: ConnectionTrait>(
     Ok(deleted.rows_affected > 0)
 }
 
+pub async fn release_unverified_email<C: ConnectionTrait>(
+    db: &C,
+    holder: &MUser,
+) -> Result<(), DbErr> {
+    if delete_unverified_never_signed_in_account(db, holder.id).await? {
+        tracing::warn!(
+            username = %holder.username,
+            account_id = %holder.id,
+            "Deleted an unverified registration that nobody signed in to. The verified owner of its email address needs the address."
+        );
+        return Ok(());
+    }
+    clear_user_email(db, holder.id).await?;
+    tracing::warn!(
+        username = %holder.username,
+        account_id = %holder.id,
+        "Removed the email address from this account. The account never verified the address, and another user is the verified owner."
+    );
+    Ok(())
+}
+
 pub async fn clear_user_email<C: ConnectionTrait>(db: &C, user: UserId) -> Result<(), DbErr> {
     AUser {
         id: Set(user),

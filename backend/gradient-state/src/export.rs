@@ -11,6 +11,7 @@ use super::{
     StateProjectTeam, StateRole, StateTask, StateTeam, StateTeamMember, StateTrigger,
     StateUpstream, StateUser, StateWorker,
 };
+use crate::ExternalIdentity;
 use gradient_db::git_host_connections::GitHostConnectionOwnerByDatabaseId;
 use gradient_entity::api::ApiKeyOwner;
 use gradient_entity::cache_upstream::CacheUpstreamKind;
@@ -26,7 +27,7 @@ use gradient_types::permissions::{
 use gradient_types::triggers::TriggerConfig;
 use gradient_util::http_base_url::upstream_cache_url_for_display_without_username_password_query_and_fragment;
 use gradient_util::nix_literal::nix_string;
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
 use std::collections::{BTreeMap, HashMap};
 
 const SECRET_KEYS: &[&str] = &[
@@ -100,6 +101,10 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         .all(db)
         .await?;
     let cache_users = gradient_entity::cache_user::Entity::find().all(db).await?;
+    let identities = gradient_entity::user_identity::Entity::find()
+        .order_by_asc(gradient_entity::user_identity::Column::Issuer)
+        .all(db)
+        .await?;
     let project_caches = gradient_entity::project_cache::Entity::find()
         .all(db)
         .await?;
@@ -160,6 +165,14 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 password_file: None,
                 email_verified: u.email_verified,
                 superuser: u.superuser,
+                sign_in_identities: identities
+                    .iter()
+                    .filter(|identity| identity.user == u.id)
+                    .map(|identity| ExternalIdentity {
+                        issuer: identity.issuer.clone(),
+                        subject: identity.subject.clone(),
+                    })
+                    .collect(),
             },
         );
     }

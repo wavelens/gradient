@@ -317,6 +317,23 @@ ORDER BY cache.name, stored.package;
 - SCIM can now delete an account that created a project, cache, task, action, webhook, or connection to a Git host. These entries remain and `created_by` can be `null` in API responses.
 - CLIs before 2.2 cannot read lists of projects, caches and tasks with a `null` in `created_by`. Update them before the first deletion of such an account.
 
+### External Sign-In
+
+- The first external sign-in no longer links superusers or users of the state file by email address. Add the issuer and subject to `sign_in_identities` for each of these users. Existing links stay valid.
+- Accounts with an unverified email address lose that address when their verified owners sign in through a provider. Gradient deletes such an account if nobody ever signed in to it.
+- New registrations have an unverified email address on instances without required email verification. A change of the address also makes it unverified.
+- Claims of accounts with an unverified email address remove the memberships and pending invitations. Accounts with verified addresses keep both.
+- Takeovers through `existing_account_id` also remove all memberships and pending invitations.
+
+### Roles, Invitations and Keys
+
+- Direct roles and team roles now add up. Members with both have the permissions of both roles.
+- Invitations stay valid only while the sender can still invite with that role. Gradient checks the sender again on acceptance.
+- Only a team Admin can enable access for team members or team workers inside an existing grant.
+- Deactivation of an account deletes its sessions, API keys and SSH keys. A changed password in the state file deletes them too. A later activation can't restore them.
+- **Revoke All Access** also ends the sessions, deletes the keys and removes the superuser flag. Superusers can't use the button on their own account.
+- A changed signing key of a cache in the state file replaces the signatures of stored paths.
+
 ### Job Tokens and Project Keys
 
 - Job tokens act as the project. A job can continue after the person who started the evaluation left the project. That person's rights outside the project no longer apply. Deactivation of an account revokes the tokens of running jobs that the person started.

@@ -36,7 +36,7 @@ The export stores secrets in hashed or encrypted form. Every `*_file` field come
 | `tasks.<name>.actions.*.config.token_file` | Web request token | `openssl rand -hex 32` |
 
 !!! tip "Superuser Through OIDC"
-    A user with `superuser = true` and no `password_file` can become a superuser on first OIDC sign-in. That sign-in can claim the account only with a verified email address (`email_verified` claim) from the provider and a match to the declared `email`. A matching username alone can't claim the account.
+    Users with `superuser = true` and without `password_file` need their provider identity in `sign_in_identities`. Gradient never links superusers by email address. The server log shows the issuer and subject of a refused sign-in.
 
 ## 3. Apply
 

@@ -805,13 +805,15 @@ pub async fn patch_settings(
             return Err(WebError::already_exists(Resource::Email));
         }
 
-        if requires_verification && !email.eq_ignore_ascii_case(&previous_email_address) {
-            let token = gradient_notify::generate_token();
+        if !email.eq_ignore_ascii_case(&previous_email_address) {
             auser.email_verified = Set(false);
-            auser.email_verification_token = Set(Some(token.clone()));
-            auser.email_verification_token_expires =
-                Set(Some(gradient_types::now() + Duration::hours(24)));
-            new_email_verification_token = Some((email.clone(), token));
+            if requires_verification {
+                let token = gradient_notify::generate_token();
+                auser.email_verification_token = Set(Some(token.clone()));
+                auser.email_verification_token_expires =
+                    Set(Some(gradient_types::now() + Duration::hours(24)));
+                new_email_verification_token = Some((email.clone(), token));
+            }
         }
 
         auser.email = Set(email);

@@ -109,6 +109,7 @@ fn with_empty_export(db: MockDatabase) -> MockDatabase {
         .append_query_results([Vec::<gradient_entity::git_host_connection::Model>::new()])
         .append_query_results([Vec::<gradient_entity::project_user::Model>::new()])
         .append_query_results([Vec::<gradient_entity::cache_user::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::user_identity::Model>::new()])
         .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
         .append_query_results([Vec::<gradient_entity::cache_upstream::Model>::new()])
         .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])

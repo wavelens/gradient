@@ -77,10 +77,10 @@ impl LoginProvider for FakeProvider {
                 issuer: ISSUER.into(),
                 subject: "42".into(),
                 username: "octo".into(),
-                email: Some("octo@example.com".into()),
+                email: gradient_core::VerifiedEmail::from_verified("octo@example.com".into(), true),
                 name: None,
                 groups: None,
-                refresh_profile: false,
+                overwritten_fields: Default::default(),
             }),
         }
     }

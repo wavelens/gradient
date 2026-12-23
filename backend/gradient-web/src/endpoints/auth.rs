@@ -199,7 +199,7 @@ pub async fn post_basic_register(
             token.clone(),
             gradient_types::now() + chrono::Duration::hours(24),
         ),
-        None => new_user.with_email_verified(true),
+        None => new_user,
     };
 
     let user = gradient_db::users::insert_user_account(&state.web_db, new_user)

@@ -60,7 +60,8 @@ The Nix store never uses secret material. Every `*_file` option holds a path on 
 - Run `gradient hash` to enter the password twice and get the hash. Piping a password through `<<<` puts a trailing newline into the hash, and later sign-ins then fail.
 - Upload `acme-ssh-key.pub` to the Git host as the deploy key.
 - `nix-store` writes the key as `main:<key>`. Store only the key in the file, without the `main:` prefix. Gradient can derive the public key itself.
-- Users without `password_file` can sign in only through an external login provider such as OIDC. Servers link that account to the provider's ID on first sign-in only when the provider reports `email` as a verified email address. Servers skip a declared user when another method (registration, SCIM, external sign-in) created an account with that username or email address. They log an error. They skip the memberships for that user too. Set `existing_account_id` to intentionally adopt such an account. Servers remove the password, sessions, undeclared API keys, external ID links, and SCIM external ID of that account with this setting.
+- Users without `password_file` can sign in only through external login providers such as OIDC. List the user's issuer and subject for that provider in `sign_in_identities`. Email never links users in the state file. Server logs show the issuer and subject of rejected sign-ins.
+- Servers skip a declared user when another method (registration, SCIM, external sign-in) created an account with that username or email address. They log an error. They skip the memberships for that user too. Set `existing_account_id` to intentionally adopt such an account. This setting removes the password, sessions, undeclared API keys, memberships, invitations, external ID links and SCIM external ID of that account.
 
 ### API Key Files
 

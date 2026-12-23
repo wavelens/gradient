@@ -261,7 +261,7 @@ mod tests {
             email: None,
             name: None,
             groups: None,
-            refresh_profile: false,
+            overwritten_fields: Default::default(),
         };
         let connecting = connect_identity(&web_db, owner.id, session.id, &identity);
         tokio::pin!(connecting);

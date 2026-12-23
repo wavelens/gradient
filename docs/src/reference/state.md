@@ -38,9 +38,10 @@ services.gradient.state = {
 |---|---|---|---|
 | `email` | string | - | Email address of the user. |
 | `email_verified` | bool | `true` | Whether the user's email address is verified. |
-| `existing_account_id` | null or string | `null` | Declared users take over an existing account with this UUID (signup, SCIM, external sign-in). The takeover deletes the account's password, sessions, undeclared API keys, external ID links and SCIM external ID. Servers skip this user and log an error on conflict of a username or email with such an account without the option. |
+| `existing_account_id` | null or string | `null` | Declared users take over an existing account with this UUID (signup, SCIM, external sign-in). The takeover deletes the account's password, sessions, undeclared API keys, memberships, invitations, external ID links and SCIM external ID. Servers skip this user and log an error on conflict of a username or email with such an account without the option. |
 | `name` | string | `username` | Full name of the user. |
 | `password_file` | null or string | `null` | File containing the hashed password. |
+| `sign_in_identities` | list of submodule | `[ ]` | External sign-in identities of the user, each with the `issuer` and `subject` from the login provider (`iss` and `sub` claims for OIDC). Gradient never links declared users by email address. |
 | `superuser` | bool | `false` | Whether the user is a superuser. |
 | `username` | string | attribute name | Unique user name. |
 

@@ -6,8 +6,11 @@
 
 use crate::error::is_unique_violation;
 use anyhow::{Context, Result};
-use gradient_core::{ExternalIdentity, LoginMethods, LoginRefusal};
+use gradient_core::{
+    ExternalIdentity, LoginMethods, LoginRefusal, OverwrittenAccountFields, VerifiedEmail,
+};
 use gradient_db::WebDb;
+use gradient_db::access::delete_user_memberships_and_pending_invitations_skipping_configured_rows;
 use gradient_types::*;
 use sea_orm::{ActiveValue::Set, DatabaseTransaction, TransactionTrait};
 
@@ -38,11 +41,24 @@ impl Candidate {
         let password_blocks = self.user.password.is_some() && password_login == PasswordLogin::On;
         !password_blocks && !self.has_identity
     }
+
+    fn email_cannot_take_over(&self) -> bool {
+        self.user.superuser || is_declared_in_state_file(&self.user)
+    }
+
+    fn holds_unverified_email(&self) -> bool {
+        self.user.active && !self.user.email_verified && !is_declared_in_state_file(&self.user)
+    }
+}
+
+fn is_declared_in_state_file(user: &MUser) -> bool {
+    user.account_origin == AccountOrigin::DeclaredInStateFile
 }
 
 pub enum LoginDecision {
     Update(MUser),
     Claim(MUser),
+    TakeUnverifiedEmail(MUser),
     Create,
     Refuse(LoginRefusal),
 }
@@ -69,8 +85,14 @@ pub fn decide(
 
     match candidate {
         None => LoginDecision::Create,
-        Some(candidate) if !candidate.is_claimable(password_login) => {
-            LoginDecision::Refuse(LoginRefusal::AccountExists)
+        Some(candidate)
+            if candidate.email_cannot_take_over() || !candidate.is_claimable(password_login) =>
+        {
+            if candidate.holds_unverified_email() {
+                LoginDecision::TakeUnverifiedEmail(candidate.user)
+            } else {
+                LoginDecision::Refuse(LoginRefusal::AccountExists)
+            }
         }
         Some(candidate) if !candidate.user.active => {
             LoginDecision::Refuse(LoginRefusal::Deactivated)
@@ -129,13 +151,12 @@ async fn attempt_sign_in(
     let (by_username, by_email) = if linked.is_some() {
         (None, None)
     } else {
-        let by_email = match &identity.email {
-            Some(email) if !email.is_empty() => {
-                gradient_db::users::by_email_ignoring_case(&tx, email)
-                    .await
-                    .context("find user by email")?
-            }
-            _ => None,
+        let email = identity.email.as_ref().map(VerifiedEmail::as_str);
+        let by_email = match email {
+            Some(email) => gradient_db::users::by_email_ignoring_case(&tx, email)
+                .await
+                .context("find user by email")?,
+            None => None,
         };
         let by_username = if by_email.is_some() {
             None
@@ -146,9 +167,17 @@ async fn attempt_sign_in(
         };
         (
             candidate(&tx, by_username, None).await?,
-            candidate(&tx, by_email, identity.email.as_deref()).await?,
+            candidate(&tx, by_email, email).await?,
         )
     };
+    if let Some(protected) = by_email.as_ref().filter(|c| c.email_cannot_take_over()) {
+        tracing::warn!(
+            username = %protected.user.username,
+            issuer = %identity.issuer,
+            subject = %identity.subject,
+            "Refused to link an external sign-in to this account by email address. Superuser and state file accounts need the issuer and subject in the user's sign_in_identities in the state file."
+        );
+    }
 
     let user = match decide(linked, by_username, by_email, password_login) {
         LoginDecision::Refuse(refusal) => return Err(refusal.into()),
@@ -157,14 +186,30 @@ async fn attempt_sign_in(
             gradient_db::users::revoke_previous_account_holder_access(&tx, user.id)
                 .await
                 .context("Revoke access for the previous account owner")?;
+            if !user.email_verified {
+                delete_user_memberships_and_pending_invitations_skipping_configured_rows(
+                    &tx, user.id,
+                )
+                .await
+                .context("Delete memberships of the previous account owner")?;
+            }
             bind(&tx, user.id, identity).await?;
             touch(&tx, user, identity).await?
         }
-        LoginDecision::Create => {
-            let user = create(&tx, identity).await?;
-            bind(&tx, user.id, identity).await?;
-            user
+        LoginDecision::TakeUnverifiedEmail(holder) => {
+            gradient_db::users::release_unverified_email(&tx, &holder)
+                .await
+                .context("release the unverified email address")?;
+            let username_taken = gradient_db::users::by_username(&tx, &identity.username)
+                .await
+                .context("find user by username")?
+                .is_some();
+            if username_taken {
+                return Err(LoginRefusal::UsernameTaken.into());
+            }
+            create(&tx, identity).await?
         }
+        LoginDecision::Create => create(&tx, identity).await?,
     };
 
     if let Some(groups) = &identity.groups {
@@ -245,34 +290,52 @@ async fn touch(
     user: MUser,
     identity: &ExternalIdentity,
 ) -> Result<MUser> {
-    let signed_in_account_id_before_activation = user.id;
+    let overwritten = if is_declared_in_state_file(&user) {
+        OverwrittenAccountFields::default()
+    } else {
+        identity.overwritten_fields
+    };
+    let new_email = match &identity.email {
+        Some(email) if email.as_str().eq_ignore_ascii_case(&user.email) => {
+            Some(if overwritten.email {
+                email.as_str().to_owned()
+            } else {
+                user.email.clone()
+            })
+        }
+        Some(email) if overwritten.email => can_store_email(tx, email.as_str(), user.id)
+            .await?
+            .then(|| email.as_str().to_owned()),
+        _ => None,
+    };
     let mut auser: AUser = user.into();
     auser.last_login_at = Set(gradient_types::now());
-    if identity.refresh_profile {
-        if let Some(email) = identity
-            .email
-            .as_ref()
-            .filter(|email| input::validate_email(email).is_ok())
-            && !gradient_db::users::by_email_ignoring_case(tx, email)
-                .await
-                .context("find account by email address from identity provider")?
-                .is_some_and(|account_with_email_address| {
-                    account_with_email_address.id != signed_in_account_id_before_activation
-                })
-        {
-            auser.email = Set(email.clone());
-        }
-        if let Some(name) = identity
-            .name
-            .as_ref()
-            .filter(|name| input::validate_display_name(name).is_ok())
-        {
-            auser.name = Set(name.clone());
-        }
+    if let Some(email) = new_email {
+        auser.email = Set(email);
+        auser.email_verified = Set(true);
+        auser.email_verification_token = Set(None);
+        auser.email_verification_token_expires = Set(None);
+    }
+    if let Some(name) = identity
+        .name
+        .as_ref()
+        .filter(|name| overwritten.display_name && input::validate_display_name(name).is_ok())
+    {
+        auser.name = Set(name.clone());
     }
     gradient_db::rows::update::<EUser, _>(tx, auser)
         .await
         .context("update external login user")
+}
+
+async fn can_store_email(tx: &DatabaseTransaction, email: &str, user: UserId) -> Result<bool> {
+    if input::validate_email(email).is_err() {
+        return Ok(false);
+    }
+    let holder = gradient_db::users::by_email_ignoring_case(tx, email)
+        .await
+        .context("find account by email address from identity provider")?;
+    Ok(holder.is_none_or(|holder| holder.id == user))
 }
 
 async fn create(tx: &DatabaseTransaction, identity: &ExternalIdentity) -> Result<MUser> {
@@ -280,20 +343,24 @@ async fn create(tx: &DatabaseTransaction, identity: &ExternalIdentity) -> Result
         identity.name.as_deref(),
         &identity.username,
     );
+    let email = identity
+        .email
+        .as_ref()
+        .map(VerifiedEmail::as_str)
+        .filter(|email| input::validate_email(email).is_ok());
     let new_user = gradient_db::users::ValidatedNewUser::new(
         AccountOrigin::CreatedOnFirstSignInWithExternalLoginProvider,
         &identity.username,
         &display_name,
-        identity
-            .email
-            .as_deref()
-            .filter(|email| input::validate_email(email).is_ok()),
+        email,
     )
     .map_err(|_| LoginRefusal::UnusableUsername)?
-    .with_email_verified(true);
-    gradient_db::users::insert_user_account(tx, new_user)
+    .with_email_verified(email.is_some());
+    let user = gradient_db::users::insert_user_account(tx, new_user)
         .await
-        .map_err(refuse_on_conflict("create user"))
+        .map_err(refuse_on_conflict("create user"))?;
+    bind(tx, user.id, identity).await?;
+    Ok(user)
 }
 
 async fn bind(tx: &DatabaseTransaction, user: UserId, identity: &ExternalIdentity) -> Result<()> {
@@ -376,6 +443,7 @@ mod tests {
     fn claimed_collision_refuses() {
         let with_password = MUser {
             password: Some("$argon2id$...".into()),
+            email_verified: true,
             ..active()
         };
         let decision = decide(
@@ -393,7 +461,10 @@ mod tests {
     #[test]
     fn candidate_with_identity_refuses() {
         let bound = Some(Candidate {
-            user: active(),
+            user: MUser {
+                email_verified: true,
+                ..active()
+            },
             has_identity: true,
         });
         let decision = decide(None, None, bound, PasswordLogin::On);
@@ -441,6 +512,53 @@ mod tests {
         assert!(matches!(
             decision,
             LoginDecision::Refuse(LoginRefusal::UsernameTaken)
+        ));
+    }
+
+    #[test]
+    fn verified_email_never_claims_superuser_or_state_file_account() {
+        let superuser = MUser {
+            superuser: true,
+            email_verified: true,
+            ..active()
+        };
+        let declared = MUser {
+            account_origin: AccountOrigin::DeclaredInStateFile,
+            ..active()
+        };
+        for account in [superuser, declared] {
+            for password_login in [PasswordLogin::On, PasswordLogin::Off] {
+                let decision = decide(None, None, unclaimed(account.clone()), password_login);
+                assert!(matches!(
+                    decision,
+                    LoginDecision::Refuse(LoginRefusal::AccountExists)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn verified_email_is_taken_from_unclaimable_account_that_never_verified_it() {
+        let with_password = MUser {
+            password: Some("$argon2id$...".into()),
+            ..active()
+        };
+        let superuser = MUser {
+            superuser: true,
+            ..active()
+        };
+        for account in [with_password.clone(), superuser] {
+            let decision = decide(None, None, unclaimed(account), PasswordLogin::On);
+            assert!(matches!(decision, LoginDecision::TakeUnverifiedEmail(_)));
+        }
+        let deactivated = MUser {
+            active: false,
+            ..with_password
+        };
+        let decision = decide(None, None, unclaimed(deactivated), PasswordLogin::On);
+        assert!(matches!(
+            decision,
+            LoginDecision::Refuse(LoginRefusal::AccountExists)
         ));
     }
 
@@ -507,10 +625,10 @@ mod sign_in_against_database_tests {
             issuer: "https://idp.example.com".into(),
             subject: "subject-1".into(),
             username: username.into(),
-            email: email.map(str::to_owned),
+            email: email.and_then(|email| VerifiedEmail::from_verified(email.into(), true)),
             name: None,
             groups: None,
-            refresh_profile: false,
+            overwritten_fields: OverwrittenAccountFields::default(),
         }
     }
 
@@ -767,9 +885,12 @@ mod sign_in_against_database_tests {
         let refreshed = sign_in_external(
             &db,
             ExternalIdentity {
-                email: Some("not an email".into()),
+                email: VerifiedEmail::from_verified("not an email".into(), true),
                 name: Some("<script>".into()),
-                refresh_profile: true,
+                overwritten_fields: OverwrittenAccountFields {
+                    email: true,
+                    display_name: true,
+                },
                 ..identity("alice", None)
             },
             PasswordLogin::On,
@@ -804,7 +925,10 @@ mod sign_in_against_database_tests {
         let refreshed = sign_in_external(
             &db,
             ExternalIdentity {
-                refresh_profile: true,
+                overwritten_fields: OverwrittenAccountFields {
+                    email: true,
+                    display_name: true,
+                },
                 ..identity("alice", Some("Bob@corp.io"))
             },
             PasswordLogin::On,
@@ -818,6 +942,222 @@ mod sign_in_against_database_tests {
             test_db.find::<EUser>(other.id).await.unwrap().email,
             "bob@corp.io"
         );
+        test_db.finish().await;
+    }
+
+    async fn sign_in_again_as_alice(
+        email: &str,
+        overwritten_fields: OverwrittenAccountFields,
+    ) -> MUser {
+        let test_db = TestDatabase::create().await;
+        let db = WebDb::new(test_db.connection());
+        let account = sign_in_external(&db, identity("alice", None), PasswordLogin::On)
+            .await
+            .unwrap();
+        assert!(!account.email_verified);
+        let mut edited: AUser = account.into();
+        edited.name = Set("Edited".into());
+        edited.email = Set("alice@old.io".into());
+        gradient_db::rows::update::<EUser, _>(db.inner(), edited)
+            .await
+            .unwrap();
+        let account = sign_in_external(
+            &db,
+            ExternalIdentity {
+                name: Some("From Provider".into()),
+                overwritten_fields,
+                ..identity("alice", Some(email))
+            },
+            PasswordLogin::On,
+        )
+        .await
+        .unwrap();
+        test_db.finish().await;
+        account
+    }
+
+    #[tokio::test]
+    async fn email_and_display_name_overwrite_are_separate() {
+        for (email, display_name) in [(true, true), (true, false), (false, true), (false, false)] {
+            let account = sign_in_again_as_alice(
+                "alice@new.io",
+                OverwrittenAccountFields {
+                    email,
+                    display_name,
+                },
+            )
+            .await;
+            assert_eq!(
+                (account.email.as_str(), account.email_verified),
+                if email {
+                    ("alice@new.io", true)
+                } else {
+                    ("alice@old.io", false)
+                }
+            );
+            assert_eq!(
+                account.name,
+                if display_name {
+                    "From Provider"
+                } else {
+                    "Edited"
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_in_with_same_verified_email_marks_stored_email_verified() {
+        let account = sign_in_again_as_alice("Alice@old.io", Default::default()).await;
+        assert_eq!(account.email, "alice@old.io");
+        assert!(account.email_verified);
+    }
+
+    #[tokio::test]
+    async fn sign_in_keeps_email_and_name_of_state_file_account() {
+        let test_db = TestDatabase::create().await;
+        let db = test_db.connection();
+        let declared = insert_user_account(
+            &db,
+            ValidatedNewUser::new(
+                AccountOrigin::DeclaredInStateFile,
+                "ops",
+                "Operations",
+                Some("ops@corp.io"),
+            )
+            .unwrap()
+            .with_superuser_flag(true),
+        )
+        .await
+        .unwrap();
+        let ops = || ExternalIdentity {
+            name: Some("Somebody".into()),
+            overwritten_fields: OverwrittenAccountFields {
+                email: true,
+                display_name: true,
+            },
+            ..identity("ops-login", Some("ops@corp.io"))
+        };
+        let web_db = WebDb::new(db.clone());
+        let refused = sign_in_external(&web_db, ops(), PasswordLogin::Off).await;
+        assert!(matches!(refusal(refused), LoginRefusal::AccountExists));
+        assert!(test_db.rows::<EUserIdentity>().await.is_empty());
+
+        gradient_db::user_identities::insert(
+            &db,
+            declared.id,
+            "https://idp.example.com",
+            "subject-1",
+        )
+        .await
+        .unwrap();
+        let account = sign_in_external(
+            &web_db,
+            ExternalIdentity {
+                email: VerifiedEmail::from_verified("else@corp.io".into(), true),
+                ..ops()
+            },
+            PasswordLogin::Off,
+        )
+        .await
+        .unwrap();
+        assert_eq!(account.id, declared.id);
+        assert!(account.superuser);
+        assert_eq!(
+            (account.name.as_str(), account.email.as_str()),
+            ("Operations", "ops@corp.io")
+        );
+        test_db.finish().await;
+    }
+
+    async fn sign_in_as_owner_of_unverified_email(
+        username: &str,
+        password_login: PasswordLogin,
+    ) -> (Result<MUser>, MUser, TestDatabase) {
+        let test_db = TestDatabase::create().await;
+        let db = test_db.connection();
+        let squatter = insert_registered_account_with_password_session_and_api_key(
+            &db,
+            "squatter",
+            "victim@corp.io",
+        )
+        .await;
+        let mut unverified: AUser = squatter.into();
+        unverified.email_verified = Set(false);
+        unverified.last_login_at = Set(gradient_types::now());
+        let squatter = gradient_db::rows::update::<EUser, _>(&db, unverified)
+            .await
+            .unwrap();
+        gradient_db::rows::insert::<EProject, _>(
+            &db,
+            MProject {
+                created_by: None,
+                ..rows::project()
+            },
+        )
+        .await
+        .unwrap();
+        gradient_db::rows::insert::<ERole, _>(&db, rows::admin_role())
+            .await
+            .unwrap();
+        gradient_db::rows::insert::<EProjectUser, _>(
+            &db,
+            MProjectUser {
+                user: squatter.id,
+                ..rows::project_member(rows::admin_role().id)
+            },
+        )
+        .await
+        .unwrap();
+        let result = sign_in_external(
+            &WebDb::new(db),
+            identity(username, Some("victim@corp.io")),
+            password_login,
+        )
+        .await;
+        (result, squatter, test_db)
+    }
+
+    #[tokio::test]
+    async fn verified_owner_gets_new_account_and_unverified_holder_loses_only_the_email() {
+        let (result, squatter, test_db) =
+            sign_in_as_owner_of_unverified_email("victim", PasswordLogin::On).await;
+
+        let victim = result.unwrap();
+        assert_ne!(victim.id, squatter.id);
+        assert_eq!(victim.email, "victim@corp.io");
+        assert!(victim.email_verified);
+        let squatter = test_db.find::<EUser>(squatter.id).await.unwrap();
+        assert_eq!(squatter.email, "");
+        assert!(squatter.password.is_some());
+        assert_eq!(test_db.rows::<ESession>().await.len(), 1);
+        assert_eq!(test_db.rows::<EProjectUser>().await.len(), 1);
+        test_db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn refused_sign_in_with_taken_username_leaves_unverified_email_with_its_holder() {
+        let (result, squatter, test_db) =
+            sign_in_as_owner_of_unverified_email("squatter", PasswordLogin::On).await;
+
+        assert!(matches!(refusal(result), LoginRefusal::UsernameTaken));
+        assert_eq!(
+            test_db.find::<EUser>(squatter.id).await.unwrap().email,
+            "victim@corp.io"
+        );
+        test_db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn claim_of_account_with_unverified_email_deletes_its_memberships() {
+        let (result, squatter, test_db) =
+            sign_in_as_owner_of_unverified_email("victim", PasswordLogin::Off).await;
+
+        let victim = result.unwrap();
+        assert_eq!(victim.id, squatter.id);
+        assert!(victim.email_verified);
+        assert!(test_db.rows::<EProjectUser>().await.is_empty());
+        assert!(test_db.rows::<ESession>().await.is_empty());
         test_db.finish().await;
     }
 
@@ -950,7 +1290,10 @@ mod sign_in_against_database_tests {
             ExternalIdentity {
                 name: Some("Old Holder".into()),
                 groups: Some(vec!["ops-admins".into()]),
-                refresh_profile: true,
+                overwritten_fields: OverwrittenAccountFields {
+                    email: true,
+                    display_name: true,
+                },
                 ..identity("ops", Some("old@corp.io"))
             },
             PasswordLogin::On,

@@ -8,9 +8,11 @@ use super::super::DynError;
 use super::super::StateApplicator;
 use super::super::{StateFileManagedUserIdsByUsername, parse_password_phc, read_credential};
 use crate::config::*;
+use gradient_db::access::delete_user_memberships_and_pending_invitations_skipping_configured_rows;
+use gradient_db::user_identities;
 use gradient_db::users::{
     ValidatedNewUser, by_email, by_username, clear_user_email,
-    delete_unverified_never_signed_in_account,
+    delete_unverified_never_signed_in_account, delete_user_credentials, release_unverified_email,
 };
 use gradient_types::*;
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
@@ -157,15 +159,10 @@ impl<'a> StateApplicator<'a> {
     }
 
     async fn take_email(&self, holder: &MUser) -> Result<(), DynError> {
-        if is_public_unverified_never_signed_in(holder) {
-            return self.delete_unverified_registration(holder).await;
-        }
-        clear_user_email(self.db, holder.id).await?;
         if email_unverified_outside_state_file(holder) {
-            tracing::warn!(
-                account_id = %holder.id,
-                "Removed an email address from another account. A user in the state file has the same address, and the other account never verified it."
-            );
+            release_unverified_email(self.db, holder).await?;
+        } else {
+            clear_user_email(self.db, holder.id).await?;
         }
         Ok(())
     }
@@ -203,14 +200,19 @@ impl<'a> StateApplicator<'a> {
                 existing.id,
             )
             .await?;
+            delete_user_memberships_and_pending_invitations_skipping_configured_rows(
+                self.db,
+                existing.id,
+            )
+            .await?;
             tracing::warn!(
                 username = %state_user.username,
                 account_id = %existing.id,
                 previous_origin = ?existing.account_origin,
-                "A user on the state file took over an account from another origin. The cleanup deleted the password, sessions, API keys, external ID links and SCIM external ID of that account."
+                "A user in the state file took over an account from another origin. The cleanup deleted the password, sessions, API keys, external ID links, SCIM external ID, memberships and invitations of that account."
             );
         } else if existing.password != password_hash {
-            gradient_db::users::delete_user_credentials(self.db, existing.id).await?;
+            delete_user_credentials(self.db, existing.id).await?;
         }
         let mut user: AUser = existing.into();
         if can_take_username {
@@ -227,6 +229,8 @@ impl<'a> StateApplicator<'a> {
         user.managed = Set(true);
         user.active = Set(true);
         let account = user.update(self.db).await?;
+        self.set_external_sign_in_links(state_user, account.id)
+            .await?;
         tracing::info!(username = %state_user.username, "Updated managed user");
         Ok(account.id)
     }
@@ -253,8 +257,37 @@ impl<'a> StateApplicator<'a> {
             None => new_user,
         };
         let account = gradient_db::users::insert_user_account(self.db, new_user).await?;
+        self.set_external_sign_in_links(state_user, account.id)
+            .await?;
         tracing::info!(username = %state_user.username, "Created managed user");
         Ok(account.id)
+    }
+
+    async fn set_external_sign_in_links(
+        &self,
+        state_user: &StateUser,
+        account: UserId,
+    ) -> Result<(), DynError> {
+        for ExternalIdentity { issuer, subject } in &state_user.sign_in_identities {
+            match user_identities::user_by_identity(self.db, issuer, subject).await? {
+                Some(linked) if linked.id == account => continue,
+                Some(linked) => {
+                    tracing::error!(
+                        username = %state_user.username,
+                        linked_account_id = %linked.id,
+                        issuer,
+                        "This sign-in ID of the declared user belongs to another account. The server skipped linking. Set existing_account_id to take over that account, or delete the account."
+                    );
+                    continue;
+                }
+                None => {}
+            }
+            if user_identities::delete(self.db, account, issuer).await? > 0 {
+                delete_user_credentials(self.db, account).await?;
+            }
+            user_identities::insert(self.db, account, issuer, subject).await?;
+        }
+        Ok(())
     }
 
     /// An unset `password_file` is storing `None` for an OIDC-only user. The OIDC login flow

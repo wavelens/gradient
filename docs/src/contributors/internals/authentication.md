@@ -73,7 +73,9 @@ sequenceDiagram
 - OIDC rows hold the ID token `iss` and `sub`.
 - Provider rows hold the issuer of the provider and the subject from its identity.
 - OIDC and login providers share `sign_in_external` in `authorization/external_login.rs`.
-- `decide` can choose between four outcomes: update, claim, new account or refusal.
+- `decide` can choose between five outcomes: update, claim, new account, release of an unverified email address or refusal.
+- Providers select the account fields that each sign-in can overwrite in `ExternalIdentity.overwritten_fields`. OIDC sign-ins overwrite the email address and the display name.
+- Superusers and users of the state file have no claim by email address. Their identities come from `sign_in_identities`.
 - Email matches ignore case. The slower of two racing first sign-ins can retry once and then find the user of the faster one.
 - A claim needs an account with no identity row. Passwords prevent the claim too, unless a verified email matched and password login is off.
 

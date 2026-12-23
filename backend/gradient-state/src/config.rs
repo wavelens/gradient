@@ -37,6 +37,14 @@ pub struct StateUser {
     pub email_verified: bool,
     #[serde(default)]
     pub superuser: bool,
+    #[serde(default)]
+    pub sign_in_identities: Vec<ExternalIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExternalIdentity {
+    pub issuer: String,
+    pub subject: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

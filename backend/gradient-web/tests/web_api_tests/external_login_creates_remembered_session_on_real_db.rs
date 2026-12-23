@@ -59,10 +59,10 @@ impl LoginProvider for FixedExternalIdentityLoginProvider {
             issuer: PROVIDER_ISSUER.into(),
             subject: FAKE_ID_TOKEN_SUBJECT.into(),
             username: "testuser".into(),
-            email: Some("test@example.com".into()),
+            email: gradient_core::VerifiedEmail::from_verified("test@example.com".into(), true),
             name: None,
             groups: None,
-            refresh_profile: false,
+            overwritten_fields: Default::default(),
         })
     }
 }

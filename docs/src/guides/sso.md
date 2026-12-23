@@ -24,6 +24,8 @@ Set up an OIDC client on the provider side. Gradient needs the following configu
 
 The client secret belongs in a file on the server.
 
+The provider must send the `email_verified` claim with the value `true` for each user. Accounts from SCIM need this claim on first sign-in.
+
 ## 2. Enable OIDC
 
 ```nix
@@ -98,6 +100,8 @@ Configure the provider with the SCIM base URL `https://gradient.example.com/scim
 | Symptom | Fix |
 |---|---|
 | `An account already exists with this username or email` | A password account already holds that name or email. Delete the account, rename it, or sign in with the password instead |
+| `The username is taken` in the server log | The provider did not send `email_verified = true` for the address, or a password account already has that username. Fix the claim at the provider, or rename the password account |
+| `Refused to link an external sign-in` in the server log | Superusers and users of the state file need the issuer and subject from that log line in [`sign_in_identities`](../reference/state.md) |
 | No team after sign-in | The `groups` scope is missing from the request, or the group name does not match the team's `oidc_group` |
 | `account is deactivated` | SCIM deactivated this account at the provider |
 | SCIM calls return `404` for a group | No team lists that group as its `scim_group` |
