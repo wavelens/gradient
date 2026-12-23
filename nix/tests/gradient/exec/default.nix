@@ -218,10 +218,8 @@ in {
           systemPackages = [ pkgs.git pkgs.curl pkgs.jq pkgs.openssh ];
 
           etc = {
-            "gradient/secrets/admin_password" = secretFile "$argon2id$v=19$m=4096,t=3,p=1$c29tZXNhbHQxMjM0NQ$hIKBEy9SOWlnAlcwUv2PLPBdsMkKhVlCyjTxaWIK+v4";
             "gradient/secrets/worker_token" = secretFile workerToken;
-            "gradient/secrets/main_cache_key" = secretFile "22yRW7p/hxuPRWJh9pcfGH0oXPk2MFUuG0wIA1rfq1BvDbvMqzMZS+er/BE8ucbxNSG5KZ8B0ELO4TJal8mZlw==";
-            "gradient/secrets/project_ssh_key" = secretFile (builtins.readFile "${sopsFixtures}/ed25519");
+            "gradient/secrets/project_ssh_key".text = lib.mkForce (builtins.readFile "${sopsFixtures}/ed25519");
             "gradient/secrets/api_token" = secretFile "api-token-value-1";
             "gradient/secrets/upstream_key" = {
               mode = "0600";

@@ -5,8 +5,6 @@
  */
 
 { pkgs, ... }: let
-  statePwHash = pkgs.writeText "state-pw-hash" "$argon2id$v=19$m=4096,t=3,p=1$c29tZXNhbHQxMjM0NQ$hIKBEy9SOWlnAlcwUv2PLPBdsMkKhVlCyjTxaWIK+v4";
-
   channelTarballs = pkgs.runCommand "upstream-channel-tarballs" { nativeBuildInputs = [ pkgs.xz ]; } (
     pkgs.lib.concatMapStrings (version: ''
       mkdir -p work/nixpkgs-${version} $out
@@ -86,7 +84,7 @@ in {
 
           state.users.admin = {
             email = "admin@gradient.local";
-            password_file = toString statePwHash;
+            password_file = "/etc/gradient/secrets/admin_password";
             email_verified = true;
             superuser = true;
           };

@@ -23,6 +23,7 @@ in {
             install -d -m 700 ${secretsDir}
             ${lib.getExe pkgs.openssl} rand -base64 48 > ${secretsDir}/jwt
             ${lib.getExe pkgs.openssl} rand -base64 48 > ${secretsDir}/crypt
+            install -m 600 ${statePwHash} ${secretsDir}/admin-password
           fi
         '';
 
@@ -41,7 +42,7 @@ in {
 
             state.users.admin = {
               email = "admin@gradient.local";
-              password_file = toString statePwHash;
+              password_file = "${secretsDir}/admin-password";
               email_verified = true;
               superuser = true;
             };

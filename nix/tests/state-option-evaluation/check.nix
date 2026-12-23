@@ -130,6 +130,18 @@ assert lib.all (file: throws (jwtFileOption file)) [ ./check.nix "${./check.nix}
 assert throws (evaluateGradientStateModuleWithState {
   git_host_connections.gitea-acme = giteaConnection // { access_token_file = ./check.nix; };
 }).services.gradient.state.git_host_connections.gitea-acme.access_token_file;
+assert lib.all (state: throws (evaluateGradientStateModuleWithState state).services.gradient.state) [
+  { users.alice = { email = "alice@example.com"; password_file = ./check.nix; }; }
+  { projects.acme = { created_by = "admin"; private_key_file = ./check.nix; }; }
+  { projects.acme = { created_by = "admin"; private_key_file = "/run/keys/ssh"; secret_files.token = ./check.nix; }; }
+  { caches.main = { created_by = "admin"; signing_key_file = ./check.nix; }; }
+  (cacheWithUpstreams [ (external // { bearer_token_file = ./check.nix; }) ])
+];
+assert !throws (evaluateGradientStateModuleWithState {
+  users.alice = { email = "alice@example.com"; password_file = "/run/keys/alice"; };
+  projects.acme = { created_by = "admin"; private_key_file = "/run/keys/ssh"; secret_files.token = "/run/keys/token"; };
+  inherit (cacheWithUpstreams [ (external // { bearer_token_file = "/run/keys/token"; }) ]) caches;
+}).services.gradient.state;
 assert lib.hasInfix "/nix/store/" (lib.findFirst (lib.hasPrefix "gradient_database_url:") ""
   defaultSystemConfig.systemd.services.gradient-server.serviceConfig.LoadCredential);
 assert failedAssertionMessages (taskWithAction "send_web_request" { url = "https://example.org"; token_file = "/run/secrets/token"; }) == [ ];

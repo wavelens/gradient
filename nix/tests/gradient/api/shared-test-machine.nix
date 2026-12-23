@@ -5,21 +5,8 @@
  */
 
 { pkgs, lib, ... }: let
-  # The secret formats are taken from the cache test, where the provisioner is accepting them.
   # The API key file is holding the SHA-256 of the raw token behind the `GRAD${stateApiKeyRaw}` bearer.
-  statePwHash = pkgs.writeText "state-pw-hash" "$argon2id$v=19$m=4096,t=3,p=1$c29tZXNhbHQxMjM0NQ$hIKBEy9SOWlnAlcwUv2PLPBdsMkKhVlCyjTxaWIK+v4";
-  stateSshKey = pkgs.writeText "state-ssh-key" ''
-    -----BEGIN OPENSSH PRIVATE KEY-----
-    b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-    QyNTUxOQAAACDle/PUDDuuI9h8+ViFyHMQjqARSRhLJcYKnay7MrflOgAAAJALQNCyC0DQ
-    sgAAAAtzc2gtZWQyNTUxOQAAACDle/PUDDuuI9h8+ViFyHMQjqARSRhLJcYKnay7MrflOg
-    AAAEAROowXB/e8+691yZgfHOASTPVyIM2Hx7U9RpmAtUda++V789QMO64j2Hz5WIXIcxCO
-    oBFJGEslxgqdrLsyt+U6AAAABm5vbmFtZQECAwQFBgc=
-    -----END OPENSSH PRIVATE KEY-----
-  '';
-  stateSigningKey = pkgs.writeText "state-cache-key" "22yRW7p/hxuPRWJh9pcfGH0oXPk2MFUuG0wIA1rfq1BvDbvMqzMZS+er/BE8ucbxNSG5KZ8B0ELO4TJal8mZlw==";
   stateApiKeyRaw = "statecitokenrawvalue";
-  stateApiKeyHash = pkgs.writeText "state-api-key" (builtins.hashString "sha256" stateApiKeyRaw);
 in {
   imports = [ ../../../modules/gradient.nix ../../harness/server-secrets.nix ];
 
@@ -37,6 +24,7 @@ in {
     ];
 
     etc = {
+      "gradient/secrets/api_key_hash".text = builtins.hashString "sha256" stateApiKeyRaw;
       "gradient/secrets/worker_token".text = "C9ve6tvVONhtbRzFks56HQlYQotlRmXel/5NFLk/HjbSFGc+IZjCGfxegW2NKpY5";
       "gradient/secrets/git_host_connection".text = "C9ve6tvVONhtbRzFks56HQlYQotlRmXel/5NFLk/HjbSFGc+IZjCGfxegW2NKpY5";
     };
@@ -59,20 +47,20 @@ in {
         users = {
           stateadmin = {
             email = "stateadmin@gradient.local";
-            password_file = toString statePwHash;
+            password_file = "/etc/gradient/secrets/admin_password";
             email_verified = true;
             superuser = true;
           };
           statemember = {
             email = "statemember@gradient.local";
-            password_file = toString statePwHash;
+            password_file = "/etc/gradient/secrets/admin_password";
           };
         };
 
         projects.stateproject = {
           display_name = "State Project";
           description = "Provisioned by state";
-          private_key_file = toString stateSshKey;
+          private_key_file = "/etc/gradient/secrets/project_ssh_key";
           public = true;
           created_by = "stateadmin";
           members = [
@@ -106,7 +94,7 @@ in {
 
         caches.statecache = {
           display_name = "State Cache";
-          signing_key_file = toString stateSigningKey;
+          signing_key_file = "/etc/gradient/secrets/main_cache_key";
           projects = [ { name = "stateproject"; sign_outputs = false; } ];
           public = true;
           priority = 20;
@@ -125,7 +113,7 @@ in {
         };
 
         api_keys.state-ci-key = {
-          key_file = toString stateApiKeyHash;
+          key_file = "/etc/gradient/secrets/api_key_hash";
           owned_by = "statemember";
           projects.stateproject = [ "viewProject" ];
         };

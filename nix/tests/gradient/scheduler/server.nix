@@ -22,35 +22,6 @@ in
     systemPackages = with pkgs; [ curl git jq ];
 
     etc = {
-      "gradient/secrets/admin_password" = {
-        mode = "0600";
-        user = "gradient";
-        group = "gradient";
-        text = "$argon2id$v=19$m=4096,t=3,p=1$c29tZXNhbHQxMjM0NQ$hIKBEy9SOWlnAlcwUv2PLPBdsMkKhVlCyjTxaWIK+v4";
-      };
-
-      "gradient/secrets/corp_ssh_key" = {
-        mode = "0600";
-        user = "gradient";
-        group = "gradient";
-        text = ''
-          -----BEGIN OPENSSH PRIVATE KEY-----
-          b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-          QyNTUxOQAAACDle/PUDDuuI9h8+ViFyHMQjqARSRhLJcYKnay7MrflOgAAAJALQNCyC0DQ
-          sgAAAAtzc2gtZWQyNTUxOQAAACDle/PUDDuuI9h8+ViFyHMQjqARSRhLJcYKnay7MrflOg
-          AAAEAROowXB/e8+691yZgfHOASTPVyIM2Hx7U9RpmAtUda++V789QMO64j2Hz5WIXIcxCO
-          oBFJGEslxgqdrLsyt+U6AAAABm5vbmFtZQECAwQFBgc=
-          -----END OPENSSH PRIVATE KEY-----
-        '';
-      };
-
-      "gradient/secrets/main_cache_key" = {
-        mode = "0600";
-        user = "gradient";
-        group = "gradient";
-        text = "22yRW7p/hxuPRWJh9pcfGH0oXPk2MFUuG0wIA1rfq1BvDbvMqzMZS+er/BE8ucbxNSG5KZ8B0ELO4TJal8mZlw==";
-      };
-
       "gradient/secrets/worker_token" = {
         mode = "0600";
         user = "gradient";
@@ -94,7 +65,7 @@ in
         };
 
         projects.project = {
-          private_key_file = "/etc/gradient/secrets/corp_ssh_key";
+          private_key_file = "/etc/gradient/secrets/project_ssh_key";
           created_by = "admin";
         };
 

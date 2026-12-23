@@ -91,7 +91,7 @@ in {
       };
 
       apiKeyFile = lib.mkOption {
-        type = lib.types.str;
+        type = import ../secret-file-path-type.nix { inherit lib; };
         description = "File containing the API key used to authenticate against the server.";
       };
 

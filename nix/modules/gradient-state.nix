@@ -64,20 +64,20 @@
       };
 
       basic_auth_password_file = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr secretFilePathType;
         default = null;
         example = "/run/secrets/gradient-upstream-password";
         description = ''
-          A file with the password for HTTP basic auth on an external Nix binary cache. The server does load it as the systemd credential `''${GRADIENT_CREDENTIALS_DIR}/gradient_cache_upstream_<cache>_<index>_password` and does keep it encrypted. The position of the entry in `upstream_caches` is `<index>`, with a count from 0, internal entries included. Use a string instead of a path literal so the secret doesn't remain in the Nix store.
+          A file with the password for HTTP basic auth on an external Nix binary cache. The server does load it as the systemd credential `''${GRADIENT_CREDENTIALS_DIR}/gradient_cache_upstream_<cache>_<index>_password` and does keep it encrypted. The position of the entry in `upstream_caches` is `<index>`, with a count from 0, internal entries included.
         '';
       };
 
       bearer_token_file = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr secretFilePathType;
         default = null;
         example = "/run/secrets/gradient-upstream-token";
         description = ''
-          A file with a bearer token for an external Nix binary cache. Set this in place of `basic_auth_user` and `basic_auth_password_file`. Servers read it as systemd credential `''${GRADIENT_CREDENTIALS_DIR}/gradient_cache_upstream_<cache>_<index>_bearer_token` and store it encrypted. Use `https://` in the URL. Use a string rather than a path literal so the secret doesn't enter the Nix store.
+          A file with a bearer token for an external Nix binary cache. Set this in place of `basic_auth_user` and `basic_auth_password_file`. Servers read it as systemd credential `''${GRADIENT_CREDENTIALS_DIR}/gradient_cache_upstream_<cache>_<index>_bearer_token` and store it encrypted. Use `https://` in the URL.
         '';
       };
 
@@ -131,7 +131,7 @@
       };
 
       password_file = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr secretFilePathType;
         default = null;
         description = ''
           A file to store a hashed password. Set `null` to create the account without a local password. The first external sign-in can link to that account only if OIDC or another login provider can report a verified email address equal to `email`.
@@ -191,12 +191,12 @@
       };
 
       private_key_file = mkOption {
-        type = types.str;
+        type = secretFilePathType;
         description = "File containing the SSH private key used for Git access.";
       };
 
       secret_files = mkOption {
-        type = types.attrsOf types.str;
+        type = types.attrsOf secretFilePathType;
         default = { };
         example = { wandb-token = "/run/secrets/wandb-token"; };
         description = ''
@@ -979,7 +979,7 @@
         description = "The username for the host. Forges that authenticate with tokens often accept any non-empty name, such as `x-access-token` on GitHub and `oauth2` on GitLab.";
       };
       password_file = mkOption {
-        type = types.str;
+        type = secretFilePathType;
         description = "A file with a password or access token.";
       };
     };
@@ -1233,7 +1233,7 @@
       };
 
       signing_key_file = mkOption {
-        type = types.str;
+        type = secretFilePathType;
         description = "File containing the Nix cache signing key.";
       };
 
@@ -1434,7 +1434,7 @@
       };
 
       key_file = mkOption {
-        type = types.str;
+        type = secretFilePathType;
         description = ''
           File containing the lowercase hex SHA-256 digest of the API token, without its `GRAD`
           prefix. The server only stores and compares hashes. Generate it with

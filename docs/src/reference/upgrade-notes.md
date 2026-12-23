@@ -146,7 +146,8 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Options for secret files such as `secrets.cryptFile` refuse Nix path literals (`./crypt.key`) and store paths. Both leave the secret readable for every local user.
 - Write the path as a string outside the Nix store, for example `"/run/secrets/gradient-crypt"`.
 - Replace every secret that was in the Nix store before the upgrade.
-- The same rule applies to `peersFile`, `acceptedServerTokensFile` and `exec.sops.keyFile` of the worker.
+- The same rules apply to every secret file in `services.gradient.state` and to `apiKeyFile` of `gradient-deploy`.
+- They also apply to `peersFile`, `acceptedServerTokensFile` and `exec.sops.keyFile` of the worker.
 
 ### Response Headers
 

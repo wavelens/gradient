@@ -12,19 +12,7 @@
   };
   upstreamKey = pkgs.writeText "upstream-key" "file-upstream-1:eZPukjHYgRpJ+hLlnUgG+qpi/k4QMTr3bd4ftngZJwkIXutyHrlDclZGwczy+IKCAt82HkKrDtM16u9HR9uzkQ==";
 
-  # These are the fixture secrets of the integration tests. The admin password is "admin_password".
-  adminPwHash = pkgs.writeText "admin-pw-hash" "$argon2id$v=19$m=4096,t=3,p=1$c29tZXNhbHQxMjM0NQ$hIKBEy9SOWlnAlcwUv2PLPBdsMkKhVlCyjTxaWIK+v4";
-  projectSshKey = pkgs.writeText "project-ssh-key" ''
-    -----BEGIN OPENSSH PRIVATE KEY-----
-    b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-    QyNTUxOQAAACDle/PUDDuuI9h8+ViFyHMQjqARSRhLJcYKnay7MrflOgAAAJALQNCyC0DQ
-    sgAAAAtzc2gtZWQyNTUxOQAAACDle/PUDDuuI9h8+ViFyHMQjqARSRhLJcYKnay7MrflOg
-    AAAEAROowXB/e8+691yZgfHOASTPVyIM2Hx7U9RpmAtUda++V789QMO64j2Hz5WIXIcxCO
-    oBFJGEslxgqdrLsyt+U6AAAABm5vbmFtZQECAwQFBgc=
-    -----END OPENSSH PRIVATE KEY-----
-  '';
   workerToken = "C9ve6tvVONhtbRzFks56HQlYQotlRmXel/5NFLk/HjbSFGc+IZjCGfxegW2NKpY5";
-  cacheSigningKey = pkgs.writeText "cache-signing-key" "22yRW7p/hxuPRWJh9pcfGH0oXPk2MFUuG0wIA1rfq1BvDbvMqzMZS+er/BE8ucbxNSG5KZ8B0ELO4TJal8mZlw==";
 in {
   name = "development-frontend";
   globalTimeout = 604800;
@@ -159,7 +147,7 @@ in {
           users = {
             admin = {
               email = "admin@gradient.local";
-              password_file = toString adminPwHash;
+              password_file = "/etc/gradient/secrets/admin_password";
               email_verified = true;
               superuser = true;
             };
@@ -167,7 +155,7 @@ in {
             alice = {
               name = "Alice Example";
               email = "alice@gradient.local";
-              password_file = toString adminPwHash;
+              password_file = "/etc/gradient/secrets/admin_password";
               email_verified = true;
             };
           };
@@ -199,7 +187,7 @@ in {
             testproject = {
               display_name = "MyProject";
               description = "My Test Project";
-              private_key_file = toString projectSshKey;
+              private_key_file = "/etc/gradient/secrets/project_ssh_key";
               public = true;
               created_by = "admin";
               teams = [ { team = "testteam"; role = "Admin"; } ];
@@ -208,7 +196,7 @@ in {
             researchproject = {
               display_name = "Research Project";
               description = "Members of the Research team own this private project.";
-              private_key_file = toString projectSshKey;
+              private_key_file = "/etc/gradient/secrets/project_ssh_key";
               created_by = "alice";
               teams = [
                 { team = "research"; role = "Admin"; }
@@ -269,7 +257,7 @@ in {
           caches = {
             testcache = {
               display_name = "MyCache";
-              signing_key_file = toString cacheSigningKey;
+              signing_key_file = "/etc/gradient/secrets/main_cache_key";
               projects = [ "testproject" ];
               public = true;
               created_by = "admin";
@@ -284,7 +272,7 @@ in {
             researchcache = {
               display_name = "Research Cache";
               description = "A private cache can use MyCache as upstream cache.";
-              signing_key_file = toString cacheSigningKey;
+              signing_key_file = "/etc/gradient/secrets/main_cache_key";
               projects = [ "researchproject" ];
               created_by = "alice";
               teams = [ { team = "research"; role = "Admin"; } ];
