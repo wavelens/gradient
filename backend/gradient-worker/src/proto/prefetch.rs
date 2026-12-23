@@ -530,7 +530,7 @@ impl<'a> InputPrefetcher<'a> {
     }
 
     async fn fetch_by_request(
-        &mut self,
+        &self,
         by_request: Vec<CachedPath>,
         tally: &Tally,
     ) -> Result<Vec<(String, NarPayload, CachedPath)>> {
@@ -864,9 +864,13 @@ impl<'a> InputPrefetcher<'a> {
         let started = std::time::Instant::now();
         let (mut batch, by_url, by_request) =
             self.fetch_grouped_requests(by_url, by_request, tally).await;
-        batch.extend(self.fetch_by_request(by_request, tally).await?);
         let staging = Staging::from(self.updater);
-        batch.extend(download_by_url(by_url, staging, tally).await?);
+        let (requested, downloaded) = tokio::join!(
+            self.fetch_by_request(by_request, tally),
+            download_by_url(by_url, staging, tally),
+        );
+        batch.extend(requested?);
+        batch.extend(downloaded?);
         let nar_bytes = batch.iter().filter_map(|(_, _, cp)| cp.nar_size).sum();
         gradient_worker_client::throughput::DOWNLOAD.observe_transfer(nar_bytes, started.elapsed());
         fetch.record(clamp_to_u32(batch.len()), payload_bytes(&batch).await);

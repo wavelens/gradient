@@ -6,7 +6,7 @@
 
 use std::io::Read as _;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use harmonia_utils_hash::fmt::Any;
 use harmonia_utils_hash::{Hash, HashView as _};
 
@@ -60,8 +60,21 @@ pub fn resolve_compression(bytes: &[u8], url: Option<&str>) -> Compression {
         .unwrap_or_else(|| url.map(detect_compression).unwrap_or(Compression::Zstd))
 }
 
-pub fn decompress(compressed: &[u8], kind: Compression) -> Result<Vec<u8>> {
-    decompress_reader(std::io::Cursor::new(compressed), kind)
+pub fn decompress_with_size_limit(
+    compressed: &[u8],
+    kind: Compression,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    let mut nar = Vec::new();
+    decoder(compressed, kind)?
+        .take(max_bytes + 1)
+        .read_to_end(&mut nar)
+        .with_context(|| format!("read {kind:?} stream"))?;
+    ensure!(
+        nar.len() as u64 <= max_bytes,
+        "The unpacked NAR is larger than {max_bytes} bytes."
+    );
+    Ok(nar)
 }
 
 pub fn decoder<'r, R: std::io::Read + Send + 'r>(
@@ -76,14 +89,6 @@ pub fn decoder<'r, R: std::io::Read + Send + 'r>(
         Compression::Xz => Box::new(xz2::read::XzDecoder::new(reader)),
         Compression::Bzip2 => Box::new(bzip2::read::BzDecoder::new(reader)),
     })
-}
-
-pub fn decompress_reader<R: std::io::Read + Send>(reader: R, kind: Compression) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    decoder(reader, kind)?
-        .read_to_end(&mut out)
-        .with_context(|| format!("read {kind:?} stream"))?;
-    Ok(out)
 }
 
 pub async fn extract_single_file_from_nar(nar_bytes: &[u8]) -> Result<Vec<u8>> {
@@ -167,12 +172,6 @@ mod tests {
             resolve_compression(&compressed, Some("https://attic.example/nar/abc.nar")),
             Compression::Zstd
         );
-        let out = decompress(
-            &compressed,
-            resolve_compression(&compressed, Some("https://attic.example/nar/abc.nar")),
-        )
-        .unwrap();
-        assert_eq!(out, payload);
     }
 
     #[test]
@@ -216,14 +215,11 @@ mod tests {
     }
 
     #[test]
-    fn decompress_reader_matches_decompress_for_zstd() {
-        let payload = b"gradient staged nar payload".repeat(64);
-        let compressed = zstd::encode_all(std::io::Cursor::new(&payload), 6).unwrap();
-        let from_slice = decompress(&compressed, Compression::Zstd).unwrap();
-        let from_reader =
-            decompress_reader(std::io::Cursor::new(&compressed), Compression::Zstd).unwrap();
-        assert_eq!(from_slice, payload);
-        assert_eq!(from_reader, from_slice);
+    fn unpacking_stops_at_the_limit() {
+        let packed = zstd::encode_all(&[0_u8; 1000][..], 0).unwrap();
+        let unpack = |max_bytes| decompress_with_size_limit(&packed, Compression::Zstd, max_bytes);
+        assert_eq!(unpack(1000).unwrap().len(), 1000);
+        assert!(unpack(999).is_err());
     }
 
     #[test]
@@ -233,7 +229,7 @@ mod tests {
         let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 6);
         encoder.write_all(payload).unwrap();
         let compressed = encoder.finish().unwrap();
-        let out = decompress(&compressed, Compression::Xz).unwrap();
+        let out = decompress_with_size_limit(&compressed, Compression::Xz, 100).unwrap();
         assert_eq!(out, payload);
     }
 
@@ -244,7 +240,7 @@ mod tests {
         let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
         encoder.write_all(payload).unwrap();
         let compressed = encoder.finish().unwrap();
-        let out = decompress(&compressed, Compression::Bzip2).unwrap();
+        let out = decompress_with_size_limit(&compressed, Compression::Bzip2, 100).unwrap();
         assert_eq!(out, payload);
     }
 

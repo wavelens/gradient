@@ -19,13 +19,14 @@ use harmonia_utils_hash::{Algorithm, Hash};
 use std::sync::Arc;
 
 use super::substitute::RawNar;
+use crate::proto::compression::MAX_DRV_NAR_UNCOMPRESSED_SIZE;
 use crate::proto::job::JobUpdater;
 use crate::proto::nar_daemon_import::{FetchedNar, FlatFileNar, digest_of, nar_hash};
 use crate::proto::prefetch::{MissingInputs, download_one_presigned};
 use crate::proto::progress::{Progress, ProgressSink, Tally, stage_body};
 use gradient_util::http::HttpProtocolSelection;
 use gradient_worker_client::compression::{
-    decompress, extract_single_file_from_nar, resolve_compression,
+    decompress_with_size_limit, extract_single_file_from_nar, resolve_compression,
 };
 use gradient_worker_client::nar::NarReader;
 use gradient_worker_client::nar_recv::NarPayload;
@@ -200,12 +201,13 @@ impl DownloadIo for JobUpdaterIo<'_> {
             }
         }
         .ok_or_else(|| anyhow::Error::new(MissingInputs(vec![drv_path.to_owned()])))?;
-        let nar = decompress(
+        let nar = decompress_with_size_limit(
             &compressed,
             resolve_compression(&compressed, entry
                 .url
                 .as_ref()
                 .map(gradient_wire::types::UrlWithSecretQuery::as_full_url_with_access_credential_query)),
+            MAX_DRV_NAR_UNCOMPRESSED_SIZE,
         )?;
         gradient_derivation::parse_drv(&extract_single_file_from_nar(&nar).await?)
     }

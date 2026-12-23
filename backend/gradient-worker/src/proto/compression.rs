@@ -9,13 +9,17 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 use gradient_derivation::parse_drv;
 use gradient_wire::messages::CachedPath;
-use gradient_worker_client::compression::{Compression, decompress, extract_single_file_from_nar};
+use gradient_worker_client::compression::{
+    Compression, decompress_with_size_limit, extract_single_file_from_nar,
+};
 use harmonia_protocol::valid_path_info::UnkeyedValidPathInfo;
 use harmonia_store_path::{StoreDir, StorePath};
 use harmonia_utils_hash::Hash;
 use harmonia_utils_hash::fmt::Any;
 use harmonia_utils_signature::Signature;
 use tracing::warn;
+
+pub(crate) const MAX_DRV_NAR_UNCOMPRESSED_SIZE: u64 = 128 * 1024 * 1024;
 
 /// Seeds are re-derived from the `.drv` text rather than taken from `cached_path.references` alone.
 /// The eval worker can store `NULL` references after a failed `gather_path_meta` query. The daemon
@@ -35,7 +39,11 @@ pub(crate) async fn drv_closure_seeds_from_compressed_nar(
     drv_path: &str,
 ) -> Vec<String> {
     let owned = compressed.to_vec();
-    let nar = match tokio::task::spawn_blocking(move || decompress(&owned, compression)).await {
+    let nar = match tokio::task::spawn_blocking(move || {
+        decompress_with_size_limit(&owned, compression, MAX_DRV_NAR_UNCOMPRESSED_SIZE)
+    })
+    .await
+    {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
             warn!(drv = %drv_path, error = %e, "decompress failed while harvesting drv closure seeds");
