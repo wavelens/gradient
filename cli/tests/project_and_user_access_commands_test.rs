@@ -135,6 +135,38 @@ async fn project_create_without_team_sends_users_only_team_as_owner_team() {
 }
 
 #[tokio::test]
+async fn project_create_prints_only_the_id_on_stdout() {
+    let server = MockServer::start().await;
+    mount_teams_and_expect_project_create(
+        &server,
+        json!([]),
+        json!({"name": "p", "display_name": "P", "description": "d"}),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/projects/p/readiness"))
+        .respond_with(ok(json!({
+            "ready": false,
+            "workers": {
+                "ready": true, "registered": 1, "teams": [],
+                "teams_granted_without_workers": [], "teams_you_can_grant": []
+            },
+            "cache": {"ready": false, "subscriptions": []},
+            "repository": {"status": "unchecked", "tasks": []}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = temp_home_with_wiremock_gradient_config_token_and_project(&server);
+
+    let command = "project create --name p --display-name P --description d";
+    run_gradient(&home, &command.split(' ').collect::<Vec<_>>())
+        .success()
+        .stdout("created-id\n")
+        .stderr(predicate::str::contains("gradient project cache add"));
+}
+
+#[tokio::test]
 async fn project_create_without_team_sends_no_owner_team_for_plain_member_of_only_team() {
     let server = MockServer::start().await;
     mount_teams_and_expect_project_create(

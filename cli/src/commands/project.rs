@@ -444,7 +444,10 @@ pub async fn handle(cmd: Commands, out: Output) {
                         None => out.progress("Project created."),
                     }
                     out.human(created.id);
-                    print_missing_project_prerequisites(&client, &name, out).await;
+                    print_missing_project_prerequisites(&client, &name, out, |line| {
+                        out.progress(line)
+                    })
+                    .await;
                 }
                 Err(e) => out.fail(e),
             }
@@ -482,7 +485,10 @@ pub async fn handle(cmd: Commands, out: Output) {
                     out.ok(&details);
                     out.human(format!("Name: {}", details.name));
                     out.human(format!("Description: {}", details.description));
-                    print_missing_project_prerequisites(&client, &project, out).await;
+                    print_missing_project_prerequisites(&client, &project, out, |line| {
+                        out.human(line)
+                    })
+                    .await;
                 }
                 Err(e) => out.fail(e),
             }
@@ -1134,7 +1140,12 @@ async fn get_single_owner_team_name_for_new_project(client: &Client) -> Option<S
     }
 }
 
-pub async fn print_missing_project_prerequisites(client: &Client, project: &str, out: Output) {
+pub async fn print_missing_project_prerequisites(
+    client: &Client,
+    project: &str,
+    out: Output,
+    print_line: impl Fn(&str),
+) {
     if out.is_json() {
         return;
     }
@@ -1142,23 +1153,23 @@ pub async fn print_missing_project_prerequisites(client: &Client, project: &str,
         return;
     };
     if readiness.workers.ready {
-        out.human("Worker: Ready");
+        print_line("Worker: Ready");
     } else {
-        out.human(
+        print_line(
             "Evaluation cannot run before worker registration. `gradient worker register --display-name <name>`",
         );
     }
     for team in readiness.workers.teams_granted_without_workers {
-        out.human(format!(
+        print_line(&format!(
             "There are {workers} workers on team {team}, but the grant doesn't include them: gradient project team-grant edit {team} --workers true",
             workers = team.workers,
             team = team.name,
         ));
     }
     if readiness.cache.ready {
-        out.human("Cache: Ready");
+        print_line("Cache: Ready");
     } else {
-        out.human(
+        print_line(
             "Wait for a cache subscription before evaluation: gradient project cache add <cache>",
         );
     }
@@ -1168,15 +1179,15 @@ pub async fn print_missing_project_prerequisites(client: &Client, project: &str,
         .iter()
         .filter(|subscription| matches!(subscription.status, SubscriptionStatus::Pending))
     {
-        out.human(format!(
+        print_line(&format!(
             "Subscription to {cache} pending approval from {approvers}",
             cache = pending.name,
             approvers = pending.approvers.join(", "),
         ));
     }
     match readiness.repository.status {
-        TaskRepositoryFetchStatus::Verified => out.human("Git access: verified"),
-        TaskRepositoryFetchStatus::Unchecked => out.human("Git access: not checked yet"),
+        TaskRepositoryFetchStatus::Verified => print_line("Git access: verified"),
+        TaskRepositoryFetchStatus::Unchecked => print_line("Git access: not checked yet"),
         TaskRepositoryFetchStatus::Failing => {
             for task in readiness
                 .repository
@@ -1184,7 +1195,7 @@ pub async fn print_missing_project_prerequisites(client: &Client, project: &str,
                 .iter()
                 .filter(|task| task.status == TaskRepositoryFetchStatus::Failing)
             {
-                out.human(format!(
+                print_line(&format!(
                     "Git access: failed to fetch task {task}",
                     task = task.name
                 ));

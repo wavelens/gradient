@@ -365,7 +365,7 @@ async fn test_task_create_post_request_trigger_prints_id_with_rotate_secret_hint
     )
     .success()
     .get_output()
-    .stdout
+    .stderr
     .clone();
     let created = String::from_utf8(created).unwrap();
     let triggers = sent_task_create_body(&server).await["triggers"].clone();

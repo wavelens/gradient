@@ -478,8 +478,8 @@ async fn print_post_request_trigger_ids_and_secret_creation_hints(
     };
     for trigger in triggers.iter().filter(|t| !t.has_secret) {
         if let Some(url) = &trigger.post_request_url {
-            out.human(format!("URL for POST requests: {url}"));
-            out.human(format!(
+            out.progress(format!("URL for POST requests: {url}"));
+            out.progress(format!(
                 "No secret yet. Run `gradient task trigger rotate-trigger-secret {}` to create one.",
                 trigger.id
             ));
@@ -815,7 +815,10 @@ pub async fn handle(cmd: Commands, out: Output) {
                         .await;
                     }
                     crate::commands::project::print_missing_project_prerequisites(
-                        &client, &project, out,
+                        &client,
+                        &project,
+                        out,
+                        |line| out.progress(line),
                     )
                     .await;
                 }

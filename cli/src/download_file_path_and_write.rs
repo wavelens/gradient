@@ -326,14 +326,11 @@ mod tests {
         let path = dir.path().join("typed");
         let destination = DownloadDestination::CommandLinePath(path.clone());
         std::fs::write(&path, "old").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
-            .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
 
         let broken = futures::stream::iter([
             Ok(b"ne".to_vec()),
-            Err(ConnectorError::Io(
-                io::ErrorKind::ConnectionAborted.into(),
-            )),
+            Err(ConnectorError::Io(io::ErrorKind::ConnectionAborted.into())),
         ]);
         assert!(
             futures::executor::block_on(write_downloaded_byte_chunks_to_destination(
