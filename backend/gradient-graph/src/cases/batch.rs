@@ -704,6 +704,36 @@ async fn b12_an_entry_point_is_not_duplicated_and_a_batch_without_a_task_creates
 }
 
 #[tokio::test]
+async fn b12b_two_imports_with_one_name_both_get_an_entry_point() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let name = "other.x86_64-linux.source";
+    let import = |drv, out| with_ifd(with_attr(walked(drv, out, &[]), name));
+
+    walk(&case, e1, vec![import(A, A_OUT)]).await;
+    walk(&case, e1, vec![import(B, B_OUT)]).await;
+    walk(&case, e1, vec![import(B, B_OUT)]).await;
+
+    let (a, b) = (case.derivation(A).await, case.derivation(B).await);
+    let mut named: Vec<_> = case
+        .entry_points(e1)
+        .await
+        .into_iter()
+        .map(|row| (row.eval, row.derivation))
+        .collect();
+    named.sort_unstable();
+    assert_eq!(
+        named,
+        vec![
+            (name.to_owned(), a.id),
+            (format!("{name}-{}", &b.hash[..8]), b.id)
+        ]
+    );
+    case.zero_drift("step 3").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn b13_ifd_marks_the_derivation_and_a_plain_derivation_stays_unmarked() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;

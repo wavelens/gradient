@@ -125,6 +125,21 @@ RETURNING id
             Texts("[]", 64), Texts("null", 64), TaskId, EvaluationId, Now,
         ];
 
+    ENTRY_POINT_INSERT_HASH_SUFFIX = r#"
+INSERT INTO entry_point (id, task, evaluation, derivation, eval, created_at)
+SELECT e.id, $4, $5, e.derivation, e.eval, $6
+FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS e(id, derivation, eval)
+WHERE NOT EXISTS (
+    SELECT 1 FROM entry_point known
+    WHERE known.evaluation = $5 AND known.derivation = e.derivation
+)
+ON CONFLICT (evaluation, eval) DO NOTHING
+"#,
+        params = [
+            NewUuids(64), DerivationIds(64), Texts("other.x86_64-linux.source-01234567", 64),
+            TaskId, EvaluationId, Now,
+        ];
+
     INPUT_SOURCE_INSERT = r#"
 INSERT INTO derivation_input_source (derivation, hash, store_path, created_at)
 SELECT s.derivation, s.hash, s.store_path, $4
@@ -1289,8 +1304,48 @@ impl BatchWriter<'_> {
             .filter_map(|r| r.try_get::<uuid::Uuid>("", "id").ok())
             .filter(|id| exec_ids.contains(&EntryPointId::new(*id)))
             .count();
+        self.insert_imported_entry_points_with_hash_suffix(task_id, derivations, drv_path_to_id)
+            .await?;
 
         Ok((entry_point_drvs, exec_entry_points))
+    }
+
+    async fn insert_imported_entry_points_with_hash_suffix(
+        &self,
+        task_id: TaskId,
+        derivations: &[DiscoveredDerivation],
+        drv_path_to_id: &HashMap<String, DerivationId>,
+    ) -> Result<()> {
+        let mut ids: Vec<uuid::Uuid> = Vec::new();
+        let mut imported: Vec<uuid::Uuid> = Vec::new();
+        let mut attrs: Vec<String> = Vec::new();
+        for d in derivations.iter().filter(|d| d.ifd && !d.attr.is_empty()) {
+            let (Some(id), Some((hash, _))) =
+                (drv_path_to_id.get(&d.drv_path), drv_hash_name(&d.drv_path))
+            else {
+                continue;
+            };
+            ids.push(EntryPointId::now_v7().into_inner());
+            imported.push(id.into_inner());
+            attrs.push(format!("{}-{}", d.attr, &hash[..8]));
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        self.ctx
+            .worker_db
+            .execute_raw(ENTRY_POINT_INSERT_HASH_SUFFIX.bind([
+                ids.into(),
+                imported.into(),
+                attrs.into(),
+                task_id.into_inner().into(),
+                self.evaluation_id.into_inner().into(),
+                Value::ChronoDateTime(Some(gradient_types::now())),
+            ]))
+            .await
+            .context("insert entry points of imports with an equal name")?;
+        Ok(())
     }
 
     async fn refused_exec_attrs(
