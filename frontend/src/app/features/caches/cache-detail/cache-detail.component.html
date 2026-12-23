@@ -25,7 +25,7 @@
   @if (publicDownloadEntries().length) {
   <gr-message-banner type="warning" data-testid="login-bypass-warning">
     Anyone can download packages through this public cache from upstream caches that need a login:
-    @for (u of publicDownloadEntries(); track u.id) {<strong>{{ u.display_name }}</strong>{{ $last ? '' : ', ' }}}
+    @for (u of publicDownloadEntries(); track u.id) {<strong>{{ u.display_name }}</strong>{{ $last ? ' ' : ', ' }}}
     @if (c.permissions.includes('manageUpstreamCaches')) {
       <a grButton size="small" severity="secondary" label="Open upstream caches" [routerLink]="links.cachePage(c.name, 'upstream-caches')"></a>
     }

@@ -36,6 +36,8 @@
     border-width: 0 0 1px;
     border-radius: 0;
     font-size: $font-size-sm;
+
+    :host-context(gr-row) & { margin-top: $spacing-xs; }
   }
 
   &--with-heading {

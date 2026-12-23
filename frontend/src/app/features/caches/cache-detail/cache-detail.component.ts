@@ -228,7 +228,7 @@ export class CacheDetailComponent implements OnInit {
     this.cacheUrl = `${this.serverUrl}/cache/${this.cacheName}`;
     this.loadStats();
     this.loadSubscribers();
-    if (this.cache()?.public && this.cache()?.permissions?.length) {
+    if (this.cache()?.public && (this.cache()?.permissions?.length || this.authService.user()?.superuser)) {
       this.cachesService
         .getUpstreamCaches(this.cacheName)
         .pipe(catchError(() => EMPTY))

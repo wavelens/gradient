@@ -359,7 +359,7 @@ describe('CacheDetailComponent header', () => {
 describe('CacheDetailComponent - packages behind a login', () => {
   const upstreamCache = { id: 'u1', display_name: 'Company', kind: 'http', active: true, mode: 'ReadOnly', credential_scheme: 'bearer' };
 
-  function render(cache: object) {
+  function render(cache: object, superuser = false) {
     const getUpstreamCaches = vi.fn(() => of([upstreamCache, { ...upstreamCache, id: 'u2', display_name: 'Open', credential_scheme: null }]));
     TestBed.configureTestingModule({
       imports: [CacheDetailComponent],
@@ -368,6 +368,7 @@ describe('CacheDetailComponent - packages behind a login', () => {
         provideHttpClient(),
         provideHttpClientTesting(),
         { provide: CachesService, useValue: { getCache: () => NEVER, getCacheStats: () => NEVER, getSubscribers: () => NEVER, getUpstreamCaches } },
+        { provide: AuthService, useValue: { isAuthenticated: () => true, user: () => ({ superuser }) } },
         {
           provide: ActivatedRoute,
           useValue: {
@@ -393,6 +394,10 @@ describe('CacheDetailComponent - packages behind a login', () => {
 
   it('shows a reader the warning without a link to the settings', () => {
     expect(render({ public: true, permissions: ['viewCache'] }).warning?.querySelector('a')).toBeNull();
+  });
+
+  it('warns an instance admin without a role on the cache', () => {
+    expect(render({ public: true }, true).text).toContain('Company');
   });
 
   it('asks nothing for a visitor without a role', () => {
