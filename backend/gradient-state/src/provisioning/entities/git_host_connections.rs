@@ -11,11 +11,14 @@ use crate::config::*;
 use anyhow::Result;
 use gradient_ci::actions::encrypt_secret_with_file;
 use gradient_db::git_host_connections::{self, GitHostConnectionOwnerByDatabaseId};
-use gradient_types::git_host::{GitHostConnectionOwner, stored_host_differs};
+use gradient_types::git_host::{
+    GitHostConnectionOwner, MIN_WEBHOOK_SECRET_LENGTH, stored_host_differs,
+};
 use gradient_types::*;
 use gradient_util::http_base_url::ValidatedHttpBaseUrl;
 use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
 use std::collections::HashMap;
+use tracing::warn;
 
 impl<'a> StateApplicator<'a> {
     pub(crate) async fn apply_git_host_connections(
@@ -306,6 +309,12 @@ impl<'a> StateApplicator<'a> {
             suffix,
             &format!("git host connection {} file", suffix),
         )?;
+        if suffix == "secret" && plain.trim().chars().count() < MIN_WEBHOOK_SECRET_LENGTH {
+            warn!(
+                connection = label,
+                "The webhook secret for this connection to the Git host is under 16 characters. Use a longer secret (for example, from `openssl rand -hex 32`)."
+            );
+        }
         let encrypted =
             encrypt_secret_with_file(self.crypt_secret_file, plain.trim()).map_err(|e| {
                 format!(

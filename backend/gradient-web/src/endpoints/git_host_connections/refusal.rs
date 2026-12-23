@@ -7,7 +7,9 @@
 use crate::refusal::{Refusal, RefusalStatus};
 use gradient_db::git_host_connection_repository_grants::GitHostConnectionRepositoryGrantError;
 use gradient_types::GitHostConnectionId;
-use gradient_types::git_host::{AutoAddedTaskDefaultsCheckError, InvalidAllowedRepositoryHost};
+use gradient_types::git_host::{
+    AutoAddedTaskDefaultsCheckError, InvalidAllowedRepositoryHost, MIN_WEBHOOK_SECRET_LENGTH,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GitHostConnectionRefusal {
@@ -49,6 +51,10 @@ pub(crate) enum GitHostConnectionRefusal {
         "Connections that receive events require a webhook secret. Enter a new webhook secret instead of clearing it."
     )]
     WebhookSecretRequired,
+    #[error(
+        "The webhook secret needs at least {MIN_WEBHOOK_SECRET_LENGTH} characters. Leave the field empty to get a generated secret."
+    )]
+    WebhookSecretTooShort,
     #[error("Use an http or https URL as the address of the Git host. Reason: {0}")]
     InvalidBaseUrl(String),
     #[error(

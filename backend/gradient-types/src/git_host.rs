@@ -7,6 +7,8 @@
 pub use gradient_api_types::{AutoAddedTaskDefaults, GitHostConnectionOwner};
 pub use gradient_entity::git_host_connection::GitHostType;
 
+pub const MIN_WEBHOOK_SECRET_LENGTH: usize = 16;
+
 pub struct GitHostConnectionCapabilities {
     pub github_app: bool,
     pub receives_events: bool,

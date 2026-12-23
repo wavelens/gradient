@@ -44,7 +44,7 @@ use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 use gradient_types::git_host::{
     AutoAddedTaskDefaults, GitHostConnectionCapabilities, GitHostConnectionOwner,
-    MissingGitHostConnectionSetting, check_auto_added_task_defaults,
+    MIN_WEBHOOK_SECRET_LENGTH, MissingGitHostConnectionSetting, check_auto_added_task_defaults,
     normalize_allowed_repository_hosts, shared_parent_domain_host,
 };
 use gradient_types::*;
@@ -305,6 +305,14 @@ fn non_blank(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn webhook_secret(value: Option<&str>) -> WebResult<Option<&str>> {
+    let secret = non_blank(value);
+    if secret.is_some_and(|secret| secret.chars().count() < MIN_WEBHOOK_SECRET_LENGTH) {
+        return Err(GitHostConnectionRefusal::WebhookSecretTooShort.into());
+    }
+    Ok(secret)
+}
+
 fn resolve_base_url_for_git_host(
     git_host_type: GitHostType,
     base_url: Option<&str>,
@@ -432,7 +440,7 @@ pub(crate) async fn create(
     }
     let generated_secret = (body.receives_events && non_blank(body.secret.as_deref()).is_none())
         .then(new_webhook_secret);
-    let secret = non_blank(body.secret.as_deref())
+    let secret = webhook_secret(body.secret.as_deref())?
         .or(generated_secret.as_deref())
         .map(|s| encrypt(ci, s))
         .transpose()?;
@@ -545,7 +553,7 @@ pub(crate) async fn patch(
         next.secret = None;
     }
     if let Some(secret) = body.secret {
-        next.secret = non_blank(Some(&secret))
+        next.secret = webhook_secret(Some(&secret))?
             .map(|s| encrypt(ci, s))
             .transpose()?;
     }

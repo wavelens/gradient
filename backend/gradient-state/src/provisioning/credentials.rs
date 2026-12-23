@@ -29,6 +29,9 @@ pub(crate) fn read_credential(
     );
     let contents = fs::read_to_string(&path)
         .map_err(|e| format!("Failed to read {} {}: {}", label, path, e))?;
+    if contents.trim().is_empty() {
+        return Err(format!("The {} {} is empty.", label, path).into());
+    }
     Ok((contents, path))
 }
 
@@ -170,5 +173,17 @@ mod helper_tests {
             err.contains("/nonexistent-credentials/gradient_user_alice_password"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_blank_credential_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for contents in ["", "\n", "  \n"] {
+            std::fs::write(dir.path().join("gradient_user_alice_password"), contents).unwrap();
+            let err = read_credential(dir.path(), "user", "alice", "password", "password file")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("gradient_user_alice_password"), "{err}");
+        }
     }
 }
