@@ -25,7 +25,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: "Check the tag"
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: .github/scripts/release_tags.sh check "$TAG"
 
       - uses: cachix/install-nix-action@v31
         with:

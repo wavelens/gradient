@@ -85,6 +85,7 @@
       store-spec = import ./nix/tests/store-spec/check.nix { inherit pkgs; inherit (pkgs) lib; };
       whats-new = import ./nix/tests/whats-new/check.nix { inherit pkgs; inherit (pkgs) lib; };
       repeated-keys = import ./nix/tests/repeated-keys/check.nix { inherit pkgs; inherit (pkgs) lib; };
+      release-tag-targets = import ./nix/tests/release-tag-targets/check.nix { inherit pkgs; };
       run-wrapping = import ./nix/tests/run-wrapping/check.nix { inherit pkgs; inherit (pkgs) lib; };
       state-option-evaluation = import ./nix/tests/state-option-evaluation/check.nix { inherit pkgs; inherit (pkgs) lib; };
       test-topologies = import ./nix/tests/harness/check.nix { inherit pkgs; inherit (pkgs) lib; };

@@ -14,12 +14,28 @@ permissions:
   id-token: write
   attestations: write
 
+concurrency:
+  group: standalone-image-${{ github.ref }}
+
 env:
   IMAGE: ghcr.io/wavelens/gradient-standalone
+  IMAGE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('manual-{0}', github.sha) }}
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: "Check the tag"
+        if: github.ref_type == 'tag'
+        run: .github/scripts/release_tags.sh check "$GITHUB_REF_NAME"
+
   build:
     name: "build (${{ matrix.system }})"
+    needs: check
     strategy:
       matrix:
         include:
@@ -48,9 +64,9 @@ jobs:
         id: push
         env:
           CREDS: ${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}-${{ matrix.arch }}
+          TAG: ${{ env.IMAGE_TAG }}-${{ matrix.arch }}
         run: |
-          nix run nixpkgs#skopeo -- copy --digestfile digest --dest-creds "$CREDS" docker-archive:result "docker://$IMAGE:$TAG"
+          nix run --inputs-from . nixpkgs#skopeo -- copy --digestfile digest --dest-creds "$CREDS" docker-archive:result "docker://$IMAGE:$TAG"
           echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
 
       - name: "Generate SBOM"
@@ -82,6 +98,10 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -90,13 +110,15 @@ jobs:
 
       - name: "Publish multi-arch manifest"
         id: manifest
-        env:
-          REF: ${{ github.ref_name }}
         run: |
-          for tag in "$REF" latest; do
-            docker buildx imagetools create -t "$IMAGE:$tag" "$IMAGE:$REF-amd64" "$IMAGE:$REF-arm64"
+          tags=("$IMAGE_TAG")
+          if [ "$(.github/scripts/release_tags.sh newest-stable)" = "$IMAGE_TAG" ]; then
+            tags+=(latest)
+          fi
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create -t "$IMAGE:$tag" "$IMAGE:$IMAGE_TAG-amd64" "$IMAGE:$IMAGE_TAG-arm64"
           done
-          echo "digest=$(docker buildx imagetools inspect "$IMAGE:$REF" --format '{{json .Manifest}}' | jq -r .digest)" >> "$GITHUB_OUTPUT"
+          echo "digest=$(docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG" --format '{{json .Manifest}}' | jq -r .digest)" >> "$GITHUB_OUTPUT"
 
       - name: "Attest build provenance"
         uses: actions/attest-build-provenance@v4.2.2

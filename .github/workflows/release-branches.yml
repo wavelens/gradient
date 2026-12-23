@@ -22,29 +22,8 @@ jobs:
           fetch-tags: true
           ssh-key: ${{ secrets.RELEASE_BRANCHES_DEPLOY_KEY }}
 
-      - name: Move latest and beta to the tag
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          commit="$(git rev-parse "$TAG^{commit}")"
-          branches=(latest beta)
-          if [[ "$TAG" == *-* ]]; then
-            branches=(beta)
-          fi
+      - name: "Check the tag"
+        run: .github/scripts/release_tags.sh check "$GITHUB_REF_NAME"
 
-          for branch in "${branches[@]}"; do
-            current="$(git rev-parse --verify --quiet "origin/$branch" || true)"
-            other_releases=""
-            if [ -n "$current" ]; then
-              other_releases="$(git tag --points-at "$current" --list 'v*' | grep -vxF "$TAG" || true)"
-            fi
-            if [ -z "$current" ] || git merge-base --is-ancestor "$current" "$commit"; then
-              git push origin "$commit:refs/heads/$branch"
-            elif [ "$branch" = beta ] && [ -z "$other_releases" ]; then
-              git push --force origin "$commit:refs/heads/$branch"
-            else
-              echo "::warning::$branch is not behind $TAG, leaving it in place"
-              continue
-            fi
-            echo "$branch -> $TAG"
-          done
+      - name: "Move latest and beta to the newest releases"
+        run: .github/scripts/release_tags.sh move-branches
