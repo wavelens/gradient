@@ -5,7 +5,7 @@
  */
 
 use super::commands::{
-    first_task_with_reporter, github_installation_id_from_comment_body,
+    first_task_with_api_credentials, github_installation_id_from_comment_body,
     load_active_pull_request_tasks_for_event_repository,
 };
 use super::fanout::{
@@ -17,17 +17,20 @@ use super::payloads::GithubCheckRunRequestedAction;
 use super::response::{TaskEvaluationNotStartedReason, WebhookTriggerOutcome};
 use crate::error::WebResult;
 use gradient_ci::CiContext;
+use gradient_ci::parse_owner_repo;
+use gradient_ci::task_commit_status_posting::git_host_client_for_task;
 use gradient_ci::{
     APPROVAL_ACTION_ID, ApplyError, ApplyInput, ApplyOutcome, EvaluationCodeTrust,
     PathFilterBaseCommit, PathFilterCommitComparison, apply_trigger,
     lock_task_row_for_trigger_apply, should_fire_trigger_for_path_filter,
 };
+use gradient_db::evaluations::branch::active_on_branch;
 use gradient_db::fork_pull_request_approvals as approvals;
 use gradient_db::lookup::by_id;
 use gradient_db::{DbContext, WebDb};
 use gradient_entity::evaluation::WalkMode;
 use gradient_git_host::webhook::ApprovedCommitSource;
-use gradient_git_host::{ParsedPullRequestEvent, ParsedPullRequestReviewEvent};
+use gradient_git_host::{ParsedPullRequestEvent, ParsedPullRequestReviewEvent, ReviewEffect};
 use gradient_scheduler::Scheduler;
 use gradient_types::branch_key;
 use gradient_types::events::fork_pull_request_approval_events::{Phase, Reported};
@@ -46,6 +49,7 @@ const PULL_REQUEST_REVIEW_WEBHOOK_REVIEWER_PUSH_CHECK_AND_APPROVED_COMMIT_READ_T
 pub(super) struct PullRequestApprovalContext {
     pub pr_number: Option<u64>,
     pub pr_author: Option<String>,
+    pub sender_login: Option<String>,
     pub is_fork: Option<bool>,
     pub head_repo_owner_login: Option<String>,
     pub unknown_author_requires_approval: bool,
@@ -57,6 +61,7 @@ impl From<&ParsedPullRequestEvent> for PullRequestApprovalContext {
         Self {
             pr_number: parsed.pr_number,
             pr_author: parsed.pr_author.clone(),
+            sender_login: parsed.sender_login.clone(),
             is_fork: parsed.is_fork,
             head_repo_owner_login: parsed.head_repo_owner_login.clone(),
             unknown_author_requires_approval: parsed.unknown_author_requires_approval,
@@ -118,7 +123,7 @@ pub(super) async fn store_pending_approval_for_untrusted_fork_pull_request_commi
     Ok(())
 }
 
-pub(super) async fn approve_approval_and_start_approved_commit_evaluation(
+pub(crate) async fn approve_approval_and_start_approved_commit_evaluation(
     ci: &CiContext,
     scheduler: &Arc<Scheduler>,
     approval: PullRequestApprovalId,
@@ -407,17 +412,15 @@ pub(super) async fn login_can_push_to_repository(
     repo: &str,
     login: &str,
 ) -> bool {
-    let reporter = match gradient_ci::task_commit_status_posting::reporter_for_task(ci, task_id)
-        .await
-    {
-        Ok(Some(r)) => r,
+    let client = match git_host_client_for_task(ci, task_id).await {
+        Ok(Some(client)) => client,
         Ok(None) => return false,
         Err(e) => {
-            warn!(error = %e, %task_id, "Resolve the task's reporter for commit statuses for the trust probe.");
+            warn!(error = %e, %task_id, "No API access to the Git host for the push permission check");
             return false;
         }
     };
-    match reporter.is_repo_writer(owner, repo, login).await {
+    match client.is_repo_writer(owner, repo, login).await {
         Ok(b) => b,
         Err(e) => {
             warn!(error = %e, %task_id, "is_repo_writer probe failed");
@@ -442,7 +445,7 @@ pub(super) async fn handle_pull_request_review(
     let Some(review) = parsed else {
         return Ok(());
     };
-    if !review.approved {
+    if review.effect == ReviewEffect::Other {
         return Ok(());
     }
 
@@ -501,7 +504,14 @@ pub(super) async fn handle_pull_request_review(
             repo,
         )
         .await?;
-        let Some(probe_task) = first_task_with_reporter(ci, &task_ids).await else {
+        if review.effect == ReviewEffect::Dismissed {
+            if let ApprovedCommitSource::CommitId(commit) = &approved_commit_source {
+                on_approval_withdrawn(ci, scheduler, &task_ids, pr_number, commit, &reviewer)
+                    .await?;
+            }
+            continue;
+        }
+        let Some(probe_task) = first_task_with_api_credentials(ci, &task_ids).await else {
             continue;
         };
         let reviewer_push_check_and_approved_commit_read_future = async {
@@ -560,6 +570,99 @@ pub(super) async fn handle_pull_request_review(
     Ok(())
 }
 
+async fn on_approval_withdrawn(
+    ci: &CiContext,
+    scheduler: &Arc<Scheduler>,
+    task_ids: &[TaskId],
+    pr_number: u64,
+    commit_hash: &[u8],
+    maintainer_login: &str,
+) -> WebResult<()> {
+    let branch = branch_key::pull_request(pr_number);
+    for task_id in task_ids {
+        let Some(waiting) = approvals::mark_pull_request_approval_waiting(
+            &ci.db.web_db,
+            *task_id,
+            pr_number,
+            commit_hash,
+            maintainer_login,
+        )
+        .await?
+        else {
+            continue;
+        };
+        abort_branch_evaluations(ci, scheduler, &[*task_id], &branch, Some(commit_hash)).await?;
+        info!(
+            approval = %waiting.id,
+            %task_id,
+            pr_number,
+            maintainer = maintainer_login,
+            "A maintainer dismissed the approving review. The commit waits for approval again."
+        );
+        if let Some(task) = by_id::<ETask, _>(&ci.db.web_db, *task_id).await? {
+            ci.db
+                .record(approval_event(
+                    &waiting,
+                    task.project,
+                    Phase::NeedsMaintainerApproval,
+                ))
+                .await;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn stop_evaluations_and_delete_approvals(
+    ci: &CiContext,
+    scheduler: &Arc<Scheduler>,
+    connection_id: GitHostConnectionId,
+    repository_urls: &[String],
+    pr_number: u64,
+) -> WebResult<()> {
+    let Some((owner, repo)) = repository_urls.iter().find_map(|url| parse_owner_repo(url)) else {
+        return Ok(());
+    };
+    let task_ids = load_active_pull_request_tasks_for_event_repository(
+        &ci.db.web_db,
+        connection_id,
+        &owner,
+        &repo,
+    )
+    .await?;
+    if task_ids.is_empty() {
+        return Ok(());
+    }
+    approvals::delete_approvals_for_tasks(&ci.db.web_db, &task_ids, pr_number).await?;
+    let branch = branch_key::pull_request(pr_number);
+    abort_branch_evaluations(ci, scheduler, &task_ids, &branch, None).await?;
+    Ok(())
+}
+
+pub(super) async fn abort_branch_evaluations(
+    ci: &CiContext,
+    scheduler: &Arc<Scheduler>,
+    task_ids: &[TaskId],
+    branch: &str,
+    commit_hash: Option<&[u8]>,
+) -> WebResult<bool> {
+    let mut aborted_any = false;
+    for task_id in task_ids {
+        for evaluation in active_on_branch(&ci.db.web_db, *task_id, branch).await? {
+            if let Some(commit_hash) = commit_hash
+                && by_id::<ECommit, _>(&ci.db.web_db, evaluation.commit)
+                    .await?
+                    .is_none_or(|commit| commit.hash != commit_hash)
+            {
+                continue;
+            }
+            info!(evaluation_id = %evaluation.id, %task_id, branch, "Stopped an evaluation of the pull request.");
+            scheduler.abort_evaluation(evaluation, None).await;
+            aborted_any = true;
+        }
+    }
+    Ok(aborted_any)
+}
+
 async fn load_sender_newest_undismissed_approving_review_commit(
     ci: &CiContext,
     task_id: TaskId,
@@ -570,12 +673,10 @@ async fn load_sender_newest_undismissed_approving_review_commit(
     webhook_sender_login: &str,
 ) -> Option<Vec<u8>> {
     let lookup = async {
-        let Some(reporter) =
-            gradient_ci::task_commit_status_posting::reporter_for_task(ci, task_id).await?
-        else {
+        let Some(client) = git_host_client_for_task(ci, task_id).await? else {
             return Ok(None);
         };
-        reporter
+        client
             .get_newest_undismissed_approval_review_commit_id_for_user(
                 owner,
                 repo,

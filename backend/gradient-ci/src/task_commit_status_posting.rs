@@ -93,6 +93,18 @@ pub async fn reporter_for_task(
     }
 }
 
+pub async fn git_host_client_for_task(
+    ctx: &CiContext,
+    task_id: TaskId,
+) -> Result<Option<Arc<dyn CiReporter>>> {
+    match load_task_git_host_connection(ctx, task_id).await? {
+        Some((_, allowed)) => Ok(Some(
+            build_git_host_reporter_refusing_other_repositories(ctx, &allowed).await?,
+        )),
+        None => Ok(None),
+    }
+}
+
 pub(crate) async fn build_git_host_reporter_refusing_other_repositories(
     ctx: &CiContext,
     allowed: &GitHostConnectionRepositoryAccessProof,

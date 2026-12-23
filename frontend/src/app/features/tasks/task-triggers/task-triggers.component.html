@@ -294,7 +294,7 @@
   }
 
   @if (form.type === 'reporter_pull_request') {
-    <gr-form-field label="Actions" for="trig-actions" hint="Comma-separated PR action names. Leave blank to fire on any action.">
+    <gr-form-field label="Actions" for="trig-actions" hint="Comma-separated names of PR actions. Leave blank to trigger on every action except close.">
       <input
         grInput
         id="trig-actions"

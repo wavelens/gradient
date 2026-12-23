@@ -885,6 +885,7 @@ mod tests {
     #[test]
     fn only_pull_requests_from_the_same_repository_can_add_tasks() {
         let pull_request = |action: &str, is_fork: Option<bool>| ParsedPullRequestEvent {
+            sender_login: None,
             commit_hash: vec![0xab],
             repository_urls: vec!["https://github.com/acme/infra".into()],
             action: action.into(),

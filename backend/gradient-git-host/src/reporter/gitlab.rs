@@ -100,6 +100,8 @@ struct MrResponse {
     target_project_id: Option<u64>,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
 }
 
 impl From<MrResponse> for PullRequestSnapshot {
@@ -114,6 +116,7 @@ impl From<MrResponse> for PullRequestSnapshot {
             head_clone_url: None,
             is_fork,
             title: mr.title,
+            is_open: super::is_open_state(mr.state.as_deref()),
         }
     }
 }
@@ -407,6 +410,7 @@ mod tests {
             source_project_id,
             target_project_id,
             title: None,
+            state: None,
         })
         .is_fork
     }

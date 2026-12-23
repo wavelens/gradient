@@ -24,5 +24,6 @@ pub use registry::GitHostRegistry;
 pub use reporter::*;
 pub use webhook::{
     MergeGroupOutcome, ParsedMergeGroupEvent, ParsedPullRequestEvent, ParsedPullRequestReviewEvent,
-    ParsedPushEvent, ParsedReleaseEvent, PushCommit, PushOutcome, ReleaseOutcome, WebhookEventKind,
+    ParsedPushEvent, ParsedReleaseEvent, PushCommit, PushOutcome, ReleaseOutcome, ReviewEffect,
+    WebhookEventKind,
 };

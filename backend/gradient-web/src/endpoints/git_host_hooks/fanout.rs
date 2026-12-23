@@ -5,7 +5,7 @@
  */
 
 use super::approval::{
-    PullRequestApprovalContext, login_can_push_to_repository,
+    PullRequestApprovalContext, abort_branch_evaluations, login_can_push_to_repository,
     store_pending_approval_for_untrusted_fork_pull_request_commit_and_post_approval_check,
 };
 use super::flake_input_push::trigger_input_updates_for_push;
@@ -167,6 +167,33 @@ pub(super) async fn trigger_merge_group_for_connection(
         None,
     )
     .await
+}
+
+pub(super) async fn cancel_deleted_merge_group_evaluations(
+    ci: &CiContext,
+    scheduler: &Arc<Scheduler>,
+    connection_id: GitHostConnectionId,
+    repository_urls: &[String],
+    queue_branch: &str,
+) -> WebResult<()> {
+    let triggers =
+        gradient_db::triggers::list_active_triggers_of_type_on_tasks_using_git_host_connection(
+            &ci.db.web_db,
+            connection_id,
+            TriggerType::ReporterPush,
+        )
+        .await?;
+    let mut task_ids = Vec::new();
+    for trigger in triggers {
+        if let Some(task) = load_trigger_task(&ci.db.web_db, &trigger).await?
+            && event_repo_matches_task(repository_urls, &task.repository)
+        {
+            task_ids.push(task.id);
+        }
+    }
+    let branch = branch_key::branch(queue_branch);
+    abort_branch_evaluations(ci, scheduler, &task_ids, &branch, None).await?;
+    Ok(())
 }
 
 #[allow(
@@ -366,6 +393,7 @@ where
         })
     });
 
+    let pr_number = approval_ctx.as_ref().and_then(|c| c.pr_number);
     let mut outcome = WebhookTriggerOutcome::default();
     for trig in triggers {
         let Some(cfg) = parse_trigger_config(&trig) else {
@@ -422,8 +450,13 @@ where
                     &task.repository,
                     &commit_hash,
                     require_approval,
-                    |owner: String, repo: String, login: String| async move {
-                        login_can_push_to_repository(ci, task.id, &owner, &repo, &login).await
+                    |owner: String, repo: String, login: String| {
+                        let (task_id, commit_hash) = (task.id, commit_hash.as_slice());
+                        async move {
+                            login_can_push_to_repository(ci, task_id, &owner, &repo, &login).await
+                                && !commit_waits_for_approval(ci, task_id, pr_number, commit_hash)
+                                    .await
+                        }
                     },
                 )
                 .await
@@ -640,7 +673,7 @@ async fn decide_evaluation_code_trust_from_approval_context_repository_and_push_
     repository: &str,
     commit_hash: &[u8],
     require_approval: bool,
-    login_can_push_to_repo_lookup: impl FnOnce(String, String, String) -> CanPushToRepoLookupFuture,
+    login_can_push_to_repo_lookup: impl Fn(String, String, String) -> CanPushToRepoLookupFuture,
 ) -> PullRequestCommitEvaluationStartDecision
 where
     CanPushToRepoLookupFuture: Future<Output = bool>,
@@ -657,9 +690,15 @@ where
         }
         _ => None,
     };
-    let author_can_push = match (author_owning_head_repo, parse_owner_repo(repository)) {
-        (Some(author), Some((owner, repo))) => {
-            login_can_push_to_repo_lookup(owner, repo, author.to_owned()).await
+    let author_and_sender_can_push = match (
+        author_owning_head_repo,
+        ctx.sender_login.as_deref(),
+        parse_owner_repo(repository),
+    ) {
+        (Some(author), Some(sender), Some((owner, repo))) => {
+            login_can_push_to_repo_lookup(owner.clone(), repo.clone(), author.to_owned()).await
+                && (sender.eq_ignore_ascii_case(author)
+                    || login_can_push_to_repo_lookup(owner, repo, sender.to_owned()).await)
         }
         _ => false,
     };
@@ -667,8 +706,30 @@ where
         ctx,
         commit_hash,
         require_approval,
-        author_can_push,
+        author_and_sender_can_push,
     )
+}
+
+async fn commit_waits_for_approval(
+    ci: &CiContext,
+    task: TaskId,
+    pr_number: Option<u64>,
+    commit_hash: &[u8],
+) -> bool {
+    let Some(pr_number) = pr_number else {
+        return false;
+    };
+    gradient_db::fork_pull_request_approvals::is_commit_waiting_for_approval_for_task(
+        &ci.db.web_db,
+        task,
+        pr_number,
+        commit_hash,
+    )
+    .await
+    .unwrap_or_else(|e| {
+        warn!(error = %e, task_id = %task, "Check whether the pull request commit waits for approval");
+        true
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -684,9 +745,9 @@ fn decide_evaluation_code_trust_for_pull_request_commit(
     ctx: &PullRequestApprovalContext,
     commit_hash: &[u8],
     require_approval: bool,
-    author_can_push: bool,
+    author_and_sender_can_push: bool,
 ) -> PullRequestCommitEvaluationStartDecision {
-    let code_trust = if matches!(ctx.is_fork, Some(false)) || author_can_push {
+    let code_trust = if matches!(ctx.is_fork, Some(false)) || author_and_sender_can_push {
         EvaluationCodeTrust::CodeWithProjectCredentials
     } else if ctx.approved_head_commit_sha.as_deref() == Some(commit_hash) {
         EvaluationCodeTrust::ForkPullRequestCodeApprovedForHeadCommit
@@ -773,7 +834,11 @@ pub(super) async fn touch_trigger_last_fired(db: &WebDb, trig: &ept::Model) {
 }
 
 fn pr_action_matches(actions: &[String], action: &str) -> bool {
-    actions.is_empty() || actions.iter().any(|a| a == action)
+    if actions.is_empty() {
+        !matches!(action, "closed" | "merged")
+    } else {
+        actions.iter().any(|a| a == action)
+    }
 }
 
 fn glob_matches(globs: &[String], name: &str) -> bool {
@@ -810,8 +875,11 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn an_empty_action_list_fires_on_any_pull_request_action() {
+    fn an_empty_action_list_fires_on_any_pull_request_action_except_closing() {
         assert!(pr_action_matches(&[], "edited"));
+        assert!(!pr_action_matches(&[], "closed"));
+        assert!(!pr_action_matches(&[], "merged"));
+        assert!(pr_action_matches(&["closed".to_owned()], "closed"));
         let listed = vec!["opened".to_owned()];
         assert!(pr_action_matches(&listed, "opened"));
         assert!(!pr_action_matches(&listed, "closed"));
@@ -956,6 +1024,7 @@ mod tests {
             head_clone_url: None,
             is_fork,
             title: None,
+            is_open: true,
         };
         let ctx = build_approval_context_for_gradient_run_comment(
             7,
@@ -1128,30 +1197,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fork_pr_author_owns_head_repo_and_can_push_to_base_runs_with_project_credentials()
+    async fn a_commit_in_the_fork_of_a_maintainer_starts_only_when_the_pusher_can_push_to_the_base()
     {
-        let body = build_pull_request_webhook_json_body_for_sender_author_and_repositories(
-            "attacker",
-            "Maintainer",
-            "maintainer/repo",
-        );
+        for (sender, looked_up_logins, starts) in [
+            ("maintainer", vec!["Maintainer"], true),
+            ("colleague", vec!["Maintainer", "colleague"], true),
+            ("outsider", vec!["Maintainer", "outsider"], false),
+        ] {
+            let body = build_pull_request_webhook_json_body_for_sender_author_and_repositories(
+                sender,
+                "Maintainer",
+                "maintainer/repo",
+            );
 
-        let (trust, looked_up) =
-            parse_webhook_decide_trust_and_record_push_rights_lookups_for_allowed_logins(
-                body,
-                ParsedPullRequestEvent::from_github,
-                true,
-                &["Maintainer"],
-            )
-            .await;
+            let (trust, looked_up) =
+                parse_webhook_decide_trust_and_record_push_rights_lookups_for_allowed_logins(
+                    body,
+                    ParsedPullRequestEvent::from_github,
+                    true,
+                    &["Maintainer", "colleague"],
+                )
+                .await;
 
-        assert_eq!(looked_up, vec!["org/repo:Maintainer".to_owned()]);
-        assert_eq!(
-            trust,
-            start_with_evaluation_code_trust_decision(
-                EvaluationCodeTrust::CodeWithProjectCredentials
-            )
-        );
+            let expected_lookups: Vec<String> = looked_up_logins
+                .into_iter()
+                .map(|login| format!("org/repo:{login}"))
+                .collect();
+            assert_eq!(looked_up, expected_lookups);
+            assert_eq!(
+                trust,
+                if starts {
+                    start_with_evaluation_code_trust_decision(
+                        EvaluationCodeTrust::CodeWithProjectCredentials,
+                    )
+                } else {
+                    fork_pull_request_awaiting_maintainer_approval_for_author("Maintainer")
+                },
+                "{sender}"
+            );
+        }
     }
 
     #[tokio::test]

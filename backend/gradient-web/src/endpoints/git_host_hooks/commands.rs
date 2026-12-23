@@ -5,8 +5,8 @@
  */
 
 use super::approval::{
-    PullRequestApprovalContext, approve_approval_and_start_approved_commit_evaluation,
-    login_can_push_to_repository,
+    PullRequestApprovalContext, abort_branch_evaluations,
+    approve_approval_and_start_approved_commit_evaluation, login_can_push_to_repository,
 };
 use super::fanout::trigger_pr_for_connection;
 use super::installation::{resolve_github_app_targets, task_serves_repository};
@@ -15,8 +15,8 @@ use super::response::TaskEvaluationNotStartedReason;
 use crate::error::WebResult;
 use gradient_ci::CiContext;
 use gradient_ci::pull_request_summary::enable_pull_request_summary;
+use gradient_ci::task_commit_status_posting::git_host_client_for_task;
 use gradient_db::WebDb;
-use gradient_db::evaluations::branch::active_on_branch;
 use gradient_db::fork_pull_request_approvals as approvals;
 use gradient_scheduler::Scheduler;
 use gradient_types::input::InputError;
@@ -263,12 +263,12 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> WebResult<bool
         ctx.repo,
     )
     .await?;
-    let Some(probe_task) = first_task_with_reporter(ctx.ci, &task_ids).await else {
+    let Some(probe_task) = first_task_with_api_credentials(ctx.ci, &task_ids).await else {
         warn!(
             connection_id = %ctx.connection_id,
             pr_number = ctx.pr_number,
             tasks = task_ids.len(),
-            "/gradient comment ignored: no task of this connection reports commit status"
+            "/gradient comment ignored: no task of this connection has access to the API of the Git host"
         );
         return Ok(false);
     };
@@ -314,7 +314,8 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> WebResult<bool
     match ctx.cmd {
         GradientCommand::Summary => return Ok(enable_summaries(ctx, &task_ids).await),
         GradientCommand::Abort => {
-            return Ok(abort_running_evaluations_for_pull_request(ctx, &task_ids).await);
+            let branch = branch_key::pull_request(ctx.pr_number);
+            return abort_branch_evaluations(ctx.ci, ctx.scheduler, &task_ids, &branch, None).await;
         }
         GradientCommand::Run { .. } | GradientCommand::Approve { .. } => {}
     }
@@ -328,6 +329,16 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> WebResult<bool
         );
         return Ok(false);
     };
+    if !snapshot.is_open {
+        info!(
+            connection_id = %ctx.connection_id,
+            pr_number = ctx.pr_number,
+            "/gradient command ignored: the pull request is closed"
+        );
+        post_reply_comment_on_pull_request(ctx, probe_task, CLOSED_PULL_REQUEST_REPLY_COMMENT)
+            .await;
+        return Ok(false);
+    }
     let head_sha = match hex::decode(&snapshot.head_sha) {
         Ok(sha) => sha,
         Err(e) => {
@@ -346,7 +357,25 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> WebResult<bool
     ) {
         MaintainerCommentCommandDecision::ReleaseEvaluationsWaitingForMaintainerApproval(
             commit,
-        ) => approve_fork_pull_request_commit_and_start_evaluations(ctx, &task_ids, &commit).await?,
+        ) => {
+            let started =
+                approve_fork_pull_request_commit_and_start_evaluations(ctx, &task_ids, &commit)
+                    .await?;
+            if started
+                && matches!(
+                    ctx.cmd.commit_named_in_comment(),
+                    CommitSpecifiedInCommentCommand::NoCommitHashSpecified
+                )
+            {
+                post_reply_comment_on_pull_request(
+                    ctx,
+                    probe_task,
+                    &build_reply_comment_for_approved_commit(&commit),
+                )
+                .await;
+            }
+            started
+        }
         MaintainerCommentCommandDecision::StartPullRequestHeadCommitEvaluation => {
             run_fresh_evaluation(ctx, probe_task, snapshot, head_sha).await?
         }
@@ -370,7 +399,7 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> WebResult<bool
                 %head_commit_recorded_at,
                 "Refused `/gradient approve` without a commit hash: Gradient recorded the pull request head commit less than 60 seconds before the comment."
             );
-            post_refusal_reply_comment_on_pull_request(
+            post_reply_comment_on_pull_request(
                 ctx,
                 probe_task,
                 &build_bare_approve_reply_comment_when_head_commit_recorded_too_recently(
@@ -396,7 +425,7 @@ async fn post_refusal_reply_comment_with_command_naming_head_commit(
         head = %head_sha,
         "Refused `/gradient` command. The comment can lack a commit, use an abbreviated commit hash, or name a commit other than the pull request head."
     );
-    post_refusal_reply_comment_on_pull_request(
+    post_reply_comment_on_pull_request(
         ctx,
         probe_task,
         &build_reply_comment_for_commit_not_matching_head(ctx.cmd, head_sha),
@@ -576,14 +605,15 @@ fn build_bare_approve_reply_comment_when_head_commit_recorded_too_recently(
     )
 }
 
-async fn post_refusal_reply_comment_on_pull_request(
-    ctx: &CommentRoute<'_>,
-    task_id: TaskId,
-    body: &str,
-) {
-    let reporter = match gradient_ci::task_commit_status_posting::reporter_for_task(ctx.ci, task_id)
-        .await
-    {
+const CLOSED_PULL_REQUEST_REPLY_COMMENT: &str = "Gradient did not run anything. The pull request is closed. Reopen the pull request, then repeat the command.";
+
+fn build_reply_comment_for_approved_commit(commit_hash: &[u8]) -> String {
+    let head = hex::encode(commit_hash);
+    format!("Gradient approved commit {head}. Newer commits need a new approval.")
+}
+
+async fn post_reply_comment_on_pull_request(ctx: &CommentRoute<'_>, task_id: TaskId, body: &str) {
+    let reporter = match git_host_client_for_task(ctx.ci, task_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return,
         Err(e) => {
@@ -626,31 +656,6 @@ async fn enable_summaries(ctx: &CommentRoute<'_>, task_ids: &[TaskId]) -> bool {
     }
 
     enabled_any
-}
-
-async fn abort_running_evaluations_for_pull_request(
-    ctx: &CommentRoute<'_>,
-    task_ids: &[TaskId],
-) -> bool {
-    let pull_request_branch = branch_key::pull_request(ctx.pr_number);
-    let mut aborted_any = false;
-    for task_id in task_ids {
-        let running = match active_on_branch(&ctx.ci.db.web_db, *task_id, &pull_request_branch)
-            .await
-        {
-            Ok(running) => running,
-            Err(e) => {
-                warn!(error = %e, %task_id, pr_number = ctx.pr_number, "/gradient abort: failed to load the running evaluations of the pull request");
-                continue;
-            }
-        };
-        for evaluation in running {
-            info!(evaluation_id = %evaluation.id, %task_id, pr_number = ctx.pr_number, "/gradient abort: Aborting the evaluation still running for the pull request");
-            ctx.scheduler.abort_evaluation(evaluation, None).await;
-            aborted_any = true;
-        }
-    }
-    aborted_any
 }
 
 async fn approve_fork_pull_request_commit_and_start_evaluations(
@@ -783,28 +788,25 @@ async fn fire_reaction_via_task(
     target: &gradient_ci::ReactionTarget,
     kind: gradient_ci::ReactionKind,
 ) {
-    let reporter =
-        match gradient_ci::task_commit_status_posting::reporter_for_task(ci, task_id).await {
-            Ok(Some(r)) => r,
-            Ok(None) => return,
-            Err(e) => {
-                warn!(error = %e, %task_id, "/gradient reaction: resolving reporter");
-                return;
-            }
-        };
+    let reporter = match git_host_client_for_task(ci, task_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(error = %e, %task_id, "/gradient reaction: resolving reporter");
+            return;
+        }
+    };
     if let Err(e) = reporter.add_reaction(target, kind).await {
         warn!(error = %e, %task_id, ?kind, "/gradient reaction: post failed");
     }
 }
 
-pub(super) async fn first_task_with_reporter(
+pub(super) async fn first_task_with_api_credentials(
     ci: &CiContext,
     task_ids: &[TaskId],
 ) -> Option<TaskId> {
     for task_id in task_ids {
-        if let Ok(Some(_)) =
-            gradient_ci::task_commit_status_posting::reporter_for_task(ci, *task_id).await
-        {
+        if let Ok(Some(_)) = git_host_client_for_task(ci, *task_id).await {
             return Some(*task_id);
         }
     }
@@ -852,11 +854,9 @@ async fn fetch_pr_snapshot(
     pr_number: u64,
 ) -> Option<gradient_ci::PullRequestSnapshot> {
     for task_id in task_ids {
-        let reporter =
-            match gradient_ci::task_commit_status_posting::reporter_for_task(ci, *task_id).await {
-                Ok(Some(r)) => r,
-                _ => continue,
-            };
+        let Ok(Some(reporter)) = git_host_client_for_task(ci, *task_id).await else {
+            continue;
+        };
         match reporter.get_pull_request(owner, repo, pr_number).await {
             Ok(Some(snap)) => return Some(snap),
             Ok(None) => return None,
@@ -883,9 +883,7 @@ async fn post_wildcard_error_comment(
     pr_number: u64,
     parse_error: &InputError,
 ) {
-    let reporter = match gradient_ci::task_commit_status_posting::reporter_for_task(ci, task_id)
-        .await
-    {
+    let reporter = match git_host_client_for_task(ci, task_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return,
         Err(e) => {

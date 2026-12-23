@@ -112,6 +112,11 @@ pub struct PullRequestSnapshot {
     pub head_clone_url: Option<gradient_types::RepositoryUrl>,
     pub is_fork: Option<bool>,
     pub title: Option<String>,
+    pub is_open: bool,
+}
+
+pub(crate) fn is_open_state(state: Option<&str>) -> bool {
+    !matches!(state, Some("closed" | "merged"))
 }
 
 #[derive(Debug, Clone)]

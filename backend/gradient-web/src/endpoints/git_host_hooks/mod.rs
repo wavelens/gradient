@@ -56,9 +56,10 @@ pub(crate) use delivery_log::{SkippedTaskEntry, tasks_in_other_projects};
 use refusal::GitHostHookRefusal;
 
 use crate::audit::{Audit, RequestInfo};
+pub(crate) use approval::approve_approval_and_start_approved_commit_evaluation;
 use fanout::{
-    trigger_merge_group_for_connection, trigger_pr_for_connection, trigger_push_for_connection,
-    trigger_release_for_connection,
+    cancel_deleted_merge_group_evaluations, trigger_merge_group_for_connection,
+    trigger_pr_for_connection, trigger_push_for_connection, trigger_release_for_connection,
 };
 use gradient_git_host::{
     MergeGroupOutcome, ParsedMergeGroupEvent, ParsedPullRequestEvent, ParsedPushEvent,
@@ -194,12 +195,31 @@ async fn handle_github_app_webhook(
                 )
                 .await;
             }
-            let outcome = route_github_app_pr(ci, scheduler, &log.connections, parsed).await?;
+            let outcome =
+                handle_pull_request_event(ci, scheduler, &log.connections, parsed).await?;
             IncomingWebhookResponse::new("pull_request", urls, outcome)
         }
         "merge_group" => match ParsedMergeGroupEvent::from_github(body) {
             None => return Err(GitHostHookRefusal::MalformedPayload.into()),
             Some(MergeGroupOutcome::Ignored) => IncomingWebhookResponse::empty("merge_group"),
+            Some(MergeGroupOutcome::DeletedWithoutMerge {
+                repository_urls,
+                queue_branch,
+            }) => {
+                log.connections =
+                    github_app_connections(ci, body, client_ip, "merge_group").await?;
+                for &connection in &log.connections {
+                    cancel_deleted_merge_group_evaluations(
+                        ci,
+                        scheduler,
+                        connection,
+                        &repository_urls,
+                        &queue_branch,
+                    )
+                    .await?;
+                }
+                IncomingWebhookResponse::empty("merge_group")
+            }
             Some(MergeGroupOutcome::Build(parsed)) => {
                 let urls = parsed.repository_urls.clone();
                 log.connections =
@@ -343,7 +363,7 @@ async fn route_github_app_merge_group(
     Ok(combined)
 }
 
-async fn route_github_app_pr(
+async fn handle_pull_request_event(
     ci: &CiContext,
     scheduler: &Arc<Scheduler>,
     targets: &[GitHostConnectionId],
@@ -352,6 +372,18 @@ async fn route_github_app_pr(
     let approval_ctx = approval::PullRequestApprovalContext::from(&parsed);
     let mut combined = WebhookTriggerOutcome::default();
     for &connection_id in targets {
+        if let Some(pr_number) = parsed.pr_number
+            && parsed.closes_pull_request()
+        {
+            approval::stop_evaluations_and_delete_approvals(
+                ci,
+                scheduler,
+                connection_id,
+                &parsed.repository_urls,
+                pr_number,
+            )
+            .await?;
+        }
         combined.merge(
             trigger_pr_for_connection(
                 ci,
@@ -592,25 +624,8 @@ async fn verify_webhook_signature_and_ip_allowlist_then_trigger_event_evaluation
                 return Err(GitHostHookRefusal::MalformedPayload.into());
             };
             let urls = parsed.repository_urls.clone();
-            let approval_ctx = approval::PullRequestApprovalContext::from(&parsed);
-            let head_clone = parsed.head_repo_clone_url.clone();
-            let outcome = trigger_pr_for_connection(
-                ci,
-                scheduler,
-                connection_id,
-                &urls,
-                parsed.base_branch.as_deref(),
-                &parsed.action,
-                parsed.commit_hash.clone(),
-                parsed.title.clone(),
-                None,
-                approval_ctx,
-                head_clone,
-                false,
-                None,
-                None,
-            )
-            .await?;
+            let outcome =
+                handle_pull_request_event(ci, scheduler, &[connection_id], parsed).await?;
             IncomingWebhookResponse::new("pull_request", urls, outcome)
         }
         WebhookEventKind::Release => match provider.parse_release_event(body) {

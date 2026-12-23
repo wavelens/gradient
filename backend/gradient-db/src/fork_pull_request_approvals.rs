@@ -54,6 +54,31 @@ pub async fn is_commit_approved_by_maintainer_for_task<C: ConnectionTrait>(
         .is_some())
 }
 
+pub async fn is_commit_waiting_for_approval_for_task<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    pr_number: u64,
+    commit_hash: &[u8],
+) -> Result<bool, DbErr> {
+    Ok(
+        get_pending_pull_request_approval_for_task_commit(db, task, pr_number, commit_hash)
+            .await?
+            .is_some(),
+    )
+}
+
+pub async fn list_waiting_approvals<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+) -> Result<Vec<MForkPullRequestApproval>, DbErr> {
+    EForkPullRequestApproval::find()
+        .filter(CForkPullRequestApproval::Task.eq(task))
+        .filter(CForkPullRequestApproval::ApprovedAt.is_null())
+        .order_by_desc(CForkPullRequestApproval::CreatedAt)
+        .all(db)
+        .await
+}
+
 pub async fn get_newest_pending_pull_request_approval_for_task<C: ConnectionTrait>(
     db: &C,
     task: TaskId,
@@ -114,6 +139,46 @@ pub async fn mark_pull_request_approval_approved<C: ConnectionTrait>(
         .await?
         .into_iter()
         .next())
+}
+
+pub async fn mark_pull_request_approval_waiting<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    pr_number: u64,
+    commit_hash: &[u8],
+    maintainer_login: &str,
+) -> Result<Option<MForkPullRequestApproval>, DbErr> {
+    Ok(EForkPullRequestApproval::update_many()
+        .col_expr(
+            CForkPullRequestApproval::ApprovingMaintainerLogin,
+            Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            CForkPullRequestApproval::ApprovedAt,
+            Expr::value(Option::<chrono::NaiveDateTime>::None),
+        )
+        .filter(CForkPullRequestApproval::Task.eq(task))
+        .filter(CForkPullRequestApproval::PrNumber.eq(pr_number as i64))
+        .filter(CForkPullRequestApproval::CommitHash.eq(commit_hash.to_vec()))
+        .filter(CForkPullRequestApproval::ApprovedAt.is_not_null())
+        .filter(CForkPullRequestApproval::ApprovingMaintainerLogin.eq(maintainer_login))
+        .exec_with_returning(db)
+        .await?
+        .into_iter()
+        .next())
+}
+
+pub async fn delete_approvals_for_tasks<C: ConnectionTrait>(
+    db: &C,
+    tasks: &[TaskId],
+    pr_number: u64,
+) -> Result<u64, DbErr> {
+    Ok(EForkPullRequestApproval::delete_many()
+        .filter(CForkPullRequestApproval::Task.is_in(tasks.iter().copied()))
+        .filter(CForkPullRequestApproval::PrNumber.eq(pr_number as i64))
+        .exec(db)
+        .await?
+        .rows_affected)
 }
 
 pub async fn store_approval_check_run_id<C: ConnectionTrait>(
@@ -373,6 +438,94 @@ mod tests {
             found,
             vec![Some(inserted[0].id), Some(inserted[1].id), None, None]
         );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn only_the_maintainer_who_approved_a_commit_can_put_it_back_to_waiting() {
+        let (db, task, trigger) = create_test_database_with_task_and_pull_request_trigger().await;
+        let conn = db.connection();
+        let row = crate::rows::insert::<EForkPullRequestApproval, _>(
+            &conn,
+            build_pending_fork_pull_request_approval(task, trigger, 1, 0),
+        )
+        .await
+        .unwrap();
+        mark_pull_request_approval_approved(&conn, row.id, "maintainer")
+            .await
+            .unwrap();
+        let waiting = async || {
+            is_commit_waiting_for_approval_for_task(
+                &conn,
+                task,
+                APPROVAL_TEST_PULL_REQUEST_NUMBER,
+                &[1; 20],
+            )
+            .await
+            .unwrap()
+        };
+
+        let mut withdrawn = Vec::new();
+        for (commit_hash, login) in [(1, "other"), (2, "maintainer"), (1, "maintainer")] {
+            let changed = mark_pull_request_approval_waiting(
+                &conn,
+                task,
+                APPROVAL_TEST_PULL_REQUEST_NUMBER,
+                &[commit_hash; 20],
+                login,
+            )
+            .await
+            .unwrap();
+            withdrawn.push((changed.is_some(), waiting().await));
+        }
+
+        assert_eq!(
+            withdrawn,
+            vec![(false, false), (false, false), (true, true)]
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn waiting_commits_are_listed_newest_first_until_their_pull_request_closes() {
+        let (db, task, trigger) = create_test_database_with_task_and_pull_request_trigger().await;
+        let conn = db.connection();
+        let mut ids = Vec::new();
+        for (pr_offset, commit_hash) in [(0, 1), (1, 2), (2, 3)] {
+            let mut row = build_pending_fork_pull_request_approval(
+                task,
+                trigger,
+                commit_hash,
+                i64::from(commit_hash),
+            );
+            row.pr_number += pr_offset;
+            ids.push(
+                crate::rows::insert::<EForkPullRequestApproval, _>(&conn, row)
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        mark_pull_request_approval_approved(&conn, ids[1], "maintainer")
+            .await
+            .unwrap();
+        let listed = async || {
+            list_waiting_approvals(&conn, task)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+
+        let before = listed().await;
+        let deleted = delete_approvals_for_tasks(&conn, &[task], APPROVAL_TEST_PULL_REQUEST_NUMBER)
+            .await
+            .unwrap();
+
+        assert_eq!(before, vec![ids[2], ids[0]]);
+        assert_eq!(deleted, 1);
+        assert_eq!(listed().await, vec![ids[2]]);
         db.finish().await;
     }
 

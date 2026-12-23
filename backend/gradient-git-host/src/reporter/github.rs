@@ -85,6 +85,8 @@ struct GithubPrResponse {
     base: Option<GithubPrRef>,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +135,7 @@ impl From<GithubPrResponse> for PullRequestSnapshot {
             head_clone_url,
             is_fork,
             title: pr.title,
+            is_open: super::is_open_state(pr.state.as_deref()),
         }
     }
 }

@@ -69,6 +69,8 @@ pub struct GitHubRepository {
 #[derive(Deserialize)]
 pub struct GitHubMergeGroupPayload {
     pub action: String,
+    #[serde(default)]
+    pub reason: Option<String>,
     pub merge_group: GitHubMergeGroup,
     pub repository: GitHubRepository,
 }
@@ -201,6 +203,8 @@ pub struct GiteaPullRequest {
     pub user: Option<GiteaUser>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
     #[serde(default)]
     pub flow: Option<i64>,
 }
@@ -410,6 +414,10 @@ pub struct ParsedMergeGroupEvent {
 
 pub enum MergeGroupOutcome {
     Build(ParsedMergeGroupEvent),
+    DeletedWithoutMerge {
+        repository_urls: Vec<String>,
+        queue_branch: String,
+    },
     Ignored,
 }
 
@@ -421,6 +429,7 @@ pub struct ParsedPullRequestEvent {
     pub base_branch: Option<String>,
     pub pr_number: Option<u64>,
     pub pr_author: Option<String>,
+    pub sender_login: Option<String>,
     /// `None` is set when the payload cannot decide. Callers must treat it as untrusted.
     pub is_fork: Option<bool>,
     pub head_repo_owner_login: Option<String>,
@@ -441,8 +450,15 @@ pub enum ReleaseOutcome {
     Ignored,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewEffect {
+    Approved,
+    Dismissed,
+    Other,
+}
+
 pub struct ParsedPullRequestReviewEvent {
-    pub approved: bool,
+    pub effect: ReviewEffect,
     pub reviewer: Option<String>,
     pub pr_number: Option<u64>,
     pub repository_full_name: Option<String>,
@@ -642,6 +658,10 @@ impl ParsedPushEvent {
 }
 
 impl ParsedPullRequestEvent {
+    pub fn closes_pull_request(&self) -> bool {
+        matches!(self.action.as_str(), "closed" | "merged")
+    }
+
     pub fn from_github(body: &[u8]) -> Option<Self> {
         let payload: GitHubPullRequestPayload = match serde_json::from_slice(body) {
             Ok(p) => p,
@@ -689,6 +709,7 @@ impl ParsedPullRequestEvent {
             base_branch: payload.pull_request.base.map(|base| base.branch),
             pr_number: payload.pull_request.number,
             pr_author,
+            sender_login: payload.sender.and_then(|sender| sender.login),
             is_fork,
             head_repo_owner_login,
             unknown_author_requires_approval: false,
@@ -737,6 +758,9 @@ impl ParsedPullRequestEvent {
             base_branch: payload.pull_request.base.and_then(|base| base.git_ref),
             pr_number: payload.pull_request.number,
             pr_author,
+            sender_login: payload
+                .sender
+                .and_then(|sender| sender.username.or(sender.login)),
             is_fork,
             head_repo_owner_login,
             unknown_author_requires_approval: false,
@@ -781,6 +805,7 @@ impl ParsedPullRequestEvent {
             base_branch: payload.object_attributes.target_branch,
             pr_number: payload.object_attributes.iid,
             pr_author: None,
+            sender_login: payload.user.and_then(|user| user.username),
             is_fork,
             head_repo_owner_login: None,
             unknown_author_requires_approval: true,
@@ -852,16 +877,24 @@ impl ParsedMergeGroupEvent {
                 return None;
             }
         };
-        if payload.action != "checks_requested" {
-            return Some(MergeGroupOutcome::Ignored);
+        let group = payload.merge_group;
+        let repository_urls = vec![payload.repository.clone_url, payload.repository.ssh_url];
+        match (payload.action.as_str(), payload.reason.as_deref()) {
+            ("checks_requested", _) => {}
+            ("destroyed", Some("invalidated" | "dequeued")) => {
+                return Some(MergeGroupOutcome::DeletedWithoutMerge {
+                    repository_urls,
+                    queue_branch: group.head_ref.strip_prefix("refs/heads/")?.to_owned(),
+                });
+            }
+            _ => return Some(MergeGroupOutcome::Ignored),
         }
 
-        let group = payload.merge_group;
         let commit_hash = decode_sha_hex(&group.head_sha, "github", "merge_group.head_sha")?;
         let head = group.head_commit.as_ref();
         Some(MergeGroupOutcome::Build(Self {
             commit_hash,
-            repository_urls: vec![payload.repository.clone_url, payload.repository.ssh_url],
+            repository_urls,
             commit_message: head.and_then(commit_message),
             author_name: head
                 .and_then(|c| c.author.as_ref())
@@ -881,12 +914,17 @@ impl ParsedPullRequestReviewEvent {
                 return None;
             }
         };
-        let approved = payload.action == "submitted"
+        let submits_approval = payload.action == "submitted"
             && payload
                 .review
                 .state
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("approved"));
+        let effect = match payload.action.as_str() {
+            _ if submits_approval => ReviewEffect::Approved,
+            "dismissed" => ReviewEffect::Dismissed,
+            _ => ReviewEffect::Other,
+        };
         let reviewer = payload
             .review
             .user
@@ -899,7 +937,7 @@ impl ParsedPullRequestReviewEvent {
             .and_then(|sha| decode_sha_hex(sha, "github", "review.commit_id"))
             .map(ApprovedCommitSource::CommitId);
         Some(Self {
-            approved,
+            effect,
             reviewer,
             pr_number: payload.pull_request.number,
             repository_full_name: payload.repository.full_name,
@@ -915,8 +953,13 @@ impl ParsedPullRequestReviewEvent {
                 return None;
             }
         };
-        let approved = payload.action == "reviewed"
-            && payload.review.review_type.as_deref() == Some("pull_request_review_approved");
+        let effect = if payload.action == "reviewed"
+            && payload.review.review_type.as_deref() == Some("pull_request_review_approved")
+        {
+            ReviewEffect::Approved
+        } else {
+            ReviewEffect::Other
+        };
         let (sender_user_id, reviewer) = payload
             .sender
             .map_or((None, None), |s| (s.id, s.username.or(s.login)));
@@ -924,7 +967,7 @@ impl ParsedPullRequestReviewEvent {
             .filter(|id| *id > 0)
             .map(|sender_user_id| ApprovedCommitSource::ReviewSenderUserIdOnly { sender_user_id });
         Some(Self {
-            approved,
+            effect,
             reviewer,
             pr_number: payload.pull_request.number,
             repository_full_name: payload.repository.full_name,
@@ -980,9 +1023,22 @@ mod tests {
     }
 
     #[test]
-    fn a_destroyed_merge_group_builds_nothing() {
+    fn a_merge_group_deleted_without_a_merge_names_its_queue_branch() {
+        let deleted = |reason: &str| {
+            let mut payload: serde_json::Value =
+                serde_json::from_slice(&merge_group_payload("destroyed")).unwrap();
+            payload["reason"] = reason.into();
+            ParsedMergeGroupEvent::from_github(payload.to_string().as_bytes())
+        };
+        for reason in ["invalidated", "dequeued"] {
+            let Some(MergeGroupOutcome::DeletedWithoutMerge { queue_branch, .. }) = deleted(reason)
+            else {
+                panic!("{reason}: expected the deleted queue branch");
+            };
+            assert_eq!(queue_branch, "gh-readonly-queue/main/pr-7-0123");
+        }
         assert!(matches!(
-            ParsedMergeGroupEvent::from_github(&merge_group_payload("destroyed")),
+            deleted("merged"),
             Some(MergeGroupOutcome::Ignored)
         ));
     }
@@ -1122,6 +1178,7 @@ mod tests {
             ev.head_repo_owner_login.as_deref(),
             Some("external-contrib")
         );
+        assert_eq!(ev.sender_login.as_deref(), Some("maintainer"));
     }
 
     #[test]
@@ -1139,6 +1196,7 @@ mod tests {
         );
         let ev = ParsedPullRequestEvent::from_gitea(body.as_bytes()).unwrap();
         assert_eq!(ev.pr_author.as_deref(), Some("external-contrib"));
+        assert_eq!(ev.sender_login.as_deref(), Some("maintainer"));
     }
 
     #[test]
@@ -1531,7 +1589,7 @@ mod tests {
             "repository": { "clone_url": "x", "ssh_url": "y", "full_name": "org/repo" }
         }"#;
         let ev = ParsedPullRequestReviewEvent::from_github(body.as_bytes()).unwrap();
-        assert!(ev.approved);
+        assert_eq!(ev.effect, ReviewEffect::Approved);
         assert_eq!(
             ev.approved_commit_source,
             Some(ApprovedCommitSource::CommitId(
@@ -1564,11 +1622,11 @@ mod tests {
             "repository": { "clone_url": "x", "ssh_url": "y", "full_name": "org/repo" }
         }"#;
         let ev = ParsedPullRequestReviewEvent::from_github(body.as_bytes()).unwrap();
-        assert!(!ev.approved);
+        assert_eq!(ev.effect, ReviewEffect::Other);
     }
 
     #[test]
-    fn github_review_dismissed_is_not_approved() {
+    fn a_dismissed_github_review_withdraws_the_approval() {
         let body = r#"{
             "action": "dismissed",
             "review": { "state": "approved", "user": { "login": "maintainer" } },
@@ -1576,7 +1634,7 @@ mod tests {
             "repository": { "clone_url": "x", "ssh_url": "y", "full_name": "org/repo" }
         }"#;
         let ev = ParsedPullRequestReviewEvent::from_github(body.as_bytes()).unwrap();
-        assert!(!ev.approved, "only freshly submitted approvals count");
+        assert_eq!(ev.effect, ReviewEffect::Dismissed);
     }
 
     #[test]
@@ -1593,7 +1651,7 @@ mod tests {
             "sender": { "id": 42, "username": "maintainer" }
         }"#;
         let ev = ParsedPullRequestReviewEvent::from_gitea(body.as_bytes()).unwrap();
-        assert!(ev.approved);
+        assert_eq!(ev.effect, ReviewEffect::Approved);
         assert_eq!(ev.reviewer.as_deref(), Some("maintainer"));
         assert_eq!(ev.pr_number, Some(7));
         assert_eq!(ev.repository_full_name.as_deref(), Some("org/repo"));
@@ -1621,7 +1679,7 @@ mod tests {
                 }}"#
             );
             let ev = ParsedPullRequestReviewEvent::from_gitea(body.as_bytes()).unwrap();
-            assert!(ev.approved);
+            assert_eq!(ev.effect, ReviewEffect::Approved);
             assert_eq!(ev.approved_commit_source, None, "{sender}");
         }
     }
@@ -1636,7 +1694,7 @@ mod tests {
             "sender": { "username": "maintainer" }
         }"#;
         let ev = ParsedPullRequestReviewEvent::from_gitea(body.as_bytes()).unwrap();
-        assert!(!ev.approved);
+        assert_eq!(ev.effect, ReviewEffect::Other);
     }
 
     #[test]

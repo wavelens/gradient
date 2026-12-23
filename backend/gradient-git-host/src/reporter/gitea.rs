@@ -132,6 +132,7 @@ impl From<GiteaPullRequest> for PullRequestSnapshot {
             is_fork: pr.is_fork(None),
             head_sha: pr.head.sha,
             title: pr.title,
+            is_open: super::is_open_state(pr.state.as_deref()),
         }
     }
 }
