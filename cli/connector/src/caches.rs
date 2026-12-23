@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{
-    AddMemberRequest, AddUpstreamRequest, Cache, CacheResponse, CacheRoleOwner, CacheStatsResponse,
+    AddMemberRequest, AddUpstreamRequest, Cache, CacheResponse, CacheRoleOwner,
     CacheSubscribersResponse, CacheUpstreamId, CachedPathPinStateChangeCount,
     ChangeMemberRoleRequest, ChunkReceived, CreateRoleRequest, CreatedEntityResponse,
     GrantCacheRequest, MAX_HASHES_PER_MISSING_REQUEST, MakeCacheRequest, MemberItem,
@@ -47,14 +47,6 @@ impl CachesApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn available(&self, name: &str) -> Result<bool, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::GET, &["caches", "available"])?
-            .query(&[("name", name)]);
-        http::decode(req.send().await?).await
-    }
-
     pub async fn get(&self, cache: &str) -> Result<CacheResponse, ConnectorError> {
         let req = self.0.request(Method::GET, &["caches", cache])?;
         http::decode(req.send().await?).await
@@ -77,11 +69,6 @@ impl CachesApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn key(&self, cache: &str) -> Result<String, ConnectorError> {
-        let req = self.0.request(Method::GET, &["caches", cache, "key"])?;
-        http::decode(req.send().await?).await
-    }
-
     pub async fn public_key(&self, cache: &str) -> Result<String, ConnectorError> {
         let req = self
             .0
@@ -97,11 +84,6 @@ impl CachesApi<'_> {
                 None::<&()>,
             )
             .await
-    }
-
-    pub async fn stats(&self, cache: &str) -> Result<CacheStatsResponse, ConnectorError> {
-        let req = self.0.request(Method::GET, &["caches", cache, "stats"])?;
-        http::decode(req.send().await?).await
     }
 
     pub async fn upstream_caches(

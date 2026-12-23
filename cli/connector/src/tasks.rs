@@ -3,10 +3,9 @@
 
 use crate::api::{
     CreateTriggerRequest, CreatedEntityResponse, DeletedResponse, DuplicateTaskRequest,
-    EntryPointMetricsResponse, EvaluationSummary, FireOutcome, MakeTaskRequest, Paginated,
-    PaginatedEntryPoints, PatchTaskRequest, TaskChannelResponse, TaskDetailsResponse,
-    TaskMetricsResponse, TaskResponse, TransferOwnershipRequest, TriggerConfig, TriggerOut,
-    UpdateTriggerRequest,
+    EvaluationSummary, FireOutcome, MakeTaskRequest, Paginated, PaginatedEntryPoints,
+    PatchTaskRequest, TaskChannelResponse, TaskDetailsResponse, TaskResponse,
+    TransferOwnershipRequest, TriggerConfig, TriggerOut, UpdateTriggerRequest,
 };
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
@@ -25,14 +24,6 @@ impl TasksApi<'_> {
             total,
             items,
         })
-    }
-
-    pub async fn available(&self, project: &str, name: &str) -> Result<bool, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::GET, &["tasks", project, "available"])?
-            .query(&[("name", name)]);
-        http::decode(req.send().await?).await
     }
 
     pub async fn get(&self, project: &str, proj: &str) -> Result<TaskResponse, ConnectorError> {
@@ -140,17 +131,6 @@ impl TasksApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn check_repository(
-        &self,
-        project: &str,
-        proj: &str,
-    ) -> Result<String, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::POST, &["tasks", project, proj, "check-repository"])?;
-        http::decode(req.send().await?).await
-    }
-
     pub async fn evaluate(
         &self,
         project: &str,
@@ -189,70 +169,6 @@ impl TasksApi<'_> {
             .request(Method::GET, &["tasks", project, task, "evaluations"])?
             .query(&[("commit", commit)]);
         http::decode(req.send().await?).await
-    }
-
-    pub async fn enable(&self, project: &str, proj: &str) -> Result<String, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::POST, &["tasks", project, proj, "active"])?;
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn disable(&self, project: &str, proj: &str) -> Result<String, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::DELETE, &["tasks", project, proj, "active"])?;
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn metrics(
-        &self,
-        project: &str,
-        proj: &str,
-    ) -> Result<TaskMetricsResponse, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::GET, &["tasks", project, proj, "metrics"])?;
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn entry_point_metrics(
-        &self,
-        project: &str,
-        proj: &str,
-    ) -> Result<Vec<EntryPointMetricsResponse>, ConnectorError> {
-        let req = self.0.request(
-            Method::GET,
-            &["tasks", project, proj, "entry-point-metrics"],
-        )?;
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn entry_point_downloads(
-        &self,
-        project: &str,
-        proj: &str,
-        eval: &str,
-        filename: &str,
-    ) -> Result<bytes::Bytes, ConnectorError> {
-        let req = self
-            .0
-            .unauthenticated_request(
-                Method::GET,
-                &["tasks", project, proj, "entry-point-downloads"],
-            )?
-            .query(&[("eval", eval), ("filename", filename)]);
-        Ok(http::check_success(req.send().await?)
-            .await?
-            .bytes()
-            .await?)
-    }
-
-    pub async fn badge(&self, project: &str, proj: &str) -> Result<String, ConnectorError> {
-        let req = self
-            .0
-            .unauthenticated_request(Method::GET, &["tasks", project, proj, "badge"])?;
-        http::decode_raw_string(req.send().await?).await
     }
 
     pub async fn triggers(

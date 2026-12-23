@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{
-    ApiKeyInfo, ApiKeyPermissionsResponse, ApiKeyRequest, AuditLogEntry, CreateApiKeyRequest,
-    CreateSshKeyRequest, DeleteUserRequest, GetUserSettingsResponse, InviteTokenRequest, Paginated,
-    PatchApiKeyRequest, PatchUserSettingsRequest, PendingUserDecisionsResponse, SessionInfo,
-    SshKeyInfo, UserAccessSummary, UserInfoResponse,
+    ApiKeyInfo, ApiKeyPermissionsResponse, ApiKeyRequest, CreateApiKeyRequest, CreateSshKeyRequest,
+    DeleteUserRequest, GetUserSettingsResponse, InviteTokenRequest, Paginated, PatchApiKeyRequest,
+    PendingUserDecisionsResponse, SessionInfo, SshKeyInfo, UserAccessSummary, UserInfoResponse,
 };
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
@@ -45,17 +44,6 @@ impl UserApi<'_> {
 
     pub async fn get_user_settings(&self) -> Result<GetUserSettingsResponse, ConnectorError> {
         let req = self.0.request(Method::GET, &["user", "settings"])?;
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn update_settings(
-        &self,
-        body: PatchUserSettingsRequest,
-    ) -> Result<String, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::PATCH, &["user", "settings"])?
-            .json(&body);
         http::decode(req.send().await?).await
     }
 
@@ -184,11 +172,6 @@ impl UserApi<'_> {
         let req = self
             .0
             .request(Method::DELETE, &["user", "identities", provider])?;
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn audit_log(&self) -> Result<Vec<AuditLogEntry>, ConnectorError> {
-        let req = self.0.request(Method::GET, &["user", "audit-log"])?;
         http::decode(req.send().await?).await
     }
 }

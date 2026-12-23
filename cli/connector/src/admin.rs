@@ -3,8 +3,7 @@
 
 use crate::api::{
     AdminStorageResponse, AdminTaskDto, AdminWorkerListEntry, DrainingResponse,
-    EffectiveConfigOption, GithubAppManifestRequest, GithubAppManifestResponse, ManifestResult,
-    SetDrainingRequest, StartDeepGcResponse, UpdateWorkerRequest,
+    EffectiveConfigOption, SetDrainingRequest, StartDeepGcResponse, UpdateWorkerRequest,
 };
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
@@ -119,28 +118,5 @@ impl AdminApi<'_> {
         self.0
             .send_authenticated_request(Method::GET, &["admin", "tasks", task], None::<&()>)
             .await
-    }
-
-    pub async fn github_app_manifest(
-        &self,
-        host: Option<&str>,
-        organization: Option<&str>,
-    ) -> Result<GithubAppManifestResponse, ConnectorError> {
-        let body = GithubAppManifestRequest {
-            host: host.map(str::to_owned),
-            organization: organization.map(str::to_owned),
-        };
-        let req = self
-            .0
-            .request(Method::POST, &["admin", "github-app", "manifest"])?
-            .json(&body);
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn github_app_credentials(&self) -> Result<ManifestResult, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::GET, &["admin", "github-app", "credentials"])?;
-        http::decode(req.send().await?).await
     }
 }

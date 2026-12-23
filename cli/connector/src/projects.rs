@@ -2,14 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{
-    AddMemberRequest, AddNixChannelRequest, CacheSubscriptionItem, ChangeMemberRoleRequest,
-    CreateProjectResponse, CreateProjectSshKeyRequest, CreateRoleRequest, GrantProjectRequest,
-    MakeProjectRequest, MemberItem, Paginated, PatchProjectGrantRequest,
-    PatchProjectNixChannelRequest, PatchProjectRequest, PatchRoleRequest, PendingInvitationItem,
-    PersonWithAccessToProjectOrCache, ProjectNixChannelSummary, ProjectReadinessResponse,
-    ProjectResponse, ProjectRoleOwner, ProjectSecretSummary, ProjectSshKey, ProjectSummary,
-    PutProjectSecretRequest, RemoveMemberRequest, RevokeInvitationRequest, RoleResponse,
-    SopsRecipientResponse, SubscribeCacheRequest, TeamGrantEntry,
+    AddMemberRequest, AddNixChannelRequest, CacheSubscriptionItem, CreateProjectResponse,
+    CreateProjectSshKeyRequest, GrantProjectRequest, MakeProjectRequest, MemberItem, Paginated,
+    PatchProjectGrantRequest, PatchProjectNixChannelRequest, PatchProjectRequest,
+    PendingInvitationItem, PersonWithAccessToProjectOrCache, ProjectNixChannelSummary,
+    ProjectReadinessResponse, ProjectResponse, ProjectSecretSummary, ProjectSshKey, ProjectSummary,
+    PutProjectSecretRequest, RemoveMemberRequest, RevokeInvitationRequest, SopsRecipientResponse,
+    SubscribeCacheRequest, TeamGrantEntry,
 };
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
@@ -28,14 +27,6 @@ impl ProjectsApi<'_> {
             total,
             items,
         })
-    }
-
-    pub async fn available(&self, name: &str) -> Result<bool, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::GET, &["projects", "available"])?
-            .query(&[("name", name)]);
-        http::decode(req.send().await?).await
     }
 
     pub async fn create(
@@ -97,18 +88,6 @@ impl ProjectsApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn update_user(
-        &self,
-        project: &str,
-        body: ChangeMemberRoleRequest,
-    ) -> Result<String, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::PATCH, &["projects", project, "users"])?
-            .json(&body);
-        http::decode(req.send().await?).await
-    }
-
     pub async fn remove_user(
         &self,
         project: &str,
@@ -118,63 +97,6 @@ impl ProjectsApi<'_> {
             .0
             .request(Method::DELETE, &["projects", project, "users"])?
             .json(&body);
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn roles(
-        &self,
-        project: &str,
-    ) -> Result<Vec<RoleResponse<ProjectRoleOwner>>, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::GET, &["projects", project, "roles"])?;
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn create_role(
-        &self,
-        project: &str,
-        body: CreateRoleRequest,
-    ) -> Result<String, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::POST, &["projects", project, "roles"])?
-            .json(&body);
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn get_role(
-        &self,
-        project: &str,
-        role_id: &str,
-    ) -> Result<RoleResponse<ProjectRoleOwner>, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::GET, &["projects", project, "roles", role_id])?;
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn update_role(
-        &self,
-        project: &str,
-        role_id: &str,
-        body: PatchRoleRequest,
-    ) -> Result<String, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::PATCH, &["projects", project, "roles", role_id])?
-            .json(&body);
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn delete_role(
-        &self,
-        project: &str,
-        role_id: &str,
-    ) -> Result<String, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::DELETE, &["projects", project, "roles", role_id])?;
         http::decode(req.send().await?).await
     }
 

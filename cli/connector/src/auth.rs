@@ -1,10 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::api::{
-    CheckUsernameRequest, CliDevicePollRequest, CliDeviceStartResponse, MakeLoginRequest,
-    MakeUserRequest,
-};
+use crate::api::{CliDevicePollRequest, CliDeviceStartResponse, MakeLoginRequest, MakeUserRequest};
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
 
@@ -32,17 +29,6 @@ impl AuthApi<'_> {
         let req = self
             .0
             .unauthenticated_request(Method::POST, &["auth", "basic", "login"])?
-            .json(&body);
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn resend_verification(
-        &self,
-        body: CheckUsernameRequest,
-    ) -> Result<String, ConnectorError> {
-        let req = self
-            .0
-            .unauthenticated_request(Method::POST, &["auth", "resend-verification"])?
             .json(&body);
         http::decode(req.send().await?).await
     }

@@ -54,7 +54,9 @@ pub enum DeliveryResult {
 }
 
 #[repr(i16)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize, utoipa::ToSchema,
+)]
 #[cfg_attr(
     feature = "server-only-sea-orm-and-trait-derives",
     derive(
@@ -354,7 +356,6 @@ pub struct RepositoryGrantResponse {
     pub project_name: Option<String>,
     pub repository_owner: String,
     pub repository_name: Option<String>,
-    #[schema(value_type = String)]
     pub source: RepositoryGrantSource,
     pub created_by: Option<UserId>,
     pub created_at: chrono::NaiveDateTime,

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::api::{BuildGraph, BuildProduct, BuildWithOutputs, ClosureGraph};
+use crate::api::{BuildGraph, BuildWithOutputs, ClosureGraph};
 use crate::{Client, ConnectorError, DownloadedBinaryFile, LiveUpdateEvent, http};
 use futures::stream::Stream;
 use reqwest::Method;
@@ -138,18 +138,6 @@ impl BuildsApi<'_> {
     ) -> Result<impl Stream<Item = Result<LiveUpdateEvent, ConnectorError>> + use<>, ConnectorError>
     {
         http::open_live_events_websocket_stream(self.0, &["builds", id, "live"]).await
-    }
-
-    pub async fn downloads(&self, id: &str) -> Result<Vec<BuildProduct>, ConnectorError> {
-        let req = self.0.request(Method::GET, &["builds", id, "downloads"])?;
-        http::decode(req.send().await?).await
-    }
-
-    pub async fn download_token(&self, id: &str) -> Result<String, ConnectorError> {
-        let req = self
-            .0
-            .request(Method::GET, &["builds", id, "download-token"])?;
-        http::decode(req.send().await?).await
     }
 
     pub async fn download_file(

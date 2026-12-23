@@ -41,24 +41,6 @@ async fn list_tasks_returns_paginated() {
 }
 
 #[tokio::test]
-async fn badge_returns_svg_string() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/tasks/project/proj/badge"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("<svg>ok</svg>"))
-        .mount(&server)
-        .await;
-
-    let client = Client::builder()
-        .base_url(server.uri())
-        .token("t")
-        .build()
-        .unwrap();
-    let svg = client.tasks().badge("project", "proj").await.unwrap();
-    assert!(svg.contains("<svg>"));
-}
-
-#[tokio::test]
 async fn evaluate_pins_a_commit() {
     let server = MockServer::start().await;
     let commit = "9c1a2b3c4d5e6f708192a3b4c5d6e7f809a1b2c3";

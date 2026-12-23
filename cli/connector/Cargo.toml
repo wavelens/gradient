@@ -33,5 +33,6 @@ tokio-tungstenite   = { workspace = true }
 uuid                = { workspace = true }
 
 [dev-dependencies]
-tokio    = { workspace = true, features = ["test-util"] }
-wiremock = { workspace = true }
+tokio      = { workspace = true, features = ["test-util"] }
+wiremock   = { workspace = true }
+yaml_serde = { workspace = true }

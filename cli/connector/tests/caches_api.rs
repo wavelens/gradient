@@ -50,31 +50,6 @@ async fn list_caches_decodes_paginated() {
 }
 
 #[tokio::test]
-async fn get_cache_stats_returns_stats() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/caches/my-cache/stats"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(ok(serde_json::json!({
-                "days": [], "hours": [], "minutes": [], "weeks": [],
-                "storage_days": [], "storage_hours": [], "storage_minutes": [],
-                "storage_weeks": [], "total_bytes": 12345, "total_nar_bytes": 12000,
-                "total_packages": 42
-            }))),
-        )
-        .mount(&server)
-        .await;
-
-    let client = Client::builder()
-        .base_url(server.uri())
-        .token("t")
-        .build()
-        .unwrap();
-    let stats = client.caches().stats("my-cache").await.unwrap();
-    assert_eq!(stats.total_packages, 42);
-}
-
-#[tokio::test]
 async fn a_busy_chunk_upload_is_retried_after_the_servers_delay() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))

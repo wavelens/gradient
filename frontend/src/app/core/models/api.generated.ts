@@ -2850,10 +2850,12 @@ export interface RepositoryGrantResponse {
   project_name?: string | null;
   repository_owner: string;
   repository_name?: string | null;
-  source: string;
+  source: RepositoryGrantSource;
   created_by?: UserId | null;
   created_at: string;
 }
+
+export type RepositoryGrantSource = "admin" | "upgrade" | "state_file" | "write_access" | "auto_add_project";
 
 export type RequestKind = "project" | "cache";
 

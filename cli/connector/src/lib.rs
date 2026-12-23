@@ -18,7 +18,6 @@ pub mod git_host_connections;
 pub mod projects;
 pub mod pull_requests;
 pub mod search;
-pub mod server;
 pub mod task_evaluation_build_reference_parser;
 pub mod task_event_actions;
 pub mod task_repository;
@@ -170,9 +169,6 @@ impl Client {
     }
     pub fn search(&self) -> search::SearchApi<'_> {
         search::SearchApi(self)
-    }
-    pub fn server(&self) -> server::ServerApi<'_> {
-        server::ServerApi(self)
     }
     pub fn teams(&self) -> teams::TeamsApi<'_> {
         teams::TeamsApi(self)

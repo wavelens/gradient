@@ -26471,7 +26471,7 @@ components:
           - string
           - 'null'
         source:
-          type: string
+          $ref: '#/components/schemas/RepositoryGrantSource'
         created_by:
           oneOf:
           - $ref: '#/components/schemas/UserId'
@@ -26479,6 +26479,14 @@ components:
         created_at:
           type: string
           format: date-time
+    RepositoryGrantSource:
+      type: string
+      enum:
+      - admin
+      - upgrade
+      - state_file
+      - write_access
+      - auto_add_project
     RequestKind:
       type: string
       enum:

@@ -83,6 +83,7 @@ thiserror     = { version = "2.0" }
 assert_cmd = { version = "2" }
 predicates = { version = "3" }
 wiremock   = { version = "0.6" }
+yaml_serde = { version = "0.10", default-features = false }
 
 [package]
 name                 = "gradient-cli"

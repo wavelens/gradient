@@ -38,6 +38,7 @@ let
       (mdFiles evalSrc)
       (craneLib.fileset.commonCargoSources (repoRoot + "/backend/gradient-wildcard"))
       (craneLib.fileset.commonCargoSources (repoRoot + "/backend/gradient-api-types"))
+      (repoRoot + "/docs/gradient-api.yaml")
     ];
   };
 
@@ -122,6 +123,7 @@ craneLib.buildPackage (commonArgs // rec {
 
     tests = craneLib.cargoNextest (commonArgs // {
       inherit cargoArtifacts version;
+      cargoNextestExtraArgs = "--workspace";
       doInstallCargoArtifacts = false;
       nativeCheckInputs = [ cacert ];
     });
