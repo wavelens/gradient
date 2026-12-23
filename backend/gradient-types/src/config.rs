@@ -108,6 +108,10 @@ pub enum StorageSettingsError {
         "`nixStore.gcrootsDir` is `{0}` and must be inside `/nix/var/nix/gcroots/`. The Nix garbage collector ignores roots outside that directory."
     )]
     GcRootsOutsideCollectorTree(String),
+    #[error(
+        "`storage.backend = \"nix-store\"` can't run with `trust.isolateProjects`. All projects share the Nix store on the server host. Set `storage.backend` to `\"file\"` or `\"s3\"`, or turn off `trust.isolateProjects`."
+    )]
+    HostStoreAsNarWithIsolation,
 }
 
 impl Cli {
@@ -120,6 +124,9 @@ impl Cli {
             (NarStoreKind::S3, false) => Err(StorageSettingsError::S3KindWithoutBucket),
             (NarStoreKind::File | NarStoreKind::NixStore, true) => {
                 Err(StorageSettingsError::S3BucketWithoutS3Kind)
+            }
+            (NarStoreKind::NixStore, false) if self.trust.isolate_projects => {
+                Err(StorageSettingsError::HostStoreAsNarWithIsolation)
             }
             (NarStoreKind::NixStore, false) => {
                 let gcroots_dir = &self.nix_store.gcroots_dir;
@@ -504,6 +511,19 @@ mod tests {
 
             cli.s3.bucket = Some("b".into());
             assert!(cli.validate_storage().is_ok());
+        }
+
+        #[test]
+        fn refuses_the_host_nix_store_with_isolated_projects() {
+            let mut cli = base_cli();
+            cli.trust.isolate_projects = true;
+            assert!(cli.validate_storage().is_ok());
+
+            cli.storage.backend = NarStoreKind::NixStore;
+            assert!(matches!(
+                cli.validate_storage(),
+                Err(StorageSettingsError::HostStoreAsNarWithIsolation)
+            ));
         }
 
         #[test]
