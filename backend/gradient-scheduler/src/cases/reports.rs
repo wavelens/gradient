@@ -1446,8 +1446,8 @@ async fn insert_second_stored_copy_of_build_b_output_b_into_cache_and_run_consis
         .execute(&format!(
             "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_hash, nar_size, created_at) \
              VALUES (uuidv7(), '{B_OUT}', 'other-copy', 'b', 'sha256:other', 'sha256:other', 5, now()); \
-             INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-             SELECT uuidv7(), id, '{cache}', {signature}, 0, now() FROM cached_path \
+             INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+             SELECT uuidv7(), id, '{cache}', {signature}, now(), 0, now() FROM cached_path \
              WHERE nar_object_storage_key = 'other-copy'; \
              INSERT INTO store_path_content_producer (id, cached_path, kind, cache, upload_channel, created_at) \
              SELECT uuidv7(), id, {uploaded_by_user_or_api_key_kind}, '{cache}', {rest_http_api_upload_channel_value}, now() FROM cached_path \
@@ -1630,6 +1630,7 @@ async fn test_active_read_write_subscription_with_sign_outputs_off_project_user_
             project: case.db.project_of(e1).await,
             user: Some(gradient_fixtures::rows::user().id),
             channel: CacheUploadChannel::SshNixStoreUpload,
+            may_be_signed: true,
         },
         ..output_nar(B, B_OUT)
     })

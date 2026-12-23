@@ -390,6 +390,7 @@ impl Case {
             id: CachedPathSignatureId::now_v7(),
             cached_path: self.cached_path(hash).await.id,
             cache,
+            signing_allowed_at: signature.is_some().then(test_date),
             signature,
             last_fetched_at,
             created_at: test_date(),

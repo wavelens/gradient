@@ -670,6 +670,7 @@ impl Shape {
             cached_path,
             cache,
             signature: Some(b"legacy-signature".to_vec()),
+            signing_allowed_at: Some(test_date()),
             created_at: test_date(),
             ..Default::default()
         });

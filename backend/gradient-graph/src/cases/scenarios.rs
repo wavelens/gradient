@@ -112,8 +112,8 @@ async fn l01_full_life_of_a_small_project_a_second_evaluation_a_shared_failure_a
     assert_eq!(blocking, [1, 1], "after 3: blocking_deps of X, A");
     let drv_of_b = &B[..32];
     assert!(
-        is_signed(&case, drv_of_b, c1).await,
-        "after 3: signature(B.drv, C1)"
+        !is_signed(&case, drv_of_b, c1).await,
+        "after 3: B.drv is unsigned in C1"
     );
     case.zero_drift("step 3").await;
 

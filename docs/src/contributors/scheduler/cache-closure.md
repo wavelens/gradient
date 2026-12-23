@@ -56,7 +56,7 @@ Runtime dependencies live per store path, not per derivation. The references tha
 7. `update_referrer_need`: settle the needs-build marks of the new path's producers when the path has references. The producers now want the missing paths behind those references.
 8. `advance_shared_builds`: `became_fetchable` can set `fetchable` on the newly complete shared builds and move the `blocking_deps` counter.
 9. `retract_shared_builds`: `lost_fetchability` can clear `fetchable` on shared builds that a new reference to a missing path left incomplete.
-10. Write a `cached_path_signature` row per target cache and sign each row with the cache's key. These cases leave the row unsigned. No key is in the cache, `sign_outputs` is off in the subscription, or all producing tasks keep the path private. Mark matching `derivation_output` rows cached.
+10. Write one `cached_path_signature` row per target cache. Sign the row with the key of the cache only with the permission `signing_allowed_at` ([Signing](../internals/cache-serving.md#signing)). A row also stays unsigned in a cache without a key. Mark matching `derivation_output` rows cached.
 
 - **Transitions only:** Start the spread only from rows with a state change reported by the seed. Spreading from a state can drive a counter below zero, and a negative counter can never read `= 0` again.
 - **Deadlocks:** the graph writer can retry a transaction that hits `40P01`, `40001`, `25P02` or `55P03` up to `GRAPH_TX_ATTEMPTS` (5) times (`gradient-graph/src/writer.rs`).
@@ -142,7 +142,7 @@ The `cache-maintenance` pass in `gradient-cache/src/schedule.rs` can run every `
 |---|---|
 | `GET /builds/{build}`, `/log`, `/graph`, `/closure`, `/downloads` | The project must be public, the requester must belong to the build's project, or the requester must belong to any project with a `build_job` for the same derivation (`BuildAccessContext::load`, `gradient-web/src/endpoints/builds/mod.rs`). The last case is not available in `trust.isolateProjects = true` |
 | `GET /builds/{build}/download/{filename}` | The same rule as above, or a download token whose creator still meets that rule. Files of a task with `sign_outputs = false` need a role in the project (`downloadable_outputs`, `gradient-web/src/endpoints/builds/downloads.rs`) |
-| Narinfo, NAR, `ls` and `serve` on `/cache/{cache}` | The active cache must hold a signed `cached_path_signature` row for the path. `cache_can_sign_content_variant_sql_condition` must also hold for that row (`cached_path_by_store_hash_subquery_sql`, `gradient-db/src/store_path_content_variant_reader_choice.rs`) |
+| Narinfo, NAR, `ls` and `serve` on `/cache/{cache}` | The active cache must hold a signed `cached_path_signature` row for the path (`cached_path_by_store_hash_subquery_sql`, `gradient-db/src/store_path_content_variant_reader_choice.rs`) |
 | `GET /cache/{cache}/log/{drv}` | The cache can serve the log only if the cache can hand out an output of that derivation under the same rule (`build_attempt_that_produced_derivation_output_served_by_cache` in `gradient-db/src/cached_paths.rs`). Requests fall through to the upstream caches (`caches/build_log.rs`) otherwise |
 
 ## Related

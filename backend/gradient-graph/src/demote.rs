@@ -6,6 +6,7 @@
 
 use anyhow::Result;
 use gradient_db::DbContext;
+use gradient_db::cache_paths::insert_removed_path;
 use gradient_db::caches::demotion::{
     DemoteWhen, StoreContentToRetire, demote_cached_output,
     find_cached_path_for_store_hash_with_cache_signature, object_exists_in_storage_or_error,
@@ -107,6 +108,7 @@ async fn cache_claim(
         .filter(CCachedPathSignature::Cache.eq(cache))
         .exec(db)
         .await?;
+    insert_removed_path(db, cache, &hash).await?;
 
     let remaining = ECachedPathSignature::find()
         .filter(CCachedPathSignature::CachedPath.eq(cached_path.id))

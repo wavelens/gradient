@@ -124,6 +124,10 @@ pub(crate) enum CacheRefusal {
         "Cache {cache} has no free space for an upload of {declared} bytes and 10 MiB of headroom within the storage limit of the cache or instance. Delete stored paths before the upload, or raise the storage limit."
     )]
     CacheStorageLimitReachedForUpload { cache: String, declared: u64 },
+    #[error(
+        "This cache already has a signed copy of {store_path} with other content. Delete that copy from the cache before the upload."
+    )]
+    SignedCopyDiffers { store_path: String },
 }
 
 pub(crate) async fn refuse_upload_when_nar_size_exceeds_free_storage(
@@ -160,7 +164,9 @@ impl Refusal for CacheRefusal {
             | Self::MaximumUpstreamCacheCountReached => RefusalStatus::Forbidden,
             Self::SignaturePending | Self::NotRecorded(_) => RefusalStatus::NotFound,
             Self::NarTooLarge { .. } => RefusalStatus::PayloadTooLarge,
-            Self::CacheStorageLimitReachedForUpload { .. } => RefusalStatus::Conflict,
+            Self::CacheStorageLimitReachedForUpload { .. } | Self::SignedCopyDiffers { .. } => {
+                RefusalStatus::Conflict
+            }
             Self::ConnectionCapacityReached | Self::TooManyConnectionsFromIp => {
                 RefusalStatus::ServiceUnavailable
             }

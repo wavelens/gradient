@@ -358,6 +358,7 @@ async fn insert_signed_path_with_object_storage_key(
         cached_path: path.id,
         cache,
         signature: Some(vec![0; 64]),
+        signing_allowed_at: Some(test_date()),
         created_at: test_date(),
         ..Default::default()
     }
@@ -597,8 +598,8 @@ async fn build_trace_realisation_route_returns_output_path_for_each_output_with_
         .execute(&format!(
             "UPDATE cache SET private_key = '{private_key}', public_key = '{public_key}', public = true, active = true; \
              UPDATE project_cache SET mode = {write_only} WHERE cache = '{cache_two}'; \
-             INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-             SELECT uuidv7(), id, '{cache_two}', convert_to('signature', 'UTF8'), 0, now() \
+             INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+             SELECT uuidv7(), id, '{cache_two}', convert_to('signature', 'UTF8'), now(), 0, now() \
              FROM cached_path WHERE hash = '{UNTRUSTED}'; \
              INSERT INTO derivation_output (id, derivation, name, hash, package, path_known_after_build, created_at) \
              VALUES (uuidv7(), '{derivation}', 'out', '{SHARED}', 'shared', true, now()), \

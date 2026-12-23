@@ -117,6 +117,7 @@ pub enum StoredContentProducer {
         project: ProjectId,
         user: Option<UserId>,
         channel: CacheUploadChannel,
+        may_be_signed: bool,
     },
 }
 
@@ -165,6 +166,7 @@ pub struct NarCommitted {
     pub nar_object_storage_key: String,
     pub created: bool,
     pub signed: Vec<CacheId>,
+    pub already_holding_caches: Vec<CacheId>,
     pub substitute_logs: Vec<SubstituteLog>,
 }
 

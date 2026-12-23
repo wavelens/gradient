@@ -33,8 +33,18 @@ sequenceDiagram
     - To get the decrypted private key, call `format_cache_key`.
     - To get the public key as `<host>-<name>:<base64>`, call `format_cache_public_key`.
 - **Signer:** Only the server can sign; the worker cannot. Most signatures come from the graph writer's transaction, which covers worker and REST uploads alike.
+- **Permission to sign:** `cached_path_signature.signing_allowed_at` holds the permission to sign a path in one cache. A database constraint rejects signatures without that permission.
+    - Uploads to a cache by a user or API key get the permission at commit time. Task switches don't matter there.
+    - Build outputs get the permission from the claim step under these conditions.
+        - A project with a signing subscription to the cache has a successful or reused build of the output.
+        - The task of that build has output signing on. The evaluation has approval and no abort.
+        - The project trusts the stored copy.
+    - References of an allowed path get the permission along with that path.
+    - All other rows stay without permission and without a signature. Examples are derivation files, sources and inputs with no reference from outputs.
+    - Paths that an administrator deleted from a cache have a row in `removed_store_paths`. Builds can't sign those paths again in that cache. Only uploads to the cache delete that row.
+    - A cache can keep a signed path whose reference is missing or unsigned. Administrators can delete the reference on its own and direct uploads don't check references. Clients get `404` for that reference and try other substituters.
 - **Signatures:** Caches of projects that require a path receive a `cached_path_signature` row for that path.
-    - Projects need a path once any of their jobs run on the path's derivation. Commits to a cache with subscription `sign_outputs` off write the row without a signature. Jobs for a task with `task.sign_outputs` off don't sign either. That path can only get a signature from a job for another task with the switch on.
+    - Projects need a path once any of their jobs run on the path's derivation. Commits to a cache with subscription `sign_outputs` off write the row without a signature.
     - Each NAR commit can sign into the caches of the upload (`sign_into_caches` in `gradient-graph/src/nar.rs`).
     - Projects with a job on a committed path then receive its signature in their caches (`gradient-graph/src/claims.rs`).
     - Claims also cover the store paths that a claimed path can reference. All caches track the count of deleted `cached_path_signature` rows in `binary_cache_deleted_path_signature_count`.
@@ -47,13 +57,14 @@ sequenceDiagram
     - A signature claim can stop the reference walk only at a signed row that has a non-NULL value. Unsigned rows below that row can still reach the signer.
     - Recorded batches sign the already cached outputs of their jobs into their project's caches. Builds finished earlier for another project qualify too.
     - The sign sweep (`SignSweep` in `gradient-cache/src/signatures.rs`) fills rows inserted with a later subscription.
-        - Triggers add rows to `cached_path_signature_signing_recheck` for recheck. New unsigned rows register the hash of their store path in the queue. Changes to the cache, subscriptions, workers, teams, tasks, evaluations add a recheck of all unsigned rows to the queue. Server startups add the same full recheck to the queue. The sweep can sign only queued rows that the cache can sign. Rows that the sweep cannot store return to the queue.
+        - The sweep can sign only rows with permission `signing_allowed_at`. The cache needs a key. One more condition applies. The row needs a signature from an earlier key, an upload to this cache, or a project with a signing subscription that trusts the copy.
+        - Sweeps read unsigned permitted rows in id order, 1000 rows per page. Rows that a sweep can't sign yet stay for the next sweep.
         - A wake can start the publish step and the sign step at most once every 2 seconds. Each run can sign batches of 1000 rows in about 1 second. Runs at that limit trigger another wake of the sweep.
         - The repair of paths without a cache claim scans all of `cached_path` once per `sign_sweep_interval_secs`, at least every 300 seconds. Runs that are all wakes still repair at that rate. Without a wake the next step of an unfinished scan runs one period later.
         - Each run spends about 1 second on the scan, then signs. The next run continues an unfinished scan. A new scan starts one period after the start of the previous scan, once that scan has reached its end.
         - After a failure the scan waits one period, then continues where it stopped.
     - Subscriptions that start signing record the request time in `project_cache`. The backfill process for signatures (`signature-backfill` in `gradient-cache/src/signature_backfill_pass.rs`) can write unsigned rows for earlier project outputs. This process can then start the signature sweep. Those rows get their signatures from the sweep.
-    - Signatures from the signature sweep also go on unsigned rows that pass `cache_can_sign_content_variant_sql_condition`.
+    - Signatures from the signature sweep also go on unsigned rows with the permission `signing_allowed_at`.
 
 ## Narinfo
 

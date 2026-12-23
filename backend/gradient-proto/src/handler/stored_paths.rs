@@ -9,9 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use gradient_db::store_path_content_variant_trust::{
-    cache_can_sign_content_variant_sql_condition, project_trusts_content_variant_exists_sql,
-};
+use gradient_db::store_path_content_variant_trust::project_trusts_content_variant_exists_sql;
 use gradient_entity::RotatedHashMapping;
 use gradient_entity::evaluation::{self, EvaluationStatus};
 use gradient_entity::project_cache::CacheSubscriptionMode;
@@ -910,28 +908,12 @@ async fn input_addressed_path_in_build_output_closure_but_not_listed_output_and_
         sorted_cache_ids_with_signature_for_uploaded_closure_path,
         [signing_cache]
     );
-    let cache_may_sign_uploaded_path_stored_content_variant = async |cache: CacheId| {
-        db.texts(&format!(
-            "SELECT ({})::text FROM cached_path stored WHERE stored.id = '{}'",
-            cache_can_sign_content_variant_sql_condition("stored.id", &format!("'{cache}'")),
-            stored_cached_path_row_for_uploaded_closure_path.id
-        ))
-        .await
-    };
     assert_eq!(
-        [
-            project_trusts_stored_content_variant(
-                db.project_of(third_project_completed_evaluation_id).await
-            )
-            .await,
-            cache_may_sign_uploaded_path_stored_content_variant(signing_cache).await,
-            cache_may_sign_uploaded_path_stored_content_variant(
-                read_only_cache_id_with_signing_disabled
-            )
-            .await,
-            cache_may_sign_uploaded_path_stored_content_variant(other_project_cache_id).await,
-        ],
-        [["false"], ["true"], ["false"], ["false"]]
+        project_trusts_stored_content_variant(
+            db.project_of(third_project_completed_evaluation_id).await
+        )
+        .await,
+        ["false"]
     );
 
     stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;

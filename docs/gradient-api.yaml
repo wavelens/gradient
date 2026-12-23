@@ -4870,9 +4870,12 @@ paths:
       description: |-
         Uploads a single NAR (its bytes plus narinfo metadata) to this cache.
         Requires `writeStore`. The server validates the byte length against the
-        declared `file_size`, stores the blob, records the cached path, and
-        enqueues a signature for this cache. Re-uploading an existing store path
+        declared `file_size`, stores the blob and records the cached path.
+        Uploads sign the path for this cache. Re-uploading an existing store path
         reuses the cached path and only adds this cache's signature.
+        An upload can register the path again even after removal from this cache.
+        Responses without a signature for that path in the cache contain `signed: false`.
+        Caches with a separate signed copy of that path send 409.
 
         The route's body limit is `GRADIENT_NAR_MAX_UPLOAD_SIZE` (default 512 MiB).
         The bundled reverse proxy additionally caps each request body at 100 MiB,
@@ -5072,13 +5075,11 @@ paths:
       - caches
       summary: Delete a NAR from this cache
       description: |-
-        Removes this cache's signature row for the given store-path hash. The delete
-        is ref-counted: when other caches still hold the same NAR, only this cache's
-        signature is dropped. When this is the last cache holding the NAR, the
-        `cached_path` row is removed in the same transaction and the NAR
-        blob is garbage-collected asynchronously after the response. Requires
-        `writeStore`. Allowed on state-managed caches - NAR content is operational
-        data, distinct from cache configuration.
+        Delete this cache's row for the hash of the store path, along with its signatures.
+        Other caches keep their copies. A background job deletes the stored file if the other
+        caches don't keep a copy. The deletion is permanent. Builds and pushes don't re-add the
+        path to this cache. Only a new upload of the path to this cache can make it available
+        again. Requests need `writeStore`. Allowed on caches that come from the state file.
       operationId: deleteCacheNar
       parameters:
       - name: cache
@@ -27835,10 +27836,13 @@ components:
       required:
       - store_path
       - created
+      - signed
       properties:
         store_path:
           type: string
         created:
+          type: boolean
+        signed:
           type: boolean
     SubscribableCache:
       type: object

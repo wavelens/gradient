@@ -229,6 +229,7 @@ pub(super) async fn finalize_build_request(
                 project: project.id,
                 user: Some(user.id),
                 channel: CacheUploadChannel::RestHttpApiUpload,
+                may_be_signed: false,
             },
         })
         .await

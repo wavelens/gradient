@@ -86,10 +86,7 @@ fn build_nar_detail_from_cached_path_row_with_signature_references_pinning_user_
         created_at: path.created_at,
         last_fetched_at: signature.last_fetched_at,
         fetch_count: signature.fetch_count,
-        signed: signature
-            .signature
-            .or(signature.previous_signing_key_signature)
-            .is_some(),
+        signed: signature.present_signatures().next().is_some(),
         pinned_at: signature.pinned_at,
         pinned_by_username,
         retaining_project_tasks,
@@ -518,7 +515,7 @@ pub async fn find_missing_nars(
     operation_id = "deleteCacheNar",
     tag = "caches",
     summary = "Delete a NAR from this cache",
-    description = "Removes this cache's signature row for the given store-path hash. The delete\nis ref-counted: when other caches still hold the same NAR, only this cache's\nsignature is dropped. When this is the last cache holding the NAR, the\n`cached_path` row is removed in the same transaction and the NAR\nblob is garbage-collected asynchronously after the response. Requires\n`writeStore`. Allowed on state-managed caches - NAR content is operational\ndata, distinct from cache configuration.",
+    description = "Delete this cache's row for the hash of the store path, along with its signatures.\nOther caches keep their copies. A background job deletes the stored file if the other\ncaches don't keep a copy. The deletion is permanent. Builds and pushes don't re-add the\npath to this cache. Only a new upload of the path to this cache can make it available\nagain. Requests need `writeStore`. Allowed on caches that come from the state file.",
     params(CachePath, ("hash" = String, Path)),
     responses((status = NO_CONTENT, description = "NAR removed from this cache"), WebError)
 )]

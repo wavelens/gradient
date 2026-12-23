@@ -82,14 +82,15 @@ impl PullMetadata {
         let serve_url = &config.server.serve_url;
         let mut signatures: HashMap<CachedPathId, Vec<(CacheId, String)>> = HashMap::new();
         for row in signature_rows {
-            let (Some(stored), Some(cache_name)) = (row.signature, cache_names.get(&row.cache))
-            else {
+            let Some(cache_name) = cache_names.get(&row.cache) else {
                 continue;
             };
-            signatures.entry(row.cached_path).or_default().push((
-                row.cache,
-                gradient_sources::full_signature_token(&stored, serve_url, cache_name),
-            ));
+            for stored in row.present_signatures() {
+                signatures.entry(row.cached_path).or_default().push((
+                    row.cache,
+                    gradient_sources::full_signature_token(stored, serve_url, cache_name),
+                ));
+            }
         }
 
         Ok(Self { signatures })
@@ -1937,8 +1938,8 @@ mod tests {
                 "CREATE TEMP TABLE private_cache AS SELECT * FROM cache WHERE id = '{}'; \
                  UPDATE private_cache SET id = uuidv7(), name = 'private-cache-of-another-project'; \
                  INSERT INTO cache SELECT * FROM private_cache; \
-                 INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-                 SELECT uuidv7(), signed.id, private_cache.id, convert_to('signature', 'UTF8'), 0, now() \
+                 INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+                 SELECT uuidv7(), signed.id, private_cache.id, convert_to('signature', 'UTF8'), now(), 0, now() \
                  FROM cached_path signed, private_cache WHERE signed.nar_object_storage_key = '{SECOND_KEY}'",
                 readers.cache_one,
             ))
@@ -1984,6 +1985,22 @@ mod tests {
                 "Neither Project B nor cache C2 can read the private cache. Only the signatures of cache C2 appear in the answer: {signatures:?}"
             );
         }
+
+        readers
+            .db
+            .execute("UPDATE cached_path_signature SET previous_signing_key_signature = signature, signature = NULL")
+            .await;
+        let pulled_after_key_rotation = query_for_cache(
+            &handles,
+            readers.cache_two,
+            std::slice::from_ref(&shared),
+            QueryMode::Pull,
+        )
+        .await;
+        assert_eq!(
+            pulled_after_key_rotation[0].signatures, pulled_from_cache_two[0].signatures,
+            "The answer keeps the signature of the previous key until the path is signed again"
+        );
         drop((handles, state));
         readers.db.finish().await;
     }

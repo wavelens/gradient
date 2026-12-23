@@ -255,7 +255,7 @@ export class CacheNarsComponent implements OnInit {
         title: 'Delete package',
         target: `${row.package} (${row.hash})`,
         consequence:
-          "Other caches can still contain this package. Then the system can remove only this cache's signature. If other caches contain no copy, the system can delete the package completely." +
+          "This cache can no longer serve the package until someone uploads it to this cache again. Subsequent builds don't restore the package. Other caches keep copies." +
           pinnedPackageDeleteExtraSentence,
         confirmLabel: 'Delete',
         failure: 'Failed to delete package.',

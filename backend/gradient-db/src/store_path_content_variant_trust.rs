@@ -5,12 +5,13 @@
  */
 
 use crate::advisory_locks::SUBSCRIPTION_SIGNATURE_BACKFILL_ADVISORY_LOCK_CLASS;
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::store_path_content_producer::StoredContentVariantProducerKind;
 use gradient_types::*;
 use sea_orm::{
-    ActiveEnum, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, Iterable,
-    JoinType, QueryFilter, QuerySelect, RelationTrait, Statement, Value,
+    ActiveEnum, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType,
+    QueryFilter, QuerySelect, RelationTrait, Statement, Value,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -19,18 +20,19 @@ crate::sql_fn! {
         "SELECT candidate.batch_position, target.id AS cache, \
                 (NOT candidate.has_producer_project OR EXISTS (SELECT 1 FROM project_cache signature_requesting_subscription \
                   WHERE signature_requesting_subscription.project = candidate.project \
-                    AND signature_requesting_subscription.cache = target.id AND {signing})) AS sign_allowed \
+                    AND signature_requesting_subscription.cache = target.id AND {signing})) AS sign_allowed, \
+                EXISTS (SELECT 1 FROM cached_path_signature held \
+                        JOIN cached_path committed ON committed.id = candidate.variant \
+                        WHERE held.cache = target.id AND held.store_path_hash = committed.hash \
+                          AND held.cached_path <> committed.id \
+                          AND held.signing_allowed_at IS NOT NULL) AS signed_copy_exists \
          FROM (SELECT submitted.batch_position, submitted.variant, submitted.cache, submitted.is_project_upload_commit, \
                       submitted.has_producer_project, \
                       CASE WHEN submitted.has_producer_project THEN submitted.project END AS project \
                FROM unnest($1::int8[], $2::uuid[], $3::bool[], $4::uuid[], $5::uuid[], $6::bool[]) \
                     AS submitted(batch_position, variant, has_producer_project, project, cache, is_project_upload_commit)) candidate \
          JOIN cache target ON target.id = candidate.cache AND target.active \
-         WHERE NOT EXISTS (SELECT 1 FROM cached_path_signature held \
-                           JOIN cached_path committed ON committed.id = candidate.variant \
-                           WHERE held.cache = target.id AND held.store_path_hash = committed.hash \
-                             AND held.cached_path <> committed.id) \
-           AND (candidate.is_project_upload_commit OR {uploaded} OR {trusted}) \
+         WHERE candidate.is_project_upload_commit OR {uploaded} OR {trusted} \
          ORDER BY candidate.batch_position, target.id",
         signing = signing_subscription("signature_requesting_subscription"),
         uploaded = uploaded_into_cache("candidate.variant", "target.id"),
@@ -59,8 +61,9 @@ crate::sql_fn! {
         params = [];
 
     INSERT_PLACEHOLDERS_FOR_PROJECT_OUTPUTS_INTO_CACHE = || unsigned_placeholders_insert(
-        PROJECT_EVALUATION_BUILD_JOB_OUTPUT_STORE_PATH_HASH_PROJECT_PAIR_SELECT_SQL,
+        &project_evaluation_build_job_output_store_path_hash_project_pair_select_sql(),
         "claimable.cache = $2",
+        ReferenceWalkRowKind::GrantPermission,
     ),
         params = [ProjectId, CacheId],
         tier = Sweep,
@@ -75,6 +78,7 @@ crate::sql_fn! {
     INSERT_PLACEHOLDERS_FOR_PROJECT_STORE_HASHES = || unsigned_placeholders_insert(
         "SELECT DISTINCT pushed.hash, $1::uuid FROM unnest($2::text[]) pushed(hash)",
         "true",
+        ReferenceWalkRowKind::WithoutPermission,
     ),
         params = [ProjectId, CachedPathHashes(64)],
         tier = Bulk,
@@ -87,41 +91,118 @@ crate::sql_fn! {
 }
 
 // We don't use DISTINCT here. The planner can't see the actual row count through a DISTINCT subquery. Index lookups then probe every hash instead of a single hash anti-join. The walk can deduplicate hashes later.
-const PROJECT_EVALUATION_BUILD_JOB_OUTPUT_STORE_PATH_HASH_PROJECT_PAIR_SELECT_SQL: &str = "SELECT dout.hash, t.project \
-     FROM task t \
-     JOIN evaluation e           ON e.task = t.id \
-     JOIN build_job bj           ON bj.evaluation = e.id \
-     JOIN derivation_output dout ON dout.derivation = bj.derivation \
-     WHERE t.project = $1 AND t.sign_outputs AND dout.hash IS NOT NULL";
+fn project_evaluation_build_job_output_store_path_hash_project_pair_select_sql() -> String {
+    format!(
+        "SELECT dout.hash, t.project \
+         FROM task t \
+         JOIN evaluation e           ON e.task = t.id \
+         JOIN build_job bj           ON bj.evaluation = e.id \
+         JOIN derivation_output dout ON dout.derivation = bj.derivation \
+         WHERE t.project = $1 AND {signing_job} AND dout.hash IS NOT NULL",
+        signing_job = output_signing_job_condition("bj", "e", "t"),
+    )
+}
 
-fn unsigned_placeholders_insert(seeds: &str, filter: &str) -> String {
+pub fn output_signing_job_condition(build_job: &str, evaluation: &str, task: &str) -> String {
+    format!(
+        "({task}.sign_outputs AND NOT {build_job}.aborted AND {evaluation}.status <> {aborted} \
+          AND {evaluation}.allows_project_credentials_and_privileged_actions)",
+        aborted = crate::sql::status::eval(EvaluationStatus::Aborted),
+    )
+}
+
+pub fn store_path_removed_by_admin(cache: &str, store_path_hash: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM removed_store_paths removed \
+                 WHERE removed.cache = {cache} AND removed.store_path_hash = {store_path_hash})"
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReferenceWalkRowKind {
+    SignNow,
+    GrantPermission,
+    WithoutPermission,
+}
+
+impl ReferenceWalkRowKind {
+    fn walk_stops_sql(self, signature_row: &str) -> String {
+        let marked = format!(
+            "{signature_row}.reference_closure_established_at_cache_deletion_count IS NOT NULL"
+        );
+        match self {
+            Self::SignNow => format!("{signature_row}.signature IS NOT NULL AND {marked}"),
+            Self::GrantPermission => {
+                format!("{signature_row}.signing_allowed_at IS NOT NULL AND {marked}")
+            }
+            Self::WithoutPermission => marked,
+        }
+    }
+
+    fn signing_condition_sql(self, signature_row: &str) -> String {
+        match self {
+            Self::WithoutPermission => String::new(),
+            _ => format!(" AND {signature_row}.signing_allowed_at IS NOT NULL"),
+        }
+    }
+
+    fn removed_store_path_filter_sql(self, cache: &str, store_path_hash: &str) -> String {
+        match self {
+            Self::WithoutPermission => String::new(),
+            _ => format!(
+                " AND NOT {}",
+                store_path_removed_by_admin(cache, store_path_hash)
+            ),
+        }
+    }
+}
+
+pub const CACHED_PATH_SIGNATURE_CONFLICT_CLAUSE: &str = "\
+ON CONFLICT (cache, store_path_hash) DO UPDATE SET
+    cached_path = excluded.cached_path,
+    signing_allowed_at = coalesce(cached_path_signature.signing_allowed_at, excluded.signing_allowed_at),
+    signature = coalesce(cached_path_signature.signature, excluded.signature),
+    reference_closure_established_at_cache_deletion_count = CASE
+        WHEN cached_path_signature.signing_allowed_at IS NULL AND excluded.signing_allowed_at IS NOT NULL
+        THEN excluded.reference_closure_established_at_cache_deletion_count
+        ELSE greatest(cached_path_signature.reference_closure_established_at_cache_deletion_count,
+                      excluded.reference_closure_established_at_cache_deletion_count)
+    END
+WHERE ((cached_path_signature.signing_allowed_at IS NULL
+        AND (excluded.signing_allowed_at IS NOT NULL OR cached_path_signature.cached_path = excluded.cached_path))
+       OR (excluded.signing_allowed_at IS NOT NULL AND cached_path_signature.cached_path = excluded.cached_path))
+  AND ((cached_path_signature.signing_allowed_at IS NULL AND excluded.signing_allowed_at IS NOT NULL)
+       OR (cached_path_signature.signature IS NULL AND excluded.signature IS NOT NULL)
+       OR coalesce(cached_path_signature.reference_closure_established_at_cache_deletion_count, -1)
+          < coalesce(excluded.reference_closure_established_at_cache_deletion_count, -1))";
+
+fn unsigned_placeholders_insert(
+    seeds: &str,
+    filter: &str,
+    row_kind: ReferenceWalkRowKind,
+) -> String {
     format!(
         "WITH cached_path_cache_pairs_needing_signature_row_or_reference_claim AS MATERIALIZED ({claimable}), \
          locked_deleted_path_signature_count_by_cache AS MATERIALIZED ({locked}), \
          walk_rows_with_signature_claim_cleared_when_deletion_counts_differ AS MATERIALIZED ( \
-             SELECT claimable.cached_path, claimable.cache, \
+             SELECT claimable.cached_path, claimable.cache, claimable.hash, \
                     CASE WHEN locked.deleted_cached_path_signature_count = claimable.reference_closure_established_at_cache_deletion_count \
                          THEN claimable.reference_closure_established_at_cache_deletion_count \
                     END AS reference_closure_established_at_cache_deletion_count \
              FROM cached_path_cache_pairs_needing_signature_row_or_reference_claim claimable \
              LEFT JOIN locked_deleted_path_signature_count_by_cache locked ON locked.cache = claimable.cache \
-             WHERE {filter}), \
-         mark_existing_cached_path_signatures_references_claimed AS ( \
-             UPDATE cached_path_signature updated_cached_path_signature \
-             SET reference_closure_established_at_cache_deletion_count = greatest( \
-                 updated_cached_path_signature.reference_closure_established_at_cache_deletion_count, \
-                 claimable.reference_closure_established_at_cache_deletion_count) \
-             FROM walk_rows_with_signature_claim_cleared_when_deletion_counts_differ claimable \
-             WHERE updated_cached_path_signature.cached_path = claimable.cached_path \
-               AND updated_cached_path_signature.cache = claimable.cache \
-               AND updated_cached_path_signature.reference_closure_established_at_cache_deletion_count \
-                   IS DISTINCT FROM claimable.reference_closure_established_at_cache_deletion_count \
-               AND claimable.reference_closure_established_at_cache_deletion_count IS NOT NULL) \
-         INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at, reference_closure_established_at_cache_deletion_count) \
-         SELECT uuidv7(), claimable.cached_path, claimable.cache, 0, (now() AT TIME ZONE 'UTC'), \
+             WHERE {filter}) \
+         INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at, signing_allowed_at, \
+                                            reference_closure_established_at_cache_deletion_count) \
+         SELECT uuidv7(), claimable.cached_path, claimable.cache, 0, (now() AT TIME ZONE 'UTC'), {signing_allowed_at}, \
                 claimable.reference_closure_established_at_cache_deletion_count \
          FROM walk_rows_with_signature_claim_cleared_when_deletion_counts_differ claimable \
-         ON CONFLICT DO NOTHING",
+         ORDER BY claimable.cache, claimable.hash \
+         {CACHED_PATH_SIGNATURE_CONFLICT_CLAUSE}",
+        signing_allowed_at = match row_kind {
+            ReferenceWalkRowKind::WithoutPermission => "NULL::timestamp",
+            _ => "(now() AT TIME ZONE 'UTC')",
+        },
         locked = sql_select_cache_deleted_path_signature_counts_for_cache_uuids_for_share(&format!(
             "ARRAY(SELECT DISTINCT claimable.cache \
                    FROM cached_path_cache_pairs_needing_signature_row_or_reference_claim claimable \
@@ -132,7 +213,7 @@ fn unsigned_placeholders_insert(seeds: &str, filter: &str) -> String {
                 seeds,
                 &signing_subscription("claim_subscription"),
                 candidate_content_variant_is_in_target_cache_or_trusted_by_project,
-                cached_path_signature_row_has_reference_closure_mark,
+                row_kind,
             ),
     )
 }
@@ -194,6 +275,27 @@ crate::sql! {
          WHERE id = $1 AND unsigned_signature_backfill_requested_at = $2",
         params = [NewUuid, Now],
         tier = Hot;
+
+    SIGNATURE_BACKFILL_REQUEST_SQL =
+        "UPDATE project_cache SET unsigned_signature_backfill_requested_at = (now() AT TIME ZONE 'UTC') \
+         WHERE sign_outputs AND project IN ( \
+             SELECT t.project FROM derivation_output dout \
+             JOIN build_job bj ON bj.derivation = dout.derivation \
+             JOIN evaluation e ON e.id = bj.evaluation \
+             JOIN task t ON t.id = e.task \
+             WHERE dout.hash = ANY($1::text[]))",
+        params = [CachedPathHashes(64)],
+        tier = Bulk;
+}
+
+pub async fn request_unsigned_signature_backfill<C: ConnectionTrait>(
+    db: &C,
+    store_path_hashes: &[String],
+) -> Result<u64, DbErr> {
+    Ok(db
+        .execute_raw(SIGNATURE_BACKFILL_REQUEST_SQL.bind([store_path_hashes.to_vec().into()]))
+        .await?
+        .rows_affected())
 }
 
 crate::sql_fn! {
@@ -357,26 +459,11 @@ pub(crate) fn reading_subscription(project: &str) -> String {
     )
 }
 
-fn uploaded_into_cache(variant: &str, cache: &str) -> String {
+pub fn uploaded_into_cache(variant: &str, cache: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM store_path_content_producer trust_upload \
          WHERE trust_upload.cached_path = {variant} AND trust_upload.kind = {upload} AND trust_upload.cache = {cache})",
         upload = kind(StoredContentVariantProducerKind::UploadedByUserOrApiKey),
-    )
-}
-
-fn content_has_signed_cache_backfill_producer_and_cached_signature_for_content(
-    variant: &str,
-    cache: &str,
-) -> String {
-    format!(
-        "({backfill} AND EXISTS (SELECT 1 FROM cached_path_signature trust_held \
-         WHERE trust_held.cached_path = {variant} AND trust_held.cache = {cache} \
-           AND coalesce(trust_held.signature, trust_held.previous_signing_key_signature) IS NOT NULL))",
-        backfill = has_producer_kind(
-            variant,
-            StoredContentVariantProducerKind::SignedCacheBackfill
-        ),
     )
 }
 
@@ -549,62 +636,6 @@ pub fn cache_trusts_content_producer_sql(producer: &str, cache: &str) -> String 
     )
 }
 
-fn project_reads_content_variant_as_signed_from_read_write_cache_with_private_signing_key_sql_condition(
-    variant: &str,
-    cache: &str,
-) -> String {
-    format!(
-        "(EXISTS (SELECT 1 FROM project_cache signed_reader \
-                  WHERE signed_reader.cache = {cache} AND {target}) \
-          AND EXISTS (SELECT 1 FROM cached_path_signature reader_signed \
-                      WHERE reader_signed.cached_path = {variant} AND reader_signed.cache = {cache} \
-                        AND coalesce(reader_signed.signature, reader_signed.previous_signing_key_signature) IS NOT NULL))",
-        target = project_cache_row_has_active_read_write_subscription_that_signs_outputs_and_cache_has_private_signing_key(
-            "signed_reader"
-        ),
-    )
-}
-
-pub fn cache_can_sign_content_variant_sql_condition(variant: &str, cache: &str) -> String {
-    format!(
-        "({uploaded} OR {backfilled} OR {read_as_signed} \
-          OR EXISTS (SELECT 1 FROM store_path_content_producer trust_producer \
-          WHERE trust_producer.cached_path = {variant} AND {trusted}))",
-        uploaded = uploaded_into_cache(variant, cache),
-        backfilled = content_has_signed_cache_backfill_producer_and_cached_signature_for_content(
-            variant, cache
-        ),
-        read_as_signed =
-            project_reads_content_variant_as_signed_from_read_write_cache_with_private_signing_key_sql_condition(
-                variant, cache
-            ),
-        trusted = cache_trusts_content_producer_sql("trust_producer", cache),
-    )
-}
-
-pub fn signature_row_content_has_producer_or_signature_that_cache_signing_needs_sql_condition(
-    signature_row: &str,
-) -> String {
-    let producer_kinds_trusted_without_signature = StoredContentVariantProducerKind::iter()
-        .filter(|producer_kind| {
-            *producer_kind != StoredContentVariantProducerKind::SignedCacheBackfill
-        })
-        .map(|producer_kind| kind(producer_kind).to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "(coalesce({signature_row}.signature, {signature_row}.previous_signing_key_signature) IS NOT NULL \
-          OR EXISTS (SELECT 1 FROM store_path_content_producer producer_trusted_without_signature \
-                     WHERE producer_trusted_without_signature.cached_path = {signature_row}.cached_path \
-                       AND producer_trusted_without_signature.kind IN ({producer_kinds_trusted_without_signature}) \
-                     OFFSET 0) \
-          OR EXISTS (SELECT 1 FROM cached_path_signature signature_in_other_cache \
-                     WHERE signature_in_other_cache.cached_path = {signature_row}.cached_path \
-                       AND signature_in_other_cache.cache <> {signature_row}.cache \
-                       AND coalesce(signature_in_other_cache.signature, signature_in_other_cache.previous_signing_key_signature) IS NOT NULL))"
-    )
-}
-
 // A scalar subquery can maintain rank with one index probe per candidate. A bare `EXISTS` in the sort key can cause the query planner to hash the whole `store_path_content_producer` table once per statement.
 pub(crate) fn variant_rank(variant: &str, cache: &str) -> String {
     format!(
@@ -628,14 +659,35 @@ pub fn content_variant_is_readable_by_project_sql(
             variant,
             StoredContentVariantProducerKind::BuiltInDispatchedBuildJob
         ),
-        trusted = build_sql_test_for_project_trusts_content_variant_with_read_cache_row_condition(
-            variant,
-            project,
-            Some(&format!(
-                "(trust_held_by_read_cache.cache <> {signing_cache} \
-                  OR coalesce(trust_held_by_read_cache.signature, trust_held_by_read_cache.previous_signing_key_signature) IS NOT NULL)"
-            )),
-        ),
+        trusted = project_trusts_content_variant_for_signing_sql(variant, project, signing_cache),
+    )
+}
+
+pub fn project_trusts_content_variant_for_signing_sql(
+    variant: &str,
+    project: &str,
+    signing_cache: &str,
+) -> String {
+    build_sql_test_for_project_trusts_content_variant_with_read_cache_row_condition(
+        variant,
+        project,
+        Some(&format!(
+            "(trust_held_by_read_cache.cache <> {signing_cache} \
+              OR coalesce(trust_held_by_read_cache.signature, trust_held_by_read_cache.previous_signing_key_signature) IS NOT NULL \
+              OR {writer_trusts})",
+            writer_trusts = writing_project_trusts_producer(variant, signing_cache),
+        )),
+    )
+}
+
+fn writing_project_trusts_producer(variant: &str, cache: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM project_cache writing_subscription \
+                 JOIN store_path_content_producer written_producer ON written_producer.cached_path = {variant} \
+                 WHERE writing_subscription.cache = {cache} AND writing_subscription.mode <> {read_only} AND {trusted})",
+        read_only = mode(CacheSubscriptionMode::ReadOnly),
+        trusted =
+            project_trusts_content_producer_sql("written_producer", "writing_subscription.project"),
     )
 }
 
@@ -656,7 +708,7 @@ fn candidate_content_variant_is_in_target_cache_or_trusted_by_project(
     format!(
         "({uploaded} OR {trusted}) AND ",
         uploaded = uploaded_into_cache("candidate.id", cache),
-        trusted = project_trusts_content_variant_exists_sql("candidate.id", project),
+        trusted = project_trusts_content_variant_for_signing_sql("candidate.id", project, cache),
     )
 }
 
@@ -811,7 +863,7 @@ fn seed_missing_signed_dependency_output_cache_rows_for_project_with_live_parent
          JOIN derivation_output output_blocked_by_untrusted_variant ON output_blocked_by_untrusted_variant.derivation = e.dependency \
           AND output_blocked_by_untrusted_variant.hash IS NOT NULL \
           AND (e.dependency_outputs IS NULL OR output_blocked_by_untrusted_variant.name = ANY(e.dependency_outputs)) \
-         CROSS JOIN LATERAL (SELECT DISTINCT live_task.project {live_jobs} AND live_task.sign_outputs) project_with_live_build_job \
+         CROSS JOIN LATERAL (SELECT DISTINCT live_task.project {live_jobs} AND {signing_job}) project_with_live_build_job \
          WHERE {parent_build_filter} AND dep.fetchable AND NOT {unneeded} \
            AND EXISTS (SELECT 1 FROM project_cache unsigned_signing_project_cache_for_waiting_project \
                        WHERE unsigned_signing_project_cache_for_waiting_project.project = project_with_live_build_job.project \
@@ -819,8 +871,13 @@ fn seed_missing_signed_dependency_output_cache_rows_for_project_with_live_parent
                          AND NOT EXISTS (SELECT 1 FROM cached_path_signature dependency_output_already_published_in_target_cache \
                                          WHERE dependency_output_already_published_in_target_cache.cache = unsigned_signing_project_cache_for_waiting_project.cache \
                                            AND dependency_output_already_published_in_target_cache.store_path_hash = output_blocked_by_untrusted_variant.hash \
-                                           AND dependency_output_already_published_in_target_cache.signature IS NOT NULL) \
+                                           AND dependency_output_already_published_in_target_cache.signature IS NOT NULL){not_removed} \
                          AND EXISTS ({publishable_copy}))",
+        signing_job = output_signing_job_condition("live_job", "live_evaluation", "live_task"),
+        not_removed = ReferenceWalkRowKind::SignNow.removed_store_path_filter_sql(
+            "unsigned_signing_project_cache_for_waiting_project.cache",
+            "output_blocked_by_untrusted_variant.hash",
+        ),
         live_jobs = crate::graph::predicates::not_aborted_build_jobs_with_unfinished_or_recently_finished_evaluation_sql_for_derivation_build("parent"),
         unneeded = crate::graph::predicates::builds_with_unneeded_output_predicate("e", "dep"),
         usable_signing_target =
@@ -832,6 +889,7 @@ fn seed_missing_signed_dependency_output_cache_rows_for_project_with_live_parent
             "project_with_live_build_job.project",
             "unsigned_signing_project_cache_for_waiting_project.cache",
             sql_prefix_for_project_readable_store_path_content_variant_with_nar_hash_and_nar_size,
+            ReferenceWalkRowKind::SignNow,
         ),
     )
 }
@@ -1034,6 +1092,7 @@ cache_store_path_pairs_to_drop(cache, hash) AS (
       AND NOT EXISTS (SELECT 1 FROM cached_path_signature s
                       WHERE s.cache = reference.cache AND s.store_path_hash = reference.referenced_hash
                         AND s.signature IS NOT NULL)
+      AND NOT {removed_reference}
     UNION
     SELECT reference.cache, reference.hash
     FROM signature_row_references_that_may_be_signed reference
@@ -1048,7 +1107,7 @@ signature_rows_for_dropped_store_path_cache_pairs(cache, hash) AS MATERIALIZED (
       ON dropped.cache = reference.cache AND dropped.hash = reference.referenced_hash
 )
 SELECT signable.cached_path, signable.hash, signable.package, signable.nar_hash, signable.nar_size,
-       signable."references", signable.cache, signable.cached_path_has_signature,
+       signable."references", signable.cache, signable.project, signable.cached_path_has_signature,
        CASE WHEN referencing.hash IS NULL
             THEN signable.reference_closure_established_at_cache_deletion_count
        END AS reference_closure_established_at_cache_deletion_count
@@ -1059,6 +1118,8 @@ WHERE NOT EXISTS (SELECT 1 FROM cache_store_path_pairs_to_drop m
                   WHERE m.cache = signable.cache AND m.hash = signable.hash)
 ORDER BY signable.cache, signable.hash
 "#,
+        removed_reference =
+            store_path_removed_by_admin("reference.cache", "reference.referenced_hash"),
         claimable = build_recursive_sql_for_content_variant_to_sign_with_reference_closure_per_cache_and_store_path_hash(
             &format!(
                 "SELECT DISTINCT blocked.hash, blocked.project FROM ({seeds}) blocked",
@@ -1070,7 +1131,7 @@ ORDER BY signable.cache, signable.hash
                 "claim_subscription"
             ),
             sql_prefix_for_project_readable_store_path_content_variant_with_nar_hash_and_nar_size,
-            cached_path_signature_has_signature_and_reference_closure_condition,
+            ReferenceWalkRowKind::SignNow,
         ),
     ),
         params = [DerivationIds(64)],
@@ -1086,6 +1147,7 @@ pub struct StorePathContentVariantSignatureTargetRow {
     pub nar_size: Option<i64>,
     pub references: Option<String>,
     pub cache: CacheId,
+    pub project: ProjectId,
 }
 
 pub async fn load_stored_content_variants_and_reference_closure_to_sign_for_publishing_dependency_outputs_into_project_caches<
@@ -1111,6 +1173,7 @@ fn chosen_variant(
     project: &str,
     cache: &str,
     eligible: fn(&str, &str) -> String,
+    row_kind: ReferenceWalkRowKind,
 ) -> String {
     build_chosen_variant_sql_subquery_with_held_condition(
         hash,
@@ -1118,10 +1181,10 @@ fn chosen_variant(
         cache,
         eligible,
         &format!(
-            "(EXISTS (SELECT 1 FROM cached_path_signature held \
-                      WHERE held.cached_path = candidate.id AND held.cache = {cache}) \
-              OR NOT EXISTS (SELECT 1 FROM cached_path_signature held \
-                             WHERE held.store_path_hash = candidate.hash AND held.cache = {cache}))"
+            "NOT EXISTS (SELECT 1 FROM cached_path_signature held \
+                         WHERE held.store_path_hash = candidate.hash AND held.cache = {cache} \
+                           AND held.cached_path <> candidate.id{signing_allowed})",
+            signing_allowed = row_kind.signing_condition_sql("held"),
         ),
     )
 }
@@ -1150,19 +1213,8 @@ pub fn build_sql_for_content_variants_needing_signature_from_store_hash_project_
         seeds,
         &signing_subscription("claim_subscription"),
         candidate_content_variant_is_in_target_cache_or_trusted_by_project,
-        cached_path_signature_has_signature_and_reference_closure_condition,
+        ReferenceWalkRowKind::GrantPermission,
     )
-}
-
-fn cached_path_signature_has_signature_and_reference_closure_condition(alias: &str) -> String {
-    format!(
-        "{alias}.signature IS NOT NULL AND {}",
-        cached_path_signature_row_has_reference_closure_mark(alias)
-    )
-}
-
-fn cached_path_signature_row_has_reference_closure_mark(alias: &str) -> String {
-    format!("{alias}.reference_closure_established_at_cache_deletion_count IS NOT NULL")
 }
 
 pub fn sql_select_cache_deleted_path_signature_counts_for_cache_uuids_for_share(
@@ -1181,7 +1233,7 @@ fn build_recursive_sql_for_content_variant_to_sign_with_reference_closure_per_ca
     seeds: &str,
     target_subscription: &str,
     eligible: fn(&str, &str) -> String,
-    reference_walk_stop_condition: fn(&str) -> String,
+    row_kind: ReferenceWalkRowKind,
 ) -> String {
     format!(
         r#"
@@ -1198,7 +1250,7 @@ claim_target AS (
           SELECT 1 FROM cached_path_signature target_cache_cached_path_signature_ending_walk_at_seed_store_path_hash
           WHERE target_cache_cached_path_signature_ending_walk_at_seed_store_path_hash.cache = claim_subscription.cache
             AND target_cache_cached_path_signature_ending_walk_at_seed_store_path_hash.store_path_hash = claim_seed.hash
-            AND {seed_stop})
+            AND {seed_stop}){seed_not_removed}
 ),
 claim(cached_path, project, cache, target_cache_deletion_count_snapshot) AS (
     SELECT chosen.id, claim_target.project, claim_target.cache, claim_target.target_cache_deletion_count_snapshot
@@ -1218,12 +1270,12 @@ claim(cached_path, project, cache, target_cache_deletion_count_snapshot) AS (
       ON referenced_store_path_cached_signature.cache = reference.cache
      AND referenced_store_path_cached_signature.store_path_hash = reference.hash
     CROSS JOIN LATERAL ({reference_choice}) chosen
-    WHERE NOT coalesce({reference_stop}, false)
+    WHERE NOT coalesce({reference_stop}, false){reference_not_removed}
 ),
 selected_content_variant_for_signing AS MATERIALIZED (
     SELECT DISTINCT ON (claim.cache, cp.hash)
            cp.id AS cached_path, cp.hash, cp.package, cp.nar_hash, cp.nar_size, cp."references",
-           claim.cache, claim.target_cache_deletion_count_snapshot,
+           claim.cache, claim.project, claim.target_cache_deletion_count_snapshot,
            coalesce(s.signature IS NOT NULL, false) AS cached_path_has_signature
     FROM claim
     JOIN cached_path cp ON cp.id = claim.cached_path
@@ -1249,7 +1301,7 @@ selected_content_variant_for_signing_with_unstored_reference(cache, hash) AS MAT
                       WHERE claimed.cache = reference.cache AND claimed.hash = reference.referenced_hash)
       AND NOT EXISTS (SELECT 1 FROM cached_path_signature referenced_signature
                       WHERE referenced_signature.cache = reference.cache
-                        AND referenced_signature.store_path_hash = reference.referenced_hash)
+                        AND referenced_signature.store_path_hash = reference.referenced_hash{reference_signing_allowed})
 ),
 cache_store_paths_with_unstored_path_in_reference_closure(cache, hash) AS (
     SELECT directly_unstored.cache, directly_unstored.hash
@@ -1263,7 +1315,7 @@ cache_store_paths_with_unstored_path_in_reference_closure(cache, hash) AS (
 SELECT selected_content_variant_for_signing.cached_path, selected_content_variant_for_signing.hash,
        selected_content_variant_for_signing.package, selected_content_variant_for_signing.nar_hash,
        selected_content_variant_for_signing.nar_size, selected_content_variant_for_signing."references",
-       selected_content_variant_for_signing.cache,
+       selected_content_variant_for_signing.cache, selected_content_variant_for_signing.project,
        selected_content_variant_for_signing.cached_path_has_signature,
        CASE WHEN unstored.hash IS NULL
             THEN selected_content_variant_for_signing.target_cache_deletion_count_snapshot
@@ -1279,21 +1331,29 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
             "claim_target.project",
             "claim_target.cache",
             eligible,
+            row_kind,
         ),
         reference_choice = build_chosen_variant_sql_subquery_with_held_condition(
             "reference.hash",
             "reference.project",
             "reference.cache",
             eligible,
-            "(referenced_store_path_cached_signature.id IS NULL \
-              OR referenced_store_path_cached_signature.cached_path = candidate.id)",
+            &format!(
+                "NOT coalesce(referenced_store_path_cached_signature.cached_path <> candidate.id{}, false)",
+                row_kind.signing_condition_sql("referenced_store_path_cached_signature"),
+            ),
         ),
         rank = variant_rank("cp", "claim.cache"),
-        seed_stop = reference_walk_stop_condition(
+        seed_stop = row_kind.walk_stops_sql(
             "target_cache_cached_path_signature_ending_walk_at_seed_store_path_hash"
         ),
-        row_stop = reference_walk_stop_condition("s"),
-        reference_stop = reference_walk_stop_condition("referenced_store_path_cached_signature"),
+        seed_not_removed =
+            row_kind.removed_store_path_filter_sql("claim_subscription.cache", "claim_seed.hash"),
+        row_stop = row_kind.walk_stops_sql("s"),
+        reference_stop = row_kind.walk_stops_sql("referenced_store_path_cached_signature"),
+        reference_not_removed =
+            row_kind.removed_store_path_filter_sql("reference.cache", "reference.hash"),
+        reference_signing_allowed = row_kind.signing_condition_sql("referenced_signature"),
     )
 }
 
@@ -1334,6 +1394,7 @@ pub async fn get_build_output_cache_ids_by_project<C: ConnectionTrait>(
 pub struct AllowedCache {
     pub cache: CacheId,
     pub sign_allowed: bool,
+    pub signed_copy_exists: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1349,6 +1410,7 @@ struct AllowedCacheOfCandidate {
     batch_position: i64,
     cache: CacheId,
     sign_allowed: bool,
+    signed_copy_exists: bool,
 }
 
 pub async fn caches_allowed_to_sign_committed_store_path_content_variants<C: ConnectionTrait>(
@@ -1401,6 +1463,7 @@ pub async fn caches_allowed_to_sign_committed_store_path_content_variants<C: Con
                 .map(|row| AllowedCache {
                     cache: row.cache,
                     sign_allowed: row.sign_allowed,
+                    signed_copy_exists: row.signed_copy_exists,
                 })
                 .collect()
         })
@@ -1873,8 +1936,8 @@ pub(crate) mod tests {
                     ('{other}', 'varianthash', 'varianthash-other', 'variant', 'sha256:other-file', 'sha256:other', 1, now()); \
              INSERT INTO store_path_content_producer (cached_path, kind, worker_registration) \
              VALUES ('{tested}', {worker}, '{registration}'), ('{other}', {worker}, '{registration}'); \
-             INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-             VALUES (uuidv7(), '{signed_variant}', '{cache}', {signature}, 0, now());",
+             INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+             VALUES (uuidv7(), '{signed_variant}', '{cache}', {signature}, now(), 0, now());",
             tested = content_variant_id_whose_trust_is_checked,
             other = other_content_variant_id,
             worker = kind(StoredContentVariantProducerKind::BuiltInDispatchedBuildJob),
@@ -2027,8 +2090,8 @@ pub(crate) mod tests {
         .await;
         if let Some(signature) = copy.public_cache_signature {
             db.execute(&format!(
-                "INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-                 VALUES (uuidv7(), '{copy_id}', '{cache}', {signature}, 0, now());",
+                "INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+                 VALUES (uuidv7(), '{copy_id}', '{cache}', {signature}, now(), 0, now());",
                 cache = public_cache.id,
             ))
             .await;
@@ -2323,191 +2386,9 @@ pub(crate) mod tests {
         }
     }
 
-    fn build_recursive_sql_before_skipping_already_signed_and_claimed_pairs(
-        seeds: &str,
-        target_subscription: &str,
-        eligible: fn(&str, &str) -> String,
-    ) -> String {
-        format!(
-            r#"
-WITH RECURSIVE claim_seed(hash, project) AS ({seeds}),
-claim_target AS (
-    SELECT DISTINCT claim_seed.hash, claim_seed.project, claim_subscription.cache,
-           coalesce(target_cache_deletion_count.deleted_cached_path_signature_count, 0) AS target_cache_deletion_count_snapshot
-    FROM claim_seed
-    JOIN project_cache claim_subscription ON claim_subscription.project = claim_seed.project
-    LEFT JOIN binary_cache_deleted_path_signature_count target_cache_deletion_count
-      ON target_cache_deletion_count.cache = claim_subscription.cache
-    WHERE {target_subscription}
-),
-claim(cached_path, project, cache, target_cache_deletion_count_snapshot) AS (
-    SELECT chosen.id, claim_target.project, claim_target.cache, claim_target.target_cache_deletion_count_snapshot
-    FROM claim_target
-    CROSS JOIN LATERAL ({seed_choice}) chosen
-    UNION
-    SELECT chosen.id, reference.project, reference.cache, reference.target_cache_deletion_count_snapshot
-    FROM (
-        SELECT DISTINCT {STORE_PATH_HASH_FROM_REFERENCE_TOKEN_SQL_EXPRESSION} AS hash,
-               claim.project, claim.cache, claim.target_cache_deletion_count_snapshot
-        FROM claim
-        JOIN cached_path claimed ON claimed.id = claim.cached_path
-        CROSS JOIN LATERAL unnest(string_to_array(claimed."references", ' ')) r(token)
-        WHERE r.token <> ''
-          AND NOT EXISTS (
-              SELECT 1 FROM cached_path_signature s
-              WHERE s.cached_path = claimed.id AND s.cache = claim.cache
-                AND s.signature IS NOT NULL
-                AND s.reference_closure_established_at_cache_deletion_count IS NOT NULL)
-    ) reference
-    CROSS JOIN LATERAL ({reference_choice}) chosen
-),
-selected_content_variant_for_signing AS MATERIALIZED (
-    SELECT DISTINCT ON (claim.cache, cp.hash)
-           cp.id AS cached_path, cp.hash, cp.package, cp.nar_hash, cp.nar_size, cp."references",
-           claim.cache, claim.target_cache_deletion_count_snapshot,
-           coalesce(s.signature IS NOT NULL, false) AS cached_path_has_signature
-    FROM claim
-    JOIN cached_path cp ON cp.id = claim.cached_path
-    LEFT JOIN cached_path_signature s ON s.cached_path = cp.id AND s.cache = claim.cache
-    WHERE NOT coalesce(s.signature IS NOT NULL
-                       AND s.reference_closure_established_at_cache_deletion_count IS NOT NULL, false)
-    ORDER BY claim.cache, cp.hash, {rank}
-),
-store_paths_to_claim(cache, hash) AS MATERIALIZED (
-    SELECT DISTINCT claim.cache, claimed_copy.hash
-    FROM claim JOIN cached_path claimed_copy ON claimed_copy.id = claim.cached_path
-),
-references_of_selected_content_variant_for_signing(cache, hash, referenced_hash) AS MATERIALIZED (
-    SELECT selected_content_variant_for_signing.cache, selected_content_variant_for_signing.hash, {STORE_PATH_HASH_FROM_REFERENCE_TOKEN_SQL_EXPRESSION}
-    FROM selected_content_variant_for_signing
-    CROSS JOIN LATERAL unnest(string_to_array(selected_content_variant_for_signing."references", ' ')) r(token)
-    WHERE r.token <> ''
-),
-selected_content_variant_for_signing_with_unstored_reference(cache, hash) AS MATERIALIZED (
-    SELECT DISTINCT reference.cache, reference.hash
-    FROM references_of_selected_content_variant_for_signing reference
-    WHERE reference.referenced_hash <> reference.hash
-      AND NOT EXISTS (SELECT 1 FROM store_paths_to_claim claimed
-                      WHERE claimed.cache = reference.cache AND claimed.hash = reference.referenced_hash)
-      AND NOT EXISTS (SELECT 1 FROM cached_path_signature referenced_signature
-                      WHERE referenced_signature.cache = reference.cache
-                        AND referenced_signature.store_path_hash = reference.referenced_hash)
-),
-cache_store_paths_with_unstored_path_in_reference_closure(cache, hash) AS (
-    SELECT directly_unstored.cache, directly_unstored.hash
-    FROM selected_content_variant_for_signing_with_unstored_reference directly_unstored
-    UNION
-    SELECT reference.cache, reference.hash
-    FROM references_of_selected_content_variant_for_signing reference
-    JOIN cache_store_paths_with_unstored_path_in_reference_closure unstored_below
-      ON unstored_below.cache = reference.cache AND unstored_below.hash = reference.referenced_hash
-)
-SELECT selected_content_variant_for_signing.cached_path, selected_content_variant_for_signing.hash,
-       selected_content_variant_for_signing.package, selected_content_variant_for_signing.nar_hash,
-       selected_content_variant_for_signing.nar_size, selected_content_variant_for_signing."references",
-       selected_content_variant_for_signing.cache,
-       selected_content_variant_for_signing.cached_path_has_signature,
-       CASE WHEN unstored.hash IS NULL
-            THEN selected_content_variant_for_signing.target_cache_deletion_count_snapshot
-       END AS reference_closure_established_at_cache_deletion_count
-FROM selected_content_variant_for_signing
-LEFT JOIN cache_store_paths_with_unstored_path_in_reference_closure unstored
-  ON unstored.cache = selected_content_variant_for_signing.cache
- AND unstored.hash = selected_content_variant_for_signing.hash
-ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_for_signing.hash
-"#,
-            seed_choice = chosen_variant(
-                "claim_target.hash",
-                "claim_target.project",
-                "claim_target.cache",
-                eligible,
-            ),
-            reference_choice = chosen_variant(
-                "reference.hash",
-                "reference.project",
-                "reference.cache",
-                eligible,
-            ),
-            rank = variant_rank("cp", "claim.cache"),
-        )
-    }
-
-    fn legacy_seed_sql_builder_listing_one_row_per_live_build_job(
-        parent_build_filter: &str,
-    ) -> String {
-        format!(
-            "SELECT DISTINCT output_blocked_by_untrusted_variant.hash, project_with_live_build_job.project, parent.derivation AS parent \
-             FROM derivation_build parent \
-             JOIN derivation_dependency e ON e.derivation = parent.derivation \
-             JOIN derivation_build dep ON dep.derivation = e.dependency \
-             JOIN derivation_output output_blocked_by_untrusted_variant ON output_blocked_by_untrusted_variant.derivation = e.dependency \
-              AND output_blocked_by_untrusted_variant.hash IS NOT NULL \
-              AND (e.dependency_outputs IS NULL OR output_blocked_by_untrusted_variant.name = ANY(e.dependency_outputs)) \
-             CROSS JOIN LATERAL (SELECT live_task.project {live_jobs}) project_with_live_build_job \
-             WHERE {parent_build_filter} AND dep.fetchable AND NOT {unneeded} \
-               AND EXISTS (SELECT 1 FROM project_cache unsigned_signing_project_cache_for_waiting_project \
-                           WHERE unsigned_signing_project_cache_for_waiting_project.project = project_with_live_build_job.project \
-                             AND {usable_signing_target} \
-                             AND NOT EXISTS (SELECT 1 FROM cached_path_signature dependency_output_already_published_in_target_cache \
-                                             WHERE dependency_output_already_published_in_target_cache.cache = unsigned_signing_project_cache_for_waiting_project.cache \
-                                               AND dependency_output_already_published_in_target_cache.store_path_hash = output_blocked_by_untrusted_variant.hash \
-                                               AND dependency_output_already_published_in_target_cache.signature IS NOT NULL) \
-                             AND EXISTS ({publishable_copy}))",
-            live_jobs = crate::graph::predicates::not_aborted_build_jobs_with_unfinished_or_recently_finished_evaluation_sql_for_derivation_build("parent"),
-            unneeded = crate::graph::predicates::builds_with_unneeded_output_predicate("e", "dep"),
-            usable_signing_target =
-                project_cache_row_has_active_read_write_subscription_that_signs_outputs_and_cache_has_private_signing_key(
-                    "unsigned_signing_project_cache_for_waiting_project"
-                ),
-            publishable_copy = chosen_variant(
-                "output_blocked_by_untrusted_variant.hash",
-                "project_with_live_build_job.project",
-                "unsigned_signing_project_cache_for_waiting_project.cache",
-                sql_prefix_for_project_readable_store_path_content_variant_with_nar_hash_and_nar_size,
-            ),
-        )
-    }
-
     #[derive(FromQueryResult)]
     struct RowTextQueryResult {
         row: String,
-    }
-
-    async fn run_query_returning_text_column_in_rolled_back_transaction(
-        db: &TestDatabase,
-        sql: String,
-        values: Vec<Value>,
-    ) -> Vec<String> {
-        run_sql_statement_and_return_statement_rows_and_cached_path_signature_text_rows_in_rolled_back_transaction(
-            db, sql, values,
-        )
-        .await
-        .0
-    }
-
-    async fn run_sql_statement_and_return_statement_rows_and_cached_path_signature_text_rows_in_rolled_back_transaction(
-        db: &TestDatabase,
-        sql: String,
-        values: Vec<Value>,
-    ) -> (Vec<String>, Vec<String>) {
-        use sea_orm::TransactionTrait;
-        let connection = db.connection();
-        let transaction = connection.begin().await.expect("Start a test transaction.");
-        let statement_rows =
-            query_single_text_column_values_sorted_in_transaction(&transaction, sql, values).await;
-        let cached_path_signature_rows = query_single_text_column_values_sorted_in_transaction(
-            &transaction,
-            "SELECT concat_ws('|', cache, cached_path, store_path_hash, \
-             signature IS NULL, reference_closure_established_at_cache_deletion_count IS NOT NULL) AS row FROM cached_path_signature"
-                .to_owned(),
-            Vec::new(),
-        )
-        .await;
-        transaction
-            .rollback()
-            .await
-            .expect("Roll back the test transaction.");
-        (statement_rows, cached_path_signature_rows)
     }
 
     async fn query_single_text_column_values_sorted_in_transaction(
@@ -2527,331 +2408,6 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
         .collect();
         rows.sort();
         rows
-    }
-
-    fn wrap_insert_statement_to_return_cached_path_signature_row_text(insert: &str) -> String {
-        format!(
-            "{insert} RETURNING concat_ws('|', cache, cached_path, store_path_hash, \
-             signature IS NULL, reference_closure_established_at_cache_deletion_count IS NOT NULL) AS row"
-        )
-    }
-
-    fn wrap_signing_select_to_return_one_text_per_row(select: &str) -> String {
-        format!(
-            "SELECT concat_ws('|', signed.cached_path, signed.hash, signed.cache, \
-             signed.cached_path_has_signature, signed.reference_closure_established_at_cache_deletion_count IS NOT NULL) AS row \
-             FROM ({select}) signed ORDER BY 1"
-        )
-    }
-
-    fn replace_new_fragment_with_old_fragment_once(text: &str, new: &str, old: &str) -> String {
-        assert_eq!(
-            text.matches(new).count(),
-            1,
-            "A single occurrence of the new fragment in the current statement text is enough to reconstruct the old statement text."
-        );
-        text.replacen(new, old, 1)
-    }
-
-    #[tokio::test]
-    async fn test_signing_query_returns_same_rows_with_old_and_skip_claimed_references_builders() {
-        const THIRD_REFERENCED_STORED_PATH_HASH: &str = "88888888888888888888888888888888";
-        let make_cached_path_signature_insert_sql_for_stored_copy =
-            |hash: &str, package: &str, signature: &str, claimed: bool| {
-                let claimed_at_deletion_count = if claimed { "0" } else { "NULL" };
-                format!(
-                    "INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at, signature, reference_closure_established_at_cache_deletion_count) \
-                     SELECT uuidv7(), cp.id, (SELECT id FROM cache), 0, now(), {signature}, {claimed_at_deletion_count} \
-                     FROM cached_path cp WHERE cp.hash = '{hash}' AND cp.package = '{package}';"
-                )
-            };
-        let second_cache_id_for_output_signing_with_private_key = CacheId::now_v7();
-        let state_label_and_setup_sql_pairs: [(&str, bool, String, &[&str]); 7] = [
-            (
-                "dependency output signed with references claimed, its reference unsigned",
-                false,
-                make_cached_path_signature_insert_sql_for_stored_copy(
-                    DEPENDENCY_OUTPUT_STORE_PATH_HASH,
-                    "dependency",
-                    "'signature'",
-                    true,
-                ),
-                &[],
-            ),
-            (
-                "Dependency outputs have signatures. Their `reference_closure_established_at_cache_deletion_count` columns are NULL.",
-                false,
-                make_cached_path_signature_insert_sql_for_stored_copy(
-                    DEPENDENCY_OUTPUT_STORE_PATH_HASH,
-                    "dependency",
-                    "'signature'",
-                    false,
-                ),
-                &[],
-            ),
-            (
-                "Output of a dependency that has unsigned placeholder rows",
-                false,
-                make_cached_path_signature_insert_sql_for_stored_copy(
-                    DEPENDENCY_OUTPUT_STORE_PATH_HASH,
-                    "dependency",
-                    "NULL",
-                    false,
-                ),
-                &[],
-            ),
-            (
-                "Another variant of the dependency output is in the cache. The claimed references provide a signature for that variant.",
-                false,
-                format!(
-                    "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_hash, nar_size, created_at) \
-                     VALUES (uuidv7(), '{DEPENDENCY_OUTPUT_STORE_PATH_HASH}', 'other-variant', 'other-variant', 'sha256:other', 'sha256:other', 5, now()); {}",
-                    make_cached_path_signature_insert_sql_for_stored_copy(
-                        DEPENDENCY_OUTPUT_STORE_PATH_HASH,
-                        "other-variant",
-                        "'signature'",
-                        true,
-                    ),
-                ),
-                &[],
-            ),
-            (
-                "A reference chain where intermediate paths are signed and claim references, with no signature on the final path.",
-                false,
-                format!(
-                    "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_hash, nar_size, created_at) \
-                     VALUES (uuidv7(), '{THIRD_REFERENCED_STORED_PATH_HASH}', 'third', 'third', 'sha256:third', 'sha256:third', 5, now()); \
-                     UPDATE cached_path SET \"references\" = '/nix/store/{THIRD_REFERENCED_STORED_PATH_HASH}-third' \
-                     WHERE hash = '{DEPENDENCY_OUTPUT_REFERENCE_STORE_PATH_HASH}'; {}{}",
-                    make_cached_path_signature_insert_sql_for_stored_copy(
-                        THIRD_REFERENCED_STORED_PATH_HASH,
-                        "third",
-                        "NULL",
-                        false,
-                    ),
-                    make_cached_path_signature_insert_sql_for_stored_copy(
-                        DEPENDENCY_OUTPUT_REFERENCE_STORE_PATH_HASH,
-                        "reference",
-                        "'signature'",
-                        true,
-                    ),
-                ),
-                &[],
-            ),
-            (
-                "Both the dependency output and its reference have unsigned rows with `reference_closure_established_at_cache_deletion_count` set. That reference points to a third path. The unsigned row of the third path has NULL in that column.",
-                false,
-                format!(
-                    "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_hash, nar_size, created_at) \
-                     VALUES (uuidv7(), '{THIRD_REFERENCED_STORED_PATH_HASH}', 'third', 'third', 'sha256:third', 'sha256:third', 5, now()); \
-                     UPDATE cached_path SET \"references\" = '/nix/store/{THIRD_REFERENCED_STORED_PATH_HASH}-third' \
-                     WHERE hash = '{DEPENDENCY_OUTPUT_REFERENCE_STORE_PATH_HASH}'; {}{}{}",
-                    make_cached_path_signature_insert_sql_for_stored_copy(
-                        THIRD_REFERENCED_STORED_PATH_HASH,
-                        "third",
-                        "NULL",
-                        false,
-                    ),
-                    make_cached_path_signature_insert_sql_for_stored_copy(
-                        DEPENDENCY_OUTPUT_REFERENCE_STORE_PATH_HASH,
-                        "reference",
-                        "NULL",
-                        true,
-                    ),
-                    make_cached_path_signature_insert_sql_for_stored_copy(
-                        DEPENDENCY_OUTPUT_STORE_PATH_HASH,
-                        "dependency",
-                        "NULL",
-                        true,
-                    ),
-                ),
-                &[THIRD_REFERENCED_STORED_PATH_HASH],
-            ),
-            (
-                "Two signing caches: only the second cache can sign the dependency output with references claimed. No row for it in the first cache",
-                true,
-                format!(
-                    "INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at, signature, reference_closure_established_at_cache_deletion_count) \
-                     SELECT uuidv7(), cp.id, '{second_cache_id_for_output_signing_with_private_key}', 0, now(), 'signature', 0 \
-                     FROM cached_path cp WHERE cp.hash = '{DEPENDENCY_OUTPUT_STORE_PATH_HASH}' AND cp.package = 'dependency';"
-                ),
-                &[],
-            ),
-        ];
-        let pushed_store_path_hashes_insert_sql_seed_copy =
-            "SELECT DISTINCT pushed.hash, $1::uuid FROM unnest($2::text[]) pushed(hash)";
-        let dependency_derivation_path = format!("/nix/store/{}-dependency.drv", "p".repeat(32));
-        for (
-            fixture_state_label,
-            fixture_links_waiting_project_to_second_read_write_signing_cache,
-            sql_building_one_fixture_state,
-            store_path_hashes_never_reached,
-        ) in state_label_and_setup_sql_pairs
-        {
-            let fixture =
-                setup_stored_dependency_variant_with_live_parent_build_job_and_read_write_signing_cache(
-                    true,
-                    |shape, _| {
-                        let shape = shape
-                            .derivation(&dependency_derivation_path)
-                            .job()
-                            .cached_path(DEPENDENCY_OUTPUT_STORE_PATH_HASH, "dependency")
-                            .mark_uploaded_by_user()
-                            .cached_path(DEPENDENCY_OUTPUT_REFERENCE_STORE_PATH_HASH, "reference")
-                            .mark_uploaded_by_user();
-                        if fixture_links_waiting_project_to_second_read_write_signing_cache {
-                            shape
-                                .into_cache(second_cache_id_for_output_signing_with_private_key)
-                                .keyed("second-signing-key")
-                        } else {
-                            shape
-                        }
-                    },
-                )
-                .await;
-            fixture.db.execute(&sql_building_one_fixture_state).await;
-            let waiting_project_id = fixture
-                .db
-                .rows::<gradient_entity::project_cache::Entity>()
-                .await
-                .into_iter()
-                .find(|subscription| subscription.cache == fixture.cache)
-                .map(|subscription| subscription.project.into_inner())
-                .expect("This fixture links the signing cache to the waiting project.");
-            let three_compared_statement_text_and_binding_replacements = [
-                (
-                    INSERT_PLACEHOLDERS_FOR_PROJECT_OUTPUTS_INTO_CACHE.text().into_owned(),
-                    PROJECT_EVALUATION_BUILD_JOB_OUTPUT_STORE_PATH_HASH_PROJECT_PAIR_SELECT_SQL
-                        .to_owned(),
-                    vec![
-                        Value::Uuid(Some(waiting_project_id)),
-                        Value::Uuid(Some(fixture.cache.into_inner())),
-                    ],
-                ),
-                (
-                    INSERT_PLACEHOLDERS_FOR_PROJECT_STORE_HASHES.text().into_owned(),
-                    pushed_store_path_hashes_insert_sql_seed_copy.to_owned(),
-                    vec![
-                        Value::Uuid(Some(waiting_project_id)),
-                        vec![
-                            DEPENDENCY_OUTPUT_STORE_PATH_HASH.to_owned(),
-                            DEPENDENCY_OUTPUT_REFERENCE_STORE_PATH_HASH.to_owned(),
-                        ]
-                        .into(),
-                    ],
-                ),
-            ]
-            .into_iter()
-            .map(|(insert, seeds, values)| {
-                (
-                    wrap_insert_statement_to_return_cached_path_signature_row_text(
-                        &replace_new_fragment_with_old_fragment_once(
-                            &insert,
-                            &build_recursive_sql_for_content_variant_to_sign_with_reference_closure_per_cache_and_store_path_hash(
-                                &seeds,
-                                &signing_subscription("claim_subscription"),
-                                candidate_content_variant_is_in_target_cache_or_trusted_by_project,
-                                cached_path_signature_row_has_reference_closure_mark,
-                            ),
-                            &build_recursive_sql_before_skipping_already_signed_and_claimed_pairs(
-                                &seeds,
-                                &signing_subscription("claim_subscription"),
-                                candidate_content_variant_is_in_target_cache_or_trusted_by_project,
-                            ),
-                        ),
-                    ),
-                    wrap_insert_statement_to_return_cached_path_signature_row_text(&insert),
-                    values,
-                )
-            })
-            .chain(std::iter::once({
-                let seeds = format!(
-                    "SELECT DISTINCT blocked.hash, blocked.project FROM ({seeds}) blocked",
-                    seeds = seed_missing_signed_dependency_output_cache_rows_for_project_with_live_parent_job_and_signing_cache_subscription(
-                        "parent.derivation = ANY($1::uuid[])"
-                    ),
-                );
-                let target_subscription =
-                    project_cache_row_has_active_read_write_subscription_that_signs_outputs_and_cache_has_private_signing_key(
-                        "claim_subscription",
-                    );
-                let signing_select_statement_text =
-                    SQL_SELECT_STORED_CONTENT_VARIANTS_WITH_REFERENCE_CLOSURE_FOR_PROJECT_CACHE_SIGNING
-                        .text();
-                (
-                    wrap_signing_select_to_return_one_text_per_row(
-                        &replace_new_fragment_with_old_fragment_once(
-                            &signing_select_statement_text,
-                            &build_recursive_sql_for_content_variant_to_sign_with_reference_closure_per_cache_and_store_path_hash(
-                                &seeds,
-                                &target_subscription,
-                                sql_prefix_for_project_readable_store_path_content_variant_with_nar_hash_and_nar_size,
-                                cached_path_signature_has_signature_and_reference_closure_condition,
-                            ),
-                            &build_recursive_sql_before_skipping_already_signed_and_claimed_pairs(
-                                &seeds,
-                                &target_subscription,
-                                sql_prefix_for_project_readable_store_path_content_variant_with_nar_hash_and_nar_size,
-                            ),
-                        ),
-                    ),
-                    wrap_signing_select_to_return_one_text_per_row(&signing_select_statement_text),
-                    vec![vec![fixture.parent.into_inner()].into()],
-                )
-            }));
-            let mut old_statement_row_count = 0;
-            let mut cached_path_signature_rows_claimed_only_by_old_full_walk_count = 0;
-            for (old, new, values) in three_compared_statement_text_and_binding_replacements {
-                let (old_statement_returned_rows_as_text, old_cached_path_signature_rows) =
-                    run_sql_statement_and_return_statement_rows_and_cached_path_signature_text_rows_in_rolled_back_transaction(
-                        &fixture.db,
-                        old,
-                        values.clone(),
-                    )
-                    .await;
-                let (new_statement_returned_rows_as_text, new_cached_path_signature_rows) =
-                    run_sql_statement_and_return_statement_rows_and_cached_path_signature_text_rows_in_rolled_back_transaction(
-                        &fixture.db,
-                        new,
-                        values,
-                    )
-                    .await;
-                assert_eq!(
-                    old_statement_returned_rows_as_text, new_statement_returned_rows_as_text,
-                    "The old statement and the new statement insert or return the same row in state {fixture_state_label}"
-                );
-                let expected_cached_path_signature_rows_with_references_unclaimed_for_unreached_hashes: Vec<String> =
-                    old_cached_path_signature_rows
-                        .into_iter()
-                        .map(|row| {
-                            match row.strip_suffix("|t") {
-                                Some(unclaimed)
-                                    if store_path_hashes_never_reached
-                                        .iter()
-                                        .any(|hash| row.contains(&format!("|{hash}|"))) =>
-                                {
-                                    cached_path_signature_rows_claimed_only_by_old_full_walk_count += 1;
-                                    format!("{unclaimed}|f")
-                                }
-                                _ => row,
-                            }
-                        })
-                        .collect();
-                assert_eq!(
-                    expected_cached_path_signature_rows_with_references_unclaimed_for_unreached_hashes,
-                    new_cached_path_signature_rows,
-                    "The rows of cached_path_signature match after the old statement and the new statement in state {fixture_state_label}. One exception. Rows that the new traversal never touched keep reference_closure_established_at_cache_deletion_count as NULL."
-                );
-                old_statement_row_count += old_statement_returned_rows_as_text.len();
-            }
-            assert!(
-                old_statement_row_count
-                    + cached_path_signature_rows_claimed_only_by_old_full_walk_count
-                    > 0,
-                "Include rows from an old statement in state {fixture_state_label}, or rows where only an old statement can set reference_closure_established_at_cache_deletion_count."
-            );
-            fixture.db.finish().await;
-        }
     }
 
     struct TestDatabaseWithProjectIdAndCacheId {
@@ -3556,7 +3112,7 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
     }
 
     #[tokio::test]
-    async fn signed_row_with_unclaimed_references_is_walked_once_by_push_placeholder_insert_then_flagged_and_not_walked_again()
+    async fn push_does_not_flag_permitted_row_above_reference_without_permission_and_keeps_signature()
      {
         let [path, reference] = ["d", "e"].map(|c| c.repeat(32));
         let fixture = build_database_with_project_signing_cache_and_cached_paths(&[
@@ -3567,8 +3123,8 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
         fixture
             .db
             .execute(&format!(
-                "INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at, signature) \
-                 SELECT uuidv7(), cp.id, '{}', 0, now(), decode('01', 'hex') \
+                "INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at, signature, signing_allowed_at) \
+                 SELECT uuidv7(), cp.id, '{}', 0, now(), decode('01', 'hex'), now() \
                  FROM cached_path cp WHERE cp.hash = '{path}'",
                 fixture.cache
             ))
@@ -3605,11 +3161,11 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
             (
                 1,
                 true,
-                vec![(path, true), (reference, true)],
-                (0, 0.0),
+                vec![(path, false), (reference, true)],
+                (0, 1.0),
                 vec!["01".to_owned()]
             ),
-            "NAR commits leave a signed row where `reference_closure_established_at_cache_deletion_count` is NULL. The next push can scan that row once, insert its references, set that column on both rows and keep the signature. Later pushes scan nothing."
+            "The push inserts the reference without permission. The signed row keeps its signature and stays without the flag, because its reference is not permitted yet."
         );
     }
 
@@ -3659,102 +3215,6 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
             ),
             "Placeholder inserts on push set a flag on the unsigned chain. Calls to the signing walk still return all three unsigned rows at or below the first row with the flag, including that row."
         );
-    }
-
-    #[tokio::test]
-    async fn distinct_project_seed_builder_returns_same_signing_rows_for_shared_dependency_build() {
-        let second_project_signing_cache_id = CacheId::now_v7();
-        let fixture =
-            setup_stored_dependency_variant_with_live_parent_build_job_and_read_write_signing_cache(
-                true,
-                |shape, parent| {
-                    shape
-                        .evaluation(EvaluationId::now_v7())
-                        .derivation(parent)
-                        .job()
-                        .into_cache(second_project_signing_cache_id)
-                        .keyed("second-signing-key")
-                },
-            )
-            .await;
-        fixture
-            .db
-            .execute(&format!(
-                "CREATE TEMP TABLE waiting_project_evaluation_copy_with_new_id AS SELECT e.* FROM evaluation e \
-                 JOIN task t ON t.id = e.task JOIN project_cache pc ON pc.project = t.project WHERE pc.cache = '{cache}'; \
-                 CREATE TEMP TABLE evaluation_build_job_copies AS SELECT j.* FROM build_job j \
-                 JOIN waiting_project_evaluation_copy_with_new_id e ON e.id = j.evaluation; \
-                 UPDATE waiting_project_evaluation_copy_with_new_id SET id = uuidv7(), concurrent = true; \
-                 UPDATE evaluation_build_job_copies SET id = uuidv7(), \
-                 evaluation = (SELECT id FROM waiting_project_evaluation_copy_with_new_id); \
-                 INSERT INTO evaluation SELECT * FROM waiting_project_evaluation_copy_with_new_id; \
-                 INSERT INTO build_job SELECT * FROM evaluation_build_job_copies;",
-                cache = fixture.cache.into_inner()
-            ))
-            .await;
-        let parent_build_filter = "parent.derivation = ANY($1::uuid[])";
-        let seed_row_hash_project_parent_as_text = |seeds: &str| {
-            format!(
-                "SELECT concat_ws('|', seeded.hash, seeded.project, seeded.parent) AS row \
-                 FROM ({seeds}) seeded ORDER BY 1"
-            )
-        };
-        let new_seed_sql = seed_missing_signed_dependency_output_cache_rows_for_project_with_live_parent_job_and_signing_cache_subscription(
-            parent_build_filter,
-        );
-        let old_seed_builder_copy_sql_text =
-            legacy_seed_sql_builder_listing_one_row_per_live_build_job(parent_build_filter);
-        let parent_derivation_ids: Value = vec![fixture.parent.into_inner()].into();
-        assert_eq!(
-            run_query_returning_text_column_in_rolled_back_transaction(
-                &fixture.db,
-                seed_row_hash_project_parent_as_text(&old_seed_builder_copy_sql_text),
-                vec![parent_derivation_ids.clone()],
-            )
-            .await,
-            run_query_returning_text_column_in_rolled_back_transaction(
-                &fixture.db,
-                seed_row_hash_project_parent_as_text(&new_seed_sql),
-                vec![parent_derivation_ids.clone()],
-            )
-            .await,
-            "Old and new seed queries list the same rows for a shared dependency build with two live jobs from one project and one from another."
-        );
-        let signing_select_statement_text =
-            SQL_SELECT_STORED_CONTENT_VARIANTS_WITH_REFERENCE_CLOSURE_FOR_PROJECT_CACHE_SIGNING
-                .text();
-        let old_statement_returned_rows_as_text =
-            run_query_returning_text_column_in_rolled_back_transaction(
-                &fixture.db,
-                wrap_signing_select_to_return_one_text_per_row(
-                    &replace_new_fragment_with_old_fragment_once(
-                        &signing_select_statement_text,
-                        &new_seed_sql,
-                        &old_seed_builder_copy_sql_text,
-                    ),
-                ),
-                vec![parent_derivation_ids.clone()],
-            )
-            .await;
-        assert_eq!(
-            old_statement_returned_rows_as_text,
-            run_query_returning_text_column_in_rolled_back_transaction(
-                &fixture.db,
-                wrap_signing_select_to_return_one_text_per_row(&signing_select_statement_text),
-                vec![parent_derivation_ids],
-            )
-            .await,
-            "The old signing query and the new signing query return the same rows for this shared dependency build."
-        );
-        assert!(
-            [fixture.cache, second_project_signing_cache_id]
-                .iter()
-                .all(|cache| old_statement_returned_rows_as_text
-                    .iter()
-                    .any(|row| row.contains(&cache.into_inner().to_string()))),
-            "The old signature queries return rows for the signing cache of each of the two projects."
-        );
-        fixture.db.finish().await;
     }
 
     fn insert_other_stored_variant_and_unsigned_placeholder_signature() -> String {
@@ -3851,8 +3311,8 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
     async fn blocked_input_seed_guard_blocks_signing_when_waiting_project_trusts_variant_from_signed_cache_row_and_seed_has_no_row()
      {
         test_each_sql_change_has_no_server_side_signature_rows(&[format!(
-            "INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-             SELECT uuidv7(), cp.id, (SELECT id FROM cache), decode(repeat('ab', 64), 'hex'), 0, now() \
+            "INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+             SELECT uuidv7(), cp.id, (SELECT id FROM cache), decode(repeat('ab', 64), 'hex'), now(), 0, now() \
              FROM cached_path cp WHERE cp.hash = '{DEPENDENCY_OUTPUT_STORE_PATH_HASH}'"
         )])
         .await;
@@ -3878,8 +3338,8 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
         format!(
             "UPDATE cached_path SET \"references\" = '{reference_tokens}' \
              WHERE hash = '{DEPENDENCY_OUTPUT_REFERENCE_STORE_PATH_HASH}'; \
-             INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-             SELECT uuidv7(), cp.id, (SELECT id FROM cache), decode(repeat('ab', 64), 'hex'), 0, now() \
+             INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+             SELECT uuidv7(), cp.id, (SELECT id FROM cache), decode(repeat('ab', 64), 'hex'), now(), 0, now() \
              FROM cached_path cp WHERE cp.hash = '{DEPENDENCY_OUTPUT_REFERENCE_STORE_PATH_HASH}';"
         )
     }
@@ -4233,8 +3693,8 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
         fixture
             .db
             .execute(&format!(
-                "INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-                 SELECT uuidv7(), cp.id, (SELECT id FROM cache), decode(repeat('ab', 64), 'hex'), 0, now() \
+                "INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+                 SELECT uuidv7(), cp.id, (SELECT id FROM cache), decode(repeat('ab', 64), 'hex'), now(), 0, now() \
                  FROM cached_path cp WHERE cp.hash = '{DEPENDENCY_OUTPUT_STORE_PATH_HASH}'"
             ))
             .await;
@@ -4403,11 +3863,9 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
             .map(|row| {
                 let (cached_path, cache) = (row.cached_path, row.cache);
                 format!(
-                    "INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at) \
-                     SELECT uuidv7(), '{cached_path}', '{cache}', 0, now() WHERE NOT EXISTS \
-                     (SELECT 1 FROM cached_path_signature WHERE cached_path = '{cached_path}' AND cache = '{cache}'); \
-                     UPDATE cached_path_signature SET signature = decode(repeat('ab', 64), 'hex') \
-                     WHERE cached_path = '{cached_path}' AND cache = '{cache}';"
+                    "INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+                     VALUES (uuidv7(), '{cached_path}', '{cache}', decode(repeat('ab', 64), 'hex'), now(), 0, now()) \
+                     {CACHED_PATH_SIGNATURE_CONFLICT_CLAUSE};"
                 )
             })
             .collect()
@@ -4936,8 +4394,7 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
     }
 
     #[tokio::test]
-    async fn publish_pass_does_not_sign_upload_in_unread_cache_held_only_by_unsigned_placeholder_row_in_signing_cache()
-     {
+    async fn publish_pass_signs_worker_copy_instead_of_upload_from_unread_cache() {
         for signing_key_is_usable in [true, false] {
             let (db, upload_copy_id, signing_cache_id, waiting_evaluation_id) =
                 build_database_with_dependency_upload_and_unsigned_signature_row(
@@ -4974,21 +4431,30 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
             db.finish().await;
             assert_eq!(
                 (chosen_copy, first_pass, slot_rows, second_pass),
-                (
-                    vec![upload_copy_id.to_string()],
-                    Vec::<String>::new(),
-                    vec!["upload-in-private-cache:false".to_owned()],
-                    Vec::<String>::new(),
-                ),
-                "Upload copy X is the copy for the waiting project. The waiting project's unsigned row in signing cache S is only a placeholder. X is its content. The upload put X in a cache that the waiting project doesn't read. So the publish pass doesn't sign anything in S, with or without a usable key in S (usable key: {signing_key_is_usable})."
+                if signing_key_is_usable {
+                    (
+                        vec![upload_copy_id.to_string()],
+                        vec![DEPENDENCY_OUTPUT_STORE_PATH_HASH.to_owned()],
+                        vec!["worker-built:true".to_owned()],
+                        Vec::<String>::new(),
+                    )
+                } else {
+                    (
+                        vec![upload_copy_id.to_string()],
+                        Vec::<String>::new(),
+                        vec!["upload-in-private-cache:false".to_owned()],
+                        Vec::<String>::new(),
+                    )
+                },
+                "The waiting project doesn't read the cache of upload copy X. The publish pass never signs X. With a usable key in S it signs the copy of the worker and replaces the row of X (usable key: {signing_key_is_usable})."
             );
         }
     }
 
     fn signed_signature_insert_sql_for_dependency_output_and_reference() -> String {
         format!(
-            "INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-             SELECT uuidv7(), cp.id, (SELECT id FROM cache), decode(repeat('ab', 64), 'hex'), 0, now() \
+            "INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+             SELECT uuidv7(), cp.id, (SELECT id FROM cache), decode(repeat('ab', 64), 'hex'), now(), 0, now() \
              FROM cached_path cp WHERE cp.hash IN ('{DEPENDENCY_OUTPUT_STORE_PATH_HASH}', '{DEPENDENCY_OUTPUT_REFERENCE_STORE_PATH_HASH}')"
         )
     }

@@ -85,6 +85,46 @@ crate::sql_fn! {
         params = [CachedPathHashes(64), CacheIds(4)];
 }
 
+crate::sql! {
+    INSERT_REMOVED_PATH =
+        "INSERT INTO removed_store_paths (cache, store_path_hash) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        params = [CacheId, CachedPathHash],
+        tier = Hot;
+
+    DELETE_REMOVED_PATH_ROWS =
+        "DELETE FROM removed_store_paths removed \
+         USING unnest($1::uuid[], $2::text[]) AS allowed(cache, store_path_hash) \
+         WHERE removed.cache = allowed.cache AND removed.store_path_hash = allowed.store_path_hash",
+        params = [RepeatedCacheIds(64), CachedPathHashes(64)],
+        tier = Bulk;
+}
+
+pub async fn insert_removed_path<C: ConnectionTrait>(
+    db: &C,
+    cache: CacheId,
+    store_path_hash: &str,
+) -> Result<(), DbErr> {
+    db.execute_raw(INSERT_REMOVED_PATH.bind([cache.into(), store_path_hash.into()]))
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_removed_path_rows<C: ConnectionTrait>(
+    db: &C,
+    allowed: &[(CacheId, String)],
+) -> Result<(), DbErr> {
+    if allowed.is_empty() {
+        return Ok(());
+    }
+    let (caches, hashes): (Vec<uuid::Uuid>, Vec<String>) = allowed
+        .iter()
+        .map(|(cache, hash)| (cache.into_inner(), hash.clone()))
+        .unzip();
+    db.execute_raw(DELETE_REMOVED_PATH_ROWS.bind([caches.into(), hashes.into()]))
+        .await?;
+    Ok(())
+}
+
 fn cache_ids(caches: &[CacheId]) -> Value {
     caches
         .iter()

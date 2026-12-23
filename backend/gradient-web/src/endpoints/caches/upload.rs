@@ -45,6 +45,12 @@ use std::sync::Arc;
 pub struct StoredNar {
     pub store_path: String,
     pub created: bool,
+    pub signed: bool,
+}
+
+struct NarStoreOutcome {
+    created: bool,
+    signed: bool,
 }
 
 #[derive(utoipa::ToSchema)]
@@ -60,7 +66,7 @@ pub struct NarUploadForm {
     operation_id = "uploadCacheNar",
     tag = "caches",
     summary = "Upload a NAR to a cache",
-    description = "Uploads a single NAR (its bytes plus narinfo metadata) to this cache.\nRequires `writeStore`. The server validates the byte length against the\ndeclared `file_size`, stores the blob, records the cached path, and\nenqueues a signature for this cache. Re-uploading an existing store path\nreuses the cached path and only adds this cache's signature.\n\nThe route's body limit is `GRADIENT_NAR_MAX_UPLOAD_SIZE` (default 512 MiB).\nThe bundled reverse proxy additionally caps each request body at 100 MiB,\nso NARs above that must use the chunked endpoints\n(`PUT .../nars/{hash}/chunk` + `POST .../nars/{hash}/finalize`).\n\nDeclared `file_size` plus 10 MiB over free storage on the cache or instance -> 409 upload rejection from the server.",
+    description = "Uploads a single NAR (its bytes plus narinfo metadata) to this cache.\nRequires `writeStore`. The server validates the byte length against the\ndeclared `file_size`, stores the blob and records the cached path.\nUploads sign the path for this cache. Re-uploading an existing store path\nreuses the cached path and only adds this cache's signature.\nAn upload can register the path again even after removal from this cache.\nResponses without a signature for that path in the cache contain `signed: false`.\nCaches with a separate signed copy of that path send 409.\n\nThe route's body limit is `GRADIENT_NAR_MAX_UPLOAD_SIZE` (default 512 MiB).\nThe bundled reverse proxy additionally caps each request body at 100 MiB,\nso NARs above that must use the chunked endpoints\n(`PUT .../nars/{hash}/chunk` + `POST .../nars/{hash}/finalize`).\n\nDeclared `file_size` plus 10 MiB over free storage on the cache or instance -> 409 upload rejection from the server.",
     params(CachePath),
     request_body(content = NarUploadForm, content_type = "multipart/form-data"),
     responses((status = CREATED, description = "NAR stored", body = StoredNar), WebError)
@@ -113,7 +119,7 @@ pub async fn nars_upload(
             )
             .await
             .context("copy the staged NAR to a temporary storage object")?;
-        let created = verify_admit_import_sign_and_publish_staged_nar(
+        let outcome = verify_admit_import_sign_and_publish_staged_nar(
             &state.db(),
             admit_nar(
                 &state.config,
@@ -127,11 +133,11 @@ pub async fn nars_upload(
             &upload,
         )
         .await?;
-        WebResult::Ok((upload, created))
+        WebResult::Ok((upload, outcome))
     }
     .await;
     let _ = upload_store.discard(&stage_key).await;
-    let (upload, created) = result?;
+    let (upload, NarStoreOutcome { created, signed }) = result?;
 
     audit.write(Action::CacheNarUpload, EventOwner::cache(cache.id), json!({ "cache_id": cache.id.to_string(), "cache_name": cache.name, "store_path": upload.client_path, "created": created, }))
     .await;
@@ -141,6 +147,7 @@ pub async fn nars_upload(
         ok_json(StoredNar {
             store_path: upload.client_path,
             created,
+            signed,
         }),
     ))
 }
@@ -200,7 +207,7 @@ async fn verify_admit_import_sign_and_publish_staged_nar(
     producer: StoredContentProducer,
     temporary: ServerWrittenTemporaryNarKey,
     upload: &MappedUpload,
-) -> WebResult<bool> {
+) -> WebResult<NarStoreOutcome> {
     let nar_storage = &db.storage.nar_storage;
     let placed = verify_temporary_upload_wait_for_admission_and_move_to_variant_storage_key(
         db, admission, &temporary, upload,
@@ -212,6 +219,10 @@ async fn verify_admit_import_sign_and_publish_staged_nar(
             .await;
     }
     let (verified, claim) = placed?;
+    let upload_caches = match &producer {
+        StoredContentProducer::Upload { caches, .. } => caches.clone(),
+        _ => Vec::new(),
+    };
 
     let outcome = graph
         .commit_nar(upload.import_input(&verified).to_commit(producer))
@@ -219,13 +230,26 @@ async fn verify_admit_import_sign_and_publish_staged_nar(
         .map_err(WebError::from)?;
     drop(claim);
 
+    if !outcome.already_holding_caches.is_empty() {
+        return Err(CacheRefusal::SignedCopyDiffers {
+            store_path: upload.client_path.clone(),
+        }
+        .into());
+    }
+
+    let signed = upload_caches
+        .iter()
+        .any(|cache| outcome.signed.contains(cache));
     for cache in outcome.signed {
         db.events.publish(NarSigned {
             cache,
             hash: upload.original_hash.clone(),
         });
     }
-    Ok(outcome.created)
+    Ok(NarStoreOutcome {
+        created: outcome.created,
+        signed,
+    })
 }
 
 async fn verify_temporary_upload_wait_for_admission_and_move_to_variant_storage_key(
@@ -525,7 +549,7 @@ pub async fn nar_finalize(
         .await;
     let temporary = copied.context("copy the staged NAR to a temporary storage object")?;
 
-    let created = verify_admit_import_sign_and_publish_staged_nar(
+    let NarStoreOutcome { created, signed } = verify_admit_import_sign_and_publish_staged_nar(
         &state.db(),
         admit_nar(
             &state.config,
@@ -548,6 +572,7 @@ pub async fn nar_finalize(
         ok_json(StoredNar {
             store_path: upload.client_path,
             created,
+            signed,
         }),
     ))
 }
@@ -804,6 +829,7 @@ mod tests {
             &upload,
         )
         .await
+        .map(|outcome| outcome.created)
     }
 
     #[tokio::test]

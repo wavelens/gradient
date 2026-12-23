@@ -1001,8 +1001,8 @@ mod tests {
         let write_only = CacheSubscriptionMode::WriteOnly.to_value();
         db.execute(&format!(
             "UPDATE project_cache SET mode = {read_only}, sign_outputs = false WHERE project = '{second_project}'; \
-             INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-             SELECT uuidv7(), id, '{cache}', convert_to('signature', 'UTF8'), 0, now() \
+             INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+             SELECT uuidv7(), id, '{cache}', convert_to('signature', 'UTF8'), now(), 0, now() \
              FROM cached_path WHERE hash = '{worker_built_store_path_hash_signed_by_cache_before_signing_disabled}';"
         ))
         .await;
@@ -1200,8 +1200,8 @@ mod tests {
     ) -> String {
         let second_stored_dependency_output_copy_optional_signature_insert_sql_or_empty = optional_signature_row_cache_id_and_signature_value_sql_expressions.map_or(String::new(), |(cache, signature)| {
             format!(
-                "INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-                 SELECT uuidv7(), id, {cache}, {signature}, 0, now() FROM cached_path \
+                "INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+                 SELECT uuidv7(), id, {cache}, {signature}, now(), 0, now() FROM cached_path \
                  WHERE nar_object_storage_key = 'other-variant';"
             )
         });
@@ -1397,8 +1397,8 @@ mod tests {
             fixture
                 .db
                 .execute(&format!(
-                    "INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at, reference_closure_established_at_cache_deletion_count) \
-                     VALUES (uuidv7(), '{}', '{}', 'x'::bytea, 0, now(), 0) ON CONFLICT DO NOTHING",
+                    "INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at, reference_closure_established_at_cache_deletion_count) \
+                     VALUES (uuidv7(), '{}', '{}', 'x'::bytea, now(), 0, now(), 0) ON CONFLICT DO NOTHING",
                     row.cached_path, row.cache
                 ))
                 .await;
@@ -2091,8 +2091,8 @@ mod tests {
             |shape, _| shape,
             &format!(
                 "UPDATE project_cache SET mode = {write_only}; \
-                 INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-                 SELECT uuidv7(), id, (SELECT id FROM cache), decode(repeat('ab', 64), 'hex'), 0, now() \
+                 INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+                 SELECT uuidv7(), id, (SELECT id FROM cache), decode(repeat('ab', 64), 'hex'), now(), 0, now() \
                  FROM cached_path WHERE hash = '{DEPENDENCY_OUTPUT_STORE_PATH_HASH}'",
                 write_only = CacheSubscriptionMode::WriteOnly.to_value(),
             ),

@@ -1081,8 +1081,8 @@ mod tests {
             .await;
         db.connection()
             .execute_unprepared(&format!(
-                "INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-                 SELECT uuidv7(), id, '{}', '\\x07', 0, now() FROM cached_path",
+                "INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+                 SELECT uuidv7(), id, '{}', '\\x07', now(), 0, now() FROM cached_path",
                 cache.into_inner()
             ))
             .await

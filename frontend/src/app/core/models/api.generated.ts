@@ -3170,6 +3170,7 @@ export interface StorageMetricPoint {
 export interface StoredNar {
   store_path: string;
   created: boolean;
+  signed: boolean;
 }
 
 export interface SubscribableCache {

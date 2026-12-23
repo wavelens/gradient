@@ -203,6 +203,7 @@ fn get_ssh_nar_upload_stored_content_producer(session: &Session) -> StoredConten
         project: session.project.id,
         user: session.owner.user_id(),
         channel: CacheUploadChannel::SshNixStoreUpload,
+        may_be_signed: true,
     }
 }
 

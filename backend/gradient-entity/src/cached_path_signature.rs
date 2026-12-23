@@ -19,6 +19,7 @@ pub struct Model {
     pub id: CachedPathSignatureId,
     pub cached_path: CachedPathId,
     pub cache: CacheId,
+    pub signing_allowed_at: Option<NaiveDateTime>,
     pub signature: Option<Vec<u8>>,
     pub previous_signing_key_signature: Option<Vec<u8>>,
     pub last_fetched_at: Option<NaiveDateTime>,
@@ -44,6 +45,15 @@ pub enum Relation {
         to = "super::cache::Column::Id"
     )]
     Cache,
+}
+
+impl Model {
+    pub fn present_signatures(&self) -> impl Iterator<Item = &[u8]> {
+        [&self.signature, &self.previous_signing_key_signature]
+            .into_iter()
+            .flatten()
+            .map(Vec::as_slice)
+    }
 }
 
 impl ActiveModelBehavior for ActiveModel {}

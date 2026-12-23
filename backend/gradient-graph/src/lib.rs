@@ -271,6 +271,7 @@ impl Graph {
                 nar_object_storage_key: String::new(),
                 created: true,
                 signed: Vec::new(),
+                already_holding_caches: Vec::new(),
                 substitute_logs: Vec::new(),
             });
         }

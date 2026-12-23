@@ -84,26 +84,32 @@ async fn direct_nar_upload_by_cache_admin_is_signed_without_project_subscription
     );
     let cache_name = format!("cache-{}", cache.into_inner().simple());
 
-    let nar = b"nar of a direct upload".to_vec();
-    let compressed = zstd::encode_all(nar.as_slice(), 3).expect("the NAR compresses");
-    let narinfo = serde_json::json!({
-        "store_path": format!("/nix/store/{UPLOADED_STORE_PATH_HASH}-direct"),
-        "file_hash": gradient_storage::file_hash_sri(&compressed),
-        "file_size": compressed.len(),
-        "nar_size": nar.len(),
-        "nar_hash": format!("sha256:{}", hex::encode(sha2::Sha256::digest(&nar))),
-        "references": [],
-    });
-    server
-        .post(&format!("/api/v1/caches/{cache_name}/nars"))
-        .add_header("authorization", bearer(session_id))
-        .multipart(
-            MultipartForm::new()
-                .add_part("narinfo", Part::text(narinfo.to_string()))
-                .add_part("nar", Part::bytes(compressed)),
-        )
-        .await
-        .assert_status(StatusCode::CREATED);
+    let upload = async |nar: &[u8]| {
+        let compressed = zstd::encode_all(nar, 3).expect("the NAR compresses");
+        let narinfo = serde_json::json!({
+            "store_path": format!("/nix/store/{UPLOADED_STORE_PATH_HASH}-direct"),
+            "file_hash": gradient_storage::file_hash_sri(&compressed),
+            "file_size": compressed.len(),
+            "nar_size": nar.len(),
+            "nar_hash": format!("sha256:{}", hex::encode(sha2::Sha256::digest(nar))),
+            "references": [],
+        });
+        server
+            .post(&format!("/api/v1/caches/{cache_name}/nars"))
+            .add_header("authorization", bearer(session_id))
+            .multipart(
+                MultipartForm::new()
+                    .add_part("narinfo", Part::text(narinfo.to_string()))
+                    .add_part("nar", Part::bytes(compressed)),
+            )
+            .await
+    };
+    let first = upload(b"nar of a direct upload").await;
+    first.assert_status(StatusCode::CREATED);
+    assert_eq!(
+        first.json::<serde_json::Value>()["message"]["signed"],
+        serde_json::json!(true)
+    );
 
     let signatures = db.signatures(UPLOADED_STORE_PATH_HASH).await;
     let served = server
@@ -127,6 +133,36 @@ async fn direct_nar_upload_by_cache_admin_is_signed_without_project_subscription
         ),
         (1, StatusCode::OK, 1),
         "Direct uploads to a cache with a private signing key and no project subscription for output signing get a signature for that cache. The cache can serve each upload with that signature."
+    );
+
+    let other_content = b"other content of the same path";
+    upload(other_content)
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    server
+        .delete(&format!(
+            "/api/v1/caches/{cache_name}/nars/{UPLOADED_STORE_PATH_HASH}"
+        ))
+        .add_header("authorization", bearer(session_id))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    let count_removed_paths = "SELECT count(*)::text FROM removed_store_paths";
+    let removed_after_deletion = db.texts(count_removed_paths).await;
+    upload(other_content)
+        .await
+        .assert_status(StatusCode::CREATED);
+    assert_eq!(
+        (
+            removed_after_deletion,
+            db.texts(count_removed_paths).await,
+            db.signatures(UPLOADED_STORE_PATH_HASH)
+                .await
+                .iter()
+                .filter(|row| row.signature.is_some())
+                .count(),
+        ),
+        (vec!["1".to_owned()], vec!["0".to_owned()], 1),
+        "A second upload with other content is refused until the signed copy is deleted. The next upload lifts the removal and gets a signature."
     );
     drop(server);
     db.finish().await;

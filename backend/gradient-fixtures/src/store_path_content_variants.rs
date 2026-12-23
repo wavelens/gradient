@@ -78,8 +78,8 @@ async fn create_test_database_with_store_path_content_variants_and_return_reader
     db.execute(&format!(
         "UPDATE cached_path SET hash = '{SHARED}', nar_object_storage_key = '{SECOND_KEY}', \
          nar_hash = 'sha256:second' WHERE hash = '{SECOND_VARIANT_PLACEHOLDER}'; \
-         INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-         SELECT uuidv7(), signed.id, signed.cache, convert_to('signature', 'UTF8'), 0, now() \
+         INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+         SELECT uuidv7(), signed.id, signed.cache, convert_to('signature', 'UTF8'), now(), 0, now() \
          FROM (SELECT id, '{cache_one}'::uuid AS cache FROM cached_path \
                WHERE nar_object_storage_key = '{FIRST_KEY}' OR hash = '{UNTRUSTED}' \
                UNION ALL SELECT id, '{cache_two}'::uuid FROM cached_path \

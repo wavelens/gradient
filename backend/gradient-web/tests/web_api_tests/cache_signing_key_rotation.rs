@@ -72,6 +72,7 @@ async fn signed_cache(managed: bool) -> SignedCache {
             cached_path: cached_path.id,
             cache,
             signature: Some(vec![0x11; 64]),
+            signing_allowed_at: Some(test_date()),
             created_at: test_date(),
             ..Default::default()
         },

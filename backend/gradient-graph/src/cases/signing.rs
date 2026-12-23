@@ -139,7 +139,7 @@ async fn k02_a_single_cache_target_writes_a_single_row_and_target_none_writes_no
     ))
     .await;
 
-    null_row(&case, B_OUT, c2, "after 1: C2 null, a private path").await;
+    signed(&case, B_OUT, c2, "after 1: the upload lets C2 sign").await;
     no_row(&case, B_OUT, c1, "after 1: no row in C1").await;
     case.zero_drift("step 1").await;
 
@@ -269,7 +269,7 @@ async fn k04_a_repeated_worker_commit_with_the_same_content_changes_no_signature
 
     let report = case.commit_nar(commit(c1)).await;
 
-    assert_eq!(report.signed, vec![c1], "after 1: report.signed");
+    assert_eq!(report.signed, vec![c1, c2], "after 1: report.signed");
     let targeted = signed(&case, B_OUT, c1, "after 1: C1 non-null").await;
     let claimed = signed(&case, B_OUT, c2, "after 1: C2 signed by the claim").await;
     case.zero_drift("step 1").await;
@@ -304,7 +304,9 @@ async fn k05_different_project_commits_new_content_for_already_uploaded_store_pa
             .evaluation(e2)
             .into_cache(c2)
             .keyed(Case::key())
-            .worker_registration("w2"),
+            .worker_registration("w2")
+            .derivation(B)
+            .job(),
     )
     .await;
 
@@ -436,7 +438,7 @@ async fn k06_a_batch_claims_the_cached_outputs_of_its_jobs_for_keyed_signing_pro
     walk_above_b(&case, e1, A, A_OUT, "pkg.a").await;
 
     signed(&case, B_OUT, c1, "after 1: C1 non-null").await;
-    no_row(&case, B_OUT, c0, "after 1: no row in C0, no key").await;
+    null_row(&case, B_OUT, c0, "after 1: C0 null, no key").await;
     case.zero_drift("step 1").await;
 
     walk_above_b(&case, e2, A, A_OUT, "pkg.a").await;
@@ -660,6 +662,32 @@ async fn k15_walked_path_references_are_claimed_only_after_all_references_are_st
 }
 
 #[tokio::test]
+async fn test_referenced_path_uploaded_after_signed_output_on_job_completion() {
+    let (e1, c1) = (EvaluationId::now_v7(), CacheId::now_v7());
+    let case = Case::start(chain(e1).into_cache(c1).keyed(Case::key())).await;
+
+    case.commit_nar(NarCommit {
+        references: vec![format!("{B_OUT}-b"), format!("{Z_OUT}-z")],
+        ..commit_of_b(case.make_worker_producer_for_evaluation_project(e1).await)
+    })
+    .await;
+    signed(&case, B_OUT, c1, "after 1: C1 holds B").await;
+
+    case.commit_nar(nar(Z_OUT, "z")).await;
+    let unsigned = row(&case, Z_OUT, c1, "after 2: C1 names Z").await.signature;
+    assert_eq!(unsigned, None, "after 2: Z waits for its signature");
+
+    case.mark_building_and_complete(B).await;
+
+    signed(&case, Z_OUT, c1, "after 3: C1 holds what B references").await;
+    let b_marked =
+        cached_path_signature_has_reference_closure_mark(&case, B_OUT, c1, "after 3: B").await;
+    assert!(b_marked, "after 3: every reference of B is stored");
+    case.zero_drift("step 3").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn k13_a_committed_job_output_with_uploading_project_signing_targets_signs_itself_and_a_referenced_path_with_no_derivation_into_the_project_keyed_cache()
  {
     let (e1, c1) = (EvaluationId::now_v7(), CacheId::now_v7());
@@ -760,7 +788,7 @@ async fn k08_a_null_row_is_filled_by_a_later_claim_from_a_signing_project() {
 }
 
 #[tokio::test]
-async fn k09_a_drv_path_without_a_producer_is_signed_for_the_uploading_project() {
+async fn k09_a_drv_path_without_a_producer_gets_a_row_without_a_signature() {
     let (e1, c1) = (EvaluationId::now_v7(), CacheId::now_v7());
     let case = Case::start(
         shape()
@@ -791,7 +819,7 @@ async fn k09_a_drv_path_without_a_producer_is_signed_for_the_uploading_project()
     })
     .await;
 
-    signed(&case, drv_hash, c1, "after 1: B.drv in C1 non-null").await;
+    null_row(&case, drv_hash, c1, "after 1: B.drv in C1 null").await;
     let status = case.sb(B).await.status;
     assert_eq!(status, BuildStatus::Queued, "after 1: sb(B).status");
     case.zero_drift("step 1").await;
@@ -1028,6 +1056,7 @@ async fn k20_project_member_ssh_store_rest_build_request_upload_writes_signed_ro
         .await
         .expect("A subscription can stop signing outputs.");
     let commit = commit_of_b(StoredContentProducer::ProjectUserContentUpload {
+        may_be_signed: true,
         project: case.db.project_of(e1).await,
         user: Some(gradient_fixtures::rows::user().id),
         channel: CacheUploadChannel::SshNixStoreUpload,
@@ -1101,6 +1130,7 @@ async fn test_project_member_ssh_store_rest_build_request_upload_to_write_cache_
             project: b_out_uploader_project_id,
             user: Some(gradient_fixtures::rows::user().id),
             channel: CacheUploadChannel::RestHttpApiUpload,
+            may_be_signed: false,
         },
     ))
     .await;
@@ -1204,6 +1234,7 @@ async fn start_ssh_output_upload_test_case_with_unsigned_cache_subscription_and_
         .expect("A subscription can stop signing outputs.");
     case.commit_nar(commit_of_b(
         StoredContentProducer::ProjectUserContentUpload {
+            may_be_signed: true,
             project: case.db.project_of(e1).await,
             user: Some(gradient_fixtures::rows::user().id),
             channel: CacheUploadChannel::SshNixStoreUpload,
@@ -1544,7 +1575,9 @@ async fn test_producer_only_commit_reuses_verified_variant_without_new_bytes() {
             .evaluation(e2)
             .into_cache(c2)
             .keyed(Case::key())
-            .worker_registration("w2"),
+            .worker_registration("w2")
+            .derivation(B)
+            .job(),
     )
     .await;
     let uploaded = case
@@ -1894,7 +1927,9 @@ async fn two_projects_keep_and_serve_their_own_content_variants_for_one_store_pa
             .evaluation(e2)
             .into_cache(c2)
             .keyed(Case::key())
-            .worker_registration("w2"),
+            .worker_registration("w2")
+            .derivation(B)
+            .job(),
     )
     .await;
     let (first_project_id, second_project_id) =
@@ -3856,6 +3891,7 @@ async fn begin_transaction_that_rotates_cache_signing_key_and_holds_cache_row_lo
         .await
         .expect("Cache Read")
         .expect("The cache exists");
+    backfill_and_check_signing_allowed(case, "", cache.id).await;
     let rotation = case.ctx.web_db.begin().await.expect("begin");
     gradient_db::caches::insert_old_cache_key_row_replace_key_pair_and_move_signatures_to_previous_column(
         &rotation,
@@ -3868,15 +3904,20 @@ async fn begin_transaction_that_rotates_cache_signing_key_and_holds_cache_row_lo
     rotation
 }
 
-async fn sign_sweep_select_returns_unsigned_row(case: &Case, hash: &str, cache: CacheId) -> bool {
+async fn backfill_and_check_signing_allowed(case: &Case, hash: &str, cache: CacheId) -> bool {
+    let db = case.db.connection();
+    for owed in gradient_db::store_path_content_variant_trust::read_subscriptions_owing_signature_backfill_after_cursor(&db, None, 10)
+        .await
+        .expect("the subscriptions that wait for a backfill")
+    {
+        gradient_db::store_path_content_variant_trust::write_unsigned_signature_placeholders_for_project_earlier_outputs_then_clear_owed_subscription_requested_time_in_locked_transaction_and_commit(&db, &owed)
+            .await
+            .expect("the backfill writes the rows");
+    }
     let pending = format!(
         "SELECT s.id::text FROM cached_path_signature s \
          JOIN cached_path cp ON cp.id = s.cached_path \
-         WHERE cp.hash = '{hash}' AND s.cache = '{cache}' AND s.signature IS NULL AND {accepted}",
-        accepted = gradient_db::store_path_content_variant_trust::cache_can_sign_content_variant_sql_condition(
-            "s.cached_path",
-            "s.cache",
-        ),
+         WHERE cp.hash = '{hash}' AND s.cache = '{cache}' AND s.signature IS NULL AND s.signing_allowed_at IS NOT NULL"
     );
     !case.db.texts(&pending).await.is_empty()
 }
@@ -3940,7 +3981,7 @@ async fn record_batch_signs_into_free_cache_without_waiting_for_key_rotation() {
     let left_unsigned = row(&case, B_OUT, c1, "the row of B_OUT in C1 is kept").await;
     assert!(
         left_unsigned.signature.is_none()
-            && sign_sweep_select_returns_unsigned_row(&case, B_OUT, c1).await,
+            && backfill_and_check_signing_allowed(&case, B_OUT, c1).await,
         "The row in cache C1 of B_OUT is unsigned. The sign sweep selected that row after rotation committed: {left_unsigned:?}"
     );
     case.finish().await;
@@ -3975,7 +4016,7 @@ async fn upload_commit_does_not_wait_for_key_rotation() {
     .await;
     assert!(
         left_unsigned.signature.is_none()
-            && sign_sweep_select_returns_unsigned_row(&case, B_OUT, c1).await,
+            && backfill_and_check_signing_allowed(&case, B_OUT, c1).await,
         "The row in cache C1 of B_OUT is unsigned. The sign sweep selected that row after rotation committed: {left_unsigned:?}"
     );
     case.finish().await;
@@ -4099,10 +4140,34 @@ async fn start_three_project_case_with_x_uploaded_into_c1(
         chain(e1)
             .into_cache(c1)
             .keyed(Case::key())
+            .derivation(C)
+            .inputs_recorded()
+            .entry_point("pkg.C")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(C_OUT)
+            .build_status(BuildStatus::Queued)
+            .derivation(X)
+            .inputs_recorded()
+            .entry_point("pkg.X")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(X_OUT)
+            .build_status(BuildStatus::Queued)
             .evaluation(e2)
             .into_cache(c2)
             .keyed(Case::key())
             .worker_registration("w2")
+            .derivation(D)
+            .inputs_recorded()
+            .entry_point("pkg.D")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(D_OUT)
+            .build_status(BuildStatus::Queued)
             .evaluation(e3),
     )
     .await;
@@ -4147,6 +4212,7 @@ async fn mixed_project_commits(
         },
         NarCommit {
             producer: StoredContentProducer::ProjectUserContentUpload {
+                may_be_signed: true,
                 project: case.db.project_of(e1).await,
                 user: Some(gradient_fixtures::rows::user().id),
                 channel: CacheUploadChannel::SshNixStoreUpload,
@@ -4200,7 +4266,17 @@ async fn batch_commit_of_mixed_producers_and_a_path_held_by_other_content_signs_
         .run_in_transaction_with_limits(
             crate::writer::DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
             move |scoped| async move {
-                crate::nar::commit_batch(&scoped, commits, existing_object_keys).await
+                let mut committed =
+                    crate::nar::commit_batch(&scoped, commits, existing_object_keys).await?;
+                let hashes: Vec<String> = commits
+                    .iter()
+                    .map(|commit| commit.store_path[11..43].to_owned())
+                    .collect();
+                let mut claimed = crate::claims::claim_committed_paths(&scoped, &hashes).await?;
+                for (hash, done) in hashes.iter().zip(&mut committed) {
+                    done.signed.extend(claimed.remove(hash).unwrap_or_default());
+                }
+                Ok(committed)
             },
         )
         .await
@@ -4258,6 +4334,48 @@ async fn k21_worker_commit_for_task_with_sign_outputs_off_writes_null_row_in_sig
     )
     .await;
     case.finish().await;
+}
+
+#[tokio::test]
+async fn worker_output_of_unapproved_or_aborted_evaluation_or_removed_path_stays_unsigned_until_upload()
+ {
+    for setup in [
+        "UPDATE evaluation SET allows_project_credentials_and_privileged_actions = false"
+            .to_owned(),
+        "UPDATE build_job SET aborted = true".to_owned(),
+        format!(
+            "INSERT INTO removed_store_paths (cache, store_path_hash) SELECT id, '{B_OUT}' FROM cache"
+        ),
+    ] {
+        let (e1, c1) = (EvaluationId::now_v7(), CacheId::now_v7());
+        let case = Case::start(chain(e1).into_cache(c1).keyed(Case::key())).await;
+        case.db.execute(&setup).await;
+
+        case.commit_nar(commit_of_b(
+            case.make_worker_producer_for_evaluation_project(e1).await,
+        ))
+        .await;
+        null_row(&case, B_OUT, c1, &format!("after the build, {setup}")).await;
+        assert!(
+            !backfill_and_check_signing_allowed(&case, B_OUT, c1).await,
+            "the backfill grants nothing: {setup}"
+        );
+
+        let uploaded = with_verified_content_from_nar_bytes(
+            commit_of_b(content_upload_producer_for_binary_cache_over_rest(c1)),
+            b"uploaded b",
+        );
+        case.commit_nar(uploaded.clone()).await;
+        signed_over(
+            &case,
+            B_OUT,
+            c1,
+            &uploaded,
+            &format!("after the upload, {setup}"),
+        )
+        .await;
+        case.db.finish().await;
+    }
 }
 
 #[tokio::test]

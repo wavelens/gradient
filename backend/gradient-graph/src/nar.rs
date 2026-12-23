@@ -5,8 +5,9 @@
  */
 
 use anyhow::Context as _;
+use gradient_db::cache_paths::delete_removed_path_rows;
 use gradient_db::store_path_content_variant_trust::{
-    AllowedCache, CommittedContentVariantSigningCandidates,
+    AllowedCache, CACHED_PATH_SIGNATURE_CONFLICT_CLAUSE, CommittedContentVariantSigningCandidates,
     caches_allowed_to_sign_committed_store_path_content_variants,
     get_build_output_cache_ids_by_project, get_sign_output_cache_ids_for_projects,
     lock_cache_deletion_counts_for_share_in_cache_id_order,
@@ -105,7 +106,7 @@ pub(crate) async fn commit(
         retract_shared_builds(ctx, txn, &seeded.incomplete).await?;
     }
 
-    let signed = sign_into_caches(ctx, &[(&c.producer, &sp, &upserted)])
+    let written = sign_into_caches(ctx, &[(&c.producer, &sp, &upserted)])
         .await?
         .pop()
         .unwrap_or_default();
@@ -119,7 +120,8 @@ pub(crate) async fn commit(
         cached_path: upserted.row.id,
         nar_object_storage_key: upserted.row.nar_object_storage_key,
         created,
-        signed,
+        signed: written.signed,
+        already_holding_caches: written.already_holding_caches,
         substitute_logs: Vec::new(),
     })
 }
@@ -210,19 +212,20 @@ pub(crate) async fn commit_batch(
         .zip(&upserted)
         .map(|((c, sp), u)| (&c.producer, sp, u))
         .collect();
-    let signed = sign_into_caches(ctx, &signing).await?;
+    let written = sign_into_caches(ctx, &signing).await?;
     ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
         recounted, false,
     );
 
     Ok(upserted
         .into_iter()
-        .zip(signed)
-        .map(|(u, signed)| NarCommitted {
+        .zip(written)
+        .map(|(u, written)| NarCommitted {
             cached_path: u.row.id,
             nar_object_storage_key: u.row.nar_object_storage_key,
             created: u.created,
-            signed,
+            signed: written.signed,
+            already_holding_caches: written.already_holding_caches,
             substitute_logs: Vec::new(),
         })
         .collect())
@@ -834,10 +837,12 @@ fn store_path_content_producer_rows_for_variant(
             project,
             user,
             channel,
+            may_be_signed,
         } => {
             let mut rows = build_upload_rows_for_cache_ids(
                 sign_output_caches
                     .get(project)
+                    .filter(|_| *may_be_signed)
                     .map_or(&[][..], Vec::as_slice),
                 *user,
                 None,
@@ -891,6 +896,14 @@ impl StoredContentProducer {
         }
     }
 
+    fn may_be_signed(&self) -> bool {
+        match self {
+            Self::Upload { .. } => true,
+            Self::ProjectUserContentUpload { may_be_signed, .. } => *may_be_signed,
+            Self::Worker { .. } => false,
+        }
+    }
+
     fn signing_candidates<'a>(
         &'a self,
         variant: CachedPathId,
@@ -918,17 +931,22 @@ impl StoredContentProducer {
     }
 }
 
+#[derive(Clone, Default)]
+struct NarCommitResult {
+    signed: Vec<CacheId>,
+    already_holding_caches: Vec<CacheId>,
+}
+
 async fn sign_into_caches(
     ctx: &DbContext,
     committed: &[(&StoredContentProducer, &StorePath, &Upserted)],
-) -> anyhow::Result<Vec<Vec<CacheId>>> {
+) -> anyhow::Result<Vec<NarCommitResult>> {
     let db = &ctx.worker_db;
-    let mut signed = vec![Vec::new(); committed.len()];
+    let mut written = vec![NarCommitResult::default(); committed.len()];
     let hashes: Vec<String> = committed
         .iter()
         .map(|(_, sp, _)| sp.hash().to_owned())
         .collect();
-    let private = gradient_db::graph::reachability::private_output_hashes(db, &hashes).await?;
     let projects: Vec<ProjectId> = committed
         .iter()
         .filter_map(|(producer, _, _)| producer.build_output_project())
@@ -960,52 +978,71 @@ async fn sign_into_caches(
         .filter_map(|cache| signer_for(ctx, cache).map(|signer| (cache.id, signer)))
         .collect();
     let mut rows = Vec::new();
+    let mut allowed_store_paths = Vec::new();
     let ts = now();
-    for (i, (&(_, sp, upserted), allowed)) in committed
-        .iter()
-        .zip(allowed_caches_per_committed_path)
-        .enumerate()
+    for (outcome, (&(producer, sp, upserted), allowed)) in written
+        .iter_mut()
+        .zip(committed.iter().zip(allowed_caches_per_committed_path))
     {
-        let cached_path = upserted.row.id;
         let references = upserted.committed_store_path_references();
-        let fingerprint =
-            (!private.contains(sp.hash())).then(|| (sp.full(), upserted.row.nar_hash.clone()));
         for AllowedCache {
             cache,
             sign_allowed,
+            signed_copy_exists,
         } in allowed
         {
-            if caches.signature_row_exists_in_unlocked_cache(cache, sp.hash()) {
+            let signing_allowed = sign_allowed && producer.may_be_signed();
+            if signed_copy_exists {
+                if signing_allowed {
+                    outcome.already_holding_caches.push(cache);
+                }
                 continue;
             }
-            let signature = match (&fingerprint, signers.get(&cache)) {
-                (Some((store_path, nar_hash)), Some(signer)) if sign_allowed => {
-                    Some(signer.sign_stored_narinfo(
+            if let Some(row_may_be_signed) =
+                caches.locked_cache_signature_permission(cache, sp.hash())
+            {
+                anyhow::ensure!(
+                    row_may_be_signed || !signing_allowed,
+                    "The signing key or the settings of the cache are changing right now. Upload {} again later.",
+                    sp.full()
+                );
+                continue;
+            }
+            let signature = signers
+                .get(&cache)
+                .filter(|_| signing_allowed)
+                .map(|signer| {
+                    signer.sign_stored_narinfo(
                         &ctx.cache_mapper(cache),
-                        store_path,
-                        nar_hash,
+                        &sp.full(),
+                        &upserted.row.nar_hash,
                         upserted.row.nar_size as u64,
                         &references,
-                    ))
-                }
-                _ => None,
-            };
+                    )
+                });
             if signature.is_some() {
-                signed[i].push(cache);
+                outcome.signed.push(cache);
+            }
+            if signing_allowed {
+                allowed_store_paths.push((cache, sp.hash().to_owned()));
             }
             rows.push(MCachedPathSignature {
                 id: CachedPathSignatureId::now_v7(),
-                cached_path,
+                cached_path: upserted.row.id,
                 cache,
+                signing_allowed_at: signing_allowed.then_some(ts),
                 signature,
                 created_at: ts,
                 ..Default::default()
             });
         }
     }
+    delete_removed_path_rows(db, &allowed_store_paths)
+        .await
+        .context("allow an uploaded store path again after its removal from the cache")?;
     insert_signatures(db, rows).await?;
 
-    Ok(signed)
+    Ok(written)
 }
 
 pub(crate) fn signer_for(ctx: &DbContext, cache: &MCache) -> Option<CacheSigner> {
@@ -1025,17 +1062,18 @@ pub(crate) fn signer_for(ctx: &DbContext, cache: &MCache) -> Option<CacheSigner>
 
 pub(crate) struct CachesLockedForSigningAndExistingSignatureRowsToExclude {
     pub(crate) locked: Vec<MCache>,
-    existing_signature_rows_to_leave_out_during_key_rotation: HashSet<(CacheId, String)>,
+    existing_signature_rows_to_leave_out_during_key_rotation: HashMap<(CacheId, String), bool>,
 }
 
 impl CachesLockedForSigningAndExistingSignatureRowsToExclude {
-    pub(crate) fn signature_row_exists_in_unlocked_cache(
+    pub(crate) fn locked_cache_signature_permission(
         &self,
         cache: CacheId,
         store_path_hash: &str,
-    ) -> bool {
+    ) -> Option<bool> {
         self.existing_signature_rows_to_leave_out_during_key_rotation
-            .contains(&(cache, store_path_hash.to_owned()))
+            .get(&(cache, store_path_hash.to_owned()))
+            .copied()
     }
 }
 
@@ -1060,7 +1098,7 @@ pub(crate) async fn share_lock_caches_for_signing_and_read_signatures_of_unlocke
     if unlocked.is_empty() {
         return Ok(CachesLockedForSigningAndExistingSignatureRowsToExclude {
             locked,
-            existing_signature_rows_to_leave_out_during_key_rotation: HashSet::new(),
+            existing_signature_rows_to_leave_out_during_key_rotation: HashMap::new(),
         });
     }
 
@@ -1069,13 +1107,18 @@ pub(crate) async fn share_lock_caches_for_signing_and_read_signatures_of_unlocke
         .select_only()
         .column(CCachedPathSignature::Cache)
         .column_as(Expr::col(Alias::new("store_path_hash")), "store_path_hash")
+        .column_as(
+            CCachedPathSignature::SigningAllowedAt.is_not_null(),
+            "may_be_signed",
+        )
         .filter(CCachedPathSignature::Cache.is_in(unlocked))
         .filter(Expr::col(Alias::new("store_path_hash")).is_in(store_path_hashes))
-        .into_tuple::<(CacheId, String)>()
+        .into_tuple::<(CacheId, String, bool)>()
         .all(&ctx.worker_db)
         .await
         .context("read the signature rows of caches during key rotation")?
         .into_iter()
+        .map(|(cache, hash, may_be_signed)| ((cache, hash), may_be_signed))
         .collect();
     Ok(CachesLockedForSigningAndExistingSignatureRowsToExclude {
         locked,
@@ -1127,25 +1170,20 @@ pub(crate) async fn insert_signatures(
     Ok(())
 }
 
-gradient_db::sql! {
-    SIGNATURE_UPSERT = r#"
+gradient_db::sql_fn! {
+    SIGNATURE_UPSERT = || format!(r#"
 INSERT INTO cached_path_signature
-    (id, cached_path, cache, signature, previous_signing_key_signature, last_fetched_at, fetch_count, created_at, pinned_at, pinned_by_user_id, reference_closure_established_at_cache_deletion_count)
-SELECT s.id, s.cached_path, s.cache, NULLIF(s.signature, ''::bytea), NULL, NULL, 0, s.created_at, NULL, NULL,
+    (id, cached_path, cache, signature, fetch_count, created_at, signing_allowed_at, reference_closure_established_at_cache_deletion_count)
+SELECT s.id, s.cached_path, s.cache, NULLIF(s.signature, ''::bytea), 0, s.created_at,
+       CASE WHEN s.signing_allowed THEN s.created_at END,
        NULLIF(s.reference_closure_established_at_cache_deletion_count, -1)
-FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::bytea[], $5::timestamp[], $6::bigint[])
-     AS s(id, cached_path, cache, signature, created_at, reference_closure_established_at_cache_deletion_count)
-ON CONFLICT (cache, store_path_hash) DO UPDATE SET
-    signature = coalesce(cached_path_signature.signature, excluded.signature),
-    reference_closure_established_at_cache_deletion_count = greatest(
-        cached_path_signature.reference_closure_established_at_cache_deletion_count,
-        excluded.reference_closure_established_at_cache_deletion_count
-    )
-WHERE cached_path_signature.cached_path = excluded.cached_path
-"#,
+FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::bytea[], $5::timestamp[], $6::bigint[], $7::bool[])
+     AS s(id, cached_path, cache, signature, created_at, reference_closure_established_at_cache_deletion_count, signing_allowed)
+{CACHED_PATH_SIGNATURE_CONFLICT_CLAUSE}
+"#),
         params = [
             NewUuids(32), CachedPathIds(32), RepeatedCacheIds(32), Texts("", 32),
-            Texts("2026-01-01 00:00:00", 32), Ints(-1, 32),
+            Texts("2026-01-01 00:00:00", 32), Ints(-1, 32), Bools(true, 32),
         ];
 }
 
@@ -1159,7 +1197,9 @@ async fn upsert_cached_path_signatures<C: ConnectionTrait>(
     let mut signatures: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
     let mut created_ats: Vec<chrono::NaiveDateTime> = Vec::with_capacity(rows.len());
     let mut reference_closure_deletion_counts: Vec<i64> = Vec::with_capacity(rows.len());
+    let mut signing_allowed: Vec<bool> = Vec::with_capacity(rows.len());
     for row in rows {
+        signing_allowed.push(row.signing_allowed_at.is_some());
         ids.push(row.id.into_inner());
         cached_paths.push(row.cached_path.into_inner());
         caches.push(row.cache.into_inner());
@@ -1178,6 +1218,7 @@ async fn upsert_cached_path_signatures<C: ConnectionTrait>(
         signatures.into(),
         created_ats.into(),
         reference_closure_deletion_counts.into(),
+        signing_allowed.into(),
     ]))
     .await
     .context("insert the cache claim row")?;

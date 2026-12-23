@@ -169,7 +169,6 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Instances whose users don't trust each other set `trust.isolateProjects = true`.
 - Paths that a project recorded before remain after a later switch of `trust.isolateProjects` from off to on. Set this option before the upgrade on instances with no trust between users.
 - A project in `trust.isolateProjects = true` can use only its own paths, paths from caches that the project can read and .drv files or content-addressed paths. The server checked those .drv files and content-addressed paths against the contents.
-
 - Members of other projects can no longer read a shared build in `trust.isolateProjects = true`. Diagnostic reports leave out jobs, failure messages and stored paths of other projects.
 
 ### Cache Contents and Download Links
@@ -178,6 +177,29 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - The name of the user who pinned a path is only visible with `viewCache`.
 - Download links with a 1-hour token fail after the creator of the link loses access to the build. Links from before the upgrade are invalid.
 - Files of a task with signing off are only available to users with a role in the project, even in public projects.
+
+### Signed Paths
+
+- Stop all old servers before the database upgrade. Old servers can't write signatures into the upgraded database.
+- Signatures now cover only build outputs, their references and direct uploads. Derivation files, sources and other build inputs get no signature. Public caches no longer serve them to new clients.
+- Outputs built only by aborted or unapproved evaluations get no signature.
+- Tasks with signing turned off can't stop signatures for direct uploads. Uploads to the cache by a user or an API key always count as allowed.
+- Removed paths stay removed until a new upload to that cache. The next build used to sign that path again.
+- The responses to NAR uploads carry a new field `signed`. Caches that already hold a signed copy of that path with different content return `409` for the upload.
+- Existing signatures stay. The query below lists signed paths that are neither build outputs nor uploads. Some of them are output references. Clients need them.
+- Delete unwanted paths on the **Packages** page of the cache, before the next key rotation. A rotation gives all signed paths a new signature.
+
+```sql
+SELECT cache.name, stored.hash, stored.package
+FROM cached_path_signature signed
+JOIN cached_path stored ON stored.id = signed.cached_path
+JOIN cache ON cache.id = signed.cache
+WHERE signed.signature IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM derivation_output output WHERE output.hash = stored.hash)
+  AND NOT EXISTS (SELECT 1 FROM store_path_content_producer upload
+                  WHERE upload.cached_path = stored.id AND upload.cache = signed.cache AND upload.kind = 1)
+ORDER BY cache.name, stored.package;
+```
 
 ### Storage Cleanup
 
@@ -643,7 +665,7 @@ Trust rules affect only what a cache can sign and serve to outside readers. A bu
 - A lost wake-up delays the signature until the 5-minute timer of the sweep. A failed sweep page with a single waiting build sets that build aside for 10 minutes. Both causes together give an upper bound of about 19 minutes.
 - Set-aside builds exist only in memory on the server. All set-aside periods end on server restart.
 - The periodic signing pass does not sign dependency outputs for builds with an evaluation that completed more than 24 hours ago. The server can sign them when later evaluations need them. Admins can start such an evaluation so the server can sign these outputs.
-- Subscriptions with signing off write outputs without a signature. Enabling signing later does not add a signature to those outputs. The cache signs that output at the point where a build of a project with a signing subscription needs the output as an input.
+- Subscriptions with signing off write outputs without a signature. A background job adds the signatures after signing is enabled later.
 - Members of a project see nothing of a cache that the project doesn't read.
 - Stored outputs of fixed-output builds from other projects (downloads with a declared hash) follow the same rule as all other stored inputs. They have no special rule.
 - Build workers receive unsigned stored inputs only for paths in the input closure of their build. The job's first read request is the start of the server's computation of that closure. These computations use about 100 KB of memory per job. Requests for paths outside the closure trigger a closure recomputation when no usable copy is available. That recomputation can happen at most once per 5 seconds for each job. Paths that remain outside the closure get a "not available" response.

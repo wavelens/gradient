@@ -20,11 +20,11 @@ use crate::ids::{
 pub enum StoredContentVariantProducerKind {
     #[sea_orm(num_value = 0)]
     BuiltInDispatchedBuildJob,
+    #[default]
     #[sea_orm(num_value = 1)]
     UploadedByUserOrApiKey,
     #[sea_orm(num_value = 2)]
     UploadedByProjectMember,
-    #[default]
     #[sea_orm(num_value = 3)]
     SignedCacheBackfill,
 }

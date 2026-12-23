@@ -1477,8 +1477,8 @@ mod serve_nar_tests {
         let size = MAX_NAR_SIZE_IN_MULTI_NAR;
         db.execute(&format!(
             "UPDATE cached_path SET nar_size = {size}, file_size = {size}; \
-             INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-             SELECT uuidv7(), id, '{cache}'::uuid, convert_to('signature', 'UTF8'), 0, now() \
+             INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+             SELECT uuidv7(), id, '{cache}'::uuid, convert_to('signature', 'UTF8'), now(), 0, now() \
              FROM cached_path;"
         ))
         .await;

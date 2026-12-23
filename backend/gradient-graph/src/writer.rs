@@ -24,9 +24,10 @@ use gradient_db::status::{
     CompletionCheckBuildSet, building_derivations_for_output_path_hashes, complete_builds,
     find_needed_output_paths_missing_from_store_by_build,
 };
+use gradient_db::store_path_content_variant_trust::request_unsigned_signature_backfill;
 use gradient_db::{DbContext, StepIsolation};
 use gradient_entity::StorePath;
-use gradient_types::ids::WorkerConnectionId;
+use gradient_types::ids::{CacheId, WorkerConnectionId};
 use gradient_types::{DerivationBuildId, DerivationId, EvaluationId};
 use gradient_util::supervision::SupervisorHealth;
 use gradient_util::telemetry::{STATS, metric};
@@ -1319,8 +1320,11 @@ async fn write_queued_build_reports_and_check_completion(
     let reports_ref = &reports;
     let limits = GraphWriterTransactionLimits::for_message_kind("build_output");
     let result = transact(&st.ctx, limits, move |scoped| async move {
-        let written_build_id_pairs =
+        let (written_build_id_pairs, filled_path_hashes) =
             build_output::write_build_outputs(&scoped, reports_ref).await?;
+        if !filled_path_hashes.is_empty() {
+            record_signatures(&scoped, &filled_path_hashes).await?;
+        }
         let derivations: Vec<DerivationId> = written_build_id_pairs
             .iter()
             .map(|(_, derivation)| *derivation)
@@ -1410,6 +1414,17 @@ WHERE dj.id = v.id AND dj.finished_at IS NULL AND "#, gradient_db::lock_dispatch
 SELECT id FROM derivation_build WHERE id = ANY($1::uuid[]) AND status = 2
 "#,
         params = [SharedBuildIds(64)];
+
+    OUTPUT_PATH_HASHES_PENDING_SIGNATURES_SQL = r#"
+SELECT DISTINCT dout.hash
+FROM derivation_build db
+JOIN derivation_output dout     ON dout.derivation = db.derivation
+JOIN cached_path cp             ON cp.hash = dout.hash
+JOIN cached_path_signature cps  ON cps.cached_path = cp.id
+WHERE db.id = ANY($1::uuid[])
+  AND cps.reference_closure_established_at_cache_deletion_count IS NULL
+"#,
+        params = [SharedBuildIds(64)];
 }
 
 async fn commit_queued_job_completed_reports(
@@ -1456,7 +1471,26 @@ async fn commit_job_completed_reports(
 
     let shared_builds: Vec<DerivationBuildId> =
         reports.iter().map(|report| report.shared_build).collect();
+    sign_completed_outputs_again(scoped, &shared_builds).await?;
     complete_or_fail_shared_builds(scoped, &shared_builds).await
+}
+
+async fn sign_completed_outputs_again(
+    scoped: &DbContext,
+    shared_builds: &[DerivationBuildId],
+) -> anyhow::Result<()> {
+    let ids: Vec<uuid::Uuid> = shared_builds.iter().map(|b| b.into_inner()).collect();
+    let hashes = scoped
+        .worker_db
+        .query_all_raw(OUTPUT_PATH_HASHES_PENDING_SIGNATURES_SQL.bind([ids.into()]))
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("", "hash"))
+        .collect::<Result<Vec<_>, sea_orm::DbErr>>()?;
+    if !hashes.is_empty() {
+        record_signatures(scoped, &hashes).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn complete_or_fail_shared_builds(
@@ -1509,7 +1543,8 @@ pub(crate) async fn commit_queued_nar_uploads(
     let limits = GraphWriterTransactionLimits::for_message_kind("commit_nar");
     let committed = run_transaction_with_savepoint_retry(ctx, limits, move |scoped| async move {
         let committed = commit_nars(&scoped, commits_ref, existing_object_keys).await?;
-        let substitute_logs = claim_landed_paths(&scoped, commits_ref, &committed).await?;
+        let mut committed = committed;
+        let substitute_logs = claim_landed_paths(&scoped, commits_ref, &mut committed).await?;
         Ok((committed, substitute_logs))
     })
     .await;
@@ -1594,15 +1629,35 @@ async fn commit_nars(
     Ok(committed)
 }
 
+async fn record_signatures(
+    scoped: &DbContext,
+    hashes: &[String],
+) -> anyhow::Result<HashMap<String, Vec<CacheId>>> {
+    let claimed = in_savepoint(scoped, "claim_landed_paths", |inner| async move {
+        claims::claim_committed_paths(&inner, hashes).await
+    })
+    .await;
+    match escalate_retryable(claimed)? {
+        Ok(newly_signed) => Ok(newly_signed),
+        Err(e) => {
+            warn!(error = %e, paths = hashes.len(), "Signing of stored outputs failed. The signature backfill can sign them later.");
+            request_unsigned_signature_backfill(&scoped.worker_db, hashes)
+                .await
+                .context("queue the signatures of stored outputs for later")?;
+            Ok(HashMap::new())
+        }
+    }
+}
+
 #[tracing::instrument(level = "debug", skip_all)]
 async fn claim_landed_paths(
     scoped: &DbContext,
     commits: &[NarCommit],
-    committed: &[anyhow::Result<NarCommitted>],
+    committed: &mut [anyhow::Result<NarCommitted>],
 ) -> anyhow::Result<Vec<Vec<SubstituteLog>>> {
     let commit_store_path_hashes: Vec<Option<String>> = commits
         .iter()
-        .zip(committed)
+        .zip(committed.iter())
         .map(|(commit, outcome)| {
             outcome.as_ref().ok()?;
             let path = StorePath::parse_stored(&commit.store_path).ok()?;
@@ -1615,12 +1670,13 @@ async fn claim_landed_paths(
     }
 
     let hashes = &hashes;
-    let claimed = in_savepoint(scoped, "claim_landed_paths", |inner| async move {
-        claims::claim_committed_paths(&inner, hashes).await
-    })
-    .await;
-    if let Err(e) = escalate_retryable(claimed)? {
-        warn!(error = %e, paths = hashes.len(), "committed paths stay unclaimed until their next record or commit");
+    let newly_signed = record_signatures(scoped, hashes).await?;
+    for (hash, outcome) in commit_store_path_hashes.iter().zip(committed) {
+        if let (Some(hash), Ok(committed)) = (hash, outcome)
+            && let Some(caches) = newly_signed.get(hash)
+        {
+            committed.signed.extend(caches);
+        }
     }
 
     let touched = building_derivations_for_output_path_hashes(&scoped.worker_db, hashes).await?;

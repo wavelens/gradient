@@ -578,10 +578,10 @@ mod tests {
             "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_hash, nar_size, created_at) \
              SELECT uuidv7(), h, h, h, 'sha256:file', 'sha256:nar', 1, now() \
              FROM unnest(ARRAY['signed', 'rotating', 'unsigned']) h; \
-             INSERT INTO cached_path_signature (id, cached_path, cache, signature, previous_signing_key_signature, fetch_count, created_at) \
+             INSERT INTO cached_path_signature (id, cached_path, cache, signature, previous_signing_key_signature, signing_allowed_at, fetch_count, created_at) \
              SELECT uuidv7(), id, '{cache}', \
                     CASE hash WHEN 'signed' THEN decode('00', 'hex') END, \
-                    CASE hash WHEN 'rotating' THEN decode('00', 'hex') END, 0, now() \
+                    CASE hash WHEN 'rotating' THEN decode('00', 'hex') END, now(), 0, now() \
              FROM cached_path",
         ))
         .await;

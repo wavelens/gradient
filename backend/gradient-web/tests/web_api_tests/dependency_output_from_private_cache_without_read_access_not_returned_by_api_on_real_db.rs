@@ -103,6 +103,7 @@ async fn insert_signature_row_for_stored_copy(
             cached_path: cached_path.id,
             cache,
             signature: Some(b"test-signature".to_vec()),
+            signing_allowed_at: Some(gradient_types::now()),
             created_at: gradient_types::now(),
             ..Default::default()
         },

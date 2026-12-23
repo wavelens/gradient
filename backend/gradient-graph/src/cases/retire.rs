@@ -590,8 +590,8 @@ async fn r10_a_cache_claim_demotes_only_the_content_signed_in_that_cache() {
          SELECT uuidv7(), hash, '{other_key}', package, 'sha256:other', file_size, nar_size, \
              'sha256:othernar', false, true, created_at \
          FROM cached_path WHERE hash = '{B_OUT}'; \
-         INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
-         SELECT uuidv7(), id, '{c2}', decode(repeat('08', 64), 'hex'), 0, now() \
+         INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+         SELECT uuidv7(), id, '{c2}', decode(repeat('08', 64), 'hex'), now(), 0, now() \
          FROM cached_path WHERE nar_object_storage_key = '{other_key}';"
     ))
     .await;

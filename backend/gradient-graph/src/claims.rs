@@ -8,8 +8,9 @@ use anyhow::Context as _;
 use gradient_db::store_path_content_variant_trust::{
     SQL_SELECT_STORED_CONTENT_VARIANTS_WITH_REFERENCE_CLOSURE_FOR_PROJECT_CACHE_SIGNING,
     build_sql_for_content_variants_needing_signature_from_store_hash_project_seeds,
-    content_variant_is_readable_by_project_sql,
+    content_variant_is_readable_by_project_sql, output_signing_job_condition,
     project_cache_row_has_active_read_write_subscription_that_signs_outputs_and_cache_has_private_signing_key,
+    request_unsigned_signature_backfill, store_path_removed_by_admin,
 };
 use gradient_db::{DbContext, WorkerDb};
 use gradient_entity::StorePath;
@@ -50,23 +51,15 @@ fn claims_of_paths_sql() -> String {
 }
 
 fn claims_sql(jobs: &str) -> String {
-    let claimable =
-        build_sql_for_content_variants_needing_signature_from_store_hash_project_seeds(&format!(
-            "SELECT DISTINCT dout.hash, t.project \
-             FROM build_job bj \
-             JOIN derivation_output dout ON dout.derivation = bj.derivation \
-             JOIN evaluation e           ON e.id = bj.evaluation \
-             JOIN task t                 ON t.id = e.task \
-             WHERE {jobs} AND t.sign_outputs"
-        ));
-    format!(
-        r#"
-SELECT claimable.*
-FROM ({claimable}) claimable
-JOIN cache c ON c.id = claimable.cache
-WHERE c.private_key <> ''
-"#
-    )
+    build_sql_for_content_variants_needing_signature_from_store_hash_project_seeds(&format!(
+        "SELECT DISTINCT dout.hash, t.project \
+         FROM build_job bj \
+         JOIN derivation_output dout ON dout.derivation = bj.derivation \
+         JOIN evaluation e           ON e.id = bj.evaluation \
+         JOIN task t                 ON t.id = e.task \
+         WHERE {jobs} AND {signing_job}",
+        signing_job = output_signing_job_condition("bj", "e", "t"),
+    ))
 }
 
 #[derive(FromQueryResult)]
@@ -78,6 +71,7 @@ struct Claim {
     nar_size: i64,
     references: Option<String>,
     cache: CacheId,
+    project: ProjectId,
     cached_path_has_signature: bool,
     reference_closure_established_at_cache_deletion_count: Option<i64>,
 }
@@ -123,14 +117,12 @@ pub(crate) async fn claim_reused_outputs(
 pub(crate) async fn claim_committed_paths(
     ctx: &DbContext,
     hashes: &[String],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<HashMap<String, Vec<CacheId>>> {
     if hashes.is_empty() {
-        return Ok(());
+        return Ok(HashMap::new());
     }
 
-    sign_claims(ctx, CLAIMS_OF_PATHS.bind([hashes.to_vec().into()]))
-        .await
-        .map(drop)
+    sign_claims(ctx, CLAIMS_OF_PATHS.bind([hashes.to_vec().into()])).await
 }
 
 pub const PARENT_BUILD_PAGE_READ_STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -143,6 +135,7 @@ pub const DEPENDENCY_OUTPUT_SIGNING_SELECT_STATEMENT_TIMEOUT: Duration = Duratio
 pub struct SignatureRowForGraphWriterInsert {
     pub cached_path: CachedPathId,
     pub cache: CacheId,
+    pub project: ProjectId,
     pub signature: Option<Vec<u8>>,
     pub reference_closure_established_at_cache_deletion_count: Option<i64>,
     pub cache_public_key_at_signing: Option<String>,
@@ -343,9 +336,10 @@ pub(crate) async fn select_and_sign_dependency_outputs_of_parent_build_page(
     )
     .into_iter()
     .map(
-        |(row, cache_public_key_at_signing)| SignatureRowForGraphWriterInsert {
+        |(claim, row, cache_public_key_at_signing)| SignatureRowForGraphWriterInsert {
             cached_path: row.cached_path,
             cache: row.cache,
+            project: claim.project,
             signature: row.signature,
             reference_closure_established_at_cache_deletion_count: row
                 .reference_closure_established_at_cache_deletion_count,
@@ -360,50 +354,71 @@ pub(crate) async fn insert_signed_dependency_output_rows_in_graph_writer_transac
     rows: Vec<SignatureRowForGraphWriterInsert>,
 ) -> anyhow::Result<()> {
     let created_at = now();
+    let checked_cache_and_path =
+        |row: &SignatureRowForGraphWriterInsert| (row.cache, row.cached_path);
+    let mut still_publishable = Vec::with_capacity(rows.len());
     for chunk in rows.chunks(INSERT_CHUNK) {
-        let still_publishable = recheck_signed_rows_still_publishable_and_share_lock_target_caches(
-            &ctx.worker_db,
-            chunk,
-        )
-        .await?;
-        insert_signatures(
-            &ctx.worker_db,
-            still_publishable
-                .iter()
-                .map(|row| MCachedPathSignature {
-                    id: CachedPathSignatureId::now_v7(),
-                    cached_path: row.cached_path,
-                    cache: row.cache,
-                    signature: row.signature.clone(),
-                    reference_closure_established_at_cache_deletion_count: row
-                        .reference_closure_established_at_cache_deletion_count,
-                    created_at,
-                    ..Default::default()
-                })
-                .collect(),
-        )
-        .await?;
+        still_publishable.extend(
+            recheck_signed_rows_still_publishable_and_share_lock_target_caches(
+                &ctx.worker_db,
+                chunk,
+            )
+            .await?,
+        );
+    }
+    let kept: HashSet<(CacheId, CachedPathId)> = still_publishable
+        .iter()
+        .map(checked_cache_and_path)
+        .collect();
+    let caches_with_dropped_rows: HashSet<CacheId> = rows
+        .iter()
+        .filter(|row| !kept.contains(&checked_cache_and_path(row)))
+        .map(|row| row.cache)
+        .collect();
+    let signatures: Vec<MCachedPathSignature> = still_publishable
+        .into_iter()
+        .map(|row| MCachedPathSignature {
+            id: CachedPathSignatureId::now_v7(),
+            cached_path: row.cached_path,
+            cache: row.cache,
+            signing_allowed_at: Some(created_at),
+            reference_closure_established_at_cache_deletion_count: row
+                .reference_closure_established_at_cache_deletion_count
+                .filter(|_| !caches_with_dropped_rows.contains(&row.cache)),
+            signature: row.signature,
+            created_at,
+            ..Default::default()
+        })
+        .collect();
+    for chunk in signatures.chunks(INSERT_CHUNK) {
+        insert_signatures(&ctx.worker_db, chunk.to_vec()).await?;
     }
     Ok(())
 }
 
 gradient_db::sql_fn! {
     SIGNED_ROWS_STILL_PUBLISHABLE_POSITIONS_SQL = signed_dependency_output_rows_still_publishable_sql,
-        params = [CachedPathIds(64), CacheIds(64), Texts("", 64), Bools(true, 64)],
+        params = [
+            CachedPathIds(64), CacheIds(64), Texts("", 64), Bools(true, 64), RepeatedProjectIds(64),
+        ],
         tier = Bulk;
 }
 
 fn signed_dependency_output_rows_still_publishable_sql() -> String {
     format!(
         "SELECT signed_row_to_insert.position \
-         FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::bool[]) WITH ORDINALITY \
-              AS signed_row_to_insert(cached_path, cache, cache_public_key_at_signing, has_signature, position) \
+         FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::bool[], $5::uuid[]) WITH ORDINALITY \
+              AS signed_row_to_insert(cached_path, cache, cache_public_key_at_signing, has_signature, project, position) \
          JOIN cache cache_row_for_signed_claim ON cache_row_for_signed_claim.id = signed_row_to_insert.cache \
+         JOIN cached_path stored_copy ON stored_copy.id = signed_row_to_insert.cached_path \
          WHERE (NOT signed_row_to_insert.has_signature \
                 OR cache_row_for_signed_claim.public_key = signed_row_to_insert.cache_public_key_at_signing) \
+           AND NOT {removed} \
            AND EXISTS (SELECT 1 FROM project_cache signing_project_cache \
                        WHERE signing_project_cache.cache = signed_row_to_insert.cache \
+                         AND signing_project_cache.project = signed_row_to_insert.project \
                          AND {signing} AND {readable})",
+        removed = store_path_removed_by_admin("signed_row_to_insert.cache", "stored_copy.hash"),
         signing = project_cache_row_has_active_read_write_subscription_that_signs_outputs_and_cache_has_private_signing_key(
             "signing_project_cache"
         ),
@@ -448,12 +463,14 @@ async fn recheck_signed_rows_still_publishable_and_share_lock_target_caches(
         .map(|row| row.cache_public_key_at_signing.clone().unwrap_or_default())
         .collect();
     let has_signature: Vec<bool> = rows.iter().map(|row| row.signature.is_some()).collect();
+    let projects: Vec<uuid::Uuid> = rows.iter().map(|row| row.project.into_inner()).collect();
     let still_publishable_positions = db
         .query_all_raw(SIGNED_ROWS_STILL_PUBLISHABLE_POSITIONS_SQL.bind([
             cached_paths.into(),
             caches.into(),
             signing_public_keys.into(),
             has_signature.into(),
+            projects.into(),
         ]))
         .await
         .context("Re-check signed rows for dependency outputs before insert.")?
@@ -468,7 +485,10 @@ async fn recheck_signed_rows_still_publishable_and_share_lock_target_caches(
         .collect())
 }
 
-async fn sign_claims(ctx: &DbContext, claims: Statement) -> anyhow::Result<usize> {
+async fn sign_claims(
+    ctx: &DbContext,
+    claims: Statement,
+) -> anyhow::Result<HashMap<String, Vec<CacheId>>> {
     let mut claims = query_claims(&ctx.worker_db, claims).await?;
     let caches = share_lock_caches_for_signing_and_read_signatures_of_unlocked_caches(
         ctx,
@@ -476,9 +496,31 @@ async fn sign_claims(ctx: &DbContext, claims: Statement) -> anyhow::Result<usize
         claims.iter().map(|claim| claim.hash.clone()).collect(),
     )
     .await?;
-    claims.retain(|claim| !caches.signature_row_exists_in_unlocked_cache(claim.cache, &claim.hash));
+    let mut caches_with_skipped_rows: HashSet<CacheId> = HashSet::new();
+    let mut skipped_hashes: Vec<String> = Vec::new();
+    claims.retain(|claim| {
+        let skipped = caches
+            .locked_cache_signature_permission(claim.cache, &claim.hash)
+            .is_some();
+        if skipped {
+            caches_with_skipped_rows.insert(claim.cache);
+            skipped_hashes.push(claim.hash.clone());
+        }
+        !skipped
+    });
+    for claim in &mut claims {
+        if caches_with_skipped_rows.contains(&claim.cache) {
+            claim.reference_closure_established_at_cache_deletion_count = None;
+        }
+    }
+    if !skipped_hashes.is_empty() {
+        request_unsigned_signature_backfill(&ctx.worker_db, &skipped_hashes)
+            .await
+            .context("queue the signatures of a cache in key rotation for later")?;
+    }
+
     let signers = build_signing_keys_by_cache_id(ctx, &caches.locked);
-    insert_cached_path_signature_rows_for_claims_and_return_new_signature_count(
+    insert_cached_path_signature_rows_for_claims_and_return_newly_signed_caches(
         ctx, &claims, &signers,
     )
     .await
@@ -496,11 +538,11 @@ struct BinaryCacheClaimSigningKeys {
     public_key: String,
 }
 
-fn build_cache_signature_rows_for_claims_with_public_keys(
+fn build_cache_signature_rows_for_claims_with_public_keys<'a>(
     ctx: &DbContext,
-    claims: &[Claim],
+    claims: &'a [Claim],
     signers: &HashMap<CacheId, BinaryCacheClaimSigningKeys>,
-) -> Vec<(MCachedPathSignature, Option<String>)> {
+) -> Vec<(&'a Claim, MCachedPathSignature, Option<String>)> {
     let created_at = now();
     claims
         .iter()
@@ -519,6 +561,7 @@ fn build_cache_signature_rows_for_claims_with_public_keys(
                 id: CachedPathSignatureId::now_v7(),
                 cached_path: claim.cached_path,
                 cache: claim.cache,
+                signing_allowed_at: Some(created_at),
                 signature: signer
                     .map(|(key, _)| claim.signature(key, &ctx.cache_mapper(claim.cache))),
                 reference_closure_established_at_cache_deletion_count: claim
@@ -526,30 +569,34 @@ fn build_cache_signature_rows_for_claims_with_public_keys(
                 created_at,
                 ..Default::default()
             };
-            (row, signer.map(|(_, public_key)| public_key.clone()))
+            (claim, row, signer.map(|(_, public_key)| public_key.clone()))
         })
         .collect()
 }
 
-async fn insert_cached_path_signature_rows_for_claims_and_return_new_signature_count(
+async fn insert_cached_path_signature_rows_for_claims_and_return_newly_signed_caches(
     ctx: &DbContext,
     claims: &[Claim],
     signers: &HashMap<CacheId, BinaryCacheClaimSigningKeys>,
-) -> anyhow::Result<usize> {
-    let db = &ctx.worker_db;
-    let rows: Vec<MCachedPathSignature> =
+) -> anyhow::Result<HashMap<String, Vec<CacheId>>> {
+    let mut newly_signed: HashMap<String, Vec<CacheId>> = HashMap::new();
+    let mut rows = Vec::with_capacity(claims.len());
+    for (claim, row, _) in
         build_cache_signature_rows_for_claims_with_public_keys(ctx, claims, signers)
-            .into_iter()
-            .map(|(row, _)| row)
-            .collect();
-
-    let newly_signed_cache_signature_row_count =
-        rows.iter().filter(|row| row.signature.is_some()).count();
+    {
+        if row.signature.is_some() {
+            newly_signed
+                .entry(claim.hash.clone())
+                .or_default()
+                .push(claim.cache);
+        }
+        rows.push(row);
+    }
     for chunk in rows.chunks(INSERT_CHUNK) {
-        insert_signatures(db, chunk.to_vec()).await?;
+        insert_signatures(&ctx.worker_db, chunk.to_vec()).await?;
     }
 
-    Ok(newly_signed_cache_signature_row_count)
+    Ok(newly_signed)
 }
 
 async fn claim_signers<C: ConnectionTrait>(
