@@ -60,7 +60,12 @@
       />
     </div>
   }
-  @if (canAdd()) {
+  @if (loadError(); as error) {
+    <div class="target-load-error" role="alert">
+      <span [title]="loadErrorText(error)">Couldn't load {{ label() | lowercase }}.</span>
+      <button grButton label="Retry" icon="refresh" severity="secondary" size="small" (click)="retryLoadRequested.emit()"></button>
+    </div>
+  } @else if (canAdd()) {
     <gr-autocomplete
       [ngModel]="''"
       (ngModelChange)="add($event)"

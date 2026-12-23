@@ -26,6 +26,8 @@
         [requests]="apiKeyRequests"
         [projects]="projectOptions()"
         [caches]="linkedCacheOptions()"
+        [cachesLoadError]="cachesLoadError()"
+        (retryCachesLoad)="loadLinkedCacheOptions()"
         [allowAllProjectsAndCaches]="false"
         [fixedProjectNames]="fixedProjectNames"
       />

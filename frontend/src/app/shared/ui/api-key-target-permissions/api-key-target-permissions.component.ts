@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ChangeDetectionStrategy, Component, booleanAttribute, computed, input, model, signal, viewChild } from '@angular/core';
+import { ChangeDetectionStrategy, Component, booleanAttribute, computed, input, model, output, signal, viewChild } from '@angular/core';
+import { LowerCasePipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
-import { AutoCompleteComponent, type AutoCompleteSuggestion, ButtonComponent, SelectButtonComponent, TooltipDirective } from '@gradient/ui/ui';
+import { AutoCompleteComponent, type AutoCompleteSuggestion, ButtonComponent, SelectButtonComponent, TooltipDirective, loadErrorText } from '@gradient/ui/ui';
 import { PermissionEntry } from '@core/models';
 import { PermissionPickerComponent } from '../permission-picker/permission-picker.component';
 
@@ -48,7 +49,7 @@ const fromRecord = (record: Record<string, boolean>): string[] => Object.keys(re
 @Component({
   selector: 'app-api-key-target-permissions',
   standalone: true,
-  imports: [FormsModule, AutoCompleteComponent, ButtonComponent, SelectButtonComponent, TooltipDirective, PermissionPickerComponent],
+  imports: [FormsModule, LowerCasePipe, AutoCompleteComponent, ButtonComponent, SelectButtonComponent, TooltipDirective, PermissionPickerComponent],
   templateUrl: './api-key-target-permissions.component.html',
   styleUrl: './api-key-target-permissions.component.scss',
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -57,11 +58,14 @@ export class ApiKeyTargetPermissionsComponent {
   label = input.required<string>();
   permissions = input.required<readonly PermissionEntry[]>();
   options = input<readonly PermissionTargetOption[]>([]);
+  loadError = input<unknown>(null);
+  retryLoadRequested = output<void>();
   allowAll = input(true, { transform: booleanAttribute });
   lockedTargets = input<readonly string[]>([]);
   checkedPermissionIds = input<readonly string[]>([]);
   selection = model.required<PermissionsSelection>();
 
+  protected readonly loadErrorText = loadErrorText;
   private addField = viewChild(AutoCompleteComponent);
   private query = signal('');
 

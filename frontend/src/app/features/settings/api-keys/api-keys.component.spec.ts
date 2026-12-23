@@ -9,7 +9,7 @@ import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/route
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { By } from '@angular/platform-browser';
-import { of } from 'rxjs';
+import { Observable, of, throwError } from 'rxjs';
 import { ProjectsService } from '@core/services/projects.service';
 import { CachesService } from '@core/services/caches.service';
 import { ApiKeyInfo } from '@core/models';
@@ -28,7 +28,7 @@ const key: ApiKeyInfo = {
   allowed_ips: [],
 };
 
-function setup(queryParams: Record<string, string> = {}) {
+function setup(queryParams: Record<string, string> = {}, getAllCaches: () => Observable<unknown> = () => of([{ name: 'main', display_name: '' }])) {
   TestBed.configureTestingModule({
     imports: [ApiKeysComponent],
     providers: [
@@ -36,7 +36,7 @@ function setup(queryParams: Record<string, string> = {}) {
       provideHttpClient(),
       provideHttpClientTesting(),
       { provide: ProjectsService, useValue: { getAllProjects: () => of([{ name: 'web', display_name: 'Web Shop', permissions: ['viewProject'] }]) } },
-      { provide: CachesService, useValue: { getCaches: () => of({ items: [{ name: 'main', display_name: '' }], total: 1, page: 1, per_page: 100 }) } },
+      { provide: CachesService, useValue: { getAllCaches } },
     ],
   });
   Object.defineProperty(TestBed.inject(ActivatedRoute).snapshot, 'queryParamMap', { value: convertToParamMap(queryParams) });
@@ -48,6 +48,17 @@ function setup(queryParams: Record<string, string> = {}) {
 }
 
 describe('ApiKeysComponent', () => {
+  it('hands a failed cache list to the picker and loads it again on retry', () => {
+    let attempts = 0;
+    const refused = new Error('down');
+    const { fixture, list } = setup({}, () => (++attempts === 1 ? throwError(() => refused) : of([{ name: 'main', display_name: '' }])));
+    expect(list.cachesLoadError()).toBe(refused);
+    list.retryCachesLoad.emit();
+    fixture.detectChanges();
+    expect(list.cachesLoadError()).toBeNull();
+    expect(list.caches()?.map((cache) => cache.name)).toEqual(['main']);
+  });
+
   it('lists the keys of the signed-in user from /user/keys with project and cache options', () => {
     const { fixture, http, list } = setup();
     http.expectOne((request) => request.url.endsWith('/user/keys/permissions')).flush({ error: false, message: { available_permissions: [], availableCache: [], server_wide_permissions: [] } });

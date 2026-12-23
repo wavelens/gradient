@@ -32,3 +32,11 @@
   font-weight: 600;
   overflow-wrap: anywhere;
 }
+
+.target-load-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $spacing-sm;
+  color: var(--gr-status-danger);
+}

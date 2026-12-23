@@ -61,23 +61,27 @@ export class ProjectKeysComponent implements OnInit {
     return [{ name: this.projectName, label: project?.display_name || this.projectName, grantablePermissionIds: project?.permissions ?? null }];
   });
   linkedCacheOptions = signal<PermissionTargetOption[]>([]);
+  cachesLoadError = signal<unknown>(null);
   sshKeyList = viewChild(SshKeyListComponent);
 
   ngOnInit(): void {
-    if (this.canManageApiKeys()) {
-      this.projectsService.getSubscribedCaches(this.projectName).subscribe({
-        next: (caches) =>
-          this.linkedCacheOptions.set(
-            caches
-              .filter((cache) => cache.status === 'active')
-              .map((cache) => ({
-                name: cache.name,
-                label: cache.display_name || cache.name,
-                grantablePermissionIds: cacheModePermissionIds[cache.mode],
-              })),
-          ),
-        error: () => {},
-      });
-    }
+    if (this.canManageApiKeys()) this.loadLinkedCacheOptions();
+  }
+
+  loadLinkedCacheOptions(): void {
+    this.cachesLoadError.set(null);
+    this.projectsService.getSubscribedCaches(this.projectName).subscribe({
+      next: (caches) =>
+        this.linkedCacheOptions.set(
+          caches
+            .filter((cache) => cache.status === 'active')
+            .map((cache) => ({
+              name: cache.name,
+              label: cache.display_name || cache.name,
+              grantablePermissionIds: cacheModePermissionIds[cache.mode],
+            })),
+        ),
+      error: (error: unknown) => this.cachesLoadError.set(error),
+    });
   }
 }

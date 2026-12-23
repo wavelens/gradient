@@ -156,6 +156,10 @@ export class ApiKeyListComponent implements OnInit {
   showCreateCacheButton = input(false, { transform: booleanAttribute });
   preselectedCacheName = input<string | null>(null);
   cacheCreated = output<string>();
+  projectsLoadError = input<unknown>(null);
+  cachesLoadError = input<unknown>(null);
+  retryProjectsLoad = output<void>();
+  retryCachesLoad = output<void>();
 
   private cachesService = inject(CachesService);
   private notify = inject(NotifyService);
