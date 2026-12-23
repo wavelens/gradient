@@ -173,6 +173,7 @@ mod tests {
             per_job_dirs: Vec::new(),
             size: Default::default(),
         }
+            image: None,
     }
 
     fn stored(sent_to_agent: bool) -> StoredJob {

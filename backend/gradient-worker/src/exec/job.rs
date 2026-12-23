@@ -38,6 +38,7 @@ use super::exec_messages::ExecInbox;
 use super::guest_console_oom_kill_reporter::{
     GuestKernelOutOfMemoryKillLogScanner, OutOfMemoryDetection,
 };
+use super::image_files::{ensure_image_files_in_closure, resolve_image_files};
 use super::host::{ExecHost, ExecJobLocation, VmHostResources};
 use super::inventory::device_requests;
 use super::job_channels::JobChannels;
@@ -825,7 +826,9 @@ impl ExecRun<'_> {
             }
             GuestSource::Custom(image) => {
                 let root = self.realise_image(&image).await?;
-                let custom = vm.pool.boot_custom(&image, job_id, size);
+                let files = resolve_image_files(&image).await?;
+                ensure_image_files_in_closure(self.nix.store, &image, &files).await?;
+                let custom = vm.pool.boot_custom(files, job_id, size);
                 (unless_aborted(&self.abort, custom).await?, Some(root))
             }
         };

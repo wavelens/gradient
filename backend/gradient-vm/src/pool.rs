@@ -24,13 +24,14 @@ use crate::budget::{BudgetHold, GuestBudget};
 use crate::config::VmConfig;
 use crate::custom_image::custom_boot_error;
 use crate::guest::{Guest, remove_guest_dirs};
-use crate::hypervisor::GuestImage;
+use crate::hypervisor::{GuestImage, ImageFilePaths};
 use crate::reattach::adopt_size;
 use crate::state::{GuestId, GuestState, read_states};
 use crate::unit::GuestUnits;
 use crate::vm_states::VmStates;
 
 pub const NO_GUEST_BUDGET: &str = "the worker has no guest budget left for this job";
+const GUEST_POOL_STOPPED: &str = "the guest pool stopped";
 
 const FIRST_CID: u32 = 3;
 const BOOT_RETRY: Duration = Duration::from_secs(30);
@@ -88,6 +89,36 @@ impl<H> WarmBoots<H> {
         let (stop, hold) = self.reserved.pop_last()?.1;
         stop.cancel();
         Some(hold)
+    }
+}
+
+struct BootedGuest {
+    warm: Option<WarmGuest>,
+    pool: Arc<GuestPool>,
+    uses_standard_image: bool,
+}
+
+impl BootedGuest {
+    fn take_vm_and_budget(mut self) -> Taken {
+        self.warm
+            .take()
+            .map(|WarmGuest { guest, hold }| (guest, hold))
+            .ok_or_else(|| GuestBootError(GUEST_POOL_STOPPED.to_owned()))
+    }
+}
+
+impl Drop for BootedGuest {
+    fn drop(&mut self) {
+        let Some(warm) = self.warm.take() else {
+            return;
+        };
+        let (pool, uses_standard_image) = (Arc::clone(&self.pool), self.uses_standard_image);
+        self.pool.tasks.spawn(async move {
+            match uses_standard_image {
+                true => pool.keep_or_stop(warm.guest, warm.hold).await,
+                false => pool.teardown_warm(warm).await,
+            }
+        });
     }
 }
 
@@ -162,17 +193,17 @@ impl GuestPool {
         let (sender, receiver) = oneshot::channel();
         let pool = Arc::clone(self);
         self.tasks.spawn(async move {
-            let Err(Ok((guest, hold))) = sender.send(acquire.await) else {
-                return;
-            };
-            match uses_standard_image {
-                true => pool.keep_or_stop(guest, hold).await,
-                false => pool.teardown_warm(WarmGuest { guest, hold }).await,
-            }
+            let booted = acquire.await.map(|(guest, hold)| BootedGuest {
+                warm: Some(WarmGuest { guest, hold }),
+                pool,
+                uses_standard_image,
+            });
+            drop(sender.send(booted));
         });
         receiver
             .await
-            .unwrap_or_else(|_| Err(GuestBootError("the guest pool stopped".to_owned())))
+            .unwrap_or_else(|_| Err(GuestBootError(GUEST_POOL_STOPPED.to_owned())))
+            .and_then(BootedGuest::take_vm_and_budget)
     }
 
     async fn claim_or_boot_guest_for_job(
@@ -282,6 +313,12 @@ impl GuestPool {
     }
 
     pub fn adopt_warm(self: &Arc<Self>, guest: Guest) {
+        let booted_from = guest.state().image.as_deref();
+        if booted_from.is_none() || booted_from != self.config.image.canonicalize().ok().as_deref()
+        {
+            info!(guest = %guest.id(), "stopping a warm guest that was not booted from the configured image");
+            return self.retire(guest, ());
+        }
         let hold = self.adopt_size(guest.state());
         let key = size_key(hold.size());
         let (target, draining) = (self.target_of(key), self.draining());
@@ -425,22 +462,27 @@ impl GuestPool {
 
     pub async fn boot_custom(
         self: &Arc<Self>,
-        custom: &Path,
+        custom: ImageFilePaths,
         job_id: String,
         size: GuestSize,
     ) -> Taken {
         let size = job_size(size, &self.worker_image()?);
-        let image = load_image(custom)?.sized(&size);
-        let custom = custom.to_owned();
+        let image_path = custom.image.clone();
         let pool = Arc::clone(self);
         let boot = async move {
+            let image = tokio::task::spawn_blocking(move || custom.load())
+                .await
+                .map_err(anyhow::Error::from)
+                .flatten()
+                .map_err(|e| GuestBootError(format!("{e:#}")))?
+                .sized(&size);
             let hold = pool
                 .make_room(size, GuestSize::default(), || pool.budget.hold(size))
                 .await?;
             let guest = pool
                 .boot_image(&image)
                 .await
-                .map_err(|e| custom_boot_error(e, &custom))?;
+                .map_err(|e| custom_boot_error(e, &image_path))?;
             pool.running(guest, hold, size, job_id)
         };
         self.acquire_guest_in_background_and_park_or_stop_guest_if_caller_stops_waiting(false, boot)
@@ -829,6 +871,7 @@ mod tests {
     fn job_without_disk_size_holds_default_work_disk_size_and_second_job_is_refused_when_disk_budget_is_full()
      {
         let image = GuestImage {
+            image: "image".into(),
             kernel: "kernel".into(),
             initrd: "initrd".into(),
             store: "store.img".into(),

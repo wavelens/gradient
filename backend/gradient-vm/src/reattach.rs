@@ -159,6 +159,7 @@ mod tests {
             usb_bus_ids: Vec::new(),
             per_job_dirs: Vec::new(),
             size: GuestSize::default(),
+            image: None,
         }
     }
 

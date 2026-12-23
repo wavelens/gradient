@@ -64,6 +64,7 @@ mod tests {
             usb_bus_ids: Vec::new(),
             per_job_dirs: Vec::new(),
             size: Default::default(),
+            image: None,
         };
 
         let read = state.job_as::<StoredJob>().unwrap().unwrap();

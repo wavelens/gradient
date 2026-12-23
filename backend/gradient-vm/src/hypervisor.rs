@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::time::Duration;
@@ -187,6 +188,7 @@ fn parse<T: DeserializeOwned>(body: Bytes) -> Result<T> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestImage {
+    pub image: PathBuf,
     pub kernel: PathBuf,
     pub initrd: PathBuf,
     pub store: PathBuf,
@@ -196,6 +198,7 @@ pub struct GuestImage {
 }
 
 const STORE_DISK_ID: &str = "nix-store";
+const MAX_GUEST_JSON_SIZE: u64 = 64 * 1024;
 
 #[derive(Deserialize)]
 struct GuestJson {
@@ -204,26 +207,73 @@ struct GuestJson {
     cmdline: String,
 }
 
-impl GuestImage {
-    pub fn load(image: &Path) -> Result<GuestImage> {
-        let path = image.join("guest.json");
-        let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        let guest: GuestJson =
-            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
-        let store = image.join("store.img");
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageFilePaths {
+    pub image: PathBuf,
+    pub kernel: PathBuf,
+    pub initrd: PathBuf,
+    pub store: PathBuf,
+    pub guest_json: PathBuf,
+}
+
+impl ImageFilePaths {
+    pub fn resolve(image: &Path) -> Result<ImageFilePaths> {
         ensure!(
-            store.exists(),
+            image.join("store.img").exists(),
             "guest image {} has no store.img, build it with the current gradient.guest module",
             image.display()
         );
+        Ok(ImageFilePaths {
+            image: std::fs::canonicalize(image)
+                .with_context(|| format!("resolve {}", image.display()))?,
+            kernel: resolve_regular_file(&image.join("kernel"))?,
+            initrd: resolve_regular_file(&image.join("initrd"))?,
+            store: resolve_regular_file(&image.join("store.img"))?,
+            guest_json: resolve_regular_file(&image.join("guest.json"))?,
+        })
+    }
+
+    pub fn load(self) -> Result<GuestImage> {
+        let path = &self.guest_json;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(MAX_GUEST_JSON_SIZE + 1).read_to_end(&mut bytes))
+            .with_context(|| format!("read {}", path.display()))?;
+        ensure!(
+            u64::try_from(bytes.len())? <= MAX_GUEST_JSON_SIZE,
+            "{} is larger than {MAX_GUEST_JSON_SIZE} bytes",
+            path.display()
+        );
+        let guest: GuestJson =
+            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
         Ok(GuestImage {
-            kernel: image.join("kernel"),
-            initrd: image.join("initrd"),
-            store,
+            image: self.image,
+            kernel: self.kernel,
+            initrd: self.initrd,
+            store: self.store,
             cmdline: guest.cmdline,
             cpus: guest.cpus,
             memory_mb: guest.memory_mb,
         })
+    }
+}
+
+fn resolve_regular_file(path: &Path) -> Result<PathBuf> {
+    let resolved =
+        std::fs::canonicalize(path).with_context(|| format!("resolve {}", path.display()))?;
+    let metadata =
+        std::fs::metadata(&resolved).with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        metadata.is_file(),
+        "{} of the guest image is not a regular file",
+        path.display()
+    );
+    Ok(resolved)
+}
+
+impl GuestImage {
+    pub fn load(image: &Path) -> Result<GuestImage> {
+        ImageFilePaths::resolve(image)?.load()
     }
 
     pub fn sized(&self, size: &GuestSize) -> GuestImage {
@@ -289,6 +339,7 @@ mod tests {
 
     fn image() -> GuestImage {
         GuestImage {
+            image: "/nix/store/x-guest".into(),
             kernel: "/nix/store/x-guest/kernel".into(),
             initrd: "/nix/store/x-guest/initrd".into(),
             store: "/nix/store/x-guest/store.img".into(),
@@ -345,18 +396,56 @@ mod tests {
 
     #[test]
     fn an_image_without_a_store_image_is_refused() {
+        let image = image_dir();
+        std::fs::remove_file(image.path().join("store.img")).unwrap();
+        let error = GuestImage::load(image.path()).unwrap_err().to_string();
+        assert!(error.contains("no store.img"), "{error}");
+
+        std::fs::write(image.path().join("store.img"), b"").unwrap();
+        let loaded = GuestImage::load(image.path()).unwrap();
+        assert_eq!(
+            loaded.store,
+            image.path().canonicalize().unwrap().join("store.img")
+        );
+    }
+
+    fn image_dir() -> tempfile::TempDir {
         let image = tempfile::tempdir().unwrap();
         std::fs::write(
             image.path().join("guest.json"),
             r#"{"cpus":2,"memory_mb":500,"cmdline":"console=ttyS0"}"#,
         )
         .unwrap();
-        let error = GuestImage::load(image.path()).unwrap_err().to_string();
-        assert!(error.contains("no store.img"), "{error}");
+        for file in ["kernel", "initrd", "store.img"] {
+            std::fs::write(image.path().join(file), b"").unwrap();
+        }
+        image
+    }
 
-        std::fs::write(image.path().join("store.img"), b"").unwrap();
-        let loaded = GuestImage::load(image.path()).unwrap();
-        assert_eq!(loaded.store, image.path().join("store.img"));
+    #[test]
+    fn image_file_symlinks_are_resolved_to_their_targets() {
+        let image = image_dir();
+        let elsewhere = tempfile::NamedTempFile::new().unwrap();
+        std::fs::remove_file(image.path().join("initrd")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), image.path().join("initrd")).unwrap();
+
+        let files = ImageFilePaths::resolve(image.path()).unwrap();
+
+        assert_eq!(files.initrd, elsewhere.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn image_with_device_as_guest_json_or_huge_guest_json_is_refused() {
+        let image = image_dir();
+        let guest_json = image.path().join("guest.json");
+        std::fs::write(&guest_json, vec![b' '; 65 * 1024]).unwrap();
+        let error = GuestImage::load(image.path()).unwrap_err().to_string();
+        assert!(error.contains("larger than"), "{error}");
+
+        std::fs::remove_file(&guest_json).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &guest_json).unwrap();
+        let error = GuestImage::load(image.path()).unwrap_err().to_string();
+        assert!(error.contains("not a regular file"), "{error}");
     }
 
     #[test]

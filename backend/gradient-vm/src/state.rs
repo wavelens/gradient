@@ -126,6 +126,8 @@ pub struct GuestState {
     pub per_job_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub size: GuestSize,
+    #[serde(default)]
+    pub image: Option<PathBuf>,
 }
 
 impl GuestState {
@@ -198,6 +200,7 @@ mod tests {
             usb_bus_ids: vec!["1-2".into()],
             per_job_dirs: Vec::new(),
             size: GuestSize::default(),
+            image: Some(PathBuf::from("/nix/store/x-guest")),
         }
     }
 
@@ -242,6 +245,7 @@ mod tests {
         let state = read_states(root.path()).remove(0).1.unwrap();
         assert!(state.relays.is_empty());
         assert!(state.usb_bus_ids.is_empty());
+        assert_eq!(state.image, None);
         assert_eq!(state.cid, 4);
     }
 

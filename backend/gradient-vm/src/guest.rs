@@ -98,6 +98,7 @@ impl Guest {
             usb_bus_ids: Vec::new(),
             per_job_dirs: Vec::new(),
             size: image.size(),
+            image: Some(image.image.clone()),
         };
         let mut guest = Guest::from_state(config, state);
         let started = match guest.start_unit(units).await {

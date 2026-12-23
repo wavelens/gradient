@@ -36,7 +36,7 @@ pub use custom_image::NO_GUEST_AGENT;
 pub use devices::{DeviceCount, DeviceHold, DeviceInventory, DeviceUnit, HostProbe, SysfsProbe};
 pub use guest::{Guest, PlugPlan, PluggedDevices, WORK_MOUNT_TAG, device_groups};
 pub use guest_store::GuestStorePassthrough;
-pub use hypervisor::{GuestImage, HypervisorApi, PciDeviceInfo, VmInfo, vm_config};
+pub use hypervisor::{GuestImage, HypervisorApi, ImageFilePaths, PciDeviceInfo, VmInfo, vm_config};
 pub use pool::{GuestPool, NO_GUEST_BUDGET, wanted_warm_guests};
 pub use reattach::{ReattachPlan, ReattachedGuest, plan_reattach};
 pub use state::{GuestId, GuestState, HeldDevice, StoredRelay, read_states, write_state};
