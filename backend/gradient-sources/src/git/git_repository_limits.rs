@@ -20,6 +20,10 @@ const MAX_DIRECTORY_DEPTH: usize = 256;
 const MAX_SUBMODULES: usize = 1000;
 const MAX_SUBMODULE_DEPTH: usize = 32;
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct RepositoryLimitExceeded(pub String);
+
 #[derive(Debug, Default)]
 pub(crate) struct UnpackedRepositoryTotals {
     entries: u64,
@@ -32,11 +36,15 @@ impl UnpackedRepositoryTotals {
         self.submodules += 1;
         ensure!(
             self.submodules <= MAX_SUBMODULES,
-            "The repository has more than {MAX_SUBMODULES} submodules."
+            RepositoryLimitExceeded(format!(
+                "The repository has more than {MAX_SUBMODULES} submodules."
+            ))
         );
         ensure!(
             depth <= MAX_SUBMODULE_DEPTH,
-            "Repository submodules nest deeper than {MAX_SUBMODULE_DEPTH} levels."
+            RepositoryLimitExceeded(format!(
+                "Repository submodules nest deeper than {MAX_SUBMODULE_DEPTH} levels."
+            ))
         );
         Ok(())
     }
@@ -55,7 +63,9 @@ impl UnpackedRepositoryTotals {
             }
             ensure!(
                 depth <= MAX_DIRECTORY_DEPTH,
-                "Repository directories nest deeper than {MAX_DIRECTORY_DEPTH} levels."
+                RepositoryLimitExceeded(format!(
+                    "Repository directories nest deeper than {MAX_DIRECTORY_DEPTH} levels."
+                ))
             );
             for entry in &repository.find_tree(tree)? {
                 self.add_entry()?;
@@ -79,7 +89,9 @@ impl UnpackedRepositoryTotals {
         self.entries += 1;
         ensure!(
             self.entries <= MAX_UNPACKED_ENTRIES,
-            "The repository's files and directories exceed {MAX_UNPACKED_ENTRIES} once unpacked."
+            RepositoryLimitExceeded(format!(
+                "The repository's files and directories exceed {MAX_UNPACKED_ENTRIES} once unpacked."
+            ))
         );
         Ok(())
     }
@@ -87,14 +99,18 @@ impl UnpackedRepositoryTotals {
     pub(crate) fn add_file(&mut self, bytes: u64) -> Result<()> {
         ensure!(
             bytes <= MAX_UNPACKED_FILE_BYTES,
-            "The repository has a file larger than {} GiB.",
-            MAX_UNPACKED_FILE_BYTES / GIB
+            RepositoryLimitExceeded(format!(
+                "The repository has a file larger than {} GiB.",
+                MAX_UNPACKED_FILE_BYTES / GIB
+            ))
         );
         self.bytes += bytes;
         ensure!(
             self.bytes <= MAX_UNPACKED_BYTES,
-            "Files in this repository unpack to more than {} GiB.",
-            MAX_UNPACKED_BYTES / GIB
+            RepositoryLimitExceeded(format!(
+                "Files in this repository unpack to more than {} GiB.",
+                MAX_UNPACKED_BYTES / GIB
+            ))
         );
         Ok(())
     }
@@ -131,7 +147,7 @@ mod tests {
                 &BTreeMap::new(),
             )
             .err()
-            .map(|error| error.to_string())
+            .map(|error| error.downcast::<RepositoryLimitExceeded>().unwrap().0)
     }
 
     #[test]

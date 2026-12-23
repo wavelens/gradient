@@ -25,7 +25,7 @@ pub use self::error::StoreDaemonError;
 pub use self::evaluator::*;
 pub use self::git::{
     BranchCheckOutcome, BranchHead, ComparisonBaseCommit, FetchedCommitInTemporaryBareRepository,
-    GitOperationCredentials, HeadCommit, HttpsGitCredential,
+    GitOperationCredentials, HeadCommit, HttpsGitCredential, RepositoryLimitExceeded,
     SshGitPrivateKeyKnownHostsAndObservations, SubmoduleFetch, TaskUpdateCheck,
     check_caller_waiting, check_task_updates, checkout_commit, checkout_commit_into,
     commit_working_tree, fetch_commit_into_new_bare_temporary_repository, fetch_ssh_host_key,

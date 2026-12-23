@@ -249,6 +249,9 @@ fn git_failure(error: anyhow::Error) -> BuildError {
     let fails_on_every_worker = checkout_error_has_git_server_address_refused_by_admin_allowlist
         || error
             .chain()
+            .any(|cause| cause.is::<gradient_sources::RepositoryLimitExceeded>())
+        || error
+            .chain()
             .find_map(|cause| cause.downcast_ref::<git2::Error>())
             .is_some_and(|git| {
                 matches!(
@@ -363,6 +366,15 @@ mod tests {
         );
         let error = anyhow::Error::new(unreachable).context("fetch commit abc from gitea.example");
         assert_eq!(git_failure(error).kind, BuildFailureKind::Transient);
+    }
+
+    #[test]
+    fn a_repository_above_a_size_limit_fails_the_job() {
+        let error = anyhow::Error::new(gradient_sources::RepositoryLimitExceeded(
+            "too many submodules".into(),
+        ))
+        .context("check out submodule a");
+        assert_eq!(git_failure(error).kind, BuildFailureKind::Permanent);
     }
 
     #[test]
