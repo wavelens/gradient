@@ -11,7 +11,7 @@
 , pnpm
 , pnpmConfigHook
 , stdenv
-}: stdenv.mkDerivation rec {
+}: stdenv.mkDerivation (finalAttrs: {
   pname = "gradient-frontend";
   version = "2.1.1";
   __structuredAttrs = true;
@@ -22,7 +22,9 @@
   };
 
   pnpmDeps = fetchPnpmDeps {
-    inherit pnpm pname version src;
+    inherit pnpm;
+    inherit (finalAttrs) version src;
+    pname = "gradient-frontend";
     fetcherVersion = 4;
     hash = "sha256-6bLoX8HukBjpgedSy62mjpsHn/8YXtuydVgq0Lfcpxg=";
   };
@@ -63,10 +65,16 @@
     runHook postInstall
   '';
 
+  passthru.tests = finalAttrs.finalPackage.overrideAttrs {
+    pname = "gradient-frontend-unittest";
+    buildPhase = "pnpm exec ng test --watch=false";
+    installPhase = "touch $out";
+  };
+
   meta = {
     description = "Nix-CI for Teams (frontend)";
     homepage = "https://github.com/wavelens/gradient";
     license = lib.licenses.agpl3Only;
     platforms = lib.platforms.unix;
   };
-}
+})

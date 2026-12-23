@@ -82,6 +82,8 @@
       cli-clippy = self.packages.${system}.gradient-cli-full.clippy;
       cli-unittest = self.packages.${system}.gradient-cli-full.tests;
       cli-static-clippy = self.packages.${system}.gradient-cli-static.clippy;
+      frontend-unittest = self.packages.${system}.gradient-frontend.tests;
+      inherit gradient-report gradient-evalbench-inspector;
       store-spec = import ./nix/tests/store-spec/check.nix { inherit pkgs; inherit (pkgs) lib; };
       whats-new = import ./nix/tests/whats-new/check.nix { inherit pkgs; inherit (pkgs) lib; };
       repeated-keys = import ./nix/tests/repeated-keys/check.nix { inherit pkgs; inherit (pkgs) lib; };
