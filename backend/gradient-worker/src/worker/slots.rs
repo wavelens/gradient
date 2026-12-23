@@ -237,7 +237,10 @@ fn job_limit(
     let connected: Vec<(u64, u32)> = sessions
         .iter()
         .filter(|(_, entry)| entry.connected)
-        .map(|(id, entry)| (*id, entry.kinds[index].demand))
+        .map(|(id, entry)| {
+            let demand = entry.kinds[index].demand;
+            (*id, demand.min(shared_counts.max_jobs_per_kind[index]))
+        })
         .collect();
     let Some(own_position) = connected.iter().position(|(id, _)| *id == session_id) else {
         return own_used;
@@ -370,6 +373,17 @@ mod tests {
 
         assert_eq!(a.job_limit_for_kind(&Build), 8);
         assert_eq!(b.job_limit_for_kind(&Build), 0);
+    }
+
+    #[test]
+    fn a_session_cannot_claim_more_demand_than_the_worker_has_slots() {
+        let counts = JobSlotCounts::new(4, 8, 0);
+        let greedy = connected_session(&counts);
+        let busy = connected_session(&counts);
+        greedy.set_ready_job_count(&Build, u32::MAX);
+        busy.set_ready_job_count(&Build, 8);
+
+        assert_eq!(busy.job_limit_for_kind(&Build), 4);
     }
 
     #[test]

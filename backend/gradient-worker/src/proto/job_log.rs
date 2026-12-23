@@ -17,7 +17,7 @@ use gradient_wire::messages::ClientMessage;
 use gradient_worker_client::connection::reconnecting::ReconnectingWriter;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, watch};
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub const JOB_LOG_BUFFER_CAP: u64 = 1 << 30;
 
@@ -61,8 +61,27 @@ struct State {
     offset: u64,
     marker_len: u64,
     dropped: u64,
+    lost_bytes: u64,
     batch: Vec<u8>,
     batch_accepted: u64,
+}
+
+impl State {
+    fn count_lost_bytes(&mut self, bytes: u64, error: &anyhow::Error) {
+        if self.lost_bytes == 0 {
+            warn!(error = %format!("{error:#}"), "The worker can't write to or read the job log file. Parts of the log get lost. The job can continue running.");
+        }
+        self.lost_bytes += bytes;
+    }
+
+    fn take_lost_bytes_log_line(&mut self) -> Option<String> {
+        match std::mem::take(&mut self.lost_bytes) {
+            0 => None,
+            n => Some(format!(
+                "\n[gradient] The worker lost {n} bytes of log after the log file write or read failed\n"
+            )),
+        }
+    }
 }
 
 pub(crate) fn file_key(job_id: &str) -> String {
@@ -120,7 +139,10 @@ impl JobLog {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
             Err(e) => return Err(e).context("read the job log size"),
         };
-        let offset = read_number(&dir.join(format!("{key}.offset")))?;
+        let offset = match read_number(&dir.join(format!("{key}.offset")))? {
+            offset if offset <= file_len => offset,
+            _ => 0,
+        };
         let accepted = read_number(&dir.join(format!("{key}.accepted")))?;
         let state = State {
             buffering: file_len > offset,
@@ -136,37 +158,31 @@ impl JobLog {
         self.inner.accepted.load(Ordering::SeqCst)
     }
 
-    pub async fn send(&self, writer: &impl LogChunkSender, data: Vec<u8>) -> Result<()> {
-        self.add_to_batch(writer, &data, true).await
+    pub async fn send(&self, writer: &impl LogChunkSender, data: Vec<u8>) {
+        self.add_to_batch(writer, &data, true).await;
     }
 
     #[cfg(feature = "exec")]
-    pub async fn send_note(&self, writer: &impl LogChunkSender, data: Vec<u8>) -> Result<()> {
-        self.add_to_batch(writer, &data, false).await
+    pub async fn send_note(&self, writer: &impl LogChunkSender, data: Vec<u8>) {
+        self.add_to_batch(writer, &data, false).await;
     }
 
     #[cfg(feature = "exec")]
-    pub async fn skip(&self, bytes: u64) -> Result<()> {
+    pub async fn skip(&self, bytes: u64) {
         let mut state = self.inner.state.lock().await;
         if state.batch.is_empty() {
-            self.count_accepted(bytes).await
+            self.count_accepted(bytes).await;
         } else {
             state.batch_accepted += bytes;
-            Ok(())
         }
     }
 
-    pub async fn flush(&self, writer: &impl LogChunkSender) -> Result<()> {
+    pub async fn flush(&self, writer: &impl LogChunkSender) {
         let mut state = self.inner.state.lock().await;
-        self.send_batch(writer, &mut state).await
+        self.send_batch(writer, &mut state).await;
     }
 
-    async fn add_to_batch(
-        &self,
-        writer: &impl LogChunkSender,
-        data: &[u8],
-        counted: bool,
-    ) -> Result<()> {
+    async fn add_to_batch(&self, writer: &impl LogChunkSender, data: &[u8], counted: bool) {
         let mut state = self.inner.state.lock().await;
         let opens_batch = state.batch.is_empty();
         state.batch.extend_from_slice(data);
@@ -174,12 +190,10 @@ impl JobLog {
             state.batch_accepted += data.len() as u64;
         }
         if state.batch.len() >= BATCH_BYTES {
-            return self.send_batch(writer, &mut state).await;
-        }
-        if opens_batch {
+            self.send_batch(writer, &mut state).await;
+        } else if opens_batch {
             self.flush_after_window(writer.clone());
         }
-        Ok(())
     }
 
     fn flush_after_window(&self, writer: impl LogChunkSender) {
@@ -190,47 +204,39 @@ impl JobLog {
         )]
         tokio::spawn(async move {
             tokio::time::sleep(BATCH_WINDOW).await;
-            if let Err(e) = log.flush(&writer).await {
-                debug!(error = %e, "Failed to send or buffer a batch of job logs");
-            }
+            log.flush(&writer).await;
         });
     }
 
-    async fn send_batch(&self, writer: &impl LogChunkSender, state: &mut State) -> Result<()> {
+    async fn send_batch(&self, writer: &impl LogChunkSender, state: &mut State) {
         let mut rest = Bytes::from(std::mem::take(&mut state.batch));
         while !rest.is_empty() {
             let piece = rest.split_to(BATCH_BYTES.min(rest.len()));
-            self.deliver(writer, state, piece).await?;
+            self.deliver(writer, state, piece).await;
         }
         let accepted = std::mem::take(&mut state.batch_accepted);
         if accepted > 0 {
-            self.count_accepted(accepted).await?;
+            self.count_accepted(accepted).await;
         }
-        Ok(())
     }
 
-    async fn deliver(
-        &self,
-        writer: &impl LogChunkSender,
-        state: &mut State,
-        data: Bytes,
-    ) -> Result<()> {
-        let sent = !state.buffering && writer.send_now(self.chunk(data.clone())).await.is_ok();
-        if !sent {
-            if !state.buffering {
-                state.buffering = true;
-                self.inner.drained.send_replace(false);
+    async fn deliver(&self, writer: &impl LogChunkSender, state: &mut State, data: Bytes) {
+        if !state.buffering {
+            if writer.send_now(self.chunk(data.clone())).await.is_ok() {
+                return;
             }
-            self.append(state, &data).await?;
+            state.buffering = true;
+            self.inner.drained.send_replace(false);
         }
-        Ok(())
+        self.append(state, &data).await;
     }
 
-    async fn count_accepted(&self, bytes: u64) -> Result<()> {
+    async fn count_accepted(&self, bytes: u64) {
         let accepted = self.inner.accepted.fetch_add(bytes, Ordering::SeqCst) + bytes;
-        match &self.inner.accepted_file {
-            Some(path) => store_number(path, accepted).await,
-            None => Ok(()),
+        if let Some(path) = &self.inner.accepted_file
+            && let Err(e) = store_number(path, accepted).await
+        {
+            debug!(error = %format!("{e:#}"), "accepted output bytes not stored; a restarted worker sends them again");
         }
     }
 
@@ -238,9 +244,15 @@ impl JobLog {
         loop {
             let mut state = self.inner.state.lock().await;
             if !state.buffering {
-                return self.send_batch(writer, &mut state).await;
+                self.send_batch(writer, &mut state).await;
+                return Ok(());
             }
             if state.offset == state.file_len {
+                if let Some(line) = state.take_lost_bytes_log_line() {
+                    writer
+                        .send_now(self.chunk(line.into_bytes().into()))
+                        .await?;
+                }
                 self.remove();
                 *state = State {
                     batch: std::mem::take(&mut state.batch),
@@ -251,10 +263,14 @@ impl JobLog {
                 continue;
             }
             let len = REPLAY_CHUNK_BYTES.min(state.file_len - state.offset);
-            let chunk = self.read_at(state.offset, len).await?;
-            writer.send_now(self.chunk(chunk.into())).await?;
+            match self.read_at(state.offset, len).await {
+                Ok(chunk) => writer.send_now(self.chunk(chunk.into())).await?,
+                Err(e) => state.count_lost_bytes(len, &e),
+            }
             state.offset += len;
-            self.store_offset(state.offset).await?;
+            if let Err(e) = self.store_offset(state.offset).await {
+                debug!(error = %format!("{e:#}"), "job log offset not stored; a restarted worker sends the part again");
+            }
         }
     }
 
@@ -278,7 +294,28 @@ impl JobLog {
         }
     }
 
-    async fn append(&self, state: &mut State, data: &[u8]) -> Result<()> {
+    async fn append(&self, state: &mut State, data: &[u8]) {
+        let lost_before = state.lost_bytes;
+        let mut text = state
+            .take_lost_bytes_log_line()
+            .unwrap_or_default()
+            .into_bytes();
+        text.extend_from_slice(data);
+        if let Err(e) = self.write_to_file(state, &text).await {
+            state.lost_bytes = lost_before;
+            state.count_lost_bytes(data.len() as u64, &e);
+            return;
+        }
+        state.file_len += text.len() as u64;
+        let cap = self.inner.cap;
+        if unsent_log_bytes(state) > cap + cap / 16
+            && let Err(e) = self.drop_oldest(state).await
+        {
+            debug!(error = %format!("{e:#}"), "job log above its limit not shortened");
+        }
+    }
+
+    async fn write_to_file(&self, state: &State, data: &[u8]) -> Result<()> {
         if state.file_len == 0 {
             tokio::fs::create_dir_all(&self.inner.dir)
                 .await
@@ -290,14 +327,17 @@ impl JobLog {
             .open(&self.inner.log)
             .await
             .with_context(|| format!("open job log {}", self.inner.log.display()))?;
-        file.write_all(data).await.context("append to job log")?;
-        file.flush().await.context("flush job log")?;
-        state.file_len += data.len() as u64;
-        let cap = self.inner.cap;
-        if unsent_log_bytes(state) > cap + cap / 16 {
-            self.drop_oldest(state).await?;
+        let written = async {
+            file.write_all(data).await.context("append to job log")?;
+            file.flush().await.context("flush job log")
         }
-        Ok(())
+        .await;
+        if written.is_err() {
+            file.set_len(state.file_len)
+                .await
+                .context("remove a half-written part of the job log")?;
+        }
+        written
     }
 
     async fn drop_oldest(&self, state: &mut State) -> Result<()> {
@@ -321,6 +361,7 @@ impl JobLog {
         source.seek(SeekFrom::Start(state.file_len - cap)).await?;
         tokio::io::copy(&mut source.take(cap), &mut target).await?;
         target.flush().await?;
+        self.store_offset(0).await?;
         tokio::fs::rename(&rewritten, &self.inner.log)
             .await
             .context("replace job log")?;
@@ -329,7 +370,7 @@ impl JobLog {
         state.dropped = dropped;
         state.file_len = state.marker_len + cap;
         state.offset = 0;
-        self.store_offset(0).await
+        Ok(())
     }
 
     async fn read_at(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -470,9 +511,9 @@ mod tests {
             .collect();
 
         for line in &lines {
-            log.send(&attached, line.clone()).await.unwrap();
+            log.send(&attached, line.clone()).await;
         }
-        log.flush(&attached).await.unwrap();
+        log.flush(&attached).await;
 
         assert_eq!(attached.received(), lines.concat());
         let chunks = attached.chunks.load(Ordering::SeqCst);
@@ -485,8 +526,8 @@ mod tests {
         let log = JobLog::open(dir.path(), "build:x", JOB_LOG_BUFFER_CAP);
         let attached = Recorder::attached();
 
-        log.send(&attached, b"first\n".to_vec()).await.unwrap();
-        log.send(&attached, b"second\n".to_vec()).await.unwrap();
+        log.send(&attached, b"first\n".to_vec()).await;
+        log.send(&attached, b"second\n".to_vec()).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
 
         assert_eq!(attached.received(), b"first\nsecond\n");
@@ -498,9 +539,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = JobLog::open(dir.path(), "build:x", JOB_LOG_BUFFER_CAP);
         let detached = Recorder::detached();
-        log.send(&detached, b"a".to_vec()).await.unwrap();
-        log.send(&detached, b"b".to_vec()).await.unwrap();
-        log.flush(&detached).await.unwrap();
+        log.send(&detached, b"a".to_vec()).await;
+        log.send(&detached, b"b".to_vec()).await;
+        log.flush(&detached).await;
         assert!(detached.received().is_empty());
 
         let attached = Recorder::attached();
@@ -518,10 +559,10 @@ mod tests {
         let log = JobLog::open_resumable(dir.path(), "exec:x", JOB_LOG_BUFFER_CAP);
         let attached = Recorder::attached();
 
-        log.send(&attached, b"hello".to_vec()).await.unwrap();
-        log.send_note(&attached, b"[note]".to_vec()).await.unwrap();
-        log.skip(3).await.unwrap();
-        log.flush(&attached).await.unwrap();
+        log.send(&attached, b"hello".to_vec()).await;
+        log.send_note(&attached, b"[note]".to_vec()).await;
+        log.skip(3).await;
+        log.flush(&attached).await;
 
         assert_eq!(attached.received(), b"hello[note]");
         assert_eq!(log.accepted(), 8);
@@ -535,8 +576,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = JobLog::open_resumable(dir.path(), "exec:x", JOB_LOG_BUFFER_CAP);
         let detached = Recorder::detached();
-        log.send(&detached, b"hello".to_vec()).await.unwrap();
-        log.flush(&detached).await.unwrap();
+        log.send(&detached, b"hello".to_vec()).await;
+        log.flush(&detached).await;
         drop(log);
 
         let log = JobLog::reopen(dir.path(), "exec:x", JOB_LOG_BUFFER_CAP).unwrap();
@@ -552,9 +593,9 @@ mod tests {
         let log = JobLog::open(dir.path(), "build:x", 8);
         let detached = Recorder::detached();
         for chunk in b"0123456789abcdef".chunks(4) {
-            log.send(&detached, chunk.to_vec()).await.unwrap();
+            log.send(&detached, chunk.to_vec()).await;
         }
-        log.flush(&detached).await.unwrap();
+        log.flush(&detached).await;
 
         let attached = Recorder::attached();
         log.replay(&attached).await.unwrap();
@@ -570,9 +611,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = JobLog::open(dir.path(), "build:x", JOB_LOG_BUFFER_CAP);
         let buffered = vec![7u8; 4 * chunk_len()];
-        log.send(&Recorder::detached(), buffered.clone())
-            .await
-            .unwrap();
+        log.send(&Recorder::detached(), buffered.clone()).await;
 
         let attached = Recorder::gated();
         let replay = tokio::spawn({
@@ -590,8 +629,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         attached.permits.as_ref().unwrap().add_permits(100);
         replay.await.unwrap().unwrap();
-        live.await.unwrap().unwrap();
-        log.flush(&attached).await.unwrap();
+        live.await.unwrap();
+        log.flush(&attached).await;
 
         let received = attached.received();
         assert_eq!(&received[..buffered.len()], &buffered[..]);
@@ -605,7 +644,7 @@ mod tests {
         let detached = Recorder::detached();
         let chunks: Vec<Vec<u8>> = (0u8..3).map(|i| vec![i; chunk_len()]).collect();
         for chunk in &chunks {
-            log.send(&detached, chunk.clone()).await.unwrap();
+            log.send(&detached, chunk.clone()).await;
         }
 
         let cut = Recorder::accepting(1);
@@ -620,12 +659,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_buffer_is_replaced_by_a_note_and_drained() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = JobLog::open(dir.path(), "build:x", JOB_LOG_BUFFER_CAP);
+        let detached = Recorder::detached();
+        log.send(&detached, b"pending".to_vec()).await;
+        log.flush(&detached).await;
+        std::fs::remove_file(dir.path().join("build_x.log")).unwrap();
+
+        let next = Recorder::attached();
+        log.replay(&next).await.unwrap();
+
+        let received = String::from_utf8(next.received()).unwrap();
+        assert!(received.contains("lost 7 bytes"), "{received}");
+        tokio::time::timeout(Duration::from_millis(100), log.drained())
+            .await
+            .expect("the result of the job is not held back");
+    }
+
+    #[tokio::test]
+    async fn output_that_fits_no_file_is_counted_in_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = dir.path().join("logs");
+        std::fs::write(&log_dir, "a file in place of the directory").unwrap();
+        let log = JobLog::open_resumable(&log_dir, "exec:x", JOB_LOG_BUFFER_CAP);
+        let detached = Recorder::detached();
+        log.send(&detached, b"lost".to_vec()).await;
+        log.flush(&detached).await;
+        std::fs::remove_file(&log_dir).unwrap();
+        log.send(&detached, b"kept".to_vec()).await;
+        log.flush(&detached).await;
+
+        let next = Recorder::attached();
+        log.replay(&next).await.unwrap();
+
+        let received = String::from_utf8(next.received()).unwrap();
+        assert!(received.contains("lost 4 bytes"), "{received}");
+        assert!(received.ends_with("\nkept"), "{received}");
+    }
+
+    #[cfg(feature = "exec")]
+    #[tokio::test]
+    async fn an_offset_beyond_the_log_starts_over() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("exec_x.offset"), "99").unwrap();
+        let log = JobLog::reopen(dir.path(), "exec:x", JOB_LOG_BUFFER_CAP).unwrap();
+        let detached = Recorder::detached();
+        log.send(&detached, b"new".to_vec()).await;
+        log.flush(&detached).await;
+
+        let next = Recorder::attached();
+        log.replay(&next).await.unwrap();
+        assert_eq!(next.received(), b"new");
+    }
+
+    #[tokio::test]
     async fn drained_waits_until_the_buffer_is_replayed() {
         let dir = tempfile::tempdir().unwrap();
         let log = JobLog::open(dir.path(), "build:x", JOB_LOG_BUFFER_CAP);
         let detached = Recorder::detached();
-        log.send(&detached, b"pending".to_vec()).await.unwrap();
-        log.flush(&detached).await.unwrap();
+        log.send(&detached, b"pending".to_vec()).await;
+        log.flush(&detached).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(100), log.drained())
                 .await

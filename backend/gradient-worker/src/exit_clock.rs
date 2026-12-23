@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gradient_util::sync::Mutex;
+use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExitLimits {
@@ -28,6 +29,7 @@ impl ExitLimits {
 pub struct ExitClock {
     started: Instant,
     state: Mutex<ClockState>,
+    idle_changed: watch::Sender<()>,
 }
 
 struct ClockState {
@@ -56,6 +58,7 @@ impl ExitClock {
                 idle_since: started,
                 exiting: false,
             }),
+            idle_changed: watch::Sender::new(()),
         }
     }
 
@@ -71,6 +74,26 @@ impl ExitClock {
         if is_idle && !was_idle {
             state.idle_since = now;
         }
+        drop(state);
+        if is_idle != was_idle {
+            self.idle_changed.send_replace(());
+        }
+    }
+
+    pub async fn wait_for_exit_limit(&self, limits: &ExitLimits) {
+        let mut idle_changes = self.idle_changed.subscribe();
+        loop {
+            let limit_reached = async {
+                match self.deadline(limits) {
+                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = limit_reached => return,
+                _ = idle_changes.changed() => {}
+            }
+        }
     }
 
     pub fn is_idle(&self) -> bool {
@@ -84,7 +107,7 @@ impl ExitClock {
         state.exiting
     }
 
-    pub fn deadline(&self, limits: &ExitLimits) -> Option<Instant> {
+    fn deadline(&self, limits: &ExitLimits) -> Option<Instant> {
         let state = self.state.lock();
         let lifetime = limits.max_lifetime.map(|l| self.started + l);
         let idle = limits
@@ -220,6 +243,26 @@ mod tests {
         clock.report(jobs, 1, started);
         clock.report(message_loop, 0, started);
         assert_eq!(clock.deadline(&limits(Some(10), None)), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_starts_later_moves_the_idle_deadline() {
+        let started = tokio::time::Instant::now().into_std();
+        let clock = ExitClock::new(started);
+        let idle = limits(Some(60), None);
+        let exit = clock.wait_for_exit_limit(&idle);
+        tokio::pin!(exit);
+
+        assert!(tokio::time::timeout(secs(30), exit.as_mut()).await.is_err());
+        clock.report(1, 1, started + secs(30));
+        assert!(
+            tokio::time::timeout(secs(3600), exit.as_mut())
+                .await
+                .is_err()
+        );
+        clock.report(1, 0, started + secs(3630));
+        assert!(tokio::time::timeout(secs(59), exit.as_mut()).await.is_err());
+        assert!(tokio::time::timeout(secs(2), exit.as_mut()).await.is_ok());
     }
 
     #[test]

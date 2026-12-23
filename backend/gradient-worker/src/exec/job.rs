@@ -63,7 +63,7 @@ const EXEC_KEY_PREFIX: &str = "exec:";
 const KILL_GRACE: Duration = Duration::from_secs(15);
 const NO_FREE_ADDRESS: &str = "No free guest addresses in `exec.subnet.v4`";
 const WORK_STAGING: &str = "work-staging";
-const WORK_DISK_IMAGE: &str = "work.img";
+pub(super) const WORK_DISK_IMAGE: &str = "work.img";
 const SHUTDOWN_ABORT_WAIT: Duration = Duration::from_secs(30);
 const GUEST_SHUT_DOWN: &str = "the guest was shut down";
 const GUEST_SHUTDOWN_NOTE: &str = "the guest shuts down, the job ends as aborted";
@@ -117,13 +117,15 @@ impl ExecReport for JobUpdater {
     }
 
     async fn output(&mut self, data: Vec<u8>) -> Result<()> {
-        JobUpdater::send_log_chunk(self, data).await
+        self.log.send(&self.writer, data).await;
+        Ok(())
     }
 
     async fn output_dropped(&mut self, bytes: u64) -> Result<()> {
-        self.skip_log_bytes(bytes).await?;
+        self.skip_log_bytes(bytes).await;
         self.send_log_note(&format!("{bytes} bytes of output dropped in the guest"))
-            .await
+            .await;
+        Ok(())
     }
 
     async fn phase(&mut self, name: String, payload: Vec<u8>, finish_on_abort: bool) -> Result<()> {
@@ -131,7 +133,8 @@ impl ExecReport for JobUpdater {
     }
 
     async fn note(&mut self, line: &str) -> Result<()> {
-        self.send_log_note(line).await
+        self.send_log_note(line).await;
+        Ok(())
     }
 
     async fn send_usage_window(&mut self, metrics: ExecMetrics) {

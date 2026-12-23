@@ -65,7 +65,7 @@ where
             Ok(t) => return t,
             Err(e) => {
                 error!(
-                    error = %e,
+                    error = %format!("{e:#}"),
                     delay_secs = backoff.as_secs(),
                     "reconnect failed; retrying"
                 );

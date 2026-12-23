@@ -7,7 +7,6 @@
 mod config;
 mod connection_state;
 mod count;
-mod error;
 mod exec;
 mod executor;
 mod exit_clock;
@@ -25,8 +24,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
+use listener::IncomingConnections;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
 
 use config::WorkerConfig;
@@ -111,6 +110,10 @@ fn main() -> Result<()> {
     anyhow::ensure!(errors.is_empty(), "{}", errors.join("\n"));
     gradient_util::http_validation::read_network_interface_addresses_and_log_error_on_failure();
     let server_url = config.outbound_server_url()?;
+    config.peer_tokens()?;
+    if config.discoverable {
+        config.accepted_server_tokens()?;
+    }
     exit_clock::clock();
 
     // The crypto provider, before the first TLS handshake, for rustls 0.23 (#232).
@@ -135,6 +138,11 @@ fn main() -> Result<()> {
             );
         }
 
+        let listener = match config.discoverable {
+            true => Some(listener::bind_listener(&config).await?),
+            false => None,
+        };
+
         let stop = CancellationToken::new();
         install_signal_handler(stop.clone());
         #[cfg(feature = "exec")]
@@ -151,7 +159,7 @@ fn main() -> Result<()> {
             warn!(error = %e, "could not empty the job log directory");
         }
 
-        let sessions = TaskTracker::new();
+        let incoming = IncomingConnections::new(stop.clone());
         let executor = worker::build_executor(&config).await?;
         #[cfg(feature = "exec")]
         let executor = executor.with_exec(exec.clone());
@@ -192,31 +200,21 @@ fn main() -> Result<()> {
             executor.max_exec_jobs(),
         );
 
-        if config.discoverable {
+        if let Some(listener) = listener {
             if config.accepted_server_tokens_file.is_none() {
                 warn!(
                     "discoverable without --accepted-server-tokens-file; any server reaching the listener is accepted"
                 );
             }
-            let listener_config = config.clone();
-            let listener_stop = stop.clone();
-            let listener_sessions = sessions.clone();
-            let listener_executor = executor.clone();
-            let listener_slot_counts = job_slot_counts.clone();
+            info!(addr = %config.listen_addr, port = config.port, "listening for incoming server connections");
             #[expect(clippy::disallowed_methods, reason = "returns once the worker stops")]
-            tokio::spawn(async move {
-                if let Err(e) = listener::start_listener(
-                    listener_config,
-                    listener_stop,
-                    listener_sessions,
-                    listener_executor,
-                    listener_slot_counts,
-                )
-                .await
-                {
-                    error!(error = %e, "listener failed");
-                }
-            });
+            tokio::spawn(listener::accept_connections(
+                listener,
+                incoming.clone(),
+                config.clone(),
+                executor.clone(),
+                job_slot_counts.clone(),
+            ));
         }
 
         sd_notify::notify(&[sd_notify::NotifyState::Ready])?;
@@ -225,14 +223,14 @@ fn main() -> Result<()> {
                 let worker = Worker::start(config.clone(), executor.clone(), job_slot_counts);
                 #[cfg(feature = "exec")]
                 worker.register_resumed_jobs(resumed);
-                run_outbound(worker, &server_url, stop, &sessions, config.exit_limits()).await
+                run_outbound(worker, &server_url, stop, &incoming, config.exit_limits()).await
             }
             None => {
                 #[cfg(feature = "exec")]
                 if let Some(exec) = &exec {
                     exec.stop_resumed(resumed).await;
                 }
-                serve_incoming_only(&stop, &sessions, config.exit_limits()).await;
+                serve_incoming_only(&stop, &incoming, config.exit_limits()).await;
                 Ok(())
             }
         };
@@ -302,37 +300,38 @@ async fn start_exec_host(
 
 async fn serve_incoming_only(
     stop: &CancellationToken,
-    sessions: &TaskTracker,
+    incoming: &IncomingConnections,
     limits: exit_clock::ExitLimits,
 ) {
     info!("no server URL; serving incoming server connections only");
     tokio::select! {
         _ = stop.cancelled() => {}
-        () = exit_deadline(limits) => {}
+        () = exit_clock::clock().wait_for_exit_limit(&limits) => {}
     }
     info!("shutdown requested or exit limit reached");
-    wait_for_inbound_sessions(sessions).await;
+    incoming.stop_accepting_and_wait_for_sessions().await;
+    stop.cancel();
 }
 
 async fn run_outbound(
     worker: Worker<Disconnected>,
     server_url: &str,
     stop: CancellationToken,
-    sessions: &TaskTracker,
+    incoming: &IncomingConnections,
     limits: exit_clock::ExitLimits,
 ) -> Result<()> {
     let mut backoff = INITIAL_BACKOFF;
 
     let initial = tokio::select! {
         _ = stop.cancelled() => None,
-        () = exit_deadline(limits) => None,
+        () = exit_clock::clock().wait_for_exit_limit(&limits) => None,
         conn = async {
             loop {
                 match worker.connect(server_url).await {
                     Ok(conn) => break conn,
                     Err(e) => {
                         error!(
-                            error = %e,
+                            error = %format!("{e:#}"),
                             delay_secs = backoff.as_secs(),
                             "connection failed; retrying"
                         );
@@ -345,8 +344,9 @@ async fn run_outbound(
     };
     let Some(conn) = initial else {
         info!("shutdown requested or exit limit reached during initial connect");
+        drop(worker);
+        incoming.stop_accepting_and_wait_for_sessions().await;
         stop.cancel();
-        wait_for_inbound_sessions(sessions).await;
         return Ok(());
     };
     let mut worker = worker.into_connected(conn);
@@ -358,7 +358,7 @@ async fn run_outbound(
         if stop.is_cancelled() {
             info!("worker stopped or reached an exit limit; tearing down");
             drop(disconnected);
-            wait_for_inbound_sessions(sessions).await;
+            incoming.stop_accepting_and_wait_for_sessions().await;
             return Ok(());
         }
 
@@ -383,14 +383,14 @@ async fn run_outbound(
                 SessionEnd::from(outcome)
             }
             Err(e) => {
-                error!(error = %e, delay_secs = backoff.as_secs(), "dispatch loop error; reconnecting");
+                error!(error = %format!("{e:#}"), delay_secs = backoff.as_secs(), "dispatch loop error; reconnecting");
                 SessionEnd::Served
             }
         };
 
         let reconnected = tokio::select! {
             _ = stop.cancelled() => None,
-            () = exit_deadline(limits) => None,
+            () = exit_clock::clock().wait_for_exit_limit(&limits) => None,
             conn = retry_reconnect(
                 async || disconnected.connect(server_url).await,
                 |delay| tokio::time::sleep(delay),
@@ -406,8 +406,9 @@ async fn run_outbound(
             }
             None => {
                 info!("shutdown requested or exit limit reached during reconnect");
+                drop(disconnected);
+                incoming.stop_accepting_and_wait_for_sessions().await;
                 stop.cancel();
-                wait_for_inbound_sessions(sessions).await;
                 return Ok(());
             }
         }
@@ -450,25 +451,6 @@ fn install_reload_handler(secrets: Arc<WorkerSecrets>) {
             }
         }
     });
-}
-
-async fn exit_deadline(limits: exit_clock::ExitLimits) {
-    match exit_clock::clock().deadline(&limits) {
-        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn wait_for_inbound_sessions(sessions: &TaskTracker) {
-    sessions.close();
-    if !sessions.is_empty() {
-        info!(
-            sessions = sessions.len(),
-            "waiting for inbound sessions to stop"
-        );
-    }
-
-    sessions.wait().await;
 }
 
 async fn next_stop_signal() {

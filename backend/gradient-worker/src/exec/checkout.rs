@@ -114,7 +114,7 @@ async fn checkout_uploaded_tree(
         {
             let error =
                 remove_user_name_and_password_from_urls_in_error_text(&format!("{error:#}"));
-            let _ = updater
+            updater
                 .send_log_note(&format!(
                     "cannot clone commit {commit} from {shown_url}, so /work has the uploaded files without the history of that repository: {error}"
                 ))
@@ -184,7 +184,7 @@ async fn clone_commit(
     let git_credentials = credentials.git_credentials_for_clone_and_fetch();
     let ssh = git_credentials.ssh_git_private_key_and_known_hosts.clone();
     let (dir, commit) = (work.to_path_buf(), commit.to_owned());
-    let cloned = tokio::task::spawn_blocking(move || {
+    let cloned = gradient_sources::run_cancellable_git_operation(move || {
         gradient_sources::checkout_commit_into(&dir, &url, &commit, submodules, &git_credentials)
     })
     .await

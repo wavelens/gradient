@@ -12,6 +12,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 #[cfg(feature = "exec")]
 use futures::future::BoxFuture;
+use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::sync::Mutex;
 use gradient_wire::messages::{
     CachedPath, ClientMessage, GuestChannelKind, JobKind, RunningAssignment,
@@ -45,6 +46,7 @@ use super::slots::{JOB_KINDS_BY_INDEX, SessionSlotUsage};
 pub(super) type JobDone = (String, Result<()>);
 
 const GUEST_CHANNEL_INBOX: usize = 256;
+const CLOSE_RESERVED_SLOTS: usize = 64 * 1024;
 
 pub(super) struct ActiveJob {
     pub(super) kind: JobKind,
@@ -66,6 +68,13 @@ pub(super) struct JobRegistry {
     running: HashMap<String, ActiveJob>,
     channel_jobs: HashMap<u64, String>,
     done_tx: mpsc::UnboundedSender<JobDone>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum GuestCommandDelivery {
+    Delivered,
+    NoRunningJob,
+    QueueFull { channel_id: u64 },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -128,7 +137,7 @@ impl JobRegistry {
         let assignment_id = AssignmentHandle::new(assignment_id);
         let (abort, abort_rx) = AbortSignal::channel();
         let timeline = JobTimeline::new();
-        let (commands, inbox) = mpsc::channel(GUEST_CHANNEL_INBOX);
+        let (commands, inbox) = mpsc::channel(GUEST_CHANNEL_INBOX + CLOSE_RESERVED_SLOTS);
         let (keep_vm_running, keep_vm_running_updates) = watch::channel(false);
         let (stop_at_phase_end, stop_at_phase_end_updates) = watch::channel(false);
         let (read_bytes_by_guest_channel_sender, channel_read_totals_watch) =
@@ -212,42 +221,70 @@ impl JobRegistry {
         channel_id: u64,
         kind: GuestChannelKind,
         max_unread_output_bytes: Option<u64>,
-    ) -> bool {
+    ) -> GuestCommandDelivery {
         let Some(commands) = self
             .running
             .get(job_id)
             .and_then(|job| job.guest_channels.as_ref())
         else {
-            return false;
+            return GuestCommandDelivery::NoRunningJob;
         };
-        if commands
-            .try_send(GuestChannelCommand::Open {
-                channel_id,
-                kind,
-                max_unread_output_bytes,
-            })
-            .is_err()
-        {
-            return false;
+        if commands.capacity() <= CLOSE_RESERVED_SLOTS {
+            return GuestCommandDelivery::QueueFull { channel_id };
+        }
+        let open = GuestChannelCommand::Open {
+            channel_id,
+            kind,
+            max_unread_output_bytes,
+        };
+        if commands.try_send(open).is_err() {
+            return GuestCommandDelivery::NoRunningJob;
         }
         self.channel_jobs.insert(channel_id, job_id.to_owned());
-        true
+        GuestCommandDelivery::Delivered
     }
 
-    pub(super) fn route_guest_channel(&mut self, command: GuestChannelCommand) -> bool {
+    pub(super) fn route_guest_channel(
+        &mut self,
+        command: GuestChannelCommand,
+    ) -> GuestCommandDelivery {
         let channel_id = match &command {
             GuestChannelCommand::Data { channel_id, .. }
             | GuestChannelCommand::Resize { channel_id, .. } => *channel_id,
             GuestChannelCommand::Close { channel_id } => {
-                let channel_id = *channel_id;
-                let routed = self.send_to_channel_job(channel_id, command);
-                self.remove_guest_channel_client_read_byte_count(channel_id);
-                self.channel_jobs.remove(&channel_id);
-                return routed;
+                return self.close_guest_channel(*channel_id);
             }
-            GuestChannelCommand::Open { .. } | GuestChannelCommand::CloseAll => return false,
+            GuestChannelCommand::Open { .. } | GuestChannelCommand::CloseAll => {
+                return GuestCommandDelivery::NoRunningJob;
+            }
         };
-        self.send_to_channel_job(channel_id, command)
+        let Some(commands) = self.guest_channel_queue(channel_id) else {
+            return GuestCommandDelivery::NoRunningJob;
+        };
+        if commands.capacity() <= CLOSE_RESERVED_SLOTS {
+            self.close_guest_channel(channel_id);
+            return GuestCommandDelivery::QueueFull { channel_id };
+        }
+        match commands.try_send(command) {
+            Ok(()) => GuestCommandDelivery::Delivered,
+            Err(_) => GuestCommandDelivery::NoRunningJob,
+        }
+    }
+
+    fn close_guest_channel(&mut self, channel_id: u64) -> GuestCommandDelivery {
+        let closed = self
+            .guest_channel_queue(channel_id)
+            .is_some_and(|commands| {
+                commands
+                    .try_send(GuestChannelCommand::Close { channel_id })
+                    .is_ok()
+            });
+        self.remove_guest_channel_client_read_byte_count(channel_id);
+        self.channel_jobs.remove(&channel_id);
+        match closed {
+            true => GuestCommandDelivery::Delivered,
+            false => GuestCommandDelivery::NoRunningJob,
+        }
     }
 
     pub(super) fn record_guest_channel_total_output_bytes_read(&self, channel_id: u64, total: u64) {
@@ -284,20 +321,9 @@ impl JobRegistry {
             .and_then(|job_id| self.running.get(job_id))
     }
 
-    fn send_to_channel_job(&self, channel_id: u64, command: GuestChannelCommand) -> bool {
+    fn guest_channel_queue(&self, channel_id: u64) -> Option<&mpsc::Sender<GuestChannelCommand>> {
         self.find_active_job_by_guest_channel_id(channel_id)
             .and_then(|job| job.guest_channels.as_ref())
-            .is_some_and(|commands| match commands.try_send(command) {
-                Ok(()) => true,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    warn!(
-                        channel_id,
-                        "Guest channel frame dropped. The exec job does not read its channel inbox fast enough."
-                    );
-                    true
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => false,
-            })
     }
 
     pub(super) fn close_guest_channels(&mut self) {
@@ -402,6 +428,7 @@ pub(crate) struct WorkerJobs {
     pub(super) eval_shard_replies: EvalShardReplies,
     pub(super) uploads: UploadClient,
     eval_result_batch_byte_limit: usize,
+    pub(super) http_client_for_user_urls: Mutex<HttpClientForUserSuppliedUrls>,
     pub(super) writer: ReconnectingWriter,
     slot_usage: SessionSlotUsage,
     reporting: Mutex<HashMap<String, JobKind>>,
@@ -415,9 +442,7 @@ pub(super) async fn report_when_drained(
     done_tx: mpsc::UnboundedSender<JobDone>,
     done: JobDone,
 ) {
-    if let Err(e) = log.flush(writer).await {
-        warn!(job_id = %done.0, error = %e, "Failed to send or buffer the last log line of the job");
-    }
+    log.flush(writer).await;
     tokio::select! {
         () = log.drained() => {
             let _ = done_tx.send(done);
@@ -478,6 +503,9 @@ impl WorkerJobs {
             uploads,
             eval_result_batch_byte_limit: usize::try_from(config.eval.chunk_bytes)
                 .unwrap_or(usize::MAX),
+            http_client_for_user_urls: Mutex::new(
+                HttpClientForUserSuppliedUrls::shared_public_only().clone(),
+            ),
             writer,
             slot_usage,
             reporting: Mutex::default(),
@@ -604,6 +632,7 @@ impl WorkerJobs {
             log,
         )
         .with_eval_result_batch_byte_limit(self.eval_result_batch_byte_limit)
+        .with_http_client_for_user_urls(self.http_client_for_user_urls.lock().clone())
     }
 
     pub(super) fn log(&self, job_id: &str) -> JobLog {
@@ -1162,7 +1191,10 @@ mod tests {
             .to_vec(),
         };
 
-        assert!(jobs.open_guest_channel("exec:b", 9, GuestChannelKind::Console, Some(1024)));
+        assert_eq!(
+            jobs.open_guest_channel("exec:b", 9, GuestChannelKind::Console, Some(1024)),
+            GuestCommandDelivery::Delivered
+        );
         assert_eq!(
             b.exec_inbox.channels.try_recv().ok(),
             Some(GuestChannelCommand::Open {
@@ -1172,10 +1204,70 @@ mod tests {
             })
         );
         assert!(a.exec_inbox.channels.try_recv().is_err());
-        assert!(jobs.route_guest_channel(data(9)));
+        assert_eq!(
+            jobs.route_guest_channel(data(9)),
+            GuestCommandDelivery::Delivered
+        );
         assert_eq!(b.exec_inbox.channels.try_recv().ok(), Some(data(9)));
-        assert!(!jobs.open_guest_channel("exec:x", 10, GuestChannelKind::Console, None));
-        assert!(!jobs.route_guest_channel(data(10)));
+        assert_eq!(
+            jobs.open_guest_channel("exec:x", 10, GuestChannelKind::Console, None),
+            GuestCommandDelivery::NoRunningJob
+        );
+        assert_eq!(
+            jobs.route_guest_channel(data(10)),
+            GuestCommandDelivery::NoRunningJob
+        );
+    }
+
+    #[test]
+    fn a_full_queue_closes_the_channel_and_never_drops_a_close() {
+        let (mut jobs, _done_rx) = registry();
+        let mut job = jobs.register(
+            "exec:a".to_owned(),
+            JobKind::Exec,
+            "d-a".to_owned(),
+            None,
+            log(),
+            false,
+        );
+        let mut open = |channel_id| {
+            jobs.open_guest_channel("exec:a", channel_id, GuestChannelKind::Console, None)
+        };
+        assert_eq!(open(8), GuestCommandDelivery::Delivered);
+        assert_eq!(open(9), GuestCommandDelivery::Delivered);
+        let input = GuestChannelCommand::Data {
+            channel_id: 9,
+            data: vec![0],
+        };
+        for _ in 2..GUEST_CHANNEL_INBOX {
+            assert_eq!(
+                jobs.route_guest_channel(input.clone()),
+                GuestCommandDelivery::Delivered
+            );
+        }
+
+        assert_eq!(
+            jobs.route_guest_channel(input.clone()),
+            GuestCommandDelivery::QueueFull { channel_id: 9 }
+        );
+        assert_eq!(
+            jobs.route_guest_channel(input),
+            GuestCommandDelivery::NoRunningJob
+        );
+        assert_eq!(
+            jobs.route_guest_channel(GuestChannelCommand::Close { channel_id: 8 }),
+            GuestCommandDelivery::Delivered
+        );
+
+        let queued: Vec<_> =
+            std::iter::from_fn(|| job.exec_inbox.channels.try_recv().ok()).collect();
+        assert_eq!(
+            queued[GUEST_CHANNEL_INBOX..],
+            [
+                GuestChannelCommand::Close { channel_id: 9 },
+                GuestChannelCommand::Close { channel_id: 8 }
+            ]
+        );
     }
 
     #[test]
@@ -1190,7 +1282,7 @@ mod tests {
             false,
         );
         let mut channel_read_totals_watch = job.exec_inbox.channel_read_totals_watch.clone();
-        assert!(jobs.open_guest_channel("exec:a", 9, GuestChannelKind::Console, Some(1024)));
+        jobs.open_guest_channel("exec:a", 9, GuestChannelKind::Console, Some(1024));
 
         jobs.record_guest_channel_total_output_bytes_read(9, 500);
         jobs.record_guest_channel_total_output_bytes_read(10, 700);
@@ -1202,7 +1294,7 @@ mod tests {
         jobs.record_guest_channel_total_output_bytes_read(9, 300);
         assert!(!channel_read_totals_watch.has_changed().unwrap());
 
-        assert!(jobs.route_guest_channel(GuestChannelCommand::Close { channel_id: 9 }));
+        jobs.route_guest_channel(GuestChannelCommand::Close { channel_id: 9 });
         assert!(channel_read_totals_watch.borrow().is_empty());
         assert!(job.exec_inbox.channels.try_recv().is_ok());
     }
@@ -1271,8 +1363,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = JobLog::open(dir.path(), "build:1", JOB_LOG_BUFFER_CAP);
         let writer = ReconnectingWriter::new();
-        log.send(&writer, b"unsent".to_vec()).await.unwrap();
-        log.flush(&writer).await.unwrap();
+        log.send(&writer, b"unsent".to_vec()).await;
+        log.flush(&writer).await;
         assert!(dir.path().join("build_1.log").exists());
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         drop(done_rx);
@@ -1303,7 +1395,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = JobLog::open(dir.path(), "build:1", JOB_LOG_BUFFER_CAP);
         let sent = SentChunks::default();
-        log.send(&sent, b"last line\n".to_vec()).await.unwrap();
+        log.send(&sent, b"last line\n".to_vec()).await;
         let (done_tx, mut done_rx) = mpsc::unbounded_channel();
 
         report_when_drained(log, &sent, done_tx, ("build:1".to_owned(), Ok(()))).await;

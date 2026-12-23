@@ -84,5 +84,6 @@ zstd                  = { workspace = true }
 harmonia-daemon       = { workspace = true }
 gradient-test-support = { workspace = true }
 gradient-types        = { workspace = true, features = ["test-functions"] }
+gradient-util         = { workspace = true, features = ["test-functions"] }
 tokio                 = { workspace = true, features = ["test-util"] }
 wiremock              = { workspace = true }

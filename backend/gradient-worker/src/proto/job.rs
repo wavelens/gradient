@@ -13,6 +13,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
+use gradient_util::error_cause_chain_formatting::truncate_error_text;
+use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_base_url::presigned_url_without_signature_credential_user_info_and_fragment_for_error_and_log_messages_or_placeholder;
 use gradient_wire::messages::{
     BuildMetrics, BuildOutput, CachedPath, ClientMessage, CompressedNar, DiscoveredDerivation,
@@ -65,6 +67,7 @@ pub struct JobUpdater {
     pub(crate) uploads: UploadClient,
     pub(crate) log: JobLog,
     pub(crate) eval_result_batch_byte_limit: usize,
+    pub(crate) http_client_for_user_urls: HttpClientForUserSuppliedUrls,
 }
 
 async fn passthrough_blob(
@@ -172,9 +175,10 @@ pub struct PulledSegments {
 async fn fetch_segments(
     fetch: Vec<SegmentFetch>,
     pending: &mut PendingPull,
+    http_client_for_user_urls: &HttpClientForUserSuppliedUrls,
 ) -> Vec<(String, Vec<u8>)> {
     let presigned = futures::future::join_all(fetch.iter().filter_map(|f| match &f.source {
-        SegmentSource::Presigned { url } => Some(download_segment(url)),
+        SegmentSource::Presigned { url } => Some(download_segment(url, http_client_for_user_urls)),
         SegmentSource::Inline { .. } => None,
     }));
     let inline = async {
@@ -221,26 +225,27 @@ async fn inline_segment(pending: &mut PendingPull, size_bytes: u64) -> Result<Ve
     Ok(bytes)
 }
 
-async fn download_segment(url: &UrlWithSecretQuery) -> Result<Vec<u8>> {
+async fn download_segment(
+    url: &UrlWithSecretQuery,
+    http_client_for_user_urls: &HttpClientForUserSuppliedUrls,
+) -> Result<Vec<u8>> {
     let presigned_url_without_query_string =
         presigned_url_without_signature_credential_user_info_and_fragment_for_error_and_log_messages_or_placeholder(url.as_full_url_with_access_credential_query());
-    Ok(gradient_worker_client::http::download_client()
-        .get(url.as_full_url_with_access_credential_query())
-        .timeout(gradient_util::http::DEFAULT_TIMEOUT)
-        .send()
+    let download = async {
+        let response = gradient_worker_client::http::download_binary_cache_file(
+            url.as_full_url_with_access_credential_query(),
+            http_client_for_user_urls,
+        )
+        .await?;
+        let body = async { response.error_for_status()?.bytes().await };
+        let body = body.await.map_err(reqwest::Error::without_url)?;
+        anyhow::Ok(body.to_vec())
+    };
+    tokio::time::timeout(gradient_util::http::DEFAULT_TIMEOUT, download)
         .await
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| format!("eval-cache GET {presigned_url_without_query_string}"))?
-        .error_for_status()
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| {
-            format!("eval-cache GET {presigned_url_without_query_string} returned non-2xx")
-        })?
-        .bytes()
-        .await
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| format!("read eval-cache body of {presigned_url_without_query_string}"))?
-        .to_vec())
+        .map_err(anyhow::Error::from)
+        .flatten()
+        .with_context(|| format!("eval-cache GET {presigned_url_without_query_string}"))
 }
 
 impl JobUpdater {
@@ -280,7 +285,13 @@ impl JobUpdater {
             uploads,
             log,
             eval_result_batch_byte_limit: gradient_wire::constants::BULK_CHUNK_SIZE,
+            http_client_for_user_urls: HttpClientForUserSuppliedUrls::shared_public_only().clone(),
         }
+    }
+
+    pub fn with_http_client_for_user_urls(mut self, client: HttpClientForUserSuppliedUrls) -> Self {
+        self.http_client_for_user_urls = client;
+        self
     }
 
     pub fn with_eval_result_batch_byte_limit(mut self, bytes: usize) -> Self {
@@ -309,6 +320,7 @@ impl JobUpdater {
             uploads: self.uploads.clone(),
             log: self.log.clone(),
             eval_result_batch_byte_limit: self.eval_result_batch_byte_limit,
+            http_client_for_user_urls: self.http_client_for_user_urls.clone(),
         }
     }
 
@@ -342,7 +354,7 @@ impl JobUpdater {
 
         let segments = self
             .within_session(session, async {
-                Ok(fetch_segments(fetch, &mut pending).await)
+                Ok(fetch_segments(fetch, &mut pending, &self.http_client_for_user_urls).await)
             })
             .await?;
         let bytes = segments.iter().map(|(_, s)| s.len() as u64).sum();
@@ -599,6 +611,7 @@ impl JobUpdater {
     }
 
     async fn request_nar(&self, store_path: &str, tally: Tally) -> Result<Option<NarPayload>> {
+        let _permit = self.nar_recv.acquire_permit().await?;
         loop {
             let session = self.writer.attached().await;
             let pending = self.nar_recv.register(&self.job_id, store_path);
@@ -704,20 +717,20 @@ impl JobUpdater {
         self.send_update(JobUpdateKind::Stage(stage)).await
     }
 
-    pub async fn send_log_chunk(&self, data: Vec<u8>) -> Result<()> {
-        self.log.send(&self.writer, data).await
+    pub async fn send_log_chunk(&self, data: Vec<u8>) {
+        self.log.send(&self.writer, data).await;
     }
 
     #[cfg(feature = "exec")]
-    pub async fn send_log_note(&self, line: &str) -> Result<()> {
+    pub async fn send_log_note(&self, line: &str) {
         self.log
             .send_note(&self.writer, format!("\n{line}\n").into_bytes())
-            .await
+            .await;
     }
 
     #[cfg(feature = "exec")]
-    pub async fn skip_log_bytes(&self, bytes: u64) -> Result<()> {
-        self.log.skip(bytes).await
+    pub async fn skip_log_bytes(&self, bytes: u64) {
+        self.log.skip(bytes).await;
     }
 
     #[cfg(feature = "exec")]
@@ -1013,7 +1026,8 @@ impl JobReporter for JobUpdater {
     }
 
     async fn send_log_chunk(&mut self, data: Vec<u8>) -> Result<()> {
-        self.log.send(&self.writer, data).await
+        JobUpdater::send_log_chunk(self, data).await;
+        Ok(())
     }
 
     async fn send_eval_message(
@@ -1027,7 +1041,7 @@ impl JobReporter for JobUpdater {
                 job_id: self.job_id.clone(),
                 level,
                 source: source.to_owned(),
-                message: message.to_owned(),
+                message: truncate_error_text(message),
             })
             .await
     }

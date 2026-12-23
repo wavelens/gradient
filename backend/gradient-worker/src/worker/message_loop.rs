@@ -7,16 +7,19 @@
 use crate::executor::input_fetch::{
     InputDownloader, InputFetchJob, SubprocessDownloader, UpdaterFetchReport, fetch_input,
 };
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 #[cfg(feature = "exec")]
 use gradient_vm::AddressLease;
 use gradient_wire::messages::{
     BuildFailureKind, CachedPath, ClientMessage, ClusterAddress, ClusterMembership, ClusterPeer,
     GuestChannelKind, JOB_LIMITS_SINCE, Job, JobKind, JobPhaseSpan, ServerMessage,
 };
+use gradient_wire::types::WorkerDiskSpace;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -26,22 +29,25 @@ use crate::exec::exec_messages::{ExecInbox, GuestChannelCommand};
 #[cfg(feature = "exec")]
 use crate::exec::job::lease_guest_address;
 use crate::executor::eval_split::SplitMember;
-use crate::executor::failure::run_job_catching_panic;
+use crate::executor::failure::{BuildError, run_job_catching_panic};
 use crate::executor::timeline::{JobTimeline, TimelineSnapshot};
 use crate::executor::{AbortSignal, EarlyBuildInputs, JobExecutor};
 use crate::exit_clock;
 use crate::proto::credentials::{CredentialStore, JobCredentials};
 use crate::proto::job::JobUpdater;
+use gradient_util::error_cause_chain_formatting::truncate_error_text;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_worker_client::connection::{ProtoReader, ProtoWriter};
 use gradient_worker_client::correlation::AssignmentHandle;
 
 use super::cluster::{ClusterChannels, ClusterHolds, ClusterStart, HeldJob};
-use super::jobs::{Readoption, WorkerJobs, report_when_drained};
+use super::jobs::{GuestCommandDelivery, Readoption, WorkerJobs, report_when_drained};
 use super::local_store_path_bloom_filter_sender::BloomFilterRebuildLastStartAndRunningTaskHandle;
 use super::slots::{JOB_KINDS_BY_INDEX, SessionSlots, job_kind_index};
 
 const STOP_BUDGET: Duration = Duration::from_secs(5);
+const GUEST_CHANNEL_QUEUE_FULL: &str = "the job does not read the channel input fast enough";
+const BUILD_JOB_TRANSFER_TIMEOUT_EXTRA: Duration = Duration::from_secs(60 * 60);
 const WORKER_UNRECLAIMABLE_RAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +80,7 @@ pub(super) async fn run_message_loop(
     #[cfg(feature = "exec")]
     let _vm_report = state.spawn_vm_report();
 
+    state.check_disk_space().await;
     info!("entering dispatch loop");
 
     loop {
@@ -192,7 +199,9 @@ pub(super) struct MessageLoopState {
     executor: JobExecutor,
     downloader: Arc<dyn InputDownloader>,
     fetches: tokio::task::JoinSet<()>,
+    download_abort_handles: HashMap<String, tokio::task::AbortHandle>,
     config: WorkerConfig,
+    disk_space: Option<WorkerDiskSpace>,
     draining: bool,
     server_draining: bool,
     warm_guests_stopped: bool,
@@ -214,6 +223,8 @@ impl MessageLoopState {
     ) -> Self {
         let channels = ClusterChannels::new(writer.clone());
         session_slots.mark_connected();
+        *jobs.http_client_for_user_urls.lock() =
+            http_client_for_git_urls_limited_to_allowed_destinations.clone();
         Self {
             writer,
             side,
@@ -230,8 +241,10 @@ impl MessageLoopState {
                 executor.evaluator.resolver().config().clone(),
             )),
             fetches: tokio::task::JoinSet::new(),
+            download_abort_handles: HashMap::new(),
             executor,
             config,
+            disk_space: None,
             draining: false,
             server_draining: false,
             warm_guests_stopped: false,
@@ -297,7 +310,7 @@ impl MessageLoopState {
     }
 
     fn job_limit_for_kind(&self, kind: &JobKind) -> u32 {
-        if self.draining {
+        if self.draining || self.disk_space.is_some_and(|disk| disk.nearly_full) {
             0
         } else if self.speaks_job_limits() {
             self.session_slots.job_limit_for_kind(kind)
@@ -608,7 +621,8 @@ impl MessageLoopState {
                     .record_guest_channel_total_output_bytes_read(channel_id, total);
             }
             ServerMessage::GuestChannelData { channel_id, data } => {
-                self.route_guest_channel(GuestChannelCommand::Data { channel_id, data });
+                self.route_guest_channel(GuestChannelCommand::Data { channel_id, data })
+                    .await;
             }
             ServerMessage::GuestChannelResize {
                 channel_id,
@@ -619,10 +633,12 @@ impl MessageLoopState {
                     channel_id,
                     cols,
                     rows,
-                });
+                })
+                .await;
             }
             ServerMessage::CloseGuestChannel { channel_id } => {
-                self.route_guest_channel(GuestChannelCommand::Close { channel_id });
+                self.route_guest_channel(GuestChannelCommand::Close { channel_id })
+                    .await;
             }
             ServerMessage::ExecKeepVmRunning {
                 job_id,
@@ -650,28 +666,47 @@ impl MessageLoopState {
         kind: GuestChannelKind,
         max_unread_output_bytes: Option<u64>,
     ) {
-        let opened = self.jobs.registry.lock().open_guest_channel(
+        let delivery = self.jobs.registry.lock().open_guest_channel(
             job_id,
             channel_id,
             kind,
             max_unread_output_bytes,
         );
-        if opened {
-            return;
-        }
-        let refused = ClientMessage::CloseGuestChannel {
-            channel_id,
-            exit_code: None,
-            message: Some("the exec job is not running".to_owned()),
-        };
-        if let Err(e) = self.jobs.writer.send_now(refused).await {
-            debug!(%job_id, channel_id, error = %e, "guest channel refusal not sent");
+        match delivery {
+            GuestCommandDelivery::Delivered => {}
+            GuestCommandDelivery::NoRunningJob => {
+                self.report_closed_guest_channel(channel_id, "the exec job is not running")
+                    .await;
+            }
+            GuestCommandDelivery::QueueFull { channel_id } => {
+                self.report_closed_guest_channel(channel_id, GUEST_CHANNEL_QUEUE_FULL)
+                    .await;
+            }
         }
     }
 
-    fn route_guest_channel(&self, command: GuestChannelCommand) {
-        if !self.jobs.registry.lock().route_guest_channel(command) {
-            debug!("a guest channel frame for no running exec job was dropped");
+    async fn route_guest_channel(&self, command: GuestChannelCommand) {
+        let delivery = self.jobs.registry.lock().route_guest_channel(command);
+        match delivery {
+            GuestCommandDelivery::Delivered => {}
+            GuestCommandDelivery::NoRunningJob => {
+                debug!("a guest channel frame for no running exec job was dropped");
+            }
+            GuestCommandDelivery::QueueFull { channel_id } => {
+                self.report_closed_guest_channel(channel_id, GUEST_CHANNEL_QUEUE_FULL)
+                    .await;
+            }
+        }
+    }
+
+    async fn report_closed_guest_channel(&self, channel_id: u64, message: &str) {
+        let closed = ClientMessage::CloseGuestChannel {
+            channel_id,
+            exit_code: None,
+            message: Some(message.to_owned()),
+        };
+        if let Err(e) = self.jobs.writer.send_now(closed).await {
+            debug!(channel_id, error = %e, "guest channel close not sent");
         }
     }
 
@@ -743,7 +778,7 @@ impl MessageLoopState {
             _ => {
                 let error = format!("{e:#}");
                 error!(%job_id, %error, ?kind, phases = spans.len(), "job failed");
-                error
+                truncate_error_text(&error)
             }
         };
         ClientMessage::JobFailed {
@@ -758,16 +793,40 @@ impl MessageLoopState {
         }
     }
 
+    async fn check_disk_space(&mut self) {
+        let base_dir = self.config.base_dir.clone();
+        let disk_space = tokio::task::spawn_blocking(move || {
+            crate::metrics::read_worker_disk_space(Path::new("/nix/store"), &base_dir)
+        })
+        .await
+        .unwrap_or_default();
+        let nearly_full = |disk: Option<WorkerDiskSpace>| disk.is_some_and(|disk| disk.nearly_full);
+        match (nearly_full(self.disk_space), nearly_full(disk_space)) {
+            (false, true) => warn!(
+                ?disk_space,
+                "This worker's disk is almost full. No new jobs go to the worker until free space is available again."
+            ),
+            (true, false) => info!(
+                ?disk_space,
+                "Enough free space is available again on the disk of this worker. The worker can accept new jobs."
+            ),
+            _ => {}
+        }
+        self.disk_space = disk_space;
+    }
+
     /// A failed send is ending the session.
     /// The control lane is only staying full past its timeout when the peer has stopped reading.
     /// A peer that stalled without closing is never ending the read half.
     /// Warning and carrying on left the worker building jobs it could no longer report.
     async fn on_heartbeat(&mut self) -> Result<()> {
+        self.check_disk_space().await;
         send_live_metrics(
             &self.writer,
             self.config.build.cgroup.clone(),
             self.config.exit_limits(),
             self.executor.exec_inventory(),
+            self.disk_space,
         );
         let expired = self.holds.expired(std::time::Instant::now());
         self.report_released(expired, "cluster start timed out")
@@ -1027,13 +1086,24 @@ impl MessageLoopState {
         let downloader = Arc::clone(&self.downloader);
         let writer = self.writer.clone();
         let binpath_ssh = self.executor.binpath_ssh.clone();
-        self.fetches.spawn(async move {
+        let http_client_for_user_urls = self.jobs.http_client_for_user_urls.lock().clone();
+        let fetch_id = fetch.fetch_id.clone();
+        self.download_abort_handles
+            .retain(|_, download| !download.is_finished());
+        let download = self.fetches.spawn(async move {
             let fetch_id = fetch.fetch_id.clone();
             let report = UpdaterFetchReport {
                 updater,
                 session: writer,
             };
-            let outcome = fetch_input(fetch, &*downloader, &report, &binpath_ssh).await;
+            let outcome = fetch_input(
+                fetch,
+                &*downloader,
+                &report,
+                &binpath_ssh,
+                &http_client_for_user_urls,
+            )
+            .await;
             report.updater.uploads.forget_job(&fetch_id);
             if let Err(e) = report
                 .session
@@ -1043,6 +1113,7 @@ impl MessageLoopState {
                 warn!(error = %e, "input fetch answer not sent");
             }
         });
+        self.download_abort_handles.insert(fetch_id, download);
     }
 
     async fn on_start_cluster(&mut self, attempt: String, roster: Vec<ClusterPeer>) -> Result<()> {
@@ -1117,7 +1188,9 @@ impl MessageLoopState {
         if let Some(held) = self.holds.drop_job(&job_id) {
             return self.report_released(vec![held], "aborted by server").await;
         }
-        if !self.jobs.abort_job(&job_id) {
+        if let Some(download) = self.download_abort_handles.remove(&job_id) {
+            download.abort();
+        } else if !self.jobs.abort_job(&job_id) {
             debug!(%job_id, "abort for a job this worker does not run");
         }
         self.jobs.uploads.cancel_job(&job_id).await;
@@ -1204,7 +1277,7 @@ impl MessageLoopState {
             ?peers,
             "mid-connection AuthChallenge - sending AuthResponse"
         );
-        let peer_tokens = self.config.peer_tokens();
+        let peer_tokens = self.config.peer_tokens()?;
         let tokens = gradient_worker_client::connection::handshake::resolve_tokens_for_challenge(
             &peer_tokens,
             &peers,
@@ -1236,6 +1309,7 @@ fn send_live_metrics(
     daemon_cgroup: Option<std::path::PathBuf>,
     limits: exit_clock::ExitLimits,
     exec: Option<gradient_wire::types::ExecInventory>,
+    disk_space: Option<WorkerDiskSpace>,
 ) {
     let writer = writer.clone();
     #[expect(
@@ -1273,6 +1347,7 @@ fn send_live_metrics(
                     .map(|left| left.as_secs()),
                 exec: exec.map(Box::new),
                 running_build_cpu_ram_samples,
+                disk_space,
             })
             .await
         {
@@ -1304,8 +1379,9 @@ async fn run_job(
             until_aborted(run, abort).await
         }
         Job::Build(build_job) => {
+            let timeout_secs = build_job.build.timeout_secs;
             let run = executor.execute_build_job(build_job, updater, job_abort, early_inputs);
-            until_aborted(run, abort).await
+            run_build_job_with_timeout(until_aborted(run, abort), timeout_secs).await
         }
         Job::Exec(exec_job) => {
             executor
@@ -1320,6 +1396,23 @@ async fn run_job(
                 .await
         }
     }
+}
+
+async fn run_build_job_with_timeout(
+    run: impl std::future::Future<Output = Result<()>>,
+    timeout_secs: Option<u64>,
+) -> Result<()> {
+    let Some(timeout_secs) = timeout_secs else {
+        return run.await;
+    };
+    let limit = Duration::from_secs(timeout_secs).saturating_add(BUILD_JOB_TRANSFER_TIMEOUT_EXTRA);
+    tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
+        Err(BuildError::timeout(anyhow!(
+            "The build with its downloads and uploads took longer than {} seconds.",
+            limit.as_secs()
+        ))
+        .into())
+    })
 }
 
 fn failure_kind_reported_to_server(kind: BuildFailureKind, stopping: bool) -> BuildFailureKind {
@@ -1395,6 +1488,74 @@ mod tests {
             err.downcast_ref::<JobAborted>().is_some(),
             "reported as an abort, not a failure: {err:#}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_build_job_without_an_end_times_out_one_hour_after_the_limit_of_its_build() {
+        let started = tokio::time::Instant::now();
+
+        let error = run_build_job_with_timeout(std::future::pending(), Some(600))
+            .await
+            .unwrap_err();
+
+        assert_eq!(started.elapsed().as_secs(), 600 + 3600);
+        assert_eq!(
+            error.downcast_ref::<BuildError>().map(|e| e.kind),
+            Some(BuildFailureKind::Timeout)
+        );
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(90_000)).await;
+            Ok(())
+        };
+        assert!(run_build_job_with_timeout(slow, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_abort_from_the_server_stops_a_running_input_download() {
+        struct Endless(tokio::sync::mpsc::UnboundedSender<()>);
+
+        #[async_trait::async_trait]
+        impl InputDownloader for Endless {
+            async fn download(
+                &self,
+                _: String,
+                _: gradient_eval::nix_eval::EvalMode,
+                _: Vec<(String, String)>,
+                _: Arc<dyn gradient_eval::pool::DownloadSink>,
+            ) -> Result<String> {
+                self.0.send(()).unwrap();
+                std::future::pending().await
+            }
+        }
+
+        let (mut state, _server, _slots, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &["127.0.0.0/8".to_owned()],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let (started, mut downloads) = tokio::sync::mpsc::unbounded_channel();
+        state.downloader = Arc::new(Endless(started));
+        state.on_fetch_input(InputFetchJob {
+            fetch_id: "f1".into(),
+            project: "p1".into(),
+            request: r#"{"builtin":"fetchTarball","args":{"url":"http://127.0.0.1/a.tar.gz"}}"#
+                .into(),
+            ssh_key: None,
+            ssh_host_keys: Vec::new(),
+            https_git_credentials: Vec::new(),
+            needs_pure_eval_off: false,
+        });
+        downloads.recv().await.unwrap();
+
+        state
+            .on_abort_job("f1".into(), "nobody waits".into())
+            .await
+            .unwrap();
+
+        let ended = state.fetches.join_next().await.unwrap();
+        assert!(ended.unwrap_err().is_cancelled());
+        assert!(state.download_abort_handles.is_empty());
     }
 
     #[test]
@@ -1713,6 +1874,46 @@ mod tests {
                         .to_string()
                 },
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_with_an_almost_full_disk_takes_no_jobs_until_space_is_free() {
+        let (mut state, mut server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let disk_space = |nearly_full| {
+            Some(WorkerDiskSpace {
+                nearly_full,
+                ..WorkerDiskSpace::default()
+            })
+        };
+        let connected = connect_job_limits(&state, state.config.build.max_concurrent.get());
+        let limits_sent = |messages: Vec<ClientMessage>| {
+            messages
+                .into_iter()
+                .filter(|message| matches!(message, ClientMessage::JobLimit { .. }))
+                .collect::<Vec<_>>()
+        };
+
+        state.disk_space = disk_space(false);
+        state.send_changed_job_limits().await.unwrap();
+        assert_eq!(
+            limits_sent(read_messages_until_end_marker(&state, &mut server).await),
+            connected
+        );
+
+        state.disk_space = disk_space(true);
+        state.send_changed_job_limits().await.unwrap();
+        let stopped = limits_sent(read_messages_until_end_marker(&state, &mut server).await);
+        assert!(!stopped.is_empty());
+        assert!(
+            stopped
+                .iter()
+                .all(|message| matches!(message, ClientMessage::JobLimit { limit: 0, .. }))
         );
     }
 

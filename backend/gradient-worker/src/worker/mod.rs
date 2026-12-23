@@ -14,6 +14,7 @@ mod slots;
 mod vm_report;
 
 use std::marker::PhantomData;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -25,6 +26,7 @@ use crate::config::WorkerConfig;
 use crate::connection_state::{Connected, Disconnected, Side};
 #[cfg(feature = "exec")]
 use crate::exec::reattach::ResumedJob;
+use crate::executor::eval_cache_cleanup_by_size::trim_eval_cache;
 use crate::executor::{JobExecutor, WorkerEvaluator};
 use crate::nix::store::LocalNixStore;
 use crate::proto::credentials::parse_allowlist_entries_and_build_http_client;
@@ -43,6 +45,9 @@ use slots::SessionSlots;
 pub(crate) use jobs::clear_job_logs;
 
 const WRITER_FLUSH_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+const CONNECTION_POOL_REPLACE_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
 
 const NO_JOB_SESSION: u64 = 0;
 
@@ -232,6 +237,13 @@ pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor>
         config.eval_cache_dir(),
         config.eval.cache_share,
         config.eval.metrics,
+        (config.eval.request_timeout > 0)
+            .then(|| std::time::Duration::from_secs(config.eval.request_timeout)),
+    );
+    start_pool_refresh_and_cache_cleanup(
+        store.clone(),
+        config.eval_cache_dir().into(),
+        config.eval.max_eval_cache_mb.saturating_mul(1024 * 1024),
     );
     let gcroots = crate::nix::gcroots::GcRootKeeper::new(
         &config.gcroots_dir,
@@ -256,6 +268,37 @@ pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor>
         },
     );
     Ok(executor)
+}
+
+fn start_pool_refresh_and_cache_cleanup(
+    store: LocalNixStore,
+    eval_cache_dir: PathBuf,
+    max_eval_cache_bytes: u64,
+) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "outlives every session; ends with the process"
+    )]
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(CONNECTION_POOL_REPLACE_INTERVAL);
+        loop {
+            interval.tick().await;
+            store.reset_connection_pool();
+            let eval_cache_dir = eval_cache_dir.clone();
+            let trimmed = tokio::task::spawn_blocking(move || {
+                trim_eval_cache(&eval_cache_dir, max_eval_cache_bytes)
+            })
+            .await;
+            match trimmed {
+                Ok(Ok(0)) => {}
+                Ok(Ok(bytes)) => tracing::debug!(bytes, "deleted old eval cache files"),
+                Ok(Err(e)) => {
+                    warn!(error = %e, "Can't delete cache files from old evaluations.");
+                }
+                Err(e) => warn!(error = %e, "Can't delete cache files from old evaluations."),
+            }
+        }
+    });
 }
 
 #[cfg(feature = "exec")]
@@ -293,13 +336,13 @@ async fn perform_setup(
             perform_dialed_handshake(
                 conn,
                 peer_id,
-                config.accepted_server_tokens(),
+                config.accepted_server_tokens()?,
                 config.capabilities(),
             )
             .await?
         }
         Side::Outbound => {
-            perform_handshake(conn, peer_id, config.peer_tokens(), config.capabilities()).await?
+            perform_handshake(conn, peer_id, config.peer_tokens()?, config.capabilities()).await?
         }
     };
     info!(
@@ -366,7 +409,7 @@ async fn perform_setup(
 }
 
 #[cfg(test)]
-fn test_executor(gcroots: &std::path::Path) -> JobExecutor {
+pub(crate) fn test_executor(gcroots: &std::path::Path) -> JobExecutor {
     let store =
         LocalNixStore::connect_at("/var/empty/gradient-nonexistent.sock", 1).expect("lazy connect");
     let config = WorkerConfig::default();
@@ -379,6 +422,7 @@ fn test_executor(gcroots: &std::path::Path) -> JobExecutor {
             String::new(),
             false,
             false,
+            None,
         ),
         crate::nix::gcroots::GcRootKeeper::new(
             gcroots.to_str().expect("utf-8 path"),

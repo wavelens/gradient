@@ -15,6 +15,7 @@ pub use options::*;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use gradient_eval::pool::MemoryGuard;
 use gradient_secret::SecretString;
 use gradient_wire::types::GradientCapabilities;
@@ -29,22 +30,18 @@ pub fn host_system() -> String {
 }
 
 impl WorkerConfig {
-    pub fn peer_tokens(&self) -> Vec<(String, SecretString)> {
+    pub fn peer_tokens(&self) -> anyhow::Result<Vec<(String, SecretString)>> {
         let raw = if let Some(path) = &self.peers_file {
-            match std::fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "failed to read peers file; connecting in open mode");
-                    return vec![];
-                }
-            }
+            std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read the peers file {}", path.display()))?
         } else if let Some(s) = &self.peers {
             s.clone()
         } else {
-            return vec![];
+            return Ok(vec![]);
         };
 
-        raw.lines()
+        Ok(raw
+            .lines()
             .filter_map(|entry| {
                 let entry = entry.trim();
                 if entry.is_empty() || entry.starts_with('#') {
@@ -66,18 +63,20 @@ impl WorkerConfig {
                 }
                 Some((peer_id, SecretString::from(token)))
             })
-            .collect()
+            .collect())
     }
 
-    pub fn accepted_server_tokens(&self) -> Option<Vec<(String, String)>> {
-        let path = self.accepted_server_tokens_file.as_ref()?;
-        match std::fs::read_to_string(path) {
-            Ok(raw) => Some(parse_token_hashes(&raw)),
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "failed to read accepted server tokens file; rejecting every server");
-                Some(Vec::new())
-            }
-        }
+    pub fn accepted_server_tokens(&self) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        let Some(path) = &self.accepted_server_tokens_file else {
+            return Ok(None);
+        };
+        let raw = std::fs::read_to_string(path).with_context(|| {
+            format!(
+                "cannot read the accepted server tokens file {}",
+                path.display()
+            )
+        })?;
+        Ok(Some(parse_token_hashes(&raw)))
     }
 
     pub fn nar_partial_dir(&self) -> std::path::PathBuf {
@@ -253,11 +252,11 @@ mod tests {
 
     #[test]
     fn peer_tokens_keeps_only_well_formed_lines() {
-        assert!(WorkerConfig::default().peer_tokens().is_empty());
+        assert!(WorkerConfig::default().peer_tokens().unwrap().is_empty());
 
         let cfg = config_with_peers(&format!("peer1:{TOK64}\npeer2:{TOK64}"));
         assert_eq!(
-            cfg.peer_tokens(),
+            cfg.peer_tokens().unwrap(),
             vec![
                 ("peer1".to_owned(), SecretString::from(TOK64)),
                 ("peer2".to_owned(), SecretString::from(TOK64))
@@ -266,14 +265,14 @@ mod tests {
 
         let cfg = config_with_peers(&format!("\n# a comment line\npeer:{TOK64}\n\n"));
         assert_eq!(
-            cfg.peer_tokens(),
+            cfg.peer_tokens().unwrap(),
             vec![("peer".to_owned(), SecretString::from(TOK64))]
         );
 
         for bad in [TOK63, TOK65] {
             let cfg = config_with_peers(&format!("peer-bad:{bad}\npeer-ok:{TOK64}"));
             assert_eq!(
-                cfg.peer_tokens(),
+                cfg.peer_tokens().unwrap(),
                 vec![("peer-ok".to_owned(), SecretString::from(TOK64))],
                 "{bad}"
             );
@@ -281,13 +280,13 @@ mod tests {
 
         let cfg = config_with_peers(&format!(":tok64ok\npeer:\nnocolon\npeer-valid:{TOK64}"));
         assert_eq!(
-            cfg.peer_tokens(),
+            cfg.peer_tokens().unwrap(),
             vec![("peer-valid".to_owned(), SecretString::from(TOK64))]
         );
 
         let cfg = config_with_peers(&format!("*:{TOK64}"));
         assert_eq!(
-            cfg.peer_tokens(),
+            cfg.peer_tokens().unwrap(),
             vec![("*".to_owned(), SecretString::from(TOK64))]
         );
     }
@@ -302,12 +301,27 @@ mod tests {
             peers_file: Some(path.clone()),
             ..Default::default()
         };
-        let tokens = cfg.peer_tokens();
+        let tokens = cfg.peer_tokens().unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(
             tokens,
             vec![("peer-file".to_owned(), SecretString::from(TOK64))]
         );
+    }
+
+    #[test]
+    fn an_unreadable_token_file_is_an_error() {
+        let without_file = WorkerConfig::default().accepted_server_tokens();
+        assert_eq!(without_file.unwrap(), None);
+
+        let missing = Some(std::path::PathBuf::from("/nonexistent/tokens"));
+        let cfg = WorkerConfig {
+            peers_file: missing.clone(),
+            accepted_server_tokens_file: missing,
+            ..Default::default()
+        };
+        assert!(cfg.peer_tokens().is_err());
+        assert!(cfg.accepted_server_tokens().is_err());
     }
 
     #[test]
@@ -324,7 +338,7 @@ mod tests {
             ..Default::default()
         };
 
-        let tokens = cfg.accepted_server_tokens();
+        let tokens = cfg.accepted_server_tokens().unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(
             tokens,
@@ -336,19 +350,6 @@ mod tests {
                 ("*".to_string(), "abc123".to_string()),
             ])
         );
-    }
-
-    #[test]
-    fn accepted_server_tokens_need_a_readable_file() {
-        assert!(WorkerConfig::default().accepted_server_tokens().is_none());
-
-        let cfg = WorkerConfig {
-            accepted_server_tokens_file: Some(
-                "/nonexistent/gradient-accepted-server-tokens".into(),
-            ),
-            ..Default::default()
-        };
-        assert_eq!(cfg.accepted_server_tokens(), Some(vec![]));
     }
 
     #[test]

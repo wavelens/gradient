@@ -13,12 +13,13 @@ use anyhow::Result;
 use bytes::Bytes;
 use gradient_storage::{PartialStore, PartialWriter};
 use gradient_wire::messages::{CompressedNar, ServerMessage, TRANSFER_TIMEOUT};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, warn};
 
 const STAGE_QUEUE_DEPTH: usize = 8;
+const MAX_OPEN_REQUESTS: usize = 32;
 
 type Key = (String, String);
 
@@ -218,6 +219,12 @@ impl DownloadSink {
             None => Ok(Vec::new().into()),
         }
     }
+
+    pub async fn remove_partial_file(mut self) {
+        if let Some(sink) = self.0.take() {
+            sink.discard().await;
+        }
+    }
 }
 
 impl Drop for DownloadSink {
@@ -264,12 +271,27 @@ struct Inner {
 
 pub type PendingNarBatch = oneshot::Receiver<Vec<CompressedNar>>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct NarReceiver {
     inner: Arc<Mutex<Inner>>,
     partial: Option<PartialStore>,
     stagers: TaskTracker,
     downloads: crate::shared_download::SharedDownloads,
+    request_slots: Arc<Semaphore>,
+    nar_part_sent_tx: watch::Sender<()>,
+}
+
+impl Default for NarReceiver {
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+            partial: None,
+            stagers: TaskTracker::default(),
+            downloads: crate::shared_download::SharedDownloads::default(),
+            request_slots: Arc::new(Semaphore::new(MAX_OPEN_REQUESTS)),
+            nar_part_sent_tx: watch::Sender::new(()),
+        }
+    }
 }
 
 struct Waiter {
@@ -460,10 +482,16 @@ async fn stage_pull(
     }
 }
 
-async fn stalled(mut progress: watch::Receiver<u64>) {
-    while let Ok(Ok(())) = tokio::time::timeout(TRANSFER_TIMEOUT, progress.changed()).await {}
-    if progress.has_changed().is_err() {
-        std::future::pending::<()>().await;
+async fn stalled(mut progress: watch::Receiver<u64>, mut nar_part_sent: watch::Receiver<()>) {
+    loop {
+        let waits_for_first_byte = *progress.borrow_and_update() == 0;
+        tokio::select! {
+            changed = progress.changed() => if changed.is_err() {
+                std::future::pending::<()>().await;
+            },
+            Ok(()) = nar_part_sent.changed(), if waits_for_first_byte => {}
+            () = tokio::time::sleep(TRANSFER_TIMEOUT) => return,
+        }
     }
 }
 
@@ -479,6 +507,12 @@ impl NarReceiver {
         }
     }
 
+    pub fn free_disk_bytes(&self) -> Option<u64> {
+        gradient_storage::disk_space_of_dir(self.partial.as_ref()?.root())
+            .ok()
+            .map(|space| space.free_bytes)
+    }
+
     pub async fn resumable(&self, job_id: &str, store_path: &str) -> (u64, Option<String>) {
         let Some(store) = self.partial.as_ref() else {
             return (0, None);
@@ -487,6 +521,10 @@ impl NarReceiver {
             return (0, None);
         };
         (store.staged_len(&key).await, store.token(&key).await)
+    }
+
+    pub async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit> {
+        Ok(self.request_slots.clone().acquire_owned().await?)
     }
 
     pub fn shared_downloads(&self) -> &crate::shared_download::SharedDownloads {
@@ -540,7 +578,7 @@ impl NarReceiver {
         let key = (job_id.clone(), store_path.clone());
         let outcome = tokio::select! {
             delivered = rx => Ok(delivered),
-            () = stalled(progress) => Err(()),
+            () = stalled(progress, self.nar_part_sent_tx.subscribe()) => Err(()),
         };
         match outcome {
             Ok(Ok(Ok(payload))) => Ok(payload),
@@ -603,6 +641,7 @@ impl NarReceiver {
     }
 
     async fn accept_chunk(&self, job_id: &str, store_path: &str, chunk: NarChunk) {
+        self.nar_part_sent_tx.send_replace(());
         let key = (job_id.to_owned(), store_path.to_owned());
         let tx = {
             let g = self.inner.lock();
@@ -759,6 +798,7 @@ impl NarReceiver {
                 None
             }
             ServerMessage::NarBatch { job_id, nars } => {
+                self.nar_part_sent_tx.send_replace(());
                 let waiter = self.inner.lock().batch_reply_senders.remove(&job_id);
                 if waiter.is_none_or(|tx| tx.send(nars).is_err()) {
                     debug!(%job_id, "NarBatch with no waiter - discarding");
@@ -928,6 +968,37 @@ mod tests {
 
         let err = task.await.unwrap().expect_err("stalled transfer fails");
         assert!(err.to_string().contains("no progress"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_request_waits_while_the_server_sends_other_nars() {
+        let r = NarReceiver::new();
+        let (waiting, busy) = (r.clone(), r.clone());
+        let queued = tokio::spawn(async move { waiting.wait_for("j", "/nix/store/queued").await });
+        let _busy = tokio::spawn(async move { busy.wait_for("j", "/nix/store/busy").await });
+        tokio::task::yield_now().await;
+
+        for offset in 0..4 {
+            tokio::time::sleep(TRANSFER_TIMEOUT / 2).await;
+            r.accept_chunk("j", "/nix/store/busy", chunk(offset, b"x", false))
+                .await;
+        }
+        assert!(!queued.is_finished());
+
+        final_chunk(&r, "j", "/nix/store/queued", b"nar").await;
+        assert_eq!(bytes(queued.await.unwrap().unwrap()), b"nar");
+    }
+
+    #[tokio::test]
+    async fn a_worker_opens_a_limited_number_of_requests() {
+        let r = NarReceiver::new();
+        let mut open = Vec::new();
+        for _ in 0..MAX_OPEN_REQUESTS {
+            open.push(r.acquire_permit().await.unwrap());
+        }
+        assert_eq!(r.request_slots.available_permits(), 0);
+        open.pop();
+        drop(r.acquire_permit().await.unwrap());
     }
 
     async fn final_chunk_at(r: &NarReceiver, job: &str, path: &str, offset: u64, data: &[u8]) {

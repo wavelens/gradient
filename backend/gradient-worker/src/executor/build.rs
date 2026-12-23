@@ -451,14 +451,12 @@ pub(super) async fn forward_store_build_log(
             return;
         }
     };
-    if let Err(e) = updater.send_log_chunk(log.text).await {
-        warn!(error = %e, "failed to forward stored build log; continuing");
-    }
+    updater.send_log_chunk(log.text).await;
     if log.truncated {
         let note = format!(
             "\x1b[0m[gradient: stored build log truncated at {max_bytes} bytes (rate limit for the log)]\n"
         );
-        let _ = updater.send_log_chunk(note.into_bytes()).await;
+        updater.send_log_chunk(note.into_bytes()).await;
     }
     debug!(drv = %drv_path, truncated = log.truncated, "forwarded stored nix build log for already-built derivation");
 }
@@ -477,7 +475,6 @@ struct LogStreamStats {
     total_msgs: u64,
     forwarded_lines: u64,
     forwarded_bytes: u64,
-    send_failures: u64,
 }
 
 enum DrainOutcome {
@@ -521,27 +518,19 @@ where
                 Admission::Forward => {}
                 Admission::Skipped => continue,
                 Admission::Paused => {
-                    let _ = updater.send_log_chunk(LOG_PAUSED.to_vec()).await;
+                    updater.send_log_chunk(LOG_PAUSED.to_vec()).await;
                     warn!("build log rate limit exceeded; pausing the log");
                     continue;
                 }
                 Admission::Resumed { skipped_lines } => {
-                    let _ = updater
+                    updater
                         .send_log_chunk(log_resumed(skipped_lines).into_bytes())
                         .await;
                 }
             }
-            match updater.send_log_chunk(line.into_bytes()).await {
-                Ok(()) => {
-                    stats.forwarded_lines += 1;
-                    stats.forwarded_bytes += len as u64;
-                }
-
-                Err(e) => {
-                    stats.send_failures += 1;
-                    warn!(error = %e, "failed to forward build log chunk; continuing");
-                }
-            }
+            updater.send_log_chunk(line.into_bytes()).await;
+            stats.forwarded_lines += 1;
+            stats.forwarded_bytes += len as u64;
         }
     }
     Ok(DrainOutcome::Completed(stats))
@@ -553,7 +542,6 @@ fn log_stream_summary(stats: &LogStreamStats, drv_path: &str) {
         daemon_messages = stats.total_msgs,
         forwarded_lines = stats.forwarded_lines,
         forwarded_bytes = stats.forwarded_bytes,
-        send_failures = stats.send_failures,
         "build log stream drained"
     );
 

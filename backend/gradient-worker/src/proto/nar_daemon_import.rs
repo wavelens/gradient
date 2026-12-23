@@ -81,9 +81,17 @@ impl<'a> NarImporter<'a> {
         let store_path = self.store_path.to_owned();
         let digesting = Arc::clone(nar);
         let digest = tokio::task::spawn_blocking(move || {
-            digesting
-                .digest()
-                .with_context(|| format!("decompress {store_path}"))
+            digesting.digest().map_err(|e| {
+                let undecodable = e
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.raw_os_error().is_none());
+                let failed = format!("decompress {store_path}: {e:#}");
+                if undecodable {
+                    anyhow::Error::new(CorruptCachedNar(store_path)).context(failed)
+                } else {
+                    e.context(failed)
+                }
+            })
         })
         .await
         .context("decompress task panicked")??;
@@ -350,6 +358,23 @@ mod tests {
     async fn import_with_mismatched_nar_hash_is_refused_as_corrupt_cached_nar() {
         let other = gradient_worker_client::nar::sha256_nix32(b"other");
         let refused = import_into_unreachable_store(Some(other)).await;
+        assert!(refused.is::<CorruptCachedNar>(), "{refused:#}");
+    }
+
+    #[tokio::test]
+    async fn a_nar_that_cannot_be_decompressed_is_refused_as_corrupt_cached_nar() {
+        let store = LocalNixStore::connect_at("/var/empty/gradient-nonexistent.sock", 1).unwrap();
+        let meta = CachedPath {
+            path: "/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-hello".into(),
+            nar_size: Some(RAW_NAR.len() as u64),
+            nar_hash: Some(gradient_worker_client::nar::sha256_nix32(RAW_NAR)),
+            ..CachedPath::default()
+        };
+        let mut cut = zstd::encode_all(RAW_NAR, 0).unwrap();
+        cut.truncate(cut.len() - 4);
+        let refused = import_received_nar(&store, &meta.path, NarPayload::from(cut), &meta)
+            .await
+            .unwrap_err();
         assert!(refused.is::<CorruptCachedNar>(), "{refused:#}");
     }
 
