@@ -20,13 +20,13 @@ use std::collections::{BTreeSet, HashMap};
 impl<'a> StateApplicator<'a> {
     pub(crate) async fn apply_workers(
         &self,
-        state_workers: &HashMap<String, StateWorker>,
+        config: &StateConfiguration,
         team_ids: &HashMap<String, TeamId>,
         state_users: &StateFileManagedUserIdsByUsername,
     ) -> Result<(), DynError> {
         let project_map = self.project_lookup().await?;
 
-        for state_worker in state_workers.values() {
+        for state_worker in config.workers.values() {
             let (token, _) = read_credential(
                 self.credentials_dir,
                 "worker",
@@ -58,8 +58,15 @@ impl<'a> StateApplicator<'a> {
                     existing,
                     team_id,
                     created_by_id,
-                    token_hash,
-                    token_encrypted,
+                    StoredToken {
+                        hash: token_hash,
+                        encrypted: token_encrypted,
+                    },
+                    config
+                        .local_worker
+                        .as_ref()
+                        .filter(|local| local.worker.worker_id == state_worker.worker_id)
+                        .map(|_| self.host_name.to_owned()),
                 )
                 .await?;
                 continue;
@@ -180,20 +187,25 @@ fn find_or_hash_token<'a>(token: &str, stored_hashes: impl Iterator<Item = &'a s
         .map_or_else(|| password_auth::generate_hash(token), str::to_owned)
 }
 
+struct StoredToken {
+    hash: String,
+    encrypted: Option<String>,
+}
+
 async fn apply_team_worker<C: ConnectionTrait>(
     db: &C,
     worker: &StateWorker,
     existing: Option<team_worker::Model>,
     team: TeamId,
     created_by: Option<UserId>,
-    token_hash: String,
-    token_encrypted: Option<String>,
+    token: StoredToken,
+    host_name: Option<String>,
 ) -> Result<(), DynError> {
     if let Some(row) = existing {
         let mut active: team_worker::ActiveModel = row.into();
         active.team = Set(team);
-        active.token_hash = Set(token_hash);
-        active.token_encrypted = Set(token_encrypted);
+        active.token_hash = Set(token.hash);
+        active.token_encrypted = Set(token.encrypted);
         active.url = Set(worker.url.clone());
         active.display_name = Set(worker.display_name.clone());
         active.enable_network = Set(worker.enable_network);
@@ -203,6 +215,7 @@ async fn apply_team_worker<C: ConnectionTrait>(
         active.enable_build = Set(worker.enable_build);
         active.active = Set(worker.enabled);
         active.managed = Set(true);
+        active.host_name = Set(host_name);
         active.update(db).await?;
         tracing::info!(worker_id = %worker.worker_id, "Updated team worker");
         return Ok(());
@@ -212,8 +225,8 @@ async fn apply_team_worker<C: ConnectionTrait>(
         id: TeamWorkerId::now_v7(),
         team,
         worker_id: worker.worker_id.clone(),
-        token_hash,
-        token_encrypted,
+        token_hash: token.hash,
+        token_encrypted: token.encrypted,
         url: worker.url.clone(),
         display_name: worker.display_name.clone(),
         gradient_ci: false,
@@ -226,6 +239,7 @@ async fn apply_team_worker<C: ConnectionTrait>(
         managed: true,
         created_by,
         created_at: now(),
+        host_name,
     }
     .into_active_model()
     .insert(db)
@@ -272,9 +286,20 @@ mod team_worker_tests {
             }])
             .into_connection();
 
-        apply_team_worker(&db, worker, None, team, None, "hash".into(), None)
-            .await
-            .unwrap();
+        apply_team_worker(
+            &db,
+            worker,
+            None,
+            team,
+            None,
+            StoredToken {
+                hash: "hash".into(),
+                encrypted: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
 
         all_statements(db.into_transaction_log())
             .into_iter()

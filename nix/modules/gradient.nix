@@ -146,7 +146,7 @@
         "gradient_cache_upstream_${cache.name}_${toString index}_bearer_token:${upstream.bearer_token_file}"
     ) cache.upstream_caches)
   ) cfg.state.caches);
-  workerTokenFiles = lib.mapAttrsToList (_: worker: "gradient_worker_${worker.worker_id}_token:${worker.token_file}") cfg.state.workers;
+  workerTokenFiles = lib.mapAttrsToList (_: worker: "gradient_worker_${worker.worker_id}_token:${worker.token_file}") (cfg.state.workers // lib.optionalAttrs (cfg.state.local_worker != null) { ${cfg.state.local_worker.worker_id} = cfg.state.local_worker; });
   gitHostConnectionLoadCredentialEntries = lib.concatLists (lib.mapAttrsToList (label: connection:
     lib.optional (connection.secret_file != null)
       "gradient_git_host_connection_${label}_secret:${connection.secret_file}"
@@ -242,7 +242,7 @@ in {
         default = cfg.worker.enable;
         defaultText = lib.literalExpression "config.services.gradient.worker.enable";
         description = ''
-          Whether to automatically register {option}`services.gradient.worker` on this host with an ID based on the hostname, a token from first boot and a peer file. The worker is part of team `server` declared in the state. Jobs for projects on that worker run on the server host and can reach the Nix store and network of that host. Administrators can allow the worker per project, or {option}`services.gradient.grantLocalWorkerToNewProjects` can give the worker to every new project. Only superusers can create projects by default after that. See {option}`services.gradient.permissions.createProject`.
+          Whether to automatically register {option}`services.gradient.worker` on this host with an ID based on the hostname, a token from first boot and a peer file. The worker is part of team `server`. Jobs for projects on that worker run on the server host and can reach the Nix store and network of that host. Administrators can allow the worker per project, or {option}`services.gradient.grantLocalWorkerToNewProjects` can give the worker to every new project. Only superusers can create projects by default after that. See {option}`services.gradient.permissions.createProject`.
         '';
       };
 
@@ -836,16 +836,12 @@ in {
     services = {
       gradient = lib.mkIf localWorker {
         state = {
-          teams.server = {
-            display_name = "Server";
-            new_projects.workers = cfg.grantLocalWorkerToNewProjects;
-          };
-
-          workers.local = {
+          local_worker = {
             display_name = "Local Worker";
             worker_id = localIdentity;
             token_file = localTokenFile;
             team = "server";
+            grant_to_new_projects = cfg.grantLocalWorkerToNewProjects;
           };
         };
 

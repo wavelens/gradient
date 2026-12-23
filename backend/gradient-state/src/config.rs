@@ -19,8 +19,10 @@ use gradient_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateUser {
@@ -528,6 +530,14 @@ pub struct StateWorker {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalWorker {
+    #[serde(flatten)]
+    pub worker: StateWorker,
+    #[serde(default)]
+    pub grant_to_new_projects: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateTeam {
     pub name: String,
     pub display_name: String,
@@ -611,11 +621,15 @@ pub struct StateConfiguration {
     pub git_host_connections: HashMap<String, StateGitHostConnection>,
     #[serde(default)]
     pub teams: HashMap<String, StateTeam>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_worker: Option<LocalWorker>,
     #[serde(skip)]
     pub(crate) unknown_state_paths: Vec<String>,
     #[serde(skip)]
     pub(crate) duplicate_entry_errors: Vec<ValidationError>,
 }
+
+const LOCAL_WORKER_TEAM_NAME: &str = "server";
 
 fn default_true() -> bool {
     true
@@ -647,12 +661,22 @@ fn default_keep_evaluations() -> i32 {
     30
 }
 
-impl StateConfiguration {
-    pub fn from_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let content = fs::read_to_string(path)?;
-        let mut config: StateConfiguration = serde_json::from_str(&content)?;
+pub fn state_hash_without_local_worker(path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let mut state: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
+    if let Some(fields) = state.as_object_mut() {
+        fields.remove("local_worker");
+    }
+    state.sort_all_objects();
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&state)?)))
+}
+
+impl FromStr for StateConfiguration {
+    type Err = serde_json::Error;
+
+    fn from_str(content: &str) -> Result<Self, Self::Err> {
+        let mut config: StateConfiguration = serde_json::from_str(content)?;
         config.unknown_state_paths = find_unknown_field_paths(
-            &serde_json::from_str(&content)?,
+            &serde_json::from_str(content)?,
             &config.serialize_state_with_both_upstream_fields()?,
         );
         let errors = &mut config.duplicate_entry_errors;
@@ -660,7 +684,39 @@ impl StateConfiguration {
         rekey_by_name_report_duplicates("projects", &mut config.projects, |p| &p.name, errors);
         rekey_by_name_report_duplicates("caches", &mut config.caches, |c| &c.name, errors);
         rekey_by_name_report_duplicates("teams", &mut config.teams, |t| &t.name, errors);
+        config.add_local_worker_and_server_team();
         Ok(config)
+    }
+}
+
+impl StateConfiguration {
+    pub fn from_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(fs::read_to_string(path)?.parse()?)
+    }
+
+    fn add_local_worker_and_server_team(&mut self) {
+        let Some(local_worker) = &self.local_worker else {
+            return;
+        };
+        self.workers.insert(
+            local_worker.worker.worker_id.clone(),
+            local_worker.worker.clone(),
+        );
+        if local_worker.worker.team.as_deref() != Some(LOCAL_WORKER_TEAM_NAME) {
+            return;
+        }
+        let team = self
+            .teams
+            .entry(LOCAL_WORKER_TEAM_NAME.to_owned())
+            .or_insert_with(|| StateTeam {
+                name: LOCAL_WORKER_TEAM_NAME.to_owned(),
+                display_name: "Server".to_owned(),
+                members: Vec::new(),
+                oidc_group: None,
+                scim_group: None,
+                new_projects: StateNewProjectGrant::default(),
+            });
+        team.new_projects.workers |= local_worker.grant_to_new_projects;
     }
 
     fn serialize_state_with_both_upstream_fields(&self) -> Result<Value, serde_json::Error> {

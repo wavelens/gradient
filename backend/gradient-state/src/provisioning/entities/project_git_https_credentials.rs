@@ -197,6 +197,7 @@ mod tests {
             db: &transaction,
             crypt_secret_file: crypt_file.to_str().unwrap(),
             credentials_dir: dir,
+            host_name: "host",
             email_enabled: false,
             user_url_destination_allowlist: &Default::default(),
         };

@@ -33,6 +33,7 @@ pub struct Model {
     pub managed: bool,
     pub created_by: Option<UserId>,
     pub created_at: NaiveDateTime,
+    pub host_name: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

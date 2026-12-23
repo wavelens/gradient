@@ -88,7 +88,18 @@ The load balancer must meet these requirements.
 - Send the request to another server instance after a failed connection attempt.
 - Forward TCP port `2222` to all server instances for [Build over SSH](build-over-ssh.md).
 
-## 4. First Start
+## 4. Same State File
+
+Every server instance needs the same `services.gradient.state`. A shared NixOS module for all hosts is the simplest way.
+
+- Server instances apply their own state file at startup and remove entries not declared in that file.
+- Deletions wait while other running server instances use a different state file. Log entries record the other hostnames in that case.
+- The host that was updated last can remove the deleted entries during a rollout.
+- Even an old state file can remove entries if no other server instances run.
+- Hosts can have their own local worker. That worker isn't part of shared state. Hosts with local workers need a different value for `networking.hostName`.
+- The local worker of a removed host stays in team `server`. An admin of that team can delete it with `DELETE /teams/server/workers/{worker_id}`.
+
+## 5. First Start
 
 - Stop every server instance of the previous release first. Then start the new release on all hosts.
 - The start order of the new release is free. Only one server instance can migrate the schema at a time. The others wait and start after the migration.

@@ -43,6 +43,8 @@ The sections for each release cover only the work that admins do after an upgrad
 - Multiple server instances can share one database. Refer to [Run Multiple Server Instances](../guides/multiple-server-instances.md).
 - Stop all servers from the previous release before the first start of 2.2. Then start 2.2 on all hosts.
 - New servers wait at startup as long as workers of the previous release still send metric samples. The wait can last up to 4 times `metrics.workerSampleIntervalSecs`, 60 seconds by default. New samples during that time can cause startup to fail with an error.
+- All server instances need the same `services.gradient.state`. Server instances don't delete entries while other running server instances use different state files. Refer to [Same State File](../guides/multiple-server-instances.md#4-same-state-file).
+- The entry for the local worker in the state file moved from `state.workers.local` to `state.local_worker`. Set overrides such as `services.gradient.state.local_worker.enable_exec = true` there.
 - Draining can affect every server instance on the database. The database can keep the flag across restarts. Draining can remain on until superusers choose **Disable Draining**.
 
 ### Worker Settings Check

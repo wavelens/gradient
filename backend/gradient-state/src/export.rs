@@ -89,6 +89,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
     let team_caches = gradient_entity::team_cache::Entity::find().all(db).await?;
     let team_workers = gradient_entity::team_worker::Entity::find()
         .filter(gradient_entity::team_worker::Column::GradientCi.eq(false))
+        .filter(gradient_entity::team_worker::Column::HostName.is_null())
         .all(db)
         .await?;
     let connections = gradient_entity::git_host_connection::Entity::find()
@@ -139,6 +140,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         roles: HashMap::new(),
         api_keys: HashMap::new(),
         workers: HashMap::new(),
+        local_worker: None,
         git_host_connections: HashMap::new(),
         teams: HashMap::new(),
         unknown_state_paths: Vec::new(),

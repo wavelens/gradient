@@ -10,6 +10,9 @@ mod lookups;
 mod reconciliation;
 
 use crate::config::StateConfiguration;
+use crate::{LocalServerState, StateCheckSettings};
+use gradient_db::build_request_task::repair_build_request_tasks;
+use gradient_db::server_instance::find_other_running_servers;
 use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
 use std::path::Path;
 
@@ -30,8 +33,8 @@ pub(super) async fn apply_state_to_database(
     config: &StateConfiguration,
     crypt_secret_file: &str,
     credentials_dir: &Path,
-    delete_state: bool,
-    email_enabled: bool,
+    settings: &StateCheckSettings,
+    server: &LocalServerState,
     user_url_destination_allowlist: &gradient_util::http_validation::UserUrlDestinationAllowlist,
 ) -> Result<Vec<gradient_db::status::TransitionChange>, DynError> {
     tracing::info!("Applying state to database");
@@ -42,7 +45,8 @@ pub(super) async fn apply_state_to_database(
         db: &transaction,
         crypt_secret_file,
         credentials_dir,
-        email_enabled,
+        host_name: &server.host_name,
+        email_enabled: settings.email_enabled,
         user_url_destination_allowlist,
     };
 
@@ -68,10 +72,36 @@ pub(super) async fn apply_state_to_database(
     app.apply_project_teams(&config.projects, &team_ids).await?;
     app.apply_cache_teams(&config.caches, &team_ids).await?;
     app.apply_api_keys(&config.api_keys, &state_users).await?;
-    app.apply_workers(&config.workers, &team_ids, &state_users)
-        .await?;
-    app.unmark_removed_entities(config, delete_state, &state_users)
-        .await?;
+    app.apply_workers(config, &team_ids, &state_users).await?;
+
+    let repaired_tasks = repair_build_request_tasks(&transaction).await?;
+    if repaired_tasks > 0 {
+        tracing::info!(repaired_tasks, "Repaired the tasks for build-request.");
+    }
+
+    let other_servers = find_other_running_servers(&transaction, server.id).await?;
+    if config.local_worker.is_some()
+        && other_servers
+            .iter()
+            .any(|other| other.host_name == server.host_name)
+    {
+        tracing::warn!(
+            host = %server.host_name,
+            "Another running server also has this host name. Each server with a local worker needs its own host name, because the ID of the local worker comes from the host name. Change `networking.hostName` on one of the servers."
+        );
+    }
+    let server_with_other_state = other_servers.iter().find(|other| {
+        other.state_file_hash.is_some() && other.state_file_hash != server.state_file_hash
+    });
+    if let Some(other) = server_with_other_state {
+        tracing::warn!(
+            host = %other.host_name,
+            "A running server on this host has a different state file. This server kept all entries that its own state file does not declare. Give every server on this database the same state file."
+        );
+    } else {
+        app.unmark_removed_entities(config, settings.delete_state, &state_users)
+            .await?;
+    }
     transaction.commit().await?;
 
     tracing::info!("State applied successfully");
@@ -82,6 +112,7 @@ struct StateApplicator<'a> {
     db: &'a DatabaseTransaction,
     crypt_secret_file: &'a str,
     credentials_dir: &'a Path,
+    host_name: &'a str,
     email_enabled: bool,
     user_url_destination_allowlist: &'a gradient_util::http_validation::UserUrlDestinationAllowlist,
 }

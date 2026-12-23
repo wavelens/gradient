@@ -18,7 +18,8 @@ use gradient_util::shutdown::Shutdown;
 use sea_orm::sea_query::Expr;
 use sea_orm::sqlx::{AssertSqlSafe, PgConnection, query_scalar, raw_sql};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
+    Select,
 };
 use tokio::sync::Mutex;
 use tracing::{error, info};
@@ -67,6 +68,7 @@ pub struct ServerInstanceRow {
     pub version: String,
     pub storage_identity: String,
     pub secrets_fingerprint: String,
+    pub state_file_hash: Option<String>,
 }
 
 #[derive(Debug)]
@@ -136,6 +138,7 @@ pub async fn register_server_instance(
             version: row.version,
             storage_identity: row.storage_identity,
             secrets_fingerprint: row.secrets_fingerprint,
+            state_file_hash: row.state_file_hash,
         },
     )
     .await
@@ -215,15 +218,29 @@ pub async fn wait_for_previous_release_to_stop(
     Ok(())
 }
 
-async fn check_other_server_identity(
-    db: &DatabaseConnection,
-    row: &ServerInstanceRow,
-) -> Result<()> {
-    let other = EServerInstance::find()
+fn select_running_servers() -> Select<EServerInstance> {
+    EServerInstance::find()
         .filter(CServerInstance::EndedAt.is_null())
         .filter(Expr::cust(liveness_advisory_lock_is_held(
             "\"server_instance\".\"lock_number\"",
         )))
+}
+
+pub async fn find_other_running_servers<C: ConnectionTrait>(
+    db: &C,
+    this_server: ServerInstanceId,
+) -> Result<Vec<MServerInstance>, DbErr> {
+    select_running_servers()
+        .filter(CServerInstance::Id.ne(this_server))
+        .all(db)
+        .await
+}
+
+async fn check_other_server_identity(
+    db: &DatabaseConnection,
+    row: &ServerInstanceRow,
+) -> Result<()> {
+    let other = select_running_servers()
         .filter(
             Condition::any()
                 .add(CServerInstance::StorageIdentity.ne(row.storage_identity.as_str()))

@@ -446,13 +446,21 @@ pub async fn init_state(
     .await
     .map_err(InitError::InstanceRegistrationFailed)?;
     check_storage_backend_kind(&db, &cli, &host_name).await?;
+    let state_file_hash = cli
+        .state
+        .file
+        .as_deref()
+        .map(gradient_state::state_hash_without_local_worker)
+        .transpose()
+        .map_err(|e| InitError::StateLoad(e.to_string()))?;
     let server_instance = register_server_instance(
         &db,
         ServerInstanceRow {
             storage_identity: storage_identity(&cli, &host_name),
-            host_name,
+            host_name: host_name.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             secrets_fingerprint,
+            state_file_hash: state_file_hash.clone(),
         },
         &shutdown,
     )
@@ -470,10 +478,15 @@ pub async fn init_state(
         cli.state.file.as_deref(),
         &cli.secrets.crypt_file,
         &cli.server.credentials_dir,
-        cli.state.delete,
         &gradient_state::StateCheckSettings {
+            delete_state: cli.state.delete,
             email_enabled: cli.email.enable,
             instance_base_url: cli.gitea_app_config().map(|app| app.instance_base_url),
+        },
+        &gradient_state::LocalServerState {
+            id: server_instance.id(),
+            host_name,
+            state_file_hash,
         },
         user_supplied_url_http_client.allowlist(),
     )
@@ -594,6 +607,7 @@ mod tests {
                 version: "test".into(),
                 storage_identity,
                 secrets_fingerprint: "fingerprint".into(),
+                state_file_hash: None,
             }
             .into_active_model()
             .insert(db)

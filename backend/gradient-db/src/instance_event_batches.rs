@@ -382,6 +382,7 @@ pub(crate) mod tests {
             version: "test".into(),
             storage_identity: "local:test".into(),
             secrets_fingerprint: "test".into(),
+            state_file_hash: None,
         }
     }
 
@@ -707,6 +708,7 @@ pub(crate) mod tests {
                 version: "test".into(),
                 storage_identity: "local:test".into(),
                 secrets_fingerprint: "test".into(),
+                state_file_hash: None,
             },
         )
         .await

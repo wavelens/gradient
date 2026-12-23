@@ -13,12 +13,20 @@ pub use config::*;
 pub use export::export_state;
 pub use validation::{ValidationError, ValidationResult};
 
+use gradient_types::ids::ServerInstanceId;
 use sea_orm::DatabaseConnection;
 use std::path::Path;
 
 pub struct StateCheckSettings {
+    pub delete_state: bool,
     pub email_enabled: bool,
     pub instance_base_url: Option<String>,
+}
+
+pub struct LocalServerState {
+    pub id: ServerInstanceId,
+    pub host_name: String,
+    pub state_file_hash: Option<String>,
 }
 
 pub fn validate_state_file(path: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
@@ -36,8 +44,8 @@ pub async fn load_and_apply_state(
     state_file_path: Option<&str>,
     crypt_secret_file: &str,
     credentials_dir: &Path,
-    delete_state: bool,
     settings: &StateCheckSettings,
+    server: &LocalServerState,
     user_url_destination_allowlist: &gradient_util::http_validation::UserUrlDestinationAllowlist,
 ) -> Result<Vec<gradient_db::status::TransitionChange>, Box<dyn std::error::Error>> {
     let Some(path) = state_file_path else {
@@ -71,8 +79,8 @@ pub async fn load_and_apply_state(
         &config,
         crypt_secret_file,
         credentials_dir,
-        delete_state,
-        settings.email_enabled,
+        settings,
+        server,
         user_url_destination_allowlist,
     )
     .await

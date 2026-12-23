@@ -185,6 +185,7 @@ pub async fn post_team_worker(
             managed: false,
             created_by: Some(user.id),
             created_at: gradient_types::now(),
+            host_name: None,
         },
     )
     .await?;
@@ -293,7 +294,7 @@ pub async fn delete_team_worker(
     let worker_id: String = params.param("worker_id")?;
 
     let worker = find_team_worker(&db.web_db, team.id, &worker_id).await?;
-    if worker.managed {
+    if worker.managed && worker.host_name.is_none() {
         return Err(SharedRefusal::WorkerManagedByState.into());
     }
 

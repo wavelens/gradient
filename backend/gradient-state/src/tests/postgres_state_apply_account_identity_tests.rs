@@ -6,6 +6,7 @@
 
 use crate::config::StateConfiguration;
 use crate::provisioning::{DynError, apply_state_to_database};
+use crate::{LocalServerState, StateCheckSettings};
 use gradient_db::users::{ValidatedNewUser, insert_user_account};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::rows;
@@ -60,15 +61,39 @@ impl TemporaryCredentialsDirectoryAndCryptSecretWithStateApply {
         state_json: &str,
         delete_state: bool,
     ) -> Result<(), DynError> {
-        let config: StateConfiguration = serde_json::from_str(state_json).unwrap();
+        self.apply_on_server(
+            db,
+            state_json,
+            delete_state,
+            &LocalServerState {
+                id: ServerInstanceId::now_v7(),
+                host_name: "host".into(),
+                state_file_hash: None,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn apply_on_server(
+        &self,
+        db: &DatabaseConnection,
+        state_json: &str,
+        delete_state: bool,
+        server: &LocalServerState,
+    ) -> Result<(), DynError> {
+        let config: StateConfiguration = state_json.parse()?;
         let crypt_secret_file = self.credentials.path().join("crypt_secret");
         apply_state_to_database(
             db,
             &config,
             crypt_secret_file.to_str().unwrap(),
             self.credentials.path(),
-            delete_state,
-            false,
+            &StateCheckSettings {
+                delete_state,
+                email_enabled: false,
+                instance_base_url: None,
+            },
+            server,
             &gradient_util::http_validation::UserUrlDestinationAllowlist::default(),
         )
         .await

@@ -1664,6 +1664,7 @@ mod declared_task_trigger_application_tests {
                 db: &transaction,
                 crypt_secret_file: &self.crypt_file,
                 credentials_dir: self.dir.path(),
+                host_name: "host",
                 email_enabled: false,
                 user_url_destination_allowlist: &Default::default(),
             };
@@ -1990,6 +1991,7 @@ mod declared_task_git_host_connection_application_tests {
             db: &transaction,
             crypt_secret_file: crypt_file.to_str().unwrap(),
             credentials_dir: dir.path(),
+            host_name: "host",
             email_enabled: false,
             user_url_destination_allowlist: &Default::default(),
         };

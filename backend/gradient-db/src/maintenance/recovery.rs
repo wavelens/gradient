@@ -225,6 +225,7 @@ mod tests {
             version: "test".into(),
             storage_identity: storage.into(),
             secrets_fingerprint: "fingerprint".into(),
+            state_file_hash: None,
         }
     }
 
@@ -267,6 +268,7 @@ mod tests {
                 version: "test".into(),
                 storage_identity: "local:dead".into(),
                 secrets_fingerprint: "fingerprint".into(),
+                state_file_hash: None,
             },
         )
         .await
@@ -359,6 +361,7 @@ mod tests {
                 version: "test".into(),
                 storage_identity: "local:other".into(),
                 secrets_fingerprint: "fingerprint".into(),
+                state_file_hash: None,
             },
         )
         .await
@@ -468,6 +471,7 @@ mod tests {
                 version: "test".into(),
                 storage_identity: "local:dead".into(),
                 secrets_fingerprint: "fingerprint".into(),
+                state_file_hash: None,
             },
         )
         .await
@@ -512,6 +516,7 @@ mod tests {
                 version: "test".into(),
                 storage_identity: "local:dead".into(),
                 secrets_fingerprint: "fingerprint".into(),
+                state_file_hash: None,
             },
         )
         .await

@@ -67,6 +67,7 @@ mod m20270305_000000_add_git_host_connection_oauth2_sign_in;
 mod m20270306_000000_add_dispatched_job_index_to_derivation_metric;
 mod m20270307_000000_count_incomplete_runtime_shared_builds;
 mod m20270308_000000_add_wanted_finished_build_missing_runtime_store_path_index_to_derivation_build;
+mod m20270309_000000_nix_add_host_name_and_state_file_hash;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -221,6 +222,7 @@ impl MigratorTrait for Migrator {
             Box::new(
                 m20270308_000000_add_wanted_finished_build_missing_runtime_store_path_index_to_derivation_build::Migration,
             ),
+            Box::new(m20270309_000000_nix_add_host_name_and_state_file_hash::Migration),
         ]
     }
 }

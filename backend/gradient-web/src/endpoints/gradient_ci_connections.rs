@@ -408,6 +408,7 @@ fn team_worker_row(
         managed: false,
         created_by: Some(user),
         created_at: gradient_types::now(),
+        host_name: None,
     }
 }
 

@@ -1415,6 +1415,15 @@
     };
   });
 
+  localWorkerType = types.submodule {
+    imports = workerType.getSubModules;
+    options.grant_to_new_projects = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Whether every new project can use the local worker.";
+    };
+  };
+
   apiKeyType = types.submodule ({ name, ... }: {
     options = {
       name = mkOption {
@@ -1623,6 +1632,13 @@
           Worker registrations, one entry per worker ID. The token from `token_file` is stored
           hashed and never persisted in plain text.
         '';
+      };
+
+      local_worker = mkOption {
+        type = types.nullOr localWorkerType;
+        default = null;
+        internal = true;
+        description = "Worker on the host of this server. The other servers on the same database keep it.";
       };
     };
   };

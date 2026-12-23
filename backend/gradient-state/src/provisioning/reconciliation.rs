@@ -7,7 +7,7 @@
 use super::DynError;
 use super::{StateApplicator, StateFileManagedUserIdsByUsername};
 use crate::config::StateConfiguration;
-use gradient_db::build_request_task::{is_build_request_task, repair_build_request_tasks};
+use gradient_db::build_request_task::is_build_request_task;
 use gradient_db::git_host_connections::GitHostConnectionOwnerByDatabaseId;
 use gradient_db::rows::delete_row_if_unreferenced;
 use gradient_db::users::{
@@ -77,7 +77,7 @@ impl<'a> StateApplicator<'a> {
             project_names,
             task_keys,
             cache_names,
-            team_names,
+            mut team_names,
         } = managed_keep_sets(config);
         let project_lookup = self.project_lookup().await?;
         let worker_keys: HashSet<(String, ProjectId)> = config
@@ -98,15 +98,22 @@ impl<'a> StateApplicator<'a> {
 
         let db = self.db;
 
-        let repaired_tasks = repair_build_request_tasks(db).await?;
-        if repaired_tasks > 0 {
-            tracing::info!(repaired_tasks, "Repaired the tasks for build-request.");
-        }
-
         unmark_managed!(db, project, project_names, name, delete_state, "project");
         unmark_managed!(db, cache, cache_names, name, delete_state, "cache");
         self.delete_undeclared_api_keys(&config.api_keys, state_users)
             .await?;
+        let local_workers_of_other_hosts = team_worker::Entity::find()
+            .filter(team_worker::Column::HostName.ne(self.host_name))
+            .all(db)
+            .await?;
+        let teams_of_other_hosts: Vec<String> = team::Entity::find()
+            .filter(team::Column::Id.is_in(local_workers_of_other_hosts.iter().map(|w| w.team)))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|team| team.name)
+            .collect();
+        team_names.extend(&teams_of_other_hosts);
         unmark_managed!(db, team, team_names, name, delete_state, "team");
 
         self.unmark_removed_tasks(&task_keys, &project_name_by_id, delete_state)
@@ -165,6 +172,11 @@ impl<'a> StateApplicator<'a> {
             .collect();
         let managed_team_workers = team_worker::Entity::find()
             .filter(team_worker::Column::Managed.eq(true))
+            .filter(
+                Condition::any()
+                    .add(team_worker::Column::HostName.is_null())
+                    .add(team_worker::Column::HostName.eq(self.host_name)),
+            )
             .all(db)
             .await?;
         for worker in managed_team_workers {
@@ -500,6 +512,7 @@ mod managed_git_host_connection_reconciliation_tests {
             db: &transaction,
             crypt_secret_file: "",
             credentials_dir: std::path::Path::new(""),
+            host_name: "host",
             email_enabled: false,
             user_url_destination_allowlist: &Default::default(),
         };

@@ -33,7 +33,7 @@ Set `localWorker` and `worker.enable` to register the worker on the same host au
 
 - A stable worker ID, derived from the host name.
 - A token in `/var/lib/gradient-worker/local-token`, generated at first start. Delete the file and restart both services to rotate the token.
-- Membership in a team `server` declared in state. Projects only get workers when admins grant the `server` team with workers on that project. All new projects receive a worker with `grantLocalWorkerToNewProjects` set.
+- Membership in team `server`. The server can create this team at startup. Projects only get workers when admins grant the `server` team with workers on that project. All new projects receive a worker with `grantLocalWorkerToNewProjects` set.
 
 Jobs on the local worker run on the server host. They can access its Nix store and network. Only superusers can create projects by default. Set `permissions.createProject = "everyone"` to allow all signed-in users to create projects again.
 

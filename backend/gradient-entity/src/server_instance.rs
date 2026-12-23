@@ -22,6 +22,7 @@ pub struct Model {
     pub version: String,
     pub storage_identity: String,
     pub secrets_fingerprint: String,
+    pub state_file_hash: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
