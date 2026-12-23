@@ -225,6 +225,21 @@ pub async fn delete_user_memberships_and_pending_invitations_skipping_configured
     db: &C,
     user: UserId,
 ) -> Result<RevokedUserAccessCounts, DbErr> {
+    let invitations = EProjectInvitation::delete_many()
+        .filter(CProjectInvitation::User.eq(user))
+        .exec(db)
+        .await?
+        .rows_affected
+        + ECacheInvitation::delete_many()
+            .filter(CCacheInvitation::User.eq(user))
+            .exec(db)
+            .await?
+            .rows_affected
+        + ETeamInvitation::delete_many()
+            .filter(CTeamInvitation::User.eq(user))
+            .exec(db)
+            .await?
+            .rows_affected;
     let projects = EProjectUser::delete_many()
         .filter(CProjectUser::User.eq(user))
         .filter(
@@ -259,21 +274,6 @@ pub async fn delete_user_memberships_and_pending_invitations_skipping_configured
         .exec(db)
         .await?
         .rows_affected;
-    let invitations = EProjectInvitation::delete_many()
-        .filter(CProjectInvitation::User.eq(user))
-        .exec(db)
-        .await?
-        .rows_affected
-        + ECacheInvitation::delete_many()
-            .filter(CCacheInvitation::User.eq(user))
-            .exec(db)
-            .await?
-            .rows_affected
-        + ETeamInvitation::delete_many()
-            .filter(CTeamInvitation::User.eq(user))
-            .exec(db)
-            .await?
-            .rows_affected;
     Ok(RevokedUserAccessCounts {
         projects,
         caches,
