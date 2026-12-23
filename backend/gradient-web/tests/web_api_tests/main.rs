@@ -53,6 +53,7 @@ mod commits_authorization;
 mod config_endpoint;
 mod create_permissions;
 mod dependency_output_from_private_cache_without_read_access_not_returned_by_api_on_real_db;
+mod deployable_output;
 mod direct_nar_upload_by_cache_admin_is_signed_without_project_subscription;
 mod entry_point_metrics;
 mod evaluation_abort_access;

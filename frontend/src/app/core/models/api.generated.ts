@@ -749,6 +749,14 @@ export interface Commit {
   fetched_at?: string | null;
 }
 
+export interface CommitAttributeEvaluation {
+  evaluation: EvaluationId;
+  evaluation_status: EvaluationStatus;
+  commit: string;
+  build_status?: BuildStatus | null;
+  store_path?: string | null;
+}
+
 export type CommitId = string;
 
 export interface ComparedEvaluation {
@@ -1029,6 +1037,12 @@ export interface DependencyGraphNode {
 }
 
 export type DependencyUse = "runtime" | "build_time" | "source";
+
+export interface DeployableOutput {
+  newest?: CommitAttributeEvaluation | null;
+  deployable?: CommitAttributeEvaluation | null;
+  newer_run_in_progress: boolean;
+}
 
 export type DerivationId = string;
 

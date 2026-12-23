@@ -383,6 +383,22 @@ pub struct PaginatedEntryPoints {
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
+pub struct CommitAttributeEvaluation {
+    pub evaluation: EvaluationId,
+    pub evaluation_status: EvaluationStatus,
+    pub commit: String,
+    pub build_status: Option<BuildStatus>,
+    pub store_path: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
+pub struct DeployableOutput {
+    pub newest: Option<CommitAttributeEvaluation>,
+    pub deployable: Option<CommitAttributeEvaluation>,
+    pub newer_run_in_progress: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
 pub struct EvaluationTriggerSummary {
     pub id: TaskTriggerId,
     #[serde(rename = "type")]

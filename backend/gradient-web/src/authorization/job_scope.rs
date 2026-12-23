@@ -19,6 +19,7 @@ const JOB_READ_ROUTES: &[&str] = &[
     "/projects/{project}",
     "/tasks/{project}/{task}",
     "/tasks/{project}/{task}/badge",
+    "/tasks/{project}/{task}/deployable-builds",
     "/tasks/{project}/{task}/details",
     "/tasks/{project}/{task}/entry-point-downloads",
     "/tasks/{project}/{task}/entry-point-metrics",

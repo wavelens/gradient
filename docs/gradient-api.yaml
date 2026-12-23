@@ -12919,6 +12919,56 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/tasks/{project}/{task}/deployable-builds:
+    get:
+      tags:
+      - tasks
+      summary: Get the newest output to deploy
+      description: For one attribute, return the latest run on the branch and the latest run where the build of this attribute completed. Runs from pull requests, tags, other branches or pinned commits never count. Failed or incomplete new runs never hide an older completed build. `newer_run_in_progress` is true while a commit newer than the deployable one has no finished evaluation or build. Machines that use pull deployment read this field.
+      operationId: getLatestDeployableOutput
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: attribute
+        in: query
+        description: An attribute path without wildcards (e.g. `nixosConfigurations.web.config.system.build.toplevel`). Quote segments that contain dots.
+        required: true
+        schema:
+          type: string
+      - name: branch
+        in: query
+        description: Branch name without `refs/heads/`, for example `main`.
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Newest run and newest deployable output
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/DeployableOutput'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
   /api/v1/tasks/{project}/{task}/details:
     get:
       tags:
@@ -20272,6 +20322,27 @@ components:
           - string
           - 'null'
           format: date-time
+    CommitAttributeEvaluation:
+      type: object
+      required:
+      - evaluation
+      - evaluation_status
+      - commit
+      properties:
+        evaluation:
+          $ref: '#/components/schemas/EvaluationId'
+        evaluation_status:
+          $ref: '#/components/schemas/EvaluationStatus'
+        commit:
+          type: string
+        build_status:
+          oneOf:
+          - $ref: '#/components/schemas/BuildStatus'
+          - type: 'null'
+        store_path:
+          type:
+          - string
+          - 'null'
     CommitId:
       type: string
       format: uuid
@@ -21037,6 +21108,21 @@ components:
       - runtime
       - build_time
       - source
+    DeployableOutput:
+      type: object
+      required:
+      - newer_run_in_progress
+      properties:
+        newest:
+          oneOf:
+          - $ref: '#/components/schemas/CommitAttributeEvaluation'
+          - type: 'null'
+        deployable:
+          oneOf:
+          - $ref: '#/components/schemas/CommitAttributeEvaluation'
+          - type: 'null'
+        newer_run_in_progress:
+          type: boolean
     DerivationId:
       type: string
       format: uuid
