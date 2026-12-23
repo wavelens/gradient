@@ -12,7 +12,7 @@ use crate::download_file_path_and_write::{
 };
 use crate::error::{CliError, FileAction};
 use crate::input::{
-    client_from_config, evaluation_uuid_from_reference, flush_stdout, selected_task,
+    client_from_config, confirm_change, evaluation_uuid_from_reference, flush_stdout, selected_task,
 };
 use crate::output::{ExitKind, Output};
 use connector::api::{ArtefactTree, ProductArtefact};
@@ -26,6 +26,7 @@ pub async fn handle_download(
     products: Option<String>,
     out_dir_arg: Option<PathBuf>,
     replace_existing: bool,
+    yes: bool,
     out: Output,
 ) {
     if out.is_json() && flake_ref.is_none() && products.is_none() {
@@ -90,6 +91,8 @@ pub async fn handle_download(
         return;
     }
 
+    let selected_without_seeing_names = flake_ref.is_some() || products.is_some();
+    let ask_first = selected_without_seeing_names && out_dir_arg.is_none();
     let out_dir =
         out_dir_arg.unwrap_or_else(|| std::env::current_dir().expect("read current directory"));
 
@@ -102,6 +105,22 @@ pub async fn handle_download(
         &flat, &selection, &out_dir,
     )
     .unwrap_or_else(|e| out.fail(e));
+    if ask_first {
+        for (&idx, destination) in selection.iter().zip(&destinations) {
+            let name = destination.strip_prefix(&out_dir).unwrap_or(destination);
+            let size = flat[idx]
+                .product
+                .size
+                .map(|size| format!(" ({})", human_size(size)))
+                .unwrap_or_default();
+            out.progress(format!("  {}{size}", name.display()));
+        }
+        let count = destinations.len();
+        let directory = out_dir.display();
+        if !confirm_change(&format!("Download {count} files to {directory}?"), yes, out) {
+            return;
+        }
+    }
     let mut downloaded: Vec<String> = Vec::new();
 
     for (idx, dest) in selection.into_iter().zip(destinations) {

@@ -213,6 +213,9 @@ enum MainCommands {
         /// Replace files that already exist in the target directory
         #[arg(long)]
         replace_existing: bool,
+        /// Download without a confirmation prompt. Show the prompt only when `--out` is absent.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Search projects, tasks, cache, commit entries and store paths. List starred items when the query is empty.
     #[command(add = McpToolMayRunCommand)]
@@ -647,6 +650,7 @@ async fn run_cli(cli: Cli) -> std::io::Result<()> {
             products,
             out: out_dir,
             replace_existing,
+            yes,
         } => {
             download::handle_download(
                 flake_ref,
@@ -654,6 +658,7 @@ async fn run_cli(cli: Cli) -> std::io::Result<()> {
                 products,
                 out_dir,
                 replace_existing,
+                yes,
                 out,
             )
             .await

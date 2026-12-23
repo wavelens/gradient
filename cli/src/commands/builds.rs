@@ -83,7 +83,7 @@ pub enum Commands {
     Sbom {
         #[arg(value_parser = parse_build_uuid_or_web_ui_log_page_url)]
         id: String,
-        /// Write the file to this path. Default: the server's proposed file name (in the current directory).
+        /// Write the file to this path and replace an existing file there. Default: the server's proposed file name (in the current directory).
         #[arg(long)]
         output_file: Option<PathBuf>,
         /// Replace an existing file at the server-proposed filename
@@ -169,6 +169,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                 output_file,
                 &format!("{id}.cdx.json"),
                 replace_existing,
+                0o666,
                 out,
             );
         }
@@ -260,6 +261,7 @@ pub fn save_downloaded_file(
     output_file: Option<PathBuf>,
     fallback_filename: &str,
     replace_existing: bool,
+    new_file_mode: u32,
     out: Output,
 ) {
     let destination = match output_file {
@@ -283,7 +285,8 @@ pub fn save_downloaded_file(
             }
         }
     };
-    write_bytes_to_download_destination(&file.bytes, &destination).unwrap_or_else(|e| out.fail(e));
+    write_bytes_to_download_destination(&file.bytes, &destination, new_file_mode)
+        .unwrap_or_else(|e| out.fail(e));
     let path = destination.path();
     let size = file.bytes.len();
     out.ok(&serde_json::json!({ "path": path, "bytes": size }));

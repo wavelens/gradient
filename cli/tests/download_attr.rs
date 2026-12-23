@@ -226,6 +226,38 @@ async fn download_fails_and_keeps_existing_file_without_replace_existing() {
 }
 
 #[tokio::test]
+async fn download_to_the_current_directory_shows_the_names_and_needs_yes() {
+    let fixture =
+        DownloadTestFixture::start_mock_server_listing_one_build_product("/p/Makefile", b"all:")
+            .await;
+    let download = |extra_args: &[&str]| {
+        Command::cargo_bin("gradient")
+            .unwrap()
+            .current_dir(fixture.out_dir.path())
+            .env("HOME", fixture.home.path())
+            .env("XDG_CONFIG_HOME", fixture.home.path())
+            .args(["download", "--products", "all", "--evaluation"])
+            .arg(MOCK_SERVER_EVALUATION_ID)
+            .args(extra_args)
+            .output()
+            .unwrap()
+    };
+
+    let refused = download(&[]);
+    let messages = String::from_utf8(refused.stderr).unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(messages.contains("Makefile (4 B)"), "{messages}");
+    assert!(messages.contains("--yes"), "{messages}");
+    assert!(!fixture.out_dir.path().join("Makefile").exists());
+
+    assert!(download(&["--yes"]).status.success());
+    assert_eq!(
+        fs::read(fixture.out_dir.path().join("Makefile")).unwrap(),
+        b"all:"
+    );
+}
+
+#[tokio::test]
 async fn download_replace_existing_replaces_existing_file() {
     let fixture =
         DownloadTestFixture::start_mock_server_listing_one_build_product("/p/my-app.tgz", b"new")

@@ -96,10 +96,10 @@ pub enum ExecJobArtifactCommand {
         job: String,
         /// Path of the output file visible in `artifact list`
         path: String,
-        /// File to write to. Default: the name of the output file in the current directory.
+        /// Write to this file. The download can replace an existing file on completion. Default: the name of the output file in the current directory.
         #[arg(long)]
         output_file_path: Option<PathBuf>,
-        /// Replace any existing file with the output name
+        /// Replace existing files when `--output-file-path` is missing
         #[arg(long)]
         replace_existing: bool,
         /// Node index in a multi-node job. The first node is 0.

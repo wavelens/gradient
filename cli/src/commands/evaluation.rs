@@ -51,7 +51,7 @@ pub enum Commands {
     #[command(add = NOT_AVAILABLE_BECAUSE_COMMAND_USES_LOCAL_FILES)]
     Report {
         evaluation: TaskOrEvaluationReference,
-        /// Write the file to this path. Default: the server's proposed file name (in the current directory).
+        /// Write the file to this path and replace an existing file there. Default: the server's proposed file name (in the current directory).
         #[arg(long)]
         output_file: Option<PathBuf>,
         /// Replace an existing file at the server-proposed filename
@@ -161,6 +161,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                 output_file,
                 &format!("{evaluation}.db"),
                 replace_existing,
+                0o600,
                 out,
             );
         }

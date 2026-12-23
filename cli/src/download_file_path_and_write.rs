@@ -37,6 +37,9 @@ pub fn checked_file_path_in_directory_from_server_file_name(
     {
         return rejected_because("with characters that change the direction of text");
     }
+    if server_file_name.chars().any(is_invisible_character) {
+        return rejected_because("has an invisible character in it");
+    }
     if server_file_name.starts_with('.') {
         return rejected_because("starts with `.`");
     }
@@ -54,6 +57,20 @@ pub fn checked_file_path_in_directory_from_server_file_name(
         (Some(Component::Normal(_)), None) => Ok(directory.join(server_file_name)),
         _ => rejected_because("is not a plain file name"),
     }
+}
+
+fn is_invisible_character(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 fn is_windows_reserved_device_name(file_name: &str) -> bool {
@@ -112,7 +129,7 @@ pub async fn write_downloaded_byte_chunks_to_destination(
 ) -> Result<u64, CliError> {
     let path = destination.path();
     let write_error = |e| CliError::file(FileAction::Write, path, e);
-    let mut opened = OpenedDownloadDestination::open(destination).map_err(write_error)?;
+    let mut opened = OpenedDownloadDestination::open(destination, 0o666).map_err(write_error)?;
     pin_mut!(chunks);
     let mut written = 0u64;
     while let Some(chunk) = chunks.next().await {
@@ -130,10 +147,12 @@ pub async fn write_downloaded_byte_chunks_to_destination(
 pub fn write_bytes_to_download_destination(
     bytes: &[u8],
     destination: &DownloadDestination,
+    new_file_mode: u32,
 ) -> Result<(), CliError> {
     let path = destination.path();
     let write_error = |e| CliError::file(FileAction::Write, path, e);
-    let mut opened = OpenedDownloadDestination::open(destination).map_err(write_error)?;
+    let mut opened =
+        OpenedDownloadDestination::open(destination, new_file_mode).map_err(write_error)?;
     opened.file().write_all(bytes).map_err(write_error)?;
     opened.finish()
 }
@@ -148,16 +167,33 @@ enum OpenedDownloadDestination<'a> {
 }
 
 impl<'a> OpenedDownloadDestination<'a> {
-    fn open(destination: &'a DownloadDestination) -> io::Result<Self> {
+    fn open(destination: &'a DownloadDestination, new_file_mode: u32) -> io::Result<Self> {
         Ok(match destination {
             DownloadDestination::CommandLinePath(path) => {
-                Self::PathTypedByUser(std::fs::File::create(path)?)
+                let existing = std::fs::symlink_metadata(path).ok();
+                if existing.as_ref().is_some_and(|entry| !entry.is_file()) {
+                    return Ok(Self::PathTypedByUser(std::fs::File::create(path)?));
+                }
+                let staged =
+                    create_temporary_file_for_atomic_rename_to_download_path(path, new_file_mode)?;
+                if let Some(existing) = existing {
+                    std::fs::OpenOptions::new().write(true).open(path)?;
+                    staged.as_file().set_permissions(existing.permissions())?;
+                }
+                Self::TemporaryFileToRenameOntoTarget {
+                    staged,
+                    path,
+                    replace_existing: true,
+                }
             }
             DownloadDestination::FileInServerNamedDirectory {
                 path,
                 replace_existing,
             } => Self::TemporaryFileToRenameOntoTarget {
-                staged: create_temporary_file_for_atomic_rename_to_download_path(path)?,
+                staged: create_temporary_file_for_atomic_rename_to_download_path(
+                    path,
+                    new_file_mode,
+                )?,
                 path,
                 replace_existing: *replace_existing,
             },
@@ -185,6 +221,7 @@ impl<'a> OpenedDownloadDestination<'a> {
 
 fn create_temporary_file_for_atomic_rename_to_download_path(
     path: &Path,
+    #[cfg_attr(not(unix), expect(unused_variables))] new_file_mode: u32,
 ) -> io::Result<NamedTempFile> {
     let directory = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -192,7 +229,7 @@ fn create_temporary_file_for_atomic_rename_to_download_path(
     };
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(new_file_mode));
     builder.tempfile_in(directory)
 }
 
@@ -235,6 +272,7 @@ mod tests {
         write_bytes_to_download_destination(
             bytes,
             &make_server_named_file_download_destination(path, replace_existing),
+            0o666,
         )
     }
 
@@ -262,6 +300,7 @@ mod tests {
         write_bytes_to_download_destination(
             b"new",
             &DownloadDestination::CommandLinePath(link.clone()),
+            0o666,
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
@@ -276,6 +315,69 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typed_path_keeps_the_old_file_until_the_download_is_complete() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("typed");
+        let destination = DownloadDestination::CommandLinePath(path.clone());
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
+            .unwrap();
+
+        let broken = futures::stream::iter([
+            Ok(b"ne".to_vec()),
+            Err(ConnectorError::Io(
+                io::ErrorKind::ConnectionAborted.into(),
+            )),
+        ]);
+        assert!(
+            futures::executor::block_on(write_downloaded_byte_chunks_to_destination(
+                broken,
+                &destination
+            ))
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let complete = futures::stream::iter([Ok::<_, ConnectorError>(b"new".to_vec())]);
+        futures::executor::block_on(write_downloaded_byte_chunks_to_destination(
+            complete,
+            &destination,
+        ))
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_mode_applies_to_a_new_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        for destination in [
+            DownloadDestination::CommandLinePath(dir.path().join("typed")),
+            make_server_named_file_download_destination(&dir.path().join("named"), false),
+        ] {
+            write_bytes_to_download_destination(b"report", &destination, 0o600).unwrap();
+            assert_eq!(
+                std::fs::metadata(destination.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]
@@ -321,6 +423,12 @@ mod tests {
             "invoice\u{202e}fdp.exe",
             "a\u{2066}b",
             "a\u{200f}b",
+            "a\u{200b}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{feff}b",
+            "a\u{ad}b",
+            "a\u{e0041}b",
             "CON",
             "con.txt",
             "Aux.tar.gz",
