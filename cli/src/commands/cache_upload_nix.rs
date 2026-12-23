@@ -4,11 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashSet};
+use std::io::{self, Write as _};
+use std::path::Path;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use harmonia_file_nar::NarByteStream;
 use harmonia_store_path::StorePath;
 use harmonia_store_remote::DaemonStore as _;
 use harmonia_store_remote::UnkeyedValidPathInfo;
@@ -16,13 +18,17 @@ use harmonia_store_remote::pool::{ConnectionPool, PoolConfig};
 use harmonia_utils_hash::Sha256;
 use harmonia_utils_hash::fmt::HashFormat as _;
 
-use crate::commands::cache_upload::{UploadArgs, upload_bytes};
+use crate::commands::cache_upload::{UploadArgs, store_hash_of, upload_bytes};
+use crate::error::{CliError, FileAction};
+use crate::input::client_from_config;
 use crate::narinfo::Narinfo;
 use crate::output::{ExitKind, Output};
 
 /// The level is matching the server's source NAR and the worker's `NarPush`. Every object under
 /// `nars/` then decompresses identically.
 const NAR_ZSTD_LEVEL: i32 = 6;
+
+const MAX_CONCURRENT_STORE_UPLOADS: usize = 4;
 
 const DEFAULT_SOCKET: &str = "/nix/var/nix/daemon-socket/socket";
 
@@ -89,66 +95,73 @@ struct PathMeta {
     nar_hash_sri: String,
 }
 
-async fn gather_path_meta(pool: &ConnectionPool, store_path: &str) -> anyhow::Result<PathMeta> {
-    let pi = query_path_info(pool, store_path).await?;
-
-    let references: Vec<String> = pi
-        .references
-        .iter()
-        .map(|r: &StorePath| {
-            let s = r.to_string();
-            s.strip_prefix("/nix/store/").unwrap_or(&s).to_owned()
-        })
-        .collect();
-
-    Ok(PathMeta {
-        references,
-        deriver: pi.deriver.as_ref().map(|d| d.to_string()),
-        nar_hash_sri: pi.nar_hash.as_sri().to_string(),
-    })
-}
-
-async fn query_refs(pool: &ConnectionPool, store_path: &str) -> anyhow::Result<Vec<String>> {
-    let pi = query_path_info(pool, store_path).await?;
-
-    Ok(pi
-        .references
-        .iter()
-        .map(|r: &StorePath| store_path_of_base(&r.to_string()))
-        .collect())
-}
-
-#[expect(
-    clippy::disallowed_macros,
-    reason = "report errors for local store paths and the local database, not server data"
-)]
-async fn runtime_closure(pool: &ConnectionPool, seeds: &[String]) -> HashSet<String> {
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<String> = seeds.iter().cloned().collect();
-    while let Some(path) = queue.pop_front() {
-        if !visited.insert(path.clone()) {
+async fn query_path_meta(
+    pool: &ConnectionPool,
+    seeds: Vec<String>,
+    with_closure: bool,
+) -> anyhow::Result<BTreeMap<String, PathMeta>> {
+    let mut found = BTreeMap::new();
+    let mut waiting = seeds;
+    while let Some(path) = waiting.pop() {
+        if found.contains_key(&path) {
             continue;
         }
-        match query_refs(pool, &path).await {
-            Ok(refs) => {
-                for r in refs {
-                    if !visited.contains(&r) {
-                        queue.push_back(r);
-                    }
-                }
-            }
-            Err(e) => eprintln!("closure walk: skipping {path}: {e}"),
+        let info = query_path_info(pool, &path).await?;
+        let references: Vec<String> = info
+            .references
+            .iter()
+            .map(|r: &StorePath| strip_store_prefix(&r.to_string()).to_owned())
+            .collect();
+        if with_closure {
+            waiting.extend(references.iter().map(|r| store_path_of_base(r)));
         }
+        let meta = PathMeta {
+            references,
+            deriver: info.deriver.as_ref().map(|d| d.to_string()),
+            nar_hash_sri: info.nar_hash.as_sri().to_string(),
+        };
+        found.insert(path, meta);
     }
-    visited
+    Ok(found)
 }
 
 /// Uploading the raw NAR instead would make the worker's zstd import fail with "Unknown frame
 /// descriptor".
-fn compress_nar(nar_bytes: &[u8]) -> anyhow::Result<(Vec<u8>, String)> {
-    let compressed = zstd::encode_all(std::io::Cursor::new(nar_bytes), NAR_ZSTD_LEVEL)?;
+async fn compress_store_path_nar(store_path: &Path) -> io::Result<(Vec<u8>, String, i64)> {
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), NAR_ZSTD_LEVEL)?;
+    let mut nar_size = 0;
+    let mut nar = NarByteStream::new(store_path.to_path_buf());
+    while let Some(chunk) = nar.next().await {
+        let chunk = chunk.map_err(io::Error::other)?;
+        nar_size += chunk.len() as i64;
+        encoder.write_all(&chunk)?;
+    }
+    let compressed = encoder.finish()?;
     let file_hash = Sha256::digest(&compressed).as_sri().to_string();
-    Ok((compressed, file_hash))
+    Ok((compressed, file_hash, nar_size))
+}
+
+async fn upload_store_path(
+    client: &connector::Client,
+    cache: &str,
+    store_path: &str,
+    meta: PathMeta,
+) -> Result<(), CliError> {
+    let (compressed, file_hash, nar_size) = compress_store_path_nar(Path::new(store_path))
+        .await
+        .map_err(|e| CliError::file(FileAction::Read, store_path, e))?;
+    let ni = Narinfo {
+        store_path: store_path.to_owned(),
+        url: None,
+        compression: Some("zstd".to_string()),
+        file_hash,
+        file_size: compressed.len() as i64,
+        nar_hash: meta.nar_hash_sri,
+        nar_size,
+        references: meta.references,
+        deriver: meta.deriver,
+    };
+    upload_bytes(client, cache, ni, compressed).await
 }
 
 pub async fn upload_paths(args: &UploadArgs, out: Output) {
@@ -158,58 +171,61 @@ pub async fn upload_paths(args: &UploadArgs, out: Output) {
         Ok(seeds) => seeds,
         Err(e) => out.err(ExitKind::Usage, e.to_string()),
     };
-    let targets: Vec<String> = if args.no_closure {
-        seeds
-    } else {
-        let mut closure: Vec<String> = runtime_closure(&pool, &seeds).await.into_iter().collect();
-        closure.sort();
-        closure
-    };
+    let found = query_path_meta(&pool, seeds, !args.no_closure)
+        .await
+        .unwrap_or_else(|e| out.err(ExitKind::Api, e.to_string()));
 
-    for (i, store_path) in targets.iter().enumerate() {
-        let label = format!("[{}/{}]", i + 1, targets.len());
-        out.step_start(format!("{label} Uploading {store_path}"));
-        let meta = match gather_path_meta(&pool, store_path).await {
-            Ok(m) => m,
-            Err(e) => out.err(ExitKind::Api, format!("metadata for {store_path}: {e}")),
-        };
-
-        let mut nar_stream = harmonia_file_nar::NarByteStream::new(PathBuf::from(store_path));
-        let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk_result) = nar_stream.next().await {
-            match chunk_result {
-                Ok(chunk) => bytes.extend_from_slice(&chunk),
-                Err(e) => out.err(
-                    ExitKind::Api,
-                    format!("NAR stream error for {store_path}: {e}"),
-                ),
-            }
-        }
-
-        let nar_size = bytes.len() as i64;
-        let (compressed, file_hash) = match compress_nar(&bytes) {
-            Ok(v) => v,
-            Err(e) => out.err(
-                ExitKind::Api,
-                format!("compressing NAR for {store_path}: {e}"),
-            ),
-        };
-
-        let ni = Narinfo {
-            store_path: store_path.clone(),
-            url: None,
-            compression: Some("zstd".to_string()),
-            file_hash,
-            file_size: compressed.len() as i64,
-            nar_hash: meta.nar_hash_sri,
-            nar_size,
-            references: meta.references,
-            deriver: meta.deriver,
-        };
-
-        upload_bytes(&args.cache, ni, compressed, out).await;
-        out.step_done(format!("{label} Uploaded {store_path}"));
+    let client = client_from_config(out);
+    let hashes: Vec<String> = found
+        .keys()
+        .map(|path| store_hash_of(path).to_owned())
+        .collect();
+    let missing: HashSet<String> = client
+        .caches()
+        .find_missing_nars(&args.cache, &hashes)
+        .await
+        .unwrap_or_else(|e| out.fail(e))
+        .into_iter()
+        .collect();
+    let count = found.len();
+    let (missing, present): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|(path, _)| missing.contains(store_hash_of(path)));
+    if missing.is_empty() {
+        out.progress(format!("The cache already has all {count} store paths."));
+    } else if !present.is_empty() {
+        out.progress(format!(
+            "{present} of {count} store paths are already in the cache.",
+            present = present.len()
+        ));
     }
+
+    let total = missing.len();
+    let mut uploads = futures::stream::iter(missing.into_iter().map(|(store_path, meta)| {
+        let (client, cache) = (client.clone(), args.cache.clone());
+        tokio::spawn(async move {
+            out.step_start(format!("Uploading {store_path}"));
+            let uploaded = upload_store_path(&client, &cache, &store_path, meta).await;
+            uploaded.map(|()| store_path)
+        })
+    }))
+    .buffer_unordered(MAX_CONCURRENT_STORE_UPLOADS);
+    let mut uploaded = Vec::with_capacity(total);
+    while let Some(finished) = uploads.next().await {
+        let store_path = finished
+            .unwrap_or_else(|e| out.err(ExitKind::Api, e.to_string()))
+            .unwrap_or_else(|e| out.fail(e));
+        uploaded.push(store_path.clone());
+        out.step_done(format!(
+            "[{}/{total}] Uploaded {store_path}",
+            uploaded.len()
+        ));
+    }
+    let already_in_cache: Vec<String> = present.into_iter().map(|(path, _)| path).collect();
+    out.ok(&serde_json::json!({
+        "uploaded": uploaded,
+        "already_in_cache": already_in_cache,
+    }));
 }
 
 #[cfg(test)]
@@ -247,26 +263,24 @@ mod tests {
         assert_eq!(top_level_store_path(Path::new("/home/result")), None);
     }
 
-    #[test]
-    fn compress_nar_round_trips_and_hashes_compressed_bytes() {
-        let raw = b"nar-payload-that-compresses-aaaaaaaaaaaaaaaaaaaaaaaa".repeat(8);
-        let (compressed, file_hash) = compress_nar(&raw).expect("compress");
+    #[tokio::test]
+    async fn compressed_nar_round_trips_and_its_hash_covers_the_compressed_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("hello");
+        std::fs::write(&file, "nar-payload-that-compresses".repeat(8)).expect("write");
+        let mut raw = Vec::new();
+        let mut nar = NarByteStream::new(file.clone());
+        while let Some(chunk) = nar.next().await {
+            raw.extend_from_slice(&chunk.expect("chunk"));
+        }
 
-        assert_ne!(
-            compressed, raw,
-            "uploaded bytes must be zstd, not the raw NAR"
-        );
-        let round = zstd::decode_all(std::io::Cursor::new(&compressed)).expect("decode");
-        assert_eq!(
-            round, raw,
-            "compressed bytes must decompress to the raw NAR"
-        );
+        let (compressed, file_hash, nar_size) =
+            compress_store_path_nar(&file).await.expect("compress");
 
-        let expected = Sha256::digest(&compressed).as_sri().to_string();
-        assert_eq!(
-            file_hash, expected,
-            "FileHash must be sha256 of the compressed bytes"
-        );
+        let round = zstd::decode_all(io::Cursor::new(&compressed)).expect("decode");
+        assert_eq!(round, raw);
+        assert_eq!(nar_size, raw.len() as i64);
+        assert_eq!(file_hash, Sha256::digest(&compressed).as_sri().to_string());
         assert!(file_hash.starts_with("sha256-"));
     }
 }

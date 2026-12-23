@@ -4891,6 +4891,44 @@ paths:
       security:
       - {}
       - bearerAuth: []
+  /api/v1/caches/{cache}/nars/missing:
+    post:
+      tags:
+      - caches
+      summary: List the NARs missing from the cache
+      description: Return the hashes of the given store paths that this cache can't provide. Clients call this before an upload, so they send only the missing NARs. Limit each request to at most 1000 hashes. Requires `writeStore`.
+      operationId: findMissingCacheNars
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MissingNarsRequest'
+        required: true
+      responses:
+        '200':
+          description: Missing hashes
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/MissingNarsResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/caches/{cache}/nars/stats:
     get:
       tags:
@@ -24277,6 +24315,24 @@ components:
         avg:
           type: number
           format: double
+    MissingNarsRequest:
+      type: object
+      required:
+      - hashes
+      properties:
+        hashes:
+          type: array
+          items:
+            type: string
+    MissingNarsResponse:
+      type: object
+      required:
+      - missing
+      properties:
+        missing:
+          type: array
+          items:
+            type: string
     MostBuiltProject:
       type: object
       properties:

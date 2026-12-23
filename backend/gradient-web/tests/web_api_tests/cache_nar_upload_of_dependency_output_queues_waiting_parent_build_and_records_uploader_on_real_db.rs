@@ -218,6 +218,66 @@ async fn completed_dependency_output_upload_queues_waiting_parent_build_in_same_
 }
 
 #[tokio::test]
+async fn an_uploader_learns_which_nars_the_cache_is_missing() {
+    let setup =
+        seed_waiting_parent_build_on_completed_dependency_with_cache_admin_and_start_test_server()
+            .await;
+    let unknown = "4".repeat(32);
+    let authorization = bearer_for_user(setup.uploader.id, setup.session_id);
+    let ask = |hashes: Vec<String>, authorization: Option<String>| {
+        let request = setup
+            .server
+            .post(&format!(
+                "/api/v1/caches/cache-{}/nars/missing",
+                setup.cache.into_inner().simple()
+            ))
+            .json(&serde_json::json!({ "hashes": hashes }));
+        match authorization {
+            Some(authorization) => request.add_header("authorization", authorization),
+            None => request,
+        }
+    };
+    let both = vec![
+        DEPENDENCY_OUTPUT_STORE_PATH_HASH.to_owned(),
+        unknown.clone(),
+    ];
+
+    let before = ask(both.clone(), Some(authorization.clone())).await;
+    before.assert_status_ok();
+    assert_eq!(
+        before.json::<serde_json::Value>()["message"]["missing"],
+        serde_json::json!(both)
+    );
+
+    upload_compressed_dependency_output_nar_with_authorization_and_check_created_status(
+        &setup,
+        authorization.clone(),
+    )
+    .await;
+    setup
+        .db
+        .execute("UPDATE cached_path_signature SET signature = 'signed'")
+        .await;
+    let after = ask(both.clone(), Some(authorization.clone())).await;
+    assert_eq!(
+        after.json::<serde_json::Value>()["message"]["missing"],
+        serde_json::json!([unknown])
+    );
+
+    ask(vec![unknown.clone(); 1001], Some(authorization.clone()))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    ask(vec!["../x".to_owned()], Some(authorization))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    assert!(ask(both, None).await.status_code().is_client_error());
+
+    let NarUploadTestDatabaseServerUserSessionCacheAndDirectoriesSetup { db, server, .. } = setup;
+    drop(server);
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn session_upload_records_signed_in_user_as_uploader_and_no_api_key() {
     let setup =
         seed_waiting_parent_build_on_completed_dependency_with_cache_admin_and_start_test_server()

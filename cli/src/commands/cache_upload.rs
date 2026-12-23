@@ -5,6 +5,7 @@
  */
 
 use crate::commands::completion;
+use crate::error::CliError;
 use crate::input::client_from_config;
 use crate::narinfo::Narinfo;
 use crate::output::{ExitKind, Output};
@@ -43,7 +44,13 @@ pub async fn handle(args: UploadArgs, out: Output) {
         check_narinfo_compression_is_zstd(&ni).unwrap_or_else(|e| out.err(ExitKind::Usage, e));
         let bytes = std::fs::read(nar_file)
             .unwrap_or_else(|e| out.err(ExitKind::Usage, format!("cannot read nar: {e}")));
-        upload_one_owned(&args.cache, ni, bytes, out).await;
+        let client = client_from_config(out);
+        let store_path = ni.store_path.clone();
+        upload_bytes(&client, &args.cache, ni, bytes)
+            .await
+            .unwrap_or_else(|e| out.fail(e));
+        out.ok(&serde_json::json!({"uploaded": [store_path], "already_in_cache": []}));
+        out.human(format!("Uploaded {store_path}"));
         return;
     }
 
@@ -77,19 +84,17 @@ fn check_narinfo_compression_is_zstd(ni: &Narinfo) -> Result<(), String> {
 const UPLOAD_CHUNK_SIZE: usize = 32 * 1024 * 1024;
 
 /// The 32-char store hash is URL-safe lowercase base32. Full store names can carry `+`, `?` or `=`.
-fn store_hash_of(store_path: &str) -> &str {
+pub(crate) fn store_hash_of(store_path: &str) -> &str {
     let base = store_path.rsplit('/').next().unwrap_or(store_path);
     base.split('-').next().unwrap_or(base)
 }
 
-pub(crate) async fn upload_one_owned(cache: &str, ni: Narinfo, bytes: Vec<u8>, out: Output) {
-    let store_path = ni.store_path.clone();
-    upload_bytes(cache, ni, bytes, out).await;
-    out.human(format!("Uploaded {store_path}"));
-}
-
-pub(crate) async fn upload_bytes(cache: &str, ni: Narinfo, bytes: Vec<u8>, out: Output) {
-    let client = client_from_config(out);
+pub(crate) async fn upload_bytes(
+    client: &connector::Client,
+    cache: &str,
+    ni: Narinfo,
+    bytes: Vec<u8>,
+) -> Result<(), CliError> {
     let store_path = ni.store_path.clone();
     let store_hash = store_hash_of(&store_path).to_string();
     let payload = NarinfoPart {
@@ -108,28 +113,25 @@ pub(crate) async fn upload_bytes(cache: &str, ni: Narinfo, bytes: Vec<u8>, out: 
     while offset < total {
         let end = (offset as usize + UPLOAD_CHUNK_SIZE).min(bytes.len());
         let chunk = bytes.slice(offset as usize..end);
-        match client
+        let received = client
             .caches()
             .nar_upload_chunk(cache, &store_hash, offset, chunk)
-            .await
-        {
-            Ok(received) if received > offset => offset = received,
-            Ok(received) => out.err(
-                ExitKind::Api,
-                format!("upload stalled for {store_path}: server stayed at {received} of {total}"),
-            ),
-            Err(e) => out.fail(e),
+            .await?;
+        if received <= offset {
+            return Err(CliError::UploadStalled {
+                store_path,
+                received,
+                total,
+            });
         }
+        offset = received;
     }
 
-    match client
+    client
         .caches()
         .nar_upload_finalize(cache, &store_hash, payload)
-        .await
-    {
-        Ok(()) => out.ok(&serde_json::json!({"uploaded": true, "store_path": store_path})),
-        Err(e) => out.fail(e),
-    }
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

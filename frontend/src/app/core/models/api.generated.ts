@@ -2123,6 +2123,14 @@ export interface MetricPoint {
   avg: number;
 }
 
+export interface MissingNarsRequest {
+  hashes: string[];
+}
+
+export interface MissingNarsResponse {
+  missing: string[];
+}
+
 export interface MostBuiltProject {
   project?: RecapProject;
   builds?: number;

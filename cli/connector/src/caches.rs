@@ -5,7 +5,8 @@ use crate::api::{
     AddMemberRequest, AddUpstreamRequest, Cache, CacheResponse, CacheRoleOwner, CacheStatsResponse,
     CacheSubscribersResponse, CacheUpstreamId, CachedPathPinStateChangeCount,
     ChangeMemberRoleRequest, ChunkReceived, CreateRoleRequest, CreatedEntityResponse,
-    GrantCacheRequest, MakeCacheRequest, MemberItem, NarDetail, NarStats, NarSummary, NarinfoPart,
+    GrantCacheRequest, MAX_HASHES_PER_MISSING_REQUEST, MakeCacheRequest, MemberItem,
+    MissingNarsRequest, MissingNarsResponse, NarDetail, NarStats, NarSummary, NarinfoPart,
     Paginated, PatchCacheGrantRequest, PatchCacheRequest, PatchRoleRequest, PatchUpstreamRequest,
     PendingInvitationItem, RemoveMemberRequest, RevokeInvitationRequest, RoleListResponse,
     RoleResponse, SubscriptionRequestItem, TeamGrantEntry, UpstreamCacheItem, UpstreamTestResponse,
@@ -474,6 +475,25 @@ impl CachesApi<'_> {
             .0
             .request(Method::GET, &["caches", cache, "nars", "stats"])?;
         http::decode(req.send().await?).await
+    }
+
+    pub async fn find_missing_nars(
+        &self,
+        cache: &str,
+        hashes: &[String],
+    ) -> Result<Vec<String>, ConnectorError> {
+        let mut missing = Vec::new();
+        for hashes in hashes.chunks(MAX_HASHES_PER_MISSING_REQUEST) {
+            let req = self
+                .0
+                .request(Method::POST, &["caches", cache, "nars", "missing"])?
+                .json(&MissingNarsRequest {
+                    hashes: hashes.to_vec(),
+                });
+            let response: MissingNarsResponse = http::decode(req.send().await?).await?;
+            missing.extend(response.missing);
+        }
+        Ok(missing)
     }
 
     /// The returned staged byte count is authoritative. The caller must set its next offset to it

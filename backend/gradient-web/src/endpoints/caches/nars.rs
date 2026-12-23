@@ -12,10 +12,10 @@ use crate::api_spec::CachePath;
 use crate::audit::Audit;
 use crate::authorization::ApiKeyContext;
 use crate::error::{WebError, WebResult};
-use crate::extractors::Query;
+use crate::extractors::{JsonBody, Query};
 use crate::helpers::{OptionExt, ok_json};
 use crate::resource::Resource;
-use crate::scope::{CacheScope, Readable, Requires, can};
+use crate::scope::{CacheScope, Readable, Requires, RequiresOrApiKey, can};
 use crate::store_paths::{original_text, stored_hash};
 use anyhow::Context;
 use axum::Json;
@@ -23,12 +23,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 pub use gradient_api_types::{
-    CachedPathPinStateChangeCount, NarDetail, NarStats, ProjectTaskKeepingPath,
+    CachedPathPinStateChangeCount, MAX_HASHES_PER_MISSING_REQUEST, MissingNarsRequest,
+    MissingNarsResponse, NarDetail, NarStats, ProjectTaskKeepingPath,
 };
 use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_db::cached_paths::{NarFilter, NarOrder, NarSummary};
 use gradient_db::lookup::by_id;
+use gradient_db::store_path_content_variant_reader_choice::get_content_variants_served_by_binary_cache_for_store_path_hashes;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 use gradient_types::*;
@@ -444,6 +446,42 @@ pub async fn available(
         .await?
         .is_some();
     Ok(ok_json(NarAvailable { available }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/caches/{cache}/nars/missing",
+    operation_id = "findMissingCacheNars",
+    tag = "caches",
+    summary = "List the NARs missing from the cache",
+    description = "Return the hashes of the given store paths that this cache can't provide. Clients call this before an upload, so they send only the missing NARs. Limit each request to at most 1000 hashes. Requires `writeStore`.",
+    params(CachePath),
+    request_body = MissingNarsRequest,
+    responses((status = OK, description = "Missing hashes", body = MissingNarsResponse), WebError)
+)]
+pub async fn find_missing_nars(
+    CacheScope { cache, db, .. }: CacheScope<RequiresOrApiKey<can::WriteStore>>,
+    JsonBody(MissingNarsRequest { hashes }): JsonBody<MissingNarsRequest>,
+) -> WebResult<Json<BaseResponse<MissingNarsResponse>>> {
+    if hashes.len() > MAX_HASHES_PER_MISSING_REQUEST {
+        return Err(CacheRefusal::TooManyHashes.into());
+    }
+    let mapper = db.cache_mapper(cache.id);
+    let stored = hashes
+        .iter()
+        .map(|hash| stored_hash(&mapper, hash).map_err(|_| CacheRefusal::InvalidStoreHash.into()))
+        .collect::<WebResult<Vec<_>>>()?;
+    let served = get_content_variants_served_by_binary_cache_for_store_path_hashes(
+        &db.web_db, cache.id, &stored,
+    )
+    .await?;
+    let missing = hashes
+        .into_iter()
+        .zip(stored)
+        .filter(|(_, stored)| !served.contains_key(stored))
+        .map(|(hash, _)| hash)
+        .collect();
+    Ok(ok_json(MissingNarsResponse { missing }))
 }
 
 #[utoipa::path(

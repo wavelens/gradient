@@ -449,6 +449,36 @@ async fn create_cache_webhook_returns_secret() {
 }
 
 #[tokio::test]
+async fn missing_nars_are_asked_for_in_requests_of_at_most_1000_hashes() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/caches/my-cache/nars/missing"))
+        .respond_with(|request: &wiremock::Request| {
+            let body: serde_json::Value = request.body_json().expect("a JSON body");
+            let hashes = body["hashes"].as_array().expect("hashes");
+            assert!(hashes.len() <= 1000);
+            ResponseTemplate::new(200)
+                .set_body_json(ok(serde_json::json!({ "missing": [hashes[0]] })))
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let client = Client::builder()
+        .base_url(server.uri())
+        .token("t")
+        .build()
+        .unwrap();
+    let hashes: Vec<String> = (0..2001).map(|n| n.to_string()).collect();
+    let missing = client
+        .caches()
+        .find_missing_nars("my-cache", &hashes)
+        .await
+        .unwrap();
+    assert_eq!(missing, ["0", "1000", "2000"]);
+}
+
+#[tokio::test]
 async fn rotate_cache_signing_key_posts_and_returns_the_new_public_key() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

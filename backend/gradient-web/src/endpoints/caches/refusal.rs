@@ -100,6 +100,11 @@ pub(crate) enum CacheRefusal {
     NarTooLarge { max: u64 },
     #[error("The approved mode can't grant more access rights than the project requested.")]
     GrantedModeHasMoreAccessThanRequested,
+    #[error(
+        "Too many hashes: one request can contain up to {}.",
+        gradient_api_types::MAX_HASHES_PER_MISSING_REQUEST
+    )]
+    TooManyHashes,
     #[error("invalid store hash")]
     InvalidStoreHash,
     #[error("The store hash in the URL doesn't match the store path in the narinfo.")]
@@ -161,6 +166,7 @@ impl Refusal for CacheRefusal {
             }
             Self::CacheDisabled
             | Self::MissingHashQuery
+            | Self::TooManyHashes
             | Self::MaxStorageOutOfRange
             | Self::UpstreamUrlRequired
             | Self::UpstreamCacheUrlInvalid(_)

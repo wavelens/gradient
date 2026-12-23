@@ -81,6 +81,12 @@ pub enum CliError {
         .0.display()
     )]
     DownloadsPathIsSymlinkOrNotDirectory(PathBuf),
+    #[error("upload stalled for {store_path}: server stayed at {received} of {total}")]
+    UploadStalled {
+        store_path: String,
+        received: u64,
+        total: u64,
+    },
     #[error(transparent)]
     InvalidName(#[from] NameError),
     #[error(transparent)]
@@ -115,6 +121,7 @@ impl CliError {
             Self::AuthorizationExpired
             | Self::TerminalUi(_)
             | Self::File { .. }
+            | Self::UploadStalled { .. }
             | Self::ServerDownloadFileNameRejectedBySafetyRule { .. } => ExitKind::Api,
             Self::Api(e) => e.into(),
         }

@@ -172,6 +172,18 @@ pub struct CacheSubscribersResponse {
     pub hidden: usize,
 }
 
+pub const MAX_HASHES_PER_MISSING_REQUEST: usize = 1000;
+
+#[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct MissingNarsRequest {
+    pub hashes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct MissingNarsResponse {
+    pub missing: Vec<String>,
+}
+
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
 pub struct NarinfoPart {
     pub store_path: String,
