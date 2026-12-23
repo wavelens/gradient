@@ -53,6 +53,7 @@ impl Refusal for PullRequestError {
             Self::NoOpenPullRequestAction
             | Self::NoGitHostConnection
             | Self::NoCommit
+            | Self::ConflictsWithBase(_)
             | Self::InvalidRepositoryUrl(_) => RefusalStatus::Conflict,
             Self::GitHostConnectionCannotActOnTaskRepository(_) => RefusalStatus::Forbidden,
             Self::DeletesFile(_)

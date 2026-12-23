@@ -177,6 +177,16 @@ impl ActionConfig {
         }
     }
 
+    pub fn opens_flake_lock_pr(&self) -> bool {
+        matches!(
+            self,
+            ActionConfig::OpenPr {
+                generator: PatchGeneratorKind::FlakeLock,
+                ..
+            }
+        )
+    }
+
     pub fn secret_mut(&mut self) -> Option<&mut Option<String>> {
         match self {
             ActionConfig::SendWebRequest { token, .. } => Some(token),

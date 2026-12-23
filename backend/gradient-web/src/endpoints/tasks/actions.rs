@@ -111,6 +111,22 @@ async fn validate_open_pr_git_host_connection(
     Ok(())
 }
 
+async fn validate_task_flake_lock_update_action(
+    db: &WebDb,
+    task: TaskId,
+    action: Option<TaskActionId>,
+    config: &ActionConfig,
+    active: bool,
+) -> WebResult<()> {
+    if active
+        && config.opens_flake_lock_pr()
+        && gradient_db::actions::other_flake_lock_action_exists(db, task, action).await?
+    {
+        return Err(TaskRefusal::TaskAlreadyHasActiveFlakeLockUpdateAction.into());
+    }
+    Ok(())
+}
+
 fn validate_task_action_events_for_type(
     action_type: ActionType,
     events: &[String],
@@ -267,6 +283,8 @@ pub async fn create_action(
         body.active,
     )
     .await?;
+    validate_task_flake_lock_update_action(&state.web_db, proj.id, None, &body.config, body.active)
+        .await?;
 
     let existing = gradient_db::actions::by_name(&state.web_db, proj.id, &body.name).await?;
     if existing.is_some() {
@@ -392,13 +410,21 @@ pub async fn update_action(
         body.active.unwrap_or(row.active),
     )
     .await?;
+    let stored: ActionConfig =
+        serde_json::from_value(row.config.clone()).context("parse the stored action config")?;
+    validate_task_flake_lock_update_action(
+        &state.web_db,
+        proj.id,
+        Some(id),
+        body.config.as_ref().unwrap_or(&stored),
+        body.active.unwrap_or(row.active),
+    )
+    .await?;
 
     let read_at = row.updated_at;
     let mut active: ATaskAction = row.into();
 
     if let Some(new_cfg) = body.config {
-        let stored: ActionConfig = serde_json::from_value(active.config.as_ref().clone())
-            .context("parse the stored action config")?;
         let mut stored_cfg = new_cfg;
         if let Some(slot) = stored_cfg.secret_mut()
             && let Some(plain) = slot.take()

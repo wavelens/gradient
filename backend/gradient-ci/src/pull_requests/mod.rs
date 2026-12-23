@@ -11,6 +11,7 @@ use crate::actions::send::open_pr::configured_commit_ident;
 use crate::context::CiContext;
 use crate::task_commit_status_posting::build_task_git_host_client;
 use anyhow::{Context, anyhow};
+use git2::{Repository, Tree};
 use gradient_db::git_host_connection_repository_grants::GitHostConnectionRepositoryGrantError;
 use gradient_db::lookup::by_id;
 use gradient_git_host::reporter::{CiReporter, parse_owner_repo};
@@ -22,7 +23,7 @@ use gradient_types::{
 };
 use sea_orm::{ConnectionTrait, DbErr};
 
-pub use apply::{patch_paths, patched_files};
+pub use apply::{merge_changed_files_into_base, patch_paths, patched_files};
 pub use branch::default_branch_name;
 pub use gradient_wire::types::MAX_PULL_REQUEST_PATCH_BYTES;
 
@@ -75,6 +76,10 @@ pub enum PullRequestError {
     PatchExceedsSizeLimit { path: String, limit: usize },
     #[error("the patch changes nothing")]
     Empty,
+    #[error(
+        "the patch and newer commits on the base branch change the same lines of: {0}. Start again from the newest commit."
+    )]
+    ConflictsWithBase(String),
     #[error("the repository URL of the task does not match an allowed URL: {0}")]
     InvalidRepositoryUrl(InputError),
     #[error("{0}")]
@@ -85,7 +90,7 @@ pub enum PullRequestError {
 
 pub async fn open_from_patch(
     ctx: &CiContext,
-    request: PatchPullRequest,
+    mut request: PatchPullRequest,
 ) -> Result<OpenedPullRequest, PullRequestError> {
     let repository: RepositoryUrl = request
         .task
@@ -106,13 +111,38 @@ pub async fn open_from_patch(
         .await
         .map_err(PullRequestError::Forge)?
         .map_err(PullRequestError::GitHostConnectionCannotActOnTaskRepository)?;
-    let files = files_of_patch(ctx, &request, repository).await?;
+    let base = match request.base.take() {
+        Some(base) => base,
+        None => reporter
+            .default_branch(&owner, &repo)
+            .await
+            .map_err(PullRequestError::Forge)?,
+    };
+    let patch = std::mem::take(&mut request.patch);
+    let (parent_commit, files) = update_patch_on_latest_base(
+        ctx,
+        &request.task,
+        repository,
+        &request.start_commit,
+        &base,
+        move |repository, start| patched_files(repository, start, &patch),
+    )
+    .await?;
+    request.base = Some(base);
     let author = configured_commit_ident(
         &ctx.db.config.pull_requests.commit_name,
         &ctx.db.config.pull_requests.commit_email,
     );
-    let opened =
-        open_with_reporter(reporter.as_ref(), &owner, &repo, files, &request, author).await?;
+    let opened = open_with_reporter(
+        reporter.as_ref(),
+        &owner,
+        &repo,
+        files,
+        &parent_commit,
+        &request,
+        author,
+    )
+    .await?;
     record_for_job(ctx, &request, connection, &opened).await?;
     Ok(opened)
 }
@@ -122,6 +152,7 @@ pub(crate) async fn open_with_reporter(
     owner: &str,
     repo: &str,
     files: Vec<CommitFile>,
+    parent_commit: &str,
     request: &PatchPullRequest,
     author: Option<CommitIdent>,
 ) -> Result<OpenedPullRequest, PullRequestError> {
@@ -136,6 +167,7 @@ pub(crate) async fn open_with_reporter(
         message: request.title.clone(),
         author,
         files,
+        parent_commit: parent_commit.to_owned(),
     };
     reporter
         .upsert_branch(owner, repo, &request.branch, &base, &commit)
@@ -185,15 +217,26 @@ async fn evaluation_commit_row<C: ConnectionTrait>(
     by_id::<ECommit, _>(db, evaluation.commit).await
 }
 
-async fn files_of_patch(
+pub(crate) async fn update_patch_on_latest_base<F>(
     ctx: &CiContext,
-    request: &PatchPullRequest,
+    task: &MTask,
     repository: RepositoryUrl,
-) -> Result<Vec<CommitFile>, PullRequestError> {
-    let credentials = load_task_repository_git_credentials(ctx, &request.task, &repository).await?;
+    start_commit: &str,
+    base: &str,
+    change: F,
+) -> Result<(String, Vec<CommitFile>), PullRequestError>
+where
+    F: FnOnce(&Repository, &Tree<'_>) -> Result<Vec<CommitFile>, PullRequestError> + Send + 'static,
+{
+    let latest = gradient_sources::remote_branch_head(&ctx.db, task, Some(base))
+        .await
+        .with_context(|| format!("read the newest commit of {base}"))
+        .map_err(PullRequestError::Forge)?;
+    let latest = vec_to_hex(&latest.commit);
+    let credentials = load_task_repository_git_credentials(ctx, task, &repository).await?;
     let blocking_credentials = credentials.clone();
-    let start_commit = request.start_commit.clone();
-    let patch = request.patch.clone();
+    let start_commit = start_commit.to_owned();
+    let base_commit = latest.clone();
     let files = tokio::task::spawn_blocking(move || {
         let fetched = gradient_sources::fetch_commit_into_new_bare_temporary_repository(
             &repository,
@@ -205,12 +248,19 @@ async fn files_of_patch(
         let start = fetched
             .fetched_commit_tree()
             .map_err(start_commit_fetch_error_to_does_not_apply)?;
-        patched_files(fetched.repository(), &start, &patch)
+        let changed = change(fetched.repository(), &start)?;
+        if changed.is_empty() || base_commit == start_commit {
+            return Ok(changed);
+        }
+        let base = fetched
+            .fetch_commit_tree(&repository, &base_commit, &blocking_credentials)
+            .map_err(PullRequestError::Forge)?;
+        merge_changed_files_into_base(fetched.repository(), &start, &base, changed)
     })
     .await;
     gradient_sources::git::save_observed_project_ssh_host_keys(
         &ctx.db.worker_db,
-        request.task.project,
+        task.project,
         credentials.ssh_git_private_key_and_known_hosts.as_ref(),
     )
     .await;
@@ -218,7 +268,7 @@ async fn files_of_patch(
     if files.is_empty() {
         return Err(PullRequestError::Empty);
     }
-    Ok(files)
+    Ok((latest, files))
 }
 
 fn start_commit_fetch_error_to_does_not_apply(error: anyhow::Error) -> PullRequestError {
@@ -345,6 +395,7 @@ mod tests {
             .map(|path| CommitFile {
                 path: (*path).into(),
                 contents: b"x".to_vec(),
+                executable: false,
             })
             .collect()
     }
@@ -377,6 +428,7 @@ mod tests {
             "acme",
             "infra",
             files(&["flake.lock"]),
+            "parent",
             &lock,
             None,
         )
@@ -387,6 +439,7 @@ mod tests {
             "acme",
             "infra",
             files(&["Cargo.lock"]),
+            "parent",
             &cargo,
             None,
         )
@@ -410,5 +463,14 @@ mod tests {
             default_branch_name(Some(job), &["b".into()])
         );
         assert!(default_branch_name(Some(job), &["a".into()]).starts_with("gradient/00000000/"));
+    }
+
+    #[test]
+    fn jobs_created_in_the_same_minute_get_different_default_branches() {
+        let paths = ["a".to_owned()];
+        assert_ne!(
+            default_branch_name(Some(ExecJobId::now_v7()), &paths),
+            default_branch_name(Some(ExecJobId::now_v7()), &paths)
+        );
     }
 }

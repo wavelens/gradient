@@ -639,7 +639,7 @@ fn exec_tree_fires_on_exec_job_completed_only() {
 #[test]
 fn an_exec_tree_action_without_a_tree_patch_opens_nothing() {
     use gradient_entity::exec_job_output;
-    use gradient_types::{ExecJobId, TaskActionId, TaskId};
+    use gradient_types::{ExecJobId, TaskId};
 
     for outputs in [
         vec![],
@@ -656,7 +656,6 @@ fn an_exec_tree_action_without_a_tree_patch_opens_nothing() {
             let ok = super::send::execute_exec_tree_pr(
                 &ctx,
                 &payload,
-                TaskActionId::now_v7(),
                 TaskId::now_v7(),
                 "gradient/{entry_point}",
                 None,

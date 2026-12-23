@@ -18,7 +18,11 @@ pub fn branch(name: &str) -> String {
 }
 
 pub fn is_branch(key: &str) -> bool {
-    key.starts_with(BRANCH_REFS)
+    branch_name(key).is_some()
+}
+
+pub fn branch_name(key: &str) -> Option<&str> {
+    key.strip_prefix(BRANCH_REFS)
 }
 
 pub fn tag(name: &str) -> String {

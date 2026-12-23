@@ -73,7 +73,6 @@ pub async fn execute_action(
             execute_exec_tree_pr(
                 ctx,
                 &content,
-                action_id,
                 task_id,
                 &branch_pattern,
                 title_template.as_deref(),
@@ -93,7 +92,6 @@ pub async fn execute_action(
                 ctx,
                 event,
                 &content,
-                action_id,
                 task_id,
                 &branch_pattern,
                 title_template.as_deref(),

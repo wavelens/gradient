@@ -284,6 +284,15 @@ impl CiReporter for GitlabReporter {
         .await
     }
 
+    async fn find_open_pr_for_branch(
+        &self,
+        owner: &str,
+        repo: &str,
+        head: &str,
+    ) -> Result<Option<PrRef>> {
+        crate::pr::gitlab::find_open_pr_for_branch(&self.client, owner, repo, head).await
+    }
+
     async fn open_or_update_pr(
         &self,
         owner: &str,

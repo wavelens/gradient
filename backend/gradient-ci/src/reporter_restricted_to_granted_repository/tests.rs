@@ -114,6 +114,7 @@ async fn call_report_reaction_and_branch(
         message: "change".into(),
         author: None,
         files: Vec::new(),
+        parent_commit: "0".repeat(40),
     };
     [
         reporter.report(&report).await.is_ok(),

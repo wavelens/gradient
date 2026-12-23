@@ -484,6 +484,53 @@ async fn input_update_noop_without_open_pr_action() {
 }
 
 #[tokio::test]
+async fn an_exec_tree_action_starts_no_input_update_and_the_lock_update_targets_the_followed_branch()
+ {
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, IntoActiveModel};
+
+    let newest = EvaluationId::now_v7();
+    let (db, task) = task_with_open_pr_action_and_tracked_input(
+        newest_main_evaluation_with_fetched_flake(newest, &[1; 20]),
+        newest,
+        false,
+    )
+    .await;
+    let action = db.rows::<gradient_entity::task_action::Entity>().await[0].clone();
+    let with_generator = |generator: PatchGeneratorKind| {
+        let mut config = action.config.clone();
+        config["generator"] = serde_json::to_value(generator).unwrap();
+        let mut row = action.clone().into_active_model();
+        row.config = Set(config);
+        row
+    };
+    let conn = db.connection();
+
+    with_generator(PatchGeneratorKind::ExecTree)
+        .update(&conn)
+        .await
+        .expect("exec tree generator");
+    assert_eq!(
+        fire_input_update(&db, &task, &[2; 20]).await,
+        InputUpdateOutcome::NotConfigured
+    );
+
+    with_generator(PatchGeneratorKind::FlakeLock)
+        .update(&conn)
+        .await
+        .expect("flake lock generator");
+    assert!(matches!(
+        fire_input_update(&db, &task, &[2; 20]).await,
+        InputUpdateOutcome::Started(_)
+    ));
+    let updates = db
+        .rows::<gradient_entity::evaluation_input_update::Entity>()
+        .await;
+    assert_eq!(updates[0].base_branch.as_deref(), Some("main"));
+    assert_eq!(updates[0].base_commit, "02".repeat(20));
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn input_update_noop_without_tracked_inputs() {
     let task = make_task();
     let db = mock_db()

@@ -187,6 +187,7 @@ impl InstanceOwnedGitHostConnectionTestFixture {
                 id: EvaluationInputUpdateId::now_v7(),
                 evaluation: evaluation.id,
                 base_commit: "0".repeat(40),
+                base_branch: None,
                 generator: "flake".into(),
                 target_inputs: json!([]),
                 candidate_lock: Some("{}".into()),

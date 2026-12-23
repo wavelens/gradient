@@ -9,7 +9,11 @@ use super::{
     MAX_PULL_REQUEST_PATCH_WRITTEN_FILES_TOTAL_BYTES, PullRequestError,
 };
 use flate2::bufread::ZlibDecoder;
-use git2::{Delta, Diff, DiffBinaryFile, DiffBinaryKind, DiffDelta, Index, Odb, Repository, Tree};
+use git2::build::TreeUpdateBuilder;
+use git2::{
+    Delta, Diff, DiffBinaryFile, DiffBinaryKind, DiffDelta, Index, MergeOptions, Odb, Repository,
+    Tree,
+};
 use gradient_git_host::CommitFile;
 use gradient_types::input::check_manifest_path;
 use std::io::Read;
@@ -32,6 +36,69 @@ pub fn patched_files(
     touched
         .into_iter()
         .map(|path| read_commit_file_from_index(repo, &odb, &index, path, &mut written_bytes))
+        .collect()
+}
+
+pub fn merge_changed_files_into_base(
+    repo: &Repository,
+    start: &Tree<'_>,
+    base: &Tree<'_>,
+    changed: Vec<CommitFile>,
+) -> Result<Vec<CommitFile>, PullRequestError> {
+    if start.id() == base.id() {
+        return Ok(changed);
+    }
+    let mut update = TreeUpdateBuilder::new();
+    for file in &changed {
+        let blob = repo.blob(&file.contents).map_err(does_not_apply)?;
+        update.upsert(file.path.as_str(), blob, file.file_mode());
+    }
+    let patched = update
+        .create_updated(repo, start)
+        .and_then(|tree| repo.find_tree(tree))
+        .map_err(does_not_apply)?;
+    let mut options = MergeOptions::new();
+    options.find_renames(false);
+    let merged = repo
+        .merge_trees(start, base, &patched, Some(&options))
+        .map_err(does_not_apply)?;
+    let conflicts = conflicting_paths(&merged)?;
+    if !conflicts.is_empty() {
+        return Err(PullRequestError::ConflictsWithBase(conflicts.join(", ")));
+    }
+
+    let odb = repo.odb().map_err(does_not_apply)?;
+    let mut written_bytes = 0;
+    changed
+        .into_iter()
+        .filter(|file| {
+            let path = Path::new(&file.path);
+            let in_base = base
+                .get_path(path)
+                .ok()
+                .map(|entry| (entry.id(), u32::try_from(entry.filemode()).ok()));
+            let in_merge = merged
+                .get_path(path, 0)
+                .map(|entry| (entry.id, Some(entry.mode)));
+            in_base != in_merge
+        })
+        .map(|file| read_commit_file_from_index(repo, &odb, &merged, file.path, &mut written_bytes))
+        .collect()
+}
+
+fn conflicting_paths(merged: &Index) -> Result<Vec<String>, PullRequestError> {
+    merged
+        .conflicts()
+        .map_err(does_not_apply)?
+        .map(|conflict| {
+            let conflict = conflict.map_err(does_not_apply)?;
+            Ok([conflict.our, conflict.their, conflict.ancestor]
+                .into_iter()
+                .flatten()
+                .next()
+                .map(|entry| String::from_utf8_lossy(&entry.path).into_owned())
+                .unwrap_or_default())
+        })
         .collect()
 }
 
@@ -194,7 +261,11 @@ fn read_commit_file_from_index(
         .map_err(does_not_apply)?
         .content()
         .to_vec();
-    Ok(CommitFile { path, contents })
+    Ok(CommitFile {
+        path,
+        contents,
+        executable: mode == 0o100755,
+    })
 }
 
 fn path_text(path: Option<&Path>) -> String {
@@ -346,11 +417,13 @@ mod tests {
             vec![
                 CommitFile {
                     path: "flake.lock".into(),
-                    contents: b"b\n".to_vec()
+                    contents: b"b\n".to_vec(),
+                    executable: false,
                 },
                 CommitFile {
                     path: "new.txt".into(),
-                    contents: b"new\n".to_vec()
+                    contents: b"new\n".to_vec(),
+                    executable: false,
                 },
             ]
         );
@@ -443,7 +516,8 @@ mod tests {
             result.unwrap(),
             vec![CommitFile {
                 path: "link".into(),
-                contents: b"/etc/passwd".to_vec()
+                contents: b"/etc/passwd".to_vec(),
+                executable: false,
             }]
         );
     }
@@ -660,7 +734,8 @@ index 0000000..1111111\n\
             without_mode_lines.unwrap(),
             vec![CommitFile {
                 path: "copy".into(),
-                contents: b"/etc/hostname".to_vec()
+                contents: b"/etc/hostname".to_vec(),
+                executable: false,
             }]
         );
     }
@@ -689,7 +764,8 @@ index 0000000..1111111\n\
             written,
             vec![CommitFile {
                 path: "image".into(),
-                contents: vec![0, 1, 2, 3, 0, 255]
+                contents: vec![0, 1, 2, 3, 0, 255],
+                executable: false,
             }]
         );
     }
@@ -770,9 +846,111 @@ index 0000000..1111111\n\
             written,
             vec![CommitFile {
                 path: "run.sh".into(),
-                contents: b"#!/bin/sh\n".to_vec()
+                contents: b"#!/bin/sh\n".to_vec(),
+                executable: true,
             }]
         );
+    }
+
+    const START: &str = "1\n2\n3\n4\n5\n6\n7\n8\n";
+
+    fn merge_after_base_changed_to(
+        base: &[(&str, &[u8], i32)],
+        changed: CommitFile,
+    ) -> Result<Vec<CommitFile>, PullRequestError> {
+        let (origin, repo) = repo_with_entries(&[("x.nix", START.as_bytes(), 0o100644)]);
+        let start = repo.head().unwrap().target().unwrap();
+        let mut builder = repo.treebuilder(None).unwrap();
+        for (path, contents, mode) in base {
+            builder
+                .insert(path, repo.blob(contents).unwrap(), *mode)
+                .unwrap();
+        }
+        let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+        let signature = Signature::now("t", "t@example.com").unwrap();
+        let parent = repo.find_commit(start).unwrap();
+        let tip = repo
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "newer",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+
+        let url = gradient_types::RepositoryUrl::local_test_repository(origin.path());
+        let credentials = gradient_sources::GitOperationCredentials::default();
+        let fetched = gradient_sources::fetch_commit_into_new_bare_temporary_repository(
+            &url,
+            &start.to_string(),
+            gradient_sources::SubmoduleFetch::Skip,
+            &credentials,
+        )
+        .unwrap();
+        let base = fetched
+            .fetch_commit_tree(&url, &tip.to_string(), &credentials)
+            .unwrap();
+        merge_changed_files_into_base(
+            fetched.repository(),
+            &fetched.fetched_commit_tree().unwrap(),
+            &base,
+            vec![changed],
+        )
+    }
+
+    fn changed_nix_file(contents: String, executable: bool) -> CommitFile {
+        CommitFile {
+            path: "x.nix".into(),
+            contents: contents.into_bytes(),
+            executable,
+        }
+    }
+
+    #[test]
+    fn newer_changes_of_the_base_branch_in_the_same_file_are_kept() {
+        let newer = START.replace('8', "newer");
+
+        let merged = merge_after_base_changed_to(
+            &[("x.nix", newer.as_bytes(), 0o100644)],
+            changed_nix_file(START.replace('1', "patched"), true),
+        );
+
+        assert_eq!(
+            merged.unwrap(),
+            vec![changed_nix_file(newer.replace('1', "patched"), true)]
+        );
+    }
+
+    #[test]
+    fn a_change_of_the_same_lines_as_the_base_branch_is_refused() {
+        let newer = START.replace('1', "newer");
+
+        let refused = merge_after_base_changed_to(
+            &[("x.nix", newer.as_bytes(), 0o100644)],
+            changed_nix_file(START.replace('1', "patched"), false),
+        );
+
+        assert!(
+            matches!(&refused, Err(PullRequestError::ConflictsWithBase(paths)) if paths == "x.nix"),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_change_the_base_branch_already_has_leaves_nothing_to_commit() {
+        let newer = START.replace('1', "patched");
+
+        let merged = merge_after_base_changed_to(
+            &[
+                ("x.nix", newer.as_bytes(), 0o100644),
+                ("README", b"r\n", 0o100644),
+            ],
+            changed_nix_file(newer.clone(), false),
+        );
+
+        assert_eq!(merged.unwrap(), Vec::new());
     }
 
     #[test]

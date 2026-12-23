@@ -209,6 +209,15 @@ pub trait CiReporter: Send + Sync + std::fmt::Debug + 'static {
         anyhow::bail!("this reporter does not support opening pull requests")
     }
 
+    async fn find_open_pr_for_branch(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _head: &str,
+    ) -> Result<Option<PrRef>> {
+        anyhow::bail!("this reporter does not support opening pull requests")
+    }
+
     async fn open_or_update_pr(
         &self,
         _owner: &str,

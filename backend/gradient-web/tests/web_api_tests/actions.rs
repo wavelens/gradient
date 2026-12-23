@@ -1065,6 +1065,7 @@ async fn open_pr_action_with_instance_connection_repository_grant_succeeds() {
         connection.id,
     )]])
     .append_query_results([Vec::<task_action::Model>::new()])
+    .append_query_results([Vec::<task_action::Model>::new()])
     .append_query_results([vec![stored]]);
 
     let res = make_test_server(db.into_connection())
@@ -1080,6 +1081,49 @@ async fn open_pr_action_with_instance_connection_repository_grant_succeeds() {
     assert_eq!(
         res.json::<Value>()["message"]["action"]["action_type"],
         "open_pr"
+    );
+}
+
+#[tokio::test]
+async fn a_second_active_action_for_flake_lock_updates_is_refused() {
+    let session_id = SessionId::now_v7();
+    let connection = build_instance_gitea_connection_for_task_repository_host();
+    let first = task_action::Model {
+        action_type: ActionType::OpenPr,
+        config: json!({
+            "type": "open_pr",
+            "generator": "flake_lock",
+            "granularity": "per_run",
+            "verify_gate": "build",
+            "branch_pattern": "gradient/other",
+        }),
+        events: json!([]),
+        ..send_mail_action_row()
+    };
+    let db = with_given_task_edit(
+        with_auth(mock_db(), session_id),
+        task_with_git_host_connection(connection.id),
+    )
+    .append_query_results([vec![connection.clone()]])
+    .append_query_results([vec![project()]])
+    .append_query_results([vec![build_task_repository_grant_for_git_host_connection(
+        connection.id,
+    )]])
+    .append_query_results([vec![first]]);
+
+    let res = make_test_server(db.into_connection())
+        .post(BASE_URL)
+        .add_header(
+            "authorization",
+            format!("Bearer {}", make_token(session_id)),
+        )
+        .json(&open_pull_request_action_request_body())
+        .await;
+
+    assert_eq!(res.status_code(), 409);
+    assert_eq!(
+        res.json::<Value>()["message"],
+        "the task already has an active open_pr action for flake.lock updates. Turn that action off first."
     );
 }
 

@@ -100,6 +100,10 @@ pub(crate) enum TaskRefusal {
         "That action can start the same task again, either directly or through the start_evaluation action of another task."
     )]
     StartEvaluationStartsOwnTask,
+    #[error(
+        "the task already has an active open_pr action for flake.lock updates. Turn that action off first."
+    )]
+    TaskAlreadyHasActiveFlakeLockUpdateAction,
     #[error("start_evaluation actions can't use build events")]
     EvaluationActionHasNoBuildEvents,
     #[error(
@@ -156,6 +160,7 @@ impl Refusal for TaskRefusal {
             Self::ActionNameTaken
             | Self::DefaultTriggerDeletion
             | Self::TooManyTriggers { .. }
+            | Self::TaskAlreadyHasActiveFlakeLockUpdateAction
             | Self::TooManyEvaluationsInRow { .. }
             | Self::TooManyUnfinishedEvaluations { .. }
             | Self::TaskUsesGitHostConnectionTargetProjectCannotUse

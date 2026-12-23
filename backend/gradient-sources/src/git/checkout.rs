@@ -98,6 +98,27 @@ impl FetchedCommitInTemporaryBareRepository {
             .context("read the tree of the fetched commit")
     }
 
+    pub fn fetch_commit_tree(
+        &self,
+        url: &RepositoryUrl,
+        commit: &str,
+        credentials: &GitOperationCredentials,
+    ) -> Result<Tree<'_>> {
+        run_blocking_libgit2_operation_with_git_credentials(
+            credentials,
+            BlockingGitFetchOperationLimits::ordinary_fetch_operation_limits(),
+            || {
+                fetch_commit_by_object_id_from_url_into_repository(
+                    &self.repository,
+                    url.git_connection_url(),
+                    parse_commit(commit)?,
+                )?
+                .tree()
+                .context("read the tree of the fetched commit")
+            },
+        )
+    }
+
     pub fn submodule_commits_by_path(&self) -> &BTreeMap<PathBuf, Oid> {
         &self.submodule_commits_by_path
     }

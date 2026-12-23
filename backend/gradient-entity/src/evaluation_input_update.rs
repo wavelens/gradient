@@ -18,6 +18,8 @@ pub struct Model {
     #[sea_orm(unique)]
     pub evaluation: EvaluationId,
     pub base_commit: String,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub base_branch: Option<String>,
     pub generator: String,
     /// An empty array is selecting all tracked inputs.
     pub target_inputs: Json,

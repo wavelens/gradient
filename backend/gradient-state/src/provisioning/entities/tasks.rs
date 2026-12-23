@@ -76,6 +76,12 @@ impl<'a> StateApplicator<'a> {
                 .transpose()?;
             check_task_git_host_connection_capabilities(state_task, connection)
                 .map_err(|e| format!("Task '{}': {}", state_task.name, e))?;
+            if active_flake_lock_update_actions(state_task).count() > 1 {
+                tracing::warn!(
+                    task = %state_task.name,
+                    "The task has more than one active `open_pr` action for flake.lock updates. Keep one."
+                );
+            }
             implied_grants.extend(repository_grants_needed_by_state_file_task(
                 state_task, project, connection,
             )?);
@@ -846,6 +852,17 @@ pub(crate) fn build_action_config(
             })?;
             ActionConfig::StartEvaluation { task }
         }
+    })
+}
+
+fn active_flake_lock_update_actions(task: &StateTask) -> impl Iterator<Item = &StateAction> {
+    task.actions.iter().filter(|action| {
+        action.active
+            && action.action_type == ActionType::OpenPr.as_str()
+            && action
+                .config
+                .get("generator")
+                .is_none_or(|kind| kind.is_null() || kind == "flake_lock")
     })
 }
 

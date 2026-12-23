@@ -323,7 +323,10 @@ impl Scheduler {
         match gradient_ci::trigger::fan_out_expansion(
             db,
             &task,
-            sidecar.base_commit,
+            gradient_ci::trigger::InputUpdateStart {
+                commit: sidecar.base_commit,
+                branch: sidecar.base_branch,
+            },
             matched,
             eval.trigger,
             eval.started_by

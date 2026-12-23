@@ -78,7 +78,6 @@ pub mod git_host_connection;
 pub mod git_host_connection_repository_grant;
 pub mod incoming_webhook_delivery;
 pub mod notice;
-pub mod open_pr_state;
 pub mod pending_delivery;
 pub mod project;
 pub mod project_access;

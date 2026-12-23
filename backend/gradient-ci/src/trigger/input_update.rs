@@ -9,6 +9,7 @@ use super::new_evaluation::{StartedBy, split_started_by};
 use crate::apply::lock_task_row_for_trigger_apply;
 use gradient_db::lookup::by_id;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
+use gradient_types::input::vec_to_hex;
 use gradient_types::*;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
@@ -22,6 +23,12 @@ pub enum InputUpdateOutcome {
     Started(Vec<EvaluationId>),
 }
 
+#[derive(Debug, Clone)]
+pub struct InputUpdateStart {
+    pub commit: String,
+    pub branch: Option<String>,
+}
+
 pub async fn maybe_trigger_input_update<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     task: &MTask,
@@ -30,19 +37,8 @@ pub async fn maybe_trigger_input_update<C: ConnectionTrait + TransactionTrait>(
     trigger: Option<TaskTriggerId>,
     started_by: Option<StartedBy>,
 ) -> Result<InputUpdateOutcome, TriggerError> {
-    let Some(action) = ETaskAction::find()
-        .filter(CTaskAction::Task.eq(task.id))
-        .filter(CTaskAction::Active.eq(true))
-        .filter(CTaskAction::ActionType.eq(ActionType::OpenPr))
-        .one(db)
-        .await?
-    else {
-        return Ok(InputUpdateOutcome::NotConfigured);
-    };
-
-    let Ok(ActionConfig::OpenPr { granularity, .. }) =
-        serde_json::from_value::<ActionConfig>(action.config.clone())
-    else {
+    let actions = gradient_db::actions::active_flake_lock_update_actions(db, task.id).await?;
+    let Some((_, ActionConfig::OpenPr { granularity, .. })) = actions.into_iter().next() else {
         return Ok(InputUpdateOutcome::NotConfigured);
     };
 
@@ -63,11 +59,15 @@ pub async fn maybe_trigger_input_update<C: ConnectionTrait + TransactionTrait>(
         return Ok(InputUpdateOutcome::NotConfigured);
     }
 
+    let start = InputUpdateStart {
+        commit: vec_to_hex(&base_commit_hash),
+        branch: branch_key::branch_name(task_branch_key).map(str::to_owned),
+    };
     let transaction = db.begin().await?;
     let outcome = start_input_update(
         &transaction,
         task,
-        &base_commit_hash,
+        start,
         granularity,
         tracked,
         trigger,
@@ -81,7 +81,7 @@ pub async fn maybe_trigger_input_update<C: ConnectionTrait + TransactionTrait>(
 async fn start_input_update<C: ConnectionTrait>(
     db: &C,
     task: &MTask,
-    base_commit_hash: &[u8],
+    start: InputUpdateStart,
     granularity: PrGranularity,
     tracked: Vec<String>,
     trigger: Option<TaskTriggerId>,
@@ -104,11 +104,6 @@ async fn start_input_update<C: ConnectionTrait>(
         return Ok(InputUpdateOutcome::AlreadyRunning);
     }
 
-    let base_commit: String = base_commit_hash
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-
     // Globs are expandable only worker-side against flake.lock. `PerInput` is collecting them into
     // one discovery eval with a per-input fan-out. `PerRun` is carrying them in the one eval.
     let (globs, literals): (Vec<String>, Vec<String>) = tracked
@@ -122,16 +117,8 @@ async fn start_input_update<C: ConnectionTrait>(
             all.extend(globs);
             if !all.is_empty() {
                 created.push(
-                    create_input_update_eval(
-                        db,
-                        task,
-                        base_commit,
-                        all,
-                        false,
-                        trigger,
-                        started_by,
-                    )
-                    .await?,
+                    create_input_update_eval(db, task, start, all, false, trigger, started_by)
+                        .await?,
                 );
             }
         }
@@ -141,7 +128,7 @@ async fn start_input_update<C: ConnectionTrait>(
                     create_input_update_eval(
                         db,
                         task,
-                        base_commit.clone(),
+                        start.clone(),
                         vec![lit],
                         false,
                         trigger,
@@ -152,16 +139,8 @@ async fn start_input_update<C: ConnectionTrait>(
             }
             if !globs.is_empty() {
                 created.push(
-                    create_input_update_eval(
-                        db,
-                        task,
-                        base_commit,
-                        globs,
-                        true,
-                        trigger,
-                        started_by,
-                    )
-                    .await?,
+                    create_input_update_eval(db, task, start, globs, true, trigger, started_by)
+                        .await?,
                 );
             }
         }
@@ -199,7 +178,7 @@ async fn can_start_flake_lock_update<C: ConnectionTrait>(
 pub async fn create_input_update_eval<C: ConnectionTrait>(
     db: &C,
     task: &MTask,
-    base_commit: String,
+    start: InputUpdateStart,
     target: Vec<String>,
     discover_only: bool,
     trigger: Option<TaskTriggerId>,
@@ -242,7 +221,8 @@ pub async fn create_input_update_eval<C: ConnectionTrait>(
     MEvaluationInputUpdate {
         id: EvaluationInputUpdateId::now_v7(),
         evaluation: evaluation.id,
-        base_commit,
+        base_commit: start.commit,
+        base_branch: start.branch,
         generator: "flake_lock".to_owned(),
         target_inputs: serde_json::json!(target),
         candidate_lock: None,
@@ -290,7 +270,7 @@ pub(super) async fn copy_settings_to_retry<C: ConnectionTrait>(
 pub async fn fan_out_expansion<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     task: &MTask,
-    base_commit: String,
+    start: InputUpdateStart,
     matched: Vec<String>,
     trigger: Option<TaskTriggerId>,
     started_by: Option<StartedBy>,
@@ -329,7 +309,7 @@ pub async fn fan_out_expansion<C: ConnectionTrait + TransactionTrait>(
             create_input_update_eval(
                 &transaction,
                 task,
-                base_commit.clone(),
+                start.clone(),
                 vec![input],
                 false,
                 trigger,

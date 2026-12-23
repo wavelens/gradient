@@ -8,7 +8,7 @@ use super::fixtures::make_ctx_with;
 use crate::ActionError;
 use gradient_entity::exec_job_output;
 use gradient_fixtures::mock::mock_db;
-use gradient_types::{ExecJobId, TaskActionId, TaskId};
+use gradient_types::{ExecJobId, TaskId};
 use gradient_wire::types::TREE_PATCH_OUTPUT;
 use serde_json::json;
 use std::io::Write as _;
@@ -37,7 +37,6 @@ async fn run_exec_tree_pr_with_tree_patch_output(entry_point_name: &str) -> anyh
     super::super::send::execute_exec_tree_pr(
         &ctx,
         &payload,
-        TaskActionId::now_v7(),
         TaskId::now_v7(),
         "gradient/{entry_point}",
         None,

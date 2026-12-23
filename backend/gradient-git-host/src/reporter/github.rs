@@ -293,10 +293,19 @@ impl CiReporter for GithubReporter {
         owner: &str,
         repo: &str,
         branch: &str,
-        base: &str,
+        _base: &str,
         commit: &BranchCommit,
     ) -> Result<String> {
-        crate::pr::github::upsert_branch(&self.client, owner, repo, branch, base, commit).await
+        crate::pr::github::upsert_branch(&self.client, owner, repo, branch, commit).await
+    }
+
+    async fn find_open_pr_for_branch(
+        &self,
+        owner: &str,
+        repo: &str,
+        head: &str,
+    ) -> Result<Option<PrRef>> {
+        crate::pr::github::find_open_pr_for_branch(&self.client, owner, repo, head).await
     }
 
     async fn open_or_update_pr(

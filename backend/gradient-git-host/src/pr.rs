@@ -13,6 +13,17 @@ use serde::{Deserialize, Serialize};
 pub struct CommitFile {
     pub path: String,
     pub contents: Vec<u8>,
+    pub executable: bool,
+}
+
+impl CommitFile {
+    pub fn file_mode(&self) -> git2::FileMode {
+        if self.executable {
+            git2::FileMode::BlobExecutable
+        } else {
+            git2::FileMode::Blob
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +46,7 @@ pub struct BranchCommit {
     pub message: String,
     pub author: Option<CommitIdent>,
     pub files: Vec<CommitFile>,
+    pub parent_commit: String,
 }
 
 fn host_of(base_url: &str) -> &str {
@@ -47,6 +59,27 @@ fn host_of(base_url: &str) -> &str {
 pub struct PrRef {
     pub number: i64,
     pub url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PullHead {
+    r#ref: String,
+    repo: Option<PullHeadRepository>,
+}
+
+#[derive(Deserialize)]
+struct PullHeadRepository {
+    full_name: String,
+}
+
+impl PullHead {
+    fn is_branch_of(&self, owner: &str, repo: &str, branch: &str) -> bool {
+        self.r#ref == branch
+            && self.repo.as_ref().is_some_and(|head| {
+                head.full_name
+                    .eq_ignore_ascii_case(&format!("{owner}/{repo}"))
+            })
+    }
 }
 
 fn percent_encode_branch_name_path_segments(branch: &str) -> String {
@@ -80,21 +113,14 @@ pub(crate) mod github {
         owner: &str,
         repo: &str,
         branch: &str,
-        base: &str,
         commit: &super::BranchCommit,
     ) -> Result<String> {
         let gh = client.with_user_agent("gradient");
 
-        let base_sha: RefObject = gh
-            .get_json(&format!(
-                "/repos/{owner}/{repo}/git/ref/heads/{}",
-                percent_encode_branch_name_path_segments(base)
-            ))
-            .await?;
-        let base_commit: CommitObject = gh
+        let parent: CommitObject = gh
             .get_json(&format!(
                 "/repos/{owner}/{repo}/git/commits/{}",
-                base_sha.object.sha
+                commit.parent_commit
             ))
             .await?;
 
@@ -111,7 +137,7 @@ pub(crate) mod github {
                 .await?;
             tree.push(TreeEntry {
                 path: file.path.clone(),
-                mode: "100644",
+                mode: format!("{:o}", i32::from(file.file_mode())),
                 r#type: "blob",
                 sha: blob.sha,
             });
@@ -121,7 +147,7 @@ pub(crate) mod github {
             .post_json(
                 &format!("/repos/{owner}/{repo}/git/trees"),
                 &TreeReq {
-                    base_tree: base_commit.tree.sha,
+                    base_tree: parent.tree.sha,
                     tree,
                 },
             )
@@ -139,7 +165,7 @@ pub(crate) mod github {
                 &CommitReq {
                     message: &commit.message,
                     tree: new_tree.sha,
-                    parents: vec![base_sha.object.sha.clone()],
+                    parents: vec![commit.parent_commit.clone()],
                     author: ident,
                     committer: ident,
                 },
@@ -183,6 +209,33 @@ pub(crate) mod github {
         Ok(new_commit.sha)
     }
 
+    pub async fn find_open_pr_for_branch(
+        client: &HostClient,
+        owner: &str,
+        repo: &str,
+        head: &str,
+    ) -> Result<Option<super::PrRef>> {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("state", "open")
+            .append_pair("head", &format!("{owner}:{head}"))
+            .finish();
+        let open: Vec<PullObject> = client
+            .with_user_agent("gradient")
+            .get_json(&format!("/repos/{owner}/{repo}/pulls?{query}"))
+            .await?;
+        Ok(open
+            .into_iter()
+            .find(|pr| {
+                pr.head
+                    .as_ref()
+                    .is_some_and(|pr_head| pr_head.is_branch_of(owner, repo, head))
+            })
+            .map(|pr| super::PrRef {
+                number: pr.number,
+                url: pr.html_url,
+            }))
+    }
+
     pub async fn open_or_update_pr(
         client: &HostClient,
         owner: &str,
@@ -193,26 +246,13 @@ pub(crate) mod github {
         body: &str,
     ) -> Result<super::PrRef> {
         let gh = client.with_user_agent("gradient");
-
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("state", "open")
-            .append_pair("head", &format!("{owner}:{head}"))
-            .finish();
-        let existing: Vec<PullObject> = gh
-            .get_json(&format!("/repos/{owner}/{repo}/pulls?{query}"))
-            .await?;
-
-        if let Some(pr) = existing.into_iter().next() {
+        if let Some(open) = find_open_pr_for_branch(client, owner, repo, head).await? {
             gh.patch(
-                &format!("/repos/{owner}/{repo}/pulls/{}", pr.number),
+                &format!("/repos/{owner}/{repo}/pulls/{}", open.number),
                 &UpdatePullReq { title, body },
             )
             .await?;
-
-            return Ok(super::PrRef {
-                number: pr.number,
-                url: pr.html_url,
-            });
+            return Ok(open);
         }
 
         let created: PullObject = gh
@@ -247,10 +287,6 @@ pub(crate) mod github {
         default_branch: String,
     }
     #[derive(Deserialize)]
-    struct RefObject {
-        object: Sha,
-    }
-    #[derive(Deserialize)]
     struct CommitObject {
         tree: Sha,
     }
@@ -262,6 +298,7 @@ pub(crate) mod github {
     struct PullObject {
         number: i64,
         html_url: Option<String>,
+        head: Option<PullHead>,
     }
     #[derive(Serialize)]
     struct BlobReq {
@@ -271,7 +308,7 @@ pub(crate) mod github {
     #[derive(Serialize)]
     struct TreeEntry {
         path: String,
-        mode: &'static str,
+        mode: String,
         r#type: &'static str,
         sha: String,
     }
@@ -326,31 +363,84 @@ pub(crate) mod github {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         #[tokio::test]
-        async fn upsert_branch_percent_encodes_each_base_branch_path_segment_in_ref_get() {
-            for (base, ref_path) in [
-                ("fix#12", "/repos/acme/infra/git/ref/heads/fix%2312"),
+        async fn upsert_branch_commits_on_the_given_parent_and_keeps_executable_files() {
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "tree": { "sha": "tree" },
+                    "sha": "new",
+                })))
+                .mount(&server)
+                .await;
+            let client = HostClient::github(
+                http_client_allow_loopback(),
+                server.uri().parse().expect("base url"),
+                "tok",
+            );
+            let file = |path: &str, executable| crate::CommitFile {
+                path: path.into(),
+                contents: Vec::new(),
+                executable,
+            };
+            let commit = super::super::BranchCommit {
+                message: "update".into(),
+                author: None,
+                files: vec![file("run.sh", true), file("README", false)],
+                parent_commit: "parent".into(),
+            };
+
+            upsert_branch(&client, "acme", "infra", "gradient/update", &commit)
+                .await
+                .expect("branch updated");
+
+            let requests = server.received_requests().await.expect("recorded requests");
+            let body = |path: &str| {
+                requests
+                    .iter()
+                    .find(|request| request.url.path() == format!("/repos/acme/infra/git/{path}"))
+                    .map(|request| request.body_json::<serde_json::Value>().expect("json body"))
+                    .expect("request")
+            };
+            assert_eq!(
+                requests[0].url.path(),
+                "/repos/acme/infra/git/commits/parent"
+            );
+            assert_eq!(body("trees")["tree"][0]["mode"], "100755");
+            assert_eq!(body("trees")["tree"][1]["mode"], "100644");
+            assert_eq!(body("commits")["parents"], serde_json::json!(["parent"]));
+        }
+
+        #[tokio::test]
+        async fn a_pull_request_from_a_fork_with_the_same_branch_name_is_not_found() {
+            let pull = |number: i64, repository: &str| {
+                serde_json::json!({
+                    "number": number,
+                    "head": { "ref": "gradient/update", "repo": { "full_name": repository } },
+                })
+            };
+            for (listed, expected) in [
+                (vec![pull(1, "acme/infra-fork")], None),
                 (
-                    "feature+x/y",
-                    "/repos/acme/infra/git/ref/heads/feature%2Bx/y",
+                    vec![pull(1, "acme/infra-fork"), pull(2, "Acme/Infra")],
+                    Some(2),
                 ),
             ] {
                 let server = MockServer::start().await;
+                Mock::given(method("GET"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(listed))
+                    .mount(&server)
+                    .await;
                 let client = HostClient::github(
                     http_client_allow_loopback(),
                     server.uri().parse().expect("base url"),
                     "tok",
                 );
-                let commit = super::super::BranchCommit {
-                    message: "update".into(),
-                    author: None,
-                    files: Vec::new(),
-                };
 
-                let _ =
-                    upsert_branch(&client, "acme", "infra", "gradient/update", base, &commit).await;
+                let found = find_open_pr_for_branch(&client, "acme", "infra", "gradient/update")
+                    .await
+                    .expect("pull requests listed");
 
-                let requests = server.received_requests().await.expect("recorded requests");
-                assert_eq!(requests[0].url.path(), ref_path, "{base}");
+                assert_eq!(found.map(|pr| pr.number), expected);
             }
         }
 
@@ -367,7 +457,6 @@ pub(crate) mod github {
                 let server = MockServer::start().await;
                 Mock::given(any())
                     .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                        "object": { "sha": "base" },
                         "tree": { "sha": "tree" },
                         "sha": "new",
                     })))
@@ -382,9 +471,10 @@ pub(crate) mod github {
                     message: "update".into(),
                     author: None,
                     files: Vec::new(),
+                    parent_commit: "parent".into(),
                 };
 
-                let head = upsert_branch(&client, "acme", "infra", branch, "main", &commit)
+                let head = upsert_branch(&client, "acme", "infra", branch, &commit)
                     .await
                     .expect("branch updated");
 
@@ -441,6 +531,39 @@ pub(crate) mod github {
 pub(crate) mod gitea {
     use super::*;
 
+    const OPEN_PULL_REQUESTS_PER_PAGE: usize = 50;
+    const MAX_OPEN_PULL_REQUEST_PAGES: usize = 100;
+
+    pub async fn find_open_pr_for_branch(
+        client: &HostClient,
+        owner: &str,
+        repo: &str,
+        head: &str,
+    ) -> Result<Option<super::PrRef>> {
+        for page in 1..=MAX_OPEN_PULL_REQUEST_PAGES {
+            let open: Vec<Pull> = client
+                .get_json(&format!(
+                    "/repos/{owner}/{repo}/pulls?state=open&page={page}&limit={OPEN_PULL_REQUESTS_PER_PAGE}"
+                ))
+                .await?;
+            if open.is_empty() {
+                break;
+            }
+            let found = open.into_iter().find(|pr| {
+                pr.head
+                    .as_ref()
+                    .is_some_and(|pr_head| pr_head.is_branch_of(owner, repo, head))
+            });
+            if let Some(pr) = found {
+                return Ok(Some(super::PrRef {
+                    number: pr.number,
+                    url: pr.html_url,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn open_or_update_pr(
         client: &HostClient,
         owner: &str,
@@ -450,25 +573,14 @@ pub(crate) mod gitea {
         title: &str,
         body: &str,
     ) -> Result<super::PrRef> {
-        let open: Vec<Pull> = client
-            .get_json(&format!("/repos/{owner}/{repo}/pulls?state=open"))
-            .await?;
-
-        if let Some(pr) = open
-            .into_iter()
-            .find(|p| p.head.as_ref().map(|h| h.r#ref.as_str()) == Some(head))
-        {
+        if let Some(open) = find_open_pr_for_branch(client, owner, repo, head).await? {
             client
                 .patch(
-                    &format!("/repos/{owner}/{repo}/pulls/{}", pr.number),
+                    &format!("/repos/{owner}/{repo}/pulls/{}", open.number),
                     &EditPull { title, body },
                 )
                 .await?;
-
-            return Ok(super::PrRef {
-                number: pr.number,
-                url: pr.html_url,
-            });
+            return Ok(open);
         }
 
         let created: Pull = client
@@ -531,10 +643,6 @@ pub(crate) mod gitea {
         html_url: Option<String>,
         head: Option<PullHead>,
     }
-    #[derive(Deserialize)]
-    struct PullHead {
-        r#ref: String,
-    }
     #[derive(Serialize)]
     struct CreatePull<'a> {
         head: &'a str,
@@ -546,6 +654,60 @@ pub(crate) mod gitea {
     struct EditPull<'a> {
         title: &'a str,
         body: &'a str,
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::client::http_client_allow_loopback;
+        use wiremock::matchers::{method, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        #[tokio::test]
+        async fn an_own_pull_request_on_a_later_page_is_edited_and_one_from_a_fork_is_not() {
+            let server = MockServer::start().await;
+            for (page, repository) in [("1", "outsider/infra"), ("2", "acme/infra")] {
+                Mock::given(method("GET"))
+                    .and(query_param("page", page))
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                            "number": page.parse::<i64>().expect("number"),
+                            "head": {
+                                "ref": "gradient/update",
+                                "repo": { "full_name": repository },
+                            },
+                        }])),
+                    )
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("PATCH"))
+                .respond_with(ResponseTemplate::new(201))
+                .mount(&server)
+                .await;
+            let client = HostClient::gitea(
+                http_client_allow_loopback(),
+                server.uri().parse().expect("base url"),
+                "tok",
+            );
+
+            let updated = open_or_update_pr(
+                &client,
+                "acme",
+                "infra",
+                "gradient/update",
+                "main",
+                "title",
+                "body",
+            )
+            .await
+            .expect("pull request updated");
+
+            assert_eq!(updated.number, 2);
+            let requests = server.received_requests().await.expect("recorded requests");
+            let edited = requests.last().expect("edit request");
+            assert_eq!(edited.url.path(), "/api/v1/repos/acme/infra/pulls/2");
+        }
     }
 }
 
@@ -560,6 +722,34 @@ pub(crate) mod gitlab {
         format!("/projects/{}", project_id(owner, repo))
     }
 
+    pub async fn find_open_pr_for_branch(
+        client: &HostClient,
+        owner: &str,
+        repo: &str,
+        head: &str,
+    ) -> Result<Option<super::PrRef>> {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("state", "opened")
+            .append_pair("source_branch", head)
+            .append_pair("per_page", "100")
+            .finish();
+        let open: Vec<Mr> = client
+            .get_json(&format!(
+                "{}/merge_requests?{query}",
+                project_path(owner, repo)
+            ))
+            .await?;
+        Ok(open
+            .into_iter()
+            .find(|mr| {
+                mr.source_project_id.is_some() && mr.source_project_id == mr.target_project_id
+            })
+            .map(|mr| super::PrRef {
+                number: mr.iid,
+                url: mr.web_url,
+            }))
+    }
+
     pub async fn open_or_update_pr(
         client: &HostClient,
         owner: &str,
@@ -570,29 +760,17 @@ pub(crate) mod gitlab {
         body: &str,
     ) -> Result<super::PrRef> {
         let project = project_path(owner, repo);
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("state", "opened")
-            .append_pair("source_branch", head)
-            .finish();
-        let open: Vec<Mr> = client
-            .get_json(&format!("{project}/merge_requests?{query}"))
-            .await?;
-
-        if let Some(mr) = open.into_iter().next() {
+        if let Some(open) = find_open_pr_for_branch(client, owner, repo, head).await? {
             client
                 .put(
-                    &format!("{project}/merge_requests/{}", mr.iid),
+                    &format!("{project}/merge_requests/{}", open.number),
                     &EditMr {
                         title,
                         description: body,
                     },
                 )
                 .await?;
-
-            return Ok(super::PrRef {
-                number: mr.iid,
-                url: mr.web_url,
-            });
+            return Ok(open);
         }
 
         let created: Mr = client
@@ -653,6 +831,8 @@ pub(crate) mod gitlab {
     struct Mr {
         iid: i64,
         web_url: Option<String>,
+        source_project_id: Option<i64>,
+        target_project_id: Option<i64>,
     }
     #[derive(Serialize)]
     struct CreateMr<'a> {
@@ -669,7 +849,7 @@ pub(crate) mod gitlab {
 
     #[cfg(test)]
     mod tests {
-        use super::{open_or_update_pr, project_id, project_path};
+        use super::{find_open_pr_for_branch, open_or_update_pr, project_id, project_path};
         use crate::client::{HostClient, http_client_allow_loopback};
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -678,10 +858,10 @@ pub(crate) mod gitlab {
         async fn open_or_update_pr_lists_open_merge_requests_with_form_urlencoded_source_branch_query_parameter()
          {
             for (head, query) in [
-                ("a&b", "state=opened&source_branch=a%26b"),
+                ("a&b", "state=opened&source_branch=a%26b&per_page=100"),
                 (
                     "update/nixpkgs",
-                    "state=opened&source_branch=update%2Fnixpkgs",
+                    "state=opened&source_branch=update%2Fnixpkgs&per_page=100",
                 ),
             ] {
                 let server = MockServer::start().await;
@@ -715,6 +895,29 @@ pub(crate) mod gitlab {
                 );
                 assert_eq!(requests[0].url.query(), Some(query), "{head}");
             }
+        }
+
+        #[tokio::test]
+        async fn a_merge_request_from_a_fork_with_the_same_branch_name_is_not_found() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    { "iid": 1, "source_project_id": 9, "target_project_id": 5 },
+                    { "iid": 2, "source_project_id": 5, "target_project_id": 5 },
+                ])))
+                .mount(&server)
+                .await;
+            let client = HostClient::gitlab(
+                http_client_allow_loopback(),
+                server.uri().parse().expect("base url"),
+                "tok",
+            );
+
+            let found = find_open_pr_for_branch(&client, "acme", "infra", "gradient/update")
+                .await
+                .expect("merge requests listed");
+
+            assert_eq!(found.map(|mr| mr.number), Some(2));
         }
 
         #[test]

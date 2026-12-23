@@ -126,7 +126,6 @@ id_newtype!(IncomingWebhookDeliveryId);
 id_newtype!(GitHostConnectionId);
 id_newtype!(GitHostConnectionRepositoryGrantId);
 id_newtype!(TaskCommitStatusPostAttemptId);
-id_newtype!(OpenPrStateId);
 id_newtype!(PendingDeliveryId);
 id_newtype!(ProjectId);
 id_newtype!(ProjectCacheId);

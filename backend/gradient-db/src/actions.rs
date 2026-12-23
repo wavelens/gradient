@@ -19,6 +19,34 @@ pub async fn of_task<C: ConnectionTrait>(db: &C, task: TaskId) -> Result<Vec<MTa
         .await
 }
 
+pub async fn active_flake_lock_update_actions<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+) -> Result<Vec<(TaskActionId, ActionConfig)>, DbErr> {
+    Ok(ETaskAction::find()
+        .filter(CTaskAction::Task.eq(task))
+        .filter(CTaskAction::Active.eq(true))
+        .filter(CTaskAction::ActionType.eq(ActionType::OpenPr))
+        .order_by_asc(CTaskAction::Id)
+        .all(db)
+        .await?
+        .into_iter()
+        .filter_map(|action| Some((action.id, serde_json::from_value(action.config).ok()?)))
+        .filter(|(_, config): &(_, ActionConfig)| config.opens_flake_lock_pr())
+        .collect())
+}
+
+pub async fn other_flake_lock_action_exists<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    action: Option<TaskActionId>,
+) -> Result<bool, DbErr> {
+    Ok(active_flake_lock_update_actions(db, task)
+        .await?
+        .into_iter()
+        .any(|(id, _)| Some(id) != action))
+}
+
 pub async fn has_active_open_pr<C: ConnectionTrait>(db: &C, task: TaskId) -> Result<bool, DbErr> {
     Ok(ETaskAction::find()
         .filter(CTaskAction::Task.eq(task))

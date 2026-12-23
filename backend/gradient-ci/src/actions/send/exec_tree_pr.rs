@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::open_pr::{has_open_pr, no_op, upsert_open_pr_state};
+use super::open_pr::no_op;
 use crate::ActionError;
 use crate::actions::ExecutorOk;
 use crate::context::CiContext;
@@ -12,25 +12,22 @@ use crate::pull_requests::{
     MAX_PULL_REQUEST_PATCH_BYTES, OpenedPullRequest, PatchPullRequest, PullRequestError,
     evaluation_commit_of_job, open_from_patch,
 };
+use crate::task_commit_status_posting::build_task_git_host_client;
 use anyhow::{Context, Result, anyhow};
 use gradient_db::exec_jobs::outputs;
 use gradient_db::lookup::by_id;
+use gradient_git_host::reporter::parse_owner_repo;
 use gradient_sources::git::is_valid_branch_name;
-use gradient_types::{ETask, ExecJobId, TaskActionId, TaskId};
+use gradient_types::{ETask, ExecJobId, TaskId};
 use gradient_wire::types::TREE_PATCH_OUTPUT;
 use serde_json::Value as JsonValue;
 
 const DEFAULT_TITLE: &str = "update from {entry_point}";
 const DEFAULT_BODY: &str = "Opened by Gradient from exec job {job}.";
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors execute_open_pr; refactor tracked in #503"
-)]
 pub(crate) async fn execute_exec_tree_pr(
     ctx: &CiContext,
     payload: &JsonValue,
-    action_id: TaskActionId,
     task_id: TaskId,
     branch_pattern: &str,
     title_template: Option<&str>,
@@ -50,8 +47,24 @@ pub(crate) async fn execute_exec_tree_pr(
     if !is_valid_branch_name(&branch) {
         return Err(ActionError::InvalidPullRequestBranchName { branch }.into());
     }
-    if !update_existing && has_open_pr(ctx, action_id, &branch).await? {
-        return Ok(no_op());
+    let task = by_id::<ETask, _>(&ctx.db.worker_db, task_id)
+        .await
+        .context("load task")?
+        .ok_or(ActionError::TaskNotFound { id: task_id })?;
+    if !update_existing {
+        let (owner, repo) = parse_owner_repo(&task.repository).ok_or_else(|| {
+            ActionError::RepositoryUnparsable {
+                repository: task.repository.clone(),
+            }
+        })?;
+        let open = build_task_git_host_client(ctx, &task)
+            .await??
+            .find_open_pr_for_branch(&owner, &repo, &branch)
+            .await
+            .context("look up the open pull request of the branch")?;
+        if open.is_some() {
+            return Ok(no_op());
+        }
     }
 
     let render = |template: Option<&str>, default: &str| {
@@ -61,10 +74,7 @@ pub(crate) async fn execute_exec_tree_pr(
             .replace("{job}", &job.to_string())
     };
     let request = PatchPullRequest {
-        task: by_id::<ETask, _>(&ctx.db.worker_db, task_id)
-            .await
-            .context("load task")?
-            .ok_or(ActionError::TaskNotFound { id: task_id })?,
+        task,
         start_commit: evaluation_commit_of_job(&ctx.db.worker_db, job).await?,
         patch,
         title: render(title_template, DEFAULT_TITLE),
@@ -75,7 +85,7 @@ pub(crate) async fn execute_exec_tree_pr(
     };
 
     match open_from_patch(ctx, request).await {
-        Ok(opened) => opened_response(ctx, task_id, action_id, opened).await,
+        Ok(opened) => Ok(opened_response(&opened)),
         Err(PullRequestError::Empty) => Ok(no_op()),
         Err(error) => Err(error.into()),
     }
@@ -109,18 +119,12 @@ async fn tree_patch(ctx: &CiContext, job: ExecJobId) -> Result<Option<Vec<u8>>> 
         .await
 }
 
-async fn opened_response(
-    ctx: &CiContext,
-    task_id: TaskId,
-    action_id: TaskActionId,
-    opened: OpenedPullRequest,
-) -> Result<ExecutorOk> {
-    upsert_open_pr_state(ctx, task_id, action_id, &opened.branch, opened.number, None).await?;
-    Ok(ExecutorOk {
+fn opened_response(opened: &OpenedPullRequest) -> ExecutorOk {
+    ExecutorOk {
         status_code: Some(200),
         response_body: Some(
             serde_json::json!({ "pr_number": opened.number, "branch": opened.branch, "url": opened.url })
                 .to_string(),
         ),
-    })
+    }
 }

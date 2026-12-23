@@ -245,11 +245,21 @@ impl CiReporter for GithubAppReporter {
         owner: &str,
         repo: &str,
         branch: &str,
-        base: &str,
+        _base: &str,
         commit: &BranchCommit,
     ) -> Result<String> {
         let client = self.installation_client().await?;
-        crate::pr::github::upsert_branch(&client, owner, repo, branch, base, commit).await
+        crate::pr::github::upsert_branch(&client, owner, repo, branch, commit).await
+    }
+
+    async fn find_open_pr_for_branch(
+        &self,
+        owner: &str,
+        repo: &str,
+        head: &str,
+    ) -> Result<Option<PrRef>> {
+        let client = self.installation_client().await?;
+        crate::pr::github::find_open_pr_for_branch(&client, owner, repo, head).await
     }
 
     async fn open_or_update_pr(

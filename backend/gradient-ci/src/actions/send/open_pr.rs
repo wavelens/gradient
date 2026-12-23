@@ -7,6 +7,7 @@
 use crate::ActionError;
 use crate::actions::ExecutorOk;
 use crate::context::CiContext;
+use crate::pull_requests::{PullRequestError, update_patch_on_latest_base};
 use crate::task_commit_status_posting::build_task_git_host_client;
 use anyhow::{Context, Result, anyhow};
 use gradient_db::lookup::by_id;
@@ -14,9 +15,8 @@ use gradient_git_host::reporter::parse_owner_repo;
 use gradient_git_host::{BranchCommit, CommitFile, CommitIdent};
 use gradient_sources::git::is_valid_branch_name;
 use gradient_types::{
-    AOpenPrState, CEvaluationInputUpdate, COpenPrState, ECommit, EEvaluation,
-    EEvaluationInputUpdate, EOpenPrState, ETask, EvaluationId, OpenPrStateId, RepositoryLocation,
-    TaskActionId, TaskId,
+    CEvaluationInputUpdate, ECommit, EEvaluation, EEvaluationInputUpdate, ETask, EvaluationId,
+    RepositoryLocation, TaskId,
 };
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter};
@@ -38,7 +38,6 @@ pub(crate) async fn execute_open_pr(
     ctx: &CiContext,
     _event: &str,
     payload: &JsonValue,
-    action_id: TaskActionId,
     task_id: TaskId,
     branch_pattern: &str,
     title_template: Option<&str>,
@@ -99,17 +98,50 @@ pub(crate) async fn execute_open_pr(
     }
 
     let reporter = build_task_git_host_client(ctx, &task).await??;
-    let base_branch = reporter
-        .default_branch(&owner, &repo)
-        .await
-        .context("resolve repository default branch")?;
+    if !update_existing
+        && reporter
+            .find_open_pr_for_branch(&owner, &repo, &branch)
+            .await
+            .context("look up the open pull request of the branch")?
+            .is_some()
+    {
+        return Ok(no_op());
+    }
+    let base_branch = match sidecar.base_branch {
+        Some(branch) => branch,
+        None => reporter
+            .default_branch(&owner, &repo)
+            .await
+            .context("resolve repository default branch")?,
+    };
+    let evaluated_lock = CommitFile {
+        path: lock_file_path(&task.repository),
+        contents: candidate_lock.into_bytes(),
+        executable: false,
+    };
+    let candidate = evaluated_lock.clone();
+    let repository = task
+        .repository
+        .parse()
+        .map_err(PullRequestError::InvalidRepositoryUrl)?;
+    let updated = update_patch_on_latest_base(
+        ctx,
+        &task,
+        repository,
+        &sidecar.base_commit,
+        &base_branch,
+        move |_, _| Ok(vec![candidate]),
+    )
+    .await;
+    let (parent_commit, files) = match updated {
+        Ok((parent_commit, files)) if files == [evaluated_lock] => (parent_commit, files),
+        Ok(_) | Err(PullRequestError::ConflictsWithBase(_)) => return Ok(branch_has_newer_lock()),
+        Err(PullRequestError::Empty) => return Ok(no_op()),
+        Err(error) => return Err(error.into()),
+    };
 
     let title = render_template(title_template, &bumps).unwrap_or_else(|| default_title(&bumps));
     let body = render_template(body_template, &bumps).unwrap_or_else(|| default_body(&bumps));
-
-    if !update_existing && has_open_pr(ctx, action_id, &branch).await? {
-        return Ok(no_op());
-    }
 
     let commit = BranchCommit {
         message: title.clone(),
@@ -117,10 +149,8 @@ pub(crate) async fn execute_open_pr(
             &ctx.db.config.pull_requests.commit_name,
             &ctx.db.config.pull_requests.commit_email,
         ),
-        files: vec![CommitFile {
-            path: lock_file_path(&task.repository),
-            contents: candidate_lock.into_bytes(),
-        }],
+        files,
+        parent_commit,
     };
 
     let head_commit = reporter
@@ -133,15 +163,6 @@ pub(crate) async fn execute_open_pr(
         .await
         .context("open pull request")?;
 
-    upsert_open_pr_state(
-        ctx,
-        task_id,
-        action_id,
-        &branch,
-        pr.number,
-        Some(&head_commit),
-    )
-    .await?;
     point_eval_at_pushed_commit(ctx, evaluation_id, &head_commit, &title).await?;
 
     Ok(ExecutorOk {
@@ -160,6 +181,16 @@ pub(crate) fn no_op() -> ExecutorOk {
     }
 }
 
+fn branch_has_newer_lock() -> ExecutorOk {
+    ExecutorOk {
+        response_body: Some(
+            "The flake.lock on the base branch and the flake.lock in the evaluated commit differ. The next update can start from the latest commit."
+                .to_owned(),
+        ),
+        ..no_op()
+    }
+}
+
 pub(crate) fn configured_commit_ident(
     name: &Option<String>,
     email: &Option<String>,
@@ -171,65 +202,6 @@ pub(crate) fn configured_commit_ident(
         }),
         _ => None,
     }
-}
-
-pub(crate) async fn upsert_open_pr_state(
-    ctx: &CiContext,
-    task_id: TaskId,
-    action_id: TaskActionId,
-    branch: &str,
-    pr_number: i64,
-    head_commit: Option<&str>,
-) -> Result<()> {
-    let now = gradient_types::now();
-    let existing = EOpenPrState::find()
-        .filter(COpenPrState::Action.eq(action_id))
-        .filter(COpenPrState::Branch.eq(branch))
-        .one(&ctx.db.worker_db)
-        .await
-        .context("load open_pr_state")?;
-
-    if let Some(row) = existing {
-        let mut am = row.into_active_model();
-        am.git_host_pr_number = Set(Some(pr_number));
-        am.head_commit = Set(head_commit.map(str::to_owned));
-        am.status = Set("open".to_owned());
-        am.updated_at = Set(now);
-        am.update(&ctx.db.worker_db)
-            .await
-            .context("update open_pr_state")?;
-    } else {
-        AOpenPrState {
-            id: Set(OpenPrStateId::now_v7()),
-            task: Set(task_id),
-            action: Set(action_id),
-            branch: Set(branch.to_owned()),
-            git_host_pr_number: Set(Some(pr_number)),
-            head_commit: Set(head_commit.map(str::to_owned)),
-            status: Set("open".to_owned()),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(&ctx.db.worker_db)
-        .await
-        .context("insert open_pr_state")?;
-    }
-
-    Ok(())
-}
-
-pub(crate) async fn has_open_pr(
-    ctx: &CiContext,
-    action_id: TaskActionId,
-    branch: &str,
-) -> Result<bool> {
-    let existing = EOpenPrState::find()
-        .filter(COpenPrState::Action.eq(action_id))
-        .filter(COpenPrState::Branch.eq(branch))
-        .one(&ctx.db.worker_db)
-        .await
-        .context("check existing open_pr_state")?;
-    Ok(existing.and_then(|s| s.git_host_pr_number).is_some())
 }
 
 async fn point_eval_at_pushed_commit(

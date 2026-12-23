@@ -9,7 +9,8 @@
 
 use crate::BranchCommit;
 use anyhow::{Context, Result};
-use git2::{FetchOptions, Oid, PushOptions, Repository, Signature, Tree};
+use git2::build::TreeUpdateBuilder;
+use git2::{FetchOptions, Oid, PushOptions, RemoteCallbacks, Repository, Signature};
 
 pub async fn force_push_lock_commit(
     git_url: String,
@@ -20,44 +21,49 @@ pub async fn force_push_lock_commit(
     commit: BranchCommit,
 ) -> Result<String> {
     tokio::task::spawn_blocking(move || {
-        force_push_blocking(&git_url, &cred_user, &cred_pass, &head, &base, &commit)
+        let remote_url = git_host_url_with_user_and_password(&git_url, &cred_user, &cred_pass)?;
+        commit_and_force_push(&remote_url, &head, &base, &commit)
     })
     .await
     .context("git push task panicked")?
 }
 
-fn force_push_blocking(
-    git_url: &str,
-    cred_user: &str,
-    cred_pass: &str,
+fn commit_and_force_push(
+    remote_url: &str,
     head: &str,
     base: &str,
     commit: &BranchCommit,
 ) -> Result<String> {
     let dir = tempfile::tempdir().context("git push tempdir")?;
     let repo = Repository::init_bare(dir.path()).context("init bare repo")?;
-    let git_url = git_host_url_with_user_and_password(git_url, cred_user, cred_pass)?;
     let mut remote = repo
-        .remote_anonymous(&git_url)
+        .remote_anonymous(remote_url)
         .context("anonymous remote")?;
+    let parent_id = Oid::from_str(&commit.parent_commit).context("read parent commit hash")?;
 
     let mut fetch = FetchOptions::new();
-    fetch.depth(1);
+    if !remote_url.starts_with('/') {
+        fetch.depth(1);
+    }
     remote
         .fetch(&[&format!("refs/heads/{base}")], Some(&mut fetch), None)
         .with_context(|| format!("fetch base branch {base}"))?;
+    if repo.find_commit(parent_id).is_err() {
+        remote
+            .fetch(&[&commit.parent_commit], Some(&mut fetch), None)
+            .with_context(|| format!("fetch base commit {parent_id}"))?;
+    }
+    let parent = repo.find_commit(parent_id).context("resolve base commit")?;
 
-    let base_commit = repo
-        .find_reference("FETCH_HEAD")
-        .and_then(|r| r.peel_to_commit())
-        .context("resolve base commit")?;
-
-    let mut tree = base_commit.tree().context("base tree")?;
+    let mut changes = TreeUpdateBuilder::new();
     for file in &commit.files {
         let blob = repo.blob(&file.contents).context("write blob")?;
-        let oid = upsert_path(&repo, Some(&tree), &file.path, blob)?;
-        tree = repo.find_tree(oid).context("reload tree")?;
+        changes.upsert(file.path.as_str(), blob, file.file_mode());
     }
+    let tree = changes
+        .create_updated(&repo, &parent.tree().context("base tree")?)
+        .and_then(|tree| repo.find_tree(tree))
+        .context("write tree")?;
 
     let author = commit
         .author
@@ -65,20 +71,27 @@ fn force_push_blocking(
         .context("force-push commit requires a resolved author identity")?;
     let sig = Signature::now(&author.name, &author.email).context("commit signature")?;
     let new_commit = repo
-        .commit(None, &sig, &sig, &commit.message, &tree, &[&base_commit])
+        .commit(
+            Some(&format!("refs/heads/{head}")),
+            &sig,
+            &sig,
+            &commit.message,
+            &tree,
+            &[&parent],
+        )
         .context("create commit")?;
-    repo.reference(
-        &format!("refs/heads/{head}"),
-        new_commit,
-        true,
-        "flake.lock update",
-    )
-    .context("local head ref")?;
 
+    let mut callbacks = RemoteCallbacks::new();
+    callbacks.push_update_reference(|_, refusal| match refusal {
+        Some(reason) => Err(git2::Error::from_str(reason)),
+        None => Ok(()),
+    });
+    let mut push = PushOptions::new();
+    push.remote_callbacks(callbacks);
     remote
         .push(
             &[&format!("+refs/heads/{head}:refs/heads/{head}")],
-            Some(&mut PushOptions::new()),
+            Some(&mut push),
         )
         .with_context(|| format!("force-push {head}"))?;
 
@@ -97,73 +110,85 @@ fn git_host_url_with_user_and_password(
     Ok(url.into())
 }
 
-fn upsert_path(repo: &Repository, base: Option<&Tree>, path: &str, blob: Oid) -> Result<Oid> {
-    match path.split_once('/') {
-        None => {
-            let mut builder = repo.treebuilder(base).context("treebuilder")?;
-            builder
-                .insert(path, blob, i32::from(git2::FileMode::Blob))
-                .context("insert blob")?;
-            builder.write().context("write tree")
-        }
-        Some((dir, rest)) => {
-            let sub = base
-                .and_then(|t| t.get_name(dir))
-                .and_then(|e| e.to_object(repo).ok())
-                .and_then(|o| o.into_tree().ok());
-            let sub_oid = upsert_path(repo, sub.as_ref(), rest, blob)?;
-            let mut builder = repo.treebuilder(base).context("treebuilder")?;
-            builder
-                .insert(dir, sub_oid, i32::from(git2::FileMode::Tree))
-                .context("insert subtree")?;
-            builder.write().context("write tree")
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CommitFile, CommitIdent};
+    use git2::FileMode;
+
+    fn commit_files(repo: &Repository, files: &[(&str, &str)]) -> Oid {
+        let parent = repo
+            .find_reference("refs/heads/main")
+            .ok()
+            .map(|main| main.peel_to_commit().unwrap());
+        let mut changes = TreeUpdateBuilder::new();
+        for (path, contents) in files {
+            changes.upsert(
+                *path,
+                repo.blob(contents.as_bytes()).unwrap(),
+                FileMode::Blob,
+            );
+        }
+        let empty = repo
+            .find_tree(repo.treebuilder(None).unwrap().write().unwrap())
+            .unwrap();
+        let start = parent
+            .as_ref()
+            .map_or(empty, |commit| commit.tree().unwrap());
+        let tree = repo
+            .find_tree(changes.create_updated(repo, &start).unwrap())
+            .unwrap();
+        let signature = Signature::now("t", "t@example.com").unwrap();
+        repo.commit(
+            Some("refs/heads/main"),
+            &signature,
+            &signature,
+            "change",
+            &tree,
+            &parent.iter().collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
 
     #[test]
-    fn upsert_replaces_file_and_preserves_subtree() {
+    fn a_push_writes_one_commit_on_the_given_parent_and_keeps_other_files_and_modes() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init_bare(dir.path()).unwrap();
+        let remote = Repository::init_bare(dir.path()).unwrap();
+        let parent = commit_files(&remote, &[("dir/keep.txt", "keep me"), ("run.sh", "old")]);
+        commit_files(&remote, &[("later.txt", "pushed after the merge")]);
 
-        let mut tb = repo.treebuilder(None).unwrap();
-        let old = repo.blob(b"old lock").unwrap();
-        tb.insert("flake.lock", old, i32::from(git2::FileMode::Blob))
-            .unwrap();
-        let base = repo.find_tree(tb.write().unwrap()).unwrap();
+        let pushed = commit_and_force_push(
+            dir.path().to_str().unwrap(),
+            "gradient/update",
+            "main",
+            &BranchCommit {
+                message: "update".into(),
+                author: Some(CommitIdent {
+                    name: "t".into(),
+                    email: "t@example.com".into(),
+                }),
+                files: vec![CommitFile {
+                    path: "run.sh".into(),
+                    contents: b"new".to_vec(),
+                    executable: true,
+                }],
+                parent_commit: parent.to_string(),
+            },
+        )
+        .unwrap();
 
-        let keep = repo.blob(b"keep me").unwrap();
-        let with_dir = repo
-            .find_tree(upsert_path(&repo, Some(&base), "dir/keep.txt", keep).unwrap())
+        let head = remote
+            .find_reference("refs/heads/gradient/update")
+            .unwrap()
+            .peel_to_commit()
             .unwrap();
-
-        let new = repo.blob(b"new lock").unwrap();
-        let result = repo
-            .find_tree(upsert_path(&repo, Some(&with_dir), "flake.lock", new).unwrap())
-            .unwrap();
-
-        let lock = result
-            .get_name("flake.lock")
-            .unwrap()
-            .to_object(&repo)
-            .unwrap();
-        assert_eq!(lock.as_blob().unwrap().content(), b"new lock");
-
-        let nested = result
-            .get_name("dir")
-            .unwrap()
-            .to_object(&repo)
-            .unwrap()
-            .peel_to_tree()
-            .unwrap()
-            .get_name("keep.txt")
-            .unwrap()
-            .to_object(&repo)
-            .unwrap();
-        assert_eq!(nested.as_blob().unwrap().content(), b"keep me");
+        assert_eq!(head.id().to_string(), pushed);
+        assert_eq!(head.parent_id(0).unwrap(), parent);
+        let tree = head.tree().unwrap();
+        let script = tree.get_name("run.sh").unwrap();
+        assert_eq!(script.filemode(), i32::from(FileMode::BlobExecutable));
+        assert_eq!(remote.find_blob(script.id()).unwrap().content(), b"new");
+        assert!(tree.get_path("dir/keep.txt".as_ref()).is_ok());
+        assert!(tree.get_name("later.txt").is_none());
     }
 }

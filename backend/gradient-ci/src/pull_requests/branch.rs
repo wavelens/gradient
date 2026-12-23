@@ -18,7 +18,10 @@ pub fn default_branch_name(job: Option<ExecJobId>, touched: &[String]) -> String
     match job {
         Some(job) => {
             let job_hex = job.into_inner().simple().to_string();
-            format!("gradient/{}/{paths_hash}", &job_hex[..SHORT_HEX])
+            format!(
+                "gradient/{}/{paths_hash}",
+                &job_hex[job_hex.len() - SHORT_HEX..]
+            )
         }
         None => format!("gradient/patch/{paths_hash}"),
     }
