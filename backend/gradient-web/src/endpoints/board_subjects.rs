@@ -38,6 +38,14 @@ impl JobSubject {
         }
     }
 
+    pub fn id(self) -> Uuid {
+        match self {
+            Self::Build(shared_build) => shared_build.into(),
+            Self::Evaluation(evaluation) => evaluation.into(),
+            Self::Exec(job) => job.into(),
+        }
+    }
+
     pub fn shared_build(self) -> Option<DerivationBuildId> {
         match self {
             Self::Build(shared_build) => Some(shared_build),

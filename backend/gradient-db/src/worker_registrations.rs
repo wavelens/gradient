@@ -161,6 +161,19 @@ pub async fn open_dispatched_jobs<C: ConnectionTrait>(
         .await
 }
 
+pub async fn count_running_jobs_in_projects<C: ConnectionTrait>(
+    db: &C,
+    projects: Option<&[ProjectId]>,
+) -> Result<u64, DbErr> {
+    dispatched_job::Entity::find()
+        .filter(dispatched_job::Column::FinishedAt.is_null())
+        .apply_if(projects, |query, projects| {
+            query.filter(dispatched_job::Column::Project.is_in(projects.iter().copied()))
+        })
+        .count(db)
+        .await
+}
+
 pub async fn count_running_dispatched_jobs_not_in_project_ids<C: ConnectionTrait>(
     db: &C,
     projects: &[ProjectId],

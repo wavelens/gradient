@@ -187,6 +187,23 @@ pub async fn get_pending_jobs(
     Extension(scheduler): Extension<Arc<Scheduler>>,
 ) -> WebResult<Json<BaseResponse<PendingJobsResponse>>> {
     let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let (visible, hidden): (Vec<_>, Vec<_>) = pending_jobs(&state, &scheduler)
+        .await?
+        .into_iter()
+        .partition(|j| scope.allows(&Uuid::from(j.project)));
+    let jobs =
+        build_pending_job_summaries(&state, visible, maybe_user.as_ref(), api_key.as_ref()).await?;
+
+    Ok(ok_json(PendingJobsResponse {
+        jobs,
+        other_pending: hidden.len() as u64,
+    }))
+}
+
+async fn pending_jobs(
+    state: &ServerState,
+    scheduler: &Scheduler,
+) -> Result<Vec<PendingJobInfo>, WebError> {
     let mut tracked = scheduler.pending_jobs_snapshot().await;
     let tracked_evaluations: HashSet<EvaluationId> =
         tracked.iter().map(|j| j.evaluation_id).collect();
@@ -206,14 +223,19 @@ pub async fn get_pending_jobs(
             pname: None,
         });
     tracked.extend(waiting);
-    let (snapshot, hidden): (Vec<_>, Vec<_>) = tracked
-        .into_iter()
-        .partition(|j| scope.allows(&Uuid::from(j.project)));
-    let other_pending = hidden.len() as u64;
-    let subjects = JobSubjects::load(&state.web_db, snapshot.iter().map(pending_subject)).await?;
-    let evaluation_ids: Vec<EvaluationId> = snapshot.iter().map(|j| j.evaluation_id).collect();
+    Ok(tracked)
+}
+
+async fn build_pending_job_summaries(
+    state: &ServerState,
+    pending: Vec<PendingJobInfo>,
+    user: Option<&MUser>,
+    api_key: Option<&ApiKeyContext>,
+) -> Result<Vec<PendingJobSummary>, WebError> {
+    let subjects = JobSubjects::load(&state.web_db, pending.iter().map(pending_subject)).await?;
+    let evaluation_ids: Vec<EvaluationId> = pending.iter().map(|j| j.evaluation_id).collect();
     let evaluations = board_evaluations(&state.web_db, &evaluation_ids).await?;
-    let project_ids: Vec<ProjectId> = snapshot.iter().map(|j| j.project).collect();
+    let project_ids: Vec<ProjectId> = pending.iter().map(|j| j.project).collect();
     let projects = board_projects(
         &state.web_db,
         &project_ids
@@ -223,14 +245,14 @@ pub async fn get_pending_jobs(
             .collect::<Vec<_>>(),
     )
     .await?;
-    let grants = match &maybe_user {
+    let grants = match user {
         Some(user) if !project_ids.is_empty() => {
             gradient_db::access::project_grants(&state.web_db, user.id, project_ids).await?
         }
         _ => HashMap::new(),
     };
 
-    let jobs = snapshot
+    Ok(pending
         .into_iter()
         .map(|j| {
             let pending = pending_subject(&j);
@@ -240,7 +262,7 @@ pub async fn get_pending_jobs(
                 .cloned()
                 .unwrap_or_default();
             let permissions = grants.get(&j.project).map_or(0, |grant| {
-                key_limited_project_mask(grant.permissions, j.project, api_key.as_ref())
+                key_limited_project_mask(grant.permissions, j.project, api_key)
             });
             let project = projects.get(&Uuid::from(j.project));
             PendingJobSummary {
@@ -261,16 +283,62 @@ pub async fn get_pending_jobs(
                 cluster_job: j.cluster_job.map(Into::into),
             }
         })
-        .collect();
+        .collect())
+}
 
-    Ok(ok_json(PendingJobsResponse {
-        jobs,
-        other_pending,
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct JobCountsResponse {
+    pub pending: u64,
+    pub other_pending: u64,
+    pub running: u64,
+    pub other_running: u64,
+}
+
+#[utoipa::path(
+    get,
+    path = "/board/jobs/counts",
+    operation_id = "getBoardJobCounts",
+    tag = "board",
+    summary = "Number of pending and running jobs",
+    description = "Counts of jobs with no worker (`pending`) and jobs that currently have a worker (`running`) for projects that the caller can view. Fields `other_pending` and `other_running` count the same jobs in all other projects.",
+    responses((status = OK, description = "Job counts", body = JobCountsResponse), WebError)
+)]
+pub async fn get_job_counts(
+    State(state): State<Arc<ServerState>>,
+    Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
+    Extension(scheduler): Extension<Arc<Scheduler>>,
+) -> WebResult<Json<BaseResponse<JobCountsResponse>>> {
+    use gradient_db::worker_registrations::{
+        count_running_dispatched_jobs_not_in_project_ids, count_running_jobs_in_projects,
+    };
+
+    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let projects: Option<Vec<ProjectId>> = scope
+        .project_ids()
+        .map(|ids| ids.into_iter().map(ProjectId::from).collect());
+    let all_pending = pending_jobs(&state, &scheduler).await?;
+    let pending = all_pending
+        .iter()
+        .filter(|j| scope.allows(&Uuid::from(j.project)))
+        .count();
+    let other_running = match &projects {
+        Some(projects) => {
+            count_running_dispatched_jobs_not_in_project_ids(&state.web_db, projects).await?
+        }
+        None => 0,
+    };
+
+    Ok(ok_json(JobCountsResponse {
+        pending: pending as u64,
+        other_pending: (all_pending.len() - pending) as u64,
+        running: count_running_jobs_in_projects(&state.web_db, projects.as_deref()).await?,
+        other_running,
     }))
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
-pub struct LatestAssignmentForEvaluationResponse {
+pub struct PendingJobDetail {
+    pub pending_job: Option<PendingJobSummary>,
     pub dispatched_job_id: Option<Uuid>,
     pub evaluation_id: Uuid,
     pub project_name: String,
@@ -281,22 +349,48 @@ pub struct LatestAssignmentForEvaluationResponse {
     path = "/board/jobs/pending/{id}",
     operation_id = "getBoardPendingJobAssignment",
     tag = "board",
-    summary = "Latest assignment of a pending job",
-    description = "Resolve the ID of the pending job page (for an exec job, a shared build, or an evaluation) after the job left the pending list. Use `dispatched_job_id` for the latest assignment of that job, or null when the job was never assigned. `evaluation_id` and `project_name` identify that evaluation. Return `404` for a job outside the caller's project.",
+    summary = "Pending job or its latest assignment",
+    description = "Look up a job by the ID from the pending jobs page. The job is either an exec job, a shared build, or an evaluation. The `pending_job` field holds the job only while no worker has it and is null otherwise. Read `dispatched_job_id` for the latest assignment of that job. The field is null if the job never had an assignment. The `evaluation_id` and `project_name` fields identify that evaluation. Return `404` for jobs in projects the caller can't view.",
     params(("id" = Uuid, Path)),
-    responses((status = OK, description = "Latest Allocation and Evaluation", body = LatestAssignmentForEvaluationResponse), WebError)
+    responses((status = OK, description = "Pending job or latest assignment", body = PendingJobDetail), WebError)
 )]
 pub async fn get_latest_dispatched_job_for_pending_job_page(
     State(state): State<Arc<ServerState>>,
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
+    Extension(MaybeApiKey(api_key)): Extension<MaybeApiKey>,
+    Extension(scheduler): Extension<Arc<Scheduler>>,
     Path(id): Path<Uuid>,
-) -> WebResult<Json<BaseResponse<LatestAssignmentForEvaluationResponse>>> {
+) -> WebResult<Json<BaseResponse<PendingJobDetail>>> {
     use gradient_db::scheduling::assignment_record::{
         BUILD_KEY_PREFIX, EVAL_KEY_PREFIX, EXEC_KEY_PREFIX,
         find_newest_dispatched_job_assignment_for_job_keys,
     };
 
     let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let pending = pending_jobs(&state, &scheduler)
+        .await?
+        .into_iter()
+        .find(|j| pending_subject(j).id() == id);
+    if let Some(job) = pending {
+        if !scope.allows(&Uuid::from(job.project)) {
+            return Err(WebError::not_found(Resource::Job));
+        }
+        let evaluation_id = job.evaluation_id.into();
+        let pending_job =
+            build_pending_job_summaries(&state, vec![job], maybe_user.as_ref(), api_key.as_ref())
+                .await?
+                .pop();
+        return Ok(ok_json(PendingJobDetail {
+            dispatched_job_id: None,
+            evaluation_id,
+            project_name: pending_job
+                .as_ref()
+                .and_then(|j| j.evaluation_names.project_name.clone())
+                .unwrap_or_default(),
+            pending_job,
+        }));
+    }
+
     let job_keys = [EVAL_KEY_PREFIX, BUILD_KEY_PREFIX, EXEC_KEY_PREFIX]
         .map(|prefix| format!("{prefix}{id}"))
         .to_vec();
@@ -315,7 +409,8 @@ pub async fn get_latest_dispatched_job_for_pending_job_page(
         return Err(WebError::not_found(Resource::Job));
     }
 
-    Ok(ok_json(LatestAssignmentForEvaluationResponse {
+    Ok(ok_json(PendingJobDetail {
+        pending_job: None,
         dispatched_job_id: latest.map(|(job, _, _)| job.into()),
         evaluation_id: evaluation.into(),
         project_name: context.project_name,

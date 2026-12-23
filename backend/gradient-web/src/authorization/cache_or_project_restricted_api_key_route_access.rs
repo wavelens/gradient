@@ -132,6 +132,7 @@ mod tests {
             "/api/v1/dashboard/rail",
             "/api/v1/search",
             "/api/v1/board/jobs/pending",
+            "/api/v1/board/jobs/counts",
             "/api/v1/board/jobs/{id}/abort",
             "/api/v1/metrics/catalog",
             "/api/v1/metrics/query",
