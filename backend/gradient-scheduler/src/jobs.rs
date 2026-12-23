@@ -65,6 +65,7 @@ pub struct PendingEvalJob {
     pub continuation: Option<ExecJobId>,
     pub flake_fetch_needs_secrets: bool,
     pub derivation_batch_save_failure_message: Option<String>,
+    pub received_result_count: Option<u32>,
     pub allows_project_credentials_and_privileged_actions: bool,
 }
 
@@ -265,6 +266,12 @@ impl PendingJob {
                 Some(j.evaluation_id)
             }
             _ => None,
+        }
+    }
+
+    fn start_result_count(&mut self) {
+        if let PendingJob::Eval(j) = self {
+            j.received_result_count = Some(0);
         }
     }
 
@@ -2349,6 +2356,7 @@ impl JobTracker {
             self.insert_pending_job(job_id.to_owned(), job);
             return None;
         };
+        job.start_result_count();
         self.waiting_builds
             .retain(|_, waiting| waiting.job_id != job_id);
         let missing = score_worker_job_by_missing_inputs(local_store, &job);
@@ -2410,6 +2418,33 @@ impl JobTracker {
         self.active
             .get(job_id)
             .is_some_and(|a| a.worker == worker_id && a.assignment_id == assignment_id)
+    }
+
+    pub fn count_eval_result(
+        &mut self,
+        worker_id: &str,
+        job_id: &str,
+        assignment_id: DispatchedJobId,
+    ) -> bool {
+        let owned = self.owns_dispatch(worker_id, job_id, assignment_id);
+        if owned
+            && let Some(ActiveJob {
+                job: PendingJob::Eval(job),
+                ..
+            }) = self.active.get_mut(job_id)
+            && let Some(count) = &mut job.received_result_count
+        {
+            *count += 1;
+        }
+
+        owned
+    }
+
+    pub fn received_fewer_results_than_sent(&self, job_id: &str, sent: u32) -> bool {
+        self.active.get(job_id).is_some_and(|active| {
+            matches!(&active.job, PendingJob::Eval(job)
+                if job.received_result_count.is_some_and(|received| received < sent))
+        })
     }
 
     pub fn set_end_reported(&mut self, job_id: &str) {
@@ -2578,7 +2613,8 @@ impl JobTracker {
         attempt: ClusterAttemptId,
         members: Vec<(String, String, DispatchedJobId, PendingJob)>,
     ) {
-        for (worker, key, assignment_id, job) in members {
+        for (worker, key, assignment_id, mut job) in members {
+            job.start_result_count();
             self.clusters.release(&key);
             self.active.insert(
                 key,
@@ -3691,6 +3727,7 @@ mod tests {
             continuation: None,
             flake_fetch_needs_secrets: false,
             derivation_batch_save_failure_message: None,
+            received_result_count: None,
             allows_project_credentials_and_privileged_actions: true,
         })
     }
@@ -3734,6 +3771,7 @@ mod tests {
             continuation: None,
             flake_fetch_needs_secrets: true,
             derivation_batch_save_failure_message: None,
+            received_result_count: None,
             allows_project_credentials_and_privileged_actions: true,
         })
     }
@@ -4318,6 +4356,34 @@ mod tests {
             tracker.contains_job("build:2"),
             "a job nobody aborted is never overdue"
         );
+    }
+
+    #[test]
+    fn a_missing_result_message_is_noticed_across_a_reconnect_but_not_after_a_restart() {
+        let mut tracker = JobTracker::new();
+        tracker.add_pending("eval:1".into(), eval_job(ProjectId::now_v7()));
+        let record = record_for(&tracker, "eval:1");
+        let dispatch = record.assignment_id;
+        tracker
+            .assign_pending("w1", "eval:1", record, None, None)
+            .expect("the job assigns");
+
+        assert!(tracker.count_eval_result("w1", "eval:1", dispatch));
+        assert!(!tracker.count_eval_result("w2", "eval:1", dispatch));
+        let held = tracker.active_job("eval:1").cloned().expect("active");
+        tracker.remove_active("eval:1");
+        tracker.restore_active("w1", Reattached::single("eval:1".into(), dispatch, held));
+
+        assert!(!tracker.received_fewer_results_than_sent("eval:1", 1));
+        assert!(tracker.received_fewer_results_than_sent("eval:1", 2));
+
+        tracker.remove_active("eval:1");
+        let loaded_from_database = eval_job(ProjectId::now_v7());
+        tracker.restore_active(
+            "w1",
+            Reattached::single("eval:1".into(), dispatch, loaded_from_database),
+        );
+        assert!(!tracker.received_fewer_results_than_sent("eval:1", 2));
     }
 
     #[test]

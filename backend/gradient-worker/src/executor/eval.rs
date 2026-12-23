@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use super::dependencies::{EvalDependencySource, Imports};
 use super::eval_cache_sharing::{EVAL_CACHE_FLUSH_INTERVAL, share_eval_cache};
-use super::eval_derivation_report_batches::{DerivationRecordsWaitingForInputs, EVAL_BATCH_SIZE};
+use super::eval_derivation_report_batches::{
+    DerivationRecordsWaitingForInputs, EVAL_BATCH_SIZE, discovered_derivation_encoded_size,
+};
 use super::progress_report::report_thunks_during;
 use crate::nix::wildcard_walk;
 use crate::worker_pool::WorkerPoolResolver;
@@ -26,8 +28,9 @@ use gradient_sources::{
     ShardSpec,
 };
 use gradient_types::fetch_source_allowlist_and_request_validation::{
-    ValidatedFlakeLock, check_flake_input_override_reference_is_remote_flake_or_single_store_path,
+    ValidatedFlakeLock, check_flake_input_override_is_remote,
 };
+use gradient_util::error_cause_chain_formatting::truncate_error_text;
 use gradient_wire::messages::{
     DiscoveredDerivation, EvalAttrCost, EvalStatsReport, FlakeJob, FlakeOutputNode, FlakeSource,
 };
@@ -186,7 +189,10 @@ fn missing_target_messages(
     messages
 }
 
+const MAX_ATTR_NAME_LEN: usize = 1024;
+const MAX_ENCODED_ATTRIBUTE_BYTES: usize = 4 << 20;
 const MAX_INDIVIDUAL_ATTRIBUTE_ERRORS: usize = 1000;
+const MAX_WARNINGS: usize = 200;
 const DRV_READ_CONCURRENCY: usize = 256;
 const KNOWN_QUERIES_IN_FLIGHT: usize = 8;
 
@@ -452,7 +458,7 @@ async fn eval_input_overrides(
             .collect()
     };
     for (name, flake_ref) in &overrides {
-        check_flake_input_override_reference_is_remote_flake_or_single_store_path(name, flake_ref)?;
+        check_flake_input_override_is_remote(name, flake_ref)?;
     }
     Ok(overrides)
 }
@@ -650,9 +656,32 @@ struct FoundAttrs {
     failed: Vec<AttrError>,
 }
 
+fn attribute_size_error(attr: &str, resolved: &Resolved) -> Option<String> {
+    if attr.len() > MAX_ATTR_NAME_LEN {
+        return Some(format!(
+            "The attribute name is longer than {MAX_ATTR_NAME_LEN} bytes."
+        ));
+    }
+    let report = DiscoveredDerivation {
+        licenses: resolved.licenses.clone(),
+        exec: resolved.exec.clone(),
+        ..Default::default()
+    };
+    (discovered_derivation_encoded_size(&report) > MAX_ENCODED_ATTRIBUTE_BYTES).then(|| {
+        format!(
+            "The settings, licenses and sops files of the attribute are larger than {} MiB together.",
+            MAX_ENCODED_ATTRIBUTE_BYTES >> 20
+        )
+    })
+}
+
 impl FoundAttrs {
     fn take(&mut self, (attr, resolved): ResolvedDerivation) -> Vec<Root> {
         self.names.push(attr.clone());
+        let resolved = resolved.and_then(|resolved| match attribute_size_error(&attr, &resolved) {
+            Some(error) => Err(anyhow::anyhow!(error)),
+            None => Ok(resolved),
+        });
         match resolved {
             Ok(Resolved {
                 drv_path,
@@ -1434,6 +1463,16 @@ async fn report_rest(
     report_failed_attrs(updater, &failed).await?;
     warnings.sort_unstable();
     warnings.dedup();
+    let hidden = warnings.len().saturating_sub(MAX_WARNINGS);
+    warnings.truncate(MAX_WARNINGS);
+    for warning in &mut warnings {
+        *warning = truncate_error_text(warning);
+    }
+    if hidden > 0 {
+        warnings.push(format!(
+            "{hidden} more warnings. The list can stop after {MAX_WARNINGS} warnings."
+        ));
+    }
 
     updater.report_eval_result(rest, warnings, errors).await
 }
@@ -1634,6 +1673,50 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
+    #[test]
+    fn an_attribute_too_large_for_the_server_fails_alone() {
+        let resolved = |sops_bytes: usize| Resolved {
+            drv_path: numbered_drv(1),
+            licenses: vec![],
+            exec: Some(ExecSpec {
+                sops: vec![gradient_wire::types::SopsFile {
+                    path: "secrets.yaml".into(),
+                    ciphertext: vec![0; sops_bytes],
+                }],
+                ..Default::default()
+            }),
+        };
+        let mut found = FoundAttrs::default();
+
+        assert_eq!(found.take(("apps.small".into(), Ok(resolved(8)))).len(), 1);
+        let large = resolved(MAX_ENCODED_ATTRIBUTE_BYTES);
+        assert!(found.take(("apps.large".into(), Ok(large))).is_empty());
+        let long_name = "a".repeat(MAX_ATTR_NAME_LEN + 1);
+        assert!(found.take((long_name, Ok(resolved(8)))).is_empty());
+
+        let messages: Vec<&str> = found.failed.iter().map(|e| e.message.as_str()).collect();
+        assert!(messages[0].contains("4 MiB"), "{messages:?}");
+        assert!(messages[1].contains("1024 bytes"), "{messages:?}");
+    }
+
+    #[tokio::test]
+    async fn very_many_long_warnings_fit_into_one_message() {
+        let warnings = (0..MAX_WARNINGS + 3)
+            .map(|n| format!("{n}{}", "w".repeat(100_000)))
+            .collect();
+        let mut reporter = RecordingJobReporter::new();
+
+        report_rest(&mut reporter, vec![], warnings, vec![], vec![])
+            .await
+            .unwrap();
+
+        let Some(ReportedEvent::EvalResult { warnings, .. }) = reporter.last_eval_result() else {
+            panic!("no evaluation result was reported");
+        };
+        assert!(warnings.iter().map(String::len).sum::<usize>() < 2 << 20);
+        assert!(warnings.last().unwrap().starts_with("3 more warnings"));
+    }
+
     #[tokio::test]
     async fn the_errors_of_very_many_attributes_are_summed_up() {
         let failed: Vec<AttrError> = (0..MAX_INDIVIDUAL_ATTRIBUTE_ERRORS + 7)
@@ -1755,8 +1838,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eval_input_overrides_rejects_paths_with_parent_dir_or_dir_query_outside_nix_store() {
+    async fn eval_input_overrides_reject_local_paths_and_store_paths() {
         for url in [
+            "path:/nix/store/x-source",
             "path:/nix/store/../../etc",
             "path:/nix/store/0123456789abcdfghijklmnpqrsvwxyz-x?dir=../../etc",
             "path:/nix/store/0123456789abcdfghijklmnpqrsvwxyz-x?dir=..",

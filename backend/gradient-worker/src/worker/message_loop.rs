@@ -729,6 +729,7 @@ impl MessageLoopState {
 
         let completed_kind = job.kind;
         let assignment_id = job.assignment_id.get();
+        let sent_result_count = Some(job.assignment_id.sent_eval_result_count());
         let dropped_spans = job.timeline.dropped();
         let TimelineSnapshot { spans, elapsed_ms } = job.timeline.snapshot();
 
@@ -744,6 +745,7 @@ impl MessageLoopState {
                     assignment_id,
                     spans,
                     elapsed_ms,
+                    sent_result_count,
                 };
                 self.jobs
                     .send_final_report(completed_kind.clone(), completed)
@@ -1521,6 +1523,7 @@ mod tests {
                 _: String,
                 _: gradient_eval::nix_eval::EvalMode,
                 _: Vec<(String, String)>,
+                _: Option<&str>,
                 _: Arc<dyn gradient_eval::pool::DownloadSink>,
             ) -> Result<String> {
                 self.0.send(()).unwrap();
@@ -1587,6 +1590,7 @@ mod tests {
             _request: String,
             _eval_mode: gradient_eval::nix_eval::EvalMode,
             _git_subprocess_environment: Vec<(String, String)>,
+            _project_with_credentials: Option<&str>,
             _sink: Arc<dyn gradient_eval::pool::DownloadSink>,
         ) -> Result<String> {
             std::future::pending().await
@@ -1602,6 +1606,7 @@ mod tests {
             _request: String,
             _eval_mode: gradient_eval::nix_eval::EvalMode,
             _git_subprocess_environment: Vec<(String, String)>,
+            _project_with_credentials: Option<&str>,
             _sink: Arc<dyn gradient_eval::pool::DownloadSink>,
         ) -> Result<String> {
             Err(anyhow::anyhow!("offline"))

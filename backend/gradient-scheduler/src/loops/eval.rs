@@ -361,6 +361,7 @@ fn assemble_eval_job(
         continuation: None,
         flake_fetch_needs_secrets,
         derivation_batch_save_failure_message: None,
+        received_result_count: None,
         allows_project_credentials_and_privileged_actions: eval
             .allows_project_credentials_and_privileged_actions,
     })

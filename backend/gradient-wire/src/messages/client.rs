@@ -88,6 +88,8 @@ pub enum ClientMessage {
         assignment_id: String,
         spans: Vec<JobPhaseSpan>,
         elapsed_ms: u64,
+        #[proto(78, default)]
+        sent_result_count: Option<u32>,
     },
 
     JobFailed {

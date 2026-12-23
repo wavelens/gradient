@@ -67,7 +67,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `AssignJobResponse` | Accepts or declines an `AssignJob` | `job_id`, `accepted`, `reason`, `job_limit_exceeded` (since 75) |
 | `ClusterSignal` | Sends a control message to a single member (`to` set) or to all other members (`to` unset) of a started attempt | `attempt`, `to`, `payload` |
 | `JobUpdate` | Report the progress of a job. `EvalResult` can ride the bulk lane and process derivations in batches up to `worker.eval.chunkBytes` (default 512 KiB). All other variants go on the control lane. | `job_id`, `assignment_id`, `update` |
-| `JobCompleted` | Marks a job done and carries the phase timeline | `job_id`, `assignment_id`, `spans` |
+| `JobCompleted` | Marks a job done and carries the phase timeline | `job_id`, `assignment_id`, `spans`, `sent_result_count` (number of `EvalResult` updates of an evaluation, `None` for older workers and other jobs) |
 | `JobFailed` | Marks a job failed and carries the metrics of the failed build | `job_id`, `assignment_id`, `error`, `kind`, `missing_paths`, `spans`, `metrics` |
 | `BuildProgress` | Reports bytes and paths for a build's prefetch, download or upload | `job_id`, `assignment_id`, `build_id`, `phase`, `bytes_done`, `bytes_total`, `paths_done`, `paths_total` |
 | `EvalProgress` | Reports flake input downloads or live thunks of an eval job, at most once per second | `job_id`, `assignment_id`, `progress` |

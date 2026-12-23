@@ -1005,6 +1005,7 @@ mod tests {
                 assignment_id: "dispatch-1".into(),
                 spans: Vec::new(),
                 elapsed_ms: 0,
+                sent_result_count: None,
             }
             .is_bulk()
         );

@@ -392,6 +392,34 @@ impl Scheduler {
         .unwrap_or(false)
     }
 
+    pub async fn count_eval_result(
+        &self,
+        worker: &str,
+        job_id: &str,
+        assignment_id: gradient_types::ids::DispatchedJobId,
+    ) -> bool {
+        let (worker, job_id) = (worker.to_owned(), job_id.to_owned());
+        self.call(|reply| SchedulerMsg::CountEvalResult {
+            worker,
+            job_id,
+            assignment_id,
+            reply,
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    pub async fn received_fewer_results_than_sent(&self, job_id: &str, sent: u32) -> bool {
+        let job_id = job_id.to_owned();
+        self.call(|reply| SchedulerMsg::ReceivedFewerResultsThanSent {
+            job_id,
+            sent,
+            reply,
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub async fn pending_job(&self, job_id: &str) -> Option<jobs::PendingJob> {
         let job_id = job_id.to_owned();
         self.call(|reply| SchedulerMsg::PendingJob { job_id, reply })

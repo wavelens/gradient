@@ -61,7 +61,7 @@ An import from a derivation (IFD) requires a build in the middle of an evaluatio
 
 ### Import Builder (`gradient-worker/src/executor/dependencies.rs`)
 
-1. Record the closure, with the imported derivation as the entry point `other.<system>.<name>` and `ifd` set. Repeated names within a job end with `-<first 8 hash characters>`.
+1. Record the closure, with the imported derivation as the entry point `other.<system>.<name>` and `ifd` set. Repeated names within an evaluation end with `-<first 8 hash characters>`.
 2. Send [`ImportRequest`](proto/messages.md) and wait for `ImportResult`.
 3. Pull the outputs and their closure from the Gradient cache.
 4. Answer `BuildDone`, with `import from derivation '<name>' failed: build <id> <status>` after a failure.
@@ -139,6 +139,7 @@ Evaluation memory is guarded at three layers.
 - The parent can kill a subprocess over the limit and split the batch. A single attribute over the limit fail without a retry.
 - Subprocesses exit after a failed import or a failed input download. Nix can hold such a failure in memory.
 - Subprocesses also exit after 1 hour, or after 5 minutes without requests.
+- Attributes with names over 1024 bytes or settings over 4 MiB become attribute errors. One evaluation can report at most 200 warnings of 8 KiB.
 - A flake with a load error get one retry in a fresh subprocess. The whole evaluation then fail with one error.
 
 ## Shared Eval Cache

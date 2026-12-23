@@ -100,6 +100,7 @@ pub(crate) fn eval_job(peer: ProjectId) -> PendingEvalJob {
         continuation: None,
         flake_fetch_needs_secrets: false,
         derivation_batch_save_failure_message: None,
+        received_result_count: None,
         allows_project_credentials_and_privileged_actions: true,
     }
 }

@@ -10,7 +10,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use gradient_util::sync::Mutex;
 use gradient_wire::messages::ClientMessage;
+use gradient_wire::session::frame::SendError;
 use tokio::sync::watch;
+use tracing::warn;
 
 use super::ProtoWriter;
 
@@ -88,6 +90,10 @@ impl ReconnectingWriter {
         let mut sent_reports = Vec::new();
         while let Some(msg) = self.next_queued_or_attach(&writer, &mut sent_reports) {
             if let Err(e) = writer.send(msg.clone()).await {
+                if e.is::<SendError>() {
+                    warn!(error = %e, "The message for the server was too large and is lost.");
+                    continue;
+                }
                 self.requeue_front(sent_reports.into_iter().chain([msg]));
                 return Err(e);
             }
@@ -148,10 +154,14 @@ impl ReconnectingWriter {
 
     pub async fn send(&self, msg: ClientMessage) -> Result<()> {
         while let Some((writer, session)) = self.current_or_enqueue(&msg) {
-            if writer.send(msg.clone()).await.is_err() {
-                self.lose(session);
-            } else if final_report_job(&msg).is_none() || self.keep_sent_report(&msg, session) {
-                return Ok(());
+            match writer.send(msg.clone()).await {
+                Err(e) if e.is::<SendError>() => return Err(e),
+                Err(_) => self.lose(session),
+                Ok(()) => {
+                    if final_report_job(&msg).is_none() || self.keep_sent_report(&msg, session) {
+                        return Ok(());
+                    }
+                }
             }
         }
         Ok(())
@@ -159,11 +169,14 @@ impl ReconnectingWriter {
 
     pub async fn send_now(&self, msg: ClientMessage) -> Result<()> {
         let (writer, session) = self.current().ok_or(SessionLost)?;
-        if writer.send(msg).await.is_err() {
-            self.lose(session);
-            return Err(SessionLost.into());
+        match writer.send(msg).await {
+            Err(e) if e.is::<SendError>() => Err(e),
+            Err(_) => {
+                self.lose(session);
+                Err(SessionLost.into())
+            }
+            Ok(()) => Ok(()),
         }
-        Ok(())
     }
 
     pub fn queued_final_reports(&self) -> Vec<String> {
@@ -319,6 +332,7 @@ mod tests {
             assignment_id: "a".into(),
             spans: vec![],
             elapsed_ms: 1,
+            sent_result_count: None,
         }
     }
 
@@ -355,6 +369,26 @@ mod tests {
             .await
             .expect("the failed report reaches the next session");
         assert_eq!(received.unwrap(), completed());
+    }
+
+    #[tokio::test]
+    async fn a_message_above_the_size_limit_is_an_error_and_keeps_the_session() {
+        let too_large = ClientMessage::LogChunk {
+            job_id: "j".into(),
+            data: vec![0; gradient_wire::session::frame::MAX_PROTO_MESSAGE_SIZE].into(),
+        };
+        let w = ReconnectingWriter::new();
+        w.send(too_large.clone()).await.unwrap();
+        w.send(update("one")).await.unwrap();
+        let mut peer = session().await;
+        w.attach(peer.writer.clone()).await.unwrap();
+
+        assert!(w.send(too_large).await.unwrap_err().is::<SendError>());
+
+        w.send(update("two")).await.unwrap();
+        assert_eq!(w.current_session(), Some(1));
+        assert_eq!(peer.server.recv().await.unwrap(), update("one"));
+        assert_eq!(peer.server.recv().await.unwrap(), update("two"));
     }
 
     #[tokio::test]

@@ -26,8 +26,8 @@ use gradient_scheduler::jobs::{Assignment, PendingJob, Reattached};
 use gradient_scheduler::reclaim::JobWaitingForNodes;
 use gradient_scheduler::{ReportedTimeline, Scheduler, failed_job_outcome};
 use gradient_wire::messages::{
-    CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership, JobUpdateKind, RunningAssignment,
-    ServerMessage,
+    BuildFailureKind, CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership, JobUpdateKind,
+    RunningAssignment, ServerMessage,
 };
 use gradient_wire::types::{
     BuildProgressPhase as WireBuildProgressPhase, EvalProgress as WireEvalProgress,
@@ -560,8 +560,13 @@ impl<'a> InboundContext<'a> {
                 assignment_id,
                 update,
             } => {
-                if self.owns(&job_id, &assignment_id).await {
+                if let Some(dispatch) = self.owned(&job_id, &assignment_id).await {
                     trace!(peer_id = %self.peer_id, %job_id, ?update, "JobUpdate");
+                    if matches!(update, JobUpdateKind::EvalResult { .. }) {
+                        self.scheduler
+                            .count_eval_result(self.peer_id, &job_id, dispatch)
+                            .await;
+                    }
                     self.on_job_update(job_id, update).await;
                 }
                 true
@@ -603,24 +608,59 @@ impl<'a> InboundContext<'a> {
                 assignment_id,
                 spans,
                 elapsed_ms,
+                sent_result_count,
             } => {
                 let report = ReportedTimeline::received(spans, elapsed_ms);
                 self.forget_uploads(&job_id, uploads).await;
                 let logs_flushed = self.logs.finished(self.log_target(&job_id)).await;
-                if let Some(assignment_id) = self.owned(&job_id, &assignment_id).await {
-                    self.scheduler
-                        .release_worker_slot(self.peer_id, &job_id, assignment_id, true)
-                        .await;
-                    self.active.remove(&job_id);
-                    self.job_events
-                        .push(JobEvent::Completed {
-                            job_id,
-                            assignment_id,
-                            report,
-                            logs_flushed,
-                        })
-                        .await;
-                }
+                let Some(assignment_id) = self.owned(&job_id, &assignment_id).await else {
+                    return true;
+                };
+                let results_lost = match sent_result_count {
+                    Some(sent) => {
+                        self.scheduler
+                            .received_fewer_results_than_sent(&job_id, sent)
+                            .await
+                    }
+                    None => false,
+                };
+                self.scheduler
+                    .release_worker_slot(self.peer_id, &job_id, assignment_id, !results_lost)
+                    .await;
+                let split_member = self
+                    .active
+                    .remove(&job_id)
+                    .is_some_and(|job| job.cluster.is_some());
+                let event = if results_lost {
+                    let kind = if split_member {
+                        BuildFailureKind::Permanent
+                    } else {
+                        BuildFailureKind::Transient
+                    };
+                    warn!(peer_id = %self.peer_id, %job_id, ?kind, "evaluation results lost on the connection");
+                    self.scheduler.enqueue_job_timeline(
+                        assignment_id,
+                        failed_job_outcome(kind),
+                        report,
+                    );
+                    JobEvent::Failed {
+                        job_id,
+                        error: "The connection to the worker lost some of the evaluation results."
+                            .to_owned(),
+                        kind,
+                        missing_paths: Vec::new(),
+                        metrics: None,
+                        logs_flushed,
+                    }
+                } else {
+                    JobEvent::Completed {
+                        job_id,
+                        assignment_id,
+                        report,
+                        logs_flushed,
+                    }
+                };
+                self.job_events.push(event).await;
                 true
             }
             ClientMessage::JobFailed {
@@ -2454,6 +2494,7 @@ pub(in crate::handler) mod fixture {
             continuation: None,
             flake_fetch_needs_secrets: false,
             derivation_batch_save_failure_message: None,
+            received_result_count: None,
             allows_project_credentials_and_privileged_actions: true,
         })
     }
@@ -3796,6 +3837,7 @@ mod exec_report_tests {
             assignment_id: node.assignment_id.to_string(),
             spans: Vec::new(),
             elapsed_ms: 1,
+            sent_result_count: None,
         }
     }
 
@@ -4389,7 +4431,7 @@ mod job_limit_tests {
     use gradient_types::ids::{CacheId, DispatchedJobId, EvaluationId};
     use gradient_wire::codec::to_bytes;
     use gradient_wire::messages::{
-        ClientMessage, JOB_LIMITS_SINCE, MAX_PROTO_BATCH_BYTES, ServerMessage,
+        ClientMessage, JOB_LIMITS_SINCE, JobUpdateKind, MAX_PROTO_BATCH_BYTES, ServerMessage,
     };
     use gradient_wire::types::{
         BuildJob, CachedPath, DerivationOutput, DiscoveredDerivation, InlineDrvFile, Job, JobKind,
@@ -4591,6 +4633,7 @@ mod job_limit_tests {
                 assignment_id: assignment_id.clone(),
                 spans: Vec::new(),
                 elapsed_ms: 0,
+                sent_result_count: None,
             })
             .await;
 
@@ -4611,6 +4654,55 @@ mod job_limit_tests {
             .await
             .expect("the claim goes through once the row is gone");
         assert_eq!(job_id, blocked);
+        stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_evaluation_with_a_lost_result_message_does_not_complete() {
+        let e1 = EvaluationId::now_v7();
+        let (_secret, mut setup) = session_with_queued_evaluations(&[e1]).await;
+        setup.worker.send(eval_job_limit(1)).await;
+        let (job_id, assignment_id) = assigned(&mut setup.worker, WAIT)
+            .await
+            .expect("the evaluation job goes out");
+        setup
+            .worker
+            .send(ClientMessage::JobUpdate {
+                job_id: job_id.clone(),
+                assignment_id: assignment_id.clone(),
+                update: JobUpdateKind::EvalResult {
+                    derivations: vec![],
+                    warnings: vec![],
+                    errors: vec![],
+                },
+            })
+            .await;
+        setup
+            .worker
+            .send(ClientMessage::JobCompleted {
+                job_id,
+                assignment_id: assignment_id.clone(),
+                spans: Vec::new(),
+                elapsed_ms: 0,
+                sent_result_count: Some(2),
+            })
+            .await;
+
+        let dispatch: DispatchedJobId = assignment_id.parse().unwrap();
+        eventually(&setup.db, async |db| {
+            db.find::<dispatched_job::Entity>(dispatch)
+                .await
+                .is_some_and(|row| row.finished_at.is_some() && row.outcome.is_some())
+        })
+        .await;
+        assert_eq!(
+            setup
+                .db
+                .find::<dispatched_job::Entity>(dispatch)
+                .await
+                .and_then(|row| row.outcome),
+            Some(gradient_entity::dispatched_job::DispatchedJobOutcome::Failed)
+        );
         stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
     }
 

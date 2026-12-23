@@ -267,19 +267,27 @@ pub async fn request_input(
 }
 
 #[derive(Clone, Debug)]
-pub struct AssignmentHandle(Arc<Mutex<String>>);
+pub struct AssignmentHandle(Arc<Mutex<(String, u32)>>);
 
 impl AssignmentHandle {
     pub fn new(assignment_id: String) -> Self {
-        Self(Arc::new(Mutex::new(assignment_id)))
+        Self(Arc::new(Mutex::new((assignment_id, 0))))
     }
 
     pub fn get(&self) -> String {
-        self.0.lock().clone()
+        self.0.lock().0.clone()
     }
 
     pub fn set(&self, assignment_id: String) {
-        *self.0.lock() = assignment_id;
+        *self.0.lock() = (assignment_id, 0);
+    }
+
+    pub fn increment_eval_result_count(&self) {
+        self.0.lock().1 += 1;
+    }
+
+    pub fn sent_eval_result_count(&self) -> u32 {
+        self.0.lock().1
     }
 }
 

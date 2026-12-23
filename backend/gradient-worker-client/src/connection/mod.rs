@@ -9,7 +9,9 @@ pub mod reconnecting;
 
 use anyhow::{Context, Result};
 use gradient_wire::messages::{ClientMessage, ServerMessage};
-use gradient_wire::session::frame::{ClientWriter, ProtoSocket, ServerReader, accept_tungstenite};
+use gradient_wire::session::frame::{
+    ClientWriter, ProtoSocket, SendError, ServerReader, accept_tungstenite,
+};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -127,10 +129,10 @@ impl ProtoWriter {
     }
 
     pub async fn send(&self, msg: ClientMessage) -> Result<()> {
-        self.inner
-            .send_msg(&msg)
-            .await
-            .map_err(|_| WriterUnavailable.into())
+        self.inner.send_msg(&msg).await.map_err(|e| match e {
+            SendError::MessageTooLarge(_) | SendError::Encode => e.into(),
+            SendError::Closed | SendError::Stalled => WriterUnavailable.into(),
+        })
     }
 }
 

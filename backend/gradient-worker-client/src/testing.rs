@@ -228,6 +228,7 @@ impl ProtoPeer {
             assignment_id: assignment.assignment_id.clone(),
             spans: vec![],
             elapsed_ms: 0,
+            sent_result_count: None,
         })
         .await
     }

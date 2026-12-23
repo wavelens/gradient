@@ -101,6 +101,7 @@ sequenceDiagram
 - The server can store each batch in the graph and move each startable build to `Queued` right away.
 - Consecutive `EvalResult` batches of a job, already waiting in the session queue, reach the graph writer together. Limits of the merge: 5000 derivations, and no other event in between.
 - Evaluations in `EvaluatingFlake` or `EvaluatingDerivation` turn `Building` on `JobCompleted`.
+- The server can compare `sent_result_count` of `JobCompleted` with the number of `EvalResult` updates it received. Evaluations with a lost result fail as `Transient` and start again.
 - `EvalResult` errors (no derivation matched, a failed listing) become error messages. Error messages fail the evaluation at the end.
 
 ## Build Jobs
