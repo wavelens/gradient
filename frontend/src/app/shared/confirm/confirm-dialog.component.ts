@@ -89,12 +89,13 @@ export class ConfirmDialogComponent {
         this.closeDialogAndStoreResultCallback(() => pending.settle({ value }));
       },
       error: (error: unknown) => {
+        const failure = pending.request.failure ?? 'Action failed';
         if (this.confirm.pending() !== pending) {
-          this.notify.failure(pending.request.failure, error);
+          this.notify.failure(failure, error);
           return;
         }
         this.running.set(false);
-        this.error.set(apiErrorMessage(error, pending.request.failure));
+        this.error.set(apiErrorMessage(error, failure));
       },
     });
   }

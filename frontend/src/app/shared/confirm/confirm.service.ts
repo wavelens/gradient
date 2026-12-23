@@ -16,7 +16,7 @@ export interface ConfirmRequest<T = unknown> {
   consequence: string;
   consequenceLink?: { label: string; link: UrlTree };
   confirmLabel: string;
-  failure: string;
+  failure?: string;
   severity?: ButtonSeverity;
   isIrreversible?: boolean;
   action: () => Observable<T>;
