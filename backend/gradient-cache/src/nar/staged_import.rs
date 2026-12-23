@@ -7,7 +7,9 @@
 use anyhow::Result;
 use chrono::{NaiveDateTime, TimeDelta};
 use futures::{StreamExt as _, TryStreamExt as _};
-use gradient_core::upstream::{UpstreamNarinfo, UpstreamProbe, find_first_signed_upstream_narinfo};
+use gradient_core::upstream::{
+    FileLookup, UpstreamNarinfo, UpstreamProbe, find_first_signed_upstream_narinfo,
+};
 use gradient_core::upstream_source::{
     UpstreamSource, fetch_from_upstream_caches, substitution_sources,
 };
@@ -441,7 +443,8 @@ impl StagedNarImportLoop {
                         probes,
                         &hash,
                     )
-                    .await;
+                    .await
+                    .found();
                     (path, narinfo)
                 })
                 .buffer_unordered(MAX_CONCURRENT_NARINFO_LOOKUPS)
@@ -556,7 +559,7 @@ impl StagedNarImportLoop {
         else {
             return Ok(false);
         };
-        let Some(object) = fetch_from_upstream_caches(
+        let FileLookup::Found(object) = fetch_from_upstream_caches(
             &self.db.user_supplied_url_http_client,
             std::slice::from_ref(source),
             &info.url,

@@ -24,10 +24,13 @@ use gradient_storage::NarSource;
 use gradient_storage::NarStore;
 use gradient_types::*;
 use gradient_util::debounce::Debounce;
+use gradient_util::http::{HttpClientForUserSuppliedUrls, UPSTREAM_CACHE_COUNT_HEADER};
 use gradient_util::nix_hash::normalize_nar_hash;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use uuid::Uuid;
+
+const MAX_CACHE_FORWARD_COUNT: u8 = 2;
 
 async fn require_cache_auth(
     db: &WebDb,
@@ -237,6 +240,32 @@ pub fn counted_stream(
         on_end: Some(on_end),
     }
     .boxed()
+}
+
+pub(super) fn limit_stream_bytes(
+    stream: BoxStream<'static, anyhow::Result<Bytes>>,
+    max: u64,
+) -> BoxStream<'static, anyhow::Result<Bytes>> {
+    let mut received = 0;
+    stream
+        .map(move |chunk| {
+            let chunk = chunk?;
+            received += chunk.len() as u64;
+            anyhow::ensure!(received <= max, CacheRefusal::UpstreamNarTooLarge { max });
+            Ok(chunk)
+        })
+        .boxed()
+}
+
+pub(super) fn client_with_incremented_forward_count(
+    headers: &HeaderMap,
+    http: &HttpClientForUserSuppliedUrls,
+) -> Option<HttpClientForUserSuppliedUrls> {
+    let forwarded = headers
+        .get(UPSTREAM_CACHE_COUNT_HEADER)
+        .map_or(Some(0), |count| count.to_str().ok()?.parse::<u8>().ok())
+        .filter(|count| *count < MAX_CACHE_FORWARD_COUNT)?;
+    Some(http.with_cache_forwarded_count(forwarded + 1))
 }
 
 pub async fn fetch_nar_stream(

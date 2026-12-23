@@ -29,7 +29,7 @@ use gradient_util::http_base_url::ValidatedHttpBaseUrl;
 use sea_orm::ConnectionTrait;
 use tokio::sync::{OnceCell, Semaphore};
 
-use crate::upstream::{SampleKind, breakers};
+use crate::upstream::{FileLookup, SampleKind, breakers, sample_kind_from_status};
 pub use gradient_api_types::ProtocolProbe;
 
 const LOG_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -313,9 +313,11 @@ pub async fn fetch_from_upstream_caches(
     sources: &[UpstreamSource],
     path: &str,
     timeout: Option<Duration>,
-) -> Option<UpstreamObject> {
+) -> FileLookup<UpstreamObject> {
+    let mut unanswered = Vec::new();
     for source in sources {
         if !breakers().allows(source.id) {
+            unanswered.push(source.id);
             continue;
         }
         let sent_at = Instant::now();
@@ -326,6 +328,7 @@ pub async fn fetch_from_upstream_caches(
             http.download_get_request_builder(&url, protocol, source.credential.as_deref())
         else {
             breakers().record(source.id, SampleKind::Error, sent_at);
+            unanswered.push(source.id);
             continue;
         };
         let response = match timeout {
@@ -334,21 +337,22 @@ pub async fn fetch_from_upstream_caches(
         }
         .send()
         .await;
-        let kind = match &response {
-            Ok(r) if r.status().is_success() => SampleKind::Hit,
-            Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => SampleKind::Miss,
-            Ok(_) | Err(_) => SampleKind::Error,
-        };
+        let kind = response.as_ref().map_or(SampleKind::Error, |response| {
+            sample_kind_from_status(response.status())
+        });
         breakers().record(source.id, kind, sent_at);
-        if kind == SampleKind::Hit {
-            let response = response.ok()?;
-            return Some(UpstreamObject {
-                content_length: response.content_length(),
-                body: response.bytes_stream().boxed(),
-            });
+        match (kind, response) {
+            (SampleKind::Hit, Ok(response)) => {
+                return FileLookup::Found(UpstreamObject {
+                    content_length: response.content_length(),
+                    body: response.bytes_stream().boxed(),
+                });
+            }
+            (SampleKind::Miss, _) => {}
+            (SampleKind::Hit | SampleKind::Error, _) => unanswered.push(source.id),
         }
     }
-    None
+    FileLookup::without_file(&unanswered)
 }
 
 pub async fn fetch_upstream_log(
@@ -358,7 +362,7 @@ pub async fn fetch_upstream_log(
 ) -> Option<String> {
     let path = format!("log/{drv}");
     for source in sources {
-        let Some(object) = fetch_from_upstream_caches(
+        let FileLookup::Found(object) = fetch_from_upstream_caches(
             http,
             std::slice::from_ref(source),
             &path,
@@ -972,6 +976,7 @@ mod tests {
         let http = crate::upstream::http_client_for_user_supplied_urls_allowing_loopback();
         let object = fetch_from_upstream_caches(&http, &sources, "nar/x.nar", None)
             .await
+            .found()
             .expect("the credentialed row is answered");
         let body = read_capped(object.body).await;
         assert_eq!(body.as_deref(), Some("nar bytes"));
@@ -980,6 +985,7 @@ mod tests {
         assert!(
             fetch_from_upstream_caches(&http, &without, "nar/x.nar", None)
                 .await
+                .found()
                 .is_none()
         );
     }

@@ -416,7 +416,7 @@ async fn fetch_and_verify_upstream_narinfo(
                 hit: None,
             },
         },
-        Some(r) if r.status() == reqwest::StatusCode::NOT_FOUND => SharedProbeOutcome {
+        Some(r) if sample_kind_from_status(r.status()) == SampleKind::Miss => SharedProbeOutcome {
             latency_ms,
             kind: SampleKind::Miss,
             hit: None,
@@ -528,12 +528,55 @@ pub struct UpstreamNarinfo {
     pub path_info: NixPathInfo,
 }
 
+pub enum FileLookup<T> {
+    Found(T),
+    NotFoundUpstream,
+    Unavailable { retry_after: Duration },
+}
+
+impl<T> FileLookup<T> {
+    pub fn found(self) -> Option<T> {
+        match self {
+            Self::Found(file) => Some(file),
+            Self::NotFoundUpstream | Self::Unavailable { .. } => None,
+        }
+    }
+
+    pub(crate) fn without_file(unanswered: &[CacheUpstreamId]) -> Self {
+        if unanswered.is_empty() {
+            return Self::NotFoundUpstream;
+        }
+        Self::Unavailable {
+            retry_after: retry_delay(unanswered),
+        }
+    }
+}
+
+fn retry_delay(unanswered: &[CacheUpstreamId]) -> Duration {
+    let now = Instant::now();
+    unanswered
+        .iter()
+        .filter_map(|id| breakers().cooldown_ends_at(*id))
+        .map(|end| end.saturating_duration_since(now))
+        .max()
+        .unwrap_or(Duration::from_secs(5))
+}
+
+pub(crate) fn sample_kind_from_status(status: reqwest::StatusCode) -> SampleKind {
+    use reqwest::StatusCode;
+    match status {
+        status if status.is_success() => SampleKind::Hit,
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE => SampleKind::Miss,
+        _ => SampleKind::Error,
+    }
+}
+
 pub async fn find_first_signed_upstream_narinfo<C: ConnectionTrait>(
     db: &C,
     http: &HttpClientForUserSuppliedUrls,
     upstream_caches: &[UpstreamProbe],
     path_hash: &str,
-) -> Option<UpstreamNarinfo> {
+) -> FileLookup<UpstreamNarinfo> {
     use futures::stream::{FuturesUnordered, StreamExt as _};
 
     let ids: Vec<CacheUpstreamId> = upstream_caches.iter().map(|u| u.id).collect();
@@ -560,13 +603,15 @@ pub async fn find_first_signed_upstream_narinfo<C: ConnectionTrait>(
         .iter()
         .find_map(|u| verify(u, stored.get(&u.id)?.as_deref()?))
     {
-        return Some(found);
+        return FileLookup::Found(found);
     }
 
-    let mut futs: FuturesUnordered<_> = upstream_caches
+    let (asked, mut unanswered): (Vec<_>, Vec<_>) = upstream_caches
         .iter()
         .filter(|u| !matches!(stored.get(&u.id), Some(None)))
-        .filter(|u| breakers().allows(u.id))
+        .partition(|u| breakers().allows(u.id));
+    let mut futs: FuturesUnordered<_> = asked
+        .into_iter()
         .map(|u| async move {
             let url = u
                 .url
@@ -589,39 +634,44 @@ pub async fn find_first_signed_upstream_narinfo<C: ConnectionTrait>(
                     None
                 }
             };
-            let kind = match &resp {
-                Some(r) if r.status().is_success() => SampleKind::Hit,
-                Some(r) if r.status() == reqwest::StatusCode::NOT_FOUND => SampleKind::Miss,
-                Some(_) | None => SampleKind::Error,
-            };
+            let kind = resp.as_ref().map_or(SampleKind::Error, |response| {
+                sample_kind_from_status(response.status())
+            });
             breakers().record(u.id, kind, sent_at);
-            match kind {
-                SampleKind::Hit => Some((u, Some(read_upstream_narinfo_body(resp?).await?))),
-                SampleKind::Miss => Some((u, None)),
-                SampleKind::Error => None,
-            }
+            let body = match (kind, resp) {
+                (SampleKind::Hit, Some(response)) => {
+                    read_upstream_narinfo_body(response).await.map(Some)
+                }
+                (SampleKind::Miss, _) => Some(None),
+                (SampleKind::Hit | SampleKind::Error, _) => None,
+            };
+            (u, body)
         })
         .collect();
 
     let mut answers = Vec::new();
     let mut found = None;
-    while let Some(answer) = futs.next().await {
-        let Some((u, body)) = answer else {
+    while let Some((u, answer)) = futs.next().await {
+        let Some(body) = answer else {
+            unanswered.push(u);
             continue;
         };
         found = body.as_deref().and_then(|body| verify(u, body));
-        answers.push(StoredNarinfoAnswer {
-            upstream: u.id,
-            store_hash: path_hash.to_owned(),
-            narinfo: body.filter(|_| found.is_some()),
-        });
+        if found.is_some() || http.cache_forwarded_count() <= 1 {
+            answers.push(StoredNarinfoAnswer {
+                upstream: u.id,
+                store_hash: path_hash.to_owned(),
+                narinfo: body.filter(|_| found.is_some()),
+            });
+        }
         if found.is_some() {
             break;
         }
     }
     drop(futs);
     save_narinfo_answers_best_effort(db, &answers).await;
-    found
+    let unanswered: Vec<CacheUpstreamId> = unanswered.iter().map(|u| u.id).collect();
+    found.map_or_else(|| FileLookup::without_file(&unanswered), FileLookup::Found)
 }
 
 async fn load_narinfo_answers_best_effort<C: ConnectionTrait>(
@@ -1277,7 +1327,7 @@ mod tests {
         .await;
         let elapsed = started.elapsed();
 
-        assert!(got.is_none());
+        assert!(got.found().is_none());
         assert!(
             elapsed < Duration::from_secs(super::PROBE_TIMEOUT_SECS + 3),
             "a dead upstream must not hold the request: took {elapsed:?}"
@@ -1309,7 +1359,7 @@ mod tests {
         .await;
         let elapsed = started.elapsed();
 
-        assert!(got.is_none());
+        assert!(got.found().is_none());
         assert!(
             elapsed < Duration::from_millis(500),
             "a tripped upstream must be skipped, not probed: took {elapsed:?}"
@@ -1803,7 +1853,7 @@ mod tests {
                     hash,
                 )
                 .await;
-                assert!(found.is_none(), "served for {hash}:\n{body}");
+                assert!(found.found().is_none(), "served for {hash}:\n{body}");
             }
         }
     }
@@ -1832,7 +1882,7 @@ mod tests {
             path_hash,
         )
         .await;
-        (id, found)
+        (id, found.found())
     }
 
     #[tokio::test]
@@ -2191,6 +2241,7 @@ mod tests {
                 SIGNED_HASH,
             )
             .await
+            .found()
             .expect("a verified narinfo");
             assert_eq!(found.upstream, endpoint.id);
             assert_eq!(found.path_info.store_path, SIGNED_PATH);

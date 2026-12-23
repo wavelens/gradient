@@ -119,6 +119,8 @@ pub enum WebError {
         "Too many wrong password attempts on this account. Password verification can continue in {retry_after:?}."
     )]
     SignInBusy { retry_after: std::time::Duration },
+    #[error("An upstream cache did not answer. Try again after {retry_after:?}.")]
+    CacheUnavailable { retry_after: std::time::Duration },
     #[error("All slots for password hashing remained in use. Retry after {retry_after:?}.")]
     PasswordHashBusy { retry_after: std::time::Duration },
     /// The rich-context warn line is emitted at the callsite. `IntoResponse` is silent for this
@@ -146,6 +148,7 @@ impl WebError {
             Self::TooManyRequests(..) | Self::SignInBusy { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::ServiceUnavailable(..)
             | Self::UploadBusy { .. }
+            | Self::CacheUnavailable { .. }
             | Self::PasswordHashBusy { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::DataInconsistency(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -164,9 +167,9 @@ impl WebError {
             | Self::TooManyRequests(c, _)
             | Self::BadGateway(c, _)
             | Self::ServiceUnavailable(c, _) => *c,
-            Self::UploadBusy { .. } | Self::PasswordHashBusy { .. } => {
-                ErrorCode::SERVICE_UNAVAILABLE
-            }
+            Self::UploadBusy { .. }
+            | Self::CacheUnavailable { .. }
+            | Self::PasswordHashBusy { .. } => ErrorCode::SERVICE_UNAVAILABLE,
             Self::SignInBusy { .. } => ErrorCode::RATE_LIMIT_EXCEEDED,
             Self::DataInconsistency(_) | Self::Internal(_) => ErrorCode::INTERNAL,
         }
@@ -324,6 +327,7 @@ impl WebError {
             | Self::BadGateway(_, m)
             | Self::ServiceUnavailable(_, m) => m.clone(),
             Self::UploadBusy { .. } => "upload capacity exhausted".to_string(),
+            Self::CacheUnavailable { .. } => "An upstream cache did not answer. Try again after the time in the Retry-After header.".to_string(),
             Self::SignInBusy { .. } => "Too many incorrect password attempts for this account. Wait for the time in the Retry-After header. Then try again.".to_string(),
             Self::PasswordHashBusy { .. } => "The server is busy with password checks. Wait for the duration in the Retry-After header. Then try again.".to_string(),
         }
@@ -363,7 +367,9 @@ impl IntoResponse for WebError {
                 body,
             )
                 .into_response(),
-            Self::SignInBusy { retry_after } | Self::PasswordHashBusy { retry_after } => (
+            Self::SignInBusy { retry_after }
+            | Self::CacheUnavailable { retry_after }
+            | Self::PasswordHashBusy { retry_after } => (
                 status,
                 [(
                     axum::http::header::RETRY_AFTER,

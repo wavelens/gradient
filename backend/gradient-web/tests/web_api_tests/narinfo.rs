@@ -284,6 +284,7 @@ async fn narinfo_returns_404_when_signature_null() {
         .append_query_results([vec![cache_row]])
         .append_query_results([vec![cached_path_row]])
         .append_query_results([vec![unsigned_sig_row]])
+        .append_query_results([Vec::<gradient_entity::cache_upstream::Model>::new()])
         .into_connection();
 
     let state = TestState::new().web_db(db).build();

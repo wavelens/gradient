@@ -7,7 +7,7 @@
 //! An unknown build id must be a `404`, never another error status. debuginfod clients are
 //! abandoning the whole lookup on anything else.
 
-use super::helpers::{CacheContext, cache_client_ip};
+use super::helpers::{CacheContext, cache_client_ip, client_with_incremented_forward_count};
 use crate::client_ip::OptionalPeer;
 use crate::error::{WebError, WebResult};
 use crate::extractors::Path;
@@ -85,15 +85,14 @@ pub async fn debuginfo(
         ));
     }
 
+    let Some(http) =
+        client_with_incremented_forward_count(&headers, &state.user_supplied_url_http_client)
+    else {
+        return Err(WebError::not_found(Resource::DebugInfo));
+    };
     let upstream_caches =
         upstream_caches_for(&state.web_db, &ctx.cache, &state.config.secrets.crypt_file).await;
-    match fetch_from_upstream_caches(
-        &state.user_supplied_url_http_client,
-        &upstream_caches,
-        &build_id,
-    )
-    .await
-    {
+    match fetch_from_upstream_caches(&http, &upstream_caches, &build_id).await {
         Some(doc) => Ok(redirect_response(doc, "MISS")),
         None => Err(WebError::not_found(Resource::DebugInfo)),
     }

@@ -104,6 +104,8 @@ pub(crate) enum CacheRefusal {
     NarVerificationFailed { reason: String },
     #[error("nar exceeds max upload size of {max} bytes")]
     NarTooLarge { max: u64 },
+    #[error("The NAR file in the upstream cache is larger than {max} bytes.")]
+    UpstreamNarTooLarge { max: u64 },
     #[error("The approved mode can't grant more access rights than the project requested.")]
     GrantedModeHasMoreAccessThanRequested,
     #[error(
@@ -187,6 +189,7 @@ impl Refusal for CacheRefusal {
             | Self::MaximumUpstreamCacheCountReached => RefusalStatus::Forbidden,
             Self::SignaturePending | Self::NotRecorded(_) => RefusalStatus::NotFound,
             Self::NarTooLarge { .. } => RefusalStatus::PayloadTooLarge,
+            Self::UpstreamNarTooLarge { .. } => RefusalStatus::BadGateway,
             Self::CacheStorageLimitReachedForUpload { .. }
             | Self::UploadStorageLimitReachedForUser
             | Self::SignedCopyDiffers { .. }

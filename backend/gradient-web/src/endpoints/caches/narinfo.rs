@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::helpers::{CacheContext, JsonFlag, cache_client_ip, get_nar_by_hash};
+use super::helpers::{
+    CacheContext, JsonFlag, cache_client_ip, client_with_incremented_forward_count, get_nar_by_hash,
+};
 use crate::client_ip::OptionalPeer;
 use crate::error::{WebError, WebResult};
 use crate::extractors::{Path, Query};
@@ -14,7 +16,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use gradient_core::ServerState;
-use gradient_core::upstream::UpstreamProbe;
+use gradient_core::upstream::{FileLookup, UpstreamProbe, find_first_signed_upstream_narinfo};
 use gradient_core::upstream_source::{credential_of_upstream_row, substitutes_from};
 use gradient_db::WebDb;
 use gradient_db::caches::upstream::pull_through_upstream_caches;
@@ -204,33 +206,36 @@ pub async fn path(
 
     let mapper = state.cache_mapper(ctx.cache.id);
     let stored_hash = mapper.inbound_hash(store_hash.clone()).to_string();
-    if let Ok(path_info) = get_nar_by_hash(
+    let own_path = get_nar_by_hash(
         &state.web_db,
         &state.config,
         ctx.cache.clone(),
         &mapper,
         store_hash,
     )
-    .await
-    {
-        state.events.publish(NarinfoServed {
-            cache: ctx.cache.id,
-            hash: path_hash.clone(),
-            hit: true,
-        });
-        let response =
-            build_narinfo_http_response(path_info, flag.is_set(), &stored_hash, ctx.cache.id)?;
-        return Ok(with_narinfo_headers(response, "HIT"));
+    .await;
+    match own_path {
+        Ok(path_info) => {
+            state.events.publish(NarinfoServed {
+                cache: ctx.cache.id,
+                hash: path_hash.clone(),
+                hit: true,
+            });
+            let response =
+                build_narinfo_http_response(path_info, flag.is_set(), &stored_hash, ctx.cache.id)?;
+            return Ok(with_narinfo_headers(response, "HIT"));
+        }
+        Err(error) if error.status() == StatusCode::NOT_FOUND => {}
+        Err(error) => return Err(error),
     }
 
-    let proxied = fetch_from_upstream(
-        &state.web_db,
-        &state.user_supplied_url_http_client,
-        &state.config,
-        &ctx.cache,
-        &path_hash,
-    )
-    .await;
+    let Some(http) =
+        client_with_incremented_forward_count(&headers, &state.user_supplied_url_http_client)
+    else {
+        return Err(WebError::not_found(Resource::Path));
+    };
+    let proxied =
+        fetch_from_upstream(&state.web_db, &http, &state.config, &ctx.cache, &path_hash).await?;
     if let Some(path_info) = proxied {
         state.events.publish(NarinfoServed {
             cache: ctx.cache.id,
@@ -272,11 +277,10 @@ async fn fetch_from_upstream(
     config: &RuntimeConfig,
     cache: &MCache,
     path_hash: &str,
-) -> Option<NixPathInfo> {
+) -> WebResult<Option<NixPathInfo>> {
     let mut upstream_caches: Vec<UpstreamProbe> = Vec::new();
     for upstream in pull_through_upstream_caches(db, cache)
-        .await
-        .unwrap_or_default()
+        .await?
         .into_iter()
         .filter(substitutes_from)
     {
@@ -304,13 +308,14 @@ async fn fetch_from_upstream(
         });
     }
 
-    let found = gradient_core::upstream::find_first_signed_upstream_narinfo(
-        db,
-        http,
-        &upstream_caches,
-        path_hash,
-    )
-    .await?;
+    let found =
+        match find_first_signed_upstream_narinfo(db, http, &upstream_caches, path_hash).await {
+            FileLookup::Found(found) => found,
+            FileLookup::NotFoundUpstream => return Ok(None),
+            FileLookup::Unavailable { retry_after } => {
+                return Err(WebError::CacheUnavailable { retry_after });
+            }
+        };
 
     let mut path_info = found.path_info;
     path_info.url = format!("nar/upstream/{}/{}", found.upstream, path_info.url);
@@ -324,5 +329,5 @@ async fn fetch_from_upstream(
             warn!(cache = %cache.name, error = %e, "cannot re-sign a proxied narinfo; serving it with the upstream's signature only");
         }
     }
-    Some(path_info)
+    Ok(Some(path_info))
 }

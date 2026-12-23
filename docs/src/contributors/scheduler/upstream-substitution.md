@@ -56,7 +56,7 @@ A shared build with `probed = false` do not count as a real build yet. Nothing b
 
 ### No Answer
 
-A miss count as final only after every upstream cache answered with `404` or with an unsigned narinfo. A timeout, an error status, a tripped breaker or an unreadable upstream list do not count as an answer.
+A miss count as final only after every upstream cache answered with `403`, `404`, `410` or with an unsigned narinfo. A timeout, an error status, a tripped breaker or an unreadable upstream list do not count as an answer.
 
 - The shared build keep `probed = false` and stay unbuildable.
 - The probe can query that shared build again after 5 seconds. Further errors double the delay, up to 60 seconds. Shared builds that wait only for a tripped upstream cache get a new query at the end of the earliest breaker cooldown.
@@ -91,7 +91,7 @@ Misses follow the gain walk (`gain_need`). Builds that are newly available in th
 | Timeout | 2 s per narinfo request. 30 s to wait for a free lookup slot |
 | Concurrency | Upstream caches with `WantMassQuery: 1` in `nix-cache-info` and no `http1_only` each get a separate pool of `cache.upstreamHttp2QueryConcurrency` lookup slots (default 128). All other upstream caches share one pool of `cache.upstreamQueryConcurrency` slots (default 32). The probe can reread `nix-cache-info` once per hour (`refresh_stale_upstream_cache_info`). |
 
-**Breaker:** 3 consecutive errors trip an upstream for 60 s. Transport failures count, as do any status codes outside 2xx except 404. After the cooldown, requests pass again and a single further error trips the breaker again. A 404 counts as a miss and resets the error count. Breakers live process-wide and the cache narinfo endpoint shares them.
+**Breaker:** 3 consecutive errors trip an upstream for 60 s. Transport failures count, as do any status codes outside 2xx except 403, 404 and 410. After the cooldown, requests pass again and a single further error trips the breaker again. These three codes count as a miss and reset the error count. Breakers live process-wide and the cache narinfo endpoint shares them.
 
 **HTTP/1.1 only:** requests offer HTTP/2 by default. Some upstream caches negotiate HTTP/2 and then reset streams mid-body. A NAR passed through then breaks after the `200`. Nix clients then see `HTTP error 200 (curl error: Stream error in the HTTP/2 framing layer)`.
 

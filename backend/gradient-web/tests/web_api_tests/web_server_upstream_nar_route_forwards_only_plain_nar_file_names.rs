@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use axum_test::TestServer;
+use gradient_db::metrics::cache_traffic::CacheTraffic;
 use gradient_entity::cache_upstream::CacheUpstreamKind;
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::{cache, cache_upstream, ids::*, user};
@@ -48,7 +49,7 @@ fn spawn_loopback_http_server_with_request_path_recorder() -> (String, Arc<Mutex
 
 async fn create_pull_through_cache_test_database_with_http_upstream_and_start_web_server(
     upstream_url: String,
-) -> (TestDatabase, TestServer, CacheUpstreamId) {
+) -> (TestDatabase, TestServer, CacheUpstreamId, Arc<CacheTraffic>) {
     let db = TestDatabase::create().await;
     let conn = db.connection();
     gradient_db::rows::insert::<user::Entity, _>(&conn, user())
@@ -81,20 +82,22 @@ async fn create_pull_through_cache_test_database_with_http_upstream_and_start_we
     .await
     .expect("insert upstream cache");
 
-    let server = TestState::new()
+    let state = TestState::new()
         .web_db(conn.clone())
         .worker_db(conn.clone())
         .cache_db(conn)
         .cli(|cli| cli.outbound.allowed_non_public_network_targets = vec!["127.0.0.0/8".into()])
-        .server();
-    (db, server, upstream.id)
+        .build();
+    let traffic = Arc::clone(&state.memory.cache_traffic);
+    let server = TestServer::new(gradient_web::create_router(state).expect("the router builds"));
+    (db, server, upstream.id, traffic)
 }
 
 async fn assert_upstream_nar_route_rejects_file_names_that_are_not_plain_nar_file_names_without_forwarding(
     file_names: &[&str],
 ) {
     let (base_url, paths) = spawn_loopback_http_server_with_request_path_recorder();
-    let (db, server, upstream) =
+    let (db, server, upstream, _) =
         create_pull_through_cache_test_database_with_http_upstream_and_start_web_server(base_url)
             .await;
 
@@ -116,6 +119,74 @@ async fn assert_upstream_nar_route_rejects_file_names_that_are_not_plain_nar_fil
         *paths.lock().expect("recorded request paths"),
         Vec::<String>::new()
     );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn upstream_nar_counts_as_cache_traffic_and_is_not_sniffed() {
+    let (base_url, _) = spawn_loopback_http_server_with_request_path_recorder();
+    let (db, server, upstream, traffic) =
+        create_pull_through_cache_test_database_with_http_upstream_and_start_web_server(base_url)
+            .await;
+
+    let response = server
+        .get(&format!(
+            "/cache/{}/nar/upstream/{upstream}/nar/x.nar",
+            cache().name
+        ))
+        .await;
+
+    response.assert_status_ok();
+    assert_eq!(response.header("x-content-type-options"), "nosniff");
+    let recorded = traffic.take();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].2.bytes, NAR_BODY.len() as i64);
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn request_that_two_caches_forwarded_asks_no_upstream_cache() {
+    let (base_url, paths) = spawn_loopback_http_server_with_request_path_recorder();
+    let (db, server, upstream, _) =
+        create_pull_through_cache_test_database_with_http_upstream_and_start_web_server(base_url)
+            .await;
+
+    let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+    for path in [
+        format!("nar/upstream/{upstream}/nar/x.nar"),
+        format!("{hash}.narinfo"),
+        format!("debuginfo/{}", "a".repeat(40)),
+    ] {
+        server
+            .get(&format!("/cache/{}/{path}", cache().name))
+            .add_header(gradient_util::http::UPSTREAM_CACHE_COUNT_HEADER, "2")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+    }
+
+    assert_eq!(*paths.lock().unwrap(), Vec::<String>::new());
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn unreachable_upstream_cache_is_answered_with_503_and_a_retry_time() {
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free loopback port");
+    let (db, server, upstream, _) =
+        create_pull_through_cache_test_database_with_http_upstream_and_start_web_server(format!(
+            "http://{closed_port}"
+        ))
+        .await;
+
+    for path in [
+        format!("nar/upstream/{upstream}/nar/x.nar"),
+        "0123456789abcdfghijklmnpqrsvwxyz.narinfo".to_owned(),
+    ] {
+        let response = server.get(&format!("/cache/{}/{path}", cache().name)).await;
+        response.assert_status(StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.header("retry-after"), "5", "{path}");
+    }
     db.finish().await;
 }
 
@@ -143,7 +214,7 @@ async fn test_rejects_backslash_in_filename_without_upstream_request() {
 #[tokio::test]
 async fn test_real_binary_cache_nar_file_names_fetch_from_upstream_at_exact_path() {
     let (base_url, paths) = spawn_loopback_http_server_with_request_path_recorder();
-    let (db, server, upstream) =
+    let (db, server, upstream, _) =
         create_pull_through_cache_test_database_with_http_upstream_and_start_web_server(base_url)
             .await;
     let nested_upstream = "nar/upstream/0198a3c4-5e6f-7a8b-9c0d-1e2f3a4b5c6d/nar/1abc.nar.zst";

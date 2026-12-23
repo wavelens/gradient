@@ -4,10 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::helpers::{CacheContext, cache_client_ip};
+use super::helpers::{
+    CacheContext, cache_client_ip, client_with_incremented_forward_count, counted_stream,
+    limit_stream_bytes,
+};
 use super::refusal::CacheRefusal;
 use crate::api_spec::Binary;
 use crate::client_ip::OptionalPeer;
+use crate::endpoints::stats::record_nar_traffic;
 use crate::error::{WebError, WebResult};
 use crate::extractors::Path;
 use crate::resource::Resource;
@@ -15,9 +19,13 @@ use crate::store_paths::{original_text, stored_hash};
 use anyhow::Context;
 use axum::body::Body;
 use axum::extract::{RawQuery, State};
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::http::{HeaderMap, header};
 use axum::response::Response;
+use bytes::Bytes;
+use futures::stream::BoxStream;
+use futures::{StreamExt as _, TryStreamExt as _};
 use gradient_core::ServerState;
+use gradient_core::upstream::FileLookup;
 use gradient_core::upstream_source::{
     UpstreamSource, fetch_from_upstream_caches, substitution_sources,
 };
@@ -29,6 +37,8 @@ use gradient_types::*;
 use gradient_util::shutdown::Shutdown;
 use std::sync::Arc;
 use uuid::Uuid;
+
+const MAX_COMPRESSED_NAR_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 #[utoipa::path(
     get,
@@ -77,11 +87,7 @@ pub async fn nar(
     let original_hash = original_text(&mapper, effective_hash.clone());
     let served_state = Arc::clone(&state);
     let record_served = move |size: u64| {
-        super::super::stats::record_nar_traffic(
-            &served_state.memory.cache_traffic,
-            cache_id,
-            size as i64,
-        );
+        record_nar_traffic(&served_state.memory.cache_traffic, cache_id, size as i64);
         served_state.events.publish(NarFetched {
             cache: cache_id,
             hash: original_hash,
@@ -93,7 +99,7 @@ pub async fn nar(
             record_served(size);
             stream
         }
-        None => super::helpers::counted_stream(stream, record_served),
+        None => counted_stream(stream, record_served),
     };
     spawn_fetch_stamp(
         &state.shutdown,
@@ -102,17 +108,7 @@ pub async fn nar(
         effective_hash,
     );
 
-    let mut response = Response::builder().header(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-nix-nar"),
-    );
-    if let Some(size) = size {
-        response = response.header(header::CONTENT_LENGTH, size);
-    }
-    response
-        .body(Body::from_stream(stream))
-        .context("build response")
-        .map_err(Into::into)
+    nar_response(size, stream)
 }
 
 #[utoipa::path(
@@ -153,26 +149,58 @@ pub async fn upstream_nar(
         return Err(WebError::not_found(Resource::Upstream));
     }
 
-    let Some(object) = fetch_from_upstream_caches(
-        &state.user_supplied_url_http_client,
-        &sources,
-        &upstream_nar_path(&path, query.as_deref())?,
-        None,
-    )
-    .await
+    let upstream_path = upstream_nar_path(&path, query.as_deref())?;
+    let Some(http) =
+        client_with_incremented_forward_count(&headers, &state.user_supplied_url_http_client)
     else {
         return Err(WebError::not_found(Resource::NarInUpstream));
     };
-
-    let mut builder = Response::builder().header(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-nix-nar"),
-    );
-    if let Some(len) = object.content_length {
-        builder = builder.header(header::CONTENT_LENGTH, len);
+    let object = match fetch_from_upstream_caches(&http, &sources, &upstream_path, None).await {
+        FileLookup::Found(object) => object,
+        FileLookup::NotFoundUpstream => {
+            return Err(WebError::not_found(Resource::NarInUpstream));
+        }
+        FileLookup::Unavailable { retry_after } => {
+            return Err(WebError::CacheUnavailable { retry_after });
+        }
+    };
+    if object
+        .content_length
+        .is_some_and(|size| size > MAX_COMPRESSED_NAR_BYTES)
+    {
+        return Err(CacheRefusal::UpstreamNarTooLarge {
+            max: MAX_COMPRESSED_NAR_BYTES,
+        }
+        .into());
     }
-    builder
-        .body(Body::from_stream(object.body))
+
+    let cache_id = ctx.cache.id;
+    let body = object.body.map_err(anyhow::Error::from).boxed();
+    let stream = counted_stream(
+        limit_stream_bytes(body, MAX_COMPRESSED_NAR_BYTES),
+        move |sent| {
+            record_nar_traffic(
+                &state.memory.cache_traffic,
+                cache_id,
+                i64::try_from(sent).unwrap_or(i64::MAX),
+            );
+        },
+    );
+    nar_response(object.content_length, stream)
+}
+
+fn nar_response(
+    size: Option<u64>,
+    stream: BoxStream<'static, anyhow::Result<Bytes>>,
+) -> WebResult<Response> {
+    let mut response = Response::builder()
+        .header(header::CONTENT_TYPE, "application/x-nix-nar")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if let Some(size) = size {
+        response = response.header(header::CONTENT_LENGTH, size);
+    }
+    response
+        .body(Body::from_stream(stream))
         .context("build response")
         .map_err(Into::into)
 }

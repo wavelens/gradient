@@ -19,6 +19,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const GIT_SERVER_CONNECT_AND_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub const DOWNLOAD_MAX_REDIRECTS: usize = 5;
+pub const UPSTREAM_CACHE_COUNT_HEADER: &str = "x-gradient-cache-forward-count";
 
 pub fn user_agent() -> String {
     format!(
@@ -252,6 +253,7 @@ pub struct HttpClientForUserSuppliedUrls {
     http1_download: reqwest::Client,
     http2_download: ClientPool,
     git_smart_http_client: reqwest::Client,
+    cache_forwarded_count: u8,
 }
 
 impl std::fmt::Debug for HttpClientForUserSuppliedUrls {
@@ -330,6 +332,7 @@ impl HttpClientForUserSuppliedUrls {
                 RedirectHostScope::StayOnFirstRequestedHost,
             )?,
             allowlist,
+            cache_forwarded_count: 0,
         })
     }
 
@@ -343,6 +346,17 @@ impl HttpClientForUserSuppliedUrls {
 
     pub fn allowlist(&self) -> &UserUrlDestinationAllowlist {
         &self.allowlist
+    }
+
+    pub fn with_cache_forwarded_count(&self, cache_forwarded_count: u8) -> Self {
+        Self {
+            cache_forwarded_count,
+            ..self.clone()
+        }
+    }
+
+    pub fn cache_forwarded_count(&self) -> u8 {
+        self.cache_forwarded_count
     }
 
     pub fn request_builder_for_checked_url(
@@ -368,12 +382,16 @@ impl HttpClientForUserSuppliedUrls {
             HttpProtocolSelection::Http1Only => &self.http1_download,
             HttpProtocolSelection::Http2PriorKnowledge => self.http2_download.next(),
         };
-        self.check_url_against_allowlist_and_build_request_with_optional_credential(
+        let request = self.check_url_against_allowlist_and_build_request_with_optional_credential(
             client,
             reqwest::Method::GET,
             url,
             credential,
-        )
+        )?;
+        Ok(match self.cache_forwarded_count {
+            0 => request,
+            count => request.header(UPSTREAM_CACHE_COUNT_HEADER, u32::from(count)),
+        })
     }
 
     pub fn head_request_builder_with_allowlisted_redirects(
@@ -628,6 +646,31 @@ mod tests {
             );
         }
         assert_eq!(received(&server).await, 0);
+    }
+
+    #[test]
+    fn only_forwarded_downloads_carry_the_count_of_forwarding_caches() {
+        let client = client_allowing("");
+        let sent_count = |client: &HttpClientForUserSuppliedUrls| {
+            client
+                .download_get_request_builder(
+                    "https://cache.example/x.narinfo",
+                    HttpProtocolSelection::Negotiated,
+                    None,
+                )
+                .expect("a public host name")
+                .build()
+                .expect("a request")
+                .headers()
+                .get(UPSTREAM_CACHE_COUNT_HEADER)
+                .cloned()
+        };
+
+        assert_eq!(sent_count(&client), None);
+        assert_eq!(
+            sent_count(&client.with_cache_forwarded_count(2)),
+            Some(reqwest::header::HeaderValue::from_static("2"))
+        );
     }
 
     #[tokio::test]
