@@ -57,6 +57,14 @@ fn build_team_grant_entry_from_team_row_role_and_flags(
     }
 }
 
+fn is_state_file_grant(source: TeamGrantSource, parent_managed: bool) -> bool {
+    match source {
+        TeamGrantSource::State => true,
+        TeamGrantSource::Owner => parent_managed,
+        TeamGrantSource::Manual | TeamGrantSource::EveryProjectWorkerGrant => false,
+    }
+}
+
 async fn find_team(db: &WebDb, name: &str) -> WebResult<MTeam> {
     gradient_db::teams::by_name(db, name)
         .await?
@@ -491,7 +499,7 @@ pub async fn patch_project_team(
     operation_id = "removeProjectTeam",
     tag = "teams",
     summary = "Remove a project team grant",
-    description = "Allowed for Admin in the team, or on the project for `manageWorkers` when the grant includes only workers and `manageMembers` otherwise. Removing workers aborts their running jobs of the project.\nWithout a grant, the pending request is withdrawn instead.\nCallers without team Admin also need all permissions of the grant role.",
+    description = "Allowed for Admin in the team, or on the project for `manageWorkers` when the grant includes only workers and `manageMembers` otherwise. Removing workers aborts their running jobs of the project.\nThis endpoint can't delete grants declared in the state file.\nWithout a grant, the pending request is withdrawn instead.\nCallers without team Admin also need all permissions of the grant role.",
     params(("project" = String, Path), ("team" = String, Path)),
     responses((status = OK, description = "`Team grant removed` or `Request withdrawn`", body = String, content_type = "application/json"), WebError)
 )]
@@ -543,12 +551,9 @@ pub async fn delete_project_team(
     {
         return Err(WebError::not_found(Resource::TeamGrant));
     }
-    if project.managed {
-        return Err(SharedRefusal::StateManaged(Change::Modify, Resource::Project).into());
-    }
     if grant
         .as_ref()
-        .is_some_and(|grant| grant.grant_source == TeamGrantSource::State)
+        .is_some_and(|grant| is_state_file_grant(grant.grant_source, project.managed))
     {
         return Err(SharedRefusal::StateManaged(Change::Delete, Resource::TeamGrant).into());
     }
@@ -802,7 +807,7 @@ pub async fn patch_cache_team(
     operation_id = "removeCacheTeam",
     tag = "teams",
     summary = "Remove a cache team grant",
-    description = "Allowed for `manageCacheMembers` on the cache or Admin in the team.\nWithout a grant, the pending request is withdrawn instead.\nCallers without team Admin also need all permissions of the grant role.",
+    description = "Allowed for `manageCacheMembers` on the cache or Admin in the team.\nThis endpoint can't delete grants declared in the state file.\nWithout a grant, the pending request is withdrawn instead.\nCallers without team Admin also need all permissions of the grant role.",
     params(("cache" = String, Path), ("team" = String, Path)),
     responses((status = OK, description = "`Team grant removed` or `Request withdrawn`", body = String, content_type = "application/json"), WebError)
 )]
@@ -849,12 +854,9 @@ pub async fn delete_cache_team(
     {
         return Err(WebError::not_found(Resource::TeamGrant));
     }
-    if cache.managed {
-        return Err(SharedRefusal::StateManaged(Change::Modify, Resource::Cache).into());
-    }
     if grant
         .as_ref()
-        .is_some_and(|grant| grant.grant_source == TeamGrantSource::State)
+        .is_some_and(|grant| is_state_file_grant(grant.grant_source, cache.managed))
     {
         return Err(SharedRefusal::StateManaged(Change::Delete, Resource::TeamGrant).into());
     }

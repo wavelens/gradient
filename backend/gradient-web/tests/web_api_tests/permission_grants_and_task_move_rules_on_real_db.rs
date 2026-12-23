@@ -1138,3 +1138,114 @@ async fn cache_patch_with_null_local_priority_clears_the_stored_value() {
     assert_eq!(stored, [(30, Some(10)), (30, None)]);
     instance.db.finish().await;
 }
+
+async fn insert_managed_project_and_cache_with_team_grants_from(
+    instance: &TestPostgresDatabaseHttpServerAndBearerAuthorizationHeader,
+    project_source: TeamGrantSource,
+    cache_source: TeamGrantSource,
+) {
+    insert(
+        &instance.db,
+        project::Model {
+            managed: true,
+            ..rows::project()
+        },
+    )
+    .await;
+    insert(
+        &instance.db,
+        cache::Model {
+            managed: true,
+            ..rows::cache()
+        },
+    )
+    .await;
+    insert(&instance.db, rows::team()).await;
+    insert(&instance.db, rows::team_member(TeamRole::Admin)).await;
+    insert(
+        &instance.db,
+        team_project::Model {
+            id: TeamProjectId::now_v7(),
+            team: rows::team().id,
+            project: project_id(),
+            role: Some(BASE_ROLE_VIEW_ID),
+            includes_users: true,
+            grant_source: project_source,
+            ..Default::default()
+        },
+    )
+    .await;
+    insert(
+        &instance.db,
+        team_cache::Model {
+            id: TeamCacheId::now_v7(),
+            team: rows::team().id,
+            cache: cache_id(),
+            role: BASE_CACHE_ROLE_VIEW_ID,
+            grant_source: cache_source,
+            ..Default::default()
+        },
+    )
+    .await;
+}
+
+async fn delete_platform_team_grants_of_project_and_cache(
+    instance: &TestPostgresDatabaseHttpServerAndBearerAuthorizationHeader,
+) -> [StatusCode; 2] {
+    let mut status = [StatusCode::OK; 2];
+    for (index, path) in [
+        "/api/v1/projects/test-project/teams/platform",
+        "/api/v1/caches/test-cache/teams/platform",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        status[index] = send_json_request_with_user_bearer_token(
+            instance,
+            axum::http::Method::DELETE,
+            path,
+            Value::Null,
+        )
+        .await
+        .status_code();
+    }
+    status
+}
+
+#[tokio::test]
+async fn delete_manual_team_grant_and_state_file_cache_via_api() {
+    let (instance, _carol) = create_test_instance_with_caller_and_carol_and_start_server().await;
+    insert_managed_project_and_cache_with_team_grants_from(
+        &instance,
+        TeamGrantSource::Manual,
+        TeamGrantSource::Manual,
+    )
+    .await;
+
+    assert_eq!(
+        delete_platform_team_grants_of_project_and_cache(&instance).await,
+        [StatusCode::OK; 2]
+    );
+    assert!(read_all_project_team_grants(&instance).await.is_empty());
+    assert!(read_all_team_cache_rows(&instance).await.is_empty());
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn state_file_and_managed_project_owner_grants_return_403_on_delete() {
+    let (instance, _carol) = create_test_instance_with_caller_and_carol_and_start_server().await;
+    insert_managed_project_and_cache_with_team_grants_from(
+        &instance,
+        TeamGrantSource::Owner,
+        TeamGrantSource::State,
+    )
+    .await;
+
+    assert_eq!(
+        delete_platform_team_grants_of_project_and_cache(&instance).await,
+        [StatusCode::FORBIDDEN; 2]
+    );
+    assert_eq!(read_all_project_team_grants(&instance).await.len(), 1);
+    assert_eq!(read_all_team_cache_rows(&instance).await.len(), 1);
+    instance.db.finish().await;
+}
