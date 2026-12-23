@@ -15,8 +15,7 @@ pub use gradient_api_types::index_and_display_names::{
 
 use crate::consts::*;
 pub use crate::fetch_source_allowlist_and_request_validation::{
-    check_allowed_uri_prefix_has_remote_nix_scheme,
-    check_flake_input_override_reference_is_remote_flake_or_single_store_path,
+    check_allowed_uri_prefix_has_remote_nix_scheme, check_flake_input_override_is_remote,
 };
 
 #[derive(Debug, Error, PartialEq)]
@@ -93,7 +92,7 @@ pub enum InputError {
     #[error("input_name must match ^[A-Za-z_][A-Za-z0-9_-]*$")]
     FlakeInputNameInvalid,
     #[error(
-        "override-input '{input_name}': '{flake_ref}' is not a remote flake reference. Use one of these schemes: github, gitlab, sourcehut, git+https, git+http, git+ssh, git, hg+https, hg+ssh, https, http, flake:<id>, or path: followed by exactly one store path with no query."
+        "override-input '{input_name}': '{flake_ref}' is not a remote flake reference. Use one of these schemes: github, gitlab, sourcehut, git+https, git+http, git+ssh, git, hg+https, hg+ssh, https, http, or flake:<id>."
     )]
     FlakeRefNotRemote {
         input_name: String,
@@ -420,7 +419,7 @@ pub fn check_flake_input_override(input_name: &str, flake_ref: &str) -> Result<(
         return Err(InputError::UrlContainsPassword);
     }
 
-    check_flake_input_override_reference_is_remote_flake_or_single_store_path(input_name, flake_ref)
+    check_flake_input_override_is_remote(input_name, flake_ref)
 }
 
 pub fn check_manifest_path(path: &str) -> Result<(), InputError> {
@@ -489,7 +488,7 @@ mod tests {
             "https://h/x.tar.gz",
             "http://h/x.tar.gz",
             "flake:nixpkgs",
-            "path:/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src",
+            "https://h/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src",
         ] {
             assert!(check_flake_input_override("nixpkgs", url).is_ok(), "{url}");
         }
@@ -504,6 +503,7 @@ mod tests {
             "name",
             "path:/home/u/x",
             "path:/nix/store/../../run/x",
+            "path:/nix/store/x-source",
             "not a flake url !!",
             "github:a/b c",
         ] {

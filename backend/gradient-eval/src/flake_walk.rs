@@ -46,19 +46,35 @@ pub(crate) const LOCKED_INPUT_FETCH_URLS_NIX_EXPRESSION: &str = r#"exported:
 pub struct FlakeWalker<'a> {
     cache: EvalCache,
     locked: LockedFlake,
-    state: &'a EvalState,
+    settings: &'a FlakeSettings,
+    pub(crate) state: &'a EvalState,
 }
 
 impl<'a> FlakeWalker<'a> {
     #[tracing::instrument(level = "debug", skip_all)]
-    pub fn open(ctx: &Arc<Context>, state: &'a EvalState, locked: LockedFlake) -> Result<Self> {
+    pub fn open(
+        ctx: &Arc<Context>,
+        settings: &'a FlakeSettings,
+        state: &'a EvalState,
+        locked: LockedFlake,
+    ) -> Result<Self> {
         let cache = EvalCache::open(ctx, state, &locked)?;
 
         Ok(FlakeWalker {
             cache,
             locked,
+            settings,
             state,
         })
+    }
+
+    pub(crate) fn source_store_path(&self) -> Result<String> {
+        Ok(self
+            .locked
+            .output_attrs(self.settings, self.state)?
+            .get_attr("sourceInfo")?
+            .get_attr("outPath")?
+            .as_string()?)
     }
 
     pub fn input_fetch_urls(&self) -> Result<Vec<String>> {
@@ -140,7 +156,7 @@ impl<'a> FlakeWalker<'a> {
         let app = exec_app::app_kind(&cursor)?;
         if let Some(run_overrides) = run_overrides {
             let program = RunProgram::of(&segs, app);
-            let app = read_run_app(&cursor, self.state, program, run_overrides)?;
+            let app = read_run_app(self, &cursor, program, run_overrides)?;
             return Ok(Resolved {
                 drv_path: app.program_drv.clone(),
                 licenses,
@@ -150,7 +166,7 @@ impl<'a> FlakeWalker<'a> {
 
         match app {
             Some(AppKind::Exec) => {
-                let app = exec_app::read_exec_app(&cursor, self.state)?;
+                let app = exec_app::read_exec_app(self, &cursor)?;
                 return Ok(Resolved {
                     drv_path: app.program_drv.clone(),
                     licenses,
@@ -212,14 +228,12 @@ pub(crate) fn lock_flake(
 pub(crate) fn reject_flake_lock_with_disallowed_input(
     locked: &LockedFlake,
     flake_ref: &str,
-    overrides: &[(String, String)],
     check: FlakeLockCheckFn,
 ) -> Result<()> {
     let exported: serde_json::Value = serde_json::from_str(&locked.export_json()?)
         .with_context(|| format!("parse the exported lock of flake '{flake_ref}'"))?;
     let flake_dir = exported["root"]["original"]["dir"].as_str();
-    let override_references: Vec<&str> = overrides.iter().map(|(_, r)| r.as_str()).collect();
-    check(&exported["lockFile"], flake_dir, &override_references).map_err(|reason| {
+    check(&exported["lockFile"], flake_dir).map_err(|reason| {
         anyhow!("Nix locked flake '{flake_ref}' with a disallowed input: {reason}")
     })
 }

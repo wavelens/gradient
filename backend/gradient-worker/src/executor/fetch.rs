@@ -14,8 +14,7 @@ use gradient_sources::{
 };
 use gradient_types::RepositoryUrl;
 use gradient_types::fetch_source_allowlist_and_request_validation::{
-    AllowedFetchRequest, ValidatedFlakeLock,
-    check_flake_input_override_reference_is_remote_flake_or_single_store_path,
+    AllowedFetchRequest, ValidatedFlakeLock, check_flake_input_override_is_remote,
 };
 use gradient_util::sync::Mutex;
 use gradient_wire::messages::{FlakeJob, FlakeSource};
@@ -977,10 +976,7 @@ fn resolve_overrides(
             Some(u) => u,
             None => reconstruct_original_ref(lock, &input_name)?,
         };
-        check_flake_input_override_reference_is_remote_flake_or_single_store_path(
-            &input_name,
-            &ref_str,
-        )?;
+        check_flake_input_override_is_remote(&input_name, &ref_str)?;
         applied.push((input_name, ref_str));
     }
     Ok((applied, warnings))

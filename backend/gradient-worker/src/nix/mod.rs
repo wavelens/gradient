@@ -17,12 +17,10 @@ pub mod system_features;
 pub fn check_flake_lock_with_allowlist(
     lock_file: &serde_json::Value,
     flake_dir: Option<&str>,
-    override_references: &[&str],
 ) -> Result<(), String> {
     gradient_types::fetch_source_allowlist_and_request_validation::validate_flake_lock_computed_during_evaluation(
         lock_file,
         flake_dir,
-        override_references,
     )
     .map_err(|error| error.to_string())
 }

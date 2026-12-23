@@ -66,8 +66,15 @@ The sections for each release cover only the work that admins do after an upgrad
 - **Targets without a match:** Evaluations can show a warning for a named target the flake no longer has. An evaluation without any match can only fail.
 - **Excluded attributes:** Evaluations now skip attributes that a wildcard excludes with `!path`. An error in an excluded attribute can no longer fail the evaluation. The exclusion of an attribute set now also covers the derivations inside that set.
 - **Evaluation time limit:** An evaluation request can take up to one hour. Attributes that exceed the limit fail. Set the limit with `services.gradient.worker.eval.requestTimeout`. The value `0` disables the limit.
+- **Large results of an evaluation:** Attributes with names over 1024 bytes, or settings over 4 MiB, fail on their own. The task page can show up to 200 warnings of 8 KiB per evaluation. Evaluations with results lost on the connection start again.
+- **Build requests of exec jobs:** Exec jobs can have up to 10 unfinished build requests at a time and 3 levels of nested build requests. Jobs of an unapproved fork pull request can start one level. The options `build.maxUnfinishedBuildRequestsPerExecJob` and `build.maxBuildRequestDepth` set the limits.
+- **Timeouts of exec jobs:** Programs that stop with `timeout` or `maxSilent` get up to 10 minutes to finish open uploads and the post-script. The attempt is over after that.
+- **Phase limits:** The log can hold up to 10000 phases and 64 MiB of phase data per exec job attempt. A line in the job log can name the limit once.
+- **Console after a worker restart:** The console of a running job stays closed after a worker restart until the guest has sent the job secrets again. The worker needs them to mask the console output.
 - **Load errors of a flake:** The task page can show one error for a flake that cannot load. Earlier versions repeated the error for each attribute.
 - **Store paths in app settings:** Store paths in settings of an exec app, such as `env` or `args`, now fail the evaluation of the app. Jobs never had these paths before. Use the path inside the program instead.
+- **Sops files of exec apps:** Exec apps of a task accept `sops` files of the evaluated repository only. Files from flake inputs or build outputs fail the attribute.
+- **Retry after evaluation errors:** Retries of an evaluation with an error message evaluate the flake again. Previous versions showed such retries as completed even though attribute evaluation failed.
 - **Local evaluations:** Invocations of `gradient eval` no longer write `flake.lock`. Run `nix flake lock` first for inputs without a pinned revision.
 - **Worker startup errors:** Workers fail to start when the token files are unreadable or the listener address is already in use. Earlier versions logged a warning and continued.
 
@@ -132,6 +139,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - **Mail over TLS:** `email.smtp.useTls` now switches to TLS with `STARTTLS` on every port except 465. Mail on the default port 587 failed before. Attempts to send mail fail after 60 seconds without an answer from the mail server.
 - **Missing settings:** The server refuses to start with OIDC, SCIM or email enabled and a required setting without a value. Earlier versions started without that feature.
 - **Passwords in repository URLs:** The server rejects new repository URLs and new flake input URLs with a password. The API and webhooks no longer show passwords of existing repository URLs. Move the login to the HTTPS logins of the project.
+- **Input overrides with a store path:** Overrides of flake inputs can't use `path:/nix/store/...` any more. No worker fetched such a path. Push the source to a Git host and use a remote reference instead.
 
 ### Session Lifetime
 

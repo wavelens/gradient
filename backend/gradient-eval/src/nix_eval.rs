@@ -13,11 +13,8 @@ use nix_bindings::{Context, EvalState, EvalStateBuilder, Store};
 
 pub use nix_bindings::{FetchHook, RealiseHook};
 
-pub type FlakeLockCheckFn = fn(
-    lock_file: &serde_json::Value,
-    flake_dir: Option<&str>,
-    override_references: &[&str],
-) -> std::result::Result<(), String>;
+pub type FlakeLockCheckFn =
+    fn(lock_file: &serde_json::Value, flake_dir: Option<&str>) -> std::result::Result<(), String>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EvalMode {
@@ -205,7 +202,7 @@ impl NixEvaluator {
     ) -> Result<crate::flake_walk::FlakeWalker<'_>> {
         let locked = self
             .lock_flake_with_overrides_and_run_flake_lock_allowlist_check(flake_ref, overrides)?;
-        crate::flake_walk::FlakeWalker::open(&self.ctx, &self.state, locked)
+        crate::flake_walk::FlakeWalker::open(&self.ctx, &self.flake_settings, &self.state, locked)
     }
 
     pub fn fingerprint(
@@ -232,9 +229,7 @@ impl NixEvaluator {
             overrides,
         )?;
         if let Some(check) = self.nix_computed_flake_lock_check {
-            crate::flake_walk::reject_flake_lock_with_disallowed_input(
-                &locked, flake_ref, overrides, check,
-            )?;
+            crate::flake_walk::reject_flake_lock_with_disallowed_input(&locked, flake_ref, check)?;
         }
         Ok(locked)
     }
@@ -284,7 +279,6 @@ mod tests {
     fn refuse_absolute_path_nodes(
         lock_file: &serde_json::Value,
         _: Option<&str>,
-        _: &[&str],
     ) -> std::result::Result<(), String> {
         let absolute = lock_file["nodes"]
             .as_object()
@@ -395,6 +389,53 @@ mod tests {
             );
             assert!(!error.contains("hash mismatch"), "{error}");
         }
+    }
+
+    #[test]
+    fn an_exec_app_takes_sops_files_of_its_own_flake_only() {
+        if let Some(missing_nix_requirement_skip_line) = first_missing_nix_requirement(true) {
+            eprintln!("{missing_nix_requirement_skip_line}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("gradient-eval-sops-{}", std::process::id()));
+        let (flake, other) = (dir.join("flake"), dir.join("other"));
+        for source in [&flake, &other] {
+            std::fs::create_dir_all(source.join("nix")).unwrap();
+            std::fs::write(source.join("nix/a.yaml"), "a: ENC[x]").unwrap();
+        }
+        let hash = nix_output(&["hash", "path"], &other)
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+        let other = nix_output(&["store", "add-path", "--name", "source"], &other);
+        std::fs::write(
+            flake.join("nix/flake.nix"),
+            format!(
+                r#"{{
+                  inputs.other = {{ url = "path:{other}?narHash={hash}"; flake = false; }};
+                  outputs = {{ other, ... }}: let
+                    program = derivation {{ name = "x"; system = "x86_64-linux"; builder = "/bin/sh"; }};
+                    app = file: {{ type = "app"; program = "${{program}}/bin/x"; meta.gradient.sops = [ file ]; }};
+                  in {{
+                    apps.own = app ./a.yaml;
+                    apps.other = app (/. + builtins.unsafeDiscardStringContext "${{other}}/nix/a.yaml");
+                  }};
+                }}"#
+            ),
+        )
+        .unwrap();
+        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
+
+        let walker = evaluator
+            .walker(&format!("path:{}?dir=nix", flake.display()), &[])
+            .unwrap();
+        let own = walker.resolve("apps.own", None);
+        let foreign = walker.resolve("apps.other", None);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(own.unwrap().exec.unwrap().sops[0].path, "nix/a.yaml");
+        let error = format!("{:#}", foreign.unwrap_err());
+        assert!(error.contains("is not in the repository"), "{error}");
     }
 
     #[test]

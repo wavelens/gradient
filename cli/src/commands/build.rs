@@ -343,13 +343,11 @@ pub(crate) fn parse_overrides(raw: &[String]) -> Result<Vec<(String, String)>, S
             ));
         }
 
-        let ok = REMOTE_OVERRIDE_SCHEMES.iter().any(|s| ref_.starts_with(s))
-            || ref_.starts_with("path:/nix/store/");
-        if !ok {
+        if !REMOTE_OVERRIDE_SCHEMES.iter().any(|s| ref_.starts_with(s)) {
             return Err(format!(
                 "override-input '{name}': '{ref_}' is not a remote flake ref. \
                  gradient build evaluates on the server, so local paths are not \
-                 supported; use github:/gitlab:/git+ssh://flake:/path:/nix/store/... ."
+                 supported; use github:, gitlab:, git+ssh:// or flake:."
             ));
         }
         out.push((name, ref_));
@@ -768,12 +766,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_overrides_accepts_store_path() {
+    fn parse_overrides_rejects_store_path() {
         let raw = vec![
             "a".into(),
             "path:/nix/store/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-src".into(),
         ];
-        assert!(super::parse_overrides(&raw).is_ok());
+        assert!(super::parse_overrides(&raw).is_err());
     }
 
     #[test]

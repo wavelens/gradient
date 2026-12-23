@@ -63,7 +63,6 @@ const OVERRIDE_URL_SCHEMES: &[&str] = &[
     "file+http",
 ];
 const OVERRIDE_HOSTED_PREFIXES: &[&str] = &["github:", "gitlab:", "sourcehut:"];
-const NIX_STORE_DIR: &str = "/nix/store";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FetchRequestBuiltin {
@@ -396,16 +395,14 @@ fn is_exactly_one_store_path_under_store_dir(store_dir: &str, path: &str) -> boo
     store_dir_ok && crate::OriginalStorePath::parse_store_path_base_name(base).is_ok()
 }
 
-pub fn check_flake_input_override_reference_is_remote_flake_or_single_store_path(
+pub fn check_flake_input_override_is_remote(
     input_name: &str,
     flake_ref: &str,
 ) -> Result<(), InputError> {
     let accepted = !flake_ref
         .chars()
         .any(|c| c.is_whitespace() || c.is_control())
-        && if let Some(path) = flake_ref.strip_prefix("path:") {
-            !path.contains('?') && is_exactly_one_store_path_under_store_dir(NIX_STORE_DIR, path)
-        } else if let Some(id) = flake_ref.strip_prefix("flake:") {
+        && if let Some(id) = flake_ref.strip_prefix("flake:") {
             id.starts_with(|c: char| c.is_ascii_alphanumeric())
         } else if let Some(rest) = OVERRIDE_HOSTED_PREFIXES
             .iter()
@@ -489,35 +486,8 @@ impl ValidatedFlakeLock {
 pub fn validate_flake_lock_computed_during_evaluation(
     lock_file: &Value,
     flake_dir: Option<&str>,
-    override_references: &[&str],
 ) -> Result<(), InputError> {
-    let mut lock_file = lock_file.clone();
-    let override_store_paths: Vec<&str> = override_references
-        .iter()
-        .filter_map(|reference| reference.strip_prefix("path:"))
-        .map(|path| path.split(['?', '#']).next().unwrap_or(path))
-        .filter(|path| is_exactly_one_store_path_under_store_dir(NIX_STORE_DIR, path))
-        .collect();
-    for node in lock_file
-        .get_mut("nodes")
-        .and_then(Value::as_object_mut)
-        .into_iter()
-        .flat_map(|nodes| nodes.values_mut())
-    {
-        let locked = node.get("locked");
-        let names_override_store_path = locked
-            .and_then(|locked| locked.get("type"))
-            .and_then(Value::as_str)
-            == Some("path")
-            && locked
-                .and_then(|locked| locked.get("path"))
-                .and_then(Value::as_str)
-                .is_some_and(|path| override_store_paths.contains(&path));
-        if names_override_store_path && let Some(node) = node.as_object_mut() {
-            node.remove("locked");
-        }
-    }
-    check_lock_nodes(&lock_file, flake_dir).map(drop)
+    check_lock_nodes(lock_file, flake_dir).map(drop)
 }
 
 fn check_lock_nodes(
@@ -908,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn overrides_accept_remote_refs_and_one_store_path() {
+    fn overrides_accept_remote_refs() {
         for flake_ref in [
             "github:NixOS/nixpkgs",
             "gitlab:group/task",
@@ -922,21 +892,19 @@ mod tests {
             "flake:nixpkgs",
             "hg+https://h/x",
             "hg+ssh://hg@h/x",
-            "path:/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-source",
+            "https://h/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-source",
         ] {
             assert!(
-                check_flake_input_override_reference_is_remote_flake_or_single_store_path(
-                    "nixpkgs", flake_ref
-                )
-                .is_ok(),
+                check_flake_input_override_is_remote("nixpkgs", flake_ref).is_ok(),
                 "{flake_ref}"
             );
         }
     }
 
     #[test]
-    fn overrides_refuse_local_paths_and_store_path_traversal() {
+    fn overrides_refuse_local_paths_and_store_paths() {
         for flake_ref in [
+            format!("path:{STORE_PATH}").as_str(),
             "path:/nix/store/../../run/x",
             "path:/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-source/../../run/x",
             "path:/nix/store/",
@@ -956,10 +924,7 @@ mod tests {
             format!("path:{STORE_PATH}?dir=..").as_str(),
         ] {
             assert!(
-                check_flake_input_override_reference_is_remote_flake_or_single_store_path(
-                    "nixpkgs", flake_ref
-                )
-                .is_err(),
+                check_flake_input_override_is_remote("nixpkgs", flake_ref).is_err(),
                 "{flake_ref}"
             );
         }
@@ -1015,25 +980,18 @@ mod tests {
 
     #[test]
     fn rejects_flake_lock_path_node_with_absolute_host_path_from_nix_only_flake_nix_url() {
-        let lock = lock_with_path_input("/etc/machine-id");
-
-        assert!(matches!(
-            validate_flake_lock_computed_during_evaluation(&lock, None, &[]),
-            Err(InputError::FlakeLockNodeValidationFailed { .. })
-        ));
-        assert!(
-            validate_flake_lock_computed_during_evaluation(&lock, None, &["path:/etc/machine-id"])
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn an_absolute_path_node_equal_to_an_overridden_input_store_path_is_accepted() {
-        let lock = lock_with_path_input(STORE_PATH);
-        let reference = format!("path:{STORE_PATH}");
-
-        validate_flake_lock_computed_during_evaluation(&lock, None, &[&reference]).unwrap();
-        assert!(validate_flake_lock_computed_during_evaluation(&lock, None, &[]).is_err());
+        for path in ["/etc/machine-id", STORE_PATH] {
+            assert!(
+                matches!(
+                    validate_flake_lock_computed_during_evaluation(
+                        &lock_with_path_input(path),
+                        None
+                    ),
+                    Err(InputError::FlakeLockNodeValidationFailed { .. })
+                ),
+                "{path}"
+            );
+        }
     }
 
     mod fetch_request_content_hash_store_path_tests {
