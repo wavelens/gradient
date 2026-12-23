@@ -4,15 +4,20 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::ingest::{
+    Pending, commit, read_nar_stream_and_return_hash_and_size_without_storing, stage,
+};
 use crate::read_log::read_log;
 use crate::session::Session;
 use crate::store_paths::{StoredPathInfo, original, stored, stored_hash};
 use bytes::Bytes;
+use futures::stream::BoxStream;
 use futures::{Stream, StreamExt as _};
 use gradient_daemon::backend::{Backend, ConnInfo};
 use gradient_daemon::journal::Journal;
 use gradient_daemon::store_features_beyond_nix_daemon_protocol::StoreFeaturesBeyondDaemonProtocol;
-use gradient_db::cache_paths::{ServedPath, served_hashes, served_path};
+use gradient_db::cache_paths::{ServedPath, served_hashes, served_paths};
+use gradient_db::metrics::cache_traffic::minute_bucket;
 use gradient_db::store_path_content_variant_reader_choice::highest_ranked_trusted_content_variant_by_store_path_hash_for_project;
 use gradient_types::{OriginalStorePath, StorePathMapper};
 use gradient_util::nix_hash::normalize_nar_hash;
@@ -30,13 +35,16 @@ use harmonia_store_path::{StoreDir, StorePath, StorePathHash, StorePathSet};
 use harmonia_store_path_info::NarHash;
 use harmonia_utils_hash::fmt::Any;
 use harmonia_utils_signature::Signature;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::future::{Future, ready};
 use std::pin::Pin;
 use std::sync::Arc;
-use tokio::io::AsyncBufRead;
+use tokio::io::{AsyncBufRead, AsyncReadExt as _};
 use tokio::task::JoinSet;
+
+const NAR_OPEN_AHEAD: usize = 8;
+const NAR_READ_AHEAD_MAX_BYTES: i64 = 1024 * 1024;
 
 pub struct SshBackend {
     session: Arc<Session>,
@@ -104,6 +112,44 @@ pub(crate) fn err(e: impl Display) -> DaemonError {
     DaemonError::custom(format!("{e:#}"))
 }
 
+async fn open_stored_nar(
+    session: &Session,
+    path: &StorePath,
+    served: &ServedPath,
+) -> DaemonResult<Pin<Box<dyn AsyncBufRead + Send>>> {
+    session
+        .handles
+        .db
+        .storage
+        .nar_storage
+        .open_uncompressed(&served.nar_object_storage_key)
+        .await
+        .map_err(err)?
+        .ok_or_else(|| err(format!("{path} has no stored NAR")))
+}
+
+async fn read_small_nar(
+    session: &Session,
+    path: &StorePath,
+    served: &ServedPath,
+) -> DaemonResult<Vec<u8>> {
+    let mut nar = Vec::with_capacity(usize::try_from(served.nar_size).unwrap_or_default());
+    open_stored_nar(session, path, served)
+        .await?
+        .read_to_end(&mut nar)
+        .await?;
+    Ok(nar)
+}
+
+fn record_nar_download(session: &Session, served: &ServedPath) {
+    session.handles.cache_traffic.record_user_download(
+        session.project.id,
+        served.id,
+        minute_bucket(gradient_types::now()),
+        served.nar_size,
+    );
+}
+
 impl CacheStore {
     fn stored_info(&self, info: &ValidPathInfo) -> DaemonResult<StoredPathInfo> {
         StoredPathInfo::inbound(&self.mapper, info).map_err(err)
@@ -115,25 +161,64 @@ impl CacheStore {
     }
 
     async fn served_stored(&self, hash: &str) -> DaemonResult<Option<ServedPath>> {
+        let mut served = self.served_stored_batched(&[hash.to_owned()]).await?;
+        Ok(served.remove(hash))
+    }
+
+    async fn served_stored_batched(
+        &self,
+        hashes: &[String],
+    ) -> DaemonResult<HashMap<String, ServedPath>> {
         let caches = self
             .session
             .readable_cache_ids_or_closed_error()
             .map_err(err)?;
-        let Some(row) = served_path(&self.session.handles.db.web_db, caches, hash)
+        let mut served = served_paths(&self.session.handles.db.web_db, caches, hashes)
             .await
-            .map_err(err)?
-        else {
-            return Ok(None);
-        };
-        if row.package.ends_with(".drv")
-            && self
-                .store_path_hashes_with_trusted_content_variant(std::slice::from_ref(&row.hash))
-                .await?
-                .is_empty()
-        {
-            return Ok(None);
-        }
-        Ok(Some(row))
+            .map_err(err)?;
+        let derivations: Vec<String> = served
+            .values()
+            .filter(|row| row.package.ends_with(".drv"))
+            .map(|row| row.hash.clone())
+            .collect();
+        let trusted = self
+            .store_path_hashes_with_trusted_content_variant(&derivations)
+            .await?;
+        served.retain(|hash, row| !row.package.ends_with(".drv") || trusted.contains(hash));
+        Ok(served)
+    }
+
+    async fn filter_cached_paths(&self, paths: &StorePathSet) -> DaemonResult<StorePathSet> {
+        let stored_paths: Vec<_> = paths
+            .iter()
+            .map(|p| stored(&self.mapper, p))
+            .collect::<anyhow::Result<_>>()
+            .map_err(err)?;
+        let hashes: Vec<String> = stored_paths.iter().map(|s| s.hash().to_owned()).collect();
+        let caches = self
+            .session
+            .readable_cache_ids_or_closed_error()
+            .map_err(err)?;
+        let served = served_hashes(&self.session.handles.db.web_db, caches, &hashes)
+            .await
+            .map_err(err)?;
+        let served_derivations: Vec<String> = stored_paths
+            .iter()
+            .filter(|s| s.is_derivation() && served.contains(s.hash()))
+            .map(|s| s.hash().to_owned())
+            .collect();
+        let trusted = self
+            .store_path_hashes_with_trusted_content_variant(&served_derivations)
+            .await?;
+
+        Ok(paths
+            .iter()
+            .zip(&stored_paths)
+            .filter(|(_, s)| {
+                served.contains(s.hash()) && (!s.is_derivation() || trusted.contains(s.hash()))
+            })
+            .map(|(p, _)| p.clone())
+            .collect())
     }
 
     async fn store_path_hashes_with_trusted_content_variant(
@@ -153,19 +238,31 @@ impl CacheStore {
         .map_err(err)
     }
 
-    async fn copy_in(
+    async fn receive_uncached_upload(
         &self,
         info: &ValidPathInfo,
         reader: impl AsyncBufRead + Send + Unpin,
-    ) -> DaemonResult<()> {
+    ) -> DaemonResult<Option<(StoredPathInfo, Pending)>> {
         let info = self.stored_info(info)?;
         if self.served_stored(info.path.hash()).await?.is_some() {
-            tokio::io::copy(&mut std::pin::pin!(reader), &mut tokio::io::sink()).await?;
-            return Ok(());
+            read_nar_stream_and_return_hash_and_size_without_storing(reader, info.nar_size)
+                .await
+                .map_err(err)?;
+            return Ok(None);
         }
 
-        crate::ingest::import(&self.session, &info, reader)
-            .await
+        let pending = stage(&self.session, &info, reader).await.map_err(err)?;
+        Ok(Some((info, pending)))
+    }
+
+    fn stored_hashes_for_paths<'p>(
+        &self,
+        paths: impl IntoIterator<Item = &'p StorePath>,
+    ) -> DaemonResult<Vec<String>> {
+        paths
+            .into_iter()
+            .map(|path| stored(&self.mapper, path).map(|stored| stored.hash().to_owned()))
+            .collect::<anyhow::Result<_>>()
             .map_err(err)
     }
 
@@ -239,39 +336,7 @@ impl DaemonStore for CacheStore {
         paths: &'a StorePathSet,
         _substitute: bool,
     ) -> impl ResultLog<Output = DaemonResult<StorePathSet>> + Send + 'a {
-        async move {
-            let stored_paths: Vec<_> = paths
-                .iter()
-                .map(|p| stored(&self.mapper, p))
-                .collect::<anyhow::Result<_>>()
-                .map_err(err)?;
-            let hashes: Vec<String> = stored_paths.iter().map(|s| s.hash().to_owned()).collect();
-            let caches = self
-                .session
-                .readable_cache_ids_or_closed_error()
-                .map_err(err)?;
-            let served = served_hashes(&self.session.handles.db.web_db, caches, &hashes)
-                .await
-                .map_err(err)?;
-            let served_derivations: Vec<String> = stored_paths
-                .iter()
-                .filter(|s| s.is_derivation() && served.contains(s.hash()))
-                .map(|s| s.hash().to_owned())
-                .collect();
-            let trusted = self
-                .store_path_hashes_with_trusted_content_variant(&served_derivations)
-                .await?;
-
-            Ok(paths
-                .iter()
-                .zip(&stored_paths)
-                .filter(|(_, s)| {
-                    served.contains(s.hash()) && (!s.is_derivation() || trusted.contains(s.hash()))
-                })
-                .map(|(p, _)| p.clone())
-                .collect())
-        }
-        .empty_logs()
+        self.filter_cached_paths(paths).empty_logs()
     }
 
     fn query_path_info<'a>(
@@ -312,15 +377,9 @@ impl DaemonStore for CacheStore {
                 return Err(err(format!("{path} is not in the project caches")));
             };
 
-            self.session
-                .handles
-                .db
-                .storage
-                .nar_storage
-                .open_uncompressed(&served.nar_object_storage_key)
-                .await
-                .map_err(err)?
-                .ok_or_else(|| err(format!("{path} has no stored NAR")))
+            let nar = open_stored_nar(&self.session, path, &served).await?;
+            record_nar_download(&self.session, &served);
+            Ok(nar)
         }
         .empty_logs()
     }
@@ -337,9 +396,14 @@ impl DaemonStore for CacheStore {
         's: 'r,
         'i: 'r,
     {
-        async move { self.copy_in(info, source).await }
-            .empty_logs()
-            .boxed_result()
+        async move {
+            match self.receive_uncached_upload(info, source).await? {
+                Some((info, pending)) => commit(&self.session, &info, pending).await.map_err(err),
+                None => Ok(()),
+            }
+        }
+        .empty_logs()
+        .boxed_result()
     }
 
     fn add_multiple_to_store<'s, 'i, 'r, S, R>(
@@ -362,17 +426,12 @@ impl DaemonStore for CacheStore {
             );
             while let Some(item) = stream.next().await {
                 let AddToStoreItem { info, reader } = item?;
-                let info = self.stored_info(&info)?;
-                if self.served_stored(info.path.hash()).await?.is_some() {
-                    tokio::io::copy(&mut std::pin::pin!(reader), &mut tokio::io::sink()).await?;
+                let Some((info, pending)) = self.receive_uncached_upload(&info, reader).await?
+                else {
                     continue;
-                }
-
-                let pending = crate::ingest::stage(&self.session, &info, reader)
-                    .await
-                    .map_err(err)?;
+                };
                 let session = self.session.clone();
-                commits.spawn(async move { crate::ingest::commit(&session, &info, pending).await });
+                commits.spawn(async move { commit(&session, &info, pending).await });
                 while commits.len() >= commit_limit {
                     joined(commits.join_next().await)?;
                 }
@@ -447,12 +506,12 @@ impl DaemonStore for CacheStore {
                         }
                     }
                     DerivedPath::Opaque(p) => {
-                        if self.served(p).await?.is_none() {
-                            missing.unknown.insert(p.clone());
-                        }
+                        missing.unknown.insert(p.clone());
                     }
                 }
             }
+            let cached = self.filter_cached_paths(&missing.unknown).await?;
+            missing.unknown.retain(|path| !cached.contains(path));
 
             Ok(missing)
         }
@@ -478,6 +537,91 @@ impl StoreFeaturesBeyondDaemonProtocol for CacheStore {
             .await
             .map(|log| log.map(Bytes::from))
             .map_err(err)
+    }
+
+    async fn query_paths_info(
+        &mut self,
+        paths: &StorePathSet,
+    ) -> DaemonResult<HashMap<StorePath, UnkeyedValidPathInfo>> {
+        let stored_hashes = self.stored_hashes_for_paths(paths)?;
+        let mut served = self.served_stored_batched(&stored_hashes).await?;
+        let mut infos = HashMap::with_capacity(served.len());
+        for (path, hash) in paths.iter().zip(&stored_hashes) {
+            if let Some(row) = served.remove(hash) {
+                infos.insert(path.clone(), self.path_info(row).await.map_err(err)?);
+            }
+        }
+        Ok(infos)
+    }
+
+    async fn query_hash_parts_with_paths(
+        &mut self,
+        hashes: &[StorePathHash],
+    ) -> DaemonResult<HashSet<StorePathHash>> {
+        let stored_hashes = hashes
+            .iter()
+            .map(|hash| stored_hash(&self.mapper, hash))
+            .collect::<anyhow::Result<Vec<String>>>()
+            .map_err(err)?;
+        let served = self.served_stored_batched(&stored_hashes).await?;
+        Ok(hashes
+            .iter()
+            .zip(&stored_hashes)
+            .filter(|(_, stored)| served.contains_key(*stored))
+            .map(|(hash, _)| *hash)
+            .collect())
+    }
+
+    async fn nar_readers_from_paths(
+        &mut self,
+        paths: &[StorePath],
+    ) -> DaemonResult<BoxStream<'static, DaemonResult<Pin<Box<dyn AsyncBufRead + Send>>>>> {
+        let stored_hashes = self.stored_hashes_for_paths(paths)?;
+        let served: HashMap<String, Arc<ServedPath>> = self
+            .served_stored_batched(&stored_hashes)
+            .await?
+            .into_iter()
+            .map(|(hash, row)| (hash, Arc::new(row)))
+            .collect();
+        let nars: Vec<(StorePath, Arc<ServedPath>)> = paths
+            .iter()
+            .zip(&stored_hashes)
+            .map(|(path, hash)| {
+                served
+                    .get(hash)
+                    .map(|row| (path.clone(), Arc::clone(row)))
+                    .ok_or_else(|| err(format!("{path} is not in the project caches")))
+            })
+            .collect::<DaemonResult<_>>()?;
+
+        let session = Arc::clone(&self.session);
+        let read_ahead = move |(path, row): (StorePath, Arc<ServedPath>)| {
+            let session = Arc::clone(&session);
+            async move {
+                let nar = if row.nar_size <= NAR_READ_AHEAD_MAX_BYTES {
+                    read_small_nar(&session, &path, &row).await.ok()
+                } else {
+                    None
+                };
+                (path, row, nar)
+            }
+        };
+        let session = Arc::clone(&self.session);
+        Ok(futures::stream::iter(nars)
+            .map(read_ahead)
+            .buffered(NAR_OPEN_AHEAD)
+            .then(move |(path, row, nar)| {
+                let session = Arc::clone(&session);
+                async move {
+                    let reader: Pin<Box<dyn AsyncBufRead + Send>> = match nar {
+                        Some(nar) => Box::pin(std::io::Cursor::new(nar)),
+                        None => open_stored_nar(&session, &path, &row).await?,
+                    };
+                    record_nar_download(&session, &row);
+                    Ok(reader)
+                }
+            })
+            .boxed())
     }
 }
 

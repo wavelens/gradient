@@ -108,18 +108,33 @@ pub async fn project_writable_caches<C: ConnectionTrait>(
         .await
 }
 
+#[derive(Debug, Clone)]
 pub struct FreeStorageBytesSnapshot {
-    taken_at: Instant,
-    instance_free: i64,
-    caches: Vec<(String, i64)>,
+    pub(super) taken_at: Instant,
+    pub(super) instance_free: i64,
+    pub(super) caches: Vec<CacheFreeBytes>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CacheFreeBytes {
+    pub(super) id: CacheId,
+    pub(super) name: String,
+    pub(super) free: i64,
 }
 
 impl FreeStorageBytesSnapshot {
-    fn has_room_for(&self, declared: i64) -> bool {
-        let required = declared.saturating_add(STORAGE_HEADROOM_BYTES);
-        self.caches.is_empty()
-            || (self.instance_free >= required
-                && self.caches.iter().any(|(_, free)| *free >= required))
+    pub(super) fn has_room_for(&self, declared: i64) -> bool {
+        declared
+            .checked_add(STORAGE_HEADROOM_BYTES)
+            .is_some_and(|required| {
+                self.instance_free >= required
+                    && (self.caches.is_empty()
+                        || self.caches.iter().any(|cache| cache.free >= required))
+            })
+    }
+
+    pub(super) fn is_recent(&self) -> bool {
+        self.taken_at.elapsed() < FREE_BYTES_SNAPSHOT_MAX_AGE
     }
 
     pub fn try_reserve_upload_bytes_in_instance_and_cache_with_headroom(
@@ -131,14 +146,14 @@ impl FreeStorageBytesSnapshot {
             return false;
         }
         self.instance_free = self.instance_free.saturating_sub(declared);
-        for (_, free) in &mut self.caches {
-            *free = free.saturating_sub(declared);
+        for cache in &mut self.caches {
+            cache.free = cache.free.saturating_sub(declared);
         }
         true
     }
 
-    fn cache_names(&self) -> Vec<String> {
-        self.caches.iter().map(|(name, _)| name.clone()).collect()
+    pub(super) fn cache_names(&self) -> Vec<String> {
+        self.caches.iter().map(|cache| cache.name.clone()).collect()
     }
 }
 
@@ -177,18 +192,14 @@ async fn read_free_bytes_snapshot_of_caches<C: ConnectionTrait>(
     instance_limit_gb: u32,
 ) -> Result<FreeStorageBytesSnapshot, sea_orm::DbErr> {
     let taken_at = Instant::now();
-    if caches.is_empty() {
-        return Ok(FreeStorageBytesSnapshot {
-            taken_at,
-            instance_free: i64::MAX,
-            caches: Vec::new(),
-        });
-    }
     let instance_free = instance_free_bytes(db, instance_limit_gb).await?;
     let mut free = Vec::with_capacity(caches.len());
     for cache in caches {
-        let bytes = cache_free_bytes(db, &cache).await?;
-        free.push((cache.name, bytes));
+        free.push(CacheFreeBytes {
+            free: cache_free_bytes(db, &cache).await?,
+            id: cache.id,
+            name: cache.name,
+        });
     }
     Ok(FreeStorageBytesSnapshot {
         taken_at,
@@ -230,7 +241,7 @@ impl FreeBytesForUploads {
         let fresh = self
             .snapshot
             .take()
-            .filter(|snapshot| snapshot.taken_at.elapsed() < FREE_BYTES_SNAPSHOT_MAX_AGE);
+            .filter(FreeStorageBytesSnapshot::is_recent);
         let snapshot = match fresh {
             Some(snapshot) => snapshot,
             None => read_project_writable_caches_free_bytes(db, project, instance_limit_gb).await?,
@@ -256,6 +267,11 @@ pub async fn project_caches_all_full<C: ConnectionTrait>(
 }
 
 pub fn build_upload_refusal_message_for_full_caches(caches: &[String], declared: u64) -> String {
+    if caches.is_empty() {
+        return format!(
+            "The storage limit of the instance doesn't have enough free space for an upload of {declared} bytes and a safety margin of 10 MiB. Delete stored paths before the upload, or raise the limit."
+        );
+    }
     let caches = caches.join(", ");
     format!(
         "Writable caches {caches} lack free space for a {declared}-byte upload plus 10 MiB of safety margin under each storage limit or the instance storage limit. Delete stored paths or raise those limits before the upload."
@@ -299,8 +315,23 @@ mod tests {
         FreeStorageBytesSnapshot {
             taken_at,
             instance_free: instance_free as i64,
-            caches: vec![("c".to_owned(), cache_free as i64)],
+            caches: vec![CacheFreeBytes {
+                id: CacheId::now_v7(),
+                name: "c".to_owned(),
+                free: cache_free as i64,
+            }],
         }
+    }
+
+    #[test]
+    fn instance_limit_applies_to_project_without_writable_cache() {
+        let mut snapshot = FreeStorageBytesSnapshot {
+            taken_at: Instant::now(),
+            instance_free: 50 * MIB as i64,
+            caches: Vec::new(),
+        };
+        assert!(!snapshot.try_reserve_upload_bytes_in_instance_and_cache_with_headroom(45 * MIB));
+        assert!(snapshot.try_reserve_upload_bytes_in_instance_and_cache_with_headroom(40 * MIB));
     }
 
     #[test]

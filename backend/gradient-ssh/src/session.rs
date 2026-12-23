@@ -7,7 +7,8 @@
 use crate::gateway_user::GatewayTarget;
 use gradient_core::ServerState;
 use gradient_db::DbContext;
-use gradient_db::caches::capacity::FreeBytesForUploads;
+use gradient_db::caches::upload_capacity::UploadCapacity;
+use gradient_db::metrics::cache_traffic::CacheTraffic;
 use gradient_graph::Graph;
 use gradient_scheduler::Scheduler;
 use gradient_storage::admission::UploadAdmission;
@@ -21,6 +22,8 @@ pub struct SshHandles {
     pub db: DbContext,
     pub graph: Arc<Graph>,
     pub upload_admission: Arc<UploadAdmission>,
+    pub upload_capacity: Arc<UploadCapacity>,
+    pub cache_traffic: Arc<CacheTraffic>,
     pub scheduler: Arc<Scheduler>,
 }
 
@@ -30,6 +33,8 @@ impl SshHandles {
             db: state.db(),
             graph: Arc::clone(&state.graph),
             upload_admission: Arc::clone(&state.memory.upload_admission),
+            upload_capacity: Arc::clone(&state.memory.upload_capacity),
+            cache_traffic: Arc::clone(&state.memory.cache_traffic),
             scheduler,
         }
     }
@@ -125,7 +130,6 @@ pub struct Session {
     pub closed: CancellationToken,
     pub target: Option<GatewayTarget>,
     pub allows_project_credentials_and_privileged_actions: bool,
-    pub upload_storage: tokio::sync::Mutex<FreeBytesForUploads>,
 }
 
 impl Session {
@@ -148,7 +152,6 @@ impl Session {
             mapper,
             target: None,
             allows_project_credentials_and_privileged_actions,
-            upload_storage: Default::default(),
         })
     }
 

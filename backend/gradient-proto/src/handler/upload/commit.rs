@@ -245,7 +245,8 @@ pub(super) async fn ensure_nar_fits_free_storage(
         )
         .await
         .map_err(retry)?
-        .map_or(Ok(()), |reason| Err(UploadOutcome::CacheFull { reason }))
+        .map(drop)
+        .map_err(|reason| UploadOutcome::CacheFull { reason })
 }
 
 fn retry(e: impl std::fmt::Display) -> UploadOutcome {

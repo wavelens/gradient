@@ -9,6 +9,7 @@ pub mod debug_info;
 pub mod demotion;
 pub mod members;
 pub mod reach;
+pub mod upload_capacity;
 pub mod upstream;
 pub mod upstream_narinfo;
 pub mod usage;

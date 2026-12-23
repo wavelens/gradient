@@ -188,6 +188,7 @@ impl TestState {
                         bytes: u64::MAX,
                     },
                 ),
+                upload_capacity: Default::default(),
                 verified_drv_cache: Default::default(),
             },
         })
