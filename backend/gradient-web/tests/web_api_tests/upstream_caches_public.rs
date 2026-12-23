@@ -70,3 +70,37 @@ async fn anonymous_cannot_list_private_upstream_caches() {
 
     res.assert_status(axum::http::StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn anonymous_sees_the_linked_cache_id_only_of_public_caches() {
+    for public in [true, false] {
+        let cache = cache_row(true);
+        let linked = cache::Model {
+            name: "linked".into(),
+            ..cache_row(public)
+        };
+        let upstream = cache_upstream::Model {
+            kind: CacheUpstreamKind::Internal,
+            url: None,
+            public_key: None,
+            upstream_cache: Some(linked.id),
+            ..upstream_row(cache.id)
+        };
+        let shown = public.then(|| linked.id.to_string());
+        let db = mock_db()
+            .append_query_results([vec![cache]])
+            .append_query_results([vec![upstream]])
+            .append_query_results([vec![linked]]);
+
+        let body: Value = make_test_server(db.into_connection())
+            .get("/api/v1/caches/main/upstream-caches")
+            .await
+            .json();
+
+        assert_eq!(
+            body["message"][0]["upstream_cache_id"].as_str(),
+            shown.as_deref(),
+            "public={public}: {body}"
+        );
+    }
+}

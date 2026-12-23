@@ -285,11 +285,13 @@ pub async fn get_upstream_caches(
         gradient_db::lookup::by_ids::<ECache, _>(&db.web_db, &internal).await?;
     let upstream_caches = upstreams
         .into_iter()
-        .map(|upstream| {
+        .map(|mut upstream| {
+            upstream.upstream_cache = upstream
+                .upstream_cache
+                .filter(|id| manages || linked.get(id).is_some_and(|target| target.public));
             let name = upstream
                 .upstream_cache
                 .and_then(|id| linked.get(&id))
-                .filter(|target| manages || target.public)
                 .map(|target| target.name.clone());
             upstream_cache_item_from_upstream_cache_row_and_optional_upstream_gradient_cache_name(
                 upstream, name,
