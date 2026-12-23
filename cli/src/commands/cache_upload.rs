@@ -21,7 +21,7 @@ pub struct UploadArgs {
     /// Store paths to upload (requires the CLI built with the `nix` feature).
     pub paths: Vec<String>,
     /// Upload a pre-dumped NAR file without any local nix (needs --narinfo).
-    #[arg(long)]
+    #[arg(long, requires = "narinfo", conflicts_with = "paths")]
     pub nar_file: Option<PathBuf>,
     /// Narinfo metadata file describing `--nar-file`. A Compression line, if present, names zstd.
     #[arg(long)]
@@ -33,10 +33,7 @@ pub struct UploadArgs {
 }
 
 pub async fn handle(args: UploadArgs, out: Output) {
-    if let Some(nar_file) = &args.nar_file {
-        let Some(narinfo_path) = &args.narinfo else {
-            out.err(ExitKind::Usage, "--nar-file requires --narinfo");
-        };
+    if let (Some(nar_file), Some(narinfo_path)) = (&args.nar_file, &args.narinfo) {
         let narinfo_text = std::fs::read_to_string(narinfo_path)
             .unwrap_or_else(|e| out.err(ExitKind::Usage, format!("cannot read narinfo: {e}")));
         let ni = Narinfo::parse(&narinfo_text)

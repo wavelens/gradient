@@ -26,7 +26,7 @@ pub enum Commands {
         #[arg(add = ArgValueCompleter::new(completion::complete_accounts))]
         name: Option<String>,
     },
-    /// Delete a saved account and its login token
+    /// Remove saved accounts and their login tokens from this computer. Tokens on the server remain valid until `gradient logout`.
     Remove {
         /// Account name
         #[arg(add = ArgValueCompleter::new(completion::complete_accounts))]
