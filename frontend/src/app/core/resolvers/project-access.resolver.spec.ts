@@ -6,7 +6,7 @@
 
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRouteSnapshot, RedirectCommand, Router, convertToParamMap, provideRouter } from '@angular/router';
-import { Observable, firstValueFrom, of, throwError } from 'rxjs';
+import { Observable, Subject, defer, firstValueFrom, of, throwError } from 'rxjs';
 import { ApiError } from '@core/services/api.service';
 import { ProjectsService } from '@core/services/projects.service';
 import { AuthService } from '@core/services/auth.service';
@@ -65,6 +65,17 @@ describe('projectAccessResolver', () => {
         { provide: AuthService, useValue: auth },
       ],
     });
+  });
+
+  it('waits for the first session check, which removes a rejected cookie', () => {
+    const checked = new Subject<boolean>();
+    auth.initialized$ = checked;
+    const requested = vi.fn();
+    getProject.mockReturnValue(defer(() => (requested(), of(baseProject))));
+    void runResolver(snap({ project: 'wavelens' }));
+    expect(requested).not.toHaveBeenCalled();
+    checked.next(true);
+    expect(requested).toHaveBeenCalled();
   });
 
   it('fetches the project by route param', async () => {

@@ -66,7 +66,7 @@ export const errorInterceptor: HttpInterceptorFn = (req, next) => {
       return;
     }
     const status = error.status === 0 ? 503 : error.status;
-    if (pageRead && ERROR_PAGES.has(status) && !req.context.get(SECTION_REQUEST)) {
+    if (pageRead && (ERROR_PAGES.has(status) || (probe && status === 500)) && !req.context.get(SECTION_REQUEST)) {
       const from = pageUrl(router);
       router.navigate([`/error/${status}`], { queryParams: { from }, browserUrl: from });
     }

@@ -6,10 +6,11 @@
 
 import { Injectable, signal, computed, inject } from '@angular/core';
 import { Router, UrlTree } from '@angular/router';
-import { BehaviorSubject, Observable, filter, of, take } from 'rxjs';
+import { BehaviorSubject, EMPTY, Observable, filter, of, take, throwError } from 'rxjs';
 import { tap, switchMap, finalize, catchError, map, shareReplay } from 'rxjs/operators';
 import { ApiError, ApiService } from './api.service';
 import { apiPath } from './api-path';
+import { NotifyService } from './notify.service';
 import { MakeUserRequest, UserInfoResponse } from '@core/models';
 import { asSectionRequest, asSessionProbe } from '@core/interceptors/request-context';
 import { links, type LoginReason } from '@shared/routing';
@@ -17,10 +18,13 @@ import { removeSavedConnectRepositoryWizardInput } from '@shared/git-host-connec
 
 const SIGNED_OUT_KEY = 'gradient-signed-out';
 
+const indicatesSignedOut = (error: unknown): boolean => error instanceof ApiError && error.status === 401;
+
 @Injectable({ providedIn: 'root' })
 export class AuthService {
   private api = inject(ApiService);
   private router = inject(Router);
+  private notify = inject(NotifyService);
 
   private userSignal = signal<UserInfoResponse | null>(null);
   private loadingSignal = signal(false);
@@ -95,12 +99,17 @@ export class AuthService {
    * Logout the current user
    */
   logout(returnUrl?: string) {
-    return this.api.post(apiPath`auth/logout`, {}).pipe(
-      finalize(() => {
+    return this.api.post(apiPath`auth/logout`, {}, asSessionProbe()).pipe(
+      catchError((error: unknown) => (indicatesSignedOut(error) ? of(null) : throwError(() => error))),
+      tap(() => {
         this.forget();
         localStorage.setItem(SIGNED_OUT_KEY, String(Date.now()));
         this.router.navigate(['/account/login'], returnUrl ? { queryParams: { next: returnUrl } } : {});
-      })
+      }),
+      catchError((error: unknown) => {
+        this.notify.failure('Sign-out failed, you are still signed in', error);
+        return EMPTY;
+      }),
     );
   }
 
@@ -129,7 +138,7 @@ export class AuthService {
   stillSignedIn(): Observable<boolean> {
     this.sessionCheck ??= this.api.get<UserInfoResponse | null>(apiPath`user`, asSessionProbe()).pipe(
       map((user) => user !== null),
-      catchError((error: unknown) => of(error instanceof ApiError && error.unreachable)),
+      catchError((error: unknown) => of(!indicatesSignedOut(error))),
       finalize(() => (this.sessionCheck = undefined)),
       shareReplay(1),
     );
@@ -175,10 +184,10 @@ export class AuthService {
       }),
       map((user) => user !== null),
       catchError((error: unknown) => {
-        const unreachable = error instanceof ApiError && error.unreachable;
-        this.unreachableSignal.set(unreachable);
-        this.startupSessionCookieWasRejected = error instanceof ApiError && error.status === 401;
-        if (!unreachable) this.userSignal.set(null);
+        const signedOut = indicatesSignedOut(error);
+        this.unreachableSignal.set(!signedOut);
+        this.startupSessionCookieWasRejected = signedOut;
+        if (signedOut) this.userSignal.set(null);
         return of(false);
       })
     );

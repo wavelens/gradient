@@ -202,6 +202,12 @@ describe('errorInterceptor on an unavailable server', () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
+  it('shows an error page when the first session check fails with a server error', async () => {
+    const { navigate } = setup();
+    await send(failWith(500), asSessionProbe()).catch(() => undefined);
+    expect(navigate).toHaveBeenCalledWith(['/error/500'], expect.anything());
+  });
+
   it('keeps a failed section read on the page', async () => {
     const { navigate } = setup();
     await send(failWith(503), asSectionRequest()).catch(() => undefined);

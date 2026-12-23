@@ -10,6 +10,7 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import { Router, UrlTree, provideRouter } from '@angular/router';
 import { firstValueFrom } from 'rxjs';
 import { AuthService } from './auth.service';
+import { NotifyService } from './notify.service';
 import { environment } from '@environments/environment';
 import {
   readConnectRepositoryWizardInputFromSessionStorage,
@@ -68,6 +69,43 @@ describe('AuthService session probe', () => {
     );
     expect(service.serverUnreachable()).toBe(true);
     expect(service.isAuthenticated()).toBe(false);
+  });
+
+  it('keeps the user signed in when a later session check fails with a server error', async () => {
+    boot(() => httpMock.expectOne(userUrl).flush({ error: false, message: user }));
+    service.reloadUser();
+    httpMock.expectOne(userUrl).flush('Internal', { status: 500, statusText: 'Internal Server Error' });
+    expect(service.isAuthenticated()).toBe(true);
+    const signedIn = firstValueFrom(service.stillSignedIn());
+    httpMock.expectOne(userUrl).flush('Internal', { status: 500, statusText: 'Internal Server Error' });
+    expect(await signedIn).toBe(true);
+  });
+
+  it('leaves the session unknown when the first check fails with a server error', () => {
+    boot(() => httpMock.expectOne(userUrl).flush('Internal', { status: 500, statusText: 'Internal Server Error' }));
+    expect(service.serverUnreachable()).toBe(true);
+  });
+
+  it('stays signed in and says so when the server did not sign the user out', () => {
+    boot(() => httpMock.expectOne(userUrl).flush({ error: false, message: user }));
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    const failure = vi.spyOn(TestBed.inject(NotifyService), 'failure');
+    localStorage.removeItem('gradient-signed-out');
+    service.logout().subscribe();
+    httpMock.expectOne(`${environment.apiUrl}/auth/logout`).flush('Bad Gateway', { status: 502, statusText: 'Bad Gateway' });
+    expect(service.isAuthenticated()).toBe(true);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(localStorage.getItem('gradient-signed-out')).toBeNull();
+    expect(failure).toHaveBeenCalledWith('Sign-out failed, you are still signed in', expect.anything());
+  });
+
+  it('signs out when the server no longer knows the session', () => {
+    boot(() => httpMock.expectOne(userUrl).flush({ error: false, message: user }));
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    service.logout().subscribe();
+    httpMock.expectOne(`${environment.apiUrl}/auth/logout`).flush({ error: true, message: 'no' }, { status: 401, statusText: 'Unauthorized' });
+    expect(service.isAuthenticated()).toBe(false);
+    expect(navigate).toHaveBeenCalledWith(['/account/login'], {});
   });
 
   it('leaves the session unknown when the server throttles the probe', () => {

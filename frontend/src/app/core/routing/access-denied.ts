@@ -51,11 +51,12 @@ export function notFoundPageRedirect(target: DeniedTarget, from: string, owningP
     ).pipe(map((denied) => deniedPage(router, denied, from)));
 }
 
+/// The request must wait for the session check at app startup. That check can delete a rejected session cookie, so public pages load without the cookie.
 export function denyOnRefusal<T>(target: DeniedTarget, from: string, owningProject?: string): OperatorFunction<T, T | RedirectCommand> {
   const router = inject(Router);
   const auth = inject(AuthService);
   const notFoundPage = notFoundPageRedirect(target, from, owningProject);
-  return catchError((error: unknown): Observable<RedirectCommand> => {
+  const denyRefused = catchError<T, Observable<RedirectCommand>>((error: unknown) => {
     if (error instanceof ApiError && entityLookupNotFoundOrForbiddenStatusCodes.has(error.status)) {
       return auth.initialized$.pipe(
         switchMap(() => (auth.isAuthenticated() ? auth.stillSignedIn() : of(false))),
@@ -70,4 +71,5 @@ export function denyOnRefusal<T>(target: DeniedTarget, from: string, owningProje
     const failed = router.createUrlTree(['/error/500'], { queryParams: { from } });
     return of(new RedirectCommand(failed, { browserUrl: from }));
   });
+  return (source) => auth.initialized$.pipe(switchMap(() => source), denyRefused);
 }
