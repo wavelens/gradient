@@ -54,8 +54,12 @@ where
                         match within_read_timeout(text.next()).await {
                             Ok(Some(Ok(chunk))) => {
                                 let new_lines = returned.take_new_lines(&chunk);
-                                if !new_lines.is_empty() {
+                                if !new_lines.is_empty()
+                                    || connected_at.elapsed() >= LOG_READ_TIMEOUT
+                                {
                                     attempts_without_text = 0;
+                                }
+                                if !new_lines.is_empty() {
                                     yield Ok(new_lines);
                                 }
                             }
@@ -66,9 +70,6 @@ where
                 }
                 Err(e) => Some(e),
             };
-            if connected_at.elapsed() >= LOG_READ_TIMEOUT {
-                attempts_without_text = 0;
-            }
             let retry = error.as_ref().filter(|e| {
                 e.is_transient() && attempts_without_text < MAX_ATTEMPTS_WITHOUT_LOG_TEXT
             });
@@ -264,6 +265,28 @@ mod tests {
             reconnects,
             usize::try_from(MAX_ATTEMPTS_WITHOUT_LOG_TEXT).unwrap()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connections_that_all_stay_silent_end_the_log() {
+        let connections = RefCell::new(0);
+        let log = open_log_stream(
+            || {
+                *connections.borrow_mut() += 1;
+                std::future::ready(Ok(
+                    futures::stream::pending::<Result<String, ConnectorError>>(),
+                ))
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        let items: Vec<_> = timeout(Duration::from_secs(24 * 60 * 60), log.collect())
+            .await
+            .expect("the log ends");
+        assert!(matches!(items.as_slice(), [Err(ConnectorError::Io(_))]));
+        assert_eq!(*connections.borrow(), MAX_ATTEMPTS_WITHOUT_LOG_TEXT + 1);
     }
 
     #[tokio::test(start_paused = true)]
