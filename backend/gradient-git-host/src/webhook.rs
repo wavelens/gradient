@@ -691,19 +691,11 @@ impl ParsedPullRequestEvent {
             .user
             .as_ref()
             .and_then(|u| u.login.clone());
-        let mut repository_urls = Vec::with_capacity(4);
-        let mut head_repo_clone_url = None;
-        if let (Some(true), Some(repo)) = (is_fork, head_repo) {
-            if let Some(url) = repo.clone_url.clone() {
-                head_repo_clone_url = parse_allowed_fork_repository_clone_url(&url, "github");
-                repository_urls.push(url);
-            }
-            if let Some(url) = repo.ssh_url.clone() {
-                repository_urls.push(url);
-            }
-        }
-        repository_urls.push(payload.repository.clone_url);
-        repository_urls.push(payload.repository.ssh_url);
+        let head_repo_clone_url = head_repo
+            .filter(|_| is_fork == Some(true))
+            .and_then(|repo| repo.clone_url.as_deref())
+            .and_then(|url| parse_allowed_fork_repository_clone_url(url, "github"));
+        let repository_urls = vec![payload.repository.clone_url, payload.repository.ssh_url];
         Some(Self {
             commit_hash,
             repository_urls,
@@ -751,12 +743,7 @@ impl ParsedPullRequestEvent {
         let head_repo_clone_url = fork_repo
             .and_then(|r| r.clone_url.as_deref())
             .and_then(|url| parse_allowed_fork_repository_clone_url(url, "gitea"));
-        let mut repository_urls: Vec<String> = fork_repo
-            .into_iter()
-            .flat_map(|r| [r.clone_url.clone(), r.ssh_url.clone()])
-            .flatten()
-            .collect();
-        repository_urls.extend(gitea_repo_urls(&payload.repository));
+        let repository_urls = gitea_repo_urls(&payload.repository);
         Some(Self {
             commit_hash,
             repository_urls,
@@ -793,18 +780,14 @@ impl ParsedPullRequestEvent {
             (Some(src), Some(tgt)) => Some(src != tgt),
             _ => None,
         };
-        let mut repository_urls = Vec::with_capacity(4);
-        let mut head_repo_clone_url = None;
-        if let (Some(true), Some(src)) = (is_fork, payload.object_attributes.source.as_ref()) {
-            if let Some(url) = src.git_http_url.clone() {
-                head_repo_clone_url = parse_allowed_fork_repository_clone_url(&url, "gitlab");
-                repository_urls.push(url);
-            }
-            if let Some(url) = src.git_ssh_url.clone() {
-                repository_urls.push(url);
-            }
-        }
-        repository_urls.extend(gitlab_project_urls(&payload.project));
+        let head_repo_clone_url = payload
+            .object_attributes
+            .source
+            .as_ref()
+            .filter(|_| is_fork == Some(true))
+            .and_then(|source| source.git_http_url.as_deref())
+            .and_then(|url| parse_allowed_fork_repository_clone_url(url, "gitlab"));
+        let repository_urls = gitlab_project_urls(&payload.project);
         Some(Self {
             commit_hash,
             repository_urls,
@@ -1312,6 +1295,22 @@ mod tests {
                     .as_ref()
                     .map(RepositoryUrl::git_connection_url),
                 Some("https://example.com/external/repo.git")
+            );
+        }
+    }
+
+    #[test]
+    fn fork_pull_request_lists_target_repository_urls() {
+        for ev in parse_fork_pull_request_webhook_bodies_of_github_gitea_and_gitlab_with_clone_url(
+            "https://example.com/external/repo.git",
+        ) {
+            assert_eq!(ev.repository_urls.len(), 2);
+            assert!(
+                ev.repository_urls
+                    .iter()
+                    .all(|url| !url.contains("external")),
+                "{:?}",
+                ev.repository_urls
             );
         }
     }
