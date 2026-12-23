@@ -44,6 +44,52 @@ fn registration_with_taken_email(
     (server, email)
 }
 
+async fn resend_verification(
+    found: Vec<user::Model>,
+    login_name: &str,
+) -> (Value, Arc<InMemoryEmailSender>) {
+    let db = mock_db()
+        .append_query_results([found.clone()])
+        .append_query_results([found]);
+    let email = Arc::new(InMemoryEmailSender::new());
+    let server = TestState::new()
+        .web_db(db.into_connection())
+        .email(email.clone())
+        .config(|config| config.email = Some(email_config(true)))
+        .server();
+    let res = server
+        .post("/api/v1/auth/resend-verification")
+        .json(&json!({ "username": login_name }))
+        .await;
+    res.assert_status_ok();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    (res.json(), email)
+}
+
+#[tokio::test]
+async fn resending_the_verification_email_answers_the_same_for_every_account() {
+    let owner = existing_user();
+    let unverified = user::Model {
+        email_verified: false,
+        ..owner.clone()
+    };
+    let verified = user::Model {
+        email_verified: true,
+        ..owner.clone()
+    };
+
+    let (answer, email) = resend_verification(vec![unverified], &owner.email).await;
+    assert!(
+        matches!(email.sent.lock().unwrap().as_slice(), [SentEmail::Verification { to_email, .. }] if *to_email == owner.email)
+    );
+
+    for found in [vec![verified], vec![]] {
+        let (other_answer, email) = resend_verification(found, &owner.email).await;
+        assert_eq!(other_answer, answer);
+        assert!(email.sent.lock().unwrap().is_empty());
+    }
+}
+
 async fn register(server: &axum_test::TestServer, email: &str) -> axum_test::TestResponse {
     server
         .post("/api/v1/auth/basic/register")

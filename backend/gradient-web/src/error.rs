@@ -42,6 +42,8 @@ impl ErrorCode {
     pub const CLI_AUTH_EXPIRED: Self = Self("cli_auth_expired");
     pub const CLI_AUTH_DENIED: Self = Self("cli_auth_denied");
 
+    pub const EMAIL_NOT_VERIFIED: Self = Self("email_not_verified");
+
     pub const FORBIDDEN: Self = Self("forbidden");
     pub const SUPERUSER_REQUIRED: Self = Self("superuser_required");
     pub const CLI_AUTH_NEEDS_BROWSER_SESSION: Self = Self("cli_auth_needs_browser_session");

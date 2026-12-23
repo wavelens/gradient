@@ -13,7 +13,7 @@ use crate::authorization::{
 };
 use crate::error::{ErrorCode, WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
-use crate::helpers::{OptionExt, ok_json};
+use crate::helpers::ok_json;
 use crate::refusal::{Refusal, RefusalStatus, SharedRefusal};
 use crate::resource::Resource;
 use anyhow::Context;
@@ -73,8 +73,6 @@ enum AuthRefusal {
     InvalidVerificationToken,
     #[error("Verification token has expired")]
     ExpiredVerificationToken,
-    #[error("Email is already verified")]
-    EmailAlreadyVerified,
     #[error("Authorization denied")]
     DeviceAuthorizationDenied,
     #[error("Authorization expired")]
@@ -95,7 +93,6 @@ impl Refusal for AuthRefusal {
             | Self::MissingVerificationToken
             | Self::InvalidVerificationToken
             | Self::ExpiredVerificationToken
-            | Self::EmailAlreadyVerified
             | Self::DeviceAuthorizationDenied
             | Self::DeviceAuthorizationExpired
             | Self::DeviceAuthorizationPending
@@ -114,6 +111,7 @@ impl Refusal for AuthRefusal {
             | Self::DeviceAuthorizationAlreadyCompleted => ErrorCode::CLI_AUTH_DENIED,
             Self::DeviceAuthorizationExpired => ErrorCode::CLI_AUTH_EXPIRED,
             Self::DeviceAuthorizationPending => ErrorCode::CLI_AUTH_PENDING,
+            Self::EmailNotVerified => ErrorCode::EMAIL_NOT_VERIFIED,
             _ => self.status().default_code(),
         }
     }
@@ -812,7 +810,7 @@ pub async fn get_verify_email(
     operation_id = "resendVerification",
     tag = "auth",
     summary = "Resend verification email",
-    description = "Issues a fresh verification token and sends a new email. Only available when email verification is enabled.",
+    description = "The endpoint can create a new verification token and send a new email for accounts that don't have a confirmed email address. `username` is the account username or email address. The response is the same for a missing account and for an already confirmed address. The endpoint can only serve requests, when email verification is on.",
     request_body = CheckUsernameRequest,
     responses((status = OK, description = "Email sent", body = String, content_type = "application/json"), WebError)
 )]
@@ -829,37 +827,43 @@ pub async fn post_resend_verification(
         return Err(AuthRefusal::EmailVerificationDisabled.into());
     }
 
-    let user = gradient_db::users::by_username(&state.web_db, &body.username)
-        .await?
-        .or_not_found(Resource::User)?;
+    let unverified_user =
+        gradient_db::users::find_user_for_password_login(&state.web_db, &body.username)
+            .await?
+            .filter(|user| !user.email_verified);
 
-    if user.email_verified {
-        return Err(AuthRefusal::EmailAlreadyVerified.into());
+    if let Some(user) = unverified_user {
+        let verification_token = generate_token();
+        let user = gradient_db::users::set_email_verification_token(
+            &state.web_db,
+            user,
+            verification_token.clone(),
+            gradient_types::now() + chrono::Duration::hours(24),
+        )
+        .await?;
+
+        let shutdown = state.shutdown.clone();
+        let State(state) = state;
+        shutdown.spawn(async move {
+            if let Err(e) = state
+                .email
+                .send_verification_email(
+                    &user.email,
+                    &user.name,
+                    &verification_token,
+                    &state.config.server.serve_url,
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "Failed to send verification email");
+            }
+        });
     }
 
-    let verification_token = generate_token();
-    let verification_expires = gradient_types::now() + chrono::Duration::hours(24);
-
-    gradient_db::users::set_email_verification_token(
-        &state.web_db,
-        user.clone(),
-        verification_token.clone(),
-        verification_expires,
-    )
-    .await?;
-
-    state
-        .email
-        .send_verification_email(
-            &user.email,
-            &user.name,
-            &verification_token,
-            &state.config.server.serve_url,
-        )
-        .await
-        .context("send verification email")?;
-
-    Ok(ok_json("Verification email sent successfully".to_string()))
+    Ok(ok_json(
+        "If the account is still pending verification, a new verification email can arrive shortly."
+            .to_string(),
+    ))
 }
 
 const CLI_DEVICE_LIFETIME_MINUTES: i64 = 10;

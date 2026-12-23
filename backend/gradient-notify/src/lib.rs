@@ -180,7 +180,7 @@ impl EmailSender for EmailService {
         let transport = self.transport()?;
 
         let verification_url = format!(
-            "{}/api/v1/auth/verify-email?token={}",
+            "{}/account/verify-email?token={}",
             base_url, verification_token
         );
 
