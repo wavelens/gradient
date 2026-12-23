@@ -60,7 +60,7 @@ pub(super) struct ActiveJob {
     keep_vm_running: watch::Sender<bool>,
     stop_at_phase_end: watch::Sender<bool>,
     work_finished: bool,
-    pub(super) awaiting_inputs_commit: bool,
+    awaiting_inputs_commit: watch::Sender<bool>,
     committed_inputs_sender: Option<oneshot::Sender<Vec<CachedPath>>>,
 }
 
@@ -92,6 +92,13 @@ pub(super) struct Registered {
     pub(super) done_tx: mpsc::UnboundedSender<JobDone>,
     pub(super) exec_inbox: ExecInbox,
     pub(super) committed_inputs: Option<oneshot::Receiver<Vec<CachedPath>>>,
+    pub(super) awaiting_inputs_commit: watch::Receiver<bool>,
+}
+
+impl ActiveJob {
+    pub(super) fn awaits_inputs_commit(&self) -> bool {
+        *self.awaiting_inputs_commit.borrow()
+    }
 }
 
 impl JobRegistry {
@@ -149,6 +156,8 @@ impl JobRegistry {
             }
             false => (None, None),
         };
+        let (awaiting_inputs_commit, awaiting_inputs_commit_updates) =
+            watch::channel(awaiting_inputs_commit);
         self.running.insert(
             job_id,
             ActiveJob {
@@ -180,6 +189,7 @@ impl JobRegistry {
                 stop_at_phase_end: stop_at_phase_end_updates,
             },
             committed_inputs,
+            awaiting_inputs_commit: awaiting_inputs_commit_updates,
         }
     }
 
@@ -190,7 +200,7 @@ impl JobRegistry {
         let Some(sender) = job.committed_inputs_sender.take() else {
             return false;
         };
-        job.awaiting_inputs_commit = false;
+        job.awaiting_inputs_commit.send_replace(false);
         sender.send(paths).is_ok()
     }
 
@@ -384,7 +394,7 @@ impl JobRegistry {
     }
 
     fn abort_awaiting_last_input(&self) -> usize {
-        self.aborting(|j| j.awaiting_inputs_commit)
+        self.aborting(ActiveJob::awaits_inputs_commit)
     }
 
     fn aborting(&self, selected: impl Fn(&ActiveJob) -> bool) -> usize {
@@ -403,7 +413,7 @@ impl JobRegistry {
     fn running_assignments(&self) -> Vec<RunningAssignment> {
         self.running
             .values()
-            .filter(|j| !*j.abort.borrow() && !j.awaiting_inputs_commit)
+            .filter(|j| !*j.abort.borrow() && !j.awaits_inputs_commit())
             .map(|j| RunningAssignment {
                 assignment_id: j.assignment_id.get(),
                 kind: j.kind.clone(),

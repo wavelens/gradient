@@ -49,6 +49,7 @@ const STOP_BUDGET: Duration = Duration::from_secs(5);
 const GUEST_CHANNEL_QUEUE_FULL: &str = "the job does not read the channel input fast enough";
 const BUILD_JOB_TRANSFER_TIMEOUT_EXTRA: Duration = Duration::from_secs(60 * 60);
 const WORKER_UNRECLAIMABLE_RAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_FREE_DISK_SPACE_READ_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LoopEnd {
@@ -202,6 +203,7 @@ pub(super) struct MessageLoopState {
     download_abort_handles: HashMap<String, tokio::task::AbortHandle>,
     config: WorkerConfig,
     disk_space: Option<WorkerDiskSpace>,
+    running_disk_space_read: Option<tokio::task::JoinHandle<Option<WorkerDiskSpace>>>,
     draining: bool,
     server_draining: bool,
     warm_guests_stopped: bool,
@@ -245,6 +247,7 @@ impl MessageLoopState {
             executor,
             config,
             disk_space: None,
+            running_disk_space_read: None,
             draining: false,
             server_draining: false,
             warm_guests_stopped: false,
@@ -722,7 +725,7 @@ impl MessageLoopState {
         }
         self.jobs.forget_job(&job_id);
         job.log.remove();
-        if job.awaiting_inputs_commit {
+        if job.awaits_inputs_commit() {
             debug!(%job_id, "job stopped before its inputs were committed; the server holds no claim to report to");
             return Ok(());
         }
@@ -796,12 +799,19 @@ impl MessageLoopState {
     }
 
     async fn check_disk_space(&mut self) {
-        let base_dir = self.config.base_dir.clone();
-        let disk_space = tokio::task::spawn_blocking(move || {
-            crate::metrics::read_worker_disk_space(Path::new("/nix/store"), &base_dir)
-        })
-        .await
-        .unwrap_or_default();
+        let mut read = self.running_disk_space_read.take().unwrap_or_else(|| {
+            let base_dir = self.config.base_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::metrics::read_worker_disk_space(Path::new("/nix/store"), &base_dir)
+            })
+        });
+        let Ok(disk_space) = tokio::time::timeout(MAX_FREE_DISK_SPACE_READ_WAIT, &mut read).await
+        else {
+            warn!("Free disk space reads take too long. The last known value is still in use.");
+            self.running_disk_space_read = Some(read);
+            return;
+        };
+        let disk_space = disk_space.unwrap_or_default();
         let nearly_full = |disk: Option<WorkerDiskSpace>| disk.is_some_and(|disk| disk.nearly_full);
         match (nearly_full(self.disk_space), nearly_full(disk_space)) {
             (false, true) => warn!(
@@ -1049,6 +1059,8 @@ impl MessageLoopState {
             Some(Arc::clone(&executor.store)),
         );
         let (log, abort, done_tx) = (registered.log, registered.abort, registered.done_tx);
+        let awaiting_inputs_commit = registered.awaiting_inputs_commit;
+        let abort_of_failed_job = abort.clone();
         let exec_inbox = registered.exec_inbox;
         let writer = self.jobs.writer.clone();
         let jobs = Arc::downgrade(&self.jobs);
@@ -1070,6 +1082,8 @@ impl MessageLoopState {
                 early_inputs,
             ))
             .await;
+            wait_until_assignment_confirmed_or_aborted(awaiting_inputs_commit, abort_of_failed_job)
+                .await;
             if let Some(jobs) = jobs.upgrade() {
                 jobs.mark_work_ended(&job_id);
             }
@@ -1378,25 +1392,34 @@ async fn run_job(
         Job::Flake(flake_job) => {
             let run =
                 executor.execute_flake_job(*flake_job, updater, credentials, job_abort, split);
-            until_aborted(run, abort).await
+            until_aborted(Box::pin(run), abort).await
         }
         Job::Build(build_job) => {
             let timeout_secs = build_job.build.timeout_secs;
             let run = executor.execute_build_job(build_job, updater, job_abort, early_inputs);
-            run_build_job_with_timeout(until_aborted(run, abort), timeout_secs).await
+            run_build_job_with_timeout(until_aborted(Box::pin(run), abort), timeout_secs).await
         }
         Job::Exec(exec_job) => {
-            executor
-                .execute_exec_job(
-                    *exec_job,
-                    updater,
-                    credentials,
-                    abort,
-                    exec_inbox,
-                    exec_member,
-                )
-                .await
+            Box::pin(executor.execute_exec_job(
+                *exec_job,
+                updater,
+                credentials,
+                abort,
+                exec_inbox,
+                exec_member,
+            ))
+            .await
         }
+    }
+}
+
+async fn wait_until_assignment_confirmed_or_aborted(
+    mut awaiting_inputs_commit: tokio::sync::watch::Receiver<bool>,
+    mut abort: AbortSignal,
+) {
+    tokio::select! {
+        _ = awaiting_inputs_commit.wait_for(|awaiting| !awaiting) => {}
+        () = abort.aborted() => {}
     }
 }
 
@@ -1776,6 +1799,99 @@ mod tests {
         );
         assert!(!state.jobs.registry.lock().runs("build:b1"));
         assert!(state.jobs.running_assignments().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_failing_before_its_inputs_are_committed_gets_reported_after_the_commit() {
+        let (mut state, _server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let failed = state.jobs.register(
+            "build:b1".to_owned(),
+            JobKind::Build,
+            "dispatch-1".to_owned(),
+            None,
+            true,
+        );
+        drop(failed.committed_inputs);
+        let mut confirmed = Box::pin(wait_until_assignment_confirmed_or_aborted(
+            failed.awaiting_inputs_commit,
+            failed.abort,
+        ));
+        assert!(futures::poll!(confirmed.as_mut()).is_pending());
+
+        state
+            .route(ServerMessage::InputsCommitted {
+                job_id: "build:b1".to_owned(),
+                paths: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(futures::poll!(confirmed.as_mut()).is_ready());
+        state
+            .on_job_done("build:b1".to_owned(), Err(anyhow!("the job panicked")))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state.jobs.writer.queued_final_reports(),
+            vec!["dispatch-1".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abort_ends_the_wait_of_a_failed_job_for_its_inputs_commit() {
+        let (state, _server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let failed = state.jobs.register(
+            "build:b1".to_owned(),
+            JobKind::Build,
+            "dispatch-1".to_owned(),
+            None,
+            true,
+        );
+        state.jobs.abort_job("build:b1");
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_until_assignment_confirmed_or_aborted(failed.awaiting_inputs_commit, failed.abort),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hanging_disk_space_read_keeps_the_last_value_and_is_not_started_twice() {
+        let (mut state, _server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let last_value = Some(WorkerDiskSpace {
+            nearly_full: true,
+            ..WorkerDiskSpace::default()
+        });
+        state.disk_space = last_value;
+        #[expect(clippy::disallowed_methods, reason = "ends with the test runtime")]
+        let hanging = tokio::spawn(std::future::pending());
+        let id = hanging.id();
+        state.running_disk_space_read = Some(hanging);
+
+        state.check_disk_space().await;
+
+        assert_eq!(state.disk_space, last_value);
+        assert_eq!(
+            state.running_disk_space_read.map(|read| read.id()),
+            Some(id)
+        );
     }
 
     #[tokio::test]

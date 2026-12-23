@@ -307,7 +307,7 @@ async fn send_inputs_committed(session: &DispatchSession, assignment: Assignment
     };
     let Some(mapper) = project_mapper(&session.handles.db, assignment.project_id).await else {
         fail_unmappable(session, &job_id).await;
-        return true;
+        return abort_and_remove_job(session, job_id, UNMAPPABLE_STORE_PATHS.to_owned()).await;
     };
     let request = SharedBuildRequest {
         derivation_build: build.derivation_build,
@@ -338,9 +338,16 @@ async fn abort_and_remove_job(session: &DispatchSession, job_id: String, reason:
         .is_ok()
 }
 
+const UNMAPPABLE_STORE_PATHS: &str = "the project's store paths cannot be mapped";
+
 async fn fail_unmappable(session: &DispatchSession, job_id: &str) {
-    let message = "the project's store paths cannot be mapped";
-    fail_unsent_job(session, job_id, message, BuildFailureKind::Transient).await;
+    fail_unsent_job(
+        session,
+        job_id,
+        UNMAPPABLE_STORE_PATHS,
+        BuildFailureKind::Transient,
+    )
+    .await;
 }
 
 async fn fail_unsent_job(
@@ -366,7 +373,9 @@ mod tests {
     use bytes::Bytes;
     use gradient_entity::derivation_build::BuildStatus;
     use gradient_entity::evaluation::EvaluationStatus;
-    use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMapping};
+    use gradient_entity::{
+        EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMapping, UnresolvableProjectMapping,
+    };
     use gradient_fixtures::shape::shape;
     use gradient_test_support::state::TestState;
     use gradient_types::ids::{
@@ -442,6 +451,20 @@ mod tests {
         assert!(matches!(
             decode(frame),
             ServerMessage::AbortJob { job_id, .. } if job_id == "build:waiting"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_commit_without_a_store_path_mapping_aborts_the_job_on_the_worker() {
+        let state = TestState::new().store_path_mapping(Arc::new(UnresolvableProjectMapping));
+        let (session, mut sent) = make_dispatch_session(state, ActiveJobs::default()).await;
+        let job = early_assignment_job(ProjectId::now_v7(), DerivationBuildId::now_v7(), vec![]);
+
+        assert!(send_inputs_committed(&session, job).await);
+
+        assert!(matches!(
+            decode(sent.recv().await.unwrap()),
+            ServerMessage::AbortJob { job_id, .. } if job_id == "build:a"
         ));
     }
 
