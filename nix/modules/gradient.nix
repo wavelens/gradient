@@ -809,6 +809,7 @@ in {
           };
 
           unitConfig = {
+            RequiresMountsFor = cfg.baseDir;
             StartLimitIntervalSec = 60;
             StartLimitBurst = 5;
           };

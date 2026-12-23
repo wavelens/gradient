@@ -170,6 +170,19 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Paths that a project recorded before remain after a later switch of `trust.isolateProjects` from off to on. Set this option before the upgrade on instances with no trust between users.
 - A project in `trust.isolateProjects = true` can use only its own paths, paths from caches that the project can read and .drv files or content-addressed paths. The server checked those .drv files and content-addressed paths against the contents.
 
+### Storage Cleanup
+
+- The server now writes an id into the NAR storage (file `nars/storage-id`) and into the database. Cleanup deletes nothing when the ids differ or the file is missing. An unmounted volume or wrong storage settings can't empty the database.
+- The first cleanup after the upgrade needs at least one of the 100 newest stored files. The error in the server log names the file to write after a permanent loss of the stored files.
+- Copy `nars/storage-id` together with the other files to a new NAR storage.
+- The server unit now needs the mount of `baseDir`. The server can't start before that mount.
+- The server won't start if both `storage.backend = "nix-store"` and `trust.isolateProjects = true` are active at the same time. All projects share the host's Nix store. Use the `"file"` or `"s3"` backend together with `trust.isolateProjects` instead.
+
+### SSH Connection Limits
+
+- Connections that haven't logged in close after 60 seconds on the SSH server. Pre-login connections have a limit of 1024 on the SSH server. One client network (one IPv4 address or one IPv6 /64) can open at most 64 of them.
+- One SSH connection can have at most 256 open channels.
+
 ### Declared Users, Members and Workers
 
 - Users now lose all direct project memberships under `services.gradient.state.projects.<name>.members = [ ];`. Earlier versions kept those memberships. Delete that line to keep memberships.

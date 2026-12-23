@@ -63,6 +63,7 @@ pub(super) async fn step(db: &DbContext, graph: &Graph) -> Result<Step> {
 
     match next_unit(&units, round.checkpoint.as_deref()) {
         Some(unit) => {
+            crate::nar::storage_id::ensure_storage_id(db).await?;
             passes::run(db, graph, unit, &mut report).await?;
             let saved = admin_tasks::save_checkpoint(
                 &db.worker_db,

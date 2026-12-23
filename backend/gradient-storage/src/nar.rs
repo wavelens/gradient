@@ -522,6 +522,27 @@ impl NarStore {
         }
     }
 
+    /// The path of the id file, relative to the base directory or to the bucket.
+    pub fn id_file_path(&self) -> Path {
+        Path::from(format!("{}nars/storage-id", self.prefix))
+    }
+
+    pub async fn read_id_file(&self) -> Result<Option<uuid::Uuid>> {
+        let Some(content) = self.get_object(&self.id_file_path()).await? else {
+            return Ok(None);
+        };
+        let text = std::str::from_utf8(&content).context("read the NAR storage id file")?;
+        text.trim()
+            .parse()
+            .map(Some)
+            .context("read the NAR storage id file")
+    }
+
+    pub async fn write_id_file(&self, id: uuid::Uuid) -> Result<()> {
+        self.put_object(self.id_file_path(), format!("{id}\n").into_bytes())
+            .await
+    }
+
     pub async fn put(&self, hash: &str, data: Vec<u8>) -> Result<()> {
         self.put_object(self.object_path(hash), data).await
     }
