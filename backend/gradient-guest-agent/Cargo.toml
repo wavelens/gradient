@@ -33,7 +33,7 @@ http-body-util     = { workspace = true }
 hyper              = { workspace = true }
 hyper-util         = { workspace = true }
 nix                = { workspace = true, features = ["process", "signal", "term", "user"] }
-rustix             = { workspace = true }
+rustix             = { workspace = true, features = ["process", "stdio"] }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
 tokio              = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "fs", "io-util", "net", "process", "time"] }

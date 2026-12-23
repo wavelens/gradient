@@ -145,24 +145,12 @@ mod tests {
 
     #[test]
     fn a_shell_runs_as_gradient_in_work_with_the_job_env() {
-        let as_gradient = [
-            "setpriv",
-            "--reuid=gradient",
-            "--regid=gradient",
-            "--groups=kvm",
-            "--",
-            "/run/current-system/sw/bin/bash",
-        ]
-        .map(OsStr::new);
+        let bash = ["/run/current-system/sw/bin/bash"].map(OsStr::new);
         let with_pipes = shell_command(&context(), false);
         let with_terminal = shell_command(&context(), true);
 
-        assert_eq!(argv(&with_pipes), as_gradient);
-        assert_eq!(
-            argv(&with_terminal)[..2],
-            ["setsid", "--ctty"].map(OsStr::new)
-        );
-        assert_eq!(argv(&with_terminal)[2..], as_gradient);
+        assert_eq!(argv(&with_pipes), bash);
+        assert_eq!(argv(&with_terminal), bash);
         assert_eq!(
             with_terminal.as_std().get_current_dir(),
             Some(std::path::Path::new("/work"))

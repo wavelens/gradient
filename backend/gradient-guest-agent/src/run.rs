@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use gradient_redact::{SecretRedactor, StreamRedactor};
 use gradient_wire::guest::RunJob;
+use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
+use nix::unistd::{Gid, Group, Pid, Uid, User, setgid, setgroups, setuid};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -83,34 +84,50 @@ pub fn as_program_user(
     terminal: bool,
     location: &ExecAgentLocation,
 ) -> Command {
-    if location.is_on_host() {
-        return in_own_session(program, terminal);
-    }
-    let mut command = in_own_session("setpriv", terminal);
-    command
-        .arg(format!("--reuid={PROGRAM_USER}"))
-        .arg(format!("--regid={PROGRAM_USER}"))
-        .arg(group_argument(groups))
-        .arg("--")
-        .arg(program);
+    let user = (!location.is_on_host()).then(|| lookup_gradient_group_ids(groups));
+    let enter_session_and_user = move || {
+        if terminal {
+            rustix::process::setsid()?;
+            rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
+        }
+        match &user {
+            Some(Ok(user)) => user.drop_root_privileges(),
+            Some(Err(errno)) => Err((*errno).into()),
+            None => Ok(()),
+        }
+    };
+    let mut command = Command::new(program);
+    // SAFETY: The closure runs in the child between fork and exec. It only makes system calls and allocates no memory.
+    unsafe { command.pre_exec(enter_session_and_user) };
     command
 }
 
-fn in_own_session(program: &str, terminal: bool) -> Command {
-    if !terminal {
-        return Command::new(program);
-    }
-    let mut session = Command::new("setsid");
-    session.args(["--ctty", program]);
-    session
+struct ProcessUser {
+    uid: Uid,
+    gid: Gid,
+    groups: Vec<Gid>,
 }
 
-fn group_argument(groups: &[String]) -> String {
-    if groups.is_empty() {
-        "--clear-groups".to_owned()
-    } else {
-        format!("--groups={}", groups.join(","))
+impl ProcessUser {
+    fn drop_root_privileges(&self) -> std::io::Result<()> {
+        setgroups(&self.groups)?;
+        setgid(self.gid)?;
+        setuid(self.uid)?;
+        Ok(())
     }
+}
+
+fn lookup_gradient_group_ids(groups: &[String]) -> Result<ProcessUser, Errno> {
+    let user = User::from_name(PROGRAM_USER)?.ok_or(Errno::ENOENT)?;
+    let groups = groups
+        .iter()
+        .map(|name| Ok(Group::from_name(name)?.ok_or(Errno::ENOENT)?.gid))
+        .collect::<Result<_, Errno>>()?;
+    Ok(ProcessUser {
+        uid: user.uid,
+        gid: user.gid,
+        groups,
+    })
 }
 
 pub async fn run(
@@ -436,8 +453,9 @@ mod tests {
     use crate::http::{AGENT_HTTP_SOCKET_ENV_VAR, AGENT_HTTP_SOCKET_PATH};
 
     use super::{
-        HttpState, KILLED, OutputLog, PreparedJob, exit_code, program_command, pump, run,
-        run_program_on_terminal, spawn_piped, stream_until_exit,
+        Errno, HttpState, KILLED, OutputLog, PreparedJob, as_program_user, exit_code,
+        lookup_gradient_group_ids, program_command, pump, run, run_program_on_terminal,
+        spawn_piped, stream_until_exit,
     };
 
     fn job() -> RunJob {
@@ -458,26 +476,42 @@ mod tests {
     }
 
     #[test]
-    fn the_program_runs_as_gradient_with_the_device_groups() {
-        let command = program_command(&job(), &BTreeMap::new(), &ExecAgentLocation::WorkerVmGuest)
-            .expect("command");
-        let command = command.as_std();
-        let argv = std::iter::once(command.get_program())
-            .chain(command.get_args())
-            .collect::<Vec<_>>();
+    fn no_other_program_starts_with_the_app_env() {
+        for program_pty in [false, true] {
+            let job = RunJob {
+                program_pty,
+                ..job()
+            };
+            let command =
+                program_command(&job, &BTreeMap::new(), &ExecAgentLocation::WorkerVmGuest)
+                    .expect("command");
+            let command = command.as_std();
 
+            assert_eq!(
+                command.get_program(),
+                OsStr::new("/nix/store/abc-train/bin/train")
+            );
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [OsStr::new("--commit=abc")]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_in_a_guest_without_the_gradient_user_does_not_start_as_root() {
+        let user = lookup_gradient_group_ids(&["no-such-group".to_owned()]);
+        assert_eq!(user.err(), Some(Errno::ENOENT));
+
+        let mut command = as_program_user(
+            "true",
+            &["no-such-group".to_owned()],
+            false,
+            &ExecAgentLocation::WorkerVmGuest,
+        );
         assert_eq!(
-            argv,
-            [
-                "setpriv",
-                "--reuid=gradient",
-                "--regid=gradient",
-                "--groups=kvm,dialout",
-                "--",
-                "/nix/store/abc-train/bin/train",
-                "--commit=abc",
-            ]
-            .map(OsStr::new)
+            command.status().await.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
         );
     }
 

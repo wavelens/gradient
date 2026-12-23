@@ -464,7 +464,7 @@ flowchart LR
 
 | New shell | Behaviour |
 |---|---|
-| User | `setpriv --reuid=gradient --regid=gradient` with the job groups, behind `setsid --ctty` on a PTY |
+| User | `gradient` with the job groups, in its own session on a PTY |
 | Environment | `/work`, the environment of the program, `TERM=xterm-256color` only on a PTY |
 | Without PTY | Pipes, stderr merged into stdout |
 | Close | SIGHUP to the process group, SIGKILL after 2 s |
