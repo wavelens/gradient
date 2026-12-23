@@ -29,8 +29,9 @@ use connector::api::{
     AddMemberRequest, AddNixChannelRequest, CacheSubscriptionMode, CreateProjectSshKeyRequest,
     GrantProjectRequest, MakeProjectRequest, PatchProjectGrantRequest,
     PatchProjectNixChannelRequest, PatchProjectRequest, ProjectDisplayName, ProjectName,
-    PutProjectSecretRequest, RemoveMemberRequest, RevokeInvitationRequest, SubscribeCacheRequest,
-    SubscriptionStatus, TaskRepositoryFetchStatus, TeamRole,
+    PutProjectSecretRequest, RemoveMemberRequest, RevokeInvitationRequest,
+    SUBSCRIPTION_REQUESTED_TEXT, SubscribeCacheRequest, SubscriptionStatus,
+    TaskRepositoryFetchStatus, TeamRole,
 };
 use connector::api_keys::ProjectOrCacheOwner;
 use connector::git_host_connections::GitHostConnectionSetOwner;
@@ -517,11 +518,11 @@ pub async fn handle(cmd: Commands, out: Output) {
                 .update(
                     &project,
                     PatchProjectRequest {
-                        name: (input.get("Name") != project).then(|| {
-                            ProjectName::try_from(input.get("Name")).unwrap_or_else(|e| out.fail(e))
+                        name: input.get_changed_value("Name").map(|name| {
+                            ProjectName::try_from(name).unwrap_or_else(|e| out.fail(e))
                         }),
-                        display_name: Some(input.get("Display Name")),
-                        description: Some(input.get("Description")),
+                        display_name: input.get_changed_value("Display Name"),
+                        description: input.get_changed_value("Description"),
                         hide_build_requests: None,
                         allow_exec_in_build_requests: None,
                         enable_nix_channels,
@@ -748,9 +749,17 @@ pub async fn handle(cmd: Commands, out: Output) {
                         .subscribe(&project, &cache, SubscribeCacheRequest { mode })
                         .await
                     {
-                        Ok(_) => {
-                            out.ok(&serde_json::json!({"subscribed": true}));
-                            out.human("Subscribed to cache.");
+                        Ok(answer) => {
+                            let subscribed = answer != SUBSCRIPTION_REQUESTED_TEXT;
+                            out.ok(&serde_json::json!({
+                                "subscribed": subscribed,
+                                "requested": !subscribed,
+                            }));
+                            out.human(if subscribed {
+                                "Subscribed to cache."
+                            } else {
+                                "Subscription requested. The cache administrator must approve before builds can use this cache."
+                            });
                         }
                         Err(e) => out.fail(e),
                     }

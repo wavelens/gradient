@@ -313,23 +313,23 @@ pub async fn handle(cmd: Commands, out: Output) {
 
             let input = handle_input(input_fields, pull_through.is_some(), out);
 
-            let priority = match input.get("Priority").parse::<i32>() {
-                Ok(p) => p,
-                Err(_) => out.fail(CliError::NotAnInteger("Priority")),
-            };
+            let priority = input.get_changed_value("Priority").map(|priority| {
+                priority
+                    .parse::<i32>()
+                    .unwrap_or_else(|_| out.fail(CliError::NotAnInteger("Priority")))
+            });
 
             match client
                 .caches()
                 .update(
                     &name,
                     PatchCacheRequest {
-                        display_name: Some(input.get("Display Name")),
-                        description: Some(input.get("Description")),
-                        priority: Some(priority),
-                        max_storage_gb: Some(parse_max_storage_gb(
-                            &input.get("Max Storage (GB)"),
-                            out,
-                        )),
+                        display_name: input.get_changed_value("Display Name"),
+                        description: input.get_changed_value("Description"),
+                        priority,
+                        max_storage_gb: input
+                            .get_changed_value("Max Storage (GB)")
+                            .map(|gb| parse_max_storage_gb(&gb, out)),
                         pull_through,
                         ..Default::default()
                     },

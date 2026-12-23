@@ -16,9 +16,9 @@ use crate::output::{Color, ExitKind, Output};
 use connector::Client;
 use connector::api::{
     ActionConfig, ChannelUpdate, CreateActionRequest, CreateFlakeInputOverrideRequest,
-    CreateTriggerRequest, FlakeInputOverrideId, GitHostConnectionSummary, TaskActionId,
-    TaskCommitStatusPostAttempt, TaskGitHostChainStepAction, TaskRepositoryResponse, TriggerConfig,
-    UpdateActionRequest, UpdateTriggerRequest,
+    CreateTriggerRequest, FireOutcome, FlakeInputOverrideId, GitHostConnectionSummary,
+    TaskActionId, TaskCommitStatusPostAttempt, TaskGitHostChainStepAction, TaskRepositoryResponse,
+    TriggerConfig, UpdateActionRequest, UpdateTriggerRequest,
 };
 use serde::de::DeserializeOwned;
 
@@ -701,8 +701,27 @@ pub async fn run_task_trigger_subcommand(cmd: TaskTriggerCommands, out: Output) 
                 .test_trigger(&project, &task, &trigger)
                 .await
                 .unwrap_or_else(|e| out.fail(e));
-            out.ok(&serde_json::json!({"outcome": outcome}));
-            out.human(format!("Trigger fired: {outcome}"));
+            out.ok(&outcome);
+            out.human(match outcome {
+                FireOutcome::Created { evaluation_id } => {
+                    format!("Started evaluation {evaluation_id}.")
+                }
+                FireOutcome::SkippedSameCommit => {
+                    "No evaluation started: the latest commit already has one.".to_owned()
+                }
+                FireOutcome::SkippedConcurrency => "No evaluation started: another evaluation of the task is active and the concurrency setting is `skip`.".to_owned(),
+                FireOutcome::InputUpdateRunning => {
+                    "An update of the flake inputs is already active.".to_owned()
+                }
+                FireOutcome::InputUpdateStarted { evaluation_ids } => {
+                    let evaluations: Vec<String> =
+                        evaluation_ids.iter().map(ToString::to_string).collect();
+                    format!(
+                        "Started the update of the flake inputs. Evaluations: {}",
+                        evaluations.join(", ")
+                    )
+                }
+            });
         }
 
         TaskTriggerCommands::Default { trigger } => {

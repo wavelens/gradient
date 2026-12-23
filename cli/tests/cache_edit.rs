@@ -59,8 +59,8 @@ async fn prod_cache(server: &MockServer) {
         .await;
 }
 
-/// `EDITOR=true` is leaving the prefilled buffer untouched. The request body is then exactly what
-/// the command showed the user.
+/// `EDITOR=true` doesn't modify the prefilled buffer. Only the fields named by flags then appear in
+/// the request body.
 fn edit(home: &TempDir, args: &[&str]) -> assert_cmd::assert::Assert {
     Command::cargo_bin("gradient")
         .unwrap()
@@ -72,18 +72,13 @@ fn edit(home: &TempDir, args: &[&str]) -> assert_cmd::assert::Assert {
 }
 
 #[tokio::test]
-async fn an_untouched_edit_patches_the_cache_with_its_own_values() {
+async fn an_untouched_edit_patches_no_field() {
     let server = MockServer::start().await;
     prod_cache(&server).await;
 
     Mock::given(method("PATCH"))
         .and(path("/api/v1/caches/prod"))
-        .and(body_json(serde_json::json!({
-            "display_name": "Prod",
-            "description": "the production cache",
-            "priority": 40,
-            "max_storage_gb": 100
-        })))
+        .and(body_json(serde_json::json!({})))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({"error": false, "message": "updated"})),
@@ -103,12 +98,7 @@ async fn a_flag_overrides_one_field_and_leaves_the_rest() {
 
     Mock::given(method("PATCH"))
         .and(path("/api/v1/caches/prod"))
-        .and(body_json(serde_json::json!({
-            "display_name": "Production",
-            "description": "the production cache",
-            "priority": 40,
-            "max_storage_gb": 100
-        })))
+        .and(body_json(serde_json::json!({"display_name": "Production"})))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({"error": false, "message": "updated"})),
@@ -132,13 +122,7 @@ async fn the_pull_through_flag_is_patched() {
 
     Mock::given(method("PATCH"))
         .and(path("/api/v1/caches/prod"))
-        .and(body_json(serde_json::json!({
-            "display_name": "Prod",
-            "description": "the production cache",
-            "priority": 40,
-            "max_storage_gb": 100,
-            "pull_through": false
-        })))
+        .and(body_json(serde_json::json!({"pull_through": false})))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({"error": false, "message": "updated"})),

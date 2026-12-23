@@ -16,6 +16,7 @@ use crate::resource::Resource;
 use crate::scope::{Member, ProjectScope, Requires, RequiresUnmanaged, can};
 use axum::extract::State;
 use axum::{Extension, Json};
+use gradient_api_types::SUBSCRIPTION_REQUESTED_TEXT;
 pub use gradient_api_types::{CacheSubscriptionItem, SubscribeCacheRequest, SubscriptionStatus};
 use gradient_ci::CiContext;
 use gradient_core::ServerState;
@@ -261,7 +262,7 @@ pub async fn post_project_subscribe_cache(
             )
             .await;
 
-        return Ok(ok_json("Subscription requested".to_string()));
+        return Ok(ok_json(SUBSCRIPTION_REQUESTED_TEXT.to_string()));
     }
 
     let subscription =

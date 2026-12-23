@@ -81,7 +81,7 @@ fn build_style(status: &str) -> Style {
 
 /// ratatui is not interpreting escape codes itself. Unknown sequences are dropped, and the colour
 /// set is mirroring the web log viewer.
-fn ansi_to_line(s: &str) -> ratatui::text::Line<'static> {
+pub(super) fn ansi_to_line(s: &str) -> ratatui::text::Line<'static> {
     use ratatui::text::{Line, Span};
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut style = Style::default();

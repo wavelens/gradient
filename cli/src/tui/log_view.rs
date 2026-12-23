@@ -5,17 +5,20 @@
  */
 
 use crate::tui::View;
+use crate::tui::watch::ansi_to_line;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::text::Line;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 pub struct LogView {
-    lines: Vec<String>,
+    lines: Vec<Line<'static>>,
     offset: usize,
     viewport: usize,
     follow: bool,
     rx: Option<UnboundedReceiver<String>>,
     searching: bool,
     query: String,
+    match_line: Option<usize>,
 }
 
 impl Default for LogView {
@@ -28,6 +31,7 @@ impl Default for LogView {
             rx: None,
             searching: false,
             query: String::new(),
+            match_line: None,
         }
     }
 }
@@ -52,7 +56,7 @@ impl LogView {
     }
 
     pub fn push_line(&mut self, line: String) {
-        self.lines.push(line);
+        self.lines.push(ansi_to_line(&line));
         if self.follow {
             self.scroll_to_bottom();
         }
@@ -93,9 +97,18 @@ impl LogView {
         self.follow = false;
     }
 
-    pub fn search_to(&mut self, needle: &str) {
-        if let Some(idx) = self.lines.iter().position(|l| l.contains(needle)) {
-            self.offset = idx.min(self.lines.len().saturating_sub(1));
+    pub fn scroll_to_next_match(&mut self) {
+        if self.query.is_empty() {
+            return;
+        }
+        let count = self.lines.len();
+        let start = self.match_line.map_or(0, |line| line + 1);
+        let found = (start..start + count)
+            .map(|line| line % count)
+            .find(|line| self.lines[*line].to_string().contains(&self.query));
+        if let Some(line) = found {
+            self.match_line = Some(line);
+            self.offset = line;
             self.follow = false;
         }
     }
@@ -113,19 +126,18 @@ impl View for LogView {
         }
         let end = (self.offset + self.viewport).min(self.lines.len());
         let slice = self.lines.get(self.offset..end).unwrap_or(&[]);
-        let body = slice.join("\n");
         let search_indicator = if self.searching {
             format!(" /{}", self.query)
         } else {
             String::new()
         };
         let title = format!(
-            "Log ({} lines){}{}  [f follow, / search, Esc quit]",
+            "Log ({} lines){}{}  [f follow, / search, n next, Esc quit]",
             self.lines.len(),
             if self.follow { " FOLLOW" } else { "" },
             search_indicator,
         );
-        let p = Paragraph::new(Text::raw(body))
+        let p = Paragraph::new(Text::from(slice.to_vec()))
             .block(Block::default().borders(Borders::ALL).title(title));
         frame.render_widget(p, area);
     }
@@ -134,7 +146,7 @@ impl View for LogView {
         if self.searching {
             match key.code {
                 KeyCode::Enter => {
-                    self.search_to(&self.query.clone());
+                    self.scroll_to_next_match();
                     self.searching = false;
                 }
                 KeyCode::Esc => {
@@ -154,9 +166,11 @@ impl View for LogView {
             KeyCode::Down => self.scroll_down(),
             KeyCode::Up => self.scroll_up(),
             KeyCode::Char('f') => self.follow = !self.follow,
+            KeyCode::Char('n') => self.scroll_to_next_match(),
             KeyCode::Char('/') => {
                 self.searching = true;
                 self.query.clear();
+                self.match_line = None;
             }
             _ => {}
         }
@@ -204,10 +218,38 @@ mod tests {
     }
 
     #[test]
-    fn search_jumps_to_match() {
+    fn search_repeats_wrap_and_empty_keeps_position() {
         let mut v = lv(20);
-        v.search_to("line 7");
-        assert_eq!(v.offset(), 7);
+        v.scroll_to_next_match();
+        assert_eq!((v.offset(), v.follow()), (15, true));
+
+        v.query = "line 1".to_owned();
+        let offsets: Vec<usize> = (0..12)
+            .map(|_| {
+                v.scroll_to_next_match();
+                v.offset()
+            })
+            .collect();
+        assert_eq!(offsets, [1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 1]);
+    }
+
+    #[test]
+    fn draws_styles_and_searches_color_split_text() {
+        use ratatui::style::Color;
+        let mut v = lv(1);
+        v.push_line("\u{1b}[31mer\u{1b}[0mror".to_owned());
+        v.query = "error".to_owned();
+        v.scroll_to_next_match();
+        assert_eq!(v.match_line, Some(1));
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 4)).expect("terminal");
+        terminal.draw(|frame| v.render(frame)).expect("a frame");
+        let buffer = terminal.backend().buffer();
+        let row: String = (1..19).map(|x| buffer[(x, 2)].symbol()).collect();
+        assert_eq!(row.trim_end(), "error");
+        assert_eq!(buffer[(1, 2)].fg, Color::Red);
+        assert_eq!(buffer[(3, 2)].fg, Color::Reset);
     }
 
     #[test]

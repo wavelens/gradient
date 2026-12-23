@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{
-    CreateTriggerRequest, CreatedEntityResponse, DuplicateTaskRequest, EntryPointMetricsResponse,
-    EvaluationSummary, MakeTaskRequest, Paginated, PaginatedEntryPoints, PatchTaskRequest,
-    TaskChannelResponse, TaskDetailsResponse, TaskMetricsResponse, TaskResponse,
-    TransferOwnershipRequest, TriggerConfig, TriggerOut, UpdateTriggerRequest,
+    CreateTriggerRequest, CreatedEntityResponse, DeletedResponse, DuplicateTaskRequest,
+    EntryPointMetricsResponse, EvaluationSummary, FireOutcome, MakeTaskRequest, Paginated,
+    PaginatedEntryPoints, PatchTaskRequest, TaskChannelResponse, TaskDetailsResponse,
+    TaskMetricsResponse, TaskResponse, TransferOwnershipRequest, TriggerConfig, TriggerOut,
+    UpdateTriggerRequest,
 };
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
@@ -309,7 +310,7 @@ impl TasksApi<'_> {
         project: &str,
         proj: &str,
         id: &str,
-    ) -> Result<String, ConnectorError> {
+    ) -> Result<DeletedResponse, ConnectorError> {
         let req = self
             .0
             .request(Method::DELETE, &["tasks", project, proj, "triggers", id])?;
@@ -362,7 +363,7 @@ impl TasksApi<'_> {
         project: &str,
         proj: &str,
         id: &str,
-    ) -> Result<String, ConnectorError> {
+    ) -> Result<FireOutcome, ConnectorError> {
         let req = self.0.request(
             Method::POST,
             &["tasks", project, proj, "triggers", id, "test"],

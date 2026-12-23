@@ -863,7 +863,11 @@ pub async fn handle(cmd: Commands, out: Output) {
                     .default_value(current.wildcard),
             ];
 
-            let input = handle_input(input_fields, false, out);
+            let input = handle_input(
+                input_fields,
+                kind.is_some() || channel_branch.is_some() || sign_outputs.is_some(),
+                out,
+            );
 
             match client
                 .tasks()
@@ -871,13 +875,13 @@ pub async fn handle(cmd: Commands, out: Output) {
                     &project,
                     &task,
                     PatchTaskRequest {
-                        name: (input.get("Name") != task).then(|| {
-                            TaskName::try_from(input.get("Name")).unwrap_or_else(|e| out.fail(e))
-                        }),
-                        display_name: Some(input.get("Display Name")),
-                        description: Some(input.get("Description")),
-                        repository: Some(input.get("Repository")),
-                        wildcard: Some(input.get("Wildcard")),
+                        name: input
+                            .get_changed_value("Name")
+                            .map(|name| TaskName::try_from(name).unwrap_or_else(|e| out.fail(e))),
+                        display_name: input.get_changed_value("Display Name"),
+                        description: input.get_changed_value("Description"),
+                        repository: input.get_changed_value("Repository"),
+                        wildcard: input.get_changed_value("Wildcard"),
                         kind: kind.map(TaskKind::from),
                         channel_branch,
                         sign_outputs,

@@ -20,7 +20,7 @@ use crate::scope::{Member, ProjectScope, Requires, RequiresUnmanaged, TaskScope,
 use anyhow::Context;
 use axum::{Extension, Json};
 use chrono::Utc;
-pub use gradient_api_types::{CreateTriggerRequest, TriggerOut, UpdateTriggerRequest};
+pub use gradient_api_types::{CreateTriggerRequest, FireOutcome, TriggerOut, UpdateTriggerRequest};
 use gradient_ci::actions::{encrypt_secret_with_file, new_webhook_secret};
 use gradient_ci::trigger::InputUpdateOutcome;
 use gradient_ci::{ApplyInput, ApplyOutcome, apply_trigger};
@@ -35,10 +35,10 @@ use gradient_types::triggers::{TriggerConfig, TriggerType};
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::TransactionTrait;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
-use utoipa::{IntoParams, ToSchema};
+use utoipa::IntoParams;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -584,16 +584,6 @@ pub async fn set_default(
         updated,
         &db.config.server.serve_url,
     )))
-}
-
-#[derive(Serialize, Debug, ToSchema)]
-#[serde(tag = "outcome")]
-pub enum FireOutcome {
-    Created { evaluation_id: EvaluationId },
-    SkippedSameCommit,
-    SkippedConcurrency,
-    InputUpdateRunning,
-    InputUpdateStarted { evaluation_ids: Vec<EvaluationId> },
 }
 
 pub(super) struct FireRequest {

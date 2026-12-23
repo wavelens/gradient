@@ -242,6 +242,8 @@ pub struct SubscribeCacheRequest {
     pub mode: Option<CacheSubscriptionMode>,
 }
 
+pub const SUBSCRIPTION_REQUESTED_TEXT: &str = "Subscription requested";
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SubscriptionStatus {

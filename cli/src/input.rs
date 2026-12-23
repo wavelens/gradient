@@ -110,15 +110,36 @@ fn is_unencrypted_http_url_to_non_loopback_host(server: &str) -> bool {
 
 pub struct Inputs {
     values: HashMap<String, String>,
+    current_values: HashMap<String, String>,
     out: Output,
 }
 
 impl Inputs {
+    fn new(
+        fields: Vec<CommandLineFormField>,
+        values: HashMap<String, String>,
+        out: Output,
+    ) -> Self {
+        let current_values = fields
+            .into_iter()
+            .filter_map(|field| Some((field.label.to_owned(), field.current_value?)))
+            .collect();
+        Self {
+            values,
+            current_values,
+            out,
+        }
+    }
+
     pub fn get(&self, field: &str) -> String {
         self.values
             .get(field)
             .cloned()
             .unwrap_or_else(|| self.out.fail(CliError::EmptyField(field.to_owned())))
+    }
+
+    pub fn get_changed_value(&self, field: &str) -> Option<String> {
+        Some(self.get(field)).filter(|value| self.current_values.get(field) != Some(value))
     }
 }
 
@@ -198,7 +219,7 @@ pub fn handle_input(
                 )
             })
             .collect();
-        return Inputs { values, out };
+        return Inputs::new(fields, values, out);
     }
 
     let draft: String = fields
@@ -244,7 +265,7 @@ pub fn handle_input(
 
     let values = parse_edited(&fields, &edited).unwrap_or_else(|e| out.err(ExitKind::Usage, e));
 
-    Inputs { values, out }
+    Inputs::new(fields, values, out)
 }
 
 fn parse_edited(
@@ -545,6 +566,21 @@ mod tests {
     fn an_emptied_value_is_rejected() {
         let err = parse_edited(&fields(&["Name"]), "Name:   \n").unwrap_err();
         assert_eq!(err, "Name cannot be empty.");
+    }
+
+    #[test]
+    fn changed_values_omit_unchanged() {
+        let fields = vec![
+            CommandLineFormField::new_non_empty("Name", None).default_value("a"),
+            CommandLineFormField::new_non_empty("Wildcard", Some("*".into())).default_value("*"),
+            CommandLineFormField::new_non_empty("Repository", Some("new".into()))
+                .default_value("old"),
+        ];
+        let input = handle_input(fields, false, Output::new(true));
+        assert_eq!(input.get("Name"), "a");
+        assert_eq!(input.get_changed_value("Name"), None);
+        assert_eq!(input.get_changed_value("Wildcard"), None);
+        assert_eq!(input.get_changed_value("Repository"), Some("new".into()));
     }
 
     #[test]

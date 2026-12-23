@@ -394,6 +394,16 @@ pub struct DeletedResponse {
     pub deleted: bool,
 }
 
+#[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
+#[serde(tag = "outcome")]
+pub enum FireOutcome {
+    Created { evaluation_id: EvaluationId },
+    SkippedSameCommit,
+    SkippedConcurrency,
+    InputUpdateRunning,
+    InputUpdateStarted { evaluation_ids: Vec<EvaluationId> },
+}
+
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
 pub struct EvaluationSummary {
     pub id: EvaluationId,

@@ -507,12 +507,26 @@ pub async fn patch_task(
             .await?;
     }
     let evaluation_inputs_changed = repository_changed
-        || body.wildcard.is_some()
-        || body.only_evaluate.is_some()
-        || body.exec_enabled.is_some()
-        || body.multi_node_evaluation.is_some()
-        || body.restrict_evaluation_fetches.is_some()
-        || body.extra_allowed_uri_prefixes.is_some();
+        || body
+            .wildcard
+            .as_deref()
+            .is_some_and(|wildcard| wildcard.trim() != task.wildcard)
+        || body
+            .only_evaluate
+            .is_some_and(|only_evaluate| only_evaluate != task.only_evaluate)
+        || body
+            .exec_enabled
+            .is_some_and(|enabled| enabled != task.exec_enabled)
+        || body
+            .multi_node_evaluation
+            .is_some_and(|multi_node| multi_node != task.multi_node_evaluation)
+        || body
+            .restrict_evaluation_fetches
+            .is_some_and(|restrict| restrict != task.restrict_evaluation_fetches)
+        || body
+            .extra_allowed_uri_prefixes
+            .as_ref()
+            .is_some_and(|prefixes| *prefixes != task.extra_allowed_uri_prefixes);
     let mut atask: ATask = task.into();
     let mut patcher = TaskPatcher::new(&state, &mut atask);
 

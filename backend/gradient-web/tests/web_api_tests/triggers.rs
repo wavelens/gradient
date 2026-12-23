@@ -785,6 +785,38 @@ async fn a_description_only_task_patch_does_not_force_an_evaluation() {
 }
 
 #[tokio::test]
+async fn patch_evaluates_only_for_changed_wildcard() {
+    for (wildcard, evaluates) in [(task().wildcard, false), ("changed.*".to_owned(), true)] {
+        let session_id = SessionId::now_v7();
+        let db = with_task_edit(with_auth(mock_db(), session_id))
+            .append_query_results([vec![task()]])
+            .into_connection();
+
+        let res = make_test_server(db.clone())
+            .patch("/api/v1/tasks/test-project/test-task")
+            .add_header(
+                "authorization",
+                format!("Bearer {}", make_token(session_id)),
+            )
+            .json(&serde_json::json!({"wildcard": wildcard, "exec_enabled": task().exec_enabled}))
+            .await;
+
+        res.assert_status_ok();
+        let update = all_statements(db.into_transaction_log())
+            .into_iter()
+            .find(|s| s.sql.starts_with(r#"UPDATE "task""#))
+            .expect("the task row is updated");
+        let set_clause = update.sql.split(" WHERE ").next().unwrap_or_default();
+        assert_eq!(
+            set_clause.contains("force_evaluation"),
+            evaluates,
+            "{wildcard}: {}",
+            update.sql
+        );
+    }
+}
+
+#[tokio::test]
 async fn list_triggers_returns_push_trigger_without_git_host_connection_or_integration_field() {
     let session_id = SessionId::now_v7();
     let token = make_token(session_id);
