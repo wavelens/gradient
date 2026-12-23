@@ -439,6 +439,14 @@ impl Scheduler {
             warn!(%job_id, "job_failed for unknown job");
             return Ok(());
         };
+        let out_of_memory = metrics.as_ref().is_some_and(|metrics| metrics.oom_killed);
+        if kind == BuildFailureKind::Transient && !out_of_memory {
+            self.cast(SchedulerMsg::RecordFailedWorker {
+                worker: worker_id.to_owned(),
+                job_id: job_id.to_owned(),
+            })
+            .await?;
+        }
         if let PendingJob::Build(build) = &job {
             self.cast(SchedulerMsg::CancelInputAssignments {
                 input: build.derivation,

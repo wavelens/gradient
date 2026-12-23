@@ -110,7 +110,7 @@ describe('BoardWorkersComponent - failed workers request', () => {
 
 describe('BoardWorkersComponent - exec column', () => {
   const WORKER: BoardWorker = {
-    id: 'w1', name: 'Dev Worker', projects: [], draining: false, assigned_jobs: 0, max_concurrent_builds: 4,
+    id: 'w1', name: 'Dev Worker', projects: [], draining: false, disk_almost_full: false, assigned_jobs: 0, max_concurrent_builds: 4,
     eval: true, network: true, build: true, architectures: ['x86_64-linux'],
     exec: { labels: ['w1'], devices: [{ name: 'gpu', total: 0, free: 0 }, { name: 'fpga', total: 2, free: 1 }] },
   };

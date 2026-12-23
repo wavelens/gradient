@@ -4,10 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::count::clamp_to_u32;
+use gradient_storage::{DiskSpace, disk_space_of_dir};
+use gradient_wire::types::WorkerDiskSpace;
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 use tracing::warn;
 
@@ -57,6 +60,29 @@ pub fn host_dynamic() -> Option<HostDynamic> {
     Some(HostDynamic {
         ram_free_mb: sys.available_memory() / BYTES_PER_MB,
         cpu_usage_pct: sys.global_cpu_usage(),
+    })
+}
+
+const MIN_FREE_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn is_free_space_below_minimum(disk: &DiskSpace) -> bool {
+    disk.free_bytes < MIN_FREE_DISK_BYTES.min(disk.total_bytes / 20)
+}
+
+pub fn read_worker_disk_space(nix_store: &Path, base_dir: &Path) -> Option<WorkerDiskSpace> {
+    let read = |dir: &Path| {
+        disk_space_of_dir(dir)
+            .inspect_err(
+                |error| warn!(%error, dir = %dir.display(), "Can't read the free disk space"),
+            )
+            .ok()
+    };
+    let (nix_store, base_dir) = (read(nix_store)?, read(base_dir)?);
+    Some(WorkerDiskSpace {
+        nix_store_free_mb: nix_store.free_bytes / BYTES_PER_MB,
+        base_dir_free_mb: base_dir.free_bytes / BYTES_PER_MB,
+        nearly_full: is_free_space_below_minimum(&nix_store)
+            || is_free_space_below_minimum(&base_dir),
     })
 }
 

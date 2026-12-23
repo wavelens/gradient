@@ -224,6 +224,7 @@ fn worker_metrics_keep_their_baseline_bytes() {
             lifetime_left_secs: None,
             exec: None,
             running_build_cpu_ram_samples: None,
+            disk_space: None,
         },
         "050000c03f800101000000c00000000000",
     );

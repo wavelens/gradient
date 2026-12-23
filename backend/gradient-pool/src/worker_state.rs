@@ -14,7 +14,7 @@ pub const OLD_WORKER_REQUEST_JOB_TIMEOUT: Duration = Duration::from_secs(25);
 
 use gradient_wire::types::{
     BuildStage, DeviceClass, DeviceRequest, ExecInventory, GradientCapabilities, GuestCapacity,
-    GuestSize, JobKind, ResourceUsageSegment,
+    GuestSize, JobKind, ResourceUsageSegment, WorkerDiskSpace,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
@@ -136,6 +136,7 @@ pub struct WorkerShared {
     pub cpu_usage_pct: Option<f32>,
     pub assigned_cpu_build_jobs_at_report: u32,
     pub ram_free_mb: Option<u64>,
+    pub disk_space: Option<WorkerDiskSpace>,
     pub disk_speed_mbps: Option<f32>,
     pub upload_speed_mbps: Option<f32>,
     pub download_speed_mbps: Option<f32>,
@@ -330,6 +331,7 @@ impl TypedWorker<Active> {
                 cpu_usage_pct: None,
                 assigned_cpu_build_jobs_at_report: 0,
                 ram_free_mb: None,
+                disk_space: None,
                 disk_speed_mbps: None,
                 upload_speed_mbps: None,
                 download_speed_mbps: None,

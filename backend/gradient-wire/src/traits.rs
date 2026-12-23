@@ -14,11 +14,17 @@ use crate::messages::{
 };
 use crate::rejection::Rejection;
 
+pub struct FinishedNarArchive {
+    pub file: std::fs::File,
+    pub sha256: [u8; 32],
+    pub size: u64,
+}
+
 #[async_trait]
 pub trait WorkerStore: Send + Sync {
     async fn has_path(&self, store_path: &str) -> Result<bool>;
 
-    async fn add_nar(&self, name: &str, nar: Vec<u8>) -> Result<String>;
+    async fn add_nar(&self, name: &str, nar: FinishedNarArchive) -> Result<String>;
 
     async fn local_store_valid_path_hashes(&self) -> Result<Vec<String>>;
 }
@@ -26,6 +32,8 @@ pub trait WorkerStore: Send + Sync {
 #[async_trait]
 pub trait DrvReader: Send + Sync {
     async fn read_drv(&self, store_path: &str) -> Result<Vec<u8>>;
+
+    async fn keep_derivation_file(&self, _store_path: &str) {}
 }
 
 #[async_trait]

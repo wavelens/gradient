@@ -293,6 +293,7 @@ pub(crate) fn worker_info(id: &str, caps: WorkerCaps) -> WorkerInfo {
         project_access: gradient_pool::ProjectAccess::AllProjects,
         cpu_usage_pct: None,
         ram_free_mb: None,
+        disk_space: None,
         ram_total_mb: 0,
         disk_speed_mbps: None,
         upload_speed_mbps: None,

@@ -837,7 +837,42 @@ async fn q15_a_long_graph_stuck_evaluation_spawns_one_drv_recovery_evaluation() 
 }
 
 #[tokio::test]
-async fn q16_the_reheal_thaws_a_timed_out_build_and_leaves_a_reproducible_failure() {
+async fn an_evaluation_stuck_on_an_input_source_that_was_never_stored_is_evaluated_again() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Waiting)
+            .waiting_reason(WaitingReason::graph_stuck(1).to_json())
+            .derivation(A)
+            .drv_cached()
+            .inputs_recorded()
+            .input_source(&format!("{D}-src"))
+            .probed()
+            .entry_point(&attr_of(A))
+            .job()
+            .output(A_OUT),
+    )
+    .await;
+    case.backdate_evaluation(e1, ago(121)).await;
+
+    case.recover_drv_stuck_evals().await;
+    assert_eq!(
+        recoveries_of(&case, e1).await.len(),
+        1,
+        "after 1: a recovery evaluation that parses the derivation again"
+    );
+    assert!(
+        !case.db.derivation(A).await.inputs_recorded,
+        "after 1: derivation(A).inputs_recorded"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn q16_the_reheal_thaws_an_aborted_build_and_leaves_failures_that_repeat() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(
         shape()
@@ -859,6 +894,13 @@ async fn q16_the_reheal_thaws_a_timed_out_build_and_leaves_a_reproducible_failur
             .drv_cached()
             .job()
             .output(B_OUT)
+            .build_status(BuildStatus::Aborted)
+            .derivation(D)
+            .inputs_recorded()
+            .probed()
+            .drv_cached()
+            .entry_point(&attr_of(D))
+            .job()
             .build_status(BuildStatus::FailedTimeout)
             .attempt(
                 AttemptOutcome::Failed,
@@ -883,8 +925,13 @@ async fn q16_the_reheal_thaws_a_timed_out_build_and_leaves_a_reproducible_failur
     let (a, b, c) = (case.sb(A).await, case.sb(B).await, case.sb(C).await);
     assert_eq!(
         (b.status, b.attempt),
-        (BuildStatus::Queued, 1),
+        (BuildStatus::Queued, 0),
         "after 1: sb(B) status and attempt"
+    );
+    assert_eq!(
+        case.sb(D).await.status,
+        BuildStatus::FailedTimeout,
+        "after 1: sb(D).status"
     );
     assert_eq!(
         c.status,
@@ -2406,6 +2453,7 @@ async fn q30_worker_leaves_lifetime_reports_still_applying() {
                 download_speed_mbps: None,
                 build_peak_ram_mb: None,
                 running_build_cpu_ram_samples: None,
+                disk_space: None,
                 exits_at: Some(std::time::Instant::now() - Duration::from_secs(1)),
                 exec: None,
             },

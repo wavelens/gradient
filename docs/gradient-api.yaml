@@ -19173,6 +19173,7 @@ components:
       - network
       - build
       - architectures
+      - disk_almost_full
       properties:
         id:
           type:
@@ -19219,6 +19220,20 @@ components:
           - integer
           - 'null'
           format: int64
+        nix_store_free_mb:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
+        base_dir_free_mb:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
+        disk_almost_full:
+          type: boolean
         exec:
           oneOf:
           - $ref: '#/components/schemas/ExecOffer'

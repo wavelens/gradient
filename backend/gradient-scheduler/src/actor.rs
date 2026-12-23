@@ -113,6 +113,7 @@ pub struct WorkerMetrics {
     pub download_speed_mbps: Option<f32>,
     pub build_peak_ram_mb: Option<Vec<(String, u64)>>,
     pub running_build_cpu_ram_samples: Option<Vec<gradient_wire::types::BuildUsageSample>>,
+    pub disk_space: Option<gradient_wire::types::WorkerDiskSpace>,
     pub exits_at: Option<Instant>,
     pub exec: Option<gradient_wire::types::ExecInventory>,
 }
@@ -356,6 +357,10 @@ pub enum SchedulerMsg {
         job_id: String,
         job_limit_exceeded: bool,
         reply: RpcReplyPort<()>,
+    },
+    RecordFailedWorker {
+        worker: String,
+        job_id: String,
     },
     ReturnUnclaimedAssignment {
         worker: String,
@@ -651,6 +656,7 @@ impl SchedulerMsg {
             Self::IsAborting { .. } => "IsAborting",
             Self::ReturnMember { .. } => "ReturnMember",
             Self::Rejected { .. } => "Rejected",
+            Self::RecordFailedWorker { .. } => "RecordFailedWorker",
             Self::ReturnUnclaimedAssignment { .. } => "ReturnUnclaimedAssignment",
             Self::Release { .. } => "Release",
             Self::JobFinished { .. } => "JobFinished",
@@ -2678,6 +2684,7 @@ impl CoreActor {
                     metrics.upload_speed_mbps,
                     metrics.download_speed_mbps,
                 );
+                core.pool.update_disk_space(&worker, metrics.disk_space);
                 core.pool
                     .observe_build_ram(&worker, metrics.build_peak_ram_mb);
                 let now = Instant::now();
@@ -2852,6 +2859,10 @@ impl CoreActor {
             } => {
                 core.return_rejected_job_to_pending(&worker, &job_id, job_limit_exceeded);
                 let _ = reply.send(());
+            }
+            SchedulerMsg::RecordFailedWorker { worker, job_id } => {
+                core.tracker
+                    .record_rejection(&worker, &job_id, Instant::now());
             }
             SchedulerMsg::ReturnUnclaimedAssignment {
                 worker,
@@ -5201,6 +5212,7 @@ mod tests {
                 download_speed_mbps: None,
                 build_peak_ram_mb: None,
                 running_build_cpu_ram_samples: None,
+                disk_space: None,
                 exits_at: None,
                 exec: None,
             },

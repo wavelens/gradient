@@ -627,6 +627,13 @@ pub struct BuildUsageSample {
     pub recent_cpu_millicores: u32,
 }
 
+#[derive(Proto, Debug, Clone, Copy, PartialEq, Eq, Default, SerdeSerialize, SerdeDeserialize)]
+pub struct WorkerDiskSpace {
+    pub nix_store_free_mb: u64,
+    pub base_dir_free_mb: u64,
+    pub nearly_full: bool,
+}
+
 #[derive(Proto, Debug, Clone, PartialEq, Default)]
 pub struct BuildMetrics {
     pub peak_ram_mb: Option<u64>,

@@ -1178,6 +1178,9 @@ pub struct BoardWorker {
     pub cpu_usage_pct: Option<f32>,
     pub ram_free_mb: Option<i64>,
     pub ram_total_mb: Option<i64>,
+    pub nix_store_free_mb: Option<u64>,
+    pub base_dir_free_mb: Option<u64>,
+    pub disk_almost_full: bool,
     pub exec: Option<gradient_pool::ExecOffer>,
 }
 
@@ -1225,6 +1228,7 @@ pub async fn get_board_workers(
         .into_iter()
         .map(|(projects, w)| {
             let accessible = projects.is_some();
+            let disk_space = w.disk_space.filter(|_| accessible);
 
             BoardWorker {
                 id: accessible.then(|| w.id.clone()),
@@ -1246,6 +1250,9 @@ pub async fn get_board_workers(
                     .then_some(w.ram_free_mb.map(|v| v as i64))
                     .flatten(),
                 ram_total_mb: accessible.then_some(w.ram_total_mb as i64),
+                nix_store_free_mb: disk_space.map(|disk| disk.nix_store_free_mb),
+                base_dir_free_mb: disk_space.map(|disk| disk.base_dir_free_mb),
+                disk_almost_full: disk_space.is_some_and(|disk| disk.nearly_full),
                 exec: w.exec.filter(|_| accessible).map(Into::into),
             }
         })
@@ -1889,6 +1896,7 @@ mod tests {
             project_access: gradient_pool::ProjectAccess::AllProjects,
             cpu_usage_pct: None,
             ram_free_mb: None,
+            disk_space: None,
             ram_total_mb: 0,
             disk_speed_mbps: None,
             upload_speed_mbps: None,

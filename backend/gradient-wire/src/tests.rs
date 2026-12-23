@@ -150,6 +150,7 @@ fn worker_metrics_from_an_older_peer_carry_no_lifetime() {
         lifetime_left_secs,
         exec: None,
         running_build_cpu_ram_samples: None,
+        disk_space: None,
     };
     let old = 41;
     let decoded =
@@ -1560,6 +1561,7 @@ fn resource_usage_phases_and_samples_round_trip_at_v76_and_default_at_v75() {
         lifetime_left_secs: None,
         exec: None,
         running_build_cpu_ram_samples: Some(vec![sample]),
+        disk_space: None,
     };
     let decoded_76 = from_bytes::<ClientMessage>(to_bytes(&msg, 76).unwrap(), 76).unwrap();
     assert_eq!(decoded_76, msg);
@@ -1585,6 +1587,37 @@ fn resource_usage_phases_and_samples_round_trip_at_v76_and_default_at_v75() {
     assert_eq!(m76, metrics);
     let m75 = from_bytes::<BuildMetrics>(to_bytes(&metrics, 75).unwrap(), 75).unwrap();
     assert!(m75.usage_phases.is_empty());
+}
+
+#[test]
+fn free_disk_space_round_trips_at_v77_and_is_absent_at_v76() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::messages::ClientMessage;
+    use crate::types::WorkerDiskSpace;
+
+    let metrics = |disk_space| ClientMessage::WorkerMetrics {
+        cpu_usage_pct: 12.0,
+        ram_free_mb: 64_000,
+        disk_speed_mbps: None,
+        upload_speed_mbps: None,
+        download_speed_mbps: None,
+        build_peak_ram_mb: None,
+        lifetime_left_secs: None,
+        exec: None,
+        running_build_cpu_ram_samples: None,
+        disk_space,
+    };
+    let full = metrics(Some(WorkerDiskSpace {
+        nix_store_free_mb: 900,
+        base_dir_free_mb: 40_000,
+        nearly_full: true,
+    }));
+
+    for (version, expected) in [(78, &full), (77, &metrics(None))] {
+        let decoded =
+            from_bytes::<ClientMessage>(to_bytes(&full, version).unwrap(), version).unwrap();
+        assert_eq!(&decoded, expected);
+    }
 }
 
 #[test]

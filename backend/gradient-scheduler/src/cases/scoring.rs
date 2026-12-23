@@ -1544,6 +1544,7 @@ async fn m13_completed_build_updates_only_the_completing_workers_store_summary()
     );
     case.check("step 5").await;
 
+    case.disconnect(W1).await;
     tokio::time::sleep(std::time::Duration::from_secs_f64(1.2)).await;
     case.requeue_transient_retries().await;
     case.admit_startable_moves().await;
@@ -1551,7 +1552,7 @@ async fn m13_completed_build_updates_only_the_completing_workers_store_summary()
     assert_eq!(
         taken.as_ref().map(|j| j.job_id().to_owned()),
         Some(first_dependent_job_key_received_by_worker_w2.clone()),
-        "after 6: W2 gets the failed dependent again"
+        "after 6: W2 gets the failed dependent again once no other worker is left"
     );
     assert_eq!(
         read_open_assignment_missing_count_and_nar_size_for_job_key(

@@ -692,6 +692,34 @@ async fn r07_a_failure_with_an_old_id_of_a_lost_worker_does_not_fail_the_build_o
 }
 
 #[tokio::test]
+async fn retry_after_a_transient_failure_goes_to_the_other_worker() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start_with(shape().one(e1, A, A_OUT), |c| {
+        c.build.retry_backoff_secs = 1;
+    })
+    .await;
+    case.connect(W1, w_all()).await;
+    let a = case.key(A).await;
+    let a1 = claim(&case, W1).await;
+    case.connect(W2, w_all()).await;
+    case.report_building(W1, &a).await;
+    case.fail(W1, &a, a1, transient("No space left on device"))
+        .await;
+
+    retry_after(&case, 1.2).await;
+    let first_worker = case.request_job(W1, JobKind::Build).await;
+    assert!(first_worker.is_none(), "after 1: W1 gets nothing");
+    let second_worker = case
+        .request_job(W2, JobKind::Build)
+        .await
+        .expect("after 1: W2 gets build:A");
+    assert_eq!(second_worker.job_id(), a, "after 1: result.job_id");
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn r08_a_transient_failure_retries_with_backoff_then_fails_permanently() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start_with(shape().one(e1, A, A_OUT), |c| {

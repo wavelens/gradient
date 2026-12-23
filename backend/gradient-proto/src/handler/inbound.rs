@@ -73,6 +73,7 @@ pub(crate) struct ActiveJob {
 
 const MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
 const TAKEOVER_DEADLINE_FALLBACK_DELAY: Duration = Duration::from_secs(60);
+const UNTRANSLATABLE_STORE_PATH: &str = "failed to translate the store path for the project";
 pub(super) const NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL: &str =
     "the node job stopped waiting for its take-over after a server restart";
 
@@ -501,6 +502,7 @@ impl<'a> InboundContext<'a> {
                 lifetime_left_secs,
                 exec,
                 running_build_cpu_ram_samples,
+                disk_space,
             } => {
                 self.spawn_worker_metrics(WorkerMetrics {
                     cpu_usage_pct,
@@ -510,6 +512,7 @@ impl<'a> InboundContext<'a> {
                     download_speed_mbps,
                     build_peak_ram_mb,
                     running_build_cpu_ram_samples,
+                    disk_space,
                     exits_at: lifetime_left_secs
                         .map(|secs| Instant::now() + std::time::Duration::from_secs(secs)),
                     exec: exec.map(|inventory| *inventory),
@@ -770,7 +773,17 @@ impl<'a> InboundContext<'a> {
                             .await;
                     }
                     _ => {
-                        warn!(peer_id = %self.peer_id, %job_id, "import request for an evaluation this session does not run");
+                        let request = ClientMessage::ImportRequest {
+                            job_id,
+                            request_id,
+                            drv_paths,
+                        };
+                        refuse(
+                            self.writer,
+                            &request,
+                            "the session does not run the evaluation",
+                        )
+                        .await;
                     }
                 }
                 true
@@ -1254,17 +1267,26 @@ impl<'a> InboundContext<'a> {
             self.active.clear_cached_input_closure_set(&job_id);
         }
 
-        let msg = ServerMessage::ImportResult {
-            job_id,
-            request_id,
-            outcome,
+        let msg = match project_mapper(&self.handles.db, project).await {
+            Some(mapper) => outbound_message(
+                ServerMessage::ImportResult {
+                    job_id,
+                    request_id,
+                    outcome,
+                },
+                &mapper,
+            ),
+            None => ServerMessage::ImportResult {
+                job_id,
+                request_id,
+                outcome: ImportOutcome::Failed {
+                    drv_path: String::new(),
+                    build_id: String::new(),
+                    status: UNTRANSLATABLE_STORE_PATH.to_owned(),
+                },
+            },
         };
-        let Some(mapper) = project_mapper(&self.handles.db, project).await else {
-            return true;
-        };
-        send_server_msg(self.writer, &outbound_message(msg, &mapper))
-            .await
-            .is_ok()
+        send_server_msg(self.writer, &msg).await.is_ok()
     }
 
     pub(super) async fn hand_out(
@@ -3228,6 +3250,50 @@ mod assignment_response_tests {
                 outcome: ImportOutcome::Unknown { drv_path },
                 ..
             } if request_id == "r1" && drv_path == asked
+        ));
+
+        let completed = ImportOutcome::Completed {
+            realisations: Vec::new(),
+        };
+        let relayed = ctx
+            .send_import_result_to_worker_and_clear_cached_input_closure_set_if_completed(
+                JOB.into(),
+                "r2".into(),
+                completed,
+            )
+            .await;
+        assert!(relayed);
+        assert!(matches!(
+            decode(sent.try_recv().expect("an answer")),
+            ServerMessage::ImportResult {
+                request_id,
+                outcome: ImportOutcome::Failed { .. },
+                ..
+            } if request_id == "r2"
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_import_request_of_an_evaluation_the_session_does_not_run_gets_an_answer() {
+        use super::fixture::{TestSession, decode};
+        use gradient_wire::types::ImportOutcome;
+
+        let state = test_state(empty_db());
+        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
+        let (mut ctx, uploads) = session.split();
+
+        let import = ClientMessage::ImportRequest {
+            job_id: "gone".into(),
+            request_id: "r1".into(),
+            drv_paths: vec!["/nix/store/a.drv".into()],
+        };
+        assert!(ctx.handle(import, uploads).await);
+        assert!(matches!(
+            decode(sent.try_recv().expect("an answer")),
+            ServerMessage::ImportResult {
+                outcome: ImportOutcome::Unknown { .. },
+                ..
+            }
         ));
     }
 

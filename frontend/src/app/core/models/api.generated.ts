@@ -370,6 +370,9 @@ export interface BoardWorker {
   cpu_usage_pct?: number | null;
   ram_free_mb?: number | null;
   ram_total_mb?: number | null;
+  nix_store_free_mb?: number | null;
+  base_dir_free_mb?: number | null;
+  disk_almost_full: boolean;
   exec?: ExecOffer | null;
 }
 

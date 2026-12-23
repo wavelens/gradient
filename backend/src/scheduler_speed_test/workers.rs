@@ -438,6 +438,7 @@ async fn send_worker_metrics(peer: &ProtoPeer, cpu_usage_pct: f32) -> anyhow::Re
         lifetime_left_secs: None,
         exec: None,
         running_build_cpu_ram_samples: None,
+        disk_space: None,
     })
     .await?;
     Ok(())

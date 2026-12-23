@@ -2204,11 +2204,12 @@ impl JobTracker {
             .into_iter()
             .find_map(|(worker_id, missing_inputs)| {
                 let caps = caps_of(&worker_id);
-                let rejected: HashSet<String> = self
-                    .worker_rejected_job(&worker_id, job_id, Instant::now())
-                    .then(|| job_id.to_owned())
-                    .into_iter()
-                    .collect();
+                let now = Instant::now();
+                let rejected: HashSet<String> = (self.worker_rejected_job(&worker_id, job_id, now)
+                    && self.has_other_capable_worker(&worker_id, job_id, job, now))
+                .then(|| job_id.to_owned())
+                .into_iter()
+                .collect();
                 let worker_ctx = WorkerContext {
                     rejected_job_ids: Some(&rejected),
                     ..worker_context_of(Some(&worker_id), caps.as_ref())

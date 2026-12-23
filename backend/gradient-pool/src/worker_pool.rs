@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gradient_wire::types::{
     BuildMetrics, BuildStage, BuildUsageSample, DeviceRequest, ExecInventory, GradientCapabilities,
-    GuestSize, JobKind, ResourceUsageSegment,
+    GuestSize, JobKind, ResourceUsageSegment, WorkerDiskSpace,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
@@ -346,6 +346,12 @@ impl WorkerPool {
     pub fn update_exec_inventory(&mut self, id: &str, exec: Option<ExecInventory>) {
         if let Some(slot) = self.workers.get_mut(id) {
             slot.shared_mut().exec = exec;
+        }
+    }
+
+    pub fn update_disk_space(&mut self, id: &str, disk_space: Option<WorkerDiskSpace>) {
+        if let Some(slot) = self.workers.get_mut(id) {
+            slot.shared_mut().disk_space = disk_space;
         }
     }
 
@@ -1075,6 +1081,7 @@ impl WorkerPool {
             project_access: s.project_access.clone(),
             cpu_usage_pct: s.cpu_usage_pct,
             ram_free_mb: s.ram_free_mb,
+            disk_space: s.disk_space,
             ram_total_mb: s.ram_total_mb,
             disk_speed_mbps: s.disk_speed_mbps,
             upload_speed_mbps: s.upload_speed_mbps,
@@ -1123,6 +1130,7 @@ pub struct WorkerInfo {
     pub project_access: ProjectAccess,
     pub cpu_usage_pct: Option<f32>,
     pub ram_free_mb: Option<u64>,
+    pub disk_space: Option<WorkerDiskSpace>,
     pub ram_total_mb: u64,
     pub disk_speed_mbps: Option<f32>,
     pub upload_speed_mbps: Option<f32>,

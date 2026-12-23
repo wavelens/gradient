@@ -14,7 +14,7 @@ use crate::types::{
     EvalMessageLevel, EvalProgress, EvalShardSpec, ExecInventory, FinishedShard,
     GitSshHostKeyObservation, GradientCapabilities, InputOutcome, JobKind, JobPhaseSpan,
     JobUpdateKind, QueryMode, RunningAssignment, UploadMetadata, UploadObject, UploadedNar,
-    VmStateKind, WorkerReportAssignment,
+    VmStateKind, WorkerDiskSpace, WorkerReportAssignment,
 };
 
 #[derive(Proto, Debug, Clone, PartialEq)]
@@ -63,6 +63,8 @@ pub enum ClientMessage {
         exec: Option<Box<ExecInventory>>,
         #[proto(76, default)]
         running_build_cpu_ram_samples: Option<Vec<BuildUsageSample>>,
+        #[proto(78, default)]
+        disk_space: Option<WorkerDiskSpace>,
     },
 
     AssignJobResponse {

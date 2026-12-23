@@ -40,6 +40,10 @@ Builds only go to workers supporting the derivation's system (e.g. `aarch64-linu
 
 The scheduler will score each queued job among the matching workers. The scheduler will also keep heavy builds and evaluations away from workers lacking free memory for the predicted peak. Earlier builds are the source of this prediction. `services.gradient.worker.build.metrics` can record the per-build measurements behind this prediction. The same measurements let the scheduler limit parallel builds per worker.
 
+## Free Disk Space
+
+Workers with less than 2 GiB of free disk space don't accept new jobs. The limit is 5% of the size on smaller disks. Workers inspect the disk for the base directory and the disk for the Nix store. New jobs start again once enough free space is available.
+
 ## Zones
 
 Workers in a single datacenter can share a zone label, `services.gradient.worker.zone`. By default, workers carry no label. A [cluster job](../contributors/scheduler/clusters.md) that needs a fast interconnect places all of its members in one zone. Workers without a label together form one unnamed zone.

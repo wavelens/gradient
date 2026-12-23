@@ -49,7 +49,7 @@ const busyPercent = (busy: number, capacity: number) => Math.round((busy / capac
                   <a [routerLink]="links.project(p.name)">{{ p.display_name || p.name }}</a>@if (!last) {, }
                 } @empty { - }
               </td>
-              <td>{{ w.draining ? 'draining' : 'active' }}</td>
+              <td>{{ w.draining ? 'draining' : w.disk_almost_full ? 'disk full' : 'active' }}</td>
               <td>{{ w.assigned_jobs }}/{{ w.max_concurrent_builds }}</td>
               <td class="job-board-table-cell-hidden-on-phone">{{ w.cpu_usage_pct != null ? percent(w.cpu_usage_pct) : '-' }}</td>
               <td class="job-board-table-cell-hidden-on-phone">{{ megabytes(w.ram_free_mb) }}</td>
