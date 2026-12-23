@@ -12,7 +12,7 @@ use gradient_types::input::check_allowed_uri_prefix_has_remote_nix_scheme;
 use gradient_types::input::check_task_name;
 use gradient_types::triggers::TriggerType;
 use gradient_types::wildcard::Wildcard;
-use gradient_types::{ActionType, RepositoryLocation};
+use gradient_types::{ActionType, RepositoryUrl};
 use sea_orm::Iterable;
 use std::collections::{HashMap, HashSet};
 
@@ -55,14 +55,7 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
             );
         }
 
-        if !task.repository.starts_with("http") && !task.repository.starts_with("git") {
-            errors.push(
-                format!("tasks.{}.repository", task.name),
-                "Repository URL must start with http or git",
-            );
-        }
-
-        if let Err(e) = RepositoryLocation::check(&task.repository) {
+        if let Err(e) = task.repository.parse::<RepositoryUrl>() {
             errors.push(format!("tasks.{}.repository", task.name), e.to_string());
         }
 

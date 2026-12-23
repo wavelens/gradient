@@ -307,6 +307,7 @@ async fn https_git_input_with_stored_https_credential_is_assigned_only_to_secret
         "x-access-token",
         "encrypted".into(),
         None,
+        false,
     )
     .await
     .unwrap();
@@ -539,6 +540,7 @@ async fn two_projects_fetching_one_pinned_https_git_input_with_stored_credential
         "x-access-token",
         "encrypted".into(),
         None,
+        false,
     )
     .await
     .unwrap();
@@ -1696,6 +1698,7 @@ async fn store_example_invalid_https_git_credential_in_project(
         "x-access-token",
         "encrypted".into(),
         None,
+        false,
     )
     .await
     .unwrap();

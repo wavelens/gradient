@@ -365,7 +365,7 @@ fn basic_credential_from_url_user_info(url: &Url) -> Option<HttpUpstreamCredenti
     })
 }
 
-fn decode_percent_encoded_url_user_or_password(text: &str) -> String {
+pub fn decode_percent_encoded_url_user_or_password(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;

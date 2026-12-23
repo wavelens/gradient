@@ -110,6 +110,7 @@ pub async fn save_project_git_https_credential_for_host(
         &body.username,
         encrypted,
         Some(user.id),
+        false,
     )
     .await?;
     audit

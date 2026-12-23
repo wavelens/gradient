@@ -63,6 +63,7 @@ impl<'a> StateApplicator<'a> {
                     &declared.username,
                     encrypted,
                     None,
+                    false,
                 )
                 .await?;
             }
@@ -72,6 +73,7 @@ impl<'a> StateApplicator<'a> {
         let mut removed = 0usize;
         for row in stored
             .iter()
+            .filter(|row| !row.taken_from_repository_address)
             .filter(|row| !declared_hosts.contains(&row.host))
         {
             if credentials::delete(self.db, project_id, row.id).await? {

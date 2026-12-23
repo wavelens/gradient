@@ -117,6 +117,8 @@ pub(super) async fn apply_state_to_database(
         app.unmark_removed_entities(config, settings.delete_state, &state_users)
             .await?;
     }
+    crate::url_credential_migration::move_credentials_from_urls(&transaction, crypt_secret_file)
+        .await?;
     transaction.commit().await?;
 
     tracing::info!("State applied successfully");

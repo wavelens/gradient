@@ -224,6 +224,7 @@ async fn declarative_state_managed_project_refuses_saving_and_deleting_https_git
         "ci",
         "encrypted".into(),
         None,
+        false,
     )
     .await
     .unwrap();
@@ -297,6 +298,7 @@ async fn delete_https_git_credential_of_other_project_returns_404_and_keeps_cred
         "ci",
         "encrypted".into(),
         None,
+        false,
     )
     .await
     .unwrap();
@@ -329,6 +331,7 @@ async fn delete_https_git_credential_by_id_removes_it_from_list() {
         "ci",
         "encrypted".into(),
         None,
+        false,
     )
     .await
     .unwrap();

@@ -14,6 +14,7 @@ mod postgres_state_nix_channels_tests;
 mod project_member_list_apply_tests;
 mod referenced_user_role_removal_tests;
 mod unknown_state_file_fields_tests;
+mod url_credential_migration_tests;
 
 use super::StateConfiguration;
 use fixtures::{

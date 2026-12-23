@@ -7,6 +7,7 @@
 mod config;
 pub mod export;
 mod provisioning;
+mod url_credential_migration;
 mod validation;
 
 pub use config::*;
@@ -14,7 +15,7 @@ pub use export::export_state;
 pub use validation::{ValidationError, ValidationResult};
 
 use gradient_types::ids::ServerInstanceId;
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, TransactionTrait};
 use std::path::Path;
 
 pub struct StateCheckSettings {
@@ -50,6 +51,11 @@ pub async fn load_and_apply_state(
 ) -> Result<Vec<gradient_db::status::TransitionChange>, Box<dyn std::error::Error>> {
     let Some(path) = state_file_path else {
         tracing::info!("No state file configured, skipping state management");
+        let transaction = db.begin().await?;
+        gradient_db::state_file_lock::acquire_apply_lock(&transaction).await?;
+        url_credential_migration::move_credentials_from_urls(&transaction, crypt_secret_file)
+            .await?;
+        transaction.commit().await?;
         return Ok(Vec::new());
     };
 
@@ -70,6 +76,23 @@ pub async fn load_and_apply_state(
             error_messages.join("\n")
         )
         .into());
+    }
+
+    for task in config.tasks.values() {
+        let override_urls = task
+            .flake_input_overrides
+            .values()
+            .filter_map(|input| input.url.as_deref());
+        if std::iter::once(task.repository.as_str())
+            .chain(override_urls)
+            .any(|url| gradient_types::input::redact_credentials(url) != url)
+        {
+            tracing::warn!(
+                task = %task.name,
+                project = %task.project,
+                "Repository URLs in the state file include logins. Declare those logins in the project's git_https_credentials option instead. Later releases reject such URLs."
+            );
+        }
     }
 
     tracing::info!("State configuration validated successfully");

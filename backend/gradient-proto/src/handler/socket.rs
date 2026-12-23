@@ -571,6 +571,7 @@ mod tests {
             "x-access-token",
             encrypted,
             None,
+            false,
         )
         .await
         .unwrap();

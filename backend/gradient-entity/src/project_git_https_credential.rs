@@ -21,6 +21,7 @@ pub struct Model {
     pub password: String,
     pub updated_by: Option<UserId>,
     pub updated_at: NaiveDateTime,
+    pub taken_from_repository_address: bool,
 }
 
 impl std::fmt::Debug for Model {
@@ -33,6 +34,10 @@ impl std::fmt::Debug for Model {
             .field("password", &"[redacted]")
             .field("updated_by", &self.updated_by)
             .field("updated_at", &self.updated_at)
+            .field(
+                "taken_from_repository_address",
+                &self.taken_from_repository_address,
+            )
             .finish()
     }
 }

@@ -1338,6 +1338,7 @@ async fn https_repository_flake_job_needs_worker_with_secrets() {
         "x-access-token",
         "encrypted".into(),
         None,
+        false,
     )
     .await
     .unwrap();
@@ -1387,6 +1388,7 @@ async fn test_unapproved_fork_pull_request_https_evaluation_withholds_project_se
         "x-access-token",
         "encrypted".into(),
         None,
+        false,
     )
     .await
     .unwrap();
@@ -1480,6 +1482,7 @@ async fn a_queued_evaluation_with_a_stored_https_credential_waits_on_secrets_and
         "x-access-token",
         "encrypted".into(),
         None,
+        false,
     )
     .await
     .unwrap();
@@ -1532,6 +1535,7 @@ async fn a_queued_evaluation_without_project_credentials_does_not_wait_on_secret
         "x-access-token",
         "encrypted".into(),
         None,
+        false,
     )
     .await
     .unwrap();

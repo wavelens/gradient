@@ -30,6 +30,7 @@ use gradient_types::*;
 use sea_orm::ConnectionTrait;
 use tracing::instrument;
 
+pub use allowlisted_git_smart_http_subtransport::decode_percent_encoded_url_user_or_password;
 pub use changed_paths::ComparisonBaseCommit;
 pub use checkout::{
     FetchedCommitInTemporaryBareRepository, SubmoduleFetch, checkout_commit, checkout_commit_into,

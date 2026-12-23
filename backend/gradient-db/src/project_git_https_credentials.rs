@@ -19,11 +19,13 @@ crate::sql! {
          WHERE project = $1 AND host = $2",
         params = [ProjectId, Text("github.com")];
     UPSERT_PROJECT_GIT_HTTPS_CREDENTIAL = "INSERT INTO project_git_https_credential \
-         (id, project, host, username, password, updated_by, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         (id, project, host, username, password, updated_by, updated_at, \
+         taken_from_repository_address) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (project, host) DO UPDATE SET \
          username = EXCLUDED.username, password = EXCLUDED.password, \
-         updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at \
+         updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at, \
+         taken_from_repository_address = EXCLUDED.taken_from_repository_address \
          RETURNING *",
         params = [
             NewUuid,
@@ -33,6 +35,7 @@ crate::sql! {
             Text("encrypted"),
             UserId,
             Now,
+            Bool(false),
         ];
     DELETE_PROJECT_GIT_HTTPS_CREDENTIAL_BY_ID = "DELETE FROM project_git_https_credential \
          WHERE id = $1 AND project = $2",
@@ -90,6 +93,7 @@ pub async fn upsert<C: ConnectionTrait>(
     username: &str,
     encrypted_password: String,
     updated_by: Option<UserId>,
+    taken_from_repository_address: bool,
 ) -> Result<MProjectGitHttpsCredential, DbErr> {
     MProjectGitHttpsCredential::find_by_statement(UPSERT_PROJECT_GIT_HTTPS_CREDENTIAL.bind([
         Value::Uuid(Some(ProjectGitHttpsCredentialId::now_v7().into_inner())),
@@ -99,6 +103,7 @@ pub async fn upsert<C: ConnectionTrait>(
         Value::String(Some(encrypted_password)),
         Value::Uuid(updated_by.map(UserId::into_inner)),
         Value::ChronoDateTime(Some(gradient_types::now())),
+        taken_from_repository_address.into(),
     ]))
     .one(db)
     .await?
@@ -146,9 +151,17 @@ mod tests {
     async fn an_upsert_for_the_same_project_and_host_replaces_the_credential() {
         let (db, project) = database_with_project().await;
         let conn = db.connection();
-        let first = upsert(&conn, project, "github.com", "ci", "old".into(), None)
-            .await
-            .expect("the first credential is written");
+        let first = upsert(
+            &conn,
+            project,
+            "github.com",
+            "ci",
+            "old".into(),
+            None,
+            false,
+        )
+        .await
+        .expect("the first credential is written");
         let second = upsert(
             &conn,
             project,
@@ -156,6 +169,7 @@ mod tests {
             "x-access-token",
             "new".into(),
             Some(rows::user().id),
+            false,
         )
         .await
         .expect("the second credential replaces the first");
@@ -166,6 +180,7 @@ mod tests {
             "ci",
             "other".into(),
             None,
+            false,
         )
         .await
         .expect("a credential for another host is written");
@@ -194,9 +209,17 @@ mod tests {
     async fn a_credential_is_deleted_only_through_its_own_project() {
         let (db, project) = database_with_project().await;
         let conn = db.connection();
-        let credential = upsert(&conn, project, "github.com", "ci", "secret".into(), None)
-            .await
-            .expect("the credential is written");
+        let credential = upsert(
+            &conn,
+            project,
+            "github.com",
+            "ci",
+            "secret".into(),
+            None,
+            false,
+        )
+        .await
+        .expect("the credential is written");
 
         assert!(
             !delete(&conn, ProjectId::now_v7(), credential.id)
@@ -221,9 +244,17 @@ mod tests {
     async fn deleting_the_project_removes_its_credentials() {
         let (db, project) = database_with_project().await;
         let conn = db.connection();
-        upsert(&conn, project, "github.com", "ci", "secret".into(), None)
-            .await
-            .expect("the credential is written");
+        upsert(
+            &conn,
+            project,
+            "github.com",
+            "ci",
+            "secret".into(),
+            None,
+            false,
+        )
+        .await
+        .expect("the credential is written");
 
         EProject::delete_by_id(project)
             .exec(&conn)
