@@ -13,7 +13,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use gradient_redact::SecretRedactor;
 use gradient_util::shutdown::Shutdown;
-use gradient_wire::guest::{GuestMount, GuestNetwork, GuestRelay, GuestRelayKind, RunJob};
+use gradient_wire::guest::{
+    GuestMount, GuestNetwork, GuestRelay, GuestRelayKind, GuestSecret, RunJob,
+};
 use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
 use nix::unistd::{Group, User};
 use tokio::fs::File;
@@ -64,7 +66,7 @@ async fn prepare_steps(job: &RunJob, tasks: &Shutdown) -> Result<PreparedJob> {
     }
     write_context(job).await?;
     write_cli_config(&job.context).await?;
-    write_secrets(job).await?;
+    write_secrets(Path::new(SECRETS_DIR), &job.secrets).await?;
     write_phase_payload(job).await?;
     if job.work_disk {
         mount_work_disk(Path::new(WORK_DISK)).await?;
@@ -101,18 +103,17 @@ async fn write_context(job: &RunJob) -> Result<()> {
     write_file(Path::new(CONTEXT_FILE), &json, 0o400).await
 }
 
-async fn write_secrets(job: &RunJob) -> Result<()> {
-    if job.secrets.is_empty() {
+async fn write_secrets(dir: &Path, secrets: &[GuestSecret]) -> Result<()> {
+    if secrets.is_empty() {
         return Ok(());
     }
 
-    let dir = Path::new(SECRETS_DIR);
     tokio::fs::create_dir_all(dir).await?;
-    give_to_program_user(dir, 0o500).await?;
-    for secret in &job.secrets {
+    give_to_program_user(dir, 0o700).await?;
+    for secret in secrets {
         write_file(&dir.join(&secret.name), secret.value.expose(), 0o400).await?;
     }
-    Ok(())
+    give_to_program_user(dir, 0o500).await
 }
 
 async fn write_phase_payload(job: &RunJob) -> Result<()> {

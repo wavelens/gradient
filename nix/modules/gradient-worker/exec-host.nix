@@ -93,11 +93,14 @@ in {
           ];
           BindReadOnlyPaths = [ "${cfg.baseDir}/host-agent-sources/%i:/run/gradient-work-source" ];
           KillMode = "control-group";
+          MemoryMax = lib.mkDefault "80%";
           OOMPolicy = "continue";
           NoNewPrivileges = true;
           PrivateTmp = true;
           ProtectHome = "tmpfs";
+          ProtectProc = "invisible";
           ProtectSystem = "strict";
+          TemporaryFileSystem = "/dev/shm:mode=1777";
         };
       };
     };
