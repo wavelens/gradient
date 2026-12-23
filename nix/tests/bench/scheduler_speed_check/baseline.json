@@ -1,14 +1,23 @@
 {
   "reference_wall_ms": null,
   "limits_per_build": {
-    "transactions": 1000000000,
-    "statements": 1000000000,
-    "writer_messages": 1000000000,
-    "writer_transactions": 1000000000,
-    "retried_writer_transactions": 1000000000,
-    "writer_savepoint_count": 1000000000,
-    "frames_to_server": 1000000000,
-    "frames_from_server": 1000000000
+    "transactions": 25,
+    "statements": 35,
+    "writer_messages": 5,
+    "writer_transactions": 0.6,
+    "retried_writer_transactions": 0.05,
+    "writer_savepoint_count": 0.05,
+    "frames_to_server": 10,
+    "frames_from_server": 5
   },
-  "spread_per_build": {}
+  "spread_per_build": {
+    "transactions": [20.54, 21.38],
+    "statements": [27.59, 29.85],
+    "writer_messages": [4.1, 4.13],
+    "writer_transactions": [0.34, 0.41],
+    "retried_writer_transactions": [0, 0],
+    "writer_savepoint_count": [0, 0],
+    "frames_to_server": [9.08, 9.08],
+    "frames_from_server": [4.13, 4.15]
+  }
 }

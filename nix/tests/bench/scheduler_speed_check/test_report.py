@@ -148,6 +148,13 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("transactions", failures[0])
 
+    def test_every_limit_is_near_the_largest_measured_count(self):
+        shipped = json.loads((pathlib.Path(__file__).resolve().parent / "baseline.json").read_text())
+        self.assertEqual(shipped["limits_per_build"].keys(), shipped["spread_per_build"].keys())
+        for name, limit in shipped["limits_per_build"].items():
+            largest = shipped["spread_per_build"][name][1]
+            self.assertLessEqual(limit, max(0.1, 1.5 * largest), name)
+
     def test_a_count_at_its_limit_passes(self):
         self.assertEqual(speed_check_failures(measurements(), baseline()), [])
 

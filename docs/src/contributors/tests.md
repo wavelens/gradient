@@ -36,7 +36,8 @@ Test structure and the patterns new tests follow. The source tree is the catalog
 |---|---|
 | `nix flake check` | All checks listed below |
 | `nix build .#checks.x86_64-linux.unittest` | Backend tests (nextest, followed by doc tests and the [scheduler speed check](#scheduler-speed-check)) against a disposable Postgres 19 |
-| `nix build .#checks.x86_64-linux.cli-unittest` | CLI tests |
+| `nix build .#checks.x86_64-linux.cli-unittest` | Tests of the CLI and the connector |
+| `nix build .#checks.x86_64-linux.frontend-unittest` | Frontend tests |
 | `nix build .#checks.x86_64-linux.gradient-<name>` | A single VM test |
 | `nix build .#checks.x86_64-linux.gradient-openapi-response-check` | Schemathesis run against the API, about 13 minutes at the server rate limit of 5 requests per second |
 | `nix build .#gradient-evalbench` | The eval benchmark, kept outside `nix flake check` |
@@ -65,12 +66,13 @@ The ignored tests in `scheduler_speed_test` follow the documentation tests under
 - Phase boundary: chain phase from first build assignment to first assignment of a wide-level build. Startup: time from evaluation claim to first build assignment. Report lines show startup as a separate line outside the chain phase.
 - Report values: efficiency (optimal divided by measured), server overhead for each chain step, and builds per second in the wide phase.
 - `write_report.py`: each count divided by the number of builds and compared to the limits in `baseline.json`.
+- `spread_per_build` in `baseline.json`: smallest and largest count of earlier runs. A limit can be at most 1.5 times the largest count. Update both values together after an intended change.
 - Failure: a count above its limit, or a wall time above 3x `reference_wall_ms`.
 - No wall-time check while `reference_wall_ms` is `null`.
 - Dispatch to busy workers: second ignored test `measure_dispatch_to_busy_workers`. 32 simulated workers with 4 slots each form the test setup. Active jobs each add 50% to the CPU usage that workers report. Two jobs saturate a worker. The simulated workers report CPU every 10 seconds. That interval is the heartbeat interval of a real worker. Old CPU reports come back in this test. Those reports block a freed slot until the next report. Start with a single chain build. All wide builds then become ready at once.
 - Busy worker size: `SPEED_TEST_WORKERS` and `SPEED_TEST_SLOTS_PER_WORKER` set workers and slots in both tests (default: 16 x 128 in the main test, 32 x 4 here). Use `SPEED_TEST_BUSY_DERIVATIONS` to set the number of derivations. The default can keep the wide phase busy at half the optimal rate. The wide phase can stay busy for at least 3 CPU report intervals. At least 1,000 builds wait in the queue. Use `SPEED_TEST_CPU_PERCENT_PER_BUILD` to set CPU usage that each running job can add to the simulated worker report (default: 0 in the main test, 50 here). Simulated builds wait for the server to check all builds against the upstream cache. The test can then measure dispatch only.
 - Busy worker output: `busy_workers_dispatch.json` in `SPEED_TEST_JSON_DIR`. The fields give the time from a freed slot on the same worker to the next assignment (median, 95th percentile, max, count). They give ready to dispatched time, steady build per second and wall time of the wide phase against the optimum. They also give time of a dispatch step and busy time of the scheduler. `write_report.py` can add the section Dispatch to Busy Workers to `index.html` and one line to `summary.txt`. Limits don't apply yet.
-- The two ignored tests share Postgres statistics and CPU. Nextest can run them one after the other with `--test-threads 1`.
+- The ignored tests share Postgres statistics and CPU. Nextest can run them one after the other with `--test-threads 1`.
 
 | Output file | Content |
 |---|---|
