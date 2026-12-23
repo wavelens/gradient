@@ -45,7 +45,13 @@ describe('form to connect to a git host', () => {
   it('shortens repository URL to host URL', () => {
     expect(gitHostBaseUrl('https://git.example.com/acme/app.git')).toBe('https://git.example.com');
     expect(gitHostBaseUrl('git@git.example.com:acme/app.git')).toBe('https://git.example.com');
-    expect(gitHostBaseUrl('https://example.com/forgejo')).toBe('https://example.com/forgejo');
+    expect(gitHostBaseUrl('ssh://git@git.example.com:2222/acme/app.git')).toBe('https://git.example.com');
+    expect(gitHostBaseUrl('http://git.example.com:8080/acme/app.git')).toBe('http://git.example.com:8080');
+  });
+
+  it('keeps the path of an address that is no repository URL', () => {
+    expect(gitHostBaseUrl('https://example.com/forgejo/')).toBe('https://example.com/forgejo');
+    expect(gitHostBaseUrl('https://example.com/tools/gitlab')).toBe('https://example.com/tools/gitlab');
   });
 
   it('prefills type and host from the repository URL', () => {

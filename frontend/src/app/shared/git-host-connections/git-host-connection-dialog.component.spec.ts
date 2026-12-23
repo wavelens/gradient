@@ -154,7 +154,7 @@ describe('GitHostConnectionDialogComponent', () => {
   it('warns that the access token must be re-entered when the host or host type changes and not when only the host URL path changes', () => {
     const { fixture, component } = render();
     const tokenField = () => document.getElementById('connection-access-token') as HTMLInputElement;
-    const warning = () => document.querySelector('.field-warning')?.textContent ?? '';
+    const warning = () => tokenField().closest('gr-form-field')?.querySelector('.field-warning')?.textContent ?? '';
     component.openEdit(saved);
     component.form.update((form) => ({ ...form, base_url: 'https://git.example.com/forgejo' }));
     fixture.detectChanges();
@@ -170,6 +170,18 @@ describe('GitHostConnectionDialogComponent', () => {
     component.form.update((form) => ({ ...form, access_token: 'new-token' }));
     fixture.detectChanges();
     expect(warning()).toBe('');
+  });
+
+  it('points at the path of a typed host URL and not at the path of the stored one', () => {
+    const stored = { ...saved, base_url: 'https://git.example.com/forgejo' };
+    const { fixture, component } = render({ get: stored });
+    const warning = () => document.getElementById('connection-base-url')!.closest('gr-form-field')?.querySelector('.field-warning')?.textContent ?? '';
+    component.openEdit(stored);
+    fixture.detectChanges();
+    expect(warning()).toBe('');
+    component.form.update((form) => ({ ...form, base_url: 'https://git.example.com/acme' }));
+    fixture.detectChanges();
+    expect(warning()).toContain('"/acme"');
   });
 
   it.each([

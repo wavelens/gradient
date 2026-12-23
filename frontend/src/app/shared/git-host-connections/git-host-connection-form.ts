@@ -43,7 +43,7 @@ export function getInvalidHostNames(hosts: readonly string[]): string[] {
 }
 
 export function emptyGitHostConnectionForm(prefill: { git_host_type?: string | null; base_url?: string | null } = {}): GitHostConnectionFormValue {
-  const base_url = prefill.base_url ? gitHostBaseUrl(prefill.base_url) : '';
+  const base_url = prefill.base_url ? gitHostBaseUrl(prefill.base_url, true) : '';
   return {
     git_host_type: (prefill.git_host_type as GitHostType | null | undefined) ?? knownGitHostType(base_url) ?? 'forgejo',
     base_url,
@@ -73,19 +73,15 @@ export function gitHostConnectionFormFromResponse(connection: GitHostConnectionR
   };
 }
 
-export function gitHostBaseUrl(text: string): string {
+export function gitHostBaseUrl(text: string, isRepositoryUrl = /\.git\/*$/.test(text.trim())): string {
   const value = text.trim();
   if (!value) return '';
   const host = repositoryHost(value);
   if (!host) return value;
   try {
     const url = new URL(value);
-    const segments = url.pathname.split('/').filter(Boolean);
-    if ((url.protocol === 'https:' || url.protocol === 'http:') && segments.length < 2) {
-      return `${url.origin}${segments.length ? '/' + segments[0] : ''}`;
-    }
-    const port = url.protocol === 'https:' || url.protocol === 'http:' ? url.port : '';
-    return `${url.protocol === 'http:' ? 'http' : 'https'}://${host}${port ? ':' + port : ''}`;
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return `https://${host}`;
+    return isRepositoryUrl ? url.origin : url.origin + url.pathname.replace(/\/+$/, '');
   } catch {
     return `https://${host}`;
   }

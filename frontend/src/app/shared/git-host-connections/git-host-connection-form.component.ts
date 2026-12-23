@@ -36,7 +36,7 @@ import { GitHostOAuthSignInComponent } from './git-host-oauth-sign-in.component'
       <gr-select inputId="connection-host-type" [options]="gitHostOptions" optionLabel="label" optionValue="value"
         [ngModel]="value().git_host_type" (ngModelChange)="patch({ git_host_type: $event })" />
     </gr-form-field>
-    <gr-form-field label="Host URL" for="connection-base-url" required [invalid]="!!shownErrors().base_url" [error]="shownErrors().base_url ?? ''">
+    <gr-form-field label="Host URL" for="connection-base-url" required [invalid]="!!shownErrors().base_url" [error]="shownErrors().base_url ?? ''" [warning]="hostUrlPathHint()">
       <input grInput id="connection-base-url" [ngModel]="value().base_url" (ngModelChange)="patch({ base_url: $event })"
         (paste)="takeHostFromPastedUrl($event)" (blur)="normalizeHostUrl()" placeholder="https://git.example.com" />
     </gr-form-field>
@@ -131,6 +131,12 @@ export class GitHostConnectionFormComponent {
     source: this.advancedHasShownErrors,
     computation: (hasErrors, previous) =>
       hasErrors || (previous ? previous.value : untracked(() => this.focusWebhookSecret() || !!this.context().editing?.managed || hasNonDefaultAdvancedSettings(this.value(), this.context()))),
+  });
+
+  hostUrlPathHint = computed(() => {
+    const address = gitHostBaseUrl(this.value().base_url);
+    const path = URL.parse(address)?.pathname ?? '/';
+    return path === '/' || address === this.context().editing?.base_url ? null : `The address includes the path "${path}". Delete that path when the path names an organization or repository.`;
   });
 
   offersOAuthSignIn = computed(() => {
