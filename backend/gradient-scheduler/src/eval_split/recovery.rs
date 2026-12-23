@@ -17,13 +17,14 @@ impl Scheduler {
             return false;
         }
 
-        let planned = match self.split_of(job_id).await {
-            Ok(split) => split.is_some_and(|(split, _)| split.planned_at.is_some()),
-            Err(e) => {
-                warn!(%job_id, error = %e, "split evaluation lookup failed");
-                false
-            }
+        let split = self.split_of(job_id).await.unwrap_or_else(|e| {
+            warn!(%job_id, error = %e, "split evaluation lookup failed");
+            None
+        });
+        let Some((split, index)) = split else {
+            return false;
         };
+        let planned = split.planned_at.is_some();
         let lost = matches!(
             report.outcome(),
             MemberOutcome::Failed | MemberOutcome::Lost
@@ -32,7 +33,8 @@ impl Scheduler {
             self.return_lost_shards(job_id).await;
         }
 
-        planned
+        let only_member_with_source_lost = lost && index == 0 && split.source_store_path.is_none();
+        planned && !only_member_with_source_lost
     }
 
     async fn return_lost_shards(&self, job_id: &str) {
@@ -90,7 +92,7 @@ fn shard_error(shard: &FailedShard) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::{AttemptMember, AttemptState, PendingCluster};
+    use crate::cluster::{AttemptMember, AttemptState, Fate, PendingCluster};
     use crate::jobs::{PendingJob, eval_job_key};
     use crate::test_jobs::eval_job;
     use gradient_entity::eval_shard::{EvalShardState, Model as MEvalShard};
@@ -141,6 +143,46 @@ mod tests {
             planned: false,
             exec: None,
         }
+    }
+
+    async fn verdict_after_losing_the_primary(
+        source_stored: bool,
+    ) -> Vec<(ClusterAttemptId, Fate)> {
+        let evaluation = EvaluationId::now_v7();
+        let cluster = ClusterJobId::now_v7();
+        let (primary, companion) = (eval_job_key(evaluation, 0), eval_job_key(evaluation, 1));
+        let db = mock_db()
+            .append_query_results([vec![MEvalSplit {
+                evaluation,
+                cluster_job: cluster,
+                planned_at: Some(gradient_types::now()),
+                source_store_path: source_stored.then(|| "/nix/store/source".into()),
+                ..Default::default()
+            }]])
+            .append_query_results([Vec::<MEvalShard>::new()])
+            .into_connection();
+        let scheduler = Scheduler::new(TestState::new().worker_db(db).build());
+        let members = vec![member(primary.clone(), true), member(companion, false)];
+        scheduler
+            .cluster
+            .book
+            .open(ClusterAttemptId::now_v7(), attempt(cluster, members))
+            .await;
+
+        let lost = MemberReport::Lost {
+            job: PendingJob::Eval(eval_job(ProjectId::now_v7())),
+            assignment_id: DispatchedJobId::now_v7(),
+        };
+        let planned = scheduler.split_member_closed(&primary, &lost).await;
+        scheduler.cluster.book.record(&primary, lost, planned).await;
+
+        scheduler.cluster.book.pending_verdicts().await
+    }
+
+    #[tokio::test]
+    async fn a_primary_lost_before_it_announced_the_source_retries_the_planned_split() {
+        assert_eq!(verdict_after_losing_the_primary(false).await.len(), 1);
+        assert!(verdict_after_losing_the_primary(true).await.is_empty());
     }
 
     #[tokio::test]

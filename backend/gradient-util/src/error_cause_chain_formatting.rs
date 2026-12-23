@@ -16,6 +16,17 @@ pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     parts.join(": ")
 }
 
+pub fn truncate_error_text(error: &str) -> String {
+    const MAX_BYTES: usize = 8 * 1024;
+    match error.len() <= MAX_BYTES {
+        true => error.to_owned(),
+        false => format!(
+            "{} [truncated]",
+            &error[..error.floor_char_boundary(MAX_BYTES)]
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -38,6 +49,14 @@ mod tests {
 
     fn wrapped(text: &str, source: Option<Wrapped>) -> Wrapped {
         Wrapped(text.into(), source.map(Box::new))
+    }
+
+    #[test]
+    fn a_long_error_text_ends_at_a_character_boundary() {
+        assert_eq!(truncate_error_text("short"), "short");
+
+        let truncated = truncate_error_text(&"ü".repeat(8 * 1024));
+        assert_eq!(truncated, format!("{} [truncated]", "ü".repeat(4 * 1024)));
     }
 
     #[test]

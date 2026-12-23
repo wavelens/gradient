@@ -24,9 +24,10 @@ use tracing::{info, warn};
 
 use super::AbortSignal;
 use super::eval::{
-    CorruptEvalCache, WorkerEvaluator, build_eval_stats_report, build_job_eval_target,
-    corrupt_cache_in, drop_corrupt_cache, eval_cache_fingerprint, eval_cache_path,
-    evaluate_shard_with, make_thunk_count_since_call, plan_shards_with, report_failed_attrs,
+    CorruptEvalCache, EvaluationPlan, WorkerEvaluator, build_eval_stats_report,
+    build_job_eval_target, corrupt_cache_in, drop_corrupt_cache, eval_cache_fingerprint,
+    eval_cache_path, evaluate_shard_with, make_thunk_count_since_call, plan_shards_with,
+    report_failed_attrs,
 };
 use super::eval_cache_sharing::{EVAL_CACHE_FLUSH_INTERVAL, EvalCacheSharing, share_eval_cache};
 use super::progress_report::report_thunks_during;
@@ -246,6 +247,7 @@ async fn wait(retry_after_ms: u32) {
 pub(super) struct SplitContext<'a> {
     pub(super) evaluator: &'a WorkerEvaluator,
     pub(super) store: &'a LocalNixStore,
+    pub(super) drv_reader: &'a FsDrvReader,
     pub(super) job: &'a FlakeJob,
     pub(super) abort: &'a AbortSignal,
 }
@@ -386,9 +388,13 @@ impl<'a> PoolShardWork<'a> {
 #[async_trait]
 impl ShardWork for PoolShardWork<'_> {
     async fn plan(&mut self) -> Result<Vec<EvalShardSpec>> {
-        let (shards, errors) = plan_shards_with(
+        let EvaluationPlan {
+            shards,
+            errors,
+            missing_target_messages,
+        } = plan_shards_with(
             &**self.context.evaluator.resolver(),
-            &FsDrvReader,
+            self.context.drv_reader,
             self.context.job,
             self.local_flake_path,
             &*self.updater,
@@ -396,8 +402,12 @@ impl ShardWork for PoolShardWork<'_> {
         )
         .await?;
         report_failed_attrs(&mut *self.updater, &errors).await?;
+        let (missing_errors, missing_warnings) = match shards.is_empty() {
+            true => (missing_target_messages, Vec::new()),
+            false => (Vec::new(), missing_target_messages),
+        };
         self.updater
-            .report_eval_result(Vec::new(), Vec::new(), Vec::new())
+            .report_eval_result(Vec::new(), missing_warnings, missing_errors)
             .await?;
 
         Ok(shards.into_iter().map(shard_spec).collect())
@@ -416,7 +426,7 @@ impl ShardWork for PoolShardWork<'_> {
         };
         let outcome = evaluate_shard_with(
             &**self.context.evaluator.resolver(),
-            &FsDrvReader,
+            self.context.drv_reader,
             self.context.job,
             self.local_flake_path,
             &mut reporter,

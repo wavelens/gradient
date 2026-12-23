@@ -220,7 +220,7 @@ impl Attempts {
             };
         }
         member.report = Some(report);
-        state.planned |= planned;
+        state.planned = planned;
         if !state.started {
             return Recorded::Held;
         }

@@ -121,6 +121,7 @@ pub(super) struct EvalCacheSharing {
     file: SharedEvalCacheFile,
     sink: Arc<dyn SegmentSink>,
     flushing: Arc<tokio::sync::Mutex<()>>,
+    download_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl EvalCacheSharing {
@@ -129,10 +130,12 @@ impl EvalCacheSharing {
             file,
             sink,
             flushing: Arc::default(),
+            download_lock: Arc::default(),
         }
     }
 
     pub(super) async fn pull(&self, updater: &JobUpdater, fingerprint: &str) {
+        let _downloading = self.download_lock.lock().await;
         pull_segments(&self.file, updater, fingerprint).await;
     }
 

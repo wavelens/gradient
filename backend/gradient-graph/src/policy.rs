@@ -209,18 +209,9 @@ pub fn retry_backoff_elapsed(
 }
 
 pub(crate) fn strip_url_credentials_and_truncate_failure_message(error: &str) -> String {
-    const MAX: usize = 8 * 1024;
-    let error =
-        gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text(error);
-    if error.len() <= MAX {
-        return error;
-    }
-
-    let end = (0..=MAX)
-        .rev()
-        .find(|&i| error.is_char_boundary(i))
-        .unwrap_or(0);
-    format!("{} [truncated]", &error[..end])
+    gradient_util::error_cause_chain_formatting::truncate_error_text(
+        &gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text(error),
+    )
 }
 
 #[cfg(test)]

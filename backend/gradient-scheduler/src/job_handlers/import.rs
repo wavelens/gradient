@@ -23,6 +23,7 @@ use crate::buildability::{BuildWorkerCaps, BuildabilityChecker};
 use crate::import_waits::{ImportAnswer, ImportWait, ImportedBuild};
 
 pub(crate) const NO_ENTRY_POINT: &str = "no entry point recorded for the import";
+const BUILD_LOOKUP_INTERNAL_ERROR: &str = "the server can't read the state of the import build";
 
 impl Scheduler {
     pub async fn handle_import_request(
@@ -40,12 +41,18 @@ impl Scheduler {
             derivations: Vec::new(),
             outcome,
         };
-        let builds = match self
-            .requeued_imported_builds(evaluation, &drv_paths)
-            .await?
-        {
-            Ok(builds) => builds,
-            Err(outcome) => {
+        let builds = match self.requeued_imported_builds(evaluation, &drv_paths).await {
+            Err(e) => {
+                let outcome = ImportOutcome::Failed {
+                    drv_path: drv_paths.into_iter().next().unwrap_or_default(),
+                    build_id: String::new(),
+                    status: BUILD_LOOKUP_INTERNAL_ERROR.to_owned(),
+                };
+                self.answer_imports(vec![answer(outcome)]).await;
+                return Err(e);
+            }
+            Ok(Ok(builds)) => builds,
+            Ok(Err(outcome)) => {
                 warn!(%job_id, ?outcome, "import request answered before any wait");
                 self.answer_imports(vec![answer(outcome)]).await;
                 return Ok(());

@@ -421,17 +421,8 @@ async fn eval_failed(
         return requeue_evaluation(ctx, evaluation_id).await;
     }
 
-    if kind == BuildFailureKind::Transient {
-        let attempts = gradient_db::scheduling::assignment_record::eval_attempts(
-            &ctx.worker_db,
-            evaluation_id,
-        )
-        .await?;
-        if crate::policy::retry_failed_eval(kind, attempts, ctx.config.build.max_attempts.get()) {
-            warn!(%evaluation_id, attempts, %error, "eval job hit an outage; re-queued");
-            requeue_evaluation(ctx, evaluation_id).await?;
-            return Ok(());
-        }
+    if requeue_retryable_eval(ctx, evaluation_id, kind, error).await? {
+        return Ok(());
     }
 
     if let Some(eval) = EEvaluation::find_by_id(evaluation_id)
@@ -454,6 +445,24 @@ async fn eval_failed(
     }
 
     Ok(())
+}
+
+async fn requeue_retryable_eval(
+    ctx: &DbContext,
+    evaluation_id: EvaluationId,
+    kind: BuildFailureKind,
+    error: &str,
+) -> Result<bool> {
+    let db = &ctx.worker_db;
+    let attempts =
+        gradient_db::scheduling::assignment_record::eval_attempts(db, evaluation_id).await?;
+    if !crate::policy::retry_failed_eval(kind, attempts, ctx.config.build.max_attempts.get()) {
+        return Ok(false);
+    }
+
+    warn!(%evaluation_id, attempts, ?kind, %error, "eval job hit an outage; re-queued");
+    requeue_evaluation(ctx, evaluation_id).await?;
+    Ok(true)
 }
 
 async fn abort_evaluation_shared_builds(
@@ -499,7 +508,12 @@ async fn heal_corrupt_eval_cache(
         .all(&ctx.worker_db)
         .await?;
     let now = gradient_types::now();
-    if rows.is_empty() || purged_recently(&rows, now) {
+    if rows.is_empty() {
+        let error = "the eval-cache file on the worker was corrupt";
+        return requeue_retryable_eval(ctx, evaluation_id, BuildFailureKind::Transient, error)
+            .await;
+    }
+    if purged_recently(&rows, now) {
         warn!(%evaluation_id, %fingerprint, "corrupt eval-cache recurred after a recent purge; failing eval");
         return Ok(false);
     }
@@ -1607,6 +1621,21 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_cache_that_was_never_shared_requeues_the_evaluation() {
+        let evaluation = EvaluationId::now_v7();
+        let db = shape().evaluation(evaluation).into_database().await;
+        let (_secret, crypt_file) = secret_file();
+        let ctx = ctx_with_crypt_file(db.connection(), &crypt_file).await;
+
+        assert!(
+            heal_corrupt_eval_cache(&ctx, evaluation, FINGERPRINT)
+                .await
+                .unwrap()
         );
         db.finish().await;
     }

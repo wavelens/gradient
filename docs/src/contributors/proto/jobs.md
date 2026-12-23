@@ -154,7 +154,7 @@ Each build job contains a single `BuildSpec` and maps to one shared build (a `de
 | `Timeout` | Timed out. Builds needing the timed-out build turn `DependencyFailed` |
 | `SubstituteUnavailable` | Re-queued. Built normally after `build.substituteMissEscalationThreshold` (2) misses |
 | `InputsUnavailable` | Self-heal, see below |
-| `CorruptEvalCache` | Purging the evaluation cache segments and re-queuing the evaluation. A repeat within one hour of the purge, or with nothing to purge: evaluation `Failed`. For builds: `Permanent` |
+| `CorruptEvalCache` | Purging the evaluation cache segments and re-queuing the evaluation. A repeat within one hour of the purge: evaluation `Failed`. Nothing to purge: retried as `Transient`. For builds: `Permanent` |
 | `Aborted` | Aborted by the server. No cascade |
 | `Canceled` | Stopped by the worker. Re-queued without using an attempt, see [Worker Stop](#worker-stop) |
 

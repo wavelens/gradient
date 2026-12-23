@@ -199,6 +199,7 @@ flowchart LR
 |---|---|
 | Primary lost or failed before `planned_at` | Retry of the attempt, as for any cluster |
 | Source announcement the server cannot store, before `planned_at` | The server fails the primary. Retry of the attempt |
+| Primary lost or failed after `planned_at` without a stored source | Retry of the attempt. Companions cannot evaluate without the source |
 | Member lost or failed after `planned_at` | Its running shards go back to the queue. No verdict. The others continue |
 | Returned shard with 2 or more children | `Split` into two queued halves |
 | Returned shard with 1 child or none | Queued again once (`MAX_SHARD_ATTEMPTS` = 2), then `Failed` with an attribute error |

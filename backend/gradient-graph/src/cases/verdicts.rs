@@ -743,7 +743,7 @@ async fn v11_unstick_leaves_a_deterministic_builder_failure_alone_and_retry_thaw
         BuildStatus::FailedTimeout,
         "after 1: sb(T).status, a timeout repeats like a builder failure"
     );
-    assert_eq!(timed_out.attempt, 1, "after 1: sb(T).attempt");
+    assert_eq!(timed_out.attempt, 0, "after 1: sb(T).attempt");
     assert!(timed_out.probed, "after 1: sb(T).probed");
     assert!(!timed_out.wanted, "after 1: sb(T).wanted");
     assert_eq!(

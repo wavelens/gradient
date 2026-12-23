@@ -916,6 +916,9 @@ pub async fn recover_drv_stuck_evals(scheduler: &crate::Scheduler) -> Result<()>
                 .lock()
                 .last_unrecorded_inputs_check_at
                 .insert(eval.id, now);
+            if graph_stuck {
+                clear_inputs_recorded_of_stuck_evaluations(db, eval.id).await?;
+            }
             if !is_eval_blocked_on_unrecorded_inputs(&db.worker_db, eval.id).await? {
                 continue;
             }
@@ -1011,6 +1014,57 @@ fn unproducible_drv_block_sql() -> String {
         "#,
         created = BuildStatus::Created as i32,
         queued = BuildStatus::Queued as i32,
+    )
+}
+
+async fn clear_inputs_recorded_of_stuck_evaluations(
+    db: &DbContext,
+    evaluation_id: EvaluationId,
+) -> Result<()> {
+    let derivations: Vec<DerivationId> = db
+        .worker_db
+        .query_all_raw(
+            WAITING_BUILDS_MISSING_INPUTS.bind([Value::Uuid(Some(evaluation_id.into_inner()))]),
+        )
+        .await
+        .context("find waiting builds whose input sources are not stored")?
+        .iter()
+        .filter_map(|row| row.try_get::<uuid::Uuid>("", "derivation").ok())
+        .map(DerivationId::new)
+        .collect();
+    let changes =
+        gradient_db::graph::can_start::clear_inputs_recorded_of_derivations(db, &derivations)
+            .await
+            .context("mark derivations without stored input sources as not recorded")?;
+
+    gradient_db::status::emit_transition_effects(db, &changes)
+        .await
+        .context("report the builds that lost their recorded inputs")
+}
+
+gradient_db::sql_fn! {
+    WAITING_BUILDS_MISSING_INPUTS = waiting_builds_missing_inputs_sql,
+        params = [EvaluationId];
+}
+
+fn waiting_builds_missing_inputs_sql() -> String {
+    use gradient_db::graph::predicates::{inputs_cached_predicate, inputs_recorded_predicate};
+    format!(
+        r#"
+        SELECT db.derivation
+        FROM build_job bj
+        JOIN derivation_build db ON db.id = bj.derivation_build
+        WHERE bj.evaluation = $1
+          AND db.status = {created}
+          AND db.wanted
+          AND {inputs_recorded}
+          AND NOT db.cache_available
+          AND NOT {inputs_cached}
+        ORDER BY db.derivation
+        "#,
+        created = BuildStatus::Created as i32,
+        inputs_recorded = inputs_recorded_predicate("db"),
+        inputs_cached = inputs_cached_predicate("db"),
     )
 }
 
@@ -1336,6 +1390,7 @@ pub(crate) mod tests {
             ),
             cpu_usage_pct: None,
             ram_free_mb: None,
+            disk_space: None,
             ram_total_mb: 0,
             disk_speed_mbps: None,
             upload_speed_mbps: None,

@@ -95,6 +95,45 @@ async fn f01_no_store_path_or_no_build_job_answers_unknown_and_opens_no_wait() {
 }
 
 #[tokio::test]
+async fn an_import_whose_builds_cannot_be_read_gets_an_answer() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(
+        shape()
+            .evalq(e1)
+            .derivation(&entry_point_derivation_store_file_name_for_imported_derivations(&[]))
+            .inputs_recorded()
+            .entry_point(&attr_of(P))
+            .job()
+            .output(&entry_point_derivation_store_path_hash_for_imported_derivations(&[])),
+    )
+    .await;
+    evaluating(&case, e1, vec![entry(P, P_OUT, &[])]).await;
+
+    case.db
+        .execute("ALTER TABLE entry_point RENAME TO entry_point_hidden")
+        .await;
+    case.import_request(
+        W1,
+        &eval_key(e1),
+        "r1",
+        &[drv_path(&Y_DERIVATION_FILE_NAME)],
+    )
+    .await;
+    case.db
+        .execute("ALTER TABLE entry_point_hidden RENAME TO entry_point")
+        .await;
+
+    assert!(matches!(
+        case.signals(W1).as_slice(),
+        [SessionSignal::ImportResult {
+            outcome: ImportOutcome::Failed { .. },
+            ..
+        }]
+    ));
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn f02_an_import_without_an_entry_point_in_the_evaluation_answers_failed() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(

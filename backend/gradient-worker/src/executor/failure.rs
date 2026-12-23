@@ -9,9 +9,12 @@ use std::panic::AssertUnwindSafe;
 use anyhow::anyhow;
 use futures::FutureExt;
 use gradient_derivation::FileToAddByHand;
+use gradient_eval::pool::EvalWorkerCrash;
 use gradient_wire::messages::{BuildFailureKind, BuildMetrics};
 use gradient_worker_client::connection::{Unresponsive, WriterUnavailable};
 use gradient_worker_client::upload::CacheFullRefusal;
+
+use gradient_util::http_validation::DestinationUrlRejectedError;
 
 use crate::executor::eval::CorruptEvalCache;
 use crate::proto::prefetch::{
@@ -167,6 +170,22 @@ pub(super) fn looks_like_infra_failure(msg: &str) -> bool {
     })
 }
 
+const DISK_FAILURE_SIGNATURES: &[&str] = &[
+    "no space left on device",
+    "disk quota exceeded",
+    "read-only file system",
+    "input/output error",
+    "too many open files",
+    "database or disk is full",
+];
+
+fn is_worker_disk_error(e: &anyhow::Error) -> bool {
+    diagnosis_lines(&format!("{e:#}")).any(|line| {
+        let line = line.to_ascii_lowercase();
+        DISK_FAILURE_SIGNATURES.iter().any(|s| line.contains(s))
+    })
+}
+
 /// Only a daemon without resource accounting leaves the message to guess an OOM kill from.
 pub(super) fn classify_build_error(msg: &str, oom_kills: Option<u64>) -> BuildFailureKind {
     let out_of_memory = match oom_kills {
@@ -211,7 +230,9 @@ pub(super) fn classify_prefetch_error(build_id: &str, e: anyhow::Error) -> Build
 }
 
 pub(super) fn classify_substitute_failure(build_id: &str, e: anyhow::Error) -> BuildError {
-    if e.chain().any(|c| c.is::<SubstituteNotOnUpstream>()) {
+    if e.chain()
+        .any(|c| c.is::<SubstituteNotOnUpstream>() || c.is::<DestinationUrlRejectedError>())
+    {
         tracing::warn!(%build_id, error = %e, "substitute: output on no upstream; SubstituteUnavailable");
         BuildError::substitute_unavailable(e)
     } else if e.chain().any(|c| c.is::<UpstreamNarInfoMissingNarHash>()) {
@@ -231,10 +252,13 @@ pub(super) fn classify_substitute_failure(build_id: &str, e: anyhow::Error) -> B
 
 pub(super) fn classify_download_failure(build_id: &str, e: anyhow::Error) -> BuildError {
     use crate::executor::download::{FixedOutputMismatch, UnsupportedFetch};
+    use crate::proto::progress::BodyTooLargeError;
 
     if e.chain().any(|c| {
-        c.downcast_ref::<FixedOutputMismatch>().is_some()
-            || c.downcast_ref::<UnsupportedFetch>().is_some()
+        c.is::<FixedOutputMismatch>()
+            || c.is::<UnsupportedFetch>()
+            || c.is::<BodyTooLargeError>()
+            || c.is::<DestinationUrlRejectedError>()
     }) {
         tracing::warn!(%build_id, error = %e, "download: not retryable");
         return BuildError::permanent(e);
@@ -249,7 +273,9 @@ pub(super) fn classify_download_failure(build_id: &str, e: anyhow::Error) -> Bui
 }
 
 pub(super) fn classify_upload_failure(e: anyhow::Error) -> BuildError {
-    if e.chain().any(|c| c.is::<CacheFullRefusal>()) {
+    if e.chain().any(|c| c.is::<JobAborted>()) {
+        BuildError::new(BuildFailureKind::Aborted, e)
+    } else if e.chain().any(|c| c.is::<CacheFullRefusal>()) {
         BuildError::new(BuildFailureKind::CacheFull, e)
     } else {
         BuildError::transient(e)
@@ -266,12 +292,17 @@ pub(crate) fn wire_failure(e: &anyhow::Error) -> (BuildFailureKind, Vec<String>)
     if e.chain().any(|s| s.is::<JobAborted>()) {
         return (BuildFailureKind::Aborted, Vec::new());
     }
-    if e.chain().any(|s| s.is::<WriterUnavailable>()) || e.downcast_ref::<Unresponsive>().is_some()
+    if e.chain().any(|s| s.is::<WriterUnavailable>())
+        || e.is::<Unresponsive>()
+        || e.is::<EvalWorkerCrash>()
     {
         return (BuildFailureKind::Transient, Vec::new());
     }
     match e.downcast_ref::<BuildError>() {
         Some(be) => (be.kind, be.missing_paths.clone()),
+        None if is_worker_disk_error(e) || gradient_sources::is_retryable_fetch_error(e) => {
+            (BuildFailureKind::Transient, Vec::new())
+        }
         None => {
             tracing::warn!(error = %format!("{e:#}"), "unclassified job error reported as Permanent");
             (BuildFailureKind::Permanent, Vec::new())
@@ -299,6 +330,16 @@ mod tests {
             "the worker hit an internal error: index 3 is gone"
         );
         assert_eq!(wire_failure(&failed).0, BuildFailureKind::Permanent);
+    }
+
+    #[test]
+    fn a_full_disk_of_the_worker_is_a_transient_failure() {
+        let disk_full = anyhow::Error::from(std::io::Error::from_raw_os_error(28))
+            .context("write the flake source");
+        assert_eq!(wire_failure(&disk_full).0, BuildFailureKind::Transient);
+
+        let syntax = anyhow!("syntax error, unexpected end of file");
+        assert_eq!(wire_failure(&syntax).0, BuildFailureKind::Permanent);
     }
 
     #[test]
@@ -541,6 +582,24 @@ mod tests {
             classify_upload_failure(lost).kind,
             BuildFailureKind::Transient
         );
+        let aborted = anyhow::Error::new(JobAborted("job aborted by server".into()))
+            .context("compress and push NARs");
+        assert_eq!(
+            classify_upload_failure(aborted).kind,
+            BuildFailureKind::Aborted
+        );
+    }
+
+    #[test]
+    fn a_crashed_evaluator_is_transient() {
+        let killed = anyhow::Error::new(EvalWorkerCrash("signal: 9 (SIGKILL)".into()))
+            .context("plan the evaluation");
+        assert_eq!(wire_failure(&killed).0, BuildFailureKind::Transient);
+
+        let not_started = anyhow::anyhow!("handshake timed out")
+            .context(EvalWorkerCrash("spawn fresh eval worker".into()))
+            .context("plan the evaluation");
+        assert_eq!(wire_failure(&not_started).0, BuildFailureKind::Transient);
     }
 
     #[test]
