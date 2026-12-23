@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::nar_reader::parse_nar_with_path_limit;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
-use futures::StreamExt as _;
-use harmonia_file_nar::{NarEvent, parse_nar};
+use futures::{Stream, StreamExt as _};
+use harmonia_file_nar::NarEvent;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt as _;
@@ -34,6 +35,7 @@ enum NarToTarMessage {
         size: u64,
     },
     FileChunk(Bytes),
+    AllEntriesSent,
 }
 
 /// Write a source tree from a NAR stream to a tar.zst file. Keep one top-level directory. Return a temporary file. Read and compress at the same time, without holding the tree in memory. Exclude the paths in `excluded_paths` from the output. Those paths are relative to the root of the tree.
@@ -45,44 +47,79 @@ pub async fn write_tarball_from_nar<R>(
 where
     R: AsyncRead + Unpin,
 {
+    let mut events = parse_nar_with_path_limit(nar);
+    let root = events
+        .next()
+        .await
+        .transpose()
+        .context("read the source NAR")?;
+    if !matches!(root, Some(NarEvent::StartDirectory { .. })) {
+        bail!("the source NAR is not a directory, so it cannot be a channel");
+    }
     let (file, tarball_path) = tempfile::NamedTempFile::new()
         .context("create a temporary file for the channel tarball")?
         .into_parts();
-    let (sender, receiver) = mpsc::channel(NAR_TO_TARBALL_QUEUE_CAPACITY);
-    let writer = tokio::task::spawn_blocking(move || write_tar_messages(receiver, file));
-
-    let read = write_tar_and_check_default_nix(
-        nar,
+    let mut has_default_nix = false;
+    let written = write_remaining_compressed_tar(
+        &mut events,
         top_level_dir_name.as_bytes(),
-        excluded_paths,
-        &sender,
+        io::BufWriter::new(file),
+        ZSTD_LEVEL,
+        |stack, name| {
+            let path = source_entry_path(stack, name);
+            let included = !excluded_paths
+                .iter()
+                .any(|excluded| excluded.as_bytes() == path);
+            has_default_nix |= included && path == b"default.nix";
+            included
+        },
     )
-    .await;
-    drop(sender);
-    let written = writer
-        .await
-        .context("the thread writing the channel tarball stopped unexpectedly")?;
-    let has_default_nix = match (read, written) {
-        (Ok(has_default_nix), Ok(())) => has_default_nix,
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
-        (Err(read_error), Err(write_error)) => {
-            return Err(write_error.context(format!("{read_error:#}")));
-        }
-    };
+    .await?;
+    tokio::fs::File::from_std(written.into_inner()?)
+        .sync_all()
+        .await?;
     Ok(TarballWriteResult {
         tarball_path,
         has_default_nix,
     })
 }
 
-async fn write_tar_and_check_default_nix<R>(
-    nar: R,
+pub(crate) async fn write_remaining_compressed_tar<S, F, W>(
+    events: &mut S,
     top_level_dir_name: &[u8],
-    excluded_paths: &[String],
-    sender: &mpsc::Sender<NarToTarMessage>,
-) -> Result<bool>
+    output: W,
+    zstd_level: i32,
+    include: impl FnMut(&[Vec<u8>], &[u8]) -> bool,
+) -> Result<W>
 where
-    R: AsyncRead + Unpin,
+    S: Stream<Item = io::Result<NarEvent<F>>> + Unpin,
+    F: AsyncRead + Unpin,
+    W: Write + Send + 'static,
+{
+    let (sender, receiver) = mpsc::channel(NAR_TO_TARBALL_QUEUE_CAPACITY);
+    let writer =
+        tokio::task::spawn_blocking(move || write_tar_messages(receiver, output, zstd_level));
+    let read = send_remaining_entries(events, top_level_dir_name, &sender, include).await;
+    drop(sender);
+    let written = writer
+        .await
+        .context("the thread writing the tarball stopped unexpectedly")?;
+    match (read, written) {
+        (Ok(()), written) => written,
+        (Err(error), Ok(_)) => Err(error),
+        (Err(read_error), Err(write_error)) => Err(write_error.context(format!("{read_error:#}"))),
+    }
+}
+
+async fn send_remaining_entries<S, F>(
+    events: &mut S,
+    top_level_dir_name: &[u8],
+    sender: &mpsc::Sender<NarToTarMessage>,
+    mut include: impl FnMut(&[Vec<u8>], &[u8]) -> bool,
+) -> Result<()>
+where
+    S: Stream<Item = io::Result<NarEvent<F>>> + Unpin,
+    F: AsyncRead + Unpin,
 {
     let send = |message| async {
         sender
@@ -90,28 +127,13 @@ where
             .await
             .map_err(|_| anyhow!("the tarball writer stopped before reading the source"))
     };
-    let excluded = |stack: &[Vec<u8>], name: &[u8]| {
-        let path = source_entry_path(stack, name);
-        excluded_paths
-            .iter()
-            .any(|excluded| excluded.as_bytes() == path)
-    };
-    let mut events = parse_nar(nar);
     let mut stack: Vec<Vec<u8>> = Vec::new();
-    let mut has_default_nix = false;
-    let mut root_seen = false;
+    send(NarToTarMessage::Directory(top_level_dir_name.to_vec())).await?;
 
     while let Some(event) = events.next().await {
-        let event = event.context("read the source NAR")?;
-        if !root_seen && !matches!(event, NarEvent::StartDirectory { .. }) {
-            bail!("the source NAR is not a directory, so it cannot be a channel");
-        }
-        match event {
+        match event.context("read the source NAR")? {
             NarEvent::StartDirectory { name } => {
-                if root_seen {
-                    stack.push(name.to_vec());
-                }
-                root_seen = true;
+                stack.push(name.to_vec());
                 send(NarToTarMessage::Directory(entry_path(
                     top_level_dir_name,
                     &stack,
@@ -120,18 +142,18 @@ where
                 .await?;
             }
             NarEvent::EndDirectory => {
-                stack.pop();
+                if stack.pop().is_none() {
+                    return send(NarToTarMessage::AllEntriesSent).await;
+                }
             }
             NarEvent::Symlink { name, target } => {
-                if excluded(&stack, &name) {
-                    continue;
+                if include(&stack, &name) {
+                    send(NarToTarMessage::Symlink(
+                        entry_path(top_level_dir_name, &stack, Some(&name)),
+                        target.to_vec(),
+                    ))
+                    .await?;
                 }
-                has_default_nix |= stack.is_empty() && name.as_ref() == b"default.nix";
-                send(NarToTarMessage::Symlink(
-                    entry_path(top_level_dir_name, &stack, Some(&name)),
-                    target.to_vec(),
-                ))
-                .await?;
             }
             NarEvent::File {
                 name,
@@ -139,11 +161,10 @@ where
                 size,
                 mut reader,
             } => {
-                if excluded(&stack, &name) {
+                if !include(&stack, &name) {
                     tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
                     continue;
                 }
-                has_default_nix |= stack.is_empty() && name.as_ref() == b"default.nix";
                 send(NarToTarMessage::File {
                     path: entry_path(top_level_dir_name, &stack, Some(&name)),
                     executable,
@@ -164,7 +185,7 @@ where
             }
         }
     }
-    Ok(has_default_nix)
+    bail!("the source NAR ended in the middle of a directory")
 }
 
 fn source_entry_path(stack: &[Vec<u8>], name: &[u8]) -> Vec<u8> {
@@ -196,11 +217,12 @@ fn build_reproducible_header(entry_type: tar::EntryType, mode: u32, size: u64) -
     header
 }
 
-fn write_tar_messages(
+fn write_tar_messages<W: Write>(
     mut receiver: mpsc::Receiver<NarToTarMessage>,
-    file: std::fs::File,
-) -> Result<()> {
-    let mut builder = tar::Builder::new(zstd::Encoder::new(io::BufWriter::new(file), ZSTD_LEVEL)?);
+    output: W,
+    zstd_level: i32,
+) -> Result<W> {
+    let mut builder = tar::Builder::new(zstd::Encoder::new(output, zstd_level)?);
     builder.mode(tar::HeaderMode::Deterministic);
     while let Some(message) = receiver.blocking_recv() {
         match message {
@@ -237,12 +259,16 @@ fn write_tar_messages(
                 )?;
             }
             NarToTarMessage::FileChunk(_) => bail!("file contents arrived without a file entry"),
+            NarToTarMessage::AllEntriesSent => {
+                let mut encoder = builder.into_inner()?;
+                encoder.flush()?;
+                let mut output = encoder.finish()?;
+                output.flush()?;
+                return Ok(output);
+            }
         }
     }
-    let mut encoder = builder.into_inner()?;
-    encoder.flush()?;
-    encoder.finish()?.into_inner()?.sync_all()?;
-    Ok(())
+    bail!("the tarball ended before all entries were written")
 }
 
 fn path_bytes_to_path_buf(bytes: &[u8]) -> PathBuf {

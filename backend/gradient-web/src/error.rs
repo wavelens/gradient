@@ -119,6 +119,8 @@ pub enum WebError {
         "Too many wrong password attempts on this account. Password verification can continue in {retry_after:?}."
     )]
     SignInBusy { retry_after: std::time::Duration },
+    #[error("Too many file downloads are running. Try again after {retry_after:?}.")]
+    NarDownloadBusy { retry_after: std::time::Duration },
     #[error("An upstream cache did not answer. Try again after {retry_after:?}.")]
     CacheUnavailable { retry_after: std::time::Duration },
     #[error("All slots for password hashing remained in use. Retry after {retry_after:?}.")]
@@ -149,6 +151,7 @@ impl WebError {
             Self::ServiceUnavailable(..)
             | Self::UploadBusy { .. }
             | Self::CacheUnavailable { .. }
+            | Self::NarDownloadBusy { .. }
             | Self::PasswordHashBusy { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::DataInconsistency(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -169,6 +172,7 @@ impl WebError {
             | Self::ServiceUnavailable(c, _) => *c,
             Self::UploadBusy { .. }
             | Self::CacheUnavailable { .. }
+            | Self::NarDownloadBusy { .. }
             | Self::PasswordHashBusy { .. } => ErrorCode::SERVICE_UNAVAILABLE,
             Self::SignInBusy { .. } => ErrorCode::RATE_LIMIT_EXCEEDED,
             Self::DataInconsistency(_) | Self::Internal(_) => ErrorCode::INTERNAL,
@@ -328,6 +332,7 @@ impl WebError {
             | Self::ServiceUnavailable(_, m) => m.clone(),
             Self::UploadBusy { .. } => "upload capacity exhausted".to_string(),
             Self::CacheUnavailable { .. } => "An upstream cache did not answer. Try again after the time in the Retry-After header.".to_string(),
+            Self::NarDownloadBusy { .. } => "Too many file downloads are running. Try again after the time in the Retry-After header.".to_string(),
             Self::SignInBusy { .. } => "Too many incorrect password attempts for this account. Wait for the time in the Retry-After header. Then try again.".to_string(),
             Self::PasswordHashBusy { .. } => "The server is busy with password checks. Wait for the duration in the Retry-After header. Then try again.".to_string(),
         }
@@ -369,6 +374,7 @@ impl IntoResponse for WebError {
                 .into_response(),
             Self::SignInBusy { retry_after }
             | Self::CacheUnavailable { retry_after }
+            | Self::NarDownloadBusy { retry_after }
             | Self::PasswordHashBusy { retry_after } => (
                 status,
                 [(

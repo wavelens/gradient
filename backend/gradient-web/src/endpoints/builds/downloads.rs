@@ -17,22 +17,23 @@ use crate::extractors::{Path, Query};
 use crate::helpers::ok_json;
 use crate::resource::Resource;
 use crate::store_paths::original_text;
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::http::header::CONTENT_LENGTH;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_db::lookup::by_id;
 use gradient_storage::NarStore;
-use gradient_storage::nar_extract::{ContentReader, ExtractError, read_path_as_stream};
+use gradient_storage::nar_extract::{ExtractError, Extracted, extract_path_from_reader};
 use gradient_types::*;
 use serde::Deserialize;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 use super::BuildAccessContext;
-use crate::endpoints::{archive_headers, build_product_headers, reader_to_stream_body};
+use crate::endpoints::{acquire_file_download_slot, archive_headers, build_product_headers};
 pub use gradient_api_types::BuildProduct;
 
 fn relative_in_output(full: &str, output_root: &str) -> String {
@@ -99,6 +100,7 @@ pub(crate) async fn downloadable_outputs(
 pub(crate) async fn find_and_serve_file(
     db: &WebDb,
     nar_storage: &NarStore,
+    file_downloads: &Arc<Semaphore>,
     project: ProjectId,
     build_outputs: Vec<MDerivationOutput>,
     filename: &str,
@@ -143,6 +145,7 @@ pub(crate) async fn find_and_serve_file(
 
         let response = product_response(
             nar_storage,
+            file_downloads,
             &product,
             output,
             &variant.nar_object_storage_key,
@@ -168,6 +171,7 @@ fn is_named(product: &MBuildProduct, filename: &str) -> bool {
 
 async fn product_response(
     nar_storage: &NarStore,
+    file_downloads: &Arc<Semaphore>,
     product: &MBuildProduct,
     output: &MDerivationOutput,
     nar_object_storage_key: &str,
@@ -182,6 +186,7 @@ async fn product_response(
     let output_root = output_path.full();
     let rel = relative_in_output(&product.path, &output_root);
 
+    let slot = acquire_file_download_slot(file_downloads).await?;
     let reader = match nar_storage.open_uncompressed(nar_object_storage_key).await {
         Ok(Some(reader)) => reader,
         Ok(None) => {
@@ -194,27 +199,27 @@ async fn product_response(
         }
     };
 
-    match read_path_as_stream(reader, &rel).await {
-        Ok(ContentReader::File { reader, size, .. }) => {
-            tracing::info!(%derivation, %filename, file_size = size, "Successfully extracted file for download");
+    match extract_path_from_reader(reader, &rel, slot).await {
+        Ok(Extracted::File { contents, size, .. }) => {
+            tracing::info!(%derivation, %filename, file_size = size, "Found the file to download");
             let headers = build_product_headers(filename, &product.subtype);
-            let length = [(CONTENT_LENGTH, size)];
 
             Ok(Some(
                 (
                     StatusCode::OK,
                     headers,
-                    length,
-                    reader_to_stream_body(reader),
+                    [(header::CONTENT_LENGTH, size)],
+                    Body::from_stream(contents),
                 )
                     .into_response(),
             ))
         }
-        Ok(ContentReader::Directory { tar_zst }) => {
+        Ok(Extracted::Directory { tar_zst }) => {
+            tracing::info!(%derivation, %filename, "Found the directory to download");
             let headers = archive_headers(&format!("{}.tar.zst", filename));
 
             Ok(Some(
-                (StatusCode::OK, headers, reader_to_stream_body(tar_zst)).into_response(),
+                (StatusCode::OK, headers, Body::from_stream(tar_zst)).into_response(),
             ))
         }
         Err(ExtractError::NotFound) => {
@@ -408,6 +413,7 @@ pub async fn get_build_download(
     find_and_serve_file(
         &state.web_db,
         &state.nar_storage,
+        &state.memory.file_downloads,
         ctx.project.id,
         build_outputs,
         &filename,

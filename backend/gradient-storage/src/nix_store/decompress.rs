@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::nar_reader::nar_reader_from_zstd;
 use anyhow::{Result, bail};
-use async_compression::tokio::bufread::ZstdDecoder;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use std::io;
@@ -22,7 +22,7 @@ pub fn decompress_nar(
     let compressed = StreamReader::new(body);
     Ok(match compression {
         "none" => Box::pin(compressed),
-        "zstd" => Box::pin(BufReader::new(ZstdDecoder::new(compressed))),
+        "zstd" => Box::pin(BufReader::new(nar_reader_from_zstd(compressed))),
         "xz" => {
             let (decoded_writer, decoded_reader) = tokio::io::duplex(XZ_DECODE_PIPE_BYTES);
             let mut decoder =

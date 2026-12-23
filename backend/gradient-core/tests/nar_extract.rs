@@ -10,15 +10,13 @@
 )]
 
 use bytes::Bytes;
-use futures::StreamExt as _;
-use gradient_storage::nar_extract::{
-    ContentReader, ExtractError, nar_reader_from_stream, read_path_as_stream,
-};
+use futures::{StreamExt as _, TryStreamExt as _};
+use gradient_storage::nar_extract::{ExtractError, Extracted, extract_path_from_reader};
+use gradient_storage::nar_reader::nar_reader_from_stream;
 use harmonia_file_nar::archive::test_data::{TestNarEvent, TestNarEvents};
 use harmonia_file_nar::archive::write_nar;
 use std::collections::BTreeMap;
 use std::io::Read as _;
-use tokio::io::AsyncReadExt as _;
 
 fn dir_with_file(name: &str, contents: &[u8], executable: bool) -> Vec<u8> {
     let events: TestNarEvents = vec![
@@ -46,52 +44,103 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
         .block_on(f)
 }
 
-#[derive(Debug)]
-enum Extracted {
-    File(Vec<u8>, bool, u64),
-    Directory(Vec<u8>),
-}
-
-async fn read_all(
-    stream: impl tokio::io::AsyncRead + Send + Unpin + 'static,
-    path: &str,
-) -> Result<Extracted, ExtractError> {
-    let mut content = Vec::new();
-    Ok(match read_path_as_stream(stream, path).await? {
-        ContentReader::File {
-            mut reader,
+fn unwrap_file(out: Collected) -> (Vec<u8>, bool, u64) {
+    match out {
+        Collected::File {
+            contents,
             executable,
             size,
-        } => {
-            reader.read_to_end(&mut content).await?;
-            Extracted::File(content, executable, size)
-        }
-        ContentReader::Directory { mut tar_zst } => {
-            tar_zst.read_to_end(&mut content).await?;
-            Extracted::Directory(content)
-        }
-    })
-}
-
-async fn extract_path_from_nar_bytes(
-    compressed: Vec<u8>,
-    path: &str,
-) -> Result<Extracted, ExtractError> {
-    let stream = futures::stream::iter([Ok(Bytes::from(compressed))]).boxed();
-    read_all(nar_reader_from_stream(stream), path).await
-}
-
-fn unwrap_file(out: Extracted) -> (Vec<u8>, bool, u64) {
-    match out {
-        Extracted::File(contents, executable, size) => (contents, executable, size),
-        Extracted::Directory(_) => panic!("expected File, got Directory"),
+        } => (contents, executable, size),
+        Collected::Directory { .. } => panic!("expected File, got Directory"),
     }
 }
 
-fn unwrap_dir(out: Extracted) -> Vec<u8> {
+fn unwrap_dir(out: Collected) -> Vec<u8> {
     match out {
-        Extracted::Directory(tar_zst) => tar_zst,
-        Extracted::File(..) => panic!("expected Directory, got File"),
+        Collected::Directory { tar_zst } => tar_zst,
+        Collected::File { .. } => panic!("expected Directory, got File"),
+    }
+}
+
+#[derive(Debug)]
+enum Collected {
+    File {
+        contents: Vec<u8>,
+        executable: bool,
+        size: u64,
+    },
+    Directory {
+        tar_zst: Vec<u8>,
+    },
+}
+
+async fn extract(compressed: Vec<u8>, path: &str) -> Result<Collected, ExtractError> {
+    let chunks: Vec<anyhow::Result<Bytes>> = compressed
+        .chunks(48)
+        .map(|c| Ok(Bytes::copy_from_slice(c)))
+        .collect();
+    let reader = nar_reader_from_stream(futures::stream::iter(chunks).boxed());
+    Ok(match extract_path_from_reader(reader, path, ()).await? {
+        Extracted::File {
+            contents,
+            executable,
+            size,
+        } => Collected::File {
+            contents: contents.try_collect::<Vec<Bytes>>().await?.concat(),
+            executable,
+            size,
+        },
+        Extracted::Directory { tar_zst } => Collected::Directory {
+            tar_zst: tar_zst.try_collect::<Vec<Bytes>>().await?.concat(),
+        },
+    })
+}
+
+fn incompressible_bytes(length: usize) -> Vec<u8> {
+    let mut state = 1u64;
+    std::iter::repeat_with(|| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 56) as u8
+    })
+    .take(length)
+    .collect()
+}
+
+#[test]
+fn a_file_larger_than_the_queue_arrives_whole() {
+    let body = incompressible_bytes(3 * 1024 * 1024);
+    let compressed = zstd_compress(&dir_with_file("big.bin", &body, false));
+
+    let (contents, _, size) = unwrap_file(block_on(extract(compressed, "big.bin")).unwrap());
+    assert_eq!(size, body.len() as u64);
+    assert!(contents == body);
+}
+
+#[test]
+fn a_nar_cut_off_in_a_file_ends_the_download_with_an_error() {
+    let body = incompressible_bytes(1024 * 1024);
+    let events: TestNarEvents = vec![
+        TestNarEvent::StartDirectory { name: Bytes::new() },
+        TestNarEvent::StartDirectory {
+            name: Bytes::from_static(b"dir"),
+        },
+        TestNarEvent::File {
+            name: Bytes::from_static(b"big.bin"),
+            executable: false,
+            size: body.len() as u64,
+            reader: std::io::Cursor::new(Bytes::from(body)),
+        },
+        TestNarEvent::EndDirectory,
+        TestNarEvent::EndDirectory,
+    ];
+    let nar = write_nar(&events);
+    let compressed = zstd_compress(&nar[..nar.len() / 2]);
+
+    for path in ["dir/big.bin", "dir"] {
+        let error = block_on(extract(compressed.clone(), path)).unwrap_err();
+        assert!(matches!(error, ExtractError::Io(_)), "{path}: {error}");
     }
 }
 
@@ -122,30 +171,10 @@ fn extracts_file_at_relative_path() {
     let nar = dir_with_file("hello.txt", b"hi there", false);
     let compressed = zstd_compress(&nar);
 
-    let out = block_on(extract_path_from_nar_bytes(compressed, "hello.txt")).unwrap();
+    let out = block_on(extract(compressed, "hello.txt")).unwrap();
     let (contents, executable, _) = unwrap_file(out);
     assert_eq!(contents, b"hi there");
     assert!(!executable);
-}
-
-#[test]
-fn streaming_reader_extracts_same_file_as_buffered() {
-    let nar = dir_with_file("hello.txt", b"streamed hi", false);
-    let compressed = zstd_compress(&nar);
-
-    let buffered = block_on(extract_path_from_nar_bytes(compressed.clone(), "hello.txt")).unwrap();
-    let (buffered_contents, _, _) = unwrap_file(buffered);
-
-    let chunks: Vec<anyhow::Result<Bytes>> = compressed
-        .chunks(48)
-        .map(|c| Ok(Bytes::copy_from_slice(c)))
-        .collect();
-    let stream = futures::stream::iter(chunks).boxed();
-    let streamed = block_on(read_all(nar_reader_from_stream(stream), "hello.txt")).unwrap();
-    let (streamed_contents, _, _) = unwrap_file(streamed);
-
-    assert_eq!(streamed_contents, b"streamed hi");
-    assert_eq!(streamed_contents, buffered_contents);
 }
 
 #[test]
@@ -153,7 +182,7 @@ fn returns_not_found_for_missing_path() {
     let nar = dir_with_file("present.txt", b"x", false);
     let compressed = zstd_compress(&nar);
 
-    let err = block_on(extract_path_from_nar_bytes(compressed, "missing.txt")).unwrap_err();
+    let err = block_on(extract(compressed, "missing.txt")).unwrap_err();
     assert!(matches!(err, ExtractError::NotFound));
 }
 
@@ -177,11 +206,7 @@ fn extracts_file_in_nested_directory() {
     let nar = write_nar(&events).to_vec();
     let compressed = zstd_compress(&nar);
 
-    let out = block_on(extract_path_from_nar_bytes(
-        compressed,
-        "nix-support/hydra-build-products",
-    ))
-    .unwrap();
+    let out = block_on(extract(compressed, "nix-support/hydra-build-products")).unwrap();
     let (contents, _, _) = unwrap_file(out);
     assert_eq!(contents, &inner[..]);
 }
@@ -211,7 +236,7 @@ fn drains_non_matching_sibling_before_extracting_target() {
     let nar = write_nar(&events).to_vec();
     let compressed = zstd_compress(&nar);
 
-    let out = block_on(extract_path_from_nar_bytes(compressed, "b.txt")).unwrap();
+    let out = block_on(extract(compressed, "b.txt")).unwrap();
     let (contents, _, _) = unwrap_file(out);
     assert_eq!(contents, &target_body[..]);
 }
@@ -247,7 +272,7 @@ fn extracts_directory_as_tar_zst() {
     let nar = write_nar(&events).to_vec();
     let compressed = zstd_compress(&nar);
 
-    let out = block_on(extract_path_from_nar_bytes(compressed, "store")).unwrap();
+    let out = block_on(extract(compressed, "store")).unwrap();
     let tar_zst = unwrap_dir(out);
     let (files, paths) = read_tar_zst(&tar_zst);
 
@@ -272,15 +297,7 @@ fn extracts_directory_as_tar_zst() {
 }
 
 fn directory_with_one_large_file(size: usize) -> Vec<u8> {
-    let mut seed = 1u32;
-    let body: Vec<u8> = std::iter::repeat_with(|| {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        seed.to_le_bytes()[0]
-    })
-    .take(size)
-    .collect();
+    let body = incompressible_bytes(size);
     let events: TestNarEvents = vec![
         TestNarEvent::StartDirectory { name: Bytes::new() },
         TestNarEvent::StartDirectory {
@@ -317,32 +334,20 @@ fn large_directories_are_archived_while_the_nar_is_still_read() {
         .boxed();
 
     block_on(async {
-        let content = read_path_as_stream(nar_reader_from_stream(stream), "out")
+        let content = extract_path_from_reader(nar_reader_from_stream(stream), "out", ())
             .await
             .unwrap();
-        let ContentReader::Directory { mut tar_zst } = content else {
+        let Extracted::Directory { mut tar_zst } = content else {
             panic!("expected Directory, got File");
         };
-        let mut archive = vec![0; 1024];
-        tar_zst.read_exact(&mut archive).await.unwrap();
+        let mut archive = tar_zst.try_next().await.unwrap().unwrap().to_vec();
         let read_so_far = read_chunks.load(std::sync::atomic::Ordering::Relaxed);
         assert!(read_so_far < total / 2, "{read_so_far} of {total}");
 
-        tar_zst.read_to_end(&mut archive).await.unwrap();
+        archive.extend(tar_zst.try_collect::<Vec<Bytes>>().await.unwrap().concat());
         let (files, _) = read_tar_zst(&archive);
         assert_eq!(files.get("out/large").unwrap().1.len(), size);
     });
-}
-
-#[test]
-fn a_cut_off_nar_fails_the_directory_archive() {
-    let mut nar =
-        zstd::decode_all(std::io::Cursor::new(directory_with_one_large_file(100_000))).unwrap();
-    nar.truncate(50_000);
-
-    let result = block_on(extract_path_from_nar_bytes(zstd_compress(&nar), "out"));
-
-    assert!(matches!(result, Err(ExtractError::Io(_))), "{result:?}");
 }
 
 #[test]
@@ -371,7 +376,7 @@ fn directory_tarball_preserves_symlinks() {
     let nar = write_nar(&events).to_vec();
     let compressed = zstd_compress(&nar);
 
-    let out = block_on(extract_path_from_nar_bytes(compressed, "out")).unwrap();
+    let out = block_on(extract(compressed, "out")).unwrap();
     let tar_zst = unwrap_dir(out);
 
     let tar_bytes = zstd::decode_all(std::io::Cursor::new(&tar_zst)).unwrap();

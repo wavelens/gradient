@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::nar_reader::parse_nar_with_path_limit;
+use bytes::Bytes;
 use futures::StreamExt as _;
-use harmonia_file_nar::{NarEvent, parse_nar};
+use harmonia_file_nar::NarEvent;
 use std::io;
 
 const BUILD_ID_DIR: [&str; 3] = ["lib", "debug", ".build-id"];
@@ -20,14 +22,14 @@ pub async fn scan_build_ids<R>(reader: R) -> io::Result<Vec<BuildIdEntry>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut stream = parse_nar(reader);
-    let mut dirs: Vec<String> = Vec::new();
+    let mut stream = parse_nar_with_path_limit(reader);
+    let mut dirs: Vec<Bytes> = Vec::new();
     let mut found = Vec::new();
 
     while let Some(event) = stream.next().await {
         match event? {
             NarEvent::StartDirectory { name } => {
-                dirs.push(entry_name(&name)?);
+                dirs.push(name);
             }
             NarEvent::EndDirectory => {
                 dirs.pop();
@@ -36,7 +38,6 @@ where
                 name, mut reader, ..
             } => {
                 tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
-                let name = entry_name(&name)?;
                 if let Some(entry) = build_id_entry(&dirs, &name) {
                     found.push(entry);
                 }
@@ -48,18 +49,14 @@ where
     Ok(found)
 }
 
-fn entry_name(name: &bytes::Bytes) -> io::Result<String> {
-    std::str::from_utf8(name)
-        .map(str::to_owned)
-        .map_err(|e| io::Error::other(format!("non-UTF-8 NAR entry name: {e}")))
-}
-
-fn build_id_entry(dirs: &[String], file_name: &str) -> Option<BuildIdEntry> {
+fn build_id_entry(dirs: &[Bytes], file_name: &[u8]) -> Option<BuildIdEntry> {
     let (prefix, parents) = dirs.split_first()?;
     if !prefix.is_empty() || parents.len() != BUILD_ID_DIR.len() + 1 {
         return None;
     }
     let (bucket, tree) = parents.split_last()?;
+    let bucket = std::str::from_utf8(bucket).ok()?;
+    let file_name = std::str::from_utf8(file_name).ok()?;
     if tree != BUILD_ID_DIR || !is_hex(bucket, 2) {
         return None;
     }

@@ -103,6 +103,7 @@ pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
                 db: state.worker_db.clone(),
                 nar_storage: state.nar_storage.clone(),
                 period: secs(config.cache.debug_index_interval_secs),
+                last_tried_path: Default::default(),
             },
         ),
         once_per_period(

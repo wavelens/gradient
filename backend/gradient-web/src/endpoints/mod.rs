@@ -54,7 +54,6 @@ pub mod yearly_instance_summary;
 
 use crate::error::{WebError, WebResult};
 use anyhow::Context;
-use axum::body::Body;
 use axum::extract::{Json, State};
 pub use gradient_api_types::{ChunkReceived, GiteaOAuthAppConfig, LoginProviderInfo, ServerConfig};
 use gradient_core::ServerState;
@@ -64,8 +63,6 @@ use gradient_types::config::GitHubAppConfig;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::shutdown::Shutdown;
 use std::sync::Arc;
-use tokio::io::AsyncRead;
-use tokio_util::io::ReaderStream;
 
 /// `sandbox` is dropping a build-controlled response into a unique opaque origin. Its script is
 /// reaching the API as nobody. A same-origin `fetch` would otherwise carry the session cookie and
@@ -82,6 +79,23 @@ pub fn untrusted_content_headers() -> [(axum::http::HeaderName, &'static str); 2
         ),
         (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ]
+}
+
+const FILE_DOWNLOAD_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(crate) async fn acquire_file_download_slot(
+    file_downloads: &Arc<tokio::sync::Semaphore>,
+) -> WebResult<tokio::sync::OwnedSemaphorePermit> {
+    tokio::time::timeout(
+        FILE_DOWNLOAD_SLOT_WAIT,
+        Arc::clone(file_downloads).acquire_owned(),
+    )
+    .await
+    .map_err(|_| WebError::NarDownloadBusy {
+        retry_after: FILE_DOWNLOAD_SLOT_WAIT,
+    })?
+    .context("the limit of file downloads was closed")
+    .map_err(Into::into)
 }
 
 pub fn build_product_headers(
@@ -101,10 +115,6 @@ pub fn archive_headers(archive_name: &str) -> [(axum::http::HeaderName, String);
         "application/zstd",
         format!("attachment; filename=\"{}\"", attachment_name(archive_name)),
     )
-}
-
-pub fn reader_to_stream_body(reader: impl AsyncRead + Send + 'static) -> Body {
-    Body::from_stream(ReaderStream::with_capacity(reader, 64 * 1024))
 }
 
 pub(crate) fn attachment_name(path: &str) -> String {

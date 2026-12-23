@@ -62,6 +62,7 @@ xz2               = { workspace = true }
 gradient-daemon = { workspace = true, features = ["mock"] }
 gradient-util = { workspace = true, features = ["test-functions"] }
 gradient-wire = { workspace = true, features = ["testing"] }
+harmonia-file-nar = { workspace = true, features = ["test"] }
 hyper-util    = { workspace = true }
-tokio         = { workspace = true, features = ["macros", "rt"] }
+tokio         = { workspace = true, features = ["macros", "rt", "test-util"] }
 wiremock      = { workspace = true }

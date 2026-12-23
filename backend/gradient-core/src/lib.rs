@@ -558,6 +558,7 @@ pub async fn init_state(
             upstream_query,
             cache_query_tasks: Arc::new(tokio::sync::Semaphore::new(cache_query_tasks)),
             nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads)),
+            file_downloads: Arc::new(tokio::sync::Semaphore::new(64)),
             upload_admission: gradient_storage::admission::UploadAdmission::new(upload_limits),
             upload_capacity: Default::default(),
             verified_drv_cache: Default::default(),

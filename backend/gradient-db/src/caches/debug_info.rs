@@ -5,6 +5,7 @@
  */
 
 use crate::store_path_content_variant_reader_choice::cached_path_by_store_hash_subquery_sql;
+use chrono::NaiveDateTime;
 use gradient_entity::cached_path::{Entity as ECachedPath, Model as MCachedPath};
 use gradient_entity::ids::{CacheId, CachedPathId};
 use gradient_storage::NarStore;
@@ -33,9 +34,10 @@ crate::sql! {
     /// A bound parameter would not match, and the sweep would seq-scan `cached_path`.
     PENDING_SQL = "SELECT * FROM cached_path \
      WHERE NOT debug_info_indexed AND package LIKE '%-debug' \
-     ORDER BY created_at \
+     AND (created_at, id) > ($2, $3::uuid) \
+     ORDER BY created_at, id \
      LIMIT $1",
-        params = [Int(32)],
+        params = [Int(32), Now, NewUuid],
         tier = Sweep;
 }
 
@@ -70,10 +72,11 @@ pub fn carries_debug_info(package: &str) -> bool {
 
 pub async fn pending_debug_index<C: ConnectionTrait>(
     db: &C,
+    after: (NaiveDateTime, uuid::Uuid),
     limit: u64,
 ) -> Result<Vec<MCachedPath>, DbErr> {
     ECachedPath::find()
-        .from_raw_sql(PENDING_SQL.bind([(limit as i64).into()]))
+        .from_raw_sql(PENDING_SQL.bind([(limit as i64).into(), after.0.into(), after.1.into()]))
         .all(db)
         .await
 }
@@ -187,18 +190,30 @@ mod tests {
         ))
         .await;
 
-        let mut pending: Vec<String> = pending_debug_index(&db.connection(), 10)
+        let start = Default::default();
+        let mut pending: Vec<String> = pending_debug_index(&db.connection(), start, 10)
             .await
             .unwrap()
             .into_iter()
             .map(|path| path.hash)
             .collect();
-        let limited = pending_debug_index(&db.connection(), 1).await.unwrap();
+        let limited = pending_debug_index(&db.connection(), start, 1)
+            .await
+            .unwrap();
+        let behind_first = pending_debug_index(
+            &db.connection(),
+            (limited[0].created_at, limited[0].id.into_inner()),
+            10,
+        )
+        .await
+        .unwrap();
         db.finish().await;
 
         pending.sort();
         assert_eq!(pending, [hash('1'), hash('2')]);
         assert_eq!(limited.len(), 1);
+        assert_eq!(behind_first.len(), 1);
+        assert_ne!(behind_first[0].id, limited[0].id);
     }
 
     #[tokio::test]

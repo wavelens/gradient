@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use async_compression::tokio::bufread::ZstdDecoder;
+use crate::nar_reader::nar_reader_from_zstd;
 use gradient_util::nix_hash::{NIX32_CHARS, is_nix32_hash, normalize_nar_hash};
 use gradient_wire::constants::NAR_ZSTD_LEVEL;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
@@ -693,7 +693,7 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
         claimed.uploaded_nar_with_stated_content_address_to_check,
     )?;
 
-    let mut decoder = ZstdDecoder::new(BufReader::new(
+    let mut decoder = nar_reader_from_zstd(BufReader::new(
         Sha256AndByteCountReaderWithClaimedSizeLimit {
             inner: compressed,
             hash: Context::new(Algorithm::SHA256),
@@ -702,7 +702,6 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
             storage_read_failed: false,
         },
     ));
-    decoder.multiple_members(true);
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = match decoder.read(&mut buf).await {

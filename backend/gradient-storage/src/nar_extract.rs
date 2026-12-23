@@ -4,21 +4,25 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use async_compression::Level;
-use async_compression::tokio::bufread::{ZstdDecoder, ZstdEncoder};
+use crate::channel_tarball::write_remaining_compressed_tar;
+use crate::nar_reader::parse_nar_with_path_limit;
 use bytes::{Bytes, BytesMut};
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt as _};
 use gradient_types::constants::TAR_ZSTD_LEVEL;
-use harmonia_file_nar::{NarEvent, parse_nar};
-use std::io;
-use std::pin::Pin;
+use harmonia_file_nar::NarEvent;
+use std::io::{self, Write};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
-use tokio_util::io::StreamReader;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
 
-const COPY_CHUNK_BYTES: usize = 64 * 1024;
-const TAR_BLOCK_BYTES: u64 = 512;
+const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+const DOWNLOAD_QUEUE_CAPACITY: usize = 4;
+pub const DOWNLOAD_CHUNK_BYTES: usize = 128 * 1024;
+
+pub type ByteChunkStream = BoxStream<'static, io::Result<Bytes>>;
 
 #[derive(Debug, Error)]
 pub enum ExtractError {
@@ -28,62 +32,60 @@ pub enum ExtractError {
     Io(#[from] io::Error),
 }
 
-pub enum ContentReader {
+pub enum Extracted {
     File {
-        reader: Pin<Box<dyn AsyncRead + Send>>,
+        contents: ByteChunkStream,
         executable: bool,
         size: u64,
     },
     Directory {
-        tar_zst: Pin<Box<dyn AsyncRead + Send>>,
+        tar_zst: ByteChunkStream,
     },
 }
 
-pub fn nar_reader_from_stream(
-    stream: BoxStream<'static, anyhow::Result<Bytes>>,
-) -> impl AsyncRead + Send + Unpin {
-    let byte_stream = stream.map(|chunk| chunk.map_err(io::Error::other));
-    ZstdDecoder::new(StreamReader::new(byte_stream))
+impl std::fmt::Debug for Extracted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File { size, .. } => f.debug_struct("File").field("size", size).finish(),
+            Self::Directory { .. } => f.debug_struct("Directory").finish(),
+        }
+    }
 }
 
-pub async fn read_path_as_stream<R>(
+pub async fn extract_path_from_reader<R, H>(
     reader: R,
     relative_path: &str,
-) -> Result<ContentReader, ExtractError>
+    held_until_end: H,
+) -> Result<Extracted, ExtractError>
 where
     R: AsyncRead + Send + Unpin + 'static,
+    H: Send + 'static,
 {
     let target: Vec<&[u8]> = relative_path
         .split('/')
-        .filter(|component| !component.is_empty())
+        .filter(|s| !s.is_empty())
         .map(str::as_bytes)
         .collect();
-    let Some(basename) = target.last() else {
+    let Some((basename, parents)) = target.split_last() else {
         return Err(ExtractError::NotFound);
     };
 
-    let mut events = parse_nar(reader);
-    let mut directories: Vec<Bytes> = Vec::new();
-
+    let mut events = parse_nar_with_path_limit(reader);
+    let mut stack: Vec<Vec<u8>> = Vec::new();
     while let Some(event) = events.next().await {
         match event? {
             NarEvent::StartDirectory { name } => {
                 if !name.is_empty() {
-                    directories.push(name);
+                    stack.push(name.to_vec());
                 }
-                if directories == target {
-                    let basename = String::from_utf8_lossy(basename).into_owned();
-                    let archive = TarDirectory::new(events, basename)?;
-                    return Ok(ContentReader::Directory {
-                        tar_zst: Box::pin(ZstdEncoder::with_quality(
-                            StreamReader::new(archive.into_stream().boxed()),
-                            Level::Precise(TAR_ZSTD_LEVEL),
-                        )),
+                if stack == target {
+                    return Ok(Extracted::Directory {
+                        tar_zst: compressed_tar_stream(events, basename.to_vec(), held_until_end),
                     });
                 }
             }
             NarEvent::EndDirectory => {
-                directories.pop();
+                stack.pop();
             }
             NarEvent::Symlink { .. } => {}
             NarEvent::File {
@@ -92,10 +94,13 @@ where
                 size,
                 mut reader,
             } => {
-                let is_target = directories.iter().chain([&name]).eq(target.iter());
-                if is_target {
-                    return Ok(ContentReader::File {
-                        reader: Box::pin(reader),
+                if stack == parents && name.as_ref() == *basename {
+                    let contents = stream_byte_chunks(move |chunks| async move {
+                        let _held = (events, held_until_end);
+                        send_file_chunks(reader, size, &chunks).await
+                    });
+                    return Ok(Extracted::File {
+                        contents,
                         executable,
                         size,
                     });
@@ -107,152 +112,149 @@ where
     Err(ExtractError::NotFound)
 }
 
-struct TarFileToCopy<R> {
-    reader: R,
-    remaining: u64,
-    padding: usize,
-}
-
-struct TarDirectory<S, R> {
-    events: S,
-    directories: Vec<String>,
-    builder: tar::Builder<Vec<u8>>,
-    file: Option<TarFileToCopy<R>>,
-    finished: bool,
-}
-
-impl<S, R> TarDirectory<S, R>
+pub fn stream_byte_chunks<F, W>(write: F) -> ByteChunkStream
 where
-    S: Stream<Item = io::Result<NarEvent<R>>> + Send + Unpin + 'static,
-    R: AsyncRead + Send + Unpin + 'static,
+    F: FnOnce(mpsc::Sender<Bytes>) -> W,
+    W: Future<Output = io::Result<()>> + Send + 'static,
 {
-    fn new(events: S, basename: String) -> io::Result<Self> {
-        let mut archive = Self {
-            events,
-            directories: vec![basename],
-            builder: tar::Builder::new(Vec::new()),
-            file: None,
-            finished: false,
-        };
-        archive.append_directory()?;
-        Ok(archive)
-    }
+    let (sender, receiver) = mpsc::channel(DOWNLOAD_QUEUE_CAPACITY);
+    let writer = tokio::spawn(write(sender));
+    futures::stream::unfold(
+        (receiver, Some(writer)),
+        |(mut receiver, mut writer)| async move {
+            if let Some(chunk) = receiver.recv().await {
+                return Some((Ok(chunk), (receiver, writer)));
+            }
+            match writer.take()?.await.map_err(io::Error::other).flatten() {
+                Ok(()) => None,
+                Err(error) => Some((Err(error), (receiver, None))),
+            }
+        },
+    )
+    .boxed()
+}
 
-    fn into_stream(self) -> impl Stream<Item = io::Result<Bytes>> + Send {
-        futures::stream::try_unfold(self, |mut archive| async move {
-            Ok(archive
-                .next_tar_bytes()
-                .await?
-                .map(|bytes| (bytes, archive)))
-        })
-    }
+pub async fn send_chunk_with_timeout(chunks: &mpsc::Sender<Bytes>, chunk: Bytes) -> io::Result<()> {
+    tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, chunks.send(chunk))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "The client did not read the download for {} seconds.",
+                    DOWNLOAD_CHUNK_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+        .map_err(|_| io::ErrorKind::BrokenPipe.into())
+}
 
-    async fn next_tar_bytes(&mut self) -> io::Result<Option<Bytes>> {
-        loop {
-            let headers = std::mem::take(self.builder.get_mut());
-            if !headers.is_empty() {
-                return Ok(Some(headers.into()));
-            }
-            if self.finished {
-                return Ok(None);
-            }
-            if let Some(bytes) = self.copy_file_bytes().await? {
-                return Ok(Some(bytes));
-            }
-            self.append_next_entry().await?;
+async fn send_file_chunks<R>(
+    mut reader: R,
+    size: u64,
+    chunks: &mpsc::Sender<Bytes>,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut sent = 0;
+    loop {
+        let mut chunk = BytesMut::with_capacity(DOWNLOAD_CHUNK_BYTES);
+        if reader.read_buf(&mut chunk).await? == 0 {
+            break;
         }
+        sent += chunk.len() as u64;
+        send_chunk_with_timeout(chunks, chunk.freeze()).await?;
     }
-
-    async fn copy_file_bytes(&mut self) -> io::Result<Option<Bytes>> {
-        let Some(file) = &mut self.file else {
-            return Ok(None);
-        };
-        let mut chunk = BytesMut::with_capacity(COPY_CHUNK_BYTES);
-        let read = file.reader.read_buf(&mut chunk).await? as u64;
-        if read == 0 && file.remaining > 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        file.remaining = file.remaining.saturating_sub(read);
-        if read == 0 {
-            chunk.resize(file.padding, 0);
-            self.file = None;
-        }
-        Ok((!chunk.is_empty()).then(|| chunk.freeze()))
-    }
-
-    async fn append_next_entry(&mut self) -> io::Result<()> {
-        let Some(event) = self.events.next().await.transpose()? else {
-            return self.finish();
-        };
-        match event {
-            NarEvent::StartDirectory { name } => {
-                self.directories
-                    .push(String::from_utf8_lossy(&name).into_owned());
-                self.append_directory()
-            }
-            NarEvent::EndDirectory => {
-                self.directories.pop();
-                if self.directories.is_empty() {
-                    return self.finish();
-                }
-                Ok(())
-            }
-            NarEvent::Symlink { name, target } => {
-                let mut header = entry_header(tar::EntryType::Symlink, 0o777, 0);
-                self.builder.append_link(
-                    &mut header,
-                    self.entry_path(&name),
-                    String::from_utf8_lossy(&target).as_ref(),
-                )
-            }
-            NarEvent::File {
-                name,
-                executable,
-                size,
-                reader,
-            } => {
-                let mode = if executable { 0o755 } else { 0o644 };
-                let mut header = entry_header(tar::EntryType::Regular, mode, size);
-                self.builder
-                    .append_data(&mut header, self.entry_path(&name), io::empty())?;
-                self.file = Some(TarFileToCopy {
-                    reader,
-                    remaining: size,
-                    padding: ((TAR_BLOCK_BYTES - size % TAR_BLOCK_BYTES) % TAR_BLOCK_BYTES)
-                        as usize,
-                });
-                Ok(())
-            }
-        }
-    }
-
-    fn append_directory(&mut self) -> io::Result<()> {
-        let mut header = entry_header(tar::EntryType::Directory, 0o755, 0);
-        let path = format!("{}/", self.directories.join("/"));
-        self.builder.append_data(&mut header, path, io::empty())
-    }
-
-    fn entry_path(&self, name: &[u8]) -> String {
-        format!(
-            "{}/{}",
-            self.directories.join("/"),
-            String::from_utf8_lossy(name)
-        )
-    }
-
-    fn finish(&mut self) -> io::Result<()> {
-        self.finished = true;
-        self.builder.finish()
+    if sent == size {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::UnexpectedEof.into())
     }
 }
 
-fn entry_header(entry_type: tar::EntryType, mode: u32, size: u64) -> tar::Header {
-    let mut header = tar::Header::new_gnu();
-    header.set_entry_type(entry_type);
-    header.set_mode(mode);
-    header.set_size(size);
-    header.set_mtime(0);
-    header.set_uid(0);
-    header.set_gid(0);
-    header
+fn compressed_tar_stream<S, F, H>(events: S, directory_name: Vec<u8>, held: H) -> ByteChunkStream
+where
+    S: Stream<Item = io::Result<NarEvent<F>>> + Send + Unpin + 'static,
+    F: AsyncRead + Send + Unpin + 'static,
+    H: Send + 'static,
+{
+    stream_byte_chunks(move |chunks| async move {
+        let _held = held;
+        let mut events = events;
+        let writer = io::BufWriter::with_capacity(
+            DOWNLOAD_CHUNK_BYTES,
+            ChannelWriter {
+                chunks: Some(chunks),
+                runtime: Handle::current(),
+            },
+        );
+        write_remaining_compressed_tar(
+            &mut events,
+            &directory_name,
+            writer,
+            TAR_ZSTD_LEVEL,
+            |_, _| true,
+        )
+        .await
+        .map(drop)
+        .map_err(io::Error::other)
+    })
+}
+
+struct ChannelWriter {
+    chunks: Option<mpsc::Sender<Bytes>>,
+    runtime: Handle,
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let chunks = self.chunks.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        let sent = self.runtime.block_on(send_chunk_with_timeout(
+            chunks,
+            Bytes::copy_from_slice(bytes),
+        ));
+        if sent.is_err() {
+            self.chunks = None;
+        }
+        sent.map(|()| bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::TryStreamExt as _;
+
+    #[tokio::test]
+    async fn an_error_of_the_writer_is_the_last_item_of_the_stream() {
+        let items: Vec<io::Result<Bytes>> = stream_byte_chunks(|chunks| async move {
+            send_chunk_with_timeout(&chunks, Bytes::from_static(b"part")).await?;
+            Err(io::ErrorKind::UnexpectedEof.into())
+        })
+        .collect()
+        .await;
+
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].as_ref().expect("first chunk"), "part");
+        assert!(items[1].is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_reading_ends_the_download() {
+        let (held, mut released) = mpsc::channel::<()>(1);
+        let stream = stream_byte_chunks(|chunks| async move {
+            let _held = held;
+            loop {
+                send_chunk_with_timeout(&chunks, Bytes::from_static(b"part")).await?;
+            }
+        });
+
+        assert_eq!(released.recv().await, None);
+        assert!(stream.try_collect::<Vec<Bytes>>().await.is_err());
+    }
 }

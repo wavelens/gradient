@@ -6,19 +6,19 @@
 use super::helpers::{CacheContext, cache_client_ip, fetch_nar_stream};
 use crate::api_spec::Binary;
 use crate::client_ip::OptionalPeer;
-use crate::endpoints::reader_to_stream_body;
+use crate::endpoints::acquire_file_download_slot;
 use crate::error::{WebError, WebResult};
 use crate::extractors::Path;
 use crate::resource::Resource;
 use crate::store_paths::stored_hash;
 use anyhow::Context;
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use gradient_core::ServerState;
-use gradient_storage::nar_extract::{
-    ContentReader, ExtractError, nar_reader_from_stream, read_path_as_stream,
-};
+use gradient_storage::nar_extract::{ExtractError, Extracted, extract_path_from_reader};
+use gradient_storage::nar_reader::nar_reader_from_stream;
 use std::sync::Arc;
 
 fn hardened(builder: axum::http::response::Builder) -> axum::http::response::Builder {
@@ -55,12 +55,13 @@ pub async fn serve(
     .await?;
     let mapper = state.cache_mapper(ctx.cache.id);
     let stored = stored_hash(&mapper, &hash)?;
+    let slot = acquire_file_download_slot(&state.memory.file_downloads).await?;
     let (_size, stream) =
         fetch_nar_stream(&state.web_db, &state.nar_storage, ctx.cache.id, &stored).await?;
     let reader = nar_reader_from_stream(stream);
 
-    match read_path_as_stream(reader, &rel_path).await {
-        Ok(ContentReader::File { reader, size, .. }) => {
+    match extract_path_from_reader(reader, &rel_path, slot).await {
+        Ok(Extracted::File { contents, size, .. }) => {
             let ct = mime_guess::from_path(&rel_path).first_or_octet_stream();
             // The path and guessed type are build-controlled. An `.html` or `.svg` would render
             // inline on the origin holding the session cookie unless sandboxed into an opaque
@@ -72,11 +73,11 @@ pub async fn serve(
                         .unwrap_or(HeaderValue::from_static("application/octet-stream")),
                 )
                 .header(header::CONTENT_LENGTH, size)
-                .body(reader_to_stream_body(reader))
+                .body(Body::from_stream(contents))
                 .context("build response")
                 .map_err(Into::into)
         }
-        Ok(ContentReader::Directory { tar_zst }) => {
+        Ok(Extracted::Directory { tar_zst }) => {
             let basename = rel_path
                 .rsplit('/')
                 .find(|s| !s.is_empty())
@@ -91,7 +92,7 @@ pub async fn serve(
                     header::CONTENT_DISPOSITION,
                     HeaderValue::from_str(&disp).unwrap_or(HeaderValue::from_static("attachment")),
                 )
-                .body(reader_to_stream_body(tar_zst))
+                .body(Body::from_stream(tar_zst))
                 .context("build response")
                 .map_err(Into::into)
         }

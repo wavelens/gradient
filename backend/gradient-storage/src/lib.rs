@@ -19,6 +19,7 @@ pub mod log_chunk;
 mod multipart;
 pub mod nar;
 pub mod nar_extract;
+pub mod nar_reader;
 pub mod nix_store;
 pub mod partial;
 pub mod passthrough;

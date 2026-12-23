@@ -1136,6 +1136,7 @@ pub async fn get_entry_point_download(
     find_and_serve_file(
         &state.web_db,
         &state.nar_storage,
+        &state.memory.file_downloads,
         project.id,
         build_outputs,
         &params.filename,
@@ -1232,11 +1233,13 @@ mod entry_point_build_product_nar_file_download_tests {
             .filter(|derivation_output_row| derivation_output_row.hash.as_deref() == Some(SHARED))
             .collect();
 
+        let file_downloads = Arc::new(tokio::sync::Semaphore::new(1));
         let mut downloaded_report_texts = Vec::new();
         for project in [readers.project_a, readers.project_b] {
             let response = find_and_serve_file(
                 &web_db,
                 &nar_storage,
+                &file_downloads,
                 project,
                 shared_hash_derivation_outputs.clone(),
                 "report.txt",

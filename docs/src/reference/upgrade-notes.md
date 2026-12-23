@@ -197,6 +197,8 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Cache admins cannot delete a cache while projects without a role for them are subscribed. An admin of each project needs to unsubscribe first. Superusers can still delete the cache.
 - API keys of a superuser with `readSuperuser` list all caches of the instance.
 - Cache admins get at most one mail per day about subscription requests of the same user. A user can have 20 open requests.
+- Each server handles at most 64 file downloads and file listings from stored paths at a time. Further requests wait 30 seconds and then get `503` with `Retry-After`.
+- Stored paths with a file path longer than 4096 bytes have no file listing and no single file downloads.
 
 ### Signed Paths
 

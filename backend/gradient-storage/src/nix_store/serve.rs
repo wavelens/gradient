@@ -41,7 +41,7 @@ pub fn store_path_to_zstd_nar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_compression::tokio::bufread::ZstdDecoder;
+    use crate::nar_reader::nar_reader_from_zstd;
     use futures::{StreamExt as _, TryStreamExt as _};
     use harmonia_utils_hash::{HashFormat as _, Sha256};
     use std::os::unix::fs::PermissionsExt as _;
@@ -80,7 +80,7 @@ mod tests {
             .expect("compressed stream");
         let compressed: Vec<u8> = compressed.into_iter().flatten().collect();
         let mut out = Vec::new();
-        ZstdDecoder::new(BufReader::new(compressed.as_slice()))
+        nar_reader_from_zstd(BufReader::new(compressed.as_slice()))
             .read_to_end(&mut out)
             .await
             .expect("decompress");

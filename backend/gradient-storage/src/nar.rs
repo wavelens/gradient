@@ -11,7 +11,7 @@ use crate::digest::{
     VerifyError, verify_zstd_nar_stream_sha256_and_sizes_against_claims,
 };
 use crate::eval_cache_segment::{CheckedEvalCacheFingerprint, eval_cache_segment_prefix};
-use crate::nar_extract::nar_reader_from_stream;
+use crate::nar_reader::nar_reader_from_stream;
 use crate::nix_store::{
     GcRootSymlinkDirectory, HostNixStore, NarObjectLocation, NixDaemonStore, store_path_nar_reader,
 };

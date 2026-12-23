@@ -5,24 +5,29 @@
 
 use super::helpers::{CacheContext, cache_client_ip, fetch_nar_stream};
 use crate::client_ip::OptionalPeer;
+use crate::endpoints::acquire_file_download_slot;
 use crate::error::{WebError, WebResult};
 use crate::extractors::Path;
 use crate::store_paths::stored_hash;
-use anyhow::Context;
-use axum::Json;
+use anyhow::Context as _;
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use futures::StreamExt as _;
 use gradient_core::ServerState;
-use gradient_storage::nar_extract::nar_reader_from_stream;
-use harmonia_file_nar::parse_nar;
+use gradient_storage::nar_extract::{
+    DOWNLOAD_CHUNK_BYTES, send_chunk_with_timeout, stream_byte_chunks,
+};
+use gradient_storage::nar_reader::{nar_reader_from_stream, parse_nar_with_path_limit};
+use harmonia_file_nar::archive::NarEvent;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
-
-type DirFrame = (Option<String>, BTreeMap<String, Box<FileTree>>);
+use tokio::io::AsyncRead;
+use tokio::sync::mpsc;
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct NarList {
@@ -43,6 +48,10 @@ pub enum FileTree {
     Symlink {
         target: String,
     },
+    #[expect(
+        dead_code,
+        reason = "this schema documents the JSON of a nested directory"
+    )]
     Directory {
         #[schema(no_recursion)]
         entries: BTreeMap<String, Box<FileTree>>,
@@ -77,33 +86,48 @@ pub async fn ls(
     .await?;
     let mapper = state.cache_mapper(ctx.cache.id);
     let stored = stored_hash(&mapper, &hash)?;
+    let slot = acquire_file_download_slot(&state.memory.file_downloads).await?;
     let (_size, stream) =
         fetch_nar_stream(&state.web_db, &state.nar_storage, ctx.cache.id, &stored).await?;
     let reader = nar_reader_from_stream(stream);
 
-    let root = walk_nar(reader).await.context("walk the NAR")?;
+    let mut listing = stream_byte_chunks(move |chunks| async move {
+        let _slot = slot;
+        write_listing_json(reader, &chunks).await
+    });
 
-    Ok(Json(NarList { version: 1, root }).into_response())
+    let first = listing.next().await.transpose().context("walk the NAR")?;
+    let body = Body::from_stream(futures::stream::iter(first.map(Ok)).chain(listing));
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
-async fn walk_nar<R>(reader: R) -> io::Result<FileTree>
+async fn write_listing_json<R>(reader: R, chunks: &mpsc::Sender<Bytes>) -> io::Result<()>
 where
-    R: tokio::io::AsyncRead + Unpin,
+    R: AsyncRead + Unpin,
 {
-    use harmonia_file_nar::archive::NarEvent;
+    let mut events = parse_nar_with_path_limit(reader);
+    let mut json = br#"{"version":1,"root":"#.to_vec();
+    let mut open_directories_have_entries: Vec<bool> = Vec::new();
 
-    let mut stream = parse_nar(reader);
-    let mut stack: Vec<DirFrame> = Vec::new();
-    let mut result: Option<FileTree> = None;
-
-    while let Some(ev) = stream.next().await {
-        let ev = ev?;
-        match ev {
+    while let Some(event) = events.next().await {
+        let event = event?;
+        if let NarEvent::File { name, .. }
+        | NarEvent::Symlink { name, .. }
+        | NarEvent::StartDirectory { name } = &event
+            && let Some(has_entries) = open_directories_have_entries.last_mut()
+        {
+            if std::mem::replace(has_entries, true) {
+                json.push(b',');
+            }
+            serde_json::to_writer(&mut json, bytes_to_str(name)?)?;
+            json.push(b':');
+        }
+        match event {
             NarEvent::File {
-                name,
                 executable,
                 size,
                 mut reader,
+                ..
             } => {
                 tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
                 let node = FileTree::Regular {
@@ -111,54 +135,90 @@ where
                     size,
                     nar_offset: None,
                 };
-                insert_node(&mut stack, &mut result, bytes_to_str(&name)?, node);
+                serde_json::to_writer(&mut json, &node)?;
             }
-            NarEvent::Symlink { name, target } => {
+            NarEvent::Symlink { target, .. } => {
                 let node = FileTree::Symlink {
-                    target: bytes_to_str(&target)?,
+                    target: bytes_to_str(&target)?.to_owned(),
                 };
-                insert_node(&mut stack, &mut result, bytes_to_str(&name)?, node);
+                serde_json::to_writer(&mut json, &node)?;
             }
-            NarEvent::StartDirectory { name } => {
-                let name_opt = if name.is_empty() {
-                    None
-                } else {
-                    Some(bytes_to_str(&name)?)
-                };
-                stack.push((name_opt, BTreeMap::new()));
+            NarEvent::StartDirectory { .. } => {
+                json.extend_from_slice(br#"{"type":"directory","entries":{"#);
+                open_directories_have_entries.push(false);
             }
             NarEvent::EndDirectory => {
-                let (name, entries) = stack
-                    .pop()
-                    .ok_or_else(|| io::Error::other("EndDirectory without StartDirectory"))?;
-                let node = FileTree::Directory { entries };
-                if let Some(name) = name {
-                    insert_node(&mut stack, &mut result, name, node);
-                } else {
-                    result = Some(node);
-                }
+                json.extend_from_slice(b"}}");
+                open_directories_have_entries.pop();
             }
+        }
+        if json.len() >= DOWNLOAD_CHUNK_BYTES {
+            send_chunk_with_timeout(chunks, std::mem::take(&mut json).into()).await?;
         }
     }
 
-    result.ok_or_else(|| io::Error::other("NAR ended without root"))
+    json.push(b'}');
+    send_chunk_with_timeout(chunks, json.into()).await
 }
 
-fn insert_node(
-    stack: &mut [DirFrame],
-    result: &mut Option<FileTree>,
-    name: String,
-    node: FileTree,
-) {
-    if let Some((_, entries)) = stack.last_mut() {
-        entries.insert(name, Box::new(node));
-    } else {
-        *result = Some(node);
+fn bytes_to_str(bytes: &Bytes) -> io::Result<&str> {
+    std::str::from_utf8(bytes).map_err(|e| io::Error::other(format!("non-UTF-8 entry name: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::TryStreamExt as _;
+
+    async fn listing_of(directory: &std::path::Path) -> serde_json::Value {
+        let nar = harmonia_file_nar::NarByteStream::new(directory.to_path_buf());
+        let json: Vec<Bytes> = stream_byte_chunks(|chunks| async move {
+            write_listing_json(tokio_util::io::StreamReader::new(nar), &chunks).await
+        })
+        .try_collect()
+        .await
+        .expect("the listing is written");
+        serde_json::from_slice(&json.concat()).expect("the listing is JSON")
     }
-}
 
-fn bytes_to_str(b: &bytes::Bytes) -> io::Result<String> {
-    std::str::from_utf8(b)
-        .map(|s| s.to_owned())
-        .map_err(|e| io::Error::other(format!("non-UTF-8 entry name: {e}")))
+    #[tokio::test]
+    async fn listing_has_every_entry_with_its_type() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("bin/empty")).expect("directories");
+        std::fs::write(root.join("bin/tool"), b"12345").expect("file");
+        std::fs::write(root.join("quote\".txt"), b"").expect("file");
+        std::os::unix::fs::symlink("bin/tool", root.join("link")).expect("symlink");
+
+        assert_eq!(
+            listing_of(root).await,
+            serde_json::json!({
+                "version": 1,
+                "root": {"type": "directory", "entries": {
+                    "bin": {"type": "directory", "entries": {
+                        "empty": {"type": "directory", "entries": {}},
+                        "tool": {"type": "regular", "size": 5, "narOffset": null},
+                    }},
+                    "link": {"type": "symlink", "target": "bin/tool"},
+                    "quote\".txt": {"type": "regular", "size": 0, "narOffset": null},
+                }},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_of_a_nar_without_an_end_is_an_error() {
+        let mut nar = Vec::new();
+        for token in ["nix-archive-1", "(", "type", "directory"] {
+            nar.extend((token.len() as u64).to_le_bytes());
+            nar.extend(token.as_bytes());
+            nar.resize(nar.len().next_multiple_of(8), 0);
+        }
+        let chunks: io::Result<Vec<Bytes>> = stream_byte_chunks(|chunks| async move {
+            write_listing_json(io::Cursor::new(nar), &chunks).await
+        })
+        .try_collect()
+        .await;
+        assert!(chunks.is_err());
+    }
 }
