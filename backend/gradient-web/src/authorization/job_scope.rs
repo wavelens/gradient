@@ -79,6 +79,11 @@ const JOB_WRITE_ROUTES: &[&str] = &[
     "/tasks/{project}/{task}/pull-requests",
 ];
 
+const ROUTES_REFUSED_FOR_FORK_PULL_REQUESTS: &[&str] = &[
+    "/tasks/{project}/{task}/evaluate",
+    "/tasks/{project}/{task}/pull-requests",
+];
+
 const ROUTES_FOR_JOB_CREATED_EVALUATION_WITHOUT_PROJECT_CREDENTIALS: &[(Method, &str)] = &[
     (Method::POST, "/evals/{evaluation}/builds"),
     (Method::GET, "/evals/{evaluation}"),
@@ -93,6 +98,10 @@ pub enum JobScopeRefusal {
         "job tokens without project credentials for evaluations reach only build requests and the evaluations that those build requests started"
     )]
     EvaluationWithoutProjectCredentialsOrPrivilegedActions,
+    #[error(
+        "job tokens of evaluations of a fork pull request cannot start evaluations or open pull requests"
+    )]
+    EvaluationOfForkPullRequest,
 }
 
 impl Refusal for JobScopeRefusal {
@@ -114,6 +123,9 @@ pub(crate) fn job_scope(
     let route = matched_path.strip_prefix("/api/v1").unwrap_or(matched_path);
     if !(route_reachable(method, route) && params_name_the_job(params, job)) {
         return Err(JobScopeRefusal::OutsideScope);
+    }
+    if job.is_from_fork_pull_request && ROUTES_REFUSED_FOR_FORK_PULL_REQUESTS.contains(&route) {
+        return Err(JobScopeRefusal::EvaluationOfForkPullRequest);
     }
     if job.allows_project_credentials_and_privileged_actions
         || JOB_BUILD_REQUEST_ROUTES.contains(&route)
@@ -221,7 +233,33 @@ mod tests {
             task_name: "master".into(),
             acting_user: UserId::now_v7(),
             allows_project_credentials_and_privileged_actions: true,
+            is_from_fork_pull_request: false,
         }
+    }
+
+    #[test]
+    fn a_job_of_an_approved_fork_pull_request_cannot_start_evaluations_or_open_pull_requests() {
+        let job = ResolvedJobToken {
+            is_from_fork_pull_request: true,
+            ..job()
+        };
+        let params = [("project", "infra"), ("task", "master")];
+        for route in JOB_WRITE_ROUTES {
+            let expected = if route.starts_with("/tasks/") {
+                Err(JobScopeRefusal::EvaluationOfForkPullRequest)
+            } else {
+                Ok(())
+            };
+            assert_eq!(
+                job_scope(&Method::POST, route, &params, &job),
+                expected,
+                "{route}"
+            );
+        }
+        assert_eq!(
+            job_scope(&Method::GET, "/tasks/{project}/{task}", &params, &job),
+            Ok(())
+        );
     }
 
     #[test]

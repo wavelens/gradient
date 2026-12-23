@@ -458,6 +458,7 @@ async fn job_token_reading_exec_job_of_another_task_in_public_project_gets_404()
                 "allows_project_credentials_and_privileged_actions",
                 sea_orm::Value::from(true),
             ),
+            ("is_from_fork_pull_request", sea_orm::Value::from(false)),
         ])]])
         .append_query_results([vec![user()]]);
     let db = append_exec_job_of_task_with_status_to_mock_database(

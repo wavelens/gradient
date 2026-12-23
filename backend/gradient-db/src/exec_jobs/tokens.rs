@@ -18,6 +18,7 @@ pub struct ResolvedJobToken {
     pub task_name: String,
     pub acting_user: UserId,
     pub allows_project_credentials_and_privileged_actions: bool,
+    pub is_from_fork_pull_request: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, FromQueryResult)]
@@ -42,7 +43,9 @@ crate::sql! {
     RESOLVE_JOB_TOKEN = "SELECT a.exec_job AS job, t.attempt, t.project, t.task, \
          p.name AS project_name, tk.name AS task_name, \
          COALESCE(ev.started_by, tk.created_by) AS acting_user, \
-         ev.allows_project_credentials_and_privileged_actions \
+         ev.allows_project_credentials_and_privileged_actions, \
+         (ev.branch LIKE 'pull/%' AND ev.repository <> tk.repository) \
+              AS is_from_fork_pull_request \
          FROM exec_job_token t \
          JOIN exec_job_attempt a ON a.id = t.attempt \
          JOIN exec_job j ON j.id = a.exec_job \
@@ -133,10 +136,21 @@ mod tests {
         let unknown = resolve(&conn, "unknown", now).await.unwrap();
         let listed = of_job(&conn, job).await.unwrap();
 
-        assert_eq!(live.map(|t| (t.job, t.attempt)), Some((job, attempt)));
+        assert_eq!(
+            live.map(|t| (t.job, t.attempt, t.is_from_fork_pull_request)),
+            Some((job, attempt, false))
+        );
         assert!(revoked.is_none() && expired.is_none() && unknown.is_none());
         assert_eq!(listed.len(), 3);
         assert_eq!(listed.iter().filter(|t| t.revoked).count(), 1);
+
+        db.execute(
+            "UPDATE evaluation SET branch = 'pull/7', repository = 'https://example.com/fork/repo'",
+        )
+        .await;
+        let of_fork = resolve(&conn, "live", now).await.unwrap();
+
+        assert_eq!(of_fork.map(|t| t.is_from_fork_pull_request), Some(true));
         db.finish().await;
     }
 }

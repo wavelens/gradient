@@ -275,6 +275,7 @@ fn job_token_auth() -> sea_orm::MockDatabase {
             "allows_project_credentials_and_privileged_actions",
             Column::from(false),
         ),
+        ("is_from_fork_pull_request", Column::from(false)),
     ]);
     gradient_fixtures::mock::mock_db()
         .append_query_results([vec![resolved]])

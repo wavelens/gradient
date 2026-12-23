@@ -284,6 +284,7 @@ mod tests {
                 task_name: "master".into(),
                 acting_user: UserId::now_v7(),
                 allows_project_credentials_and_privileged_actions: true,
+                is_from_fork_pull_request: false,
             },
         };
 
