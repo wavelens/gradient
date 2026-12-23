@@ -46,6 +46,7 @@ Gradient evaluates and builds Nix flakes on a pool of workers, starts builds whi
 | **[Scales With Workers](https://gradient.ci/docs/concepts/workers/)** | Evaluation and builds both run on workers; each added machine adds capacity |
 | **[MCP Server](https://gradient.ci/docs/guides/mcp/)** | Failed builds, logs and evaluations, readable by any AI assistant |
 | **[Pull Deployment](https://gradient.ci/docs/guides/pull-deployment/)** | Machines fetch and switch to their latest built NixOS configuration on their own |
+| **[Gradient Exec](https://gradient.ci/docs/exec/)** | Deployments, GPU jobs and scripts outside the Nix sandbox, each in a fresh virtual machine. Access control for every task, worker and role |
 | **[Declarative Setup](https://gradient.ci/docs/reference/state/)** | Users, projects, caches and workers as NixOS options, validated at build time |
 | **[SSO and Teams](https://gradient.ci/docs/guides/sso/)** | OIDC login, SCIM provisioning, roles and invites per project and cache |
 
@@ -53,8 +54,9 @@ Gradient evaluates and builds Nix flakes on a pool of workers, starts builds whi
 
 | | For | Status |
 |---|---|---|
-| **[Free Instance](https://public.gradient.ci)** | Public repositories. Sign-in with GitHub, 10 GiB cache, builds run on runners for GitHub Actions that join as workers. | Live |
+| **[Free Instance](https://public.gradient.ci)** | Public repositories. Hosted Nix CI with a 10 GiB cache. Builds run on runners for GitHub Actions. No server or agent required. | Live |
 | **[Self-Hosted](https://gradient.ci/docs/get-started/quick-start/)** | Any repository on an own NixOS server. Free under AGPL-3.0. | Live |
+| **[Build Servers](https://servers.gradient.ci)** | x86_64 and aarch64 build servers on demand for any Gradient server. Prepaid, €0.12 net per vCPU-hour. Customers in the EU. | Live |
 | **[Managed Nix CI](https://gradient.ci/hosted/)** | Private repositories on a GDPR (DSGVO) compliant hosted instance in Germany. No own server needed. | Waitlist. Closed beta from February 2027. |
 
 ## Support and Migration
