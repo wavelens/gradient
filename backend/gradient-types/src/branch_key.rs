@@ -11,6 +11,7 @@
 pub const NO_BRANCH: &str = "none";
 
 const BRANCH_REFS: &str = "refs/heads/";
+const MERGE_QUEUE_BRANCH_REFS: &str = "refs/heads/gh-readonly-queue/";
 
 pub fn branch(name: &str) -> String {
     format!("{BRANCH_REFS}{name}")
@@ -30,6 +31,10 @@ pub fn pull_request(number: u64) -> String {
 
 pub fn pull_request_number(key: &str) -> Option<u64> {
     key.strip_prefix("pull/")?.parse().ok()
+}
+
+pub fn is_unmerged_branch(key: &str) -> bool {
+    pull_request_number(key).is_some() || key.starts_with(MERGE_QUEUE_BRANCH_REFS)
 }
 
 #[cfg(test)]

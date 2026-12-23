@@ -188,6 +188,9 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
         )
         .await?;
 
+    let excluded_from_task_status = wildcard_override.is_some()
+        || !commit_was_branch_head
+        || branch_key::is_unmerged_branch(&branch);
     let aevaluation = MEvaluation {
         id: EvaluationId::now_v7(),
         task: Some(task.id),
@@ -210,6 +213,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
         walk_mode,
         only_evaluate: task.only_evaluate,
         commit_was_branch_head,
+        excluded_from_task_status,
         ..Default::default()
     }
     .into_active_model();

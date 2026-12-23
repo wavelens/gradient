@@ -243,6 +243,7 @@ pub struct Model {
     pub base_commit_hash: Option<Vec<u8>>,
     pub flake_generated: bool,
     pub commit_was_branch_head: bool,
+    pub excluded_from_task_status: bool,
 }
 
 impl Model {

@@ -122,6 +122,66 @@ async fn trigger_evaluation_explicit_commit_sets_commit_was_branch_head_false() 
     );
 }
 
+#[tokio::test]
+async fn only_branch_head_run_sets_task_status() {
+    for (branch, wildcard, commit_was_branch_head, excluded) in [
+        ("main", None, true, false),
+        ("main", None, false, true),
+        ("main", Some("packages.*.hello"), true, true),
+        ("pull/7", None, true, true),
+    ] {
+        let task = make_task();
+        let db = with_eval_worker(with_writable_cache(
+            mock_db().append_query_results([Vec::<evaluation::Model>::new()]),
+        ))
+        .append_query_results([vec![gradient_entity::commit::Model {
+            id: CommitId::now_v7(),
+            hash: vec![0u8; 20],
+            ..Default::default()
+        }]])
+        .append_query_results([vec![make_eval(
+            EvaluationId::now_v7(),
+            EvaluationStatus::Queued,
+        )]])
+        .append_query_results([Vec::<gradient_entity::task_flake_input_override::Model>::new()])
+        .append_query_results([vec![task.clone()]])
+        .append_exec_results([MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }])
+        .into_connection();
+
+        trigger_evaluation(
+            &db,
+            &task,
+            vec![0u8; 20],
+            None,
+            None,
+            None,
+            false,
+            branch.to_owned(),
+            None,
+            wildcard.map(str::to_owned),
+            None,
+            None,
+            WalkMode::Full,
+            commit_was_branch_head,
+            &EvaluationCodeTrust::CodeWithProjectCredentials,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            find_evaluation_insert_value_for_column(
+                &raw_statements(db.into_transaction_log()),
+                "excluded_from_task_status"
+            ),
+            sea_orm::Value::Bool(Some(excluded)),
+            "{branch} {wildcard:?} {commit_was_branch_head}"
+        );
+    }
+}
+
 fn find_evaluation_insert_value_for_column(
     log: &[sea_orm::Statement],
     column: &str,

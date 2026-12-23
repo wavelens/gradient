@@ -9352,7 +9352,7 @@ paths:
       tags:
       - git-host-connections
       summary: List incoming webhook deliveries
-      description: List the latest 50 webhook deliveries that reached the connection, newest first. Show the HTTP status and result that Gradient returned.
+      description: List the latest 50 webhook deliveries that reached the connection, newest first. Show the HTTP status and result that Gradient returned. Deliveries on a shared connection appear only for repositories of tasks that the caller can view.
       operationId: listProjectGitHostConnectionDeliveries
       parameters:
       - name: project
@@ -12775,8 +12775,8 @@ paths:
       - tasks
       summary: Task status badge (SVG)
       description: |-
-        Returns a shields.io-compatible SVG badge reflecting the task's latest
-        evaluation status. Designed to be embedded in GitHub READMEs, Grafana
+        Returns a shields.io-compatible SVG badge reflecting the status of the task's current
+        evaluation on its branch, never of a pull request. Designed to be embedded in GitHub READMEs, Grafana
         dashboards, or any tool that renders SVG images from a URL.
 
         **Badge colours:**
@@ -13059,12 +13059,7 @@ paths:
       - tasks
       summary: Download newest-commit entry point build output
       description: |-
-        Serves the named file from `nix-support/hydra-build-products` for the build of
-        the given entry point in the task's **newest-commit evaluation**
-        (`task.last_evaluation`). Designed as a stable permalink - retriggering an
-        older commit does not shadow the latest one. Returns `404` if no evaluation
-        has been recorded yet, or if the entry point / file is missing from the
-        newest evaluation.
+        Download the file specified by `nix-support/hydra-build-products` from the build of the specified entry point. The file is part of the current evaluation of the task. This evaluation is the latest run for the latest commit on the branch. Pull request evaluations, evaluations for pinned commits, evaluations for only some attributes and input updates never count. If no such evaluation is available, or the entry point or file is missing in that evaluation, return `404`.
 
         Authentication:
         - **Public projects** - no credentials required.
@@ -13163,7 +13158,7 @@ paths:
       tags:
       - tasks
       summary: List entry points
-      description: Returns the root builds (entry points) for the task from the last evaluation by default. Pass `evaluation_id` to retrieve entry points from a specific evaluation instead.
+      description: By default, the root build (entry point) from the current evaluation of the task is the result. Runs on pull requests, pinned commits, runs of only some attributes and input updates don't count as current. To read a specific evaluation, pass `evaluation_id`.
       operationId: listTaskEntryPoints
       parameters:
       - name: project
@@ -14705,7 +14700,7 @@ paths:
       tags:
       - git-host-connections
       summary: List incoming webhook deliveries
-      description: List the latest 50 webhook deliveries that reached the connection, newest first. Show the HTTP status and result that Gradient returned.
+      description: List the latest 50 webhook deliveries that reached the connection, newest first. Show the HTTP status and result that Gradient returned. Team admins see all deliveries. Other members see only deliveries for repositories of tasks that they can view.
       operationId: listTeamGitHostConnectionDeliveries
       parameters:
       - name: team

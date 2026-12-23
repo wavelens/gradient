@@ -59,6 +59,7 @@ pub async fn trigger_drv_recovery<C: ConnectionTrait>(
             .allows_project_credentials_and_privileged_actions,
         flake_generated: stuck.flake_generated,
         commit_was_branch_head: stuck.commit_was_branch_head,
+        excluded_from_task_status: stuck.excluded_from_task_status,
         gitlab_pipeline_id: stuck.gitlab_pipeline_id,
         run_options: stuck.run_options.as_ref().map(RunOptions::unwatched_copy),
         ..Default::default()

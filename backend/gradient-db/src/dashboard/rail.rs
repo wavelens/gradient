@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::NON_PR;
+use super::NO_PULL_REQUEST;
 use super::stars::user_value;
 use super::tasks::eval_status;
 use crate::evaluations::current_evaluation::task_current_evaluation_subquery_sql;
@@ -44,10 +44,10 @@ fn rail_projects_sql() -> String {
             EXISTS (SELECT 1 FROM user_project_star s WHERE s.\"user\" = $1 AND s.project = p.id) AS starred, \
             EXISTS (SELECT 1 FROM project_access pu WHERE pu.\"user\" = $1 AND pu.project = p.id) AS member, \
             EXISTS (SELECT 1 FROM project_access ta WHERE ta.project = p.id AND ta.\"user\" = $1 AND ta.via_team) AS team, \
-            (SELECT count(*) FROM evaluation e JOIN task t ON t.id = e.task LEFT JOIN task_trigger tt ON tt.id = e.\"trigger\" \
-                WHERE t.project = p.id AND {NON_PR} AND e.created_at > now() - interval '14 days')::bigint AS recent_14d, \
-            (SELECT latest.status FROM task t CROSS JOIN LATERAL ({current}) latest \
-                WHERE t.project = p.id ORDER BY {severity} LIMIT 1) AS status, \
+            (SELECT count(*) FROM evaluation e JOIN task t ON t.id = e.task \
+                WHERE t.project = p.id AND {NO_PULL_REQUEST} AND e.created_at > now() - interval '14 days')::bigint AS recent_14d, \
+            (SELECT latest.status FROM task t CROSS JOIN LATERAL ({current}) latest WHERE t.project = p.id \
+                ORDER BY {severity} LIMIT 1) AS status, \
             (SELECT count(*) FROM task t WHERE t.project = p.id)::bigint AS task_count \
         FROM viewer v JOIN project p ON p.id = v.project ORDER BY lower(p.display_name), p.name"
     )
@@ -56,8 +56,8 @@ fn rail_projects_sql() -> String {
 fn rail_tasks_sql() -> String {
     let current = task_current_evaluation_subquery_sql("t.id");
     format!(
-        "SELECT t.project, t.name, t.display_name, latest.status \
-        FROM task t LEFT JOIN LATERAL ({current}) latest ON true WHERE t.project IN (SELECT s.project FROM user_project_star s JOIN project p ON p.id = s.project \
+        "SELECT t.project, t.name, t.display_name, (SELECT latest.status FROM ({current}) latest) AS status \
+        FROM task t WHERE t.project IN (SELECT s.project FROM user_project_star s JOIN project p ON p.id = s.project \
             WHERE s.\"user\" = $1 AND (p.public OR EXISTS (SELECT 1 FROM project_access pu \
             WHERE pu.project = p.id AND pu.\"user\" = $1))) ORDER BY lower(t.display_name), t.name"
     )

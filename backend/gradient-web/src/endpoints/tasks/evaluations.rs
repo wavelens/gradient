@@ -655,7 +655,7 @@ fn page_bounds(limit: Option<u64>, offset: Option<u64>) -> (u64, u64) {
     operation_id = "listTaskEntryPoints",
     tag = "tasks",
     summary = "List entry points",
-    description = "Returns the root builds (entry points) for the task from the last evaluation by default. Pass `evaluation_id` to retrieve entry points from a specific evaluation instead.",
+    description = "By default, the root build (entry point) from the current evaluation of the task is the result. Runs on pull requests, pinned commits, runs of only some attributes and input updates don't count as current. To read a specific evaluation, pass `evaluation_id`.",
     params(TaskPath, EntryPointsQuery),
     responses((status = OK, description = "Entry points", body = PaginatedEntryPoints), WebError)
 )]
@@ -663,7 +663,14 @@ pub async fn get_task_entry_points(
     TaskScope { task, db, .. }: TaskScope<Readable>,
     Query(params): Query<EntryPointsQuery>,
 ) -> WebResult<Json<BaseResponse<PaginatedEntryPoints>>> {
-    let eval_id = match params.evaluation_id.or(task.last_evaluation) {
+    let shown = match params.evaluation_id {
+        Some(id) => Some(id),
+        None => gradient_db::evaluations::latest_evaluation_status_of_tasks(&db.web_db, &[task.id])
+            .await?
+            .remove(&task.id)
+            .map(|latest| latest.id),
+    };
+    let eval_id = match shown {
         Some(id) => id,
         None => return Ok(ok_json(PaginatedEntryPoints::default())),
     };
@@ -1048,7 +1055,7 @@ async fn serve_hydra_artifact(
     operation_id = "downloadEntryPointOutput",
     tag = "tasks",
     summary = "Download newest-commit entry point build output",
-    description = "Serves the named file from `nix-support/hydra-build-products` for the build of\nthe given entry point in the task's **newest-commit evaluation**\n(`task.last_evaluation`). Designed as a stable permalink - retriggering an\nolder commit does not shadow the latest one. Returns `404` if no evaluation\nhas been recorded yet, or if the entry point / file is missing from the\nnewest evaluation.\n\nAuthentication:\n- **Public projects** - no credentials required.\n- **Private projects** - supply `?token=GRADxxxx` (API key), **or**\n  authenticate via `Authorization: Bearer` header / `jwt_token` session cookie.\n\nThe `eval` value may contain double-quoted Nix attribute segments\n(e.g. `packages.\"x86_64-linux\".hello`). URL-encode `\"` as `%22`.",
+    description = "Download the file specified by `nix-support/hydra-build-products` from the build of the specified entry point. The file is part of the current evaluation of the task. This evaluation is the latest run for the latest commit on the branch. Pull request evaluations, evaluations for pinned commits, evaluations for only some attributes and input updates never count. If no such evaluation is available, or the entry point or file is missing in that evaluation, return `404`.\n\nAuthentication:\n- **Public projects** - no credentials required.\n- **Private projects** - supply `?token=GRADxxxx` (API key), **or**\n  authenticate via `Authorization: Bearer` header / `jwt_token` session cookie.\n\nThe `eval` value may contain double-quoted Nix attribute segments\n(e.g. `packages.\"x86_64-linux\".hello`). URL-encode `\"` as `%22`.",
     params(("project" = String, Path), ("task" = String, Path), EntryPointDownloadQuery),
     responses((status = OK, description = "File contents with appropriate `Content-Type` and `Content-Disposition` headers.", body = Binary, content_type = "application/octet-stream"), WebError)
 )]
@@ -1082,8 +1089,11 @@ pub async fn get_entry_point_download(
     )
     .await?;
 
-    let evaluation_id = task.last_evaluation.or_not_found(Resource::Evaluation)?;
-    let evaluation = require::<EEvaluation>(&state.web_db, evaluation_id).await?;
+    let evaluation =
+        gradient_db::evaluations::latest_evaluation_status_of_tasks(&state.web_db, &[task.id])
+            .await?
+            .remove(&task.id)
+            .or_not_found(Resource::Evaluation)?;
 
     let ep = gradient_db::entry_points::by_attribute(&state.web_db, evaluation.id, &params.eval)
         .await?

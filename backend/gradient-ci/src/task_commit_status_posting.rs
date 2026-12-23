@@ -15,6 +15,7 @@ use crate::git_host_connection_token_refresh::refresh_and_get_usable_decrypted_a
 use crate::reporter_restricted_to_granted_repository::ReporterRestrictedToGrantedRepository;
 use crate::reporting::CommitStatusCheckWithIds;
 use anyhow::{Context, Result, anyhow};
+use gradient_db::evaluations::latest_evaluation_status_of_tasks;
 use gradient_db::git_host_connection_repository_grants::{
     GitHostConnectionRepositoryAccessProof, GitHostConnectionRepositoryGrantError,
     load_task_git_host_connection_project_and_grants_and_check_repository_access,
@@ -335,9 +336,12 @@ pub async fn post_pending_test_commit_status_for_last_evaluation_and_record_atte
         }
         .into());
     }
-    let evaluation_id = task
-        .last_evaluation
-        .ok_or(CommitStatusTestSendError::NoEvaluatedCommit)?;
+    let evaluation_id = latest_evaluation_status_of_tasks(&ctx.db.worker_db, &[task.id])
+        .await
+        .context("find the newest evaluation")?
+        .remove(&task.id)
+        .ok_or(CommitStatusTestSendError::NoEvaluatedCommit)?
+        .id;
     let evaluation = by_id::<EEvaluation, _>(&ctx.db.worker_db, evaluation_id)
         .await
         .context("load evaluation")?

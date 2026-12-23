@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::NON_PR;
+use super::NO_PULL_REQUEST;
 use super::stars::user_value;
 use chrono::NaiveDate;
 use gradient_entity::build::BuildStatus;
@@ -71,8 +71,8 @@ pub fn activity_sql(filter: Option<&str>) -> String {
             (now() AT TIME ZONE 'UTC' + make_interval(mins => $1::int))::date AS today), \
         per_day AS (SELECT (e.created_at + l.shift)::date AS day, count(*)::bigint AS evaluations, \
             count(*) FILTER (WHERE e.status = {failed})::bigint AS failed \
-            FROM local l, evaluation e JOIN task t ON t.id = e.task LEFT JOIN task_trigger tt ON tt.id = e.\"trigger\" \
-            WHERE e.created_at >= l.today - 371 AND {NON_PR}{scope} GROUP BY 1) \
+            FROM local l, evaluation e JOIN task t ON t.id = e.task \
+            WHERE e.created_at >= l.today - 371 AND {NO_PULL_REQUEST}{scope} GROUP BY 1) \
         SELECT d::date AS date, coalesce(p.evaluations, 0) AS evaluations, coalesce(p.failed, 0) AS failed \
         FROM local l, generate_series(l.today - 370, l.today, interval '1 day') d \
         LEFT JOIN per_day p ON p.day = d::date ORDER BY d",

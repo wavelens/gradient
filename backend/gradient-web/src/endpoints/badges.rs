@@ -9,7 +9,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use badgelib::{Badge, Color, Style};
 use gradient_db::WebDb;
-use gradient_db::lookup::{by_id, get_any_project_by_name};
+use gradient_db::lookup::get_any_project_by_name;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use http::{StatusCode, header};
@@ -150,16 +150,14 @@ async fn badge_status_for_entry_point(
     task_id: TaskId,
     eval_attr: &str,
 ) -> Result<(Option<EvaluationStatus>, bool), WebError> {
-    let evaluation = gradient_db::evaluations::latest_completed_of_task(db, task_id, 1)
-        .await?
-        .into_iter()
-        .next();
+    let evaluation =
+        gradient_db::evaluations::latest_completed_evaluation_id_for_task(db, task_id).await?;
 
-    let Some(ev) = evaluation else {
+    let Some(evaluation) = evaluation else {
         return Ok((None, false));
     };
 
-    let Some(ep) = gradient_db::entry_points::by_attribute(db, ev.id, eval_attr).await? else {
+    let Some(ep) = gradient_db::entry_points::by_attribute(db, evaluation, eval_attr).await? else {
         return Ok((None, false));
     };
 
@@ -188,15 +186,13 @@ async fn badge_status_for_entry_point(
 
 async fn badge_status_for_latest_eval(
     db: &WebDb,
-    task: &MTask,
+    task: TaskId,
 ) -> Result<(Option<EvaluationStatus>, bool), WebError> {
-    let Some(eval_id) = task.last_evaluation else {
-        return Ok((None, false));
-    };
+    let latest = gradient_db::evaluations::latest_evaluation_status_of_tasks(db, &[task])
+        .await?
+        .remove(&task);
 
-    let eval = by_id::<EEvaluation, _>(db, eval_id).await?;
-
-    let has_failed = match &eval {
+    let has_failed = match latest {
         Some(e) if e.status == EvaluationStatus::Completed => {
             let ep_drv_ids: Vec<DerivationId> = gradient_db::entry_points::of_evaluation(db, e.id)
                 .await?
@@ -216,7 +212,7 @@ async fn badge_status_for_latest_eval(
         _ => false,
     };
 
-    Ok((eval.map(|e| e.status), has_failed))
+    Ok((latest.map(|e| e.status), has_failed))
 }
 
 #[utoipa::path(
@@ -225,7 +221,7 @@ async fn badge_status_for_latest_eval(
     operation_id = "getTaskBadge",
     tag = "tasks",
     summary = "Task status badge (SVG)",
-    description = "Returns a shields.io-compatible SVG badge reflecting the task's latest\nevaluation status. Designed to be embedded in GitHub READMEs, Grafana\ndashboards, or any tool that renders SVG images from a URL.\n\n**Badge colours:**\n| Status | Colour | Label |\n|--------|--------|-------|\n| No evaluation yet | grey | `unknown` |\n| Queued / Evaluating / Building | blue | `queued` / `evaluating` / `building` |\n| Completed, all entry-point builds passed | green | `passing` |\n| Completed, some entry-point builds failed | amber | `partial` |\n| Failed | red | `failing` |\n| Aborted | yellow | `aborted` |\n\n**Authentication:**\n- **Public projects** - no credentials required. Embed the URL directly.\n- **Private projects** - supply `?token=GRADxxxx` (API key) so the\n  image can be fetched by external services without a session cookie.\n\nResponses include `Cache-Control: no-cache` so badge aggregator CDNs always\nfetch the live status rather than serving a stale image.",
+    description = "Returns a shields.io-compatible SVG badge reflecting the status of the task's current\nevaluation on its branch, never of a pull request. Designed to be embedded in GitHub READMEs, Grafana\ndashboards, or any tool that renders SVG images from a URL.\n\n**Badge colours:**\n| Status | Colour | Label |\n|--------|--------|-------|\n| No evaluation yet | grey | `unknown` |\n| Queued / Evaluating / Building | blue | `queued` / `evaluating` / `building` |\n| Completed, all entry-point builds passed | green | `passing` |\n| Completed, some entry-point builds failed | amber | `partial` |\n| Failed | red | `failing` |\n| Aborted | yellow | `aborted` |\n\n**Authentication:**\n- **Public projects** - no credentials required. Embed the URL directly.\n- **Private projects** - supply `?token=GRADxxxx` (API key) so the\n  image can be fetched by external services without a session cookie.\n\nResponses include `Cache-Control: no-cache` so badge aggregator CDNs always\nfetch the live status rather than serving a stale image.",
     params(("project" = String, Path), ("task" = String, Path), BadgeParams),
     responses((status = OK, description = "SVG badge image.", body = String, content_type = "image/svg+xml"), WebError)
 )]
@@ -249,7 +245,7 @@ pub async fn get_task_badge(
     let (status, has_failed_builds) = if let Some(ref eval_attr) = params.eval {
         badge_status_for_entry_point(&state.web_db, task.id, eval_attr).await?
     } else {
-        badge_status_for_latest_eval(&state.web_db, &task).await?
+        badge_status_for_latest_eval(&state.web_db, task.id).await?
     };
 
     let content = badge_for_status(status, has_failed_builds);

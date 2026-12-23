@@ -17,7 +17,9 @@ pub mod messages;
 pub mod newest_finished_build;
 pub mod watchdog;
 
-pub use current_evaluation::{LatestEvaluation, latest_evaluation_status_of_tasks};
+pub use current_evaluation::{
+    LatestEvaluation, latest_completed_evaluation_id_for_task, latest_evaluation_status_of_tasks,
+};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
 use sea_orm::{
@@ -141,20 +143,6 @@ pub async fn latest_of_task<C: ConnectionTrait>(
         .filter(CEvaluation::Task.eq(task))
         .order_by_desc(CEvaluation::CreatedAt)
         .order_by_desc(CEvaluation::Id)
-        .limit(limit)
-        .all(db)
-        .await
-}
-
-pub async fn latest_completed_of_task<C: ConnectionTrait>(
-    db: &C,
-    task: TaskId,
-    limit: u64,
-) -> Result<Vec<MEvaluation>, DbErr> {
-    EEvaluation::find()
-        .filter(CEvaluation::Task.eq(task))
-        .filter(CEvaluation::Status.eq(EvaluationStatus::Completed))
-        .order_by_desc(CEvaluation::CreatedAt)
         .limit(limit)
         .all(db)
         .await

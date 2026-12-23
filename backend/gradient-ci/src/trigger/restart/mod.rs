@@ -95,6 +95,7 @@ where
             .run_options
             .as_ref()
             .map(RunOptions::unwatched_copy),
+        excluded_from_task_status: prev_eval.excluded_from_task_status,
         ..Default::default()
     }
     .into_active_model();

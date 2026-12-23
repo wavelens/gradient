@@ -100,3 +100,66 @@ async fn task_endpoints_report_newest_evaluating_ssh_build_status_and_project_co
     }
     db.finish().await;
 }
+
+#[tokio::test]
+async fn task_status_uses_newest_branch_run() {
+    let db = TestDatabase::create().await;
+    let conn = db.connection();
+    rows::user()
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .unwrap();
+    rows::public_project()
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .unwrap();
+    let task = rows::task()
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .unwrap();
+    let commit = rows::build_request_commit()
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .unwrap();
+    MEvaluation {
+        commit: commit.id,
+        branch: "main".into(),
+        status: EvaluationStatus::Failed,
+        ..rows::eval_at(EvaluationId::now_v7(), 0)
+    }
+    .into_active_model()
+    .insert(&conn)
+    .await
+    .unwrap();
+    let pull_request = MEvaluation {
+        commit: commit.id,
+        branch: "pull/7".into(),
+        status: EvaluationStatus::Aborted,
+        excluded_from_task_status: true,
+        ..rows::eval_at(EvaluationId::now_v7(), 60)
+    }
+    .into_active_model()
+    .insert(&conn)
+    .await
+    .unwrap();
+    let mut pointed_at_pull_request: ATask = task.into();
+    pointed_at_pull_request.last_evaluation = Set(Some(pull_request.id));
+    pointed_at_pull_request.update(&conn).await.unwrap();
+
+    let server = make_test_server(conn);
+    let badge = server
+        .get("/api/v1/tasks/test-project/test-task/badge")
+        .await;
+    badge.assert_status_ok();
+    assert!(badge.text().contains("failing"), "{}", badge.text());
+    let shown = server.get("/api/v1/tasks/test-project/test-task").await;
+    assert_eq!(
+        shown.json::<Value>()["message"]["last_evaluation_status"],
+        json!("Failed")
+    );
+    db.finish().await;
+}

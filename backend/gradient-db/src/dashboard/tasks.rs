@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::NON_PR;
+use super::NO_PULL_REQUEST;
 use super::stars::user_value;
 use chrono::NaiveDateTime;
 use gradient_entity::build::BuildStatus;
@@ -34,15 +34,15 @@ fn task_facts_sql() -> String {
         FROM viewer_tasks v JOIN task t ON t.id = v.id JOIN project p ON p.id = t.project \
         LEFT JOIN LATERAL ({current}) l ON true \
         LEFT JOIN commit c ON c.id = l.commit \
-        LEFT JOIN LATERAL (SELECT e.id FROM evaluation e LEFT JOIN task_trigger tt ON tt.id = e.\"trigger\" \
-            WHERE e.task = t.id AND {NON_PR} AND e.status IN ({term}) AND e.created_at < l.created_at \
+        LEFT JOIN LATERAL (SELECT e.id FROM evaluation e \
+            WHERE e.task = t.id AND NOT e.excluded_from_task_status AND e.status IN ({term}) AND e.created_at < l.created_at \
             ORDER BY e.created_at DESC LIMIT 1) pv ON true \
         LEFT JOIN LATERAL (SELECT count(*) AS recent_14d \
-            FROM evaluation e LEFT JOIN task_trigger tt ON tt.id = e.\"trigger\" \
-            WHERE e.task = t.id AND {NON_PR} AND e.created_at > now() - interval '14 days') a ON true \
+            FROM evaluation e \
+            WHERE e.task = t.id AND {NO_PULL_REQUEST} AND e.created_at > now() - interval '14 days') a ON true \
         LEFT JOIN LATERAL (SELECT (avg(extract(epoch FROM (r.finished_at - r.fetch_started_at))) * 1000)::bigint AS speed_ms \
-            FROM (SELECT e.fetch_started_at, e.finished_at FROM evaluation e LEFT JOIN task_trigger tt ON tt.id = e.\"trigger\" \
-                WHERE e.task = t.id AND {NON_PR} AND e.status IN ({run_time}) AND e.finished_at IS NOT NULL AND e.fetch_started_at IS NOT NULL \
+            FROM (SELECT e.fetch_started_at, e.finished_at FROM evaluation e \
+                WHERE e.task = t.id AND NOT e.excluded_from_task_status AND e.status IN ({run_time}) AND e.finished_at IS NOT NULL AND e.fetch_started_at IS NOT NULL \
                 ORDER BY e.created_at DESC LIMIT 30) r) sp ON true",
         current =
             crate::evaluations::current_evaluation::task_current_evaluation_subquery_sql("t.id"),
@@ -85,8 +85,8 @@ fn history_sql() -> String {
         "SELECT l.id AS latest, h.id, h.status, h.created_at, h.fetch_started_at AS started_at, h.finished_at, \
             (extract(epoch FROM (h.finished_at - h.fetch_started_at)) * 1000)::bigint AS duration_ms \
         FROM evaluation l CROSS JOIN LATERAL (SELECT e.id, e.status, e.created_at, e.fetch_started_at, e.finished_at \
-            FROM evaluation e LEFT JOIN task_trigger tt ON tt.id = e.\"trigger\" \
-            WHERE e.task = l.task AND {NON_PR} AND e.created_at <= l.created_at \
+            FROM evaluation e \
+            WHERE e.task = l.task AND NOT e.excluded_from_task_status AND e.created_at <= l.created_at \
             ORDER BY e.created_at DESC LIMIT $2) h \
         WHERE l.id = ANY($1::uuid[]) ORDER BY h.created_at"
     )

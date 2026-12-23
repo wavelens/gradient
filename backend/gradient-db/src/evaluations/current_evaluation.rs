@@ -10,16 +10,18 @@ use sea_orm::{ConnectionTrait, DbErr, Value};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-pub(crate) const NON_PR: &str = "tt.trigger_type IS DISTINCT FROM 2";
-
 const HEAD_WINDOW: u32 = 50;
 
-/// Select the current evaluation for a task. The branch head commit is the commit with the newest first run. Prefer the latest run of that commit. Only the most recent 50 evaluations count. Pull request runs never count. A manual rerun of an older commit can never replace the branch head.
+/// Select the current evaluation for a task. The branch head commit is the commit with the newest first run. Prefer the latest run of that commit. Only the most recent 50 evaluations count. Evaluations with `excluded_from_task_status` never count. A manual rerun of an older commit can never replace the branch head.
 pub(crate) fn task_current_evaluation_subquery_sql(task: &str) -> String {
+    current_evaluation_with_condition_sql(task, "")
+}
+
+fn current_evaluation_with_condition_sql(task: &str, condition: &str) -> String {
     format!(
         "SELECT r.id, r.status, r.commit, r.created_at, r.waiting_reason, r.graph_version \
         FROM (SELECT e.id, e.status, e.commit, e.created_at, e.waiting_reason, e.graph_version FROM evaluation e \
-            LEFT JOIN task_trigger tt ON tt.id = e.\"trigger\" WHERE e.task = {task} AND {NON_PR} \
+            WHERE e.task = {task} AND NOT e.excluded_from_task_status{condition} \
             ORDER BY e.created_at DESC LIMIT {HEAD_WINDOW}) r \
         ORDER BY (SELECT min(f.created_at) FROM evaluation f WHERE f.task = {task} AND f.commit = r.commit) DESC, \
             r.created_at DESC LIMIT 1"
@@ -37,6 +39,13 @@ fn current_task_evaluations_sql() -> String {
 crate::sql_fn! {
     CURRENT_TASK_EVALUATIONS = current_task_evaluations_sql,
         params = [TaskIds(64)],
+        tier = Bulk;
+
+    LATEST_COMPLETED_EVALUATION = || current_evaluation_with_condition_sql(
+        "$1",
+        &format!(" AND e.status = {}", i32::from(EvaluationStatus::Completed)),
+    ),
+        params = [TaskId],
         tier = Bulk;
 }
 
@@ -73,6 +82,16 @@ pub async fn latest_evaluation_status_of_tasks<C: ConnectionTrait>(
         }
     }
     Ok(out)
+}
+
+pub async fn latest_completed_evaluation_id_for_task<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+) -> Result<Option<EvaluationId>, DbErr> {
+    db.query_one_raw(LATEST_COMPLETED_EVALUATION.bind([task.into_inner().into()]))
+        .await?
+        .map(|row| row.try_get("", "id").map(EvaluationId::new))
+        .transpose()
 }
 
 #[cfg(test)]

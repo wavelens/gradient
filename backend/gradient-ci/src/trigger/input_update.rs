@@ -181,6 +181,7 @@ pub async fn create_input_update_eval<C: ConnectionTrait>(
         kind: EvaluationKind::InputUpdate,
         concurrent: true,
         branch: gradient_types::branch_key::NO_BRANCH.to_owned(),
+        excluded_from_task_status: true,
         trigger,
         only_evaluate: task.only_evaluate,
         allows_project_credentials_and_privileged_actions: true,
