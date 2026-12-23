@@ -224,6 +224,9 @@ pub struct ExecJobLog {
     pub offset: usize,
     pub log: String,
     pub total_bytes: usize,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub next_offset: usize,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
@@ -390,19 +393,4 @@ pub struct ExecJobSummary {
     pub end_reason: Option<AttemptEndReason>,
     pub dispatched_job: Option<DispatchedJobId>,
     pub cluster_job: Option<ClusterJobId>,
-}
-
-impl ExecJobLog {
-    pub fn after(mut full: String, offset: Option<usize>) -> Self {
-        let total_bytes = full.len();
-        let offset = offset
-            .filter(|&offset| full.is_char_boundary(offset))
-            .unwrap_or(0);
-        let log = full.split_off(offset);
-        Self {
-            offset,
-            log,
-            total_bytes,
-        }
-    }
 }

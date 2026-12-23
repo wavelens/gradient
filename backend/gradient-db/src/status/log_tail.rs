@@ -114,7 +114,7 @@ fn span(row: &Model) -> ChunkSpan {
     }
 }
 
-fn complete_utf8(bytes: &[u8]) -> (String, usize) {
+pub fn complete_utf8(bytes: &[u8]) -> (String, usize) {
     let complete = match std::str::from_utf8(bytes) {
         Err(e) if e.error_len().is_none() => e.valid_up_to(),
         _ => bytes.len(),

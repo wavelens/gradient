@@ -15,6 +15,12 @@ use std::sync::Arc;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct LogRead {
+    pub bytes: Vec<u8>,
+    pub total_bytes: u64,
+}
+
 pub trait LogStorage: Send + Sync + std::fmt::Debug {
     fn append<'a>(&'a self, attempt_id: BuildAttemptId, text: &'a str)
     -> BoxFuture<'a, Result<()>>;
@@ -31,17 +37,29 @@ pub trait LogStorage: Send + Sync + std::fmt::Debug {
         offset: u64,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
         Box::pin(async move {
+            let read = self.read_local_file(attempt_id, offset, u64::MAX).await?;
+            Ok(read.map(|read| read.bytes))
+        })
+    }
+
+    fn read_local_file<'a>(
+        &'a self,
+        attempt_id: BuildAttemptId,
+        offset: u64,
+        max_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<LogRead>>> {
+        Box::pin(async move {
             let inline = self.read_inline(attempt_id).await?.into_bytes();
             if inline.is_empty() {
                 return Ok(None);
             }
 
-            Ok(Some(
-                inline
-                    .get(usize::try_from(offset).unwrap_or(usize::MAX)..)
-                    .unwrap_or_default()
-                    .to_vec(),
-            ))
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            let count = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+            Ok(Some(LogRead {
+                bytes: inline.iter().skip(start).take(count).copied().collect(),
+                total_bytes: inline.len() as u64,
+            }))
         })
     }
 
@@ -253,11 +271,12 @@ impl LogStorage for FileLogStorage {
         })
     }
 
-    fn read_inline_from<'a>(
+    fn read_local_file<'a>(
         &'a self,
         attempt_id: BuildAttemptId,
         offset: u64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        max_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<LogRead>>> {
         Box::pin(async move {
             let mut file = match fs::File::open(self.log_path(attempt_id)).await {
                 Ok(file) => file,
@@ -265,15 +284,21 @@ impl LogStorage for FileLogStorage {
                 Err(e) => return Err(e.into()),
             };
 
-            if file.metadata().await?.len() == 0 {
+            let size = file.metadata().await?.len();
+            if size == 0 {
                 return Ok(None);
             }
 
-            let mut appended = Vec::new();
+            let mut bytes = Vec::new();
             file.seek(SeekFrom::Start(offset)).await?;
-            file.read_to_end(&mut appended).await?;
+            file.take(max_bytes).read_to_end(&mut bytes).await?;
 
-            Ok(Some(appended))
+            let total_bytes = if bytes.is_empty() {
+                size
+            } else {
+                size.max(offset + bytes.len() as u64)
+            };
+            Ok(Some(LogRead { bytes, total_bytes }))
         })
     }
 
@@ -389,12 +414,13 @@ impl LogStorage for S3LogStorage {
         self.local.list_local_attempt_ids()
     }
 
-    fn read_inline_from<'a>(
+    fn read_local_file<'a>(
         &'a self,
         attempt_id: BuildAttemptId,
         offset: u64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
-        self.local.read_inline_from(attempt_id, offset)
+        max_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<LogRead>>> {
+        self.local.read_local_file(attempt_id, offset, max_bytes)
     }
 
     fn delete<'a>(&'a self, attempt_id: BuildAttemptId) -> BoxFuture<'a, Result<()>> {
@@ -567,6 +593,32 @@ mod tests {
                 storage.read_inline_from(id, offset).await.unwrap(),
                 Some(expected.as_bytes().to_vec()),
                 "offset {offset}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_local_file_stops_at_the_limit_and_reports_the_full_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s3, _store) = s3_storage(dir.path()).await;
+        let id = sample_id();
+        s3.append(id, "first\nsecond\n").await.unwrap();
+
+        let cases = [
+            (0, 5, "first"),
+            (6, 6, "second"),
+            (6, 99, "second\n"),
+            (99, 5, ""),
+        ];
+
+        for (offset, max_bytes, expected) in cases {
+            assert_eq!(
+                s3.read_local_file(id, offset, max_bytes).await.unwrap(),
+                Some(super::LogRead {
+                    bytes: expected.as_bytes().to_vec(),
+                    total_bytes: 13,
+                }),
+                "offset {offset}, limit {max_bytes}"
             );
         }
     }
