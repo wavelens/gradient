@@ -109,7 +109,7 @@ pub enum SharedRefusal {
     )]
     RepositoryStateFetchFailed { reason: String },
     #[error(
-        "Only team managers and instance administrators can set the team as the owner of a project or cache."
+        "Only a signed-in team administrator or instance administrator can set the team as the owner of a project or cache. API keys can't set an owner team."
     )]
     NotAllowedToSetOwnerTeam,
     #[error(

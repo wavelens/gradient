@@ -63,6 +63,8 @@ Every project and cache can have an owner team. Select an owner team in the **Ow
 
 The **Default role for members on team projects** setting can assign the selected role to every user on the team for projects of the team. Access has one source. One grant with the mark of the owner grant is that source. Project admins don't need an invitation to add members of the owner team. They can also add users who already have project access through team grants.
 
+Owner team changes make Gradient delete the owner grant. Edits to that grant by a project admin leave the grant as a normal team grant.
+
 **Add team workers to all new projects**: this setting can grant the team workers to all new projects regardless of the owner team. Only superusers can edit these settings. Team `server` is in system state. [local worker](workers.md#access) is the worker for that team. New projects get this worker only when `services.gradient.grantLocalWorkerToNewProjects` is `true`.
 
 ## Single Sign-On

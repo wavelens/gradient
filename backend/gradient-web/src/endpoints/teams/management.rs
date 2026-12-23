@@ -4,11 +4,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::grants::caller_has_team_admin_authority_without_api_key;
 use super::refusal::TeamRefusal;
 use super::workers::reauth_team_workers;
 use crate::api_spec::TeamPath;
 use crate::audit::Audit;
-use crate::authorization::{MaybeApiKey, reject_api_key_authentication};
+use crate::authorization::{ApiKeyContext, MaybeApiKey, reject_api_key_authentication};
 use crate::error::{WebError, WebResult, require_create_permission, require_superuser};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::{CreatedEntityResponse, ok_json};
@@ -78,14 +79,13 @@ pub fn builtin_role_name(id: RoleId) -> Option<&'static str> {
 pub(crate) async fn lookup_team_id_by_name_if_user_is_team_admin_or_superuser(
     db: &gradient_db::WebDb,
     user: &MUser,
+    api_key: Option<&ApiKeyContext>,
     name: &str,
 ) -> WebResult<TeamId> {
     let team = gradient_db::teams::by_name(db, name)
         .await?
         .ok_or_else(|| WebError::not_found(Resource::Team))?;
-    if !user.superuser
-        && gradient_db::teams::team_role_of(db, team.id, user.id).await? != Some(TeamRole::Admin)
-    {
+    if !caller_has_team_admin_authority_without_api_key(db, user, api_key, team.id).await? {
         return Err(crate::refusal::SharedRefusal::NotAllowedToSetOwnerTeam.into());
     }
     Ok(team.id)

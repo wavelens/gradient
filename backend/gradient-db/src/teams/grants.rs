@@ -208,6 +208,7 @@ pub async fn update_project_grant<C: ConnectionTrait>(
         db,
         grant,
         Condition::all()
+            .add(CTeamProject::GrantSource.eq(read.grant_source))
             .add(CTeamProject::IncludesUsers.eq(read.includes_users))
             .add(CTeamProject::IncludesWorkers.eq(read.includes_workers))
             .add(role),

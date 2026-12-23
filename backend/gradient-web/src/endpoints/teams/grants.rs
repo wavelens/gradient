@@ -109,7 +109,7 @@ pub(crate) async fn ensure_caller_can_remove_grant_removed_by_project_owner_team
     .await
 }
 
-async fn caller_has_team_admin_authority_without_api_key(
+pub(super) async fn caller_has_team_admin_authority_without_api_key(
     db: &WebDb,
     user: &MUser,
     api_key: Option<&ApiKeyContext>,
@@ -469,6 +469,7 @@ pub async fn patch_project_team(
     active.includes_users = Set(users);
     active.includes_workers = Set(workers);
     active.role = Set(role);
+    active.grant_source = Set(TeamGrantSource::Manual);
     gradient_db::teams::grants::update_project_grant(&state.web_db, active, &read)
         .await?
         .or_not_found(Resource::TeamGrant)?;

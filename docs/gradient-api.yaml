@@ -4042,7 +4042,7 @@ paths:
       tags:
       - caches
       summary: Update cache
-      description: Updates one or more cache fields. Requires `manageCacheSettings`. Managed caches cannot be edited via the API. Changes to `owner_team` also need `manageCacheMembers` and Admin of the new team.
+      description: Updates one or more cache fields. Requires `manageCacheSettings`. Managed caches cannot be edited via the API. Changes to `owner_team` also need `manageCacheMembers` and Admin of the new team. Only a signed-in session of a team Admin or a superuser can set `owner_team`. A key for the API can't set it.
       operationId: patchCache
       parameters:
       - name: cache
@@ -8538,7 +8538,7 @@ paths:
       tags:
       - projects
       summary: Create project
-      description: Create a new project for the current user. Response fields include the UUID of the project, the project name, and the URL of the web page for the project. Response fields also include the name of the new task for a request with `repository_url`. A signed-in session can call this endpoint. An API key with `createProject` and no pinned project can also call this endpoint. Include `createTask`, `manageSubscriptions`, and `triggerEvaluation` in the API key for a request with `repository_url`. Set `owner_team` to a team where the caller is Admin. Put the project in that team. Members of that team receive the default role for members of the team project. The caller can omit `name` and `display_name` for a request with `repository_url`. Both names use the repository name as the default. Names that are already in use get a suffix such as `-2` or `-3`. Gradient can create one task for the repository of the project. The default wildcard and the default trigger apply to that task. Gradient can subscribe the project for read/write to the oldest active cache that the caller can manage. Gradient can create a cache for the caller if no such cache is available and the caller can create one. The queue can receive the first evaluation of the task. Gradient cannot create anything for an invalid repository URL. Set `name` and `display_name` for a request without `repository_url`.
+      description: Create a new project for the current user. Response fields include the UUID of the project, the project name, and the URL of the web page for the project. Response fields also include the name of the new task for a request with `repository_url`. A signed-in session can call this endpoint. An API key with `createProject` and no pinned project can also call this endpoint. Include `createTask`, `manageSubscriptions`, and `triggerEvaluation` in the API key for a request with `repository_url`. Set `owner_team` to a team where the caller is Admin. Only a signed-in session of a team Admin or a superuser can set `owner_team`. A key for the API can't set it. Put the project in that team. Members of that team receive the default role for members of the team project. The caller can omit `name` and `display_name` for a request with `repository_url`. Both names use the repository name as the default. Names that are already in use get a suffix such as `-2` or `-3`. Gradient can create one task for the repository of the project. The default wildcard and the default trigger apply to that task. Gradient can subscribe the project for read/write to the oldest active cache that the caller can manage. Gradient can create a cache for the caller if no such cache is available and the caller can create one. The queue can receive the first evaluation of the task. Gradient cannot create anything for an invalid repository URL. Set `name` and `display_name` for a request without `repository_url`.
       operationId: createProject
       requestBody:
         content:
@@ -8706,7 +8706,7 @@ paths:
       tags:
       - projects
       summary: Update project
-      description: Update one or more fields of a project. The API can't edit managed projects. API calls need an admin role for the project. Changes to `owner_team` also need the `manageMembers` permission. Callers need Admin permission in the new team. Callers also need all permissions of the team's default role for members on team projects.
+      description: Update one or more fields of a project. The API can't edit managed projects. API calls need an admin role for the project. Changes to `owner_team` also need the `manageMembers` permission. Callers need Admin permission in the new team. Callers also need all permissions of the team's default role for members on team projects. Only a signed-in session of a team Admin or a superuser can set `owner_team`. A key for the API can't set it.
       operationId: patchProject
       parameters:
       - name: project

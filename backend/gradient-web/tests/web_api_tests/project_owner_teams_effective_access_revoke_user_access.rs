@@ -195,6 +195,91 @@ async fn project_admin_api_key_with_only_view_project_and_manage_project_setting
 }
 
 #[tokio::test]
+async fn team_admin_api_key_cannot_set_project_owner_team() {
+    let instance = instance_with_team_writing_on_its_projects(true).await;
+    let raw = "t".repeat(64);
+    insert(
+        &instance.db,
+        api::Model {
+            id: ApiId::now_v7(),
+            owned_by: Some(rows::user().id),
+            name: "everything".into(),
+            key: hash_api_key(&raw),
+            permission: mask_from(Permission::ALL),
+            last_used_at: gradient_fixtures::test_date(),
+            created_at: gradient_fixtures::test_date(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let key = format!("Bearer GRAD{raw}");
+    let create = |owner_team: Value| {
+        instance
+            .server
+            .put("/api/v1/projects")
+            .add_header("authorization", key.clone())
+            .json(&json!({
+                "name": "team-project",
+                "display_name": "Team Project",
+                "description": "",
+                "owner_team": owner_team,
+            }))
+    };
+
+    let refused = create(json!(instance.team.name)).await;
+    refused.assert_status(StatusCode::FORBIDDEN);
+    assert!(
+        refused.json::<Value>()["message"]
+            .as_str()
+            .expect("the refusal has a message")
+            .contains("owner"),
+    );
+    create(Value::Null).await.assert_status_ok();
+
+    instance
+        .server
+        .patch("/api/v1/projects/team-project")
+        .add_header("authorization", key.clone())
+        .json(&json!({ "owner_team": instance.team.name }))
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+
+    let projects = instance.db.rows::<project::Entity>().await;
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].owner_team, None);
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn edited_automatic_owner_team_grant_stays_after_owner_team_removed() {
+    let instance = instance_with_team_writing_on_its_projects(true).await;
+    create_team_project(&instance).await.assert_status_ok();
+    let patch = |path: &str, body: Value| {
+        instance
+            .server
+            .patch(path)
+            .add_header("authorization", instance.auth.clone())
+            .json(&body)
+    };
+
+    patch(
+        "/api/v1/projects/team-project/teams/platform",
+        json!({ "role": "View" }),
+    )
+    .await
+    .assert_status_ok();
+    patch(
+        "/api/v1/projects/team-project",
+        json!({ "owner_team": null }),
+    )
+    .await
+    .assert_status_ok();
+
+    assert_eq!(role_of_carol(&instance).await, "View");
+    instance.db.finish().await;
+}
+
+#[tokio::test]
 async fn direct_project_membership_role_overrides_team_default_role_for_team_owned_project() {
     let instance = instance_with_team_writing_on_its_projects(true).await;
     create_team_project(&instance).await.assert_status_ok();

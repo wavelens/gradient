@@ -197,8 +197,13 @@ pub async fn put(
 
     let owner_team = match body.owner_team.as_deref() {
         Some(name) => Some(
-            lookup_team_id_by_name_if_user_is_team_admin_or_superuser(&state.web_db, &user, name)
-                .await?,
+            lookup_team_id_by_name_if_user_is_team_admin_or_superuser(
+                &state.web_db,
+                &user,
+                api_key.as_ref(),
+                name,
+            )
+            .await?,
         ),
         None => None,
     };
@@ -371,7 +376,7 @@ pub async fn get_cache(
     operation_id = "patchCache",
     tag = "caches",
     summary = "Update cache",
-    description = "Updates one or more cache fields. Requires `manageCacheSettings`. Managed caches cannot be edited via the API. Changes to `owner_team` also need `manageCacheMembers` and Admin of the new team.",
+    description = "Updates one or more cache fields. Requires `manageCacheSettings`. Managed caches cannot be edited via the API. Changes to `owner_team` also need `manageCacheMembers` and Admin of the new team. Only a signed-in session of a team Admin or a superuser can set `owner_team`. A key for the API can't set it.",
     params(CachePath),
     request_body = PatchCacheRequest,
     responses((status = OK, description = "Updated", body = String, content_type = "application/json"), WebError)
@@ -411,6 +416,7 @@ pub async fn patch_cache(
                     lookup_team_id_by_name_if_user_is_team_admin_or_superuser(
                         &state.web_db,
                         &user,
+                        api_key.as_ref(),
                         name,
                     )
                     .await?,
