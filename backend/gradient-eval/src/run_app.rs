@@ -10,6 +10,7 @@ use nix_bindings::eval_cache::AttrCursor;
 use serde_json::{Map, Value};
 
 use crate::exec_app::{self, AppKind, EXEC_APP_EXPR};
+use crate::flake_walk::FlakeWalker;
 use crate::ipc::ExecApp;
 
 const PACKAGE_PROGRAM_EXPR: &str = include_str!("run/package.nix");
@@ -43,13 +44,14 @@ impl RunProgram {
 }
 
 pub fn read_run_app(
+    walker: &FlakeWalker<'_>,
     cursor: &AttrCursor,
-    state: &EvalState,
     program: RunProgram,
     run_overrides: &str,
 ) -> Result<ExecApp> {
+    let state = walker.state;
     let mut app = match program {
-        RunProgram::AsDeclared => exec_app::read_exec_app(cursor, state)?,
+        RunProgram::AsDeclared => exec_app::read_exec_app(walker, cursor)?,
         RunProgram::AppProgram => read_plain_app(cursor, state)?,
         RunProgram::Package => wrapped_app(cursor, state, PACKAGE_PROGRAM_EXPR)?,
         RunProgram::DevShell => wrapped_app(cursor, state, DEVSHELL_PROGRAM_EXPR)?,
@@ -66,7 +68,7 @@ fn wrapped_app(cursor: &AttrCursor, state: &EvalState, program_expr: &str) -> Re
     let read = state.eval_from_string(&wrapping_expr(program_expr), "/")?;
     let json = read.call(&cursor.value(state)?)?.as_string()?;
     let app = exec_app::parse_app(&json).map_err(|e| anyhow!(e))?;
-    exec_app::exec_app(app, None).map_err(|e| anyhow!(e))
+    exec_app::exec_app(app, None, None).map_err(|e| anyhow!(e))
 }
 
 fn wrapping_expr(program_expr: &str) -> String {

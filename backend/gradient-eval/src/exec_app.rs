@@ -9,6 +9,7 @@ use nix_bindings::EvalState;
 use nix_bindings::eval_cache::AttrCursor;
 use serde::Deserialize;
 
+use crate::flake_walk::FlakeWalker;
 use crate::ipc::{ExecApp, ExecAppFile};
 use crate::strip_nix_store_prefix;
 
@@ -82,11 +83,16 @@ pub fn app_kind(cursor: &AttrCursor) -> Result<Option<AppKind>> {
     }))
 }
 
-pub fn read_exec_app(cursor: &AttrCursor, state: &EvalState) -> Result<ExecApp> {
+pub fn read_exec_app(walker: &FlakeWalker<'_>, cursor: &AttrCursor) -> Result<ExecApp> {
+    let state = walker.state;
     let json = app_json(cursor, state).map_err(|e| anyhow!("meta.gradient: {e}"))?;
     let app = parse_app(&json).map_err(|e| anyhow!(e))?;
     let image = image_drv(cursor, state).map_err(|e| anyhow!("meta.gradient: image: {e}"))?;
-    exec_app(app, image.as_deref()).map_err(|e| anyhow!(e))
+    let repository = match app.sops.is_empty() {
+        true => None,
+        false => Some(walker.source_store_path()?),
+    };
+    exec_app(app, image.as_deref(), repository.as_deref()).map_err(|e| anyhow!(e))
 }
 
 fn gradient_settings(cursor: &AttrCursor) -> Result<Option<AttrCursor>> {
@@ -133,7 +139,11 @@ pub(crate) fn parse_app(json: &str) -> Result<ReadApp, String> {
     }
 }
 
-pub(crate) fn exec_app(app: ReadApp, image_drv: Option<&str>) -> Result<ExecApp, String> {
+pub(crate) fn exec_app(
+    app: ReadApp,
+    image_drv: Option<&str>,
+    repository: Option<&str>,
+) -> Result<ExecApp, String> {
     if !app.program.starts_with("/nix/store/") {
         return Err(format!(
             "meta.gradient: program {:?} is not a store path",
@@ -152,7 +162,7 @@ pub(crate) fn exec_app(app: ReadApp, image_drv: Option<&str>) -> Result<ExecApp,
     let sops = app
         .sops
         .into_iter()
-        .map(sops_file)
+        .map(|file| sops_file(file, repository))
         .collect::<Result<_, _>>()?;
 
     Ok(ExecApp {
@@ -164,12 +174,11 @@ pub(crate) fn exec_app(app: ReadApp, image_drv: Option<&str>) -> Result<ExecApp,
     })
 }
 
-fn sops_file(file: ReadSopsFile) -> Result<ExecAppFile, String> {
+fn sops_file(file: ReadSopsFile, repository: Option<&str>) -> Result<ExecAppFile, String> {
     let stored = file.path.ok_or("meta.gradient: sops entry is not a path")?;
-    let path = stored
-        .strip_prefix("/nix/store/")
-        .and_then(|rest| rest.split_once('/'))
-        .map(|(_, relative)| relative.to_owned())
+    let path = repository
+        .and_then(|repository| stored.strip_prefix(repository)?.strip_prefix('/'))
+        .map(str::to_owned)
         .ok_or_else(|| format!("meta.gradient: sops file {stored} is not in the repository"))?;
     if file.content.len() > MAX_SOPS_FILE_BYTES {
         return Err(format!(
@@ -188,7 +197,7 @@ mod tests {
     use super::*;
 
     fn exec_app_from_json(json: &str, image_drv: Option<&str>) -> Result<ExecApp, String> {
-        exec_app(parse_app(json)?, image_drv)
+        exec_app(parse_app(json)?, image_drv, Some("/nix/store/bbbb-source"))
     }
 
     #[test]
@@ -238,6 +247,22 @@ mod tests {
                 content: "wandb-token: ENC[x]".into()
             }]
         );
+    }
+
+    #[test]
+    fn a_sops_file_of_another_source_is_a_field_error() {
+        for path in [
+            "/nix/store/cccc-source/secrets/train.yaml",
+            "/nix/store/bbbb-source-of-another/train.yaml",
+        ] {
+            let json = format!(
+                r#"{{"block":{{}},"program":"/nix/store/aaaa-x/bin/x","programDrvs":["/nix/store/aaaa-x.drv"],"sops":[{{"path":"{path}","content":""}}]}}"#
+            );
+            assert_eq!(
+                exec_app_from_json(&json, None).unwrap_err(),
+                format!("meta.gradient: sops file {path} is not in the repository")
+            );
+        }
     }
 
     #[test]
