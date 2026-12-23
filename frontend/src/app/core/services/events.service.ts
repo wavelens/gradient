@@ -7,6 +7,7 @@
 import { Injectable, inject } from '@angular/core';
 import { Observable, shareReplay } from 'rxjs';
 import { ApiService } from './api.service';
+import { apiPath } from './api-path';
 import type { CatalogEntry } from '@core/models';
 
 @Injectable({ providedIn: 'root' })
@@ -14,6 +15,6 @@ export class EventsService {
   private api = inject(ApiService);
 
   readonly catalog$: Observable<CatalogEntry[]> = this.api
-    .get<CatalogEntry[]>('events/catalog')
+    .get<CatalogEntry[]>(apiPath`events/catalog`)
     .pipe(shareReplay(1));
 }

@@ -14,6 +14,7 @@ import {
 } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiError, ApiService, apiErrorMessage } from '@core/services/api.service';
+import { apiPath } from '@core/services/api-path';
 import { AuthService } from '@core/services/auth.service';
 import { ConfigService } from '@core/services/config.service';
 import { CliDeviceInfoResponse } from '@core/models';
@@ -98,7 +99,7 @@ export class CliAuthorizeComponent implements OnInit {
     this.loading.set(true);
     this.errorMessage.set(null);
     this.api
-      .get<CliDeviceInfoResponse>(`auth/cli/info?user_code=${encodeURIComponent(userCode)}`)
+      .get<CliDeviceInfoResponse>(apiPath`auth/cli/info?user_code=${userCode}`)
       .subscribe({
         next: (info) => {
           this.info.set(info);
@@ -133,7 +134,7 @@ export class CliAuthorizeComponent implements OnInit {
     if (!userCode || this.submitting()) return;
     this.submitting.set(true);
     this.errorMessage.set(null);
-    this.api.post('auth/cli/authorize', { user_code: userCode }).subscribe({
+    this.api.post(apiPath`auth/cli/authorize`, { user_code: userCode }).subscribe({
       next: () => {
         this.submitting.set(false);
         this.status.set('authorized');
@@ -147,7 +148,7 @@ export class CliAuthorizeComponent implements OnInit {
     if (!userCode || this.submitting()) return;
     this.submitting.set(true);
     this.errorMessage.set(null);
-    this.api.post('auth/cli/deny', { user_code: userCode }).subscribe({
+    this.api.post(apiPath`auth/cli/deny`, { user_code: userCode }).subscribe({
       next: () => {
         this.submitting.set(false);
         this.status.set('denied');

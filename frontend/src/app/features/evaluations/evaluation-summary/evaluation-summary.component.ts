@@ -9,6 +9,7 @@ import { CommonModule } from '@angular/common';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, RouterModule } from '@angular/router';
 import { EMPTY, Observable, Subject, Subscription, auditTime, catchError, filter, forkJoin, of, switchMap, tap } from 'rxjs';
+import { apiPath } from '@core/services/api-path';
 import { LiveEvent, LiveService, createResyncOnLiveSocketReconnectCallback } from '@core/services/live.service';
 import { EvaluationWithOptionalTask } from '@core/resolvers/evaluation-access.resolver';
 import type {
@@ -218,7 +219,7 @@ export class EvaluationSummaryComponent implements OnInit {
     if (!this.running() || this.liveSub) return;
     this.liveSub = this.live
       .connect<LiveEvent>(
-        `/evals/${this.evaluationId}/live`,
+        apiPath`evals/${this.evaluationId}/live`,
         createResyncOnLiveSocketReconnectCallback(() => this.refresh.next(), (open) => this.liveConnectionOpen.set(open)),
       )
       .pipe(filter((event) => event.event !== 'evaluation.activity'))

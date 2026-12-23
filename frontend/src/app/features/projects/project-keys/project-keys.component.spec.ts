@@ -18,6 +18,7 @@ import { ConfigService } from '@core/services/config.service';
 import { ApiKeyListComponent } from '@shared/api-keys/api-key-list.component';
 import { SshKeyListComponent } from '@shared/ssh-keys/ssh-key-list.component';
 import { ProjectKeysComponent } from './project-keys.component';
+import { apiPath } from '@core/services/api-path';
 
 const projectPermissions = [{ id: 'viewProject', mutating: false, permission_explanation: '' }, { id: 'triggerEvaluation', mutating: true, permission_explanation: '' }];
 const catalog = {
@@ -63,7 +64,7 @@ describe('ProjectKeysComponent', () => {
   it('lists project API keys with the project locked and only the linked caches as options', () => {
     const { fixture, api } = setup(['viewProject', 'manageProjectApiAndLoginKeys', 'triggerEvaluation'], { sshEnabled: false });
     const list = fixture.debugElement.query(By.directive(ApiKeyListComponent)).componentInstance as ApiKeyListComponent;
-    expect(api.get).toHaveBeenCalledWith('projects/acme/api-keys');
+    expect(api.get).toHaveBeenCalledWith(apiPath`projects/acme/api-keys`);
     expect(list.projects()).toEqual([{ name: 'acme', label: 'Acme', grantablePermissionIds: ['viewProject', 'manageProjectApiAndLoginKeys', 'triggerEvaluation'] }]);
     expect(list.fixedProjectNames()).toEqual(['acme']);
     expect(list.caches()).toEqual([
@@ -90,7 +91,7 @@ describe('ProjectKeysComponent', () => {
     list.formName = 'builder';
     list.formPublicKey = 'ssh-ed25519 AAAA builder@ci';
     list.addKey();
-    expect(api.post).toHaveBeenCalledWith('projects/acme/ssh-keys', { name: 'builder', public_key: 'ssh-ed25519 AAAA builder@ci' });
+    expect(api.post).toHaveBeenCalledWith(apiPath`projects/acme/ssh-keys`, { name: 'builder', public_key: 'ssh-ed25519 AAAA builder@ci' });
   });
 
   it('hides project SSH keys while the server has SSH turned off', () => {

@@ -5,6 +5,7 @@
  */
 
 import type { LogSearchHit } from '@core/models';
+import { ApiPath, apiPath, appendQueryParams } from '@core/services/api-path';
 import { ApiError } from '@core/services/api.service';
 import { type ServerLog, splitLogLines } from '@shared/log';
 import { environment } from '@environments/environment';
@@ -19,7 +20,7 @@ async function serverReason(res: Response): Promise<string | null> {
 }
 
 export async function fetchBuildLogResponseWithCookiesOrThrow(
-  path: string,
+  path: ApiPath,
   { method = 'GET', signal }: Pick<RequestInit, 'method' | 'signal'> = {},
 ): Promise<Response> {
   let res: Response;
@@ -35,17 +36,15 @@ export async function fetchBuildLogResponseWithCookiesOrThrow(
 export function buildBuildLogApiPath(
   buildId: string,
   attempt: number | null,
-  endpoint = '',
+  endpoint?: 'lines' | 'search' | 'chunks',
   query: Record<string, string | number> = {},
-): string {
-  const params = new URLSearchParams(Object.entries(query).map(([name, value]) => [name, String(value)]));
-  if (attempt !== null) params.set('attempt', String(attempt));
-  const search = params.toString();
-  return `builds/${buildId}/log${endpoint}${search ? `?${search}` : ''}`;
+): ApiPath {
+  const log = apiPath`builds/${buildId}/log`;
+  return appendQueryParams(endpoint ? apiPath`${log}/${endpoint}` : log, { ...query, attempt });
 }
 
 async function fetchLines(buildId: string, attempt: number | null, start: number, end: number): Promise<string[]> {
-  const res = await fetchBuildLogResponseWithCookiesOrThrow(buildBuildLogApiPath(buildId, attempt, '/lines', { start, end }));
+  const res = await fetchBuildLogResponseWithCookiesOrThrow(buildBuildLogApiPath(buildId, attempt, 'lines', { start, end }));
   return splitLogLines(await res.text());
 }
 
@@ -57,7 +56,7 @@ async function searchLog(
   isStale: () => boolean,
 ): Promise<number> {
   const res = await fetch(
-    `${environment.apiUrl}/${buildBuildLogApiPath(buildId, attempt, '/search', { q: query })}`,
+    `${environment.apiUrl}/${buildBuildLogApiPath(buildId, attempt, 'search', { q: query })}`,
     { method: 'GET', credentials: 'include' },
   );
   if (!res.ok || !res.body) return 0;

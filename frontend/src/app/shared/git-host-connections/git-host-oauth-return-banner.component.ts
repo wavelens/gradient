@@ -9,6 +9,7 @@ import { ActivatedRoute, Router } from '@angular/router';
 import { MessageBannerComponent } from '@gradient/ui/ui';
 import { CompleteGitHostOAuthConnectionRequest, CompletedGitHostOAuthConnection } from '@core/models';
 import { ApiService, apiErrorMessage } from '@core/services/api.service';
+import { apiPath } from '@core/services/api-path';
 import { gitHostOauthUnknownFailureText, oauthErrorTextForValue } from './git-host-oauth-error-messages';
 
 @Component({
@@ -53,7 +54,7 @@ export class GitHostOAuthReturnBannerComponent implements OnInit {
 
   private finishForgejoOAuthConnectionAndShowBanner(body: CompleteGitHostOAuthConnectionRequest): void {
     this.api
-      .post<CompletedGitHostOAuthConnection>(`projects/${encodeURIComponent(this.projectName())}/git-host-connections/oauth/complete`, body)
+      .post<CompletedGitHostOAuthConnection>(apiPath`projects/${this.projectName()}/git-host-connections/oauth/complete`, body)
       .subscribe({
         next: (connection) => {
           const { name, webhooks_installed } = connection;

@@ -7,6 +7,7 @@
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { ApiService } from './api.service';
+import { apiPath } from './api-path';
 import {
   ProjectWorkerEntry,
   WorkerMetricsResponse,
@@ -23,34 +24,34 @@ export class WorkersService {
   private api = inject(ApiService);
 
   getWorkers(project: string): Observable<ProjectWorkerEntry[]> {
-    return this.api.get<ProjectWorkerEntry[]>(`projects/${project}/workers`);
+    return this.api.get<ProjectWorkerEntry[]>(apiPath`projects/${project}/workers`);
   }
 
   getWorkerMetrics(project: string, workerId: string): Observable<WorkerMetricsResponse> {
-    return this.api.get<WorkerMetricsResponse>(`projects/${project}/workers/${workerId}/metrics`);
+    return this.api.get<WorkerMetricsResponse>(apiPath`projects/${project}/workers/${workerId}/metrics`);
   }
 
   registerWorker(project: string, worker: RegisterWorkerRequest): Observable<WorkerRegistrationResponse> {
-    return this.api.post<WorkerRegistrationResponse>(`projects/${project}/workers`, worker);
+    return this.api.post<WorkerRegistrationResponse>(apiPath`projects/${project}/workers`, worker);
   }
 
   setWorkerActive(project: string, workerId: string, active: boolean): Observable<string> {
-    return this.api.patch<string>(`projects/${project}/workers/${workerId}`, { active });
+    return this.api.patch<string>(apiPath`projects/${project}/workers/${workerId}`, { active });
   }
 
   patchWorker(project: string, workerId: string, body: PatchWorkerRequest): Observable<string> {
-    return this.api.patch<string>(`projects/${project}/workers/${workerId}`, body);
+    return this.api.patch<string>(apiPath`projects/${project}/workers/${workerId}`, body);
   }
 
   deleteWorker(project: string, workerId: string): Observable<string> {
-    return this.api.delete<string>(`projects/${project}/workers/${workerId}`);
+    return this.api.delete<string>(apiPath`projects/${project}/workers/${workerId}`);
   }
 
   testWorker(project: string, workerId: string): Observable<WorkerTestResponse> {
-    return this.api.post<WorkerTestResponse>(`projects/${project}/workers/${workerId}/test`, {});
+    return this.api.post<WorkerTestResponse>(apiPath`projects/${project}/workers/${workerId}/test`, {});
   }
 
   connectGradientCi(body: ConnectionRequest): Observable<ConnectionResponse> {
-    return this.api.post<ConnectionResponse>('gradient-ci/connections', body);
+    return this.api.post<ConnectionResponse>(apiPath`gradient-ci/connections`, body);
   }
 }

@@ -15,6 +15,7 @@ import { NotifyService } from '@core/services/notify.service';
 import { environment } from '@environments/environment';
 import { releaseLine } from './version';
 import { RELEASE_NOTES_SOURCE, WhatsNewService } from './whats-new.service';
+import { apiPath } from '@core/services/api-path';
 
 const CURRENT = environment.version;
 const LINE = releaseLine(CURRENT);
@@ -45,7 +46,7 @@ describe('WhatsNewService', () => {
   it('skips the notes once for a new account and remembers the running version', () => {
     const { service, put } = setup(null);
     expect(service.open()).toBe(false);
-    expect(put).toHaveBeenCalledWith('user/whats-new', { version: CURRENT });
+    expect(put).toHaveBeenCalledWith(apiPath`user/whats-new`, { version: CURRENT });
   });
 
   it('shows every released note newer than the last seen version, newest first', () => {
@@ -65,7 +66,7 @@ describe('WhatsNewService', () => {
     expect(service.notes().map((n) => n.version)).toEqual([LINE]);
     service.close();
     expect(service.open()).toBe(false);
-    expect(put).toHaveBeenCalledWith('user/whats-new', { version: CURRENT });
+    expect(put).toHaveBeenCalledWith(apiPath`user/whats-new`, { version: CURRENT });
   });
 
   it('remembers the running version once, even when closed twice in a row', () => {

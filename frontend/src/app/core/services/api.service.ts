@@ -9,6 +9,7 @@ import { HttpClient, HttpContext, HttpErrorResponse, HttpHeaders, HttpResponse }
 import { Observable, from, throwError } from 'rxjs';
 import { map, catchError, switchMap } from 'rxjs/operators';
 import { environment } from '@environments/environment';
+import { ApiPath } from './api-path';
 import { ApiResponse } from '@core/models';
 import { plural } from '@shared/text';
 
@@ -112,7 +113,7 @@ export class ApiService {
    */
   private request<T>(
     method: string,
-    endpoint: string,
+    endpoint: ApiPath,
     body?: unknown,
     options?: RequestOptions
   ): Observable<T> {
@@ -150,7 +151,7 @@ export class ApiService {
   /**
    * GET request
    */
-  get<T>(endpoint: string, options?: RequestOptions): Observable<T> {
+  get<T>(endpoint: ApiPath, options?: RequestOptions): Observable<T> {
     return this.request<T>('GET', endpoint, undefined, options);
   }
 
@@ -158,7 +159,7 @@ export class ApiService {
    * GET a binary body. Bypasses the JSON envelope unwrapping in `request`, and
    * keeps the full response so callers can read `Content-Disposition`.
    */
-  getBlob(endpoint: string): Observable<HttpResponse<Blob>> {
+  getBlob(endpoint: ApiPath): Observable<HttpResponse<Blob>> {
     return this.http
       .get(`${this.baseUrl}/${endpoint}`, { observe: 'response', responseType: 'blob' })
       .pipe(
@@ -175,28 +176,28 @@ export class ApiService {
   /**
    * POST request
    */
-  post<T>(endpoint: string, body?: unknown, options?: RequestOptions): Observable<T> {
+  post<T>(endpoint: ApiPath, body?: unknown, options?: RequestOptions): Observable<T> {
     return this.request<T>('POST', endpoint, body, options);
   }
 
   /**
    * PUT request
    */
-  put<T>(endpoint: string, body?: unknown, options?: RequestOptions): Observable<T> {
+  put<T>(endpoint: ApiPath, body?: unknown, options?: RequestOptions): Observable<T> {
     return this.request<T>('PUT', endpoint, body, options);
   }
 
   /**
    * PATCH request
    */
-  patch<T>(endpoint: string, body?: unknown, options?: RequestOptions): Observable<T> {
+  patch<T>(endpoint: ApiPath, body?: unknown, options?: RequestOptions): Observable<T> {
     return this.request<T>('PATCH', endpoint, body, options);
   }
 
   /**
    * DELETE request
    */
-  delete<T>(endpoint: string, body?: unknown, options?: RequestOptions): Observable<T> {
+  delete<T>(endpoint: ApiPath, body?: unknown, options?: RequestOptions): Observable<T> {
     return this.request<T>('DELETE', endpoint, body, options);
   }
 }

@@ -8,6 +8,7 @@ import { Subscription } from 'rxjs';
 import { vi } from 'vitest';
 import { LiveService, createResyncOnLiveSocketReconnectCallback } from './live.service';
 import { environment } from '@environments/environment';
+import { apiPath } from './api-path';
 
 class FakeWebSocket {
   static readonly CONNECTING = 0;
@@ -55,7 +56,7 @@ describe('LiveService', () => {
   });
 
   it('builds a ws(s) url from the page protocol/host and the api path', () => {
-    sub = service.connect('/evals/abc/live').subscribe();
+    sub = service.connect(apiPath`evals/abc/live`).subscribe();
     const ws = FakeWebSocket.instances[0];
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     expect(ws.url).toBe(`${proto}://${location.host}${environment.apiUrl}/evals/abc/live`);
@@ -63,7 +64,7 @@ describe('LiveService', () => {
 
   it('emits a parsed JSON frame to subscribers', () => {
     const frames: unknown[] = [];
-    sub = service.connect('/board/cache/live').subscribe((f) => frames.push(f));
+    sub = service.connect(apiPath`board/cache/live`).subscribe((f) => frames.push(f));
     const frame = { event: 'cache.changed', at: '2026-09-26T12:00:00Z', content: {} };
     FakeWebSocket.instances[0].emit(JSON.stringify(frame));
     expect(frames).toEqual([frame]);
@@ -73,7 +74,7 @@ describe('LiveService', () => {
     vi.useFakeTimers();
     try {
       let completed = false;
-      sub = service.connect('/board/cache/live').subscribe({ complete: () => (completed = true) });
+      sub = service.connect(apiPath`board/cache/live`).subscribe({ complete: () => (completed = true) });
       FakeWebSocket.instances[0].onclose?.({ code: 1008 });
       vi.advanceTimersByTime(60_000);
       expect(completed).toBe(true);
@@ -85,7 +86,7 @@ describe('LiveService', () => {
 
   it('ignores malformed frames', () => {
     const frames: unknown[] = [];
-    sub = service.connect('/board/cache/live').subscribe((f) => frames.push(f));
+    sub = service.connect(apiPath`board/cache/live`).subscribe((f) => frames.push(f));
     const ws = FakeWebSocket.instances[0];
     ws.emit('not json {');
     const frame = { event: 'build.status_changed', at: '2026-09-26T12:00:00Z', content: {} };
@@ -96,7 +97,7 @@ describe('LiveService', () => {
   it('reports each open and drop, then reconnects', () => {
     vi.useFakeTimers();
     const states: boolean[] = [];
-    sub = service.connect('/board/live', (connected) => states.push(connected)).subscribe();
+    sub = service.connect(apiPath`board/live`, (connected) => states.push(connected)).subscribe();
     FakeWebSocket.instances[0].onopen?.();
     FakeWebSocket.instances[0].onclose?.({ code: 1006 });
     vi.advanceTimersByTime(1000);
@@ -121,7 +122,7 @@ describe('LiveService', () => {
   });
 
   it('closes the socket on unsubscribe', () => {
-    sub = service.connect('/tasks/o/p/live').subscribe();
+    sub = service.connect(apiPath`tasks/o/p/live`).subscribe();
     const ws = FakeWebSocket.instances[0];
     expect(ws.closed).toBe(false);
     sub.unsubscribe();

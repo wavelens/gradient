@@ -8,6 +8,7 @@ import { HttpResponse } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { ApiService } from './api.service';
+import { apiPath, appendQueryParams } from './api-path';
 import {
   BuildAttemptResponse,
   BuildProduct,
@@ -31,91 +32,88 @@ export class EvaluationsService {
   private api = inject(ApiService);
 
   getEvaluation(id: string): Observable<EvaluationResponse> {
-    return this.api.get<EvaluationResponse>(`evals/${id}`);
+    return this.api.get<EvaluationResponse>(apiPath`evals/${id}`);
   }
 
   getEvaluationSummary(id: string): Observable<EvaluationFailureSummary> {
-    return this.api.get<EvaluationFailureSummary>(`evals/${id}/summary`);
+    return this.api.get<EvaluationFailureSummary>(apiPath`evals/${id}/summary`);
   }
 
   getEvaluationMessages(evalId: string): Observable<EvaluationMessageResponse[]> {
-    return this.api.get<EvaluationMessageResponse[]>(`evals/${evalId}/messages`);
+    return this.api.get<EvaluationMessageResponse[]>(apiPath`evals/${evalId}/messages`);
   }
 
   abortEvaluation(id: string, force = false): Observable<string> {
-    return this.api.post<string>(`evals/${id}`, { method: force ? 'force_abort' : 'abort' });
+    return this.api.post<string>(apiPath`evals/${id}`, { method: force ? 'force_abort' : 'abort' });
   }
 
   prioritizeEvaluation(id: string): Observable<string> {
-    return this.api.post<string>(`evals/${id}/prioritize`);
+    return this.api.post<string>(apiPath`evals/${id}/prioritize`);
   }
 
   retryEvaluation(id: string): Observable<string> {
-    return this.api.post<string>(`evals/${id}/retry`);
+    return this.api.post<string>(apiPath`evals/${id}/retry`);
   }
 
   getBuilds(evaluationId: string, limit?: number, offset?: number, scope?: string): Observable<PaginatedBuilds> {
-    const params: string[] = [];
-    if (limit !== undefined) params.push(`limit=${limit}`);
-    if (offset !== undefined) params.push(`offset=${offset}`);
-    if (scope) params.push(`scope=${encodeURIComponent(scope)}`);
-    const query = params.length > 0 ? `?${params.join('&')}` : '';
-    return this.api.get<PaginatedBuilds>(`evals/${evaluationId}/builds${query}`);
+    return this.api.get<PaginatedBuilds>(
+      appendQueryParams(apiPath`evals/${evaluationId}/builds`, { limit, offset, scope: scope || undefined }),
+    );
   }
 
   getBuild(buildId: string): Observable<BuildWithOutputs> {
-    return this.api.get<BuildWithOutputs>(`builds/${buildId}`);
+    return this.api.get<BuildWithOutputs>(apiPath`builds/${buildId}`);
   }
 
   getBuildAttempts(buildId: string): Observable<BuildAttemptResponse[]> {
-    return this.api.get<BuildAttemptResponse[]>(`builds/${buildId}/attempts`);
+    return this.api.get<BuildAttemptResponse[]>(apiPath`builds/${buildId}/attempts`);
   }
 
   downloadBuildSbom(buildId: string): Observable<HttpResponse<Blob>> {
-    return this.api.getBlob(`builds/${buildId}/sbom`);
+    return this.api.getBlob(apiPath`builds/${buildId}/sbom`);
   }
 
   prioritizeBuild(buildId: string): Observable<string> {
-    return this.api.post<string>(`builds/${buildId}/prioritize`);
+    return this.api.post<string>(apiPath`builds/${buildId}/prioritize`);
   }
 
   abortBuild(buildId: string): Observable<string> {
-    return this.api.post<string>(`builds/${buildId}/abort`);
+    return this.api.post<string>(apiPath`builds/${buildId}/abort`);
   }
 
   retryBuild(buildId: string): Observable<string> {
-    return this.api.post<string>(`builds/${buildId}/retry`);
+    return this.api.post<string>(apiPath`builds/${buildId}/retry`);
   }
 
   getBuildLog(buildId: string): Observable<string> {
-    return this.api.get<string>(`builds/${buildId}/log?format=plain`);
+    return this.api.get<string>(apiPath`builds/${buildId}/log?format=plain`);
   }
 
   getBuildGraph(buildId: string, direction: GraphDirection = 'build_dependencies', maxDepth?: number): Observable<BuildGraph> {
-    return this.api.get<BuildGraph>(`builds/${buildId}/graph?direction=${direction}${maxDepth == null ? '' : `&max_depth=${maxDepth}`}`);
+    return this.api.get<BuildGraph>(appendQueryParams(apiPath`builds/${buildId}/graph`, { direction, max_depth: maxDepth }));
   }
 
   getBuildClosure(buildId: string): Observable<ClosureGraph> {
-    return this.api.get<ClosureGraph>(`builds/${buildId}/closure`);
+    return this.api.get<ClosureGraph>(apiPath`builds/${buildId}/closure`);
   }
 
   getEvalClosure(evalId: string): Observable<ClosureGraph> {
-    return this.api.get<ClosureGraph>(`evals/${evalId}/closure`);
+    return this.api.get<ClosureGraph>(apiPath`evals/${evalId}/closure`);
   }
 
   getBuildRuntimeClosure(buildId: string): Observable<ClosureGraph> {
-    return this.api.get<ClosureGraph>(`builds/${buildId}/runtime-closure`);
+    return this.api.get<ClosureGraph>(apiPath`builds/${buildId}/runtime-closure`);
   }
 
   getEvalRuntimeClosure(evalId: string): Observable<ClosureGraph> {
-    return this.api.get<ClosureGraph>(`evals/${evalId}/runtime-closure`);
+    return this.api.get<ClosureGraph>(apiPath`evals/${evalId}/runtime-closure`);
   }
 
   getBuildDownloads(buildId: string): Observable<BuildProduct[]> {
-    return this.api.get<BuildProduct[]>(`builds/${buildId}/downloads`);
+    return this.api.get<BuildProduct[]>(apiPath`builds/${buildId}/downloads`);
   }
 
   getDownloadToken(buildId: string): Observable<string> {
-    return this.api.get<string>(`builds/${buildId}/download-token`);
+    return this.api.get<string>(apiPath`builds/${buildId}/download-token`);
   }
 }

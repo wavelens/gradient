@@ -6,6 +6,7 @@
 
 import { Observable } from 'rxjs';
 import { ApiService } from './api.service';
+import { ApiPath, apiPath } from './api-path';
 import {
   ApiKeyInfo,
   ApiKeyPermissionsResponse,
@@ -25,31 +26,31 @@ export interface ApiKeyRequests {
   regenerate(id: string): Observable<string>;
 }
 
-const userKeysPath = 'user/keys';
+const userKeysPath = apiPath`user/keys`;
 
-function sharedRequests(api: ApiService, basePath: string): Pick<ApiKeyRequests, 'list' | 'create' | 'update' | 'revoke' | 'regenerate'> {
+function sharedRequests(api: ApiService, basePath: ApiPath): Pick<ApiKeyRequests, 'list' | 'create' | 'update' | 'revoke' | 'regenerate'> {
   return {
     list: () => api.get<ApiKeyInfo[]>(basePath),
     create: (body) => api.post<string>(basePath, body),
-    update: (id, body) => api.patch<ApiKeyInfo>(`${basePath}/${id}`, body),
-    revoke: (id) => api.post<string>(`${basePath}/${id}/revoke`, {}),
-    regenerate: (id) => api.post<string>(`${basePath}/${id}/regenerate`, {}),
+    update: (id, body) => api.patch<ApiKeyInfo>(apiPath`${basePath}/${id}`, body),
+    revoke: (id) => api.post<string>(apiPath`${basePath}/${id}/revoke`, {}),
+    regenerate: (id) => api.post<string>(apiPath`${basePath}/${id}/regenerate`, {}),
   };
 }
 
 export function createUserApiKeyRequests(api: ApiService): ApiKeyRequests {
   return {
     ...sharedRequests(api, userKeysPath),
-    permissions: () => api.get<ApiKeyPermissionsResponse>(`${userKeysPath}/permissions`),
-    reach: (key) => api.get<ApiKeyVisibleProjectsAndCachesWithPermissionsResponse>(`${userKeysPath}/${key.id}/reach`),
+    permissions: () => api.get<ApiKeyPermissionsResponse>(apiPath`${userKeysPath}/permissions`),
+    reach: (key) => api.get<ApiKeyVisibleProjectsAndCachesWithPermissionsResponse>(apiPath`${userKeysPath}/${key.id}/reach`),
     delete: (key) => api.delete<string>(userKeysPath, { name: key.name }),
   };
 }
 
-export function createApiKeyRequests(api: ApiService, basePath: string): ApiKeyRequests {
+export function createApiKeyRequests(api: ApiService, basePath: ApiPath): ApiKeyRequests {
   return {
     ...sharedRequests(api, basePath),
-    permissions: () => api.get<ApiKeyPermissionsResponse>(`${userKeysPath}/permissions`),
-    delete: (key) => api.delete<string>(`${basePath}/${key.id}`),
+    permissions: () => api.get<ApiKeyPermissionsResponse>(apiPath`${userKeysPath}/permissions`),
+    delete: (key) => api.delete<string>(apiPath`${basePath}/${key.id}`),
   };
 }

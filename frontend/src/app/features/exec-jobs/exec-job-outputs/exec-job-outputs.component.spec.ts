@@ -10,6 +10,7 @@ import { vi } from 'vitest';
 import type { ExecJobOutputView, ExecJobResponse, ExecJobStatus } from '@core/models';
 import { ApiService } from '@core/services/api.service';
 import { ExecJobOutputsComponent } from './exec-job-outputs.component';
+import { apiPath } from '@core/services/api-path';
 
 const OUTPUTS: ExecJobOutputView[] = [
   {
@@ -64,7 +65,7 @@ describe('ExecJobOutputsComponent', () => {
     const { fixture, outputs } = setup('completed');
     fixture.componentRef.setInput('node', 1);
     fixture.detectChanges();
-    expect(outputs).toHaveBeenLastCalledWith('exec/j1/outputs?node=1');
+    expect(outputs).toHaveBeenLastCalledWith(apiPath`exec/j1/outputs?node=1`);
     const link = (fixture.nativeElement as HTMLElement).querySelector<HTMLAnchorElement>('a');
     expect(link?.getAttribute('href')).toBe('/api/v1/exec/j1/outputs/model/w.bin?node=1');
   });

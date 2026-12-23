@@ -8,17 +8,18 @@ import { Injectable, inject } from '@angular/core';
 import { Observable, Subject, of } from 'rxjs';
 import { catchError, map, switchMap, tap } from 'rxjs/operators';
 import { ApiService } from './api.service';
+import { ApiPath, apiPath } from './api-path';
 import { AuthService } from './auth.service';
 import { StarTarget, StarredNames } from '@core/models';
 
-export function starPath(t: StarTarget): string {
+export function starPath(t: StarTarget): ApiPath {
   switch (t.kind) {
     case 'project':
-      return `user/stars/projects/${encodeURIComponent(t.project)}`;
+      return apiPath`user/stars/projects/${t.project}`;
     case 'task':
-      return `user/stars/tasks/${encodeURIComponent(t.project)}/${encodeURIComponent(t.task)}`;
+      return apiPath`user/stars/tasks/${t.project}/${t.task}`;
     case 'cache':
-      return `user/stars/caches/${encodeURIComponent(t.cache)}`;
+      return apiPath`user/stars/caches/${t.cache}`;
   }
 }
 
@@ -41,7 +42,7 @@ export class StarsService {
   readonly changed$ = this.changes.asObservable();
 
   list(): Observable<StarredNames> {
-    return this.api.get<StarredNames>('user/stars');
+    return this.api.get<StarredNames>(apiPath`user/stars`);
   }
 
   /// Guests have no stars, and a failed lookup renders as unstarred.

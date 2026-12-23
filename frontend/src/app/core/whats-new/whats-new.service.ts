@@ -7,6 +7,7 @@
 import { Injectable, InjectionToken, effect, inject, signal, untracked } from '@angular/core';
 import { environment } from '@environments/environment';
 import { ApiService } from '@core/services/api.service';
+import { apiPath } from '@core/services/api-path';
 import { AuthService } from '@core/services/auth.service';
 import { NotifyService } from '@core/services/notify.service';
 import type { UserInfoResponse } from '@core/models';
@@ -70,7 +71,7 @@ export class WhatsNewService {
 
   private markSeen(): void {
     this.seenVersion = this.current;
-    this.api.put<string>('user/whats-new', { version: this.current }).subscribe({
+    this.api.put<string>(apiPath`user/whats-new`, { version: this.current }).subscribe({
       error: (err: unknown) => this.notify.failure("Couldn't mark release notes as read", err),
     });
   }

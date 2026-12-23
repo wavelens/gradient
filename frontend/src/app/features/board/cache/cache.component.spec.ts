@@ -108,7 +108,7 @@ describe('BoardCacheComponent', () => {
 
   it('subscribes to total traffic first and resubscribes for external traffic once picked', () => {
     const { fixture, sockets, root } = render();
-    expect(sockets.map((s) => s.path)).toEqual(['/board/cache/live?window_hours=24&traffic=total']);
+    expect(sockets.map((s) => String(s.path))).toEqual(['board/cache/live?window_hours=24&traffic=total']);
     sockets[0].frames.next(snapshot('cache.nixos.org'));
     fixture.detectChanges();
 
@@ -116,9 +116,9 @@ describe('BoardCacheComponent', () => {
     external!.click();
     fixture.detectChanges();
 
-    expect(sockets.map((s) => s.path)).toEqual([
-      '/board/cache/live?window_hours=24&traffic=total',
-      '/board/cache/live?window_hours=24&traffic=external',
+    expect(sockets.map((s) => String(s.path))).toEqual([
+      'board/cache/live?window_hours=24&traffic=total',
+      'board/cache/live?window_hours=24&traffic=external',
     ]);
     expect(sockets[0].closed).toBe(true);
     expect(root.querySelector('gr-loading-spinner')).toBeNull();

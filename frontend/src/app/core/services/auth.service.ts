@@ -9,6 +9,7 @@ import { Router, UrlTree } from '@angular/router';
 import { BehaviorSubject, Observable, filter, of, take } from 'rxjs';
 import { tap, switchMap, finalize, catchError, map, shareReplay } from 'rxjs/operators';
 import { ApiError, ApiService } from './api.service';
+import { apiPath } from './api-path';
 import { MakeUserRequest, UserInfoResponse } from '@core/models';
 import { asSectionRequest, asSessionProbe } from '@core/interceptors/request-context';
 import { links, type LoginReason } from '@shared/routing';
@@ -61,7 +62,7 @@ export class AuthService {
     this.loadingSignal.set(true);
 
     return this.api
-      .post<string>('auth/basic/login', {
+      .post<string>(apiPath`auth/basic/login`, {
         loginname,
         password,
         remember_me: rememberMe,
@@ -79,7 +80,7 @@ export class AuthService {
     this.loadingSignal.set(true);
 
     return this.api
-      .post('auth/basic/register', data)
+      .post(apiPath`auth/basic/register`, data)
       .pipe(finalize(() => this.loadingSignal.set(false)));
   }
 
@@ -87,14 +88,14 @@ export class AuthService {
    * Check if username is available
    */
   checkUsername(username: string) {
-    return this.api.post<boolean>('auth/check-username', { username }, asSectionRequest());
+    return this.api.post<boolean>(apiPath`auth/check-username`, { username }, asSectionRequest());
   }
 
   /**
    * Logout the current user
    */
   logout(returnUrl?: string) {
-    return this.api.post('auth/logout', {}).pipe(
+    return this.api.post(apiPath`auth/logout`, {}).pipe(
       finalize(() => {
         this.forget();
         localStorage.setItem(SIGNED_OUT_KEY, String(Date.now()));
@@ -121,12 +122,12 @@ export class AuthService {
     const wasSignedIn = this.isAuthenticated();
     const expired = wasSignedIn || this.startupSessionCookieWasRejected;
     this.forget();
-    if (wasSignedIn) this.api.post('auth/logout', {}, asSessionProbe()).subscribe({ error: () => undefined });
+    if (wasSignedIn) this.api.post(apiPath`auth/logout`, {}, asSessionProbe()).subscribe({ error: () => undefined });
     return expired ? 'expired' : undefined;
   }
 
   stillSignedIn(): Observable<boolean> {
-    this.sessionCheck ??= this.api.get<UserInfoResponse | null>('user', asSessionProbe()).pipe(
+    this.sessionCheck ??= this.api.get<UserInfoResponse | null>(apiPath`user`, asSessionProbe()).pipe(
       map((user) => user !== null),
       catchError((error: unknown) => of(error instanceof ApiError && error.unreachable)),
       finalize(() => (this.sessionCheck = undefined)),
@@ -166,7 +167,7 @@ export class AuthService {
   /// outage into a login screen; the state stays unknown until a real answer
   /// comes back.
   private probe(): Observable<boolean> {
-    return this.api.get<UserInfoResponse | null>('user', asSessionProbe()).pipe(
+    return this.api.get<UserInfoResponse | null>(apiPath`user`, asSessionProbe()).pipe(
       tap((user) => {
         this.userSignal.set(user);
         this.unreachableSignal.set(false);
@@ -201,7 +202,7 @@ export class AuthService {
   }
 
   private fetchUserOrFailWhenSessionCookieMissing(): Observable<UserInfoResponse> {
-    return this.api.get<UserInfoResponse | null>('user').pipe(
+    return this.api.get<UserInfoResponse | null>(apiPath`user`).pipe(
       map((user) => {
         if (user === null) {
           throw new ApiError('Sign-in succeeded, but the browser did not store the session cookie. Allow cookies for this site, then sign in again.', 401);

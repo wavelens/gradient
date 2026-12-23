@@ -6,7 +6,7 @@
 
 import { Injectable } from '@angular/core';
 import { Observable } from 'rxjs';
-import { environment } from '@environments/environment';
+import { ApiPath, socketUrl } from './api-path';
 import type { EventEnvelope, BuildProgressPhase, EvaluationProgress } from '@core/models';
 
 export type LiveEvent = EventEnvelope<{
@@ -41,11 +41,10 @@ export function createResyncOnLiveSocketReconnectCallback(
 
 @Injectable({ providedIn: 'root' })
 export class LiveService {
-  /// Subscribe to a live channel. The path is relative to the API route (for example, ``/evals/{id}/live``). Frames arrive as parsed JSON. The socket can reconnect with capped exponential backoff, so an open page can survive short disconnects. The Observable can complete on a socket close by the server with close code 1008 because a session or API key became invalid. Otherwise, only the caller can end the subscription through unsubscribe. Connection events pass true to ``onLiveSocketConnectedChange`` on each connection open and false on each disconnect. A page can set a stale flag and refetch content that the page missed after a reconnect.
-  connect<T = LiveEvent>(path: string, onLiveSocketConnectedChange?: (connected: boolean) => void): Observable<T> {
+  /// Subscribe to a live channel. The path is relative to the API route (for example, ``evals/{id}/live``). Frames arrive as parsed JSON. The socket can reconnect with capped exponential backoff, so an open page can survive short disconnects. The Observable can complete on a socket close by the server with close code 1008 because a session or API key became invalid. Otherwise, only the caller can end the subscription through unsubscribe. Connection events pass true to ``onLiveSocketConnectedChange`` on each connection open and false on each disconnect. A page can set a stale flag and refetch content that the page missed after a reconnect.
+  connect<T = LiveEvent>(path: ApiPath, onLiveSocketConnectedChange?: (connected: boolean) => void): Observable<T> {
     return new Observable<T>((subscriber) => {
-      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      const url = `${proto}://${location.host}${environment.apiUrl}${path}`;
+      const url = socketUrl(path);
       let ws: WebSocket | null = null;
       let stopped = false;
       let attempt = 0;

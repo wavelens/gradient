@@ -10,28 +10,29 @@ import { StarsService, starPath } from './stars.service';
 import { ApiService } from './api.service';
 import { AuthService } from './auth.service';
 import { StarredNames } from '@core/models';
+import { apiPath } from './api-path';
 
 describe('starPath', () => {
   it('addresses a project', () => {
-    expect(starPath({ kind: 'project', project: 'infra' })).toBe('user/stars/projects/infra');
+    expect(String(starPath({ kind: 'project', project: 'infra' }))).toBe('user/stars/projects/infra');
   });
 
   it('addresses a task under its project', () => {
-    expect(starPath({ kind: 'task', project: 'infra', task: 'hosts' })).toBe(
+    expect(String(starPath({ kind: 'task', project: 'infra', task: 'hosts' }))).toBe(
       'user/stars/tasks/infra/hosts',
     );
   });
 
   it('addresses a cache', () => {
-    expect(starPath({ kind: 'cache', cache: 'main' })).toBe('user/stars/caches/main');
+    expect(String(starPath({ kind: 'cache', cache: 'main' }))).toBe('user/stars/caches/main');
   });
 
   it('encodes every segment', () => {
-    expect(starPath({ kind: 'task', project: 'a/b', task: 'c d?' })).toBe(
+    expect(String(starPath({ kind: 'task', project: 'a/b', task: 'c d?' }))).toBe(
       'user/stars/tasks/a%2Fb/c%20d%3F',
     );
-    expect(starPath({ kind: 'project', project: 'x#y' })).toBe('user/stars/projects/x%23y');
-    expect(starPath({ kind: 'cache', cache: 'm&n' })).toBe('user/stars/caches/m%26n');
+    expect(String(starPath({ kind: 'project', project: 'x#y' }))).toBe('user/stars/projects/x%23y');
+    expect(String(starPath({ kind: 'cache', cache: 'm&n' }))).toBe('user/stars/caches/m%26n');
   });
 });
 
@@ -63,7 +64,7 @@ describe('StarsService', () => {
     const { service, get } = setup(true);
     let listed: StarredNames | undefined;
     service.list().subscribe((s) => (listed = s));
-    expect(get).toHaveBeenCalledWith('user/stars');
+    expect(get).toHaveBeenCalledWith(apiPath`user/stars`);
     expect(listed).toEqual(stars);
   });
 

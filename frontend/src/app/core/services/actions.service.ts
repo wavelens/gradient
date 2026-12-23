@@ -7,6 +7,7 @@
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { ApiService } from './api.service';
+import { ApiPath, apiPath } from './api-path';
 import {
   ActionResponse,
   DeletedResponse,
@@ -21,8 +22,8 @@ import {
 export class ActionsService {
   private api = inject(ApiService);
 
-  private base(project: string, proj: string): string {
-    return `tasks/${project}/${proj}/actions`;
+  private base(project: string, proj: string): ApiPath {
+    return apiPath`tasks/${project}/${proj}/actions`;
   }
 
   list(project: string, proj: string): Observable<ActionResponse[]> {
@@ -34,30 +35,30 @@ export class ActionsService {
   }
 
   read(project: string, proj: string, id: string): Observable<ActionResponse> {
-    return this.api.get<ActionResponse>(`${this.base(project, proj)}/${id}`);
+    return this.api.get<ActionResponse>(apiPath`${this.base(project, proj)}/${id}`);
   }
 
   update(project: string, proj: string, id: string, body: UpdateActionRequest): Observable<ActionResponse> {
-    return this.api.patch<ActionResponse>(`${this.base(project, proj)}/${id}`, body);
+    return this.api.patch<ActionResponse>(apiPath`${this.base(project, proj)}/${id}`, body);
   }
 
   delete(project: string, proj: string, id: string): Observable<DeletedResponse> {
-    return this.api.delete<DeletedResponse>(`${this.base(project, proj)}/${id}`);
+    return this.api.delete<DeletedResponse>(apiPath`${this.base(project, proj)}/${id}`);
   }
 
   test(project: string, proj: string, id: string): Observable<void> {
-    return this.api.post<void>(`${this.base(project, proj)}/${id}/test`);
+    return this.api.post<void>(apiPath`${this.base(project, proj)}/${id}/test`);
   }
 
   regenerateToken(project: string, proj: string, id: string): Observable<{ token: string }> {
-    return this.api.post<{ token: string }>(`${this.base(project, proj)}/${id}/regenerate-token`);
+    return this.api.post<{ token: string }>(apiPath`${this.base(project, proj)}/${id}/regenerate-token`);
   }
 
   listDeliveries(project: string, proj: string, id: string, limit = 50, offset = 0): Observable<DeliveryListItem_TaskActionDeliveryId[]> {
-    return this.api.get<DeliveryListItem_TaskActionDeliveryId[]>(`${this.base(project, proj)}/${id}/deliveries?limit=${limit}&offset=${offset}`);
+    return this.api.get<DeliveryListItem_TaskActionDeliveryId[]>(apiPath`${this.base(project, proj)}/${id}/deliveries?limit=${limit}&offset=${offset}`);
   }
 
   getDelivery(project: string, proj: string, actionId: string, deliveryId: string): Observable<DeliveryDetail_TaskActionDeliveryId> {
-    return this.api.get<DeliveryDetail_TaskActionDeliveryId>(`${this.base(project, proj)}/${actionId}/deliveries/${deliveryId}`);
+    return this.api.get<DeliveryDetail_TaskActionDeliveryId>(apiPath`${this.base(project, proj)}/${actionId}/deliveries/${deliveryId}`);
   }
 }

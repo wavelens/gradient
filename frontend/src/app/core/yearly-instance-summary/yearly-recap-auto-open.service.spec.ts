@@ -14,6 +14,7 @@ import { AuthService } from '@core/services/auth.service';
 import { NotifyService } from '@core/services/notify.service';
 import { WhatsNewService } from '@core/whats-new/whats-new.service';
 import { YearlyRecapAutoOpenService } from './yearly-recap-auto-open.service';
+import { apiPath } from '@core/services/api-path';
 
 const RECAP: YearlyRecapResponse = {
   year: 2026,
@@ -54,7 +55,7 @@ function createYearlyRecapAutoOpenServiceWithSignedInUserAndStubbedServices(
 describe('YearlyRecapAutoOpenService', () => {
   it("open the recap once when the user hasn't opened the recap yet", () => {
     const { service, get } = createYearlyRecapAutoOpenServiceWithSignedInUserAndStubbedServices(RECAP);
-    expect(get).toHaveBeenCalledWith('user/yearly-recap');
+    expect(get).toHaveBeenCalledWith(apiPath`user/yearly-recap`);
     expect(service.open()).toBe(true);
     service.closeRecapSlideShowAndMarkOpenedOnServer();
     TestBed.tick();
@@ -93,7 +94,7 @@ describe('YearlyRecapAutoOpenService', () => {
     service.reopenRecapSlideShowFromDashboardCard();
     service.closeRecapSlideShowAndMarkOpenedOnServer();
     expect(put).toHaveBeenCalledOnce();
-    expect(put).toHaveBeenCalledWith('user/yearly-recap');
+    expect(put).toHaveBeenCalledWith(apiPath`user/yearly-recap`);
     expect(service.recap()?.opened).toBe(true);
   });
 

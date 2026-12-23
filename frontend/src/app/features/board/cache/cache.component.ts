@@ -9,6 +9,7 @@ import { takeUntilDestroyed, toObservable } from '@angular/core/rxjs-interop';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { map, merge, switchMap, timer } from 'rxjs';
+import { apiPath } from '@core/services/api-path';
 import { LiveService } from '@core/services/live.service';
 import { CardGridComponent, LoadStateComponent, StatCardComponent, TabSwitchComponent } from '@gradient/ui/ui';
 import { oneOf, queryParamSignal } from '@shared/routing';
@@ -147,7 +148,7 @@ export class BoardCacheComponent {
         switchMap(({ traffic }) =>
           merge(
             this.live
-              .connect<EventEnvelope<BoardCacheSnapshot>>(`/board/cache/live?window_hours=${WINDOW_HOURS}&traffic=${traffic}`, (open) => this.connected.set(open))
+              .connect<EventEnvelope<BoardCacheSnapshot>>(apiPath`board/cache/live?window_hours=${WINDOW_HOURS}&traffic=${traffic}`, (open) => this.connected.set(open))
               .pipe(map((frame) => frame.content)),
             timer(FIRST_FRAME_MS).pipe(map(() => null)),
           )

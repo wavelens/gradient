@@ -8,6 +8,7 @@ import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { asSectionRequest } from '@core/interceptors/request-context';
 import { ApiService } from './api.service';
+import { apiPath, appendQueryParams } from './api-path';
 import { Activity, DashboardStats, Filter, TasksPage, Rail } from '@core/models';
 
 @Injectable({ providedIn: 'root' })
@@ -15,19 +16,21 @@ export class DashboardService {
   private api = inject(ApiService);
 
   stats(): Observable<DashboardStats> {
-    return this.api.get<DashboardStats>('dashboard/stats', asSectionRequest());
+    return this.api.get<DashboardStats>(apiPath`dashboard/stats`, asSectionRequest());
   }
 
   tasks(filter: Filter | null, page: number, perPage: number, history: number): Observable<TasksPage> {
-    const chosen = filter ? `filter=${filter}&` : '';
-    return this.api.get<TasksPage>(`dashboard/tasks?${chosen}page=${page}&per_page=${perPage}&history=${history}`, asSectionRequest());
+    return this.api.get<TasksPage>(
+      appendQueryParams(apiPath`dashboard/tasks`, { filter, page, per_page: perPage, history }),
+      asSectionRequest(),
+    );
   }
 
   activity(): Observable<Activity> {
-    return this.api.get<Activity>(`dashboard/activity?tz_offset_minutes=${-new Date().getTimezoneOffset()}`, asSectionRequest());
+    return this.api.get<Activity>(apiPath`dashboard/activity?tz_offset_minutes=${-new Date().getTimezoneOffset()}`, asSectionRequest());
   }
 
   rail(): Observable<Rail> {
-    return this.api.get<Rail>('dashboard/rail', asSectionRequest());
+    return this.api.get<Rail>(apiPath`dashboard/rail`, asSectionRequest());
   }
 }

@@ -11,6 +11,7 @@ import { ActivatedRoute, Router, RouterModule, UrlTree } from '@angular/router';
 import { catchError, finalize, map, Observable, of, Subject, Subscription, switchMap } from 'rxjs';
 import { auditTime, debounceTime, distinctUntilChanged, filter, share, tap } from 'rxjs/operators';
 import { takeUntilDestroyed, toObservable, toSignal } from '@angular/core/rxjs-interop';
+import { apiPath } from '@core/services/api-path';
 import { LiveEvent, LiveService, createResyncOnLiveSocketReconnectCallback } from '@core/services/live.service';
 import { AuthService } from '@core/services/auth.service';
 import { StarsService } from '@core/services/stars.service';
@@ -607,7 +608,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   private startLiveUpdates(): void {
     const frames = this.live
       .connect<LiveEvent>(
-        `/tasks/${this.projectName}/${this.taskName}/live`,
+        apiPath`tasks/${this.projectName}/${this.taskName}/live`,
         createResyncOnLiveSocketReconnectCallback(() => this.loadTaskData(), (open) => this.liveConnectionOpen.set(open)),
       )
       .pipe(share());

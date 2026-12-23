@@ -17,6 +17,7 @@ import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { CachesService } from '@core/services/caches.service';
 import { ApiKeyListComponent } from '@shared/api-keys/api-key-list.component';
 import { CacheApiKeysComponent } from './cache-api-keys.component';
+import { apiPath } from '@core/services/api-path';
 
 function setup(canEdit: boolean) {
   const api = { get: vi.fn(() => of([])), post: vi.fn(), patch: vi.fn(), delete: vi.fn() };
@@ -27,7 +28,7 @@ function setup(canEdit: boolean) {
       { provide: ApiService, useValue: api },
       {
         provide: CachesService,
-        useValue: { getSubscriptionRequests: () => of([]), getApiKeyRequestsClient: (cache: string) => createApiKeyRequests(api as unknown as ApiService, `caches/${cache}/api-keys`) },
+        useValue: { getSubscriptionRequests: () => of([]), getApiKeyRequestsClient: (cache: string) => createApiKeyRequests(api as unknown as ApiService, apiPath`caches/${cache}/api-keys`) },
       },
       { provide: BreadcrumbsService, useValue: { cacheSettings: () => [] } },
       { provide: AuthService, useValue: { user: signal(null) } },
@@ -49,7 +50,7 @@ describe('CacheApiKeysComponent', () => {
   it('lists the cache API keys with the cache locked and no projects block', () => {
     const { fixture, api } = setup(true);
     const list = fixture.debugElement.query(By.directive(ApiKeyListComponent)).componentInstance as ApiKeyListComponent;
-    expect(api.get).toHaveBeenCalledWith('caches/main/api-keys');
+    expect(api.get).toHaveBeenCalledWith(apiPath`caches/main/api-keys`);
     expect(list.projects()).toBeNull();
     expect(list.fixedCacheNames()).toEqual(['main']);
     expect(list.caches()?.map((option) => [option.name, option.label])).toEqual([['main', 'Main Cache']]);

@@ -9,8 +9,8 @@ import { webhooksBase } from './webhook.model';
 
 describe('webhooksBase', () => {
   it('maps each scope to its API prefix', () => {
-    expect(webhooksBase({ kind: 'project', name: 'p' })).toBe('projects/p/webhooks');
-    expect(webhooksBase({ kind: 'cache', name: 'c' })).toBe('caches/c/webhooks');
-    expect(webhooksBase({ kind: 'instance' })).toBe('admin/webhooks');
+    expect(String(webhooksBase({ kind: 'project', name: 'p' }))).toBe('projects/p/webhooks');
+    expect(String(webhooksBase({ kind: 'cache', name: 'c' }))).toBe('caches/c/webhooks');
+    expect(String(webhooksBase({ kind: 'instance' }))).toBe('admin/webhooks');
   });
 });

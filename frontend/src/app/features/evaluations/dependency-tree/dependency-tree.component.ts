@@ -10,6 +10,7 @@ import { NgTemplateOutlet } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import { EMPTY, Subject, Subscription, auditTime, catchError, debounceTime, filter, forkJoin, merge, switchMap, tap } from 'rxjs';
+import { apiPath } from '@core/services/api-path';
 import { EvaluationsService } from '@core/services/evaluations.service';
 import { LiveService } from '@core/services/live.service';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
@@ -347,7 +348,7 @@ export class DependencyTreeComponent implements OnDestroy {
   private startLiveUpdates(): void {
     if (!this.hasActiveBuild()) return;
     this.liveSub = this.live
-      .connect(`/builds/${this.buildId()}/live`)
+      .connect(apiPath`builds/${this.buildId()}/live`)
       .pipe(
         filter((e) => e.event !== 'build.progress'),
         tap((e) => this.applyBuildStatusToNodes(e.content.build_id, buildStatusNameFromStatusCode(e.content.status))),

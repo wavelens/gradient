@@ -27,6 +27,7 @@ import { ActivatedRoute, Router, RouterModule, UrlTree } from '@angular/router';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 import { EMPTY, Observable, Subscription, firstValueFrom, forkJoin, merge, of } from 'rxjs';
 import { auditTime, catchError, filter, map, share, switchMap, tap } from 'rxjs/operators';
+import { apiPath } from '@core/services/api-path';
 import { EvaluationsService } from '@core/services/evaluations.service';
 import { LiveEvent, LiveService, createResyncOnLiveSocketReconnectCallback } from '@core/services/live.service';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
@@ -665,7 +666,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     if (!this.isRunningStatus(status)) return;
 
     const frames = this.live.connect<LiveEvent>(
-      `/evals/${this.evaluationId}/live`,
+      apiPath`evals/${this.evaluationId}/live`,
       createResyncOnLiveSocketReconnectCallback(() => this.refreshEvaluation(), (open) => this.liveConnectionOpen.set(open)),
     ).pipe(share());
     this.liveSub = frames
@@ -931,7 +932,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
       map(b => b.progress ?? null),
       filter(() => this.buildProgress() === null),
     );
-    const updates = this.live.connect<LiveEvent>(`/builds/${buildId}/live`).pipe(
+    const updates = this.live.connect<LiveEvent>(apiPath`builds/${buildId}/live`).pipe(
       filter(e => e.event === 'build.progress'),
       map((e): BuildProgress => ({
         phase: e.content.phase ?? 'download',
@@ -960,7 +961,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
 
     let response: Response;
     try {
-      response = await fetchBuildLogResponseWithCookiesOrThrow(`builds/${buildId}/log`, { method: 'POST', signal: controller.signal });
+      response = await fetchBuildLogResponseWithCookiesOrThrow(apiPath`builds/${buildId}/log`, { method: 'POST', signal: controller.signal });
     } catch (error) {
       if (!isCurrent()) return;
       this.logStreamAbortController = undefined;
@@ -1052,7 +1053,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
   private async fetchChunkedLog(buildId: string, attempt: number | null): Promise<boolean> {
     let index: LogChunkIndex;
     try {
-      const data = await (await fetchBuildLogResponseWithCookiesOrThrow(buildBuildLogApiPath(buildId, attempt, '/chunks'))).json();
+      const data = await (await fetchBuildLogResponseWithCookiesOrThrow(buildBuildLogApiPath(buildId, attempt, 'chunks'))).json();
       index = data.message as LogChunkIndex;
     } catch {
       return false;

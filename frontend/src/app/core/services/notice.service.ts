@@ -7,6 +7,7 @@
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { ApiService } from './api.service';
+import { apiPath } from './api-path';
 import {
   type CreateNoticeRequest,
   type NoticeResponse,
@@ -33,10 +34,10 @@ export class NoticeService {
   }
 
   update(scope: NoticeScopeRef, id: string, body: NoticePatch): Observable<NoticeResponse> {
-    return this.api.patch<NoticeResponse>(`${noticesBase(scope)}/${id}`, body);
+    return this.api.patch<NoticeResponse>(apiPath`${noticesBase(scope)}/${id}`, body);
   }
 
   delete(scope: NoticeScopeRef, id: string): Observable<unknown> {
-    return this.api.delete<unknown>(`${noticesBase(scope)}/${id}`);
+    return this.api.delete<unknown>(apiPath`${noticesBase(scope)}/${id}`);
   }
 }

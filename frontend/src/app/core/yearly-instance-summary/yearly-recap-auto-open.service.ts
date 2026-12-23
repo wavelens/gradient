@@ -8,6 +8,7 @@ import { Injectable, effect, inject, signal, untracked } from '@angular/core';
 import { EMPTY, type Observable, catchError, map, of, tap } from 'rxjs';
 import type { YearlyRecapResponse } from '@core/models';
 import { ApiService } from '@core/services/api.service';
+import { apiPath } from '@core/services/api-path';
 import { AuthService } from '@core/services/auth.service';
 import { NotifyService } from '@core/services/notify.service';
 import { WhatsNewService } from '@core/whats-new/whats-new.service';
@@ -53,7 +54,7 @@ export class YearlyRecapAutoOpenService {
     const recap = this.recap();
     if (!recap || recap.opened || this.hasSentRecapOpenedRequest) return;
     this.hasSentRecapOpenedRequest = true;
-    this.api.put<string>('user/yearly-recap').subscribe({
+    this.api.put<string>(apiPath`user/yearly-recap`).subscribe({
       next: () => this.recap.update((current) => current && { ...current, opened: true }),
       error: (err: unknown) => this.notify.failure("Couldn't mark Gradient Wrapped as opened", err),
     });
@@ -62,7 +63,7 @@ export class YearlyRecapAutoOpenService {
   refreshCurrentYearlyRecapAndResetAutoOpenStateOnYearChange(): Observable<unknown> {
     const userId = this.recapLoadedForUserId;
     if (userId === null) return EMPTY;
-    return this.api.get<YearlyRecapResponse | null>('user/yearly-recap').pipe(
+    return this.api.get<YearlyRecapResponse | null>(apiPath`user/yearly-recap`).pipe(
       map((recap) => (hasRecapActivity(recap) ? recap : null)),
       tap((recap) => {
         if (this.recapLoadedForUserId !== userId || recap?.year === this.recap()?.year) return;
@@ -82,7 +83,7 @@ export class YearlyRecapAutoOpenService {
     this.open.set(false);
     if (userId === null) return;
     this.api
-      .get<YearlyRecapResponse | null>('user/yearly-recap')
+      .get<YearlyRecapResponse | null>(apiPath`user/yearly-recap`)
       .pipe(catchError(() => of(null)))
       .subscribe((recap) => {
         if (this.recapLoadedForUserId === userId) this.recap.set(hasRecapActivity(recap) ? recap : null);

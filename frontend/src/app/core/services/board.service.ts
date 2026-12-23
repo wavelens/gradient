@@ -7,6 +7,7 @@
 import { Injectable, inject } from '@angular/core';
 import { Observable, shareReplay } from 'rxjs';
 import { ApiService } from './api.service';
+import { apiPath, appendQueryParams } from './api-path';
 import {
   GradientCapabilities,
   RuleDescription,
@@ -171,89 +172,89 @@ export class BoardService {
   private scoringRules$?: Observable<RuleDescription[]>;
 
   getAssignedJobs(): Observable<DispatchedJobsResponse> {
-    return this.api.get<DispatchedJobsResponse>('board/jobs/dispatched');
+    return this.api.get<DispatchedJobsResponse>(apiPath`board/jobs/dispatched`);
   }
 
   getPendingJobs(): Observable<PendingJobsResponse> {
-    return this.api.get<PendingJobsResponse>('board/jobs/pending');
+    return this.api.get<PendingJobsResponse>(apiPath`board/jobs/pending`);
   }
 
   getLatestAssignmentForEvaluation(id: string): Observable<LatestAssignmentForEvaluationResponse> {
-    return this.api.get<LatestAssignmentForEvaluationResponse>(`board/jobs/pending/${id}`);
+    return this.api.get<LatestAssignmentForEvaluationResponse>(apiPath`board/jobs/pending/${id}`);
   }
 
   /// Recent assignment decisions with every candidate's score, including the
   /// rejected/negative ones the scheduler passed over (superuser-only).
   getAssignmentDecisions(): Observable<AssignDecisionView[]> {
-    return this.api.get<AssignDecisionView[]>('board/jobs/decisions');
+    return this.api.get<AssignDecisionView[]>(apiPath`board/jobs/decisions`);
   }
 
   getJob(id: string): Observable<AssignedJobDetail> {
-    return this.api.get<AssignedJobDetail>(`board/jobs/${id}`);
+    return this.api.get<AssignedJobDetail>(apiPath`board/jobs/${id}`);
   }
 
   getClusterJob(id: string): Observable<ClusterJobDetail> {
-    return this.api.get<ClusterJobDetail>(`board/clusters/${id}`);
+    return this.api.get<ClusterJobDetail>(apiPath`board/clusters/${id}`);
   }
 
   abortJob(id: string): Observable<string> {
-    return this.api.post<string>(`board/jobs/${id}/abort`);
+    return this.api.post<string>(apiPath`board/jobs/${id}/abort`);
   }
 
   getWorkers(): Observable<BoardWorker[]> {
-    return this.api.get<BoardWorker[]>('board/workers');
+    return this.api.get<BoardWorker[]>(apiPath`board/workers`);
   }
 
   getWorkerLoad(): Observable<WorkerLoad> {
-    return this.api.get<WorkerLoad>('board/workers/load');
+    return this.api.get<WorkerLoad>(apiPath`board/workers/load`);
   }
 
   getWorkerLoadAverage(windowHours: number): Observable<WorkerLoadAverage> {
-    return this.api.get<WorkerLoadAverage>(`board/workers/load/average?window_hours=${windowHours}`);
+    return this.api.get<WorkerLoadAverage>(apiPath`board/workers/load/average?window_hours=${windowHours}`);
   }
 
   getExpensive(windowDays = 30): Observable<ExpensiveBuild[]> {
-    return this.api.get<ExpensiveBuild[]>(`board/jobs/expensive?window_days=${windowDays}`);
+    return this.api.get<ExpensiveBuild[]>(apiPath`board/jobs/expensive?window_days=${windowDays}`);
   }
 
   getCatalog(): Observable<MetricMeta[]> {
-    return this.api.get<MetricMeta[]>('metrics/catalog');
+    return this.api.get<MetricMeta[]>(apiPath`metrics/catalog`);
   }
 
   getScoringSummary(windowHours = 24): Observable<ScoringSummary> {
-    return this.api.get<ScoringSummary>(`board/scoring/summary?window_hours=${windowHours}`);
+    return this.api.get<ScoringSummary>(apiPath`board/scoring/summary?window_hours=${windowHours}`);
   }
 
   getScoringRules(): Observable<RuleDescription[]> {
     this.scoringRules$ ??= this.api
-      .get<RuleDescription[]>('board/scoring/rules')
+      .get<RuleDescription[]>(apiPath`board/scoring/rules`)
       .pipe(shareReplay({ bufferSize: 1, refCount: false }));
 
     return this.scoringRules$;
   }
 
   getNetwork(windowHours = 24): Observable<BoardNetworkStats> {
-    return this.api.get<BoardNetworkStats>(`board/network?window_hours=${windowHours}`);
+    return this.api.get<BoardNetworkStats>(apiPath`board/network?window_hours=${windowHours}`);
   }
 
   getFleet(windowHours = 24): Observable<BoardFleetPoint[]> {
-    return this.api.get<BoardFleetPoint[]>(`board/fleet?window_hours=${windowHours}`);
+    return this.api.get<BoardFleetPoint[]>(apiPath`board/fleet?window_hours=${windowHours}`);
   }
 
   getHealth(): Observable<BoardHealth> {
-    return this.api.get<BoardHealth>('board/health');
+    return this.api.get<BoardHealth>(apiPath`board/health`);
   }
 
   getStorage(windowHours = 6): Observable<BoardStorage> {
-    return this.api.get<BoardStorage>(`board/storage?window_hours=${windowHours}`);
+    return this.api.get<BoardStorage>(apiPath`board/storage?window_hours=${windowHours}`);
   }
 
   getDurationsHeatmap(windowHours = 24): Observable<DurationsHeatmap> {
-    return this.api.get<DurationsHeatmap>(`board/durations/heatmap?window_hours=${windowHours}`);
+    return this.api.get<DurationsHeatmap>(apiPath`board/durations/heatmap?window_hours=${windowHours}`);
   }
 
   getTopProjects(windowDays = 30): Observable<TopProjectBuildTime[]> {
-    return this.api.get<TopProjectBuildTime[]>(`board/expensive/top-projects?window_days=${windowDays}`);
+    return this.api.get<TopProjectBuildTime[]>(apiPath`board/expensive/top-projects?window_days=${windowDays}`);
   }
 
   getExpensiveByResource(
@@ -261,7 +262,7 @@ export class BoardService {
     windowDays = 30
   ): Observable<ExpensiveResource[]> {
     return this.api.get<ExpensiveResource[]>(
-      `board/jobs/expensive-by-resource?metric=${metric}&window_days=${windowDays}`
+      apiPath`board/jobs/expensive-by-resource?metric=${metric}&window_days=${windowDays}`
     );
   }
 
@@ -270,19 +271,15 @@ export class BoardService {
     windowDays = 30
   ): Observable<ExpensiveEval[]> {
     return this.api.get<ExpensiveEval[]>(
-      `board/evals/expensive-by-resource?metric=${metric}&window_days=${windowDays}`
+      apiPath`board/evals/expensive-by-resource?metric=${metric}&window_days=${windowDays}`
     );
   }
 
   getEvalFlakeGraph(evaluationId: string): Observable<FlakeGraphNode[]> {
-    return this.api.get<FlakeGraphNode[]>(`evals/${evaluationId}/flake-graph`);
+    return this.api.get<FlakeGraphNode[]>(apiPath`evals/${evaluationId}/flake-graph`);
   }
 
   query(metric: string, granularity = 'hour', project?: string): Observable<MetricPoint[]> {
-    let url = `metrics/query?metric=${encodeURIComponent(metric)}&granularity=${granularity}`;
-    if (project) {
-      url += `&project=${project}`;
-    }
-    return this.api.get<MetricPoint[]>(url);
+    return this.api.get<MetricPoint[]>(appendQueryParams(apiPath`metrics/query`, { metric, granularity, project: project || undefined }));
   }
 }

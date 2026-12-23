@@ -149,7 +149,7 @@ describe('WebhooksComponent', () => {
   it('team scope builds /teams/{team}/webhooks base', () => {
     const { component, service } = setup({ webhookScope: 'team' }, { team: 'platform' });
     expect(component.scope).toEqual({ kind: 'team', name: 'platform' });
-    expect(webhooksBase(component.scope)).toBe('teams/platform/webhooks');
+    expect(String(webhooksBase(component.scope))).toBe('teams/platform/webhooks');
     expect(service.list).toHaveBeenCalledWith({ kind: 'team', name: 'platform' });
   });
 

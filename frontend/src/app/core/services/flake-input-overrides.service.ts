@@ -7,6 +7,7 @@
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { ApiService } from './api.service';
+import { ApiPath, apiPath } from './api-path';
 import {
   DeletedResponse,
   FlakeInputOverrideOut,
@@ -18,8 +19,8 @@ import {
 export class FlakeInputOverridesService {
   private api = inject(ApiService);
 
-  private base(project: string, proj: string): string {
-    return `tasks/${project}/${proj}/flake-inputs`;
+  private base(project: string, proj: string): ApiPath {
+    return apiPath`tasks/${project}/${proj}/flake-inputs`;
   }
 
   list(project: string, proj: string): Observable<FlakeInputOverrideOut[]> {
@@ -31,14 +32,14 @@ export class FlakeInputOverridesService {
   }
 
   get(project: string, proj: string, id: string): Observable<FlakeInputOverrideOut> {
-    return this.api.get<FlakeInputOverrideOut>(`${this.base(project, proj)}/${id}`);
+    return this.api.get<FlakeInputOverrideOut>(apiPath`${this.base(project, proj)}/${id}`);
   }
 
   update(project: string, proj: string, id: string, body: UpdateFlakeInputOverrideRequest): Observable<FlakeInputOverrideOut> {
-    return this.api.patch<FlakeInputOverrideOut>(`${this.base(project, proj)}/${id}`, body);
+    return this.api.patch<FlakeInputOverrideOut>(apiPath`${this.base(project, proj)}/${id}`, body);
   }
 
   delete(project: string, proj: string, id: string): Observable<DeletedResponse> {
-    return this.api.delete<DeletedResponse>(`${this.base(project, proj)}/${id}`);
+    return this.api.delete<DeletedResponse>(apiPath`${this.base(project, proj)}/${id}`);
   }
 }

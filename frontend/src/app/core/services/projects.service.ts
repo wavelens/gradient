@@ -7,6 +7,7 @@
 import { Injectable, inject } from '@angular/core';
 import { EMPTY, Observable, expand, map, reduce } from 'rxjs';
 import { ApiService } from './api.service';
+import { apiPath } from './api-path';
 import {
   Paginated,
   RoleListResponse_ProjectRoleOwner,
@@ -42,7 +43,7 @@ export class ProjectsService {
   private api = inject(ApiService);
 
   getProjects(page = 1, perPage = 50): Observable<Paginated<ProjectSummary[]>> {
-    return this.api.get<Paginated<ProjectSummary[]>>(`projects?page=${page}&per_page=${perPage}`);
+    return this.api.get<Paginated<ProjectSummary[]>>(apiPath`projects?page=${page}&per_page=${perPage}`);
   }
 
   getAllProjects(): Observable<ProjectSummary[]> {
@@ -55,70 +56,70 @@ export class ProjectsService {
   }
 
   getPublicProjects(page = 1, perPage = 50): Observable<Paginated<PublicProjectSummary[]>> {
-    return this.api.get<Paginated<PublicProjectSummary[]>>(`projects/public?page=${page}&per_page=${perPage}`);
+    return this.api.get<Paginated<PublicProjectSummary[]>>(apiPath`projects/public?page=${page}&per_page=${perPage}`);
   }
 
   setPublic(name: string): Observable<string> {
-    return this.api.post<string>(`projects/${name}/public`);
+    return this.api.post<string>(apiPath`projects/${name}/public`);
   }
 
   setPrivate(name: string): Observable<string> {
-    return this.api.delete<string>(`projects/${name}/public`);
+    return this.api.delete<string>(apiPath`projects/${name}/public`);
   }
 
   getProject(name: string): Observable<ProjectResponse> {
-    return this.api.get<ProjectResponse>(`projects/${name}`);
+    return this.api.get<ProjectResponse>(apiPath`projects/${name}`);
   }
 
   createProject(data: MakeProjectRequest): Observable<CreateProjectResponse> {
-    return this.api.put<CreateProjectResponse>('projects', data);
+    return this.api.put<CreateProjectResponse>(apiPath`projects`, data);
   }
 
   updateProject(
     name: string,
     data: PatchProjectRequest
   ): Observable<string> {
-    return this.api.patch<string>(`projects/${name}`, data);
+    return this.api.patch<string>(apiPath`projects/${name}`, data);
   }
 
   deleteProject(name: string): Observable<string> {
-    return this.api.delete<string>(`projects/${name}`);
+    return this.api.delete<string>(apiPath`projects/${name}`);
   }
 
   getAccess(project: string): Observable<PersonWithAccessToProjectOrCache[]> {
-    return this.api.get<PersonWithAccessToProjectOrCache[]>(`projects/${project}/access`);
+    return this.api.get<PersonWithAccessToProjectOrCache[]>(apiPath`projects/${project}/access`);
   }
 
   addMember(project: string, user: string, role: string, addNow: boolean): Observable<string> {
     const request: AddMemberRequest = { user, role, add_as_member_immediately: addNow };
-    return this.api.post<string>(`projects/${project}/users`, request);
+    return this.api.post<string>(apiPath`projects/${project}/users`, request);
   }
 
   updateMemberRole(project: string, user: string, role: string): Observable<string> {
-    return this.api.patch<string>(`projects/${project}/users`, { user, role });
+    return this.api.patch<string>(apiPath`projects/${project}/users`, { user, role });
   }
 
   removeMember(project: string, user: string): Observable<string> {
-    return this.api.delete<string>(`projects/${project}/users`, { user });
+    return this.api.delete<string>(apiPath`projects/${project}/users`, { user });
   }
 
   getInvitations(project: string): Observable<PendingInvitationItem[]> {
-    return this.api.get<PendingInvitationItem[]>(`projects/${project}/invitations`);
+    return this.api.get<PendingInvitationItem[]>(apiPath`projects/${project}/invitations`);
   }
 
   revokeInvitation(project: string, user: string): Observable<string> {
-    return this.api.delete<string>(`projects/${project}/invitations`, { user });
+    return this.api.delete<string>(apiPath`projects/${project}/invitations`, { user });
   }
 
   getRoles(project: string): Observable<RoleListResponse_ProjectRoleOwner> {
-    return this.api.get<RoleListResponse_ProjectRoleOwner>(`projects/${project}/roles`);
+    return this.api.get<RoleListResponse_ProjectRoleOwner>(apiPath`projects/${project}/roles`);
   }
 
   createRole(
     project: string,
     data: CreateRoleRequest
   ): Observable<RoleResponse_ProjectRoleOwner> {
-    return this.api.post<RoleResponse_ProjectRoleOwner>(`projects/${project}/roles`, data);
+    return this.api.post<RoleResponse_ProjectRoleOwner>(apiPath`projects/${project}/roles`, data);
   }
 
   updateRole(
@@ -126,86 +127,86 @@ export class ProjectsService {
     roleId: string,
     data: PatchRoleRequest
   ): Observable<RoleResponse_ProjectRoleOwner> {
-    return this.api.patch<RoleResponse_ProjectRoleOwner>(`projects/${project}/roles/${roleId}`, data);
+    return this.api.patch<RoleResponse_ProjectRoleOwner>(apiPath`projects/${project}/roles/${roleId}`, data);
   }
 
   deleteRole(project: string, roleId: string): Observable<boolean> {
-    return this.api.delete<boolean>(`projects/${project}/roles/${roleId}`);
+    return this.api.delete<boolean>(apiPath`projects/${project}/roles/${roleId}`);
   }
 
   getSSHKey(project: string): Observable<string> {
-    return this.api.get<string>(`projects/${project}/ssh`);
+    return this.api.get<string>(apiPath`projects/${project}/ssh`);
   }
 
   generateSSHKey(project: string): Observable<string> {
-    return this.api.post<string>(`projects/${project}/ssh`);
+    return this.api.post<string>(apiPath`projects/${project}/ssh`);
   }
 
   listSSHHostKeys(project: string): Observable<GitSshHostKeyResponse[]> {
-    return this.api.get<GitSshHostKeyResponse[]>(`projects/${project}/ssh/host-keys`);
+    return this.api.get<GitSshHostKeyResponse[]>(apiPath`projects/${project}/ssh/host-keys`);
   }
 
   scanSavedHostKey(project: string, id: string): Observable<ScannedHostKey> {
-    return this.api.post<ScannedHostKey>(`projects/${project}/ssh/host-keys/${id}/scan`);
+    return this.api.post<ScannedHostKey>(apiPath`projects/${project}/ssh/host-keys/${id}/scan`);
   }
 
   saveHostKey(project: string, body: SaveHostKeyRequestBody): Observable<GitSshHostKeyResponse> {
-    return this.api.put<GitSshHostKeyResponse>(`projects/${project}/ssh/host-keys`, body);
+    return this.api.put<GitSshHostKeyResponse>(apiPath`projects/${project}/ssh/host-keys`, body);
   }
 
   deleteSavedHostKey(project: string, id: string): Observable<boolean> {
-    return this.api.delete<boolean>(`projects/${project}/ssh/host-keys/${id}`);
+    return this.api.delete<boolean>(apiPath`projects/${project}/ssh/host-keys/${id}`);
   }
 
   listSavedHTTPSGitCredentials(project: string): Observable<GitHttpsCredentialResponse[]> {
-    return this.api.get<GitHttpsCredentialResponse[]>(`projects/${project}/git/https-credentials`);
+    return this.api.get<GitHttpsCredentialResponse[]>(apiPath`projects/${project}/git/https-credentials`);
   }
 
   saveHttpsGitCredential(project: string, body: SaveGitHttpsCredentialRequestBody): Observable<GitHttpsCredentialResponse> {
-    return this.api.put<GitHttpsCredentialResponse>(`projects/${project}/git/https-credentials`, body);
+    return this.api.put<GitHttpsCredentialResponse>(apiPath`projects/${project}/git/https-credentials`, body);
   }
 
   deleteSavedHttpsGitCredential(project: string, id: string): Observable<boolean> {
-    return this.api.delete<boolean>(`projects/${project}/git/https-credentials/${id}`);
+    return this.api.delete<boolean>(apiPath`projects/${project}/git/https-credentials/${id}`);
   }
 
   checkProjectNameAvailable(name: string): Observable<boolean> {
-    return this.api.get<boolean>(`projects/available?name=${encodeURIComponent(name)}`);
+    return this.api.get<boolean>(apiPath`projects/available?name=${name}`);
   }
 
   getProjectReadiness(project: string): Observable<ProjectReadinessResponse> {
-    return this.api.get<ProjectReadinessResponse>(`projects/${project}/readiness`, asSectionRequest());
+    return this.api.get<ProjectReadinessResponse>(apiPath`projects/${project}/readiness`, asSectionRequest());
   }
 
   listPublishedChannels(project: string): Observable<TaskChannelSummary[]> {
-    return this.api.get<TaskChannelSummary[]>(`projects/${project}/published-channels`, asSectionRequest());
+    return this.api.get<TaskChannelSummary[]>(apiPath`projects/${project}/published-channels`, asSectionRequest());
   }
 
   getApiKeyRequests(project: string): ApiKeyRequests {
-    return createApiKeyRequests(this.api, `projects/${project}/api-keys`);
+    return createApiKeyRequests(this.api, apiPath`projects/${project}/api-keys`);
   }
 
   getSshKeyRequests(project: string): SshKeyRequests {
-    return createSshKeyRequests(this.api, `projects/${project}/ssh-keys`);
+    return createSshKeyRequests(this.api, apiPath`projects/${project}/ssh-keys`);
   }
 
   getSubscribedCaches(project: string): Observable<CacheSubscriptionItem[]> {
-    return this.api.get<CacheSubscriptionItem[]>(`projects/${project}/subscribe`);
+    return this.api.get<CacheSubscriptionItem[]>(apiPath`projects/${project}/subscribe`);
   }
 
   getSubscribableCaches(project: string): Observable<SubscribableCache[]> {
-    return this.api.get<SubscribableCache[]>(`projects/${project}/subscribable-caches`);
+    return this.api.get<SubscribableCache[]>(apiPath`projects/${project}/subscribable-caches`);
   }
 
   subscribeCache(project: string, cache: string, mode?: CacheSubscriptionMode): Observable<string> {
-    return this.api.post<string>(`projects/${project}/subscribe/${cache}`, mode ? { mode } : {});
+    return this.api.post<string>(apiPath`projects/${project}/subscribe/${cache}`, mode ? { mode } : {});
   }
 
   setCacheSubscriptionSignOutputs(project: string, cache: string, signOutputs: boolean): Observable<string> {
-    return this.api.patch<string>(`projects/${project}/subscribe/${cache}`, { sign_outputs: signOutputs });
+    return this.api.patch<string>(apiPath`projects/${project}/subscribe/${cache}`, { sign_outputs: signOutputs });
   }
 
   unsubscribeCache(project: string, cache: string): Observable<string> {
-    return this.api.delete<string>(`projects/${project}/subscribe/${cache}`);
+    return this.api.delete<string>(apiPath`projects/${project}/subscribe/${cache}`);
   }
 }

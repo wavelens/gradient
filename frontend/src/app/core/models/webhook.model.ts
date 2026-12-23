@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { ApiPath, apiPath } from '../services/api-path';
+
 export type WebhookScopeRef =
   | { kind: 'project'; name: string }
   | { kind: 'cache'; name: string }
@@ -20,15 +22,15 @@ export const eventNamePrefixesByNotificationScope: Record<Exclude<WebhookScopeRe
   team: ['team'],
 };
 
-export function webhooksBase(scope: WebhookScopeRef): string {
+export function webhooksBase(scope: WebhookScopeRef): ApiPath {
   switch (scope.kind) {
     case 'project':
-      return `projects/${scope.name}/webhooks`;
+      return apiPath`projects/${scope.name}/webhooks`;
     case 'cache':
-      return `caches/${scope.name}/webhooks`;
+      return apiPath`caches/${scope.name}/webhooks`;
     case 'team':
-      return `teams/${scope.name}/webhooks`;
+      return apiPath`teams/${scope.name}/webhooks`;
     case 'instance':
-      return 'admin/webhooks';
+      return apiPath`admin/webhooks`;
   }
 }

@@ -13,6 +13,7 @@ import { AuthService } from '@core/services/auth.service';
 import { ConfigService } from '@core/services/config.service';
 import { CurrentTimeSignal } from '@shared/text';
 import { CliAuthorizeComponent, formatCliConfirmationCode } from './cli-authorize.component';
+import { apiPath } from '@core/services/api-path';
 
 const NOW = Date.parse('2026-11-08T12:00:00Z');
 const INFO = { user_code: 'ABCD-EF23', ip: null, user_agent: null, expires_at: '2026-11-08T12:09:05' };
@@ -67,10 +68,10 @@ describe('CliAuthorizeComponent', () => {
 
   it('Query the entered code in server format and approve it', () => {
     const { fixture, get, post } = setup(null);
-    expect(get).toHaveBeenCalledWith('auth/cli/info?user_code=ABCD-EF23');
+    expect(get).toHaveBeenCalledWith(apiPath`auth/cli/info?user_code=ABCD-EF23`);
     post.mockReturnValueOnce(of(null));
     fixture.componentInstance.authorize();
-    expect(post).toHaveBeenCalledWith('auth/cli/authorize', { user_code: 'ABCD-EF23' });
+    expect(post).toHaveBeenCalledWith(apiPath`auth/cli/authorize`, { user_code: 'ABCD-EF23' });
     expect(fixture.componentInstance.status()).toBe('authorized');
   });
 

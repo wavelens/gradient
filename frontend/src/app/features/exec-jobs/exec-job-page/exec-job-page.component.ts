@@ -23,6 +23,7 @@ import {
   TabSwitchComponent,
 } from '@gradient/ui/ui';
 import { LabelHelpComponent, StatusBadgeComponent, StatusIconComponent, WaitingNoticeComponent } from '@shared/ui';
+import { ApiPath, apiPath } from '@core/services/api-path';
 import { AuthService } from '@core/services/auth.service';
 import { JobTimelineComponent } from '@features/board/job-detail/job-timeline.component';
 import { TerminalComponent, type TerminalSource, terminalSocket } from '@shared/terminal';
@@ -55,10 +56,10 @@ const execJobPollingStopOnServerRefusal = Symbol('refused');
 type JobView = 'log' | 'info' | 'timeline' | 'metrics' | 'terminal';
 type TerminalMode = 'console' | 'attach' | 'shell';
 
-const TERMINAL_PATHS: Record<TerminalMode, (node: number) => string> = {
-  console: (node) => `console?node=${node}`,
-  attach: (node) => `shell?node=${node}&attach=true`,
-  shell: (node) => `shell?node=${node}`,
+const TERMINAL_PATHS: Record<TerminalMode, (job: string, node: number) => ApiPath> = {
+  console: (job, node) => apiPath`exec/${job}/console?node=${node}`,
+  attach: (job, node) => apiPath`exec/${job}/shell?node=${node}&attach=true`,
+  shell: (job, node) => apiPath`exec/${job}/shell?node=${node}`,
 };
 
 function getAttemptsForNode(job: ExecJobResponse, node: number): ExecJobAttemptView[] {
@@ -384,7 +385,7 @@ export class ExecJobPageComponent implements OnInit {
 
   openTerminal(mode: TerminalMode): void {
     this.terminalMode.set(mode);
-    this.terminal.set(terminalSocket(`/exec/${this.jobId}/${TERMINAL_PATHS[mode](this.node())}`));
+    this.terminal.set(terminalSocket(TERMINAL_PATHS[mode](this.jobId, this.node())));
   }
 
   protected readonly getAbortLabel = getAbortLabel;

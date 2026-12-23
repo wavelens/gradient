@@ -7,6 +7,7 @@
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { ApiService } from './api.service';
+import { apiPath } from './api-path';
 import { ApiKeyRequests, createUserApiKeyRequests } from './api-key-requests';
 import { SshKeyRequests, createSshKeyRequests } from './ssh-key-requests';
 import {
@@ -25,55 +26,55 @@ import {
 export class UserService {
   private api = inject(ApiService);
   readonly apiKeys: ApiKeyRequests = createUserApiKeyRequests(this.api);
-  readonly sshKeys: SshKeyRequests = createSshKeyRequests(this.api, 'user/ssh-keys');
+  readonly sshKeys: SshKeyRequests = createSshKeyRequests(this.api, apiPath`user/ssh-keys`);
 
   getUserSettings(): Observable<GetUserSettingsResponse> {
-    return this.api.get<GetUserSettingsResponse>('user/settings');
+    return this.api.get<GetUserSettingsResponse>(apiPath`user/settings`);
   }
 
   updateUserSettings(data: PatchUserSettingsRequest): Observable<string> {
-    return this.api.patch<string>('user/settings', data);
+    return this.api.patch<string>(apiPath`user/settings`, data);
   }
 
   deleteUser(confirmation: DeleteUserRequest): Observable<string> {
-    return this.api.delete<string>('user', confirmation);
+    return this.api.delete<string>(apiPath`user`, confirmation);
   }
 
   disconnectLoginProvider(id: string): Observable<string> {
-    return this.api.delete<string>(`user/identities/${encodeURIComponent(id)}`);
+    return this.api.delete<string>(apiPath`user/identities/${id}`);
   }
 
   getRequestsAwaitingUserDecision(): Observable<PendingUserDecisionsResponse> {
-    return this.api.get<PendingUserDecisionsResponse>('user/requests');
+    return this.api.get<PendingUserDecisionsResponse>(apiPath`user/requests`);
   }
 
   acceptInvite(token: string): Observable<string> {
-    return this.api.post<string>('user/invites/accept', { token });
+    return this.api.post<string>(apiPath`user/invites/accept`, { token });
   }
 
   declineInvite(token: string): Observable<string> {
-    return this.api.post<string>('user/invites/decline', { token });
+    return this.api.post<string>(apiPath`user/invites/decline`, { token });
   }
 
   getSessions(page = 1, perPage = 50): Observable<Paginated<SessionInfo[]>> {
-    return this.api.get<Paginated<SessionInfo[]>>(`user/sessions?page=${page}&per_page=${perPage}`);
+    return this.api.get<Paginated<SessionInfo[]>>(apiPath`user/sessions?page=${page}&per_page=${perPage}`);
   }
 
   revokeSession(id: string): Observable<string> {
-    return this.api.delete<string>(`user/sessions/${id}`);
+    return this.api.delete<string>(apiPath`user/sessions/${id}`);
   }
 
   getAuditLog(page = 1, perPage = 50): Observable<Paginated<AuditLogEntry[]>> {
     return this.api.get<Paginated<AuditLogEntry[]>>(
-      `user/audit-log?page=${page}&per_page=${perPage}`,
+      apiPath`user/audit-log?page=${page}&per_page=${perPage}`,
     );
   }
 
   searchUsers(query: string): Observable<UserSearchResult[]> {
-    return this.api.get<UserSearchResult[]>(`user/search?q=${encodeURIComponent(query)}`);
+    return this.api.get<UserSearchResult[]>(apiPath`user/search?q=${query}`);
   }
 
   getProjectsCachesAndTeamsCurrentUserCanReach(): Observable<UserAccessSummary> {
-    return this.api.get<UserAccessSummary>('user/access');
+    return this.api.get<UserAccessSummary>(apiPath`user/access`);
   }
 }

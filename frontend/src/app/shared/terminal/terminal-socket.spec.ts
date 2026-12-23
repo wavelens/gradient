@@ -7,6 +7,7 @@
 import { environment } from '@environments/environment';
 import { terminalSocket } from './terminal-socket';
 import type { TerminalClosed, TerminalSource } from './terminal-source';
+import { apiPath } from '@core/services/api-path';
 
 class FakeWebSocket {
   static readonly CONNECTING = 0;
@@ -53,7 +54,7 @@ describe('terminalSocket', () => {
   beforeEach(() => {
     FakeWebSocket.instances = [];
     (globalThis as unknown as { WebSocket: unknown }).WebSocket = FakeWebSocket;
-    source = terminalSocket('/exec/j1/console');
+    source = terminalSocket(apiPath`exec/j1/console`);
   });
 
   afterEach(() => {

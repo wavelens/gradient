@@ -7,6 +7,7 @@
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { ApiService } from './api.service';
+import { apiPath } from './api-path';
 import {
   TeamSummary,
   CreatedEntityResponse,
@@ -33,119 +34,119 @@ export class TeamsService {
   private api = inject(ApiService);
 
   list(): Observable<TeamSummary[]> {
-    return this.api.get<TeamSummary[]>('teams');
+    return this.api.get<TeamSummary[]>(apiPath`teams`);
   }
 
   checkTeamNameAvailable(name: string): Observable<boolean> {
-    return this.api.get<boolean>(`teams/available?name=${encodeURIComponent(name)}`);
+    return this.api.get<boolean>(apiPath`teams/available?name=${name}`);
   }
 
   create(name: string, displayName: string): Observable<CreatedEntityResponse> {
-    return this.api.put<CreatedEntityResponse>('teams', { name, display_name: displayName });
+    return this.api.put<CreatedEntityResponse>(apiPath`teams`, { name, display_name: displayName });
   }
 
   get(team: string): Observable<TeamResponse> {
-    return this.api.get<TeamResponse>(`teams/${team}`);
+    return this.api.get<TeamResponse>(apiPath`teams/${team}`);
   }
 
   update(team: string, patch: PatchTeamRequest): Observable<string> {
-    return this.api.patch<string>(`teams/${team}`, patch);
+    return this.api.patch<string>(apiPath`teams/${team}`, patch);
   }
 
   remove(team: string): Observable<string> {
-    return this.api.delete<string>(`teams/${team}`);
+    return this.api.delete<string>(apiPath`teams/${team}`);
   }
 
   members(team: string): Observable<TeamMemberItem[]> {
-    return this.api.get<TeamMemberItem[]>(`teams/${team}/members`);
+    return this.api.get<TeamMemberItem[]>(apiPath`teams/${team}/members`);
   }
 
   listAllTeamsWithCountsForGrantTeamPicker(): Observable<TeamGrantPickerRow[]> {
-    return this.api.get<TeamGrantPickerRow[]>('teams/all');
+    return this.api.get<TeamGrantPickerRow[]>(apiPath`teams/all`);
   }
 
   addMember(team: string, user: string, role: TeamRole, addNow: boolean): Observable<string> {
     const request: AddTeamMemberRequest = { user, role, add_as_member_immediately: addNow };
-    return this.api.post<string>(`teams/${team}/members`, request);
+    return this.api.post<string>(apiPath`teams/${team}/members`, request);
   }
 
   updateMember(team: string, user: string, role: TeamRole): Observable<string> {
-    return this.api.patch<string>(`teams/${team}/members`, { user, role });
+    return this.api.patch<string>(apiPath`teams/${team}/members`, { user, role });
   }
 
   removeMember(team: string, user: string): Observable<string> {
-    return this.api.delete<string>(`teams/${team}/members`, { user });
+    return this.api.delete<string>(apiPath`teams/${team}/members`, { user });
   }
 
   invitations(team: string): Observable<PendingInvitationItem[]> {
-    return this.api.get<PendingInvitationItem[]>(`teams/${team}/invitations`);
+    return this.api.get<PendingInvitationItem[]>(apiPath`teams/${team}/invitations`);
   }
 
   revokeInvitation(team: string, user: string): Observable<string> {
-    return this.api.delete<string>(`teams/${team}/invitations`, { user });
+    return this.api.delete<string>(apiPath`teams/${team}/invitations`, { user });
   }
 
   workers(team: string): Observable<TeamWorkerEntry[]> {
-    return this.api.get<TeamWorkerEntry[]>(`teams/${team}/workers`);
+    return this.api.get<TeamWorkerEntry[]>(apiPath`teams/${team}/workers`);
   }
 
   registerWorker(team: string, worker: RegisterWorkerRequest): Observable<WorkerRegistrationResponse> {
-    return this.api.post<WorkerRegistrationResponse>(`teams/${team}/workers`, worker);
+    return this.api.post<WorkerRegistrationResponse>(apiPath`teams/${team}/workers`, worker);
   }
 
   updateWorker(team: string, workerId: string, patch: PatchWorkerRequest): Observable<string> {
-    return this.api.patch<string>(`teams/${team}/workers/${workerId}`, patch);
+    return this.api.patch<string>(apiPath`teams/${team}/workers/${workerId}`, patch);
   }
 
   removeWorker(team: string, workerId: string): Observable<string> {
-    return this.api.delete<string>(`teams/${team}/workers/${workerId}`);
+    return this.api.delete<string>(apiPath`teams/${team}/workers/${workerId}`);
   }
 
   grants(team: string): Observable<TeamGrants> {
-    return this.api.get<TeamGrants>(`teams/${team}/grants`);
+    return this.api.get<TeamGrants>(apiPath`teams/${team}/grants`);
   }
 
   requests(team: string): Observable<TeamRequestItem[]> {
-    return this.api.get<TeamRequestItem[]>(`teams/${team}/requests`);
+    return this.api.get<TeamRequestItem[]>(apiPath`teams/${team}/requests`);
   }
 
   approveRequest(team: string, id: string): Observable<string> {
-    return this.api.post<string>(`teams/${team}/requests/${id}`, {});
+    return this.api.post<string>(apiPath`teams/${team}/requests/${id}`, {});
   }
 
   denyRequest(team: string, id: string): Observable<string> {
-    return this.api.delete<string>(`teams/${team}/requests/${id}`);
+    return this.api.delete<string>(apiPath`teams/${team}/requests/${id}`);
   }
 
   projectGrants(project: string): Observable<TeamGrantEntry[]> {
-    return this.api.get<TeamGrantEntry[]>(`projects/${project}/teams`);
+    return this.api.get<TeamGrantEntry[]>(apiPath`projects/${project}/teams`);
   }
 
   grantProject(project: string, grant: GrantProjectRequest): Observable<string> {
-    return this.api.post<string>(`projects/${project}/teams`, grant);
+    return this.api.post<string>(apiPath`projects/${project}/teams`, grant);
   }
 
   updateProjectGrant(project: string, team: string, patch: PatchProjectGrantRequest): Observable<string> {
-    return this.api.patch<string>(`projects/${project}/teams/${team}`, patch);
+    return this.api.patch<string>(apiPath`projects/${project}/teams/${team}`, patch);
   }
 
   removeProjectGrant(project: string, team: string): Observable<string> {
-    return this.api.delete<string>(`projects/${project}/teams/${team}`);
+    return this.api.delete<string>(apiPath`projects/${project}/teams/${team}`);
   }
 
   cacheGrants(cache: string): Observable<TeamGrantEntry[]> {
-    return this.api.get<TeamGrantEntry[]>(`caches/${cache}/teams`);
+    return this.api.get<TeamGrantEntry[]>(apiPath`caches/${cache}/teams`);
   }
 
   grantCache(cache: string, team: string, role: string): Observable<string> {
-    return this.api.post<string>(`caches/${cache}/teams`, { team, role });
+    return this.api.post<string>(apiPath`caches/${cache}/teams`, { team, role });
   }
 
   updateCacheGrant(cache: string, team: string, role: string): Observable<string> {
-    return this.api.patch<string>(`caches/${cache}/teams/${team}`, { role });
+    return this.api.patch<string>(apiPath`caches/${cache}/teams/${team}`, { role });
   }
 
   removeCacheGrant(cache: string, team: string): Observable<string> {
-    return this.api.delete<string>(`caches/${cache}/teams/${team}`);
+    return this.api.delete<string>(apiPath`caches/${cache}/teams/${team}`);
   }
 }

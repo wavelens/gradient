@@ -5,7 +5,7 @@
  */
 
 import { ReplaySubject, Subject } from 'rxjs';
-import { environment } from '@environments/environment';
+import { ApiPath, socketUrl } from '@core/services/api-path';
 import type { TerminalClosed, TerminalSource } from './terminal-source';
 
 interface ClosedFrame {
@@ -16,11 +16,6 @@ interface ClosedFrame {
 
 const CONNECTION_LOST: TerminalClosed = { exitCode: null, message: 'the connection was lost' };
 
-function socketUrl(path: string): string {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  return `${proto}://${location.host}${environment.apiUrl}${path}`;
-}
-
 function parseClosed(text: string): TerminalClosed | null {
   try {
     const frame = JSON.parse(text) as ClosedFrame;
@@ -30,7 +25,7 @@ function parseClosed(text: string): TerminalClosed | null {
   }
 }
 
-export function terminalSocket(path: string): TerminalSource {
+export function terminalSocket(path: ApiPath): TerminalSource {
   const output = new Subject<Uint8Array>();
   const closed = new ReplaySubject<TerminalClosed>(1);
   const encoder = new TextEncoder();

@@ -7,6 +7,7 @@
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import type { EventEnvelope } from '@core/models';
+import { apiPath } from './api-path';
 import { LiveService } from './live.service';
 
 export type BoardLiveEvent = EventEnvelope<{
@@ -26,6 +27,6 @@ export class BoardLiveService {
   private live = inject(LiveService);
 
   connect(onLiveSocketConnectedChange?: (connected: boolean) => void): Observable<BoardLiveEvent> {
-    return this.live.connect<BoardLiveEvent>('/board/live', onLiveSocketConnectedChange);
+    return this.live.connect<BoardLiveEvent>(apiPath`board/live`, onLiveSocketConnectedChange);
   }
 }

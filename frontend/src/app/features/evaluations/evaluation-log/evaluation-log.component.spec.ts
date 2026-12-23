@@ -37,9 +37,14 @@ function setup(): {
   const confirm = vi.fn((request: ConfirmRequest): Observable<unknown> => request.action());
   TestBed.configureTestingModule({
     imports: [EvaluationLogComponent],
-    providers: [provideRouter([]), provideHttpClient(), provideHttpClientTesting(), { provide: ConfirmService, useValue: { confirm } }],
+    providers: [
+      provideRouter([]), provideHttpClient(), provideHttpClientTesting(),
+      { provide: ConfirmService, useValue: { confirm } },
+      { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({ project: 'proj', evaluationId: 'eval-1' }), queryParamMap: convertToParamMap({}) } } },
+    ],
   });
   const fixture = TestBed.createComponent(EvaluationLogComponent);
+  fixture.componentInstance.evaluationId = 'eval-1';
   return { fixture, cmp: fixture.componentInstance, confirm };
 }
 
