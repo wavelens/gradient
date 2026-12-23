@@ -90,6 +90,14 @@ export function phaseLabel(phase: string): string {
   return PHASE_LABELS[phase] ?? phase;
 }
 
+export function phaseTooltipHtml(row: PhaseRow): string {
+  const detail = [
+    row.paths ? `${formatCount(row.paths)} paths` : null,
+    row.bytes ? formatBytes(row.bytes) : null,
+  ].filter(Boolean).join(', ');
+  return `${echarts.format.encodeHTML(phaseLabel(row.phase))}<br/>${formatDuration(row.durationMs)} at +${formatDuration(row.startMs)}${detail ? `<br/>${detail}` : ''}`;
+}
+
 const NARROW_TIMELINE_PX = 480;
 
 export function phaseLabelColumnWidth(hostWidth: number): number {
@@ -204,14 +212,7 @@ export class JobTimelineComponent implements OnDestroy {
         backgroundColor: t.surface,
         borderColor: t.border,
         textStyle: { color: t.textStrong },
-        formatter: (p: { dataIndex: number }) => {
-          const r = rows[p.dataIndex];
-          const detail = [
-            r.paths ? `${formatCount(r.paths)} paths` : null,
-            r.bytes ? formatBytes(r.bytes) : null,
-          ].filter(Boolean).join(', ');
-          return `${phaseLabel(r.phase)}<br/>${formatDuration(r.durationMs)} at +${formatDuration(r.startMs)}${detail ? `<br/>${detail}` : ''}`;
-        },
+        formatter: (p: { dataIndex: number }) => phaseTooltipHtml(rows[p.dataIndex]),
       },
       series: [{
         type: 'custom',

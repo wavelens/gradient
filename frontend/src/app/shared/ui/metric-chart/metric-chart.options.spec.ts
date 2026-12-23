@@ -365,6 +365,12 @@ describe('buildMetricChartOption dual axis', () => {
     expect(text).toContain('10:00');
   });
 
+  it('shows markup in a series name or a label as text in the tooltip', () => {
+    const tooltip = buildMetricChartOption(dual, THEME).tooltip as any;
+    const text = tooltip.formatter([{ axisValueLabel: '<b>x</b>', marker: '', seriesName: '<img src=x>', seriesIndex: 0, value: 10 }]);
+    expect(text).toBe('&lt;b&gt;x&lt;/b&gt;<br/>&lt;img src=x&gt;: 10 B');
+  });
+
   it('draws one set of grid lines across both axes', () => {
     const y = buildMetricChartOption(dual, THEME).yAxis as any[];
     expect(y[0].splitLine.show).not.toBe(false);

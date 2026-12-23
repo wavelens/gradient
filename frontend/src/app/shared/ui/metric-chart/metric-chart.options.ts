@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import * as echarts from 'echarts/core';
 import type { EChartsOption } from 'echarts';
 import { bytesPerFormatterInput } from '@shared/text';
 
@@ -227,9 +228,10 @@ function dualAxisTooltip(
     formatter: (params: any) => {
       const rows = (Array.isArray(params) ? params : [params]).map((p) => {
         const fmt = cfg.series[p.seriesIndex]?.axis === 'right' ? right : left;
-        return `${p.marker}${p.seriesName}: ${fmt(Number(p.value))}`;
+        return `${p.marker}${echarts.format.encodeHTML(p.seriesName)}: ${fmt(Number(p.value))}`;
       });
-      return [(Array.isArray(params) ? params[0] : params)?.axisValueLabel, ...rows].filter(Boolean).join('<br/>');
+      const label = (Array.isArray(params) ? params[0] : params)?.axisValueLabel;
+      return [...(label ? [echarts.format.encodeHTML(label)] : []), ...rows].join('<br/>');
     },
   };
 }

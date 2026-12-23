@@ -5,7 +5,7 @@
  */
 
 import { TestBed } from '@angular/core/testing';
-import { JobTimelineComponent, depths, phaseLabel, phaseLabelColumnWidth, phaseRows } from './job-timeline.component';
+import { JobTimelineComponent, depths, phaseLabel, phaseLabelColumnWidth, phaseRows, phaseTooltipHtml } from './job-timeline.component';
 import { JobPhaseView } from '@core/models';
 
 function span(seq: number, parent_seq: number | null, phase: string, start_ms: number, end_ms: number): JobPhaseView {
@@ -35,6 +35,12 @@ describe('job timeline', () => {
     expect(rows.at(-1)).toEqual(expect.objectContaining({ phase: 'program', startMs: 1000, durationMs: 3000, share: 0.75 }));
     expect(rows[0].share).toBeCloseTo(0.25);
     expect(phaseLabel('program')).toBe('Program run');
+  });
+
+  it('shows a phase name with markup as text in the tooltip', () => {
+    const [row] = phaseRows([span(0, null, '<img src=x onerror=alert(1)>', 0, 10)]);
+    expect(phaseTooltipHtml(row)).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(phaseTooltipHtml(row)).not.toContain('<img');
   });
 
   it('survives a job with no phases', () => {
