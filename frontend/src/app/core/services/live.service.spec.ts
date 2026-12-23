@@ -4,11 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { TestBed } from '@angular/core/testing';
 import { Subscription } from 'rxjs';
 import { vi } from 'vitest';
 import { LiveService, createResyncOnLiveSocketReconnectCallback } from './live.service';
 import { environment } from '@environments/environment';
 import { apiPath } from './api-path';
+import { AuthService } from './auth.service';
 
 class FakeWebSocket {
   static readonly CONNECTING = 0;
@@ -39,6 +41,7 @@ class FakeWebSocket {
 }
 
 describe('LiveService', () => {
+  const reloadUser = vi.fn();
   let service: LiveService;
   let sub: Subscription | undefined;
   const realWs = globalThis.WebSocket;
@@ -46,7 +49,8 @@ describe('LiveService', () => {
   beforeEach(() => {
     FakeWebSocket.instances = [];
     (globalThis as unknown as { WebSocket: unknown }).WebSocket = FakeWebSocket;
-    service = new LiveService();
+    TestBed.configureTestingModule({ providers: [{ provide: AuthService, useValue: { reloadUser } }] });
+    service = TestBed.inject(LiveService);
   });
 
   afterEach(() => {
@@ -70,7 +74,7 @@ describe('LiveService', () => {
     expect(frames).toEqual([frame]);
   });
 
-  it('Stop reconnection on server socket close for an expired session.', () => {
+  it('stops reconnecting and checks the session once the server ends the access', () => {
     vi.useFakeTimers();
     try {
       let completed = false;
@@ -78,6 +82,7 @@ describe('LiveService', () => {
       FakeWebSocket.instances[0].onclose?.({ code: 1008 });
       vi.advanceTimersByTime(60_000);
       expect(completed).toBe(true);
+      expect(reloadUser).toHaveBeenCalledTimes(1);
       expect(FakeWebSocket.instances).toHaveLength(1);
     } finally {
       vi.useRealTimers();

@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { BuildLogStreamDecoder } from './build-log';
+import { ApiError } from '@core/services/api.service';
+import { BuildLogStreamDecoder, searchLog } from './build-log';
 
 describe('BuildLogStreamDecoder', () => {
   it('joins a JSON line split across two reads', () => {
@@ -25,5 +26,40 @@ describe('BuildLogStreamDecoder', () => {
     expect(decoder.appendTextAndReturnCompletedLines(`""\n${JSON.stringify('done')}\n""\n`)).toEqual([]);
     expect(decoder.takeLastLogLineWithoutNewline()).toEqual(['done']);
     expect(decoder.takeLastLogLineWithoutNewline()).toEqual([]);
+  });
+});
+
+describe('searchLog', () => {
+  const hit = (line: number) => `${JSON.stringify({ line_number: line, chunk_index: 0, byte_offset: 0, preview: 'error' })}\n`;
+
+  function answerWith(chunks: string[], status = 200): void {
+    const body = new ReadableStream({
+      start(controller) {
+        chunks.forEach((chunk) => controller.enqueue(new TextEncoder().encode(chunk)));
+        controller.close();
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { status })));
+  }
+
+  const search = (onHits = vi.fn()) => searchLog('build', null, 'error', onHits, () => false);
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('hands over the hits once per received chunk and returns the total', async () => {
+    answerWith([hit(1) + hit(2), `${hit(3)}{"done":true,"total_matches":9}\n`]);
+    const onHits = vi.fn();
+    expect(await search(onHits)).toBe(9);
+    expect(onHits.mock.calls.map(([hits]) => hits.length)).toEqual([2, 3]);
+  });
+
+  it('fails with the reason of the server for a refused search', async () => {
+    answerWith(['{"error":true,"message":"Too many requests"}'], 429);
+    await expect(search()).rejects.toEqual(new ApiError('Too many requests', 429));
+  });
+
+  it('fails for an answer that ends without its final frame', async () => {
+    answerWith([hit(1)]);
+    await expect(search()).rejects.toBeInstanceOf(ApiError);
   });
 });

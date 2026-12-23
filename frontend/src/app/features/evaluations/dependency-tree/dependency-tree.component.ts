@@ -9,6 +9,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { NgTemplateOutlet } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, RouterLink } from '@angular/router';
+import { reloadOneAtATime } from '@shared/paging';
 import { EMPTY, Subject, Subscription, auditTime, catchError, debounceTime, filter, forkJoin, merge, switchMap, tap } from 'rxjs';
 import { apiPath } from '@core/services/api-path';
 import { EvaluationsService } from '@core/services/evaluations.service';
@@ -353,7 +354,7 @@ export class DependencyTreeComponent implements OnDestroy {
         filter((e) => e.event !== 'build.progress'),
         tap((e) => this.applyBuildStatusToNodes(e.content.build_id, buildStatusNameFromStatusCode(e.content.status))),
         auditTime(300),
-        switchMap(() => this.fetchBothDirections().pipe(catchError(() => EMPTY))),
+        reloadOneAtATime(() => this.fetchBothDirections()),
       )
       .subscribe((graphs) => {
         this.applyGraphs(graphs);

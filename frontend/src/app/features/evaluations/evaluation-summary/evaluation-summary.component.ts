@@ -8,7 +8,7 @@ import { ChangeDetectionStrategy, Component, DestroyRef, OnInit, computed, injec
 import { CommonModule } from '@angular/common';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, RouterModule } from '@angular/router';
-import { EMPTY, Observable, Subject, Subscription, auditTime, catchError, filter, forkJoin, of, switchMap, tap } from 'rxjs';
+import { Observable, Subject, Subscription, auditTime, catchError, filter, forkJoin, of, tap } from 'rxjs';
 import { apiPath } from '@core/services/api-path';
 import { LiveEvent, LiveService, createResyncOnLiveSocketReconnectCallback } from '@core/services/live.service';
 import { EvaluationWithOptionalTask } from '@core/resolvers/evaluation-access.resolver';
@@ -43,7 +43,8 @@ import {
   waitingAccessFrom,
 } from '@shared/evaluation';
 import { CurrentTimeSignal, formatDuration, plural, ServerTimestampToLocalDateTimePipe } from '@shared/text';
-import { EvalStatusBadgeComponent, LiveStatusComponent, StatusIconComponent, WaitingNoticeComponent } from '@shared/ui';
+import { EvalStatusBadgeComponent, LiveStatusComponent, StatusIconComponent, UpdatesStoppedWarningComponent, WaitingNoticeComponent } from '@shared/ui';
+import { reloadOneAtATime } from '@shared/paging';
 import { blockedLine, failureKind, failureTitle, firstLine, getEvaluationSummaryCountTiles, headline, splitAttributePathAfterDots } from './summary-text';
 
 const SUMMARY_REFRESH_MS = 1000;
@@ -58,6 +59,7 @@ interface FailureGroup {
   standalone: true,
   imports: [
     CommonModule,
+    UpdatesStoppedWarningComponent,
     ServerTimestampToLocalDateTimePipe,
     RouterModule,
     BadgeComponent,
@@ -90,6 +92,7 @@ export class EvaluationSummaryComponent implements OnInit {
   private liveSub?: Subscription;
   protected readonly links = links;
   liveConnectionOpen = signal<boolean | null>(null);
+  liveUpdatesStopped = signal(false);
 
   project = '';
   evaluationId = '';
@@ -171,7 +174,7 @@ export class EvaluationSummaryComponent implements OnInit {
 
   constructor() {
     this.refresh
-      .pipe(auditTime(SUMMARY_REFRESH_MS), switchMap(() => this.fetch().pipe(catchError(() => EMPTY))), takeUntilDestroyed())
+      .pipe(auditTime(SUMMARY_REFRESH_MS), reloadOneAtATime(() => this.fetch()), takeUntilDestroyed())
       .subscribe();
     inject(DestroyRef).onDestroy(() => this.stopFollowing());
   }
@@ -223,7 +226,19 @@ export class EvaluationSummaryComponent implements OnInit {
         createResyncOnLiveSocketReconnectCallback(() => this.refresh.next(), (open) => this.liveConnectionOpen.set(open)),
       )
       .pipe(filter((event) => event.event !== 'evaluation.activity'))
-      .subscribe(() => this.refresh.next());
+      .subscribe({
+        next: () => this.refresh.next(),
+        complete: () => {
+          this.stopFollowing();
+          this.liveUpdatesStopped.set(true);
+        },
+      });
+  }
+
+  reloadAndStartLiveUpdates(): void {
+    this.liveUpdatesStopped.set(false);
+    this.refresh.next();
+    this.followWhileRunning();
   }
 
   private stopFollowing(): void {

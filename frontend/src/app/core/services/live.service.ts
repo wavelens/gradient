@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Injectable } from '@angular/core';
+import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { ApiPath, socketUrl } from './api-path';
+import { AuthService } from './auth.service';
 import type { EventEnvelope, BuildProgressPhase, EvaluationProgress } from '@core/models';
 
 export type LiveEvent = EventEnvelope<{
@@ -41,6 +42,8 @@ export function createResyncOnLiveSocketReconnectCallback(
 
 @Injectable({ providedIn: 'root' })
 export class LiveService {
+  private auth = inject(AuthService);
+
   /// Subscribe to a live channel. The path is relative to the API route (for example, ``evals/{id}/live``). Frames arrive as parsed JSON. The socket can reconnect with capped exponential backoff, so an open page can survive short disconnects. The Observable can complete on a socket close by the server with close code 1008 because a session or API key became invalid. Otherwise, only the caller can end the subscription through unsubscribe. Connection events pass true to ``onLiveSocketConnectedChange`` on each connection open and false on each disconnect. A page can set a stale flag and refetch content that the page missed after a reconnect.
   connect<T = LiveEvent>(path: ApiPath, onLiveSocketConnectedChange?: (connected: boolean) => void): Observable<T> {
     return new Observable<T>((subscriber) => {
@@ -68,6 +71,7 @@ export class LiveService {
           if (stopped) return;
           onLiveSocketConnectedChange?.(false);
           if (event.code === SESSION_REVOKED_CLOSE_CODE) {
+            this.auth.reloadUser();
             subscriber.complete();
             return;
           }

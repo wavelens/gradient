@@ -11,6 +11,7 @@ import { HttpHeaders, HttpResponse, provideHttpClient } from '@angular/common/ht
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { EvaluationLogComponent } from './evaluation-log.component';
 import { EvaluationsService } from '@core/services/evaluations.service';
+import type { ApiPath } from '@core/services/api-path';
 import { LiveEvent, LiveService } from '@core/services/live.service';
 import { ProjectsService } from '@core/services/projects.service';
 import { TasksService } from '@core/services/tasks.service';
@@ -732,6 +733,21 @@ describe('EvaluationLogComponent', () => {
       expect(signals[1].aborted).toBe(true);
     });
 
+    it('follows the log once a selected build starts again', () => {
+      const { cmp } = setup();
+      cmp.evaluation.set({ status: 'Building' } as EvaluationResponse);
+      cmp.selectedBuildId.set('b1');
+      const c = cmp as unknown as Internals & { mergeBuildPageAndSelectOrFollowBuild: (page: PaginatedBuilds) => void };
+      const reload = vi.spyOn(c, 'fetchInitialLogs').mockResolvedValue(undefined);
+      const statuses: BuildItem['status'][] = ['FailedPermanent', 'FailedPermanent', 'Queued', 'Building'];
+      const reloads = statuses.map((status) => {
+        c.mergeBuildPageAndSelectOrFollowBuild({ builds: [build('b1', 'hash-hello.drv', status)], total: 1, active_count: 1 });
+        return reload.mock.calls.length;
+      });
+      expect(reloads).toEqual([0, 0, 1, 1]);
+      cmp.ngOnDestroy();
+    });
+
     describe('when the stream ends by itself', () => {
       type Stream = { startLogStream: (id: string) => Promise<void> } & Internals;
       const endedStream = { ok: true, body: { getReader: () => ({ read: async () => ({ done: true }), cancel: vi.fn() }) } };
@@ -1263,6 +1279,33 @@ describe('EvaluationLogComponent', () => {
       fixture.destroy();
     });
 
+    it('downloads the growing list of a running evaluation at most every ten seconds', () => {
+      vi.useFakeTimers();
+      try {
+        let total = 2;
+        const names = () => Array.from({ length: total }, (_, i) => build(`b${i}`, `hash-b${i}.drv`, 'Queued'));
+        const getBuilds = vi.fn((_id: string, limit?: number) =>
+          of({ builds: limit === undefined ? names() : names().slice(0, 1), total, active_count: 1 }));
+        const fixture = setupEvaluationLogPageFixture([], getBuilds as never);
+        const cmp = fixture.componentInstance;
+        cmp.evaluation.update((evaluation) => ({ ...evaluation!, status: 'Building' }));
+        const downloads = () => getBuilds.mock.calls.filter(([, limit]) => limit === undefined).length;
+        expect(downloads()).toBe(1);
+        total = 5;
+        cmp.loadBuilds();
+        cmp.loadBuilds();
+        expect(downloads()).toBe(1);
+        vi.advanceTimersByTime(10_000);
+        expect(downloads()).toBe(2);
+        expect(cmp.builds()).toHaveLength(5);
+        vi.advanceTimersByTime(60_000);
+        expect(downloads()).toBe(2);
+        fixture.destroy();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('offers a retry when loading the remaining builds fails', () => {
       const getBuilds = vi.fn((_id: string, limit?: number) =>
         limit === undefined ? throwError(() => new Error('down')) : of({ builds: [build('ok', 'hash-zlib.drv')], total: 2, active_count: 0 }));
@@ -1459,6 +1502,23 @@ describe('EvaluationLogComponent', () => {
       fixture.destroy();
     });
 
+    it('warns once the server ends the live connection and follows again on Retry', () => {
+      const { fixture, frames, getEvaluation } = setupLive(null, 'Building');
+      fixture.detectChanges();
+      const root = fixture.nativeElement as HTMLElement;
+      expect(root.querySelector('gr-updates-stopped-warning')).toBeNull();
+      const connect = vi.spyOn(TestBed.inject(LiveService), 'connect').mockReturnValue(NEVER);
+      getEvaluation.mockClear();
+      frames.complete();
+      fixture.detectChanges();
+      root.querySelector<HTMLButtonElement>('gr-updates-stopped-warning button')!.click();
+      fixture.detectChanges();
+      expect(getEvaluation).toHaveBeenCalledTimes(1);
+      expect(connect).toHaveBeenCalledTimes(1);
+      expect(root.querySelector('gr-updates-stopped-warning')).toBeNull();
+      fixture.destroy();
+    });
+
     it('applies activity frames without refetching the evaluation', () => {
       const { fixture, frames, getEvaluation } = setupLive({ kind: 'fetching', inputs: [] });
       expect(fixture.componentInstance.progress()).toEqual({ kind: 'fetching', inputs: [] });
@@ -1493,8 +1553,9 @@ describe('EvaluationLogComponent', () => {
       fixture.destroy();
     });
 
-    it('keeps following the builds after an abort until no build is active', async () => {
+    it('shows waiting builds as aborted, reloads the messages and closes the socket after an abort', () => {
       const frames = new Subject<LiveEvent>();
+      const getEvaluationMessages = vi.fn(() => of([]));
       const state = { evaluation: 'Building', build: 'Building' as BuildItem['status'] };
       TestBed.configureTestingModule({
         imports: [EvaluationLogComponent],
@@ -1514,13 +1575,13 @@ describe('EvaluationLogComponent', () => {
             }),
             getBuild: () => of({ progress: null }),
             getBuilds: () => of({
-              builds: [build('b1', 'hash-hello.drv', state.build)], total: 1, active_count: state.build === 'Building' ? 1 : 0,
+              builds: [build('b1', 'hash-hello.drv', state.build)], total: 1, active_count: 1,
             }),
-            getEvaluationMessages: () => of([]),
+            getEvaluationMessages,
             getBuildAttempts: () => of([]),
             abortEvaluation: () => of('ok'),
           } },
-          { provide: LiveService, useValue: { connect: () => frames } },
+          { provide: LiveService, useValue: { connect: (path: ApiPath) => (String(path).startsWith('evals/') ? frames : NEVER) } },
         ],
       });
       vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 404 }));
@@ -1531,13 +1592,8 @@ describe('EvaluationLogComponent', () => {
       state.evaluation = 'Aborted';
       cmp.requestAbort(new MouseEvent('click', { ctrlKey: true }));
       expect(cmp.evaluation()?.status).toBe('Aborted');
-      expect(cmp.builds()[0].status).toBe('Building');
-      expect(frames.observed).toBe(true);
-
-      state.build = 'Aborted';
-      frames.next({ event: 'build.status', at: '', content: {} } as LiveEvent);
-      await new Promise(resolve => setTimeout(resolve, 350));
-      expect(cmp.builds()[0].status).toBe('Aborted');
+      expect(cmp.getBuildRowDisplayStatus(cmp.builds()[0])).toBe('Aborted');
+      expect(getEvaluationMessages).toHaveBeenCalledTimes(2);
       expect(frames.observed).toBe(false);
       fixture.destroy();
     });

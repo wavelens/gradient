@@ -48,29 +48,25 @@ async function fetchLines(buildId: string, attempt: number | null, start: number
   return splitLogLines(await res.text());
 }
 
-async function searchLog(
+export async function searchLog(
   buildId: string,
   attempt: number | null,
   query: string,
   onHits: (hits: LogSearchHit[]) => void,
   isStale: () => boolean,
 ): Promise<number> {
-  const res = await fetch(
-    `${environment.apiUrl}/${buildBuildLogApiPath(buildId, attempt, 'search', { q: query })}`,
-    { method: 'GET', credentials: 'include' },
-  );
-  if (!res.ok || !res.body) return 0;
-  const reader = res.body.getReader();
+  const res = await fetchBuildLogResponseWithCookiesOrThrow(buildBuildLogApiPath(buildId, attempt, 'search', { q: query }));
+  const reader = res.body!.getReader();
   const decoder = new TextDecoder();
   const hits: LogSearchHit[] = [];
   let buffered = '';
-  let total = 0;
+  let total: number | null = null;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     if (isStale()) {
       await reader.cancel().catch(() => undefined);
-      return total;
+      return 0;
     }
     buffered += decoder.decode(value, { stream: true });
     const parts = buffered.split('\n');
@@ -82,10 +78,11 @@ async function searchLog(
         total = obj.total_matches ?? hits.length;
       } else {
         hits.push(obj as LogSearchHit);
-        onHits([...hits]);
       }
     }
+    onHits([...hits]);
   }
+  if (total === null) throw new ApiError('The connection closed before the search finished. Try again.', 0);
   return total;
 }
 

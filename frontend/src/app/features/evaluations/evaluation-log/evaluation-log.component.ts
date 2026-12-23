@@ -26,7 +26,7 @@ import { CommonModule } from '@angular/common';
 import { ActivatedRoute, Router, RouterModule, UrlTree } from '@angular/router';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 import { EMPTY, Observable, Subscription, firstValueFrom, forkJoin, merge, of } from 'rxjs';
-import { auditTime, catchError, filter, map, share, switchMap, tap } from 'rxjs/operators';
+import { auditTime, catchError, filter, map, share, tap } from 'rxjs/operators';
 import { apiPath } from '@core/services/api-path';
 import { EvaluationsService } from '@core/services/evaluations.service';
 import { LiveEvent, LiveService, createResyncOnLiveSocketReconnectCallback } from '@core/services/live.service';
@@ -76,17 +76,20 @@ import {
   SkeletonComponent,
   lockScroll,
 } from '@gradient/ui/ui';
-import { BuildProgressComponent, EvalStatusBadgeComponent, InputFetchListComponent, LiveStatusComponent, ThunkProgressComponent, WaitingNoticeComponent } from '@shared/ui';
+import { BuildProgressComponent, EvalStatusBadgeComponent, InputFetchListComponent, LiveStatusComponent, ThunkProgressComponent, UpdatesStoppedWarningComponent, WaitingNoticeComponent } from '@shared/ui';
 import { abortBuildConfirm, buildStatusNameFromStatusCode, abortedWithoutBuildsTitle, abortEvaluationConfirm, buildAbortTargetLine, evaluationAbortTarget, buildDurationTextForEvaluation, buildPhase, buildOutcomeLabel, buildPhaseFinished, buildStatusToShowInEvaluation, canAbortBuild, canPrioritizeBuild, canRetryBuild, commitLabel, getAbortedEvaluationExplanationWithReplacementId, getArtefactsMenuItemDisabledReason, getClosureMenuItemDisabledReason, getDownloadLogMenuItemDisabledReason, getSbomDownloadMenuItemDisabledReason, showJobMenuItemDisabledReason, evaluationDuration, getEvaluationTriggerLabel, getKeyKindLabel, isPendingBuildStatus, isRunningEvaluationStatus, phaseProgress, thunkProgress, waitingAccessFrom, getEvaluationMessageSourceLabel, removeNixErrorInternalsFromEvaluationMessage, PHASE_COLOR, type StatusPhase } from '@shared/evaluation';
 import { saveResponse } from '@shared/download';
+import { reloadOneAtATime } from '@shared/paging';
 
 const packageNameVisibleTrailingCharacterCount = 10;
+const MIN_FULL_BUILD_LIST_DOWNLOAD_INTERVAL_MS = 10_000;
+const numericNameCollator = new Intl.Collator(undefined, { numeric: true });
 const emptyBuildPageForEvaluationOnly: PaginatedBuilds = { builds: [], total: 0, active_count: 0 };
 
 @Component({
   selector: 'app-evaluation-log',
   standalone: true,
-  imports: [CommonModule, ServerTimestampToLocalDateTimePipe, RouterModule, LoadingSpinnerComponent, LoadStateComponent, ButtonComponent, IconComponent, BadgeComponent, SkeletonComponent, BuildProgressComponent, EvalStatusBadgeComponent, ExecJobListComponent, InputDirective, InputFetchListComponent, LiveStatusComponent, LogAttemptListComponent, LogViewerComponent, MenuComponent, MessageBannerComponent, ThunkProgressComponent, WaitingNoticeComponent, WritableDirective, DrawerDirective],
+  imports: [CommonModule, ServerTimestampToLocalDateTimePipe, RouterModule, LoadingSpinnerComponent, LoadStateComponent, ButtonComponent, IconComponent, BadgeComponent, SkeletonComponent, BuildProgressComponent, EvalStatusBadgeComponent, ExecJobListComponent, InputDirective, InputFetchListComponent, LiveStatusComponent, LogAttemptListComponent, LogViewerComponent, MenuComponent, MessageBannerComponent, ThunkProgressComponent, UpdatesStoppedWarningComponent, WaitingNoticeComponent, WritableDirective, DrawerDirective],
   templateUrl: './evaluation-log.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrls: [
@@ -146,6 +149,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
   hasLoadedFirstBuildPage = signal(false);
   aborting = signal(false);
   liveConnectionOpen = signal<boolean | null>(null);
+  liveUpdatesStopped = signal(false);
   // The log page is reachable without the task route's access resolver, so the
   // owning task is asked directly: a viewer must not be offered an abort.
   access = signal<AccessState>({ managed: false, canEdit: false, canTrigger: false });
@@ -300,6 +304,8 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
   private liveSub?: Subscription;
   private progressSub?: Subscription;
   private loadAllBuildsAfterFirstPageSubscription?: Subscription;
+  private loadAllBuildsTimer?: ReturnType<typeof setTimeout>;
+  private reportedBuildCount = 0;
   private logStreamAbortController?: AbortController;
   buildIdWithEndedLogStream = signal<string | null>(null);
   private buildLogStreamReconnectAttemptsSinceLastOutput = 0;
@@ -349,6 +355,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     this.releaseScrollLock();
     this.stopLiveUpdates();
     this.stopActiveStream();
+    clearTimeout(this.loadAllBuildsTimer);
   }
 
   loadEvaluation(): void {
@@ -381,12 +388,22 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
 
   private refreshEvaluation(): void {
     this.evalService.getEvaluation(this.evaluationId).pipe(takeUntilDestroyed(this.destroyRef)).subscribe(evaluation => {
-      this.evaluation.set(evaluation);
+      this.storeEvaluationAndSyncLiveUpdates(evaluation);
       this.loadBuilds(Math.max(this.PAGE_SIZE, this.builds().length));
-      if (this.isRunningStatus(evaluation.status) && !this.liveSub) {
-        this.startLiveUpdates(evaluation.status);
-      }
     });
+  }
+
+  private storeEvaluationAndSyncLiveUpdates(evaluation: EvaluationResponse): void {
+    const finishedNow = this.isRunning() && !this.isRunningStatus(evaluation.status);
+    this.evaluation.set(evaluation);
+    if (finishedNow) this.loadMessages(true);
+    if (!this.isRunning()) this.stopLiveUpdates();
+    else if (!this.liveSub) this.startLiveUpdates(evaluation.status);
+  }
+
+  reloadAndStartLiveUpdates(): void {
+    this.liveUpdatesStopped.set(false);
+    this.refreshEvaluation();
   }
 
   private rememberTaskName(evaluation: EvaluationResponse): void {
@@ -531,13 +548,14 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     // (#614), so each section reads like the dependency tree page. Re-applied
     // rather than taken as given because builds also arrive from live updates
     // and deep links, out of the paged order.
-    return [...byKey.values()].sort((a, b) => {
-      const oa = this.buildStatusOrder[this.statusClass(this.getBuildRowDisplayStatus(a))] ?? 99;
-      const ob = this.buildStatusOrder[this.statusClass(this.getBuildRowDisplayStatus(b))] ?? 99;
-      if (oa !== ob) return oa - ob;
-      if (a.depth !== b.depth) return a.depth - b.depth;
-      return this.buildDisplayName(a.name).localeCompare(this.buildDisplayName(b.name), undefined, { numeric: true });
-    });
+    return [...byKey.values()]
+      .map((build) => ({
+        build,
+        order: this.buildStatusOrder[this.statusClass(this.getBuildRowDisplayStatus(build))] ?? 99,
+        name: this.buildDisplayName(build.name),
+      }))
+      .sort((a, b) => a.order - b.order || a.build.depth - b.build.depth || numericNameCollator.compare(a.name, b.name))
+      .map(({ build }) => build);
   }
 
   loadBuilds(limit = this.PAGE_SIZE): void {
@@ -557,7 +575,6 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     this.hasLoadedFirstBuildPage.set(true);
     this.totalBuilds.set(result.total);
     this.activeBuildsCount.set(result.active_count);
-    if (!this.isRunning() && result.active_count === 0) this.stopLiveUpdates();
     const prevSelected = this.selectedBuild();
 
     const byId = new Map(this.builds().map((b) => [b.id, b]));
@@ -570,6 +587,10 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     this.builds.set(this.sortBuilds([...byId.values()]));
 
     const newSelected = this.selectedBuild();
+    if (
+      prevSelected && newSelected && this.selectedAttemptNumberOrNull() === null
+      && !this.shouldFollowLiveLog(prevSelected.status) && this.shouldFollowLiveLog(newSelected.status)
+    ) this.reloadLogAndStartStream();
 
     if (this.isInitialBuildsLoad) {
       this.isInitialBuildsLoad = false;
@@ -620,7 +641,8 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
 
     this.resolveInitialBuild();
 
-    if (this.builds().length < result.total && !this.allBuildsAfterFirstPageLoadError()) {
+    const missesBuilds = this.builds().length < result.total && this.reportedBuildCount < result.total;
+    if (missesBuilds && !this.allBuildsAfterFirstPageLoadError() && !(this.isRunning() && this.loadAllBuildsTimer)) {
       this.loadAllBuildsAfterFirstPageAndMerge();
     }
   }
@@ -646,6 +668,12 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
           return status ? { ...b, status } : b;
         });
         newerLiveStatuses.clear();
+        this.reportedBuildCount = result.total;
+        clearTimeout(this.loadAllBuildsTimer);
+        this.loadAllBuildsTimer = setTimeout(() => {
+          this.loadAllBuildsTimer = undefined;
+          if (this.reportedBuildCount < this.totalBuilds()) this.loadAllBuildsAfterFirstPageAndMerge();
+        }, MIN_FULL_BUILD_LIST_DOWNLOAD_INTERVAL_MS);
         this.mergeBuildPageAndSelectOrFollowBuild({ ...result, builds });
       },
       error: (error: unknown) => {
@@ -660,10 +688,14 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     this.loadAllBuildsAfterFirstPageSubscription = undefined;
     this.latestLiveBuildStatusDuringBackgroundLoadByBuildId.clear();
     this.loadingMore.set(false);
+    clearTimeout(this.loadAllBuildsTimer);
+    this.loadAllBuildsTimer = undefined;
+    this.reportedBuildCount = 0;
   }
 
   startLiveUpdates(status: EvaluationStatus): void {
     this.stopLiveUpdates();
+    this.liveUpdatesStopped.set(false);
     if (!this.isRunningStatus(status)) return;
 
     const frames = this.live.connect<LiveEvent>(
@@ -672,7 +704,13 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     ).pipe(share());
     this.liveSub = frames
       .pipe(filter(e => e.event === 'evaluation.activity'))
-      .subscribe(e => this.liveProgress.set(e.content.progress ?? null));
+      .subscribe({
+        next: (e) => this.liveProgress.set(e.content.progress ?? null),
+        complete: () => {
+          this.stopLiveUpdates();
+          this.liveUpdatesStopped.set(true);
+        },
+      });
     this.liveSub.add(
       frames
         .pipe(
@@ -684,7 +722,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
             if (this.loadingMore()) this.latestLiveBuildStatusDuringBackgroundLoadByBuildId.set(e.content.build_id, status);
           }),
           auditTime(300),
-          switchMap(() => forkJoin({ evaluation: this.evalService.getEvaluation(this.evaluationId), page: this.firstBuildPage() }).pipe(
+          reloadOneAtATime(() => forkJoin({ evaluation: this.evalService.getEvaluation(this.evaluationId), page: this.firstBuildPage() }).pipe(
             catchError((error: unknown) => {
               this.buildListError.set(error);
               return EMPTY;
@@ -693,12 +731,8 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
         )
         .subscribe({
           next: ({ evaluation, page }) => {
-            const finishedNow = this.isRunning() && !this.isRunningStatus(evaluation.status);
-            this.evaluation.set(evaluation);
+            this.storeEvaluationAndSyncLiveUpdates(evaluation);
             this.mergeBuildPageAndSelectOrFollowBuild(page);
-            if (!finishedNow) return;
-            this.loadMessages(true);
-            this.stopLiveUpdates();
           },
         }),
     );
@@ -887,6 +921,10 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     void this.fetchInitialLogs(buildId);
   }
 
+  private shouldFollowLiveLog(status: string): boolean {
+    return status === 'Queued' || status === 'Building' || (status === 'Created' && this.isRunning());
+  }
+
   private async fetchInitialLogs(buildId: string): Promise<void> {
     this.resetLogState();
     const attempt = this.selectedAttemptNumberOrNull();
@@ -895,7 +933,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
 
     const latest = this.isLatestAttemptSelected();
     const selected = this.builds().find(b => b.id === buildId);
-    if (latest && selected && ['Queued', 'Building'].includes(selected.status)) {
+    if (latest && selected && this.shouldFollowLiveLog(selected.status)) {
       void this.startLogStream(buildId);
       this.watchProgress(buildId);
       return;
@@ -981,8 +1019,8 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
         const logDecoder = new BuildLogStreamDecoder();
         const queueLines = (lines: string[]) => {
           if (lines.length === 0) return;
+          for (const line of lines) this.pendingLogLines.push(line);
           this.buildLogStreamReconnectAttemptsSinceLastOutput = 0;
-          this.pendingLogLines.push(...lines);
           this.startLogDrainTimer();
         };
 
