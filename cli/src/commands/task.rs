@@ -13,7 +13,7 @@ use crate::commands::mcp_command_run_decisions::{
 use crate::commands::{completion, task_subcommands};
 use crate::config::*;
 use crate::input::{
-    CommandLineFormField, client_from_config, confirm_delete, handle_input, selected_project,
+    CommandLineFormField, client_from_config, confirm_change, handle_input, selected_project,
     selected_task,
 };
 use crate::output::{Color, ExitKind, Output};
@@ -940,7 +940,7 @@ pub async fn handle(cmd: Commands, out: Output) {
 
         Commands::Delete { yes } => {
             let (project, task) = selected_task(out);
-            if !confirm_delete(&format!("Delete task '{project}/{task}'?"), yes, out) {
+            if !confirm_change(&format!("Delete task '{project}/{task}'?"), yes, out) {
                 return;
             }
 

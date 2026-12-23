@@ -19,7 +19,7 @@ use crate::commands::webhook::{WebhookSubcommands, run_webhook_subcommand};
 use crate::config::*;
 use crate::error::CliError;
 use crate::input::{
-    CommandLineFormField, ask_for_choice, client_from_config, confirm_delete, handle_input,
+    CommandLineFormField, ask_for_choice, client_from_config, confirm_change, handle_input,
     is_interactive, read_secret, selected_project,
 };
 use crate::output::{ExitKind, Output};
@@ -557,7 +557,7 @@ pub async fn handle(cmd: Commands, out: Output) {
 
         Commands::Delete { yes } => {
             let project = selected_project(out);
-            if !confirm_delete(&format!("Delete project \"{project}\"?"), yes, out) {
+            if !confirm_change(&format!("Delete project \"{project}\"?"), yes, out) {
                 return;
             }
 

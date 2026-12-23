@@ -7,7 +7,7 @@
 use crate::commands::completion;
 use crate::commands::mcp_command_run_decisions::McpToolCommandPermission::McpToolMayRunCommand;
 use crate::error::CliError;
-use crate::input::{client_from_config, confirm_delete};
+use crate::input::{client_from_config, confirm_change};
 use crate::output::Output;
 use clap::Subcommand;
 use clap_complete::engine::ArgValueCompleter;
@@ -219,7 +219,7 @@ pub async fn handle(cmd: Commands, out: Output) {
         }
 
         Commands::Delete { cache, hash, yes } => {
-            if !confirm_delete(
+            if !confirm_change(
                 &format!("Delete NAR {hash} from cache '{cache}'?"),
                 yes,
                 out,

@@ -8,7 +8,7 @@ use crate::commands::mcp_command_run_decisions::{
     McpToolCommandPermission::McpToolMayRunCommand,
     UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES,
 };
-use crate::input::{client_from_config, confirm_delete};
+use crate::input::{client_from_config, confirm_change};
 use crate::output::Output;
 use clap::{Args, Subcommand};
 use connector::api::{
@@ -259,7 +259,7 @@ pub async fn run_webhook_subcommand<WebhookOwnerArgs: Args>(
         }
 
         WebhookSubcommands::Delete { owner, id, yes } => {
-            if !confirm_delete(&format!("Delete webhook {id}?"), yes, out) {
+            if !confirm_change(&format!("Delete webhook {id}?"), yes, out) {
                 return;
             }
             match webhooks

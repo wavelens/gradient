@@ -4,15 +4,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::commands::download::human_size;
 use crate::config::*;
-use crate::input::client_from_config;
+use crate::input::{client_from_config, confirm_change};
 use crate::output::{ExitKind, Output};
 use clap::Subcommand;
 use connector::api::CreatePullRequestRequest;
-use git2::{DiffFormat, DiffOptions, Oid, Repository};
-use std::path::PathBuf;
+use connector::pull_requests::{SecretMaskerAddress, redact_through_agent};
+use git2::{Delta, Diff, DiffFormat, DiffOptions, Oid, Repository};
+use std::path::{Path, PathBuf};
 
 const AGENT: &str = "http://127.0.0.1:7777";
+const JOB_TOKEN_PREFIX: &str = "GRJ_";
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
@@ -32,6 +35,9 @@ pub enum Commands {
         base: Option<String>,
         /// Paths to include, untracked files too (default: every change)
         paths: Vec<String>,
+        /// Upload these changes without a confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -43,6 +49,7 @@ pub async fn handle(cmd: Commands, out: Output) {
             branch,
             base,
             paths,
+            yes,
         } => {
             let request = OpenRequest {
                 title,
@@ -50,6 +57,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                 branch,
                 base,
                 paths,
+                yes,
             };
             open(request, out).await
         }
@@ -62,11 +70,12 @@ struct OpenRequest {
     branch: Option<String>,
     base: Option<String>,
     paths: Vec<String>,
+    yes: bool,
 }
 
 async fn open(request: OpenRequest, out: Output) {
     let (project, task) = selected_task(out);
-    let in_job = std::env::var_os("GRADIENT_JOB").is_some();
+    let in_job = is_gradient_ci_job();
     let repo = Repository::discover(".")
         .unwrap_or_else(|e| out.err(ExitKind::Usage, format!("no git repository here: {e}")));
     let env_commit = std::env::var("GRADIENT_COMMIT").ok();
@@ -74,25 +83,38 @@ async fn open(request: OpenRequest, out: Output) {
         .unwrap_or_else(|e| out.err(ExitKind::Usage, e));
     let patch = working_tree_patch(&repo, start, &request.paths)
         .unwrap_or_else(|e| out.err(ExitKind::Api, format!("diff the working tree: {e}")));
-    if patch.is_empty() {
+    if patch.diff.is_empty() {
         out.err(ExitKind::Api, "Nothing to open a pull request for.");
     }
-    let patch = if in_job {
-        connector::pull_requests::redact_through_agent(AGENT, patch)
-            .await
-            .unwrap_or_else(|e| out.fail(e))
-    } else {
-        patch
-    };
 
-    let body = CreatePullRequestRequest {
+    let mut body = CreatePullRequestRequest {
         title: request.title,
         body: request.body.map(|file| read_body(&file, out)),
         branch: request.branch,
         base: request.base,
-        patch: String::from_utf8_lossy(&patch).into_owned(),
+        patch: String::from_utf8_lossy(&patch.diff).into_owned(),
         commit: (!in_job).then(|| start.to_string()),
     };
+    if in_job {
+        for text in [&mut body.title, &mut body.patch]
+            .into_iter()
+            .chain(body.body.as_mut())
+        {
+            *text = mask_secrets(text, out).await;
+        }
+    } else {
+        out.progress("The pull request includes these files.");
+        for file in &patch.files {
+            out.progress(file);
+        }
+        if !confirm_change(
+            &format!("Upload them to a pull request of task '{project}/{task}'?"),
+            request.yes,
+            out,
+        ) {
+            return;
+        }
+    }
     match client_from_config(out)
         .pull_requests()
         .open(&project, &task, body)
@@ -104,6 +126,29 @@ async fn open(request: OpenRequest, out: Output) {
         }
         Err(e) => out.fail(e),
     }
+}
+
+fn is_gradient_ci_job() -> bool {
+    std::env::var_os("GRADIENT_JOB").is_some()
+        || saved_login_for_invocation()
+            .token()
+            .is_some_and(|token| token.starts_with(JOB_TOKEN_PREFIX))
+}
+
+async fn mask_secrets(text: &str, out: Output) -> String {
+    let address = match std::env::var_os("GRADIENT_AGENT_HTTP_SOCKET") {
+        Some(socket) => SecretMaskerAddress::UnixSocket(socket.into()),
+        None => SecretMaskerAddress::HttpUrl(AGENT.to_owned()),
+    };
+    let masked = redact_through_agent(&address, text.as_bytes().to_vec())
+        .await
+        .unwrap_or_else(|e| {
+            out.err(
+                ExitKind::Api,
+                format!("mask secret values in the pull request: {e}"),
+            )
+        });
+    String::from_utf8_lossy(&masked).into_owned()
 }
 
 fn selected_task(out: Output) -> (String, String) {
@@ -151,11 +196,51 @@ fn merge_base_with_origin(repo: &Repository, base: Option<&str>) -> Result<Oid, 
     repo.merge_base(head, remote)
 }
 
+pub(crate) struct WorkingTreePatch {
+    diff: Vec<u8>,
+    files: Vec<DiffFile>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DiffFile {
+    path: PathBuf,
+    status: &'static str,
+    size: u64,
+}
+
+impl std::fmt::Display for DiffFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let size = human_size(i64::try_from(self.size).unwrap_or(i64::MAX));
+        write!(f, "  {:<8} {} ({size})", self.status, self.path.display())
+    }
+}
+
+fn files_of_diff(repo: &Repository, diff: &Diff<'_>) -> Vec<DiffFile> {
+    let root = repo.workdir().unwrap_or(Path::new("."));
+    diff.deltas()
+        .filter_map(|delta| {
+            let path = delta
+                .new_file()
+                .path()
+                .or_else(|| delta.old_file().path())?;
+            Some(DiffFile {
+                path: path.to_owned(),
+                status: match delta.status() {
+                    Delta::Untracked | Delta::Added => "new",
+                    Delta::Deleted => "deleted",
+                    _ => "changed",
+                },
+                size: std::fs::symlink_metadata(root.join(path)).map_or(0, |file| file.len()),
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn working_tree_patch(
     repo: &Repository,
     start: Oid,
     paths: &[String],
-) -> Result<Vec<u8>, git2::Error> {
+) -> Result<WorkingTreePatch, git2::Error> {
     let start_tree = repo.find_commit(start)?.tree()?;
     let mut options = DiffOptions::new();
     options
@@ -175,7 +260,10 @@ pub(crate) fn working_tree_patch(
         patch.extend_from_slice(line.content());
         true
     })?;
-    Ok(patch)
+    Ok(WorkingTreePatch {
+        diff: patch,
+        files: files_of_diff(repo, &diff),
+    })
 }
 
 #[cfg(test)]
@@ -210,13 +298,20 @@ mod tests {
         std::fs::write(dir.path().join("Cargo.lock"), "new").unwrap();
         std::fs::write(dir.path().join("README"), "changed").unwrap();
 
-        let patch = String::from_utf8(
-            working_tree_patch(&repo, start, &["flake.lock".into(), "Cargo.lock".into()]).unwrap(),
-        )
-        .unwrap();
+        let patch =
+            working_tree_patch(&repo, start, &["flake.lock".into(), "Cargo.lock".into()]).unwrap();
+        let diff = String::from_utf8(patch.diff).unwrap();
 
-        assert!(patch.contains("+++ b/flake.lock") && patch.contains("+++ b/Cargo.lock"));
-        assert!(!patch.contains("README"));
+        assert!(diff.contains("+++ b/flake.lock") && diff.contains("+++ b/Cargo.lock"));
+        assert!(!diff.contains("README"));
+        assert_eq!(
+            patch
+                .files
+                .iter()
+                .map(DiffFile::to_string)
+                .collect::<Vec<_>>(),
+            ["  new      Cargo.lock (3 B)", "  changed  flake.lock (1 B)"]
+        );
     }
 
     #[test]

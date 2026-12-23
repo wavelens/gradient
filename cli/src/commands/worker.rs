@@ -10,7 +10,7 @@ use crate::commands::mcp_command_run_decisions::{
     UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES,
 };
 use crate::commands::team::WorkerCapabilityToggles;
-use crate::input::{client_from_config, confirm_delete, selected_project};
+use crate::input::{client_from_config, confirm_change, selected_project};
 use crate::output::Output;
 use clap::Subcommand;
 use clap_complete::engine::ArgValueCompleter;
@@ -112,7 +112,7 @@ pub async fn handle(cmd: Commands, out: Output) {
 
         Commands::Delete { worker_id, yes } => {
             let project = selected_project(out);
-            if !confirm_delete(
+            if !confirm_change(
                 &format!("Unregister worker {worker_id} from project \"{project}\"?"),
                 yes,
                 out,

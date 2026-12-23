@@ -4,6 +4,7 @@
 use crate::api::{CreatePullRequestRequest, PullRequestResponse};
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
+use std::path::PathBuf;
 use std::time::Duration;
 
 pub struct PullRequestsApi<'a>(pub(crate) &'a Client);
@@ -23,11 +24,29 @@ impl PullRequestsApi<'_> {
     }
 }
 
-pub async fn redact_through_agent(agent: &str, text: Vec<u8>) -> Result<Vec<u8>, ConnectorError> {
-    let client = crate::http_client(reqwest::Client::builder().timeout(Duration::from_secs(30)))
-        .map_err(|e| ConnectorError::Io(std::io::Error::other(e)))?;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecretMaskerAddress {
+    HttpUrl(String),
+    UnixSocket(PathBuf),
+}
+
+pub async fn redact_through_agent(
+    address: &SecretMaskerAddress,
+    text: Vec<u8>,
+) -> Result<Vec<u8>, ConnectorError> {
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30));
+    let (builder, url) = match address {
+        SecretMaskerAddress::HttpUrl(url) => (builder, url.trim_end_matches('/')),
+        SecretMaskerAddress::UnixSocket(path) => {
+            (builder.unix_socket(path.as_path()), "http://localhost")
+        }
+    };
+    let client =
+        crate::http_client(builder).map_err(|e| ConnectorError::Io(std::io::Error::other(e)))?;
     let res = client
-        .post(format!("{}/redact", agent.trim_end_matches('/')))
+        .post(format!("{url}/redact"))
         .body(text)
         .send()
         .await?;

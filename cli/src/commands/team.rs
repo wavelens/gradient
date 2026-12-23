@@ -10,7 +10,7 @@ use crate::commands::mcp_command_run_decisions::{
 };
 use crate::commands::webhook::{WebhookSubcommands, run_webhook_subcommand};
 use crate::commands::worker::print_worker_registration_result_text;
-use crate::input::{CommandLineFormField, client_from_config, confirm_delete, handle_input};
+use crate::input::{CommandLineFormField, client_from_config, confirm_change, handle_input};
 use crate::output::{ExitKind, Output};
 use clap::{Args, Subcommand};
 use connector::api::{
@@ -405,7 +405,7 @@ pub async fn handle(cmd: Commands, out: Output) {
         }
 
         Commands::Delete { team, yes } => {
-            if !confirm_delete(&format!("Delete team '{team}'?"), yes, out) {
+            if !confirm_change(&format!("Delete team '{team}'?"), yes, out) {
                 return;
             }
             match teams.delete(&team).await {
@@ -687,7 +687,7 @@ async fn handle_workers(cmd: TeamWorkerSubcommand, client: &connector::Client, o
             worker_id,
             yes,
         } => {
-            if !confirm_delete(
+            if !confirm_change(
                 &format!("Remove worker {worker_id} from team '{team}'?"),
                 yes,
                 out,

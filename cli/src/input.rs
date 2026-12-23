@@ -308,14 +308,14 @@ fn parse_edited(
     clippy::disallowed_methods,
     reason = "The prompt can output the text that passed the escape filter."
 )]
-pub fn confirm_delete(question: &str, yes: bool, out: Output) -> bool {
+pub fn confirm_change(question: &str, yes: bool, out: Output) -> bool {
     if yes {
         return true;
     }
     if out.is_json() || !io::stdin().is_terminal() {
         out.err(
             ExitKind::Usage,
-            "Specify --yes to delete without a confirmation prompt.",
+            "Specify --yes to continue without a confirmation prompt.",
         );
     }
     eprint!(

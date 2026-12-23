@@ -16,7 +16,7 @@ use crate::commands::mcp_command_run_decisions::{
 use crate::commands::webhook::{WebhookSubcommands, run_webhook_subcommand};
 use crate::error::CliError;
 use crate::input::{
-    CommandLineFormField, client_from_config, confirm_delete, handle_input, read_secret,
+    CommandLineFormField, client_from_config, confirm_change, handle_input, read_secret,
 };
 use crate::output::{ExitKind, Output};
 use clap::{Args, Subcommand};
@@ -345,7 +345,7 @@ pub async fn handle(cmd: Commands, out: Output) {
         }
 
         Commands::Delete { name, yes } => {
-            if !confirm_delete(&format!("Delete cache \"{name}\"?"), yes, out) {
+            if !confirm_change(&format!("Delete cache \"{name}\"?"), yes, out) {
                 return;
             }
             let client = client_from_config(out);
