@@ -6,9 +6,13 @@
 
 use super::super::DynError;
 use super::super::StateApplicator;
-use super::super::lookup_id;
+use super::super::{
+    choose_row_to_update_from_declared_id_and_name, lookup_id,
+    order_state_entries_with_declared_id_first, parse_optional_uuid_string_as_typed_id,
+};
 use crate::config::*;
 use anyhow::Result;
+use gradient_db::state_file_takeover::TakenRowKey;
 use gradient_entity::*;
 use gradient_types::*;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
@@ -21,7 +25,9 @@ impl<'a> StateApplicator<'a> {
     ) -> Result<(), DynError> {
         let project_lookup = self.project_lookup().await?;
 
-        for state_role in state_roles.values() {
+        for state_role in order_state_entries_with_declared_id_first(state_roles.values(), |role| {
+            (&role.id, &role.name)
+        }) {
             let project_id = lookup_id(&project_lookup, &state_role.project, "Project")?;
 
             let mut perms = Vec::with_capacity(state_role.permissions.len());
@@ -47,21 +53,57 @@ impl<'a> StateApplicator<'a> {
                 gradient_types::permissions::mask_from(&perms),
             );
 
-            let existing = role::Entity::find()
+            let declared_id = parse_optional_uuid_string_as_typed_id::<RoleId>(
+                "Role",
+                &state_role.name,
+                state_role.id.as_deref(),
+            )?;
+            let row_with_declared_id = match declared_id {
+                Some(id) => role::Entity::find_by_id(id).one(self.db).await?,
+                None => None,
+            };
+            if row_with_declared_id
+                .as_ref()
+                .is_some_and(|row| row.project != Some(project_id))
+            {
+                return Err(format!(
+                    "Role '{}' can't use the id of a role outside project '{}'.",
+                    state_role.name, state_role.project
+                )
+                .into());
+            }
+            let row_with_name = role::Entity::find()
                 .filter(role::Column::Name.eq(&state_role.name))
                 .filter(role::Column::Project.eq(project_id))
                 .one(self.db)
                 .await?;
+            let existing = choose_row_to_update_from_declared_id_and_name(
+                "Role",
+                &state_role.name,
+                declared_id,
+                row_with_declared_id,
+                row_with_name,
+                |role| role.id,
+            )?;
 
             if let Some(existing) = existing {
+                self.warn_user_row_taken_without_id(
+                    &state_role.name,
+                    TakenRowKey::Role(existing.id),
+                    existing.id,
+                    existing.managed,
+                    state_role.id.as_deref(),
+                )
+                .await?;
                 let mut active: role::ActiveModel = existing.into();
+                active.name = Set(state_role.name.clone());
                 active.permission = Set(mask);
                 active.managed = Set(true);
                 active.update(self.db).await?;
                 tracing::info!(name = %state_role.name, "Updated managed role");
             } else {
                 let active = role::Model {
-                    id: RoleId::now_v7(),
+                    id: declared_id.unwrap_or_else(RoleId::now_v7),
                     name: state_role.name.clone(),
                     project: Some(project_id),
                     permission: mask,
@@ -115,6 +157,7 @@ mod tests {
             "deployer".to_string(),
             StateRole {
                 name: "deployer".into(),
+                id: None,
                 project: project.name.clone(),
                 permissions: vec!["triggerEvaluation".into()],
             },

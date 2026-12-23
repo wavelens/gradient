@@ -353,3 +353,79 @@ async fn state_file_stores_new_hash_after_token_change() {
     assert_password_hash_matches_token("new-token", &second);
     test_db.finish().await;
 }
+
+#[tokio::test]
+async fn teams_and_roles_with_a_declared_id_are_renamed_and_keep_their_members() {
+    let test_db = create_empty_test_postgres_database_with_built_in_admin_role_row().await;
+    let conn = test_db.connection();
+    let credentials = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    credentials.write_project_private_key("acme");
+    let ids = StateFileDeclaredProjectTaskCacheUuids::new();
+    let state = |team: Value, role: Value| {
+        let mut state =
+            build_state_file_json_with_one_admin_user_one_project_one_task_and_one_cache(
+                "acme", "web", "main", &ids,
+            );
+        state.as_object_mut().unwrap().remove("caches");
+        state.as_object_mut().unwrap().remove("tasks");
+        state["teams"] = json!({ "team": team });
+        state["roles"] = json!({ "role": role });
+        state.to_string()
+    };
+    let permissions = ["viewProject"];
+    credentials
+        .apply(
+            &conn,
+            &state(
+                json!({ "name": "infra", "display_name": "Infra", "members": [{ "user": "admin", "role": "Admin" }] }),
+                json!({ "name": "deployer", "project": "acme", "permissions": permissions }),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+    let team = test_db.rows::<ETeam>().await.remove(0);
+    let role = find_role(&test_db, "deployer")
+        .await
+        .expect("the role is written");
+
+    credentials
+        .apply(
+            &conn,
+            &state(
+                json!({ "name": "platform", "id": team.id.to_string(), "display_name": "Platform", "members": [{ "user": "admin", "role": "Admin" }] }),
+                json!({ "name": "operator", "id": role.id.to_string(), "project": "acme", "permissions": permissions }),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let teams = test_db.rows::<ETeam>().await;
+    assert_eq!(teams.len(), 1);
+    assert_eq!((teams[0].id, teams[0].name.as_str()), (team.id, "platform"));
+    assert_eq!(test_db.rows::<ETeamUser>().await.len(), 1);
+    assert_eq!(find_role(&test_db, "operator").await.unwrap().id, role.id);
+    assert!(find_role(&test_db, "deployer").await.is_none());
+
+    let refused = credentials
+        .apply(
+            &conn,
+            &state(
+                json!({ "name": "platform", "id": TeamId::now_v7().to_string(), "display_name": "Platform" }),
+                json!({ "name": "operator", "project": "acme", "permissions": permissions }),
+            ),
+            true,
+        )
+        .await;
+    assert!(refused.is_err(), "another id can't take the name");
+    test_db.finish().await;
+}
+
+async fn find_role(test_db: &TestDatabase, name: &str) -> Option<MRole> {
+    test_db
+        .rows::<ERole>()
+        .await
+        .into_iter()
+        .find(|role| role.name == name)
+}

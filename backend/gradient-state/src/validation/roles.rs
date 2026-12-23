@@ -11,7 +11,14 @@ use std::collections::HashSet;
 
 pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
     let mut role_keys_seen_per_project: HashSet<(String, String)> = HashSet::new();
+    let mut role_ids_seen = HashSet::new();
     for role in lookup.config.roles.values() {
+        errors.validate_optional_declared_uuid_and_record_duplicate_error(
+            format!("roles.{}.id", role.name),
+            "role",
+            role.id.as_deref(),
+            &mut role_ids_seen,
+        );
         errors.record_input_error_at_field(
             format!("roles.{}.name", role.name),
             check_index_name(&role.name),

@@ -208,6 +208,7 @@ These declarations stop the Nix build during validation. Server-side checks at `
 
 | Option | Type | Default | Description |
 |---|---|---|---|
+| `id` | null or string | `null` | UUID of the role. Use the UUID of an existing role to rename that role, or to take over a role that a user created in the same project. The server can generate a UUID with `null`. Takeovers without this value only log a warning in this release. They fail in the next release. The UUID is in the `GET /api/v1/admin/state` export. |
 | `name` | string | attribute name | Role name. Unique within the project and distinct from the built-in roles `Admin`, `Write` and `View`. |
 | `permissions` | list of string | - | Permissions granted by the role. Each entry is a camelCase identifier. Shell, console, port forwarding and SSH logins in exec jobs need `openJobTerminal`. Starting an exec job by hand, Run again and Keep VM running need `runExecJob`. |
 | `project` | string | - | Project that owns the role. |
@@ -228,6 +229,7 @@ These declarations stop the Nix build during validation. Server-side checks at `
 
 | Option | Type | Default | Description |
 |---|---|---|---|
+| `id` | null or string | `null` | UUID of the team. Use the UUID of an existing team to rename that team, or to take over a team that a user created. The server can generate a UUID with `null`. Takeovers without this value only log a warning in this release. They fail in the next release. The UUID is in the `GET /api/v1/admin/state` export. |
 | `display_name` | string | attribute name | Name of the team shown in the UI. |
 | `members` | list of submodule | `[ ]` | Users belonging to the team. A member declared here but removed from the list leaves the team on the next state apply. Members added through the API, an OIDC group or a SCIM group remain untouched. |
 | `members.*.role` | one of `Admin` `Member` | `"Member"` | Role of the member in the team. Admins can manage members, workers, grants and requests. |

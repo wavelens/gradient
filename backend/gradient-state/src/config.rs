@@ -508,6 +508,8 @@ impl StateApiKey {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateRole {
     pub name: String,
+    #[serde(default)]
+    pub id: Option<String>,
     pub project: String,
     pub permissions: Vec<String>,
 }
@@ -550,6 +552,8 @@ pub struct LocalWorker {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateTeam {
     pub name: String,
+    #[serde(default)]
+    pub id: Option<String>,
     pub display_name: String,
     #[serde(default)]
     pub members: Vec<StateTeamMember>,

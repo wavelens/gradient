@@ -8,6 +8,7 @@ use super::DynError;
 use super::StateApplicator;
 use gradient_db::git_host_connections::{self, GitHostConnectionOwnerByDatabaseId};
 use gradient_db::lookup::by_id;
+use gradient_db::state_file_takeover::{TakenRowKey, list_remaining_access_grants};
 use gradient_entity::*;
 use gradient_types::*;
 use sea_orm::{ConnectionTrait, EntityTrait};
@@ -191,6 +192,28 @@ impl StateFileManagedUserIdsByUsername {
 }
 
 impl<'a> StateApplicator<'a> {
+    pub(crate) async fn warn_user_row_taken_without_id(
+        &self,
+        name: &str,
+        row: TakenRowKey,
+        id: impl Display,
+        managed: bool,
+        declared_id: Option<&str>,
+    ) -> Result<(), DynError> {
+        if managed || declared_id.is_some() {
+            return Ok(());
+        }
+        let access = list_remaining_access_grants(self.db, row).await?;
+        tracing::warn!(
+            kind = row.kind(),
+            name,
+            %id,
+            ?access,
+            "The state file takes over an entity that a user created. The access listed here can stay. Check the list and set `id` in the state file to confirm the takeover. Takeovers without an id fail in the next release."
+        );
+        Ok(())
+    }
+
     pub(crate) async fn project_lookup(&self) -> Result<HashMap<String, ProjectId>, DynError> {
         let projects = project::Entity::find().all(self.db).await?;
         Ok(projects.into_iter().map(|o| (o.name, o.id)).collect())

@@ -13,7 +13,14 @@ const PROJECT_ROLES: [&str; 3] = ["Admin", "Write", "View"];
 pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
     let config = lookup.config;
 
+    let mut team_ids_seen = HashSet::new();
     for team in config.teams.values() {
+        errors.validate_optional_declared_uuid_and_record_duplicate_error(
+            format!("teams.{}.id", team.name),
+            "team",
+            team.id.as_deref(),
+            &mut team_ids_seen,
+        );
         errors.record_input_error_at_field(
             format!("teams.{}.name", team.name),
             check_index_name(&team.name),

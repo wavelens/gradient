@@ -84,11 +84,19 @@ The command outputs two values: the `API token` for clients (`Authorization: Bea
 
     1.  `printf %s` excludes the trailing newline from the digest.
 
+## Takeover
+
+A state entry can have the name of a project, cache, team or role that a user created in the UI. Gradient then manages that entity through the state file. Members, invitations, keys, workers, webhooks and cache subscriptions from before can stay.
+
+- Set `id` to the UUID of the existing entity to confirm the takeover.
+- Entries without an `id` still take over the entity in this release. The server log can show a warning with the UUID and the remaining access.
+- The next release refuses takeovers without an `id`.
+
 ## Rename
 
 State entries match database rows by name. Entries with a changed `name` and no `id` delete the old entity and create a new one. Renamed caches start empty. Clients can't retrieve paths from the old cache.
 
-Projects, caches and tasks accept an `id` with the UUID of an existing entity. Find that UUID in the danger zone of the settings page. That UUID is in the `GET /api/v1/admin/state` export. Use an `id` with a changed `name` to rename the entity in place.
+Projects, caches, tasks, teams and roles accept an `id` with the UUID of an existing entity. Find the UUID of a project, cache or task in the danger zone of the settings page. The `GET /api/v1/admin/state` export has the UUID of every entity. Use an `id` with a changed `name` to rename the entity in place.
 
 ```nix
 services.gradient.state.caches.some-cache = {

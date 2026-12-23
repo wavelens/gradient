@@ -14,6 +14,7 @@ use super::super::{
 use crate::config::*;
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose};
+use gradient_db::state_file_takeover::TakenRowKey;
 use gradient_db::status::TransitionChange;
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::*;
@@ -95,6 +96,16 @@ impl<'a> StateApplicator<'a> {
                 row_with_name,
                 |cache| cache.id,
             )?;
+            if let Some(existing) = &existing_cache {
+                self.warn_user_row_taken_without_id(
+                    &state_cache.name,
+                    TakenRowKey::Cache(existing.id),
+                    existing.id,
+                    existing.managed,
+                    state_cache.id.as_deref(),
+                )
+                .await?;
+            }
             let created_by_id = state_users.resolve_creator_username_to_state_account_id(
                 &state_cache.created_by,
                 &format!("cache '{}'", state_cache.name),

@@ -1047,6 +1047,13 @@
 
   teamType = types.submodule ({ name, ... }: {
     options = {
+      id = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          UUID of the team. Use the UUID of an existing team to rename that team, or to take over a team that a user created. The server can generate a UUID with `null`. A takeover without this value only logs a warning in this release and fails in the next release. Find the UUID in the `GET /api/v1/admin/state` export.
+        '';
+      };
       name = mkOption {
         type = types.str;
         default = name;
@@ -1517,6 +1524,13 @@
 
   roleType = types.submodule ({ name, ... }: {
     options = {
+      id = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          UUID of the role. Use the UUID of an existing role to rename that role, or to take over a role that a user created in the same project. The server can generate a UUID with `null`. A takeover without this value only logs a warning in this release and fails in the next release. Find the UUID in the `GET /api/v1/admin/state` export.
+        '';
+      };
       name = mkOption {
         type = types.str;
         default = name;

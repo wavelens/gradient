@@ -6,9 +6,14 @@
 
 use super::super::DynError;
 use super::super::StateApplicator;
-use super::super::{StateFileManagedUserIdsByUsername, lookup_id};
+use super::super::StateFileManagedUserIdsByUsername;
+use super::super::{
+    choose_row_to_update_from_declared_id_and_name, lookup_id,
+    order_state_entries_with_declared_id_first, parse_optional_uuid_string_as_typed_id,
+};
 use crate::config::*;
 use anyhow::Result;
+use gradient_db::state_file_takeover::TakenRowKey;
 use gradient_entity::team_user::{TeamMemberSource, TeamRole};
 use gradient_entity::*;
 use gradient_types::consts::{
@@ -55,7 +60,9 @@ impl<'a> StateApplicator<'a> {
     ) -> Result<HashMap<String, TeamId>, DynError> {
         let mut team_ids = HashMap::new();
 
-        for state_team in state_teams.values() {
+        for state_team in order_state_entries_with_declared_id_first(state_teams.values(), |team| {
+            (&team.id, &team.name)
+        }) {
             let team_id = self.upsert_team(state_team).await?;
             self.reconcile_team_members(team_id, state_team, state_users)
                 .await?;
@@ -71,14 +78,40 @@ impl<'a> StateApplicator<'a> {
             .role
             .as_deref()
             .and_then(builtin_project_role);
-        let existing = team::Entity::find()
+        let declared_id = parse_optional_uuid_string_as_typed_id::<TeamId>(
+            "Team",
+            &state_team.name,
+            state_team.id.as_deref(),
+        )?;
+        let row_with_declared_id = match declared_id {
+            Some(id) => team::Entity::find_by_id(id).one(self.db).await?,
+            None => None,
+        };
+        let row_with_name = team::Entity::find()
             .filter(team::Column::Name.eq(&state_team.name))
             .one(self.db)
             .await?;
+        let existing = choose_row_to_update_from_declared_id_and_name(
+            "Team",
+            &state_team.name,
+            declared_id,
+            row_with_declared_id,
+            row_with_name,
+            |team| team.id,
+        )?;
 
         if let Some(row) = existing {
             let id = row.id;
+            self.warn_user_row_taken_without_id(
+                &state_team.name,
+                TakenRowKey::Team(id),
+                id,
+                row.managed,
+                state_team.id.as_deref(),
+            )
+            .await?;
             let mut active: team::ActiveModel = row.clone().into();
+            active.name = Set(state_team.name.clone());
             active.display_name = Set(state_team.display_name.clone());
             active.oidc_group = Set(state_team.oidc_group.clone());
             active.scim_group = Set(state_team.scim_group.clone());
@@ -93,7 +126,7 @@ impl<'a> StateApplicator<'a> {
             return Ok(id);
         }
 
-        let id = TeamId::now_v7();
+        let id = declared_id.unwrap_or_else(TeamId::now_v7);
         team::Model {
             id,
             name: state_team.name.clone(),

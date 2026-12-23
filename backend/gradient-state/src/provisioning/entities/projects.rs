@@ -14,6 +14,7 @@ use super::super::{
 use crate::config::*;
 use crate::validation::invalid_git_host_error_message;
 use anyhow::Result;
+use gradient_db::state_file_takeover::TakenRowKey;
 use gradient_entity::*;
 use gradient_types::consts::{BASE_ROLE_ADMIN_ID, BASE_ROLE_VIEW_ID, BASE_ROLE_WRITE_ID};
 use gradient_types::*;
@@ -85,6 +86,16 @@ impl<'a> StateApplicator<'a> {
                 row_with_name,
                 |project| project.id,
             )?;
+            if let Some(existing) = &existing_project {
+                self.warn_user_row_taken_without_id(
+                    &state_project.name,
+                    TakenRowKey::Project(existing.id),
+                    existing.id,
+                    existing.managed,
+                    state_project.id.as_deref(),
+                )
+                .await?;
+            }
             let created_by_id = state_users.resolve_creator_username_to_state_account_id(
                 &state_project.created_by,
                 &format!("project '{}'", state_project.name),

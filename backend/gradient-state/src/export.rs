@@ -355,6 +355,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
             r.name.clone(),
             StateRole {
                 name: r.name.clone(),
+                id: Some(r.id.to_string()),
                 project: name_or_blank(&project_name, project_id),
                 permissions: mask_to_vec(r.permission)
                     .into_iter()
@@ -599,6 +600,7 @@ fn export_team(
 ) -> StateTeam {
     StateTeam {
         name: team.name.clone(),
+        id: Some(team.id.to_string()),
         display_name: team.display_name.clone(),
         members: members
             .iter()

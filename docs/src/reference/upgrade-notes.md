@@ -325,6 +325,11 @@ ORDER BY cache.name, stored.package;
 - Claims of accounts with an unverified email address remove the memberships and pending invitations. Accounts with verified addresses keep both.
 - Takeovers through `existing_account_id` also remove all memberships and pending invitations.
 
+### Takeover of Entities Created by Users
+
+- State entries can have the name of a project, cache, team or role that a user created. The server log now warns about such a takeover and lists the access that remains.
+- Set `id` on these entries before the next release. That release refuses a takeover without an `id`. Teams and roles have the new option `id`.
+
 ### Identity Provider Groups and SCIM
 
 - SCIM can now list, modify and deactivate accounts that sign in through the built-in OIDC provider. Accounts in the state file stay inaccessible to SCIM. `scim.hardDelete` can delete only accounts that SCIM created. Gradient deactivates the others.
