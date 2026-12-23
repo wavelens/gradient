@@ -125,7 +125,7 @@ describe('ClosureGraphComponent - diagram', () => {
     await vi.waitFor(() => expect(root.querySelector('svg rect')).not.toBeNull(), { timeout: 5000 });
     const rect = root.querySelector('svg rect')!;
     expect(rect.getAttribute('tabindex')).toBe('0');
-    expect(rect.getAttribute('aria-label')).toMatch(/^ok, closure 120 B/);
+    expect(rect.getAttribute('aria-label')).toMatch(/^ok, share of the closure 120 B/);
     expect(Number(rect.getAttribute('height'))).toBeGreaterThanOrEqual(4);
 
     rect.dispatchEvent(new FocusEvent('focus'));

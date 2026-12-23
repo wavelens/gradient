@@ -364,8 +364,8 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
   }
 
   private nodeTooltip(n: SankeyNode): string {
-    if (n.bucketedCount) return `${n.name}\nclosure ${formatBytes(n.subtreeSizeBytes)}`;
-    return `${n.name}\nclosure ${formatBytes(n.subtreeSizeBytes)} · own ${formatBytes(n.ownSize)}`;
+    if (n.bucketedCount) return `${n.name}\nshare of the closure ${formatBytes(n.subtreeSizeBytes)}`;
+    return `${n.name}\nshare of the closure ${formatBytes(n.subtreeSizeBytes)} · own ${formatBytes(n.ownSize)}`;
   }
 
   private titleEl(text: string): SVGTitleElement {
