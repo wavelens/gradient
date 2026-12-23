@@ -6,6 +6,7 @@
 
 { lib, topology }:
 ''
+  ${builtins.readFile ./journal_search.py}
   WORKER_NODES = [${lib.concatStringsSep ", " topology.workerNodes}]
   PROVIDES = set(${builtins.toJSON topology.provides})
 

@@ -99,7 +99,7 @@ with machine.nested("waiting for the worker to connect"):
 
 banner("The server and worker units can read the addresses of their network interfaces.")
 for unit in ["gradient-server", "gradient-worker"]:
-    machine.fail(f'journalctl -u {unit}.service --no-pager | grep -F "read the addresses of the network interfaces"')
+    assert count_unit_lines_with_text(machine, unit, "read the addresses of the network interfaces") == 0, unit
 
 banner("A removed grant stays removed across a restart")
 api("DELETE", "projects/demo/teams/server", token=admin)

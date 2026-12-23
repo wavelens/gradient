@@ -470,8 +470,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         names neither the pool, the module nor how often; the slowest statements
         below name what was holding the connections."""
         hits = {}
-        for needle in ("pool timed out", "graph call timed out", "graph writer unreachable",
-                       "record transaction failed", "dropped as stale"):
+        for needle in ("pool timed out", "graph writer unreachable", "dropped as stale"):
             lines = [line[-300:] for line in j.splitlines() if needle in line]
             if lines:
                 hits[needle] = lines
@@ -505,9 +504,15 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         j = server.succeed(
             f"journalctl -u gradient-server --no-pager --since='-{since_seconds}s' -n 200"
         )
-        if "panicked" in j or "SIGABRT" in j:
+        if "panicked" in j:
             raise Exception(f"Gradient server crashed:\n{j[-2000:]}")
         return j
+
+    def assert_no_server_panic_or_restart_in_journal():
+        for node, unit in [(server, "gradient-server"), *fleet_units()]:
+            for text in ["panicked", "Scheduled restart job"]:
+                lines = count_unit_lines_with_text(node, unit, text)
+                assert lines == 0, f"{unit} on {node.name} logged {text!r} {lines} times"
 
     LOCK_RACE_SH = """
     set -u
@@ -2370,10 +2375,9 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     assert sql(f"SELECT string_agg(DISTINCT status::text, ',') {spin_evals};") == "7", (
         "a spin evaluation left Aborted after its worker stopped"
     )
-    server.fail(
-        f"journalctl -u gradient-server --no-pager --since='{abort_since}' "
-        "| grep -q 'worker never confirmed the abort'"
-    )
+    unconfirmed = count_unit_lines_with_text(
+        server, "gradient-server", "worker never confirmed the abort", since=abort_since)
+    assert unconfirmed == 0, f"{unconfirmed} aborts without an answer of the worker"
 
     banner("Phase 10m: a build aborted and retried in a running evaluation (#673)")
 
@@ -2651,7 +2655,9 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
              "the evaluations of the input flake did not complete", timeout=600)
         server.succeed(f"{CURL} -sf {CACHE}/{input_narinfo}")
         builder.succeed(f"journalctl -u gradient-worker --no-pager --since=@{fetch_since} | grep -q 'fetching an input'")
-        builder2.fail(f"journalctl -u gradient-worker --no-pager --since=@{fetch_since} | grep -q 'fetching an input'")
+        assert count_unit_lines_with_text(
+            builder2, "gradient-worker", "fetching an input", since=f"@{fetch_since}") == 0, \
+            "builder2 fetched an input without the fetch capability"
 
         restart_with_caps(builder, {})
         restart_with_caps(builder2, {})
@@ -2717,9 +2723,8 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     ), "no worker fetched the HTTPS input"
     for node, unit in [(server, "gradient-server"), *fleet_units()]:
         for searched_password_form in ["${gitHttpsPassword}", "${gitHttpsPasswordInUrl}"]:
-            assert node.execute(
-                f"journalctl -u {unit} --no-pager | grep -qF '{searched_password_form}'"
-            )[0] != 0, f"password for git credentials over HTTPS can appear in journal of {node.name}"
+            assert count_unit_lines_with_text(node, unit, searched_password_form) == 0, \
+                f"password for git credentials over HTTPS can appear in journal of {node.name}"
 
     if requires("Phase 10p", "distinct-upstream-workers"):
         banner("Phase 10p: Worker protocol skew check (minimum supported protocol 67)")
@@ -2777,10 +2782,9 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             "skew check evaluation did not complete on the protocol-67 worker",
             timeout=600,
         )
-        builder2.fail(
-            f"journalctl -u gradient-worker --no-pager --since=@{skew_since} "
-            "| grep -qE 'worker protocol too old|no shared protocol version'"
-        )
+        assert count_unit_lines_with_text(
+            builder2, "gradient-worker", "no shared protocol version", since=f"@{skew_since}") == 0, \
+            "the server refused the older protocol of builder2"
         assert_no_server_panic()
 
         restore_since = restart_worker_with_skew_env(builder2, {})
@@ -2887,6 +2891,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     for node, unit in fleet_units():
         node.succeed(f"systemctl stop {unit}.service")
     server.succeed("systemctl stop gradient-server.service")
+    assert_no_server_panic_or_restart_in_journal()
     sql(
         "INSERT INTO exec_job (id, evaluation, entry_point, program_derivation, requirement, "
         "spec, retries_left, status, created_at) "

@@ -112,7 +112,7 @@ for name in ["worker1", "worker2"]:
         f"journalctl -u gradient-worker --no-pager | grep 'cluster started' | grep {attempt}"
         f" | grep {WORKER_IDS['worker1']} | grep -q {WORKER_IDS['worker2']}"
     )
-NODES["worker3"].fail(f"journalctl -u gradient-worker --no-pager | grep 'cluster started' | grep -q {attempt}")
+assert count_unit_lines_with_text(NODES["worker3"], "gradient-worker", attempt) == 0, "worker3 took part in the attempt"
 assert_clean()
 
 banner("member lost mid attempt")

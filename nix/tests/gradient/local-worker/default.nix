@@ -50,6 +50,6 @@ in {
       machine = import ../../modules/debug-host.nix;
     };
 
-    testScript = builtins.readFile ./test.py;
+    testScript = builtins.readFile ../../harness/journal_search.py + builtins.readFile ./test.py;
   });
 }
