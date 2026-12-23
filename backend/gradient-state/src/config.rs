@@ -727,6 +727,7 @@ impl StateConfiguration {
             .entry(LOCAL_WORKER_TEAM_NAME.to_owned())
             .or_insert_with(|| StateTeam {
                 name: LOCAL_WORKER_TEAM_NAME.to_owned(),
+                id: None,
                 display_name: "Server".to_owned(),
                 members: Vec::new(),
                 oidc_group: None,

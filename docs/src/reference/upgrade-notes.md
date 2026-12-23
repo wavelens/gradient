@@ -365,6 +365,9 @@ Changes that give code or people access to project secrets need the new project 
 ### Job Tokens and Project Keys
 
 - Job tokens act as the project. A job can continue after the person who started the evaluation left the project. That person's rights outside the project no longer apply. Deactivation of an account revokes the tokens of running jobs that the person started.
+- Job tokens can only write to branches that start with `gradient/`. Programs that call `gradient pr open --branch` with another branch name must change that name.
+- Pull requests can't write to their base branch or the default branch of the repository. The same rule applies to `branch_pattern` of `open_pr` actions.
+- Job tokens can only read from the gRPC store. Uploads and builds over `grpc://` with a job token fail. `gradient build` in a job still works.
 - An API key of a project can read the private caches that the project can read. Downloads need no separate cache permission on the key.
 
 ### Flake Inputs on Workers

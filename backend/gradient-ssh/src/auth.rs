@@ -8,7 +8,7 @@ use crate::gateway_user::parse_login;
 use crate::session::{ProjectAccess, Session, SessionIdentity, SessionOwner, SshHandles};
 use crate::store::SshBackend;
 use gradient_db::lookup::by_id;
-use gradient_types::permissions::{Permission, PermissionMask, mask_grants};
+use gradient_types::permissions::{Permission, PermissionMask, mask_from, mask_grants};
 use gradient_types::*;
 use russh::keys::{HashAlg, PublicKey};
 use sea_orm::sea_query::Expr;
@@ -222,9 +222,7 @@ async fn load_project_store_backend_record_for_api_key(
             .await?
             .filter(|key| key.is_usable_at(now()))
             .map(SessionOwner::ProjectApiKey),
-        SessionIdentity::ExecJob(job) => gradient_db::exec_jobs::reads::evaluation_of_job(db, job)
-            .await?
-            .map(|evaluation| SessionOwner::ExecJob(job, Box::new(evaluation))),
+        SessionIdentity::ExecJob(job) => Some(SessionOwner::ExecJob(job)),
         SessionIdentity::ProjectSshKey(_) => None,
     };
     let Some(owner) = owner else {
@@ -247,7 +245,7 @@ async fn load_project_store_backend_record_for_api_key(
         SessionOwner::ProjectApiKey(key) if key.owned_by_project == Some(project.id) => {
             key_project_mask
         }
-        SessionOwner::ExecJob(..) => key_project_mask,
+        SessionOwner::ExecJob(_) => key_project_mask & mask_from(&[Permission::ViewProject]),
         SessionOwner::ProjectApiKey(_) | SessionOwner::ProjectSshKey(_) => return Ok(None),
     };
     if !mask_grants(permissions, Permission::ViewProject) {
@@ -420,7 +418,6 @@ mod tests {
 
     #[tokio::test]
     async fn open_project_store_for_api_key_returns_no_store_without_project_view_permission() {
-        use gradient_types::permissions::mask_from;
         let user = gradient_fixtures::rows::user();
         let project = gradient_fixtures::rows::project();
         let role = MRole {
@@ -488,8 +485,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_project_ssh_key_logs_in_only_to_its_own_project_with_its_stored_permissions() {
-        use gradient_types::permissions::mask_from;
-
         let test_db = gradient_fixtures::shape::shape()
             .evaluation(EvaluationId::now_v7())
             .into_database()
@@ -546,8 +541,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_project_api_key_opens_only_its_own_project_store_with_its_stored_mask() {
-        use gradient_types::permissions::mask_from;
-
         let test_db = gradient_fixtures::shape::shape()
             .evaluation(EvaluationId::now_v7())
             .into_database()
@@ -619,6 +612,19 @@ mod tests {
 
         assert_eq!(backend.session().owner.identity(), identity);
         assert_eq!(backend.session().permissions, mask);
+        let job_backend = open_project_store_backend_for_api_key(
+            handles.clone(),
+            SessionIdentity::ExecJob(ExecJobId::now_v7()),
+            project.id,
+            mask,
+        )
+        .await
+        .unwrap()
+        .expect("a job token reads the store of its project");
+        assert_eq!(
+            job_backend.session().permissions,
+            mask_from(&[Permission::ViewProject])
+        );
         assert!(open(project_key.id, other.id).await.unwrap().is_none());
         assert!(open(cache_key.id, project.id).await.unwrap().is_none());
         assert!(

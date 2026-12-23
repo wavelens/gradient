@@ -56,7 +56,7 @@ pub enum SessionOwner {
     User(MUser),
     ProjectSshKey(MSshKey),
     ProjectApiKey(MApi),
-    ExecJob(ExecJobId, Box<MEvaluation>),
+    ExecJob(ExecJobId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,7 +73,7 @@ impl SessionOwner {
             Self::User(user) => SessionIdentity::User(user.id),
             Self::ProjectSshKey(key) => SessionIdentity::ProjectSshKey(key.id),
             Self::ProjectApiKey(key) => SessionIdentity::ProjectApiKey(key.id),
-            Self::ExecJob(job, _) => SessionIdentity::ExecJob(*job),
+            Self::ExecJob(job) => SessionIdentity::ExecJob(*job),
         }
     }
 
@@ -95,13 +95,6 @@ impl SessionOwner {
         match self {
             Self::ProjectApiKey(key) => Some(key.id),
             Self::User(_) | Self::ProjectSshKey(_) | Self::ExecJob(..) => None,
-        }
-    }
-
-    pub fn exec_job(&self) -> Option<(ExecJobId, &MEvaluation)> {
-        match self {
-            Self::ExecJob(job, evaluation) => Some((*job, evaluation)),
-            Self::User(_) | Self::ProjectSshKey(_) | Self::ProjectApiKey(_) => None,
         }
     }
 

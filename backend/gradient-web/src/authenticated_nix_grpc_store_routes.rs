@@ -283,7 +283,7 @@ mod tests {
     use gradient_fixtures::rows::{project, user};
     use gradient_scheduler::Scheduler;
     use gradient_test_support::state::TestState;
-    use gradient_types::{ApiId, ApiKeyProjectCachePermissionId, ExecJobId, ProjectId};
+    use gradient_types::{ApiId, ApiKeyProjectCachePermissionId, ProjectId};
     use sea_orm::{DatabaseConnection, MockDatabase, Value};
     use std::collections::BTreeMap;
     use std::time::Duration;
@@ -354,24 +354,14 @@ mod tests {
                 Value::from(allows_project_credentials_and_privileged_actions),
             ),
             ("is_from_fork_pull_request", Value::from(false)),
+            ("abort_requested", Value::from(false)),
         ])
     }
 
     fn add_project_store_access_rows_for_job_token_to_mock_database(
         db: MockDatabase,
     ) -> MockDatabase {
-        let evaluation = gradient_fixtures::rows::queued_evaluation(
-            task_id(),
-            gradient_fixtures::ids::commit_id(),
-        );
-        let job = gradient_entity::exec_job::Model {
-            id: ExecJobId::new(Uuid::from_u128(0x7a)),
-            evaluation: evaluation.id,
-            ..Default::default()
-        };
-        db.append_query_results([vec![job]])
-            .append_query_results([vec![evaluation]])
-            .append_query_results([vec![project()]])
+        db.append_query_results([vec![project()]])
             .append_query_results([Vec::<BTreeMap<&str, Value>>::new()])
     }
 
@@ -505,7 +495,7 @@ mod tests {
                     .is_err()
             );
         }
-        assert_eq!(db.into_transaction_log().len(), 5 + 3 * 5);
+        assert_eq!(db.into_transaction_log().len(), 3 + 3 * 3);
     }
 
     #[tokio::test(start_paused = true)]

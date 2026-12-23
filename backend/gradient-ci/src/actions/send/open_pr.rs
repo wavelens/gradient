@@ -7,7 +7,9 @@
 use crate::ActionError;
 use crate::actions::ExecutorOk;
 use crate::context::CiContext;
-use crate::pull_requests::{PullRequestError, update_patch_on_latest_base};
+use crate::pull_requests::{
+    PullRequestError, ensure_head_not_base_or_default, update_patch_on_latest_base,
+};
 use crate::task_commit_status_posting::build_task_git_host_client;
 use anyhow::{Context, Result, anyhow};
 use gradient_db::lookup::by_id;
@@ -107,13 +109,14 @@ pub(crate) async fn execute_open_pr(
     {
         return Ok(no_op());
     }
-    let base_branch = match sidecar.base_branch {
-        Some(branch) => branch,
-        None => reporter
-            .default_branch(&owner, &repo)
-            .await
-            .context("resolve repository default branch")?,
-    };
+    let default_branch = reporter
+        .default_branch(&owner, &repo)
+        .await
+        .context("resolve repository default branch")?;
+    let base_branch = sidecar
+        .base_branch
+        .unwrap_or_else(|| default_branch.clone());
+    ensure_head_not_base_or_default(&branch, &[&base_branch, &default_branch])?;
     let evaluated_lock = CommitFile {
         path: lock_file_path(&task.repository),
         contents: candidate_lock.into_bytes(),

@@ -24,7 +24,7 @@ use gradient_types::{
 use sea_orm::{ConnectionTrait, DbErr};
 
 pub use apply::{merge_changed_files_into_base, patch_paths, patched_files};
-pub use branch::default_branch_name;
+pub use branch::{JOB_BRANCH_PREFIX, default_branch_name};
 pub use gradient_wire::types::MAX_PULL_REQUEST_PATCH_BYTES;
 
 pub const MAX_PULL_REQUEST_PATCH_FILE_COUNT: usize = 1000;
@@ -84,6 +84,10 @@ pub enum PullRequestError {
     InvalidRepositoryUrl(InputError),
     #[error("{0}")]
     GitHostConnectionCannotActOnTaskRepository(GitHostConnectionRepositoryGrantError),
+    #[error(
+        "`{0}` is the base branch or the default branch of the repository. Choose another branch for the pull request."
+    )]
+    HeadBranchIsBaseOrDefault(String),
     #[error("the Git host refused the pull request: {0:#}")]
     Forge(anyhow::Error),
 }
@@ -156,13 +160,12 @@ pub(crate) async fn open_with_reporter(
     request: &PatchPullRequest,
     author: Option<CommitIdent>,
 ) -> Result<OpenedPullRequest, PullRequestError> {
-    let base = match &request.base {
-        Some(base) => base.clone(),
-        None => reporter
-            .default_branch(owner, repo)
-            .await
-            .map_err(PullRequestError::Forge)?,
-    };
+    let default_branch = reporter
+        .default_branch(owner, repo)
+        .await
+        .map_err(PullRequestError::Forge)?;
+    let base = request.base.as_ref().unwrap_or(&default_branch).clone();
+    ensure_head_not_base_or_default(&request.branch, &[&base, &default_branch])?;
     let commit = BranchCommit {
         message: request.title.clone(),
         author,
@@ -189,6 +192,18 @@ pub(crate) async fn open_with_reporter(
         number: pr.number,
         branch: request.branch.clone(),
     })
+}
+
+pub(crate) fn ensure_head_not_base_or_default(
+    branch: &str,
+    base_and_default: &[&str],
+) -> Result<(), PullRequestError> {
+    if base_and_default.contains(&branch) {
+        return Err(PullRequestError::HeadBranchIsBaseOrDefault(
+            branch.to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 pub async fn evaluation_commit_of_job<C: ConnectionTrait>(
@@ -450,6 +465,38 @@ mod tests {
         assert_ne!(first.branch, second.branch);
         assert_ne!(first.number, second.number);
         assert_eq!(reporter.opened().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_never_writes_to_the_base_or_default_branch() {
+        for (branch, base) in [
+            ("main", None),
+            ("main", Some("release")),
+            ("release", Some("release")),
+        ] {
+            let reporter = RecordingReporter::default();
+            let request = PatchPullRequest {
+                base: base.map(str::to_owned),
+                ..request(&["flake.lock"], Some(branch))
+            };
+
+            let refused = open_with_reporter(
+                &reporter,
+                "acme",
+                "infra",
+                files(&["flake.lock"]),
+                "parent",
+                &request,
+                None,
+            )
+            .await;
+
+            assert!(
+                matches!(refused, Err(PullRequestError::HeadBranchIsBaseOrDefault(_))),
+                "{branch} {base:?}"
+            );
+            assert!(reporter.branches.lock().unwrap().is_empty());
+        }
     }
 
     #[test]

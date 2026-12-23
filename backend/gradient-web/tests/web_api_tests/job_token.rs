@@ -34,6 +34,7 @@ fn resolved_token(
             Value::from(allows_project_credentials_and_privileged_actions),
         ),
         ("is_from_fork_pull_request", Value::from(false)),
+        ("abort_requested", Value::from(false)),
     ])
 }
 
@@ -101,6 +102,29 @@ async fn job_token_for_evaluation_with_project_credentials_reaches_evaluate_and_
 
         assert_ne!(res.status_code(), StatusCode::UNAUTHORIZED, "{route}");
         assert_ne!(res.status_code(), StatusCode::FORBIDDEN, "{route}");
+    }
+}
+
+#[tokio::test]
+async fn job_token_opens_pull_requests_only_from_branches_with_the_gradient_prefix() {
+    for branch in ["main", "release-1.0", "update/flake", "gradient"] {
+        let db = with_job_token(mock_db())
+            .append_query_results([vec![project()]])
+            .append_query_results([vec![task()]]);
+        let server = make_test_server(db.into_connection());
+
+        let res = server
+            .post("/api/v1/tasks/infra/master/pull-requests")
+            .add_header("Authorization", TOKEN)
+            .json(&serde_json::json!({ "title": "t", "patch": "", "branch": branch }))
+            .await;
+
+        assert_eq!(res.status_code(), StatusCode::BAD_REQUEST, "{branch}");
+        assert_eq!(
+            res.json::<Json>()["message"],
+            "Job tokens can only write branches that start with `gradient/`.",
+            "{branch}"
+        );
     }
 }
 

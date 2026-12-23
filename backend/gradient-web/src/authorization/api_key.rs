@@ -290,6 +290,7 @@ mod tests {
                 task_name: "master".into(),
                 allows_project_credentials_and_privileged_actions: true,
                 is_from_fork_pull_request: false,
+                abort_requested: false,
             },
         };
 

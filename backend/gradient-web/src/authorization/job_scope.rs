@@ -79,7 +79,7 @@ const JOB_WRITE_ROUTES: &[&str] = &[
     "/tasks/{project}/{task}/pull-requests",
 ];
 
-const ROUTES_REFUSED_FOR_FORK_PULL_REQUESTS: &[&str] = &[
+const JOB_START_OR_PR_ROUTES: &[&str] = &[
     "/tasks/{project}/{task}/evaluate",
     "/tasks/{project}/{task}/pull-requests",
 ];
@@ -102,6 +102,10 @@ pub enum JobScopeRefusal {
         "job tokens of evaluations of a fork pull request cannot start evaluations or open pull requests"
     )]
     EvaluationOfForkPullRequest,
+    #[error(
+        "The job received a stop request. Its token can't start evaluations or open pull requests any more."
+    )]
+    StoppedJob,
 }
 
 impl Refusal for JobScopeRefusal {
@@ -124,8 +128,11 @@ pub(crate) fn job_scope(
     if !(route_reachable(method, route) && params_name_the_job(params, job)) {
         return Err(JobScopeRefusal::OutsideScope);
     }
-    if job.is_from_fork_pull_request && ROUTES_REFUSED_FOR_FORK_PULL_REQUESTS.contains(&route) {
+    if job.is_from_fork_pull_request && JOB_START_OR_PR_ROUTES.contains(&route) {
         return Err(JobScopeRefusal::EvaluationOfForkPullRequest);
+    }
+    if job.abort_requested && JOB_START_OR_PR_ROUTES.contains(&route) {
+        return Err(JobScopeRefusal::StoppedJob);
     }
     if job.allows_project_credentials_and_privileged_actions
         || JOB_BUILD_REQUEST_ROUTES.contains(&route)
@@ -233,6 +240,7 @@ mod tests {
             task_name: "master".into(),
             allows_project_credentials_and_privileged_actions: true,
             is_from_fork_pull_request: false,
+            abort_requested: false,
         }
     }
 
@@ -252,6 +260,27 @@ mod tests {
             assert_eq!(
                 job_scope(&Method::POST, route, &params, &job),
                 expected,
+                "{route}"
+            );
+        }
+        assert_eq!(
+            job_scope(&Method::GET, "/tasks/{project}/{task}", &params, &job),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_stopped_job_reads_but_starts_no_evaluation_or_pull_request() {
+        let job = ResolvedJobToken {
+            abort_requested: true,
+            ..job()
+        };
+        let params = [("project", "infra"), ("task", "master")];
+
+        for route in JOB_START_OR_PR_ROUTES {
+            assert_eq!(
+                job_scope(&Method::POST, route, &params, &job),
+                Err(JobScopeRefusal::StoppedJob),
                 "{route}"
             );
         }

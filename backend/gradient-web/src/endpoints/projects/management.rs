@@ -629,19 +629,14 @@ pub async fn patch_project(
     }
     let git_credential_hosts = match &body.git_credential_hosts {
         Some(hosts) => {
-            if !has_permission(
+            require_permission(
                 &db.web_db,
-                user.id,
+                &user,
+                api_key.as_ref(),
                 project.id,
                 Permission::ManageSshKey,
-                api_key.as_ref(),
             )
-            .await?
-            {
-                return Err(
-                    AccessRefusal::MissingProjectPermission(Permission::ManageSshKey).into(),
-                );
-            }
+            .await?;
             Some(
                 normalize_git_credential_hosts(hosts)
                     .map_err(|host| ProjectRefusal::GitCredentialHostIsNotBareHost { host })?,

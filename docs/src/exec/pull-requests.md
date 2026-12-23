@@ -30,6 +30,8 @@ All attempts start with their own job token. The `gradient` CLI in the guest can
 | Evaluation without project credentials | Build request routes. `POST /evals/{id}/builds`, `GET /evals/{id}` and `GET /evals/{id}/artefacts` apply only to evaluations from the job's own build request. All other routes return `403` with `job tokens without project credentials for evaluations reach only build requests and the evaluations that those build requests started`. |
 
 - Job tokens act as their project. The account of the person who started the evaluation has no effect on their rights.
+- Job tokens can only read from the gRPC store. The worker uploads the outputs of the job.
+- The job token can't start an evaluation or open a pull request after an abort. Programs that finish their current phase can still read.
 - Tokens end with the attempt. Job pages list each token with its expiry, never its value.
 - Logs show the token as `[secret:job-token]`.
 - Build requests from jobs have limits. `build.maxUnfinishedBuildRequestsPerExecJob` (10) limits unfinished ones. `build.maxBuildRequestDepth` (3) limits nested ones. Jobs of unapproved forks can start one level.
@@ -47,12 +49,13 @@ Both ways need an active `open_pr` action on the task. Tasks without one return 
 ## 3. Open from the Program
 
 ```sh
-gradient pr open --title "flake: update inputs" --branch update/flake flake.lock
+gradient pr open --title "flake: update inputs" --branch gradient/update-flake flake.lock
 ```
 
 - Listed paths limit the diff. Calls without paths take the whole tree, new untracked files included.
 - Equal paths without `--branch` update the same pull request.
-- Force updates from Gradient move the branch from `--branch` or `branch_pattern` to the base branch and the new commit. These force updates go through the connection to the Git host of the task. Only the protection measures for branches on the Git host protect the branch.
+- Force updates from Gradient move the branch from `--branch` or `branch_pattern` to the base branch and the new commit. These force updates go through the connection to the Git host of the task.
+- Job tokens only write to branches that start with `gradient/`. Pull requests don't write to the base branch or the default branch.
 - Changes merge into the latest commit of the base branch. A patch that changes the same lines as a newer commit fails with status 409. Start again from the latest commit in that case.
 - Patches deleting a file fail with `the patch deletes <path>; deleting files is not supported`.
 - Secret values in the title, text, branch and patch receive masks before the upload.
@@ -76,7 +79,7 @@ gradient pr open --title "flake: update inputs" --branch update/flake flake.lock
       type = "open_pr";
       config = {
         generator = "exec_tree";
-        branch_pattern = "update/{entry_point}"; # (1)!
+        branch_pattern = "gradient/update/{entry_point}"; # (1)!
       };
     }];
     ```

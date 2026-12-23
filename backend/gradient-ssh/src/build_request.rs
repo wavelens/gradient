@@ -303,15 +303,11 @@ fn running_evaluation(
         SessionIdentity::ProjectSshKey(key) => CEvaluation::StartedBySshKeyId.eq(key),
         SessionIdentity::ProjectApiKey(key) => CEvaluation::StartedByApiKeyId.eq(key),
     };
-    let parent = match identity {
-        SessionIdentity::ExecJob(_) => CEvaluation::ParentExecJob.is_not_null(),
-        _ => CEvaluation::ParentExecJob.is_null(),
-    };
     EEvaluation::find()
         .filter(CEvaluation::Task.eq(task))
         .filter(CEvaluation::Kind.eq(EvaluationKind::Ssh))
         .filter(started_by)
-        .filter(parent)
+        .filter(CEvaluation::ParentExecJob.is_null())
         .filter(
             CEvaluation::AllowsProjectCredentialsAndPrivilegedActions
                 .eq(allows_project_credentials_and_privileged_actions),
@@ -340,7 +336,6 @@ async fn create_evaluation(
     .await?;
 
     let created = now();
-    let (parent_exec_job, parent_evaluation) = session.owner.exec_job().unzip();
     let evaluation = MEvaluation {
         id: EvaluationId::now_v7(),
         task: Some(task),
@@ -349,16 +344,9 @@ async fn create_evaluation(
         wildcard: names.join(" "),
         status: EvaluationStatus::EvaluatingDerivation,
         kind: EvaluationKind::Ssh,
-        started_by: session
-            .owner
-            .user_id()
-            .or(parent_evaluation.and_then(|parent| parent.started_by)),
+        started_by: session.owner.user_id(),
         started_by_ssh_key_id: session.owner.project_ssh_key_id(),
-        started_by_api_key_id: session
-            .owner
-            .api_key_id()
-            .or(parent_evaluation.and_then(|parent| parent.started_by_api_key_id)),
-        parent_exec_job,
+        started_by_api_key_id: session.owner.api_key_id(),
         concurrent: true,
         branch: gradient_types::branch_key::NO_BRANCH.to_owned(),
         created_at: created,
@@ -366,8 +354,6 @@ async fn create_evaluation(
         eval_drv_started_at: Some(created),
         allows_project_credentials_and_privileged_actions: session
             .allows_project_credentials_and_privileged_actions,
-        is_from_fork_pull_request: parent_evaluation
-            .is_some_and(|parent| parent.is_from_fork_pull_request),
         ..Default::default()
     }
     .into_active_model()
@@ -1575,53 +1561,6 @@ mod tests {
         assert_eq!(evaluation.started_by_api_key_id, Some(key.id));
         assert_eq!(commit.author, None);
         assert_eq!(commit.author_name, key.name);
-        test_db.finish().await;
-    }
-
-    #[tokio::test]
-    async fn a_build_request_by_an_exec_job_creates_evaluation_with_parent_starter_no_user() {
-        let running = EvaluationId::now_v7();
-        let test_db = gradient_fixtures::shape::shape()
-            .evaluation(running)
-            .evaluation_option(|evaluation| {
-                evaluation.started_by = Some(gradient_fixtures::rows::user().id)
-            })
-            .derivation(&format!("{}-program.drv", "a".repeat(32)))
-            .entry_point("program")
-            .into_database()
-            .await;
-        test_db
-            .execute(
-                "INSERT INTO exec_job (id, evaluation, entry_point, program_derivation, \
-                 requirement, spec, retries_left, status, created_at) \
-                 SELECT gen_random_uuid(), e.evaluation, e.id, e.derivation, '{}'::jsonb, \
-                 '{}'::jsonb, 3, 0, now() AT TIME ZONE 'UTC' FROM entry_point e",
-            )
-            .await;
-        let project = test_db.rows::<gradient_types::EProject>().await.remove(0);
-        let job = test_db
-            .rows::<gradient_types::EExecJob>()
-            .await
-            .remove(0)
-            .id;
-        let parent = test_db.find::<EEvaluation>(running).await.expect("parent");
-        let person = session_on_real_db(&test_db).await;
-        let by_person = evaluation_for(&person, &[path("a")])
-            .await
-            .expect("evaluation of the person");
-
-        let (evaluation, commit) = two_builds_join_one_evaluation(
-            &test_db,
-            crate::session::SessionOwner::ExecJob(job, Box::new(parent.clone())),
-            project,
-        )
-        .await;
-
-        assert_ne!(evaluation.id, by_person.evaluation);
-        assert_eq!(evaluation.parent_exec_job, Some(job));
-        assert_eq!(evaluation.started_by, parent.started_by);
-        assert_eq!(commit.author, None);
-        assert_eq!(commit.author_name, "exec job");
         test_db.finish().await;
     }
 

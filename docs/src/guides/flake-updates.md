@@ -89,7 +89,7 @@ apps.x86_64-linux.update = {
   program = "${pkgs.writeShellScript "update" ''
     nix flake update
     gradient build 'nixosConfigurations.*.config.system.build.toplevel' # (1)!
-    gradient pr open --title "flake: update inputs" --branch update/flake flake.lock
+    gradient pr open --title "flake: update inputs" --branch gradient/update-flake flake.lock
   ''}";
   meta.gradient = { network = true; };
 };
@@ -102,7 +102,7 @@ A loop can create one pull request per input.
 ```sh
 for input in $(nix flake metadata --json | jq -r '.locks.nodes.root.inputs | keys[]'); do
   nix flake update "$input"
-  gradient build && gradient pr open --title "update $input" --branch "update/$input" flake.lock
+  gradient build && gradient pr open --title "update $input" --branch "gradient/update-$input" flake.lock
   git checkout -- flake.lock
 done
 ```

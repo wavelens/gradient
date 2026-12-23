@@ -8,6 +8,7 @@ use gradient_types::ExecJobId;
 use sha2::{Digest, Sha256};
 
 const SHORT_HEX: usize = 8;
+pub const JOB_BRANCH_PREFIX: &str = "gradient/";
 
 pub fn default_branch_name(job: Option<ExecJobId>, touched: &[String]) -> String {
     let mut paths: Vec<&str> = touched.iter().map(String::as_str).collect();
@@ -19,10 +20,10 @@ pub fn default_branch_name(job: Option<ExecJobId>, touched: &[String]) -> String
         Some(job) => {
             let job_hex = job.into_inner().simple().to_string();
             format!(
-                "gradient/{}/{paths_hash}",
+                "{JOB_BRANCH_PREFIX}{}/{paths_hash}",
                 &job_hex[job_hex.len() - SHORT_HEX..]
             )
         }
-        None => format!("gradient/patch/{paths_hash}"),
+        None => format!("{JOB_BRANCH_PREFIX}patch/{paths_hash}"),
     }
 }
