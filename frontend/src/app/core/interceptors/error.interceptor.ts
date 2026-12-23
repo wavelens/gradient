@@ -53,7 +53,8 @@ export const errorInterceptor: HttpInterceptorFn = (req, next) => {
   const handle = (error: HttpErrorResponse): void => {
     const auth = injector.get(AuthService);
     if (!probe && isSessionEndedUnauthorizedResponse(error.status, error.error)) {
-      auth.sessionLost(pageUrl(router));
+      if (auth.isAuthenticated()) auth.sessionLost(pageUrl(router));
+      else if (!read) injector.get(MessageService).add({ severity: 'warn', summary: 'Sign In Required', detail: 'Sign in to continue.', key: 'throttle' });
       return;
     }
     if (!probe && error.status === 403 && auth.isAuthenticated()) {

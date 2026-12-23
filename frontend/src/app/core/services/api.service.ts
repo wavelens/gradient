@@ -45,7 +45,7 @@ const SESSION_ENDED_ERROR_CODE = 'unauthorized';
 
 const STATUS_MESSAGES: Record<number, string> = {
   0: 'Connection to the server failed. Check the connection and try again.',
-  401: 'Your session has ended. Sign in again.',
+  401: 'Sign in to continue.',
   403: 'No permission for this action.',
   404: 'This item is already gone.',
   409: 'Other changes conflict with this one. Reload the page and try again.',

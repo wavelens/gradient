@@ -78,6 +78,17 @@ describe('errorInterceptor on a lost session', () => {
     expect(auth.sessionLost).not.toHaveBeenCalled();
   });
 
+  it('leaves a visitor without a session on the page and asks for a sign-in after an action', async () => {
+    const { auth, toasts, navigate } = setup({ isAuthenticated: () => false });
+    const add = vi.spyOn(toasts, 'add');
+    await send(failWith(401)).catch(() => undefined);
+    expect(add).not.toHaveBeenCalled();
+    await send(failWith(401), { method: 'POST' }).catch(() => undefined);
+    expect(add).toHaveBeenCalledWith(expect.objectContaining({ summary: 'Sign In Required' }));
+    expect(auth.sessionLost).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
   it('leaves a rejected session probe to the route guards', async () => {
     const { auth } = setup();
     await send(failWith(401), asSessionProbe()).catch(() => undefined);

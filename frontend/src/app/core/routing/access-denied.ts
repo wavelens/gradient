@@ -67,6 +67,7 @@ export function denyOnRefusal<T>(target: DeniedTarget, from: string, owningProje
         }),
       );
     }
+    if (error instanceof ApiError && error.status === 401 && !auth.isAuthenticated()) return of(new RedirectCommand(auth.getSignInPageUrl(from)));
     if (error instanceof ApiError && (error.unreachable || error.status === 401)) return EMPTY;
     const failed = router.createUrlTree(['/error/500'], { queryParams: { from } });
     return of(new RedirectCommand(failed, { browserUrl: from }));

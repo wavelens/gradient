@@ -48,6 +48,7 @@ describe('projectAccessResolver', () => {
     isAuthenticated: () => boolean;
     stillSignedIn: ReturnType<typeof vi.fn>;
     forgetRejectedSessionAndGetSignInPageUrl: ReturnType<typeof vi.fn>;
+    getSignInPageUrl: (next: string) => unknown;
   };
 
   beforeEach(() => {
@@ -57,6 +58,7 @@ describe('projectAccessResolver', () => {
       isAuthenticated: () => true,
       stillSignedIn: vi.fn(() => of(true)),
       forgetRejectedSessionAndGetSignInPageUrl: vi.fn((next: string) => links.login(next, 'expired')),
+      getSignInPageUrl: (next) => links.login(next),
     };
     TestBed.configureTestingModule({
       providers: [
@@ -100,6 +102,13 @@ describe('projectAccessResolver', () => {
     const emitted = vi.fn();
     result.subscribe({ next: emitted });
     expect(emitted).not.toHaveBeenCalled();
+  });
+
+  it('sends a visitor without a session to sign-in on a 401', async () => {
+    getProject.mockReturnValue(throwError(() => new ApiError('Sign in to continue.', 401)));
+    auth.isAuthenticated = () => false;
+    const result = (await runResolver(snap({ project: 'wavelens' }))) as unknown as RedirectCommand;
+    expect(TestBed.inject(Router).serializeUrl(result.redirectTo)).toBe('/account/login?next=%2Fproject%2Fmissing');
   });
 
   it('sends a user whose session expired to sign-in and back to the project', async () => {
