@@ -313,6 +313,7 @@ pub fn saved_login_for_invocation() -> SavedLogin {
 }
 
 pub fn saved_login_or_error() -> Result<SavedLogin, String> {
+    restrict_legacy_config();
     read_login_config_file().map(saved_login_for_selected_account_with_overrides)
 }
 

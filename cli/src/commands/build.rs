@@ -172,6 +172,7 @@ pub(crate) async fn submit_build_request(
         }
     }
 
+    entries.dedup_by(|entry, previous| entry.path == previous.path);
     if entries.is_empty() {
         out.err(ExitKind::Api, "No tracked files to upload.");
     }
