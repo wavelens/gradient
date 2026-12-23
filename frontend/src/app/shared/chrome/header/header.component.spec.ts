@@ -18,7 +18,7 @@ import { PendingUserDecisionsService } from '@core/services/pending-invites.serv
 import { UserService } from '@core/services/user.service';
 import { of } from 'rxjs';
 
-const logout = vi.fn(() => ({ subscribe: () => undefined }));
+const logout = vi.fn(() => of(undefined));
 
 function setup(
   registrationDisabled: boolean,

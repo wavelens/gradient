@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { DestroyRef, inject } from '@angular/core';
+import { DestroyRef, Injectable, inject } from '@angular/core';
 import { Observable, defaultIfEmpty, of } from 'rxjs';
 import { ConfirmService } from '@shared/confirm';
 
@@ -12,6 +12,21 @@ export interface UnsavedChanges {
   mark(): void;
   changed(): boolean;
   canLeave(): boolean | Observable<boolean>;
+}
+
+@Injectable({ providedIn: 'root' })
+export class SettingsFormGuard {
+  private forms = new Set<UnsavedChanges>();
+
+  add(form: UnsavedChanges, destroyRef: DestroyRef): void {
+    this.forms.add(form);
+    destroyRef.onDestroy(() => this.forms.delete(form));
+  }
+
+  confirmUnsavedChanges(): Observable<boolean> {
+    const answer = [...this.forms].find((form) => form.changed())?.canLeave() ?? true;
+    return typeof answer === 'boolean' ? of(answer) : answer;
+  }
 }
 
 /// Use this helper to track the settings form against the last saved state. Call `mark()` after load and after each save. Create the helper in an injection context. The helper can warn before the browser tab closes and before in-app navigation through `canLeave()`.
@@ -25,9 +40,10 @@ export function unsavedChanges(read: () => unknown, page: string): UnsavedChange
     if (changed()) event.preventDefault();
   };
   window.addEventListener('beforeunload', beforeUnload);
-  inject(DestroyRef).onDestroy(() => window.removeEventListener('beforeunload', beforeUnload));
+  const destroyRef = inject(DestroyRef);
+  destroyRef.onDestroy(() => window.removeEventListener('beforeunload', beforeUnload));
 
-  return {
+  const form: UnsavedChanges = {
     mark: () => (saved = snapshot()),
     changed,
     canLeave: () =>
@@ -39,11 +55,12 @@ export function unsavedChanges(read: () => unknown, page: string): UnsavedChange
           consequence: 'All edits disappear.',
           confirmLabel: 'Leave',
           severity: 'danger',
-          failure: 'All edits disappear.',
           action: () => of(true),
         })
         .pipe(defaultIfEmpty(false)),
   };
+  inject(SettingsFormGuard).add(form, destroyRef);
+  return form;
 }
 
 export interface UnsavedChangesFlag {

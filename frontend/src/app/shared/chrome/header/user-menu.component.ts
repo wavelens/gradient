@@ -6,9 +6,11 @@
 
 import { ChangeDetectionStrategy, Component, computed, inject, output, viewChild } from '@angular/core';
 import { MenuComponent, MenuItem } from '@gradient/ui/ui';
+import { filter, switchMap } from 'rxjs';
 import { AuthService } from '@core/services/auth.service';
 import { PendingUserDecisionsService } from '@core/services/pending-invites.service';
 import { WhatsNewService } from '@core/whats-new/whats-new.service';
+import { SettingsFormGuard } from '@shared/forms';
 import { links } from '@shared/routing';
 
 @Component({
@@ -20,6 +22,7 @@ import { links } from '@shared/routing';
 })
 export class UserMenuComponent {
   private auth = inject(AuthService);
+  private settingsForms = inject(SettingsFormGuard);
   private whatsNew = inject(WhatsNewService);
   private pending = inject(PendingUserDecisionsService);
   private menu = viewChild.required(MenuComponent);
@@ -39,10 +42,14 @@ export class UserMenuComponent {
         ]
       : []),
     { separator: true },
-    { label: 'Log out', icon: 'logout', command: () => this.auth.logout().subscribe() },
+    { label: 'Log out', icon: 'logout', command: () => this.signOut() },
   ] as MenuItem[]).map((item) =>
     item.command ? { ...item, command: () => (this.itemCommandSelected.emit(), item.command?.()) } : item,
   ));
+
+  private signOut(): void {
+    this.settingsForms.confirmUnsavedChanges().pipe(filter(Boolean), switchMap(() => this.auth.logout())).subscribe();
+  }
 
   toggle(origin: HTMLElement): void {
     if (this.menu().isOpen()) this.menu().hide();

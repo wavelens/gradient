@@ -8,7 +8,7 @@ import { Injector, runInInjectionContext } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { EMPTY, Observable, firstValueFrom, isObservable } from 'rxjs';
 import { ConfirmRequest, ConfirmService } from '@shared/confirm';
-import { dialogFormChangesSinceOpen, unsavedChanges } from './unsaved-changes';
+import { SettingsFormGuard, dialogFormChangesSinceOpen, unsavedChanges } from './unsaved-changes';
 
 function setup(answer: 'leave' | 'stay') {
   const confirm = vi.fn((request: ConfirmRequest) => (answer === 'leave' ? request.action() : EMPTY));
@@ -44,6 +44,17 @@ describe('unsavedChanges', () => {
     tracker.mark();
     form.name = 'Acme Corp';
     expect(await firstValueFrom(tracker.canLeave() as Observable<boolean>)).toBe(true);
+  });
+
+  it.each([['leave', true], ['stay', false]] as const)('asks once before a sign-out drops edits (%s)', async (answer, expected) => {
+    const { form, tracker, confirm } = setup(answer);
+    const forms = TestBed.inject(SettingsFormGuard);
+    tracker.mark();
+    expect(await firstValueFrom(forms.confirmUnsavedChanges())).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+    form.name = 'Acme Corp';
+    expect(await firstValueFrom(forms.confirmUnsavedChanges())).toBe(expected);
+    expect(confirm).toHaveBeenCalledTimes(1);
   });
 
   it('counts a save as the new baseline', () => {
