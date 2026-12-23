@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Component, computed, inject, input, signal, ChangeDetectionStrategy, booleanAttribute } from '@angular/core';
+import { Component, ElementRef, computed, inject, input, signal, ChangeDetectionStrategy, booleanAttribute } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ButtonComponent } from '../button/button.component';
 import { InputDirective } from '../input/input.directive';
@@ -29,6 +29,9 @@ export class CopyFieldComponent {
   copiedLabel = input('Copied');
 
   copied = signal(false);
+  copyFailed = signal(false);
+
+  private host = inject<ElementRef<HTMLElement>>(ElementRef);
 
   private field = inject(FormFieldComponent, { optional: true });
   protected name = computed(() => this.label() ?? (this.inputId() ? undefined : this.field?.label()));
@@ -38,12 +41,25 @@ export class CopyFieldComponent {
   });
 
   async copy(): Promise<void> {
+    this.copyFailed.set(false);
     try {
       await navigator.clipboard.writeText(String(this.value()));
       this.copied.set(true);
       setTimeout(() => this.copied.set(false), 1500);
     } catch {
-      // Clipboard API may be denied; silently fail. The user can still select & copy.
+      this.copyFailed.set(true);
+      this.selectText();
     }
+  }
+
+  private selectText(): void {
+    const field = this.host.nativeElement.querySelector<HTMLInputElement | HTMLTextAreaElement>('input, textarea');
+    if (field) {
+      field.focus();
+      field.select();
+      return;
+    }
+    const code = this.host.nativeElement.querySelector('code');
+    if (code) getSelection()?.selectAllChildren(code);
   }
 }

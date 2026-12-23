@@ -125,4 +125,16 @@ describe('CopyFieldComponent', () => {
     fixture.detectChanges();
     expect(status.textContent?.trim()).toBe('Copied');
   });
+
+  it.each([{ inline: false }, { inline: true }])('selects the text and says so when the browser refuses the clipboard (%o)', async (inputs) => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    const { fixture, root } = await render({ value, ...inputs });
+    const field = root.querySelector('input');
+    const select = field && vi.spyOn(field, 'select');
+    await fixture.componentInstance.copy();
+    fixture.detectChanges();
+    expect(root.querySelector('[aria-live="polite"]')?.textContent?.trim()).toBe('Copy failed. Press Ctrl+C or Cmd+C.');
+    if (select) expect(select).toHaveBeenCalled();
+    else expect(getSelection()?.toString()).toBe(String(value));
+  });
 });

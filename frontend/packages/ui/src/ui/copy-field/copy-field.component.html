@@ -36,14 +36,16 @@ SPDX-License-Identifier: AGPL-3.0-only
     class="copy-field__button"
     type="button"
     [text]="true"
-    [icon]="copied() ? 'check' : 'content_copy'"
-    [severity]="copied() ? 'primary' : 'secondary'"
+    [icon]="copied() ? 'check' : copyFailed() ? 'error' : 'content_copy'"
+    [severity]="copied() ? 'primary' : copyFailed() ? 'danger' : 'secondary'"
     [attr.aria-label]="copied() ? copiedLabel() : copyButtonAccessibleName()"
     (click)="copy()"
   ></button>
   <span class="copy-field__status" aria-live="polite">
     @if (copied()) {
       {{ copiedLabel() }}
+    } @else if (copyFailed()) {
+      Copy failed. Press Ctrl+C or Cmd+C.
     }
   </span>
 </div>
