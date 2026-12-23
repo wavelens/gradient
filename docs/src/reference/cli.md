@@ -57,7 +57,8 @@ gradient login https://gradient.example.com
 - Tokens in the output of `gradient config authtoken` show only the first and last characters (example: `GRAD…1234`).
 - Add `--json` to any command for machine-readable output with all prompts disabled.
 - Without a terminal on stdin, or with `--json`, commands never open `$EDITOR`: pass every required field as a flag, otherwise the command fails and names the missing flag.
-- `gradient pr open`, `gradient download` and commands that delete, remove or revoke something ask for confirmation in the terminal. Commands that replace a cache signing key or make a project or cache public ask too. Pass `--yes` (`-y`) to skip the prompt. These commands fail without `--yes` if there is no terminal or `--json` is present.- The `edit` commands open the current values in `$EDITOR` without a field flag. Use any flag to change only those fields and keep the rest untouched. The description can stay empty.
+- Commands with `--yes` in their table row show a confirmation prompt in the terminal. Pass `--yes` (`-y`) to skip the prompt. These commands fail without `--yes` when no terminal is available or `--json` is present.
+- The `edit` commands open the current values in `$EDITOR` without a field flag. Use any flag to change only those fields and keep the rest untouched. The description can stay empty.
 - A server behind a private CA works once the CA certificate is in the system trust store, e.g. `security.pki.certificateFiles` on NixOS.
 
 ## Multiple Accounts

@@ -26,7 +26,7 @@ The command opens a browser window for confirmation. After approval, the CLI sto
 gradient cache upload main $(readlink -f result)
 ```
 
-- The CLI will upload the path together with the full runtime closure, dependencies first.
+- The CLI can upload that path together with its full runtime closure. Run the upload again after an interruption to complete the closure.
 - Uploads exclude NARs that are already in the cache.
 - `--no-closure` will upload only the named paths.
 - Paths are full store paths.
