@@ -85,6 +85,7 @@ mod m20270323_000000_storage_create_nar_storage_id;
 mod m20270324_000000_storage_add_signing_allowed_at;
 mod m20270325_000000_storage_create_unapproved_fork_store_paths;
 mod m20270326_000000_storage_add_storage_limit_user;
+mod m20270327_000000_storage_create_cache_subscription_request_mail_time;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -257,6 +258,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20270324_000000_storage_add_signing_allowed_at::Migration),
             Box::new(m20270325_000000_storage_create_unapproved_fork_store_paths::Migration),
             Box::new(m20270326_000000_storage_add_storage_limit_user::Migration),
+            Box::new(
+                m20270327_000000_storage_create_cache_subscription_request_mail_time::Migration,
+            ),
         ]
     }
 }

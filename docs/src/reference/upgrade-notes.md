@@ -196,6 +196,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Files of a task with signing off are only available to users with a role in the project, even in public projects.
 - Cache admins cannot delete a cache while projects without a role for them are subscribed. An admin of each project needs to unsubscribe first. Superusers can still delete the cache.
 - API keys of a superuser with `readSuperuser` list all caches of the instance.
+- Cache admins get at most one mail per day about subscription requests of the same user. A user can have 20 open requests.
 
 ### Signed Paths
 

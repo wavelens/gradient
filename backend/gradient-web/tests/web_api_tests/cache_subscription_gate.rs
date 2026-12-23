@@ -95,6 +95,10 @@ async fn subscribe_without_cache_permission_records_a_request() {
         .append_query_results([Vec::<cache_subscription_request::Model>::new()])
         .append_query_results([vec![cache_member_in(cache_id(), BASE_CACHE_ROLE_VIEW_ID)]])
         .append_query_results([vec![cache_view_role()]])
+        .append_query_results([vec![std::collections::BTreeMap::from([(
+            "num_items",
+            sea_orm::Value::BigInt(Some(0)),
+        )])]])
         .append_query_results([vec![pending]])
         .append_exec_results([MockExecResult {
             last_insert_id: 0,
@@ -181,6 +185,10 @@ async fn subscribe_to_a_public_cache_records_a_request_for_a_non_member() {
         .append_query_results([Vec::<project_cache::Model>::new()])
         .append_query_results([Vec::<cache_subscription_request::Model>::new()])
         .append_query_results([Vec::<cache_user::Model>::new()])
+        .append_query_results([vec![std::collections::BTreeMap::from([(
+            "num_items",
+            sea_orm::Value::BigInt(Some(0)),
+        )])]])
         .append_query_results([vec![pending]])
         .append_exec_results([MockExecResult {
             last_insert_id: 0,

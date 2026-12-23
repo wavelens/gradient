@@ -900,3 +900,74 @@ async fn a_superuser_deletes_a_cache_with_subscribed_projects_of_other_owners() 
         .assert_status_ok();
     setup.db.finish().await;
 }
+
+#[tokio::test]
+async fn a_user_with_twenty_open_requests_cannot_request_another_cache() {
+    let instance = instance_with_project_admin_and_cache_from_server_configuration(false).await;
+    for number in 0..20 {
+        let other = insert(
+            &instance.db,
+            cache::Model {
+                id: CacheId::now_v7(),
+                name: format!("other-{number}"),
+                ..rows::cache()
+            },
+        )
+        .await;
+        insert(
+            &instance.db,
+            cache_subscription_request::Model {
+                id: CacheSubscriptionRequestId::now_v7(),
+                project: rows::project().id,
+                cache: other.id,
+                mode: CacheSubscriptionMode::ReadOnly,
+                requested_by: rows::user().id,
+                created_at: gradient_types::now(),
+            },
+        )
+        .await;
+    }
+    let subscribe = || async {
+        instance
+            .server
+            .post("/api/v1/projects/test-project/subscribe/test-cache")
+            .add_header("authorization", instance.auth.clone())
+            .json(&json!({ "mode": "ReadOnly" }))
+            .await
+            .status_code()
+    };
+
+    assert_eq!(subscribe().await, StatusCode::TOO_MANY_REQUESTS);
+    instance
+        .db
+        .execute("DELETE FROM cache WHERE name = 'other-0'")
+        .await;
+    assert_eq!(subscribe().await, StatusCode::OK);
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn cache_admins_get_one_mail_per_day_about_requests_of_the_same_user() {
+    let instance = instance_with_project_admin_and_cache_from_server_configuration(false).await;
+    let conn = instance.db.connection();
+    let send = |user: UserId| {
+        gradient_db::cache_subscription_requests::try_record_mail_send(
+            &conn,
+            user,
+            rows::cache().id,
+        )
+    };
+
+    assert!(send(rows::user().id).await.expect("the first mail"));
+    assert!(!send(rows::user().id).await.expect("a second mail"));
+    assert!(send(instance.carol.id).await.expect("another user"));
+    instance
+        .db
+        .execute(
+            "UPDATE cache_subscription_request_mail_time SET sent_at = sent_at - interval '25 hours'",
+        )
+        .await;
+    assert!(send(rows::user().id).await.expect("a mail one day later"));
+    drop(conn);
+    instance.db.finish().await;
+}

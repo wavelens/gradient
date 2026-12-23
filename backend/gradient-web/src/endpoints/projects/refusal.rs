@@ -12,6 +12,10 @@ pub(crate) enum ProjectRefusal {
     DeclaredInServerStateConfiguration,
     #[error("Project not subscribed to Cache")]
     NotSubscribedToCache,
+    #[error(
+        "You already have {max} open subscription requests. Wait for a decision or cancel a request first."
+    )]
+    CacheRequestLimitReached { max: u64 },
     #[error("A ReadOnly subscription can't sign outputs. Change the mode to ReadWrite first.")]
     SignOutputsRequestedForReadOnlyCacheSubscription,
     #[error("team workers are managed on the team page")]
@@ -76,6 +80,7 @@ impl Refusal for ProjectRefusal {
             | Self::InvalidChannelName { .. }
             | Self::InvalidChannelUrl { .. }
             | Self::CreateProjectNameMissing => RefusalStatus::BadRequest,
+            Self::CacheRequestLimitReached { .. } => RefusalStatus::TooManyRequests,
             Self::GitServerSshHostKeyReadFailed { .. } => RefusalStatus::BadGateway,
             Self::TeamWorkerManagedOnTeamPage
             | Self::ProjectWorkerPageCannotDrainWorkerOnSharedMachine

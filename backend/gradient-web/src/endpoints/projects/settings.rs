@@ -34,6 +34,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+const MAX_PENDING_SUBSCRIPTIONS_PER_USER: u64 = 20;
+
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct UpdateCacheSubscriptionRequest {
     /// Left out: on for a subscription that writes to the cache, off for a read-only one.
@@ -241,6 +243,18 @@ pub async fn post_project_subscribe_cache(
         .await?;
 
     if !may_approve {
+        let pending = gradient_db::cache_subscription_requests::count_undecided_for_user(
+            &state.web_db,
+            user.id,
+        )
+        .await?;
+        if pending >= MAX_PENDING_SUBSCRIPTIONS_PER_USER {
+            return Err(ProjectRefusal::CacheRequestLimitReached {
+                max: MAX_PENDING_SUBSCRIPTIONS_PER_USER,
+            }
+            .into());
+        }
+
         gradient_db::rows::insert::<ECacheSubscriptionRequest, _>(
             &state.web_db,
             MCacheSubscriptionRequest {
@@ -255,7 +269,15 @@ pub async fn post_project_subscribe_cache(
         .await
         .map_err(|e| WebError::from_db_err(e, Resource::SubscriptionRequest))?;
 
-        notify_cache_admins(&state.ci(), &project, &cache, &user, &mode).await;
+        if gradient_db::cache_subscription_requests::try_record_mail_send(
+            &state.web_db,
+            user.id,
+            cache.id,
+        )
+        .await?
+        {
+            notify_cache_admins(&state.ci(), &project, &cache, &user, &mode).await;
+        }
         audit
             .write(
                 Action::CacheSubscriptionRequest,

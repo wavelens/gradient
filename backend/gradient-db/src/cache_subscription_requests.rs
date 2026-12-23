@@ -5,7 +5,47 @@
  */
 
 use gradient_types::*;
-use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
+};
+
+const SUBSCRIPTION_REQUEST_MAIL_COOLDOWN: chrono::Duration = chrono::Duration::hours(24);
+
+crate::sql! {
+    RECORD_SUBSCRIPTION_REQUEST_MAIL =
+        "INSERT INTO cache_subscription_request_mail_time AS mail (requested_by, cache, sent_at) \
+         VALUES ($1::uuid, $2::uuid, $3::timestamp) \
+         ON CONFLICT (requested_by, cache) DO UPDATE SET sent_at = excluded.sent_at \
+         WHERE mail.sent_at < $4::timestamp",
+        params = [NewUuid, NewUuid, Now, Now];
+}
+
+pub async fn count_undecided_for_user<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+) -> Result<u64, DbErr> {
+    ECacheSubscriptionRequest::find()
+        .filter(CCacheSubscriptionRequest::RequestedBy.eq(user))
+        .count(db)
+        .await
+}
+
+pub async fn try_record_mail_send<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+    cache: CacheId,
+) -> Result<bool, DbErr> {
+    let now = gradient_types::now();
+    let written = db
+        .execute_raw(RECORD_SUBSCRIPTION_REQUEST_MAIL.bind([
+            user.into_inner().into(),
+            cache.into_inner().into(),
+            now.into(),
+            (now - SUBSCRIPTION_REQUEST_MAIL_COOLDOWN).into(),
+        ]))
+        .await?;
+    Ok(written.rows_affected() > 0)
+}
 
 pub async fn of_project<C: ConnectionTrait>(
     db: &C,
