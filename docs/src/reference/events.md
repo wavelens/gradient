@@ -43,7 +43,7 @@ All three payloads use one JSON structure: websocket messages, webhook bodies, a
 | `worker.*` | no | `worker.connected`, `worker.job_dispatched`, `worker.queue_depth` |
 | `vm.state` | no | a worker's VM became `warm`, `running` or `stopped`, with the exec job it ran |
 | `proto.client.*`, `proto.server.*` | no | message type, worker, job id and size, never the payload |
-| `cache.changed`, `cache.nar.fetched`, `cache.narinfo.served`, `cache.nar.signed` | no | cache traffic. `cache.nar.signed` marks a fresh upload as signed into a cache |
+| `cache.changed`, `cache.nar.signed` | no | cache changes. `cache.nar.signed` marks a fresh upload as signed into a cache |
 
 Every `build.*` event with a per-evaluation `build_id` also includes `derivation_build`. That field identifies the shared build, and `worker.job_dispatched` names this same build as its `build_id`.
 
@@ -101,6 +101,6 @@ def verify(secret: str, body: bytes, header: str) -> bool:
 websocat -H "Authorization: Bearer $TOKEN" "wss://gradient.example.com/api/v1/metrics/events?events=build.*,proto.client.*"
 ```
 
-Server instances on one database forward their events to each other through Postgres. Events `proto.*`, `cache.nar.*`, `cache.narinfo.served`, `graph.nar_committed` and `worker.queue_depth` stay on the instance that sent them.
+Server instances on one database forward their events to each other through Postgres. Events `proto.*`, `cache.nar.signed`, `graph.nar_committed` and `worker.queue_depth` stay on the instance that sent them.
 
 A lagging subscriber will receive `{"event":"stream.lagged","content":{"skipped":N}}` and continue from the newest event.

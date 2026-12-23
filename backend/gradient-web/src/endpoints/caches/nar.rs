@@ -15,7 +15,7 @@ use crate::endpoints::stats::record_nar_traffic;
 use crate::error::{WebError, WebResult};
 use crate::extractors::Path;
 use crate::resource::Resource;
-use crate::store_paths::{original_text, stored_hash};
+use crate::store_paths::stored_hash;
 use anyhow::Context;
 use axum::body::Body;
 use axum::extract::{RawQuery, State};
@@ -32,7 +32,8 @@ use gradient_core::upstream_source::{
 use gradient_db::caches::upstream::pull_through_upstream_caches;
 use gradient_db::metrics::cache_traffic::StorePathReader;
 use gradient_sources::get_hash_from_url;
-use gradient_types::events::cache::NarFetched;
+use gradient_types::*;
+use gradient_util::shutdown::Shutdown;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -82,15 +83,13 @@ pub async fn nar(
     .await?;
 
     let cache_id = ctx.cache.id;
-    let original_hash = original_text(&mapper, effective_hash.clone());
     let served_state = Arc::clone(&state);
     let record_served = move |size: u64| {
-        record_nar_traffic(&served_state.memory.cache_traffic, cache_id, size as i64);
-        served_state.events.publish(NarFetched {
-            cache: cache_id,
-            hash: original_hash,
-            size,
-        });
+        super::super::stats::record_nar_traffic(
+            &served_state.memory.cache_traffic,
+            cache_id,
+            size as i64,
+        );
     };
     let stream = match size {
         Some(size) => {

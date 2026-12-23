@@ -22,7 +22,6 @@ use gradient_core::upstream_source::{credential_of_upstream_row, substitutes_fro
 use gradient_db::WebDb;
 use gradient_db::caches::upstream::pull_through_upstream_caches;
 use gradient_sources::{CacheSigner, get_hash_from_url};
-use gradient_types::events::cache::NarinfoServed;
 use gradient_types::*;
 use std::sync::Arc;
 use tracing::warn;
@@ -214,20 +213,11 @@ pub async fn path(
         &mapper,
         store_hash,
     )
-    .await;
-    match own_path {
-        Ok(path_info) => {
-            state.events.publish(NarinfoServed {
-                cache: ctx.cache.id,
-                hash: path_hash.clone(),
-                hit: true,
-            });
-            let response =
-                build_narinfo_http_response(path_info, flag.is_set(), &stored_hash, ctx.cache.id)?;
-            return Ok(with_narinfo_headers(response, "HIT"));
-        }
-        Err(error) if error.status() == StatusCode::NOT_FOUND => {}
-        Err(error) => return Err(error),
+    .await
+    {
+        let response =
+            build_narinfo_http_response(path_info, flag.is_set(), &stored_hash, ctx.cache.id)?;
+        return Ok(with_narinfo_headers(response, "HIT"));
     }
 
     let Some(http) =
@@ -239,11 +229,6 @@ pub async fn path(
     let proxied =
         fetch_from_upstream(&state.web_db, &http, &state.config, &ctx.cache, &path_hash).await?;
     if let Some(path_info) = proxied {
-        state.events.publish(NarinfoServed {
-            cache: ctx.cache.id,
-            hash: path_hash.clone(),
-            hit: false,
-        });
         let response =
             build_narinfo_http_response(path_info, flag.is_set(), &path_hash, ctx.cache.id)?;
         return Ok(with_narinfo_headers(response, "MISS"));

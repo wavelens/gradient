@@ -41,7 +41,6 @@ pub const FORK_PULL_REQUEST_APPROVAL_APPROVAL_WITHOUT_CHANGED_FILE_MATCHING_TRIG
     "fork_pull_request_approval.approval_without_changed_file_matching_trigger_path";
 
 pub const CACHE_CHANGED: &str = "cache.changed";
-pub const CACHE_NAR_FETCHED: &str = "cache.nar.fetched";
 pub const CACHE_NAR_SIGNED: &str = "cache.nar.signed";
 
 pub const WORKER_CONNECTED: &str = "worker.connected";

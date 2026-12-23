@@ -231,8 +231,6 @@ events! {
     WorkerDemand(worker_demand::WorkerDemand),
     Proto(proto::Message),
     CacheChanged(cache::Changed),
-    CacheNarFetched(cache::NarFetched),
-    CacheNarinfoServed(cache::NarinfoServed),
     CacheNarSigned(cache::NarSigned),
     GcSwept(gc::Swept),
     GcDeepFinished(gc::DeepFinished),
@@ -296,18 +294,6 @@ mod tests {
                 message: "NarPush".into(),
                 job_id: None,
                 len: None,
-            }
-            .into(),
-            cache::NarinfoServed {
-                cache,
-                hash: "h".into(),
-                hit: true,
-            }
-            .into(),
-            cache::NarFetched {
-                cache,
-                hash: "h".into(),
-                size: 1,
             }
             .into(),
             cache::NarSigned {
