@@ -619,6 +619,7 @@ pub(super) mod tests {
             let _guard = PidGuard {
                 live: Some(Arc::clone(&live)),
                 pid: Some(4242),
+                process_group: None,
             };
             assert!(lock(&live).contains(&4242));
         }

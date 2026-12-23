@@ -5,6 +5,8 @@
  */
 
 use anyhow::{Context, Result};
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
@@ -182,6 +184,7 @@ pub(super) struct Listing {
 }
 
 pub struct EvalWorker {
+    pid_guard: PidGuard,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -193,7 +196,6 @@ pub struct EvalWorker {
     pub(super) has_failed_import_or_fetch: bool,
     pub(super) started_at: Instant,
     pub(super) idle_since: Instant,
-    pid_guard: PidGuard,
     thunks: Arc<LiveThunks>,
     downloads: DownloadSlot,
     last_stderr_lines: Arc<Mutex<VecDeque<String>>>,
@@ -203,10 +205,20 @@ pub struct EvalWorker {
 pub(super) struct PidGuard {
     pub(super) live: Option<Arc<Mutex<HashSet<u32>>>>,
     pub(super) pid: Option<u32>,
+    pub(super) process_group: Option<Pid>,
+}
+
+impl PidGuard {
+    fn kill_process_group(&mut self) {
+        if let Some(process_group) = self.process_group.take() {
+            let _ = killpg(process_group, Signal::SIGKILL);
+        }
+    }
 }
 
 impl Drop for PidGuard {
     fn drop(&mut self) {
+        self.kill_process_group();
         if let (Some(live), Some(pid)) = (&self.live, self.pid) {
             lock(live).remove(&pid);
         }
@@ -252,7 +264,11 @@ impl EvalWorker {
             });
         }
 
-        let mut worker = Self::from_command(command, thunks)?;
+        let mut worker = if config.remove_worker_credentials {
+            Self::from_command_in_own_process_group(command, thunks)?
+        } else {
+            Self::from_command(command, thunks)?
+        };
 
         #[cfg(target_os = "linux")]
         if let Some(pid) = worker.child.id() {
@@ -284,6 +300,20 @@ impl EvalWorker {
         Ok(worker)
     }
 
+    fn from_command_in_own_process_group(
+        mut command: Command,
+        thunks: Arc<LiveThunks>,
+    ) -> Result<Self> {
+        command.process_group(0);
+        let mut worker = Self::from_command(command, thunks)?;
+        worker.pid_guard.process_group = worker
+            .child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .map(Pid::from_raw);
+        Ok(worker)
+    }
+
     pub(super) fn from_command(mut command: Command, thunks: Arc<LiveThunks>) -> Result<Self> {
         command
             .stdin(Stdio::piped())
@@ -312,7 +342,11 @@ impl EvalWorker {
             has_failed_import_or_fetch: false,
             started_at: Instant::now(),
             idle_since: Instant::now(),
-            pid_guard: PidGuard { live: None, pid },
+            pid_guard: PidGuard {
+                live: None,
+                pid,
+                process_group: None,
+            },
             thunks,
             downloads,
             last_stderr_lines,
@@ -460,6 +494,7 @@ impl EvalWorker {
 
     async fn describe_death(&mut self, read_err: std::io::Error) -> String {
         let pid = self.child.id();
+        self.pid_guard.kill_process_group();
         let status = match tokio::time::timeout(EXIT_PROBE_TIMEOUT, self.child.wait()).await {
             Ok(Ok(s)) => format!("{s}"),
             Ok(Err(e)) => format!("wait error: {e}"),
@@ -606,6 +641,7 @@ impl EvalWorker {
             )
             .await;
         let last_stderr_lines = Arc::clone(&self.last_stderr_lines);
+        self.pid_guard.kill_process_group();
         self.shutdown().await;
         fetched.map_err(|error| {
             let printed = Vec::from(std::mem::take(&mut *lock(&last_stderr_lines))).join("\n");
@@ -657,7 +693,9 @@ impl EvalWorker {
             drop(self.stdin);
             trace!(pid, "Shutdown sent; waiting for eval worker to exit");
             match tokio::time::timeout(SHUTDOWN_GRACE, self.child.wait()).await {
-                Ok(Ok(status)) => trace!(pid, ?status, "eval worker exited cleanly"),
+                Ok(Ok(status)) => {
+                    trace!(pid, ?status, "eval worker exited cleanly");
+                }
                 Ok(Err(e)) => debug!(pid, error = %e, "waiting on eval worker exit failed"),
                 Err(_) => {
                     warn!(
@@ -731,6 +769,8 @@ impl std::fmt::Debug for EvalWorker {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncBufReadExt as _;
+
     use super::*;
     use crate::ipc::{decode_request, encode_response, placeholder_repo_eval_target};
 
@@ -763,6 +803,30 @@ mod tests {
     fn worker_printing(tag: &str, response: &EvalResponse) -> EvalWorker {
         let frame = temp_file(tag, &framed(&encode_response(response).unwrap()));
         worker_running(&format!("cat '{}'; cat >/dev/null", frame.display()))
+    }
+
+    #[tokio::test]
+    async fn dropping_a_fetch_also_kills_the_programs_it_started() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 600 & echo $!; wait");
+        let mut worker =
+            EvalWorker::from_command_in_own_process_group(cmd, Arc::default()).expect("spawn sh");
+        let mut line = String::new();
+        worker.stdout.read_line(&mut line).await.expect("read pid");
+        let program = std::path::PathBuf::from(format!("/proc/{}/stat", line.trim()));
+        let is_running =
+            || std::fs::read_to_string(&program).is_ok_and(|stat| !stat.contains(") Z "));
+        assert!(is_running());
+
+        drop(worker);
+
+        for _ in 0..100 {
+            if !is_running() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("sleep is still running");
     }
 
     #[tokio::test]
