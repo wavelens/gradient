@@ -11,7 +11,7 @@ use nix::unistd::Pid;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -35,6 +35,7 @@ pub(super) struct EvalWorkerPool {
     shutting_down: Arc<AtomicBool>,
     live: Arc<Mutex<HashSet<u32>>>,
     under_pressure: Arc<AtomicBool>,
+    in_use: Arc<AtomicUsize>,
     thunks: Arc<LiveThunks>,
 }
 
@@ -57,6 +58,7 @@ impl EvalWorkerPool {
             shutting_down: Arc::new(AtomicBool::new(false)),
             live: Arc::new(Mutex::new(HashSet::new())),
             under_pressure: Arc::new(AtomicBool::new(false)),
+            in_use: Arc::new(AtomicUsize::new(0)),
             thunks,
         }
     }
@@ -87,13 +89,7 @@ impl EvalWorkerPool {
             .await
             .map_err(|_| anyhow::anyhow!("EvalWorkerPool semaphore closed"))?;
 
-        while self.guard.is_active()
-            && self.under_pressure.load(Ordering::Relaxed)
-            && self.semaphore.available_permits() + 1 < self.max
-        {
-            tokio::time::sleep(PRESSURE_BACKOFF).await;
-        }
-
+        let in_use = self.wait_for_start().await;
         let worker = loop {
             let candidate = {
                 let mut idle = lock(&self.idle);
@@ -125,8 +121,27 @@ impl EvalWorkerPool {
             idle: Arc::clone(&self.idle),
             healthy: true,
             shutting_down: Arc::clone(&self.shutting_down),
+            _in_use: in_use,
             _permit: permit,
         })
+    }
+
+    async fn wait_for_start(&self) -> EvaluatorInUseGuard {
+        let mut warned = false;
+        loop {
+            let low_memory = self.guard.is_active() && self.under_pressure.load(Ordering::Relaxed);
+            if let Some(in_use) = EvaluatorInUseGuard::claim(&self.in_use, low_memory) {
+                return in_use;
+            }
+            if !warned {
+                warned = true;
+                warn!(
+                    "Insufficient memory. New evaluations wait for the current evaluation to complete."
+                );
+            }
+            self.release_idle().await;
+            tokio::time::sleep(PRESSURE_BACKOFF).await;
+        }
     }
 
     pub(super) async fn shutdown(&self) {
@@ -191,7 +206,27 @@ pub(super) struct PooledEvalWorker {
     idle: Arc<Mutex<Vec<EvalWorker>>>,
     healthy: bool,
     shutting_down: Arc<AtomicBool>,
+    _in_use: EvaluatorInUseGuard,
     _permit: OwnedSemaphorePermit,
+}
+
+struct EvaluatorInUseGuard(Arc<AtomicUsize>);
+
+impl EvaluatorInUseGuard {
+    fn claim(in_use: &Arc<AtomicUsize>, only_if_unused: bool) -> Option<Self> {
+        in_use
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                (count == 0 || !only_if_unused).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(in_use)))
+    }
+}
+
+impl Drop for EvaluatorInUseGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl PooledEvalWorker {
@@ -613,6 +648,35 @@ pub(super) mod tests {
         pool.note_pressure(false);
         let next = tokio::time::timeout(Duration::from_secs(1), pool.acquire()).await;
         assert!(next.is_ok(), "clearing the pressure lets the pool go on");
+    }
+
+    #[tokio::test]
+    async fn checkouts_waiting_under_pressure_go_on_one_after_the_other() {
+        let pool = Arc::new(pool(3, MemoryGuard::MinFreeRam(1024)));
+        let held = {
+            pool.push_for_test(fake_worker());
+            pool.acquire().await.expect("first permit")
+        };
+        pool.note_pressure(true);
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let pool = Arc::clone(&pool);
+                tokio::spawn(async move { pool.wait_for_start().await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(waiters.iter().all(|waiter| !waiter.is_finished()));
+
+        drop(held);
+
+        for waiter in waiters {
+            let in_use = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("a waiter goes on once no evaluator is in use")
+                .expect("waiter panicked");
+            assert_eq!(pool.in_use.load(Ordering::SeqCst), 1);
+            drop(in_use);
+        }
     }
 
     #[tokio::test]
