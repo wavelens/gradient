@@ -23,8 +23,7 @@ pub trait EmailSender: Send + Sync + std::fmt::Debug + 'static {
         &self,
         to_email: &str,
         to_name: &str,
-        verification_token: &str,
-        base_url: &str,
+        verification_url: &str,
     ) -> Result<()>;
 
     async fn send_password_reset_email(
@@ -174,17 +173,11 @@ impl EmailSender for EmailService {
         &self,
         to_email: &str,
         to_name: &str,
-        verification_token: &str,
-        base_url: &str,
+        verification_url: &str,
     ) -> Result<()> {
         let transport = self.transport()?;
 
-        let verification_url = format!(
-            "{}/account/verify-email?token={}",
-            base_url, verification_token
-        );
-
-        let email_body = verification_email_html(to_name, &verification_url);
+        let email_body = verification_email_html(to_name, verification_url);
 
         let email = Message::builder()
             .from(

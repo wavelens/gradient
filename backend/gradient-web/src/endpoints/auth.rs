@@ -221,8 +221,10 @@ pub async fn post_basic_register(
             .send_verification_email(
                 &body.email,
                 &body.name,
-                token,
-                &state.config.server.serve_url,
+                &frontend_page_urls::email_verification_page_url(
+                    &state.config.server.frontend_url,
+                    token,
+                ),
             )
             .await
     {
@@ -850,8 +852,10 @@ pub async fn post_resend_verification(
                 .send_verification_email(
                     &user.email,
                     &user.name,
-                    &verification_token,
-                    &state.config.server.serve_url,
+                    &frontend_page_urls::email_verification_page_url(
+                        &state.config.server.frontend_url,
+                        &verification_token,
+                    ),
                 )
                 .await
             {

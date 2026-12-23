@@ -17,8 +17,7 @@ pub enum SentEmail {
     Verification {
         to_email: String,
         to_name: String,
-        token: String,
-        base_url: String,
+        verification_url: String,
     },
     PasswordReset {
         to_email: String,
@@ -82,14 +81,12 @@ impl EmailSender for InMemoryEmailSender {
         &self,
         to_email: &str,
         to_name: &str,
-        verification_token: &str,
-        base_url: &str,
+        verification_url: &str,
     ) -> Result<()> {
         self.sent.lock().unwrap().push(SentEmail::Verification {
             to_email: to_email.to_string(),
             to_name: to_name.to_string(),
-            token: verification_token.to_string(),
-            base_url: base_url.to_string(),
+            verification_url: verification_url.to_string(),
         });
         Ok(())
     }

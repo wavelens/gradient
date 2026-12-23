@@ -55,7 +55,10 @@ async fn resend_verification(
     let server = TestState::new()
         .web_db(db.into_connection())
         .email(email.clone())
-        .config(|config| config.email = Some(email_config(true)))
+        .config(|config| {
+            config.email = Some(email_config(true));
+            config.server.frontend_url = "https://web.example".into();
+        })
         .server();
     let res = server
         .post("/api/v1/auth/resend-verification")
@@ -80,7 +83,8 @@ async fn resending_the_verification_email_answers_the_same_for_every_account() {
 
     let (answer, email) = resend_verification(vec![unverified], &owner.email).await;
     assert!(
-        matches!(email.sent.lock().unwrap().as_slice(), [SentEmail::Verification { to_email, .. }] if *to_email == owner.email)
+        matches!(email.sent.lock().unwrap().as_slice(), [SentEmail::Verification { to_email, verification_url, .. }]
+            if *to_email == owner.email && verification_url.starts_with("https://web.example/account/verify-email?token="))
     );
 
     for found in [vec![verified], vec![]] {

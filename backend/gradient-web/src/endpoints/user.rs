@@ -833,8 +833,10 @@ pub async fn patch_settings(
             .send_verification_email(
                 &email,
                 &verification_email_recipient_name,
-                &token,
-                &state.config.server.serve_url,
+                &frontend_page_urls::email_verification_page_url(
+                    &state.config.server.frontend_url,
+                    &token,
+                ),
             )
             .await
     {

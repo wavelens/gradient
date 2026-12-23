@@ -47,6 +47,11 @@ pub fn team(frontend_url: &str, team: &str) -> String {
     format!("{}/team/{team}", base(frontend_url))
 }
 
+pub fn email_verification_page_url(frontend_url: &str, token: &str) -> String {
+    let token = utf8_percent_encode(token, NON_UNRESERVED_URL_BYTES_PERCENT_ENCODE_SET);
+    format!("{}/account/verify-email?token={token}", base(frontend_url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,6 +75,10 @@ mod tests {
             "https://ci.example/caches/c/nars?hash=h"
         );
         assert_eq!(team(base, "t"), "https://ci.example/team/t");
+        assert_eq!(
+            email_verification_page_url(base, "a&b"),
+            "https://ci.example/account/verify-email?token=a%26b"
+        );
     }
 
     #[test]
