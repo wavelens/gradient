@@ -22,8 +22,8 @@ use password_auth::{generate_hash, verify_password};
 use rand::distr::{Alphanumeric, SampleString};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::client_ip::rate_limit_key_for_client_ip;
 use crate::error::{WebError, WebResult};
+use gradient_util::net::rate_limit_key_for_client_ip;
 
 const WRONG_PASSWORD_ATTEMPTS_BEFORE_WAIT: u32 = 5;
 const MAX_WAIT_BETWEEN_PASSWORD_ATTEMPTS_SECONDS: u64 = 15 * 60;

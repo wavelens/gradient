@@ -9,7 +9,7 @@ use crate::authorization::{
     AnonymousWebSocketOpenLimitByIpAddress, AnonymousWebsocketConnectionLimitReachedRefusal,
     MaybeApiKey, MaybeUser,
 };
-use crate::client_ip::{ClientIp, rate_limit_key_for_client_ip};
+use crate::client_ip::ClientIp;
 use crate::endpoints::accept_header_parsing::request_accepts_media_type;
 use crate::error::{WebError, WebResult};
 use crate::extractors::{Path, Query};
@@ -25,6 +25,7 @@ use gradient_db::lookup::by_id;
 use gradient_db::scheduling::build_attempt::latest_attempt_id;
 use gradient_db::status::log_tail::LogTail;
 use gradient_types::*;
+use gradient_util::net::rate_limit_key_for_client_ip;
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::time::Duration;

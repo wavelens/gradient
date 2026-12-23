@@ -28,11 +28,12 @@ use uuid::Uuid;
 use super::api_key::{ApiKeyContext, MaybeApiKey};
 use super::jwt::{bearer_token, decode_jwt, extract_bearer_or_cookie, session_cookie_token};
 use super::middleware::MaybeUser;
-use crate::client_ip::{ClientIp, rate_limit_key_for_client_ip};
+use crate::client_ip::ClientIp;
 use crate::error::{WebError, WebResult};
 use crate::ip_allowlist::is_allowed as ip_allowed;
-use crate::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use crate::refusal::{Refusal, RefusalStatus};
+use gradient_util::net::rate_limit_key_for_client_ip;
+use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
 
 pub(crate) type AnonymousWebSocketOpenLimitByIpAddress = OpenSlotLimitPerKey<IpAddr>;
 

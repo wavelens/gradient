@@ -25,7 +25,6 @@ pub mod metrics_scope;
 pub mod names;
 pub mod otlp;
 pub(crate) mod password_hashing_and_wrong_sign_in_attempts;
-mod per_key_open_slot_limit;
 pub mod permissions;
 pub mod refusal;
 pub mod resource;
@@ -88,7 +87,7 @@ impl KeyExtractor for ClientIpKey {
     type Key = IpAddr;
 
     fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, GovernorError> {
-        Ok(client_ip::rate_limit_key_for_client_ip(
+        Ok(gradient_util::net::rate_limit_key_for_client_ip(
             self.exact_client_ip_address(req),
         ))
     }

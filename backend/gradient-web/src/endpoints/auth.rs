@@ -29,7 +29,7 @@ use gradient_db::users::VerifiedFactForSessionOrCredentialCreation;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 
-use crate::client_ip::{ClientIp, rate_limit_key_for_client_ip};
+use crate::client_ip::ClientIp;
 use crate::password_hashing_and_wrong_sign_in_attempts::{
     WrongPasswordAttemptCountsAndLastAttemptTimesByUserId,
     acquire_password_hashing_slot_with_five_second_timeout,
@@ -45,6 +45,7 @@ use gradient_core::ServerState;
 use gradient_notify::{EmailSender, generate_token};
 use gradient_types::input::{InputError, validate_password, validate_username};
 use gradient_types::*;
+use gradient_util::net::rate_limit_key_for_client_ip;
 use rand::distr::{Alphanumeric, SampleString};
 use rand::seq::IndexedRandom;
 use serde::{Deserialize, Serialize};

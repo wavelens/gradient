@@ -9,20 +9,20 @@ use std::hash::Hash;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub(crate) struct OpenSlotLimitPerKey<K> {
-    pub(crate) semaphores: Mutex<HashMap<K, Weak<Semaphore>>>,
+pub struct OpenSlotLimitPerKey<K> {
+    pub semaphores: Mutex<HashMap<K, Weak<Semaphore>>>,
     max_open_slots_per_key: usize,
 }
 
 impl<K: Eq + Hash> OpenSlotLimitPerKey<K> {
-    pub(crate) fn new(max_open_slots_per_key: usize) -> Self {
+    pub fn new(max_open_slots_per_key: usize) -> Self {
         Self {
             semaphores: Mutex::new(HashMap::new()),
             max_open_slots_per_key,
         }
     }
 
-    pub(crate) fn try_acquire_open_slot_for_key(&self, key: K) -> Option<OwnedSemaphorePermit> {
+    pub fn try_acquire_open_slot_for_key(&self, key: K) -> Option<OwnedSemaphorePermit> {
         let mut semaphores = self
             .semaphores
             .lock()

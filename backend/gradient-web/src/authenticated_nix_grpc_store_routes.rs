@@ -12,7 +12,6 @@ use crate::authorization::{
 use crate::client_ip::resolve_client_ip;
 use crate::error::WebError;
 use crate::ip_allowlist::is_allowed as ip_allowed;
-use crate::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use crate::refusal::SharedRefusal;
 use axum::Router;
 use axum::extract::ConnectInfo;
@@ -27,6 +26,7 @@ use gradient_ssh::{
     open_project_store_backend_for_api_key,
 };
 use gradient_types::UserId;
+use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use ipnet::IpNet;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -41,11 +41,13 @@ use tower_governor::{GovernorError, GovernorLayer};
 const MAX_CONCURRENT_GRPC_STORE_CALLS_PER_API_KEY: usize = 32;
 const MAX_CONCURRENT_BUILDS_PER_API_KEY: usize = 24;
 
-pub(crate) type OpenGrpcStoreCallLimitByCredential = OpenSlotLimitPerKey<RateLimitBucketOwner>;
+pub(crate) struct OpenGrpcStoreCallLimitByCredential(OpenSlotLimitPerKey<RateLimitBucketOwner>);
 
 impl Default for OpenGrpcStoreCallLimitByCredential {
     fn default() -> Self {
-        Self::new(MAX_CONCURRENT_GRPC_STORE_CALLS_PER_API_KEY)
+        Self(OpenSlotLimitPerKey::new(
+            MAX_CONCURRENT_GRPC_STORE_CALLS_PER_API_KEY,
+        ))
     }
 }
 
@@ -54,7 +56,7 @@ impl OpenGrpcStoreCallLimitByCredential {
         &self,
         credential: RateLimitBucketOwner,
     ) -> Result<OwnedSemaphorePermit, Status> {
-        self.try_acquire_open_slot_for_key(credential).ok_or_else(|| {
+        self.0.try_acquire_open_slot_for_key(credential).ok_or_else(|| {
             Status::resource_exhausted(
                 "This API key already reached the maximum number of open calls to the gRPC store. Wait for one call to end.",
             )
@@ -625,7 +627,7 @@ mod tests {
         let _third_open_call = limiter
             .take_open_call_slot_for_credential_or_fail_with_resource_exhausted(third)
             .expect("slot");
-        let semaphores = limiter.semaphores.lock().expect("lock");
+        let semaphores = limiter.0.semaphores.lock().expect("lock");
         assert_eq!(semaphores.len(), 1);
         assert!(semaphores.contains_key(&third));
     }

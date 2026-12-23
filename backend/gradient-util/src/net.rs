@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -43,4 +44,45 @@ pub fn limit_unacknowledged_data(stream: &TcpStream) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = stream;
+}
+
+pub fn rate_limit_key_for_client_ip(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
+        v4 => v4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn rate_limit_key_for_client_ip_uses_ipv4_address_ipv6_64_prefix_and_ipv4_mapped_ipv4_address()
+    {
+        assert_eq!(
+            rate_limit_key_for_client_ip(ip("203.0.113.9")),
+            ip("203.0.113.9")
+        );
+        assert_eq!(
+            rate_limit_key_for_client_ip(ip("2001:db8:1:2:ffff:ffff:ffff:ffff")),
+            ip("2001:db8:1:2::")
+        );
+        assert_eq!(
+            rate_limit_key_for_client_ip(ip("2001:db8:1:2::1")),
+            ip("2001:db8:1:2::")
+        );
+        assert_eq!(
+            rate_limit_key_for_client_ip(ip("2001:db8:1:3::")),
+            ip("2001:db8:1:3::")
+        );
+        assert_eq!(
+            rate_limit_key_for_client_ip(ip("::ffff:203.0.113.9")),
+            ip("203.0.113.9")
+        );
+    }
 }

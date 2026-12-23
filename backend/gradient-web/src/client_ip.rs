@@ -13,7 +13,7 @@ use axum::http::request::Parts;
 use axum::http::{Extensions, HeaderMap};
 use ipnet::IpNet;
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 pub struct OptionalPeer(pub Option<SocketAddr>);
 
@@ -40,7 +40,7 @@ pub fn read_tcp_peer_ip_from_extensions(extensions: &Extensions) -> IpAddr {
 pub struct ClientIp(pub IpAddr);
 
 pub fn resolve_client_ip(headers: &HeaderMap, peer: IpAddr, trusted_proxies: &[IpNet]) -> IpAddr {
-    let peer = normalize(peer);
+    let peer = peer.to_canonical();
     if !in_any(peer, trusted_proxies) {
         return peer;
     }
@@ -51,7 +51,7 @@ pub fn resolve_client_ip(headers: &HeaderMap, peer: IpAddr, trusted_proxies: &[I
         .filter_map(|line| line.to_str().ok())
         .flat_map(|line| line.split(','))
         .filter_map(|s| s.trim().parse().ok())
-        .map(normalize)
+        .map(|ip: IpAddr| ip.to_canonical())
         .collect();
 
     if parsed.is_empty() {
@@ -64,25 +64,6 @@ pub fn resolve_client_ip(headers: &HeaderMap, peer: IpAddr, trusted_proxies: &[I
         }
     }
     parsed[0]
-}
-
-/// Dual-stack sockets are delivering IPv4 as `::ffff:a.b.c.d`. The address must be collapsed to
-/// plain IPv4 to match IPv4 CIDR allowlists.
-fn normalize(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-        v => v,
-    }
-}
-
-pub fn rate_limit_key_for_client_ip(ip: IpAddr) -> IpAddr {
-    match normalize(ip) {
-        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
-        v4 => v4,
-    }
 }
 
 fn in_any(ip: IpAddr, nets: &[IpNet]) -> bool {
@@ -221,31 +202,6 @@ mod tests {
         assert_eq!(
             resolve_client_ip(&h, ip("127.0.0.1"), &trusted),
             ip("127.0.0.1")
-        );
-    }
-
-    #[test]
-    fn rate_limit_key_for_client_ip_uses_ipv4_address_ipv6_64_prefix_and_ipv4_mapped_ipv4_address()
-    {
-        assert_eq!(
-            rate_limit_key_for_client_ip(ip("203.0.113.9")),
-            ip("203.0.113.9")
-        );
-        assert_eq!(
-            rate_limit_key_for_client_ip(ip("2001:db8:1:2:ffff:ffff:ffff:ffff")),
-            ip("2001:db8:1:2::")
-        );
-        assert_eq!(
-            rate_limit_key_for_client_ip(ip("2001:db8:1:2::1")),
-            ip("2001:db8:1:2::")
-        );
-        assert_eq!(
-            rate_limit_key_for_client_ip(ip("2001:db8:1:3::")),
-            ip("2001:db8:1:3::")
-        );
-        assert_eq!(
-            rate_limit_key_for_client_ip(ip("::ffff:203.0.113.9")),
-            ip("203.0.113.9")
         );
     }
 }

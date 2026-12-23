@@ -405,13 +405,13 @@ fn eval_frame(env: &Envelope, eval_id: EvaluationId) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::per_key_open_slot_limit::OpenSlotLimitPerKey;
     use futures::StreamExt;
     use futures::channel::mpsc::{self, SendError, UnboundedReceiver, UnboundedSender};
     use gradient_types::EvaluationProgress;
     use gradient_types::EventBus;
     use gradient_types::events::evaluation::{InputFetch, InputFetchState};
     use gradient_types::events::{build, cache};
+    use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
     use gradient_util::shutdown::Shutdown;
     use std::convert::Infallible;
     use std::net::IpAddr;

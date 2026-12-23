@@ -10,6 +10,7 @@ use crate::gateway_user::{GatewayTarget, gateway_shell_kind};
 use crate::roots::Roots;
 use crate::session::{Session, SshHandles};
 use gradient_types::events::access_recheck::wait_until_access_check_fails;
+use gradient_util::shutdown::CancellationToken;
 use russh::keys::PrivateKey;
 use russh::server::{
     Auth, ChannelOpenHandle, Handle, Msg, Session as SshSession, VerifiedPublicKey,
@@ -18,7 +19,9 @@ use russh::{Channel, ChannelId, ChannelOpenFailure, Disconnect, MethodKind, Meth
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+const MAX_OPEN_CHANNELS: usize = 256;
 
 pub fn config(host_key: PrivateKey) -> russh::server::Config {
     russh::server::Config {
@@ -41,13 +44,11 @@ impl SshServer {
     pub fn new(handles: SshHandles, roots: Arc<Roots>) -> Self {
         Self { handles, roots }
     }
-}
 
-impl russh::server::Server for SshServer {
-    type Handler = Connection;
-
-    fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Connection {
+    pub(crate) fn new_client_connection(&self) -> Connection {
         Connection {
+            login_cancel_token: CancellationToken::new(),
+            channel_limit: Arc::new(Semaphore::new(MAX_OPEN_CHANNELS)),
             handles: self.handles.clone(),
             roots: self.roots.clone(),
             session: None,
@@ -59,11 +60,13 @@ impl russh::server::Server for SshServer {
 }
 
 pub struct Connection {
+    login_cancel_token: CancellationToken,
+    channel_limit: Arc<Semaphore>,
     handles: SshHandles,
     roots: Arc<Roots>,
     session: Option<Arc<Session>>,
     fingerprint: String,
-    channels: HashMap<ChannelId, Channel<Msg>>,
+    channels: HashMap<ChannelId, (Channel<Msg>, OwnedSemaphorePermit)>,
     sizes: HashMap<ChannelId, watch::Sender<(u16, u16)>>,
 }
 
@@ -73,6 +76,23 @@ fn terminal_size(cols: u32, rows: u32) -> (u16, u16) {
 }
 
 impl Connection {
+    pub(crate) fn login_cancel_token(&self) -> CancellationToken {
+        self.login_cancel_token.clone()
+    }
+
+    async fn admit_channel(
+        &self,
+        reply: ChannelOpenHandle,
+    ) -> Option<(ChannelOpenHandle, OwnedSemaphorePermit)> {
+        match Arc::clone(&self.channel_limit).try_acquire_owned() {
+            Ok(permit) => Some((reply, permit)),
+            Err(_) => {
+                reply.reject(ChannelOpenFailure::ResourceShortage).await;
+                None
+            }
+        }
+    }
+
     fn gateway_target(&self) -> Option<(Arc<Session>, GatewayTarget)> {
         let session = self.session.clone()?;
         let target = session.target.clone()?;
@@ -88,20 +108,17 @@ impl Connection {
         let Some((user_session, target)) = self.gateway_target() else {
             return session.channel_failure(id);
         };
-        let Some(channel) = self.channels.remove(&id) else {
+        let Some((channel, permit)) = self.channels.remove(&id) else {
             return session.channel_failure(id);
         };
         session.channel_success(id)?;
         let sizes: Option<TerminalSize> = self.sizes.get(&id).map(watch::Sender::subscribe);
         match gateway_shell_kind(command, sizes.is_some()) {
             Ok(kind) => {
-                self.handles.db.shutdown.spawn(run_shell(
-                    channel,
-                    user_session,
-                    target,
-                    kind,
-                    sizes,
-                ));
+                self.handles.db.shutdown.spawn(async move {
+                    run_shell(channel, user_session, target, kind, sizes).await;
+                    drop(permit);
+                });
             }
             Err(message) => {
                 self.handles.db.shutdown.spawn(crate::exec::refuse(
@@ -194,6 +211,7 @@ impl russh::server::Handler for Connection {
     }
 
     async fn auth_succeeded(&mut self, session: &mut SshSession) -> Result<(), Self::Error> {
+        self.login_cancel_token.cancel();
         if let Some(user_session) = self.session.clone() {
             self.handles
                 .db
@@ -213,7 +231,10 @@ impl russh::server::Handler for Connection {
         reply: ChannelOpenHandle,
         _session: &mut SshSession,
     ) -> Result<(), Self::Error> {
-        self.channels.insert(channel.id(), channel);
+        let Some((reply, permit)) = self.admit_channel(reply).await else {
+            return Ok(());
+        };
+        self.channels.insert(channel.id(), (channel, permit));
         reply.accept().await;
         Ok(())
     }
@@ -227,7 +248,8 @@ impl russh::server::Handler for Connection {
         if self.gateway_target().is_some() {
             return self.start_gateway_shell(id, Some(data), session);
         }
-        let (Some(channel), Some(user_session)) = (self.channels.remove(&id), self.session.clone())
+        let (Some((channel, permit)), Some(user_session)) =
+            (self.channels.remove(&id), self.session.clone())
         else {
             return session.channel_failure(id);
         };
@@ -238,13 +260,10 @@ impl russh::server::Handler for Connection {
         let roots = self.roots.clone();
         match crate::commands::parse(&line) {
             Ok(command) => {
-                self.handles.db.shutdown.spawn(crate::exec::run(
-                    command,
-                    channel,
-                    handle,
-                    user_session,
-                    roots,
-                ));
+                self.handles.db.shutdown.spawn(async move {
+                    crate::exec::run(command, channel, handle, user_session, roots).await;
+                    drop(permit);
+                });
             }
             Err(error) => {
                 self.handles
@@ -309,16 +328,16 @@ impl russh::server::Handler for Connection {
         reply: ChannelOpenHandle,
         _session: &mut SshSession,
     ) -> Result<(), Self::Error> {
+        let Some((reply, permit)) = self.admit_channel(reply).await else {
+            return Ok(());
+        };
         let port = u16::try_from(port_to_connect).ok();
         match (self.gateway_target(), port) {
             (Some((user_session, target)), Some(port)) => {
-                self.handles.db.shutdown.spawn(run_forward(
-                    channel,
-                    reply,
-                    user_session,
-                    target,
-                    port,
-                ));
+                self.handles.db.shutdown.spawn(async move {
+                    run_forward(channel, reply, user_session, target, port).await;
+                    drop(permit);
+                });
             }
             _ => {
                 reply

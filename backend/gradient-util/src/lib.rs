@@ -21,6 +21,7 @@ pub mod net;
 pub mod nix_hash;
 pub mod nix_literal;
 pub mod outbound_http_status_error;
+pub mod per_key_open_slot_limit;
 pub mod shutdown;
 pub mod ssh;
 pub mod store_path;
