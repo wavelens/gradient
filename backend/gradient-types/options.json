@@ -605,7 +605,7 @@
     "flag": "outbound-allowed-non-public-network-targets",
     "env": "GRADIENT_OUTBOUND_ALLOWED_NON_PUBLIC_NETWORK_TARGETS",
     "type": "Vec<String>",
-    "description": "The server can reach private network targets through URLs that project members enter. These targets include upstream caches, Git repositories for tasks, APIs of git hosts, actions and outbound webhooks. Workers connect to a Gradient server and use that server's list for Git connections of their jobs. Git connections from the Gradient server and workers fall under this list, but not Nix fetches of flake inputs and fixed-output builds. Each entry can be a CIDR range (`10.0.0.0/8`), an IP address, or an exact-match hostname (`git.internal.example`). Default settings allow the server to connect only to public addresses. Addresses of the server's own network interfaces don't count as public. They need entries too. The server doesn't detect addresses that network configuration can forward to the host without assigning them to an interface. Examples include kube-proxy service addresses and AnyIP routes. List self-hosted git hosts and internal caches here. Project members who can set such URLs can reach all listed targets. Servers trust the listed hostnames for every address that those hostnames resolve to. Loopback addresses and addresses for cloud metadata such as 169.254.169.254 also receive that trust. List only hostnames within managed DNS zones. The server can always connect to hosts in {option}`services.gradient.giteaApp.instanceBaseUrl`.",
+    "description": "The server can reach private network targets through URLs that project members enter. Those targets include upstream caches, Git repos for tasks, the APIs of git hosts, actions and outbound webhooks. Workers use the server's list for Git connections and flake inputs. They use the same list for job `builtin:fetchurl` downloads. Fixed-output builds that use their own download program stay out of that list. Redirects inside Nix stay out too. Each entry can be a CIDR range (`10.0.0.0/8`), an IP address, or an exact-match hostname (`git.internal.example`). Default settings allow the server to connect only to public addresses. Addresses of the server's own network interfaces don't count as public. They need entries too. The server doesn't detect addresses that network configuration can forward to the host without assigning them to an interface. Examples include kube-proxy service addresses and AnyIP routes. List self-hosted git hosts and internal caches here. Project members who can set such URLs can reach all listed targets. Servers trust the listed hostnames for every address that those hostnames resolve to. Loopback addresses and addresses for cloud metadata such as 169.254.169.254 also receive that trust. List only hostnames within managed DNS zones. The server can always connect to hosts in {option}`services.gradient.giteaApp.instanceBaseUrl`.",
     "default": null,
     "values": []
   },
@@ -1407,7 +1407,7 @@
     "flag": "email-smtp-use-tls",
     "env": "GRADIENT_EMAIL_SMTP_USE_TLS",
     "type": "bool",
-    "description": "Whether to enable TLS for SMTP.",
+    "description": "Option to require TLS for SMTP. Port 465 connections start with TLS. Other ports switch to TLS with `STARTTLS` and don't send a login without TLS. Without this option, the server can use TLS when TLS is available on the mail server.",
     "default": "true",
     "values": [
       "true",

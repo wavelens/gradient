@@ -26,5 +26,5 @@ async-trait = { workspace = true }
 hex         = { workspace = true }
 lettre      = { workspace = true }
 rand        = { workspace = true }
-tokio       = { workspace = true, features = ["fs"] }
+tokio       = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "time"] }
 tracing     = { workspace = true }

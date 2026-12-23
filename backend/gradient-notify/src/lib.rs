@@ -8,12 +8,17 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use gradient_types::EmailConfig;
 use lettre::message::header::ContentType;
+use lettre::transport::smtp::SUBMISSIONS_PORT;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::transport::smtp::response::Response;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::fs;
 use tracing::info;
+
+const EMAIL_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[async_trait]
 pub trait EmailSender: Send + Sync + std::fmt::Debug + 'static {
@@ -144,7 +149,11 @@ impl EmailService {
                 .port(config.smtp_port)
                 .build()
         } else {
-            AsyncSmtpTransport::<Tokio1Executor>::relay(&config.smtp_host)
+            let builder = match config.smtp_port {
+                SUBMISSIONS_PORT => AsyncSmtpTransport::<Tokio1Executor>::relay(&config.smtp_host),
+                _ => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.smtp_host),
+            };
+            builder
                 .context("create SMTP transport")?
                 .credentials(credentials)
                 .port(config.smtp_port)
@@ -161,6 +170,13 @@ impl EmailService {
     fn transport(&self) -> Result<&AsyncSmtpTransport<Tokio1Executor>, EmailError> {
         self.transport.as_ref().ok_or(EmailError::SmtpNotConfigured)
     }
+
+    async fn send_smtp_email_with_timeout(&self, email: Message) -> Result<Response> {
+        tokio::time::timeout(EMAIL_SEND_TIMEOUT, self.transport()?.send(email))
+            .await
+            .context("The mail server did not answer within 60 seconds.")?
+            .context("send email")
+    }
 }
 
 #[async_trait]
@@ -175,8 +191,6 @@ impl EmailSender for EmailService {
         to_name: &str,
         verification_url: &str,
     ) -> Result<()> {
-        let transport = self.transport()?;
-
         let email_body = verification_email_html(to_name, verification_url);
 
         let email = Message::builder()
@@ -193,7 +207,7 @@ impl EmailSender for EmailService {
             .body(email_body)
             .context("build email")?;
 
-        transport.send(email).await.context("send email")?;
+        self.send_smtp_email_with_timeout(email).await?;
 
         info!(to = to_email, "Verification email sent");
         Ok(())
@@ -206,8 +220,6 @@ impl EmailSender for EmailService {
         reset_token: &str,
         base_url: &str,
     ) -> Result<()> {
-        let transport = self.transport()?;
-
         let reset_url = format!("{}/reset-password?token={}", base_url, reset_token);
 
         let email_body = password_reset_email_html(to_name, &reset_url);
@@ -226,7 +238,7 @@ impl EmailSender for EmailService {
             .body(email_body)
             .context("build email")?;
 
-        transport.send(email).await.context("send email")?;
+        self.send_smtp_email_with_timeout(email).await?;
 
         info!(to = to_email, "Password reset email sent");
         Ok(())
@@ -238,7 +250,6 @@ impl EmailSender for EmailService {
         subject: &str,
         body: &str,
     ) -> Result<MailDeliveryResult> {
-        let transport = self.transport()?;
         if to.is_empty() {
             bail!("send_action_mail: no recipients");
         }
@@ -254,7 +265,7 @@ impl EmailSender for EmailService {
             .header(ContentType::TEXT_PLAIN)
             .body(body.to_string())
             .context("build email message")?;
-        let response = transport.send(msg).await.context("smtp send")?;
+        let response = self.send_smtp_email_with_timeout(msg).await?;
         Ok(MailDeliveryResult {
             status_code: u16::from(response.code()) as i32,
             server_response: response.message().collect::<Vec<_>>().join(" "),
@@ -266,8 +277,6 @@ impl EmailSender for EmailService {
         to_name: &str,
         invite: &InvitationMail<'_>,
     ) -> Result<()> {
-        let transport = self.transport()?;
-
         let subject = format!(
             "You have been invited to the {} {} - Gradient",
             invite.scope_display_name,
@@ -288,7 +297,7 @@ impl EmailSender for EmailService {
             .body(invitation_email_html(to_name, invite))
             .context("build email")?;
 
-        transport.send(email).await.context("send email")?;
+        self.send_smtp_email_with_timeout(email).await?;
 
         info!(to = to_email, "Invitation email sent");
         Ok(())
@@ -299,7 +308,6 @@ impl EmailSender for EmailService {
         to: &[String],
         mail: &SubscriptionMail<'_>,
     ) -> Result<()> {
-        let transport = self.transport()?;
         if to.is_empty() {
             return Ok(());
         }
@@ -335,7 +343,7 @@ impl EmailSender for EmailService {
             .body(subscription_email_html(mail))
             .context("build email")?;
 
-        transport.send(msg).await.context("send email")?;
+        self.send_smtp_email_with_timeout(msg).await?;
 
         Ok(())
     }
@@ -569,6 +577,64 @@ pub fn generate_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    #[tokio::test]
+    async fn the_default_port_starts_in_plain_text_and_sends_no_login_without_starttls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_port = listener.local_addr().unwrap().port();
+        let password_file =
+            std::env::temp_dir().join(format!("gradient-smtp-password-{smtp_port}"));
+        std::fs::write(&password_file, "secret").unwrap();
+        let service = EmailService::new(Some(EmailConfig {
+            smtp_host: "127.0.0.1".into(),
+            smtp_port,
+            smtp_username: "gradient".into(),
+            smtp_password_file: password_file.to_string_lossy().into_owned(),
+            from_address: "gradient@example.com".into(),
+            from_name: "Gradient".into(),
+            enable_tls: true,
+            require_verification: false,
+        }))
+        .await
+        .unwrap();
+        std::fs::remove_file(&password_file).unwrap();
+
+        let mail_server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            write.write_all(b"220 mail ready\r\n").await.unwrap();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            let mut received = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let answer: &[u8] = match line.starts_with("EHLO") {
+                    true => b"250-mail\r\n250 AUTH PLAIN LOGIN\r\n",
+                    false => b"221 bye\r\n",
+                };
+                received.push(line);
+                if write.write_all(answer).await.is_err() {
+                    break;
+                }
+            }
+            received
+        };
+        let recipients = ["bob@example.com".to_owned()];
+        let (sent, received) = tokio::join!(
+            async {
+                let sent = service.send_action_mail(&recipients, "s", "b").await;
+                drop(service);
+                sent
+            },
+            mail_server
+        );
+
+        assert!(sent.is_err());
+        assert!(received[0].starts_with("EHLO"), "{received:?}");
+        assert!(
+            !received.iter().any(|line| line.starts_with("AUTH")),
+            "{received:?}"
+        );
+    }
 
     #[test]
     fn names_and_links_are_escaped_in_html_mails() {

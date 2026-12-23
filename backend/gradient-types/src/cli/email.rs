@@ -24,7 +24,7 @@ pub struct EmailArgs {
     /// SMTP user name.
     pub smtp_username: Option<String>,
     pub smtp_password_file: Option<String>,
-    /// Whether to enable TLS for SMTP.
+    /// Option to require TLS for SMTP. Port 465 connections start with TLS. Other ports switch to TLS with `STARTTLS` and don't send a login without TLS. Without this option, the server can use TLS when TLS is available on the mail server.
     #[arg(default_value = "true")]
     pub smtp_use_tls: bool,
     /// Sender email address.

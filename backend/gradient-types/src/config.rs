@@ -149,43 +149,55 @@ impl Cli {
         })
     }
 
-    pub fn oidc_config(&self) -> Option<OidcConfig> {
+    pub fn oidc_config(&self) -> Result<Option<OidcConfig>, ConfigError> {
         if !self.oidc.enable {
-            return None;
+            return Ok(None);
         }
-        Some(OidcConfig {
-            client_id: self.oidc.client_id.clone()?,
-            client_secret_file: self.oidc.client_secret_file.clone()?,
+        let required = |value, setting| required_setting("GRADIENT_OIDC_ENABLE", value, setting);
+        Ok(Some(OidcConfig {
+            client_id: required(&self.oidc.client_id, "GRADIENT_OIDC_CLIENT_ID")?,
+            client_secret_file: required(
+                &self.oidc.client_secret_file,
+                "GRADIENT_OIDC_CLIENT_SECRET_FILE",
+            )?,
             scopes: self.oidc.scopes.clone(),
-            discovery_url: self.oidc.discovery_url.clone()?,
+            discovery_url: required(&self.oidc.discovery_url, "GRADIENT_OIDC_DISCOVERY_URL")?,
             required: self.oidc.required,
-        })
+        }))
     }
 
-    pub fn scim_config(&self) -> Option<ScimConfig> {
+    pub fn scim_config(&self) -> Result<Option<ScimConfig>, ConfigError> {
         if !self.scim.enable {
-            return None;
+            return Ok(None);
         }
-        Some(ScimConfig {
-            token_file: self.scim.token_file.clone()?,
+        Ok(Some(ScimConfig {
+            token_file: required_setting(
+                "GRADIENT_SCIM_ENABLE",
+                &self.scim.token_file,
+                "GRADIENT_SCIM_TOKEN_FILE",
+            )?,
             hard_delete: self.scim.hard_delete,
-        })
+        }))
     }
 
-    pub fn email_config(&self) -> Option<EmailConfig> {
+    pub fn email_config(&self) -> Result<Option<EmailConfig>, ConfigError> {
         if !self.email.enable {
-            return None;
+            return Ok(None);
         }
-        Some(EmailConfig {
-            smtp_host: self.email.smtp_host.clone()?,
+        let required = |value, setting| required_setting("GRADIENT_EMAIL_ENABLE", value, setting);
+        Ok(Some(EmailConfig {
+            smtp_host: required(&self.email.smtp_host, "GRADIENT_EMAIL_SMTP_HOST")?,
             smtp_port: self.email.smtp_port,
-            smtp_username: self.email.smtp_username.clone()?,
-            smtp_password_file: self.email.smtp_password_file.clone()?,
-            from_address: self.email.from_address.clone()?,
+            smtp_username: required(&self.email.smtp_username, "GRADIENT_EMAIL_SMTP_USERNAME")?,
+            smtp_password_file: required(
+                &self.email.smtp_password_file,
+                "GRADIENT_EMAIL_SMTP_PASSWORD_FILE",
+            )?,
+            from_address: required(&self.email.from_address, "GRADIENT_EMAIL_FROM_ADDRESS")?,
             from_name: self.email.from_name.clone(),
             enable_tls: self.email.smtp_use_tls,
             require_verification: self.email.require_verification,
-        })
+        }))
     }
 
     pub fn github_app_config(&self) -> Option<GitHubAppConfig> {
@@ -248,8 +260,23 @@ impl Cli {
     }
 }
 
+fn required_setting(
+    feature: &'static str,
+    value: &Option<String>,
+    setting: &'static str,
+) -> Result<String, ConfigError> {
+    value
+        .clone()
+        .ok_or(ConfigError::MissingFeatureSetting { setting, feature })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("{setting} has no value. {feature} needs this setting.")]
+    MissingFeatureSetting {
+        setting: &'static str,
+        feature: &'static str,
+    },
     #[error("GRADIENT_HTTP_TRUSTED_PROXIES: {0}")]
     TrustedProxies(#[source] super::cli::CidrParseError),
     #[error("GRADIENT_HTTP_LOCAL_IPS: {0}")]
@@ -323,9 +350,9 @@ impl RuntimeConfig {
             build: cli.build.clone(),
             scheduler: cli.scheduler.clone(),
             exec: cli.exec.clone(),
-            oidc: cli.oidc_config(),
-            scim: cli.scim_config(),
-            email: cli.email_config(),
+            oidc: cli.oidc_config()?,
+            scim: cli.scim_config()?,
+            email: cli.email_config()?,
             s3: cli.s3_config(),
             github_app: cli.github_app_config(),
             github: cli.github.clone(),
@@ -378,34 +405,37 @@ mod tests {
 
     #[test]
     fn oidc_config_requires_enable_and_all_fields() {
-        assert!(base_cli().oidc_config().is_none());
+        assert!(base_cli().oidc_config().unwrap().is_none());
 
         let mut cli = base_cli();
         cli.oidc.enable = true;
-        assert!(cli.oidc_config().is_none(), "enabled without fields");
+        assert_eq!(
+            cli.oidc_config().expect_err("refused").to_string(),
+            "GRADIENT_OIDC_CLIENT_ID has no value. GRADIENT_OIDC_ENABLE needs this setting."
+        );
 
         cli.oidc.client_id = Some("client-id".into());
         cli.oidc.client_secret_file = Some("/run/secrets/oidc".into());
         cli.oidc.discovery_url = Some("https://idp.example.com".into());
         assert_eq!(
-            cli.oidc_config().expect("configured").client_id,
+            cli.oidc_config().unwrap().expect("configured").client_id,
             "client-id"
         );
     }
 
     #[test]
     fn email_config_requires_enable_and_smtp_details() {
-        assert!(base_cli().email_config().is_none());
+        assert!(base_cli().email_config().unwrap().is_none());
 
         let mut cli = base_cli();
         cli.email.enable = true;
-        assert!(cli.email_config().is_none(), "enabled without an smtp host");
+        assert!(cli.email_config().is_err(), "enabled without an smtp host");
 
         cli.email.smtp_host = Some("smtp.example.com".into());
         cli.email.smtp_username = Some("user".into());
         cli.email.smtp_password_file = Some("/run/secrets/smtp".into());
         cli.email.from_address = Some("gradient@example.com".into());
-        let config = cli.email_config().expect("configured");
+        let config = cli.email_config().unwrap().expect("configured");
         assert_eq!(config.smtp_host, "smtp.example.com");
         assert_eq!(config.smtp_port, 587);
     }
@@ -588,15 +618,15 @@ mod tests {
 
     #[test]
     fn scim_config_requires_enable_and_a_token_file() {
-        assert!(base_cli().scim_config().is_none());
+        assert!(base_cli().scim_config().unwrap().is_none());
 
         let mut cli = base_cli();
         cli.scim.enable = true;
-        assert!(cli.scim_config().is_none(), "enabled without a token file");
+        assert!(cli.scim_config().is_err(), "enabled without a token file");
 
         cli.scim.token_file = Some("/run/secrets/scim".into());
         cli.scim.hard_delete = true;
-        let cfg = cli.scim_config().expect("configured");
+        let cfg = cli.scim_config().unwrap().expect("configured");
         assert_eq!(cfg.token_file, "/run/secrets/scim");
         assert!(cfg.hard_delete);
     }

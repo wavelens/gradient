@@ -40,6 +40,10 @@ pub enum InputError {
     #[error("Invalid repository URL; use {forms}", forms = REPOSITORY_URL_FORMS)]
     InvalidRepositoryUrl,
     #[error(
+        "Remove the password from the URL. Everyone who can view the project can read this URL. Add an HTTPS login to the project instead."
+    )]
+    UrlContainsPassword,
+    #[error(
         "`{scheme}://` expects a port number after the host, not `{port}`; drop `{scheme}://` for the `host:path` form or use {forms}",
         forms = REPOSITORY_URL_FORMS
     )]
@@ -412,6 +416,9 @@ pub fn check_flake_input_override(input_name: &str, flake_ref: &str) -> Result<(
     if !name_ok {
         return Err(InputError::FlakeInputNameInvalid);
     }
+    if crate::flake_url::has_url_password(flake_ref) {
+        return Err(InputError::UrlContainsPassword);
+    }
 
     check_flake_input_override_reference_is_remote_flake_or_single_store_path(input_name, flake_ref)
 }
@@ -510,6 +517,10 @@ mod tests {
         assert!(check_flake_input_override("has space", "github:a/b").is_err());
         assert!(check_flake_input_override("", "github:a/b").is_err());
         assert!(check_flake_input_override("ok_name-1", "github:a/b").is_ok());
+        assert_eq!(
+            check_flake_input_override("private", "git+https://alice:token@h/o/r"),
+            Err(InputError::UrlContainsPassword)
+        );
     }
 
     #[test]

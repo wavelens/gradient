@@ -56,6 +56,8 @@ pub enum InitError {
     MissingSecrets,
     #[error("invalid network config: {0}")]
     NetworkConfig(String),
+    #[error("invalid settings: {0}")]
+    Settings(#[from] gradient_types::ConfigError),
     #[error("database connection failed: {0}")]
     Database(#[source] anyhow::Error),
     #[error("web database pool failed: {0}")]
@@ -161,7 +163,7 @@ async fn load_and_check_secret_files_and_external_endpoints_before_database(
     let admin_configured_endpoint_http_client =
         gradient_util::http::build_client().map_err(|e| InitError::HttpClient(e.into()))?;
 
-    let email_service = EmailService::new(cli.email_config())
+    let email_service = EmailService::new(cli.email_config()?)
         .await
         .map_err(InitError::Email)?;
 
@@ -411,7 +413,7 @@ pub async fn init_state(
 
     let config = Arc::new(RuntimeConfig {
         effective_options,
-        ..RuntimeConfig::from_cli(&cli).map_err(|e| InitError::NetworkConfig(e.to_string()))?
+        ..RuntimeConfig::from_cli(&cli)?
     });
     let user_supplied_url_http_client =
         build_http_client_for_user_supplied_urls_from_runtime_config_and_set_as_process_git_client(

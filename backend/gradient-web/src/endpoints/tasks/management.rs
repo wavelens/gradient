@@ -47,7 +47,10 @@ use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_sources::{SourceError, resolve_remote_ref};
 use gradient_types::consts::*;
-use gradient_types::input::{check_allowed_uri_prefix_has_remote_nix_scheme, vec_to_hex};
+use gradient_types::flake_url::{has_url_password, remove_url_password};
+use gradient_types::input::{
+    InputError, check_allowed_uri_prefix_has_remote_nix_scheme, vec_to_hex,
+};
 use gradient_types::triggers::{ConcurrencyPolicy, TriggerConfig};
 use gradient_types::wildcard::Wildcard;
 use gradient_types::*;
@@ -103,6 +106,9 @@ pub(crate) fn parse_task_repository_url(repository: &str) -> WebResult<Repositor
 
 pub(crate) fn validated_repository(repository: String) -> WebResult<String> {
     parse_task_repository_url(&repository)?;
+    if has_url_password(&repository) {
+        return Err(InputError::UrlContainsPassword.into());
+    }
     Ok(repository.trim().to_owned())
 }
 
@@ -451,7 +457,7 @@ pub async fn patch_task(
     }: TaskScope<RequiresUnmanaged<can::EditTask>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
-    JsonBody(body): JsonBody<PatchTaskRequest>,
+    JsonBody(mut body): JsonBody<PatchTaskRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let owner = EventOwner::task(project.id, task.id);
     let kind = body.kind.unwrap_or(task.kind);
@@ -490,10 +496,11 @@ pub async fn patch_task(
             body.extra_allowed_uri_prefixes.is_some(),
         ),
     ]);
-    let repository_changed = body
-        .repository
-        .as_deref()
-        .is_some_and(|url| url.trim() != task.repository);
+    body.repository = body.repository.filter(|url| {
+        ![&task.repository, &remove_url_password(&task.repository)]
+            .contains(&&url.trim().to_owned())
+    });
+    let repository_changed = body.repository.is_some();
     if let (true, Some(repository), Some(connection)) = (
         repository_changed,
         body.repository.as_deref(),
