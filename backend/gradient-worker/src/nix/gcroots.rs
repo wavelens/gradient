@@ -8,7 +8,7 @@
 //! push. Leftover symlinks are coming from a crashed prior worker, and the keeper is purging them
 //! at startup.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,6 +18,8 @@ use tokio::fs;
 use tracing::{debug, warn};
 
 use crate::nix::store::LocalNixStore;
+
+const GC_ROOTS_DIR: &str = "/nix/var/nix/gcroots";
 
 #[derive(Clone)]
 pub struct GcRootKeeper {
@@ -93,7 +95,9 @@ impl GcRootKeeper {
             return GcRootHandle::inert();
         }
 
-        if let Err(e) = self.inner.store.add_indirect_root(&symlink).await {
+        if !symlink.starts_with(Path::new(GC_ROOTS_DIR))
+            && let Err(e) = self.inner.store.add_indirect_root(&symlink).await
+        {
             warn!(path = %store_path, error = %e, "gcroot: add_indirect_root failed; removing symlink");
             let _ = fs::remove_file(&symlink).await;
             return GcRootHandle::inert();

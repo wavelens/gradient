@@ -9,6 +9,7 @@
 //! A recycled mid-protocol socket would surface as `serialised integer N is too large`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::PathBuf;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
@@ -36,7 +37,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
-use gradient_wire::traits::WorkerStore;
+use gradient_wire::traits::{FinishedNarArchive, WorkerStore};
 use gradient_wire::types::Realisation as WireRealisation;
 use gradient_worker_client::nar::{PathMeta, PathMetaSource};
 
@@ -126,7 +127,9 @@ const DEFAULT_DAEMON_SOCKET: &str = "/nix/var/nix/daemon-socket/socket";
 
 #[derive(Clone)]
 pub struct LocalNixStore {
-    pool: ConnectionPool,
+    socket_path: PathBuf,
+    pool_size: usize,
+    pool: Arc<Mutex<ConnectionPool>>,
     metadata_lookup_daemon_connection_semaphore: Arc<Semaphore>,
 }
 
@@ -137,9 +140,20 @@ impl LocalNixStore {
 
     pub fn connect_at(socket_path: &str, pool_size: usize) -> Result<Self> {
         Ok(Self {
-            pool: ConnectionPool::new(socket_path, build_pool_config(pool_size)),
+            socket_path: PathBuf::from(socket_path),
+            pool_size,
+            pool: Arc::new(Mutex::new(ConnectionPool::new(
+                socket_path,
+                build_pool_config(pool_size),
+            ))),
             metadata_lookup_daemon_connection_semaphore: Arc::new(Semaphore::new(DAEMON_LOOKUPS)),
         })
+    }
+
+    /// The Nix daemon keeps a garbage collection root for each path a connection used until that connection closes.
+    pub fn reset_connection_pool(&self) {
+        *self.pool.lock() =
+            ConnectionPool::new(&self.socket_path, build_pool_config(self.pool_size));
     }
 
     async fn acquire_lookup_permit_and_connection(
@@ -154,7 +168,8 @@ impl LocalNixStore {
     }
 
     pub async fn acquire(&self) -> Result<PooledConnectionGuard> {
-        tokio::time::timeout(POOL_ACQUIRE_TIMEOUT, self.pool.acquire())
+        let pool = self.pool.lock().clone();
+        tokio::time::timeout(POOL_ACQUIRE_TIMEOUT, pool.acquire())
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
@@ -293,8 +308,8 @@ impl LocalNixStore {
             .map_err(|e| anyhow::anyhow!("daemon add_to_store_nar({}) failed: {e}", info.path))
     }
 
-    fn content_addressed(name: &str, nar: &[u8]) -> Result<ValidPathInfo> {
-        let hash = Hash::new(Algorithm::SHA256, &Sha256::digest(nar));
+    fn content_addressed(name: &str, nar_sha256: &[u8], nar_size: u64) -> Result<ValidPathInfo> {
+        let hash = Hash::new(Algorithm::SHA256, nar_sha256);
         let store_dir = StoreDir::default();
         let name: StorePathName = name
             .parse()
@@ -311,7 +326,7 @@ impl LocalNixStore {
                 nar_hash,
                 references: BTreeSet::new(),
                 registration_time: None,
-                nar_size: nar.len() as u64,
+                nar_size,
                 ultimate: false,
                 signatures: BTreeSet::new(),
                 ca: Some(ContentAddress::NixArchive(hash)),
@@ -435,12 +450,13 @@ impl WorkerStore for LocalNixStore {
         self.has_path(store_path).await
     }
 
-    async fn add_nar(&self, name: &str, nar: Vec<u8>) -> Result<String> {
-        let info = Self::content_addressed(name, &nar)?;
+    async fn add_nar(&self, name: &str, nar: FinishedNarArchive) -> Result<String> {
+        let info = Self::content_addressed(name, &nar.sha256, nar.size)?;
         let path = info.info.store_dir.display(&info.path).to_string();
         if !self.has_path(&path).await? {
-            self.import_nar(&info, nar.as_slice()).await?;
-            debug!(%path, bytes = nar.len(), "added NAR to local store");
+            let contents = tokio::io::BufReader::new(tokio::fs::File::from_std(nar.file));
+            self.import_nar(&info, contents).await?;
+            debug!(%path, bytes = nar.size, "added NAR to local store");
         }
 
         Ok(path)
@@ -569,8 +585,12 @@ mod tests {
                 counters.most_running.fetch_max(running, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 counters.running.fetch_sub(1, Ordering::SeqCst);
-                let info = LocalNixStore::content_addressed(path.name().as_ref(), b"nar")
-                    .expect("content addressed path info");
+                let info = LocalNixStore::content_addressed(
+                    path.name().as_ref(),
+                    &Sha256::digest(b"nar"),
+                    3,
+                )
+                .expect("content addressed path info");
                 Ok(Some(info.info))
             }
             .empty_logs()
@@ -724,6 +744,41 @@ mod tests {
             .map(|r| info.info.store_dir.display(r).to_string())
             .collect();
         assert_eq!(references, vec![INPUT_DRV.to_owned(), SOURCE.to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_connection_pool_closes_its_idle_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let store = LocalNixStore::connect_at(socket.to_str().unwrap(), 2).unwrap();
+        let serve_one = async || {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, write) = tokio::io::split(stream);
+            let _ = harmonia_daemon::server::Builder::new()
+                .set_store_dir(StoreDir::default())
+                .serve_connection(read, write, DaemonRecordingImports(Arc::default()))
+                .await;
+        };
+
+        let use_and_replace = async {
+            drop(store.acquire().await.unwrap());
+            store.clone().reset_connection_pool();
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(serve_one(), use_and_replace)
+        })
+        .await;
+
+        assert!(ended.is_ok(), "the daemon still sees an open connection");
+        let again = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                () = serve_one() => false,
+                acquired = store.acquire() => acquired.is_ok(),
+            }
+        })
+        .await;
+        assert_eq!(again.ok(), Some(true));
     }
 
     #[tokio::test]

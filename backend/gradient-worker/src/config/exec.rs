@@ -51,9 +51,7 @@ pub struct ExecArgs {
     /// until its `memoryMb` fits. `null` uses 80 % of the host memory.
     pub guest_memory_mb: Option<u64>,
 
-    /// Disk space in MB the {file}`/work` disks of the running guests share. An exec job
-    /// waits until its `diskMb` fits. `null` uses 80 % of the free space in
-    /// {file}`<services.gradient.worker.baseDir>/guests` when the worker starts.
+    /// The disk capacity (MB) that the {file}`/work` disks of running guests share. Exec jobs wait until that `diskMb` can fit. `null` can use 80 % of the free space on {file}`<services.gradient.worker.baseDir>/guests`. The system measures the free space again before each guest starts. Space already used by running guests can count as free.
     pub guest_disk_mb: Option<u64>,
 
     /// Size in MB of the writable {file}`/nix/store` disk each guest boots with. It holds the
@@ -229,7 +227,7 @@ pub struct HostResources {
 
 const DEFAULT_BUDGET_PERCENT: u64 = 80;
 
-fn budget_share(amount: u64) -> u64 {
+pub(crate) fn budget_share(amount: u64) -> u64 {
     amount / 100 * DEFAULT_BUDGET_PERCENT + amount % 100 * DEFAULT_BUDGET_PERCENT / 100
 }
 

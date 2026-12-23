@@ -10,26 +10,41 @@ use gradient_wire::types::{GuestCapacity, GuestSize, ResourceAmount};
 
 #[derive(Clone)]
 pub struct GuestBudget {
-    total: GuestSize,
+    total: Arc<Mutex<GuestSize>>,
+    disk_megabytes_now: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     held: Arc<Mutex<GuestSize>>,
 }
 
 impl GuestBudget {
     pub fn new(total: GuestSize) -> Self {
+        Self::with_remeasured_total(total, || None)
+    }
+
+    pub fn with_remeasured_total(
+        total: GuestSize,
+        disk_megabytes_now: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            total,
+            total: Arc::new(Mutex::new(total)),
+            disk_megabytes_now: Arc::new(disk_megabytes_now),
             held: Arc::default(),
         }
     }
 
     pub fn total(&self) -> GuestSize {
-        self.total
+        let measured = (self.disk_megabytes_now)();
+        let mut total = lock(&self.total);
+        if let Some(disk_mb) = measured {
+            total.disk_mb = disk_mb;
+        }
+        *total
     }
 
     pub fn hold(&self, size: GuestSize) -> Option<BudgetHold> {
+        let total = self.total();
         let mut held = lock(&self.held);
         let wanted = add(*held, size);
-        if !within(wanted, self.total) {
+        if !within(wanted, total) {
             return None;
         }
         *held = wanted;
@@ -43,15 +58,16 @@ impl GuestBudget {
     }
 
     pub fn capacity(&self) -> GuestCapacity {
+        let total = self.total();
         let held = *lock(&self.held);
         let amount = |total: u64, held: u64| ResourceAmount {
             total,
             free: total.saturating_sub(held),
         };
         GuestCapacity {
-            cpus: amount(u64::from(self.total.cpus), u64::from(held.cpus)),
-            memory_mb: amount(self.total.memory_mb, held.memory_mb),
-            disk_mb: amount(self.total.disk_mb, held.disk_mb),
+            cpus: amount(u64::from(total.cpus), u64::from(held.cpus)),
+            memory_mb: amount(total.memory_mb, held.memory_mb),
+            disk_mb: amount(total.disk_mb, held.disk_mb),
         }
     }
 
@@ -74,9 +90,10 @@ impl BudgetHold {
     }
 
     pub fn resize(&mut self, size: GuestSize) -> bool {
+        let total = self.budget.total();
         let mut held = lock(&self.budget.held);
         let wanted = add(subtract(*held, self.size), size);
-        if !within(wanted, self.budget.total) {
+        if !within(wanted, total) {
             return false;
         }
         *held = wanted;
@@ -126,6 +143,23 @@ mod tests {
             memory_mb,
             disk_mb,
         }
+    }
+
+    #[test]
+    fn the_disk_total_follows_the_free_space_and_keeps_the_last_known_amount() {
+        let measured = Arc::new(Mutex::new(Some(20_000)));
+        let now = Arc::clone(&measured);
+        let budget =
+            GuestBudget::with_remeasured_total(size(4, 1000, 0), move || *now.lock().unwrap());
+        let first = budget.hold(size(1, 100, 10_000)).unwrap();
+
+        *measured.lock().unwrap() = Some(15_000);
+        assert!(budget.hold(size(1, 100, 10_000)).is_none());
+
+        *measured.lock().unwrap() = None;
+        assert_eq!(budget.capacity().disk_mb.total, 15_000);
+        drop(first);
+        assert!(budget.hold(size(1, 100, 15_000)).is_some());
     }
 
     #[test]

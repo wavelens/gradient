@@ -17,10 +17,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use super::inventory::{advertised, advertised_exec_inventory};
+use super::job::WORK_DISK_IMAGE;
 use super::reattach::{ResumedJob, resumable};
 use super::run_agent_job::HostExecUnits;
 use super::sops::WorkerSecrets;
-use crate::config::{ExecArgs, HostResources, WorkerConfig};
+use crate::config::{ExecArgs, HostResources, WorkerConfig, budget_share};
 
 const BYTES_PER_MB: u64 = 1024 * 1024;
 
@@ -173,9 +174,13 @@ impl VmHostResources {
             guest_bridge_ipv6_subnet,
             &config.exec.nameservers,
         );
-        let total = config
-            .exec
-            .guest_budget(&host_resources(&config.guests_dir())?);
+        let guests_dir = config.guests_dir();
+        let total = config.exec.guest_budget(&host_resources(&guests_dir)?);
+        let budget = match config.exec.guest_disk_mb {
+            Some(_) => GuestBudget::new(total),
+            None => GuestBudget::with_remeasured_total(total, move || disk_budget_mb(&guests_dir)),
+        };
+        let total = budget.total();
         info!(
             cpus = total.cpus,
             memory_mb = total.memory_mb,
@@ -183,7 +188,7 @@ impl VmHostResources {
             "guest budget"
         );
         Ok(Self {
-            pool: GuestPool::new(vm, units, GuestBudget::new(total)),
+            pool: GuestPool::new(vm, units, budget),
             devices,
             addresses,
         })
@@ -196,6 +201,39 @@ async fn reattach(vm: &VmHostResources) -> Result<Vec<ResumedJob>> {
     let plan = plan_reattach(&units, states);
     let busy = gradient_vm::reattach::apply(plan, &vm.pool, &vm.devices, &vm.addresses).await;
     Ok(resumable(busy, vm.pool.units()).await)
+}
+
+fn disk_budget_mb(guests_dir: &Path) -> Option<u64> {
+    let measured = gradient_storage::disk_space_of_dir(guests_dir)
+        .map(|space| space.free_bytes)
+        .and_then(|free| Ok(free + total_allocated_work_bytes(guests_dir)?));
+    match measured {
+        Ok(bytes) => Some(budget_share(bytes / BYTES_PER_MB)),
+        Err(e) => {
+            tracing::warn!(error = %e, "Can't measure the free disk space for guests. Use the last known amount.");
+            None
+        }
+    }
+}
+
+fn total_allocated_work_bytes(guests_dir: &Path) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut bytes = 0;
+    for entry in std::fs::read_dir(guests_dir)? {
+        match std::fs::symlink_metadata(entry?.path().join(WORK_DISK_IMAGE)) {
+            Ok(image) => bytes += image.blocks() * 512,
+            Err(e) if is_path_missing_error(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(bytes)
+}
+
+fn is_path_missing_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 fn host_resources(guests_dir: &Path) -> Result<HostResources> {
