@@ -17,9 +17,9 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use gradient_wire::guest::{GuestConnection, SupervisorReply, SupervisorRequest};
-use rustix::fs::{Gid, Mode, OFlags, Uid};
+use rustix::fs::{Mode, OFlags, Uid};
 use tokio::io::AsyncReadExt;
-use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
@@ -28,13 +28,16 @@ use tracing::{info, warn};
 use crate::addresses::derive_ipv6_address_from_ipv4_host_offset;
 use crate::config::SupervisorConfig;
 use crate::console::{CONSOLE_SOCKET, serve_console};
+use crate::device_file::{copy_between_guest_and_device_file, open_raw_device};
 use crate::guest::guest_mac;
 use crate::guest_dir::OpenedGuestDirectory;
 use crate::state::GuestId;
+use crate::usb::accept_guest_imports;
 use crate::vsock::{VSOCK_SOCKET, send_vsock_connect_line_and_wait_for_ok};
 
 const SYSFS_USB_DEVICES: &str = "/sys/bus/usb/devices";
 const SYSFS_NET: &str = "/sys/class/net";
+const SYSFS_PCI_DEVICES: &str = "/sys/bus/pci/devices";
 pub const GUEST_USER_ID: u32 = 1000;
 const GUEST_NOBODY_ID: u32 = 65534;
 pub const TAP_PREFIX: &str = "gr-tap-";
@@ -48,6 +51,7 @@ const TAP_RECORD_DIRECTORY_LOCK_RETRY_SLEEP_DURATION: Duration = Duration::from_
 const HOST_COMMAND_TIMEOUT_DURATION: Duration = Duration::from_secs(5);
 pub const GUEST_RUN_DIRECTORY_BASE_PATH: &str = "/run/gradient-guests";
 pub const CONTROL_SOCKET: &str = "control.sock";
+const VFIO_DEVICE_LIST_FILE: &str = "vfio-files";
 const CONFIGURED_HOST_DIRECTORY_WALK_START_PATH: &str = "/";
 const REQUIRED_ANCESTOR_OWNER_USER_ID: u32 = 0;
 // A worker module for NixOS can create this bridge table and its set of type ifname . ether_addr . ipv4_addr with the same name.
@@ -158,7 +162,7 @@ struct Host {
     worker_guest_directory: Arc<OpenedGuestDirectory>,
     config: SupervisorConfig,
     children: Mutex<Vec<Child>>,
-    usb_bus_ids: Mutex<Vec<String>>,
+    usb_bus_ids: Arc<Mutex<Vec<String>>>,
     relays: Mutex<JoinSet<()>>,
 }
 
@@ -173,7 +177,7 @@ impl Host {
             worker_guest_directory,
             config,
             children: Mutex::default(),
-            usb_bus_ids: Mutex::default(),
+            usb_bus_ids: Arc::default(),
             relays: Mutex::default(),
         }
     }
@@ -207,8 +211,28 @@ impl Host {
             SupervisorRequest::RelayDevice { path, guest_port } => {
                 self.relay(guest_port, HostEnd::File(PathBuf::from(path)))
             }
-            SupervisorRequest::RelayUsbip { guest_port } => self.relay(guest_port, HostEnd::Usbipd),
+            SupervisorRequest::RelayUsbip { guest_port } => {
+                let bound_bus_ids = Arc::clone(&self.usb_bus_ids);
+                self.relay(guest_port, HostEnd::Usbipd { bound_bus_ids })
+            }
+            SupervisorRequest::PrepareVfio { bdf } => self.give_vfio_file_to_hypervisor_user(&bdf),
         }
+    }
+
+    fn give_vfio_file_to_hypervisor_user(&self, bdf: &str) -> Result<SupervisorReply> {
+        let path = vfio_group_path(Path::new(SYSFS_PCI_DEVICES), bdf)?;
+        let hypervisor_user_id = self.worker_guest_directory.socket_owner_user_id()?;
+        let list = guest_supervisor_directory_path(&self.guest_id).join(VFIO_DEVICE_LIST_FILE);
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&list)
+            .and_then(|mut file| writeln!(file, "{}", path.display()))
+            .with_context(|| format!("write {}", list.display()))?;
+        std::os::unix::fs::chown(&path, Some(hypervisor_user_id), None)
+            .with_context(|| format!("hand {} to user {hypervisor_user_id}", path.display()))?;
+        Ok(SupervisorReply::Done)
     }
 
     async fn prepare_mount(&self, tag: &str, read_only: bool) -> Result<SupervisorReply> {
@@ -235,7 +259,7 @@ impl Host {
         )?;
         lock(&self.children).push(child);
         wait_for_socket(&socket).await?;
-        share(&socket, self.worker_guest_directory.worker_group_id())?;
+        share(&socket, self.worker_guest_directory.hypervisor_group_id())?;
         Ok(SupervisorReply::MountSocket {
             path: socket.display().to_string(),
         })
@@ -271,6 +295,12 @@ impl Host {
         {
             warn!(error = %format!("{e:#}"), "Failed to release the taps of guests that no longer run. A retry runs at the next start or stop of any guest on the host.");
         }
+        check_tap_owner_not_running(
+            Path::new(GUEST_TAP_MAC_IPV4_NFTABLES_SET_ELEMENT_DIRECTORY_PATH),
+            Path::new(GUEST_RUN_DIRECTORY_BASE_PATH),
+            name,
+            &self.guest_id,
+        )?;
         delete_leftover_tap_record_nft_elements_file_and_device_for_tap_name(
             &RealHostCommand,
             Path::new(GUEST_TAP_MAC_IPV4_NFTABLES_SET_ELEMENT_DIRECTORY_PATH),
@@ -288,9 +318,12 @@ impl Host {
             (
                 &self
                     .worker_guest_directory
-                    .guest_directory_owner_user_id()
+                    .socket_owner_user_id()?
                     .to_string(),
-                &self.worker_guest_directory.worker_group_id().to_string(),
+                &self
+                    .worker_guest_directory
+                    .hypervisor_group_id()
+                    .to_string(),
             ),
             self.config.guest_bridge_ipv6_subnet.is_some(),
         )
@@ -354,7 +387,9 @@ async fn serve(host: Arc<Host>, stream: UnixStream) {
 
 enum HostEnd {
     File(PathBuf),
-    Usbipd,
+    Usbipd {
+        bound_bus_ids: Arc<Mutex<Vec<String>>>,
+    },
 }
 
 async fn relay_loop(
@@ -375,26 +410,31 @@ async fn relay_once(
     guest_port: u32,
     host_end: &HostEnd,
 ) -> Result<()> {
-    let stream = worker_guest_directory
-        .connect_to_worker_owned_socket_in_guest_directory_without_following_symlinks(VSOCK_SOCKET)
-        .await?;
-    let mut guest = send_vsock_connect_line_and_wait_for_ok(stream, guest_port).await?;
+    let connect_guest = || async {
+        let stream = worker_guest_directory
+            .connect_to_hypervisor_socket(VSOCK_SOCKET)
+            .await?;
+        send_vsock_connect_line_and_wait_for_ok(stream, guest_port).await
+    };
     match host_end {
         HostEnd::File(path) => {
-            let mut file = tokio::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .await
-                .with_context(|| format!("open {}", path.display()))?;
-            tokio::io::copy_bidirectional(&mut guest, &mut file).await?;
+            let guest = connect_guest().await?;
+            let device = open_raw_device(path)?;
+            Ok(copy_between_guest_and_device_file(guest, device).await?)
         }
-        HostEnd::Usbipd => {
-            let mut usbipd = TcpStream::connect(USBIPD).await?;
-            tokio::io::copy_bidirectional(&mut guest, &mut usbipd).await?;
+        HostEnd::Usbipd { bound_bus_ids } => {
+            accept_guest_imports(connect_guest, USBIPD, bound_bus_ids).await
         }
     }
-    Ok(())
+}
+
+fn vfio_group_path(sysfs_pci_devices: &Path, bdf: &str) -> Result<PathBuf> {
+    let group = std::fs::read_link(sysfs_pci_devices.join(bdf).join("iommu_group"))
+        .with_context(|| format!("PCI device {bdf} has no IOMMU group"))?;
+    let group = group
+        .file_name()
+        .with_context(|| format!("PCI device {bdf} has no IOMMU group"))?;
+    Ok(Path::new("/dev/vfio").join(group))
 }
 
 pub fn check_request(
@@ -454,6 +494,16 @@ pub fn check_request(
             ensure!(
                 !bound_usb.is_empty(),
                 "no USB device is bound for this guest"
+            );
+            Ok(())
+        }
+        SupervisorRequest::PrepareVfio { bdf } => {
+            ensure!(
+                config
+                    .devices
+                    .iter()
+                    .any(|device| device.vfio.contains(bdf)),
+                "The configuration does not include PCI device {bdf}"
             );
             Ok(())
         }
@@ -567,7 +617,7 @@ fn open_host_mount_directory_and_create_job_directory_owned_by_worker(
     rustix::fs::fchown(
         &job_directory,
         Some(Uid::from_raw(worker_user_id)),
-        Some(Gid::from_raw(worker_guest_directory.worker_group_id())),
+        Some(rustix::process::getegid()),
     )
     .with_context(|| format!("Assign {name} in mount {tag:?} to the worker user"))?;
     Ok(job_directory)
@@ -1083,6 +1133,28 @@ async fn delete_leftover_tap_record_nft_elements_file_and_device_for_tap_name(
     .await
 }
 
+fn check_tap_owner_not_running(
+    record_directory: &Path,
+    guest_runtime_base_directory_path: &Path,
+    tap_interface_name: &str,
+    guest_id: &GuestId,
+) -> Result<()> {
+    if let Some(TapRecordFileReadResult::ValidThreeLineRecordFile(record)) =
+        read_tap_record_from_directory(record_directory, tap_interface_name)?
+    {
+        ensure!(
+            record.guest_id == *guest_id
+                || is_guest_systemd_runtime_directory_missing(
+                    guest_runtime_base_directory_path,
+                    &record.guest_id,
+                ),
+            "tap {tap_interface_name} still has guest {} as its owner",
+            record.guest_id
+        );
+    }
+    Ok(())
+}
+
 async fn write_tap_record_then_create_tap_device(
     host: &impl TapReleaseHostCommands,
     record_directory: &Path,
@@ -1218,10 +1290,11 @@ pub fn release_guest_taps_and_sync_ipv6_neighbours_after_supervisor_stop(
     guest_id: &GuestId,
     config: &SupervisorConfig,
 ) -> Result<()> {
+    let vfio_result = restore_vfio_owners(&guest_supervisor_directory_path(guest_id));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
+    let taps_result = runtime.block_on(async {
         let locked_tap_record_directory_file = lock_tap_record_directory().await?;
         let release_result =
             release_taps_for_stopping_guest_missing_runtime_directory_and_unparsable_records(
@@ -1237,7 +1310,25 @@ pub fn release_guest_taps_and_sync_ipv6_neighbours_after_supervisor_stop(
         };
         drop(locked_tap_record_directory_file);
         release_result.and(sync_result)
-    })
+    });
+    vfio_result.and(taps_result)
+}
+
+fn restore_vfio_owners(guest_supervisor_directory_path: &Path) -> Result<()> {
+    let list = guest_supervisor_directory_path.join(VFIO_DEVICE_LIST_FILE);
+    let paths = match std::fs::read_to_string(&list) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        read => read.with_context(|| format!("read {}", list.display()))?,
+    };
+    let mut first_error = None;
+    for path in paths.lines() {
+        if let Err(e) = std::os::unix::fs::chown(path, Some(0), None) {
+            first_error.get_or_insert_with(|| {
+                anyhow::Error::new(e).context(format!("return {path} to root"))
+            });
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn tap_record_file_path(record_directory: &Path, tap_interface_name: &str) -> Result<PathBuf> {
@@ -1948,6 +2039,13 @@ mod tests {
                     projects: gradient_wire::host_resource_project_access::WorkerResourceProjectAccess::EveryProject,
                     dev: None,
                     usb: Some("1d6b:0002".to_owned()),
+                },
+                DeviceConfig {
+                    name: "gpu".to_owned(),
+                    vfio: vec!["0000:17:00.0".to_owned()],
+                    projects: gradient_wire::host_resource_project_access::WorkerResourceProjectAccess::EveryProject,
+                    dev: None,
+                    usb: None,
                 },
             ],
             mounts: vec![
@@ -3280,6 +3378,54 @@ mod tests {
         assert!(lock(&host.existing_nftables_set_elements).is_empty());
     }
 
+    #[test]
+    fn a_tap_of_another_running_guest_is_refused_until_that_guest_is_gone() {
+        let records = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let (owner, other) = (GuestId::new(), GuestId::new());
+        write_tap_record_file_to_temp_record_dir_and_return_record(records.path(), 7, &owner);
+        create_guest_runtime_directory_under_temp_base(runtime.path(), &owner);
+        let check = |guest_id| {
+            check_tap_owner_not_running(records.path(), runtime.path(), "gr-tap-7", guest_id)
+        };
+
+        assert!(check(&other).is_err());
+        assert!(check(&owner).is_ok());
+        std::fs::remove_dir(runtime.path().join(owner.to_string())).unwrap();
+        assert!(check(&other).is_ok());
+    }
+
+    #[test]
+    fn every_listed_vfio_file_goes_back_to_root_after_a_supervisor_stop() {
+        let run_dir = tempfile::tempdir().unwrap();
+        restore_vfio_owners(run_dir.path()).unwrap();
+
+        std::fs::write(
+            run_dir.path().join(VFIO_DEVICE_LIST_FILE),
+            "/nonexistent/12\n/nonexistent/13\n",
+        )
+        .unwrap();
+        let error = restore_vfio_owners(run_dir.path()).unwrap_err();
+        assert_eq!(error.to_string(), "return /nonexistent/12 to root");
+    }
+
+    #[test]
+    fn the_vfio_file_of_a_pci_device_is_found_by_its_iommu_group() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let device = sysfs.path().join("0000:17:00.0");
+        std::fs::create_dir(&device).unwrap();
+        assert!(vfio_group_path(sysfs.path(), "0000:17:00.0").is_err());
+        std::os::unix::fs::symlink(
+            "../../../../kernel/iommu_groups/12",
+            device.join("iommu_group"),
+        )
+        .unwrap();
+        assert_eq!(
+            vfio_group_path(sysfs.path(), "0000:17:00.0").unwrap(),
+            Path::new("/dev/vfio/12")
+        );
+    }
+
     #[tokio::test]
     async fn tap_record_stays_when_guest_runtime_directory_exists_during_other_guest_tap_prepare_and_third_guest_cleanup()
      {
@@ -3618,5 +3764,10 @@ mod tests {
         assert!(!allowed(bind("046d:c52b")));
         assert!(allowed(unbind("1-2")));
         assert!(!allowed(unbind("3-1")));
+        let vfio = |bdf: &str| SupervisorRequest::PrepareVfio {
+            bdf: bdf.to_owned(),
+        };
+        assert!(allowed(vfio("0000:17:00.0")));
+        assert!(!allowed(vfio("0000:00:02.0")));
     }
 }

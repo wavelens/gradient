@@ -64,9 +64,7 @@ pub fn console_tail(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 async fn connect_serial(worker_guest_directory: &OpenedGuestDirectory) -> UnixStream {
     loop {
         match worker_guest_directory
-            .connect_to_worker_owned_socket_in_guest_directory_without_following_symlinks(
-                SERIAL_SOCKET,
-            )
+            .connect_to_hypervisor_socket(SERIAL_SOCKET)
             .await
         {
             Ok(stream) => return stream,
@@ -202,6 +200,13 @@ impl ConsoleLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guest_dir::SOCKET_DIR;
+
+    fn listen_on_serial_console(guest_dir: &Path) -> UnixListener {
+        let sockets = guest_dir.join(SOCKET_DIR);
+        std::fs::create_dir(&sockets).unwrap();
+        UnixListener::bind(sockets.join(SERIAL_SOCKET)).unwrap()
+    }
 
     async fn read_exactly(link: &mut ConsoleLink, want: &[u8]) {
         let mut got = Vec::new();
@@ -214,7 +219,7 @@ mod tests {
     #[tokio::test]
     async fn a_console_client_gets_the_tail_then_live_output() {
         let dir = tempfile::tempdir().unwrap();
-        let serial = UnixListener::bind(dir.path().join(SERIAL_SOCKET)).unwrap();
+        let serial = listen_on_serial_console(dir.path());
         let clients = UnixListener::bind(dir.path().join(CONSOLE_SOCKET)).unwrap();
         let log = dir.path().join(CONSOLE_LOG);
         let opened_guest_directory =
@@ -250,7 +255,7 @@ mod tests {
     #[tokio::test]
     async fn test_guest_console_log_stays_below_size_limit_and_keeps_newest_output() {
         let dir = tempfile::tempdir().unwrap();
-        let serial = UnixListener::bind(dir.path().join(SERIAL_SOCKET)).unwrap();
+        let serial = listen_on_serial_console(dir.path());
         let clients = UnixListener::bind(dir.path().join(CONSOLE_SOCKET)).unwrap();
         let log = dir.path().join(CONSOLE_LOG);
         let opened_guest_directory =
@@ -304,12 +309,7 @@ mod tests {
                 .join(CONSOLE_LOG),
         )
         .unwrap();
-        let serial = UnixListener::bind(
-            worker_writable_guest_directory_tempdir
-                .path()
-                .join(SERIAL_SOCKET),
-        )
-        .unwrap();
+        let serial = listen_on_serial_console(worker_writable_guest_directory_tempdir.path());
         let clients =
             UnixListener::bind(temporary_supervisor_directory.path().join(CONSOLE_SOCKET)).unwrap();
         let log = temporary_supervisor_directory.path().join(CONSOLE_LOG);

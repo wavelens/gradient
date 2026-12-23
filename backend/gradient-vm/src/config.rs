@@ -4,12 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gradient_wire::host_resource_project_access::WorkerResourceProjectAccess;
 use ipnet::{Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 
+use crate::devices::KVM;
 use crate::state::GuestId;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -112,7 +113,30 @@ pub fn check_mount_list(mounts: &[MountConfig]) -> Result<(), String> {
     })
 }
 
-pub fn check_device(device: &DeviceConfig) -> Result<(), String> {
+pub fn check_device_list(devices: &[DeviceConfig]) -> Result<(), String> {
+    let mut names_by_host_device = std::collections::HashMap::new();
+    for device in devices {
+        check_device(device)?;
+        let vfio = device.vfio.iter().map(|bdf| format!("vfio:{bdf}"));
+        let dev = device
+            .dev
+            .iter()
+            .filter(|dev| dev.as_path() != Path::new(KVM));
+        let dev = dev.map(|dev| format!("dev:{}", dev.display()));
+        let usb = device.usb.iter().map(|usb| format!("usb:{usb}"));
+        for host_device in vfio.chain(dev).chain(usb) {
+            if let Some(other) = names_by_host_device.insert(host_device.clone(), &device.name) {
+                return Err(format!(
+                    "devices {other:?} and {:?} both use {host_device}. Each host device can belong to one entry only.",
+                    device.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_device(device: &DeviceConfig) -> Result<(), String> {
     let sources = [
         !device.vfio.is_empty(),
         device.dev.is_some(),
@@ -153,6 +177,28 @@ mod tests {
         }
         assert!(check_mount_name(&mount_config_with_given_name(&"a".repeat(65))).is_err());
         assert!(check_mount_name(&mount_config_with_given_name("datasets_2-ro")).is_ok());
+    }
+
+    #[test]
+    fn one_host_device_in_two_entries_is_refused_except_for_kvm() {
+        let device =
+            |name: &str, vfio: &[&str], dev: Option<&str>, usb: Option<&str>| DeviceConfig {
+                name: name.to_owned(),
+                projects: WorkerResourceProjectAccess::EveryProject,
+                vfio: vfio.iter().map(|&bdf| bdf.to_owned()).collect(),
+                dev: dev.map(PathBuf::from),
+                usb: usb.map(str::to_owned),
+            };
+        let gpu = device("gpu", &["0000:17:00.0", "0000:18:00.0"], None, None);
+        let shared_gpu = device("gpu-large", &["0000:18:00.0"], None, None);
+        let kvm = device("kvm", &[], Some("/dev/kvm"), None);
+        let nested = device("nested", &[], Some("/dev/kvm"), None);
+        let token = device("token", &[], None, Some("1050:0407"));
+
+        assert!(check_device_list(&[gpu.clone(), kvm, nested, token.clone()]).is_ok());
+        assert!(check_device_list(&[token.clone(), token]).is_err());
+        let error = check_device_list(&[gpu, shared_gpu]).unwrap_err();
+        assert!(error.contains("vfio:0000:18:00.0"), "{error}");
     }
 
     #[test]

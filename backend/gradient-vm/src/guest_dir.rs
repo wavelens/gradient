@@ -5,6 +5,7 @@
  */
 
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path};
 
 use anyhow::{Context, Result, ensure};
@@ -12,10 +13,13 @@ use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 use tokio::net::UnixStream;
 
+pub(crate) const SOCKET_DIR: &str = "sockets";
+pub(crate) const API_SOCKET: &str = "api.sock";
+
 pub(crate) struct OpenedGuestDirectory {
     directory_file_descriptor: OwnedFd,
     guest_directory_owner_user_id: u32,
-    worker_group_id: u32,
+    hypervisor_group_id: u32,
 }
 
 impl OpenedGuestDirectory {
@@ -38,7 +42,7 @@ impl OpenedGuestDirectory {
         Ok(Self {
             directory_file_descriptor,
             guest_directory_owner_user_id: owner.st_uid,
-            worker_group_id: owner.st_gid,
+            hypervisor_group_id: owner.st_gid,
         })
     }
 
@@ -46,34 +50,79 @@ impl OpenedGuestDirectory {
         self.guest_directory_owner_user_id
     }
 
-    pub(crate) fn worker_group_id(&self) -> u32 {
-        self.worker_group_id
+    pub(crate) fn hypervisor_group_id(&self) -> u32 {
+        self.hypervisor_group_id
     }
 
-    pub(crate) async fn connect_to_worker_owned_socket_in_guest_directory_without_following_symlinks(
-        &self,
-        name: &str,
-    ) -> Result<UnixStream> {
-        let socket = rustix::fs::openat(
-            self,
-            name,
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .with_context(|| {
-            format!("Open {name} in the guest directory without following symlinks")
-        })?;
-        let socket_stat = rustix::fs::fstat(&socket)
-            .with_context(|| format!("Read the type and owner of {name}"))?;
-        error_if_file_is_not_worker_owned_socket(
-            FileType::from_raw_mode(socket_stat.st_mode),
-            socket_stat.st_uid,
-            self.guest_directory_owner_user_id,
-        )?;
-        UnixStream::connect(format!("/proc/self/fd/{}", socket.as_raw_fd()))
+    pub(crate) fn socket_owner_user_id(&self) -> Result<u32> {
+        self.open_hypervisor_socket(API_SOCKET)
+            .map(|(_, owner_user_id)| owner_user_id)
+    }
+
+    pub(crate) async fn connect_to_hypervisor_socket(&self, name: &str) -> Result<UnixStream> {
+        let (socket, _) = self.open_hypervisor_socket(name)?;
+        connect_unix_socket_fd(&socket)
             .await
             .with_context(|| format!("Connect to {name}"))
     }
+
+    fn open_hypervisor_socket(&self, name: &str) -> Result<(OwnedFd, u32)> {
+        let sockets = rustix::fs::openat(
+            self,
+            SOCKET_DIR,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| {
+            format!("Open {SOCKET_DIR} in the guest directory without following symlinks")
+        })?;
+        let (socket, owner_user_id) = open_socket_no_follow_with_owner(&sockets, Path::new(name))?;
+        error_if_socket_owner_is_root(owner_user_id)?;
+        Ok((socket, owner_user_id))
+    }
+}
+
+pub(crate) async fn connect_unix_socket_no_symlink(socket: &Path) -> Result<UnixStream> {
+    let (opened, _) = open_socket_no_follow_with_owner(rustix::fs::CWD, socket)?;
+    connect_unix_socket_fd(&opened)
+        .await
+        .with_context(|| format!("connect to {}", socket.display()))
+}
+
+async fn connect_unix_socket_fd(socket: &OwnedFd) -> std::io::Result<UnixStream> {
+    UnixStream::connect(format!("/proc/self/fd/{}", socket.as_raw_fd())).await
+}
+
+fn open_socket_no_follow_with_owner(directory: impl AsFd, path: &Path) -> Result<(OwnedFd, u32)> {
+    let socket = rustix::fs::openat(
+        directory,
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("open {} without following symlinks", path.display()))?;
+    let stat = rustix::fs::fstat(&socket)
+        .with_context(|| format!("Read the type and owner of {}", path.display()))?;
+    ensure!(
+        FileType::from_raw_mode(stat.st_mode) == FileType::Socket,
+        "{} is not a socket",
+        path.display()
+    );
+    Ok((socket, stat.st_uid))
+}
+
+pub(crate) fn give_hypervisor_group_access(
+    guests_dir: &Path,
+    path: &Path,
+    mode: u32,
+) -> Result<()> {
+    let group = std::fs::metadata(guests_dir)
+        .with_context(|| format!("Read the group of {}", guests_dir.display()))?
+        .gid();
+    std::os::unix::fs::chown(path, None, Some(group))
+        .with_context(|| format!("hand {} to group {group}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("open {} to group {group}", path.display()))
 }
 
 fn open_absolute_directory_without_following_symlinks(dir: &Path) -> rustix::io::Result<OwnedFd> {
@@ -94,14 +143,10 @@ fn open_absolute_directory_without_following_symlinks(dir: &Path) -> rustix::io:
     )
 }
 
-fn error_if_file_is_not_worker_owned_socket(
-    file_type: FileType,
-    owner_user_id: u32,
-    worker_user_id: u32,
-) -> Result<()> {
+fn error_if_socket_owner_is_root(owner_user_id: u32) -> Result<()> {
     ensure!(
-        file_type == FileType::Socket && owner_user_id == worker_user_id,
-        "file is not a socket owned by the worker user"
+        owner_user_id != 0,
+        "socket has the owner root, not a hypervisor user"
     );
     Ok(())
 }
@@ -122,8 +167,6 @@ fn error_if_guest_directory_owner_is_root(owner_user_id: u32) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
-
     use super::*;
     use crate::console::SERIAL_SOCKET;
 
@@ -351,13 +394,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let guest = root.join("guest");
-        std::fs::create_dir(&guest).unwrap();
+        let sockets = guest.join(SOCKET_DIR);
+        std::fs::create_dir_all(&sockets).unwrap();
         let unix_socket_path_outside_guest_dir = root.join("outside.sock");
         let listener_bound_outside_guest_directory =
             tokio::net::UnixListener::bind(&unix_socket_path_outside_guest_dir).unwrap();
         std::os::unix::fs::symlink(
             &unix_socket_path_outside_guest_dir,
-            guest.join(SERIAL_SOCKET),
+            sockets.join(SERIAL_SOCKET),
         )
         .unwrap();
         let opened_guest_directory =
@@ -368,9 +412,12 @@ mod tests {
 
         assert!(
             opened_guest_directory
-                .connect_to_worker_owned_socket_in_guest_directory_without_following_symlinks(
-                    SERIAL_SOCKET
-                )
+                .connect_to_hypervisor_socket(SERIAL_SOCKET)
+                .await
+                .is_err()
+        );
+        assert!(
+            connect_unix_socket_no_symlink(&sockets.join(SERIAL_SOCKET))
                 .await
                 .is_err()
         );
@@ -389,12 +436,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let guest = root.join("guest");
-        std::fs::create_dir(&guest).unwrap();
+        let sockets = guest.join(SOCKET_DIR);
+        std::fs::create_dir_all(&sockets).unwrap();
         let unix_socket_path_outside_guest_dir = root.join("outside.sock");
         let _listener_bound_outside_guest_directory =
             tokio::net::UnixListener::bind(&unix_socket_path_outside_guest_dir).unwrap();
         let _listener_bound_on_real_socket_file_in_guest_directory =
-            tokio::net::UnixListener::bind(guest.join(SERIAL_SOCKET)).unwrap();
+            tokio::net::UnixListener::bind(sockets.join(SERIAL_SOCKET)).unwrap();
         let opened_guest_directory =
             OpenedGuestDirectory::open_guest_directory_without_symlink_and_reject_root_owner(
                 &guest,
@@ -402,38 +450,72 @@ mod tests {
             .unwrap();
         assert!(
             opened_guest_directory
-                .connect_to_worker_owned_socket_in_guest_directory_without_following_symlinks(
-                    SERIAL_SOCKET
-                )
+                .connect_to_hypervisor_socket(SERIAL_SOCKET)
                 .await
                 .is_ok()
         );
 
-        std::fs::remove_file(guest.join(SERIAL_SOCKET)).unwrap();
+        std::fs::remove_file(sockets.join(SERIAL_SOCKET)).unwrap();
         std::os::unix::fs::symlink(
             &unix_socket_path_outside_guest_dir,
-            guest.join(SERIAL_SOCKET),
+            sockets.join(SERIAL_SOCKET),
         )
         .unwrap();
 
         assert!(
             opened_guest_directory
-                .connect_to_worker_owned_socket_in_guest_directory_without_following_symlinks(
-                    SERIAL_SOCKET
-                )
+                .connect_to_hypervisor_socket(SERIAL_SOCKET)
                 .await
                 .is_err()
         );
     }
 
+    #[tokio::test]
+    async fn a_socket_behind_a_symlinked_socket_directory_and_a_regular_file_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (guest, elsewhere) = (root.join("guest"), root.join("elsewhere"));
+        std::fs::create_dir(&guest).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let _listener = tokio::net::UnixListener::bind(elsewhere.join(API_SOCKET)).unwrap();
+        std::fs::write(elsewhere.join(SERIAL_SOCKET), b"").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, guest.join(SOCKET_DIR)).unwrap();
+        let opened =
+            OpenedGuestDirectory::open_guest_directory_without_symlink_and_reject_root_owner(
+                &guest,
+            )
+            .unwrap();
+
+        assert!(opened.socket_owner_user_id().is_err());
+
+        std::fs::remove_file(guest.join(SOCKET_DIR)).unwrap();
+        std::fs::rename(&elsewhere, guest.join(SOCKET_DIR)).unwrap();
+        assert_eq!(
+            opened.socket_owner_user_id().unwrap(),
+            std::fs::metadata(&guest).unwrap().uid()
+        );
+        let error = opened
+            .connect_to_hypervisor_socket(SERIAL_SOCKET)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is not a socket"), "{error}");
+        assert!(error_if_socket_owner_is_root(0).is_err());
+    }
+
     #[test]
-    fn test_pure_check_accepts_socket_with_worker_uid_and_rejects_other_uid_symlink_or_regular_file()
-     {
-        assert!(error_if_file_is_not_worker_owned_socket(FileType::Socket, 1000, 1000).is_ok());
-        assert!(error_if_file_is_not_worker_owned_socket(FileType::Socket, 0, 1000).is_err());
-        assert!(error_if_file_is_not_worker_owned_socket(FileType::Symlink, 1000, 1000).is_err());
-        assert!(
-            error_if_file_is_not_worker_owned_socket(FileType::RegularFile, 1000, 1000).is_err()
+    fn the_hypervisor_group_can_pass_the_guest_directory_but_not_list_it() {
+        let guests_dir = tempfile::tempdir().unwrap();
+        let guest = guests_dir.path().join("guest");
+        std::fs::create_dir(&guest).unwrap();
+
+        give_hypervisor_group_access(guests_dir.path(), &guest, 0o710).unwrap();
+
+        let metadata = std::fs::metadata(&guest).unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o710);
+        assert_eq!(
+            metadata.gid(),
+            std::fs::metadata(guests_dir.path()).unwrap().gid()
         );
     }
 

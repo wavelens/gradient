@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use gradient_wire::guest::{
-    AGENT_RELAY_PORT_BASE, GuestConnection, GuestNetwork, GuestRelay, GuestRelayKind,
-    SupervisorReply, SupervisorRequest,
+    AGENT_RELAY_PORT_BASE, FIRST_PREPARE_VFIO_VERSION, GuestConnection, GuestNetwork, GuestRelay,
+    GuestRelayKind, SupervisorReply, SupervisorRequest,
 };
 use gradient_wire::types::GuestSize;
 use serde::Serialize;
@@ -24,6 +24,9 @@ use crate::agent::{GUEST_BOOT_TIMEOUT, GuestBootError, wait_ready};
 use crate::config::{MountConfig, VmConfig};
 use crate::console::{CONSOLE_LOG, console_tail};
 use crate::devices::DeviceUnit;
+use crate::guest_dir::{
+    API_SOCKET, SOCKET_DIR, connect_unix_socket_no_symlink, give_hypervisor_group_access,
+};
 use crate::hypervisor::{GuestImage, HypervisorApi, vm_config};
 use crate::state::{GuestId, GuestState, HeldDevice, StoredRelay, write_state};
 use crate::supervisor::{
@@ -55,6 +58,7 @@ pub struct PluggedDevices {
 
 pub struct Guest {
     state: GuestState,
+    guests_dir: PathBuf,
     dir: PathBuf,
     api: HypervisorApi,
     control: Option<GuestConnection<UnixStream>>,
@@ -68,6 +72,7 @@ impl Guest {
         Guest {
             api: HypervisorApi::new(state.api_socket.clone()),
             state,
+            guests_dir: config.guests_dir.clone(),
             dir,
             control: None,
             bridge: config.bridge.clone(),
@@ -84,11 +89,14 @@ impl Guest {
     ) -> Result<Guest, GuestBootError> {
         let guest_id = GuestId::new();
         let dir = config.guests_dir.join(guest_id.to_string());
+        std::fs::create_dir_all(&config.guests_dir)
+            .and_then(|()| std::fs::create_dir(&dir))
+            .map_err(|e| GuestBootError(format!("create {}: {e}", dir.display())))?;
         let state = GuestState {
             unit: unit_name(&guest_id),
             guest_id,
             cid,
-            api_socket: dir.join("api.sock"),
+            api_socket: dir.join(SOCKET_DIR).join(API_SOCKET),
             address: None,
             tap: None,
             job: None,
@@ -99,6 +107,7 @@ impl Guest {
             per_job_dirs: Vec::new(),
             size: image.size(),
             image: Some(image.image.clone()),
+            has_nested_virtualization: image.has_nested_virtualization,
         };
         let mut guest = Guest::from_state(config, state);
         let started = match guest.start_unit(units).await {
@@ -131,7 +140,7 @@ impl Guest {
     }
 
     pub fn vsock_socket(&self) -> PathBuf {
-        self.dir.join(VSOCK_SOCKET)
+        self.state.api_socket.with_file_name(VSOCK_SOCKET)
     }
 
     pub fn console_tail(&self, max: u64) -> String {
@@ -218,17 +227,18 @@ impl Guest {
     }
 
     async fn start_unit(&self, units: &GuestUnits) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)
-            .with_context(|| format!("create {}", self.dir.display()))?;
-        std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o770))
-            .with_context(|| format!("open {} to the guest unit", self.dir.display()))?;
+        let sockets = self.dir.join(SOCKET_DIR);
+        std::fs::create_dir(&sockets).with_context(|| format!("create {}", sockets.display()))?;
+        give_hypervisor_group_access(&self.guests_dir, &sockets, 0o770)?;
+        give_hypervisor_group_access(&self.guests_dir, &self.dir, 0o710)?;
         self.save()?;
         units.start(&self.state.guest_id).await
     }
 
     async fn start_vm(&mut self, image: &GuestImage, store_mb: u64) -> Result<()> {
-        wait_until_socket_accepts_connections(&self.dir.join("api.sock")).await?;
-        create_writable_store(&self.dir, store_mb).await?;
+        wait_until_socket_accepts_connections(&self.state.api_socket).await?;
+        let store = create_writable_store(&self.dir, store_mb).await?;
+        give_hypervisor_group_access(&self.guests_dir, &store, 0o660)?;
 
         let guest = &self.state.guest_id;
         self.api
@@ -252,6 +262,10 @@ impl Guest {
         for (class, unit) in units {
             let handle = match unit {
                 DeviceUnit::Vfio(bdf) => {
+                    if self.connection().await?.version() >= FIRST_PREPARE_VFIO_VERSION {
+                        self.request(SupervisorRequest::PrepareVfio { bdf: bdf.clone() })
+                            .await?;
+                    }
                     let path = format!("/sys/bus/pci/devices/{bdf}/");
                     let info = self.api.vm_add_device(&path, &vfio_id(vfio)).await?;
                     vfio += 1;
@@ -311,7 +325,8 @@ impl Guest {
         self.save()
     }
 
-    pub async fn add_disk(&self, id: &str, path: &Path) -> Result<()> {
+    async fn add_disk(&self, id: &str, path: &Path) -> Result<()> {
+        give_hypervisor_group_access(&self.guests_dir, path, 0o660)?;
         self.api.vm_add_disk(path, id).await.map(drop)
     }
 
@@ -362,8 +377,8 @@ impl Guest {
         self.save()
     }
 
-    async fn request(&mut self, request: SupervisorRequest) -> Result<SupervisorReply> {
-        let control = match &mut self.control {
+    async fn connection(&mut self) -> Result<&mut GuestConnection<UnixStream>> {
+        let control = match self.control.take() {
             Some(control) => control,
             None => {
                 let socket =
@@ -371,9 +386,14 @@ impl Guest {
                 let stream = UnixStream::connect(&socket)
                     .await
                     .with_context(|| format!("connect to {}", socket.display()))?;
-                self.control.insert(GuestConnection::agree(stream).await?)
+                GuestConnection::agree(stream).await?
             }
         };
+        Ok(self.control.insert(control))
+    }
+
+    async fn request(&mut self, request: SupervisorRequest) -> Result<SupervisorReply> {
+        let control = self.connection().await?;
         control.send(&request).await?;
         match control.recv::<SupervisorReply>().await? {
             Some(SupervisorReply::Failed { message }) => Err(anyhow!(message)),
@@ -430,11 +450,48 @@ pub fn remove_guest_dirs(
         .map(PathBuf::as_path)
         .filter(|path| is_direct_child_of_per_job_mount_path(mounts, path));
     for dir in per_job_dirs.chain([dir]) {
-        if let Err(e) = std::fs::remove_dir_all(dir)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            warn!(dir = %dir.display(), error = %e, "could not remove a guest directory");
+        remove_dir_tree_with_owner_access(dir);
+    }
+}
+
+pub(crate) fn delete_dirs_of_missing_guests(mounts: &[MountConfig], guests_dir: &Path) {
+    for mount in mounts.iter().filter(|mount| mount.per_job) {
+        let Ok(entries) = std::fs::read_dir(&mount.path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let is_guest_id = name
+                .to_str()
+                .is_some_and(|id| id.parse::<GuestId>().is_ok());
+            if is_guest_id && !guests_dir.join(&name).exists() {
+                remove_dir_tree_with_owner_access(&entry.path());
+            }
         }
+    }
+}
+
+fn remove_dir_tree_with_owner_access(dir: &Path) {
+    let removed = match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mut pending = vec![dir.to_owned()];
+            while let Some(dir) = pending.pop() {
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                let entries = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+                pending.extend(
+                    entries
+                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                        .map(|entry| entry.path()),
+                );
+            }
+            std::fs::remove_dir_all(dir)
+        }
+        removed => removed,
+    };
+    if let Err(e) = removed
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(dir = %dir.display(), error = %e, "could not remove a guest directory");
     }
 }
 
@@ -464,13 +521,13 @@ fn vfio_id(n: usize) -> String {
 async fn wait_until_socket_accepts_connections(socket: &Path) -> Result<()> {
     let deadline = tokio::time::Instant::now() + SOCKET_WAIT;
     loop {
-        let refused = match UnixStream::connect(socket).await {
+        let refused = match connect_unix_socket_no_symlink(socket).await {
             Ok(_) => return Ok(()),
             Err(e) => e,
         };
         if tokio::time::Instant::now() >= deadline {
             bail!(
-                "{} not usable within {}s ({refused})",
+                "{} not usable within {}s ({refused:#})",
                 socket.display(),
                 SOCKET_WAIT.as_secs()
             );
@@ -542,6 +599,33 @@ mod tests {
         assert!(elsewhere.exists());
         assert!(nested.exists());
         assert!(root.path().join("scratch").exists());
+    }
+
+    #[test]
+    fn a_job_directory_without_permissions_and_directories_of_missing_guests_are_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let mounts = [scratch_mount(root.path())];
+        let guests_dir = root.path().join("guests");
+        let scratch = root.path().join("scratch");
+        let (live, missing) = (GuestId::new().to_string(), GuestId::new().to_string());
+        for path in [
+            guests_dir.join(&live),
+            scratch.join(&live),
+            scratch.join("not-a-guest"),
+            scratch.join(&missing).join("closed").join("inner"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let closed = scratch.join(&missing).join("closed");
+        for (path, mode) in [(closed.join("inner"), 0o000), (closed, 0o555)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        delete_dirs_of_missing_guests(&mounts, &guests_dir);
+
+        assert!(!scratch.join(&missing).exists());
+        assert!(scratch.join(&live).exists());
+        assert!(scratch.join("not-a-guest").exists());
     }
 
     #[test]

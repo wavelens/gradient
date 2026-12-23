@@ -24,7 +24,8 @@ pub struct GuestId(String);
 
 impl GuestId {
     pub fn new() -> Self {
-        Self(Uuid::now_v7().simple().to_string())
+        let uuid = Uuid::now_v7().simple().to_string();
+        Self(format!("{}{}", &uuid[..12], &uuid[28..]))
     }
 }
 
@@ -44,7 +45,8 @@ impl FromStr for GuestId {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let valid = s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let valid =
+            matches!(s.len(), 16 | 32) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         if !valid {
             return Err(format!("not a guest id: {s:?}"));
         }
@@ -128,6 +130,8 @@ pub struct GuestState {
     pub size: GuestSize,
     #[serde(default)]
     pub image: Option<PathBuf>,
+    #[serde(default)]
+    pub has_nested_virtualization: bool,
 }
 
 impl GuestState {
@@ -201,7 +205,25 @@ mod tests {
             per_job_dirs: Vec::new(),
             size: GuestSize::default(),
             image: Some(PathBuf::from("/nix/store/x-guest")),
+            has_nested_virtualization: true,
         }
+    }
+
+    #[test]
+    fn a_new_guest_id_fits_into_a_systemd_user_name_and_older_ids_still_parse() {
+        let id = GuestId::new().to_string();
+
+        assert!(format!("gradient-guest-{id}").len() <= 31, "{id}");
+        assert_eq!(id.parse::<GuestId>().unwrap().to_string(), id);
+        assert!(
+            Uuid::now_v7()
+                .simple()
+                .to_string()
+                .parse::<GuestId>()
+                .is_ok()
+        );
+        assert!("0123456789abcdeg".parse::<GuestId>().is_err());
+        assert!("0123456789abcde".parse::<GuestId>().is_err());
     }
 
     fn guest_dir(root: &Path, id: &GuestId) -> PathBuf {

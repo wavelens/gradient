@@ -37,6 +37,7 @@ in {
 
     systemd = {
       tmpfiles.settings."10-gradient-exec-without-vm" = {
+        "/var/lib/gradient-host-agent"."R!" = { };
         "${cfg.baseDir}/host-agent-sources".d = {
           user = "gradient-worker";
           group = "gradient-exec";

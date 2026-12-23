@@ -13,7 +13,7 @@ use tracing::warn;
 use crate::config::DeviceConfig;
 use crate::state::HeldDevice;
 
-const KVM: &str = "/dev/kvm";
+pub(crate) const KVM: &str = "/dev/kvm";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceUnit {
@@ -57,7 +57,7 @@ impl HostProbe for SysfsProbe {
     }
 }
 
-type HeldSet = Arc<Mutex<BTreeSet<(String, String)>>>;
+type HeldSet = Arc<Mutex<BTreeSet<String>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceCount {
@@ -90,8 +90,7 @@ impl DeviceInventory {
         for (class, count) in requests {
             let units = self.classes.get(class)?;
             let free = units.iter().filter(|unit| {
-                let key = (class.clone(), unit.key());
-                !held.contains(&key) && !taken.iter().any(|(c, u)| c == class && u == *unit)
+                !held.contains(&unit.key()) && !taken.iter().any(|(_, taken)| taken == *unit)
             });
             let chosen: Vec<_> = free.take(*count as usize).cloned().collect();
             if chosen.len() < *count as usize {
@@ -99,9 +98,7 @@ impl DeviceInventory {
             }
             taken.extend(chosen.into_iter().map(|unit| (class.clone(), unit)));
         }
-        for (class, unit) in &taken {
-            held.insert((class.clone(), unit.key()));
-        }
+        held.extend(taken.iter().map(|(_, unit)| unit.key()));
         Some(DeviceHold {
             units: taken,
             held: Arc::clone(&self.held),
@@ -118,7 +115,7 @@ impl DeviceInventory {
                 .and_then(|units| units.iter().find(|unit| unit.key() == device.unit));
             match unit {
                 Some(unit) => {
-                    held.insert((device.class.clone(), device.unit.clone()));
+                    held.insert(device.unit.clone());
                     units.push((device.class.clone(), unit.clone()));
                 }
                 None => warn!(
@@ -139,7 +136,10 @@ impl DeviceInventory {
         self.classes
             .iter()
             .map(|(name, units)| {
-                let busy = held.iter().filter(|(class, _)| class == name).count();
+                let busy = units
+                    .iter()
+                    .filter(|unit| held.contains(&unit.key()))
+                    .count();
                 DeviceCount {
                     name: name.clone(),
                     total: count(units.len()),
@@ -174,8 +174,8 @@ impl DeviceHold {
 impl Drop for DeviceHold {
     fn drop(&mut self) {
         let mut held = lock(&self.held);
-        for (class, unit) in &self.units {
-            held.remove(&(class.clone(), unit.key()));
+        for (_, unit) in &self.units {
+            held.remove(&unit.key());
         }
     }
 }
@@ -206,7 +206,7 @@ fn usable_units(device: &DeviceConfig, probe: &dyn HostProbe) -> Vec<DeviceUnit>
     units
 }
 
-fn lock(held: &HeldSet) -> MutexGuard<'_, BTreeSet<(String, String)>> {
+fn lock(held: &HeldSet) -> MutexGuard<'_, BTreeSet<String>> {
     held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -268,6 +268,31 @@ mod tests {
         let inventory = gpus(Vec::new());
         assert!(inventory.reserve(&[("gpu:h100".into(), 3)]).is_none());
         assert_eq!(gpu_count(&inventory).free, 2);
+    }
+
+    #[test]
+    fn a_device_in_two_classes_is_held_in_both() {
+        let class = |name: &str| {
+            DeviceConfig {
+            name: name.into(),
+            projects: gradient_wire::host_resource_project_access::WorkerResourceProjectAccess::EveryProject,
+            vfio: vec!["0000:17:00.0".into()],
+            dev: None,
+            usb: None,
+        }
+        };
+        let probe = FakeProbe {
+            unbound: Vec::new(),
+        };
+        let inventory = DeviceInventory::from_config(&[class("a"), class("b")], &probe);
+        assert!(
+            inventory
+                .reserve(&[("a".into(), 1), ("b".into(), 1)])
+                .is_none()
+        );
+        let _hold = inventory.reserve(&[("a".into(), 1)]).unwrap();
+        assert!(inventory.reserve(&[("b".into(), 1)]).is_none());
+        assert!(inventory.counts().iter().all(|class| class.free == 0));
     }
 
     #[test]

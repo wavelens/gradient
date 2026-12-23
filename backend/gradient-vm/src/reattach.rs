@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use crate::addresses::{AddressLease, GuestAddresses};
 use crate::budget::{BudgetHold, GuestBudget};
 use crate::devices::{DeviceHold, DeviceInventory};
-use crate::guest::{Guest, remove_guest_dirs};
+use crate::guest::{Guest, delete_dirs_of_missing_guests, remove_guest_dirs};
 use crate::pool::GuestPool;
 use crate::state::{GuestId, GuestState};
 
@@ -98,6 +98,7 @@ pub async fn apply(
         let dir = config.guests_dir.join(state.guest_id.to_string());
         remove_guest_dirs(&config.mounts, &dir, &state.per_job_dirs, true);
     }
+    delete_dirs_of_missing_guests(&config.mounts, &config.guests_dir);
     for state in plan.warm {
         let guest = Guest::from_state(config, state);
         match guest.is_paused().await {
@@ -160,6 +161,7 @@ mod tests {
             per_job_dirs: Vec::new(),
             size: GuestSize::default(),
             image: None,
+            has_nested_virtualization: false,
         }
     }
 

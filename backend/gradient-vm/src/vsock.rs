@@ -10,13 +10,13 @@ use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+use crate::guest_dir::connect_unix_socket_no_symlink;
+
 pub const VSOCK_SOCKET: &str = "vsock.sock";
 const MAX_REPLY: usize = 64;
 
 pub async fn connect_vsock(socket: &Path, port: u32) -> Result<UnixStream> {
-    let stream = UnixStream::connect(socket)
-        .await
-        .with_context(|| format!("connect to {}", socket.display()))?;
+    let stream = connect_unix_socket_no_symlink(socket).await?;
     send_vsock_connect_line_and_wait_for_ok(stream, port).await
 }
 

@@ -35,5 +35,6 @@ uuid           = { workspace = true }
 zbus           = { workspace = true }
 
 [dev-dependencies]
+rustix   = { workspace = true, features = ["pty"] }
 tempfile = { workspace = true }
 tokio    = { workspace = true, features = ["test-util"] }

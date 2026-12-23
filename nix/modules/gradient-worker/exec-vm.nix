@@ -33,14 +33,17 @@ in {
           if (action.id == "org.freedesktop.systemd1.manage-units" &&
               subject.user == "gradient-worker" &&
               ["start", "stop"].indexOf(action.lookup("verb")) >= 0 &&
-              /^gradient-guest@[0-9a-f]{32}\.service$/.test(action.lookup("unit") || "")) {
+              /^gradient-guest@([0-9a-f]{16}|[0-9a-f]{32})\.service$/.test(action.lookup("unit") || "")) {
             return polkit.Result.YES;
           }
         });
       '';
     };
 
-    users.users.gradient-worker.extraGroups = [ "kvm" ];
+    users = {
+      groups.gradient-guests = { };
+      users.gradient-worker.extraGroups = [ "kvm" "gradient-guests" ];
+    };
 
     systemd = let
       guestFilter = import ./exec-guest-network-filter.nix {
@@ -62,8 +65,9 @@ in {
     in {
       slices.gradient-guests.sliceConfig.MemorySwapMax = lib.mkIf (!exec.useSwap) 0;
 
-      tmpfiles.rules = map (mount: "d ${mount.path} 0770 gradient-worker gradient-worker -")
-        (lib.filter (mount: mount.perJob) exec.mounts);
+      tmpfiles.rules = [ "d ${cfg.baseDir}/guests 0750 gradient-worker gradient-guests -" ]
+        ++ map (mount: "d ${mount.path} 0770 gradient-worker gradient-worker -")
+          (lib.filter (mount: mount.perJob) exec.mounts);
 
       services = {
         gradient-worker = {
@@ -100,27 +104,32 @@ in {
           bindsTo = [ "gradient-guest-vm@%i.service" ];
           wants = [ "gradient-guest-nftables.service" ];
           after = [ "gradient-guest-nftables.service" ];
+          restartIfChanged = false;
+          stopIfChanged = false;
           unitConfig.CollectMode = "inactive-or-failed";
           serviceConfig = {
+            Type = "exec";
             ExecStart = "${lib.getExe' cfg.packages.gradient "gradient-worker"} --guest-supervisor ${cfg.baseDir}/guests/%i";
             ExecStopPost = "${lib.getExe' cfg.packages.gradient "gradient-worker"} --release-guest-taps %i";
-            # systemd services create `/run/gradient-guests/<guest id>` with owner `root:gradient-worker`
-            # and mode `0750`. Supervisor processes use `UMask 0007` for the sockets and `console.log`
-            # in that directory. The worker and cloud-hypervisor can connect to the sockets but
-            # cannot add or replace files.
             RuntimeDirectory = "gradient-guests/%i";
-            RuntimeDirectoryMode = "0750";
+            RuntimeDirectoryMode = "0751";
             Group = "gradient-worker";
             UMask = "0007";
             KillMode = "control-group";
             Slice = "gradient-guests.slice";
+            IPAddressAllow = "localhost";
+            IPAddressDeny = "any";
             NoNewPrivileges = true;
             LockPersonality = true;
             ProtectClock = true;
             ProtectHostname = true;
             ProtectKernelLogs = true;
+            ProtectKernelModules = true;
+            ProtectSystem = "full";
+            RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX" ];
             RestrictRealtime = true;
             RestrictSUIDSGID = true;
+            SystemCallArchitectures = "native";
           };
         };
 
@@ -155,11 +164,14 @@ in {
           description = "Unprivileged cloud-hypervisor for Gradient guest %i";
           bindsTo = [ "gradient-guest@%i.service" ];
           after = [ "gradient-guest@%i.service" ];
+          restartIfChanged = false;
+          stopIfChanged = false;
           unitConfig.CollectMode = "inactive-or-failed";
           serviceConfig = {
-            ExecStart = "${lib.getExe' cfg.packages.cloudHypervisor "cloud-hypervisor"} --api-socket path=${cfg.baseDir}/guests/%i/api.sock";
-            User = "gradient-worker";
-            Group = "gradient-worker";
+            ExecStart = "${lib.getExe' cfg.packages.cloudHypervisor "cloud-hypervisor"} --api-socket path=${cfg.baseDir}/guests/%i/sockets/api.sock";
+            DynamicUser = true;
+            User = "gradient-guest-%i";
+            Group = "gradient-guests";
             SupplementaryGroups = [ "kvm" ];
             UMask = "0007";
             LimitMEMLOCK = "infinity";
@@ -168,9 +180,13 @@ in {
             CapabilityBoundingSet = "";
             NoNewPrivileges = true;
             DevicePolicy = "closed";
-            DeviceAllow = [ "/dev/kvm rw" "/dev/net/tun rw" "/dev/vfio/vfio rw" "char-vfio rw" ];
+            DeviceAllow = [ "/dev/kvm rw" "/dev/net/tun rw" ]
+              ++ lib.optionals (hasDevice "vfio") [ "/dev/vfio/vfio rw" "char-vfio rw" ];
             ProtectSystem = "strict";
-            ReadWritePaths = [ "${cfg.baseDir}/guests/%i" "/run/gradient-guests/%i" ];
+            TemporaryFileSystem = [ "${cfg.baseDir}:ro" "/run/gradient-guests:ro" ];
+            BindPaths = [ "${cfg.baseDir}/guests/%i" "/run/gradient-guests/%i" ];
+            InaccessiblePaths = [ "-/nix/var" ];
+            IPAddressDeny = "any";
             ProtectHome = true;
             PrivateTmp = true;
             ProtectClock = true;
@@ -178,9 +194,15 @@ in {
             ProtectHostname = true;
             ProtectKernelLogs = true;
             ProtectKernelModules = true;
+            ProtectProc = "invisible";
             LockPersonality = true;
+            RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+            RestrictNamespaces = true;
             RestrictRealtime = true;
             RestrictSUIDSGID = true;
+            SystemCallArchitectures = "native";
+            SystemCallErrorNumber = "EPERM";
+            SystemCallFilter = [ "@system-service" "@sandbox" "mincore" ];
           };
         };
 
@@ -225,10 +247,6 @@ in {
         };
       };
     };
-
-    services.udev.extraRules = lib.mkIf (hasDevice "vfio") ''
-      SUBSYSTEM=="vfio", GROUP="gradient-worker", MODE="0660"
-    '';
 
     boot = {
       kernelModules = lib.mkIf (hasDevice "usb") [ "usbip-host" ];

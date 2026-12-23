@@ -14,9 +14,9 @@ use gradient_types::RepositoryLocation;
 use gradient_types::secret::SecretString;
 use gradient_util::error_cause_chain_formatting::truncate_error_text;
 use gradient_vm::{
-    AddressLease, BudgetHold, DeviceConfig, DeviceHold, GUEST_BOOT_TIMEOUT, Guest, GuestBootError,
-    GuestStorePassthrough, GuestSupervisorHostConfigurationError, MountConfig, NO_GUEST_BUDGET,
-    PlugPlan, PluggedDevices, wait_ready,
+    AddressLease, BudgetHold, DeviceConfig, DeviceHold, DeviceUnit, GUEST_BOOT_TIMEOUT, Guest,
+    GuestBootError, GuestStorePassthrough, GuestSupervisorHostConfigurationError, MountConfig,
+    NO_GUEST_BUDGET, PlugPlan, PluggedDevices, wait_ready,
 };
 use gradient_wire::guest::{
     AgentToWorker, GUEST_IPV6_NETWORK_CONFIGURATION_SINCE, GUEST_WORK_DISK_SINCE, GuestMount,
@@ -260,7 +260,7 @@ pub async fn execute(
         Some(address) => Some(address),
         None => run.lease_address(vm)?,
     };
-    let (mut guest, budget, image_root) = run.take_guest(vm, source).await?;
+    let (mut guest, budget, image_root) = run.take_guest(vm, source, &devices).await?;
     let outcome = run_job_catching_panic(run.run_in_guest(
         &mut guest,
         &devices,
@@ -858,19 +858,26 @@ impl ExecRun<'_> {
         &mut self,
         vm: &VmHostResources,
         source: GuestSource,
+        devices: &DeviceHold,
     ) -> Result<(Guest, BudgetHold, Option<GcRootHandle>)> {
         let job_id = self.updater.job_id.clone();
         let size = self.job.requirement.guest;
+        let has_nested_virtualization = devices
+            .units()
+            .iter()
+            .any(|(_, unit)| *unit == DeviceUnit::Kvm);
         let (booted, image_root) = match source {
             GuestSource::Warm => {
-                let warm = vm.pool.take(job_id, size);
+                let warm = vm.pool.take(job_id, size, has_nested_virtualization);
                 (unless_aborted(&self.abort, warm).await?, None)
             }
             GuestSource::Custom(image) => {
                 let root = self.realise_image(&image).await?;
                 let files = resolve_image_files(&image).await?;
                 ensure_image_files_in_closure(self.nix.store, &image, &files).await?;
-                let custom = vm.pool.boot_custom(files, job_id, size);
+                let custom = vm
+                    .pool
+                    .boot_custom(files, job_id, size, has_nested_virtualization);
                 (unless_aborted(&self.abort, custom).await?, Some(root))
             }
         };

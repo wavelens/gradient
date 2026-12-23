@@ -11,7 +11,7 @@ use anyhow::Context;
 use clap::Args;
 use gradient_derive::config_group;
 use gradient_vm::{
-    DeviceConfig, MountConfig, SopsSecretFileEntry, SupervisorConfig, VmConfig, check_device,
+    DeviceConfig, MountConfig, SopsSecretFileEntry, SupervisorConfig, VmConfig, check_device_list,
     check_mount_list,
 };
 use gradient_wire::types::{ExecAllow, ExecDefaults, GuestSize, PortRanges};
@@ -214,7 +214,7 @@ fn parse_worker_sops_secret_files_json_and_validate_entries(
 
 fn json_devices(s: &str) -> Result<Vec<DeviceConfig>, String> {
     let devices: Vec<DeviceConfig> = json_list(s)?;
-    devices.iter().try_for_each(check_device)?;
+    check_device_list(&devices)?;
     Ok(devices)
 }
 

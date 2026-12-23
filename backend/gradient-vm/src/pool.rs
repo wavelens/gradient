@@ -178,11 +178,22 @@ impl GuestPool {
         adopt_size(&self.budget, state, self.warm_size().unwrap_or_default())
     }
 
-    pub async fn take(self: &Arc<Self>, job_id: String, size: GuestSize) -> Taken {
+    pub async fn take(
+        self: &Arc<Self>,
+        job_id: String,
+        size: GuestSize,
+        has_nested_virtualization: bool,
+    ) -> Taken {
         let pool = Arc::clone(self);
-        let claim = async move { pool.claim_or_boot_guest_for_job(job_id, size).await };
-        self.acquire_guest_in_background_and_park_or_stop_guest_if_caller_stops_waiting(true, claim)
-            .await
+        let claim = async move {
+            pool.claim_or_boot_guest_for_job(job_id, size, has_nested_virtualization)
+                .await
+        };
+        self.acquire_guest_in_background_and_park_or_stop_guest_if_caller_stops_waiting(
+            !has_nested_virtualization,
+            claim,
+        )
+        .await
     }
 
     async fn acquire_guest_in_background_and_park_or_stop_guest_if_caller_stops_waiting(
@@ -210,11 +221,16 @@ impl GuestPool {
         self: &Arc<Self>,
         job_id: String,
         size: GuestSize,
+        has_nested_virtualization: bool,
     ) -> Taken {
-        let image = self.worker_image()?;
+        let image = GuestImage {
+            has_nested_virtualization,
+            ..self.worker_image()?
+        };
         let size = job_size(size, &image);
         let warm = lock(&self.slots)
             .get_mut(&size_key(size))
+            .filter(|_| !has_nested_virtualization)
             .and_then(|slots| slots.take(|warm| warm.hold.size().warm_guest_takes(size)));
         let taken = match warm {
             Some(warm) => self.claim_warm(warm, size).await,
@@ -314,7 +330,9 @@ impl GuestPool {
 
     pub fn adopt_warm(self: &Arc<Self>, guest: Guest) {
         let booted_from = guest.state().image.as_deref();
-        if booted_from.is_none() || booted_from != self.config.image.canonicalize().ok().as_deref()
+        if booted_from.is_none()
+            || booted_from != self.config.image.canonicalize().ok().as_deref()
+            || guest.state().has_nested_virtualization
         {
             info!(guest = %guest.id(), "stopping a warm guest that was not booted from the configured image");
             return self.retire(guest, ());
@@ -465,17 +483,19 @@ impl GuestPool {
         custom: ImageFilePaths,
         job_id: String,
         size: GuestSize,
+        has_nested_virtualization: bool,
     ) -> Taken {
         let size = job_size(size, &self.worker_image()?);
         let image_path = custom.image.clone();
         let pool = Arc::clone(self);
         let boot = async move {
-            let image = tokio::task::spawn_blocking(move || custom.load())
+            let mut image = tokio::task::spawn_blocking(move || custom.load())
                 .await
                 .map_err(anyhow::Error::from)
                 .flatten()
                 .map_err(|e| GuestBootError(format!("{e:#}")))?
                 .sized(&size);
+            image.has_nested_virtualization = has_nested_virtualization;
             let hold = pool
                 .make_room(size, GuestSize::default(), || pool.budget.hold(size))
                 .await?;
@@ -878,6 +898,7 @@ mod tests {
             cmdline: String::new(),
             cpus: 2,
             memory_mb: 1024,
+            has_nested_virtualization: false,
         };
         let default_disk_mb = GuestSize::default_request().disk_mb;
         let guest_size_of_unsized_job_after_image_resolution =

@@ -28,7 +28,7 @@ import tomllib
 
 API = "http://gradient.local/api/v1"
 GUESTS = "/var/lib/gradient-worker/guests"
-GUEST_UNIT = re.compile(r"gradient-guest@[0-9a-f]{32}\.service")
+GUEST_UNIT = re.compile(r"gradient-guest@[0-9a-f]{16}\.service")
 WORKERS = [stopper, keeper]
 NAMES = [
     "fetch", "tcp-connect-test", "silent", "abort", "long-stop", "fail", "long-keep", "lost", "interactive", "terminal",
@@ -75,7 +75,7 @@ def fleet_tail():
         parts.append(f"--- {node.name} guest consoles ---\n" + node.execute(
             f"for f in {GUESTS}/*/console.log; do tr -cd '\\11\\12\\40-\\176' < $f | tail -n 40; done")[1])
         parts.append(f"--- {node.name} guest units ---\n" + node.execute(
-            f"ls -ln {GUESTS}/*/; for s in {GUESTS}/*/api.sock; do "
+            f"ls -ln {GUESTS}/*/; for s in {GUESTS}/*/sockets/api.sock; do "
             "curl -s --max-time 5 --unix-socket $s http://localhost/api/v1/vm.info | jq -c .state; done; "
             "journalctl -u 'gradient-guest@*' --no-pager -n 60")[1])
         parts.append(f"--- {node.name} guest journals at failed store imports ---\n" + node.execute(
@@ -311,7 +311,7 @@ def guest_id(unit):
 
 def vm_state(node, unit):
     status, state = node.execute(
-        f"curl -sf --unix-socket {GUESTS}/{guest_id(unit)}/api.sock "
+        f"curl -sf --unix-socket {GUESTS}/{guest_id(unit)}/sockets/api.sock "
         "http://localhost/api/v1/vm.info | jq -r .state")
     return state.strip() if status == 0 else None
 
@@ -592,7 +592,7 @@ assert keep_guest and lost_guest, f"guests of the kept jobs: {keep_guest!r} {los
 pid = get_main_pid(keeper, keep_guest)
 keeper.succeed("systemctl stop gradient-worker.service")
 restart = keeper.succeed(
-    f"printf 'CONNECT {RESTART_AGENT_PORT}\\n' | timeout 90 socat STDIO,ignoreeof UNIX-CONNECT:{GUESTS}/{lost_guest}/vsock.sock")
+    f"printf 'CONNECT {RESTART_AGENT_PORT}\\n' | timeout 90 socat STDIO,ignoreeof UNIX-CONNECT:{GUESTS}/{lost_guest}/sockets/vsock.sock")
 assert "restarted" in restart, f"the lost guest did not restart its agent: {restart!r}"
 keeper.succeed("systemctl start gradient-worker.service")
 keeper.wait_until_succeeds(

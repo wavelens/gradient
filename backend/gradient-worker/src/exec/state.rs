@@ -65,6 +65,7 @@ mod tests {
             per_job_dirs: Vec::new(),
             size: Default::default(),
             image: None,
+            has_nested_virtualization: false,
         };
 
         let read = state.job_as::<StoredJob>().unwrap().unwrap();

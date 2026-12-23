@@ -10,6 +10,7 @@ pub mod budget;
 pub mod config;
 pub mod console;
 pub mod custom_image;
+mod device_file;
 pub mod devices;
 pub mod guest;
 mod guest_dir;
@@ -20,6 +21,7 @@ pub mod reattach;
 pub mod state;
 pub mod supervisor;
 pub mod unit;
+mod usb;
 pub mod vm_states;
 pub mod vsock;
 pub mod writable_store;
@@ -28,7 +30,7 @@ pub use addresses::{AddressLease, GuestAddresses, parse_guest_subnet, parse_gues
 pub use agent::{GUEST_BOOT_TIMEOUT, GuestBootError, ReadyAgent, wait_ready, wait_ready_host};
 pub use budget::{BudgetHold, GuestBudget};
 pub use config::{
-    DeviceConfig, MountConfig, SopsSecretFileEntry, SupervisorConfig, VmConfig, check_device,
+    DeviceConfig, MountConfig, SopsSecretFileEntry, SupervisorConfig, VmConfig, check_device_list,
     check_mount_list,
 };
 pub use console::ConsoleLink;

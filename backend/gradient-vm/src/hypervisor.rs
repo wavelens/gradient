@@ -17,11 +17,12 @@ use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use tokio::net::UnixStream;
 
 use gradient_wire::types::GuestSize;
 
 use crate::console::SERIAL_SOCKET;
+use crate::guest_dir::{SOCKET_DIR, connect_unix_socket_no_symlink};
+use crate::vsock::VSOCK_SOCKET;
 use crate::writable_store::{WRITABLE_STORE_IMAGE, WRITABLE_STORE_LABEL};
 
 const API_TIMEOUT: Duration = Duration::from_secs(60);
@@ -132,9 +133,7 @@ impl HypervisorApi {
         endpoint: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<Bytes> {
-        let stream = UnixStream::connect(&self.socket)
-            .await
-            .with_context(|| format!("connect to {}", self.socket.display()))?;
+        let stream = connect_unix_socket_no_symlink(&self.socket).await?;
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
 
@@ -195,6 +194,7 @@ pub struct GuestImage {
     pub cmdline: String,
     pub cpus: u8,
     pub memory_mb: u64,
+    pub has_nested_virtualization: bool,
 }
 
 const STORE_DISK_ID: &str = "nix-store";
@@ -254,6 +254,7 @@ impl ImageFilePaths {
             cmdline: guest.cmdline,
             cpus: guest.cpus,
             memory_mb: guest.memory_mb,
+            has_nested_virtualization: false,
         })
     }
 }
@@ -312,20 +313,25 @@ fn store_disk_config(store: &Path) -> serde_json::Value {
 }
 
 pub fn vm_config(image: &GuestImage, dir: &Path, cid: u32) -> serde_json::Value {
+    let sockets = dir.join(SOCKET_DIR);
     json!({
         "payload": {
             "kernel": image.kernel,
             "initramfs": image.initrd,
             "cmdline": image.cmdline,
         },
-        "cpus": { "boot_vcpus": image.cpus, "max_vcpus": image.cpus },
+        "cpus": {
+            "boot_vcpus": image.cpus,
+            "max_vcpus": image.cpus,
+            "nested": image.has_nested_virtualization,
+        },
         "memory": { "size": image.memory_mb * 1024 * 1024, "shared": true },
         "disks": [
             store_disk_config(&image.store),
             disk_config(&dir.join(WRITABLE_STORE_IMAGE), WRITABLE_STORE_LABEL),
         ],
-        "vsock": { "cid": cid, "socket": dir.join("vsock.sock") },
-        "serial": { "mode": "Socket", "socket": dir.join(SERIAL_SOCKET) },
+        "vsock": { "cid": cid, "socket": sockets.join(VSOCK_SOCKET) },
+        "serial": { "mode": "Socket", "socket": sockets.join(SERIAL_SOCKET) },
         "console": { "mode": "Off" },
     })
 }
@@ -346,7 +352,20 @@ mod tests {
             cmdline: "console=ttyS0".into(),
             cpus: 2,
             memory_mb: 2048,
+            has_nested_virtualization: false,
         }
+    }
+
+    #[test]
+    fn only_a_guest_with_the_kvm_device_gets_nested_virtualization() {
+        let dir = Path::new("/var/lib/gradient-worker/guests/g");
+        let nested = GuestImage {
+            has_nested_virtualization: true,
+            ..image()
+        };
+
+        assert_eq!(vm_config(&image(), dir, 7)["cpus"]["nested"], false);
+        assert_eq!(vm_config(&nested, dir, 7)["cpus"]["nested"], true);
     }
 
     #[test]
@@ -368,13 +387,13 @@ mod tests {
         assert!(config["disks"][1].get("readonly").is_none(), "{config}");
         assert_eq!(
             config["vsock"]["socket"],
-            "/var/lib/gradient-worker/guests/g/vsock.sock"
+            "/var/lib/gradient-worker/guests/g/sockets/vsock.sock"
         );
         assert_eq!(config["vsock"]["cid"], 7);
         assert_eq!(config["serial"]["mode"], "Socket");
         assert_eq!(
             config["serial"]["socket"],
-            "/var/lib/gradient-worker/guests/g/serial.sock"
+            "/var/lib/gradient-worker/guests/g/sockets/serial.sock"
         );
     }
 
