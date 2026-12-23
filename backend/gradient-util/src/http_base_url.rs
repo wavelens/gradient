@@ -110,7 +110,8 @@ pub fn presigned_url_without_signature_credential_user_info_and_fragment_for_err
 }
 
 pub fn remove_user_name_and_password_from_urls_in_error_text(text: &str) -> String {
-    text.split_inclusive(char::is_whitespace)
+    remove_user_password_from_urls(text)
+        .split_inclusive(char::is_whitespace)
         .map(|word| {
             let url = word[find_url_scheme_start_index(word)..]
                 .trim_matches(|c: char| c.is_whitespace() || "'\"<>()[]{},;:".contains(c));
@@ -120,6 +121,39 @@ pub fn remove_user_name_and_password_from_urls_in_error_text(text: &str) -> Stri
             }
         })
         .collect()
+}
+
+pub fn remove_user_password_from_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(separator) = rest.find("://") {
+        let (scheme, after) = rest.split_at(separator + "://".len());
+        out.push_str(scheme);
+        rest = &after[user_password_length(after)..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn user_password_length(after_scheme: &str) -> usize {
+    let word = after_scheme
+        .split(|c: char| c.is_whitespace() || "'\"<>".contains(c))
+        .next()
+        .unwrap_or_default();
+    let word = word.split("://").next().unwrap_or_default();
+    let authority = word.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.starts_with('[') {
+        return 0;
+    }
+    if let Some(at) = authority.rfind('@') {
+        return at + 1;
+    }
+    match authority.split_once(':') {
+        Some((_, port)) if !port.bytes().all(|b| b.is_ascii_digit()) => {
+            word.find('@').map_or(0, |at| at + 1)
+        }
+        _ => 0,
+    }
 }
 
 fn find_url_scheme_start_index(word: &str) -> usize {
@@ -196,6 +230,32 @@ mod tests {
             remove_user_name_and_password_from_urls_in_error_text(text),
             "failed to fetch 'https://host/path': unexpected http status code: 401"
         );
+    }
+
+    #[test]
+    fn a_login_is_removed_from_urls_that_do_not_parse_or_follow_another_url() {
+        for (text, expected) in [
+            ("https://u:p@h:99999/x", "https://h:99999/x"),
+            (
+                "tried https://a/x,https://user:token@b/y",
+                "tried https://a/x,https://b/y",
+            ),
+            ("https://u:pa/ss@h/x", "https://h/x"),
+            (
+                "https://h:8080/left-pad@1.3.0",
+                "https://h:8080/left-pad@1.3.0",
+            ),
+            ("https://h/@scope/pkg", "https://h/@scope/pkg"),
+            ("https://[::1]:80/a@1.0", "https://[::1]:80/a@1.0"),
+            ("git@h:owner/repo", "git@h:owner/repo"),
+        ] {
+            assert_eq!(remove_user_password_from_urls(text), expected, "{text}");
+            assert_eq!(
+                remove_user_name_and_password_from_urls_in_error_text(text),
+                expected,
+                "{text}"
+            );
+        }
     }
 
     #[test]
