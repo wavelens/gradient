@@ -170,6 +170,7 @@ mod tests {
         assert!(mask_grants(write, Permission::EditTask));
         assert!(mask_grants(write, Permission::ManageActions));
         assert!(mask_grants(write, Permission::OpenJobTerminal));
+        assert!(!mask_grants(write, Permission::UseSecrets));
         assert!(mask_grants(write, Permission::RunExecJob));
         assert!(!mask_grants(
             mask_from(&[Permission::ViewProject, Permission::TriggerEvaluation]),

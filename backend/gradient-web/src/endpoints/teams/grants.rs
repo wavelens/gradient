@@ -6,7 +6,7 @@
 
 use super::refusal::TeamRefusal;
 use crate::access::{
-    AccessRefusal, Caller, ProjectAccess,
+    AccessRefusal, Caller, ProjectAccess, check_use_secrets_permission,
     ensure_cache_permissions_are_subset_of_caller_permissions, has_cache_permission,
     has_permission, load_caller_project_permissions_and_require_can_grant, load_project,
 };
@@ -294,6 +294,9 @@ pub async fn post_project_team(
     {
         return Err(AccessRefusal::MissingProjectPermission(Permission::ManageWorkers).into());
     }
+    if body.workers {
+        check_use_secrets_permission(&state.web_db, &user, api_key.as_ref(), project.id).await?;
+    }
 
     let team = find_team(&state.web_db, &body.team).await?;
     let role = match (body.users, body.role.as_deref()) {
@@ -437,6 +440,9 @@ pub async fn patch_project_team(
     }
     let turns_on_users = users && !grant.includes_users;
     let turns_on_workers = workers && !grant.includes_workers;
+    if turns_on_workers {
+        check_use_secrets_permission(&state.web_db, &user, api_key.as_ref(), project.id).await?;
+    }
     if (turns_on_users || turns_on_workers)
         && !caller_has_team_admin_authority_without_api_key(
             &state.web_db,

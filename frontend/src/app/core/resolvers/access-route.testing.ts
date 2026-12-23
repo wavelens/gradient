@@ -28,6 +28,7 @@ export const EVERY_PERMISSION: Permission[] = [
   'openJobTerminal',
   'runExecJob',
   'manageProjectApiAndLoginKeys',
+  'useSecrets',
 ];
 
 export const EVERY_CACHE_PERMISSION: CachePermission[] = [

@@ -348,6 +348,17 @@ ORDER BY cache.name, stored.package;
 - **Revoke All Access** also ends the sessions, deletes the keys and removes the superuser flag. Superusers can't use the button on their own account.
 - A changed signing key of a cache in the state file replaces the signatures of stored paths.
 
+### Use Secrets
+
+Changes that give code or people access to project secrets need the new project permission `useSecrets` ("Use secrets").
+
+- Only the Admin role has `useSecrets`. Custom roles and API keys with every earlier project permission get `useSecrets` on upgrade.
+- Members with the Write role can no longer register workers with secrets, allow team workers or open terminals of jobs with secrets.
+- Members with the Write role can no longer change the repository of an exec task in a project with secrets. They also can't turn on exec jobs for a task there.
+- Existing workers, team grants and tasks stay as they are.
+- Admins add `useSecrets` to declared roles, API keys and custom roles that still need this access.
+- Existing project SSH keys can't log in to jobs with secrets. Admins delete the key and add the key again.
+
 ### Job Tokens and Project Keys
 
 - Job tokens act as the project. A job can continue after the person who started the evaluation left the project. That person's rights outside the project no longer apply. Deactivation of an account revokes the tokens of running jobs that the person started.

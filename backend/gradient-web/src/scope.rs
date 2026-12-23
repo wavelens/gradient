@@ -232,6 +232,7 @@ pub mod can {
             RunExecJob,
             ManageNotices,
             ManageProjectApiAndLoginKeys,
+            UseSecrets,
             CreateProject,
             ReadSuperuser,
             WriteSuperuser,

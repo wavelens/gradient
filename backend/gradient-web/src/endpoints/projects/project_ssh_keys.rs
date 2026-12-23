@@ -78,7 +78,7 @@ pub async fn get_project_ssh_keys(
     operation_id = "createProjectSshKey",
     tag = "projects",
     summary = "Add project SSH key",
-    description = "Add an OpenSSH public key to a project. Assign the key the permissions that SSH sessions check (`viewProject`, `triggerEvaluation`, `openJobTerminal`). These permissions never exceed the permissions of the caller on the project. A fingerprint can belong to one user key or one project key only. Other cases produce the response `409`. Call this endpoint from a browser session with `manageProjectApiAndLoginKeys` permission.",
+    description = "Add an OpenSSH public key to a project. Assign the key the permissions that SSH sessions check (`viewProject`, `triggerEvaluation`, `openJobTerminal`, `useSecrets`). These permissions never exceed the permissions of the caller on the project. A fingerprint can belong to one user key or one project key only. Other cases produce the response `409`. Call this endpoint from a browser session with `manageProjectApiAndLoginKeys` permission.",
     params(ProjectPath),
     request_body = CreateProjectSshKeyRequest,
     responses((status = OK, description = "Key added", body = ProjectSshKey), WebError)

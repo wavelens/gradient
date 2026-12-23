@@ -13,7 +13,9 @@ use super::triggers::{
     build_task_trigger_row_from_config_and_flags, default_new_task_triggers,
     refuse_if_too_many_triggers, validate_trigger_config_and_return_config_to_store,
 };
-use crate::access::{Caller, ProjectAccess, caller_project_mask, load_project};
+use crate::access::{
+    Caller, ProjectAccess, caller_project_mask, check_secret_use_permission, load_project,
+};
 use crate::api_spec::{ProjectPath, TaskPath};
 use crate::audit::{Audit, changed_fields};
 use crate::authorization::MaybeApiKey;
@@ -248,6 +250,9 @@ pub async fn put(
         },
     )
     .await?;
+    if body.exec_enabled == Some(true) {
+        check_secret_use_permission(&state.web_db, &user, api_key.as_ref(), project.id).await?;
+    }
 
     let tx = state.web_db.inner().begin().await?;
     let task =
@@ -462,7 +467,12 @@ pub async fn get_task(
 )]
 pub async fn patch_task(
     TaskScope {
-        project, task, db, ..
+        project,
+        task,
+        user,
+        api_key,
+        db,
+        ..
     }: TaskScope<RequiresUnmanaged<can::EditTask>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
@@ -509,6 +519,10 @@ pub async fn patch_task(
         .repository
         .as_deref()
         .is_some_and(|url| !address_matches_ignoring_login(url, &task.repository));
+    let runs_exec_jobs = body.exec_enabled.unwrap_or(task.exec_enabled);
+    if runs_exec_jobs && (repository_changed || !task.exec_enabled) {
+        check_secret_use_permission(&db.web_db, &user, api_key.as_ref(), project.id).await?;
+    }
     if let (true, Some(repository), Some(connection)) = (
         repository_changed,
         body.repository.as_deref(),
@@ -1002,6 +1016,9 @@ pub async fn post_task_transfer(
 
     if new_project.id == project.id {
         return Err(TaskRefusal::AlreadyInProject.into());
+    }
+    if task.exec_enabled {
+        check_secret_use_permission(&db.web_db, &user, api_key_ref, new_project.id).await?;
     }
     if task_uses_git_host_connection_unusable_by_target_project(&db.web_db, &task, &new_project)
         .await?

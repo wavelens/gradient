@@ -32,6 +32,12 @@ pub struct ExecJobRow {
     pub last_end_reason: Option<AttemptEndReason>,
 }
 
+pub fn job_uses_secrets(job: &MExecJob) -> bool {
+    job.spec["secrets"]
+        .as_array()
+        .is_some_and(|names| !names.is_empty())
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecNodeDetail {
     pub job: MExecJob,

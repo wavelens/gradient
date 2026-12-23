@@ -49,6 +49,7 @@ pub enum Permission {
     RunExecJob,
     ManageNotices,
     ManageProjectApiAndLoginKeys,
+    UseSecrets,
 
     CreateProject,
     ReadSuperuser,
@@ -78,6 +79,7 @@ impl Permission {
         Permission::RunExecJob,
         Permission::ManageNotices,
         Permission::ManageProjectApiAndLoginKeys,
+        Permission::UseSecrets,
         Permission::CreateProject,
         Permission::ReadSuperuser,
         Permission::WriteSuperuser,
@@ -87,6 +89,7 @@ impl Permission {
         Permission::ViewProject,
         Permission::TriggerEvaluation,
         Permission::OpenJobTerminal,
+        Permission::UseSecrets,
     ];
 
     /// New permissions must be appended, and an existing one must never be renumbered.
@@ -115,6 +118,7 @@ impl Permission {
             Permission::ManageNotices => 19,
             Permission::ManageProjectApiAndLoginKeys => 20,
             Permission::RunExecJob => 21,
+            Permission::UseSecrets => 22,
         };
         1_i64 << pos
     }
@@ -140,6 +144,7 @@ impl Permission {
             Permission::RunExecJob => "runExecJob",
             Permission::ManageNotices => "manageNotices",
             Permission::ManageProjectApiAndLoginKeys => "manageProjectApiAndLoginKeys",
+            Permission::UseSecrets => "useSecrets",
             Permission::CreateProject => "createProject",
             Permission::ReadSuperuser => "readSuperuser",
             Permission::WriteSuperuser => "writeSuperuser",
@@ -182,6 +187,7 @@ impl Permission {
             Permission::ManageProjectApiAndLoginKeys => {
                 "Manage a project's API keys and SSH keys for login."
             }
+            Permission::UseSecrets => "Point tasks, workers and job terminals at project secrets.",
             Permission::CreateProject => "Create a new project on the server.",
             Permission::ReadSuperuser => "Use owner's superuser rights on GET, HEAD, OPTIONS",
             Permission::WriteSuperuser => {
@@ -211,6 +217,7 @@ impl Permission {
             Permission::RunExecJob => "run exec job",
             Permission::ManageNotices => "manage notices",
             Permission::ManageProjectApiAndLoginKeys => "project api and login keys",
+            Permission::UseSecrets => "use secrets",
             Permission::CreateProject => "create project",
             Permission::ReadSuperuser => "superuser read",
             Permission::WriteSuperuser => "superuser write",
@@ -318,7 +325,9 @@ impl CachePermission {
             CachePermission::ManageCacheSettings => {
                 "Change the cache name, visibility and settings."
             }
-            CachePermission::ManageCacheKeys => "Read the secret signing key for cache packages",
+            CachePermission::ManageCacheKeys => {
+                "Create, revoke and delete API keys for a cache and read or rotate signing keys."
+            }
             CachePermission::ManageUpstreamCaches => "Select other caches to fetch packages from.",
             CachePermission::ManageCacheMembers => "Invite or remove members and change roles.",
             CachePermission::ManageCacheRoles => "Create, edit and delete custom roles.",

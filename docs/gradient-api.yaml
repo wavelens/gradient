@@ -7754,7 +7754,7 @@ paths:
         - Text frames ``{"type":"resize","cols":120,"rows":40}`` from the viewer in control of input resize the console. Read-only viewers can't resize the console.
         - The last server frame is the text frame `{"type":"closed","exit_code":null,"message":"..."}`, also when the channel is refused after the upgrade.
 
-        `node` picks the node of a multi-node job by its index, node 0 by default; an unknown index closes with `no node <n> in this job`. Requires the `OpenJobTerminal` permission on the project.
+        `node` picks the node of a multi-node job by its index, node 0 by default; an unknown index closes with `no node <n> in this job`. Needs the `OpenJobTerminal` permission on the project and `UseSecrets` too when the job has secrets.
       operationId: execJobConsole
       parameters:
       - name: job
@@ -7788,7 +7788,7 @@ paths:
         - Binary frames carry the raw TCP bytes both ways.
         - The last server frame is the text frame `{"type":"closed","exit_code":null,"message":"..."}`, also when the channel is refused after the upgrade.
 
-        TCP connections each need their own WebSocket. Multi-node jobs use `node` to select a node by index (default node 0). Requests need the `OpenJobTerminal` permission on the project.
+        TCP connections each need their own WebSocket. Multi-node jobs use `node` to select a node by index (default node 0). Needs the `OpenJobTerminal` permission on the project and `UseSecrets` too when the job has secrets.
       operationId: execJobForward
       parameters:
       - name: job
@@ -8166,7 +8166,7 @@ paths:
         - A text frame `{"type":"resize","cols":120,"rows":40}` from the client resizes the terminal.
         - The last server frame is the text frame `{"type":"closed","exit_code":0,"message":null}`, also when the channel is refused after the upgrade.
 
-        Closing an attached terminal leaves the program running. `node` picks the node of a multi-node job by its index, node 0 by default; an unknown index closes with `no node <n> in this job`. Requires the `OpenJobTerminal` permission on the project.
+        Closing an attached terminal leaves the program running. `node` picks the node of a multi-node job by its index, node 0 by default; an unknown index closes with `no node <n> in this job`. Needs the `OpenJobTerminal` permission on the project and `UseSecrets` too when the job has secrets.
       operationId: execJobShell
       parameters:
       - name: job
@@ -10897,7 +10897,7 @@ paths:
       tags:
       - projects
       summary: Add project SSH key
-      description: Add an OpenSSH public key to a project. Assign the key the permissions that SSH sessions check (`viewProject`, `triggerEvaluation`, `openJobTerminal`). These permissions never exceed the permissions of the caller on the project. A fingerprint can belong to one user key or one project key only. Other cases produce the response `409`. Call this endpoint from a browser session with `manageProjectApiAndLoginKeys` permission.
+      description: Add an OpenSSH public key to a project. Assign the key the permissions that SSH sessions check (`viewProject`, `triggerEvaluation`, `openJobTerminal`, `useSecrets`). These permissions never exceed the permissions of the caller on the project. A fingerprint can belong to one user key or one project key only. Other cases produce the response `409`. Call this endpoint from a browser session with `manageProjectApiAndLoginKeys` permission.
       operationId: createProjectSshKey
       parameters:
       - name: project
@@ -26480,6 +26480,7 @@ components:
       - runExecJob
       - manageNotices
       - manageProjectApiAndLoginKeys
+      - useSecrets
       - createProject
       - readSuperuser
       - writeSuperuser

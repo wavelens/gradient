@@ -58,6 +58,9 @@ The NixOS build runs `state.validate` on the state. This check is on by default.
 !!! note
     Upgrade from a release without `runExecJob`. Declared roles and keys with `triggerEvaluation` lose the manual start of exec jobs, **Run again** and **Keep VM running**. Add `runExecJob` to their `permissions` to keep that access.
 
+!!! note
+    Upgrade from a release without `useSecrets`. Declared roles and keys without `useSecrets` can't register a worker with secrets. They can't open a terminal for a job with secrets. They can't change the repository of an exec task in a project with secrets. Add `useSecrets` to their `permissions` to keep that access.
+
 ## Verify Deployment
 
 - `journalctl -u gradient-server` shows `State configuration validated successfully` after the new state loads.

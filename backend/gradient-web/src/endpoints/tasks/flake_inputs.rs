@@ -6,6 +6,7 @@
 
 use super::DeletedResponse;
 use super::refusal::TaskRefusal;
+use crate::access::check_secret_use_permission;
 use crate::api_spec::TaskPath;
 use crate::audit::Audit;
 use crate::error::{WebError, WebResult};
@@ -105,12 +106,21 @@ pub async fn list(
     responses((status = OK, description = "Flake input override created", body = FlakeInputOverrideOut), WebError)
 )]
 pub async fn create(
-    TaskScope { task: proj, db, .. }: TaskScope<RequiresUnmanaged<can::EditTask>>,
+    TaskScope {
+        task: proj,
+        user,
+        api_key,
+        db,
+        ..
+    }: TaskScope<RequiresUnmanaged<can::EditTask>>,
     audit: Audit,
     JsonBody(body): JsonBody<CreateFlakeInputOverrideRequest>,
 ) -> WebResult<Json<BaseResponse<FlakeInputOverrideOut>>> {
     validate_input_name(&body.input_name)?;
     validate_url(&body.input_name, body.url.as_deref())?;
+    if proj.exec_enabled {
+        check_secret_use_permission(&db.web_db, &user, api_key.as_ref(), proj.project).await?;
+    }
 
     let existing =
         gradient_db::flake_input_overrides::by_input_name(&db.web_db, proj.id, &body.input_name)
@@ -187,6 +197,8 @@ pub async fn read(
 pub async fn update(
     TaskScope {
         task: proj,
+        user,
+        api_key,
         db,
         params,
         ..
@@ -211,6 +223,9 @@ pub async fn update(
     if let Some(url) = &url {
         let input_name = body.input_name.as_deref().unwrap_or(&row.input_name);
         validate_url(input_name, url.as_deref())?;
+    }
+    if proj.exec_enabled {
+        check_secret_use_permission(&db.web_db, &user, api_key.as_ref(), proj.project).await?;
     }
 
     if let Some(new_name) = &body.input_name

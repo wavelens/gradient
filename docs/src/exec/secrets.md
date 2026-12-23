@@ -51,6 +51,7 @@ Open project **Settings -> Secrets** and click **Set secret**. Values remain wri
 
 - A script can set values with `PUT /projects/{project}/secrets/{name}`. See [API](../reference/api.md) for details.
 - A name can contain 1-64 lowercase letters, digits, or dashes. The maximum size of a value is 64 KiB.
+- Members can use a stored secret only through a job. Exec tasks with a new repository, workers with secrets and terminals of jobs with secrets need the `useSecrets` permission. See [Access to Secrets](../ui/members-and-roles.md#access-to-secrets).
 - Secrets from state show as managed. UI and API changes to those secrets fail.
 
 ## 3. Encrypt Repository Sops Files

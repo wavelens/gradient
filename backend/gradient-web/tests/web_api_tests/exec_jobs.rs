@@ -17,7 +17,7 @@ use gradient_entity::{
 use gradient_fixtures::ids::{project_id, task_id};
 use gradient_fixtures::mock::mock_db;
 use gradient_fixtures::rows::{
-    eval_at, project, public_project, superuser, task, user, view_role, write_role,
+    admin_role, eval_at, project, public_project, superuser, task, user, view_role, write_role,
 };
 use gradient_fixtures::test_date;
 use gradient_test_support::log_storage::ReadErrorLogStorage;
@@ -29,7 +29,7 @@ use gradient_types::exec::{DeviceRequest, ExecSpec, GuestSize};
 use gradient_types::permissions::{Permission, mask_from};
 use gradient_types::waiting_reason::{ExecUnmet, WaitingReason};
 use sea_orm::MockDatabase;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -117,7 +117,16 @@ fn append_exec_job_of_task_with_status_to_mock_database(
     task: gradient_entity::task::Model,
     attempts: Vec<exec_job_attempt::Model>,
 ) -> MockDatabase {
-    db.append_query_results([vec![job(status)]])
+    append_exec_job_row_of_task_to_mock_database(db, job(status), task, attempts)
+}
+
+fn append_exec_job_row_of_task_to_mock_database(
+    db: MockDatabase,
+    job: exec_job::Model,
+    task: gradient_entity::task::Model,
+    attempts: Vec<exec_job_attempt::Model>,
+) -> MockDatabase {
+    db.append_query_results([vec![job]])
         .append_query_results([vec![entry_point::Model {
             eval: "apps.x86_64-linux.train".into(),
             ..Default::default()
@@ -560,8 +569,17 @@ fn add_running_exec_job_project_and_member_with_role_to_mock_database(
     db: MockDatabase,
     member_role: role::Model,
 ) -> MockDatabase {
-    with_job(db, ExecJobStatus::Running)
-        .append_query_results([vec![project()]])
+    add_project_and_member_with_role_to_mock_database(
+        with_job(db, ExecJobStatus::Running),
+        member_role,
+    )
+}
+
+fn add_project_and_member_with_role_to_mock_database(
+    db: MockDatabase,
+    member_role: role::Model,
+) -> MockDatabase {
+    db.append_query_results([vec![project()]])
         .append_query_results([vec![project_access::Model {
             team: None,
             project: project().id,
@@ -1007,4 +1025,49 @@ async fn metrics_of_an_unknown_node_are_not_found() {
     assert_eq!(res.status_code(), StatusCode::NOT_FOUND);
     let body: Value = res.json();
     assert_eq!(body["message"], "no node 2 in this job");
+}
+
+#[tokio::test]
+async fn terminals_of_a_job_with_secrets_need_use_secrets() {
+    let job_with_secrets = exec_job::Model {
+        spec: json!({ "secrets": ["token"] }),
+        ..job(ExecJobStatus::Running)
+    };
+    for (member_role, expected) in [
+        (write_role(), StatusCode::FORBIDDEN),
+        (
+            admin_role(),
+            ACCESS_GRANTED_BUT_NOT_WEBSOCKET_UPGRADE_BAD_REQUEST_STATUS,
+        ),
+    ] {
+        for path in TERMINAL_PATHS {
+            let (db, auth) = signed_in_as(user());
+            let db = append_exec_job_row_of_task_to_mock_database(
+                db,
+                job_with_secrets.clone(),
+                task(),
+                vec![lost_attempt()],
+            );
+            let db = add_project_and_member_with_role_to_mock_database(db, member_role.clone());
+            let access = [project_access::Model {
+                team: None,
+                project: project().id,
+                user: user().id,
+                role: member_role.id,
+            }];
+            let db = db
+                .append_query_results([access])
+                .append_query_results([[member_role.clone()]]);
+
+            assert_eq!(
+                get_exec_job_terminal_endpoint_status_code_with_authorization_header(
+                    db, auth, path
+                )
+                .await,
+                expected,
+                "{path} as {}",
+                member_role.name
+            );
+        }
+    }
 }

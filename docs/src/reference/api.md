@@ -50,7 +50,7 @@ Responses use the envelope `{ "error": false, "message": <payload> }`. Set `erro
 - No key can exceed the permissions of the owner. Project entries grant only permissions of the owner for that project.
 - Every project key includes `viewProject`.
 - Only a key with no project entries and no cache entries can use `createProject`. A key with this value can call `PUT /projects` if the owner can create projects.
-- Add `openJobTerminal` to the key to use shell, console and port forwarding for exec jobs. A key with only `viewProject` and `triggerEvaluation` cannot open shell, console or port forwarding.
+- Add `openJobTerminal` to the key to use shell, console and port forwarding for exec jobs. A key with only `viewProject` and `triggerEvaluation` cannot open shell, console or port forwarding. Jobs with secrets also need `useSecrets`.
 - `GET /user/keys/{id}/reach` lists the projects and caches a key can reach, with its permissions on each.
 - Use `POST /user/keys/{id}/regenerate` to assign a new secret to the key. The name, permissions, pins and expiry stay the same. Requests that use the old secret fail from that moment. The response can return the new key one time only.
 - 401 and 403 responses to signed-in callers list the missing permissions in `missing_permissions` (for example, `["readStore"]`). Add these names to the key's `permissions` to allow the request.

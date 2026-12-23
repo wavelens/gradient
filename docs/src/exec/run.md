@@ -27,6 +27,7 @@ Programs from `gradient run` arrive as build requests on the server. Exec jobs i
     ```
 
 - The setting covers every exec job in build requests, also exec apps from `gradient build`.
+- Exec jobs in build requests get the secrets of the project. Every member with `triggerEvaluation` can then run their own code with these secrets, without `useSecrets`.
 - The instance and worker switches still apply, see [Turn On Exec Jobs](enable.md).
 
 ## 2. Start the Program

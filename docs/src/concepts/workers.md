@@ -31,6 +31,7 @@ Workers declare their capabilities at the handshake. Capabilities cover the jobs
 - Workers without `secrets` never get an SSH key.
 - An evaluating worker never downloads an input itself. The server can hand each missing input to a worker with `network`, plus `secrets` for an SSH URL. The evaluation can then pull the input from the cache.
 - A project or team registration can withhold each capability through `enable_network`, `enable_secrets`, `enable_exec`, `enable_eval` and `enable_build`.
+- Turning on `enable_secrets` for a worker and allowing team workers in a project need the `useSecrets` permission.
 
 A single machine can hold every capability. A machine with a lot of memory can evaluate while smaller machines build.
 

@@ -304,7 +304,7 @@ pub async fn post_approve_team_request(
             required |= Permission::ManageMembers.bit();
         }
         if workers {
-            required |= Permission::ManageWorkers.bit();
+            required |= Permission::ManageWorkers.bit() | Permission::UseSecrets.bit();
         }
         check_sender_permissions(&tx, project, request.requested_by, required).await?;
         gradient_db::teams::grants::grant_project(

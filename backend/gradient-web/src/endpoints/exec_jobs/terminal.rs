@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::access::{Caller, ProjectItemAccessRequirement};
+use crate::access::{Caller, ProjectItemAccessRequirement, check_use_secrets_permission};
 use crate::authorization::{
-    MaybeApiKey, WebSocketAuthorizationRecheck, WebSocketUpgradeCredentialRecheckRequestExtractor,
+    ApiKeyContext, MaybeApiKey, WebSocketAuthorizationRecheck,
+    WebSocketUpgradeCredentialRecheckRequestExtractor,
 };
 use crate::endpoints::live::{
     STREAM_ACCESS_ENDED_CLOSE_REASON, send_websocket_message_to_browser_with_timeout,
@@ -23,6 +24,7 @@ use axum::response::Response;
 use futures::{Sink, Stream, StreamExt};
 use gradient_core::ServerState;
 use gradient_db::WebDb;
+use gradient_db::exec_jobs::reads::job_uses_secrets;
 use gradient_pool::guest_channels::{GuestChannelEvent, GuestChannelHandle};
 use gradient_scheduler::{GuestChannelOpened, Scheduler};
 use gradient_types::*;
@@ -71,6 +73,26 @@ enum TerminalEvent {
     },
 }
 
+async fn check_job_terminal_access(
+    db: &WebDb,
+    job: ExecJobId,
+    user: &MUser,
+    api_key: Option<&ApiKeyContext>,
+) -> WebResult<()> {
+    let context = ExecJobAccessContext::load(
+        db,
+        job,
+        Caller::User(user),
+        api_key,
+        ProjectItemAccessRequirement::IncludesPermission(Permission::OpenJobTerminal),
+    )
+    .await?;
+    if job_uses_secrets(&context.detail.job) {
+        check_use_secrets_permission(db, user, api_key, context.project.id).await?;
+    }
+    Ok(())
+}
+
 struct TerminalRequest {
     job: ExecJobId,
     node: u32,
@@ -83,7 +105,7 @@ struct TerminalRequest {
     operation_id = "execJobConsole",
     tag = "exec-jobs",
     summary = "Exec job serial console (WebSocket)",
-    description = "Upgrades to a WebSocket joined to the serial console of the job's guest. Opens while the job is `starting` or `running`, also with `ssh = false`.\n\n**Frames**\n- Binary frames carry raw terminal bytes both ways; every viewer first receives the last 64 KiB of console output.\n- The oldest open console holds the input; every further viewer is read-only.\n- Text frames ``{\"type\":\"resize\",\"cols\":120,\"rows\":40}`` from the viewer in control of input resize the console. Read-only viewers can't resize the console.\n- The last server frame is the text frame `{\"type\":\"closed\",\"exit_code\":null,\"message\":\"...\"}`, also when the channel is refused after the upgrade.\n\n`node` picks the node of a multi-node job by its index, node 0 by default; an unknown index closes with `no node <n> in this job`. Requires the `OpenJobTerminal` permission on the project.",
+    description = "Upgrades to a WebSocket joined to the serial console of the job's guest. Opens while the job is `starting` or `running`, also with `ssh = false`.\n\n**Frames**\n- Binary frames carry raw terminal bytes both ways; every viewer first receives the last 64 KiB of console output.\n- The oldest open console holds the input; every further viewer is read-only.\n- Text frames ``{\"type\":\"resize\",\"cols\":120,\"rows\":40}`` from the viewer in control of input resize the console. Read-only viewers can't resize the console.\n- The last server frame is the text frame `{\"type\":\"closed\",\"exit_code\":null,\"message\":\"...\"}`, also when the channel is refused after the upgrade.\n\n`node` picks the node of a multi-node job by its index, node 0 by default; an unknown index closes with `no node <n> in this job`. Needs the `OpenJobTerminal` permission on the project and `UseSecrets` too when the job has secrets.",
     params(("job" = ExecJobId, Path), ConsoleQuery),
     responses(
         (status = SWITCHING_PROTOCOLS, description = "Switching Protocols - WebSocket upgrade successful"),
@@ -99,14 +121,7 @@ pub async fn get_exec_job_console(
     Query(query): Query<ConsoleQuery>,
     credentials: WebSocketUpgradeCredentialRecheckRequestExtractor,
 ) -> WebResult<Response> {
-    ExecJobAccessContext::load(
-        &state.web_db,
-        job,
-        Caller::User(&user),
-        api_key.as_ref(),
-        ProjectItemAccessRequirement::IncludesPermission(Permission::OpenJobTerminal),
-    )
-    .await?;
+    check_job_terminal_access(&state.web_db, job, &user, api_key.as_ref()).await?;
     let request = TerminalRequest {
         job,
         node: query.node.unwrap_or(0),
@@ -127,7 +142,7 @@ pub async fn get_exec_job_console(
     operation_id = "execJobShell",
     tag = "exec-jobs",
     summary = "Exec job shell (WebSocket)",
-    description = "Upgrades to a WebSocket joined to a terminal in the job's guest. With `attach=true` it joins the program's terminal (the job needs `ssh = true`); without it a new shell starts as `gradient` in `/work` with the job's environment. Opens while the job is `running` and was not started with `ssh = false`.\n\n**Frames**\n- Binary frames carry raw terminal bytes both ways.\n- A text frame `{\"type\":\"resize\",\"cols\":120,\"rows\":40}` from the client resizes the terminal.\n- The last server frame is the text frame `{\"type\":\"closed\",\"exit_code\":0,\"message\":null}`, also when the channel is refused after the upgrade.\n\nClosing an attached terminal leaves the program running. `node` picks the node of a multi-node job by its index, node 0 by default; an unknown index closes with `no node <n> in this job`. Requires the `OpenJobTerminal` permission on the project.",
+    description = "Upgrades to a WebSocket joined to a terminal in the job's guest. With `attach=true` it joins the program's terminal (the job needs `ssh = true`); without it a new shell starts as `gradient` in `/work` with the job's environment. Opens while the job is `running` and was not started with `ssh = false`.\n\n**Frames**\n- Binary frames carry raw terminal bytes both ways.\n- A text frame `{\"type\":\"resize\",\"cols\":120,\"rows\":40}` from the client resizes the terminal.\n- The last server frame is the text frame `{\"type\":\"closed\",\"exit_code\":0,\"message\":null}`, also when the channel is refused after the upgrade.\n\nClosing an attached terminal leaves the program running. `node` picks the node of a multi-node job by its index, node 0 by default; an unknown index closes with `no node <n> in this job`. Needs the `OpenJobTerminal` permission on the project and `UseSecrets` too when the job has secrets.",
     params(("job" = ExecJobId, Path), TerminalQuery),
     responses(
         (status = SWITCHING_PROTOCOLS, description = "Switching Protocols - WebSocket upgrade successful"),
@@ -143,14 +158,7 @@ pub async fn get_exec_job_shell(
     Query(query): Query<TerminalQuery>,
     credentials: WebSocketUpgradeCredentialRecheckRequestExtractor,
 ) -> WebResult<Response> {
-    ExecJobAccessContext::load(
-        &state.web_db,
-        job,
-        Caller::User(&user),
-        api_key.as_ref(),
-        ProjectItemAccessRequirement::IncludesPermission(Permission::OpenJobTerminal),
-    )
-    .await?;
+    check_job_terminal_access(&state.web_db, job, &user, api_key.as_ref()).await?;
     let request = TerminalRequest {
         job,
         node: query.node.unwrap_or(0),
@@ -174,7 +182,7 @@ pub async fn get_exec_job_shell(
     operation_id = "execJobForward",
     tag = "exec-jobs",
     summary = "Exec job port forward (WebSocket)",
-    description = "Upgrade to a WebSocket bound to one TCP connection to `port` inside the job guest. Sockets open while the job is `running`, was not started with `ssh = false` and lists `port` in `ports`.\n\n**Frames**\n- Binary frames carry the raw TCP bytes both ways.\n- The last server frame is the text frame `{\"type\":\"closed\",\"exit_code\":null,\"message\":\"...\"}`, also when the channel is refused after the upgrade.\n\nTCP connections each need their own WebSocket. Multi-node jobs use `node` to select a node by index (default node 0). Requests need the `OpenJobTerminal` permission on the project.",
+    description = "Upgrade to a WebSocket bound to one TCP connection to `port` inside the job guest. Sockets open while the job is `running`, was not started with `ssh = false` and lists `port` in `ports`.\n\n**Frames**\n- Binary frames carry the raw TCP bytes both ways.\n- The last server frame is the text frame `{\"type\":\"closed\",\"exit_code\":null,\"message\":\"...\"}`, also when the channel is refused after the upgrade.\n\nTCP connections each need their own WebSocket. Multi-node jobs use `node` to select a node by index (default node 0). Needs the `OpenJobTerminal` permission on the project and `UseSecrets` too when the job has secrets.",
     params(("job" = ExecJobId, Path), ForwardQuery),
     responses(
         (status = SWITCHING_PROTOCOLS, description = "Protocol switch - successful WebSocket upgrade"),
@@ -190,14 +198,7 @@ pub async fn get_exec_job_forward(
     Query(query): Query<ForwardQuery>,
     credentials: WebSocketUpgradeCredentialRecheckRequestExtractor,
 ) -> WebResult<Response> {
-    ExecJobAccessContext::load(
-        &state.web_db,
-        job,
-        Caller::User(&user),
-        api_key.as_ref(),
-        ProjectItemAccessRequirement::IncludesPermission(Permission::OpenJobTerminal),
-    )
-    .await?;
+    check_job_terminal_access(&state.web_db, job, &user, api_key.as_ref()).await?;
     let request = TerminalRequest {
         job,
         node: query.node.unwrap_or(0),
@@ -224,15 +225,7 @@ fn upgrade(
         let db = db.clone();
         async move {
             let user = user.ok_or_else(WebError::invalid_credentials)?;
-            ExecJobAccessContext::load(
-                &db,
-                job,
-                Caller::User(&user),
-                api_key.as_ref(),
-                ProjectItemAccessRequirement::IncludesPermission(Permission::OpenJobTerminal),
-            )
-            .await
-            .map(drop)
+            check_job_terminal_access(&db, job, &user, api_key.as_ref()).await
         }
     });
     let cancel = shutdown.token();

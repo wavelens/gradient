@@ -28,6 +28,7 @@ apps.x86_64-linux.notebook = {
 - Programs of such jobs start on a terminal. `bash` programs wait for input and hold the job up until the shell exits.
 - A job with `ssh = false` provides the guest serial console as its only access.
 - Browser terminals, consoles, port forwarding and SSH logins need the `openJobTerminal` permission for the project. See [Members and Roles](../ui/members-and-roles.md).
+- Jobs with secrets also need the `useSecrets` permission. Secret values live in the shell environment. The console can read secret files.
 - ``triggerEvaluation`` alone doesn't open a terminal.
 - SSH logins into a job use the project role of the member with the SSH key. API keys have no effect on SSH logins.
 - Only API keys with ``openJobTerminal`` in their permission list can access terminals through the API.

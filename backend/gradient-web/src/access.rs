@@ -478,6 +478,30 @@ pub async fn has_permission(
     )
 }
 
+pub async fn check_use_secrets_permission(
+    db: &WebDb,
+    user: &MUser,
+    api_key: Option<&ApiKeyContext>,
+    project: ProjectId,
+) -> WebResult<()> {
+    if has_permission(db, user.id, project, Permission::UseSecrets, api_key).await? {
+        return Ok(());
+    }
+    Err(AccessRefusal::MissingProjectPermission(Permission::UseSecrets).into())
+}
+
+pub async fn check_secret_use_permission(
+    db: &WebDb,
+    user: &MUser,
+    api_key: Option<&ApiKeyContext>,
+    project: ProjectId,
+) -> WebResult<()> {
+    if gradient_db::project_secrets::can_receive_secrets(db, project).await? {
+        check_use_secrets_permission(db, user, api_key, project).await?;
+    }
+    Ok(())
+}
+
 pub async fn load_membership_with_permissions(
     db: &WebDb,
     user_id: UserId,

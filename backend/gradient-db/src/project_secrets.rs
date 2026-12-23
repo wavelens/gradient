@@ -13,6 +13,24 @@ use sea_orm::{
     QuerySelect,
 };
 
+crate::sql! {
+    PROJECT_CAN_RECEIVE_SECRETS = "SELECT EXISTS (SELECT 1 FROM project_secret WHERE project = $1) \
+         OR EXISTS (SELECT 1 FROM exec_job j \
+         JOIN evaluation e ON e.id = j.evaluation JOIN task t ON t.id = e.task \
+         WHERE t.project = $1 AND jsonb_array_length(j.spec -> 'secrets') > 0) AS has_secrets",
+        params = [ProjectId],
+        tier = Bulk;
+}
+
+pub async fn can_receive_secrets<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+) -> Result<bool, DbErr> {
+    db.query_one_raw(PROJECT_CAN_RECEIVE_SECRETS.bind([project.into()]))
+        .await?
+        .map_or(Ok(false), |row| row.try_get("", "has_secrets"))
+}
+
 pub async fn list<C: ConnectionTrait>(
     db: &C,
     project: ProjectId,
@@ -151,6 +169,16 @@ mod tests {
                 .await
                 .unwrap();
         }
+
+        let without_secrets = crate::rows::insert::<EProject, _>(
+            &conn,
+            rows::project_with_id(ProjectId::now_v7(), "without-secrets"),
+        )
+        .await
+        .unwrap()
+        .id;
+        assert!(can_receive_secrets(&conn, mine).await.unwrap());
+        assert!(!can_receive_secrets(&conn, without_secrets).await.unwrap());
 
         let listed: Vec<String> = list(&conn, mine)
             .await

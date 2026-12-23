@@ -59,7 +59,7 @@ Each project has three roles. The table below shows what each role allows.
 | Role | Can |
 |---|---|
 | Admin | Everything: settings, members, roles, project deletion |
-| Write | Tasks, triggers, actions, evaluation, exec jobs, job terminals, connections to Git hosts, workers, webhooks, cache subscriptions |
+| Write | Tasks, triggers, actions, evaluation, exec jobs, terminals of jobs without secrets, connections to Git hosts, workers without secrets, webhooks, cache subscriptions, the project SSH key, API keys and SSH keys of the project |
 | View | View the project |
 
 Roles map to individual permissions. Each permission covers one area of the project.
@@ -78,10 +78,19 @@ Roles map to individual permissions. Each permission covers one area of the proj
 | `openJobTerminal` | Shell, console, port forwarding, SSH login inside a running [exec job](../exec/terminals.md) |
 | `runExecJob` | Starting an exec job by hand, running an exec job again, keeping the VM of an exec job running |
 | `manageNotices` | Notices at the top of the project page |
+| `useSecrets` | Changes that give code or people access to project secrets, see [Access to Secrets](#access-to-secrets) |
 | `manageProjectApiAndLoginKeys` | Creating, editing, revoking and deleting API keys and SSH keys for login to the project |
 
 !!! note
     Custom roles with `triggerEvaluation` and API keys with every project permission get `openJobTerminal` on upgrade from a release without `openJobTerminal`. API keys with a subset of permissions lose access to job terminals until their owner adds `openJobTerminal`. Remove `openJobTerminal` from custom roles that run evaluations but don't open terminals.
+
+### Access to Secrets
+
+Only Admins have `useSecrets` by default.
+
+- Exec task changes need `useSecrets` in a project with secrets. This covers a new repository, a flake input override, a move into the project and turning exec jobs on.
+- Workers with secrets and team workers need `useSecrets` in every project.
+- Terminals and SSH logins need `useSecrets` and `openJobTerminal` when the job lists secrets.
 
 ## Cache Roles
 

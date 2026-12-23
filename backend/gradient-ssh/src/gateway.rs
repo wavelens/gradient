@@ -6,7 +6,7 @@
 
 use crate::gateway_user::GatewayTarget;
 use crate::session::Session;
-use gradient_db::exec_jobs::reads;
+use gradient_db::exec_jobs::reads::{self, job_uses_secrets};
 use gradient_db::lookup::by_id;
 use gradient_pool::guest_channels::GuestChannelEvent;
 use gradient_scheduler::{GuestChannelOpened, GuestChannelRefusal};
@@ -31,6 +31,7 @@ const MAX_KEYBOARD_INPUT_BYTES_WHILE_WAITING_FOR_EXEC_GUEST_START: usize = 64 * 
 const OPEN_FAILED: &str = "the terminal could not be opened";
 const NOT_ALLOWED: &str =
     "the OpenJobTerminal permission on the project is necessary for this login";
+const USE_SECRETS_REQUIRED: &str = "this exec job has secrets, the UseSecrets permission on the project is necessary for this login";
 
 pub type TerminalSize = watch::Receiver<(u16, u16)>;
 
@@ -52,13 +53,18 @@ pub async fn resolve_target(
     let resolved = match target {
         GatewayTarget::Job { job, node } => job_in_project(session, *job)
             .await
-            .map(|found| found.then_some((*job, *node))),
+            .map(|found| found.map(|job| (job, *node))),
         GatewayTarget::Task(task) => running_job_of_task(session, task)
             .await
             .map(|job| job.map(|job| (job, 0))),
     };
     match (resolved, target) {
-        (Ok(Some(found)), _) => Ok(found),
+        (Ok(Some((job, _))), _)
+            if job_uses_secrets(&job) && !session.may(Permission::UseSecrets) =>
+        {
+            Err(USE_SECRETS_REQUIRED.into())
+        }
+        (Ok(Some((job, node))), _) => Ok((job.id, node)),
         (Ok(None), GatewayTarget::Job { job, .. }) => Err(unknown_job(*job)),
         (Ok(None), GatewayTarget::Task(task)) => Err(no_running_job(task)),
         (Err(e), _) => {
@@ -68,25 +74,28 @@ pub async fn resolve_target(
     }
 }
 
-async fn job_in_project(session: &Session, job: ExecJobId) -> Result<bool, sea_orm::DbErr> {
+async fn job_in_project(
+    session: &Session,
+    job: ExecJobId,
+) -> Result<Option<MExecJob>, sea_orm::DbErr> {
     let db = &session.handles.db.web_db;
     let Some(job) = by_id::<EExecJob, _>(db, job).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(task) = by_id::<EEvaluation, _>(db, job.evaluation)
         .await?
         .and_then(|evaluation| evaluation.task)
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let project = by_id::<ETask, _>(db, task).await?.map(|task| task.project);
-    Ok(project == Some(session.project.id))
+    Ok((project == Some(session.project.id)).then_some(job))
 }
 
 async fn running_job_of_task(
     session: &Session,
     task: &str,
-) -> Result<Option<ExecJobId>, sea_orm::DbErr> {
+) -> Result<Option<MExecJob>, sea_orm::DbErr> {
     let db = &session.handles.db.web_db;
     let Some(task) = ETask::find()
         .filter(CTask::Project.eq(session.project.id))
@@ -96,7 +105,10 @@ async fn running_job_of_task(
     else {
         return Ok(None);
     };
-    reads::latest_running_of_task(db, task.id).await
+    match reads::latest_running_of_task(db, task.id).await? {
+        Some(job) => by_id::<EExecJob, _>(db, job).await,
+        None => Ok(None),
+    }
 }
 
 #[derive(Debug)]
@@ -482,6 +494,41 @@ mod tests {
         )
         .await;
         assert_eq!(resolved, Ok((job_id(), 0)));
+    }
+
+    #[tokio::test]
+    async fn ssh_login_to_a_job_with_secrets_needs_use_secrets() {
+        let task = MTask {
+            project: project().id,
+            ..Default::default()
+        };
+        let evaluation = MEvaluation {
+            task: Some(task.id),
+            ..Default::default()
+        };
+        let job = MExecJob {
+            id: job_id(),
+            evaluation: evaluation.id,
+            spec: serde_json::json!({ "secrets": ["token"] }),
+            ..Default::default()
+        };
+        for (permissions, expected) in [
+            (
+                vec![Permission::OpenJobTerminal],
+                Err(USE_SECRETS_REQUIRED.to_owned()),
+            ),
+            (
+                vec![Permission::OpenJobTerminal, Permission::UseSecrets],
+                Ok((job_id(), 0)),
+            ),
+        ] {
+            let db = mock_db()
+                .append_query_results([vec![job.clone()]])
+                .append_query_results([vec![evaluation.clone()]])
+                .append_query_results([vec![task.clone()]]);
+            let resolved = resolve_target(&session(db, permissions).await, &job_target()).await;
+            assert_eq!(resolved, expected);
+        }
     }
 
     #[tokio::test]

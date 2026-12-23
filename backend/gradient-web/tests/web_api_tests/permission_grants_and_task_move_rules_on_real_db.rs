@@ -13,7 +13,7 @@ use gradient_entity::team_user::TeamRole;
 use gradient_entity::{
     api, cache, cache_invitation, cache_role, cache_user, commit, evaluation, pending_delivery,
     project, project_invitation, project_user, role, task, team, team_cache, team_cache_request,
-    team_invitation, team_project, team_project_request, team_user, user,
+    team_invitation, team_project, team_project_request, team_user, user, worker_registration,
 };
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::ids::{cache_id, commit_id, project_id};
@@ -1513,5 +1513,200 @@ async fn turning_on_users_in_a_worker_grant_needs_a_team_admin() {
 
     response.assert_status(StatusCode::FORBIDDEN);
     assert!(!read_all_project_team_grants(&instance).await[0].includes_users);
+    instance.db.finish().await;
+}
+
+async fn insert_secret_of_project(
+    instance: &TestPostgresDatabaseHttpServerAndBearerAuthorizationHeader,
+    project: ProjectId,
+) {
+    gradient_db::project_secrets::upsert(
+        &instance.db.connection(),
+        project,
+        "token",
+        "stored".into(),
+        false,
+        None,
+    )
+    .await
+    .expect("the secret is written");
+}
+
+async fn exec_task_change_statuses(role: RoleId, with_secrets: bool) -> Vec<StatusCode> {
+    use axum::http::Method;
+    let (instance, _task, target) =
+        create_test_instance_with_task_and_caller_member_roles_in_test_and_target_projects(
+            role, role,
+        )
+        .await;
+    if with_secrets {
+        insert_secret_of_project(&instance, project_id()).await;
+        insert_secret_of_project(&instance, target.id).await;
+    }
+    let task = "/api/v1/tasks/test-project/test-task";
+    let mut statuses = Vec::new();
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            "/api/v1/tasks/test-project".to_owned(),
+            json!({
+                "name": "second",
+                "display_name": "Second",
+                "description": "",
+                "repository": "https://git.example.com/test/second",
+                "wildcard": "packages.*.*",
+                "exec_enabled": true,
+            }),
+        ),
+        (
+            Method::PATCH,
+            task.to_owned(),
+            json!({ "exec_enabled": true }),
+        ),
+        (
+            Method::PATCH,
+            task.to_owned(),
+            json!({ "repository": "https://git.example.com/test/other" }),
+        ),
+        (
+            Method::POST,
+            format!("{task}/flake-inputs"),
+            json!({ "input_name": "nixpkgs", "url": "github:NixOS/nixpkgs" }),
+        ),
+        (
+            Method::POST,
+            format!("{task}/transfer"),
+            json!({ "project": "target-project" }),
+        ),
+    ] {
+        let turns_exec_on = body.get("exec_enabled").is_some();
+        instance
+            .db
+            .execute(&format!(
+                "UPDATE task SET exec_enabled = {}",
+                !turns_exec_on
+            ))
+            .await;
+        statuses.push(
+            send_json_request_with_user_bearer_token(&instance, method, &path, body)
+                .await
+                .status_code(),
+        );
+    }
+    instance.db.finish().await;
+    statuses
+}
+
+#[tokio::test]
+async fn exec_task_changes_need_use_secrets_only_in_projects_with_secrets() {
+    let (write_with_secrets, write_without_secrets, admin) = tokio::join!(
+        exec_task_change_statuses(BASE_ROLE_WRITE_ID, true),
+        exec_task_change_statuses(BASE_ROLE_WRITE_ID, false),
+        exec_task_change_statuses(BASE_ROLE_ADMIN_ID, true),
+    );
+
+    assert_eq!(write_with_secrets, [StatusCode::FORBIDDEN; 5]);
+    assert!(
+        write_without_secrets.iter().all(StatusCode::is_success),
+        "{write_without_secrets:?}"
+    );
+    assert!(admin.iter().all(StatusCode::is_success), "{admin:?}");
+}
+
+#[tokio::test]
+async fn workers_that_get_secrets_need_use_secrets() {
+    use axum::http::Method;
+    let (instance, _carol) = create_test_instance_with_caller_and_carol_and_start_server().await;
+    insert(&instance.db, rows::project()).await;
+    let member = insert(&instance.db, rows::project_member(BASE_ROLE_WRITE_ID)).await;
+    let workers = "/api/v1/projects/test-project/workers";
+    let register = |secrets: bool| {
+        json!({
+            "display_name": "builder",
+            "enable_secrets": secrets,
+        })
+    };
+    let send = async |method: Method, path: String, body: Value| {
+        send_json_request_with_user_bearer_token(&instance, method, &path, body)
+            .await
+            .status_code()
+    };
+
+    assert_eq!(
+        [
+            send(Method::POST, workers.into(), register(true)).await,
+            send(Method::POST, workers.into(), register(false)).await,
+        ],
+        [StatusCode::FORBIDDEN, StatusCode::OK]
+    );
+    let registration = read_all_rows_of_entity::<worker_registration::Entity>(&instance).await;
+    let registered = format!("{workers}/{}", registration[0].worker_id);
+    assert_eq!(
+        [
+            send(
+                Method::PATCH,
+                registered.clone(),
+                json!({ "display_name": "renamed" })
+            )
+            .await,
+            send(
+                Method::PATCH,
+                registered.clone(),
+                json!({ "enable_secrets": true })
+            )
+            .await,
+        ],
+        [StatusCode::OK, StatusCode::FORBIDDEN]
+    );
+    let mut admin = member.into_active_model();
+    admin.role = sea_orm::Set(BASE_ROLE_ADMIN_ID);
+    admin
+        .update(&instance.db.connection())
+        .await
+        .expect("the role is changed");
+    assert_eq!(
+        send(Method::PATCH, registered, json!({ "enable_secrets": true })).await,
+        StatusCode::OK
+    );
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn sharing_team_workers_with_a_project_needs_use_secrets() {
+    let every_other_permission: Vec<Permission> = Permission::ALL
+        .iter()
+        .copied()
+        .filter(|permission| *permission != Permission::UseSecrets)
+        .collect();
+    let (instance, _carol) = create_test_instance_with_caller_and_carol_and_start_server().await;
+    insert_project_and_caller_role_and_add_calling_user_as_member_returning_role(
+        &instance,
+        &every_other_permission,
+    )
+    .await;
+    insert(&instance.db, rows::team()).await;
+    insert(&instance.db, rows::team_member(TeamRole::Admin)).await;
+    let share = async |workers: bool| {
+        send_json_request_with_user_bearer_token(
+            &instance,
+            axum::http::Method::POST,
+            "/api/v1/projects/test-project/teams",
+            json!({ "team": "platform", "role": "View", "users": true, "workers": workers }),
+        )
+        .await
+        .status_code()
+    };
+
+    assert_eq!(share(true).await, StatusCode::FORBIDDEN);
+    assert!(share(false).await.is_success());
+    let turned_on = send_json_request_with_user_bearer_token(
+        &instance,
+        axum::http::Method::PATCH,
+        "/api/v1/projects/test-project/teams/platform",
+        json!({ "workers": true }),
+    )
+    .await;
+    turned_on.assert_status(StatusCode::FORBIDDEN);
+    assert!(!read_all_project_team_grants(&instance).await[0].includes_workers);
     instance.db.finish().await;
 }
