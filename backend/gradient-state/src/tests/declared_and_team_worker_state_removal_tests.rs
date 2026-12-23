@@ -194,6 +194,34 @@ async fn servers_on_one_database_keep_local_workers_of_other_hosts() {
 }
 
 #[tokio::test]
+async fn local_worker_not_in_user_created_server_team_apply_fails() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    state.write("worker", "local-a", "token", "worker-token");
+    rows::user().into_active_model().insert(&db).await.unwrap();
+    let user_team = MTeam {
+        name: "server".into(),
+        ..rows::team()
+    };
+    user_team.into_active_model().insert(&db).await.unwrap();
+
+    let mut declared: Value =
+        serde_json::from_str(&state_json_with_local_worker("local-a", json!({}))).unwrap();
+    let error = state
+        .apply(&db, &declared.to_string(), true)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("team `server`"), "{error}");
+    assert!(test_db.rows::<ETeamWorker>().await.is_empty());
+
+    declared["teams"] = json!({ "server": { "name": "server", "display_name": "Server" } });
+    state.apply(&db, &declared.to_string(), true).await.unwrap();
+    assert_eq!(test_db.rows::<ETeamWorker>().await.len(), 1);
+    test_db.finish().await;
+}
+
+#[tokio::test]
 async fn removals_wait_while_a_running_server_has_another_state_file() {
     let test_db = TestDatabase::create().await;
     let db = test_db.connection();

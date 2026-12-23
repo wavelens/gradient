@@ -145,6 +145,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         teams: HashMap::new(),
         unknown_state_paths: Vec::new(),
         duplicate_entry_errors: Vec::new(),
+        server_team_auto_added: false,
     };
 
     for u in &users {

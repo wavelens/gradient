@@ -9,11 +9,15 @@ mod entities;
 mod lookups;
 mod reconciliation;
 
-use crate::config::StateConfiguration;
+use crate::config::{LOCAL_WORKER_TEAM_NAME, StateConfiguration};
 use crate::{LocalServerState, StateCheckSettings};
 use gradient_db::build_request_task::repair_build_request_tasks;
 use gradient_db::server_instance::find_other_running_servers;
-use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
+use gradient_entity::team;
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter,
+    TransactionTrait,
+};
 use std::path::Path;
 
 pub(crate) use credentials::{
@@ -52,6 +56,17 @@ pub(super) async fn apply_state_to_database(
 
     let state_users = app.apply_users(&config.users).await?;
     // Teams must exist before projects, for their new-project grants (the local worker's `server`).
+    if config.server_team_auto_added
+        && team::Entity::find()
+            .filter(team::Column::Name.eq(LOCAL_WORKER_TEAM_NAME))
+            .filter(team::Column::Managed.eq(false))
+            .filter(team::Column::CreatedBy.is_not_null())
+            .one(&transaction)
+            .await?
+            .is_some()
+    {
+        return Err("The local worker needs the team `server`, but a user already created a team with this name. Rename that team, or declare `teams.server` in the state file to manage the existing team there.".into());
+    }
     let team_ids = app.apply_teams(&config.teams, &state_users).await?;
     app.apply_projects_without_members(&config.projects, &team_ids, &state_users)
         .await?;

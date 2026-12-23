@@ -627,9 +627,11 @@ pub struct StateConfiguration {
     pub(crate) unknown_state_paths: Vec<String>,
     #[serde(skip)]
     pub(crate) duplicate_entry_errors: Vec<ValidationError>,
+    #[serde(skip)]
+    pub(crate) server_team_auto_added: bool,
 }
 
-const LOCAL_WORKER_TEAM_NAME: &str = "server";
+pub(crate) const LOCAL_WORKER_TEAM_NAME: &str = "server";
 
 fn default_true() -> bool {
     true
@@ -705,6 +707,7 @@ impl StateConfiguration {
         if local_worker.worker.team.as_deref() != Some(LOCAL_WORKER_TEAM_NAME) {
             return;
         }
+        self.server_team_auto_added = !self.teams.contains_key(LOCAL_WORKER_TEAM_NAME);
         let team = self
             .teams
             .entry(LOCAL_WORKER_TEAM_NAME.to_owned())
