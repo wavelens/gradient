@@ -239,9 +239,12 @@ pub(crate) fn exec_waiting_reason(
         ));
     }
 
-    let fits = |worker: &WorkerCaps, devices: DeviceCount| {
+    let fits_without_trust = |worker: &WorkerCaps, devices: DeviceCount| {
         job.requirement_for(worker)
             .is_some_and(|requirement| worker.fits_exec(&requirement, devices, job.project_id))
+    };
+    let fits = |worker: &WorkerCaps, devices: DeviceCount| {
+        job.worker_trust_allows(worker) && fits_without_trust(worker, devices)
     };
     let nodes = job.spec.nodes.max(1);
     let one_zone_fits =
@@ -255,6 +258,12 @@ pub(crate) fn exec_waiting_reason(
         .filter_map(|worker| Some((worker, job.requirement_for(worker)?)))
         .collect();
     let mut unmet = exec_unmet(&job.architecture, &candidates, job.project_id);
+    unmet.unapproved_fork_vm_missing = exec_workers
+        .iter()
+        .any(|worker| fits_without_trust(worker, DeviceCount::Total))
+        && !exec_workers
+            .iter()
+            .any(|worker| fits(worker, DeviceCount::Total));
     if nodes > 1 && !one_zone_fits(DeviceCount::Total) {
         unmet.nodes = nodes;
     }
@@ -743,6 +752,43 @@ mod tests {
             panic!("exec wait")
         };
         assert!(unmet.ssh, "{unmet:?}");
+    }
+
+    #[test]
+    fn a_job_nobody_approved_waits_for_a_worker_with_virtual_machines() {
+        use crate::test_jobs::{allow_all, exec_caps};
+        use gradient_types::exec::ExecDefaults;
+
+        let on_host = exec_caps(allow_all(), ExecDefaults::default());
+        let mut with_vms = on_host.clone();
+        if let Some(inventory) = with_vms.exec.as_mut() {
+            inventory.guest_capacity.cpus.total = 8;
+        }
+        let approved = job_on(ExecSpec::default(), "x86_64-linux");
+        let unapproved = PendingExecJob {
+            allows_project_credentials_and_privileged_actions: false,
+            ..approved.clone()
+        };
+
+        assert!(approved.fits(&on_host));
+        assert!(!unapproved.fits(&on_host));
+        let Some(WaitingReason::ExecWorkers {
+            unmet,
+            matching_workers,
+            ..
+        }) = exec_waiting_reason(&unapproved, &[on_host])
+        else {
+            panic!("exec wait")
+        };
+        assert_eq!(matching_workers, 0);
+        assert_eq!(
+            unmet,
+            ExecUnmet {
+                unapproved_fork_vm_missing: true,
+                ..ExecUnmet::default()
+            }
+        );
+        assert!(unapproved.worker_trust_allows(&with_vms));
     }
 
     #[test]

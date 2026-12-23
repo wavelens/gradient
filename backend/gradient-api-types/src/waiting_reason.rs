@@ -70,6 +70,8 @@ pub struct ExecUnmet {
     pub ssh: bool,
     #[serde(default)]
     pub ports: Vec<u16>,
+    #[serde(default)]
+    pub unapproved_fork_vm_missing: bool,
 }
 
 impl ExecUnmet {
@@ -113,6 +115,9 @@ impl std::fmt::Display for ExecUnmet {
         let mut ports = self.ports.clone();
         ports.sort_unstable();
         parts.extend(ports.iter().map(|port| format!("port:{port}")));
+        if self.unapproved_fork_vm_missing {
+            parts.push("vm-for-unapproved-fork".to_owned());
+        }
         f.write_str(&parts.join(","))
     }
 }

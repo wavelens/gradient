@@ -22637,6 +22637,8 @@ components:
             type: integer
             format: int32
             minimum: 0
+        unapproved_fork_vm_missing:
+          type: boolean
     ExecUsageChartPoint:
       type: object
       required:

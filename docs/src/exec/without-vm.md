@@ -38,6 +38,7 @@ users.users.gradient-exec.extraGroups = [ "dialout" ]; # (2)!
 - ``exec.image``, ``exec.subnet.v4``, devices, mounts and warm guests have no effect in this mode.
 - The worker can handle one exec job at a time.
 - Jobs that specify ``ssh`` or ``ports`` never go to this worker.
+- Jobs of a pull request from a fork go to this worker only after approval of the pull request. Before approval they wait for a worker with VMs.
 
 ## 2. Limit the Jobs
 
@@ -51,7 +52,7 @@ systemd.services."gradient-host-agent@".serviceConfig = {
 };
 ```
 
-- Jobs above `MemoryMax` fail as out of memory.
+- Jobs above `MemoryMax` fail as out of memory. The default is 80% of the host memory.
 - The `cpus` and `memoryMb` requests of an app don't limit the job. Only the drop-in does.
 
 ## Job Environment

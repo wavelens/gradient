@@ -1504,6 +1504,7 @@ export interface ExecUnmet {
   network?: boolean;
   ssh?: boolean;
   ports?: number[];
+  unapproved_fork_vm_missing?: boolean;
 }
 
 export interface ExecUsageChartPoint {

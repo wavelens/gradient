@@ -114,5 +114,8 @@ export function unmetParts(unmet: ExecUnmet): string[] {
     ...(unmet.network ? ['a worker that allows network'] : []),
     ...(unmet.ssh ? ['a worker that allows SSH'] : []),
     ...(unmet.ports ?? []).map((port) => `port ${port}`),
+    ...(unmet.unapproved_fork_vm_missing
+      ? ['a worker with virtual machines or approval of this pull request']
+      : []),
   ];
 }

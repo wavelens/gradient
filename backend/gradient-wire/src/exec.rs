@@ -204,6 +204,10 @@ impl ExecInventory {
     pub fn accepts_exec_job(&self, exec_job: Uuid) -> bool {
         self.pinned_exec_id.is_none_or(|pinned| pinned == exec_job)
     }
+
+    pub fn runs_in_vm(&self) -> bool {
+        !self.guest_capacity.is_unset()
+    }
 }
 
 #[derive(

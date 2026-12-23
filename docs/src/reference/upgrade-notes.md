@@ -76,6 +76,11 @@ The sections for each release cover only the work that admins do after an upgrad
 - Apps with `autostart = false` need `dependsOn = null` instead. Apps without `autostart` need no change, see [Choose the Start](../exec/apps.md#start).
 - The API field `autostart` of exec jobs gave way to `depends_on`. Jobs with a manual start have `null` in `depends_on`.
 
+### Exec Jobs Without a VM
+
+- Exec jobs of a pull request from a fork go to a worker with `exec.runWithoutVm` only after approval of the pull request. Before approval they wait for a worker with VMs.
+- Exec jobs on such a worker can use at most 80% of the host memory. A drop-in with `MemoryMax` can set another limit, see [Limit the Jobs](../exec/without-vm.md#2-limit-the-jobs).
+
 ### Git Repository for Uploads
 
 - Jobs from `gradient build` and `gradient run` find a git repository in `/work`, see [Read the Job Context](../exec/apps.md#4-read-the-job-context).

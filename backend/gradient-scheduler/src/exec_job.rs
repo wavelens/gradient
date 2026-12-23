@@ -84,8 +84,15 @@ impl PendingExecJob {
     }
 
     pub fn fits(&self, caps: &WorkerCaps) -> bool {
-        self.requirement_for(caps)
-            .is_some_and(|requirement| caps.can_run_exec(&requirement, self.project_id))
+        self.worker_trust_allows(caps)
+            && self
+                .requirement_for(caps)
+                .is_some_and(|requirement| caps.can_run_exec(&requirement, self.project_id))
+    }
+
+    pub fn worker_trust_allows(&self, caps: &WorkerCaps) -> bool {
+        self.allows_project_credentials_and_privileged_actions
+            || caps.exec.as_ref().is_some_and(ExecInventory::runs_in_vm)
     }
 
     pub fn dispatch_on(

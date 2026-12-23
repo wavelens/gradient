@@ -109,6 +109,11 @@ fn unmet_parts(unmet: &ExecUnmet) -> Vec<String> {
         parts.push("a worker that allows SSH".to_owned());
     }
     parts.extend(unmet.ports.iter().map(|port| format!("port {port}")));
+    if unmet.unapproved_fork_vm_missing {
+        parts.push(
+            "a worker with virtual machines or approval of this pull request".to_owned(),
+        );
+    }
     parts
 }
 
