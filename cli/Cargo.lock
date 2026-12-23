@@ -1279,6 +1279,7 @@ dependencies = [
  "reqwest",
  "rmcp",
  "rpassword",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

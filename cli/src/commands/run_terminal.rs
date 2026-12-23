@@ -10,8 +10,13 @@ use crate::commands::run_forward::{self, PortForward};
 use crate::output::{ExitKind, Output};
 use connector::api::ExecJobStatus;
 use connector::exec_jobs::{GuestEvent, GuestSocket};
-use crossterm::terminal;
-use std::io::Write;
+use crossterm::cursor::{SavePosition, Show};
+use crossterm::event::{DisableBracketedPaste, DisableFocusChange, DisableMouseCapture};
+use crossterm::execute;
+use crossterm::style::ResetColor;
+use crossterm::terminal::{self, LeaveAlternateScreen};
+use rustix::termios::QueueSelector;
+use std::io::{IsTerminal as _, Write};
 use std::process::exit;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -19,6 +24,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 const ABORTED_EXIT_CODE: i32 = 130;
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const WAIT_FOR_LATE_TERMINAL_REPLIES: Duration = Duration::from_millis(100);
 
 enum TerminalEnd {
     Closed {
@@ -225,7 +231,26 @@ impl RawTerminal {
 }
 
 impl Drop for RawTerminal {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The reset sequences are constants without server text."
+    )]
     fn drop(&mut self) {
+        let mut stdout = std::io::stdout();
+        if stdout.is_terminal() {
+            let _ = execute!(
+                stdout,
+                SavePosition,
+                LeaveAlternateScreen,
+                DisableMouseCapture,
+                DisableBracketedPaste,
+                DisableFocusChange,
+                Show,
+                ResetColor
+            );
+        }
+        std::thread::sleep(WAIT_FOR_LATE_TERMINAL_REPLIES);
+        let _ = rustix::termios::tcflush(std::io::stdin(), QueueSelector::IFlush);
         let _ = terminal::disable_raw_mode();
     }
 }
