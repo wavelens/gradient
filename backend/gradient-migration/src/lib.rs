@@ -70,6 +70,7 @@ mod m20270308_000000_add_wanted_finished_build_missing_runtime_store_path_index_
 mod m20270309_000000_nix_add_host_name_and_state_file_hash;
 mod m20270310_000000_nix_add_event_owner_id_to_pending_delivery;
 mod m20270311_000000_nix_add_report_indexes_to_dispatched_job_and_phase_event;
+mod m20270312_000000_worker_limit_phase_name_length;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -227,6 +228,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270309_000000_nix_add_host_name_and_state_file_hash::Migration),
             Box::new(m20270310_000000_nix_add_event_owner_id_to_pending_delivery::Migration),
             Box::new(m20270311_000000_nix_add_report_indexes_to_dispatched_job_and_phase_event::Migration),
+            Box::new(m20270312_000000_worker_limit_phase_name_length::Migration),
         ]
     }
 }

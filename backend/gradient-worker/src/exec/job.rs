@@ -22,8 +22,7 @@ use gradient_wire::guest::{
     GuestNetwork, GuestSecret, RunJob, WorkerToAgent,
 };
 use gradient_wire::types::{
-    BuildFailureKind, DeviceRequest, ExecJob, ExecMetrics, GuestSize, MAX_PHASE_PAYLOAD,
-    UploadObject,
+    BuildFailureKind, DeviceRequest, ExecJob, ExecMetrics, GuestSize, UploadObject, check_phase,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -38,8 +37,8 @@ use super::exec_messages::ExecInbox;
 use super::guest_console_oom_kill_reporter::{
     GuestKernelOutOfMemoryKillLogScanner, OutOfMemoryDetection,
 };
-use super::image_files::{ensure_image_files_in_closure, resolve_image_files};
 use super::host::{ExecHost, ExecJobLocation, VmHostResources};
+use super::image_files::{ensure_image_files_in_closure, resolve_image_files};
 use super::inventory::device_requests;
 use super::job_channels::JobChannels;
 use super::keep_vm::{KeepVmRunning, marker_file};
@@ -710,14 +709,14 @@ async fn forward<R: ExecReport>(
         AgentToWorker::ProgramStarted => reporter.program_started().await?,
         AgentToWorker::Output { data } => reporter.output(data).await?,
         AgentToWorker::OutputDropped { bytes } => reporter.output_dropped(bytes).await?,
-        AgentToWorker::Phase { name, payload, .. } if payload.len() > MAX_PHASE_PAYLOAD => {
-            warn!(%name, bytes = payload.len(), "phase payload above the limit dropped");
-        }
         AgentToWorker::Phase {
             name,
             payload,
             finish_on_abort,
-        } => reporter.phase(name, payload, finish_on_abort).await?,
+        } => match check_phase(&name, &payload) {
+            Ok(()) => reporter.phase(name, payload, finish_on_abort).await?,
+            Err(reason) => warn!(%reason, "phase of the program dropped"),
+        },
         AgentToWorker::SetupFailed { message } => {
             return Ok(Some(Followed::Ended(BuildError::permanent(anyhow!(
                 message
@@ -1151,6 +1150,7 @@ mod tests {
     };
     use gradient_wire::host_resource_project_access::WorkerResourceProjectAccess;
     use gradient_wire::messages::{BuildFailureKind, CredentialKind, GuestChannelKind};
+    use gradient_wire::types::MAX_PHASE_PAYLOAD;
     use tokio::net::UnixStream;
     use tokio::sync::{mpsc, watch};
 
@@ -2032,8 +2032,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_phase_above_the_payload_limit_is_dropped() {
+    async fn a_phase_with_a_name_or_payload_above_the_limit_is_dropped() {
         let (_, reported) = followed(vec![
+            AgentToWorker::Phase {
+                name: "n".repeat(1 << 20),
+                payload: Vec::new(),
+                finish_on_abort: false,
+            },
             AgentToWorker::Phase {
                 name: "big".into(),
                 payload: vec![0; MAX_PHASE_PAYLOAD + 1],

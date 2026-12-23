@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use gradient_eval::ipc::ExecApp;
 use gradient_types::wildcard::Wildcard;
-use gradient_wire::types::{DeviceRequest, ExecSpec, GuestSize, SopsFile, validate_secret_name};
+use gradient_wire::types::{
+    DeviceRequest, ExecSpec, GuestSize, MAX_DURATION_SECONDS, SopsFile, validate_secret_name,
+};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -90,6 +92,13 @@ fn spec_of(app: ExecApp) -> Result<ExecSpec, String> {
     }
     check_secret_names(&block.secrets)?;
     check_depends_on(block.depends_on.as_deref())?;
+    for (name, seconds) in [("timeout", block.timeout), ("maxSilent", block.max_silent)] {
+        if seconds.is_some_and(|seconds| seconds > MAX_DURATION_SECONDS) {
+            return Err(format!(
+                "{name} must be at most {MAX_DURATION_SECONDS} seconds"
+            ));
+        }
+    }
     let guest = block.guest()?;
 
     Ok(ExecSpec {
@@ -233,6 +242,18 @@ mod tests {
         );
         assert_eq!(spec.program, "/nix/store/aaaa-train/bin/train");
         assert_eq!(spec.network, None);
+    }
+
+    #[test]
+    fn a_time_limit_above_one_year_is_a_field_error() {
+        for field in ["timeout", "maxSilent"] {
+            let error =
+                exec_spec(app(&format!(r#"{{"{field}":9223372036854775807}}"#))).unwrap_err();
+            assert_eq!(
+                error,
+                format!("meta.gradient: {field} must be at most 31536000 seconds")
+            );
+        }
     }
 
     #[test]

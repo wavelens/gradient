@@ -439,7 +439,28 @@ fn capped(value: Option<u64>, cap: Option<u64>) -> Option<u64> {
     }
 }
 
+pub const MAX_DURATION_SECONDS: u64 = 365 * 24 * 60 * 60;
+
 pub const MAX_PHASE_PAYLOAD: usize = 65536;
+const MAX_PHASE_NAME_BYTES: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PhaseRefusal {
+    #[error("phase name must be 1 to {MAX_PHASE_NAME_BYTES} printable characters")]
+    Name,
+    #[error("phase payload is {0} bytes, the limit is {MAX_PHASE_PAYLOAD}")]
+    TooLarge(usize),
+}
+
+pub fn check_phase(name: &str, payload: &[u8]) -> Result<(), PhaseRefusal> {
+    if name.is_empty() || name.len() > MAX_PHASE_NAME_BYTES || name.chars().any(char::is_control) {
+        return Err(PhaseRefusal::Name);
+    }
+    if payload.len() > MAX_PHASE_PAYLOAD {
+        return Err(PhaseRefusal::TooLarge(payload.len()));
+    }
+    Ok(())
+}
 
 pub const TREE_PATCH_OUTPUT: &str = "gradient/tree.patch";
 pub const CONTINUE_OUTPUT: &str = "gradient/continue.json";
@@ -491,6 +512,20 @@ impl From<ExecInventory> for ExecOffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phase_with_a_name_or_payload_above_the_limit_is_refused() {
+        assert!(check_phase("epoch-3", &vec![0; MAX_PHASE_PAYLOAD]).is_ok());
+        assert_eq!(
+            check_phase("epoch-3", &vec![0; MAX_PHASE_PAYLOAD + 1])
+                .unwrap_err()
+                .to_string(),
+            "phase payload is 65537 bytes, the limit is 65536"
+        );
+        for name in ["", "a\nb", &"n".repeat(MAX_PHASE_NAME_BYTES + 1)] {
+            assert_eq!(check_phase(name, b""), Err(PhaseRefusal::Name), "{name:?}");
+        }
+    }
 
     #[test]
     fn warm_guests_count_per_cpu_and_memory_whatever_the_disk() {

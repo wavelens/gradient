@@ -71,9 +71,9 @@ impl Watchdog {
 }
 
 async fn expires(from: Instant, limit: Option<Duration>) -> Duration {
-    match limit {
-        Some(limit) => {
-            tokio::time::sleep_until(from + limit).await;
+    match limit.and_then(|limit| Some((from.checked_add(limit)?, limit))) {
+        Some((deadline, limit)) => {
+            tokio::time::sleep_until(deadline).await;
             limit
         }
         None => std::future::pending().await,
@@ -92,6 +92,16 @@ mod tests {
         let started = Instant::now();
         let event = watchdog.next(stream, &mut abort).await;
         (event, started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_past_the_end_of_the_clock_counts_as_no_limit() {
+        let endless = Some(Duration::from_secs(u64::MAX));
+        let mut watchdog = Watchdog::new(Instant::now(), endless, endless);
+
+        let (event, _) = first_event(&mut watchdog, &mut futures::stream::iter([7])).await;
+
+        assert_eq!(event, Watched::Item(7));
     }
 
     #[tokio::test(start_paused = true)]

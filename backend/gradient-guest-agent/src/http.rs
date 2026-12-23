@@ -17,7 +17,7 @@ use axum::routing::post;
 use bytes::Bytes;
 use gradient_redact::SecretRedactor;
 use gradient_wire::guest::{AgentToWorker, GUEST_SHUTDOWN_SINCE};
-use gradient_wire::types::{CONTINUE_OUTPUT, MAX_CONTINUE_FILE_BYTES};
+use gradient_wire::types::{CONTINUE_OUTPUT, MAX_CONTINUE_FILE_BYTES, PhaseRefusal, check_phase};
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
@@ -26,7 +26,7 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
 use crate::exec_agent_location::ExecAgentLocation;
 use crate::output::OutputLog;
-use crate::phase::{PhaseRefusal, ProgramStopState, check_phase, phase_marker};
+use crate::phase::{ProgramStopState, phase_marker};
 use crate::upload::{UploadFailure, UploadSender, WorkerLink, output_refusal};
 
 const LOCAL_ADDRESS: &str = "127.0.0.1:7777";

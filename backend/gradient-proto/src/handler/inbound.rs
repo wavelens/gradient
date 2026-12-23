@@ -31,7 +31,7 @@ use gradient_wire::messages::{
 };
 use gradient_wire::types::{
     BuildProgressPhase as WireBuildProgressPhase, EvalProgress as WireEvalProgress,
-    EvalShardOutcome, ExecMetrics, FinishedShard, ImportOutcome, MAX_PHASE_PAYLOAD,
+    EvalShardOutcome, ExecMetrics, FinishedShard, ImportOutcome, check_phase,
 };
 use gradient_wire::worker_store_path_bloom_filter::{
     BloomFilterBitArrayChunk, WorkerStorePathBloomFilterChunkCollector,
@@ -988,8 +988,8 @@ impl<'a> InboundContext<'a> {
         payload: Vec<u8>,
         finish_on_abort: bool,
     ) {
-        if payload.len() > MAX_PHASE_PAYLOAD {
-            warn!(peer_id = %self.peer_id, %job_id, %name, bytes = payload.len(), "phase payload over {MAX_PHASE_PAYLOAD} bytes; dropped");
+        if let Err(reason) = check_phase(&name, &payload) {
+            warn!(peer_id = %self.peer_id, %job_id, %reason, "phase of the program dropped");
             return;
         }
         if self.active.exec_attempt(&job_id).is_none() || !self.owns_handed_dispatch(&job_id).await
@@ -3642,6 +3642,8 @@ mod exec_report_tests {
         let (mut ctx, uploads) = session.split();
         let oversized = phase(&key, "too-big", vec![0; MAX_PHASE_PAYLOAD + 1]);
         assert!(ctx.handle(oversized, uploads).await);
+        let long_name = phase(&key, &"n".repeat(129), Vec::new());
+        assert!(ctx.handle(long_name, uploads).await);
         assert!(
             ctx.handle(phase(&key, "epoch-3", vec![1, 2]), uploads)
                 .await
