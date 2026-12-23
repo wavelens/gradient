@@ -326,7 +326,7 @@ impl CachePermission {
                 "Change the cache name, visibility and settings."
             }
             CachePermission::ManageCacheKeys => {
-                "Create, revoke and delete API keys for a cache and read or rotate signing keys."
+                "Manage API keys and read or rotate the signing key."
             }
             CachePermission::ManageUpstreamCaches => "Select other caches to fetch packages from.",
             CachePermission::ManageCacheMembers => "Invite or remove members and change roles.",
