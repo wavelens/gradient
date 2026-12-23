@@ -15,6 +15,7 @@ use gradient_scheduler::Scheduler;
 use gradient_scheduler::exec_secrets::{SecretResolutionError, server_secret_values};
 use gradient_scheduler::jobs::{Assignment, PendingJob};
 use gradient_wire::messages::{GitServerSshHostKey, HttpsGitCredential, ServerMessage};
+use gradient_wire::session::frame::SendError;
 use gradient_wire::types::{CredentialKind, Job};
 
 use super::store_paths::{outbound_message, project_mapper};
@@ -46,8 +47,12 @@ pub(super) async fn send_job_with_credentials(
             https_git_credentials,
         )
     }) {
-        if send_server_msg(writer, &frame).await.is_err() {
-            return Ok(false);
+        match send_server_msg(writer, &frame).await {
+            Ok(()) => {}
+            Err(error @ (SendError::Encode | SendError::MessageTooLarge(_))) => {
+                return Err(error.to_string());
+            }
+            Err(SendError::Closed | SendError::Stalled) => return Ok(false),
         }
     }
     Ok(true)

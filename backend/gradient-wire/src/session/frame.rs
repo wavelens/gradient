@@ -33,6 +33,8 @@ use crate::rejection::Rejection;
 pub enum SendError {
     #[error("message failed to encode")]
     Encode,
+    #[error("message is {0} bytes, the limit is {MAX_PROTO_MESSAGE_SIZE} bytes")]
+    MessageTooLarge(usize),
     #[error("WebSocket closed")]
     Closed,
     #[error("WS writer queue full beyond send timeout - peer TCP stalled")]
@@ -107,10 +109,16 @@ fn first_message(bytes: Bytes, version: u16) -> Option<FirstMessage> {
 }
 
 fn encode<M: WireMessage>(msg: &M, version: u16) -> Result<Bytes, SendError> {
-    codec::to_bytes(msg, version).map_err(|e| {
+    let bytes = codec::to_bytes(msg, version).map_err(|e| {
         warn!(error = %e, "failed to encode {}", msg.variant_name());
         SendError::Encode
-    })
+    })?;
+    if bytes.len() > MAX_PROTO_MESSAGE_SIZE {
+        let error = SendError::MessageTooLarge(bytes.len());
+        warn!(%error, "{} not sent", msg.variant_name());
+        return Err(error);
+    }
+    Ok(bytes)
 }
 
 impl WireMessage for ClientMessage {
@@ -1341,6 +1349,24 @@ mod writer_tests {
             "send_msg must report a stall when the writer queue stays full past send_chunk_timeout",
         );
         assert!(stalls("control") > before);
+    }
+
+    #[tokio::test]
+    async fn a_message_above_the_receive_limit_is_refused_and_the_next_one_is_sent() {
+        let (writer, mut control_rx, _bulk_rx) = unwired_writer(2, Duration::from_secs(5));
+        let reject = |bytes: usize| ServerMessage::Reject {
+            code: 400,
+            reason: "r".repeat(bytes),
+        };
+
+        assert!(matches!(
+            writer.send_msg(&reject(MAX_PROTO_MESSAGE_SIZE)).await,
+            Err(SendError::MessageTooLarge(bytes)) if bytes > MAX_PROTO_MESSAGE_SIZE
+        ));
+        assert!(control_rx.try_recv().is_err());
+
+        writer.send_msg(&reject(8)).await.unwrap();
+        assert!(control_rx.try_recv().is_ok());
     }
 
     #[tokio::test]

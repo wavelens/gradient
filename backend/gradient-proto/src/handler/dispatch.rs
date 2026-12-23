@@ -245,6 +245,7 @@ async fn send_assign_job_with_capabilities(
         fail_unmappable(session, &job_id).await;
         return Ok(true);
     };
+    let is_exec = matches!(assignment.job, Job::Exec(_));
     session.active.insert(
         job_id.clone(),
         ActiveJob {
@@ -258,7 +259,7 @@ async fn send_assign_job_with_capabilities(
     );
     let assignment_id = assignment.assignment_id().to_string();
     let uncommitted_input_paths = assignment.uncommitted_input_paths().to_vec();
-    send_job_with_credentials(
+    let sent = send_job_with_credentials(
         &session.writer,
         &session.handles.db,
         worker_caps,
@@ -279,7 +280,15 @@ async fn send_assign_job_with_capabilities(
         },
     )
     .instrument(debug_span!("assign_job", %job_id))
-    .await
+    .await;
+    match sent {
+        Err(message) if !is_exec => {
+            session.active.remove(&job_id);
+            fail_unsent_job(session, &job_id, &message, BuildFailureKind::Permanent).await;
+            Ok(true)
+        }
+        sent => sent,
+    }
 }
 
 async fn send_inputs_committed(session: &DispatchSession, assignment: Assignment) -> bool {
@@ -330,19 +339,22 @@ async fn abort_and_remove_job(session: &DispatchSession, job_id: String, reason:
 }
 
 async fn fail_unmappable(session: &DispatchSession, job_id: &str) {
+    let message = "the project's store paths cannot be mapped";
+    fail_unsent_job(session, job_id, message, BuildFailureKind::Transient).await;
+}
+
+async fn fail_unsent_job(
+    session: &DispatchSession,
+    job_id: &str,
+    message: &str,
+    kind: BuildFailureKind,
+) {
     let failed = session
         .scheduler
-        .handle_job_failed(
-            &session.peer_id,
-            job_id,
-            "the project's store paths cannot be mapped",
-            BuildFailureKind::Transient,
-            &[],
-            None,
-        )
+        .handle_job_failed(&session.peer_id, job_id, message, kind, &[], None)
         .await;
     if let Err(e) = failed {
-        warn!(peer_id = %session.peer_id, %job_id, error = %e, "releasing an unmappable job failed");
+        warn!(peer_id = %session.peer_id, %job_id, error = %e, "releasing an unsent job failed");
     }
 }
 
