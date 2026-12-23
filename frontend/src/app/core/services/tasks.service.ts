@@ -90,6 +90,12 @@ export class TasksService {
     );
   }
 
+  getEvaluationsByIds(project: string, task: string, ids: string[]): Observable<EvaluationSummary[]> {
+    return this.api.get<EvaluationSummary[]>(
+      appendQueryParams(apiPath`tasks/${project}/${task}/evaluations`, { evaluation_ids: ids.join(',') }),
+    );
+  }
+
   startEvaluation(project: string, task: string, request: EvaluateRequest = {}): Observable<CreatedEntityResponse> {
     const body = request.commit || request.walk === 'full' ? request : undefined;
     return this.api.post<CreatedEntityResponse>(apiPath`tasks/${project}/${task}/evaluate`, body);

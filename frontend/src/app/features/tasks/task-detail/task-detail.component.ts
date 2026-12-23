@@ -8,9 +8,10 @@ import { Component, DestroyRef, OnInit, OnDestroy, ElementRef, HostListener, Inj
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterModule, UrlTree } from '@angular/router';
-import { catchError, finalize, map, Observable, of, Subject, Subscription, switchMap } from 'rxjs';
-import { auditTime, debounceTime, distinctUntilChanged, filter, share, tap } from 'rxjs/operators';
+import { EMPTY, catchError, finalize, map, Observable, of, Subject, Subscription, switchMap } from 'rxjs';
+import { auditTime, debounceTime, filter, share, tap } from 'rxjs/operators';
 import { takeUntilDestroyed, toObservable, toSignal } from '@angular/core/rxjs-interop';
+import { reloadOneAtATime } from '@shared/paging';
 import { apiPath } from '@core/services/api-path';
 import { LiveEvent, LiveService, createResyncOnLiveSocketReconnectCallback } from '@core/services/live.service';
 import { AuthService } from '@core/services/auth.service';
@@ -33,6 +34,7 @@ import {
   IconComponent,
   InViewDirective,
   LoadStateComponent,
+  LoadingSpinnerComponent,
   MenuComponent,
   MenuItem,
   MessageBannerComponent,
@@ -40,7 +42,7 @@ import {
   SkeletonComponent,
   TooltipDirective,
 } from '@gradient/ui/ui';
-import { EvalStatusBadgeComponent, inputFetchRows, LiveStatusComponent, SegmentedBarComponent, StarButtonComponent, StatusIconComponent, ThunkProgressComponent, WaitingNoticeComponent } from '@shared/ui';
+import { EvalStatusBadgeComponent, inputFetchRows, LiveStatusComponent, SegmentedBarComponent, StarButtonComponent, StatusIconComponent, ThunkProgressComponent, UpdatesStoppedWarningComponent, WaitingNoticeComponent } from '@shared/ui';
 import { EvaluationWildcardComponent, parseWildcardPatterns } from '@shared/wildcard';
 import { saveResponse } from '@shared/download';
 import { AccessService, WritableDirective, canOpenTaskSettings } from '@shared/access';
@@ -75,8 +77,8 @@ type RunDialogStartChoice = 'latest-commit' | 'this-commit' | 'failed-builds';
   standalone: true,
   imports: [
     CommonModule, ServerTimestampToLocalDateTimePipe, FormsModule, RouterModule, BadgeComponent, BreadcrumbComponent, ButtonComponent, CheckboxComponent, DialogComponent, MenuComponent, TooltipDirective,
-    SkeletonComponent, EmptyStateComponent, LoadStateComponent, MessageBannerComponent, WritableDirective,
-    SegmentedBarComponent, ThunkProgressComponent, EvalStatusBadgeComponent,
+    SkeletonComponent, EmptyStateComponent, LoadStateComponent, LoadingSpinnerComponent, MessageBannerComponent, WritableDirective,
+    SegmentedBarComponent, ThunkProgressComponent, UpdatesStoppedWarningComponent, EvalStatusBadgeComponent,
     IconComponent, InViewDirective, PopoverComponent, StatusIconComponent, StarButtonComponent, CopyFieldComponent,
     ExecJobListComponent, WaitingNoticeComponent, EvaluationWildcardComponent,
     RepositoryFetchBannerComponent, LiveStatusComponent, TaskChannelPanelComponent, TaskSetupStepsComponent,
@@ -142,6 +144,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   starred = signal(false);
   aborting = signal(false);
   liveConnectionOpen = signal<boolean | null>(null);
+  liveUpdatesStopped = signal(false);
   private tick = inject(CurrentTimeSignal).currentTimeMilliseconds;
 
   projectName = '';
@@ -167,18 +170,25 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
 
   private readonly OLDER_PAGE = 10;
   private olderEvaluations = signal<EvaluationSummary[]>([]);
+  private requestedOlderEvaluation = signal<EvaluationSummary | null>(null);
+  requestedEvaluationNotFound = signal(false);
   private loadingOlder = false;
   hasOlderEvaluations = signal(true);
   olderEvaluationsLoadError = signal<string | null>(null);
   evaluations = computed(() => {
     const newest = this.task()?.last_evaluations ?? [];
+    const requested = this.requestedOlderEvaluation();
     const shown = new Set(newest.map(e => e.id));
-    return [...newest, ...this.olderEvaluations().filter(e => !shown.has(e.id))];
+    const older = this.olderEvaluations().filter(e => !shown.has(e.id));
+    const missing = requested && !shown.has(requested.id) && !older.some(e => e.id === requested.id);
+    return missing ? [...newest, ...older, requested] : [...newest, ...older];
   });
   selected = computed<EvaluationSummary | null>(() => {
     const id = this.selectedId();
     const list = this.evaluations();
-    return list.find(e => e.id === id) ?? list[0] ?? null;
+    const found = list.find(e => e.id === id);
+    if (found) return found;
+    return !id || this.requestedEvaluationNotFound() ? list[0] ?? null : null;
   });
   // Single-item keyed list: @for tracked by id recreates the panel DOM on
   // selection change, retriggering its CSS enter animation.
@@ -222,13 +232,47 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     if (!id || !this.task()) return null;
     return this.evaluations().some(e => e.id === id) ? null : id;
   });
-  requestedEvaluationNotFound = toSignal(toObservable(this.requestedEvaluationIdMissingFromStrip).pipe(
-    distinctUntilChanged(),
-    switchMap((id) => (id ? this.evaluationsService.getEvaluation(id).pipe(
-      map((evaluation) => evaluation.project_name !== this.projectName || evaluation.task_name !== this.taskName),
-      catchError(() => of(true)),
-    ) : of(false))),
-  ), { initialValue: false });
+  private activeEvaluationsReload = new Subject<void>();
+
+  constructor() {
+    toObservable(this.requestedEvaluationIdMissingFromStrip).pipe(
+      tap(() => this.requestedEvaluationNotFound.set(false)),
+      switchMap((id) => (id ? this.loadEvaluationFromQuery(id) : EMPTY)),
+      takeUntilDestroyed(),
+    ).subscribe();
+    this.activeEvaluationsReload.pipe(
+      reloadOneAtATime(() => this.reloadActiveEvaluations()),
+      takeUntilDestroyed(),
+    ).subscribe();
+  }
+
+  private loadEvaluationFromQuery(id: string): Observable<EvaluationSummary[]> {
+    return this.tasksService.getEvaluationsByIds(this.projectName, this.taskName, [id]).pipe(
+      catchError(() => of([])),
+      tap(([evaluation]) => {
+        if (evaluation) this.requestedOlderEvaluation.set(evaluation);
+        else this.requestedEvaluationNotFound.set(true);
+        this.loadEntryPoints(this.selected()?.id);
+      }),
+    );
+  }
+
+  private reloadActiveEvaluations(): Observable<EvaluationSummary[]> {
+    const newest = new Set(this.task()?.last_evaluations.map(e => e.id));
+    const ids = this.evaluations()
+      .filter(e => !newest.has(e.id) && (this.isRunning(e.status) || e.id === this.selectedId()))
+      .map(e => e.id);
+    if (!ids.length) return EMPTY;
+    return this.tasksService.getEvaluationsByIds(this.projectName, this.taskName, ids).pipe(tap((current) => {
+      const statusBefore = this.getEvaluationStatusKey(this.selected());
+      const byId = new Map(current.map(e => [e.id, e]));
+      this.olderEvaluations.update(older => older.map(e => byId.get(e.id) ?? e));
+      this.requestedOlderEvaluation.update(e => (e && byId.get(e.id)) ?? e);
+      const selected = this.selected();
+      if (this.getEvaluationStatusKey(selected) === statusBefore) return;
+      this.loadEntryPoints(selected?.id, Math.max(TaskDetailComponent.ENTRY_POINTS_PAGE, this.entryPoints().length));
+    }));
+  }
 
   latestEvaluation = computed<EvaluationSummary | null>(() => this.evaluations()[0] ?? null);
   outputGroupsSummary = computed(() => {
@@ -303,7 +347,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   }
 
   loadOlderEvaluations(): void {
-    const oldest = this.evaluations().at(-1);
+    const oldest = this.olderEvaluations().at(-1) ?? this.task()?.last_evaluations.at(-1);
     if (this.loadingOlder || !this.hasOlderEvaluations() || !oldest) return;
     this.loadingOlder = true;
     this.olderEvaluationsLoadError.set(null);
@@ -341,6 +385,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
       this.task.set(task);
       this.crumbs.rememberTask(this.projectName, this.taskName, task.display_name);
     }
+    this.activeEvaluationsReload.next();
     const opened = this.evaluationIdToSelect;
     if (opened && task.last_evaluations.some(e => e.id === opened)) {
       this.evaluationIdToSelect = undefined;
@@ -605,6 +650,12 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     this.loadTaskData();
   }
 
+  reloadAndStartLiveUpdates(): void {
+    this.liveUpdatesStopped.set(false);
+    this.loadTaskData();
+    this.startLiveUpdates();
+  }
+
   private startLiveUpdates(): void {
     const frames = this.live
       .connect<LiveEvent>(
@@ -614,9 +665,15 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
       .pipe(share());
     this.liveSub = frames
       .pipe(filter(e => e.event === 'evaluation.activity'))
-      .subscribe(e => {
-        const { evaluation_id, progress } = e.content;
-        if (evaluation_id && progress) this.activity.update(all => ({ ...this.runningActivity(all), [evaluation_id]: progress }));
+      .subscribe({
+        next: (e) => {
+          const { evaluation_id, progress } = e.content;
+          if (evaluation_id && progress) this.activity.update(all => ({ ...this.runningActivity(all), [evaluation_id]: progress }));
+        },
+        complete: () => {
+          this.liveConnectionOpen.set(null);
+          this.liveUpdatesStopped.set(true);
+        },
       });
     this.liveSub.add(
       frames.subscribe(({ content }) => {

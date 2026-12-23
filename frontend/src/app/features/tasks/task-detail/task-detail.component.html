@@ -50,6 +50,9 @@
     </div>
   </div>
 
+  @if (liveUpdatesStopped()) {
+    <gr-updates-stopped-warning class="pad" reason="The server closed the live connection." (retry)="reloadAndStartLiveUpdates()" />
+  }
   <app-repository-fetch-banner class="pad" [status]="proj.repository_fetch" [canEdit]="proj.permissions.includes('editTask')"
     [fixLink]="links.taskPage(projectName, taskName, 'repository')" />
 
@@ -383,6 +386,8 @@
           <app-exec-job-list [evaluation]="sel.id" [evaluationStatus]="sel.status" [project]="projectName" [task]="taskName" [canTrigger]="canTrigger()" />
           <gr-menu #pkgMenu [model]="pkgMenuModel()" />
         </div>
+      } @empty {
+        <gr-loading-spinner message="Loading evaluation..." />
       }
     </div>
   } @else {

@@ -143,6 +143,7 @@ type SetupOverrides = Partial<{
   downloadReport: () => ReturnType<TasksService['downloadReport']>;
   getEntryPoints: () => ReturnType<TasksService['getEntryPoints']>;
   getEvaluations: TasksService['getEvaluations'];
+  getEvaluationsByIds: TasksService['getEvaluationsByIds'];
   getEvaluation: () => unknown;
   getEvaluationSummary: () => unknown;
   extraEvals: EvaluationSummary[];
@@ -161,6 +162,7 @@ function makeTasksService(access: AccessState, overrides: SetupOverrides = {}): 
     getTask: overrides.getTask ?? (() => of(resolvedTask(access, overrides))),
     getEntryPoints: overrides.getEntryPoints ?? (() => of({ entry_points: [], total: 0, failed_attributes: [] })),
     getEvaluations: overrides.getEvaluations ?? (() => of([])),
+    getEvaluationsByIds: overrides.getEvaluationsByIds ?? (() => of([])),
     startEvaluation: overrides.startEvaluation ?? (() => of({ id: 'ok', name: 'acme/demo', url: '' })),
     abortEvaluation: overrides.abortEvaluation ?? (() => of('ok')),
     downloadReport: overrides.downloadReport ?? (() => NEVER),
@@ -2213,7 +2215,7 @@ describe('TaskDetailComponent - eval query param', () => {
     const getEntryPoints = vi.fn(() => of({ entry_points: [epSummary('pkg')], total: 1, failed_attributes: [] }));
     const { fixture } = setup(
       { managed: false, canEdit: true, canTrigger: true },
-      { primaryStatus: 'Completed', getEntryPoints, getEvaluation: () => throwError(() => new Error('404')) } as SetupOverrides,
+      { primaryStatus: 'Completed', getEntryPoints },
       'member',
       { eval: 'gone' },
     );
@@ -2223,15 +2225,53 @@ describe('TaskDetailComponent - eval query param', () => {
     expect(fixture.nativeElement.querySelector('gr-message-banner')?.textContent).toContain('Evaluation not found');
   });
 
-  it('keeps quiet about an older ?eval= evaluation of this task', () => {
+  it('waits for an older ?eval= evaluation, then shows it with its own packages and the older pages still load in order', () => {
+    const answer = new Subject<EvaluationSummary[]>();
+    const getEvaluationsByIds = vi.fn(() => answer);
+    const getEntryPoints = vi.fn((_project: string, _task: string, evaluation: string) =>
+      of({ entry_points: [epSummary(`pkg-of-${evaluation}`)], total: 1, failed_attributes: [] }));
+    const getEvaluations = vi.fn(() => of([evalSummary('e0', 'Completed'), evalSummary('older', 'Completed')]));
     const { fixture } = setup(
       { managed: false, canEdit: true, canTrigger: true },
-      { getEvaluation: () => of({ project_name: 'acme', task_name: 'demo', error: null }) },
+      { primaryStatus: 'Completed', getEvaluationsByIds, getEvaluations, getEntryPoints: getEntryPoints as unknown as SetupOverrides['getEntryPoints'] },
       'member',
       { eval: 'older' },
     );
+    const cmp = fixture.componentInstance;
     fixture.detectChanges();
-    expect(fixture.componentInstance.requestedEvaluationNotFound()).toBe(false);
+    expect(getEvaluationsByIds).toHaveBeenCalledWith('acme', 'demo', ['older']);
+    expect(cmp.selected()).toBeNull();
+    expect(fixture.nativeElement.querySelector('#evaluation-detail-panel gr-loading-spinner')).not.toBeNull();
+
+    answer.next([evalSummary('older', 'Completed')]);
+    fixture.detectChanges();
+    expect(cmp.selected()?.id).toBe('older');
+    expect(cmp.entryPoints().map((e) => e.id)).toEqual(['pkg-of-older']);
+    expect(cmp.requestedEvaluationNotFound()).toBe(false);
+
+    cmp.loadOlderEvaluations();
+    expect(getEvaluations).toHaveBeenCalledWith('acme', 'demo', 10, 'e1');
+    expect(cmp.evaluations().map((e) => e.id)).toEqual(['e1', 'e0', 'older']);
+  });
+
+  it('updates a running evaluation that is no longer among the newest ones', () => {
+    vi.useFakeTimers();
+    try {
+      const getEvaluationsByIds = vi.fn((_project: string, _task: string, ids: string[]) => of(ids.map((id) => evalSummary(id, 'Completed'))));
+      const { fixture, frames } = setup(
+        { managed: false, canEdit: true, canTrigger: true },
+        { getEvaluationsByIds, getEvaluations: () => of([evalSummary('a0', 'Building'), evalSummary('a1', 'Completed')]) },
+      );
+      const cmp = fixture.componentInstance;
+      cmp.loadOlderEvaluations();
+      cmp.select(cmp.evaluations()[1]);
+      frames.next({ event: 'evaluation.completed', at: '', content: { evaluation_id: 'a0' } });
+      vi.advanceTimersByTime(500);
+      expect(getEvaluationsByIds).toHaveBeenLastCalledWith('acme', 'demo', ['a0']);
+      expect(cmp.selected()?.status).toBe('Completed');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
