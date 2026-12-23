@@ -78,6 +78,10 @@ pub(crate) enum CacheRefusal {
     RemoteCacheNameInvalid,
     #[error("Remote cache name may only contain letters, digits, '-', '_', and '.'.")]
     RemoteCacheNameBadCharacters,
+    #[error(
+        "Can't delete the cache. {count} subscribed projects belong to other owners. An admin of each project needs to unsubscribe first."
+    )]
+    SubscribedProjectsNotAdministered { count: usize },
     #[error("A cache cannot be its own upstream")]
     CacheIsOwnUpstream,
     #[error("This endpoint tests external upstream caches only.")]
@@ -192,6 +196,7 @@ impl Refusal for CacheRefusal {
             Self::UpstreamNarTooLarge { .. } => RefusalStatus::BadGateway,
             Self::CacheStorageLimitReachedForUpload { .. }
             | Self::UploadStorageLimitReachedForUser
+            | Self::SubscribedProjectsNotAdministered { .. }
             | Self::SignedCopyDiffers { .. }
             | Self::ReferencedPathNotStored { .. } => RefusalStatus::Conflict,
             Self::ConnectionCapacityReached | Self::TooManyConnectionsFromIp => {

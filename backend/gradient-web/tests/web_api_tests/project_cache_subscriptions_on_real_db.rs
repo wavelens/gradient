@@ -847,3 +847,56 @@ async fn patch_task_sign_outputs_false_to_true_requests_signature_backfill_and_w
     assert_eq!(task["message"]["sign_outputs"], true);
     setup.db.finish().await;
 }
+
+#[tokio::test]
+async fn delete_cache_is_refused_while_a_project_without_the_caller_as_admin_is_subscribed() {
+    let setup =
+        setup_signed_in_admin_project_with_stored_build_and_unsubscribed_signing_cache_and_start_test_server()
+            .await;
+    insert_read_write_subscription_with_sign_outputs(&setup, false).await;
+    setup.db.execute("DELETE FROM project_user").await;
+    let delete = || async {
+        setup
+            .server
+            .delete(&format!("/api/v1/caches/{}", setup.cache_name))
+            .add_header("authorization", setup.auth.clone())
+            .await
+            .status_code()
+    };
+
+    assert_eq!(delete().await, StatusCode::CONFLICT);
+    assert_eq!(setup.db.texts("SELECT name FROM cache").await.len(), 1);
+
+    insert(
+        &setup.db,
+        project_user::Model {
+            project: setup.project_id,
+            ..rows::project_member(BASE_ROLE_ADMIN_ID)
+        },
+    )
+    .await;
+    assert_eq!(delete().await, StatusCode::OK);
+    assert!(setup.db.texts("SELECT name FROM cache").await.is_empty());
+    setup.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_superuser_deletes_a_cache_with_subscribed_projects_of_other_owners() {
+    let setup =
+        setup_signed_in_admin_project_with_stored_build_and_unsubscribed_signing_cache_and_start_test_server()
+            .await;
+    insert_read_write_subscription_with_sign_outputs(&setup, false).await;
+    setup.db.execute("DELETE FROM project_user").await;
+    setup
+        .db
+        .execute("UPDATE \"user\" SET superuser = true")
+        .await;
+
+    setup
+        .server
+        .delete(&format!("/api/v1/caches/{}", setup.cache_name))
+        .add_header("authorization", setup.auth.clone())
+        .await
+        .assert_status_ok();
+    setup.db.finish().await;
+}

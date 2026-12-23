@@ -16,7 +16,9 @@ use crate::error::{WebError, WebResult, require_create_permission};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::{CreatedEntityResponse, ok_json};
 use crate::names::{CacheDisplayName, CacheName};
-use crate::permissions::{CachePermission, cache_mask_grants, cache_mask_to_vec};
+use crate::permissions::{
+    CachePermission, Permission, cache_mask_grants, cache_mask_to_vec, mask_grants,
+};
 use crate::resource::Resource;
 use crate::scope::{CacheScope, Readable, Requires, RequiresUnmanaged, can};
 use anyhow::Context;
@@ -27,6 +29,7 @@ pub use gradient_api_types::{
     CacheNameAndDisplayName, CacheResponse, MakeCacheRequest, PatchCacheRequest,
 };
 use gradient_core::{CacheCreationLimit, ServerState};
+use gradient_db::WebDb;
 use gradient_db::access::CacheRoleAndPermissionMask;
 use gradient_entity::cache_upstream::CacheUpstreamKind;
 use gradient_entity::project_cache::CacheSubscriptionMode;
@@ -110,7 +113,7 @@ type PaginatedCache = Paginated<gradient_api_types::Cache>;
     operation_id = "listCaches",
     tag = "caches",
     summary = "List caches",
-    description = "List binary caches for the current user in a paginated list. Include caches that belong to the user and caches that other members share with the user. Include caches that project subscriptions make available. Sort the list by display name. API keys with cache scope show only the cache in their scope. Other API keys show caches that projects they can view subscribe to. Keys with cache permission also show caches that include a role for the owner. Keys with a pinned project limit the list to that project.",
+    description = "List binary caches for the current user in a paginated list. Include caches that belong to the user and caches that other members share with the user. Include caches that project subscriptions make available. Sort the list by display name. API keys with cache scope show only the cache in their scope. Other API keys show caches that projects they can view subscribe to. Keys with cache permission also show caches that include a role for the owner. Keys of a superuser with `readSuperuser` show every cache. Keys with a pinned project limit the list to that project.",
     params(PaginationParams),
     responses((status = OK, description = "Paginated cache list", body = PaginatedCache), WebError)
 )]
@@ -122,6 +125,7 @@ pub async fn get(
 ) -> WebResult<Json<BaseResponse<PaginatedCache>>> {
     let condition = match api_key {
         None => gradient_db::caches::visible_to_user(user.id),
+        Some(_) if user.superuser => Condition::all(),
         Some(key) => sql_condition_for_caches_api_key_can_list(user.id, &key),
     };
     let listing = crate::helpers::paginate(
@@ -532,18 +536,43 @@ pub async fn patch_cache(
     Ok(ok_json("Cache updated".to_string()))
 }
 
+async fn ensure_user_manages_cache_subscriptions(
+    db: &WebDb,
+    user: &MUser,
+    projects: &[ProjectId],
+) -> WebResult<()> {
+    if user.superuser {
+        return Ok(());
+    }
+    let grants = gradient_db::access::project_grants(db, user.id, projects.to_vec()).await?;
+    let count = projects
+        .iter()
+        .filter(|project| {
+            !grants.get(project).is_some_and(|grant| {
+                mask_grants(grant.permissions, Permission::ManageSubscriptions)
+            })
+        })
+        .count();
+    if count > 0 {
+        return Err(CacheRefusal::SubscribedProjectsNotAdministered { count }.into());
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     delete,
     path = "/caches/{cache}",
     operation_id = "deleteCache",
     tag = "caches",
     summary = "Delete cache",
-    description = "Deletes the cache. Requires `deleteCache`. Managed caches cannot be deleted via the API.",
+    description = "Deletes the cache. Requires `deleteCache`. Callers other than superusers also need `manageSubscriptions` in every subscribed project. Managed caches cannot be deleted via the API.",
     params(CachePath),
     responses((status = OK, description = "Deleted", body = String, content_type = "application/json"), WebError)
 )]
 pub async fn delete_cache(
-    CacheScope { cache, db, .. }: CacheScope<RequiresUnmanaged<can::DeleteCache>>,
+    CacheScope {
+        cache, db, user, ..
+    }: CacheScope<RequiresUnmanaged<can::DeleteCache>>,
     audit: Audit,
     Extension(scheduler): Extension<Arc<gradient_scheduler::Scheduler>>,
 ) -> WebResult<Json<BaseResponse<String>>> {
@@ -552,11 +581,12 @@ pub async fn delete_cache(
 
     let subscribing_projects: Vec<ProjectId> =
         gradient_db::projects::caches::subscriptions_to(&db.web_db, cache.id)
-            .await
-            .unwrap_or_default()
+            .await?
             .into_iter()
             .map(|oc| oc.project)
             .collect();
+
+    ensure_user_manages_cache_subscriptions(&db.web_db, &user, &subscribing_projects).await?;
 
     gradient_db::rows::delete::<ECache, _>(&db.web_db, cache).await?;
     for project in &subscribing_projects {

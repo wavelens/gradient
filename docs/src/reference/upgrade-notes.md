@@ -194,6 +194,8 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - The name of the user who pinned a path is only visible with `viewCache`.
 - Download links with a 1-hour token fail after the creator of the link loses access to the build. Links from before the upgrade are invalid.
 - Files of a task with signing off are only available to users with a role in the project, even in public projects.
+- Cache admins cannot delete a cache while projects without a role for them are subscribed. An admin of each project needs to unsubscribe first. Superusers can still delete the cache.
+- API keys of a superuser with `readSuperuser` list all caches of the instance.
 
 ### Signed Paths
 

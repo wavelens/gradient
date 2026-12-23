@@ -153,3 +153,35 @@ async fn a_full_instance_admin_key_aborts_work_of_a_foreign_project() {
         assert_ne!(status, StatusCode::FORBIDDEN, "build={build}");
     }
 }
+
+#[tokio::test]
+async fn an_instance_admin_key_lists_every_cache_only_with_read_superuser() {
+    for (permission, lists_all) in [
+        (
+            mask_from(&[Permission::ViewProject, Permission::ReadSuperuser]),
+            true,
+        ),
+        (mask_from(&[Permission::ViewProject]), false),
+    ] {
+        let (db, auth) =
+            mock_db_and_auth_header_for_api_key_owned_by_user(superuser(), permission, None);
+        let conn = db
+            .append_query_results([vec![std::collections::BTreeMap::from([(
+                "num_items",
+                sea_orm::Value::BigInt(Some(0)),
+            )])]])
+            .append_query_results([Vec::<gradient_entity::cache::Model>::new()])
+            .into_connection();
+
+        make_test_server(conn.clone())
+            .get("/api/v1/caches")
+            .add_header("authorization", auth)
+            .await
+            .assert_status_ok();
+
+        let limited = gradient_fixtures::mock::all_statements(conn.into_transaction_log())
+            .iter()
+            .any(|sql| sql.sql.contains("FROM \"cache\"") && sql.sql.contains("project_cache"));
+        assert_eq!(limited, !lists_all, "{permission:?}");
+    }
+}

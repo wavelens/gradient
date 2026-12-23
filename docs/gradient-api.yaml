@@ -3914,7 +3914,7 @@ paths:
       tags:
       - caches
       summary: List caches
-      description: List binary caches for the current user in a paginated list. Include caches that belong to the user and caches that other members share with the user. Include caches that project subscriptions make available. Sort the list by display name. API keys with cache scope show only the cache in their scope. Other API keys show caches that projects they can view subscribe to. Keys with cache permission also show caches that include a role for the owner. Keys with a pinned project limit the list to that project.
+      description: List binary caches for the current user in a paginated list. Include caches that belong to the user and caches that other members share with the user. Include caches that project subscriptions make available. Sort the list by display name. API keys with cache scope show only the cache in their scope. Other API keys show caches that projects they can view subscribe to. Keys with cache permission also show caches that include a role for the owner. Keys of a superuser with `readSuperuser` show every cache. Keys with a pinned project limit the list to that project.
       operationId: listCaches
       parameters:
       - name: page
@@ -4077,7 +4077,7 @@ paths:
       tags:
       - caches
       summary: Delete cache
-      description: Deletes the cache. Requires `deleteCache`. Managed caches cannot be deleted via the API.
+      description: Deletes the cache. Requires `deleteCache`. Callers other than superusers also need `manageSubscriptions` in every subscribed project. Managed caches cannot be deleted via the API.
       operationId: deleteCache
       parameters:
       - name: cache
