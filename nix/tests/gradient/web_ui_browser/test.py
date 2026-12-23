@@ -12,6 +12,14 @@ machine.wait_for_open_port(3000)
 machine.wait_for_unit("nginx.service")
 machine.wait_until_succeeds("curl -sf http://gradient.local/account/login")
 
+page_headers = machine.succeed("curl -sf -D - -o /dev/null http://gradient.local/projects/any").lower()
+assert "content-security-policy: default-src 'self'" in page_headers, page_headers
+assert "cache-control: no-cache" in page_headers, page_headers
+missing_script_status = machine.succeed(
+    "curl -s -o /dev/null -w '%{http_code}' http://gradient.local/chunk-MISSING1.js"
+)
+assert missing_script_status == "404", missing_script_status
+
 machine.succeed(
     f"cp -r {PLAYWRIGHT_SPEC_DIRECTORY_STORE_PATH} {VM_PLAYWRIGHT_SPEC_RUN_DIRECTORY}",
     f"chmod -R u+w {VM_PLAYWRIGHT_SPEC_RUN_DIRECTORY}",

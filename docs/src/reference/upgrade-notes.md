@@ -131,6 +131,11 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - In `services.gradient.state.delete = false`, workers that are no longer declared stay in the database as inactive workers. Earlier versions deleted them.
 - State files with unknown fields fail validation and all unknown fields appear in the output. The server ignored most of them before.
 
+### Response Headers
+
+- nginx and Caddy from the NixOS module now send a `Content-Security-Policy` header with the web interface. Browsers block scripts, images and connections from other hosts. Browsers allow images from the host in `frontend.logoUrl`.
+- nginx and Caddy also send `X-Content-Type-Options` and `Referrer-Policy` and with `useTls` also `Strict-Transport-Security`. Remove own copies of these headers from the nginx configuration.
+
 ### Flake Inputs on Workers
 
 - Flake inputs no longer use logins of the worker host. Workers ignore `access-tokens` in `nix.conf`, netrc files, SSH keys, SSH agents, `ssh_config`, Git config and `.hgrc` of the host for flake inputs.

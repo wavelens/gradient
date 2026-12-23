@@ -75,6 +75,30 @@
     '' + extraConfig;
   };
 
+  frontendRoot = "${cfg.packages.frontend}/share/gradient-frontend";
+
+  securityHeaders = {
+    X-Content-Type-Options = "nosniff";
+    Referrer-Policy = "same-origin";
+  } // lib.optionalAttrs cfg.useTls {
+    Strict-Transport-Security = "max-age=31536000";
+  };
+
+  logoUrlOrigin = lib.match "(https?://[^]/?#;,\"$[:space:]]+).*" (toString cfg.frontend.logoUrl);
+
+  indexContentSecurityPolicy = lib.concatStringsSep "; " [
+    "default-src 'self'"
+    "style-src 'self' 'unsafe-inline'"
+    (toString ([ "img-src 'self' data:" ] ++ lib.optionals (logoUrlOrigin != null) logoUrlOrigin))
+    "object-src 'none'"
+    "base-uri 'self'"
+    "frame-ancestors 'none'"
+  ];
+
+  # Requests for scripts and styles from an older release fail with status 404. index.html responses break the page for users that still have an old release open.
+  hashedAssetPathPattern = "^/[^/]+\\.(js|css)$";
+  hashedAssetCacheControl = "public, max-age=31536000, immutable";
+
   stateJsonFile = pkgs.writers.writeJSON "gradient-state.json" (builtins.removeAttrs cfg.state [ "validate" "delete" ]);
 
   validatedStateJsonFile = if cfg.state.validate then
@@ -814,16 +838,37 @@ in {
 
       nginx = lib.mkIf cfg.reverseProxy.nginx.enable {
         enable = true;
+        appendHttpConfig = lib.mkIf cfg.frontend.enable ''
+          map $uri $gradient_content_security_policy {
+            /index.html "${indexContentSecurityPolicy}";
+          }
+          map $uri $gradient_cache_control {
+            /index.html "no-cache";
+            "~${hashedAssetPathPattern}" "${hashedAssetCacheControl}";
+          }
+        '';
         virtualHosts."${cfg.domain}" = {
           inherit (cfg.reverseProxy.nginx) useACMEHost;
           enableACME = lib.mkDefault (cfg.useTls && cfg.reverseProxy.nginx.manageTls);
           forceSSL = lib.mkDefault (cfg.useTls && (cfg.reverseProxy.nginx.manageTls || cfg.reverseProxy.nginx.useACMEHost != null));
           http2 = true;
           http3 = lib.mkDefault cfg.useQuic;
+          extraConfig = lib.concatLines (
+            lib.mapAttrsToList (name: value: "add_header ${name} \"${value}\" always;") securityHeaders
+            ++ lib.optionals cfg.frontend.enable [
+              "add_header Content-Security-Policy $gradient_content_security_policy;"
+              "add_header Cache-Control $gradient_cache_control;"
+            ]
+          );
           locations = {
             "/" = lib.mkIf cfg.frontend.enable {
-              root = "${cfg.packages.frontend}/share/gradient-frontend";
+              root = frontendRoot;
               tryFiles = "$uri $uri/ /index.html";
+            };
+
+            "~ ${hashedAssetPathPattern}" = lib.mkIf cfg.frontend.enable {
+              root = frontendRoot;
+              tryFiles = "$uri =404";
             };
 
             "/api/" = serverLocation ''
@@ -887,6 +932,9 @@ in {
         virtualHosts."${if cfg.useTls then "" else "http://"}${cfg.domain}" = {
           inherit (cfg.reverseProxy.caddy) useACMEHost;
           extraConfig = ''
+            header {
+              ${lib.concatLines (lib.mapAttrsToList (name: value: "?${name} \"${value}\"") securityHeaders)}
+            }
             request_body {
               max_size ${toString proxyMaxBodyBytes}
             }
@@ -914,9 +962,24 @@ in {
               if cfg.frontend.enable then
                 ''
                   handle {
-                    root ${cfg.packages.frontend}/share/gradient-frontend
-                    try_files {path} index.html
-                    file_server
+                    root ${frontendRoot}
+                    @hashedAsset path_regexp ${hashedAssetPathPattern}
+                    handle @hashedAsset {
+                      @existingAsset file
+                      header @existingAsset Cache-Control "${hashedAssetCacheControl}"
+                      file_server
+                    }
+                    handle {
+                      route {
+                        try_files {path} /index.html
+                        @index path / /index.html
+                        header @index {
+                          Cache-Control "no-cache"
+                          Content-Security-Policy "${indexContentSecurityPolicy}"
+                        }
+                        file_server
+                      }
+                    }
                   }
                 ''
               else
