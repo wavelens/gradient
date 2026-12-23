@@ -15,18 +15,19 @@ use crate::resource::Resource;
 use crate::store_paths::original_text;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::http::header::CONTENT_LENGTH;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_storage::NarStore;
-use gradient_storage::nar_extract::{ExtractError, Extracted, extract_path_from_reader};
+use gradient_storage::nar_extract::{ContentReader, ExtractError, read_path_as_stream};
 use gradient_types::*;
 use serde::Deserialize;
 use std::sync::Arc;
 
 use super::BuildAccessContext;
-use crate::endpoints::{archive_headers, build_product_headers};
+use crate::endpoints::{archive_headers, build_product_headers, reader_to_stream_body};
 pub use gradient_api_types::BuildProduct;
 
 fn relative_in_output(full: &str, output_root: &str) -> String {
@@ -149,18 +150,28 @@ async fn product_response(
         }
     };
 
-    match extract_path_from_reader(reader, &rel).await {
-        Ok(Extracted::File { contents, .. }) => {
-            tracing::info!(%build_id, %filename, file_size = contents.len(), "Successfully extracted file for download");
+    match read_path_as_stream(reader, &rel).await {
+        Ok(ContentReader::File { reader, size, .. }) => {
+            tracing::info!(%build_id, %filename, file_size = size, "Successfully extracted file for download");
             let headers = build_product_headers(filename, &product.subtype);
+            let length = [(CONTENT_LENGTH, size)];
 
-            Ok(Some((StatusCode::OK, headers, contents).into_response()))
+            Ok(Some(
+                (
+                    StatusCode::OK,
+                    headers,
+                    length,
+                    reader_to_stream_body(reader),
+                )
+                    .into_response(),
+            ))
         }
-        Ok(Extracted::Directory { tar_zst }) => {
-            tracing::info!(%build_id, %filename, archive_size = tar_zst.len(), "Successfully archived directory for download");
+        Ok(ContentReader::Directory { tar_zst }) => {
             let headers = archive_headers(&format!("{}.tar.zst", filename));
 
-            Ok(Some((StatusCode::OK, headers, tar_zst).into_response()))
+            Ok(Some(
+                (StatusCode::OK, headers, reader_to_stream_body(tar_zst)).into_response(),
+            ))
         }
         Err(ExtractError::NotFound) => {
             tracing::debug!(%build_id, %filename, %rel, "Path not found in NAR, trying next product");

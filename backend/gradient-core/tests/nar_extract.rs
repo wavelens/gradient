@@ -12,13 +12,13 @@
 use bytes::Bytes;
 use futures::StreamExt as _;
 use gradient_storage::nar_extract::{
-    ExtractError, Extracted, extract_path_from_nar_bytes, extract_path_from_reader,
-    nar_reader_from_stream,
+    ContentReader, ExtractError, nar_reader_from_stream, read_path_as_stream,
 };
 use harmonia_file_nar::archive::test_data::{TestNarEvent, TestNarEvents};
 use harmonia_file_nar::archive::write_nar;
 use std::collections::BTreeMap;
 use std::io::Read as _;
+use tokio::io::AsyncReadExt as _;
 
 fn dir_with_file(name: &str, contents: &[u8], executable: bool) -> Vec<u8> {
     let events: TestNarEvents = vec![
@@ -46,21 +46,52 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
         .block_on(f)
 }
 
-fn unwrap_file(out: Extracted) -> (Vec<u8>, bool, u64) {
-    match out {
-        Extracted::File {
-            contents,
+#[derive(Debug)]
+enum Extracted {
+    File(Vec<u8>, bool, u64),
+    Directory(Vec<u8>),
+}
+
+async fn read_all(
+    stream: impl tokio::io::AsyncRead + Send + Unpin + 'static,
+    path: &str,
+) -> Result<Extracted, ExtractError> {
+    let mut content = Vec::new();
+    Ok(match read_path_as_stream(stream, path).await? {
+        ContentReader::File {
+            mut reader,
             executable,
             size,
-        } => (contents, executable, size),
-        Extracted::Directory { .. } => panic!("expected File, got Directory"),
+        } => {
+            reader.read_to_end(&mut content).await?;
+            Extracted::File(content, executable, size)
+        }
+        ContentReader::Directory { mut tar_zst } => {
+            tar_zst.read_to_end(&mut content).await?;
+            Extracted::Directory(content)
+        }
+    })
+}
+
+async fn extract_path_from_nar_bytes(
+    compressed: Vec<u8>,
+    path: &str,
+) -> Result<Extracted, ExtractError> {
+    let stream = futures::stream::iter([Ok(Bytes::from(compressed))]).boxed();
+    read_all(nar_reader_from_stream(stream), path).await
+}
+
+fn unwrap_file(out: Extracted) -> (Vec<u8>, bool, u64) {
+    match out {
+        Extracted::File(contents, executable, size) => (contents, executable, size),
+        Extracted::Directory(_) => panic!("expected File, got Directory"),
     }
 }
 
 fn unwrap_dir(out: Extracted) -> Vec<u8> {
     match out {
-        Extracted::Directory { tar_zst } => tar_zst,
-        Extracted::File { .. } => panic!("expected Directory, got File"),
+        Extracted::Directory(tar_zst) => tar_zst,
+        Extracted::File(..) => panic!("expected Directory, got File"),
     }
 }
 
@@ -110,11 +141,7 @@ fn streaming_reader_extracts_same_file_as_buffered() {
         .map(|c| Ok(Bytes::copy_from_slice(c)))
         .collect();
     let stream = futures::stream::iter(chunks).boxed();
-    let streamed = block_on(extract_path_from_reader(
-        nar_reader_from_stream(stream),
-        "hello.txt",
-    ))
-    .unwrap();
+    let streamed = block_on(read_all(nar_reader_from_stream(stream), "hello.txt")).unwrap();
     let (streamed_contents, _, _) = unwrap_file(streamed);
 
     assert_eq!(streamed_contents, b"streamed hi");
@@ -242,6 +269,80 @@ fn extracts_directory_as_tar_zst() {
     let (mode_conf, body_conf) = files.get("store/config").unwrap();
     assert_eq!(body_conf, &conf_body[..]);
     assert_eq!(*mode_conf & 0o111, 0, "non-executable bit should be unset");
+}
+
+fn directory_with_one_large_file(size: usize) -> Vec<u8> {
+    let mut seed = 1u32;
+    let body: Vec<u8> = std::iter::repeat_with(|| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as u8
+    })
+    .take(size)
+    .collect();
+    let events: TestNarEvents = vec![
+        TestNarEvent::StartDirectory { name: Bytes::new() },
+        TestNarEvent::StartDirectory {
+            name: Bytes::from_static(b"out"),
+        },
+        TestNarEvent::File {
+            name: Bytes::from_static(b"large"),
+            executable: false,
+            size: size as u64,
+            reader: std::io::Cursor::new(Bytes::from(body)),
+        },
+        TestNarEvent::EndDirectory,
+        TestNarEvent::EndDirectory,
+    ];
+    zstd_compress(&write_nar(&events))
+}
+
+#[test]
+fn large_directories_are_archived_while_the_nar_is_still_read() {
+    let size = 8 * 1024 * 1024 + 7;
+    let compressed = directory_with_one_large_file(size);
+    let read_chunks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let chunks: Vec<Bytes> = compressed
+        .chunks(64 * 1024)
+        .map(Bytes::copy_from_slice)
+        .collect();
+    let total = chunks.len();
+    let counter = std::sync::Arc::clone(&read_chunks);
+    let stream = futures::stream::iter(chunks)
+        .map(move |chunk| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            anyhow::Ok(chunk)
+        })
+        .boxed();
+
+    block_on(async {
+        let content = read_path_as_stream(nar_reader_from_stream(stream), "out")
+            .await
+            .unwrap();
+        let ContentReader::Directory { mut tar_zst } = content else {
+            panic!("expected Directory, got File");
+        };
+        let mut archive = vec![0; 1024];
+        tar_zst.read_exact(&mut archive).await.unwrap();
+        let read_so_far = read_chunks.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(read_so_far < total / 2, "{read_so_far} of {total}");
+
+        tar_zst.read_to_end(&mut archive).await.unwrap();
+        let (files, _) = read_tar_zst(&archive);
+        assert_eq!(files.get("out/large").unwrap().1.len(), size);
+    });
+}
+
+#[test]
+fn a_cut_off_nar_fails_the_directory_archive() {
+    let mut nar =
+        zstd::decode_all(std::io::Cursor::new(directory_with_one_large_file(100_000))).unwrap();
+    nar.truncate(50_000);
+
+    let result = block_on(extract_path_from_nar_bytes(zstd_compress(&nar), "out"));
+
+    assert!(matches!(result, Err(ExtractError::Io(_))), "{result:?}");
 }
 
 #[test]

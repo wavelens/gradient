@@ -4,15 +4,21 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use async_compression::tokio::bufread::ZstdDecoder;
-use bytes::Bytes;
-use futures::StreamExt as _;
+use async_compression::Level;
+use async_compression::tokio::bufread::{ZstdDecoder, ZstdEncoder};
+use bytes::{Bytes, BytesMut};
 use futures::stream::BoxStream;
-use gradient_types::constants::{NAR_EXTRACT_MAX_PREALLOC, TAR_ZSTD_LEVEL};
+use futures::{Stream, StreamExt as _};
+use gradient_types::constants::TAR_ZSTD_LEVEL;
 use harmonia_file_nar::{NarEvent, parse_nar};
 use std::io;
+use std::pin::Pin;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt as _, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio_util::io::StreamReader;
+
+const COPY_CHUNK_BYTES: usize = 64 * 1024;
+const TAR_BLOCK_BYTES: u64 = 512;
 
 #[derive(Debug, Error)]
 pub enum ExtractError {
@@ -22,224 +28,231 @@ pub enum ExtractError {
     Io(#[from] io::Error),
 }
 
-#[derive(Debug)]
-pub enum Extracted {
+pub enum ContentReader {
     File {
-        contents: Vec<u8>,
+        reader: Pin<Box<dyn AsyncRead + Send>>,
         executable: bool,
         size: u64,
     },
     Directory {
-        tar_zst: Vec<u8>,
+        tar_zst: Pin<Box<dyn AsyncRead + Send>>,
     },
-}
-
-pub async fn extract_path_from_nar_bytes(
-    compressed: Vec<u8>,
-    relative_path: &str,
-) -> Result<Extracted, ExtractError> {
-    let reader = BufReader::new(io::Cursor::new(compressed));
-    let decoder = ZstdDecoder::new(reader);
-    extract_path_from_reader(decoder, relative_path).await
 }
 
 pub fn nar_reader_from_stream(
     stream: BoxStream<'static, anyhow::Result<Bytes>>,
-) -> impl tokio::io::AsyncRead + Unpin {
+) -> impl AsyncRead + Send + Unpin {
     let byte_stream = stream.map(|chunk| chunk.map_err(io::Error::other));
-    ZstdDecoder::new(tokio_util::io::StreamReader::new(byte_stream))
+    ZstdDecoder::new(StreamReader::new(byte_stream))
 }
 
-pub async fn extract_path_from_reader<R>(
+pub async fn read_path_as_stream<R>(
     reader: R,
     relative_path: &str,
-) -> Result<Extracted, ExtractError>
+) -> Result<ContentReader, ExtractError>
 where
-    R: tokio::io::AsyncRead + Unpin,
+    R: AsyncRead + Send + Unpin + 'static,
 {
-    let target: Vec<&str> = relative_path.split('/').filter(|s| !s.is_empty()).collect();
-    if target.is_empty() {
+    let target: Vec<&[u8]> = relative_path
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .map(str::as_bytes)
+        .collect();
+    let Some(basename) = target.last() else {
         return Err(ExtractError::NotFound);
-    }
-    let basename = target[target.len() - 1].to_owned();
+    };
 
-    let mut stream = parse_nar(reader);
-    let mut stack: Vec<Vec<u8>> = Vec::new();
-    let mut collector: Option<Collector> = None;
+    let mut events = parse_nar(reader);
+    let mut directories: Vec<Bytes> = Vec::new();
 
-    while let Some(ev) = stream.next().await {
-        let ev = ev?;
-        match ev {
+    while let Some(event) = events.next().await {
+        match event? {
             NarEvent::StartDirectory { name } => {
-                let pushed = !name.is_empty();
-                if pushed {
-                    stack.push(name.to_vec());
+                if !name.is_empty() {
+                    directories.push(name);
                 }
-                if let Some(c) = collector.as_mut() {
-                    let path = c.entry_path(&stack, None);
-                    if !path.is_empty() {
-                        c.append_dir(&path)?;
-                    }
-                } else if path_matches_stack(&stack, &target) {
-                    let mut c = Collector::new(basename.clone(), stack.len());
-                    c.append_dir(&basename)?;
-                    collector = Some(c);
-                }
-            }
-            NarEvent::EndDirectory => {
-                let leaving = collector.as_ref().is_some_and(|c| stack.len() == c.depth);
-                stack.pop();
-                if leaving && let Some(c) = collector.take() {
-                    return Ok(Extracted::Directory {
-                        tar_zst: c.finish()?,
+                if directories == target {
+                    let basename = String::from_utf8_lossy(basename).into_owned();
+                    let archive = TarDirectory::new(events, basename)?;
+                    return Ok(ContentReader::Directory {
+                        tar_zst: Box::pin(ZstdEncoder::with_quality(
+                            StreamReader::new(archive.into_stream().boxed()),
+                            Level::Precise(TAR_ZSTD_LEVEL),
+                        )),
                     });
                 }
             }
-            NarEvent::Symlink { name, target: link } => {
-                if let Some(c) = collector.as_mut() {
-                    let path = c.entry_path(&stack, Some(name.as_ref()));
-                    c.append_symlink(&path, &link)?;
-                }
+            NarEvent::EndDirectory => {
+                directories.pop();
             }
+            NarEvent::Symlink { .. } => {}
             NarEvent::File {
                 name,
                 executable,
                 size,
                 mut reader,
             } => {
-                let in_collector = collector.is_some();
-                let matches_file =
-                    !in_collector && path_matches_file(&stack, name.as_ref(), &target);
-                if matches_file {
-                    let cap = usize::try_from(size)
-                        .unwrap_or(usize::MAX)
-                        .min(NAR_EXTRACT_MAX_PREALLOC);
-                    let mut buf = Vec::with_capacity(cap);
-                    reader.read_to_end(&mut buf).await?;
-                    return Ok(Extracted::File {
-                        contents: buf,
+                let is_target = directories.iter().chain([&name]).eq(target.iter());
+                if is_target {
+                    return Ok(ContentReader::File {
+                        reader: Box::pin(reader),
                         executable,
                         size,
                     });
                 }
-                if in_collector {
-                    let cap = usize::try_from(size)
-                        .unwrap_or(usize::MAX)
-                        .min(NAR_EXTRACT_MAX_PREALLOC);
-                    let mut buf = Vec::with_capacity(cap);
-                    reader.read_to_end(&mut buf).await?;
-                    if let Some(c) = collector.as_mut() {
-                        let path = c.entry_path(&stack, Some(name.as_ref()));
-                        c.append_file(&path, &buf, executable)?;
-                    }
-                } else {
-                    tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
-                }
+                tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
             }
         }
-    }
-
-    if let Some(c) = collector {
-        // The NAR root as matched directory is ending the stream right after its closing
-        // EndDirectory. The collector is then still open at EOF.
-        return Ok(Extracted::Directory {
-            tar_zst: c.finish()?,
-        });
     }
     Err(ExtractError::NotFound)
 }
 
-struct Collector {
-    basename: String,
-    depth: usize,
+struct TarFileToCopy<R> {
+    reader: R,
+    remaining: u64,
+    padding: usize,
+}
+
+struct TarDirectory<S, R> {
+    events: S,
+    directories: Vec<String>,
     builder: tar::Builder<Vec<u8>>,
+    file: Option<TarFileToCopy<R>>,
+    finished: bool,
 }
 
-impl Collector {
-    fn new(basename: String, depth: usize) -> Self {
-        let mut builder = tar::Builder::new(Vec::new());
-        builder.mode(tar::HeaderMode::Deterministic);
-        Self {
-            basename,
-            depth,
-            builder,
+impl<S, R> TarDirectory<S, R>
+where
+    S: Stream<Item = io::Result<NarEvent<R>>> + Send + Unpin + 'static,
+    R: AsyncRead + Send + Unpin + 'static,
+{
+    fn new(events: S, basename: String) -> io::Result<Self> {
+        let mut archive = Self {
+            events,
+            directories: vec![basename],
+            builder: tar::Builder::new(Vec::new()),
+            file: None,
+            finished: false,
+        };
+        archive.append_directory()?;
+        Ok(archive)
+    }
+
+    fn into_stream(self) -> impl Stream<Item = io::Result<Bytes>> + Send {
+        futures::stream::try_unfold(self, |mut archive| async move {
+            Ok(archive
+                .next_tar_bytes()
+                .await?
+                .map(|bytes| (bytes, archive)))
+        })
+    }
+
+    async fn next_tar_bytes(&mut self) -> io::Result<Option<Bytes>> {
+        loop {
+            let headers = std::mem::take(self.builder.get_mut());
+            if !headers.is_empty() {
+                return Ok(Some(headers.into()));
+            }
+            if self.finished {
+                return Ok(None);
+            }
+            if let Some(bytes) = self.copy_file_bytes().await? {
+                return Ok(Some(bytes));
+            }
+            self.append_next_entry().await?;
         }
     }
 
-    fn entry_path(&self, stack: &[Vec<u8>], name: Option<&[u8]>) -> String {
-        let mut parts: Vec<String> = vec![self.basename.clone()];
-        for component in stack.iter().skip(self.depth) {
-            parts.push(String::from_utf8_lossy(component).into_owned());
+    async fn copy_file_bytes(&mut self) -> io::Result<Option<Bytes>> {
+        let Some(file) = &mut self.file else {
+            return Ok(None);
+        };
+        let mut chunk = BytesMut::with_capacity(COPY_CHUNK_BYTES);
+        let read = file.reader.read_buf(&mut chunk).await? as u64;
+        if read == 0 && file.remaining > 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if let Some(n) = name {
-            parts.push(String::from_utf8_lossy(n).into_owned());
+        file.remaining = file.remaining.saturating_sub(read);
+        if read == 0 {
+            chunk.resize(file.padding, 0);
+            self.file = None;
         }
-        parts.join("/")
+        Ok((!chunk.is_empty()).then(|| chunk.freeze()))
     }
 
-    fn append_dir(&mut self, path: &str) -> io::Result<()> {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Directory);
-        header.set_mode(0o755);
-        header.set_size(0);
-        header.set_mtime(0);
-        header.set_uid(0);
-        header.set_gid(0);
-        let dir_path = format!("{path}/");
-        self.builder
-            .append_data(&mut header, &dir_path, std::io::empty())
+    async fn append_next_entry(&mut self) -> io::Result<()> {
+        let Some(event) = self.events.next().await.transpose()? else {
+            return self.finish();
+        };
+        match event {
+            NarEvent::StartDirectory { name } => {
+                self.directories
+                    .push(String::from_utf8_lossy(&name).into_owned());
+                self.append_directory()
+            }
+            NarEvent::EndDirectory => {
+                self.directories.pop();
+                if self.directories.is_empty() {
+                    return self.finish();
+                }
+                Ok(())
+            }
+            NarEvent::Symlink { name, target } => {
+                let mut header = entry_header(tar::EntryType::Symlink, 0o777, 0);
+                self.builder.append_link(
+                    &mut header,
+                    self.entry_path(&name),
+                    String::from_utf8_lossy(&target).as_ref(),
+                )
+            }
+            NarEvent::File {
+                name,
+                executable,
+                size,
+                reader,
+            } => {
+                let mode = if executable { 0o755 } else { 0o644 };
+                let mut header = entry_header(tar::EntryType::Regular, mode, size);
+                self.builder
+                    .append_data(&mut header, self.entry_path(&name), io::empty())?;
+                self.file = Some(TarFileToCopy {
+                    reader,
+                    remaining: size,
+                    padding: ((TAR_BLOCK_BYTES - size % TAR_BLOCK_BYTES) % TAR_BLOCK_BYTES)
+                        as usize,
+                });
+                Ok(())
+            }
+        }
     }
 
-    fn append_file(&mut self, path: &str, data: &[u8], executable: bool) -> io::Result<()> {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_mode(if executable { 0o755 } else { 0o644 });
-        header.set_size(data.len() as u64);
-        header.set_mtime(0);
-        header.set_uid(0);
-        header.set_gid(0);
-        self.builder.append_data(&mut header, path, data)
+    fn append_directory(&mut self) -> io::Result<()> {
+        let mut header = entry_header(tar::EntryType::Directory, 0o755, 0);
+        let path = format!("{}/", self.directories.join("/"));
+        self.builder.append_data(&mut header, path, io::empty())
     }
 
-    fn append_symlink(&mut self, path: &str, link_target: &[u8]) -> io::Result<()> {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Symlink);
-        header.set_mode(0o777);
-        header.set_size(0);
-        header.set_mtime(0);
-        header.set_uid(0);
-        header.set_gid(0);
-        let target_str = String::from_utf8_lossy(link_target);
-        self.builder
-            .append_link(&mut header, path, target_str.as_ref())
+    fn entry_path(&self, name: &[u8]) -> String {
+        format!(
+            "{}/{}",
+            self.directories.join("/"),
+            String::from_utf8_lossy(name)
+        )
     }
 
-    fn finish(self) -> io::Result<Vec<u8>> {
-        let tar_bytes = self.builder.into_inner()?;
-        zstd::encode_all(std::io::Cursor::new(tar_bytes), TAR_ZSTD_LEVEL)
+    fn finish(&mut self) -> io::Result<()> {
+        self.finished = true;
+        self.builder.finish()
     }
 }
 
-fn path_matches_file(stack: &[Vec<u8>], name: &[u8], target: &[&str]) -> bool {
-    if stack.len() + 1 != target.len() {
-        return false;
-    }
-    for (i, component) in stack.iter().enumerate() {
-        if component.as_slice() != target[i].as_bytes() {
-            return false;
-        }
-    }
-    name == target[target.len() - 1].as_bytes()
-}
-
-fn path_matches_stack(stack: &[Vec<u8>], target: &[&str]) -> bool {
-    if stack.len() != target.len() {
-        return false;
-    }
-    for (i, component) in stack.iter().enumerate() {
-        if component.as_slice() != target[i].as_bytes() {
-            return false;
-        }
-    }
-    true
+fn entry_header(entry_type: tar::EntryType, mode: u32, size: u64) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(entry_type);
+    header.set_mode(mode);
+    header.set_size(size);
+    header.set_mtime(0);
+    header.set_uid(0);
+    header.set_gid(0);
+    header
 }

@@ -24,7 +24,7 @@ use crate::endpoints::evals::types::{
 };
 use crate::endpoints::evals::{live_progress, live_progress_status};
 use crate::endpoints::tasks::build_task_details_response_from_task_row_queue_summary_last_evaluations_triggers_and_caller_permission_mask;
-use crate::endpoints::{archive_headers, build_product_headers};
+use crate::endpoints::{archive_headers, build_product_headers, reader_to_stream_body};
 use crate::error::{WebError, WebResult};
 use crate::extractors::{Path, Query};
 use crate::helpers::{CreatedEntityResponse, OptionExt, ok_json};
@@ -36,6 +36,7 @@ use crate::store_paths::original_text;
 use anyhow::Context;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::http::header::CONTENT_LENGTH;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use gradient_ci::StartedBy;
@@ -58,7 +59,7 @@ use gradient_entity::evaluation_message::MessageLevel;
 use gradient_scheduler::Scheduler;
 use gradient_sources::get_commit_info;
 use gradient_storage::NarStore;
-use gradient_storage::nar_extract::{ExtractError, Extracted, extract_path_from_reader};
+use gradient_storage::nar_extract::{ContentReader, ExtractError, read_path_as_stream};
 use gradient_types::branch_key;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
@@ -1139,21 +1140,27 @@ async fn serve_hydra_artifact(
             }
         };
 
-        match extract_path_from_reader(reader, &rel).await {
-            Ok(Extracted::File { contents, .. }) => {
+        match read_path_as_stream(reader, &rel).await {
+            Ok(ContentReader::File { reader, size, .. }) => {
                 return Ok(Some(
                     (
                         StatusCode::OK,
                         build_product_headers(filename, &product.subtype),
-                        contents,
+                        [(CONTENT_LENGTH, size)],
+                        reader_to_stream_body(reader),
                     )
                         .into_response(),
                 ));
             }
-            Ok(Extracted::Directory { tar_zst }) => {
+            Ok(ContentReader::Directory { tar_zst }) => {
                 let archive_name = format!("{}.tar.zst", filename);
                 return Ok(Some(
-                    (StatusCode::OK, archive_headers(&archive_name), tar_zst).into_response(),
+                    (
+                        StatusCode::OK,
+                        archive_headers(&archive_name),
+                        reader_to_stream_body(tar_zst),
+                    )
+                        .into_response(),
                 ));
             }
             Err(ExtractError::NotFound) => continue,

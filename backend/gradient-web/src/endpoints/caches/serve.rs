@@ -6,18 +6,18 @@
 use super::helpers::{CacheContext, cache_client_ip, fetch_nar_stream};
 use crate::api_spec::Binary;
 use crate::client_ip::OptionalPeer;
+use crate::endpoints::reader_to_stream_body;
 use crate::error::{WebError, WebResult};
 use crate::extractors::Path;
 use crate::resource::Resource;
 use crate::store_paths::stored_hash;
 use anyhow::Context;
-use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use gradient_core::ServerState;
 use gradient_storage::nar_extract::{
-    ExtractError, Extracted, extract_path_from_reader, nar_reader_from_stream,
+    ContentReader, ExtractError, nar_reader_from_stream, read_path_as_stream,
 };
 use std::sync::Arc;
 
@@ -59,8 +59,8 @@ pub async fn serve(
         fetch_nar_stream(&state.web_db, &state.nar_storage, ctx.cache.id, &stored).await?;
     let reader = nar_reader_from_stream(stream);
 
-    match extract_path_from_reader(reader, &rel_path).await {
-        Ok(Extracted::File { contents, size, .. }) => {
+    match read_path_as_stream(reader, &rel_path).await {
+        Ok(ContentReader::File { reader, size, .. }) => {
             let ct = mime_guess::from_path(&rel_path).first_or_octet_stream();
             // The path and guessed type are build-controlled. An `.html` or `.svg` would render
             // inline on the origin holding the session cookie unless sandboxed into an opaque
@@ -72,11 +72,11 @@ pub async fn serve(
                         .unwrap_or(HeaderValue::from_static("application/octet-stream")),
                 )
                 .header(header::CONTENT_LENGTH, size)
-                .body(Body::from(contents))
+                .body(reader_to_stream_body(reader))
                 .context("build response")
                 .map_err(Into::into)
         }
-        Ok(Extracted::Directory { tar_zst }) => {
+        Ok(ContentReader::Directory { tar_zst }) => {
             let basename = rel_path
                 .rsplit('/')
                 .find(|s| !s.is_empty())
@@ -91,7 +91,7 @@ pub async fn serve(
                     header::CONTENT_DISPOSITION,
                     HeaderValue::from_str(&disp).unwrap_or(HeaderValue::from_static("attachment")),
                 )
-                .body(Body::from(tar_zst))
+                .body(reader_to_stream_body(tar_zst))
                 .context("build response")
                 .map_err(Into::into)
         }

@@ -13,4 +13,3 @@ pub const OPEN_CONNECTION_ACCESS_RECHECK_INTERVAL: Duration = Duration::from_sec
 pub const TAR_ZSTD_LEVEL: i32 = 1;
 /// Level 0 is selecting the zstd default.
 pub const LOG_CHUNK_ZSTD_LEVEL: i32 = 0;
-pub const NAR_EXTRACT_MAX_PREALLOC: usize = 16 * 1024 * 1024;
