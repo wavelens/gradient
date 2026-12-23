@@ -97,12 +97,12 @@ in {
       forwardPorts = [
         {
           from = "host";
-          host.port = 2222;
+          host = { address = "127.0.0.1"; port = 2222; };
           guest.port = 22;
         }
         {
           from = "host";
-          host.port = 3000;
+          host = { address = "127.0.0.1"; port = 3000; };
           guest.port = 80;
         }
       ];
@@ -335,8 +335,8 @@ in {
         package = pkgs.postgresql_19;
         enableTCPIP = true;
         authentication = ''
-          host  all      all     0.0.0.0/0      trust
-          host all       all     ::0/0        trust
+          host  all      all     127.0.0.1/32   trust
+          host all       all     ::1/128      trust
         '';
 
         settings = {

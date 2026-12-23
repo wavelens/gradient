@@ -60,26 +60,37 @@
     virtualisation.forwardPorts = [
       {
         from = "host";
-        host.port = 2222;
+        host = { address = "127.0.0.1"; port = 2222; };
         guest.port = 22;
       }
       {
         from = "host";
-        host.port = config.services.postgresql.settings.port;
+        host = { address = "127.0.0.1"; port = 54321; };
         guest.port = config.services.postgresql.settings.port;
       }
     ];
 
     security.pam.services.sshd.allowNullPassword = true;
     services = {
-      gradient.registration.enable = true;
+      gradient = {
+        enable = true;
+        domain = "gradient.local";
+        useTls = false;
+        reverseProxy.nginx.enable = true;
+        postgres.enable = true;
+        frontend.enable = false;
+        registration.enable = true;
+        secrets = {
+          jwtFile = toString (pkgs.writeText "jwtSecret" "8a2eb7ba959570ff8842f148207524c7b8d731d7a1998584105e951599221f9d");
+          cryptFile = toString (pkgs.writeText "cryptSecret" "aW52YWxpZC1pbnZhbGlkLWludmFsaWQK");
+        };
+      };
 
       postgresql = {
         package = pkgs.postgresql_19;
         enableTCPIP = true;
         authentication = ''
-          host  all      all     0.0.0.0/0      trust
-          host all       all     ::0/0        trust
+          host  all      all     10.0.2.2/32    trust
         '';
 
         settings = {
