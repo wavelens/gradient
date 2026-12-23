@@ -700,9 +700,11 @@ in {
       };
 
       services = {
-        postgresql-setup.script = lib.mkIf cfg.postgres.enable (lib.mkAfter ''
-          psql -d postgres -v ON_ERROR_STOP=1 -c "ALTER ROLE gradient SET synchronous_commit = '${gradientSynchronousCommit}'"
-        '');
+        postgresql-setup = lib.mkIf cfg.postgres.enable {
+          script = lib.mkAfter ''
+            psql -d postgres -v ON_ERROR_STOP=1 -c "ALTER ROLE gradient SET synchronous_commit = '${gradientSynchronousCommit}'"
+          '';
+        };
 
         gradient-local-worker-token = lib.mkIf localWorker {
           description = "Gradient local worker credentials";
