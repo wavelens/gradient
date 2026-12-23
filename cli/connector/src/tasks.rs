@@ -241,18 +241,10 @@ impl TasksApi<'_> {
                 &["tasks", project, proj, "entry-point-downloads"],
             )?
             .query(&[("eval", eval), ("filename", filename)]);
-        let res = req.send().await?;
-        let status = res.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(ConnectorError::Unauthorized);
-        }
-        if !status.is_success() {
-            return Err(ConnectorError::Api {
-                status,
-                message: res.text().await.unwrap_or_default(),
-            });
-        }
-        Ok(res.bytes().await?)
+        Ok(http::check_success(req.send().await?)
+            .await?
+            .bytes()
+            .await?)
     }
 
     pub async fn badge(&self, project: &str, proj: &str) -> Result<String, ConnectorError> {

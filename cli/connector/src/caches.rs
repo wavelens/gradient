@@ -527,23 +527,7 @@ impl CachesApi<'_> {
         let req = self
             .0
             .request(Method::DELETE, &["caches", cache, "nars", hash])?;
-        let resp = req.send().await?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(ConnectorError::Unauthorized);
-        }
-        if !status.is_success() {
-            let bytes = resp.bytes().await?;
-            let message = if let Ok(env) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                env.get("message")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
-            } else {
-                String::from_utf8_lossy(&bytes).into_owned()
-            };
-            return Err(ConnectorError::Api { status, message });
-        }
+        http::check_success(req.send().await?).await?;
         Ok(())
     }
 }

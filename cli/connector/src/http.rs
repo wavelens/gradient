@@ -40,40 +40,49 @@ pub(crate) async fn decode<T: DeserializeOwned>(res: Response) -> Result<T, Conn
     let status = res.status();
     let bytes = res.bytes().await?;
 
+    match serde_json::from_slice::<Envelope<T>>(&bytes) {
+        Ok(env) if !env.error && status != reqwest::StatusCode::UNAUTHORIZED => Ok(env.message),
+        Err(e)
+            if status.is_success()
+                && serde_json::from_slice::<Envelope<String>>(&bytes).is_err() =>
+        {
+            Err(ConnectorError::Decode(e))
+        }
+        _ => Err(error_from_body(status, &bytes)),
+    }
+}
+
+fn error_from_body(status: reqwest::StatusCode, body: &[u8]) -> ConnectorError {
+    let error = serde_json::from_slice::<ErrorResponseBody>(body).ok();
+    if error
+        .as_ref()
+        .is_some_and(|error| error.code == "cli_auth_needs_browser_session")
+    {
+        return ConnectorError::WebBrowserSignInRequired;
+    }
+    let message = error.map(|error| error.message).or_else(|| {
+        serde_json::from_slice::<Envelope<String>>(body)
+            .ok()
+            .map(|envelope| envelope.message)
+    });
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ConnectorError::Unauthorized);
+        return ConnectorError::Unauthorized(message);
     }
-
-    let envelope_error = match serde_json::from_slice::<Envelope<T>>(&bytes) {
-        Ok(env) if !env.error => return Ok(env.message),
-        Ok(_) => None,
-        Err(e) => Some(e),
-    };
-
-    if let Ok(env) = serde_json::from_slice::<ErrorResponseBody>(&bytes) {
-        return Err(match env.code.as_str() {
-            "cli_auth_needs_browser_session" => ConnectorError::WebBrowserSignInRequired,
-            _ => ConnectorError::Api {
-                status,
-                message: env.message,
-            },
-        });
+    ConnectorError::Api {
+        status,
+        message: message.unwrap_or_else(|| String::from_utf8_lossy(body).into_owned()),
     }
+}
 
-    if let Ok(env) = serde_json::from_slice::<Envelope<String>>(&bytes) {
-        return Err(ConnectorError::Api {
-            status,
-            message: env.message,
-        });
+pub(crate) async fn check_success(res: Response) -> Result<Response, ConnectorError> {
+    let status = res.status();
+    if status.is_success() {
+        return Ok(res);
     }
-
-    Err(match envelope_error {
-        Some(e) if status.is_success() => ConnectorError::Decode(e),
-        _ => ConnectorError::Api {
-            status,
-            message: String::from_utf8_lossy(&bytes).into_owned(),
-        },
-    })
+    Err(error_from_body(
+        status,
+        &res.bytes().await.unwrap_or_default(),
+    ))
 }
 
 /// Escaped control characters can grow a line to 6 times the length of the text that the server puts
@@ -83,16 +92,7 @@ const MAX_STREAM_LINE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) async fn json_lines<T: DeserializeOwned + Send + 'static>(
     res: Response,
 ) -> Result<impl Stream<Item = Result<T, ConnectorError>> + use<T>, ConnectorError> {
-    let status = res.status();
-    if !status.is_success() {
-        return Err(decode::<serde_json::Value>(res).await.map_or_else(
-            |e| e,
-            |message| ConnectorError::Api {
-                status,
-                message: message.to_string(),
-            },
-        ));
-    }
+    let res = check_success(res).await?;
     Ok(res.json_nl_stream::<T>(MAX_STREAM_LINE_BYTES).map(|line| {
         line.map_err(|e| {
             ConnectorError::Io(match e.kind() {
@@ -281,31 +281,13 @@ pub(crate) async fn decode_cli_poll(res: Response) -> Result<CliPollOutcome, Con
 }
 
 pub(crate) async fn decode_raw_string(res: Response) -> Result<String, ConnectorError> {
-    let status = res.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ConnectorError::Unauthorized);
-    }
-    if !status.is_success() {
-        return Err(ConnectorError::Api {
-            status,
-            message: res.text().await.unwrap_or_default(),
-        });
-    }
-    Ok(res.text().await?)
+    Ok(check_success(res).await?.text().await?)
 }
 
 pub(crate) async fn decode_downloaded_file(
     res: Response,
 ) -> Result<DownloadedBinaryFile, ConnectorError> {
-    let status = res.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ConnectorError::Unauthorized);
-    }
-    if !status.is_success() {
-        return Err(decode::<String>(res)
-            .await
-            .map_or_else(|e| e, |message| ConnectorError::Api { status, message }));
-    }
+    let res = check_success(res).await?;
     let suggested_filename = res
         .headers()
         .get(reqwest::header::CONTENT_DISPOSITION)
@@ -372,24 +354,10 @@ fn websocket_url(http_url: &str) -> String {
 
 pub(crate) fn convert_websocket_error(error: tungstenite::Error) -> ConnectorError {
     match error {
-        tungstenite::Error::Http(response)
-            if response.status() == reqwest::StatusCode::UNAUTHORIZED =>
-        {
-            ConnectorError::Unauthorized
-        }
-        tungstenite::Error::Http(response) => ConnectorError::Api {
-            status: response.status(),
-            message: response
-                .body()
-                .as_deref()
-                .map(|body| {
-                    serde_json::from_slice::<ErrorResponseBody>(body).map_or_else(
-                        |_| String::from_utf8_lossy(body).into_owned(),
-                        |body| body.message,
-                    )
-                })
-                .unwrap_or_default(),
-        },
+        tungstenite::Error::Http(response) => error_from_body(
+            response.status(),
+            response.body().as_deref().unwrap_or_default(),
+        ),
         tungstenite::Error::Io(_)
         | tungstenite::Error::ConnectionClosed
         | tungstenite::Error::AlreadyClosed

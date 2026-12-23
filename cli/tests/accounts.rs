@@ -292,7 +292,14 @@ fn the_config_file_is_private() {
     gradient(&home)
         .args(["config", "authtoken", "secret"])
         .assert()
-        .success();
+        .code(2)
+        .stdout(predicate::str::contains("set").not());
+    for (key, value) in [("server", "http://a.invalid"), ("authtoken", "secret")] {
+        gradient(&home)
+            .args(["config", key, value])
+            .assert()
+            .success();
+    }
 
     #[cfg(unix)]
     {
@@ -353,4 +360,104 @@ fn concurrent_config_writes_keep_every_update() {
     for name in &names {
         assert!(saved.contains(&format!("http://{name}.invalid")), "{saved}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_old_config_file_becomes_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new().unwrap();
+    write_config(&home, "Server = 'http://a.invalid'\nAuthToken = 't'\n");
+    let old_file = home.path().join("gradient/config.toml");
+    fs::set_permissions(&old_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+    gradient(&home)
+        .args(["config", "server"])
+        .assert()
+        .success();
+
+    let mode = fs::metadata(&old_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn a_new_server_address_reports_the_removed_token() {
+    let home = TempDir::new().unwrap();
+    write_config(&home, "Server = 'http://a.invalid'\nAuthToken = 't'\n");
+
+    for (server, removed) in [("http://a.invalid/", false), ("http://b.invalid", true)] {
+        let notice = predicate::str::contains("token belonged to a different server");
+        let assert = gradient(&home)
+            .args(["config", "server", server])
+            .assert()
+            .success();
+        if removed {
+            assert.stderr(notice);
+        } else {
+            assert.stderr(notice.not());
+        }
+    }
+}
+
+#[test]
+fn logging_out_of_an_unknown_account_is_a_usage_error() {
+    let home = TempDir::new().unwrap();
+    write_config(&home, "Server = 'http://a.invalid'\nAuthToken = 't'\n");
+
+    gradient(&home)
+        .args(["--account", "wrok", "logout"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("'wrok' does not exist"));
+    assert!(!saved_accounts_file_path_in_temp_home(&home).exists());
+}
+
+#[tokio::test]
+async fn login_reads_the_password_from_piped_input() {
+    let server = login_server(200).await;
+    let home = TempDir::new().unwrap();
+
+    gradient(&home)
+        .args(["--json", "login", &server.uri(), "-u", "neo"])
+        .write_stdin("piped password\n")
+        .assert()
+        .success();
+
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = requests[0].body_json().unwrap();
+    assert_eq!(body["password"], "piped password");
+}
+
+#[tokio::test]
+async fn a_rejected_login_shows_the_message_of_the_server() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(
+            json!({"error": true, "code": "unauthorized", "message": "Invalid credentials"}),
+        ))
+        .mount(&server)
+        .await;
+
+    login(&TempDir::new().unwrap(), &server)
+        .code(3)
+        .stdout(predicate::str::contains("Invalid credentials"));
+}
+
+#[test]
+fn a_password_over_plain_http_is_reported_once_on_stderr() {
+    let home = TempDir::new().unwrap();
+    let assert = gradient(&home)
+        .args([
+            "--json",
+            "login",
+            "http://ci.invalid",
+            "-u",
+            "neo",
+            "-p",
+            "pw",
+        ])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
+    assert_eq!(stderr.matches("http://ci.invalid").count(), 1, "{stderr}");
 }

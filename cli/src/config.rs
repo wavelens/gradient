@@ -80,15 +80,20 @@ impl SavedLogin {
         self.get(ConfigKey::Server)
     }
 
-    fn set_server_url_and_clear_saved_auth_token_from_other_server(&mut self, server: String) {
+    fn set_server_url_and_clear_saved_auth_token_from_other_server(
+        &mut self,
+        server: String,
+    ) -> bool {
         let same_server = self
             .server
             .as_deref()
             .is_some_and(|saved| saved.trim_end_matches('/') == server.trim_end_matches('/'));
-        if !same_server {
-            self.auth_token = None;
-        }
         self.server = Some(server);
+        !same_server
+            && self
+                .auth_token
+                .take()
+                .is_some_and(|token| !token.is_empty())
     }
 
     fn set_selected_project_and_clear_task_from_other_project(&mut self, project: String) {
@@ -270,10 +275,22 @@ pub fn read_login_config_file() -> Result<LoginConfigFile, String> {
 
 #[expect(clippy::disallowed_macros, reason = "print local config values")]
 pub fn load_and_migrate_login_config_file() -> LoginConfigFile {
+    restrict_legacy_config();
     read_login_config_file().unwrap_or_else(|message| {
         eprintln!("{message}");
         std::process::exit(2)
     })
+}
+
+fn restrict_legacy_config() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = get_config_file();
+        if fs::metadata(&path).is_ok_and(|file| file.permissions().mode() & 0o077 != 0) {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+    }
 }
 
 fn saved_login_for_selected_account_with_overrides(file: LoginConfigFile) -> SavedLogin {
@@ -284,8 +301,19 @@ fn saved_login_for_selected_account_with_overrides(file: LoginConfigFile) -> Sav
     apply_invocation_settings_to_saved_login(saved, invocation_overrides())
 }
 
+pub fn saved_login_without_overrides() -> SavedLogin {
+    let file = load_and_migrate_login_config_file();
+    login_name_from_flag_env_or_config(&file)
+        .and_then(|name| file.accounts.get(&name).cloned())
+        .unwrap_or_default()
+}
+
 pub fn saved_login_for_invocation() -> SavedLogin {
     saved_login_for_selected_account_with_overrides(load_and_migrate_login_config_file())
+}
+
+pub fn saved_login_or_error() -> Result<SavedLogin, String> {
+    read_login_config_file().map(saved_login_for_selected_account_with_overrides)
 }
 
 pub fn saved_login_for_shell_completion() -> SavedLogin {
@@ -320,6 +348,16 @@ fn print_saved_accounts_file_write_error_and_exit(e: std::io::Error) -> ! {
         saved_accounts_file_path().display()
     );
     std::process::exit(1);
+}
+
+pub fn try_update_login_config_file<T>(
+    change: impl FnOnce(&mut LoginConfigFile) -> T,
+) -> Result<T, String> {
+    let _lock = lock_saved_accounts_file_exclusively().map_err(|e| e.to_string())?;
+    let mut file = read_login_config_file()?;
+    let result = change(&mut file);
+    save_login_config_file(&file).map_err(|e| e.to_string())?;
+    Ok(result)
 }
 
 pub fn update_login_config_file<T>(change: impl FnOnce(&mut LoginConfigFile) -> T) -> T {
@@ -363,6 +401,12 @@ pub fn set_or_get_by_name(
 
     let value = match value {
         Some(value) => {
+            if config_key == ConfigKey::AuthToken
+                && !value.is_empty()
+                && saved_login_without_overrides().server().is_none()
+            {
+                return Err(CliError::AccountServerNotSet.to_string());
+            }
             set_value(config_key, value.clone(), quiet);
             Some(value)
         }
@@ -393,15 +437,24 @@ impl ConfigKey {
 
 #[expect(clippy::disallowed_macros, reason = "print local config values")]
 pub fn set_value(key: ConfigKey, value: String, quiet: bool) {
-    update_or_create_saved_login_in_config_file(|login| match key {
+    let token_removed = update_or_create_saved_login_in_config_file(|login| match key {
         ConfigKey::Server => {
             login.set_server_url_and_clear_saved_auth_token_from_other_server(value.clone())
         }
         ConfigKey::SelectedProject => {
-            login.set_selected_project_and_clear_task_from_other_project(value.clone())
+            login.set_selected_project_and_clear_task_from_other_project(value.clone());
+            false
         }
-        _ => *login.slot(key) = Some(value.clone()),
+        _ => {
+            *login.slot(key) = Some(value.clone());
+            false
+        }
     });
+    if token_removed {
+        eprintln!(
+            "The saved token belonged to a different server, so the client deleted it. Run `gradient login` or set a new token with `gradient config authtoken`."
+        );
+    }
 
     if !quiet {
         match key {

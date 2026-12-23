@@ -153,7 +153,7 @@ fn upload_error_message(
              on NixOS); otherwise the server may be down.",
             status.as_u16()
         ),
-        ConnectorError::Unauthorized => format!(
+        ConnectorError::Unauthorized(_) => format!(
             "Failed to upload {what}: not authenticated. Run `gradient login` and try again."
         ),
         other => format!("Failed to upload {what}: {other}"),
@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn upload_error_unauthorized_suggests_login() {
-        let msg = upload_error_message(&ConnectorError::Unauthorized, 1024, 3, "acme");
+        let msg = upload_error_message(&ConnectorError::Unauthorized(None), 1024, 3, "acme");
         assert!(msg.contains("gradient login"), "{msg}");
     }
 }

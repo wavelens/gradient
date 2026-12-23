@@ -13,6 +13,7 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use serde_json::{Value, json};
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use tempfile::TempDir;
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -806,4 +807,71 @@ async fn mcp_run_gradient_command_targets_a_project_without_selecting_it() {
         !home.path().join("gradient/accounts.toml").exists(),
         "selection changed"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_server_keeps_its_account_and_survives_a_broken_login_file() {
+    let (work, private) = (MockServer::start().await, MockServer::start().await);
+    for (server, token, requests) in [(&work, "work-token", 2), (&private, "private-token", 0)] {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/projects"))
+            .and(header("Authorization", format!("Bearer {token}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": false,
+                "message": {"items": [], "total": 0, "page": 1, "per_page": 100}
+            })))
+            .expect(requests)
+            .mount(server)
+            .await;
+    }
+    let home = TempDir::new().unwrap();
+    let file = home.path().join("gradient/accounts.toml");
+    let accounts = |default: &str| {
+        format!(
+            "default_account = '{default}'\n[accounts.work]\nserver = '{}'\nauth_token = 'work-token'\n[accounts.private]\nserver = '{}'\nauth_token = 'private-token'\n",
+            work.uri(),
+            private.uri()
+        )
+    };
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, accounts("work")).unwrap();
+
+    let mut server = std::process::Command::new(assert_cmd::cargo::cargo_bin("gradient"))
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env_remove("GRADIENT_ACCOUNT")
+        .env_remove("GRADIENT_SERVER")
+        .env_remove("GRADIENT_TOKEN")
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap()).lines();
+    stdin.write_all(frames(&initialize()).as_bytes()).unwrap();
+    stdout.next().unwrap().unwrap();
+    let mut list_projects = |id: u64| -> Value {
+        let request = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "list_projects", "arguments": {}}
+        });
+        stdin.write_all(frames(&[request]).as_bytes()).unwrap();
+        serde_json::from_str(&stdout.next().unwrap().unwrap()).unwrap()
+    };
+
+    assert_eq!(list_projects(2)["result"]["isError"], json!(false));
+    fs::write(&file, "this is = = not toml").unwrap();
+    let broken = list_projects(3);
+    assert!(
+        broken["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Invalid config file")),
+        "{broken:#}"
+    );
+    fs::write(&file, accounts("private")).unwrap();
+    assert_eq!(list_projects(4)["result"]["isError"], json!(false));
+
+    server.kill().unwrap();
+    server.wait().unwrap();
 }

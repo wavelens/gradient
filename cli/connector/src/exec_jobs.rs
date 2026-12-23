@@ -84,16 +84,7 @@ impl ExecJobsApi<'_> {
             .query(query.as_slice())
             .send()
             .await?;
-        let status = res.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(ConnectorError::Unauthorized);
-        }
-        if !status.is_success() {
-            return Err(ConnectorError::Api {
-                status,
-                message: res.text().await.unwrap_or_default(),
-            });
-        }
+        let res = http::check_success(res).await?;
         Ok(res
             .bytes_stream()
             .map(|chunk| chunk.map_err(ConnectorError::from)))
@@ -134,7 +125,7 @@ impl ExecJobsApi<'_> {
         path_segments: &[&str],
         query: &[(&str, String)],
     ) -> Result<GuestSocket, ConnectorError> {
-        self.0.token().ok_or(ConnectorError::Unauthorized)?;
+        self.0.token().ok_or(ConnectorError::Unauthorized(None))?;
         let socket = http::open_api_websocket(self.0, path_segments, query).await?;
         Ok(GuestSocket { socket })
     }

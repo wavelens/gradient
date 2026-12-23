@@ -62,15 +62,7 @@ impl BuildsApi<'_> {
             .0
             .request(Method::GET, &["builds", id, "log", "lines"])?
             .query(&query);
-        let res = req.send().await?;
-        let status = res.status();
-        if !status.is_success() {
-            return Err(ConnectorError::Api {
-                status,
-                message: res.text().await?,
-            });
-        }
-        Ok(res.text().await?)
+        http::decode_raw_string(req.send().await?).await
     }
 
     pub async fn log_search(
@@ -174,16 +166,7 @@ impl BuildsApi<'_> {
         let res = timer
             .send_request_and_timeout_when_no_progress_for_idle_limit(req)
             .await?;
-        let status = res.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(ConnectorError::Unauthorized);
-        }
-        if !status.is_success() {
-            return Err(ConnectorError::Api {
-                status,
-                message: res.text().await.unwrap_or_default(),
-            });
-        }
+        let res = http::check_success(res).await?;
         Ok(timer.response_body_byte_stream_failing_after_idle_timeout(res))
     }
 }

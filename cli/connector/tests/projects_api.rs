@@ -118,7 +118,7 @@ async fn unauthenticated_client_errors_before_send() {
         .build()
         .unwrap();
     let err = client.projects().list().await.unwrap_err();
-    assert!(matches!(err, connector::ConnectorError::Unauthorized));
+    assert!(matches!(err, connector::ConnectorError::Unauthorized(_)));
 }
 
 #[tokio::test]

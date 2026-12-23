@@ -245,12 +245,12 @@ mod tests {
     async fn a_permanent_error_ends_the_log() {
         let (shown, error, reconnects) = read(vec![
             cut_after(&["one\ntw"]),
-            Err(ConnectorError::Unauthorized),
+            Err(ConnectorError::Unauthorized(None)),
         ])
         .await;
 
         assert_eq!(shown, "one\n");
-        assert!(matches!(error, Some(ConnectorError::Unauthorized)));
+        assert!(matches!(error, Some(ConnectorError::Unauthorized(_))));
         assert_eq!(reconnects, 1);
     }
 

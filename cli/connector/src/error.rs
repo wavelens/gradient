@@ -10,7 +10,7 @@ pub enum ConnectorError {
         status: reqwest::StatusCode,
         message: String,
     },
-    Unauthorized,
+    Unauthorized(Option<String>),
     WebBrowserSignInRequired,
     Transport(reqwest::Error),
     Decode(serde_json::Error),
@@ -41,7 +41,11 @@ impl fmt::Display for ConnectorError {
             Self::Api { status, message } => {
                 write!(f, "api error ({}): {}", status.as_u16(), message)
             }
-            Self::Unauthorized => f.write_str("unauthorized: token missing or rejected"),
+            Self::Unauthorized(message) => write!(
+                f,
+                "unauthorized: {}",
+                message.as_deref().unwrap_or("token missing or rejected")
+            ),
             Self::WebBrowserSignInRequired => f.write_str(
                 "This operation needs a session from sign-in on the web interface. The browser flow of `gradient login` can't sign in for this operation. API keys don't work either. Run the operation on the web interface, or sign in with `gradient login --username <USERNAME>` if the account has a password.",
             ),

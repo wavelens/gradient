@@ -19,8 +19,8 @@ use crate::commands::webhook::{WebhookSubcommands, run_webhook_subcommand};
 use crate::config::*;
 use crate::error::CliError;
 use crate::input::{
-    CommandLineFormField, ask_for_choice, ask_for_secret, client_from_config, confirm_delete,
-    handle_input, is_interactive, selected_project,
+    CommandLineFormField, ask_for_choice, client_from_config, confirm_delete, handle_input,
+    is_interactive, read_secret, selected_project,
 };
 use crate::output::{ExitKind, Output};
 use clap::Subcommand;
@@ -36,7 +36,6 @@ use connector::api_keys::ProjectOrCacheOwner;
 use connector::git_host_connections::GitHostConnectionSetOwner;
 use connector::webhooks::WebhookResource;
 use connector::{Client, ConnectorError};
-use std::io::{self, IsTerminal, Read};
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
@@ -821,9 +820,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                 }
 
                 ProjectSecretCommands::Set { name, value } => {
-                    let value = read_project_secret_value_from_flag_stdin_or_hidden_prompt(
-                        &name, value, out,
-                    );
+                    let value = read_secret(&name, "--value", value, out);
                     match projects
                         .put_project_secret(&project, &name, PutProjectSecretRequest { value })
                         .await
@@ -1059,34 +1056,6 @@ pub async fn handle(cmd: Commands, out: Output) {
     }
 }
 
-fn read_project_secret_value_from_flag_stdin_or_hidden_prompt(
-    name: &str,
-    value: Option<String>,
-    out: Output,
-) -> String {
-    if let Some(value) = value {
-        return value;
-    }
-    if io::stdin().is_terminal() {
-        if out.is_json() {
-            out.fail(CliError::MissingArgument("--value"));
-        }
-        return ask_for_secret(name, out);
-    }
-    let mut piped = String::new();
-    io::stdin()
-        .read_to_string(&mut piped)
-        .unwrap_or_else(|e| out.fail(CliError::ReadInput(name.to_owned(), e)));
-    let value = piped
-        .strip_suffix('\n')
-        .map(|rest| rest.strip_suffix('\r').unwrap_or(rest))
-        .unwrap_or(&piped);
-    if value.is_empty() {
-        out.fail(CliError::EmptyField(name.to_owned()));
-    }
-    value.to_owned()
-}
-
 async fn get_single_owner_team_name_for_new_project(client: &Client) -> Option<String> {
     let teams = client.teams().list().await.ok()?;
     let signed_in_user_is_superuser = teams
@@ -1171,7 +1140,7 @@ async fn membership_names(out: Output) -> Vec<String> {
     let client = client_from_config(out);
     match client.projects().list().await {
         Ok(res) => res.items.into_iter().map(|i| i.name).collect(),
-        Err(ConnectorError::Unauthorized) => out.fail(CliError::NotLoggedIn),
+        Err(ConnectorError::Unauthorized(_)) => out.fail(CliError::NotLoggedIn),
         Err(e) => out.fail(e),
     }
 }

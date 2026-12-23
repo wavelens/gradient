@@ -84,7 +84,7 @@ pub(crate) async fn submit_build_request(
     // A missing server or session must surface before the project check. An unconfigured first
     // invocation then points at `gradient login` (#498).
     let client = client_from_config(out);
-    if let Err(ConnectorError::Unauthorized) = client.user().get().await {
+    if let Err(ConnectorError::Unauthorized(_)) = client.user().get().await {
         out.fail(CliError::NotLoggedIn);
     }
 

@@ -41,6 +41,10 @@ pub enum CliError {
     #[error("Server URL not set. Run `gradient login <url>` to set the server and authenticate.")]
     ServerNotSet,
     #[error(
+        "This account has no saved server address. Run `gradient config server <URL>` before setting the token."
+    )]
+    AccountServerNotSet,
+    #[error(
         "A saved account named '{0}' does not exist. Run `gradient account list` to list saved accounts or run `gradient --account {0} login <url>` to add one."
     )]
     AccountNotFound(String),
@@ -97,6 +101,7 @@ impl CliError {
             Self::NoProjectSelected
             | Self::NoTaskSelected
             | Self::ServerNotSet
+            | Self::AccountServerNotSet
             | Self::AccountNotFound(_)
             | Self::NoDefaultAccountSelected
             | Self::MissingArgument(_)
@@ -119,7 +124,7 @@ impl CliError {
 impl From<&ConnectorError> for ExitKind {
     fn from(error: &ConnectorError) -> Self {
         match error {
-            ConnectorError::Unauthorized => Self::Unauthorized,
+            ConnectorError::Unauthorized(_) => Self::Unauthorized,
             ConnectorError::InvalidTaskEvaluationOrBuildArgument(_)
             | ConnectorError::InvalidPathSegment(_) => Self::Usage,
             _ => Self::Api,

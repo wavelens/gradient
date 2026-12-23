@@ -12,7 +12,7 @@ use connector::task_evaluation_build_reference_parser::TaskOrEvaluationReference
 use connector::{Client, ConnectorError};
 use rpassword::read_password;
 use std::collections::HashMap;
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::process::Command;
 use std::{fs, io};
 
@@ -47,28 +47,50 @@ pub fn parse_build_uuid_or_web_ui_log_page_url(input: &str) -> Result<String, Co
 }
 
 pub fn server_base(out: Output) -> String {
-    saved_login_for_invocation()
-        .server()
-        .unwrap_or_else(|| match account_name_for_command() {
-            Err(e) => out.fail(e),
-            Ok(_) => out.fail(CliError::ServerNotSet),
-        })
+    server_of_login(&saved_login_for_invocation()).unwrap_or_else(|e| out.fail(e))
+}
+
+fn server_of_login(login: &SavedLogin) -> Result<String, CliError> {
+    login.server().ok_or_else(|| {
+        account_name_for_command()
+            .err()
+            .unwrap_or(CliError::ServerNotSet)
+    })
 }
 
 pub fn client_from_config(out: Output) -> Client {
-    let server = server_base(out);
-    let token = saved_login_for_invocation().token();
-    if token.is_some() && is_unencrypted_http_url_to_non_loopback_host(&server) {
-        out.progress(format!(
-            "Warning: {server} is plain http. Requests carry the API token unencrypted."
-        ));
+    client_from_login(&saved_login_for_invocation()).unwrap_or_else(|e| out.fail(e))
+}
+
+pub fn client_from_login(login: &SavedLogin) -> Result<Client, CliError> {
+    let server = server_of_login(login)?;
+    let mut builder = Client::builder().base_url(server.clone());
+    if let Some(token) = login.token() {
+        warn_unencrypted_http_url_once(&server);
+        builder = builder.token(token);
     }
-    let mut b = Client::builder().base_url(server);
-    if let Some(t) = token {
-        b = b.token(t);
+    builder
+        .build()
+        .map_err(|e| ConnectorError::Io(io::Error::other(e)).into())
+}
+
+#[expect(
+    clippy::disallowed_macros,
+    reason = "the server URL passed the escape filter"
+)]
+pub fn warn_unencrypted_http_url_once(server: &str) {
+    static WARNING: std::sync::Once = std::sync::Once::new();
+    if is_unencrypted_http_url_to_non_loopback_host(server) {
+        let server = filter_complete_text_for_terminal_output(
+            server,
+            TerminalColorOrPlainText::StripEscapeSequences,
+        );
+        WARNING.call_once(|| {
+            eprintln!(
+                "Warning: plain http on {server}. Passwords and API tokens travel over the network without encryption."
+            )
+        });
     }
-    b.build()
-        .unwrap_or_else(|e| out.err(ExitKind::Api, format!("client init failed: {}", e)))
 }
 
 fn is_unencrypted_http_url_to_non_loopback_host(server: &str) -> bool {
@@ -319,6 +341,33 @@ pub fn ask_for_secret(prompt: &str, out: Output) -> String {
     }
 
     input
+}
+
+pub fn read_secret(prompt: &str, flag: &'static str, value: Option<String>, out: Output) -> String {
+    if let Some(value) = value {
+        if value.is_empty() {
+            out.fail(CliError::EmptyField(prompt.to_owned()));
+        }
+        return value;
+    }
+    if io::stdin().is_terminal() {
+        if out.is_json() {
+            out.fail(CliError::MissingArgument(flag));
+        }
+        return ask_for_secret(prompt, out);
+    }
+    let mut piped = String::new();
+    io::stdin()
+        .read_to_string(&mut piped)
+        .unwrap_or_else(|e| out.fail(CliError::ReadInput(prompt.to_owned(), e)));
+    let value = piped
+        .strip_suffix('\n')
+        .map(|rest| rest.strip_suffix('\r').unwrap_or(rest))
+        .unwrap_or(&piped);
+    if value.is_empty() {
+        out.fail(CliError::MissingArgument(flag));
+    }
+    value.to_owned()
 }
 
 pub fn ask_for_password(out: Output) -> String {

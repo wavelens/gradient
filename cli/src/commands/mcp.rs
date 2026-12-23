@@ -7,10 +7,10 @@
 use crate::commands::base::{CommandRunCheckResult, parse_cli_arguments_and_decide_run_permission};
 use crate::commands::poll_evaluation_until_finished::poll_evaluation_until_terminal;
 use crate::config::{
-    ConfigKey, load_and_migrate_login_config_file, login_name_from_flag_env_or_config,
-    saved_login_for_invocation,
+    ConfigKey, SavedLogin, account_name_from_flag_or_env, saved_login_for_invocation,
+    saved_login_or_error,
 };
-use crate::input::client_from_config;
+use crate::input::client_from_login;
 use crate::logfmt::{TerminalColorOrPlainText, filter_complete_text_for_terminal_output};
 use crate::output::Output;
 use crate::tui::watch::eval_is_terminal;
@@ -155,7 +155,7 @@ struct EntryPointStatus {
 
 #[derive(Clone)]
 pub struct GradientMcp {
-    cached_api_client_with_token_mutex: Arc<Mutex<(Option<String>, Client)>>,
+    cached_api_client_with_login_mutex: Arc<Mutex<(SavedLogin, Client)>>,
     selected_project: Option<String>,
     account_name: Option<String>,
     control: bool,
@@ -184,7 +184,7 @@ fn to_log_result(value: Result<String, ConnectorError>, start: u64) -> CallToolR
     };
 
     let lines = log.lines().count();
-    if lines <= INLINE_LOG_LINES {
+    if lines <= INLINE_LOG_LINES && log.len() <= CLI_OUTPUT_SIZE_BEFORE_TEMP_FILE_BYTES {
         return CallToolResult::success(vec![ContentBlock::text(log)]);
     }
 
@@ -246,7 +246,7 @@ fn to_error(e: ConnectorError) -> CallToolResult {
 impl GradientMcp {
     pub fn new(
         client: Client,
-        selected_project: Option<String>,
+        login: SavedLogin,
         account_name: Option<String>,
         control: bool,
     ) -> Self {
@@ -255,9 +255,9 @@ impl GradientMcp {
             tool_router += Self::control_router();
         }
 
-        let token = saved_login_for_invocation().token();
+        let selected_project = login.get(ConfigKey::SelectedProject);
         Self {
-            cached_api_client_with_token_mutex: Arc::new(Mutex::new((token, client))),
+            cached_api_client_with_login_mutex: Arc::new(Mutex::new((login, client))),
             selected_project,
             account_name,
             control,
@@ -265,17 +265,20 @@ impl GradientMcp {
         }
     }
 
-    async fn renew_session_token_and_get_api_client(&self) -> Client {
+    async fn renew_session_token_and_get_api_client(&self) -> Result<Client, ErrorData> {
         crate::session_token_renewal::renew_saved_session_token_if_half_lifetime_passed().await;
-        let token = saved_login_for_invocation().token();
+        let login =
+            saved_login_or_error().map_err(|message| ErrorData::internal_error(message, None))?;
         let mut cached = self
-            .cached_api_client_with_token_mutex
+            .cached_api_client_with_login_mutex
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if cached.0 != token {
-            *cached = (token, client_from_config(Output::new(false)));
+        if cached.0 != login {
+            let client = client_from_login(&login)
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+            *cached = (login, client);
         }
-        cached.1.clone()
+        Ok(cached.1.clone())
     }
 
     fn project(&self, given: Option<String>) -> Result<String, ErrorData> {
@@ -293,7 +296,7 @@ impl GradientMcp {
     async fn list_projects(&self) -> Result<CallToolResult, ErrorData> {
         to_result(
             self.renew_session_token_and_get_api_client()
-                .await
+                .await?
                 .projects()
                 .list()
                 .await,
@@ -308,7 +311,7 @@ impl GradientMcp {
         let project = self.project(args.project)?;
         to_result(
             self.renew_session_token_and_get_api_client()
-                .await
+                .await?
                 .tasks()
                 .list(&project)
                 .await,
@@ -325,7 +328,7 @@ impl GradientMcp {
         let project = self.project(args.project)?;
         to_result(
             self.renew_session_token_and_get_api_client()
-                .await
+                .await?
                 .tasks()
                 .evaluations(&project, &args.task)
                 .await,
@@ -339,7 +342,7 @@ impl GradientMcp {
     ) -> Result<CallToolResult, ErrorData> {
         to_result(
             self.renew_session_token_and_get_api_client()
-                .await
+                .await?
                 .evals()
                 .get(&args.evaluation.to_string())
                 .await,
@@ -353,7 +356,7 @@ impl GradientMcp {
     ) -> Result<CallToolResult, ErrorData> {
         to_result(
             self.renew_session_token_and_get_api_client()
-                .await
+                .await?
                 .evals()
                 .builds(&args.evaluation.to_string())
                 .await,
@@ -367,7 +370,7 @@ impl GradientMcp {
     ) -> Result<CallToolResult, ErrorData> {
         to_result(
             self.renew_session_token_and_get_api_client()
-                .await
+                .await?
                 .builds()
                 .get(&args.build.to_string())
                 .await,
@@ -384,7 +387,7 @@ impl GradientMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let start = args.start.unwrap_or(1);
         let build = args.build.to_string();
-        let client = self.renew_session_token_and_get_api_client().await;
+        let client = self.renew_session_token_and_get_api_client().await?;
         let builds = client.builds();
         let log = match (args.start, args.end) {
             (None, None) => {
@@ -410,7 +413,7 @@ impl GradientMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let hits = match self
             .renew_session_token_and_get_api_client()
-            .await
+            .await?
             .builds()
             .log_search(
                 &args.build.to_string(),
@@ -450,7 +453,7 @@ impl GradientMcp {
         let project = self.project(args.project)?;
         to_result(
             self.renew_session_token_and_get_api_client()
-                .await
+                .await?
                 .tasks()
                 .evaluate(&project, &args.task, args.commit.as_deref())
                 .await,
@@ -464,7 +467,7 @@ impl GradientMcp {
     ) -> Result<CallToolResult, ErrorData> {
         to_result(
             self.renew_session_token_and_get_api_client()
-                .await
+                .await?
                 .evals()
                 .abort(&args.evaluation.to_string(), false)
                 .await,
@@ -481,7 +484,8 @@ impl GradientMcp {
         Parameters(args): Parameters<WatchArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let project = self.project(args.project.clone())?;
-        match self.watch(project, args).await {
+        let client = self.renew_session_token_and_get_api_client().await?;
+        match Self::watch(&client, project, args).await {
             Ok(report) => to_result(Ok::<_, ConnectorError>(report)),
             Err(failed) => Ok(failed),
         }
@@ -584,10 +588,14 @@ impl GradientMcp {
 }
 
 impl GradientMcp {
-    async fn watch(&self, project: String, args: WatchArgs) -> Result<WatchReport, CallToolResult> {
+    async fn watch(
+        client: &Client,
+        project: String,
+        args: WatchArgs,
+    ) -> Result<WatchReport, CallToolResult> {
         let evaluation = match args.evaluation {
             Some(evaluation) => evaluation.to_string(),
-            None => self.latest_evaluation(&project, &args.task).await?,
+            None => Self::latest_evaluation(client, &project, &args.task).await?,
         };
         let timeout = Duration::from_secs(
             args.timeout_seconds
@@ -595,22 +603,20 @@ impl GradientMcp {
                 .min(WATCH_MAX_TIMEOUT_SECONDS),
         );
 
-        self.renew_session_token_and_get_api_client()
-            .await
+        client
             .tasks()
             .entry_points(&project, &args.task, Some(&evaluation), Some(1), Some(0))
             .await
             .map_err(to_error)?;
         let eval = poll_evaluation_until_terminal(
-            &self.renew_session_token_and_get_api_client().await,
+            client,
             &evaluation,
             Some(Instant::now() + timeout),
             |_| {},
         )
         .await
         .map_err(to_error)?;
-        let entry_points = self
-            .entry_point_statuses(&project, &args.task, &evaluation)
+        let entry_points = Self::entry_point_statuses(client, &project, &args.task, &evaluation)
             .await
             .map_err(to_error)?;
 
@@ -623,10 +629,12 @@ impl GradientMcp {
         })
     }
 
-    async fn latest_evaluation(&self, project: &str, task: &str) -> Result<String, CallToolResult> {
-        let evaluations = self
-            .renew_session_token_and_get_api_client()
-            .await
+    async fn latest_evaluation(
+        client: &Client,
+        project: &str,
+        task: &str,
+    ) -> Result<String, CallToolResult> {
+        let evaluations = client
             .tasks()
             .evaluations(project, task)
             .await
@@ -641,16 +649,14 @@ impl GradientMcp {
     }
 
     async fn entry_point_statuses(
-        &self,
+        client: &Client,
         project: &str,
         task: &str,
         evaluation: &str,
     ) -> Result<Vec<EntryPointStatus>, ConnectorError> {
         let mut statuses = Vec::new();
         loop {
-            let page = self
-                .renew_session_token_and_get_api_client()
-                .await
+            let page = client
                 .tasks()
                 .entry_points(
                     project,
@@ -693,11 +699,11 @@ impl ServerHandler for GradientMcp {
 /// `--json` must not reach `Output` here.
 pub async fn run(control: bool) -> std::io::Result<()> {
     let out = Output::new(false);
-    let client = client_from_config(out);
-    let selected_project = saved_login_for_invocation().get(ConfigKey::SelectedProject);
-    let account_name = login_name_from_flag_env_or_config(&load_and_migrate_login_config_file());
+    let login = saved_login_for_invocation();
+    let client = client_from_login(&login).unwrap_or_else(|e| out.fail(e));
+    let account_name = account_name_from_flag_or_env().map(str::to_owned);
 
-    let service = GradientMcp::new(client, selected_project, account_name, control)
+    let service = GradientMcp::new(client, login, account_name, control)
         .serve(stdio())
         .await
         .map_err(std::io::Error::other)?;

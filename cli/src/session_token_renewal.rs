@@ -6,7 +6,7 @@
 
 use crate::config::{
     invocation_token_is_from_env_var, saved_login_for_shell_completion,
-    update_or_create_saved_login_in_config_file,
+    try_update_login_config_file,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -60,9 +60,11 @@ pub async fn renew_saved_session_token_if_half_lifetime_passed() {
         return;
     };
 
-    update_or_create_saved_login_in_config_file(|saved| {
-        if saved.auth_token.as_deref() == Some(token.as_str()) {
-            saved.auth_token = Some(renewed);
+    let _ = try_update_login_config_file(|file| {
+        for login in file.accounts.values_mut() {
+            if login.auth_token.as_deref() == Some(token.as_str()) {
+                login.auth_token = Some(renewed.clone());
+            }
         }
     });
 }

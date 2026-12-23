@@ -50,7 +50,7 @@ async fn get_user_with_null_message_for_missing_credentials_returns_unauthorized
         .unwrap();
     assert!(matches!(
         client.user().get().await,
-        Err(connector::ConnectorError::Unauthorized)
+        Err(connector::ConnectorError::Unauthorized(_))
     ));
 }
 

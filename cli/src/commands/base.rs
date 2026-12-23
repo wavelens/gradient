@@ -77,6 +77,7 @@ enum MainCommands {
         name: Option<String>,
         #[arg(short, long)]
         email: Option<String>,
+        /// Password. The command can read from piped input or prompt for the value if the option is missing. Other users on this machine can see the value of this option in the process list.
         #[arg(short, long)]
         password: Option<String>,
     },
@@ -89,6 +90,7 @@ enum MainCommands {
         /// Use basic username/password instead of the default web flow
         #[arg(short, long)]
         username: Option<String>,
+        /// Password. The command can read from piped input or prompt for the value if the option is missing. Other users on this machine can see the value of this option in the process list.
         #[arg(short, long)]
         password: Option<String>,
         /// Skip opening the browser and print the URL instead
@@ -244,7 +246,7 @@ enum MainCommands {
     /// Serve this Gradient instance to MCP clients over stdio
     #[command(add = COMMAND_NOT_OFFERED_TO_MODEL)]
     Mcp {
-        /// Also expose tools that start, abort and watch evaluations
+        /// Tools also cover starting, aborting and monitoring evaluations, plus running other `gradient` commands with all account permissions. Those commands can create, edit, delete, publish and make member changes. Permission checks reject commands that print secrets or touch local files.
         #[arg(long)]
         control: bool,
     },
@@ -427,11 +429,12 @@ pub fn run() -> std::io::Result<()> {
 
 async fn run_cli(cli: Cli) -> std::io::Result<()> {
     let out = Output::new(cli.json);
-    store_invocation_overrides_from_cli_and_env(
-        cli.account_name,
-        cli.project_name,
-        cli.task_override,
-    );
+    let account = cli.account_name.or_else(|| {
+        matches!(cli.cmd, MainCommands::Mcp { .. })
+            .then(|| load_and_migrate_login_config_file().default_account)
+            .flatten()
+    });
+    store_invocation_overrides_from_cli_and_env(account, cli.project_name, cli.task_override);
     crate::session_token_renewal::renew_saved_session_token_if_half_lifetime_passed().await;
 
     match cli.cmd {
@@ -491,11 +494,8 @@ async fn run_cli(cli: Cli) -> std::io::Result<()> {
             email,
             password,
         } => {
-            if out.is_json() && password.is_none() {
-                out.fail(CliError::MissingArgument("--password"));
-            }
-
-            server_base(out);
+            let client = client_from_config(out);
+            warn_unencrypted_http_url_once(&server_base(out));
 
             let input_fields = vec![
                 CommandLineFormField::new_non_empty("Username", username),
@@ -504,9 +504,8 @@ async fn run_cli(cli: Cli) -> std::io::Result<()> {
             ];
             let input = handle_input(input_fields, false, out);
 
-            let pw = password.unwrap_or_else(|| ask_for_password(out));
+            let pw = read_secret("Password", "--password", password, out);
 
-            let client = client_from_config(out);
             match client
                 .auth()
                 .register(MakeUserRequest {
@@ -543,20 +542,19 @@ async fn run_cli(cli: Cli) -> std::io::Result<()> {
                     }
                     ask_for_input("Server URL", out)
                 });
-            let client = Client::builder()
-                .base_url(url.clone())
-                .build()
-                .unwrap_or_else(|e| out.err(ExitKind::Api, format!("client init failed: {e}")));
+            warn_unencrypted_http_url_once(&url);
+            let client = client_from_login(&SavedLogin {
+                server: Some(url.clone()),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| out.fail(e));
 
             if out.is_json() && username.is_none() {
                 out.fail(CliError::MissingArgument("--username"));
             }
-            if out.is_json() && password.is_none() {
-                out.fail(CliError::MissingArgument("--password"));
-            }
             if username.is_some() || password.is_some() {
                 let username = username.unwrap_or_else(|| ask_for_input("Username", out));
-                let pw = password.unwrap_or_else(|| ask_for_password(out));
+                let pw = read_secret("Password", "--password", password, out);
                 match client
                     .auth()
                     .basic_login(MakeLoginRequest {
@@ -591,17 +589,11 @@ async fn run_cli(cli: Cli) -> std::io::Result<()> {
         }
 
         MainCommands::Logout => {
-            let file = load_and_migrate_login_config_file();
-            let login = login_name_from_flag_env_or_config(&file)
-                .and_then(|name| file.accounts.get(&name).cloned())
-                .unwrap_or_default();
-            let client = login.server().and_then(|server| {
-                Client::builder()
-                    .base_url(server)
-                    .token(login.token()?)
-                    .build()
-                    .ok()
-            });
+            if let Err(e) = account_name_for_command() {
+                out.fail(e);
+            }
+            let login = saved_login_without_overrides();
+            let client = login.token().and_then(|_| client_from_login(&login).ok());
             let revoked = match client {
                 None => false,
                 Some(client) => match client.auth().logout().await {
@@ -708,11 +700,12 @@ async fn save_logged_in_account_and_start_project_onboarding(
     token: String,
     out: Output,
 ) {
-    let client = Client::builder()
-        .base_url(url.clone())
-        .token(token.clone())
-        .build()
-        .unwrap_or_else(|e| out.err(ExitKind::Api, format!("client init failed: {e}")));
+    let client = client_from_login(&SavedLogin {
+        server: Some(url.clone()),
+        auth_token: Some(token.clone()),
+        ..Default::default()
+    })
+    .unwrap_or_else(|e| out.fail(e));
     let username = client.user().get().await.ok().map(|user| user.username);
 
     let (account, saved_project) = update_login_config_file(|file| {

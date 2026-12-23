@@ -17,7 +17,7 @@ impl UserApi<'_> {
         let req = self.0.request(Method::GET, &["user"])?;
         http::decode::<Option<UserInfoResponse>>(req.send().await?)
             .await?
-            .ok_or(ConnectorError::Unauthorized)
+            .ok_or(ConnectorError::Unauthorized(None))
     }
 
     pub async fn get_own_access_summary(&self) -> Result<UserAccessSummary, ConnectorError> {

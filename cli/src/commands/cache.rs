@@ -16,7 +16,7 @@ use crate::commands::mcp_command_run_decisions::{
 use crate::commands::webhook::{WebhookSubcommands, run_webhook_subcommand};
 use crate::error::CliError;
 use crate::input::{
-    CommandLineFormField, ask_for_secret, client_from_config, confirm_delete, handle_input,
+    CommandLineFormField, client_from_config, confirm_delete, handle_input, read_secret,
 };
 use crate::output::{ExitKind, Output};
 use clap::{Args, Subcommand};
@@ -104,7 +104,7 @@ pub enum Commands {
         /// Gradient server URL (e.g. https://gradient.example.com)
         #[arg(short, long)]
         server: String,
-        /// Bearer token (`GRAD…` API key or JWT). Prompted on stdin if omitted.
+        /// API key. Omit this option to let the command read from piped input or prompt for input. Other users on this machine can see the value of this option in the process list.
         #[arg(short, long)]
         token: Option<String>,
         /// Name of the cache (used purely as a label in the netrc entry)
@@ -386,11 +386,7 @@ pub async fn handle(cmd: Commands, out: Output) {
             cache,
             netrc_file,
         } => {
-            let token = match token {
-                Some(t) if !t.is_empty() => t,
-                _ if out.is_json() => out.fail(CliError::MissingArgument("--token")),
-                _ => ask_for_secret("API key (GRAD…)", out),
-            };
+            let token = read_secret("API key (GRAD…)", "--token", token, out);
 
             if token.contains(char::is_whitespace) {
                 out.err(

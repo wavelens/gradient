@@ -61,7 +61,7 @@ impl Client {
         method: Method,
         path_segments: &[&str],
     ) -> Result<RequestBuilder, ConnectorError> {
-        self.token().ok_or(ConnectorError::Unauthorized)?;
+        self.token().ok_or(ConnectorError::Unauthorized(None))?;
         self.unauthenticated_request(method, path_segments)
     }
 
@@ -78,7 +78,7 @@ impl Client {
         method: Method,
         path_segments: &[&str],
     ) -> Result<RequestBuilder, ConnectorError> {
-        self.token().ok_or(ConnectorError::Unauthorized)?;
+        self.token().ok_or(ConnectorError::Unauthorized(None))?;
         self.unauthenticated_request_without_time_limit(method, path_segments)
     }
 
