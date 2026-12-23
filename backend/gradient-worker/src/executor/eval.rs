@@ -1195,15 +1195,10 @@ pub async fn evaluate_derivations_with(
         Err(e) if e.is::<crate::executor::failure::JobAborted>() => return Err(e),
         Err(e) => {
             let e = recognise_corrupt_cache(resolver, job, local_flake_path, e).await;
-            if corrupt_cache_in(&e).is_some() {
-                return Err(e);
-            }
-            let err_msg = format!("list_flake_derivations failed: {:#}", e);
-            warn!(error = %err_msg, "reporting eval error to server");
-            let _ = updater
-                .report_eval_result(vec![], vec![], vec![err_msg])
-                .await;
-            return Err(e).context("run list_flake_derivations");
+            return match corrupt_cache_in(&e) {
+                Some(_) => Err(e),
+                None => Err(e).context("run list_flake_derivations"),
+            };
         }
     };
 
@@ -2392,6 +2387,58 @@ mod tests {
         async fn get_features(&self, _: String) -> Result<(String, Vec<String>)> {
             std::future::pending().await
         }
+    }
+
+    #[derive(Debug)]
+    struct ListingErrorResolver;
+
+    #[async_trait::async_trait]
+    impl DerivationResolver for ListingErrorResolver {
+        async fn list_flake_derivations(
+            &self,
+            _: &gradient_sources::FlakeEvalTarget,
+            _: Vec<String>,
+            _: Option<&str>,
+            _: &dyn gradient_sources::EvalDependencies,
+            _: gradient_sources::FoundDerivations<'_>,
+        ) -> Result<FlakeDiscovery> {
+            anyhow::bail!("the evaluator stopped")
+        }
+
+        async fn release_evaluators(&self) {}
+
+        async fn get_derivation(&self, _: String) -> Result<gradient_derivation::Derivation> {
+            unreachable!()
+        }
+
+        async fn get_features(&self, _: String) -> Result<(String, Vec<String>)> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_listing_fails_the_job_without_a_reported_result() {
+        let mut reporter = RecordingJobReporter::new();
+
+        let err = evaluate_derivations_with(
+            &ListingErrorResolver,
+            &FakeDrvReader::new(),
+            &make_flake_job("https://example.com/repo"),
+            None,
+            &mut reporter,
+            &mut never_abort(),
+        )
+        .await
+        .expect_err("a failed listing must fail the job");
+
+        assert!(
+            format!("{err:#}").contains("the evaluator stopped"),
+            "{err:#}"
+        );
+        assert!(
+            reporter.last_eval_result().is_none(),
+            "a reported result would keep the server from another attempt"
+        );
     }
 
     #[tokio::test]
