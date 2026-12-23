@@ -19,8 +19,9 @@ use gradient_vm::{
     NO_GUEST_BUDGET, PlugPlan, PluggedDevices, wait_ready,
 };
 use gradient_wire::guest::{
-    AgentToWorker, GUEST_IPV6_NETWORK_CONFIGURATION_SINCE, GUEST_WORK_DISK_SINCE, GuestMount,
-    GuestNetwork, GuestSecret, RunJob, WorkerToAgent,
+    AGENT_KILL_GRACE, AGENT_PATCH_WRITE_TIMEOUT, AGENT_POST_SCRIPT_TIMEOUT, AgentToWorker,
+    GUEST_IPV6_NETWORK_CONFIGURATION_SINCE, GUEST_WORK_DISK_SINCE, GuestMount, GuestNetwork,
+    GuestSecret, RunJob, WorkerToAgent,
 };
 use gradient_wire::types::{
     BuildFailureKind, DeviceRequest, ExecJob, ExecMetrics, GuestSize, UploadObject,
@@ -63,7 +64,12 @@ use crate::worker::cluster::ClusterStart;
 
 pub(super) const STORE_DIR: &str = "/nix/store/";
 const EXEC_KEY_PREFIX: &str = "exec:";
-const PROGRAM_STOP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const STOPPED_PROGRAM_UPLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const PROGRAM_STOP_TIMEOUT: Duration = AGENT_KILL_GRACE
+    .saturating_add(AGENT_POST_SCRIPT_TIMEOUT)
+    .saturating_add(AGENT_PATCH_WRITE_TIMEOUT)
+    .saturating_add(STOPPED_PROGRAM_UPLOAD_TIMEOUT);
+const MAX_START_DELAY: Duration = Duration::from_secs(60 * 60);
 const NO_FREE_ADDRESS: &str = "No free guest addresses in `exec.subnet.v4`";
 const WORK_STAGING: &str = "work-staging";
 pub(super) const WORK_DISK_IMAGE: &str = "work.img";
@@ -246,6 +252,7 @@ pub async fn execute(
         abort,
         cluster,
         cluster_attempt_id,
+        latest_start: Instant::now() + MAX_START_DELAY,
     };
     program_store_path(&run.job.program)?;
     let vm = match &host.location {
@@ -809,6 +816,7 @@ pub(super) struct ExecRun<'a> {
     pub(super) abort: AbortSignal,
     pub(super) cluster: Option<ClusterContext>,
     cluster_attempt_id: Option<String>,
+    pub(super) latest_start: Instant,
 }
 
 impl ExecRun<'_> {
@@ -869,7 +877,9 @@ impl ExecRun<'_> {
         let (booted, image_root) = match source {
             GuestSource::Warm => {
                 let warm = vm.pool.take(job_id, size, has_nested_virtualization);
-                (unless_aborted(&self.abort, warm).await?, None)
+                let taken = async { Ok(warm.await) };
+                let warm = unless_aborted_or_timed_out(&self.abort, self.latest_start, taken);
+                (warm.await?, None)
             }
             GuestSource::Custom(image) => {
                 let root = self.realise_image(&image).await?;
@@ -878,7 +888,9 @@ impl ExecRun<'_> {
                 let custom = vm
                     .pool
                     .boot_custom(files, job_id, size, has_nested_virtualization);
-                (unless_aborted(&self.abort, custom).await?, Some(root))
+                let booted = async { Ok(custom.await) };
+                let custom = unless_aborted_or_timed_out(&self.abort, self.latest_start, booted);
+                (custom.await?, Some(root))
             }
         };
         let (guest, budget) = booted.map_err(guest_boot_failure)?;
@@ -890,9 +902,10 @@ impl ExecRun<'_> {
         let root = self.nix.gcroots.add(&image).await;
         let abort = self.abort.clone();
         let fetch = crate::proto::prefetch::ensure_path(self.nix.store, &image, self.updater);
-        unless_aborted(&abort, fetch)
-            .await?
-            .map_err(BuildError::transient)?;
+        unless_aborted_or_timed_out(&abort, self.latest_start, async {
+            fetch.await.map_err(|e| BuildError::transient(e).into())
+        })
+        .await?;
         Ok(root)
     }
 
@@ -904,9 +917,9 @@ impl ExecRun<'_> {
         credentials: &JobCredentials,
         inbox: ExecInbox,
     ) -> Result<()> {
-        let abort = self.abort.clone();
+        let (abort, latest_start) = (self.abort.clone(), self.latest_start);
         let started = self.start_program(guest, devices, address, credentials);
-        let mut agent = unless_aborted(&abort, started).await??;
+        let mut agent = unless_aborted_or_timed_out(&abort, latest_start, started).await?;
         let requirement = &self.job.requirement;
         let mut mux =
             GuestChannelMux::new(requirement.ssh, requirement.ports.clone(), agent.version());
@@ -1182,6 +1195,22 @@ pub async fn unless_aborted<T>(abort: &AbortSignal, work: impl Future<Output = T
     }
 }
 
+pub(super) async fn unless_aborted_or_timed_out<T>(
+    abort: &AbortSignal,
+    latest_start: Instant,
+    start: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    unless_aborted(abort, tokio::time::timeout_at(latest_start, start))
+        .await?
+        .unwrap_or_else(|_| {
+            Err(BuildError::transient(anyhow!(
+                "The job did not start within {} minutes.",
+                MAX_START_DELAY.as_secs() / 60
+            ))
+            .into())
+        })
+}
+
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1203,6 +1232,19 @@ mod tests {
     use crate::exec::exec_messages::{GuestChannelCommand, GuestChannelReadBytesByChannelId};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_does_not_start_ends_at_the_start_limit() {
+        let (_abort, signal) = AbortSignal::channel();
+        let latest_start = Instant::now() + MAX_START_DELAY;
+        let never = std::future::pending::<Result<()>>();
+        let error = unless_aborted_or_timed_out(&signal, latest_start, never)
+            .await
+            .unwrap_err();
+        let failure = error.downcast_ref::<BuildError>().unwrap();
+        assert_eq!(failure.kind, BuildFailureKind::Transient);
+        assert!(failure.to_string().contains("60 minutes"), "{failure}");
+    }
 
     #[derive(Debug, PartialEq)]
     enum Reported {

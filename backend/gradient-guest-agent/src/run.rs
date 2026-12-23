@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gradient_redact::{SecretRedactor, StreamRedactor};
-use gradient_wire::guest::RunJob;
+use gradient_wire::guest::{AGENT_KILL_GRACE, AGENT_POST_SCRIPT_TIMEOUT, RunJob};
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Gid, Group, Pid, Uid, User, fchown, setgid, setgroups, setuid};
@@ -37,9 +37,7 @@ pub const WORK_DIR: &str = "/work";
 pub const SYSTEM_PATH: &str = "/run/current-system/sw/bin";
 const PRE_SCRIPT: &str = "/etc/gradient/pre-script";
 const POST_SCRIPT: &str = "/etc/gradient/post-script";
-const KILL_GRACE: Duration = Duration::from_secs(10);
 const PIPE_DRAIN: Duration = Duration::from_secs(2);
-const POST_SCRIPT_TIMEOUT: Duration = Duration::from_secs(300);
 const SPAWN_FAILED: i32 = 127;
 const KILLED: i32 = 128 + Signal::SIGTERM as i32;
 
@@ -173,7 +171,7 @@ pub async fn run(
         }
     };
 
-    let deadline = tokio::time::sleep(POST_SCRIPT_TIMEOUT);
+    let deadline = tokio::time::sleep(AGENT_POST_SCRIPT_TIMEOUT);
     let post = run_script(POST_SCRIPT, &env, output, &redactor, deadline).await;
     if post != 0 {
         note(output, &format!("post-script exited with code {post}")).await;
@@ -350,7 +348,7 @@ async fn wait_or_stop(
     }
     tokio::select! {
         status = child.wait() => status,
-        () = tokio::time::sleep(KILL_GRACE) => {
+        () = tokio::time::sleep(AGENT_KILL_GRACE) => {
             signal_group(group, Signal::SIGKILL);
             child.wait().await
         }

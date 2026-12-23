@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
@@ -34,6 +35,9 @@ pub const GUEST_IPV6_NETWORK_CONFIGURATION_SINCE: u16 = 11;
 pub const GUEST_USAGE_WINDOW_MESSAGE_AGENT_TO_WORKER_SINCE: u16 = 12;
 pub const GUEST_STOP_AFTER_PHASE_SINCE: u16 = 13;
 pub const FIRST_PREPARE_VFIO_VERSION: u16 = 14;
+pub const AGENT_KILL_GRACE: Duration = Duration::from_secs(10);
+pub const AGENT_POST_SCRIPT_TIMEOUT: Duration = Duration::from_secs(300);
+pub const AGENT_PATCH_WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const AGENT_VSOCK_PORT: u32 = 7000;
 pub const GUEST_STORE_VSOCK_PORT: u32 = 7001;
 pub const AGENT_RELAY_PORT_BASE: u32 = 7100;

@@ -7,12 +7,12 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use git2::{DiffOptions, Patch, Repository};
 use gradient_redact::SecretRedactor;
+use gradient_wire::guest::AGENT_PATCH_WRITE_TIMEOUT;
 use gradient_wire::types::TREE_PATCH_OUTPUT;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -22,7 +22,6 @@ use crate::run::{as_program_user, note};
 
 const MAX_PATCH_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LEFT_OUT_FILES_SHOWN: usize = 20;
-const PATCH_WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub fn write_patch_and_left_out_files(work: &Path, start_commit: &str) -> Result<()> {
     let mut patch = std::io::stdout().lock();
@@ -94,11 +93,11 @@ pub async fn upload_tree_patch(
     http: &HttpState,
 ) {
     let child = mask_patch_from_child(work, start_commit, redactor);
-    let written = match tokio::time::timeout(PATCH_WRITE_TIMEOUT, child).await {
+    let written = match tokio::time::timeout(AGENT_PATCH_WRITE_TIMEOUT, child).await {
         Ok(written) => written,
         Err(_) => Err(anyhow::anyhow!(
             "the patch was not finished within {} s",
-            PATCH_WRITE_TIMEOUT.as_secs()
+            AGENT_PATCH_WRITE_TIMEOUT.as_secs()
         )),
     };
     let (patch, messages) = match written {

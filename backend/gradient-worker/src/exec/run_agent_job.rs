@@ -21,7 +21,7 @@ use super::guest_console_oom_kill_reporter::OutOfMemoryDetection;
 use super::guest_report_counts::GuestReportCounts;
 use super::job::{
     ExecRun, GuestJob, finish, flake_dir_of, named_secrets_to_hide_in_exec_job_console_output,
-    program_store_path, unless_aborted,
+    program_store_path, unless_aborted_or_timed_out,
 };
 use super::job_channels::JobChannels;
 use super::keep_vm::KeepVmRunning;
@@ -142,9 +142,10 @@ impl ExecRun<'_> {
     ) -> Result<()> {
         let program = program_store_path(&self.job.program)?.to_owned();
         let _program_root = self.realise_image(Path::new(&program)).await?;
-        let abort = self.abort.clone();
+        let (abort, latest_start) = (self.abort.clone(), self.latest_start);
         let started = self.start_agent_unit(units, attempt, credentials);
-        let (mut agent, memory_events) = unless_aborted(&abort, started).await??;
+        let (mut agent, memory_events) =
+            unless_aborted_or_timed_out(&abort, latest_start, started).await?;
         let mut mux = GuestChannelMux::new(false, Vec::new(), agent.version());
         mux.mask_console(&named_secrets_to_hide_in_exec_job_console_output(
             &self.secrets,
