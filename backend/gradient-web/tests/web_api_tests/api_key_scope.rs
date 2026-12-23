@@ -594,6 +594,25 @@ async fn project_pinned_api_key_in_token_query_is_refused_on_another_private_pro
 }
 
 #[tokio::test]
+async fn a_badge_opened_as_a_page_runs_in_a_sandbox() {
+    let project = gradient_types::MProject {
+        public: true,
+        ..gradient_fixtures::rows::project()
+    };
+    let db = mock_db()
+        .append_query_results([vec![project]])
+        .append_query_results([vec![gradient_fixtures::rows::task()]])
+        .append_query_results([Vec::<gradient_types::MEvaluation>::new()]);
+    let res = make_test_server(db.into_connection())
+        .get("/api/v1/tasks/test-project/nightly/badge")
+        .await;
+    res.assert_status_ok();
+    let policy = res.header("content-security-policy");
+    assert!(policy.to_str().unwrap().starts_with("sandbox"));
+    assert_eq!(res.header("x-content-type-options"), "nosniff");
+}
+
+#[tokio::test]
 async fn anonymous_request_for_private_project_badge_or_entry_point_download_returns_unauthorized()
 {
     for path in [

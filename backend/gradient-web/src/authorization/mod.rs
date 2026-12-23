@@ -38,7 +38,8 @@ pub use self::middleware::{
     MaybeUser, authorize, authorize_optional, credential_insert_error_to_http_error,
     move_token_query_parameter_into_authorization_header,
     refuse_cli_session_revoking_other_session, reject_api_key_authentication,
-    require_browser_session_authentication, require_session_authentication, update_last_login,
+    reject_cross_origin_session_writes, require_browser_session_authentication,
+    require_session_authentication, update_last_login,
 };
 pub(crate) use self::oidc::random_url_safe;
 pub use self::oidc::{OidcAuthRequest, oidc_login_create, oidc_login_verify};

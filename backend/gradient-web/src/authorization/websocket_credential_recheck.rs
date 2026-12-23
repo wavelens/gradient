@@ -352,16 +352,22 @@ impl ServeUrlOrigin {
     }
 }
 
-fn is_session_cookie_request_without_bearer_token_from_other_site_origin(
+pub(super) fn is_session_cookie_request_without_bearer_token_from_other_site_origin(
     headers: &HeaderMap,
     own_origin: &ServeUrlOrigin,
 ) -> bool {
     let signs_in_with_cookie_only =
         bearer_token(headers).is_none() && session_cookie_token(headers).is_some();
-    signs_in_with_cookie_only
-        && headers
-            .get(ORIGIN)
-            .is_some_and(|origin| !own_origin.origin_header_matches_server_origin(origin))
+    if !signs_in_with_cookie_only {
+        return false;
+    }
+    let origin = headers.get(ORIGIN);
+    let sent_from_own_origin =
+        origin.is_some_and(|origin| own_origin.origin_header_matches_server_origin(origin));
+    match headers.get("sec-fetch-site") {
+        Some(site) => !sent_from_own_origin && site != "same-origin" && site != "none",
+        None => origin.is_some() && !sent_from_own_origin,
+    }
 }
 
 #[cfg(test)]
@@ -802,6 +808,33 @@ mod tests {
                     &headers, &own
                 ),
                 "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_browser_statement_about_the_sending_page_decides_without_a_matching_origin() {
+        let own = ServeUrlOrigin::parse("https://ci.example.com").unwrap();
+        for (site, origin, refused) in [
+            ("same-origin", Some("https://other-name.example"), false),
+            ("none", None, false),
+            ("same-site", None, true),
+            ("cross-site", None, true),
+            ("same-site", Some("https://shop.example.com"), true),
+            ("same-site", Some("https://ci.example.com"), false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(COOKIE, HeaderValue::from_static("jwt_token=abc"));
+            headers.insert("sec-fetch-site", HeaderValue::from_static(site));
+            if let Some(origin) = origin {
+                headers.insert(ORIGIN, HeaderValue::from_static(origin));
+            }
+            assert_eq!(
+                is_session_cookie_request_without_bearer_token_from_other_site_origin(
+                    &headers, &own
+                ),
+                refused,
+                "{site} {origin:?}"
             );
         }
     }

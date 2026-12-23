@@ -642,6 +642,9 @@ pub fn create_router_with_scheduler(
 
     Ok(app
         .fallback(handle_404)
+        .layer(middleware::from_fn(
+            authorization::reject_cross_origin_session_writes,
+        ))
         .layer(axum::Extension(server_public_url_origin))
         .layer(axum::Extension(Arc::new(
             authorization::AnonymousWebSocketOpenLimitByIpAddress::new(

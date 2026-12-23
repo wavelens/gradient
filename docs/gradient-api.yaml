@@ -12788,7 +12788,7 @@ paths:
 
         **Authentication:**
         - **Public projects** - no credentials required. Embed the URL directly.
-        - **Private projects** - supply `?token=GRADxxxx` (API key) or a JWT so the
+        - **Private projects** - supply `?token=GRADxxxx` (API key) so the
           image can be fetched by external services without a session cookie.
 
         Responses include `Cache-Control: no-cache` so badge aggregator CDNs always
@@ -13015,7 +13015,7 @@ paths:
 
         Authentication:
         - **Public projects** - no credentials required.
-        - **Private projects** - supply `?token=GRADxxxx` (API key) or a JWT, **or**
+        - **Private projects** - supply `?token=GRADxxxx` (API key), **or**
           authenticate via `Authorization: Bearer` header / `jwt_token` session cookie.
 
         The `eval` value may contain double-quoted Nix attribute segments

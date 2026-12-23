@@ -225,7 +225,7 @@ async fn badge_status_for_latest_eval(
     operation_id = "getTaskBadge",
     tag = "tasks",
     summary = "Task status badge (SVG)",
-    description = "Returns a shields.io-compatible SVG badge reflecting the task's latest\nevaluation status. Designed to be embedded in GitHub READMEs, Grafana\ndashboards, or any tool that renders SVG images from a URL.\n\n**Badge colours:**\n| Status | Colour | Label |\n|--------|--------|-------|\n| No evaluation yet | grey | `unknown` |\n| Queued / Evaluating / Building | blue | `queued` / `evaluating` / `building` |\n| Completed, all entry-point builds passed | green | `passing` |\n| Completed, some entry-point builds failed | amber | `partial` |\n| Failed | red | `failing` |\n| Aborted | yellow | `aborted` |\n\n**Authentication:**\n- **Public projects** - no credentials required. Embed the URL directly.\n- **Private projects** - supply `?token=GRADxxxx` (API key) or a JWT so the\n  image can be fetched by external services without a session cookie.\n\nResponses include `Cache-Control: no-cache` so badge aggregator CDNs always\nfetch the live status rather than serving a stale image.",
+    description = "Returns a shields.io-compatible SVG badge reflecting the task's latest\nevaluation status. Designed to be embedded in GitHub READMEs, Grafana\ndashboards, or any tool that renders SVG images from a URL.\n\n**Badge colours:**\n| Status | Colour | Label |\n|--------|--------|-------|\n| No evaluation yet | grey | `unknown` |\n| Queued / Evaluating / Building | blue | `queued` / `evaluating` / `building` |\n| Completed, all entry-point builds passed | green | `passing` |\n| Completed, some entry-point builds failed | amber | `partial` |\n| Failed | red | `failing` |\n| Aborted | yellow | `aborted` |\n\n**Authentication:**\n- **Public projects** - no credentials required. Embed the URL directly.\n- **Private projects** - supply `?token=GRADxxxx` (API key) so the\n  image can be fetched by external services without a session cookie.\n\nResponses include `Cache-Control: no-cache` so badge aggregator CDNs always\nfetch the live status rather than serving a stale image.",
     params(("project" = String, Path), ("task" = String, Path), BadgeParams),
     responses((status = OK, description = "SVG badge image.", body = String, content_type = "image/svg+xml"), WebError)
 )]
@@ -265,6 +265,7 @@ pub async fn get_task_badge(
             // after an evaluation status change.
             (header::PRAGMA, "no-cache"),
         ],
+        super::untrusted_content_headers(),
         svg,
     )
         .into_response())

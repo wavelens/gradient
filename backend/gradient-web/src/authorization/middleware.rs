@@ -5,6 +5,7 @@
  */
 
 use anyhow::{Context, Result};
+use axum::Extension;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::AUTHORIZATION;
@@ -30,6 +31,9 @@ use super::jwt::{
     bearer_token, clear_jwt_token_cookie, decode_jwt, extend_session_and_return_set_cookie_if_due,
     extract_bearer_or_cookie, session_cookie_token,
 };
+use super::websocket_credential_recheck::{
+    ServeUrlOrigin, is_session_cookie_request_without_bearer_token_from_other_site_origin,
+};
 use crate::audit::{Audit, RequestInfo};
 use crate::client_ip::{ClientIp, read_tcp_peer_ip_from_extensions, resolve_client_ip};
 use crate::error::{ErrorCode, WebError, WebResult};
@@ -39,6 +43,7 @@ use axum::http::request::Parts;
 use axum::response::IntoResponse;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
+use gradient_types::exec::JOB_TOKEN_PREFIX;
 
 #[derive(Clone)]
 pub struct MaybeUser(pub Option<MUser>);
@@ -61,17 +66,28 @@ enum Denial {
     CredentialInHeaderAndQueryParameter,
     #[error("A sign-in from the CLI can't do this. Sign in through the browser.")]
     CliSessionOnBrowserOnlyRoute,
+    #[error(
+        "Requests with the session cookie can change data only from pages of this server. Open the web interface at the address of this server and try again."
+    )]
+    CrossOriginSessionWrite,
+    #[error(
+        "The token query parameter doesn't accept session tokens. Send the session token in the Authorization header or use an API key."
+    )]
+    SessionTokenInQueryParameter,
 }
 
 impl Refusal for Denial {
     fn status(&self) -> RefusalStatus {
         match self {
-            Self::CredentialInHeaderAndQueryParameter => RefusalStatus::BadRequest,
+            Self::CredentialInHeaderAndQueryParameter | Self::SessionTokenInQueryParameter => {
+                RefusalStatus::BadRequest
+            }
             Self::UndecodableToken | Self::UnknownUser => RefusalStatus::Unauthorized,
             Self::MalformedAuthorizationHeader
             | Self::NoCredentials
             | Self::ApiKeyOnSessionOnlyRoute
-            | Self::CliSessionOnBrowserOnlyRoute => RefusalStatus::Forbidden,
+            | Self::CliSessionOnBrowserOnlyRoute
+            | Self::CrossOriginSessionWrite => RefusalStatus::Forbidden,
         }
     }
 
@@ -81,6 +97,22 @@ impl Refusal for Denial {
             _ => self.status().default_code(),
         }
     }
+}
+
+pub async fn reject_cross_origin_session_writes(
+    Extension(own_origin): Extension<ServeUrlOrigin>,
+    req: Request,
+    next: Next,
+) -> WebResult<Response<Body>> {
+    if !req.method().is_safe()
+        && is_session_cookie_request_without_bearer_token_from_other_site_origin(
+            req.headers(),
+            &own_origin,
+        )
+    {
+        return Err(Denial::CrossOriginSessionWrite.into());
+    }
+    Ok(next.run(req).await)
 }
 
 pub async fn require_session_authentication(req: Request, next: Next) -> WebResult<Response<Body>> {
@@ -153,6 +185,9 @@ pub async fn move_token_query_parameter_into_authorization_header(
     if let Some(token) = token {
         if req.headers().contains_key(AUTHORIZATION) {
             return Err(Denial::CredentialInHeaderAndQueryParameter.into());
+        }
+        if !token.starts_with("GRAD") && !token.starts_with(JOB_TOKEN_PREFIX) {
+            return Err(Denial::SessionTokenInQueryParameter.into());
         }
         let value = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| Denial::MalformedAuthorizationHeader)?;

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum_test::TestServer;
 use gradient_entity::ids::SessionId;
 use gradient_fixtures::mock::mock_db;
@@ -96,6 +96,44 @@ async fn invalid_jwt_token_cookie_on_optional_auth_route_returns_401_and_clears_
     let set_cookie = set_cookie.to_str().expect("ascii set-cookie");
     assert!(set_cookie.starts_with("jwt_token=;"), "{set_cookie}");
     assert!(set_cookie.contains("Max-Age=0"), "{set_cookie}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_of_another_origin_cannot_change_data_with_the_session_cookie() {
+    let send = |method: Method, header: (&'static str, &'static str)| async move {
+        server()
+            .method(method, "/api/v1/projects/x/public")
+            .add_header("cookie", "jwt_token=not-a-real-jwt")
+            .add_header(header.0, header.1)
+            .await
+            .status_code()
+    };
+
+    for header in [
+        ("origin", "https://sibling.example"),
+        ("origin", "null"),
+        ("sec-fetch-site", "same-site"),
+    ] {
+        assert_eq!(
+            send(Method::POST, header).await,
+            StatusCode::FORBIDDEN,
+            "{header:?}"
+        );
+    }
+    let own_page = ("sec-fetch-site", "same-origin");
+    assert_eq!(send(Method::POST, own_page).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_token_in_the_url_is_refused() {
+    let token = make_token(SessionId::now_v7());
+    for path in [
+        "/api/v1/tasks/infra/master/badge?",
+        "/api/v1/tasks/infra/master/entry-point-downloads?eval=hello&filename=out&",
+    ] {
+        let res = server().get(&format!("{path}token={token}")).await;
+        res.assert_status_bad_request();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
