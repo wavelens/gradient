@@ -20,8 +20,7 @@ A GitHub App can link a Gradient instance to GitHub. With this connection in pla
 Register an App once per instance in the **GitHub App** section of **Administration -> Git host connections**.
 
 1. Enter the GitHub organization in **Organization**. Leave the field empty for a personal account.
-2. Enter the host in **Advanced -> Host for GitHub Enterprise** for GitHub Enterprise.
-3. Click **Create on GitHub** and confirm the registration on GitHub.
+2. Click **Create on GitHub** and confirm the registration on GitHub.
 
 Gradient shows **App ID**, **Private key (PEM)**, and **Webhook secret** only once, next to the `services.gradient.githubApp` snippet. Store the key and secret as files on the server.
 

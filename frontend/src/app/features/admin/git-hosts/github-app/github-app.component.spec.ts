@@ -117,10 +117,10 @@ describe('GithubAppComponent', () => {
       admin.requestGithubAppManifest.mockReturnValue(EMPTY);
       const { fixture } = render();
       fixture.componentInstance.create();
-      expect(admin.requestGithubAppManifest).toHaveBeenCalledWith(undefined, undefined);
+      expect(admin.requestGithubAppManifest).toHaveBeenCalledWith(undefined);
       fixture.componentInstance.organization.set(' acme-corp ');
       fixture.componentInstance.create();
-      expect(admin.requestGithubAppManifest).toHaveBeenLastCalledWith(undefined, 'acme-corp');
+      expect(admin.requestGithubAppManifest).toHaveBeenLastCalledWith('acme-corp');
     });
 
     it('blocks Create for organization names that contain characters other than letters, numbers and dashes', () => {
@@ -129,24 +129,6 @@ describe('GithubAppComponent', () => {
       fixture.componentInstance.organization.set('acme/evil');
       fixture.detectChanges();
       expect(root.querySelector<HTMLButtonElement>('[data-testid="github-app-create-button"]')!.disabled).toBe(true);
-    });
-
-    it('keeps a host for GitHub Enterprise under Advanced', () => {
-      setup();
-      admin.requestGithubAppManifest.mockReturnValue(EMPTY);
-      const { fixture, root } = render();
-      expect(root.querySelector('#github-host')).toBeNull();
-      button(root, 'Advanced')!.click();
-      fixture.detectChanges();
-      expect(root.querySelector('#github-host')).not.toBeNull();
-      fixture.componentInstance.host.set(' https://ghe.example.com/ ');
-      fixture.detectChanges();
-      fixture.componentInstance.create();
-      expect(admin.requestGithubAppManifest).toHaveBeenCalledWith('ghe.example.com', undefined);
-      fixture.componentInstance.host.set('not a host!!');
-      fixture.detectChanges();
-      expect(root.querySelector<HTMLButtonElement>('[data-testid="github-app-create-button"]')!.disabled).toBe(true);
-      expect(root.textContent).toContain('Use only letters, numbers, dots and dashes');
     });
 
     it('reports a refused manifest request with a toast and enables the button again', () => {

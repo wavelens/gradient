@@ -100,16 +100,8 @@ export class GithubAppComponent implements OnInit {
   protected readonly getShortRepositoryNameFromUrl = getShortRepositoryNameFromUrl;
   protected readonly repositoryName = repositoryName;
 
-  host = signal<string>('');
   organization = signal<string>('');
-  advancedOpen = signal(false);
   replacing = signal(false);
-  normalizedGithubEnterpriseHost = computed(() => this.host().trim().replace(/^https?:\/\//i, '').replace(/\/+$/, ''));
-  githubHostInvalidCharacterErrorMessage = computed(() =>
-    /^[A-Za-z0-9.-]*$/.test(this.normalizedGithubEnterpriseHost())
-      ? ''
-      : 'Use only letters, numbers, dots and dashes (for example, ghe.example.com).',
-  );
   organizationErrorMessage = computed(() =>
     /^[A-Za-z0-9-]*$/.test(this.organization().trim()) ? '' : 'Use only letters, numbers and hyphens.',
   );
@@ -187,10 +179,9 @@ export class GithubAppComponent implements OnInit {
   create(): void {
     if (this.loading()) return;
     this.loading.set(true);
-    const host = this.normalizedGithubEnterpriseHost() || undefined;
     const organization = this.organization().trim() || undefined;
     this.admin
-      .requestGithubAppManifest(host, organization)
+      .requestGithubAppManifest(organization)
       .pipe(finalize(() => this.loading.set(false)))
       .subscribe({
         next: (resp) => this.submitManifestForm(resp.post_url, resp.manifest),

@@ -25,8 +25,8 @@ import {
 export class AdminService {
   private api = inject(ApiService);
 
-  requestGithubAppManifest(host?: string, organization?: string): Observable<GithubAppManifestResponse> {
-    return this.api.post<GithubAppManifestResponse>(apiPath`admin/github-app/manifest`, { host, organization });
+  requestGithubAppManifest(organization?: string): Observable<GithubAppManifestResponse> {
+    return this.api.post<GithubAppManifestResponse>(apiPath`admin/github-app/manifest`, { organization });
   }
 
   fetchGithubAppCredentials(): Observable<ManifestResult> {

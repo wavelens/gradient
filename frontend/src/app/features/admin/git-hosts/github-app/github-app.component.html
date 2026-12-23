@@ -84,37 +84,6 @@
           />
         </gr-form-field>
 
-        <button
-          grButton
-          type="button"
-          text
-          severity="secondary"
-          label="Advanced"
-          [icon]="advancedOpen() ? 'expand_less' : 'expand_more'"
-          iconPos="right"
-          class="advanced-toggle"
-          [attr.aria-expanded]="advancedOpen()"
-          (click)="advancedOpen.set(!advancedOpen())"
-        ></button>
-
-        @if (advancedOpen()) {
-          <gr-form-field
-            label="Host for GitHub Enterprise"
-            for="github-host"
-            [invalid]="!!githubHostInvalidCharacterErrorMessage()"
-            [error]="githubHostInvalidCharacterErrorMessage()"
-          >
-            <input
-              id="github-host"
-              grInput
-              type="text"
-              placeholder="github.com"
-              [ngModel]="host()"
-              (ngModelChange)="host.set($event)"
-            />
-          </gr-form-field>
-        }
-
         <div class="gr-form-actions">
           @if (replacing()) {
             <button grButton type="button" severity="secondary" label="Cancel" (click)="replacing.set(false)"></button>
@@ -125,7 +94,7 @@
             label="Create on GitHub"
             data-testid="github-app-create-button"
             [loading]="loading()"
-            [disabled]="!!githubHostInvalidCharacterErrorMessage() || !!organizationErrorMessage()"
+            [disabled]="!!organizationErrorMessage()"
             (click)="create()"
           ></button>
         </div>
