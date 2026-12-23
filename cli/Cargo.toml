@@ -103,7 +103,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-nix = ["dep:harmonia-file-nar", "dep:harmonia-store-path", "dep:harmonia-store-remote", "dep:harmonia-utils-hash", "dep:zstd"]
+nix = ["dep:harmonia-store-path", "dep:harmonia-store-remote", "dep:harmonia-utils-hash", "dep:zstd"]
 # `gradient eval` (nix-eval-jobs-like). Pulls the shared evaluator crate and
 # thus libnix; off by default so the lean CLI builds without Nix dev libraries.
 eval = ["dep:gradient-eval"]
@@ -139,7 +139,7 @@ toml          = { workspace = true }
 uuid          = { workspace = true }
 
 gradient-eval         = { workspace = true, optional = true }
-harmonia-file-nar     = { workspace = true, optional = true }
+harmonia-file-nar     = { workspace = true }
 harmonia-store-path   = { workspace = true, optional = true }
 harmonia-store-remote = { workspace = true, optional = true }
 harmonia-utils-hash   = { workspace = true, optional = true }

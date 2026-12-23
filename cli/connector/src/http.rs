@@ -107,11 +107,13 @@ pub(crate) async fn json_lines<T: DeserializeOwned + Send + 'static>(
 
 /// A `503` (upload budget full) or `429` (request rate limit) with `Retry-After` is resent after
 /// that delay, at least one second since the rate limit rounds sub-second waits down to `0`.
+/// Wait times over one minute return an error.
 pub(crate) async fn send_upload(
     timer: &TransferNoProgressTimer,
     build: impl Fn() -> Result<RequestBuilder, ConnectorError>,
 ) -> Result<Response, ConnectorError> {
     const ATTEMPTS: u32 = 20;
+    const LONGEST_WAIT_SECS: u64 = 60;
     let mut attempt = 1;
     loop {
         let resp = timer
@@ -125,7 +127,7 @@ pub(crate) async fn send_upload(
         .flatten()
         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         match wait {
-            Some(secs) if attempt < ATTEMPTS => {
+            Some(secs) if attempt < ATTEMPTS && secs <= LONGEST_WAIT_SECS => {
                 tokio::time::sleep(std::time::Duration::from_secs(secs.max(1))).await;
                 attempt += 1;
             }

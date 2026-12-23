@@ -6,6 +6,7 @@
 
 use crate::commands::attr_spec;
 use crate::commands::poll_evaluation_until_finished::poll_evaluation_until_terminal;
+use crate::commands::source_upload::start_via_nar;
 use crate::error::CliError;
 use crate::input::{client_from_config, selected_project};
 use crate::output::{ExitKind, Output};
@@ -15,8 +16,7 @@ use connector::api::ArtefactTree;
 use connector::api::{
     BaseCommitRequest, DispatchResponse, EvaluationStatus, InputOverrideBody, RunOptions,
 };
-#[cfg(not(feature = "nix"))]
-use std::io::{BufReader, Read};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub(crate) struct BuildParams {
@@ -139,6 +139,10 @@ pub(crate) async fn submit_build_request(
         );
     });
 
+    let tracked: HashSet<PathBuf> = index
+        .iter()
+        .map(|entry| PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned()))
+        .collect();
     let mut entries: Vec<TrackedFile> = Vec::new();
     for entry in index.iter() {
         let path = match String::from_utf8(entry.path.clone()) {
@@ -146,9 +150,15 @@ pub(crate) async fn submit_build_request(
             Err(_) => continue,
         };
         let abs = workdir.join(&path);
-        match check_tracked_path_within_repo_root(&repo_root, &abs) {
+        match check_tracked_path_within_repo_root(&repo_root, &tracked, &abs) {
             GitIndexPathUploadCheckResult::UploadFile => entries.push(TrackedFile { path, abs }),
-            GitIndexPathUploadCheckResult::GitIndexPathDoesNotExistInWorkingTree => {}
+            GitIndexPathUploadCheckResult::GitIndexPathDoesNotExistInWorkingTree => {
+                out.progress(format!("Skip {path}: deleted in the working tree."))
+            }
+            GitIndexPathUploadCheckResult::SymlinkTargetNotTracked(target) => out.progress(format!(
+                "Skip {path}: it points to {target} through a symlink and git does not track that file.",
+                target = target.display()
+            )),
             GitIndexPathUploadCheckResult::PathNotUploadableFile => out.progress(format!(
                 "Skip {path}: not a regular file (directory symlink, git submodule, or broken symlink)."
             )),
@@ -165,10 +175,44 @@ pub(crate) async fn submit_build_request(
     if entries.is_empty() {
         out.err(ExitKind::Api, "No tracked files to upload.");
     }
+    if let Some(warning) = warn_filtered_files(&repo, &entries) {
+        out.progress(warning);
+    }
 
     let source = find_remote_commit_and_url(&repo);
-    let started = upload_and_start(&client, &project, &entries, &params, source, quiet, out).await;
+    let started = start_via_nar(&client, &project, &entries, &params, source, quiet, out).await;
     (client, started)
+}
+
+fn warn_filtered_files(repo: &git2::Repository, entries: &[TrackedFile]) -> Option<String> {
+    const NAMED_PATHS: usize = 10;
+    let filtered: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .filter(|path| {
+            let filter = repo.get_attr(
+                Path::new(path),
+                "filter",
+                git2::AttrCheckFlags::FILE_THEN_INDEX,
+            );
+            matches!(
+                filter.map(git2::AttrValue::from_string),
+                Ok(git2::AttrValue::String(_))
+            )
+        })
+        .collect();
+    let count = filtered.len();
+    if count == 0 {
+        return None;
+    }
+
+    let mut paths = filtered[..count.min(NAMED_PATHS)].join(", ");
+    if count > NAMED_PATHS {
+        paths.push_str(&format!(", +{}", count - NAMED_PATHS));
+    }
+    Some(format!(
+        "Warning: git filters from .gitattributes affect {count} files. The upload includes decrypted or expanded content from the working tree: {paths}"
+    ))
 }
 
 pub(crate) fn failure_message(status: EvaluationStatus, error: Option<&str>) -> Option<String> {
@@ -249,149 +293,6 @@ pub(crate) fn result_link_name(index: usize) -> String {
     }
 }
 
-async fn upload_and_start(
-    client: &connector::Client,
-    project: &str,
-    entries: &[TrackedFile],
-    params: &BuildParams,
-    source: Option<BaseCommitRequest>,
-    quiet: bool,
-    out: Output,
-) -> DispatchResponse {
-    #[cfg(feature = "nix")]
-    {
-        crate::commands::build_nix::start_via_nar(
-            client, project, entries, params, source, quiet, out,
-        )
-        .await
-    }
-    #[cfg(not(feature = "nix"))]
-    {
-        start_via_manifest(client, project, entries, params, source, quiet, out).await
-    }
-}
-
-#[cfg(not(feature = "nix"))]
-async fn start_via_manifest(
-    client: &connector::Client,
-    project: &str,
-    entries: &[TrackedFile],
-    params: &BuildParams,
-    source: Option<BaseCommitRequest>,
-    quiet: bool,
-    out: Output,
-) -> DispatchResponse {
-    use connector::api::{DispatchRequest, ManifestEntry, ManifestRequest};
-
-    if !quiet {
-        out.human(format!(
-            "Sending manifest for {} tracked files...",
-            entries.len()
-        ));
-    }
-
-    let hashed: Vec<(String, String, i64)> = entries
-        .iter()
-        .map(|e| match hash_file(&e.abs) {
-            Ok((hash, size)) => (e.path.clone(), hash, size),
-            Err(err) => {
-                out.err(
-                    ExitKind::Api,
-                    format!("Failed to hash {}: {}", e.abs.display(), err),
-                );
-            }
-        })
-        .collect();
-
-    let manifest_req = ManifestRequest {
-        project: project.to_owned(),
-        files: hashed
-            .iter()
-            .map(|(path, hash, size)| ManifestEntry {
-                path: path.clone(),
-                hash: hash.clone(),
-                size: *size,
-            })
-            .collect(),
-    };
-
-    let manifest = match client.build_requests().submit_manifest(manifest_req).await {
-        Ok(m) => m,
-        Err(e) => {
-            out.err(ExitKind::from(&e), format!("Manifest rejected: {}", e));
-        }
-    };
-
-    if !manifest.missing.is_empty() {
-        if !quiet {
-            out.human(format!(
-                "Uploading {} missing blob(s) to session {}...",
-                manifest.missing.len(),
-                manifest.session
-            ));
-        }
-
-        let missing: std::collections::HashSet<&str> =
-            manifest.missing.iter().map(String::as_str).collect();
-        let abs_by_path: std::collections::HashMap<&str, &PathBuf> =
-            entries.iter().map(|e| (e.path.as_str(), &e.abs)).collect();
-        let mut blobs_by_hash = Vec::new();
-        for (path, hash, _) in &hashed {
-            if !missing.contains(hash.as_str()) {
-                continue;
-            }
-            let abs = abs_by_path[path.as_str()];
-            match std::fs::read(abs) {
-                Ok(bytes) => blobs_by_hash.push((hash.clone(), bytes.into())),
-                Err(e) => {
-                    out.err(
-                        ExitKind::Api,
-                        format!("Failed to read {}: {}", abs.display(), e),
-                    );
-                }
-            }
-        }
-
-        match client
-            .build_requests()
-            .upload_blobs(&manifest.session.to_string(), blobs_by_hash)
-            .await
-        {
-            Ok(resp) => {
-                if !quiet {
-                    out.human(format!("Uploaded {} blob(s).", resp.uploaded));
-                }
-            }
-            Err(e) => {
-                out.err(ExitKind::from(&e), format!("Failed to upload blobs: {}", e));
-            }
-        }
-    }
-
-    match client
-        .build_requests()
-        .start(
-            &manifest.session.to_string(),
-            DispatchRequest {
-                target: params.target.clone(),
-                system: params.system.clone(),
-                input_overrides: input_overrides_to_body(&params.overrides),
-                run: params.run.clone(),
-                source,
-            },
-        )
-        .await
-    {
-        Ok(d) => d,
-        Err(e) => {
-            out.err(
-                ExitKind::from(&e),
-                format!("Failed to start build request: {}", e),
-            );
-        }
-    }
-}
-
 /// The flake ref is always the uploaded repo. A leading local ref before `#` is dropped, and a bare
 /// attr is qualified like `nix build`.
 fn normalize_target(raw: &str, system: &str, category: &str) -> String {
@@ -462,8 +363,15 @@ async fn download_result_dirs(client: &connector::Client, tree: &ArtefactTree, o
         return;
     }
 
+    let mut failed = 0;
     for (index, ep) in tree.entry_points.iter().enumerate() {
-        download_result_dir(client, ep, Path::new(&result_link_name(index)), out).await;
+        failed += download_result_dir(client, ep, Path::new(&result_link_name(index)), out).await;
+    }
+    if failed > 0 {
+        out.err(
+            ExitKind::Api,
+            format!("Failed to download {failed} build results."),
+        );
     }
 }
 
@@ -473,7 +381,7 @@ async fn download_result_dir(
     ep: &connector::api::EntryPointArtefacts,
     dir: &Path,
     out: Output,
-) {
+) -> usize {
     use crate::commands::download::product_filename;
     use crate::download_file_path_and_write::{
         DownloadDestination, checked_file_path_in_directory_from_server_file_name,
@@ -484,9 +392,10 @@ async fn download_result_dir(
     let dir_name = dir.display();
     if let Err(e) = create_download_directory_or_verify_existing_directory(dir) {
         out.progress(e.to_string());
-        return;
+        return 1;
     }
     let mut wrote = 0usize;
+    let mut failed = 0usize;
     for output in &ep.outputs {
         for product in &output.products {
             let name = product_filename(product);
@@ -494,6 +403,7 @@ async fn download_result_dir(
                 Ok(dest) => dest,
                 Err(e) => {
                     out.progress(e.to_string());
+                    failed += 1;
                     continue;
                 }
             };
@@ -505,6 +415,7 @@ async fn download_result_dir(
                 Ok(chunks) => chunks,
                 Err(e) => {
                     out.progress(format!("Failed to download {}: {}", name, e));
+                    failed += 1;
                     continue;
                 }
             };
@@ -515,23 +426,25 @@ async fn download_result_dir(
             if let Err(e) = write_downloaded_byte_chunks_to_destination(chunks, &destination).await
             {
                 out.progress(format!("Failed to download {}: {}", name, e));
+                failed += 1;
                 continue;
             }
             wrote += 1;
         }
     }
 
-    if wrote == 0 {
+    if wrote == 0 && failed == 0 {
         out.human(format!(
             "No build products of {} to place in {dir_name}/.",
             ep.attr
         ));
-    } else {
+    } else if wrote > 0 {
         out.human(format!(
             "Wrote {wrote} product(s) of {} to {dir_name}/",
             ep.attr
         ));
     }
+    failed
 }
 
 pub(crate) struct TrackedFile {
@@ -545,10 +458,12 @@ enum GitIndexPathUploadCheckResult {
     GitIndexPathDoesNotExistInWorkingTree,
     PathNotUploadableFile,
     SymlinkTargetOutsideRepository(PathBuf),
+    SymlinkTargetNotTracked(PathBuf),
 }
 
 fn check_tracked_path_within_repo_root(
     repo_root: &Path,
+    tracked: &HashSet<PathBuf>,
     abs: &Path,
 ) -> GitIndexPathUploadCheckResult {
     let Ok(metadata) = abs.symlink_metadata() else {
@@ -557,41 +472,28 @@ fn check_tracked_path_within_repo_root(
     if !metadata.is_file() && !metadata.is_symlink() {
         return GitIndexPathUploadCheckResult::PathNotUploadableFile;
     }
-    match abs.canonicalize() {
-        Ok(target) if !target.starts_with(repo_root) => {
-            GitIndexPathUploadCheckResult::SymlinkTargetOutsideRepository(target)
-        }
-        Ok(target) if target.is_file() => GitIndexPathUploadCheckResult::UploadFile,
-        _ => GitIndexPathUploadCheckResult::PathNotUploadableFile,
+    let Ok(target) = abs.canonicalize() else {
+        return GitIndexPathUploadCheckResult::PathNotUploadableFile;
+    };
+    match target.strip_prefix(repo_root) {
+        Err(_) => GitIndexPathUploadCheckResult::SymlinkTargetOutsideRepository(target),
+        Ok(_) if !target.is_file() => GitIndexPathUploadCheckResult::PathNotUploadableFile,
+        Ok(path) if tracked.contains(path) => GitIndexPathUploadCheckResult::UploadFile,
+        Ok(_) => GitIndexPathUploadCheckResult::SymlinkTargetNotTracked(target),
     }
-}
-
-#[cfg(not(feature = "nix"))]
-fn hash_file(path: &Path) -> std::io::Result<(String, i64)> {
-    let mut hasher = blake3::Hasher::new();
-    let mut reader = BufReader::new(std::fs::File::open(path)?);
-    let mut buf = [0u8; 64 * 1024];
-    let mut size: i64 = 0;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        size += n as i64;
-    }
-    Ok((hasher.finalize().to_hex().to_string(), size))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        GitIndexPathUploadCheckResult, check_tracked_path_within_repo_root, failure_message,
-        find_remote_commit_and_url, is_accepted_remote_url, normalize_installable,
-        normalize_target, result_link_name, strip_url_credentials,
+        GitIndexPathUploadCheckResult, TrackedFile, check_tracked_path_within_repo_root,
+        failure_message, find_remote_commit_and_url, is_accepted_remote_url, normalize_installable,
+        normalize_target, result_link_name, strip_url_credentials, warn_filtered_files,
     };
     use connector::api::EvaluationStatus;
+    use std::collections::HashSet;
     use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
 
     fn commit_file(repo: &git2::Repository, name: &str) -> git2::Oid {
         std::fs::write(repo.workdir().unwrap().join(name), name).unwrap();
@@ -695,8 +597,16 @@ mod tests {
         symlink(&secret, root.join("leaking-link")).unwrap();
         symlink("lib", root.join("directory-link")).unwrap();
         symlink("gone", root.join("broken-link")).unwrap();
+        std::fs::write(root.join(".env"), "secret").unwrap();
+        symlink("../.env", root.join("lib/untracked-link")).unwrap();
 
-        let check = |name: &str| check_tracked_path_within_repo_root(&root, &root.join(name));
+        let tracked = HashSet::from([PathBuf::from("flake.nix")]);
+        let check =
+            |name: &str| check_tracked_path_within_repo_root(&root, &tracked, &root.join(name));
+        assert_eq!(
+            check("lib/untracked-link"),
+            GitIndexPathUploadCheckResult::SymlinkTargetNotTracked(root.join(".env"))
+        );
         assert_eq!(
             check("flake.nix"),
             GitIndexPathUploadCheckResult::UploadFile
@@ -727,6 +637,25 @@ mod tests {
             check("deleted.nix"),
             GitIndexPathUploadCheckResult::GitIndexPathDoesNotExistInWorkingTree
         );
+    }
+
+    #[test]
+    fn files_with_a_git_filter_are_named_before_the_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join(".gitattributes"),
+            "secrets/* filter=git-crypt\nsecrets/plain -filter\n",
+        )
+        .unwrap();
+        let entries = ["flake.nix", "secrets/key", "secrets/plain"].map(|path| TrackedFile {
+            path: path.to_owned(),
+            abs: dir.path().join(path),
+        });
+
+        assert_eq!(warn_filtered_files(&repo, &entries[..1]), None);
+        let warning = warn_filtered_files(&repo, &entries).unwrap();
+        assert!(warning.ends_with(": secrets/key"), "{warning}");
     }
 
     #[test]
@@ -787,7 +716,7 @@ mod tests {
         let result = checkout.path().join("result");
         symlink(outside.path(), &result).unwrap();
 
-        super::download_result_dir(
+        let failed = super::download_result_dir(
             &client,
             &entry_point,
             &result,
@@ -795,6 +724,7 @@ mod tests {
         )
         .await;
 
+        assert_eq!(failed, 1);
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 

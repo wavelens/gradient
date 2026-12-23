@@ -1,76 +1,63 @@
 // SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use connector::Client;
-use wiremock::matchers::{method, path};
+use connector::{Client, ConnectorError};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-fn ok<T: serde::Serialize>(m: T) -> serde_json::Value {
-    serde_json::json!({ "error": false, "message": m })
-}
+const CHUNK_PATH: &str = "/api/v1/build-requests/source/abc/chunk";
 
-#[tokio::test]
-async fn upload_blobs_decodes_counts() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/build-requests/sess-1/blobs"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(ok(serde_json::json!({ "uploaded": 118, "remaining": 0 }))),
-        )
-        .mount(&server)
-        .await;
-
-    let client = Client::builder()
+fn client(server: &MockServer) -> Client {
+    Client::builder()
         .base_url(server.uri())
         .token("t")
         .build()
-        .unwrap();
-    let resp = client
+        .expect("client")
+}
+
+async fn upload_chunk(server: &MockServer) -> Result<u64, ConnectorError> {
+    client(server)
         .build_requests()
-        .upload_blobs(
-            "sess-1",
-            vec![("hash-a".into(), bytes::Bytes::from_static(b"blob-content"))],
-        )
+        .upload_source_chunk("abc", "p", 0, bytes::Bytes::from_static(&[1, 2, 3]))
         .await
-        .unwrap();
-    assert_eq!(resp.uploaded, 118);
-    assert_eq!(resp.remaining, 0);
+}
+
+#[tokio::test]
+async fn a_rate_limited_source_chunk_is_sent_again() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path(CHUNK_PATH))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(CHUNK_PATH))
+        .and(query_param("project", "p"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "error": false, "message": { "received": 3 }
+        })))
+        .mount(&server)
+        .await;
+
+    assert_eq!(upload_chunk(&server).await.unwrap(), 3);
     let requests = server.received_requests().await.unwrap();
-    let body = String::from_utf8_lossy(&requests[0].body);
-    assert!(body.contains("filename=\"hash-a\""), "{body}");
-    assert!(body.contains("blob-content"), "{body}");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].body, [1, 2, 3]);
 }
 
 #[tokio::test]
-async fn submit_manifest_returns_session() {
+async fn a_server_that_asks_for_a_long_wait_ends_the_upload() {
     let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/build-requests/manifest"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(ok(serde_json::json!({
-                "session": "00000000-0000-0000-0000-000000000001", "missing": []
-            }))),
-        )
+    Mock::given(method("PUT"))
+        .and(path(CHUNK_PATH))
+        .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "3600"))
         .mount(&server)
         .await;
 
-    let client = Client::builder()
-        .base_url(server.uri())
-        .token("t")
-        .build()
-        .unwrap();
-    let session = client
-        .build_requests()
-        .submit_manifest(connector::api::ManifestRequest {
-            project: "my-project".into(),
-            files: vec![],
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        session.session.to_string(),
-        "00000000-0000-0000-0000-000000000001"
+    let error = upload_chunk(&server).await.unwrap_err();
+    assert!(
+        matches!(error, ConnectorError::Api { status, .. } if status.as_u16() == 503),
+        "{error}"
     );
-    assert!(session.missing.is_empty());
 }
