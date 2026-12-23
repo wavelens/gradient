@@ -9,6 +9,7 @@ use super::refusal::BuildRequestRefusal;
 use super::types::ManifestEntry;
 use crate::access::has_permission;
 use crate::authorization::{MaybeApiKey, Principal};
+use crate::endpoints::tasks::flake_inputs::reject_unavailable_store_override;
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Path};
 use crate::helpers::ok_json;
@@ -185,6 +186,15 @@ pub(super) async fn finalize_build_request(
     options: BuildRequestOptions,
 ) -> WebResult<DispatchResponse> {
     caller.check_flake_input_replacements(&options.input_overrides)?;
+    reject_unavailable_store_override(
+        db,
+        project.id,
+        options
+            .input_overrides
+            .iter()
+            .map(|(name, url)| (&**name, &**url)),
+    )
+    .await?;
     let base = options.source.map(parse_base_commit).transpose()?;
     refuse_when_caches_full(&db.web_db, &db.config, project.id).await?;
 

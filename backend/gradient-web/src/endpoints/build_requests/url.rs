@@ -12,6 +12,7 @@ use super::dispatch::{
 use super::refusal::BuildRequestRefusal;
 use crate::access::{Caller, ProjectAccess, load_project};
 use crate::authorization::MaybeApiKey;
+use crate::endpoints::tasks::flake_inputs::reject_unavailable_store_override;
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::helpers::ok_json;
@@ -87,6 +88,12 @@ pub async fn post_url(
         .map(|o| (o.input_name, o.url))
         .collect();
     caller.check_flake_input_replacements(&input_overrides)?;
+    reject_unavailable_store_override(
+        &state.0.db(),
+        project.id,
+        input_overrides.iter().map(|(name, url)| (&**name, &**url)),
+    )
+    .await?;
 
     let repository_url_parse_error_to_invalid_repository_url_refusal =
         |e: InputError| BuildRequestRefusal::InvalidRepositoryUrl {

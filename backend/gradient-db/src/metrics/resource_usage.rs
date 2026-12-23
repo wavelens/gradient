@@ -5,6 +5,7 @@
  */
 
 use super::build_times::window_sql;
+use super::project_visibility_condition;
 use crate::worker_names::worker_name_sql;
 use sea_orm::{ConnectionTrait, DbErr};
 use serde::Serialize;
@@ -64,7 +65,7 @@ fn expensive_by_resource_sql(
         "WITH latest AS ( \
            SELECT DISTINCT ON (dm.derivation) dm.* \
            FROM derivation_metric dm \
-           WHERE dm.created_at >= {window} \
+           WHERE dm.created_at >= {window}{visible} \
            ORDER BY dm.derivation, dm.created_at DESC \
          ), ranked AS ( \
            SELECT dm.derivation, pro.project, pro.evaluation, d.name, {value_expr} AS value, dm.worker_id \
@@ -88,6 +89,7 @@ fn expensive_by_resource_sql(
          JOIN project p ON p.id = r.project {worker_name} \
          ORDER BY r.value DESC",
         window = window_sql(window_days),
+        visible = project_visibility_condition("dm.project", project_filter),
         worker_name = worker_name_sql("r.worker_id", project_filter),
     )
 }
@@ -353,6 +355,7 @@ mod tests {
             ))
             .await;
         }
+        db.execute("UPDATE derivation_metric m SET project = t.project FROM build_job j JOIN evaluation e ON e.id = j.evaluation JOIN task t ON t.id = e.task WHERE j.derivation = m.derivation").await;
         let conn = db.connection();
         let scope = format!("'{mine_project}'");
         let ram = ResourceMetric::of_build("ram").expect("a build metric");

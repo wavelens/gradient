@@ -6,7 +6,7 @@
 
 use crate::store_path_content_variant_reader_choice::cached_path_by_store_hash_subquery_sql;
 use crate::store_path_content_variant_trust::{
-    cache_trusts_content_producer_sql, reading_subscription,
+    cache_trusts_content_producer_sql, project_isolation_enabled_sql, reading_subscription,
 };
 use chrono::NaiveDateTime;
 pub use gradient_api_types::NarSummary;
@@ -44,14 +44,18 @@ crate::sql_fn! {
            AND EXISTS (SELECT 1 FROM build_job cache_reading_build_job \
                        JOIN evaluation ON evaluation.id = cache_reading_build_job.evaluation \
                        JOIN task eval_task ON eval_task.id = evaluation.task \
+                       JOIN project cache_reading_project ON cache_reading_project.id = eval_task.project \
+                       JOIN cache log_cache ON log_cache.id = $3::uuid \
                        WHERE cache_reading_build_job.derivation_build = b.id \
                          AND (evaluation.finished_at IS NULL OR evaluation.finished_at >= a.created_at) \
+                         AND (NOT {isolated} OR cache_reading_project.public OR NOT log_cache.public) \
                          AND EXISTS ({reads} AND trust_read.cache = $3::uuid)) \
          ORDER BY a.created_at DESC, a.id DESC \
          LIMIT 1",
         served = cached_path_by_store_hash_subquery_sql("o.hash", "$3::uuid"),
         trusted = cache_trusts_content_producer_sql("p", "$3::uuid"),
         reads = reading_subscription("eval_task.project"),
+        isolated = project_isolation_enabled_sql(),
     ),
         params = [DerivationHash, Text("hello"), CacheId];
 }
@@ -703,6 +707,50 @@ mod tests {
             Some(build.older_attempt),
             "Cache C1 serves the variant of the older attempt, so its log is the log of that attempt."
         );
+        build.readers.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn public_cache_hides_private_build_log() {
+        let build =
+            build_a_with_older_attempt_producing_the_cache_one_variant_and_newer_unsigned_rebuild()
+                .await;
+        let db = &build.readers.db;
+        let conn = db.connection();
+        let mut found = Vec::new();
+        for (cache_public, project_public, isolated) in [
+            (true, false, "true"),
+            (true, false, "false"),
+            (true, true, "true"),
+            (false, false, "true"),
+        ] {
+            db.execute(&format!(
+                "UPDATE cache SET public = {cache_public}; UPDATE project SET public = {project_public}"
+            ))
+            .await;
+            let txn = sea_orm::TransactionTrait::begin(&conn)
+                .await
+                .expect("a transaction");
+            txn.execute_unprepared(&format!(
+                "SELECT set_config('{}', '{isolated}', true)",
+                crate::store_path_content_variant_trust::ISOLATE_PROJECTS_SETTING_NAME
+            ))
+            .await
+            .expect("the isolation setting");
+            found.push(
+                build_attempt_that_produced_derivation_output_served_by_cache(
+                    &txn,
+                    build.readers.cache_one,
+                    &build.drv_hash,
+                    &build.drv_name,
+                )
+                .await
+                .expect("The lookup ran")
+                .is_some(),
+            );
+        }
+
+        assert_eq!(found, [false, true, true, true]);
         build.readers.db.finish().await;
     }
 

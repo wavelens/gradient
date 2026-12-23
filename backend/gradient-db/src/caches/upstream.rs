@@ -431,12 +431,59 @@ pub async fn held_outputs_for_store_hashes<C: ConnectionTrait>(
         .collect()
 }
 
+crate::sql_fn! {
+    UPSTREAM_OUTPUTS_FOR_ALL_BUILDING_PROJECTS = || format!(
+        "SELECT hit.hash FROM unnest($1::text[], $2::uuid[]) hit(hash, upstream) \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM derivation_output o \
+             JOIN build_job bj ON bj.derivation = o.derivation \
+             JOIN evaluation e ON e.id = bj.evaluation \
+             JOIN task t ON t.id = e.task \
+             WHERE o.hash = hit.hash \
+               AND NOT EXISTS (SELECT 1 FROM cache_upstream cu JOIN project_cache oc ON oc.cache = cu.cache \
+                               WHERE cu.id = hit.upstream AND {may_use}))",
+        may_use = sql_where_project_upstream_caches_workers_may_use("t.project"),
+    ),
+        params = [CachedPathHashes(8), NewUuids(8)],
+        tier = Bulk;
+}
+
+async fn filter_outputs_when_all_projects_use_upstream_cache<C: ConnectionTrait>(
+    db: &C,
+    hits: &[VerifiedUpstreamNarInfo],
+) -> Result<Vec<VerifiedUpstreamNarInfo>, DbErr> {
+    let hashes: Vec<String> = hits.iter().map(|hit| hit.hash.clone()).collect();
+    let upstreams: Vec<uuid::Uuid> = hits.iter().map(|hit| hit.upstream.into_inner()).collect();
+    let usable: std::collections::HashSet<String> = db
+        .query_all_raw(
+            UPSTREAM_OUTPUTS_FOR_ALL_BUILDING_PROJECTS.bind([hashes.into(), upstreams.into()]),
+        )
+        .await?
+        .iter()
+        .map(|row| row.try_get("", "hash"))
+        .collect::<Result<_, _>>()?;
+
+    Ok(hits
+        .iter()
+        .filter(|hit| usable.contains(&hit.hash))
+        .cloned()
+        .collect())
+}
+
 /// Store hashes with no row for a derivation output stay out of the result.
 /// Workers still upload those paths.
 pub async fn write_never_copy_outputs(
     ctx: &crate::DbContext,
     hits: &[VerifiedUpstreamNarInfo],
 ) -> Result<Vec<String>, DbErr> {
+    let usable_hits;
+    let hits = if ctx.config.trust.isolate_projects {
+        usable_hits =
+            filter_outputs_when_all_projects_use_upstream_cache(&ctx.worker_db, hits).await?;
+        &usable_hits
+    } else {
+        hits
+    };
     if hits.is_empty() {
         return Ok(Vec::new());
     }

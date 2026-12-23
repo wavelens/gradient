@@ -197,10 +197,10 @@ pub async fn latest_attempt_id<C: ConnectionTrait>(
     Ok(latest_attempt(db, derivation_build).await?.map(|a| a.id))
 }
 
-pub async fn load_build_attempts_with_worker_ids<C: ConnectionTrait>(
+pub async fn load_build_attempts_with_jobs<C: ConnectionTrait>(
     db: &C,
     derivation_build: DerivationBuildId,
-) -> Result<Vec<(Model, Option<String>)>, DbErr> {
+) -> Result<Vec<(Model, Option<gradient_entity::dispatched_job::Model>)>, DbErr> {
     let attempts = Entity::find()
         .filter(Column::DerivationBuild.eq(derivation_build))
         .order_by_asc(Column::CreatedAt)
@@ -210,26 +210,17 @@ pub async fn load_build_attempts_with_worker_ids<C: ConnectionTrait>(
 
     let dispatched_jobs: Vec<DispatchedJobId> =
         attempts.iter().filter_map(|a| a.dispatched_job).collect();
-    let workers: std::collections::HashMap<DispatchedJobId, String> = if dispatched_jobs.is_empty()
-    {
-        std::collections::HashMap::new()
-    } else {
-        gradient_entity::dispatched_job::Entity::find()
-            .filter(gradient_entity::dispatched_job::Column::Id.is_in(dispatched_jobs))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|job| (job.id, job.worker_id))
-            .collect()
-    };
+    let jobs =
+        crate::lookup::by_ids::<gradient_entity::dispatched_job::Entity, _>(db, &dispatched_jobs)
+            .await?;
 
     Ok(attempts
         .into_iter()
         .map(|attempt| {
-            let worker = attempt
+            let job = attempt
                 .dispatched_job
-                .and_then(|job| workers.get(&job).cloned());
-            (attempt, worker)
+                .and_then(|job| jobs.get(&job).cloned());
+            (attempt, job)
         })
         .collect())
 }
@@ -363,17 +354,6 @@ pub async fn stamp_attempt_finished<C: ConnectionTrait>(
         .await?;
 
     Ok(())
-}
-
-pub async fn attempts_oldest_first<C: ConnectionTrait>(
-    db: &C,
-    derivation_build: DerivationBuildId,
-) -> Result<Vec<Model>, DbErr> {
-    Entity::find()
-        .filter(Column::DerivationBuild.eq(derivation_build))
-        .order_by_asc(Column::CreatedAt)
-        .all(db)
-        .await
 }
 
 #[cfg(test)]

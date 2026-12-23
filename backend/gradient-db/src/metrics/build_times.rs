@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::project_visibility_condition;
 use crate::worker_names::worker_name_sql;
 use chrono::NaiveDateTime;
 use sea_orm::{ConnectionTrait, DbErr, QueryResult};
@@ -47,15 +48,16 @@ pub(super) fn window_sql(window_days: i64) -> String {
     format!("(now() AT TIME ZONE 'UTC') - interval '{window_days} days'")
 }
 
-fn latest_build_metric_cte(window_days: i64) -> String {
+fn latest_build_metric_cte(window_days: i64, project_filter: Option<&str>) -> String {
     format!(
         "metric AS ( \
            SELECT DISTINCT ON (dm.derivation) dm.derivation, dm.build_time_ms, dm.worker_id \
            FROM derivation_metric dm \
-           WHERE dm.build_time_ms IS NOT NULL AND dm.created_at >= {} \
+           WHERE dm.build_time_ms IS NOT NULL AND dm.created_at >= {window}{visible} \
            ORDER BY dm.derivation, dm.created_at DESC \
          )",
-        window_sql(window_days)
+        window = window_sql(window_days),
+        visible = project_visibility_condition("dm.project", project_filter),
     )
 }
 
@@ -65,15 +67,20 @@ const BUILD_TIME_MS: &str = "coalesce(m.build_time_ms, \
 const BUILD_IS_TIMED: &str = "(m.derivation IS NOT NULL \
      OR (ba.build_started_at IS NOT NULL AND ba.build_finished_at IS NOT NULL))";
 
-fn build_time_joins(shared_build: &str) -> String {
+fn build_time_joins(shared_build: &str, project_filter: Option<&str>) -> String {
     format!(
         "LEFT JOIN metric m ON m.derivation = {shared_build}.derivation \
          LEFT JOIN LATERAL ( \
            SELECT ba2.build_started_at, ba2.build_finished_at, ba2.dispatched_job \
            FROM build_attempt ba2 \
            WHERE ba2.derivation_build = {shared_build}.derivation_build AND m.derivation IS NULL \
+             {visible} \
            ORDER BY ba2.created_at DESC LIMIT 1 \
-         ) ba ON true"
+         ) ba ON true",
+        visible = project_visibility_condition(
+            "(SELECT dj2.project FROM dispatched_job dj2 WHERE dj2.id = ba2.dispatched_job)",
+            project_filter,
+        ),
     )
 }
 
@@ -119,9 +126,9 @@ fn expensive_jobs_sql(window_days: i64, project_filter: Option<&str>) -> String 
          FROM ranked r \
          JOIN project p ON p.id = r.project {worker_name} \
          ORDER BY r.build_time_ms DESC",
-        metric = latest_build_metric_cte(window_days),
+        metric = latest_build_metric_cte(window_days, project_filter),
         clauses = clauses.join(" AND "),
-        timing = build_time_joins("a"),
+        timing = build_time_joins("a", project_filter),
         worker_name = worker_name_sql("r.worker", project_filter),
     )
 }
@@ -168,6 +175,7 @@ impl From<QueryResult> for TopProjectBuildTime {
 }
 
 fn top_projects_by_buildtime_sql(window_days: i64) -> String {
+    let project_filter = None;
     format!(
         "WITH {metric}, completed_build AS MATERIALIZED ( \
            SELECT b.id AS derivation_build, b.derivation FROM derivation_build b WHERE {clauses} \
@@ -188,9 +196,9 @@ fn top_projects_by_buildtime_sql(window_days: i64) -> String {
          JOIN timed_build t ON t.derivation_build = pb.derivation_build \
          JOIN project p ON p.id = pb.project \
          GROUP BY pb.project, p.name, p.display_name ORDER BY total DESC LIMIT 15",
-        metric = latest_build_metric_cte(window_days),
+        metric = latest_build_metric_cte(window_days, project_filter),
         clauses = completed_build_clauses(window_days).join(" AND "),
-        timing = build_time_joins("a"),
+        timing = build_time_joins("a", project_filter),
     )
 }
 
@@ -225,7 +233,7 @@ fn board_durations_heatmap_sql(window_hours: i64, project_filter: Option<&str>) 
                 count(*)::bigint AS c \
          FROM build_attempt ba JOIN derivation_build b ON b.id = ba.derivation_build \
          WHERE ba.build_finished_at >= (now() AT TIME ZONE 'UTC') - interval '{window_hours} hours' \
-           AND ba.build_started_at IS NOT NULL \
+           AND ba.build_started_at IS NOT NULL{visible} \
            AND b.status = {completed} \
            AND NOT EXISTS (SELECT 1 FROM build_attempt later \
                            WHERE later.derivation_build = ba.derivation_build \
@@ -236,6 +244,10 @@ fn board_durations_heatmap_sql(window_hours: i64, project_filter: Option<&str>) 
                        WHERE bj.derivation_build = b.id{scope}) \
          GROUP BY t, band ORDER BY t",
         completed = crate::sql::status::build(gradient_entity::build::BuildStatus::Completed),
+        visible = project_visibility_condition(
+            "(SELECT dj.project FROM dispatched_job dj WHERE dj.id = ba.dispatched_job)",
+            project_filter,
+        ),
     )
 }
 
@@ -332,6 +344,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn isolated_projects_ignore_other_project_measurement() {
+        use crate::metrics::resource_usage::{ResourceMetric, expensive_derivations};
+        use gradient_entity::build::BuildStatus;
+        use gradient_fixtures::shape::shape;
+        use gradient_types::EvaluationId;
+
+        const SHARED: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-shared.drv";
+        let now = chrono::Utc::now().naive_utc();
+        let (mine, other) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let db = shape()
+            .evaluation(mine)
+            .derivation(SHARED)
+            .job()
+            .shared_build_option(|b| {
+                b.status = BuildStatus::Completed;
+                b.created_at = now;
+            })
+            .derivation_metric(|m| {
+                m.build_time_ms = Some(60_000);
+                m.peak_ram_mb = Some(100);
+                m.cpu_time_ms = Some(1);
+                m.created_at = now - chrono::Duration::hours(1);
+                m.worker_id = "mine".into();
+            })
+            .derivation_metric(|m| {
+                m.build_time_ms = Some(90_000);
+                m.peak_ram_mb = Some(900);
+                m.cpu_time_ms = Some(10);
+                m.created_at = now;
+                m.worker_id = "other".into();
+            })
+            .evaluation(other)
+            .derivation(SHARED)
+            .job()
+            .into_database()
+            .await;
+        let mine_project = db.project_of(mine).await;
+        for (project, worker) in [
+            (mine_project, "mine"),
+            (db.project_of(other).await, "other"),
+        ] {
+            db.execute(&format!(
+                "UPDATE derivation_metric SET project = '{project}' WHERE worker_id = '{worker}'"
+            ))
+            .await;
+        }
+        let conn = db.connection();
+        let filter = format!("'{mine_project}'");
+        let ram = ResourceMetric::of_build("ram").expect("ram is a build metric");
+        let mut read = Vec::new();
+        for isolated in ["true", "false"] {
+            let txn = sea_orm::TransactionTrait::begin(&conn)
+                .await
+                .expect("a transaction");
+            txn.execute_unprepared(&format!(
+                "SELECT set_config('{}', '{isolated}', true)",
+                crate::store_path_content_variant_trust::ISOLATE_PROJECTS_SETTING_NAME
+            ))
+            .await
+            .expect("the isolation setting");
+            let builds = expensive_builds(&txn, 30, Some(&filter))
+                .await
+                .expect("the expensive builds read");
+            let resources = expensive_derivations(&txn, ram, 30, Some(&filter))
+                .await
+                .expect("the expensive derivations read");
+            let totals = crate::dashboard::scoped_totals(&txn, Some(&filter))
+                .await
+                .expect("the totals read");
+            read.push((
+                builds[0].build_time_ms,
+                resources[0].worker.clone(),
+                totals.cpu_time_ms,
+            ));
+        }
+
+        db.finish().await;
+        assert_eq!(
+            read,
+            [
+                (60_000, "mine".into(), Some(1)),
+                (90_000, "other".into(), Some(11))
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn expensive_build_list_only_shows_callers_project_builds_and_worker_names_from_visible_registrations()
      {
         use gradient_entity::build::BuildStatus;
@@ -381,6 +480,7 @@ mod tests {
             ))
             .await;
         }
+        db.execute("UPDATE derivation_metric m SET project = t.project FROM build_job j JOIN evaluation e ON e.id = j.evaluation JOIN task t ON t.id = e.task WHERE j.derivation = m.derivation").await;
         let conn = db.connection();
         let named = |builds: Vec<ExpensiveBuild>| -> Vec<(String, Option<String>)> {
             builds
@@ -661,14 +761,25 @@ mod tests {
             bands
         };
         let project = db.project_of(mine).await.into_inner();
+        let sharing = sea_orm::TransactionTrait::begin(&conn)
+            .await
+            .expect("a transaction");
+        sharing
+            .execute_unprepared(&format!(
+                "SELECT set_config('{}', 'false', true)",
+                crate::store_path_content_variant_trust::ISOLATE_PROJECTS_SETTING_NAME
+            ))
+            .await
+            .expect("the isolation setting");
 
-        let scoped = durations_per_hour(&conn, 24, Some(&format!("'{project}'")))
+        let scoped = durations_per_hour(&sharing, 24, Some(&format!("'{project}'")))
             .await
             .expect("the scoped heatmap");
         let everyone = durations_per_hour(&conn, 24, None)
             .await
             .expect("the unscoped heatmap");
 
+        drop(sharing);
         db.finish().await;
         assert_eq!(per_band(scoped), [(1, 1)].into());
         assert_eq!(per_band(everyone), [(1, 2)].into());

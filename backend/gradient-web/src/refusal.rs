@@ -92,6 +92,13 @@ pub enum SharedRefusal {
     WorkerManagedByState,
     #[error("{0} must not be empty")]
     EmptyField(&'static str),
+    #[error(
+        "Flake input `{input_name}` can't use {store_path}, because this project did not store the path and none of its caches contain it. Copy the path into a cache of the project first."
+    )]
+    UnavailableStorePath {
+        input_name: String,
+        store_path: String,
+    },
     #[error("API key not allowed from this source IP")]
     SourceIpNotAllowed,
     #[error("invalid allowed_ips entry '{entry}': {reason}")]
@@ -148,6 +155,7 @@ impl Refusal for SharedRefusal {
             | Self::NotAMember(_)
             | Self::NoPendingInvitation
             | Self::EmptyField(_)
+            | Self::UnavailableStorePath { .. }
             | Self::InvalidAllowedIp { .. }
             | Self::RepositoryStateFetchFailed { .. } => RefusalStatus::BadRequest,
             Self::LastAdmin(_) | Self::WorkerManagedByState => RefusalStatus::Conflict,

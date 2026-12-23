@@ -597,14 +597,17 @@ pub struct AttemptSummary {
     pub created_at: String,
 }
 
-impl From<build_attempt::Model> for AttemptSummary {
-    fn from(attempt: build_attempt::Model) -> Self {
+impl AttemptSummary {
+    fn new(attempt: build_attempt::Model, project_visible: bool) -> Self {
         Self {
-            dispatched_job_id: attempt.dispatched_job.map(Into::into),
+            dispatched_job_id: attempt
+                .dispatched_job
+                .filter(|_| project_visible)
+                .map(Into::into),
             substitute: attempt.substitute,
             outcome: i32::from(attempt.outcome),
             reason: attempt.reason.map(i32::from),
-            failure_message: attempt.failure_message,
+            failure_message: attempt.failure_message.filter(|_| project_visible),
             created_at: attempt.created_at.and_utc().to_rfc3339(),
         }
     }
@@ -1004,13 +1007,18 @@ pub async fn get_dispatched_job(
     };
 
     let previous_attempts = match shared_build_id {
-        Some(aid) => {
-            gradient_db::scheduling::build_attempt::attempts_oldest_first(&state.web_db, aid)
-                .await?
-                .into_iter()
-                .map(AttemptSummary::from)
-                .collect()
-        }
+        Some(aid) => gradient_db::scheduling::build_attempt::load_build_attempts_with_jobs(
+            &state.web_db,
+            aid,
+        )
+        .await?
+        .into_iter()
+        .map(|(attempt, job)| {
+            let visible = !state.config.trust.isolate_projects
+                || job.map_or(scope.is_all(), |job| scope.allows(&job.project.into()));
+            AttemptSummary::new(attempt, visible)
+        })
+        .collect(),
         None => Vec::new(),
     };
     let retried_by = match &j.job_id {

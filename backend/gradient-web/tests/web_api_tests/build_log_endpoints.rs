@@ -287,6 +287,47 @@ async fn get_build_attempts_lists_both_attempts_oldest_first_with_outcome_and_wo
 }
 
 #[tokio::test]
+async fn attempts_list_hides_worker_of_hidden_project() {
+    let worker_shown_to_anonymous = async |visible_projects: Vec<ProjectId>| {
+        let res = TestState::new()
+            .web_db(
+                mock_database_connection_with_build_access_check_rows(BuildStatus::Completed)
+                    .append_query_results([failed_and_retried_attempts()])
+                    .append_query_results([vec![gradient_entity::dispatched_job::Model {
+                        id: DispatchedJobId::new(Uuid::from_u128(0xd2)),
+                        worker_id: "worker-2".into(),
+                        project: project_id(),
+                        ..Default::default()
+                    }]])
+                    .append_query_results([visible_projects
+                        .into_iter()
+                        .map(|id| gradient_entity::project::Model {
+                            id,
+                            ..public_project()
+                        })
+                        .collect::<Vec<_>>()])
+                    .into_connection(),
+            )
+            .config(|c| c.trust.isolate_projects = true)
+            .server()
+            .get(&format!("/api/v1/builds/{}/attempts", build_job_id()))
+            .await;
+        res.assert_status_ok();
+        let attempts: Value = res.json();
+        attempts["message"][1]["worker"].as_str().map(str::to_owned)
+    };
+
+    assert_eq!(
+        worker_shown_to_anonymous(vec![ProjectId::now_v7()]).await,
+        None
+    );
+    assert_eq!(
+        worker_shown_to_anonymous(vec![project_id()]).await,
+        Some("worker-2".into())
+    );
+}
+
+#[tokio::test]
 async fn get_build_log_returns_requested_attempt_log_and_latest_attempt_log_without_attempt_parameter()
  {
     let path = format!("/api/v1/builds/{}/log", build_job_id());

@@ -9,10 +9,11 @@ use crate::authorization::{MaybeApiKey, MaybeUser};
 use crate::error::WebResult;
 use crate::extractors::Path;
 use crate::helpers::ok_json;
+use crate::metrics_scope::MetricsScope;
 use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_core::ServerState;
-use gradient_db::scheduling::build_attempt::load_build_attempts_with_worker_ids;
+use gradient_db::scheduling::build_attempt::load_build_attempts_with_jobs;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_types::*;
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,7 @@ pub struct BuildAttemptResponse {
     operation_id = "listBuildAttempts",
     tag = "builds",
     summary = "List build attempts",
-    description = "Returns every attempt of the build, oldest first. `number` counts from 1 and is the value that the `attempt` parameter of the log endpoints takes. A build is shared between evaluations of the same derivation, so the list can contain attempts that another evaluation started. `worker` is the ID of the worker that ran the attempt. It is empty for an attempt that failed before a worker picked it up.\n\n**Access:** is identical to `GET /builds/{build}/log`.",
+    description = "Returns every attempt of the build, oldest first. `number` counts from 1 and is the value that the `attempt` parameter of the log endpoints takes. A build is shared between evaluations of the same derivation, so the list can contain attempts that another evaluation started. `worker` is the ID of the worker that ran the attempt. It is empty for an attempt that failed before a worker picked it up. The `worker` is empty for attempts of projects that the caller can't view with `trust.isolateProjects = true`.\n\n**Access:** is identical to `GET /builds/{build}/log`.",
     params(("build" = BuildJobId, Path)),
     responses((status = OK, description = "Build Attempts", body = Vec<BuildAttemptResponse>), crate::error::WebError)
 )]
@@ -54,19 +55,26 @@ pub async fn list_build_attempts(
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
     .await?;
-    let attempts = load_build_attempts_with_worker_ids(&state.web_db, ctx.shared_build.id).await?;
+    let attempts = load_build_attempts_with_jobs(&state.web_db, ctx.shared_build.id).await?;
+    let scope = if state.config.trust.isolate_projects {
+        MetricsScope::resolve(&state.web_db, &maybe_user).await?
+    } else {
+        MetricsScope::All
+    };
 
     Ok(ok_json(
         attempts
             .into_iter()
             .zip(1u32..)
-            .map(|((attempt, worker), number)| BuildAttemptResponse {
+            .map(|((attempt, job), number)| BuildAttemptResponse {
                 number,
                 outcome: attempt.outcome,
                 reason: attempt.reason,
                 started_at: attempt.build_started_at,
                 finished_at: attempt.build_finished_at,
-                worker,
+                worker: job
+                    .filter(|job| scope.allows(&job.project.into()))
+                    .map(|job| job.worker_id),
             })
             .collect(),
     ))

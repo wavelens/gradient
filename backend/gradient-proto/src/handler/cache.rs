@@ -268,13 +268,13 @@ async fn extend_with_upstream_results(
     }));
 }
 
+const UPSTREAM_WINDOW_MINUTES: i64 = 60;
+
 async fn load_upstream_cache_endpoints(
     handles: &SessionHandles,
     project_id: ProjectId,
     keep: impl Fn(&gradient_db::caches::upstream::UpstreamEndpoint) -> bool,
 ) -> Vec<gradient_db::caches::upstream::UpstreamEndpoint> {
-    const UPSTREAM_WINDOW_MINUTES: i64 = 60;
-
     match gradient_db::caches::upstream::upstream_endpoints_for_project(
         &handles.cache_db,
         project_id,
@@ -353,9 +353,47 @@ async fn probe_upstreams_and_record_metrics(
     batch
 }
 
+async fn end_unused_upstream_holds(
+    handles: &SessionHandles,
+    project_id: ProjectId,
+    held: Vec<(String, CacheUpstreamId)>,
+) -> anyhow::Result<Vec<(String, CacheUpstreamId)>> {
+    if held.is_empty() {
+        return Ok(held);
+    }
+    let used: HashSet<CacheUpstreamId> =
+        gradient_db::caches::upstream::upstream_endpoints_for_project(
+            &handles.cache_db,
+            project_id,
+            UPSTREAM_WINDOW_MINUTES,
+        )
+        .await?
+        .into_iter()
+        .map(|endpoint| endpoint.id)
+        .collect();
+    let (held, unused): (Vec<_>, Vec<_>) = held
+        .into_iter()
+        .partition(|(_, upstream)| used.contains(upstream));
+
+    let mut unused_hashes_by_upstream: HashMap<CacheUpstreamId, Vec<String>> = HashMap::new();
+    for (hash, upstream) in unused {
+        unused_hashes_by_upstream
+            .entry(upstream)
+            .or_default()
+            .push(hash);
+    }
+    for (upstream, hashes) in unused_hashes_by_upstream {
+        gradient_db::caches::demotion::end_upstream_hold(&handles.db, upstream, Some(&hashes))
+            .await?;
+    }
+
+    Ok(held)
+}
+
 async fn pull_upstream_nar_urls(
     handles: &SessionHandles,
     allowed: AllowedUpstreams<'_>,
+    project_id: ProjectId,
     mapper: &StorePathMapper,
     uncached_pairs: &[(String, String)],
     result: &mut Vec<gradient_wire::types::CachedPath>,
@@ -372,6 +410,17 @@ async fn pull_upstream_nar_urls(
             warn!(error = %e, "Lookup of never-copy hold for CacheQuery failed");
             return;
         }
+    };
+    let held = if handles.db.config.trust.isolate_projects {
+        match end_unused_upstream_holds(handles, project_id, held).await {
+            Ok(held) => held,
+            Err(e) => {
+                warn!(%project_id, error = %e, "failed to end the hold of an upstream cache that the project does not use");
+                return;
+            }
+        }
+    } else {
+        held
     };
     let mut held_hashes_by_upstream: HashMap<CacheUpstreamId, HashSet<&str>> = HashMap::new();
     for (hash, upstream) in &held {
@@ -484,6 +533,7 @@ async fn extend_with_upstream_cache_hits(
             pull_upstream_nar_urls(
                 handles,
                 allowed,
+                project_id,
                 mapper,
                 &requested_non_derivation_paths,
                 result,
@@ -1450,6 +1500,21 @@ mod tests {
         state.build()
     }
 
+    fn state_allowing_loopback_with_project_isolation(
+        db: &gradient_fixtures::database::TestDatabase,
+    ) -> Arc<ServerState> {
+        TestState::new()
+            .worker_db(db.connection())
+            .web_db(db.connection())
+            .cache_db(db.connection())
+            .config(|c| {
+                c.trust.isolate_projects = true;
+                c.outbound.allowed_non_public_network_targets =
+                    vec!["127.0.0.0/8".to_owned(), "::1/128".to_owned()]
+            })
+            .build()
+    }
+
     async fn ask(
         handles: &SessionHandles,
         worker: &str,
@@ -1556,6 +1621,45 @@ mod tests {
             answer.len() == 1 && answer[0].cached && answer[0].url.is_some(),
             "{answer:?}"
         );
+        drop((handles, state));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn isolated_pull_ignores_unlisted_upstream_hold_and_releases_it() {
+        let never_copy = CacheUpstreamId::now_v7();
+        let (server, key) = upstream_serving_held_narinfo().await;
+        let db = database_with_outputs(
+            Some(never_copy),
+            &[SeededUpstream {
+                id: never_copy,
+                url: &server.uri(),
+                key: &key,
+                never_copy_to_cache: true,
+            }],
+        )
+        .await;
+        let project = fixture_project_id(&db).await;
+        let state = state_allowing_loopback_with_project_isolation(&db);
+        let handles = SessionHandles::from_state(&state);
+
+        let listed = ask(&handles, "worker", project, &[held_path()], QueryMode::Pull).await;
+        assert!(listed.len() == 1 && listed[0].cached, "{listed:?}");
+
+        db.execute("DELETE FROM project_cache").await;
+        let unlisted = ask(&handles, "worker", project, &[held_path()], QueryMode::Pull).await;
+        assert!(unlisted.iter().all(|path| !path.cached), "{unlisted:?}");
+        assert_eq!(output_hold(&db, HELD_OUT).await, (None, None));
+
+        ask(
+            &handles,
+            "worker",
+            project,
+            &[fresh_path()],
+            QueryMode::Push,
+        )
+        .await;
+        assert_eq!(output_hold(&db, FRESH_OUT).await, (None, None));
         drop((handles, state));
         db.finish().await;
     }

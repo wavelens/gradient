@@ -6,6 +6,7 @@
 
 use super::NO_PULL_REQUEST;
 use super::stars::user_value;
+use crate::metrics::project_visibility_condition;
 use chrono::NaiveDate;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
@@ -38,7 +39,8 @@ fn metrics_in_projects(filter: Option<&str>) -> String {
         .map(|list| {
             format!(
                 " AND EXISTS (SELECT 1 FROM build_job bj JOIN evaluation e ON e.id = bj.evaluation \
-                JOIN task t ON t.id = e.task WHERE bj.derivation = dm.derivation AND t.project IN ({list}))"
+                JOIN task t ON t.id = e.task WHERE bj.derivation = dm.derivation AND t.project IN ({list})){visible}",
+                visible = project_visibility_condition("dm.project", filter),
             )
         })
         .unwrap_or_default()

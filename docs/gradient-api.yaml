@@ -3188,7 +3188,7 @@ paths:
       - builds
       summary: List build attempts
       description: |-
-        Returns every attempt of the build, oldest first. `number` counts from 1 and is the value that the `attempt` parameter of the log endpoints takes. A build is shared between evaluations of the same derivation, so the list can contain attempts that another evaluation started. `worker` is the ID of the worker that ran the attempt. It is empty for an attempt that failed before a worker picked it up.
+        Returns every attempt of the build, oldest first. `number` counts from 1 and is the value that the `attempt` parameter of the log endpoints takes. A build is shared between evaluations of the same derivation, so the list can contain attempts that another evaluation started. `worker` is the ID of the worker that ran the attempt. It is empty for an attempt that failed before a worker picked it up. The `worker` is empty for attempts of projects that the caller can't view with `trust.isolateProjects = true`.
 
         **Access:** is identical to `GET /builds/{build}/log`.
       operationId: listBuildAttempts

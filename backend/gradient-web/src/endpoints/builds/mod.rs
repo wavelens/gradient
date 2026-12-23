@@ -42,9 +42,7 @@ use crate::lookup::require;
 use crate::resource::Resource;
 use gradient_db::WebDb;
 use gradient_db::lookup::by_id;
-use gradient_db::scheduling::build_attempt::{
-    latest_attempt_id, load_build_attempts_with_worker_ids,
-};
+use gradient_db::scheduling::build_attempt::{latest_attempt_id, load_build_attempts_with_jobs};
 use gradient_types::*;
 use serde::Deserialize;
 
@@ -179,7 +177,7 @@ pub(super) async fn effective_log_id(
         return Ok(latest_attempt_id(db, shared_build.id).await?);
     };
 
-    let attempts = load_build_attempts_with_worker_ids(db, shared_build.id).await?;
+    let attempts = load_build_attempts_with_jobs(db, shared_build.id).await?;
     let index = usize::try_from(number).ok().and_then(|n| n.checked_sub(1));
     index
         .and_then(|index| attempts.get(index))
