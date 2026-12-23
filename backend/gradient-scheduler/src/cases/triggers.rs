@@ -12,7 +12,7 @@ use gradient_db::deliveries::trigger_fire::{
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::{self, AbortReason, EvaluationKind, EvaluationStatus};
 use gradient_entity::ids::{CacheId, EvaluationId, ProjectNixChannelId, TaskTriggerId};
-use gradient_entity::pending_delivery::{self, PendingDeliveryKind};
+use gradient_entity::pending_delivery::{self, DeliveryLocation, PendingDeliveryKind};
 use gradient_entity::task::ConcurrencyPolicy;
 use gradient_entity::task_trigger::TriggerType;
 use gradient_entity::{channel_trigger_version, commit, task};
@@ -1675,9 +1675,14 @@ async fn t30_a_post_request_while_a_firing_is_in_flight_creates_another_firing_a
             .await
             .expect("the post request firing is queued");
     }
-    let claimed = pending::claim_due(db, 8, gradient_types::ServerInstanceId::now_v7())
-        .await
-        .expect("the firings claim");
+    let claimed = pending::claim_due(
+        db,
+        DeliveryLocation::Internal,
+        8,
+        gradient_types::ServerInstanceId::now_v7(),
+    )
+    .await
+    .expect("the firings claim");
     let [in_flight] = claimed.as_slice() else {
         panic!("after 1: a single claimed firing, got {claimed:?}");
     };
