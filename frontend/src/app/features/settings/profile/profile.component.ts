@@ -117,11 +117,16 @@ export class ProfileComponent implements OnInit, CanComponentDeactivate {
 
   showDeleteDialog = signal(false);
   savedUsername = signal('');
+  pendingEmail = signal<string | null>(null);
+  changingPassword = signal(false);
   errorMessage = signal<string | null>(null);
   successMessage = signal<string | null>(null);
   deleteError = signal<string | null>(null);
   deletePassword = '';
   deleteUsernameConfirm = '';
+  confirmEmailPassword = '';
+  currentPassword = '';
+  newPassword = '';
 
   formData: ProfileForm = { username: '', name: '', email: '' };
   private saved: ProfileForm = { ...this.formData };
@@ -202,6 +207,7 @@ export class ProfileComponent implements OnInit, CanComponentDeactivate {
         this.hasPassword.set(settings.has_password);
         this.loginProviders.set(settings.login_providers);
         this.savedUsername.set(settings.username);
+        this.pendingEmail.set(settings.pending_email ?? null);
         this.saved = { username: settings.username, name: settings.name, email: settings.email };
         this.formData = { ...this.saved };
         this.unsaved.mark();
@@ -229,7 +235,29 @@ export class ProfileComponent implements OnInit, CanComponentDeactivate {
     if (field === 'username') this.trimmedUsernameInputSubject.next(this.formData.username.trim());
   }
 
+  needsCurrentPassword(): boolean {
+    return this.hasPassword() && this.formData.email.trim() !== this.saved.email;
+  }
+
+  changePassword(): void {
+    if (this.changingPassword() || !this.currentPassword || !this.newPassword) return;
+    this.changingPassword.set(true);
+    this.userService.changePassword({ current_password: this.currentPassword, new_password: this.newPassword }).subscribe({
+      next: () => {
+        this.changingPassword.set(false);
+        this.currentPassword = '';
+        this.newPassword = '';
+        this.notify.success('Password changed');
+      },
+      error: (error: unknown) => {
+        this.changingPassword.set(false);
+        this.notify.failure('Failed to change password', error);
+      },
+    });
+  }
+
   canSave(): boolean {
+    if (this.needsCurrentPassword() && !this.confirmEmailPassword) return false;
     return !this.saving() && !this.isProfileReadOnly() && this.unsaved.changed() && FIELDS.every((field) => !this.fieldError(field));
   }
 
@@ -251,6 +279,7 @@ export class ProfileComponent implements OnInit, CanComponentDeactivate {
       this.unsaved.mark();
     };
     if (Object.keys(patch).length === 0) return settle();
+    if (this.needsCurrentPassword()) patch.current_password = this.confirmEmailPassword;
     this.saving.set(true);
     this.errorMessage.set(null);
     this.successMessage.set(null);
@@ -258,6 +287,8 @@ export class ProfileComponent implements OnInit, CanComponentDeactivate {
       next: () => {
         this.saving.set(false);
         settle();
+        this.confirmEmailPassword = '';
+        if (patch.email) this.loadSettings();
         this.notify.success('Profile saved');
         this.authService.reloadUser();
       },

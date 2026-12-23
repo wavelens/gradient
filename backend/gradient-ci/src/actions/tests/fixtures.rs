@@ -126,13 +126,7 @@ pub fn make_ci_context_from_worker_and_web_databases(
         async fn send_verification_email(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
             Ok(())
         }
-        async fn send_password_reset_email(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: &str,
-        ) -> anyhow::Result<()> {
+        async fn send_password_reset_email(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
             Ok(())
         }
         async fn send_action_mail(

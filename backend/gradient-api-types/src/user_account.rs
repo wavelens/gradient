@@ -140,6 +140,14 @@ pub struct PatchUserSettingsRequest {
     pub name: Option<UserDisplayName>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ChangeUserPasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
@@ -147,6 +155,8 @@ pub struct GetUserSettingsResponse {
     pub username: String,
     pub name: String,
     pub email: String,
+    #[serde(default)]
+    pub pending_email: Option<String>,
     pub is_oidc: bool,
     pub has_password: bool,
     pub login_providers: Vec<ConnectedLoginProvider>,

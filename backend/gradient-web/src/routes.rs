@@ -491,6 +491,12 @@ pub(crate) fn browser_session_account_api() -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(projects::project_ssh_keys::add_project_ssh_key))
                 .routes(routes!(projects::project_ssh_keys::delete_project_ssh_key))
                 .routes(routes!(user::patch_settings))
+                .routes(routes!(password::put_user_password))
+                .routes(routes!(
+                    membership::endpoints::project::remove_own_membership
+                ))
+                .routes(routes!(membership::endpoints::cache::remove_own_membership))
+                .routes(routes!(teams::members::remove_own_membership))
                 .routes(routes!(login_providers::get_provider_connect))
                 .routes(routes!(login_providers::delete_provider_identity))
                 .routes(routes!(auth::get_cli_device_info))
@@ -642,6 +648,8 @@ pub(crate) fn auth_sensitive() -> OpenApiRouter<Arc<ServerState>> {
             .routes(routes!(auth::post_basic_register))
             .routes(routes!(auth::get_verify_email))
             .routes(routes!(auth::post_resend_verification))
+            .routes(routes!(password::post_password_reset_request))
+            .routes(routes!(password::post_password_reset))
             .routes(routes!(
                 auth::get_oauth_authorize,
                 auth::post_oauth_authorize

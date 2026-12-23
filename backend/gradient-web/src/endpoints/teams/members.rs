@@ -21,6 +21,7 @@ pub use gradient_api_types::{
     AddTeamMemberRequest, RemoveTeamMemberRequest, TeamMemberItem, TeamMemberRequest,
 };
 use gradient_core::ServerState;
+use gradient_db::WebDb;
 use gradient_notify::{InvitationMail, InviteScope, generate_token};
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
@@ -275,20 +276,53 @@ pub async fn delete_team_members(
     JsonBody(body): JsonBody<RemoveTeamMemberRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let target = find_user_by_username(&db.web_db, &body.user).await?;
-    let tx = db.web_db.inner().begin().await?;
+    remove_member(&state, &db.web_db, &audit, &team, target.id).await?;
+    Ok(ok_json("User removed".to_string()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/teams/{team}/members/me",
+    operation_id = "leaveTeam",
+    tag = "teams",
+    summary = "Leave the team",
+    description = "Remove the current user from the team. The last Admin can't leave (`409`). A member of the team's identity provider group can't leave (`409`). An admin of the identity provider must remove the user from that group.",
+    params(TeamPath),
+    responses((status = OK, description = "Membership removed", body = String, content_type = "application/json"), WebError)
+)]
+pub async fn remove_own_membership(
+    TeamScope { team, user, db, .. }: TeamScope<Member>,
+    state: State<Arc<ServerState>>,
+    audit: Audit,
+) -> WebResult<Json<BaseResponse<String>>> {
+    remove_member(&state, &db.web_db, &audit, &team, user.id).await?;
+    Ok(ok_json("Membership removed".to_string()))
+}
+
+async fn remove_member(
+    state: &ServerState,
+    db: &WebDb,
+    audit: &Audit,
+    team: &MTeam,
+    user: UserId,
+) -> WebResult<()> {
+    let tx = db.inner().begin().await?;
     gradient_db::lookup::lock_for_admin_change::<ETeam, _>(&tx, team.id).await?;
-    let membership = gradient_db::teams::members::membership(&tx, team.id, target.id)
+    let membership = gradient_db::teams::members::membership(&tx, team.id, user)
         .await?
         .ok_or(SharedRefusal::NotAMember(Resource::Team))?;
     ensure_not_state_managed(&membership)?;
-    ensure_not_identity_provider_group_member(&state, &team, &membership)?;
-
+    ensure_not_identity_provider_group_member(state, team, &membership)?;
     ensure_not_last_admin(&tx, team.id, &membership).await?;
     gradient_db::teams::members::remove_member(&tx, membership).await?;
     tx.commit().await?;
 
-    audit.write(Action::TeamMemberRemove, EventOwner::default(), serde_json::json!({ "team_id": team.id.to_string(), "target_user_id": target.id.to_string(), }))
-    .await;
-
-    Ok(ok_json("User removed".to_string()))
+    audit
+        .write(
+            Action::TeamMemberRemove,
+            EventOwner::default(),
+            serde_json::json!({ "team_id": team.id.to_string(), "target_user_id": user.to_string() }),
+        )
+        .await;
+    Ok(())
 }

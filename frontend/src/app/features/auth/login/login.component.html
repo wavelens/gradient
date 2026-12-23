@@ -79,6 +79,11 @@
           [loading]="loading()"
           [disabled]="loading()"
         ></button>
+        @if (smtpEnabled) {
+          <div class="auth-footer">
+            <a [routerLink]="links.passwordResetRequestUrl()">Forgot password?</a>
+          </div>
+        }
       </form>
     }
 

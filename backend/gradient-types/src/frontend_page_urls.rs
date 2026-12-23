@@ -52,6 +52,14 @@ pub fn email_verification_page_url(frontend_url: &str, token: &str) -> String {
     format!("{}/account/verify-email?token={token}", base(frontend_url))
 }
 
+pub fn password_reset_page_url(frontend_url: &str, token: &str) -> String {
+    let token = utf8_percent_encode(token, NON_UNRESERVED_URL_BYTES_PERCENT_ENCODE_SET);
+    format!(
+        "{}/account/reset-password?token={token}",
+        base(frontend_url)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +86,10 @@ mod tests {
         assert_eq!(
             email_verification_page_url(base, "a&b"),
             "https://ci.example/account/verify-email?token=a%26b"
+        );
+        assert_eq!(
+            password_reset_page_url(base, "a&b"),
+            "https://ci.example/account/reset-password?token=a%26b"
         );
     }
 

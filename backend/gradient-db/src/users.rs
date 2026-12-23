@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use chrono::NaiveDateTime;
+use chrono::{Duration, NaiveDateTime};
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, ExprTrait, Func, SimpleExpr};
@@ -99,12 +99,94 @@ pub async fn search_by_username<C: ConnectionTrait>(
         .await
 }
 
+pub fn clear_email_tokens(user: &mut AUser) {
+    user.pending_email = Set(None);
+    user.email_verification_token = Set(None);
+    user.email_verification_token_expires = Set(None);
+    user.password_reset_token_hash = Set(None);
+    user.password_reset_token_expires_at = Set(None);
+}
+
 pub async fn mark_email_verified<C: ConnectionTrait>(db: &C, user: MUser) -> Result<MUser, DbErr> {
+    let pending_email = user.pending_email.clone();
     let mut active = user.into_active_model();
+    if let Some(email) = pending_email {
+        active.email = Set(email);
+    }
     active.email_verified = Set(true);
-    active.email_verification_token = Set(None);
-    active.email_verification_token_expires = Set(None);
+    clear_email_tokens(&mut active);
     active.update(db).await
+}
+
+pub const PASSWORD_RESET_TOKEN_LIFETIME: Duration = Duration::hours(1);
+const PASSWORD_RESET_MAIL_INTERVAL: Duration = Duration::minutes(5);
+
+pub async fn store_reset_token<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+    token_hash: String,
+    now: NaiveDateTime,
+) -> Result<bool, DbErr> {
+    let expires_at = now + PASSWORD_RESET_TOKEN_LIFETIME;
+    let stored =
+        EUser::update_many()
+            .col_expr(CUser::PasswordResetTokenHash, Expr::value(token_hash))
+            .col_expr(CUser::PasswordResetTokenExpiresAt, Expr::value(expires_at))
+            .filter(CUser::Id.eq(user))
+            .filter(CUser::PasswordResetTokenExpiresAt.is_null().or(
+                CUser::PasswordResetTokenExpiresAt.lte(expires_at - PASSWORD_RESET_MAIL_INTERVAL),
+            ))
+            .exec(db)
+            .await?;
+    Ok(stored.rows_affected > 0)
+}
+
+pub async fn find_active_user_by_reset_token_hash_for_update<C: ConnectionTrait>(
+    db: &C,
+    token_hash: &str,
+    now: NaiveDateTime,
+) -> Result<Option<MUser>, DbErr> {
+    EUser::find()
+        .filter(CUser::PasswordResetTokenHash.eq(token_hash))
+        .filter(CUser::PasswordResetTokenExpiresAt.gt(now))
+        .filter(CUser::Active.eq(true))
+        .lock_exclusive()
+        .one(db)
+        .await
+}
+
+pub async fn set_password_hash<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+    password_hash: String,
+    kept_session: Option<SessionId>,
+) -> Result<(), DbErr> {
+    AUser {
+        id: Set(user),
+        password: Set(Some(password_hash)),
+        password_reset_token_hash: Set(None),
+        password_reset_token_expires_at: Set(None),
+        ..Default::default()
+    }
+    .update(db)
+    .await?;
+    EUser::update_many()
+        .set(AUser {
+            pending_email: Set(None),
+            email_verification_token: Set(None),
+            email_verification_token_expires: Set(None),
+            ..Default::default()
+        })
+        .filter(CUser::Id.eq(user))
+        .filter(CUser::PendingEmail.is_not_null())
+        .exec(db)
+        .await?;
+    let mut ended_sessions = ESession::delete_many().filter(CSession::UserId.eq(user));
+    if let Some(kept_session) = kept_session {
+        ended_sessions = ended_sessions.filter(CSession::Id.ne(kept_session));
+    }
+    ended_sessions.exec(db).await?;
+    Ok(())
 }
 
 pub async fn set_email_verification_token<C: ConnectionTrait>(
@@ -348,6 +430,9 @@ pub async fn insert_user_account<C: ConnectionTrait>(
         email_verified: new_user.email_verified,
         email_verification_token,
         email_verification_token_expires,
+        pending_email: None,
+        password_reset_token_hash: None,
+        password_reset_token_expires_at: None,
         managed: matches!(
             new_user.origin,
             AccountOrigin::DeclaredInStateFile | AccountOrigin::ScimProvisionedByIdentityProvider
@@ -515,6 +600,15 @@ pub async fn revoke_previous_account_holder_access<C: ConnectionTrait>(
             CUser::EmailVerificationTokenExpires,
             Expr::value(Option::<chrono::NaiveDateTime>::None),
         )
+        .col_expr(CUser::PendingEmail, Expr::value(Option::<String>::None))
+        .col_expr(
+            CUser::PasswordResetTokenHash,
+            Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            CUser::PasswordResetTokenExpiresAt,
+            Expr::value(Option::<chrono::NaiveDateTime>::None),
+        )
         .filter(CUser::Id.eq(user))
         .exec(db)
         .await?;
@@ -579,15 +673,13 @@ pub async fn release_unverified_email<C: ConnectionTrait>(
 }
 
 pub async fn clear_user_email<C: ConnectionTrait>(db: &C, user: UserId) -> Result<(), DbErr> {
-    AUser {
+    let mut account = AUser {
         id: Set(user),
         email: Set(String::new()),
-        email_verification_token: Set(None),
-        email_verification_token_expires: Set(None),
         ..Default::default()
-    }
-    .update(db)
-    .await?;
+    };
+    clear_email_tokens(&mut account);
+    account.update(db).await?;
     Ok(())
 }
 

@@ -76,6 +76,7 @@ export class LoginComponent {
   get oidcEnabled() { return this.config.oidcEnabled; }
   get logoUrl() { return this.config.logoUrl; }
   get loginProviders() { return this.config.loginProviders; }
+  get smtpEnabled() { return this.config.smtpEnabled; }
   get passwordLoginEnabled() { return this.config.passwordLoginEnabled; }
   get registrationDisabled() { return this.config.registrationDisabled; }
 

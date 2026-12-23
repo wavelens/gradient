@@ -313,8 +313,7 @@ async fn touch(
     if let Some(email) = new_email {
         auser.email = Set(email);
         auser.email_verified = Set(true);
-        auser.email_verification_token = Set(None);
-        auser.email_verification_token_expires = Set(None);
+        gradient_db::users::clear_email_tokens(&mut auser);
     }
     if let Some(name) = identity
         .name

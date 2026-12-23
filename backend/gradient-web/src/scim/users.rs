@@ -201,8 +201,7 @@ async fn overwrite_user(
         validate_email(email).map_err(|e| ScimError::bad_request("invalidValue", e.to_string()))?;
         active.email = Set(email.to_owned());
         active.email_verified = Set(true);
-        active.email_verification_token = Set(None);
-        active.email_verification_token_expires = Set(None);
+        gradient_db::users::clear_email_tokens(&mut active);
     }
     if body.external_id.is_some() {
         active.scim_external_id = Set(body.external_id.clone());

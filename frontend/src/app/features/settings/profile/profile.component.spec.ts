@@ -27,6 +27,7 @@ interface SetupOptions {
   managed: boolean;
   oidc: boolean;
   password?: boolean;
+  pendingEmail?: string;
   provider?: { connected: boolean; canDisconnect: boolean };
   query?: Record<string, string>;
   loadFailure?: ApiError;
@@ -44,6 +45,7 @@ function settings(opts: SetupOptions) {
       ? [{ id: 'example', label: 'Example', connected: opts.provider.connected, can_disconnect: opts.provider.canDisconnect }]
       : [],
     managed: opts.managed,
+    pending_email: opts.pendingEmail,
   };
 }
 
@@ -64,6 +66,10 @@ function setup(opts: SetupOptions): ComponentFixture<ProfileComponent> {
         provide: UserService,
         useValue: {
           getUserSettings: () => (opts.loadFailure ? throwError(() => opts.loadFailure) : of(settings(opts))),
+          changePassword: (body: unknown) => {
+            profileWrites.push(body);
+            return opts.writeFailure ? throwError(() => opts.writeFailure) : of('Password changed');
+          },
           updateUserSettings: (body: unknown) => {
             profileWrites.push(body);
             return opts.writeFailure ? throwError(() => opts.writeFailure) : of({});
@@ -156,11 +162,12 @@ describe('ProfileComponent - edits', () => {
 
   it('saves on Enter in a field', () => {
     const fixture = setup({ managed: false, oidc: false });
+    fixture.componentInstance.confirmEmailPassword = 'secret';
     edit(fixture, { email: 'alice@example.org' });
     (fixture.nativeElement as HTMLElement)
       .querySelector('#email')!
       .dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
-    expect(profileWrites).toEqual([{ email: 'alice@example.org' }]);
+    expect(profileWrites).toEqual([{ email: 'alice@example.org', current_password: 'secret' }]);
   });
 
   it('asks before leaving only with unsaved edits', () => {
@@ -236,9 +243,42 @@ describe('ProfileComponent - saving the profile', () => {
     const fixture = setup({ managed: false, oidc: false });
     fixture.componentInstance.formData.username = 'alice2';
     fixture.componentInstance.saveSettings();
+    fixture.componentInstance.confirmEmailPassword = 'secret';
     fixture.componentInstance.formData.email = 'alice2@example.com';
     fixture.componentInstance.saveSettings();
-    expect(profileWrites).toEqual([{ username: 'alice2' }, { email: 'alice2@example.com' }]);
+    expect(profileWrites).toEqual([{ username: 'alice2' }, { email: 'alice2@example.com', current_password: 'secret' }]);
+  });
+});
+
+describe('ProfileComponent - password', () => {
+  it('saves a new email address only with the current password', () => {
+    const fixture = setup({ managed: false, oidc: false });
+    expect(fixture.nativeElement.querySelector('#confirm-email-password')).toBeNull();
+    edit(fixture, { email: 'alice@example.org' });
+    expect(fixture.nativeElement.querySelector('#confirm-email-password')).not.toBeNull();
+    expect(fixture.componentInstance.canSave()).toBe(false);
+  });
+
+  it('needs no password for a new email address of an account without one', () => {
+    const fixture = setup({ managed: false, oidc: false, password: false });
+    edit(fixture, { email: 'alice@example.org' });
+    fixture.componentInstance.saveSettings();
+    expect(profileWrites).toEqual([{ email: 'alice@example.org' }]);
+    expect(findByText(fixture.nativeElement, 'change password')).toBeNull();
+  });
+
+  it('names the address that waits for confirmation', () => {
+    const fixture = setup({ managed: false, oidc: false, pendingEmail: 'new@example.org' });
+    expect(fixture.nativeElement.textContent).toContain('email to new@example.org');
+  });
+
+  it('changes the password with the current one', () => {
+    const fixture = setup({ managed: false, oidc: false });
+    fixture.componentInstance.currentPassword = 'old';
+    fixture.componentInstance.newPassword = 'new';
+    fixture.componentInstance.changePassword();
+    expect(profileWrites).toEqual([{ current_password: 'old', new_password: 'new' }]);
+    expect(fixture.componentInstance.currentPassword).toBe('');
   });
 });
 
@@ -337,6 +377,7 @@ describe('ProfileComponent - connected accounts', () => {
   it('shows an email taken by another account under the field until it changes', () => {
     const writeFailure = new ApiError('Email already exists', 409, 'email_address_already_in_use');
     const fixture = setup({ managed: false, oidc: false, writeFailure });
+    fixture.componentInstance.confirmEmailPassword = 'secret';
     edit(fixture, { email: 'bob@example.org' });
     (findByText(fixture.nativeElement, 'save changes') as HTMLButtonElement).click();
     fixture.detectChanges();
@@ -353,6 +394,7 @@ describe('ProfileComponent - connected accounts', () => {
   it('reports a failed save as a toast with the server reason', () => {
     const writeFailure = new ApiError('Email already in use', 409);
     const fixture = setup({ managed: false, oidc: false, writeFailure });
+    fixture.componentInstance.confirmEmailPassword = 'secret';
     edit(fixture, { email: 'alice@example.org' });
     (findByText(fixture.nativeElement, 'save changes') as HTMLButtonElement).click();
     fixture.detectChanges();

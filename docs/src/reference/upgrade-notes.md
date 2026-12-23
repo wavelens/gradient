@@ -326,6 +326,13 @@ ORDER BY cache.name, stored.package;
 - Claims of accounts with an unverified email address remove the memberships and pending invitations. Accounts with verified addresses keep both.
 - Takeovers through `existing_account_id` also remove all memberships and pending invitations.
 
+### Passwords and Email Addresses
+
+- Users with a password can change that password in the profile settings, or with `PUT /user/password` and the current password. All other sessions of the user end.
+- The sign-in page has a link for a forgotten password on servers with a configured mail server. The mailed link works once and for one hour. All sessions of the user end after the change. API keys and SSH keys stay valid.
+- A new email address of an account with a password needs `current_password` in `PATCH /user/settings`. Older clients receive status 403 without that field.
+- Servers with `email.requireVerification` keep the old address in use until the user opens the link in the email to the new address. The old address receives a notice about the change.
+
 ### Takeover of Entities Created by Users
 
 - State entries can have the name of a project, cache, team or role that a user created. The server log now warns about such a takeover and lists the access that remains.
@@ -346,6 +353,7 @@ ORDER BY cache.name, stored.package;
 - Only a team Admin can enable access for team members or team workers inside an existing grant.
 - Deactivation of an account deletes its sessions, API keys and SSH keys. A changed password in the state file deletes them too. A later activation can't restore them.
 - Project keys, cache keys and project SSH keys now store the user who created them. `GET /projects/{project}/access/keys-and-workers` and `GET /caches/{cache}/access/keys` can list them after a person leaves. Older keys have no creator.
+- Members can leave projects with `DELETE /projects/{project}/users/me`, caches with `DELETE /caches/{cache}/members/me` and teams with `DELETE /teams/{team}/members/me`. The last Admin can't leave.
 - Actions that start an evaluation need the `triggerEvaluation` permission for every change and test. Tests of such an action fail while the action is inactive.
 - A copy of a task with triggers or actions also needs `manageTriggers` or `manageActions`.
 - A change to the allowed IP addresses of a project key or cache key needs every permission of that key.

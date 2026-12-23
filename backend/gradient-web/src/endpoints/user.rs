@@ -36,11 +36,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::password_hashing_and_wrong_sign_in_attempts::{
-    WrongPasswordAttemptCountsAndLastAttemptTimesByUserId,
-    acquire_password_hashing_slot_with_five_second_timeout,
-    password_matches_account_hash_or_dummy_hash,
-};
+use super::password::{send_credentials_changed_mail, verify_current_password};
+use crate::password_hashing_and_wrong_sign_in_attempts::WrongPasswordAttemptCountsAndLastAttemptTimesByUserId;
 pub use gradient_api_types::{
     ApiKeyCachePermission, ApiKeyInfo, ApiKeyPermissionsResponse, ApiKeyRequest, AuditLogEntry,
     ConnectedLoginProvider, CreateApiKeyRequest, DeleteUserRequest, GetUserSettingsResponse,
@@ -50,10 +47,6 @@ pub use gradient_api_types::{
 
 #[derive(Debug, thiserror::Error)]
 enum UserRefusal {
-    #[error("Password confirmation required")]
-    PasswordConfirmationRequired,
-    #[error("Password confirmation invalid")]
-    PasswordConfirmationInvalid,
     #[error("Username confirmation required")]
     UsernameConfirmationRequired,
     #[error("Username confirmation does not match")]
@@ -69,9 +62,7 @@ enum UserRefusal {
 impl Refusal for UserRefusal {
     fn status(&self) -> RefusalStatus {
         match self {
-            Self::PasswordConfirmationRequired
-            | Self::PasswordConfirmationInvalid
-            | Self::UsernameConfirmationRequired
+            Self::UsernameConfirmationRequired
             | Self::UsernameConfirmationMismatch
             | Self::ModifyOidcUserProfile => RefusalStatus::Forbidden,
             Self::InvalidVersion { .. } => RefusalStatus::BadRequest,
@@ -162,10 +153,11 @@ fn build_get_user_settings_response_from_user_login_identities_and_login_methods
         username: user.username.clone(),
         name: user.name.clone(),
         email: user.email.clone(),
+        pending_email: user.pending_email.clone(),
     }
 }
 
-fn is_managed_by_scim_or_state_file(user: &MUser, scim_enabled: bool) -> bool {
+pub(super) fn is_managed_by_scim_or_state_file(user: &MUser, scim_enabled: bool) -> bool {
     user.managed
         && (scim_enabled || user.account_origin != AccountOrigin::ScimProvisionedByIdentityProvider)
 }
@@ -301,32 +293,14 @@ pub(crate) async fn delete(
         return Err(SharedRefusal::StateManaged(Change::Delete, Resource::User).into());
     }
     if user.password.is_some() {
-        let provided = body
-            .password
-            .clone()
-            .ok_or(UserRefusal::PasswordConfirmationRequired)?;
-        let password_hashing_slot =
-            acquire_password_hashing_slot_with_five_second_timeout().await?;
-        let recorded_password_attempt = wrong_password_counts_by_account
-            .record_password_attempt_or_refuse_with_429_when_wait_is_due_unless_client_network_has_same_account_live_session(
-                &state.web_db,
-                user.id,
-                audit.info().ip.as_deref(),
-            )
-            .await?;
-        if !password_matches_account_hash_or_dummy_hash(
-            password_hashing_slot,
-            provided,
-            user.password.clone(),
+        verify_current_password(
+            &state,
+            &wrong_password_counts_by_account,
+            &audit,
+            &user,
+            body.password.clone(),
         )
-        .await?
-        {
-            return Err(UserRefusal::PasswordConfirmationInvalid.into());
-        }
-        wrong_password_counts_by_account.remove_wrong_sign_in_attempts_through_recorded_attempt(
-            user.id,
-            recorded_password_attempt,
-        );
+        .await?;
     } else {
         let confirm = body
             .confirm_username
@@ -748,12 +722,15 @@ pub async fn get_settings(
     operation_id = "patchUserSettings",
     tag = "user",
     summary = "Update user settings",
-    description = "Update one or more fields of a user profile. Only fields present in the request body change. Managed users (accounts declared in NixOS configuration) can't change through the API. A new `email` must be a valid address. No other account can have that address. The comparison is case-insensitive. The changed address can become unverified. The server can send a new verification email if email verification is enabled. Sign-in again can proceed only with a verified address.",
+    description = "Update one or more fields of a user profile. Only fields present in the request body change. Managed users (accounts declared in NixOS configuration) can't change through the API. A new `email` must be a valid address. No other account can have that address. The comparison is case-insensitive. An account with a password must send `current_password` with a new `email`. The old address gets a notice. With email verification on, the old address stays in use until the user opens the link in the email to the new address. `pending_email` of `GET /user/settings` holds the new address until then. A request with the current address cancels the change.",
     request_body = PatchUserSettingsRequest,
     responses((status = OK, description = "Settings updated", body = String, content_type = "application/json"), WebError)
 )]
-pub async fn patch_settings(
+pub(crate) async fn patch_settings(
     state: State<Arc<ServerState>>,
+    Extension(wrong_password_counts_by_account): Extension<
+        Arc<WrongPasswordAttemptCountsAndLastAttemptTimesByUserId>,
+    >,
     audit: Audit,
     Extension(user): Extension<MUser>,
     JsonBody(body): JsonBody<PatchUserSettingsRequest>,
@@ -768,7 +745,6 @@ pub async fn patch_settings(
     }
 
     let user_id = user.id;
-    let current_username = user.username.clone();
     let previous_email_address = user.email.clone();
     let verification_email_recipient_name = user.name.clone();
     let requires_verification = state
@@ -777,16 +753,18 @@ pub async fn patch_settings(
         .as_ref()
         .is_some_and(|e| e.require_verification);
     let mut new_email_verification_token = None;
+    let mut requested_email = None;
     let fields = changed_fields([
         ("username", body.username.is_some()),
         ("name", body.name.is_some()),
         ("email", body.email.is_some()),
     ]);
-    let mut auser: AUser = user.into();
+    let previous_username = user.username.clone();
+    let mut auser: AUser = user.clone().into();
 
     if let Some(username) = body
         .username
-        .filter(|username| *username != current_username)
+        .filter(|username| *username != previous_username)
     {
         if let Err(e) = validate_username(&username) {
             return Err(WebError::invalid_username(e.to_string()));
@@ -817,18 +795,36 @@ pub async fn patch_settings(
             return Err(WebError::already_exists(Resource::Email));
         }
 
-        if !email.eq_ignore_ascii_case(&previous_email_address) {
-            auser.email_verified = Set(false);
+        if email.eq_ignore_ascii_case(&previous_email_address) {
+            if user.pending_email.is_some() {
+                gradient_db::users::clear_email_tokens(&mut auser);
+            }
+            auser.email = Set(email);
+        } else {
+            if user.password.is_some() {
+                verify_current_password(
+                    &state,
+                    &wrong_password_counts_by_account,
+                    &audit,
+                    &user,
+                    body.current_password,
+                )
+                .await?;
+            }
+            gradient_db::users::clear_email_tokens(&mut auser);
             if requires_verification {
                 let token = gradient_notify::generate_token();
+                auser.pending_email = Set(Some(email.clone()));
                 auser.email_verification_token = Set(Some(token.clone()));
                 auser.email_verification_token_expires =
                     Set(Some(gradient_types::now() + Duration::hours(24)));
                 new_email_verification_token = Some((email.clone(), token));
+            } else {
+                auser.email_verified = Set(false);
+                auser.email = Set(email.clone());
             }
+            requested_email = Some(email);
         }
-
-        auser.email = Set(email);
     }
 
     gradient_db::rows::update::<EUser, _>(&state.web_db, auser)
@@ -855,6 +851,17 @@ pub async fn patch_settings(
             .await
     {
         tracing::warn!(error = %e, "Failed to send verification email");
+    }
+    if let Some(requested_email) = requested_email {
+        send_credentials_changed_mail(
+            state.email.as_ref(),
+            &previous_email_address,
+            "The email address of your Gradient account changes",
+            &format!(
+                "Someone asked to change the email address of the Gradient account {previous_username} to {requested_email}.\n\nContact an admin of the server if someone else made this change."
+            ),
+        )
+        .await;
     }
     audit
         .write(

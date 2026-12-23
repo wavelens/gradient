@@ -11,7 +11,7 @@ use crate::config::*;
 use gradient_db::access::delete_user_memberships_and_pending_invitations_skipping_configured_rows;
 use gradient_db::user_identities;
 use gradient_db::users::{
-    ValidatedNewUser, by_email, by_username, clear_user_email,
+    ValidatedNewUser, by_email, by_username, clear_email_tokens, clear_user_email,
     delete_unverified_never_signed_in_account, delete_user_credentials, release_unverified_email,
 };
 use gradient_types::*;
@@ -214,6 +214,7 @@ impl<'a> StateApplicator<'a> {
         } else if existing.password != password_hash {
             delete_user_credentials(self.db, existing.id).await?;
         }
+        let email_changes = existing.email != state_user.email;
         let mut user: AUser = existing.into();
         if can_take_username {
             user.username = Set(state_user.username.clone());
@@ -221,6 +222,9 @@ impl<'a> StateApplicator<'a> {
         if can_take_email {
             user.email = Set(state_user.email.clone());
             user.email_verified = Set(state_user.email_verified);
+            if email_changes {
+                clear_email_tokens(&mut user);
+            }
         }
         user.account_origin = Set(AccountOrigin::DeclaredInStateFile);
         user.name = Set(state_user.name.clone());

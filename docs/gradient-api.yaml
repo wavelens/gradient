@@ -1787,6 +1787,68 @@ paths:
         default:
           $ref: '#/components/responses/Error'
       security: []
+  /api/v1/auth/password-reset:
+    post:
+      tags:
+      - auth
+      summary: Set a new password with a reset token
+      description: Set a new password with the token out of the password reset email. All sessions of the user end. API keys and SSH keys stay valid.
+      operationId: resetPassword
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetPasswordRequest'
+        required: true
+      responses:
+        '200':
+          description: Password changed
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security: []
+  /api/v1/auth/password-reset/request:
+    post:
+      tags:
+      - auth
+      summary: Request a password reset email
+      description: Send an email with a link to set a new password. `loginname` is a username or an email address. The answer is the same whether or not an account exists. The link works once and for one hour. An account gets at most one such email every 5 minutes. The route needs a configured mail server and password sign-in.
+      operationId: requestPasswordReset
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordResetRequest'
+        required: true
+      responses:
+        '200':
+          description: Request accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security: []
   /api/v1/auth/providers/{provider}/callback:
     get:
       tags:
@@ -1906,7 +1968,7 @@ paths:
       tags:
       - auth
       summary: Verify email address
-      description: Consumes the one-time token sent in the verification email. Only available when `email_verification_enabled` is true.
+      description: Consumes the one-time token sent in the verification email. The token of an address change makes the new address the address of the account. Only available when `email_verification_enabled` is true.
       operationId: verifyEmail
       parameters:
       - name: token
@@ -4813,6 +4875,38 @@ paths:
       responses:
         '200':
           description: Role updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/caches/{cache}/members/me:
+    delete:
+      tags:
+      - caches
+      summary: Leave the cache
+      description: Remove the direct membership of the current user. Access through teams stays. The last Admin can't leave (`409`). Members declared in the state file can't leave (`403`).
+      operationId: leaveCache
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Membership removed
           content:
             application/json:
               schema:
@@ -11671,6 +11765,38 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/projects/{project}/users/me:
+    delete:
+      tags:
+      - projects
+      summary: Leave the project
+      description: Remove the direct membership of the current user. Access through teams stays. The last Admin can't leave (`409`). Members declared in the state file can't leave (`403`).
+      operationId: leaveProject
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Membership removed
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/projects/{project}/webhooks:
     get:
       tags:
@@ -15638,6 +15764,38 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/teams/{team}/members/me:
+    delete:
+      tags:
+      - teams
+      summary: Leave the team
+      description: Remove the current user from the team. The last Admin can't leave (`409`). A member of the team's identity provider group can't leave (`409`). An admin of the identity provider must remove the user from that group.
+      operationId: leaveTeam
+      parameters:
+      - name: team
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Membership removed
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/teams/{team}/requests:
     get:
       tags:
@@ -16861,6 +17019,38 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/user/password:
+    put:
+      tags:
+      - user
+      summary: Change the password
+      description: Change the password of the current user. The request needs the current password. All other sessions of the user end. API keys and SSH keys stay valid. Accounts declared in the state file and accounts without a password return 403.
+      operationId: putUserPassword
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangeUserPasswordRequest'
+        required: true
+      responses:
+        '200':
+          description: Password changed
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/user/requests:
     get:
       tags:
@@ -17033,7 +17223,7 @@ paths:
       tags:
       - user
       summary: Update user settings
-      description: Update one or more fields of a user profile. Only fields present in the request body change. Managed users (accounts declared in NixOS configuration) can't change through the API. A new `email` must be a valid address. No other account can have that address. The comparison is case-insensitive. The changed address can become unverified. The server can send a new verification email if email verification is enabled. Sign-in again can proceed only with a verified address.
+      description: Update one or more fields of a user profile. Only fields present in the request body change. Managed users (accounts declared in NixOS configuration) can't change through the API. A new `email` must be a valid address. No other account can have that address. The comparison is case-insensitive. An account with a password must send `current_password` with a new `email`. The old address gets a notice. With email verification on, the old address stays in use until the user opens the link in the email to the new address. `pending_email` of `GET /user/settings` holds the new address until then. A request with the current address cancels the change.
       operationId: patchUserSettings
       requestBody:
         content:
@@ -20507,6 +20697,16 @@ components:
           type: string
         role:
           type: string
+    ChangeUserPasswordRequest:
+      type: object
+      required:
+      - current_password
+      - new_password
+      properties:
+        current_password:
+          type: string
+        new_password:
+          type: string
     ChangedFilePathFilter:
       type: object
       properties:
@@ -23613,6 +23813,10 @@ components:
           type: string
         email:
           type: string
+        pending_email:
+          type:
+          - string
+          - 'null'
         is_oidc:
           type: boolean
         has_password:
@@ -25813,6 +26017,13 @@ components:
           type: integer
           format: int64
           minimum: 0
+    PasswordResetRequest:
+      type: object
+      required:
+      - loginname
+      properties:
+        loginname:
+          type: string
     PatchApiKeyRequest:
       type: object
       properties:
@@ -26244,6 +26455,10 @@ components:
           - $ref: '#/components/schemas/DisplayName'
           - type: 'null'
         email:
+          type:
+          - string
+          - 'null'
+        current_password:
           type:
           - string
           - 'null'
@@ -27367,6 +27582,16 @@ components:
       enum:
       - project
       - cache
+    ResetPasswordRequest:
+      type: object
+      required:
+      - token
+      - new_password
+      properties:
+        token:
+          type: string
+        new_password:
+          type: string
     ResourceKind:
       type: string
       enum:

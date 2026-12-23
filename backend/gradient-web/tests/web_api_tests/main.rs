@@ -88,6 +88,7 @@ mod notices;
 mod oidc_errors;
 mod oidc_pkce;
 mod old_direct_build_gone;
+mod password_change_reset_email_change_and_leaving_on_real_db;
 mod patch_keeps_current_name;
 mod permission_grants_and_task_move_rules_on_real_db;
 mod project_and_cache_owned_api_keys_on_real_db;

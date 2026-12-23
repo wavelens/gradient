@@ -614,6 +614,11 @@ export interface ChangeMemberRoleRequest {
   role: string;
 }
 
+export interface ChangeUserPasswordRequest {
+  current_password: string;
+  new_password: string;
+}
+
 export interface ChangedFilePathFilter {
   include_paths?: string[];
   exclude_paths?: string[];
@@ -1644,6 +1649,7 @@ export interface GetUserSettingsResponse {
   username: string;
   name: string;
   email: string;
+  pending_email?: string | null;
   is_oidc: boolean;
   has_password: boolean;
   login_providers: ConnectedLoginProvider[];
@@ -2403,6 +2409,10 @@ export interface Paginated_TaskResponse {
   per_page: number;
 }
 
+export interface PasswordResetRequest {
+  loginname: string;
+}
+
 export interface PatchApiKeyRequest {
   name?: string | null;
   permissions?: string[] | null;
@@ -2536,6 +2546,7 @@ export interface PatchUserSettingsRequest {
   username?: string | null;
   name?: DisplayName | null;
   email?: string | null;
+  current_password?: string | null;
 }
 
 export interface PatchWorkerRequest {
@@ -2933,6 +2944,11 @@ export interface RepositoryGrantResponse {
 export type RepositoryGrantSource = "admin" | "upgrade" | "state_file" | "write_access" | "auto_add_project";
 
 export type RequestKind = "project" | "cache";
+
+export interface ResetPasswordRequest {
+  token: string;
+  new_password: string;
+}
 
 export type ResourceKind = "api_key" | "ssh_key" | "worker" | "team_worker";
 

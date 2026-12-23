@@ -37,6 +37,7 @@ const every: UrlTree[] = [
   links.login('/projects'),
   links.loginPageAfterSingleSignOnError('failed'),
   links.register(),
+  links.passwordResetRequestUrl(),
   links.projects(),
   links.createProject(),
   links.project('p'),

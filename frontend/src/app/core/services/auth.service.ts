@@ -11,7 +11,7 @@ import { tap, switchMap, finalize, catchError, map, shareReplay } from 'rxjs/ope
 import { ApiError, ApiService } from './api.service';
 import { apiPath } from './api-path';
 import { NotifyService } from './notify.service';
-import { MakeUserRequest, UserInfoResponse } from '@core/models';
+import { MakeUserRequest, PasswordResetRequest, ResetPasswordRequest, UserInfoResponse } from '@core/models';
 import { asSectionRequest, asSessionProbe } from '@core/interceptors/request-context';
 import { links, type LoginReason } from '@shared/routing';
 import { removeSavedConnectRepositoryWizardInput } from '@shared/git-host-connections/connect-repository-wizard-unfinished-input-session-storage';
@@ -94,6 +94,14 @@ export class AuthService {
 
   resendVerificationEmail(username: string) {
     return this.api.post<string>(apiPath`auth/resend-verification`, { username });
+  }
+
+  requestPasswordReset(data: PasswordResetRequest) {
+    return this.api.post<string>('auth/password-reset/request', data);
+  }
+
+  resetPassword(data: ResetPasswordRequest) {
+    return this.api.post<string>('auth/password-reset', data, asSectionRequest());
   }
 
   /**

@@ -40,6 +40,14 @@
         <gr-form-field label="Email" for="email" [invalid]="!!fieldError('email')" [error]="fieldError('email') ?? ''">
           <input grInput id="email" type="email" [(ngModel)]="formData.email" (ngModelChange)="clearFieldServerErrorAndStartUsernameCheck('email')" (keyup.enter)="saveSettings()" />
         </gr-form-field>
+        @if (pendingEmail(); as address) {
+          <gr-message-banner type="info">Open the link in the email to {{ address }} to confirm the new address.</gr-message-banner>
+        }
+        @if (needsCurrentPassword()) {
+          <gr-form-field label="Current Password" for="confirm-email-password">
+            <input grInput id="confirm-email-password" type="password" autocomplete="current-password" [(ngModel)]="confirmEmailPassword" (keyup.enter)="saveSettings()" />
+          </gr-form-field>
+        }
 
         <div class="gr-form-actions">
           <button
@@ -49,6 +57,27 @@
             (grSubmit)="saveSettings()"
             [loading]="saving()"
             [disabled]="!canSave()"
+          ></button>
+        </div>
+      </gr-settings-section>
+    }
+
+    @if (hasPassword() && !isManaged()) {
+      <gr-settings-section title="Password">
+        <gr-form-field label="Current Password" for="current-password">
+          <input grInput id="current-password" type="password" autocomplete="current-password" [(ngModel)]="currentPassword" />
+        </gr-form-field>
+        <gr-form-field label="New Password" for="new-password">
+          <input grInput id="new-password" type="password" autocomplete="new-password" [(ngModel)]="newPassword" (keyup.enter)="changePassword()" />
+        </gr-form-field>
+        <div class="gr-form-actions">
+          <button
+            grButton
+            label="Change Password"
+            icon="check"
+            (grSubmit)="changePassword()"
+            [loading]="changingPassword()"
+            [disabled]="changingPassword() || !currentPassword || !newPassword"
           ></button>
         </div>
       </gr-settings-section>

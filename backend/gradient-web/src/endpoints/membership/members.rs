@@ -14,10 +14,10 @@ use crate::audit::Audit;
 use crate::error::{WebError, WebResult};
 use crate::helpers::{OptionExt, ok_json};
 use crate::invite_policy::invitation_expiry;
-use crate::refusal::SharedRefusal;
+use crate::refusal::{Change, SharedRefusal};
 use crate::resource::Resource;
-use axum::Json;
 use axum::extract::State;
+use axum::{Extension, Json};
 pub use gradient_api_types::{
     AddMemberRequest, ChangeMemberRoleRequest, MemberItem, RemoveMemberRequest,
 };
@@ -302,4 +302,33 @@ pub async fn remove<O: Owner>(
     .await;
 
     Ok(ok_json(O::MEMBER_REMOVED.to_string()))
+}
+
+pub async fn remove_own_membership<O: Owner>(
+    scope: O::ReadRolesScope,
+    Extension(user): Extension<MUser>,
+    audit: Audit,
+) -> WebResult<Json<BaseResponse<String>>> {
+    if scope.managed() {
+        return Err(SharedRefusal::StateManaged(Change::Modify, O::RESOURCE).into());
+    }
+    let owner = scope.id();
+    let tx = scope.db().web_db.inner().begin().await?;
+    O::lock_for_admin_change(&tx, owner).await?;
+    let membership = find_membership::<O::Members>(&tx, owner, user.id)
+        .await?
+        .ok_or(SharedRefusal::NotAMember(O::RESOURCE))?;
+    O::ensure_member_removable(&tx, owner, &membership).await?;
+    delete_row::<O::Members>(&tx, membership).await?;
+    tx.commit().await?;
+
+    audit
+        .write(
+            O::ACTIONS.member_remove,
+            O::event_owner(owner),
+            serde_json::json!({ (O::ID_KEY): owner.to_string(), "target_user_id": user.id.to_string() }),
+        )
+        .await;
+
+    Ok(ok_json("Membership removed".to_string()))
 }

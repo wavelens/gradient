@@ -17,6 +17,7 @@ import {
   AuditLogEntry,
   PendingUserDecisionsResponse,
   PatchUserSettingsRequest,
+  ChangeUserPasswordRequest,
   DeleteUserRequest,
   UserSearchResult,
   UserAccessSummary,
@@ -34,6 +35,10 @@ export class UserService {
 
   updateUserSettings(data: PatchUserSettingsRequest): Observable<string> {
     return this.api.patch<string>(apiPath`user/settings`, data);
+  }
+
+  changePassword(data: ChangeUserPasswordRequest): Observable<string> {
+    return this.api.put<string>('user/password', data);
   }
 
   deleteUser(confirmation: DeleteUserRequest): Observable<string> {

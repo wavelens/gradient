@@ -22,8 +22,7 @@ pub enum SentEmail {
     PasswordReset {
         to_email: String,
         to_name: String,
-        token: String,
-        base_url: String,
+        reset_url: String,
     },
     ActionMail {
         to: Vec<String>,
@@ -95,14 +94,12 @@ impl EmailSender for InMemoryEmailSender {
         &self,
         to_email: &str,
         to_name: &str,
-        reset_token: &str,
-        base_url: &str,
+        reset_url: &str,
     ) -> Result<()> {
         self.sent.lock().unwrap().push(SentEmail::PasswordReset {
             to_email: to_email.to_string(),
             to_name: to_name.to_string(),
-            token: reset_token.to_string(),
-            base_url: base_url.to_string(),
+            reset_url: reset_url.to_string(),
         });
         Ok(())
     }

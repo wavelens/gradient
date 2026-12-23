@@ -16,6 +16,17 @@ pub struct MakeLoginRequest {
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
+pub struct PasswordResetRequest {
+    pub loginname: String,
+}
+
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ResetPasswordRequest {
+    pub token: String,
+    pub new_password: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
 pub struct MakeUserRequest {
     pub username: String,
     pub name: UserDisplayName,

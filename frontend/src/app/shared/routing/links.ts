@@ -72,6 +72,7 @@ export const links = {
   loginPageAfterSingleSignOnError: (code: string) => url(['account', 'login'], { login_error: code }),
   loginAfterRegister: (username: string, next?: string | null) => url(['account', 'login'], { registered: username, next }),
   register: (next?: string | null) => url(['account', 'register'], { next }),
+  passwordResetRequestUrl: () => url(['account', 'reset-password'], {}),
 
   projects: () => url(['projects']),
   createProject: () => url(['projects', 'new']),

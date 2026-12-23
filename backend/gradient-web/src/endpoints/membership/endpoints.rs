@@ -21,10 +21,10 @@ macro_rules! owner_endpoints {
         use crate::endpoints::membership::Owner;
         use crate::error::{WebError, WebResult};
         use crate::extractors::JsonBody;
-        use axum::Json;
+        use axum::{Extension, Json};
         use axum::extract::State;
         use gradient_core::ServerState;
-        use gradient_types::{BaseResponse, RoleId};
+        use gradient_types::{BaseResponse, MUser, RoleId};
         use std::sync::Arc;
 
         $( owner_endpoint!($op, $owner, $params, $role_owner, $tag, { $($fields)* }); )*
@@ -124,6 +124,29 @@ macro_rules! owner_endpoint {
             JsonBody(body): JsonBody<RemoveMemberRequest>,
         ) -> WebResult<Json<BaseResponse<String>>> {
             members::remove::<$owner>(scope, audit, body).await
+        }
+    };
+    (remove_own_membership, $owner:tt, $params:tt, $role_owner:tt, $tag:tt, {
+        path: $path:tt, id: $id:tt, summary: $summary:tt,
+        $(description: $description:tt,)?
+        response: $response:tt $(,)?
+    }) => {
+        #[utoipa::path(
+            delete,
+            path = $path,
+            operation_id = $id,
+            tag = $tag,
+            summary = $summary,
+            $(description = $description,)?
+            params($params),
+            responses((status = OK, description = $response, body = String, content_type = "application/json"), WebError)
+        )]
+        pub async fn remove_own_membership(
+            scope: <$owner as Owner>::ReadRolesScope,
+            user: Extension<MUser>,
+            audit: Audit,
+        ) -> WebResult<Json<BaseResponse<String>>> {
+            members::remove_own_membership::<$owner>(scope, user, audit).await
         }
     };
     (list_invitations, $owner:tt, $params:tt, $role_owner:tt, $tag:tt, {
@@ -321,6 +344,13 @@ pub mod project {
             description: "Removes a user from the project. Requires the caller to hold the\n**admin** role in the project.\nCallers need all permissions of the member role.",
             response: "Member removed",
         },
+        remove_own_membership: {
+            path: "/projects/{project}/users/me",
+            id: "leaveProject",
+            summary: "Leave the project",
+            description: "Remove the direct membership of the current user. Access through teams stays. The last Admin can't leave (`409`). Members declared in the state file can't leave (`403`).",
+            response: "Membership removed",
+        },
         list_invitations: {
             path: "/projects/{project}/invitations",
             id: "listProjectInvitations",
@@ -408,6 +438,13 @@ pub mod cache {
             summary: "Remove cache member",
             description: "Removes a user from the cache. Requires `manageCacheMembers`. The last\nAdmin cannot be removed (`409`).\nCallers need all permissions of the member role.",
             response: "Member removed",
+        },
+        remove_own_membership: {
+            path: "/caches/{cache}/members/me",
+            id: "leaveCache",
+            summary: "Leave the cache",
+            description: "Remove the direct membership of the current user. Access through teams stays. The last Admin can't leave (`409`). Members declared in the state file can't leave (`403`).",
+            response: "Membership removed",
         },
         list_invitations: {
             path: "/caches/{cache}/invitations",

@@ -775,7 +775,7 @@ pub struct VerifyEmailRequest {
     operation_id = "verifyEmail",
     tag = "auth",
     summary = "Verify email address",
-    description = "Consumes the one-time token sent in the verification email. Only available when `email_verification_enabled` is true.",
+    description = "Consumes the one-time token sent in the verification email. The token of an address change makes the new address the address of the account. Only available when `email_verification_enabled` is true.",
     params(("token" = String, Query)),
     responses((status = OK, description = "Email verified", body = String, content_type = "application/json"), WebError)
 )]
@@ -806,11 +806,13 @@ pub async fn get_verify_email(
         return Err(AuthRefusal::ExpiredVerificationToken.into());
     }
 
-    if user.email_verified {
+    if user.email_verified && user.pending_email.is_none() {
         return Ok(ok_json("Email already verified".to_string()));
     }
 
-    gradient_db::users::mark_email_verified(&state.web_db, user).await?;
+    gradient_db::users::mark_email_verified(&state.web_db, user)
+        .await
+        .map_err(|e| WebError::from_db_err(e, Resource::Email))?;
 
     Ok(ok_json("Email verified successfully".to_string()))
 }
@@ -841,7 +843,7 @@ pub async fn post_resend_verification(
     let unverified_user =
         gradient_db::users::find_user_for_password_login(&state.web_db, &body.username)
             .await?
-            .filter(|user| !user.email_verified);
+            .filter(|user| !user.email_verified || user.pending_email.is_some());
 
     if let Some(user) = unverified_user {
         let verification_token = generate_token();
@@ -859,7 +861,7 @@ pub async fn post_resend_verification(
             if let Err(e) = state
                 .email
                 .send_verification_email(
-                    &user.email,
+                    user.pending_email.as_ref().unwrap_or(&user.email),
                     &user.name,
                     &frontend_page_urls::email_verification_page_url(
                         &state.config.server.frontend_url,

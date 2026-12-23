@@ -35,8 +35,7 @@ pub trait EmailSender: Send + Sync + std::fmt::Debug + 'static {
         &self,
         to_email: &str,
         to_name: &str,
-        reset_token: &str,
-        base_url: &str,
+        reset_url: &str,
     ) -> Result<()>;
 
     async fn send_action_mail(
@@ -218,12 +217,9 @@ impl EmailSender for EmailService {
         &self,
         to_email: &str,
         to_name: &str,
-        reset_token: &str,
-        base_url: &str,
+        reset_url: &str,
     ) -> Result<()> {
-        let reset_url = format!("{}/reset-password?token={}", base_url, reset_token);
-
-        let email_body = password_reset_email_html(to_name, &reset_url);
+        let email_body = password_reset_email_html(to_name, reset_url);
 
         let email = Message::builder()
             .from(
