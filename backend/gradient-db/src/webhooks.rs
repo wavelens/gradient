@@ -205,7 +205,7 @@ mod tests {
             name: name.into(),
             url: "https://example.com/hook".into(),
             events: serde_json::json!([]),
-            created_by: owner.id,
+            created_by: Some(owner.id),
             created_at: test_date(),
             updated_at: test_date(),
             ..Default::default()
@@ -259,7 +259,7 @@ mod tests {
                 name: "hook".into(),
                 url: "https://example.com/hook".into(),
                 events: serde_json::json!([]),
-                created_by: gradient_fixtures::ids::user_id(),
+                created_by: Some(gradient_fixtures::ids::user_id()),
                 created_at: test_date(),
                 updated_at: test_date(),
                 ..Default::default()

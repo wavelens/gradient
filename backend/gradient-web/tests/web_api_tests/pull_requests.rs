@@ -43,7 +43,7 @@ fn authorized_db_with_task(session_id: SessionId, task: task::Model) -> MockData
             display_name: "Test Project".into(),
             public_key: "ssh-ed25519 AAAA test".into(),
             private_key: "encrypted".into(),
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: test_date(),
             ..Default::default()
         }]])
@@ -61,7 +61,7 @@ fn active_open_pr_task_action() -> task_action::Model {
         config: json!({ "type": "open_pr" }),
         events: json!([]),
         active: true,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         updated_at: test_date(),
         ..Default::default()
@@ -203,7 +203,7 @@ async fn pull_request_via_api_using_instance_owned_git_host_connection_without_r
         base_url: Some(base_url.clone()),
         access_token: Some(gradient_sources::encrypt_secret(&crypt, "token").unwrap()),
         reports_status: true,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     };

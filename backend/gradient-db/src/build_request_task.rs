@@ -81,7 +81,7 @@ crate::sql_fn! {
          FROM project p \
          WHERE p.id = t.project AND t.name = '{BUILD_REQUEST_TASK_NAME}' \
            AND t.repository = '{BUILD_REQUEST_TASK_NAME}' \
-           AND (NOT t.managed OR t.created_by <> p.created_by)"
+           AND (NOT t.managed OR t.created_by IS DISTINCT FROM p.created_by)"
     ),
         params = [],
         tier = Sweep;

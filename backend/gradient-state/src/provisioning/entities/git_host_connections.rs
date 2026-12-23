@@ -431,7 +431,7 @@ mod tests {
             reports_status: true,
             github_installation_id: Some(42),
             account_login: Some("acme".into()),
-            created_by: rows::user().id,
+            created_by: Some(rows::user().id),
             created_at: gradient_fixtures::test_date(),
             ..Default::default()
         };

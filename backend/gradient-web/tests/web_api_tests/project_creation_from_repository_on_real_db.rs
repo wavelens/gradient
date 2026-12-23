@@ -128,7 +128,7 @@ async fn a_repository_url_creates_project_task_triggers_cache_subscription_and_q
     let caches = instance.db.rows::<cache::Entity>().await;
     assert_eq!(caches.len(), 1);
     assert_eq!(caches[0].name, "testuser");
-    assert_eq!(caches[0].created_by, rows::user().id);
+    assert_eq!(caches[0].created_by, Some(rows::user().id));
     let cache_admins = instance.db.rows::<cache_user::Entity>().await;
     assert_eq!(
         cache_admins

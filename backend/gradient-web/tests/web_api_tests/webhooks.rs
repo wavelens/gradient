@@ -43,7 +43,7 @@ fn webhook_row() -> webhook::Model {
         secret: "ENCRYPTED".into(),
         events: json!(["build.*"]),
         active: true,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         updated_at: test_date(),
         last_fired_at: None,

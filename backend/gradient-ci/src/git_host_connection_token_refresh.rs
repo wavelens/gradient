@@ -445,7 +445,7 @@ mod tests {
                     encrypt_secret_with_file(crypt, "old-refresh").expect("encrypt"),
                 ),
                 access_token_expires_at: Some(gradient_types::now() - Duration::hours(1)),
-                created_by: gradient_fixtures::ids::user_id(),
+                created_by: Some(gradient_fixtures::ids::user_id()),
                 created_at: gradient_fixtures::test_date(),
                 ..Default::default()
             },
@@ -528,7 +528,7 @@ mod tests {
                     encrypt_secret_with_file(crypt, "old-refresh").expect("encrypt"),
                 ),
                 access_token_expires_at: Some(gradient_types::now() - Duration::hours(1)),
-                created_by: gradient_fixtures::ids::user_id(),
+                created_by: Some(gradient_fixtures::ids::user_id()),
                 created_at: gradient_fixtures::test_date(),
                 ..Default::default()
             },
@@ -620,7 +620,7 @@ mod tests {
                     encrypt_secret_with_file(crypt, "old-refresh").expect("encrypt"),
                 ),
                 access_token_expires_at: Some(gradient_types::now() - Duration::hours(1)),
-                created_by: gradient_fixtures::ids::user_id(),
+                created_by: Some(gradient_fixtures::ids::user_id()),
                 created_at: gradient_fixtures::test_date(),
                 ..Default::default()
             },
@@ -725,7 +725,7 @@ mod tests {
                     encrypt_secret_with_file(crypt, "old-refresh").expect("encrypt"),
                 ),
                 access_token_expires_at: Some(gradient_types::now() - Duration::hours(1)),
-                created_by: gradient_fixtures::ids::user_id(),
+                created_by: Some(gradient_fixtures::ids::user_id()),
                 created_at: gradient_fixtures::test_date(),
                 ..Default::default()
             },
@@ -824,7 +824,7 @@ mod tests {
                     encrypt_secret_with_file(crypt, "old-refresh").expect("encrypt"),
                 ),
                 access_token_expires_at: Some(gradient_types::now() - Duration::hours(1)),
-                created_by: gradient_fixtures::ids::user_id(),
+                created_by: Some(gradient_fixtures::ids::user_id()),
                 created_at: gradient_fixtures::test_date(),
                 ..Default::default()
             },

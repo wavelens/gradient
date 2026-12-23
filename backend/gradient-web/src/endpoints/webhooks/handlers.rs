@@ -161,7 +161,7 @@ pub async fn create_webhook(
             secret: encrypted,
             events: json!(body.events),
             active: body.active,
-            created_by: owner.user.id,
+            created_by: Some(owner.user.id),
             created_at: now,
             updated_at: now,
             last_fired_at: None,

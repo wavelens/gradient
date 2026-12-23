@@ -43,7 +43,7 @@ fn cache_row(managed: bool) -> cache::Model {
         priority: 30,
         public_key: "pk".into(),
         private_key: "sk".into(),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         managed,
         ..Default::default()

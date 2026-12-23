@@ -963,8 +963,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_delete_user_with_project_fails_and_keeps_project() {
-        use gradient_fixtures::ids::{project_id, user_id};
+    async fn delete_user_keeps_created_rows() {
+        use gradient_fixtures::ids::user_id;
         use gradient_fixtures::rows;
 
         let db = gradient_fixtures::database::TestDatabase::create().await;
@@ -975,11 +975,47 @@ mod tests {
         crate::rows::insert::<EProject, _>(&connection, rows::project())
             .await
             .expect("the project is written");
+        crate::rows::insert::<ETask, _>(&connection, rows::task())
+            .await
+            .expect("the task is written");
+        crate::rows::insert::<ECache, _>(&connection, rows::cache())
+            .await
+            .expect("the cache is written");
+        crate::rows::insert::<EWebhook, _>(
+            &connection,
+            MWebhook {
+                id: WebhookId::now_v7(),
+                scope: gradient_entity::webhook::WebhookScope::Instance,
+                name: "all".into(),
+                url: "https://example.com/hook".into(),
+                events: serde_json::json!([]),
+                created_by: Some(user_id()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the webhook is written");
+        crate::rows::insert::<EGitHostConnection, _>(
+            &connection,
+            MGitHostConnection {
+                id: GitHostConnectionId::now_v7(),
+                name: "github".into(),
+                created_by: Some(user_id()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the connection is written");
 
-        let deleted = delete_by_id(&connection, user_id()).await;
+        delete_by_id(&connection, user_id())
+            .await
+            .expect("the creator is deleted");
 
-        assert!(deleted.is_err(), "the creator of a project stays");
-        assert!(db.find::<EProject>(project_id()).await.is_some());
+        assert_eq!(db.rows::<EProject>().await[0].created_by, None);
+        assert_eq!(db.rows::<ETask>().await[0].created_by, None);
+        assert_eq!(db.rows::<ECache>().await[0].created_by, None);
+        assert_eq!(db.rows::<EWebhook>().await[0].created_by, None);
+        assert_eq!(db.rows::<EGitHostConnection>().await[0].created_by, None);
         db.finish().await;
     }
 

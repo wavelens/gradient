@@ -275,7 +275,11 @@ async fn test_rename_declared_user_to_outside_username_is_refused_and_keeps_acce
     assert!(after.iter().all(|member| member.user == bob.id));
     assert_eq!(test_db.rows::<EApi>().await[0].id, keys[0].id);
     let projects = test_db.rows::<EProject>().await;
-    assert!(projects.iter().all(|project| project.created_by == bob.id));
+    assert!(
+        projects
+            .iter()
+            .all(|project| project.created_by == Some(bob.id))
+    );
     test_db.finish().await;
 }
 

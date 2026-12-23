@@ -312,7 +312,10 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 projects,
                 upstream_caches,
                 public: c.public,
-                created_by: name_or_blank(&username, c.created_by),
+                created_by: c
+                    .created_by
+                    .map(|user| name_or_blank(&username, user))
+                    .unwrap_or_default(),
                 roles,
                 members,
                 teams,
@@ -458,7 +461,10 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 auto_add_task_defaults: (c.auto_add_task_defaults
                     != gradient_types::git_host::AutoAddedTaskDefaults::default())
                 .then(|| c.auto_add_task_defaults.clone().into()),
-                created_by: name_or_blank(&username, c.created_by),
+                created_by: c
+                    .created_by
+                    .map(|user| name_or_blank(&username, user))
+                    .unwrap_or_default(),
             },
         );
     }
@@ -520,7 +526,10 @@ fn export_project(
         allow_exec_in_build_requests: project.allow_exec_in_build_requests,
         enable_nix_channels: project.enable_nix_channels,
         nix_channels: None,
-        created_by: name_or_blank(username, project.created_by),
+        created_by: project
+            .created_by
+            .map(|user| name_or_blank(username, user))
+            .unwrap_or_default(),
         members,
         teams,
         owner_team: None,
@@ -545,7 +554,10 @@ fn export_task(
             .map(|pattern| pattern.trim().to_owned())
             .collect(),
         active: task.active,
-        created_by: name_or_blank(username, task.created_by),
+        created_by: task
+            .created_by
+            .map(|user| name_or_blank(username, user))
+            .unwrap_or_default(),
         keep_evaluations: task.keep_evaluations,
         triggers: None,
         concurrency: task.concurrency,

@@ -19,7 +19,7 @@ fn action_with(action_type: ActionType, events: serde_json::Value) -> MTaskActio
         events,
         active: true,
         last_fired_at: None,
-        created_by: UserId::new(Uuid::nil()),
+        created_by: Some(UserId::new(Uuid::nil())),
         created_at: chrono::Utc::now().naive_utc(),
         updated_at: chrono::Utc::now().naive_utc(),
     }

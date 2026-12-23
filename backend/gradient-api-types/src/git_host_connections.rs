@@ -141,7 +141,7 @@ pub struct GitHostConnectionResponse {
     pub has_access_token: bool,
     pub allowed_ips: Vec<String>,
     pub installation_id: Option<i64>,
-    pub created_by: UserId,
+    pub created_by: Option<UserId>,
     pub created_at: chrono::NaiveDateTime,
     pub generated_secret: Option<String>,
 }

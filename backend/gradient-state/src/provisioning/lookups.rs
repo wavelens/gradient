@@ -162,10 +162,10 @@ impl StateFileManagedUserIdsByUsername {
         &self,
         username: &str,
         owner: &str,
-        existing_entity_created_by_user_id: Option<UserId>,
-    ) -> Result<UserId, DynError> {
+        existing_entity_created_by_user_id: Option<Option<UserId>>,
+    ) -> Result<Option<UserId>, DynError> {
         if let Some(user_id) = self.0.get(&username.to_lowercase()).copied() {
-            return Ok(user_id);
+            return Ok(Some(user_id));
         }
         if username.is_empty() {
             return existing_entity_created_by_user_id.ok_or_else(|| {
@@ -177,7 +177,7 @@ impl StateFileManagedUserIdsByUsername {
                 tracing::warn!(
                     username,
                     owner,
-                    %existing_entity_created_by_user_id,
+                    ?existing_entity_created_by_user_id,
                     "Keep the creator stored on the existing entity. An account from another origin can have the same username as the declared creator. The state file can't use that account. See the earlier conflict error."
                 );
                 Ok(existing_entity_created_by_user_id)

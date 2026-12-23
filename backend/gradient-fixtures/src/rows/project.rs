@@ -22,7 +22,7 @@ pub fn project() -> project::Model {
         display_name: "Test Project".into(),
         public_key: "ssh-ed25519 AAAA test".into(),
         private_key: "encrypted".into(),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }
@@ -43,7 +43,7 @@ pub fn project_with_id(id: ProjectId, slug: &str) -> project::Model {
         public_key: "ssh-ed25519 AAAA test".into(),
         private_key: "encrypted".into(),
         git_credential_hosts: vec!["example.invalid".into()],
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }
@@ -59,7 +59,7 @@ pub fn task() -> task::Model {
         repository: "https://github.com/test/repo".into(),
         wildcard: "*".into(),
         last_check_at: test_date(),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         keep_evaluations: 10,
         concurrency: ConcurrencyPolicy::Skip,
@@ -119,7 +119,7 @@ pub fn project_named(name: &str) -> project::Model {
         id: ProjectId::now_v7(),
         name: name.to_string(),
         display_name: format!("{} display", name),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }
@@ -160,7 +160,7 @@ pub fn build_request_task(id: TaskId) -> task::Model {
         repository: "build-request".into(),
         wildcard: "*".into(),
         last_check_at: chrono::NaiveDateTime::default(),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: chrono::Utc::now().naive_utc(),
         managed: true,
         keep_evaluations: 30,

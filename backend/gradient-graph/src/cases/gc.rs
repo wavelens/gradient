@@ -884,7 +884,8 @@ async fn c13_pinned_claim_keeps_shared_path_until_unpinned_then_gc_retires_path(
         .await
         .expect("the cache reads")
         .expect("cache C1 exists")
-        .created_by;
+        .created_by
+        .expect("cache C1 has a creator");
     let pinned = set_claim_pin_timestamp_and_user_for_cached_path_hashes(
         &case.ctx.worker_db,
         c1,

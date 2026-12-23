@@ -93,7 +93,7 @@ pub struct Model {
     pub github_installation_id: Option<i64>,
     #[sea_orm(column_type = "Text", nullable)]
     pub account_login: Option<String>,
-    pub created_by: UserId,
+    pub created_by: Option<UserId>,
     pub created_at: NaiveDateTime,
     pub managed: bool,
     pub refused_signature_count: i64,

@@ -6,6 +6,7 @@
 
 use axum::http::StatusCode;
 use axum_test::TestServer;
+use gradient_db::rows::insert;
 use gradient_db::users::{ValidatedNewUser, insert_user_account};
 use gradient_entity::team_user::{TeamMemberSource, TeamRole};
 use gradient_entity::{team, team_user, user};
@@ -317,21 +318,41 @@ async fn scim_delete_user_soft_disables() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn scim_delete_user_hard_deletes() {
-    let u = scim_user("frank@example.com", true);
-    let db = mock_db()
-        .append_query_results([vec![u.clone()]])
-        .append_exec_results([MockExecResult {
-            last_insert_id: 0,
-            rows_affected: 1,
-        }])
-        .into_connection();
-    let s = scim_server_with(db, true);
+    let db = TestDatabase::create().await;
+    let u = insert::<user::Entity, _>(&db.connection(), scim_user("frank@example.com", true))
+        .await
+        .expect("the user is written");
+    let s = scim_server_with(db.connection(), true);
     let res = s
         .delete(&format!("/scim/v2/Users/{}", u.id))
         .add_header("Authorization", auth_header())
         .await;
 
     res.assert_status(StatusCode::NO_CONTENT);
+    assert!(db.rows::<user::Entity>().await.is_empty());
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hard_delete_refused_disables_user() {
+    let db = TestDatabase::create().await;
+    let u = insert::<user::Entity, _>(&db.connection(), scim_user("grace@example.com", true))
+        .await
+        .expect("the user is written");
+    db.execute(
+        "CREATE TABLE refusing (\"user\" uuid REFERENCES \"user\"(id)); \
+         INSERT INTO refusing SELECT id FROM \"user\"",
+    )
+    .await;
+    let s = scim_server_with(db.connection(), true);
+    let res = s
+        .delete(&format!("/scim/v2/Users/{}", u.id))
+        .add_header("Authorization", auth_header())
+        .await;
+
+    res.assert_status(StatusCode::NO_CONTENT);
+    assert!(!db.rows::<user::Entity>().await[0].active);
+    db.finish().await;
 }
 
 fn scim_team() -> team::Model {

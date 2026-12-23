@@ -25,7 +25,7 @@ pub struct Model {
     pub secret: String,
     pub events: Json,
     pub active: bool,
-    pub created_by: UserId,
+    pub created_by: Option<UserId>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
     pub last_fired_at: Option<NaiveDateTime>,

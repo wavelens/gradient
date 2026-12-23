@@ -82,6 +82,7 @@ mod m20270320_000000_git_hosts_add_pending_approval_and_installer_github_user_id
 mod m20270321_000000_git_hosts_add_first_failed_at_to_pending_delivery;
 mod m20270322_000000_git_hosts_add_and_fill_evaluation_is_from_fork_pull_request;
 mod m20270329_000000_accounts_add_team_roles_to_access_views;
+mod m20270329_000001_accounts_created_by_null_on_user_delete;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -251,6 +252,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270321_000000_git_hosts_add_first_failed_at_to_pending_delivery::Migration),
             Box::new(m20270322_000000_git_hosts_add_and_fill_evaluation_is_from_fork_pull_request::Migration),
             Box::new(m20270329_000000_accounts_add_team_roles_to_access_views::Migration),
+            Box::new(m20270329_000001_accounts_created_by_null_on_user_delete::Migration),
         ]
     }
 }

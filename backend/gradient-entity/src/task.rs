@@ -28,7 +28,7 @@ pub struct Model {
     pub last_evaluation: Option<EvaluationId>,
     pub last_check_at: NaiveDateTime,
     pub force_evaluation: bool,
-    pub created_by: UserId,
+    pub created_by: Option<UserId>,
     pub created_at: NaiveDateTime,
     pub managed: bool,
     pub keep_evaluations: i32,

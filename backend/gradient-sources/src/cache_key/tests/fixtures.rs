@@ -30,7 +30,7 @@ pub fn make_cache(name: &str, public_key: &str, private_key: &str) -> MCache {
         public_key: public_key.to_string(),
         private_key: private_key.to_string(),
         public: false,
-        created_by: gradient_types::ids::UserId::nil(),
+        created_by: Some(gradient_types::ids::UserId::nil()),
         created_at: NaiveDateTime::default(),
         managed: false,
         max_storage_gb: 0,

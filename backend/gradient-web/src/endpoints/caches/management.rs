@@ -234,7 +234,7 @@ pub async fn put(
             private_key,
             public: body.public.unwrap_or(false),
             owner_team,
-            created_by: user.id,
+            created_by: Some(user.id),
             created_at: gradient_types::now(),
             max_storage_gb,
             pull_through: body.pull_through.unwrap_or(true),
@@ -289,16 +289,18 @@ pub(crate) async fn insert_cache_with_upstream_and_admin(
     )
     .await?;
 
-    gradient_db::rows::insert::<ECacheUser, _>(
-        tx,
-        MCacheUser {
-            id: CacheUserId::now_v7(),
-            cache: cache.id,
-            user: cache.created_by,
-            role: BASE_CACHE_ROLE_ADMIN_ID,
-        },
-    )
-    .await?;
+    if let Some(user) = cache.created_by {
+        gradient_db::rows::insert::<ECacheUser, _>(
+            tx,
+            MCacheUser {
+                id: CacheUserId::now_v7(),
+                cache: cache.id,
+                user,
+                role: BASE_CACHE_ROLE_ADMIN_ID,
+            },
+        )
+        .await?;
+    }
 
     Ok(cache)
 }

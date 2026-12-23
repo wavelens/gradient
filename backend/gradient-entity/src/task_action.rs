@@ -23,7 +23,7 @@ pub struct Model {
     pub events: Json,
     pub active: bool,
     pub last_fired_at: Option<NaiveDateTime>,
-    pub created_by: UserId,
+    pub created_by: Option<UserId>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
 }

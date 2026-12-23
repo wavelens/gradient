@@ -397,7 +397,7 @@ impl TestDatabase {
             peer_id: project,
             worker_id: format!("producer-{project}"),
             token_hash: format!("token-producer-{project}"),
-            created_by: Some(owner),
+            created_by: owner,
             created_at: crate::test_date(),
             ..crate::rows::worker_registration(false, true)
         }

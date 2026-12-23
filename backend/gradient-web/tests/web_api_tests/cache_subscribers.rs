@@ -24,7 +24,7 @@ fn public_cache() -> cache::Model {
         display_name: "Main".into(),
         active: true,
         public: true,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }

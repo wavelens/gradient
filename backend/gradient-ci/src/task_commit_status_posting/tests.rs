@@ -48,7 +48,7 @@ async fn reporter_for_task_with_an_instance_connection_exists_only_after_a_repos
             git_host_type: GitHostType::GitHub,
             reports_status: true,
             access_token: Some(access_token),
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: gradient_fixtures::test_date(),
             ..Default::default()
         },

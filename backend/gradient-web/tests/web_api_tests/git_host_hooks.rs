@@ -157,7 +157,7 @@ fn project_row(name: &str) -> gradient_entity::project::Model {
         display_name: "Test Project".into(),
         public_key: "ssh-ed25519 AAAA test".into(),
         private_key: "encrypted".into(),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: fixture_date(),
         ..Default::default()
     }
@@ -174,7 +174,7 @@ fn test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(
         base_url: Some("https://gitea.example.com".into()),
         secret: Some(secret_ciphertext.to_string()),
         receives_events: true,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: fixture_date(),
         ..Default::default()
     }
@@ -190,7 +190,7 @@ fn build_instance_wide_git_host_connection_row_for_github_app_installation()
         receives_events: true,
         reports_status: true,
         github_installation_id: Some(9999),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: fixture_date(),
         ..Default::default()
     }
@@ -220,7 +220,7 @@ fn task_row_with(
         repository: repository.into(),
         wildcard: "*".into(),
         last_check_at: fixture_date(),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: fixture_date(),
         keep_evaluations: 10,
         concurrency: ConcurrencyPolicy::Skip,
@@ -266,7 +266,7 @@ fn cache_row() -> gradient_entity::cache::Model {
         display_name: "Test Cache".into(),
         active: true,
         priority: 10,
-        created_by: UserId::nil(),
+        created_by: Some(UserId::nil()),
         created_at: fixture_date(),
         ..Default::default()
     }
@@ -1700,7 +1700,7 @@ async fn create_test_database_with_pending_fork_pull_request_approval_and_mock_g
             access_token: Some(encrypt_webhook_secret(&crypt, "token").unwrap()),
             receives_events: true,
             reports_status: true,
-            created_by: gradient_fixtures::ids::user_id(),
+            created_by: Some(gradient_fixtures::ids::user_id()),
             created_at: gradient_fixtures::test_date(),
             ..Default::default()
         },

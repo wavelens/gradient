@@ -27,7 +27,7 @@ fn cache_row(name: &str, public: bool) -> cache::Model {
         public_key: "pk".into(),
         private_key: "sk".into(),
         public,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }

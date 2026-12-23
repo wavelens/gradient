@@ -88,7 +88,7 @@ async fn create_test_database_with_user_project_task_gitea_webhook_secret_push_t
             base_url: Some(git_server_base_url.into()),
             secret: Some(encrypt_secret_with_file(&crypt, plaintext_secret).unwrap()),
             receives_events: true,
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: test_date(),
             ..Default::default()
         },
@@ -868,7 +868,7 @@ async fn create_test_database_with_project_task_and_approval_required_pull_reque
             access_token: Some(encrypt_secret_with_file(&crypt, "token").unwrap()),
             receives_events: true,
             reports_status: true,
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: test_date(),
             ..Default::default()
         },
@@ -2134,7 +2134,7 @@ async fn a_task_polls_while_its_github_app_connection_sends_no_events() {
             git_host_type: GitHostType::GitHub,
             receives_events: true,
             github_installation_id: Some(9999),
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: test_date(),
             ..Default::default()
         },
@@ -2249,7 +2249,7 @@ async fn a_dismissed_review_and_a_deleted_merge_queue_branch_stop_their_evaluati
             git_host_type: GitHostType::GitHub,
             receives_events: true,
             github_installation_id: Some(9999),
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: test_date(),
             ..Default::default()
         },
@@ -2429,7 +2429,7 @@ async fn an_installation_event_for_a_declared_installation_links_no_task_and_kee
             reports_status: true,
             github_installation_id: Some(9999),
             account_login: Some("old-name".into()),
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: test_date(),
             managed: true,
             ..Default::default()

@@ -898,7 +898,7 @@ mod tests {
             url: "https://example.com/hook".into(),
             events: serde_json::json!([]),
             active: true,
-            created_by: user.id,
+            created_by: Some(user.id),
             ..Default::default()
         }
         .into_active_model()

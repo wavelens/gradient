@@ -33,7 +33,7 @@ fn authorized_db_with_task(session_id: SessionId, task: task::Model) -> MockData
             display_name: "Test Project".into(),
             public_key: "ssh-ed25519 AAAA test".into(),
             private_key: "encrypted".into(),
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: test_date(),
             ..Default::default()
         }]])

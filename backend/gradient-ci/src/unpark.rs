@@ -182,7 +182,7 @@ mod tests {
             name: "p".into(),
             active: true,
             wildcard: "*".into(),
-            created_by: gradient_types::ids::UserId::nil(),
+            created_by: Some(gradient_types::ids::UserId::nil()),
             keep_evaluations: 10,
             concurrency: ConcurrencyPolicy::Skip,
             ..Default::default()

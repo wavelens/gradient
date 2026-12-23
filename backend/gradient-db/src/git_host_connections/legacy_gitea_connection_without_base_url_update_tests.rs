@@ -28,7 +28,7 @@ async fn create_test_database_with_user_and_gitea_connection_without_base_url()
             base_url: None,
             receives_events: true,
             reports_status: true,
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: gradient_fixtures::test_date(),
             ..Default::default()
         },

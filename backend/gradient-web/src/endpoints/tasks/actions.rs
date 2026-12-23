@@ -372,7 +372,7 @@ pub async fn create_action(
         config: serde_json::to_value(&stored_config).context("serialize the action config")?,
         events: serde_json::to_value(&body.events).context("serialize the action events")?,
         active: body.active,
-        created_by: user.id,
+        created_by: Some(user.id),
         created_at: now,
         updated_at: now,
         ..Default::default()

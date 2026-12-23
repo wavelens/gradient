@@ -61,7 +61,7 @@ async fn insert_shared_connection(
         name: "shared".into(),
         display_name: "Shared".into(),
         git_host_type,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: gradient_fixtures::test_date(),
         ..Default::default()
     }

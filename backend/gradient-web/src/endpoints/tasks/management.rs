@@ -250,7 +250,8 @@ pub async fn put(
     .await?;
 
     let tx = state.web_db.inner().begin().await?;
-    let task = create_task_with_triggers(&tx, &state.db(), &audit, &user, &project, body).await?;
+    let task =
+        create_task_with_triggers(&tx, &state.db(), &audit, Some(user.id), &project, body).await?;
     tx.commit().await?;
 
     write_task_creation_audit_log(&audit, &task).await;
@@ -266,7 +267,7 @@ pub(crate) async fn create_task_with_triggers(
     tx: &DatabaseTransaction,
     db: &DbContext,
     audit: &Audit,
-    user: &MUser,
+    creator: Option<UserId>,
     project: &MProject,
     body: MakeTaskRequest,
 ) -> WebResult<MTask> {
@@ -298,7 +299,7 @@ pub(crate) async fn create_task_with_triggers(
         &GitHubPushGrantInputs {
             github: &GitHubAppRepositoryGrant::new(&db.user_supplied_url_http_client, &db.config),
             audit,
-            user: user.id,
+            user: creator,
         },
         project,
         &repository,
@@ -329,7 +330,7 @@ pub(crate) async fn create_task_with_triggers(
             repository,
             wildcard,
             last_check_at: *NULL_TIME,
-            created_by: user.id,
+            created_by: creator,
             created_at: now,
             keep_evaluations: db.config.eval.default_keep_evaluations(),
             concurrency: body.concurrency.unwrap_or_default(),
@@ -900,7 +901,7 @@ pub async fn duplicate_task(
         last_evaluation: None,
         last_check_at: *NULL_TIME,
         force_evaluation: false,
-        created_by: user.id,
+        created_by: Some(user.id),
         created_at: now,
         managed: false,
         last_fetch_at: None,
@@ -938,7 +939,7 @@ pub async fn duplicate_task(
             id: TaskActionId::now_v7(),
             task: copy.id,
             last_fired_at: None,
-            created_by: user.id,
+            created_by: Some(user.id),
             created_at: now,
             updated_at: now,
             ..action

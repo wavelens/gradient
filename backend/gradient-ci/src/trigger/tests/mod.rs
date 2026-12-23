@@ -637,7 +637,7 @@ async fn task_with_open_pr_action_and_tracked_input(
         .await
         .expect("the task");
     MTaskAction {
-        created_by: gradient_fixtures::rows::user().id,
+        created_by: Some(gradient_fixtures::rows::user().id),
         ..open_pr_action(task.id)
     }
     .into_active_model()

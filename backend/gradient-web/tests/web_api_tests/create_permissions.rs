@@ -21,7 +21,7 @@ fn cache_row(name: &str) -> cache::Model {
         id: CacheId::now_v7(),
         name: name.to_string(),
         display_name: format!("{} display", name),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }

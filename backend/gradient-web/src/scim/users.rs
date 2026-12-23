@@ -243,7 +243,7 @@ pub async fn patch(
     operation_id = "scimDeleteUser",
     tag = "scim",
     summary = "Deprovision a SCIM user",
-    description = "Soft-disables the user (`active=false`) by default; hard-deletes (cascade)\nwhen `GRADIENT_SCIM_HARD_DELETE=true`.",
+    description = "Deactivates the user (`active=false`).\n`GRADIENT_SCIM_HARD_DELETE=true` can also delete the account and its memberships.\nThe account stays deactivated when the deletion fails.",
     params(("id" = String, Path)),
     responses((status = NO_CONTENT, description = "User deprovisioned"), ScimError)
 )]
@@ -258,16 +258,17 @@ pub async fn delete(
         .as_ref()
         .map(|s| s.hard_delete)
         .unwrap_or(false);
-    if hard {
-        gradient_db::users::delete_by_id(state.web_db.inner(), u.id).await?;
-    } else {
-        let mut active: UserActive = u.into();
-        active.active = Set(false);
-        gradient_db::users::update_user_and_delete_credentials_when_inactive(
-            state.web_db.inner(),
-            active,
-        )
-        .await?;
+    let mut active: UserActive = u.into();
+    active.active = Set(false);
+    let user = gradient_db::users::update_user_and_delete_credentials_when_inactive(
+        state.web_db.inner(),
+        active,
+    )
+    .await?;
+    if hard
+        && let Err(error) = gradient_db::users::delete_by_id(state.web_db.inner(), user.id).await
+    {
+        tracing::warn!(user = %user.id, %error, "Deleting the account failed. The account is still deactivated.");
     }
 
     Ok(StatusCode::NO_CONTENT)

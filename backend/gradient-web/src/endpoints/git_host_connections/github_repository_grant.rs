@@ -75,7 +75,7 @@ impl RepositoryPushPermission for GitHubAppRepositoryGrant<'_> {
 pub(crate) struct GitHubPushGrantInputs<'a, P: RepositoryPushPermission> {
     pub(crate) github: &'a P,
     pub(crate) audit: &'a Audit,
-    pub(crate) user: UserId,
+    pub(crate) user: Option<UserId>,
 }
 
 impl<P: RepositoryPushPermission> GitHubPushGrantInputs<'_, P> {
@@ -201,18 +201,22 @@ pub(crate) async fn create_repository_grant_from_github_push_access(
     {
         let grant_of_other_user =
             find_write_grant_without_admin_or_auto(connection, &owner_and_name, grants)
-                .filter(|grant| grant.created_by != Some(inputs.user));
+                .filter(|grant| grant.created_by != inputs.user);
         if let Some(grant) = grant_of_other_user
-            && let Some(github_user_id) = linked_github_user_id(db, inputs.user).await?
+            && let Some(user) = inputs.user
+            && let Some(github_user_id) = linked_github_user_id(db, user).await?
             && let Ok(UserPushAccess::CanPush) = inputs
                 .can_push(installation_id, github_user_id, &owner_and_name)
                 .await
         {
-            take_over_as_push_grant(db, grant, inputs.user).await?;
+            take_over_as_push_grant(db, grant, user).await?;
         }
         return Ok(GrantExists);
     }
-    let Some(github_user_id) = linked_github_user_id(db, inputs.user).await? else {
+    let Some(user) = inputs.user else {
+        return Ok(NoLinkedGithubAccount);
+    };
+    let Some(github_user_id) = linked_github_user_id(db, user).await? else {
         return Ok(NoLinkedGithubAccount);
     };
     match inputs
@@ -237,7 +241,7 @@ pub(crate) async fn create_repository_grant_from_github_push_access(
             repository_owner: &owner_and_name.owner,
             repository_name: Some(&owner_and_name.name),
             source: RepositoryGrantSource::WriteAccess,
-            created_by: Some(inputs.user),
+            created_by: Some(user),
         },
     )
     .await?;
@@ -339,7 +343,7 @@ mod tests {
                 reports_status: true,
                 github_installation_id: Some(9999),
                 account_login: Some("acme".into()),
-                created_by: user_id(),
+                created_by: Some(user_id()),
                 created_at: test_date(),
                 ..Default::default()
             },
@@ -364,7 +368,7 @@ mod tests {
         let inputs = GitHubPushGrantInputs {
             github,
             audit: &audit,
-            user: user_id(),
+            user: Some(user_id()),
         };
         create_repository_grant_from_github_push_access(
             db, &inputs, connection, project, repository,

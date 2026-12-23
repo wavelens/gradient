@@ -50,7 +50,7 @@ fn cache_row() -> cache::Model {
         public_key: "pk".into(),
         private_key: "sk".into(),
         public: true,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }

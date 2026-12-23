@@ -550,7 +550,7 @@ async fn create_connection_from_sign_in(
         account_login: None,
         installer_github_user_id: None,
         pending_approval: false,
-        created_by: user,
+        created_by: Some(user),
         created_at: now,
         managed: false,
         refused_signature_count: 0,

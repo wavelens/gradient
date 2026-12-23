@@ -177,7 +177,7 @@ pub(crate) async fn create_repository_task_cache_and_evaluation(
         tx,
         db,
         audit,
-        caller.user,
+        Some(caller.user.id),
         project,
         MakeTaskRequest {
             name: Some(first_available_task_name(tx, project.id, &project.name).await?),
@@ -298,7 +298,7 @@ async fn create_cache_for_caller(
             priority: 50,
             public_key,
             private_key,
-            created_by: user.id,
+            created_by: Some(user.id),
             created_at: gradient_types::now(),
             pull_through: true,
             ..Default::default()

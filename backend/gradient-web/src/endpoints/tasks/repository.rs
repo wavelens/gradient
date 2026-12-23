@@ -549,7 +549,7 @@ pub async fn save_task_repository_connection_and_commit_status(
                         &db.config,
                     ),
                     audit: &audit,
-                    user: user.id,
+                    user: Some(user.id),
                 },
                 &project,
                 &task,

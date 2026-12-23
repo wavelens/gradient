@@ -560,7 +560,7 @@ mod repository_grant_postgres_tests {
                 name: format!("connection-{id}"),
                 display_name: "connection".into(),
                 git_host_type: GitHostType::GitHub,
-                created_by: user_id(),
+                created_by: Some(user_id()),
                 created_at: gradient_fixtures::test_date(),
                 ..Default::default()
             },

@@ -663,7 +663,7 @@ async fn create_task_seeds_default_polling_trigger() {
         repository: "https://github.com/test/repo".into(),
         wildcard: "*".into(),
         last_check_at: test_date(),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         keep_evaluations: 30,
         concurrency: ConcurrencyPolicy::Skip,

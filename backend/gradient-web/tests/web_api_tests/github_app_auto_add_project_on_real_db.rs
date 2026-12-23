@@ -79,7 +79,7 @@ async fn instance() -> Instance {
             reports_status: true,
             github_installation_id: Some(9999),
             account_login: Some("acme".into()),
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: test_date(),
             ..Default::default()
         },
@@ -203,7 +203,7 @@ async fn other_fields_unknown_projects_and_other_git_hosts_are_refused() {
             git_host_type: GitHostType::Gitea,
             base_url: Some("https://gitea.example.com".into()),
             reports_status: true,
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: test_date(),
             ..Default::default()
         },

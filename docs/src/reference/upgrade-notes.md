@@ -312,6 +312,11 @@ ORDER BY cache.name, stored.package;
 - Sign-ins with an unconfirmed email address now get the code `email_not_verified`.
 - Requests for a new verification email get the same response for every account.
 
+### Deleted Accounts
+
+- SCIM can now delete an account that created a project, cache, task, action, webhook, or connection to a Git host. These entries remain and `created_by` can be `null` in API responses.
+- CLIs before 2.2 cannot read lists of projects, caches and tasks with a `null` in `created_by`. Update them before the first deletion of such an account.
+
 ### Job Tokens and Project Keys
 
 - Job tokens act as the project. A job can continue after the person who started the evaluation left the project. That person's rights outside the project no longer apply. Deactivation of an account revokes the tokens of running jobs that the person started.

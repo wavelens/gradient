@@ -127,7 +127,7 @@ fn build_gitea_git_host_connection_for_project_with_event_and_status_flags(
         access_token: reports_status.then(|| "encrypted".into()),
         receives_events: true,
         reports_status,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }
@@ -3870,7 +3870,7 @@ async fn completing_oauth2_connection_stores_exactly_one_git_host_connection_for
     let stored = read_stored_codeberg_git_host_connection_rows(&setup.s).await;
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].project, Some(project_id()));
-    assert_eq!(stored[0].created_by, user_id());
+    assert_eq!(stored[0].created_by, Some(user_id()));
     let audited = setup
         .s
         .db
@@ -4412,7 +4412,7 @@ fn make_instance_github_app_connection() -> git_host_connection::Model {
         reports_status: true,
         github_installation_id: Some(4242),
         account_login: Some("acme".into()),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }

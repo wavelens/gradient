@@ -36,7 +36,7 @@ pub fn cache_with_id(id: CacheId, slug: &str, owner: UserId) -> cache::Model {
         priority: 30,
         public_key: "ssh-ed25519 AAAA test".into(),
         private_key: "encrypted".into(),
-        created_by: owner,
+        created_by: Some(owner),
         created_at: test_date(),
         ..Default::default()
     }

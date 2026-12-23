@@ -96,7 +96,7 @@ fn test_project_gitea_git_host_connection_for_webhook_events() -> git_host_conne
         base_url: Some("https://gitea.example.com".into()),
         secret: Some("encrypted".into()),
         receives_events: true,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }
@@ -382,7 +382,7 @@ fn test_project_github_app_installation_git_host_connection_for_webhook_events()
         receives_events: true,
         github_installation_id: Some(9999),
         account_login: Some("acme".into()),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }
@@ -582,7 +582,7 @@ async fn duplicating_a_task_copies_settings_triggers_and_actions_onto_the_new_br
             config: json!({ "type": "send_web_request", "url": "https://hooks.example.com" }),
             events: json!(["evaluation.failed"]),
             active: true,
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: test_date(),
             updated_at: test_date(),
             ..Default::default()

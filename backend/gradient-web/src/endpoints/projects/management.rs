@@ -288,7 +288,7 @@ pub async fn put(
             public: body.public.unwrap_or(false),
             hide_build_requests: body.hide_build_requests.unwrap_or(false),
             owner_team,
-            created_by: user.id,
+            created_by: Some(user.id),
             created_at: gradient_types::now(),
             ..Default::default()
         },
@@ -386,16 +386,18 @@ pub(crate) async fn insert_project_with_memberships(
         .await
         .map_err(|e| WebError::from_db_err(e, Resource::ProjectName))?;
 
-    gradient_db::rows::insert::<EProjectUser, _>(
-        tx,
-        MProjectUser {
-            id: ProjectUserId::now_v7(),
-            project: project.id,
-            user: project.created_by,
-            role: BASE_ROLE_ADMIN_ID,
-        },
-    )
-    .await?;
+    if let Some(user) = project.created_by {
+        gradient_db::rows::insert::<EProjectUser, _>(
+            tx,
+            MProjectUser {
+                id: ProjectUserId::now_v7(),
+                project: project.id,
+                user,
+                role: BASE_ROLE_ADMIN_ID,
+            },
+        )
+        .await?;
+    }
 
     let owner_grant = gradient_db::teams::grants::upsert_project_owner_team_grant(
         tx,

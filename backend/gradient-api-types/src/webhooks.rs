@@ -82,7 +82,7 @@ pub struct WebhookResponse {
     pub active: bool,
     pub last_fired_at: Option<chrono::NaiveDateTime>,
     pub last_delivery: Option<WebhookNewestDeliveryAttemptSummary>,
-    pub created_by: UserId,
+    pub created_by: Option<UserId>,
     pub created_at: chrono::NaiveDateTime,
     pub updated_at: chrono::NaiveDateTime,
 }

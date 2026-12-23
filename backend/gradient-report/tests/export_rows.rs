@@ -499,7 +499,7 @@ async fn seed_credential_rows(db: &TestDatabase) -> Vec<String> {
         secret: Some("credential-webhook-secret".into()),
         access_token: Some("credential-access-token".into()),
         encrypted_refresh_token: Some("credential-refresh-token".into()),
-        created_by: owner,
+        created_by: Some(owner),
         created_at: now,
         ..Default::default()
     }

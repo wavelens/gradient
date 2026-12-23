@@ -13,8 +13,6 @@ use crate::endpoints::tasks::management::{
 };
 use crate::endpoints::tasks::triggers::DEFAULT_PULL_REQUEST_ACTIONS;
 use crate::error::WebResult;
-use crate::helpers::OptionExt;
-use crate::resource::Resource;
 use anyhow::Context;
 use gradient_api_types::MakeTaskRequest;
 use gradient_core::FlakeNixAnswerCache;
@@ -397,16 +395,13 @@ async fn insert_task_if_repository_untracked(
     if has_allowed_repository_task(tx, &connection, url).await? {
         return Ok(TaskCreationOutcome::AlreadyTracked);
     }
-    let user = by_id::<EUser, _>(tx, connection.created_by)
-        .await?
-        .or_not_found(Resource::User)?;
     ensure_repository_grant(tx, &connection, &project, url).await?;
     let defaults = connection.auto_add_task_defaults.clone();
     let task = create_task_with_triggers(
         tx,
         db,
         audit,
-        &user,
+        connection.created_by,
         &project,
         MakeTaskRequest {
             name: None,
@@ -469,7 +464,7 @@ async fn ensure_repository_grant(
             repository_owner: &repository.owner,
             repository_name: Some(&repository.name),
             source: RepositoryGrantSource::AutoAddProject,
-            created_by: Some(connection.created_by),
+            created_by: connection.created_by,
         },
     )
     .await?;
@@ -555,7 +550,7 @@ mod tests {
                 reports_status: true,
                 github_installation_id: Some(9999),
                 account_login: Some("acme".into()),
-                created_by: user_id(),
+                created_by: Some(user_id()),
                 created_at: test_date(),
                 auto_add_project_id: auto_add.then_some(project.id),
                 ..Default::default()
@@ -671,7 +666,7 @@ mod tests {
             )
         );
         assert_eq!(task.git_host_connection, Some(connection.id));
-        assert_eq!(task.created_by, user_id());
+        assert_eq!(task.created_by, Some(user_id()));
         let triggers: Vec<_> = test_db
             .rows::<ETaskTrigger>()
             .await

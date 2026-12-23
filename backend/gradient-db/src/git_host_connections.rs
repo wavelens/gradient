@@ -430,7 +430,7 @@ mod tests {
                     id,
                     name: name.into(),
                     display_name: name.into(),
-                    created_by: user_id(),
+                    created_by: Some(user_id()),
                     created_at: gradient_fixtures::test_date(),
                     base_url: Some("https://gitea.example.com".into()),
                     ..Default::default()

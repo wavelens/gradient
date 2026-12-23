@@ -128,7 +128,7 @@ mod tests {
             allow_exec_in_build_requests: false,
             enable_nix_channels: false,
             git_credential_hosts: Vec::new(),
-            created_by: gradient_types::ids::UserId::nil(),
+            created_by: Some(gradient_types::ids::UserId::nil()),
             created_at: NaiveDateTime::default(),
             managed: false,
         }

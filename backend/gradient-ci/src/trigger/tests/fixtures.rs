@@ -18,7 +18,7 @@ pub fn make_task() -> MTask {
         display_name: "Test Task".into(),
         repository: "https://github.com/test/repo".into(),
         wildcard: "*".into(),
-        created_by: UserId::nil(),
+        created_by: Some(UserId::nil()),
         keep_evaluations: 10,
         concurrency: ConcurrencyPolicy::Skip,
         ..Default::default()

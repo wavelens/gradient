@@ -31,7 +31,7 @@ fn cache_row(name: &str) -> cache::Model {
         active: true,
         display_name: format!("{} display", name),
         priority: 30,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }

@@ -169,7 +169,7 @@ impl Shape {
             events: serde_json::json!([]),
             active: true,
             last_fired_at: None,
-            created_by,
+            created_by: Some(created_by),
             created_at: test_date(),
             updated_at: test_date(),
         });

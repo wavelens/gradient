@@ -478,7 +478,7 @@ pub(crate) async fn create(
         account_login: None,
         installer_github_user_id: None,
         pending_approval: false,
-        created_by: user,
+        created_by: Some(user),
         created_at: gradient_types::now(),
         managed: false,
         refused_signature_count: 0,
@@ -1129,7 +1129,7 @@ mod tests {
                 reports_status: true,
                 github_installation_id: Some(9999),
                 account_login: Some("acme".into()),
-                created_by: gradient_fixtures::ids::user_id(),
+                created_by: Some(gradient_fixtures::ids::user_id()),
                 created_at: gradient_fixtures::test_date(),
                 ..Default::default()
             },

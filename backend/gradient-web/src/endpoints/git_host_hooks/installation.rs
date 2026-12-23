@@ -188,7 +188,7 @@ pub(super) async fn link_installed_repositories(
     let inputs = GitHubPushGrantInputs {
         github: &github,
         audit,
-        user: user.id,
+        user: Some(user.id),
     };
     for full_name in &installed {
         let unlinked = tasks_tracking_repository(db, &format!("https://github.com/{full_name}"))
@@ -450,7 +450,7 @@ mod tests {
                     reports_status: true,
                     github_installation_id: Some(9999),
                     account_login: Some("acme".into()),
-                    created_by: user_id(),
+                    created_by: Some(user_id()),
                     created_at: test_date(),
                     ..Default::default()
                 },

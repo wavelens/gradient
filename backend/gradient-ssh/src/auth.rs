@@ -568,7 +568,7 @@ mod tests {
             gradient_fixtures::rows::cache_with_id(
                 CacheId::now_v7(),
                 "key-cache",
-                project.created_by,
+                gradient_fixtures::ids::user_id(),
             ),
         )
         .await

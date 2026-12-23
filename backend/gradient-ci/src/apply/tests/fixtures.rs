@@ -31,7 +31,7 @@ pub fn make_task_with_concurrency(
         repository: "https://example/r".into(),
         wildcard: "*".into(),
         last_evaluation: last,
-        created_by: UserId::nil(),
+        created_by: Some(UserId::nil()),
         keep_evaluations: 10,
         concurrency,
         ..Default::default()
@@ -89,7 +89,7 @@ fn cache_row(active: bool) -> gradient_entity::cache::Model {
         display_name: "Cache".into(),
         active,
         priority: 10,
-        created_by: UserId::nil(),
+        created_by: Some(UserId::nil()),
         ..Default::default()
     }
 }

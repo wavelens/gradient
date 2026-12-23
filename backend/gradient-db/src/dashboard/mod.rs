@@ -109,7 +109,7 @@ mod tests {
         let cache = crate::rows::insert::<ECache, _>(&conn, rows::cache())
             .await
             .expect("the cache is written");
-        assert_eq!(cache.created_by, creator.id);
+        assert_eq!(cache.created_by, Some(creator.id));
         rows::insert_cache_creator_admin(&conn, cache.id, creator.id)
             .await
             .expect("the creator role is written");
@@ -193,7 +193,7 @@ mod tests {
         let project = crate::rows::insert::<EProject, _>(
             &conn,
             gradient_entity::project::Model {
-                created_by: cache_role_holder,
+                created_by: Some(cache_role_holder),
                 ..rows::project_with_id(ProjectId::now_v7(), "subscribing-project")
             },
         )

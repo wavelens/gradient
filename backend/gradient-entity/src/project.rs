@@ -24,7 +24,7 @@ pub struct Model {
     pub public: bool,
     pub hide_build_requests: bool,
     pub allow_exec_in_build_requests: bool,
-    pub created_by: UserId,
+    pub created_by: Option<UserId>,
     pub created_at: NaiveDateTime,
     pub managed: bool,
     pub owner_team: Option<TeamId>,

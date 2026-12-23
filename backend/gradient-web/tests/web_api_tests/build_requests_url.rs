@@ -30,7 +30,7 @@ fn reserved_task() -> task::Model {
         repository: "build-request".into(),
         wildcard: "*".into(),
         last_check_at: test_date(),
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         managed: true,
         keep_evaluations: 10,

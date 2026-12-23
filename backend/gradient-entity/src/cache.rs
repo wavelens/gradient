@@ -27,7 +27,7 @@ pub struct Model {
     #[serde(skip_serializing)]
     pub private_key: String,
     pub public: bool,
-    pub created_by: UserId,
+    pub created_by: Option<UserId>,
     pub created_at: NaiveDateTime,
     pub managed: bool,
     #[sea_orm(default_value = "0")]

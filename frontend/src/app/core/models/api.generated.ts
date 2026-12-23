@@ -51,7 +51,7 @@ export interface ActionResponse {
   active: boolean;
   last_fired_at?: string | null;
   last_delivery?: DeliveryListItem | null;
-  created_by: UserId;
+  created_by?: UserId | null;
   created_at: string;
   updated_at: string;
 }
@@ -486,7 +486,7 @@ export interface Cache {
   local_priority?: number | null;
   public_key: string;
   public: boolean;
-  created_by: UserId;
+  created_by?: UserId | null;
   created_at: string;
   managed: boolean;
   max_storage_gb: number;
@@ -527,7 +527,7 @@ export interface CacheResponse {
   pull_through: boolean;
   public_key: string;
   public: boolean;
-  created_by: UserId;
+  created_by?: UserId | null;
   created_at: string;
   managed: boolean;
   owner_team?: TeamNameAndDisplayName | null;
@@ -1673,7 +1673,7 @@ export type GitHostConnectionResponse = GitHostConnectionSummary & {
   has_access_token: boolean;
   allowed_ips: string[];
   installation_id?: number | null;
-  created_by: UserId;
+  created_by?: UserId | null;
   created_at: string;
   generated_secret?: string | null;
 };
@@ -2690,7 +2690,7 @@ export interface ProjectResponse {
   git_credential_hosts: string[];
   managed: boolean;
   owner_team?: TeamNameAndDisplayName | null;
-  created_by: UserId;
+  created_by?: UserId | null;
   created_at: string;
   role?: string | null;
   permissions: Permission[];
@@ -2741,7 +2741,7 @@ export interface ProjectSummary {
   enable_nix_channels: boolean;
   managed: boolean;
   owner_team?: TeamNameAndDisplayName | null;
-  created_by: UserId;
+  created_by?: UserId | null;
   created_at: string;
   running_evaluations: number;
   waiting_evaluations: number;
@@ -3389,7 +3389,7 @@ export interface TaskResponse {
   last_evaluation_status?: EvaluationStatus | null;
   recent_evaluations: HistoryBar[];
   force_evaluation: boolean;
-  created_by: UserId;
+  created_by?: UserId | null;
   created_at: string;
   managed: boolean;
   keep_evaluations: number;
@@ -3852,7 +3852,7 @@ export interface WebhookResponse {
   active: boolean;
   last_fired_at?: string | null;
   last_delivery?: WebhookNewestDeliveryAttemptSummary | null;
-  created_by: UserId;
+  created_by?: UserId | null;
   created_at: string;
   updated_at: string;
 }

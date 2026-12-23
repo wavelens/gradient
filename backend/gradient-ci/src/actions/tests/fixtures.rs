@@ -19,7 +19,7 @@ pub fn action_with(action_type: ActionType, events: Vec<&str>) -> MTaskAction {
         events: json!(events),
         active: true,
         last_fired_at: None,
-        created_by: gradient_types::UserId::new(Uuid::nil()),
+        created_by: Some(gradient_types::UserId::new(Uuid::nil())),
         created_at: gradient_types::now(),
         updated_at: gradient_types::now(),
     }

@@ -52,7 +52,7 @@ pub async fn public_cache_with_narinfo() -> Arc<ServerState> {
         public_key: "test-pub-key".into(),
         private_key: "test-priv-key".into(),
         public: true,
-        created_by: UserId::new(project_id().into_inner()),
+        created_by: Some(UserId::new(project_id().into_inner())),
         created_at: test_date(),
         ..Default::default()
     };
@@ -103,7 +103,7 @@ pub async fn public_cache_state() -> Arc<ServerState> {
         public_key: "test-pub-key".into(),
         private_key: "test-priv-key".into(),
         public: true,
-        created_by: UserId::new(project_id().into_inner()),
+        created_by: Some(UserId::new(project_id().into_inner())),
         created_at: test_date(),
         ..Default::default()
     };
@@ -153,7 +153,7 @@ fn build_test_server_state_with_public_cache_answering_whether_it_serves_fixture
         public_key: "test-pub-key".into(),
         private_key: "test-priv-key".into(),
         public: true,
-        created_by: UserId::new(project_id().into_inner()),
+        created_by: Some(UserId::new(project_id().into_inner())),
         created_at: test_date(),
         ..Default::default()
     };
@@ -192,7 +192,7 @@ fn cache_row_with_visibility(public: bool) -> gradient_entity::cache::Model {
         public_key: "test-pub-key".into(),
         private_key: "test-priv-key".into(),
         public,
-        created_by: UserId::new(project_id().into_inner()),
+        created_by: Some(UserId::new(project_id().into_inner())),
         created_at: test_date(),
         ..Default::default()
     }

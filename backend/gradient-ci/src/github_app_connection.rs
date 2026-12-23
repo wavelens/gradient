@@ -95,7 +95,7 @@ pub async fn upsert_github_app_installation_git_host_connection<C: ConnectionTra
                 account_login: account_login.map(str::to_owned),
                 pending_approval: !approved,
                 installer_github_user_id,
-                created_by: creator,
+                created_by: Some(creator),
                 created_at: chrono::Utc::now().naive_utc(),
                 ..Default::default()
             }

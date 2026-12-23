@@ -383,7 +383,7 @@ async fn test_existing_project_keeps_stored_creator_when_declared_creator_name_b
     let project = MProject {
         id: ProjectId::now_v7(),
         name: "acme".into(),
-        created_by: founder.id,
+        created_by: Some(founder.id),
         ..rows::project()
     }
     .into_active_model()
@@ -409,7 +409,7 @@ async fn test_existing_project_keeps_stored_creator_when_declared_creator_name_b
         .unwrap();
 
     let after = test_db.find::<EProject>(project.id).await.unwrap();
-    assert_eq!(after.created_by, founder.id);
+    assert_eq!(after.created_by, Some(founder.id));
     assert_eq!(after.display_name, "ACME");
     assert!(test_db.rows::<EProjectUser>().await.is_empty());
     test_db.finish().await;
@@ -425,7 +425,7 @@ async fn test_export_and_apply_project_created_by_public_account_keeps_stored_cr
     let project = MProject {
         id: ProjectId::now_v7(),
         name: "acme".into(),
-        created_by: founder.id,
+        created_by: Some(founder.id),
         ..rows::project()
     }
     .into_active_model()
@@ -445,7 +445,7 @@ async fn test_export_and_apply_project_created_by_public_account_keeps_stored_cr
 
     assert!(validation.is_valid, "{:?}", validation.errors);
     let after = test_db.find::<EProject>(project.id).await.unwrap();
-    assert_eq!(after.created_by, founder.id);
+    assert_eq!(after.created_by, Some(founder.id));
     assert!(test_db.rows::<EProjectUser>().await.is_empty());
     test_db.finish().await;
 }
@@ -832,7 +832,7 @@ async fn test_apply_task_cache_and_git_host_connection_created_by_empty_keeps_st
     let project = MProject {
         id: ProjectId::now_v7(),
         name: "acme".into(),
-        created_by: founder.id,
+        created_by: Some(founder.id),
         ..rows::project()
     }
     .into_active_model()
@@ -843,7 +843,7 @@ async fn test_apply_task_cache_and_git_host_connection_created_by_empty_keeps_st
         id: TaskId::now_v7(),
         project: project.id,
         name: "build".into(),
-        created_by: founder.id,
+        created_by: Some(founder.id),
         ..rows::task()
     }
     .into_active_model()
@@ -861,7 +861,7 @@ async fn test_apply_task_cache_and_git_host_connection_created_by_empty_keeps_st
         display_name: "forge".into(),
         base_url: Some("https://git.example.com".into()),
         receives_events: true,
-        created_by: founder.id,
+        created_by: Some(founder.id),
         ..Default::default()
     }
     .into_active_model()
@@ -903,9 +903,9 @@ async fn test_apply_task_cache_and_git_host_connection_created_by_empty_keeps_st
         .find::<EGitHostConnection>(connection.id)
         .await
         .unwrap();
-    assert_eq!(task_after.created_by, founder.id);
+    assert_eq!(task_after.created_by, Some(founder.id));
     assert_eq!(task_after.display_name, "Build");
-    assert_eq!(cache_after.created_by, founder.id);
+    assert_eq!(cache_after.created_by, Some(founder.id));
     assert_eq!(cache_after.display_name, "Store");
     assert!(
         test_db
@@ -914,7 +914,7 @@ async fn test_apply_task_cache_and_git_host_connection_created_by_empty_keeps_st
             .iter()
             .all(|member| member.user != founder.id)
     );
-    assert_eq!(connection_after.created_by, founder.id);
+    assert_eq!(connection_after.created_by, Some(founder.id));
     test_db.finish().await;
 }
 
@@ -929,7 +929,7 @@ async fn apply_state_with_empty_created_by_for_new_project_task_or_cache_fails_a
     MProject {
         id: ProjectId::now_v7(),
         name: "acme".into(),
-        created_by: founder.id,
+        created_by: Some(founder.id),
         ..rows::project()
     }
     .into_active_model()

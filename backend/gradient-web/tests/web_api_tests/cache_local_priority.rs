@@ -43,7 +43,7 @@ fn cache_row(local_priority: Option<i32>) -> gradient_entity::cache::Model {
         public_key: "test-pub-key".into(),
         private_key: "test-priv-key".into(),
         public: true,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }

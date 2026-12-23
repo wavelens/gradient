@@ -48,7 +48,11 @@ fn new_test_upstream_cache_signing_key(crypt_file: &str) -> TestUpstreamCacheSig
     let upstream_cache = cache::Model {
         private_key,
         public_key,
-        ..cache_with_id(CacheId::now_v7(), "upstream", cache().created_by)
+        ..cache_with_id(
+            CacheId::now_v7(),
+            "upstream",
+            gradient_fixtures::ids::user_id(),
+        )
     };
     let serve_url = "https://upstream.example";
     TestUpstreamCacheSigningKey {

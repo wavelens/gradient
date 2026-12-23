@@ -110,7 +110,7 @@ pub struct ActionResponse {
     pub active: bool,
     pub last_fired_at: Option<chrono::NaiveDateTime>,
     pub last_delivery: Option<ActionDeliveryItem>,
-    pub created_by: UserId,
+    pub created_by: Option<UserId>,
     pub created_at: chrono::NaiveDateTime,
     pub updated_at: chrono::NaiveDateTime,
 }
@@ -314,7 +314,7 @@ pub struct TaskResponse {
     pub last_evaluation_status: Option<EvaluationStatus>,
     pub recent_evaluations: Vec<HistoryBar>,
     pub force_evaluation: bool,
-    pub created_by: UserId,
+    pub created_by: Option<UserId>,
     pub created_at: chrono::NaiveDateTime,
     pub managed: bool,
     pub keep_evaluations: i32,

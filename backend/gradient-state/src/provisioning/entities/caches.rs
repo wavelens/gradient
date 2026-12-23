@@ -186,9 +186,10 @@ impl<'a> StateApplicator<'a> {
             // The `created_by` user must always hold the Admin cache role. `PUT /caches` is
             // inserting this row at creation. An empty `members` list otherwise left the cache
             // without any admin.
-            if state_cache.created_by.is_empty() {
+            let Some(created_by_id) = created_by_id.filter(|_| !state_cache.created_by.is_empty())
+            else {
                 continue;
-            }
+            };
             self.ensure_cache_creator_admin(cache_id, created_by_id, &state_cache.name)
                 .await
                 .map_err(|e| {

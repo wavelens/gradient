@@ -1022,7 +1022,7 @@ async fn task_creator_with_only_view_role_cannot_move_task_to_another_project() 
             BASE_ROLE_ADMIN_ID,
         )
         .await;
-    assert_eq!(task.created_by, rows::user().id);
+    assert_eq!(task.created_by, Some(rows::user().id));
 
     send_test_task_move_request_to_target_project(&instance)
         .await

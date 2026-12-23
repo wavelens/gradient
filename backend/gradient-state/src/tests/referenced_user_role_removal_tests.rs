@@ -78,7 +78,7 @@ async fn insert_acme_task(test_db: &TestDatabase, created_by: UserId) -> MTask {
     let project = test_db.rows::<EProject>().await.remove(0);
     MTask {
         project: project.id,
-        created_by,
+        created_by: Some(created_by),
         ..rows::task()
     }
     .into_active_model()
@@ -117,47 +117,6 @@ async fn start_succeeds_and_deletes_removed_user_with_their_project() {
 }
 
 #[tokio::test]
-async fn start_deactivates_removed_user_with_outside_task() {
-    let (test_db, state, bob) = setup_bob_removal_test(&build_state_json()).await;
-    let task = insert_acme_task(&test_db, bob.id).await;
-
-    for _ in 0..2 {
-        state
-            .apply(&test_db.connection(), &state_json_without_bob(), true)
-            .await
-            .unwrap();
-        assert_user_inactive_unmanaged_not_superuser(&test_db, bob.id).await;
-    }
-
-    assert_eq!(test_db.rows::<ETask>().await, vec![task]);
-    let exported = crate::export::export_state(&test_db.connection())
-        .await
-        .unwrap();
-    assert_eq!(exported.users.keys().collect::<Vec<_>>(), ["admin"]);
-    test_db.finish().await;
-}
-
-#[tokio::test]
-async fn start_deletes_deactivated_user_after_task_removed() {
-    let (test_db, state, bob) = setup_bob_removal_test(&build_state_json()).await;
-    let task = insert_acme_task(&test_db, bob.id).await;
-    let db = test_db.connection();
-    state
-        .apply(&db, &state_json_without_bob(), true)
-        .await
-        .unwrap();
-    task.into_active_model().delete(&db).await.unwrap();
-
-    state
-        .apply(&db, &state_json_without_bob(), true)
-        .await
-        .unwrap();
-
-    assert_eq!(test_db.find::<EUser>(bob.id).await, None);
-    test_db.finish().await;
-}
-
-#[tokio::test]
 async fn removed_user_and_custom_role_delete_both_rows() {
     let mut config = build_state_json();
     config["projects"]["acme"]["members"] = json!([{ "user": "bob", "role": "releaser" }]);
@@ -175,40 +134,6 @@ async fn removed_user_and_custom_role_delete_both_rows() {
     assert_eq!(test_db.find::<EUser>(bob.id).await, None);
     let roles = test_db.rows::<ERole>().await;
     assert!(roles.iter().all(|role| role.name != "releaser"));
-    test_db.finish().await;
-}
-
-#[tokio::test]
-async fn start_deactivates_removed_user_who_created_task_action() {
-    let (test_db, state, bob) = setup_bob_removal_test(&build_state_json()).await;
-    let admin = load_user_by_username(&test_db, "admin").await;
-    let task = insert_acme_task(&test_db, admin.id).await;
-    let action = MTaskAction {
-        id: TaskActionId::now_v7(),
-        task: task.id,
-        name: "notify".into(),
-        action_type: ActionType::SendMail,
-        config: json!({}),
-        events: json!([]),
-        active: true,
-        last_fired_at: None,
-        created_by: bob.id,
-        created_at: task.created_at,
-        updated_at: task.created_at,
-    };
-    action
-        .into_active_model()
-        .insert(&test_db.connection())
-        .await
-        .unwrap();
-
-    state
-        .apply(&test_db.connection(), &state_json_without_bob(), true)
-        .await
-        .unwrap();
-
-    assert_user_inactive_unmanaged_not_superuser(&test_db, bob.id).await;
-    assert_eq!(test_db.rows::<ETaskAction>().await.len(), 1);
     test_db.finish().await;
 }
 
@@ -252,10 +177,53 @@ async fn removed_role_with_member_stays_unmanaged_on_start() {
 }
 
 #[tokio::test]
-async fn referenced_user_removal_clears_credentials_and_logins() {
+async fn removes_referenced_user_and_clears_creator() {
+    let (test_db, state, bob) = setup_bob_removal_test(&build_state_json()).await;
+    let task = insert_acme_task(&test_db, bob.id).await;
+    let action = MTaskAction {
+        id: TaskActionId::now_v7(),
+        task: task.id,
+        name: "notify".into(),
+        action_type: ActionType::SendMail,
+        config: json!({}),
+        events: json!([]),
+        active: true,
+        last_fired_at: None,
+        created_by: Some(bob.id),
+        created_at: task.created_at,
+        updated_at: task.created_at,
+    };
+    action
+        .into_active_model()
+        .insert(&test_db.connection())
+        .await
+        .unwrap();
+
+    state
+        .apply(&test_db.connection(), &state_json_without_bob(), true)
+        .await
+        .unwrap();
+
+    assert_eq!(test_db.find::<EUser>(bob.id).await, None);
+    let creators = (
+        test_db.rows::<ETask>().await.remove(0).created_by,
+        test_db.rows::<ETaskAction>().await.remove(0).created_by,
+    );
+    assert_eq!(creators, (None, None));
+    test_db.finish().await;
+}
+
+#[tokio::test]
+async fn still_referenced_user_removal_keeps_disabled_account_clears_credentials_and_repeats_without_change()
+ {
     let (test_db, state, bob) = setup_bob_removal_test(&build_state_json()).await;
     let db = test_db.connection();
-    insert_acme_task(&test_db, bob.id).await;
+    test_db
+        .execute("CREATE TABLE extension_row (account uuid REFERENCES \"user\" (id))")
+        .await;
+    test_db
+        .execute(&format!("INSERT INTO extension_row VALUES ('{}')", bob.id))
+        .await;
     MSession {
         user_id: bob.id,
         ..rows::live_session(SessionId::now_v7())
@@ -288,12 +256,16 @@ async fn referenced_user_removal_clears_credentials_and_logins() {
     .await
     .unwrap();
 
-    state
-        .apply(&db, &state_json_without_bob(), true)
-        .await
-        .unwrap();
+    for _ in 0..2 {
+        state
+            .apply(&db, &state_json_without_bob(), true)
+            .await
+            .unwrap();
+        assert_user_inactive_unmanaged_not_superuser(&test_db, bob.id).await;
+    }
 
-    assert_user_inactive_unmanaged_not_superuser(&test_db, bob.id).await;
+    let exported = crate::export::export_state(&db).await.unwrap();
+    assert_eq!(exported.users.keys().collect::<Vec<_>>(), ["admin"]);
     assert_eq!(test_db.rows::<ESession>().await, vec![]);
     assert_eq!(test_db.rows::<EApi>().await, vec![]);
     assert_eq!(test_db.rows::<ESshKey>().await, vec![]);

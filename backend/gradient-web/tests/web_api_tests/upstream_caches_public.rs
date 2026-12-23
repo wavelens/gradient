@@ -24,7 +24,7 @@ fn cache_row(public: bool) -> cache::Model {
         priority: 50,
         public_key: "main-pub-key".into(),
         public,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }

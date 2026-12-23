@@ -98,7 +98,7 @@ async fn removed_user_who_created_the_build_request_task_is_deleted_and_the_task
         .unwrap();
     let task = ensure_build_request_task(&db, &project, 5).await.unwrap();
     let mut created_by_bob = task.clone().into_active_model();
-    created_by_bob.created_by = Set(bob.id);
+    created_by_bob.created_by = Set(Some(bob.id));
     created_by_bob.managed = Set(false);
     created_by_bob.update(&db).await.unwrap();
 

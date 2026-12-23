@@ -46,7 +46,7 @@ fn send_mail_action_row() -> task_action::Model {
         }),
         events: json!(["build.completed"]),
         active: true,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         updated_at: test_date(),
         ..Default::default()
@@ -80,7 +80,7 @@ fn web_request_action_row() -> task_action::Model {
         }),
         events: json!(["build.completed"]),
         active: true,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         updated_at: test_date(),
         ..Default::default()
@@ -353,7 +353,7 @@ fn matrix_action_row() -> task_action::Model {
         }),
         events: json!(["build.failed"]),
         active: true,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         updated_at: test_date(),
         ..Default::default()
@@ -1073,7 +1073,7 @@ fn build_instance_gitea_connection_for_task_repository_host() -> git_host_connec
         base_url: Some("https://github.com".into()),
         access_token: Some("encrypted".into()),
         reports_status: true,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }

@@ -843,7 +843,7 @@ mod tests {
             public_key: "ssh".into(),
             private_key: "enc".into(),
             public,
-            created_by: UserId::new(uuid!("a0000000-0000-0000-0000-000000000004")),
+            created_by: Some(UserId::new(uuid!("a0000000-0000-0000-0000-000000000004"))),
             created_at: fixture_date(),
             managed,
             ..Default::default()
@@ -860,7 +860,7 @@ mod tests {
             wildcard: "*".into(),
             active: true,
             last_check_at: fixture_date(),
-            created_by: UserId::new(uuid!("a0000000-0000-0000-0000-000000000004")),
+            created_by: Some(UserId::new(uuid!("a0000000-0000-0000-0000-000000000004"))),
             created_at: fixture_date(),
             managed,
             keep_evaluations: 30,
@@ -1626,7 +1626,7 @@ mod tests {
             priority: 30,
             public_key: "k".into(),
             private_key: "p".into(),
-            created_by: UserId::new(uuid!("a0000000-0000-0000-0000-000000000004")),
+            created_by: Some(UserId::new(uuid!("a0000000-0000-0000-0000-000000000004"))),
             created_at: fixture_date(),
             managed,
             ..Default::default()

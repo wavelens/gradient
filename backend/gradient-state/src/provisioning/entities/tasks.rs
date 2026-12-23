@@ -246,7 +246,7 @@ impl<'a> StateApplicator<'a> {
     pub(crate) async fn apply_task_actions(
         &self,
         task_id: TaskId,
-        created_by: UserId,
+        created_by: Option<UserId>,
         project_id: ProjectId,
         state_task: &StateTask,
     ) -> Result<(), DynError> {
@@ -1980,7 +1980,7 @@ mod declared_task_git_host_connection_application_tests {
             base_url: Some("https://git.example.com".into()),
             receives_events: true,
             reports_status: true,
-            created_by: rows::user().id,
+            created_by: Some(rows::user().id),
             created_at: now(),
             ..Default::default()
         }

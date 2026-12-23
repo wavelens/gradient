@@ -136,7 +136,7 @@ fn mock_database_for_narinfo_tests_with_public_cache_deriver_and_signature_rows(
         public_key: "test-pub-key".into(),
         private_key: "test-priv-key".into(),
         public: true,
-        created_by: UserId::new(project_id().into_inner()),
+        created_by: Some(UserId::new(project_id().into_inner())),
         created_at: test_date(),
         ..Default::default()
     };
@@ -251,7 +251,7 @@ async fn narinfo_returns_404_when_signature_null() {
         public_key: "test-pub-key".into(),
         private_key: "test-priv-key".into(),
         public: true,
-        created_by: UserId::new(project_id().into_inner()),
+        created_by: Some(UserId::new(project_id().into_inner())),
         created_at: test_date(),
         ..Default::default()
     };
@@ -307,7 +307,7 @@ async fn a_narinfo_names_the_path_the_client_asked_for() {
         name: "test-cache".into(),
         active: true,
         public: true,
-        created_by: UserId::new(project_id().into_inner()),
+        created_by: Some(UserId::new(project_id().into_inner())),
         created_at: test_date(),
         ..Default::default()
     };

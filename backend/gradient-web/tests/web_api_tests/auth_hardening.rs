@@ -311,7 +311,7 @@ async fn api_key_with_only_view_cannot_trigger_evaluation() {
                     .unwrap()
                     .and_hms_opt(0, 0, 0)
                     .unwrap(),
-                created_by: user_id(),
+                created_by: Some(user_id()),
                 created_at: chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
                     .unwrap()
                     .and_hms_opt(0, 0, 0)

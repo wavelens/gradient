@@ -113,7 +113,7 @@ fn build_gitea_git_host_connection_for_project_with_event_and_status_flags(
         access_token: reports_status.then(|| "encrypted".into()),
         receives_events: true,
         reports_status,
-        created_by: user_id(),
+        created_by: Some(user_id()),
         created_at: test_date(),
         ..Default::default()
     }
@@ -850,7 +850,7 @@ async fn explicit_null_connection_is_refused_while_open_pr_action_is_active() {
             config: json!({ "type": "open_pr" }),
             events: json!([]),
             active: true,
-            created_by: user_id(),
+            created_by: Some(user_id()),
             created_at: test_date(),
             updated_at: test_date(),
             ..Default::default()
@@ -2007,7 +2007,7 @@ async fn retry_failed_delivery_once() {
             secret: "encrypted".into(),
             events: json!(["evaluation.failed"]),
             active: true,
-            created_by: user_id(),
+            created_by: Some(user_id()),
             ..Default::default()
         },
     )
@@ -2022,7 +2022,7 @@ async fn retry_failed_delivery_once() {
             config: json!({ "type": "send_mail", "recipients": ["ops@example.com"] }),
             events: json!(["evaluation.failed"]),
             active: true,
-            created_by: user_id(),
+            created_by: Some(user_id()),
             ..Default::default()
         },
     )

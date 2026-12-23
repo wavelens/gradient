@@ -80,7 +80,7 @@ impl InstanceOwnedGitHostConnectionTestFixture {
                 base_url: Some(git_host.uri()),
                 reports_status: true,
                 access_token: Some(access_token),
-                created_by: user_id(),
+                created_by: Some(user_id()),
                 created_at: gradient_fixtures::test_date(),
                 ..Default::default()
             },
@@ -157,7 +157,7 @@ impl InstanceOwnedGitHostConnectionTestFixture {
                 events: json!(["evaluation.completed"]),
                 active: true,
                 last_fired_at: None,
-                created_by: user_id(),
+                created_by: Some(user_id()),
                 created_at: now(),
                 updated_at: now(),
             },
