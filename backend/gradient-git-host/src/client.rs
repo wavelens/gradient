@@ -343,16 +343,24 @@ impl Reply {
             return Ok(self);
         }
 
-        let rejection =
+        let headers = self.response.headers().clone();
+        let body_start = read_response_body_with_limit(
+            self.response,
+            MAX_LOGGED_GIT_HOST_ERROR_RESPONSE_BODY_BYTES,
+        )
+        .await
+        .map(|body| String::from_utf8_lossy(&body).into_owned())
+        .unwrap_or_default();
+        let mut rejection =
             OutboundHttpNonSuccessStatusError::create_error_from_response_status_and_headers(
                 status,
-                self.response.headers(),
+                &headers,
                 status.to_string(),
             );
+        rejection.mark_github_secondary_rate_limit(&body_start);
         if rejection.is_rate_limited() {
             let header = |name: &str| {
-                self.response
-                    .headers()
+                headers
                     .get(name)
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or("unknown")
@@ -368,24 +376,20 @@ impl Reply {
                 "The Git host rejected the request because of rate limiting."
             );
         }
-        if let Ok(body) = read_response_body_with_limit(
-            self.response,
-            MAX_LOGGED_GIT_HOST_ERROR_RESPONSE_BODY_BYTES,
-        )
-        .await
-        {
-            tracing::debug!(
-                method = %self.method,
-                url = %self.url,
-                %status,
-                body = %String::from_utf8_lossy(&body),
-                "Git host responded with a non-success status"
-            );
-        }
+        tracing::debug!(
+            method = %self.method,
+            url = %self.url,
+            %status,
+            body = %body_start,
+            "Git host responded with a non-success status"
+        );
         Err(HostError {
             method: self.method,
             url: self.url,
-            failure: Failure::Status(rejection),
+            failure: Failure::Status {
+                rejection,
+                body_start,
+            },
         })
     }
 
@@ -417,7 +421,10 @@ const MAX_GIT_HOST_API_JSON_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
 enum Failure {
     Refused(DestinationUrlRejectedError),
     Transport(reqwest::Error),
-    Status(OutboundHttpNonSuccessStatusError),
+    Status {
+        rejection: OutboundHttpNonSuccessStatusError,
+        body_start: String,
+    },
     Body(ResponseBodyReadWithLimitError),
     Decode(serde_json::Error),
 }
@@ -432,9 +439,22 @@ pub(crate) struct HostError {
 impl HostError {
     pub(crate) fn status(&self) -> Option<StatusCode> {
         match self.failure {
-            Failure::Status(ref rejection) => Some(rejection.status),
+            Failure::Status { ref rejection, .. } => Some(rejection.status),
             _ => None,
         }
+    }
+
+    pub(crate) fn body_start(&self) -> &str {
+        match &self.failure {
+            Failure::Status { body_start, .. } => body_start,
+            _ => "",
+        }
+    }
+
+    pub(crate) fn is_token_access_refused(&self) -> bool {
+        matches!(&self.failure, Failure::Status { rejection, .. }
+            if rejection.status == StatusCode::UNAUTHORIZED
+                || (rejection.status == StatusCode::FORBIDDEN && !rejection.is_rate_limited()))
     }
 }
 
@@ -446,7 +466,7 @@ impl fmt::Display for HostError {
             failure,
         } = self;
         match failure {
-            Failure::Refused(_) | Failure::Transport(_) | Failure::Status(_) => {
+            Failure::Refused(_) | Failure::Transport(_) | Failure::Status { .. } => {
                 write!(f, "{method} {url}")
             }
             Failure::Body(source) => write!(f, "{method} {url}: Reading the Response: {source}"),
@@ -460,7 +480,7 @@ impl std::error::Error for HostError {
         match &self.failure {
             Failure::Refused(refusal) => Some(refusal),
             Failure::Transport(source) => Some(source),
-            Failure::Status(rejection) => Some(rejection),
+            Failure::Status { rejection, .. } => Some(rejection),
             _ => None,
         }
     }

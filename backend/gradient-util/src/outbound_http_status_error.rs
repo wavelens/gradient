@@ -53,6 +53,13 @@ impl OutboundHttpNonSuccessStatusError {
         }
     }
 
+    pub fn mark_github_secondary_rate_limit(&mut self, response_body: &str) {
+        self.rate_limited |= self.status == StatusCode::FORBIDDEN
+            && response_body
+                .to_ascii_lowercase()
+                .contains("secondary rate limit");
+    }
+
     pub fn is_rate_limited(&self) -> bool {
         self.rate_limited
     }
@@ -70,10 +77,11 @@ impl OutboundHttpNonSuccessStatusError {
 fn is_rate_limited(status: StatusCode, headers: &HeaderMap) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS
         || (status == StatusCode::FORBIDDEN
-            && headers
-                .get("x-ratelimit-remaining")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.trim() == "0"))
+            && (headers.contains_key("retry-after")
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.trim() == "0")))
 }
 
 #[cfg(test)]
@@ -108,6 +116,26 @@ mod tests {
         let wait = error(503, &[("retry-after", "86400".into())]).retry_after_duration;
         assert_eq!(wait, Some(LONGEST_RETRY_AFTER));
         assert_eq!(error(502, &[]).retry_after_duration, None);
+    }
+
+    #[test]
+    fn a_secondary_rate_limit_of_github_is_retried() {
+        let limited = error(
+            403,
+            &[
+                ("retry-after", "60".into()),
+                ("x-ratelimit-remaining", "4000".into()),
+            ],
+        );
+        assert!(!limited.is_not_retryable());
+        assert_eq!(limited.retry_after_duration, Some(Duration::from_secs(60)));
+
+        let mut without_header = error(403, &[]);
+        without_header.mark_github_secondary_rate_limit("Resource not accessible by integration");
+        assert!(without_header.is_not_retryable());
+        without_header
+            .mark_github_secondary_rate_limit("You have exceeded a secondary rate limit.");
+        assert!(!without_header.is_not_retryable());
     }
 
     #[test]

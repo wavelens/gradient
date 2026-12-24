@@ -4,11 +4,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::client::{HostClient, validated_public_github_api_base_url};
+use crate::client::{HostClient, HostError, validated_public_github_api_base_url};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use gradient_types::SecretString;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
+use gradient_util::http_base_url::ValidatedHttpBaseUrl;
 use hmac::{Hmac, KeyInit, Mac};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
@@ -58,42 +59,94 @@ struct InstallationTokenRequest<'a> {
 
 const INSTALLATION_TOKEN_EXPIRY_MARGIN: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 
-static INSTALLATION_TOKEN_CACHE: LazyLock<GitHubAppReadTokenCache> =
-    LazyLock::new(GitHubAppReadTokenCache::default);
+static INSTALLATION_TOKEN_CACHE: LazyLock<GitHubAppTokenCache> =
+    LazyLock::new(GitHubAppTokenCache::default);
 
 struct InstallationTokenCacheEntry {
     token: SecretString,
     refresh_at: DateTime<Utc>,
 }
 
-#[derive(Default)]
-struct GitHubAppReadTokenCache(Mutex<HashMap<(u64, i64, String), InstallationTokenCacheEntry>>);
+type InstallationTokenKey = (u64, i64, Option<String>);
 
-impl GitHubAppReadTokenCache {
-    fn get_unexpired_token(
-        &self,
-        key: &(u64, i64, String),
-        now: DateTime<Utc>,
-    ) -> Option<SecretString> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
-            .filter(|entry| now < entry.refresh_at)
-            .map(|entry| entry.token.clone())
+type LockedInstallationToken = Arc<tokio::sync::Mutex<Option<InstallationTokenCacheEntry>>>;
+
+#[derive(Default)]
+struct GitHubAppTokenCache(Mutex<HashMap<InstallationTokenKey, LockedInstallationToken>>);
+
+impl GitHubAppTokenCache {
+    fn entry(&self, key: &InstallationTokenKey) -> LockedInstallationToken {
+        Arc::clone(
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(key.clone())
+                .or_default(),
+        )
     }
 
-    fn store_token(&self, key: (u64, i64, String), token: SecretString, expires_at: DateTime<Utc>) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                key,
-                InstallationTokenCacheEntry {
-                    token,
-                    refresh_at: expires_at - INSTALLATION_TOKEN_EXPIRY_MARGIN,
-                },
-            );
+    async fn get_or_fetch_token<F>(
+        &self,
+        key: &InstallationTokenKey,
+        fetch: impl FnOnce() -> F,
+    ) -> Result<(SecretString, bool)>
+    where
+        F: Future<Output = Result<(SecretString, DateTime<Utc>)>>,
+    {
+        let entry = self.entry(key);
+        let mut entry = entry.lock().await;
+        if let Some(cached) = entry
+            .as_ref()
+            .filter(|cached| Utc::now() < cached.refresh_at)
+        {
+            return Ok((cached.token.clone(), true));
+        }
+        let (token, expires_at) = fetch().await?;
+        *entry = Some(InstallationTokenCacheEntry {
+            token: token.clone(),
+            refresh_at: expires_at - INSTALLATION_TOKEN_EXPIRY_MARGIN,
+        });
+        Ok((token, false))
+    }
+
+    async fn remove_refused_token(&self, key: &InstallationTokenKey, refused: &SecretString) {
+        let entry = self.entry(key);
+        let mut entry = entry.lock().await;
+        if entry
+            .as_ref()
+            .is_some_and(|cached| cached.token.expose() == refused.expose())
+        {
+            *entry = None;
+        }
+    }
+
+    async fn call_with_token_refresh<T, FetchFuture, CallFuture>(
+        &self,
+        key: &InstallationTokenKey,
+        fetch: impl Fn() -> FetchFuture,
+        call: impl Fn(SecretString) -> CallFuture,
+    ) -> Result<T>
+    where
+        FetchFuture: Future<Output = Result<(SecretString, DateTime<Utc>)>>,
+        CallFuture: Future<Output = Result<T>>,
+    {
+        let (token, was_cached) = self.get_or_fetch_token(key, &fetch).await?;
+        let result = call(token.clone()).await;
+        let refused = result.as_ref().is_err_and(|error| {
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<HostError>())
+                .is_some_and(HostError::is_token_access_refused)
+        });
+        if !refused {
+            return result;
+        }
+        self.remove_refused_token(key, &token).await;
+        if !was_cached {
+            return result;
+        }
+        let (token, _) = self.get_or_fetch_token(key, &fetch).await?;
+        call(token).await
     }
 }
 
@@ -104,18 +157,53 @@ pub async fn get_repository_read_token(
     installation_id: i64,
     repository_name: &str,
 ) -> Result<SecretString> {
-    let key = (app_id, installation_id, repository_name.to_lowercase());
-    if let Some(token) = INSTALLATION_TOKEN_CACHE.get_unexpired_token(&key, Utc::now()) {
-        return Ok(token);
-    }
-    let private_key_pem = tokio::fs::read_to_string(private_key_file)
-        .await
-        .context("read GitHub App private key")?;
-    let app_api = app_api(client, app_id, &private_key_pem)?;
-    let (token, expires_at) =
-        request_repository_read_token(&app_api, installation_id, repository_name).await?;
-    INSTALLATION_TOKEN_CACHE.store_token(key, token.clone(), expires_at);
+    let key = (
+        app_id,
+        installation_id,
+        Some(repository_name.to_lowercase()),
+    );
+    let (token, _) = INSTALLATION_TOKEN_CACHE
+        .get_or_fetch_token(&key, || async {
+            let private_key_pem = tokio::fs::read_to_string(private_key_file)
+                .await
+                .context("read GitHub App private key")?;
+            let app_api = app_api(client, app_id, &private_key_pem)?;
+            request_repository_read_token(&app_api, installation_id, repository_name).await
+        })
+        .await?;
     Ok(token)
+}
+
+pub(crate) async fn with_installation_client_retry<T, F>(
+    client: &HttpClientForUserSuppliedUrls,
+    api_base_url: &ValidatedHttpBaseUrl,
+    app_id: u64,
+    private_key_pem: &str,
+    installation_id: i64,
+    call: impl Fn(HostClient) -> F,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    INSTALLATION_TOKEN_CACHE
+        .call_with_token_refresh(
+            &(app_id, installation_id, None),
+            || async {
+                let token =
+                    get_installation_token(client, app_id, private_key_pem, installation_id)
+                        .await
+                        .context("mint GitHub App installation token")?;
+                Ok((token.token.into(), token.expires_at))
+            },
+            |token| {
+                call(HostClient::github(
+                    client.clone(),
+                    api_base_url.clone(),
+                    token.expose(),
+                ))
+            },
+        )
+        .await
 }
 
 async fn request_repository_read_token(
@@ -139,24 +227,23 @@ async fn request_repository_read_token(
     Ok((response.token.into(), response.expires_at))
 }
 
-pub async fn get_installation_token(
+async fn get_installation_token(
     client: &HttpClientForUserSuppliedUrls,
     app_id: u64,
     private_key_pem: &str,
     installation_id: i64,
-) -> Result<String> {
+) -> Result<InstallationTokenResponse> {
     let jwt = generate_jwt(app_id, private_key_pem)?;
 
     debug!(installation_id, "requesting GitHub App installation token");
 
-    let token_resp: InstallationTokenResponse =
+    Ok(
         HostClient::github(client.clone(), validated_public_github_api_base_url(), jwt)
             .post_json_empty(&format!(
                 "/app/installations/{installation_id}/access_tokens"
             ))
-            .await?;
-
-    Ok(token_resp.token)
+            .await?,
+    )
 }
 
 #[derive(Deserialize)]
@@ -278,14 +365,18 @@ pub async fn user_can_push(
     if !installation_can_access_repo(&app_api, installation_id, owner, repo).await? {
         return Ok(UserPushAccess::RepositoryNotInInstallation);
     }
-    let token = get_installation_token(client, app_id, private_key_pem, installation_id).await?;
-    let api = HostClient::github(
-        client.clone(),
-        validated_public_github_api_base_url(),
-        token,
+    with_installation_client_retry(
+        client,
+        &validated_public_github_api_base_url(),
+        app_id,
+        private_key_pem,
+        installation_id,
+        |api| async move {
+            let api = api.with_user_agent("gradient");
+            check_collaborator_access(&api, github_user_id, owner, repo).await
+        },
     )
-    .with_user_agent("gradient");
-    check_collaborator_access(&api, github_user_id, owner, repo).await
+    .await
 }
 
 async fn check_collaborator_access(
@@ -333,7 +424,7 @@ impl InstallationTokenClient {
             api: HostClient::github(
                 client.clone(),
                 validated_public_github_api_base_url(),
-                token,
+                token.token,
             )
             .with_user_agent("gradient"),
         })
@@ -1224,50 +1315,83 @@ AwIDAQAB\n\
         ));
     }
 
-    #[test]
-    fn a_cached_read_token_is_refreshed_ten_minutes_before_it_expires() {
-        let cache = GitHubAppReadTokenCache::default();
-        let key = (1, 7, "infra".to_owned());
-        let expires_at = Utc::now() + chrono::TimeDelta::hours(1);
-        assert!(cache.get_unexpired_token(&key, Utc::now()).is_none());
-
-        cache.store_token(key.clone(), "ghs_cached".into(), expires_at);
-
-        let before_margin = expires_at - chrono::TimeDelta::minutes(11);
-        let after_margin = expires_at - chrono::TimeDelta::minutes(9);
-        assert_eq!(
-            cache
-                .get_unexpired_token(&key, before_margin)
-                .map(|token| token.expose().to_owned()),
-            Some("ghs_cached".to_owned())
-        );
-        assert!(cache.get_unexpired_token(&key, after_margin).is_none());
-        assert!(
-            cache
-                .get_unexpired_token(&(1, 7, "other".to_owned()), before_margin)
-                .is_none()
-        );
+    fn fetch_token(
+        fetches: &std::sync::atomic::AtomicUsize,
+        valid_for: chrono::TimeDelta,
+    ) -> std::future::Ready<Result<(SecretString, DateTime<Utc>)>> {
+        let count = fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        std::future::ready(Ok((format!("ghs_{count}").into(), Utc::now() + valid_for)))
     }
 
     #[tokio::test]
-    async fn cached_read_token_is_returned_without_private_key_file() {
-        INSTALLATION_TOKEN_CACHE.store_token(
-            (424_242, 7, "cached-repository".to_owned()),
-            "ghs_cached".into(),
-            Utc::now() + chrono::TimeDelta::hours(1),
-        );
+    async fn a_token_is_fetched_again_ten_minutes_before_it_expires() {
+        let cache = GitHubAppTokenCache::default();
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        for (repository, valid_for, expected) in [
+            ("infra", 11, ("ghs_1", false)),
+            ("infra", 11, ("ghs_1", true)),
+            ("other", 9, ("ghs_2", false)),
+            ("other", 9, ("ghs_3", false)),
+        ] {
+            let (token, was_cached) = cache
+                .get_or_fetch_token(&(1, 7, Some(repository.to_owned())), || {
+                    fetch_token(&fetches, chrono::TimeDelta::minutes(valid_for))
+                })
+                .await
+                .expect("token");
+            assert_eq!((token.expose(), was_cached), expected);
+        }
+    }
 
-        let token = get_repository_read_token(
-            &crate::client::http_client_allow_loopback(),
-            424_242,
-            "/nonexistent/github-app.pem",
-            7,
-            "Cached-Repository",
-        )
-        .await
-        .expect("cached token");
+    #[tokio::test]
+    async fn calls_share_a_token_and_a_refused_cached_token_is_replaced_once() {
+        use wiremock::matchers::{header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(header("authorization", "Bearer ghs_1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(header("authorization", "Bearer ghs_2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .with_priority(9)
+            .mount(&server)
+            .await;
+        let cache = GitHubAppTokenCache::default();
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        let request = || {
+            cache.call_with_token_refresh(
+                &(1, 7, None),
+                || fetch_token(&fetches, chrono::TimeDelta::hours(1)),
+                |token| {
+                    let api = HostClient::github(
+                        crate::client::http_client_allow_loopback(),
+                        server.uri().parse().expect("mock server url"),
+                        token.expose(),
+                    );
+                    async move { Ok(api.get_json::<serde_json::Value>("/rate_limit").await?) }
+                },
+            )
+        };
 
-        assert_eq!(token.expose(), "ghs_cached");
+        for expected_fetches in [1, 1, 2] {
+            request().await.expect("answer");
+            assert_eq!(
+                fetches.load(std::sync::atomic::Ordering::SeqCst),
+                expected_fetches
+            );
+        }
+        assert!(request().await.is_err());
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(server.received_requests().await.expect("requests").len(), 6);
     }
 
     #[tokio::test]

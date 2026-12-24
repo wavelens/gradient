@@ -10,8 +10,9 @@ use super::{
     ReactionTarget, RequestedAction, parse_user_git_host_base_url_and_check_allowlist,
 };
 use crate::client::{HostClient, validated_public_github_api_base_url};
+use crate::github_app::with_installation_client_retry;
 use crate::pr::{BranchCommit, PrRef};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_base_url::ValidatedHttpBaseUrl;
@@ -60,21 +61,19 @@ impl GithubAppReporter {
         })
     }
 
-    async fn installation_client(&self) -> Result<HostClient> {
-        let token = crate::github_app::get_installation_token(
+    async fn with_installation_client<T, F>(&self, call: impl Fn(HostClient) -> F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        with_installation_client_retry(
             &self.http,
+            &self.api_base_url,
             self.app_id,
             &self.private_key_pem,
             self.installation_id,
+            call,
         )
         .await
-        .context("mint GitHub App installation token")?;
-
-        Ok(HostClient::github(
-            self.http.clone(),
-            self.api_base_url.clone(),
-            token,
-        ))
     }
 }
 
@@ -146,60 +145,65 @@ struct CheckRunCreateResponse {
     id: i64,
 }
 
+async fn send_check_run(client: &HostClient, report: &CiReport) -> Result<Option<CommitStatusId>> {
+    let (gh_status, conclusion) = map_ci_status(&report.status);
+    let output = report.description.as_deref().map(|s| CheckRunOutput {
+        title: report.context.as_str(),
+        summary: s,
+    });
+
+    if let Some(check_id) = report.existing_check_id {
+        let payload = UpdateCheckRunPayload {
+            status: gh_status,
+            conclusion,
+            details_url: report.details_url.as_deref(),
+            output,
+            actions: report.requested_actions.iter().collect(),
+        };
+        client
+            .patch(
+                &format!(
+                    "/repos/{}/{}/check-runs/{}",
+                    report.owner, report.repo, check_id
+                ),
+                &payload,
+            )
+            .await?;
+
+        Ok(None)
+    } else {
+        let payload = CreateCheckRunPayload {
+            name: &report.context,
+            head_sha: &report.sha,
+            status: gh_status,
+            conclusion,
+            details_url: report.details_url.as_deref(),
+            output,
+            actions: report.requested_actions.iter().collect(),
+        };
+        let created: CheckRunCreateResponse = client
+            .post_json(
+                &format!("/repos/{}/{}/check-runs", report.owner, report.repo),
+                &payload,
+            )
+            .await?;
+
+        Ok(Some(CommitStatusId::CheckRunId(created.id)))
+    }
+}
+
 #[async_trait]
 impl CiReporter for GithubAppReporter {
     async fn report(&self, report: &CiReport) -> Result<Option<CommitStatusId>> {
-        let client = self.installation_client().await?;
-
-        let (gh_status, conclusion) = map_ci_status(&report.status);
-        let output = report.description.as_deref().map(|s| CheckRunOutput {
-            title: report.context.as_str(),
-            summary: s,
-        });
-
-        if let Some(check_id) = report.existing_check_id {
-            let payload = UpdateCheckRunPayload {
-                status: gh_status,
-                conclusion,
-                details_url: report.details_url.as_deref(),
-                output,
-                actions: report.requested_actions.iter().collect(),
-            };
-            client
-                .patch(
-                    &format!(
-                        "/repos/{}/{}/check-runs/{}",
-                        report.owner, report.repo, check_id
-                    ),
-                    &payload,
-                )
-                .await?;
-
-            Ok(None)
-        } else {
-            let payload = CreateCheckRunPayload {
-                name: &report.context,
-                head_sha: &report.sha,
-                status: gh_status,
-                conclusion,
-                details_url: report.details_url.as_deref(),
-                output,
-                actions: report.requested_actions.iter().collect(),
-            };
-            let created: CheckRunCreateResponse = client
-                .post_json(
-                    &format!("/repos/{}/{}/check-runs", report.owner, report.repo),
-                    &payload,
-                )
-                .await?;
-
-            Ok(Some(CommitStatusId::CheckRunId(created.id)))
-        }
+        self.with_installation_client(|client| async move { send_check_run(&client, report).await })
+            .await
     }
 
     async fn is_repo_writer(&self, owner: &str, repo: &str, username: &str) -> Result<bool> {
-        let client = self.installation_client().await?;
-        github::is_repo_writer(&client, owner, repo, username).await
+        self.with_installation_client(|client| async move {
+            github::is_repo_writer(&client, owner, repo, username).await
+        })
+        .await
     }
 
     async fn post_pr_comment(
@@ -209,8 +213,10 @@ impl CiReporter for GithubAppReporter {
         pr_number: u64,
         body: &str,
     ) -> Result<Option<i64>> {
-        let client = self.installation_client().await?;
-        github::post_pr_comment(&client, owner, repo, pr_number, body).await
+        self.with_installation_client(|client| async move {
+            github::post_pr_comment(&client, owner, repo, pr_number, body).await
+        })
+        .await
     }
 
     async fn edit_pr_comment(
@@ -221,8 +227,10 @@ impl CiReporter for GithubAppReporter {
         comment_id: i64,
         body: &str,
     ) -> Result<bool> {
-        let client = self.installation_client().await?;
-        github::edit_pr_comment(&client, owner, repo, comment_id, body).await
+        self.with_installation_client(|client| async move {
+            github::edit_pr_comment(&client, owner, repo, comment_id, body).await
+        })
+        .await
     }
 
     async fn get_pull_request(
@@ -231,13 +239,17 @@ impl CiReporter for GithubAppReporter {
         repo: &str,
         pr_number: u64,
     ) -> Result<Option<PullRequestSnapshot>> {
-        let client = self.installation_client().await?;
-        github::get_pull_request(&client, owner, repo, pr_number).await
+        self.with_installation_client(|client| async move {
+            github::get_pull_request(&client, owner, repo, pr_number).await
+        })
+        .await
     }
 
     async fn add_reaction(&self, target: &ReactionTarget, kind: ReactionKind) -> Result<()> {
-        let client = self.installation_client().await?;
-        github::add_reaction(&client, target, kind).await
+        self.with_installation_client(|client| async move {
+            github::add_reaction(&client, target, kind).await
+        })
+        .await
     }
 
     async fn upsert_branch(
@@ -248,8 +260,10 @@ impl CiReporter for GithubAppReporter {
         _base: &str,
         commit: &BranchCommit,
     ) -> Result<String> {
-        let client = self.installation_client().await?;
-        crate::pr::github::upsert_branch(&client, owner, repo, branch, commit).await
+        self.with_installation_client(|client| async move {
+            crate::pr::github::upsert_branch(&client, owner, repo, branch, commit).await
+        })
+        .await
     }
 
     async fn find_open_pr_for_branch(
@@ -258,8 +272,10 @@ impl CiReporter for GithubAppReporter {
         repo: &str,
         head: &str,
     ) -> Result<Option<PrRef>> {
-        let client = self.installation_client().await?;
-        crate::pr::github::find_open_pr_for_branch(&client, owner, repo, head).await
+        self.with_installation_client(|client| async move {
+            crate::pr::github::find_open_pr_for_branch(&client, owner, repo, head).await
+        })
+        .await
     }
 
     async fn open_or_update_pr(
@@ -271,13 +287,18 @@ impl CiReporter for GithubAppReporter {
         title: &str,
         body: &str,
     ) -> Result<PrRef> {
-        let client = self.installation_client().await?;
-        crate::pr::github::open_or_update_pr(&client, owner, repo, head, base, title, body).await
+        self.with_installation_client(|client| async move {
+            crate::pr::github::open_or_update_pr(&client, owner, repo, head, base, title, body)
+                .await
+        })
+        .await
     }
 
     async fn default_branch(&self, owner: &str, repo: &str) -> Result<String> {
-        let client = self.installation_client().await?;
-        crate::pr::github::default_branch(&client, owner, repo).await
+        self.with_installation_client(|client| async move {
+            crate::pr::github::default_branch(&client, owner, repo).await
+        })
+        .await
     }
 }
 
