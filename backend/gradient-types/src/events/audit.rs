@@ -115,6 +115,8 @@ actions! {
     TaskFlakeInputOverrideChanged => "task.flake_input.update",
     TaskFlakeInputOverrideDeleted => "task.flake_input.delete",
     TaskRepositorySettingsReplaced => "task.repository.update",
+    TaskRepositoryWebhookCreate => "task.repository.webhook.create",
+    TaskRepositoryDeployKeyInstall => "task.repository.deploy_key.install",
     TaskActionTokenRegenerated => "task.action.regenerate_token",
     TaskActiveFlagChanged => "task.active.change",
     CacheCreate => "cache.create",
@@ -141,12 +143,26 @@ actions! {
     CacheSubscriptionApprove => "cache.subscription.approve",
     CacheSubscriptionDeny => "cache.subscription.deny",
     CacheSubscriptionCancel => "cache.subscription.cancel",
+    CacheSubscriptionUpdate => "cache.subscription.update",
+    CacheUpstreamCacheCreate => "cache.upstream_cache.create",
+    CacheUpstreamCacheUpdate => "cache.upstream_cache.update",
+    CacheUpstreamCacheDelete => "cache.upstream_cache.delete",
     CacheWebhookCreate => "cache.webhook.create",
     CacheWebhookUpdate => "cache.webhook.update",
     CacheWebhookDelete => "cache.webhook.delete",
     InstanceWebhookCreate => "instance.webhook.create",
     InstanceWebhookUpdate => "instance.webhook.update",
     InstanceWebhookDelete => "instance.webhook.delete",
+    InstanceDrainingChange => "instance.draining.change",
+    ManualGarbageCollectionStart => "instance.gc.start",
+    WorkerDrainingChange => "instance.worker.draining.change",
+    InstanceJobAbort => "instance.job.abort",
+    InstanceGithubAppCreate => "instance.github_app.create",
+    InstanceGithubAppCredentialsRead => "instance.github_app.credentials.read",
+    ScimUserCreate => "scim.user.create",
+    ScimUserUpdate => "scim.user.update",
+    ScimUserDelete => "scim.user.delete",
+    ScimGroupMembersChange => "scim.group.members.change",
     ProjectNoticeCreate => "project.notice.create",
     ProjectNoticeUpdate => "project.notice.update",
     ProjectNoticeDelete => "project.notice.delete",
@@ -210,6 +226,9 @@ impl Action {
                 | CliDeviceStart
                 | CliDeviceAuthorize
                 | CliDeviceDeny
+                | ScimUserCreate
+                | ScimUserUpdate
+                | ScimUserDelete
         )
     }
 }

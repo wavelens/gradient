@@ -216,6 +216,14 @@ async fn turning_off_signing_is_saved_on_the_subscription() {
         .assert_status_ok();
 
     assert!(!subscriptions(&instance).await[0].sign_outputs);
+    let entries = instance
+        .db
+        .texts("SELECT event || metadata::text FROM audit_log")
+        .await;
+    assert_eq!(
+        entries,
+        [r#"cache.subscription.update{"sign_outputs": false}"#]
+    );
     instance.db.finish().await;
 }
 

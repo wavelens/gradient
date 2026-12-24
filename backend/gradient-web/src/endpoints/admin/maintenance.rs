@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::audit::Audit;
 use crate::error::{WebError, WebResult};
 use crate::helpers::ok_json;
 use anyhow::Context;
@@ -12,6 +13,8 @@ use axum::{Extension, Json, extract::State};
 pub use gradient_api_types::StartDeepGcResponse;
 use gradient_core::ServerState;
 use gradient_db::maintenance::admin_tasks::{self, InsertPendingError};
+use gradient_types::events::EventOwner;
+use gradient_types::events::audit::Action;
 use gradient_types::{AdminTaskKind, BaseResponse, MUser};
 use std::sync::Arc;
 use tracing::info;
@@ -25,9 +28,16 @@ use tracing::info;
     description = "Start one normal GC round now, without waiting for the next interval. Delete evaluations that exceed the keep limit for each task. Delete orphaned derivations. Discard expired cached paths. Return `202` immediately. This round can run on the server instance for cache maintenance. Include `superuser` in the request.",
     responses((status = ACCEPTED, description = "A round request arrived."), WebError)
 )]
-pub async fn start_gc_round_now(State(state): State<Arc<ServerState>>) -> StatusCode {
+pub async fn start_gc_round_now(State(state): State<Arc<ServerState>>, audit: Audit) -> StatusCode {
     state.wake.run_cache_maintenance_now.notify_one();
     info!("cache maintenance: round requested");
+    audit
+        .write(
+            Action::ManualGarbageCollectionStart,
+            EventOwner::default(),
+            serde_json::json!({ "deep": false }),
+        )
+        .await;
     StatusCode::ACCEPTED
 }
 
@@ -43,6 +53,7 @@ pub async fn start_gc_round_now(State(state): State<Arc<ServerState>>) -> Status
 pub async fn start_deep_gc(
     State(state): State<Arc<ServerState>>,
     Extension(user): Extension<MUser>,
+    audit: Audit,
 ) -> WebResult<(StatusCode, Json<BaseResponse<StartDeepGcResponse>>)> {
     let db = &state.worker_db;
     let task_id = match admin_tasks::insert_pending(db, AdminTaskKind::DeepGc, Some(user.id)).await
@@ -61,6 +72,13 @@ pub async fn start_deep_gc(
 
     state.wake.run_storage_maintenance_now.notify_one();
     info!(%task_id, "deep_gc: round requested");
+    audit
+        .write(
+            Action::ManualGarbageCollectionStart,
+            EventOwner::default(),
+            serde_json::json!({ "deep": true, "admin_task_id": task_id }),
+        )
+        .await;
     Ok((
         StatusCode::ACCEPTED,
         ok_json(StartDeepGcResponse {

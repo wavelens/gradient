@@ -16,6 +16,8 @@ use serde::Deserialize;
 use gradient_core::ServerState;
 use gradient_db::users::{ScimUserFilter, ValidatedNewUser};
 use gradient_entity::user::{ActiveModel as UserActive, Model as UserModel};
+use gradient_types::events::EventOwner;
+use gradient_types::events::audit::Action;
 use gradient_types::input::{choose_account_display_name_from_identity_provider, validate_email};
 use gradient_types::{AccountOrigin, UserId};
 
@@ -23,6 +25,7 @@ use super::build_scim_account_access;
 use super::dto::*;
 use super::error::{SCIM_CONTENT_TYPE, ScimError, ScimResult};
 use super::filter::parse_eq_filter;
+use crate::audit::{Audit, changed_fields};
 use crate::error::is_unique_violation;
 
 fn map_user_database_error_to_scim_error(e: sea_orm::DbErr) -> ScimError {
@@ -136,6 +139,7 @@ pub async fn get(
 )]
 pub async fn create(
     State(state): State<Arc<ServerState>>,
+    audit: Audit,
     Json(body): Json<UserRequest>,
 ) -> ScimResult<impl IntoResponse> {
     let db = state.web_db.inner();
@@ -150,7 +154,7 @@ pub async fn create(
         let account = find_user(&state, &existing.id.to_string())
             .await
             .map_err(|_| ScimError::conflict("userName already exists"))?;
-        let account = overwrite_user(&state, account, &body).await?;
+        let account = overwrite_user(&state, &audit, account, &body).await?;
         return Ok(scim_json(StatusCode::CREATED, UserResource::from(&account)));
     }
 
@@ -167,6 +171,13 @@ pub async fn create(
     let u = gradient_db::users::insert_user_account(db, new_user)
         .await
         .map_err(map_user_database_error_to_scim_error)?;
+    audit
+        .write(
+            Action::ScimUserCreate,
+            EventOwner::default(),
+            serde_json::json!({ "target_user_id": u.id, "active": u.active }),
+        )
+        .await;
     Ok(scim_json(StatusCode::CREATED, UserResource::from(&u)))
 }
 
@@ -182,20 +193,22 @@ pub async fn create(
 )]
 pub async fn replace(
     State(state): State<Arc<ServerState>>,
+    audit: Audit,
     Path(id): Path<String>,
     Json(body): Json<UserRequest>,
 ) -> ScimResult<impl IntoResponse> {
     let u = find_user(&state, &id).await?;
-    let u = overwrite_user(&state, u, &body).await?;
+    let u = overwrite_user(&state, &audit, u, &body).await?;
     Ok(scim_json(StatusCode::OK, UserResource::from(&u)))
 }
 
 async fn overwrite_user(
     state: &ServerState,
+    audit: &Audit,
     user: UserModel,
     body: &UserRequest,
 ) -> ScimResult<UserModel> {
-    let mut active: UserActive = user.into();
+    let mut active: UserActive = user.clone().into();
     active.name = Set(scim_user_display_name_from_request(body));
     if let Some(email) = scim_user_request_primary_email(body) {
         validate_email(email).map_err(|e| ScimError::bad_request("invalidValue", e.to_string()))?;
@@ -208,12 +221,41 @@ async fn overwrite_user(
     }
 
     active.active = Set(body.active);
-    gradient_db::users::update_user_and_delete_credentials_when_inactive(
+    let updated = gradient_db::users::update_user_and_delete_credentials_when_inactive(
         state.web_db.inner(),
         active,
     )
     .await
-    .map_err(map_user_database_error_to_scim_error)
+    .map_err(map_user_database_error_to_scim_error)?;
+    audit_scim_changes(audit, &user, &updated).await;
+    Ok(updated)
+}
+
+async fn audit_scim_changes(audit: &Audit, before: &UserModel, after: &UserModel) {
+    if before.active != after.active {
+        audit
+            .write(
+                Action::AccountActivationChanged,
+                EventOwner::default(),
+                serde_json::json!({ "target_user_id": after.id, "active": after.active, "source": "scim" }),
+            )
+            .await;
+    }
+    let changes = [
+        ("name", before.name != after.name),
+        ("email", before.email != after.email),
+        (
+            "externalId",
+            before.scim_external_id != after.scim_external_id,
+        ),
+    ];
+    if changes.iter().any(|(_, changed)| *changed) {
+        let mut details = changed_fields(changes);
+        details["target_user_id"] = serde_json::json!(after.id);
+        audit
+            .write(Action::ScimUserUpdate, EventOwner::default(), details)
+            .await;
+    }
 }
 
 #[utoipa::path(
@@ -229,18 +271,18 @@ async fn overwrite_user(
 )]
 pub async fn patch(
     State(state): State<Arc<ServerState>>,
+    audit: Audit,
     Path(id): Path<String>,
     Json(body): Json<PatchRequest>,
 ) -> ScimResult<impl IntoResponse> {
-    let u = find_user(&state, &id).await?;
-    let username = u.username.clone();
-    let mut active: UserActive = u.into();
+    let before = find_user(&state, &id).await?;
+    let mut active: UserActive = before.clone().into();
     for op in &body.operations {
         if !matches!(op.op.to_ascii_lowercase().as_str(), "replace" | "add") {
             return Err(ScimError::unsupported_operation());
         }
 
-        apply_user_patch(&mut active, op, &username)?;
+        apply_user_patch(&mut active, op, &before.username)?;
     }
 
     let u = gradient_db::users::update_user_and_delete_credentials_when_inactive(
@@ -248,6 +290,7 @@ pub async fn patch(
         active,
     )
     .await?;
+    audit_scim_changes(&audit, &before, &u).await;
     Ok(scim_json(StatusCode::OK, UserResource::from(&u)))
 }
 
@@ -263,30 +306,44 @@ pub async fn patch(
 )]
 pub async fn delete(
     State(state): State<Arc<ServerState>>,
+    audit: Audit,
     Path(id): Path<String>,
 ) -> ScimResult<impl IntoResponse> {
-    let u = find_user(&state, &id).await?;
-    let hard = u.account_origin == AccountOrigin::ScimProvisionedByIdentityProvider
+    let before = find_user(&state, &id).await?;
+    let hard = before.account_origin == AccountOrigin::ScimProvisionedByIdentityProvider
         && state
             .config
             .scim
             .as_ref()
             .is_some_and(|scim| scim.hard_delete);
-    let mut active: UserActive = u.into();
+    let mut active: UserActive = before.clone().into();
     active.active = Set(false);
     let user = gradient_db::users::update_user_and_delete_credentials_when_inactive(
         state.web_db.inner(),
         active,
     )
     .await?;
-    if hard
-        && let Err(error) = gradient_db::rows::delete_with_cascade::<gradient_types::EUser>(
+    audit_scim_changes(&audit, &before, &user).await;
+    if hard {
+        match gradient_db::rows::delete_with_cascade::<gradient_types::EUser>(
             state.web_db.inner(),
             user.clone(),
         )
         .await
-    {
-        tracing::warn!(user = %user.id, %error, "Deleting the account failed. The account is still deactivated.");
+        {
+            Ok(_) => {
+                audit
+                    .write(
+                        Action::ScimUserDelete,
+                        EventOwner::default(),
+                        serde_json::json!({ "target_user_id": user.id }),
+                    )
+                    .await;
+            }
+            Err(error) => {
+                tracing::warn!(user = %user.id, %error, "Deleting the account failed. The account is still deactivated.");
+            }
+        }
     }
 
     Ok(StatusCode::NO_CONTENT)

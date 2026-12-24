@@ -7,10 +7,13 @@
 use anyhow::Context;
 use std::sync::Arc;
 
+use crate::audit::Audit;
 use crate::extractors::JsonBody;
 use axum::{Extension, Json, extract::State};
 use gradient_core::ServerState;
 use gradient_scheduler::Scheduler;
+use gradient_types::events::EventOwner;
+use gradient_types::events::audit::Action;
 use gradient_types::{BaseResponse, MUser};
 use tracing::info;
 
@@ -32,6 +35,7 @@ pub async fn set_draining(
     State(state): State<Arc<ServerState>>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
     Extension(user): Extension<MUser>,
+    audit: Audit,
     JsonBody(req): JsonBody<SetDrainingRequest>,
 ) -> WebResult<Json<BaseResponse<DrainingResponse>>> {
     let evaluations = gradient_db::evaluations::draining::set_draining(
@@ -44,6 +48,13 @@ pub async fn set_draining(
     scheduler.draining.set(req.enabled).await;
 
     info!(enabled = req.enabled, evaluations, "draining toggled");
+    audit
+        .write(
+            Action::InstanceDrainingChange,
+            EventOwner::default(),
+            serde_json::json!({ "draining": req.enabled }),
+        )
+        .await;
 
     Ok(ok_json(DrainingResponse {
         draining: req.enabled,

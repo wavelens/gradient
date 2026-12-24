@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use crate::audit::Audit;
 use crate::extractors::{JsonBody, Path};
 use axum::extract::State;
 use axum::{Extension, Json};
@@ -14,6 +15,8 @@ use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_pool::WorkerInfo;
 use gradient_scheduler::Scheduler;
+use gradient_types::events::EventOwner;
+use gradient_types::events::audit::Action;
 use gradient_types::*;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -208,6 +211,7 @@ pub async fn get_workers(
 pub async fn set_all_workers_draining(
     State(state): State<Arc<ServerState>>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
+    audit: Audit,
     JsonBody(body): JsonBody<UpdateAllWorkersRequest>,
 ) -> WebResult<Json<BaseResponse<Vec<AdminWorkerListEntry>>>> {
     let workers = load_full_admin_worker_list(&state.web_db, &scheduler).await?;
@@ -217,6 +221,13 @@ pub async fn set_all_workers_draining(
     {
         start_or_cancel_worker_admin_drain(&scheduler, &worker.worker_id, body.draining).await?;
     }
+    audit
+        .write(
+            Action::WorkerDrainingChange,
+            EventOwner::default(),
+            serde_json::json!({ "all_workers": true, "draining": body.draining }),
+        )
+        .await;
     Ok(ok_json(
         load_full_admin_worker_list(&state.web_db, &scheduler).await?,
     ))
@@ -256,12 +267,20 @@ pub async fn get_worker(
 pub async fn update_worker(
     State(state): State<Arc<ServerState>>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
+    audit: Audit,
     Path(worker): Path<String>,
     JsonBody(body): JsonBody<UpdateWorkerRequest>,
 ) -> WebResult<Json<BaseResponse<AdminWorkerListEntry>>> {
     find_admin_worker(&state.web_db, &scheduler, &worker).await?;
     if let Some(draining) = body.draining {
         start_or_cancel_worker_admin_drain(&scheduler, &worker, draining).await?;
+        audit
+            .write(
+                Action::WorkerDrainingChange,
+                EventOwner::default(),
+                serde_json::json!({ "worker_id": worker, "draining": draining }),
+            )
+            .await;
     }
     Ok(ok_json(
         find_admin_worker(&state.web_db, &scheduler, &worker).await?,

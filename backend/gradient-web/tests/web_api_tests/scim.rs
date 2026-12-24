@@ -457,6 +457,7 @@ async fn scim_patch_group_add_member_joins_the_team() {
     let db = mock_db()
         .append_query_results([vec![team.clone()]])
         .append_query_results([vec![scim_user_with_id(member)]])
+        .append_query_results([Vec::<team_user::Model>::new()])
         .append_exec_results([MockExecResult {
             last_insert_id: 0,
             rows_affected: 1,
@@ -488,6 +489,7 @@ async fn scim_patch_group_replace_members_removes_absent_group_members() {
     let db = mock_db()
         .append_query_results([vec![team.clone()]])
         .append_query_results([vec![scim_user_with_id(kept)]])
+        .append_query_results([vec![team_member(team.id, kept), dropped.clone()]])
         .append_exec_results([MockExecResult {
             last_insert_id: 0,
             rows_affected: 0,
@@ -1121,6 +1123,72 @@ async fn scim_create_updates_oidc_account_with_same_username_and_email_and_refus
     assert_eq!(stored.name, "Alice Doe");
     assert_eq!(stored.account_origin, origin);
     test_db.finish().await;
+}
+
+async fn audit_entries(db: &TestDatabase) -> Vec<(String, Option<Value>)> {
+    let mut rows = db.rows::<gradient_entity::audit_log::Entity>().await;
+    rows.sort_by_key(|row| row.id);
+    rows.into_iter()
+        .map(|row| (row.event, row.metadata))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scim_changes_leave_audit_entries_and_repeated_requests_leave_none() {
+    let db = TestDatabase::create().await;
+    let server = scim_server_with(db.connection(), true);
+    let created: Value = server.post("/scim/v2/Users").add_header("Authorization", auth_header())
+        .json(&json!({ "userName": "ada", "displayName": "Ada", "emails": [{ "value": "ada@example.com" }] }))
+        .await
+        .json();
+    let id = created["id"].as_str().unwrap().to_owned();
+    insert_scim_team(&db.connection()).await;
+
+    let add =
+        json!({ "Operations": [{ "op": "add", "path": "members", "value": [{ "value": id }] }] });
+    for _ in 0..2 {
+        server
+            .patch("/scim/v2/Groups/acme-eng")
+            .add_header("Authorization", auth_header())
+            .json(&add)
+            .await
+            .assert_status_ok();
+        server.patch(&format!("/scim/v2/Users/{id}")).add_header("Authorization", auth_header())
+            .json(&json!({ "Operations": [{ "op": "replace", "path": "displayName", "value": "Ada L." }] }))
+            .await
+            .assert_status_ok();
+    }
+    server
+        .delete(&format!("/scim/v2/Users/{id}"))
+        .add_header("Authorization", auth_header())
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+
+    let user = json!(id);
+    assert_eq!(
+        audit_entries(&db).await,
+        [
+            (
+                "scim.user.create",
+                json!({ "target_user_id": user, "active": true })
+            ),
+            (
+                "scim.group.members.change",
+                json!({ "added_user_ids": [user], "removed_user_ids": [] })
+            ),
+            (
+                "scim.user.update",
+                json!({ "target_user_id": user, "fields": ["name"] })
+            ),
+            (
+                "user.active.change",
+                json!({ "target_user_id": user, "active": false, "source": "scim" })
+            ),
+            ("scim.user.delete", json!({ "target_user_id": user })),
+        ]
+        .map(|(event, details)| (event.to_owned(), Some(details)))
+    );
+    db.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

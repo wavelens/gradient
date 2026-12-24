@@ -5,6 +5,7 @@
  */
 
 use super::refusal::AdminRefusal;
+use crate::audit::Audit;
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::ok_json;
@@ -14,6 +15,8 @@ use axum::response::Redirect;
 use axum::{Extension, Json};
 pub use gradient_api_types::{GithubAppManifestRequest, GithubAppManifestResponse};
 use gradient_core::ServerState;
+use gradient_types::events::EventOwner;
+use gradient_types::events::audit::Action;
 use gradient_types::{BaseResponse, MUser};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -79,6 +82,7 @@ pub async fn request_manifest(
 )]
 pub async fn callback(
     State(state): State<Arc<ServerState>>,
+    audit: Audit,
     Query(q): Query<CallbackQuery>,
 ) -> WebResult<Redirect> {
     let Some(user_id) = state
@@ -97,10 +101,19 @@ pub async fn callback(
     .await
     .context("run github exchange")?;
 
+    let details = serde_json::json!({ "host": host, "app_id": creds.id });
     state
         .memory
         .pending_credentials
         .store_credentials(user_id, creds)
+        .await;
+    audit
+        .write_as(
+            Some(user_id),
+            Action::InstanceGithubAppCreate,
+            EventOwner::default(),
+            details,
+        )
         .await;
 
     Ok(Redirect::to("/admin/git-host-connections?ready=1"))
@@ -118,6 +131,7 @@ pub async fn callback(
 pub async fn credentials(
     State(state): State<Arc<ServerState>>,
     Extension(user): Extension<MUser>,
+    audit: Audit,
 ) -> WebResult<Json<BaseResponse<gradient_ci::github_app_manifest::ManifestResult>>> {
     let creds = state
         .memory
@@ -125,6 +139,13 @@ pub async fn credentials(
         .take_credentials(user.id)
         .await
         .ok_or(AdminRefusal::NoPendingCredentials)?;
+    audit
+        .write(
+            Action::InstanceGithubAppCredentialsRead,
+            EventOwner::default(),
+            serde_json::json!({ "app_id": creds.id }),
+        )
+        .await;
 
     Ok(ok_json(creds))
 }

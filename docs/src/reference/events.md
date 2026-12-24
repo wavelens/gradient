@@ -35,6 +35,8 @@ All three payloads use one JSON structure: websocket messages, webhook bodies, a
 | `fork_pull_request_approval.<phase>` | yes | `fork_pull_request_approval.needs_maintainer_approval`, `fork_pull_request_approval.evaluation_started_after_approval`, `fork_pull_request_approval.approval_without_changed_file_matching_trigger_path` |
 | `exec_job.<status>` | yes | `exec_job.queued`, `exec_job.started`, `exec_job.phase`, `exec_job.completed`, `exec_job.failed`, `exec_job.aborted` |
 | `project.*`, `task.*`, `cache.*` | yes | `project.create`, `task.star`, `task.action.update`, `cache.nar.upload`, `cache.member.create` |
+| `instance.*` | yes | `instance.draining.change`, `instance.gc.start`, `instance.github_app.create` |
+| `scim.*` | yes | `scim.user.create`, `scim.user.update`, `scim.group.members.change` |
 | `gc.*` | yes | `gc.swept`, `gc.deep_finished` |
 | `worker.demand` | yes, team webhooks only | waiting evaluations that need a system, feature, network, secrets or eval worker missing from the connected workers. Delivered once per team granting its workers to the project |
 | account activity | yes, instance webhooks only | `login.success`, `api_key.create`, `session.revoke` |

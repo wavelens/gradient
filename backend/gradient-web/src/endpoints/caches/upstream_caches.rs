@@ -9,6 +9,7 @@ use crate::access::{
     AccessRefusal, CacheAccess, Caller, caller_cache_mask, load_cache, reject_managed_cache,
 };
 use crate::api_spec::CachePath;
+use crate::audit::Audit;
 use crate::authorization::ApiKeyContext;
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
@@ -33,12 +34,14 @@ use gradient_entity::cache_upstream::{
     CacheUpstreamKind, CacheUpstreamSource, UpstreamCredentialScheme,
 };
 use gradient_entity::project_cache::CacheSubscriptionMode;
+use gradient_types::events::EventOwner;
+use gradient_types::events::audit::Action;
 use gradient_types::*;
 use gradient_util::http::HttpProtocolSelection;
 use gradient_util::http_base_url::{
     InvalidHttpBaseUrlError, UpstreamCacheUrlForDisplay, ValidatedHttpBaseUrl,
     upstream_cache_url_for_display_without_username_password_query_and_fragment,
-    urls_differ_in_scheme_host_or_port,
+    url_origin_without_credentials, urls_differ_in_scheme_host_or_port,
 };
 use gradient_util::http_validation::UserUrlDestinationAllowlist;
 use gradient_util::upstream_cache_credential::{
@@ -326,6 +329,7 @@ pub async fn put_cache_upstream(
         ..
     }: CacheScope<RequiresUnmanaged<can::ManageUpstreamCaches>>,
     state: State<Arc<ServerState>>,
+    audit: Audit,
     JsonBody(body): JsonBody<AddUpstreamRequest>,
 ) -> WebResult<Json<BaseResponse<CacheUpstreamId>>> {
     let record = match body {
@@ -446,6 +450,7 @@ pub async fn put_cache_upstream(
         )
         .await?
         .ok_or(CacheRefusal::MaximumUpstreamCacheCountReached)?;
+    write_cache_change_audit(&audit, Action::CacheUpstreamCacheCreate, &inserted).await;
     Ok(ok_json(inserted.id))
 }
 
@@ -470,6 +475,7 @@ pub async fn patch_cache_upstream(
         ..
     }: CacheScope<Requires<can::ManageUpstreamCaches>>,
     state: State<Arc<ServerState>>,
+    audit: Audit,
     JsonBody(body): JsonBody<PatchUpstreamRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let upstream_id: CacheUpstreamId = params.param("id")?;
@@ -616,6 +622,7 @@ pub async fn patch_cache_upstream(
     tx.commit().await?;
     gradient_db::status::emit_transition_effects(&db, &transitions).await?;
 
+    write_cache_change_audit(&audit, Action::CacheUpstreamCacheUpdate, &updated).await;
     Ok(ok_json("Upstream updated".to_string()))
 }
 
@@ -741,6 +748,7 @@ pub async fn delete_cache_upstream(
     CacheScope {
         cache, db, params, ..
     }: CacheScope<RequiresUnmanaged<can::ManageUpstreamCaches>>,
+    audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let upstream_id: CacheUpstreamId = params.param("id")?;
 
@@ -753,11 +761,30 @@ pub async fn delete_cache_upstream(
     let transitions =
         gradient_db::caches::upstream::invalidate_upstream_narinfo(&tx, &record, None, false)
             .await?;
-    gradient_db::rows::delete::<ECacheUpstream, _>(&tx, record).await?;
+    gradient_db::rows::delete::<ECacheUpstream, _>(&tx, record.clone()).await?;
     tx.commit().await?;
     gradient_db::status::emit_transition_effects(&db, &transitions).await?;
 
+    write_cache_change_audit(&audit, Action::CacheUpstreamCacheDelete, &record).await;
     Ok(ok_json("Upstream removed".to_string()))
+}
+
+async fn write_cache_change_audit(audit: &Audit, action: Action, upstream: &MCacheUpstream) {
+    audit
+        .write(
+            action,
+            EventOwner {
+                cache: Some(upstream.cache),
+                ..EventOwner::default()
+            },
+            serde_json::json!({
+                "upstream_cache_id": upstream.id,
+                "host": upstream.url.as_deref().and_then(url_origin_without_credentials),
+                "cache_id": upstream.upstream_cache,
+                "active": upstream.active,
+            }),
+        )
+        .await;
 }
 
 #[cfg(test)]

@@ -512,6 +512,7 @@ pub async fn patch_project_subscribe_cache(
         params,
         ..
     }: ProjectScope<Requires<can::ManageSubscriptions>>,
+    audit: Audit,
     JsonBody(body): JsonBody<UpdateCacheSubscriptionRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let cache: String = params.param("cache")?;
@@ -545,6 +546,13 @@ pub async fn patch_project_subscribe_cache(
     if cache_signs_outputs {
         db.wake.run_signature_backfill_now.notify_one();
     }
+    audit
+        .write(
+            Action::CacheSubscriptionUpdate,
+            EventOwner::project_cache(project.id, cache.id),
+            serde_json::json!({ "sign_outputs": cache_signs_outputs }),
+        )
+        .await;
 
     Ok(ok_json("Subscription saved".to_string()))
 }

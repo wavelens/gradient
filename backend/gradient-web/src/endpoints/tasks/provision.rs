@@ -7,6 +7,7 @@
 use super::refusal::TaskRefusal;
 use super::repository::check_git_host_connection_fits_task;
 use crate::api_spec::TaskPath;
+use crate::audit::Audit;
 use crate::endpoints::git_host_connections::{
     read_checked_git_host_connection_base_url_or_host_type_default, webhook_url,
 };
@@ -26,6 +27,8 @@ use gradient_core::ServerState;
 use gradient_db::git_host_connection_repository_grants::GitHostConnectionRepositoryAccessProof;
 use gradient_git_host::provision::{self, ForgeAccess, ProvisionError};
 use gradient_sources::format_public_key;
+use gradient_types::events::EventOwner;
+use gradient_types::events::audit::Action;
 use gradient_types::*;
 use gradient_util::http_validation::parse_and_check_allowed_outbound_url;
 use std::sync::Arc;
@@ -130,6 +133,7 @@ fn decrypt(crypt_file: &str, encrypted: &str) -> WebResult<SecretString> {
 pub async fn post_install_webhook(
     State(state): State<Arc<ServerState>>,
     scope: TaskScope<Requires<can::ManageIntegrations>>,
+    audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let target = Target::load(&scope).await?;
     let webhook_url = webhook_url(&state.config.server.serve_url, target.git_host_connection())
@@ -151,6 +155,13 @@ pub async fn post_install_webhook(
         secret.expose(),
     )
     .await?;
+    audit
+        .write(
+            Action::TaskRepositoryWebhookCreate,
+            EventOwner::task(scope.project.id, scope.task.id),
+            serde_json::json!({ "git_host_connection_id": target.git_host_connection().id }),
+        )
+        .await;
     Ok(ok_json(target.repository))
 }
 
@@ -167,6 +178,7 @@ pub async fn post_install_webhook(
 pub async fn post_install_deploy_key(
     State(state): State<Arc<ServerState>>,
     scope: TaskScope<Requires<can::ManageIntegrations>>,
+    audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let target = Target::load(&scope).await?;
     let token = target.token(&state.ci()).await?;
@@ -184,5 +196,12 @@ pub async fn post_install_deploy_key(
         &public_key,
     )
     .await?;
+    audit
+        .write(
+            Action::TaskRepositoryDeployKeyInstall,
+            EventOwner::task(scope.project.id, scope.task.id),
+            serde_json::json!({ "git_host_connection_id": target.git_host_connection().id }),
+        )
+        .await;
     Ok(ok_json(target.repository))
 }

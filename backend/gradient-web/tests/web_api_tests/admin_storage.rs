@@ -211,6 +211,8 @@ async fn run_gc_now_wakes_the_cache_maintenance() {
     tokio::time::timeout(Duration::from_secs(1), wake.notified())
         .await
         .expect("the maintenance is woken");
+    let events = area.db.texts("SELECT event FROM audit_log").await;
+    assert_eq!(events, ["instance.gc.start"]);
     area.db.finish().await;
 }
 

@@ -428,6 +428,9 @@ Changes that give code or people access to project secrets need the new project 
 - The state export has a placeholder in place of the path of these URLs. Logins in URLs of workers, Git host connections and Nix channels are absent from the export. Comments in the file list each place.
 - Crash reports contain no host name and no logins from URLs.
 - The audit log no longer stores the typed name of a failed sign-in without an account.
+- The audit log now records SCIM changes to accounts and groups. Repeated SCIM requests without a change leave no entry.
+- The audit log now records manual cleanup, draining, aborted jobs on the job board and a new GitHub App of the server.
+- The audit log now records changes to upstream caches and to signing for a cache subscription. New entries also exist for webhooks and deploy keys that Gradient installs on a Git host.
 
 ### Flake Inputs on Workers
 

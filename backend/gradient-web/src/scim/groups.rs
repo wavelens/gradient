@@ -13,6 +13,8 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use gradient_core::ServerState;
+use gradient_types::events::EventOwner;
+use gradient_types::events::audit::Action;
 use gradient_types::*;
 use serde_json::Value;
 
@@ -20,6 +22,7 @@ use super::build_scim_account_access;
 use super::dto::*;
 use super::error::{SCIM_CONTENT_TYPE, ScimError, ScimResult};
 use super::filter::parse_eq_filter;
+use crate::audit::Audit;
 use gradient_db::users::ScimAccountAccess;
 
 fn scim_json(status: StatusCode, body: impl serde::Serialize) -> Response {
@@ -132,6 +135,7 @@ pub async fn get(
 )]
 pub async fn patch(
     State(state): State<Arc<ServerState>>,
+    audit: Audit,
     Path(id): Path<String>,
     Json(body): Json<PatchRequest>,
 ) -> ScimResult<impl IntoResponse> {
@@ -159,6 +163,7 @@ pub async fn patch(
         });
     }
 
+    let before = group_resource(&tx, &access, &team).await?;
     for operation in resolved_operations {
         match operation {
             ScimGroupPatchOperationWithResolvedUserIds::Add(users) => {
@@ -179,7 +184,30 @@ pub async fn patch(
 
     let group = group_resource(&tx, &access, &team).await?;
     tx.commit().await?;
+    let added = members_missing_in(&group, &before);
+    let removed = members_missing_in(&before, &group);
+    if !added.is_empty() || !removed.is_empty() {
+        audit
+            .write(
+                Action::ScimGroupMembersChange,
+                EventOwner {
+                    team: Some(team.id),
+                    ..EventOwner::default()
+                },
+                serde_json::json!({ "added_user_ids": added, "removed_user_ids": removed }),
+            )
+            .await;
+    }
     Ok(scim_json(StatusCode::OK, group))
+}
+
+fn members_missing_in<'a>(group: &'a GroupResource, other: &GroupResource) -> Vec<&'a str> {
+    group
+        .members
+        .iter()
+        .map(|member| member.value.as_str())
+        .filter(|id| !other.members.iter().any(|member| member.value == *id))
+        .collect()
 }
 
 enum ScimGroupPatchOperationWithResolvedUserIds {

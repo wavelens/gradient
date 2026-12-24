@@ -32,6 +32,8 @@ describe('eventNameToReadableText', () => {
     expect(eventNameToReadableText('team.grant.remove')).toBe('Team access removed');
     expect(eventNameToReadableText('team.request.approve')).toBe('Team request approved');
     expect(eventNameToReadableText('ssh_key.create')).toBe('SSH key created');
+    expect(eventNameToReadableText('scim.group.members.change')).toBe('SCIM group members changed');
+    expect(eventNameToReadableText('instance.job.abort')).toBe('Instance job aborted');
   });
 
   it('calls webhooks event notifications and names system events in plain words', () => {

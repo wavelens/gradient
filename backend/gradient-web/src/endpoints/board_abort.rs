@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::audit::Audit;
 use crate::error::{ErrorCode, WebError, WebResult, require_superuser};
 use crate::extractors::Path;
 use crate::helpers::ok_json;
@@ -16,6 +17,8 @@ use gradient_db::scheduling::assignment_record::shared_build_of_key;
 use gradient_db::status::EvaluationAborter;
 use gradient_entity::dispatched_job::{self, DispatchedJobKind};
 use gradient_scheduler::Scheduler;
+use gradient_types::events::EventOwner;
+use gradient_types::events::audit::Action;
 use gradient_types::ids::DispatchedJobId;
 use gradient_types::*;
 use std::sync::Arc;
@@ -63,6 +66,7 @@ pub async fn post_board_job_abort(
     State(state): State<Arc<ServerState>>,
     Extension(user): Extension<MUser>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
+    audit: Audit,
     Path(id): Path<Uuid>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     require_superuser(&user, Permission::WriteSuperuser)?;
@@ -91,6 +95,13 @@ pub async fn post_board_job_abort(
         Some(JobAbort::Worker(job_id)) => scheduler.stop_job(job.id, job_id).await?,
         None => return Err(not_abortable("Abort an exec job on its own page")),
     }
+    audit
+        .write(
+            Action::InstanceJobAbort,
+            EventOwner::project(job.project),
+            serde_json::json!({ "dispatched_job_id": job.id, "evaluation_id": job.evaluation_id }),
+        )
+        .await;
 
     Ok(ok_json("Success".to_string()))
 }
