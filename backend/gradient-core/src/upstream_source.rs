@@ -366,7 +366,13 @@ pub async fn fetch_upstream_log(
     sources: &[UpstreamSource],
     drv: &str,
 ) -> Option<String> {
-    let path = format!("log/{drv}");
+    let is_store_path_name = drv
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b));
+    if !is_store_path_name {
+        return None;
+    }
+    let path = format!("log/{}", drv.replace('?', "%3F"));
     for source in sources {
         let FileLookup::Found(object) = fetch_from_upstream_caches(
             http,
@@ -670,6 +676,30 @@ mod tests {
         )
         .await;
         assert_eq!(log.as_deref(), Some("building\n"));
+    }
+
+    #[tokio::test]
+    async fn question_mark_in_a_derivation_name_never_becomes_a_query() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("log"))
+            .mount(&server)
+            .await;
+        let http = crate::upstream::http_client_for_user_supplied_urls_allowing_loopback();
+        let sources = [source(40, server.uri())];
+
+        assert_eq!(
+            fetch_upstream_log(&http, &sources, "abc-a?list=1.drv").await,
+            Some("log".into())
+        );
+        assert_eq!(
+            fetch_upstream_log(&http, &sources, "abc-a#b/../c.drv").await,
+            None
+        );
+        let requests = server.received_requests().await.expect("recorded requests");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.query(), None);
+        assert_eq!(requests[0].url.path(), "/log/abc-a%3Flist=1.drv");
     }
 
     #[tokio::test]

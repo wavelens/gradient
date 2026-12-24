@@ -218,10 +218,17 @@ fn upstream_nar_path(path: &str, query: Option<&str>) -> Result<String, CacheRef
     if !file.split('/').all(is_valid_nar_path_segment) {
         return Err(CacheRefusal::InvalidNarFilePath);
     }
-    Ok(match query {
-        Some(q) if !q.is_empty() => format!("{path}?{q}"),
-        _ => path.to_owned(),
-    })
+    match query.filter(|query| !query.is_empty()) {
+        None => Ok(path.to_owned()),
+        Some(query)
+            if query.strip_prefix("hash=").is_some_and(|hash| {
+                !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_alphanumeric())
+            }) =>
+        {
+            Ok(format!("{path}?{query}"))
+        }
+        Some(_) => Err(CacheRefusal::InvalidNarFilePath),
+    }
 }
 
 fn is_valid_nar_path_segment(segment: &str) -> bool {
@@ -336,6 +343,22 @@ mod tests {
             upstream_nar_path("nar/x.nar", Some("")).unwrap(),
             "nar/x.nar"
         );
+    }
+
+    #[test]
+    fn upstream_nar_path_refuses_query_other_than_store_hash() {
+        for query in [
+            "hash=",
+            "hash=6713ipl&list=1",
+            "list=1",
+            "hash=6713ipl%26list",
+            "response-content-type=text/html",
+        ] {
+            assert!(
+                upstream_nar_path("nar/0njia.nar", Some(query)).is_err(),
+                "{query}"
+            );
+        }
     }
 
     #[test]
