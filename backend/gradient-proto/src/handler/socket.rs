@@ -42,7 +42,7 @@ pub(super) async fn send_job_with_credentials(
         Vec<HttpsGitCredential>,
         Option<CredentialScope>,
     ) -> ServerMessage,
-) -> Result<bool, String> {
+) -> Result<bool, SendJobError> {
     let credentials = resolve_job_credentials(db, caps, worker_id, &assignment).await?;
     for frame in credentials.frames(|ssh_key, ssh_host_keys, https_git_credentials, scope| {
         assign_job(
@@ -56,12 +56,27 @@ pub(super) async fn send_job_with_credentials(
         match send_server_msg(writer, &frame).await {
             Ok(()) => {}
             Err(error @ (SendError::Encode | SendError::MessageTooLarge(_))) => {
-                return Err(error.to_string());
+                return Err(SendJobError::JobRefused(error.to_string()));
             }
             Err(SendError::Closed | SendError::Stalled) => return Ok(false),
         }
     }
     Ok(true)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendJobError {
+    JobRefused(String),
+    DatabaseReadFailed(String),
+}
+
+impl From<SecretResolutionError> for SendJobError {
+    fn from(error: SecretResolutionError) -> Self {
+        match error {
+            SecretResolutionError::Database(_) => Self::DatabaseReadFailed(error.to_string()),
+            _ => Self::JobRefused(error.to_string()),
+        }
+    }
 }
 
 struct JobCredentials {
@@ -98,7 +113,7 @@ async fn resolve_job_credentials(
     caps: Option<&gradient_wire::types::GradientCapabilities>,
     worker_id: &str,
     assignment: &Assignment,
-) -> Result<JobCredentials, String> {
+) -> Result<JobCredentials, SendJobError> {
     let allows_project_credentials_and_privileged_actions = assignment
         .pending
         .allows_project_credentials_and_privileged_actions();
@@ -113,12 +128,13 @@ async fn resolve_job_credentials(
     if server_secrets.is_some() {
         if !allows_project_credentials_and_privileged_actions {
             return Err(
-                SecretResolutionError::ProjectSecretsNotAllowedForUnapprovedForkPullRequest
-                    .to_string(),
+                SecretResolutionError::ProjectSecretsNotAllowedForUnapprovedForkPullRequest.into(),
             );
         }
         if !caps.is_some_and(|c| c.secrets) {
-            return Err(format!("worker {worker_id} lacks the secrets capability"));
+            return Err(SendJobError::JobRefused(format!(
+                "worker {worker_id} lacks the secrets capability"
+            )));
         }
     }
 
@@ -132,7 +148,7 @@ async fn resolve_job_credentials(
         {
             load_project_allowed_hosts_and_repos(&db.worker_db, assignment.project_id)
                 .await
-                .map_err(|e| format!("Server failed to read the repositories and hosts that can use the project's Git credentials: {e}"))
+                .map_err(|e| SendJobError::DatabaseReadFailed(format!("Server failed to read the repositories and hosts that can use the project's Git credentials: {e}")))
                 .map(|scope| Some(scope).filter(|scope| repository_url_is_allowed(scope, url)))?
         }
         _ => None,
@@ -172,8 +188,7 @@ async fn resolve_job_credentials(
                 spec,
                 names,
             )
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
             job_secret_credentials(assignment.job_id(), values)
         }
         None => Vec::new(),
@@ -861,7 +876,7 @@ mod tests {
         db: &DbContext,
         scheduler: &Scheduler,
         assignment: Assignment,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, SendJobError> {
         let caps = scheduler.worker_gradient_caps("w1").await;
         send_job_with_credentials(writer, db, caps.as_ref(), "w1", assignment, assign_job).await
     }
@@ -1070,16 +1085,18 @@ mod tests {
 
         assert_eq!(
             send(assignment_for(false)).await,
-            Err(
+            Err(SendJobError::JobRefused(
                 SecretResolutionError::ProjectSecretsNotAllowedForUnapprovedForkPullRequest
                     .to_string()
-            )
+            ))
         );
         assert!(sent.try_recv().is_err());
 
         assert_eq!(
             send(assignment_for(true)).await,
-            Err("worker w1 lacks the secrets capability".to_owned())
+            Err(SendJobError::JobRefused(
+                "worker w1 lacks the secrets capability".to_owned()
+            ))
         );
         assert!(sent.try_recv().is_err());
 
@@ -1093,10 +1110,10 @@ mod tests {
         );
         assert_eq!(
             send(assignment_for(false)).await,
-            Err(
+            Err(SendJobError::JobRefused(
                 SecretResolutionError::ProjectSecretsNotAllowedForUnapprovedForkPullRequest
                     .to_string()
-            )
+            ))
         );
         assert!(sent.try_recv().is_err());
     }

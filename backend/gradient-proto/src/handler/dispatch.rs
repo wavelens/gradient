@@ -24,7 +24,7 @@ use super::cache::{SharedBuildRequest, query_local_cache_entries_for_builds};
 use super::inbound::{ActiveJob, ActiveJobs, NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL};
 use super::refusal::refuse_waiting_requests;
 use super::session_actor::SessionMsg;
-use super::socket::{ProtoWriter, send_job_with_credentials, send_server_msg};
+use super::socket::{ProtoWriter, SendJobError, send_job_with_credentials, send_server_msg};
 use super::store_paths::{outbound_message, project_mapper};
 
 #[derive(Clone)]
@@ -175,10 +175,10 @@ async fn send_claimed_assignments(
                 session.session_actor.stop(Some("write failed".into()));
                 return false;
             }
-            Err(message) => {
+            Err(error) => {
                 let _ = session
                     .session_actor
-                    .send_message(SessionMsg::WithdrawAssignment { job_id, message });
+                    .send_message(SessionMsg::WithdrawAssignment { job_id, error });
             }
         }
     }
@@ -223,7 +223,7 @@ pub(super) async fn send_assign_job(
     assignment: Assignment,
     cluster: Option<ClusterMembership>,
     drv_probe_words: Vec<[u64; 2]>,
-) -> Result<bool, String> {
+) -> Result<bool, SendJobError> {
     let worker_caps = if assignment_needs_worker_capabilities(&assignment) {
         session
             .scheduler
@@ -248,7 +248,7 @@ async fn send_assign_job_with_capabilities(
     cluster: Option<ClusterMembership>,
     drv_probe_words: Vec<[u64; 2]>,
     worker_caps: Option<&GradientCapabilities>,
-) -> Result<bool, String> {
+) -> Result<bool, SendJobError> {
     let job_id = assignment.job_id().to_owned();
     if let Some(wait) = session.active.stop_takeover_wait(&job_id) {
         refuse_waiting_requests(
@@ -300,7 +300,7 @@ async fn send_assign_job_with_capabilities(
     .instrument(debug_span!("assign_job", %job_id))
     .await;
     match sent {
-        Err(message) if !is_exec => {
+        Err(SendJobError::JobRefused(message)) if !is_exec => {
             session.active.remove(&job_id);
             fail_unsent_job(session, &job_id, &message, BuildFailureKind::Permanent).await;
             Ok(true)

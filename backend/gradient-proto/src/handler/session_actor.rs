@@ -41,7 +41,8 @@ use super::session_authorization::{
     HandshakeProof, SessionAuthorization, derive_session_authorization,
 };
 use super::socket::{
-    InputFetch, ProtoSocket, ProtoWriter, send_error, send_input_fetch, send_server_msg,
+    InputFetch, ProtoSocket, ProtoWriter, SendJobError, send_error, send_input_fetch,
+    send_server_msg,
 };
 use super::store_paths::{outbound_message, project_mapper};
 use super::upload::{UploadSession, UploadTable, abandon_transfer};
@@ -70,7 +71,7 @@ pub enum SessionMsg {
     RecheckAuthorization(RpcReplyPort<bool>),
     WithdrawAssignment {
         job_id: String,
-        message: String,
+        error: SendJobError,
     },
 }
 
@@ -399,9 +400,9 @@ impl Actor for SessionActor {
                     .remove_aborted_jobs(&st.scheduler, &st.peer_id)
                     .await;
             }
-            SessionMsg::WithdrawAssignment { job_id, message } => {
+            SessionMsg::WithdrawAssignment { job_id, error } => {
                 let (mut ctx, uploads) = split_uploads(st);
-                ctx.fail_dispatch(&job_id, message, uploads).await;
+                ctx.fail_or_requeue(&job_id, error, uploads).await;
             }
             SessionMsg::Signal(SessionSignal::Reauth) => {
                 if !reauthorize(st).await {

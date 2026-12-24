@@ -50,9 +50,11 @@ use super::job_events::{JobEvent, JobEvents};
 use super::log_lane::{LogLane, LogTarget};
 use super::nar_serve::{NarStreamResume, ServeSlot, serve_nar_batch_request, serve_nar_request};
 use super::refusal::{refusal, refuse, refuse_waiting_requests};
-use super::session_actor::{CoreRegistration, SessionMsg};
-use super::socket::{ProtoWriter, send_error, send_server_msg};
-use super::store_paths::{inbound_message, outbound_message, project_mapper, unmapped_project};
+use super::session_actor::SessionMsg;
+use super::socket::{ProtoWriter, SendJobError, send_error, send_server_msg};
+use super::store_paths::{
+    inbound_message, inbound_or_refuse, outbound_message, project_mapper, unmapped_project,
+};
 use super::upload::{UploadSession, UploadedStorePathDeriverChoice};
 use gradient_db::cache_paths::project_read_caches;
 use gradient_db::store_path_content_variant_reader_choice::{
@@ -1541,19 +1543,43 @@ impl<'a> InboundContext<'a> {
         let job_id = assignment.job_id().to_owned();
         match send_assign_job(session, assignment, cluster, Vec::new()).await {
             Ok(sent) => sent,
-            Err(message) => {
-                self.fail_dispatch(&job_id, message, uploads).await;
+            Err(error) => {
+                self.fail_or_requeue(&job_id, error, uploads).await;
                 true
             }
         }
     }
 
-    pub(super) async fn fail_dispatch(
+    pub(super) async fn fail_or_requeue(
         &mut self,
         job_id: &str,
-        message: String,
+        error: SendJobError,
         uploads: &mut UploadSession,
     ) {
+        match error {
+            SendJobError::JobRefused(message) => self.fail_dispatch(job_id, message, uploads).await,
+            SendJobError::DatabaseReadFailed(message) => {
+                warn!(peer_id = %self.peer_id, %job_id, %message, "job goes back to the queue at hand-out");
+                self.requeue_assigned_job(job_id, false, uploads).await;
+            }
+        }
+    }
+
+    async fn requeue_assigned_job(
+        &mut self,
+        job_id: &str,
+        job_limit_exceeded: bool,
+        uploads: &mut UploadSession,
+    ) {
+        self.withdraw_assignment(job_id, uploads).await;
+        if !self.scheduler.cluster_member_rejected(job_id).await {
+            self.scheduler
+                .job_rejected(self.peer_id, job_id, job_limit_exceeded)
+                .await;
+        }
+    }
+
+    async fn fail_dispatch(&mut self, job_id: &str, message: String, uploads: &mut UploadSession) {
         warn!(peer_id = %self.peer_id, %job_id, %message, "exec job fails at hand-out");
         self.withdraw_assignment(job_id, uploads).await;
         if let Err(e) = self
@@ -1585,12 +1611,8 @@ impl<'a> InboundContext<'a> {
                 .await;
         } else {
             info!(peer_id = %self.peer_id, %job_id, ?reason, "job rejected by worker");
-            self.withdraw_assignment(&job_id, uploads).await;
-            if !self.scheduler.cluster_member_rejected(&job_id).await {
-                self.scheduler
-                    .job_rejected(self.peer_id, &job_id, job_limit_exceeded)
-                    .await;
-            }
+            self.requeue_assigned_job(&job_id, job_limit_exceeded, uploads)
+                .await;
         }
     }
 
