@@ -1374,6 +1374,15 @@ impl JobTracker {
     pub fn count_eligible_queued_jobs(&self, worker_id: &str, kind: &JobKind) -> u32 {
         self.worker_eligible_job_counts
             .eligible_queued_job_count(worker_id, kind)
+            .unwrap_or(0)
+    }
+
+    fn pending_jobs_visited_limit(&self, worker_id: &str, kind: &JobKind) -> usize {
+        self.worker_eligible_job_counts
+            .eligible_queued_job_count(worker_id, kind)
+            .map_or(MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST, |count| {
+                MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST.min(count as usize)
+            })
     }
 
     fn largest_visible_connected_worker_ram_mb_for_pending_job(
@@ -1544,6 +1553,7 @@ impl JobTracker {
             .map(|(id, _)| id.clone());
         let worker_ctx = self.beside_waiting_build(worker_id, alone);
         let mut scored = self.score_candidates(
+            worker_id,
             local_store,
             authorized,
             caps,
@@ -2001,17 +2011,19 @@ impl JobTracker {
 
     fn pending_jobs_with_chain_priority_flag<'a, 'b>(
         &'a self,
+        worker_id: &str,
         kind: &'b JobKind,
         authorized: &'b ProjectAccess,
         caps: Option<&'b WorkerCaps>,
     ) -> impl Iterator<Item = (&'a String, &'a PendingJob, bool)> {
+        let limit = self.pending_jobs_visited_limit(worker_id, kind);
         let is_visible_to_worker =
             move |(_, job): &(&String, &PendingJob)| visible_to(job, authorized, caps);
         let chain_priority_builds: Vec<_> = self
             .pending
             .iter_pending_jobs_for_kind_in_chain_priority_order(kind)
             .filter(is_visible_to_worker)
-            .take(CHAIN_PRIORITY_BUILDS_PER_REQUEST)
+            .take(CHAIN_PRIORITY_BUILDS_PER_REQUEST.min(limit))
             .collect();
         let yielded_job_ids: HashSet<&String> =
             chain_priority_builds.iter().map(|(id, _)| *id).collect();
@@ -2025,26 +2037,28 @@ impl JobTracker {
                     .filter(move |(id, _)| !yielded_job_ids.contains(id))
                     .map(|(id, job)| (id, job, false)),
             )
-            .take(MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST)
+            .take(limit)
     }
 
     fn visible_pending_jobs<'a, 'b>(
         &'a self,
+        worker_id: &str,
         kind: &'b JobKind,
         authorized: &'b ProjectAccess,
         caps: Option<&'b WorkerCaps>,
     ) -> impl Iterator<Item = (&'a String, &'a PendingJob)> {
-        self.pending_jobs_with_chain_priority_flag(kind, authorized, caps)
+        self.pending_jobs_with_chain_priority_flag(worker_id, kind, authorized, caps)
             .map(|(id, job, _)| (id, job))
     }
 
     pub fn has_non_build_job(
         &self,
+        worker_id: &str,
         authorized: &ProjectAccess,
         caps: Option<&WorkerCaps>,
         local_store: Option<&WorkerStorePathBloomFilter>,
     ) -> bool {
-        self.visible_pending_jobs(&JobKind::Build, authorized, caps)
+        self.visible_pending_jobs(worker_id, &JobKind::Build, authorized, caps)
             .any(|(_, job)| !job.is_derivation_build(outputs_present(local_store, job)))
     }
 
@@ -2085,6 +2099,7 @@ impl JobTracker {
     )]
     fn score_candidates<'a>(
         &'a self,
+        worker_id: &str,
         local_store: Option<&WorkerStorePathBloomFilter>,
         authorized: &ProjectAccess,
         caps: Option<&WorkerCaps>,
@@ -2106,7 +2121,7 @@ impl JobTracker {
         let chain_steps_past_limit =
             veto_all_builds && worker_can_take_chain_step_past_limit(worker_ctx, instance);
         let eligible = self
-            .pending_jobs_with_chain_priority_flag(kind, authorized, caps)
+            .pending_jobs_with_chain_priority_flag(worker_id, kind, authorized, caps)
             .filter(|(_, job, _)| {
                 !veto_all_builds
                     || !job.is_derivation_build(outputs_present(local_store, job))
@@ -5303,7 +5318,7 @@ mod tests {
 
     fn visible_build_job_ids(tracker: &JobTracker) -> Vec<String> {
         tracker
-            .visible_pending_jobs(&JobKind::Build, &ProjectAccess::AllProjects, None)
+            .visible_pending_jobs("w1", &JobKind::Build, &ProjectAccess::AllProjects, None)
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -5336,6 +5351,31 @@ mod tests {
             MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST
         );
         assert_eq!(visited.iter().collect::<HashSet<_>>().len(), visited.len());
+    }
+
+    #[test]
+    fn a_registered_worker_visits_at_most_the_jobs_it_can_see() {
+        let mut tracker = JobTracker::new();
+        let (served, foreign) = (ProjectId::now_v7(), ProjectId::now_v7());
+        let access = ProjectAccess::OnlyListedProjects(HashSet::from([served]));
+        tracker.replace_connected_workers(vec![(
+            "w1".into(),
+            access,
+            build_caps(&["x86_64-linux"], &[]),
+        )]);
+        assert_eq!(tracker.pending_jobs_visited_limit("w1", &JobKind::Build), 0);
+        for project in [foreign, served, foreign] {
+            tracker.add_pending(
+                format!("build:{}", DerivationBuildId::now_v7()),
+                make_pending_project_build_job_with_ready_at(project, gradient_types::now()),
+            );
+        }
+
+        assert_eq!(tracker.pending_jobs_visited_limit("w1", &JobKind::Build), 1);
+        assert_eq!(
+            tracker.pending_jobs_visited_limit("w2", &JobKind::Build),
+            MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST
+        );
     }
 
     #[test]

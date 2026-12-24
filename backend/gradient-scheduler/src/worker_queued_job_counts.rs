@@ -19,12 +19,9 @@ pub(crate) struct WorkerVisibleQueueCounts {
 }
 
 impl WorkerVisibleQueueCounts {
-    pub fn eligible_queued_job_count(&self, worker: &str, kind: &JobKind) -> u32 {
-        self.by_worker
-            .get(worker)
-            .and_then(|counts| counts.get(kind))
-            .copied()
-            .unwrap_or(0)
+    pub fn eligible_queued_job_count(&self, worker: &str, kind: &JobKind) -> Option<u32> {
+        let counts = self.by_worker.get(worker)?;
+        Some(counts.get(kind).copied().unwrap_or(0))
     }
 
     pub fn increment_eligible_worker_counts(

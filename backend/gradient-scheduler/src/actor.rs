@@ -1339,6 +1339,7 @@ impl SchedulerCore {
     fn has_non_build_job(&self, worker: &str) -> bool {
         let (authorized, caps) = self.auth_and_caps(worker);
         self.tracker.has_non_build_job(
+            worker,
             &authorized,
             caps.as_ref(),
             self.pool.worker_local_store_bloom_filter(worker),
