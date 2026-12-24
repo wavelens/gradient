@@ -66,6 +66,7 @@ mod events_firehose;
 mod exec_jobs;
 mod exec_outputs;
 mod external_login_creates_remembered_session_on_real_db;
+mod field_name_stability;
 mod flake_input_overrides;
 mod git_host_connections;
 mod git_host_hooks;
