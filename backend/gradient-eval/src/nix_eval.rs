@@ -446,7 +446,7 @@ mod tests {
                   inputs.other = {{ url = "path:{other}?narHash={hash}"; flake = false; }};
                   outputs = {{ other, ... }}: let
                     program = derivation {{ name = "x"; system = "x86_64-linux"; builder = "/bin/sh"; }};
-                    app = file: {{ type = "app"; program = "${{program}}/bin/x"; meta.gradient.sops = [ file ]; }};
+                    app = file: {{ type = "app"; program = builtins.replaceStrings [ builtins.storeDir ] [ "/nix/store" ] "${{program}}/bin/x"; meta.gradient.sops = [ file ]; }};
                   in {{
                     apps.own = app ./a.yaml;
                     apps.other = app (/. + builtins.unsafeDiscardStringContext "${{other}}/nix/a.yaml");
