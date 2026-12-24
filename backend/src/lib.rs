@@ -7,6 +7,7 @@
 use gradient_core::{ServerExtensions, init_state};
 use gradient_types::Cli;
 use gradient_types::cli::{EffectiveConfigOption, LogArgs, MetricsArgs};
+use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
 use gradient_util::logging::{LogSetup, LogWriter, NOISY_DEPS, TraceSetup};
 use gradient_web::otlp::{
     OtlpTracerProviderShutdownOnDrop, build_otlp_http_span_export_layer_and_guard,
@@ -58,6 +59,21 @@ fn init_logging(
     Ok(otlp_tracer_provider_shutdown_guard)
 }
 
+fn crash_report_options() -> sentry::ClientOptions {
+    sentry::ClientOptions::default()
+        .server_name("gradient-server")
+        .before_send(|mut event| {
+            let texts = event
+                .message
+                .iter_mut()
+                .chain(event.exception.iter_mut().filter_map(|e| e.value.as_mut()));
+            for text in texts {
+                *text = remove_user_name_and_password_from_urls_in_error_text(text);
+            }
+            Some(event)
+        })
+}
+
 pub async fn run(
     cli: Cli,
     effective_options: Vec<EffectiveConfigOption>,
@@ -71,8 +87,8 @@ pub async fn run(
 
     let _guard = if cli.sentry.enable {
         let dsn = gradient_types::cli::effective_sentry_dsn(&cli.sentry);
-        info!(dsn, "Error reporting enabled - initializing Sentry");
-        Some(sentry::init(dsn.to_string()))
+        info!("Error reporting enabled - initializing Sentry");
+        Some(sentry::init((dsn.to_string(), crash_report_options())))
     } else {
         info!("Error reporting disabled");
         None
@@ -209,6 +225,26 @@ mod tests {
         };
         let d = server_directive(&logging);
         assert!(d.contains("gradient_storage::passthrough=trace"), "{d}");
+    }
+
+    #[test]
+    fn crash_reports_carry_no_host_name_and_no_logins_of_urls() {
+        let options = crash_report_options();
+        let before_send = options.before_send.expect("reports are filtered");
+        let event = sentry::protocol::Event {
+            message: Some("no answer from https://ci:hunter2@git.example/x".into()),
+            exception: vec![sentry::protocol::Exception {
+                value: Some("open postgres://gradient:hunter2@db/gradient failed".into()),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+
+        let sent = before_send(event).expect("the report is sent");
+
+        assert!(!format!("{sent:?}").contains("hunter2"), "{sent:?}");
+        assert_eq!(options.server_name.as_deref(), Some("gradient-server"));
     }
 
     #[test]

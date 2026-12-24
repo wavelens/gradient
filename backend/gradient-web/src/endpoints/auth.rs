@@ -341,7 +341,7 @@ pub(crate) async fn post_basic_login(
                 .write(
                     Action::LoginFailure,
                     EventOwner::default(),
-                    serde_json::json!({ "loginname": body.loginname }),
+                    serde_json::json!({ "account_not_found": true }),
                 )
                 .await;
             return Err(WebError::invalid_credentials());

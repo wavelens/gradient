@@ -209,7 +209,7 @@ impl EmailSender for EmailService {
 
         self.send_smtp_email_with_timeout(email).await?;
 
-        info!(to = to_email, "Verification email sent");
+        info!("Verification email sent");
         Ok(())
     }
 
@@ -237,7 +237,7 @@ impl EmailSender for EmailService {
 
         self.send_smtp_email_with_timeout(email).await?;
 
-        info!(to = to_email, "Password reset email sent");
+        info!("Password reset email sent");
         Ok(())
     }
 
@@ -301,7 +301,7 @@ impl EmailSender for EmailService {
 
         self.send_smtp_email_with_timeout(email).await?;
 
-        info!(to = to_email, "Invitation email sent");
+        info!("Invitation email sent");
         Ok(())
     }
 

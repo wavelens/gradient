@@ -266,7 +266,6 @@ async fn create_s3_nar_store(s3: &S3Config) -> Result<NarStore, InitError> {
 
     tracing::info!(
         bucket = %s3.bucket,
-        access_key_id = ?s3.access_key_id.as_deref(),
         secret_loaded = secret.is_some(),
         "NAR storage: S3",
     );
