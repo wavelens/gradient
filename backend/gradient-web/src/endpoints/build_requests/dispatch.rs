@@ -37,7 +37,7 @@ use gradient_graph::Graph;
 use gradient_proto::import::{NarCommit, NarCommitContent, StoredContentProducer};
 use gradient_storage::NarStore;
 use gradient_storage::admission::HeldPermit;
-use gradient_storage::source_nar::{SourceNar, directory_nar_reader};
+use gradient_storage::source_nar::{SourceArchiveRefusal, SourceNar, directory_nar_reader};
 use gradient_types::RuntimeConfig;
 use gradient_types::ids::{
     CommitId, EvaluationFlakeInputOverrideId, EvaluationId, UploadSessionId,
@@ -249,7 +249,10 @@ pub(super) async fn finalize_build_request<R: AsyncRead + Send + Unpin>(
     let nar = nar_storage
         .store_source_nar(source)
         .await
-        .context("compress and store the source NAR")?;
+        .map_err(|e| match e.downcast::<SourceArchiveRefusal>() {
+            Ok(refusal) => BuildRequestRefusal::from(refusal).into(),
+            Err(e) => WebError::from(e.context("compress and store the source NAR")),
+        })?;
     let stored = match store_verified_source_archive(db, project, sender, &nar).await {
         Ok(stored) => stored,
         Err(e) => {

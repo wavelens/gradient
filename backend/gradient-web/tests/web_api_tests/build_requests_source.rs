@@ -23,6 +23,12 @@ fn with_project_access(db: MockDatabase) -> MockDatabase {
         .append_query_results([vec![write_role()]])
 }
 
+const EMPTY_FILE_NAR: &[u8] = b"\x0d\0\0\0\0\0\0\0nix-archive-1\0\0\0\
+    \x01\0\0\0\0\0\0\0(\0\0\0\0\0\0\0\
+    \x04\0\0\0\0\0\0\0type\0\0\0\0\x07\0\0\0\0\0\0\0regular\0\
+    \x08\0\0\0\0\0\0\0contents\0\0\0\0\0\0\0\0\
+    \x01\0\0\0\0\0\0\0)\0\0\0\0\0\0\0";
+
 fn source_url() -> String {
     "/api/v1/build-requests/source?project=test-project".to_string()
 }
@@ -58,7 +64,7 @@ async fn source_upload_creates_queued_eval() {
     let server = make_test_server(db.into_connection());
 
     let form = MultipartForm::new()
-        .add_part("nar", Part::bytes(b"a pretend source nar".to_vec()))
+        .add_part("nar", Part::bytes(EMPTY_FILE_NAR.to_vec()))
         .add_text("target", "packages.x86_64-linux.hello")
         .add_text("system", "x86_64-linux");
 

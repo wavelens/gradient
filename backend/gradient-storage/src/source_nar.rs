@@ -5,6 +5,7 @@
  */
 
 use crate::digest::Sha256AndByteCountReaderWithClaimedSizeLimit;
+use crate::nar_reader::{nar_reader_from_stream, parse_nar_with_path_limit};
 use crate::{
     ClientClaimedNarUploadHashesAndSizes, NarStore,
     ServerComputedNarAndCompressedFileHashesAndSizes, ServerWrittenTemporaryNarKey,
@@ -12,11 +13,12 @@ use crate::{
 use anyhow::{Context, Result};
 use async_compression::Level;
 use async_compression::tokio::bufread::ZstdEncoder;
-use futures::TryStreamExt as _;
-use harmonia_file_nar::NarByteStream;
+use futures::{StreamExt as _, TryStreamExt as _};
+use harmonia_file_nar::{NarByteStream, NarEvent};
 use harmonia_store_content_address::{ContentAddress, make_store_path_from_ca};
 use harmonia_store_path::{StoreDir, StorePathName};
 use harmonia_utils_hash::{Algorithm, Hash, HashFormat as _, Sha256};
+use std::io::ErrorKind;
 use std::path::Path;
 use tokio::io::{AsyncRead, BufReader};
 
@@ -27,6 +29,14 @@ pub struct SourceNar {
     pub store_hash: String,
     pub temporary: ServerWrittenTemporaryNarKey,
     pub verified: ServerComputedNarAndCompressedFileHashesAndSizes,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SourceArchiveRefusal {
+    #[error("The upload is not a valid NAR archive: {0}")]
+    InvalidNar(std::io::Error),
+    #[error("The uploaded source has an entry `{0}` at its top level. Remove it from the upload.")]
+    TopLevelGitEntry(String),
 }
 
 pub fn directory_nar_reader(directory: &Path) -> impl AsyncRead + Send + Unpin + 'static {
@@ -45,6 +55,40 @@ fn source_store_path(nar_hash: &Sha256) -> Result<(String, String)> {
     let store_path =
         gradient_types::StorePath::parse_stored(&format!("{store_hash}-source"))?.full();
     Ok((store_path, store_hash))
+}
+
+async fn read_valid_source_nar<R: AsyncRead + Unpin>(nar: R) -> Result<()> {
+    let refuse_invalid = |error: std::io::Error| match error.kind() {
+        ErrorKind::InvalidData | ErrorKind::UnexpectedEof => {
+            SourceArchiveRefusal::InvalidNar(error).into()
+        }
+        _ => anyhow::Error::new(error).context("read the uploaded source NAR"),
+    };
+    let mut events = parse_nar_with_path_limit(nar);
+    let mut open_directories = 0_usize;
+    while let Some(event) = events.next().await {
+        let event = event.map_err(refuse_invalid)?;
+        if let NarEvent::File { name, .. }
+        | NarEvent::Symlink { name, .. }
+        | NarEvent::StartDirectory { name } = &event
+            && open_directories == 1
+            && name.eq_ignore_ascii_case(b".git")
+        {
+            let name = String::from_utf8_lossy(name).into_owned();
+            return Err(SourceArchiveRefusal::TopLevelGitEntry(name).into());
+        }
+        match event {
+            NarEvent::File { mut reader, .. } => {
+                tokio::io::copy(&mut reader, &mut tokio::io::sink())
+                    .await
+                    .map_err(refuse_invalid)?;
+            }
+            NarEvent::StartDirectory { .. } => open_directories += 1,
+            NarEvent::EndDirectory => open_directories -= 1,
+            NarEvent::Symlink { .. } => {}
+        }
+    }
+    Ok(())
 }
 
 impl NarStore {
@@ -79,6 +123,11 @@ impl NarStore {
                 )
                 .await
                 .context("verify source NAR")?;
+            let (_, stored) = self
+                .get_stream_object(&object_store::path::Path::from(temporary.as_str()), None)
+                .await?
+                .context("The uploaded source NAR is missing in the storage")?;
+            read_valid_source_nar(nar_reader_from_stream(stored)).await?;
             Ok((store_path, store_hash, verified))
         }
         .await;
@@ -157,6 +206,66 @@ mod tests {
             stored.verified.nar_hash(),
             gradient_util::nix_hash::normalize_nar_hash(&crate::file_hash_sri(&nar))
         );
+    }
+
+    async fn refusal_of(upload: &[u8]) -> SourceArchiveRefusal {
+        let storage = TempDir::new().unwrap();
+        let store = NarStore::local(storage.path()).unwrap();
+        let Err(error) = store.store_source_nar(upload).await else {
+            panic!("the upload is accepted");
+        };
+        let left = fs::read_dir(storage.path().join("nar-uploads"))
+            .map(|entries| entries.count())
+            .unwrap_or_default();
+        assert_eq!(left, 0);
+        error.downcast().expect("a refusal of the content")
+    }
+
+    #[tokio::test]
+    async fn a_git_entry_at_the_top_level_of_a_source_is_refused() {
+        for name in [".git", ".GIT"] {
+            let dir = make_staging_dir();
+            fs::create_dir(dir.path().join(name)).unwrap();
+            fs::write(dir.path().join(name).join("config"), b"[core]\n").unwrap();
+            assert!(matches!(
+                refusal_of(&nar_of(&dir).await).await,
+                SourceArchiveRefusal::TopLevelGitEntry(entry) if entry == name
+            ));
+        }
+        let dir = make_staging_dir();
+        fs::write(dir.path().join(".git"), b"gitdir: /somewhere\n").unwrap();
+        assert!(matches!(
+            refusal_of(&nar_of(&dir).await).await,
+            SourceArchiveRefusal::TopLevelGitEntry(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_git_entry_below_a_directory_of_a_source_is_accepted() {
+        let (dir, storage) = (make_staging_dir(), TempDir::new().unwrap());
+        fs::write(
+            dir.path().join("sub/.git"),
+            b"gitdir: ../.git/modules/sub\n",
+        )
+        .unwrap();
+        let store = NarStore::local(storage.path()).unwrap();
+        assert!(
+            store
+                .store_source_nar(nar_of(&dir).await.as_slice())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_is_no_complete_nar_is_refused() {
+        let nar = nar_of(&make_staging_dir()).await;
+        for upload in [b"a pretend source nar".as_slice(), &nar[..nar.len() - 16]] {
+            assert!(matches!(
+                refusal_of(upload).await,
+                SourceArchiveRefusal::InvalidNar(_)
+            ));
+        }
     }
 
     #[tokio::test]

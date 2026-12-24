@@ -52,6 +52,8 @@ pub(crate) enum BuildRequestRefusal {
     MissingNarField,
     #[error("empty `nar` field")]
     EmptyNarField,
+    #[error(transparent)]
+    SourceArchive(#[from] gradient_storage::source_nar::SourceArchiveRefusal),
     #[error("invalid upload id")]
     InvalidUploadId,
     #[error("source upload exceeds max size of {max} bytes")]
@@ -111,6 +113,7 @@ impl Refusal for BuildRequestRefusal {
             | Self::BlobHashMismatch { .. }
             | Self::MissingNarField
             | Self::EmptyNarField
+            | Self::SourceArchive(_)
             | Self::InvalidUploadId
             | Self::NoStagedSourceUpload { .. }
             | Self::EmptySourceUpload => RefusalStatus::BadRequest,
