@@ -114,7 +114,7 @@ impl Instance {
             .await
             .json::<Value>()["message"]
             .as_bool()
-            .unwrap()
+            .expect("availability answer")
     }
 }
 

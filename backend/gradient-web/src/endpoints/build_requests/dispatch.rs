@@ -442,7 +442,7 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
                 trust.allows_project_credentials_and_privileged_actions,
             )
             .await?;
-            (parent.as_ref().and_then(StartedBy::started_by), trust)
+            (parent.as_ref().and_then(StartedBy::from_evaluation), trust)
         }
     };
     let (started_by, started_by_api_key_id) = StartedBy::split_started_by(started_by);

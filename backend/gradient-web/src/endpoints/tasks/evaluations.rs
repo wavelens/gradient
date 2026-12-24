@@ -292,7 +292,7 @@ pub async fn post_task_evaluate(
         WorkCaller::ApiKey(key) => Some(StartedBy::ApiKey(key)),
         WorkCaller::Job(job) => evaluation_of_job(&db.web_db, job.job)
             .await?
-            .and_then(|evaluation| StartedBy::started_by(&evaluation)),
+            .and_then(|evaluation| StartedBy::from_evaluation(&evaluation)),
     };
 
     let frontend_url = db.config.server.frontend_url.clone();

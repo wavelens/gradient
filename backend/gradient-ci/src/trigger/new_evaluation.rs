@@ -130,7 +130,7 @@ pub enum StartedBy {
 }
 
 impl StartedBy {
-    pub fn started_by(evaluation: &MEvaluation) -> Option<Self> {
+    pub fn from_evaluation(evaluation: &MEvaluation) -> Option<Self> {
         evaluation
             .started_by
             .map(Self::User)

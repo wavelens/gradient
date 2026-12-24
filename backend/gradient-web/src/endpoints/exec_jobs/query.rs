@@ -81,14 +81,17 @@ fn placed_attempt(job: &MExecJob, attempts: &[MExecJobAttempt]) -> Option<MExecJ
         .cloned()
 }
 
-fn node_view(node: &ExecNodeDetail, names: &WorkerNames, show_worker: bool) -> ExecJobNode {
+fn node_view(node: &ExecNodeDetail, names_for_members: Option<&WorkerNames>) -> ExecJobNode {
+    let show_worker = names_for_members.is_some();
     let placed = placed_attempt(&node.job, &node.attempts).filter(|_| show_worker);
     ExecJobNode {
         node: u32::try_from(node.job.node_index).unwrap_or_default(),
         id: node.job.id,
         status: node.job.status,
         worker: placed.as_ref().map(|a| a.worker.clone()),
-        worker_name: placed.as_ref().and_then(|a| names.name(&a.worker)),
+        worker_name: placed
+            .as_ref()
+            .and_then(|a| names_for_members?.name(&a.worker)),
         guest_address: placed.as_ref().and_then(|a| a.guest_address.clone()),
         master_port: placed
             .as_ref()
@@ -133,11 +136,11 @@ fn response(
     timeline: Vec<JobPhaseView>,
     cluster_job: Option<ClusterJobId>,
     outputs_size: i64,
-    names: &WorkerNames,
+    names_for_members: Option<&WorkerNames>,
     config: &RuntimeConfig,
     mapper: &StorePathMapper,
-    is_member: bool,
 ) -> ExecJobResponse {
+    let is_member = names_for_members.is_some();
     let ExecJobDetail {
         job,
         status,
@@ -208,7 +211,9 @@ fn response(
         created_at: job.created_at,
         started_at: job.started_at,
         finished_at: job.finished_at,
-        worker_name: worker.as_deref().and_then(|w| names.name(w)),
+        worker_name: worker
+            .as_deref()
+            .and_then(|worker| names_for_members?.name(worker)),
         worker,
         dispatched_job: attempts.last().map(|a| a.assignment_id),
         cluster_job,
@@ -218,7 +223,7 @@ fn response(
             .collect(),
         node_jobs: nodes
             .iter()
-            .map(|node| node_view(node, names, is_member))
+            .map(|node| node_view(node, names_for_members))
             .collect(),
         phases,
         timeline,
@@ -306,13 +311,18 @@ pub async fn get_exec_job(
         .iter()
         .map(|output| output.size)
         .sum();
-    let is_member =
-        can_view_project_people(&state.web_db, caller, api_key.as_ref(), ctx.project.id).await?;
-    let names = if is_member {
+    let names_for_members = if can_view_project_people(
+        &state.web_db,
+        caller,
+        api_key.as_ref(),
+        ctx.project.id,
+    )
+    .await?
+    {
         let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
-        WorkerNames::load(&state.web_db, &scope, attempt_workers(&ctx.detail)).await?
+        Some(WorkerNames::load(&state.web_db, &scope, attempt_workers(&ctx.detail)).await?)
     } else {
-        WorkerNames::default()
+        None
     };
     let mapper = state.project_mapper(ctx.project.id).await?;
     let latest = ctx.detail.attempts.last();
@@ -332,10 +342,9 @@ pub async fn get_exec_job(
         timeline,
         cluster_job,
         outputs_size,
-        &names,
+        names_for_members.as_ref(),
         &state.config,
         &mapper,
-        is_member,
     )))
 }
 
@@ -445,10 +454,9 @@ mod tests {
             vec![],
             None,
             0,
-            &WorkerNames::default(),
+            Some(&WorkerNames::default()),
             &state.config,
             &mapper,
-            true,
         );
 
         assert_eq!(response.image, Some(format!("/nix/store/{O}-img")));

@@ -71,7 +71,7 @@ impl EncryptedValueLocation {
         let column = Expr::col(Alias::new(self.column));
         match self.json_field {
             Some(field) => column.binary(sea_orm::sea_query::BinOper::Custom("->>"), field),
-            None => column.into(),
+            None => column,
         }
     }
 

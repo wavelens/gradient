@@ -51,11 +51,11 @@ async fn setup(require_verification: bool, account: user::Model) -> Setup {
     let (session, other_session) = (SessionId::now_v7(), SessionId::now_v7());
     gradient_db::rows::insert::<user::Entity, _>(&conn, account)
         .await
-        .unwrap();
+        .expect("insert account");
     for id in [session, other_session] {
         gradient_db::rows::insert::<session::Entity, _>(&conn, live_session(id))
             .await
-            .unwrap();
+            .expect("insert session");
     }
     let mails = Arc::new(InMemoryEmailSender::new());
     let server = TestState::new()
@@ -82,7 +82,10 @@ fn account_with_password() -> user::Model {
     }
 }
 
-#[allow(clippy::disallowed_methods)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "one direct check of the stored hash in a test"
+)]
 fn password_hash() -> String {
     password_auth::generate_hash(PASSWORD)
 }
