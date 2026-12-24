@@ -265,29 +265,32 @@ async fn scim_list_users_with_username_filter() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn scim_patch_user_active_false() {
-    let u = scim_user("dave@example.com", true);
-    let disabled = user::Model {
-        active: false,
-        ..u.clone()
-    };
-    let db = mock_db()
-        .append_query_results([vec![u.clone()]])
-        .append_query_results([vec![disabled]])
-        .append_exec_results(vec![MockExecResult::default(); 4])
-        .into_connection();
-    let s = scim_server(db);
-    let res = s
-        .patch(&format!("/scim/v2/Users/{}", u.id))
-        .add_header("Authorization", auth_header())
-        .json(&json!({
-            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
-            "Operations": [{"op": "replace", "path": "active", "value": false}]
-        }))
-        .await;
+    for operation in [
+        json!({"op": "replace", "path": "active", "value": false}),
+        json!({"op": "Replace", "path": "active", "value": "False"}),
+        json!({"op": "replace", "value": {"active": "false"}}),
+        json!({"op": "replace", "value": {"Active": false, "userName": "new", "name": {"givenName": "D"}}}),
+    ] {
+        let db = TestDatabase::create().await;
+        let u = insert::<user::Entity, _>(&db.connection(), scim_user("dave@example.com", true))
+            .await
+            .expect("the user is written");
+        let res = scim_server(db.connection())
+            .patch(&format!("/scim/v2/Users/{}", u.id))
+            .add_header("Authorization", auth_header())
+            .json(&json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": [operation]
+            }))
+            .await;
 
-    res.assert_status_ok();
-    let body: Value = res.json();
-    assert_eq!(body["active"], false);
+        res.assert_status_ok();
+        assert_eq!(res.json::<Value>()["active"], false, "{operation}");
+        let stored = &db.rows::<user::Entity>().await[0];
+        assert!(!stored.active, "{operation}");
+        assert_eq!(stored.username, u.username);
+        db.finish().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -302,6 +305,10 @@ async fn scim_patch_user_with_an_unsupported_path_or_operation_is_refused() {
             "invalidPath",
         ),
         (json!({"op": "remove", "path": "active"}), "invalidSyntax"),
+        (
+            json!({"op": "replace", "path": "active", "value": "off"}),
+            "invalidValue",
+        ),
     ] {
         let u = scim_user("frank@example.com", true);
         let db = mock_db()

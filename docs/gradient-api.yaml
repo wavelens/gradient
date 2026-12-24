@@ -18796,7 +18796,7 @@ paths:
       tags:
       - scim
       summary: Patch a SCIM user
-      description: A SCIM PatchOp can carry `add` or `replace` operations. These operations apply to `active`, `displayName`, `name.formatted`. Other operations and attributes produce a 400 response and leave everything unchanged.
+      description: A SCIM PatchOp can include `add` or `replace` operations for `active`, `displayName` and `name.formatted`. `active` can be boolean or the text `true` or `false`. An operation without `path` can carry other attributes next to supported attributes and the server ignores them. All other operations or paths produce a 400 response and leave everything unchanged.
       operationId: scimPatchUser
       parameters:
       - name: id

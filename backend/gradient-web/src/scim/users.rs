@@ -222,7 +222,7 @@ async fn overwrite_user(
     operation_id = "scimPatchUser",
     tag = "scim",
     summary = "Patch a SCIM user",
-    description = "A SCIM PatchOp can carry `add` or `replace` operations. These operations apply to `active`, `displayName`, `name.formatted`. Other operations and attributes produce a 400 response and leave everything unchanged.",
+    description = "A SCIM PatchOp can include `add` or `replace` operations for `active`, `displayName` and `name.formatted`. `active` can be boolean or the text `true` or `false`. An operation without `path` can carry other attributes next to supported attributes and the server ignores them. All other operations or paths produce a 400 response and leave everything unchanged.",
     params(("id" = String, Path)),
     request_body(content = PatchRequest, content_type = "application/scim+json"),
     responses((status = OK, description = "User patched", body = UserResource, content_type = "application/scim+json"), ScimError)
@@ -310,32 +310,36 @@ fn apply_user_patch(
     let path = op.path.as_deref().unwrap_or("").to_ascii_lowercase();
     let value = op.value.clone().unwrap_or(serde_json::Value::Null);
     match path.as_str() {
-        "active" => {
-            let v = value
-                .as_bool()
-                .ok_or_else(|| ScimError::bad_request("invalidValue", "active must be boolean"))?;
-            active.active = Set(v);
-        }
+        "active" => active.active = Set(parse_bool(&value)?),
         "displayname" | "name.formatted" => active.name = Set(display_name(&value, username)?),
         "" => {
             let obj = value.as_object().ok_or_else(ScimError::unsupported_path)?;
+            let mut supported = 0;
             for (attribute, value) in obj {
-                match attribute.as_str() {
-                    "active" => {
-                        let v = value.as_bool().ok_or_else(|| {
-                            ScimError::bad_request("invalidValue", "active must be boolean")
-                        })?;
-                        active.active = Set(v);
-                    }
-                    "displayName" => active.name = Set(display_name(value, username)?),
-                    _ => return Err(ScimError::unsupported_path()),
+                match attribute.to_ascii_lowercase().as_str() {
+                    "active" => active.active = Set(parse_bool(value)?),
+                    "displayname" => active.name = Set(display_name(value, username)?),
+                    _ => continue,
                 }
+                supported += 1;
+            }
+            if supported == 0 {
+                return Err(ScimError::unsupported_path());
             }
         }
         _ => return Err(ScimError::unsupported_path()),
     }
 
     Ok(())
+}
+
+fn parse_bool(value: &serde_json::Value) -> ScimResult<bool> {
+    match value {
+        serde_json::Value::Bool(value) => Some(*value),
+        serde_json::Value::String(text) => text.to_ascii_lowercase().parse().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| ScimError::bad_request("invalidValue", "active must be boolean"))
 }
 
 fn scim_user_request_primary_email(body: &UserRequest) -> Option<&str> {
