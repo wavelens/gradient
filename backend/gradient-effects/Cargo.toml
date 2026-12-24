@@ -29,6 +29,7 @@ gradient-util      = { workspace = true }
 anyhow     = { workspace = true }
 futures    = { workspace = true }
 ractor     = { workspace = true }
+reqwest    = { workspace = true }
 sea-orm    = { workspace = true }
 serde_json = { workspace = true }
 tokio      = { workspace = true, features = ["macros", "sync", "time"] }
@@ -38,5 +39,4 @@ uuid       = { workspace = true }
 [dev-dependencies]
 gradient-fixtures = { workspace = true }
 gradient-test-support = { workspace = true }
-reqwest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "test-util"] }

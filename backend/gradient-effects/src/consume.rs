@@ -4,9 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! Every consumer is idempotent on its natural key. At-least-once delivery is safe only because of
-//! this. A Git host status is keyed per commit and check name, and an open PR is keyed by its
-//! branch. A log finalize is replacing the chunk index.
+//! The server can stop before saving the result. A delivery can then go out more than once. Requests and emails include the ID of the queue row, so receivers can detect duplicates.
 
 use anyhow::{Context, Result, anyhow};
 use gradient_ci::CiContext;
@@ -21,7 +19,7 @@ use gradient_ci::task_commit_status_posting::{
 };
 use gradient_db::deliveries::pending::{
     NewPendingDelivery, Outcome, PendingDelivery, PendingDeliveryKind, enqueue_many,
-    enqueue_or_increment_revision, enqueue_or_increment_revision_many,
+    enqueue_or_increment_revision, enqueue_or_increment_revision_many, mark_delivered,
 };
 use gradient_db::deliveries::trigger_fire::TriggerFire;
 use gradient_db::eval_cache::DecodedCompactionJob;
@@ -30,10 +28,13 @@ use gradient_types::events::{Envelope, Event, EventOwner, evaluation};
 use gradient_types::ids::{BuildAttemptId, PendingDeliveryId, TaskActionId, WebhookId};
 use gradient_types::*;
 use gradient_util::outbound_http_status_error::OutboundHttpNonSuccessStatusError;
+use reqwest::StatusCode;
+use reqwest::header::HeaderMap;
 use sea_orm::{ConnectionTrait, DatabaseTransaction, EntityTrait, TransactionTrait};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::time::Instant;
 use tracing::warn;
 
 use crate::deliver::EffectsCtx;
@@ -122,11 +123,31 @@ async fn consume_pending_delivery_row_and_pair_with_outcome(
     ctx: &EffectsCtx,
     row: PendingDelivery,
 ) -> (PendingDelivery, Outcome) {
+    let receiver = receiver_id(&row);
+    if let Some(wait) =
+        receiver.and_then(|id| ctx.receivers().wait_before_delivery(id, Instant::now()))
+    {
+        return (row, wait);
+    }
     let outcome = match consume(ctx, &row).await {
         Ok(()) => Outcome::Delivered,
         Err(e) => failed_delivery_error_to_outcome(&e),
     };
+    if let Some(id) = receiver {
+        ctx.receivers()
+            .record_delivery_outcome(id, &outcome, Instant::now());
+    }
     (row, outcome)
+}
+
+fn receiver_id(row: &PendingDelivery) -> Option<uuid::Uuid> {
+    let name = match row.kind {
+        PendingDeliveryKind::WebhookDelivery => "webhook",
+        PendingDeliveryKind::ActionDelivery => "action",
+        PendingDeliveryKind::CommitStatusCheckDelivery => "task",
+        _ => return None,
+    };
+    uuid_field(row, name).ok()
 }
 
 fn decode_event_from_delivery_payload(row: &PendingDelivery) -> Result<Event> {
@@ -215,12 +236,17 @@ pub(crate) fn action_delivery_payload(action: TaskActionId, envelope: &Envelope)
     })
 }
 
+type PlannedEventDeliveries = (
+    PendingDeliveryId,
+    Vec<(PendingDeliveryKind, NewPendingDelivery)>,
+);
+
 fn plan_deliveries(
     envelope: &Envelope,
     actions: &[MTaskAction],
     hooks: &[MWebhook],
     commit_status: Option<&(TaskId, CommitStatusCheckWithIds)>,
-    parent: &str,
+    parent: PendingDeliveryId,
 ) -> Vec<(PendingDeliveryKind, NewPendingDelivery)> {
     let name = envelope.event.name();
     let owner = envelope.event.owner();
@@ -282,7 +308,7 @@ impl EventSubscriberCache {
         &mut self,
         ci: &CiContext,
         envelope: &Envelope,
-        parent: &str,
+        parent: PendingDeliveryId,
     ) -> Result<Vec<(PendingDeliveryKind, NewPendingDelivery)>> {
         let owner = envelope.event.owner();
         let name = envelope.event.name();
@@ -369,21 +395,20 @@ async fn enrich_events_plan_enqueue_and_run_reactions(
     let enriched =
         crate::enrich::fill_event_fields_in_batch(&db.worker_db, &db.store_path_mapping, events)
             .await?;
-    let envelopes: Vec<(&str, Envelope)> = rows
+    let envelopes: Vec<(PendingDeliveryId, Envelope)> = rows
         .iter()
         .zip(enriched)
-        .filter_map(|(row, event)| Some((row.key.as_str(), Envelope::now(event?))))
+        .filter_map(|(row, event)| Some((row.id, Envelope::now(event?))))
         .collect();
 
     let ci = ctx.ci();
     let mut subscribers = EventSubscriberCache::default();
     let mut plan = Vec::new();
     for (parent, envelope) in &envelopes {
-        plan.extend(
-            subscribers
-                .compute_event_deliveries_using_subscriber_cache(&ci, envelope, parent)
-                .await?,
-        );
+        let deliveries = subscribers
+            .compute_event_deliveries_using_subscriber_cache(&ci, envelope, *parent)
+            .await?;
+        plan.push((*parent, deliveries));
     }
     insert_planned_deliveries_into_pending_delivery(&ci, plan).await?;
 
@@ -395,21 +420,14 @@ async fn enrich_events_plan_enqueue_and_run_reactions(
     Ok(())
 }
 
-/// The whole expansion is one transaction. Either every owed delivery is queued or none is. A
-/// retried expansion cannot repeat an external call this way.
+/// Follow-up deliveries get saved and the event is marked as delivered in one transaction. Repeated events find no pending rows and plan nothing.
 async fn insert_planned_deliveries_into_pending_delivery(
     ci: &CiContext,
-    plan: Vec<(PendingDeliveryKind, NewPendingDelivery)>,
+    mut plan: Vec<PlannedEventDeliveries>,
 ) -> Result<()> {
+    plan.retain(|(_, deliveries)| !deliveries.is_empty());
     if plan.is_empty() {
         return Ok(());
-    }
-    let mut by_kind: Vec<(PendingDeliveryKind, Vec<NewPendingDelivery>)> = Vec::new();
-    for (kind, row) in plan {
-        match by_kind.iter_mut().find(|(k, _)| *k == kind) {
-            Some((_, rows)) => rows.push(row),
-            None => by_kind.push((kind, vec![row])),
-        }
     }
 
     let txn = ci
@@ -418,7 +436,7 @@ async fn insert_planned_deliveries_into_pending_delivery(
         .begin()
         .await
         .context("begin the delivery expansion")?;
-    if let Err(e) = insert_planned_delivery_rows_by_kind(&txn, by_kind).await {
+    if let Err(e) = insert_planned_delivery_rows_by_kind(&txn, plan).await {
         txn.rollback()
             .await
             .context("roll back the delivery expansion")?;
@@ -433,8 +451,23 @@ async fn insert_planned_deliveries_into_pending_delivery(
 
 async fn insert_planned_delivery_rows_by_kind(
     txn: &DatabaseTransaction,
-    by_kind: Vec<(PendingDeliveryKind, Vec<NewPendingDelivery>)>,
+    plan: Vec<PlannedEventDeliveries>,
 ) -> Result<()> {
+    let events: Vec<PendingDeliveryId> = plan.iter().map(|(event, _)| *event).collect();
+    let newly_delivered = mark_delivered(txn, &events)
+        .await
+        .context("mark the events as delivered")?;
+    let mut by_kind: Vec<(PendingDeliveryKind, Vec<NewPendingDelivery>)> = Vec::new();
+    for (kind, row) in plan
+        .into_iter()
+        .filter(|(event, _)| newly_delivered.contains(event))
+        .flat_map(|(_, deliveries)| deliveries)
+    {
+        match by_kind.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, rows)) => rows.push(row),
+            None => by_kind.push((kind, vec![row])),
+        }
+    }
     for (kind, rows) in by_kind {
         match kind {
             PendingDeliveryKind::CommitStatusCheckDelivery => {
@@ -498,6 +531,7 @@ async fn post_commit_status(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<(
         task,
         event,
         &check,
+        row.id,
     )
     .await
 }
@@ -539,15 +573,8 @@ async fn deliver_webhook(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> 
         return Ok(());
     };
     let envelope = field(row, "envelope")?;
-    let delivery = gradient_ci::webhooks::deliver(&ci, &hook, envelope, row.id).await?;
-    if delivery.success {
-        return Ok(());
-    }
-    Err(anyhow!(
-        "webhook answered {:?}: {}",
-        delivery.response_status,
-        delivery.error_message.unwrap_or_default()
-    ))
+    let (_, answer) = gradient_ci::webhooks::deliver(&ci, &hook, envelope, row.id).await?;
+    answer
 }
 
 async fn react_on_terminal(ctx: &EffectsCtx, reported: &evaluation::Reported) {
@@ -608,9 +635,22 @@ async fn deliver_action(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
         return Ok(());
     }
 
-    execute_action(&ci, action, &event, envelope)
-        .await
-        .map(|_| ())
+    let status = execute_action(&ci, action, &event, envelope, Some(row.id)).await?;
+    match status
+        .and_then(|code| u16::try_from(code).ok())
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .filter(|status| !status.is_success())
+    {
+        Some(status) => Err(
+            OutboundHttpNonSuccessStatusError::create_error_from_response_status_and_headers(
+                status,
+                &HeaderMap::new(),
+                format!("the action ended with status {status}"),
+            )
+            .into(),
+        ),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -769,6 +809,22 @@ mod tests {
         );
     }
 
+    async fn store_event_row(db: &sea_orm::DatabaseConnection, row: &PendingDelivery) {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel};
+
+        gradient_entity::pending_delivery::Model {
+            id: row.id,
+            kind: row.kind,
+            key: row.key.clone(),
+            payload: row.payload.clone(),
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(db)
+        .await
+        .expect("the event is stored");
+    }
+
     #[tokio::test]
     async fn event_with_nul_payload_retried_alone_while_healthy_events_get_one_delivery() {
         use gradient_entity::pending_delivery;
@@ -809,6 +865,13 @@ mod tests {
             event_row(audited(serde_json::json!({"note": "second"}))),
         ];
         let poisoned = event_row(audited(serde_json::json!({"note": "\u{0}"})));
+        let poisoned_before_damage = PendingDelivery {
+            payload: healthy[0].payload.clone(),
+            ..poisoned.clone()
+        };
+        for row in healthy.iter().chain([&poisoned_before_damage]) {
+            store_event_row(&db.connection(), row).await;
+        }
 
         let outcomes = consume_delivery_job_with_row_outcomes(
             &ctx,
@@ -839,9 +902,24 @@ mod tests {
             .map(|row| row.key.rsplit(':').next().unwrap_or_default().to_owned())
             .collect();
         webhook_delivery_parents.sort();
-        let mut healthy_keys: Vec<String> = healthy.iter().map(|row| row.key.clone()).collect();
-        healthy_keys.sort();
-        assert_eq!(webhook_delivery_parents, healthy_keys);
+        let mut healthy_ids: Vec<String> = healthy.iter().map(|row| row.id.to_string()).collect();
+        healthy_ids.sort();
+        assert_eq!(webhook_delivery_parents, healthy_ids);
+
+        db.execute("UPDATE pending_delivery SET delivered_at = now()")
+            .await;
+        let stored = db.rows::<pending_delivery::Entity>().await.len();
+        let repeated = consume_delivery_job_with_row_outcomes(
+            &ctx,
+            ConsumedDeliveryWork::SinglePendingDelivery(healthy[0].clone()),
+        )
+        .await;
+        assert_eq!(repeated[0].1, Outcome::Delivered);
+        assert_eq!(
+            db.rows::<pending_delivery::Entity>().await.len(),
+            stored,
+            "a repeated event queues nothing twice"
+        );
 
         drop((ctx, state));
         db.finish().await;
@@ -896,12 +974,13 @@ mod tests {
             )
             .unwrap()
             .map(|check| (TaskId::now_v7(), check));
+        let parent = PendingDeliveryId::now_v7();
         let plan = plan_deliveries(
             &env,
             &actions,
             &hooks,
             commit_status_check_with_task_id.as_ref(),
-            "parent",
+            parent,
         );
         let kinds: Vec<_> = plan.iter().map(|(kind, _)| *kind).collect();
         assert_eq!(
@@ -915,7 +994,7 @@ mod tests {
         assert!(
             plan[..2]
                 .iter()
-                .all(|(_, row)| row.key.ends_with(":build.completed:parent"))
+                .all(|(_, row)| row.key.ends_with(&format!(":build.completed:{parent}")))
         );
     }
 
@@ -956,7 +1035,13 @@ mod tests {
             )
             .unwrap()
             .map(|check| (task, check));
-            plan_deliveries(&env, &actions, &[], check.as_ref(), "parent")
+            plan_deliveries(
+                &env,
+                &actions,
+                &[],
+                check.as_ref(),
+                PendingDeliveryId::now_v7(),
+            )
         };
 
         let queued = delivery_plan_for_build_status(1);
@@ -1062,7 +1147,7 @@ mod tests {
             &make_git_host_connection_with_reports_status(true)
         ));
         assert!(
-            plan_deliveries(&env, &[], &[], None, "parent")
+            plan_deliveries(&env, &[], &[], None, PendingDeliveryId::now_v7())
                 .iter()
                 .all(|(kind, _)| *kind != PendingDeliveryKind::CommitStatusCheckDelivery)
         );

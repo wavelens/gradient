@@ -254,8 +254,9 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                     tasks::repository::save_task_repository_connection_and_commit_status
                 ))
                 .routes(routes!(
-                    tasks::repository::post_pending_commit_status_to_head_commit_for_status_test
+                    tasks::repository::post_successful_test_status_to_head_commit
                 ))
+                .routes(routes!(tasks::repository::requeue_failed_status_report))
                 .routes(routes!(tasks::provision::post_install_webhook))
                 .routes(routes!(tasks::provision::post_install_deploy_key))
                 .routes(routes!(tasks::management::put))

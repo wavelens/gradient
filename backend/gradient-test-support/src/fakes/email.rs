@@ -112,6 +112,7 @@ impl EmailSender for InMemoryEmailSender {
         to: &[String],
         subject: &str,
         body: &str,
+        _message_id: Option<&str>,
     ) -> Result<MailDeliveryResult> {
         self.sent.lock().unwrap().push(SentEmail::ActionMail {
             to: to.to_vec(),

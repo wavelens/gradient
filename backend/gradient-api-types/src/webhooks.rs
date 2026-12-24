@@ -115,6 +115,9 @@ pub struct DeliveryListItem<Id> {
     pub error_message: Option<String>,
     pub duration_ms: i32,
     pub delivered_at: chrono::NaiveDateTime,
+    #[serde(default)]
+    #[schema(required = false, default = false)]
+    pub can_resend: bool,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]

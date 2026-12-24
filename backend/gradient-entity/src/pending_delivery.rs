@@ -85,6 +85,7 @@ pub struct Model {
     pub attempts: i32,
     pub next_attempt_at: NaiveDateTime,
     pub delivered_at: Option<NaiveDateTime>,
+    pub first_failed_at: Option<NaiveDateTime>,
     pub failed_at: Option<NaiveDateTime>,
     #[sea_orm(column_type = "Text", nullable)]
     pub last_error: Option<String>,

@@ -233,6 +233,7 @@ impl InstanceOwnedGitHostConnectionTestFixture {
             action.clone(),
             "evaluation.completed",
             envelope,
+            None,
         )
         .await;
     }

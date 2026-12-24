@@ -65,7 +65,7 @@ impl OutboundHttpNonSuccessStatusError {
     }
 
     pub fn is_not_retryable(&self) -> bool {
-        self.status.is_client_error()
+        (self.status.is_client_error() || self.status.is_redirection())
             && !self.rate_limited
             && !matches!(
                 self.status,
@@ -104,6 +104,7 @@ mod tests {
     fn client_errors_are_final_and_server_errors_are_retried() {
         assert!(error(422, &[]).is_not_retryable());
         assert!(error(404, &[]).is_not_retryable());
+        assert!(error(302, &[]).is_not_retryable());
         assert!(!error(502, &[]).is_not_retryable());
         assert!(!error(429, &[]).is_not_retryable());
         assert!(!error(408, &[]).is_not_retryable());

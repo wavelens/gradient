@@ -4,11 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::actions::send::matrix::{MatrixRoom, matrix_txn_id, post_matrix_message};
+use crate::actions::send::matrix::{MatrixRoom, post_matrix_message};
 use crate::actions::send::slack::post_slack_message;
 use crate::actions::summary::EventSummary;
 use crate::actions::{MAX_BODY_BYTES, read_capped};
-use gradient_types::TaskActionId;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -145,18 +144,4 @@ async fn endless_response_body_is_read_only_up_to_the_cap() {
     .expect("stops at the cap instead of draining the body");
 
     assert_eq!(body.len(), MAX_BODY_BYTES);
-}
-
-#[test]
-fn txn_id_is_stable_per_delivery() {
-    let action = TaskActionId::now_v7();
-    let a = matrix_txn_id(action, "build.failed", "2026-10-02T12:00:00Z");
-    assert_eq!(
-        a,
-        matrix_txn_id(action, "build.failed", "2026-10-02T12:00:00Z")
-    );
-    assert_ne!(
-        a,
-        matrix_txn_id(action, "build.failed", "2026-10-02T12:00:01Z")
-    );
 }

@@ -11,6 +11,9 @@ use crate::context::CiContext;
 use anyhow::{Context, Result, anyhow};
 use gradient_types::ids::PendingDeliveryId;
 use gradient_types::*;
+use gradient_util::outbound_http_status_error::OutboundHttpNonSuccessStatusError;
+use reqwest::StatusCode;
+use reqwest::header::HeaderMap;
 use sea_orm::ConnectionTrait;
 use serde_json::Value as JsonValue;
 use std::time::Instant;
@@ -28,7 +31,7 @@ pub async fn deliver(
     hook: &MWebhook,
     envelope: &JsonValue,
     delivery: PendingDeliveryId,
-) -> Result<MWebhookDelivery> {
+) -> Result<(MWebhookDelivery, Result<()>)> {
     let event = envelope
         .get("event")
         .and_then(JsonValue::as_str)
@@ -38,21 +41,33 @@ pub async fn deliver(
     let started = Instant::now();
     let result = post(ctx, hook, &event, &body, delivery).await;
     let duration_ms = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
-    let (response_status, response_body, error_message) = match result {
-        Ok((status, text)) => (Some(status), Some(text), None),
-        Err(e) => (None, None, Some(format!("{e:#}"))),
+    let (response_status, response_body, answer) = match result {
+        Ok((status, _, text)) if status.is_success() => (Some(status), Some(text), Ok(())),
+        Ok((status, headers, text)) => {
+            let refused =
+                OutboundHttpNonSuccessStatusError::create_error_from_response_status_and_headers(
+                    status,
+                    &headers,
+                    format!("webhook answered {status}: {}", truncate(text.clone(), 512)),
+                );
+            (Some(status), Some(text), Err(refused.into()))
+        }
+        Err(e) => (None, None, Err(e)),
     };
-    let success = response_status.is_some_and(|s| (200..300).contains(&s));
+    let error_message = match (&answer, response_status) {
+        (Err(e), None) => Some(truncate(format!("{e:#}"), MAX_BODY_BYTES)),
+        _ => None,
+    };
 
     let recorded = MWebhookDelivery {
-        id: WebhookDeliveryId::now_v7(),
+        id: WebhookDeliveryId::new(delivery.into_inner()),
         webhook_id: hook.id,
         event,
         request_body: truncate(body, MAX_BODY_BYTES),
-        response_status,
+        response_status: response_status.map(|status| i32::from(status.as_u16())),
         response_body,
-        error_message: error_message.map(|text| truncate(text, MAX_BODY_BYTES)),
-        success,
+        error_message,
+        success: answer.is_ok(),
         duration_ms,
         delivered_at: gradient_types::now(),
     };
@@ -62,10 +77,10 @@ pub async fn deliver(
         warn!(error = %e, webhook = %hook.id, "failed to store the history entry of a webhook delivery");
     }
 
-    if success {
+    if answer.is_ok() {
         touch_last_fired(ctx, hook.id).await;
     }
-    Ok(recorded)
+    Ok((recorded, answer))
 }
 
 async fn post(
@@ -74,7 +89,7 @@ async fn post(
     event: &str,
     body: &str,
     delivery: PendingDeliveryId,
-) -> Result<(i32, String)> {
+) -> Result<(StatusCode, HeaderMap, String)> {
     let request = ctx
         .db
         .user_supplied_url_http_client
@@ -92,8 +107,8 @@ async fn post(
         .send()
         .await
         .context("send HTTP request")?;
-    let status = i32::from(resp.status().as_u16());
-    Ok((status, read_capped(resp, MAX_BODY_BYTES).await))
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    Ok((status, headers, read_capped(resp, MAX_BODY_BYTES).await))
 }
 
 async fn touch_last_fired(ctx: &CiContext, id: WebhookId) {

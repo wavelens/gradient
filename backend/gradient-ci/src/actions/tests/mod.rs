@@ -818,9 +818,10 @@ fn start_evaluation_stops_at_a_paused_task_and_after_ten_automatic_starts() {
         let event = json!({ "evaluation_id": source.id });
 
         for (target, reason) in [(paused.id, "is paused"), (active.id, "10 evaluations")] {
-            let refused = super::send::execute_start_evaluation(&ctx, &event, owner.id, target)
-                .await
-                .unwrap();
+            let refused =
+                super::send::execute_start_evaluation(&ctx, &event, owner.id, target, None)
+                    .await
+                    .unwrap();
             assert_eq!(refused.status_code, Some(409));
             assert!(refused.response_body.unwrap().contains(reason));
         }
@@ -859,10 +860,11 @@ fn start_evaluation_refuses_a_task_of_another_project() {
                 .append_query_results([vec![other.clone()]]),
         );
 
-        let refused = super::send::execute_start_evaluation(&ctx, &json!({}), owner.id, other.id)
-            .await
-            .err()
-            .expect("a task of another project is refused");
+        let refused =
+            super::send::execute_start_evaluation(&ctx, &json!({}), owner.id, other.id, None)
+                .await
+                .err()
+                .expect("a task of another project is refused");
 
         assert_eq!(
             refused.to_string(),
@@ -919,7 +921,8 @@ fn a_failed_delivery_does_not_move_the_last_fired_time() {
             ..action_with(ActionType::SendWebRequest, vec![])
         };
 
-        let result = super::execute_action(&ctx, action, "evaluation.failed", json!({})).await;
+        let result =
+            super::execute_action(&ctx, action, "evaluation.failed", json!({}), None).await;
 
         assert!(result.is_err());
         let log = raw_statements(ctx.db.worker_db.into_transaction_log());

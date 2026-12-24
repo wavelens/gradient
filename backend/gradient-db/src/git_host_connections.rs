@@ -265,7 +265,7 @@ pub async fn record_commit_status_post_attempt<C: ConnectionTrait>(
     attempt: post_attempt::Model,
 ) -> Result<(), DbErr> {
     let task = attempt.task;
-    crate::rows::insert::<post_attempt::Entity, _>(db, attempt).await?;
+    crate::rows::upsert_row::<post_attempt::Entity, _>(db, attempt).await?;
     let kept = Query::select()
         .column(post_attempt::Column::Id)
         .from(post_attempt::Entity)

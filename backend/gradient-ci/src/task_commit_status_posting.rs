@@ -25,7 +25,7 @@ use gradient_git_host::reporter::{
     CiReport, CiReporter, CiStatus, CommitStatusId, GithubAppReporter,
 };
 use gradient_sources::recheck_task_write_access;
-use gradient_types::ids::TaskCommitStatusPostAttemptId;
+use gradient_types::ids::{PendingDeliveryId, TaskCommitStatusPostAttemptId};
 use gradient_types::input::redact_credentials;
 use gradient_types::*;
 use gradient_util::outbound_http_status_error::OutboundHttpNonSuccessStatusError;
@@ -281,6 +281,7 @@ async fn store_commit_status_id(
 
 async fn record_attempt(
     ctx: &CiContext,
+    delivery: PendingDeliveryId,
     task: TaskId,
     connection: GitHostConnectionId,
     event: &str,
@@ -292,7 +293,7 @@ async fn record_attempt(
         Err(e) => (None, None, Some(format!("{e:#}"))),
     };
     let attempt = post_attempt::Model {
-        id: TaskCommitStatusPostAttemptId::now_v7(),
+        id: TaskCommitStatusPostAttemptId::new(delivery.into_inner()),
         task,
         git_host_connection: Some(connection),
         event: event.to_owned(),
@@ -317,6 +318,7 @@ pub async fn post_commit_status_reports_for_task_check_event_and_record_attempt(
     task_id: TaskId,
     event: &str,
     check: &CommitStatusCheckWithIds,
+    delivery: PendingDeliveryId,
 ) -> Result<()> {
     let Some((task, allowed)) = load_task_git_host_connection(ctx, task_id).await? else {
         return Ok(());
@@ -336,13 +338,22 @@ pub async fn post_commit_status_reports_for_task_check_event_and_record_attempt(
         post_reports(ctx, reporter.as_ref(), &reports, Some(check)).await
     }
     .await;
-    record_attempt(ctx, task.id, connection.id, event, started, &outcome).await?;
+    record_attempt(
+        ctx,
+        delivery,
+        task.id,
+        connection.id,
+        event,
+        started,
+        &outcome,
+    )
+    .await?;
     outcome.map(|_| ())
 }
 
 pub const USER_TRIGGERED_TEST_STATUS_POST_EVENT_NAME: &str = "test.commit_status";
 
-pub async fn post_pending_test_commit_status_for_last_evaluation_and_record_attempt(
+pub async fn post_success_test_status_and_record_attempt(
     ctx: &CiContext,
     task: &MTask,
 ) -> Result<post_attempt::Model> {
@@ -393,8 +404,10 @@ pub async fn post_pending_test_commit_status_for_last_evaluation_and_record_atte
         repo,
         sha: hex::encode(&commit.hash),
         context: format!("gradient/{}: Status test", task.name),
-        status: CiStatus::Pending,
-        description: Some("Test for status reports on commits from Gradient".to_owned()),
+        status: CiStatus::Success,
+        description: Some(
+            "Test status from Gradient. It does not belong to an evaluation.".to_owned(),
+        ),
         details_url: None,
         existing_check_id: None,
         gitlab_pipeline_id: None,
@@ -410,6 +423,7 @@ pub async fn post_pending_test_commit_status_for_last_evaluation_and_record_atte
     .await;
     record_attempt(
         ctx,
+        PendingDeliveryId::now_v7(),
         task.id,
         connection.id,
         USER_TRIGGERED_TEST_STATUS_POST_EVENT_NAME,

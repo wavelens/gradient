@@ -10,6 +10,7 @@ use crate::actions::crypto::decrypt_with_server_key;
 use crate::actions::send::action_result_from_http_response;
 use crate::context::CiContext;
 use anyhow::{Context, Result};
+use gradient_types::ids::PendingDeliveryId;
 use serde_json::Value as JsonValue;
 
 fn redact_url_in_error(mut error: reqwest::Error) -> reqwest::Error {
@@ -27,6 +28,7 @@ pub(crate) async fn execute_send_web_request(
     envelope: &JsonValue,
     url: &str,
     token: Option<&str>,
+    delivery: PendingDeliveryId,
 ) -> Result<ExecutorOk> {
     let body = serde_json::to_string(envelope).context("serialize webhook envelope")?;
     let mut req = ctx
@@ -36,6 +38,7 @@ pub(crate) async fn execute_send_web_request(
         .map_err(|cause| ActionError::UrlRejected { cause })?
         .header("Content-Type", "application/json")
         .header("X-Gradient-Event", event)
+        .header("X-Gradient-Delivery", delivery.to_string())
         .body(body.clone());
     if let Some(tok) = token {
         let decrypted = decrypt_with_server_key(ctx, tok)?;

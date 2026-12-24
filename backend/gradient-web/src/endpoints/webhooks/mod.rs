@@ -9,6 +9,7 @@ mod refusal;
 mod responses;
 mod scope;
 
+pub(crate) use responses::set_can_resend;
 pub use responses::{ActionDeliveryItem, DeliveryDetail, DeliveryListItem, WebhookDeliveryItem};
 pub use scope::{Verb, WebhookOwner};
 
@@ -79,7 +80,8 @@ pub fn router(mount: WebhookMount) -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(handlers::test_webhook))
         .routes(routes!(handlers::rotate_secret))
         .routes(routes!(handlers::list_deliveries))
-        .routes(routes!(handlers::get_delivery));
+        .routes(routes!(handlers::get_delivery))
+        .routes(routes!(handlers::retry_delivery));
     for operation in operations_mut(router.get_openapi_mut()) {
         operation.operation_id = operation.operation_id.take().map(|text| mount.fill(&text));
         operation.summary = operation.summary.take().map(|text| mount.fill(&text));

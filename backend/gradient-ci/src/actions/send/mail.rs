@@ -9,6 +9,7 @@ use crate::actions::summary::EventSummary;
 use crate::context::CiContext;
 use anyhow::{Result, anyhow};
 use gradient_db::lookup::by_id;
+use gradient_types::ids::PendingDeliveryId;
 use gradient_types::{ETask, TaskId};
 use serde_json::Value as JsonValue;
 
@@ -19,6 +20,7 @@ pub(crate) async fn execute_send_mail(
     envelope: &JsonValue,
     recipients: &[String],
     subject_template: Option<&str>,
+    delivery: PendingDeliveryId,
 ) -> Result<ExecutorOk> {
     let project = by_id::<ETask, _>(&ctx.db.worker_db, task)
         .await?
@@ -38,6 +40,7 @@ pub(crate) async fn execute_send_mail(
             &recipients,
             &summary.subject(subject_template),
             &summary.mail_body(),
+            Some(&delivery.to_string()),
         )
         .await?;
     Ok(ExecutorOk {

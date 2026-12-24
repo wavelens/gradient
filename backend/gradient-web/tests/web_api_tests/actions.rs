@@ -614,6 +614,41 @@ async fn test_patch_task_action_changing_only_homeserver_url_path_without_token_
 }
 
 #[tokio::test]
+async fn changing_the_host_of_a_signed_web_request_needs_the_token_again() {
+    for (url, accepted) in [
+        ("https://other.example.com/hook", false),
+        ("https://example.com/other", true),
+    ] {
+        let session_id = SessionId::now_v7();
+        let mut db = with_task_edit(with_auth(mock_db(), session_id))
+            .append_query_results([vec![web_request_action_row()]]);
+        if accepted {
+            db = db
+                .append_query_results([vec![web_request_action_row()]])
+                .append_query_results([Vec::<task_action_delivery::Model>::new()])
+                .append_query_results([Vec::<task_action_delivery::Model>::new()]);
+        }
+
+        let res = make_test_server(db.into_connection())
+            .patch(&format!("{BASE_URL}/{}", action_id()))
+            .add_header(
+                "authorization",
+                format!("Bearer {}", make_token(session_id)),
+            )
+            .json(&json!({ "config": { "type": "send_web_request", "url": url } }))
+            .await;
+
+        let expected = if accepted { 200 } else { 400 };
+        assert_eq!(
+            res.status_code().as_u16(),
+            expected,
+            "{url}: {}",
+            res.text()
+        );
+    }
+}
+
+#[tokio::test]
 async fn regenerate_token_returns_new_plaintext() {
     let session_id = SessionId::now_v7();
     let token = make_token(session_id);

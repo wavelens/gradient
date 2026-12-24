@@ -84,6 +84,10 @@ pub(crate) enum GitHostConnectionRefusal {
     OpenPullRequestNeedsReportStatus,
     #[error("{0}")]
     StatusTestNotPossible(String),
+    #[error(
+        "This commit status can't be resent. A previous send already completed, a send is in progress, or a newer status replaced this one."
+    )]
+    FailedMessageNotResendable,
     #[error("No Gitea or Forgejo OAuth2 application configured on this server")]
     GiteaOAuth2ApplicationNotConfigured,
     #[error("Connections to the Git host need a signed-in browser session.")]
@@ -150,7 +154,9 @@ pub(crate) enum GitHostConnectionRefusal {
 impl Refusal for GitHostConnectionRefusal {
     fn status(&self) -> RefusalStatus {
         match self {
-            Self::StatusTestNotPossible(_) => RefusalStatus::Conflict,
+            Self::StatusTestNotPossible(_) | Self::FailedMessageNotResendable => {
+                RefusalStatus::Conflict
+            }
             Self::GitHostConnectionCannotActOnTaskRepository {
                 refusal: GitHostConnectionRepositoryGrantError::RepositoryGrantMissingForTaskProject,
                 ..

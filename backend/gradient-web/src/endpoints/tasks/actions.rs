@@ -10,7 +10,9 @@ use super::repository::check_git_host_connection_fits_task;
 use crate::api_spec::TaskPath;
 use crate::audit::Audit;
 use crate::endpoints::git_host_connections::GitHostConnectionRefusal;
-use crate::endpoints::webhooks::{ActionDeliveryItem, DeliveryDetail, DeliveryListItem};
+use crate::endpoints::webhooks::{
+    ActionDeliveryItem, DeliveryDetail, DeliveryListItem, set_can_resend,
+};
 use crate::error::{ErrorCode, WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::extractors::Query;
@@ -27,9 +29,11 @@ pub use gradient_api_types::{
 use gradient_ci::actions::encrypt_action_secret;
 use gradient_core::ServerState;
 use gradient_db::WebDb;
+use gradient_db::deliveries::pending::send_again;
 use gradient_types::actions::{ActionConfig, ActionType, is_matrix_room_id};
 use gradient_types::events::audit::Action;
 use gradient_types::events::{EventOwner, names};
+use gradient_types::ids::PendingDeliveryId;
 use gradient_types::input::load_secret_bytes;
 use gradient_types::*;
 use gradient_util::http_base_url::urls_differ_in_scheme_host_or_port;
@@ -50,6 +54,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(regenerate_token))
         .routes(routes!(list_deliveries))
         .routes(routes!(get_delivery))
+        .routes(routes!(requeue_failed_delivery))
 }
 
 fn encrypt_secret(config: &RuntimeConfig, plain: &str) -> WebResult<String> {
@@ -443,6 +448,18 @@ pub async fn update_action(
             {
                 return Err(TaskRefusal::StoredAccessTokenWouldBeSentToNewMatrixHomeserver.into());
             }
+            if let (
+                ActionConfig::SendWebRequest {
+                    url: stored_url,
+                    token: Some(_),
+                    ..
+                },
+                ActionConfig::SendWebRequest { url, .. },
+            ) = (&stored, &stored_cfg)
+                && urls_differ_in_scheme_host_or_port(stored_url, url)
+            {
+                return Err(TaskRefusal::WebRequestUrlChangedWithoutNewSigningToken.into());
+            }
             stored_cfg.keep_secret_from(stored);
         }
 
@@ -479,6 +496,23 @@ async fn record_action_event(audit: &Audit, action: Action, project: ProjectId, 
         "action_type": row.action_type,
     });
     audit.write(action, owner, metadata).await;
+}
+
+async fn record_action_updated_event(
+    audit: &Audit,
+    project: ProjectId,
+    row: &MTaskAction,
+    field: &str,
+    value: serde_json::Value,
+) {
+    let owner = EventOwner::task(project, row.task);
+    let metadata = serde_json::json!({
+        "action_id": row.id.to_string(),
+        "name": row.name,
+        "action_type": row.action_type,
+        (field): value,
+    });
+    audit.write(Action::TaskActionUpdate, owner, metadata).await;
 }
 
 #[utoipa::path(
@@ -578,7 +612,7 @@ pub async fn test_action(
         "at": now.to_rfc3339(),
         "content": content,
     });
-    let status = gradient_ci::actions::execute_action(&ci, action, &event, envelope)
+    let status = gradient_ci::actions::execute_action(&ci, action, &event, envelope, None)
         .await
         .map_err(test_failure)?;
     if let Some(status) = status.filter(|s| !(200..300).contains(s)) {
@@ -734,7 +768,7 @@ pub async fn list_deliveries(
 ) -> WebResult<Json<BaseResponse<Vec<DeliveryListItem<TaskActionDeliveryId>>>>> {
     let id: TaskActionId = params.param("id")?;
 
-    gradient_db::actions::by_id_in_task(&db.web_db, proj.id, id)
+    let action = gradient_db::actions::by_id_in_task(&db.web_db, proj.id, id)
         .await?
         .or_not_found(Resource::Action)?;
 
@@ -743,7 +777,10 @@ pub async fn list_deliveries(
 
     let rows = gradient_db::actions::deliveries_of(&db.web_db, id, limit, offset).await?;
 
-    Ok(ok_json(rows.into_iter().map(Into::into).collect()))
+    let mut deliveries: Vec<DeliveryListItem<TaskActionDeliveryId>> =
+        rows.into_iter().map(Into::into).collect();
+    set_can_resend(&db.web_db, &mut deliveries, action.active).await?;
+    Ok(ok_json(deliveries))
 }
 
 #[utoipa::path(
@@ -766,15 +803,65 @@ pub async fn get_delivery(
     let action_id: TaskActionId = params.param("id")?;
     let delivery_id: TaskActionDeliveryId = params.param("delivery_id")?;
 
-    gradient_db::actions::by_id_in_task(&db.web_db, proj.id, action_id)
+    let action = gradient_db::actions::by_id_in_task(&db.web_db, proj.id, action_id)
         .await?
         .or_not_found(Resource::Action)?;
 
-    let r = gradient_db::actions::delivery_of(&db.web_db, action_id, delivery_id)
+    let mut detail: DeliveryDetail<TaskActionDeliveryId> =
+        gradient_db::actions::delivery_of(&db.web_db, action_id, delivery_id)
+            .await?
+            .or_not_found(Resource::Delivery)?
+            .into();
+    set_can_resend(
+        &db.web_db,
+        std::slice::from_mut(&mut detail.item),
+        action.active,
+    )
+    .await?;
+
+    Ok(ok_json(detail))
+}
+
+#[utoipa::path(
+    post,
+    path = "/{id}/deliveries/{delivery_id}/resend",
+    operation_id = "resendActionDelivery",
+    tag = "actions",
+    summary = "Send a failed action delivery again",
+    description = "Re-queue a failed or pending delivery and start a fresh retry period of 24 hours. Return 409 for deliveries in the delivered or sending state, deliveries already deleted from the queue and inactive actions.",
+    params(TaskPath, ("id" = TaskActionId, Path), ("delivery_id" = TaskActionDeliveryId, Path)),
+    responses((status = OK, description = "The delivery waits in the queue", body = serde_json::Value), WebError)
+)]
+pub async fn requeue_failed_delivery(
+    TaskScope {
+        task: proj, params, ..
+    }: TaskScope<Requires<can::ManageActions>>,
+    state: State<Arc<ServerState>>,
+    audit: Audit,
+) -> WebResult<Json<BaseResponse<serde_json::Value>>> {
+    let action_id: TaskActionId = params.param("id")?;
+    let delivery_id: TaskActionDeliveryId = params.param("delivery_id")?;
+
+    let action = gradient_db::actions::by_id_in_task(&state.web_db, proj.id, action_id)
+        .await?
+        .or_not_found(Resource::Action)?;
+    gradient_db::actions::delivery_of(&state.web_db, action_id, delivery_id)
         .await?
         .or_not_found(Resource::Delivery)?;
+    let queue_id = PendingDeliveryId::new(delivery_id.into_inner());
+    if !action.active || !send_again(&state.web_db, queue_id).await? {
+        return Err(TaskRefusal::FailedMessageNotResendable.into());
+    }
 
-    Ok(ok_json(r.into()))
+    record_action_updated_event(
+        &audit,
+        proj.project,
+        &action,
+        "resent_delivery_id",
+        delivery_id.to_string().into(),
+    )
+    .await;
+    Ok(ok_json(serde_json::Value::Null))
 }
 
 #[cfg(test)]

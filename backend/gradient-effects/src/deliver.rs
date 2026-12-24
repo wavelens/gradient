@@ -21,15 +21,25 @@ use crate::consume::{
     ConsumedDeliveryWork, consume_delivery_job_with_row_outcomes,
     split_claimed_rows_into_delivery_jobs,
 };
+use crate::receiver_cooldown::ReceiverCooldown;
 
 pub struct EffectsCtx {
     ci: CiContext,
     scheduler: Arc<Scheduler>,
+    receivers: ReceiverCooldown,
 }
 
 impl EffectsCtx {
     pub fn new(ci: CiContext, scheduler: Arc<Scheduler>) -> Arc<Self> {
-        Arc::new(Self { ci, scheduler })
+        Arc::new(Self {
+            ci,
+            scheduler,
+            receivers: ReceiverCooldown::default(),
+        })
+    }
+
+    pub(crate) fn receivers(&self) -> &ReceiverCooldown {
+        &self.receivers
     }
 
     pub fn scheduler(&self) -> &Scheduler {

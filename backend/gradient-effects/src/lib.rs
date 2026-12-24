@@ -8,6 +8,7 @@ pub mod actor;
 pub mod consume;
 pub mod deliver;
 pub mod enrich;
+mod receiver_cooldown;
 
 use std::sync::Arc;
 use std::time::Duration;

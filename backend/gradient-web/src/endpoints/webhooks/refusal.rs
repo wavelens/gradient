@@ -19,6 +19,10 @@ pub(crate) enum WebhookRefusal {
     OwnerWebhookLimitReached,
     #[error("The last test of this webhook was less than {} seconds ago. Try again later.", MIN_TEST_DELIVERY_INTERVAL.as_secs())]
     WebhookTestTooSoon,
+    #[error(
+        "This delivery can't be resent because the previous send already completed, a send is in progress, the delivery was deleted, or the webhook is inactive."
+    )]
+    FailedMessageNotResendable,
     #[error("login required")]
     LoginRequired,
 }
@@ -27,7 +31,9 @@ impl Refusal for WebhookRefusal {
     fn status(&self) -> RefusalStatus {
         match self {
             Self::InvalidEventFilter(_) | Self::InvalidUrl(_) => RefusalStatus::UnprocessableEntity,
-            Self::OwnerWebhookLimitReached => RefusalStatus::Conflict,
+            Self::OwnerWebhookLimitReached | Self::FailedMessageNotResendable => {
+                RefusalStatus::Conflict
+            }
             Self::WebhookTestTooSoon => RefusalStatus::TooManyRequests,
             Self::LoginRequired => RefusalStatus::Unauthorized,
         }

@@ -15,7 +15,11 @@ use axum::http::StatusCode;
 use axum_test::TestServer;
 use gradient_db::git_host_connection_repository_grants::NewGitHostConnectionRepositoryGrant;
 use gradient_entity::git_host_connection_repository_grant::RepositoryGrantSource;
-use gradient_entity::{commit, evaluation, git_host_connection, project, role, task, team};
+use gradient_entity::pending_delivery::{self, PendingDeliveryKind};
+use gradient_entity::{
+    commit, evaluation, git_host_connection, project, role, task, task_action,
+    task_action_delivery, task_commit_status_post_attempt, team, webhook, webhook_delivery,
+};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::ids::{project_id, task_id, team_id, user_id};
 use gradient_fixtures::rows;
@@ -1977,5 +1981,170 @@ async fn empty_patch_of_task_repository_settings_removes_link_to_connection_owne
 
     assert_eq!(row.git_host_connection, None);
     assert!(!row.report_status);
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn retry_failed_delivery_once() {
+    let s = create_test_database_with_project_membership_for_role(rows::admin_role()).await;
+    let conn = s.db.connection();
+    let connection = insert_test_git_host_connection(
+        &s,
+        build_gitea_git_host_connection_for_project_with_event_and_status_flags(
+            project_id(),
+            "https://gitea.example.com",
+            true,
+        ),
+    )
+    .await;
+    let hook = gradient_db::rows::insert::<webhook::Entity, _>(
+        &conn,
+        webhook::Model {
+            id: WebhookId::now_v7(),
+            project: Some(project_id()),
+            name: "hook".into(),
+            url: "https://hooks.example.com".into(),
+            secret: "encrypted".into(),
+            events: json!(["evaluation.failed"]),
+            active: true,
+            created_by: user_id(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let action = gradient_db::rows::insert::<task_action::Entity, _>(
+        &conn,
+        task_action::Model {
+            id: TaskActionId::now_v7(),
+            task: task_id(),
+            name: "mail".into(),
+            config: json!({ "type": "send_mail", "recipients": ["ops@example.com"] }),
+            events: json!(["evaluation.failed"]),
+            active: true,
+            created_by: user_id(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut queued = Vec::new();
+    for kind in [
+        PendingDeliveryKind::WebhookDelivery,
+        PendingDeliveryKind::ActionDelivery,
+        PendingDeliveryKind::CommitStatusCheckDelivery,
+    ] {
+        let row = gradient_db::rows::insert::<pending_delivery::Entity, _>(
+            &conn,
+            pending_delivery::Model {
+                id: PendingDeliveryId::now_v7(),
+                kind,
+                key: format!("{kind:?}"),
+                payload: json!({}),
+                attempts: 4,
+                failed_at: Some(test_date()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        queued.push(row.id);
+    }
+    let (sent_hook, sent_action, sent_status) = (queued[0], queued[1], queued[2]);
+    gradient_db::rows::insert::<webhook_delivery::Entity, _>(
+        &conn,
+        webhook_delivery::Model {
+            id: WebhookDeliveryId::new(sent_hook.into_inner()),
+            webhook_id: hook.id,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    gradient_db::rows::insert::<task_action_delivery::Entity, _>(
+        &conn,
+        task_action_delivery::Model {
+            id: TaskActionDeliveryId::new(sent_action.into_inner()),
+            action_id: action.id,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    gradient_db::rows::insert::<task_commit_status_post_attempt::Entity, _>(
+        &conn,
+        task_commit_status_post_attempt::Model {
+            id: TaskCommitStatusPostAttemptId::new(sent_status.into_inner()),
+            task: task_id(),
+            git_host_connection: Some(connection.id),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let hooks = "/api/v1/projects/test-project/webhooks";
+    let actions = "/api/v1/tasks/test-project/test-task/actions";
+    let hook_deliveries = format!("{hooks}/{}/deliveries", hook.id);
+    let action_deliveries = format!("{actions}/{}/deliveries", action.id);
+    let can_resend = async |list: &str, field: &str| {
+        let res = s
+            .server
+            .get(list)
+            .add_header("authorization", &s.auth)
+            .await;
+        res.assert_status_ok();
+        res.json::<Value>()
+            .pointer(&format!("/message{field}/0/can_resend"))
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| panic!("no can_resend in {}", res.text()))
+    };
+    for (list, field, resend) in [
+        (
+            &hook_deliveries,
+            "",
+            format!("{hook_deliveries}/{sent_hook}/resend"),
+        ),
+        (
+            &action_deliveries,
+            "",
+            format!("{action_deliveries}/{sent_action}/resend"),
+        ),
+        (
+            &URL.to_owned(),
+            "/status_posts",
+            format!("{URL}/status-posts/{sent_status}/resend"),
+        ),
+    ] {
+        assert!(can_resend(list, field).await, "{list}");
+        let send = async || {
+            s.server
+                .post(&resend)
+                .add_header("authorization", &s.auth)
+                .await
+                .status_code()
+        };
+        assert_eq!(send().await, StatusCode::OK, "{resend}");
+        s.db.execute("UPDATE pending_delivery SET delivered_at = now() WHERE failed_at IS NULL")
+            .await;
+        assert_eq!(send().await, StatusCode::CONFLICT, "{resend}");
+        assert!(!can_resend(list, field).await, "{list}");
+    }
+    for unknown in [
+        format!("{hook_deliveries}/{sent_action}/resend"),
+        format!("{action_deliveries}/{sent_hook}/resend"),
+        format!("{URL}/status-posts/{sent_hook}/resend"),
+    ] {
+        s.server
+            .post(&unknown)
+            .add_header("authorization", &s.auth)
+            .await
+            .assert_status_not_found();
+    }
+    for row in queued {
+        let row = s.db.find::<pending_delivery::Entity>(row).await.unwrap();
+        assert_eq!((row.attempts, row.failed_at), (0, None));
+    }
     s.db.finish().await;
 }

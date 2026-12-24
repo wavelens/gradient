@@ -10,10 +10,9 @@ use crate::actions::crypto::decrypt_with_server_key;
 use crate::actions::summary::EventSummary;
 use crate::context::CiContext;
 use anyhow::{Context, Result, anyhow};
-use gradient_types::TaskActionId;
+use gradient_types::ids::PendingDeliveryId;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use serde_json::{Value as JsonValue, json};
-use sha2::{Digest, Sha256};
 
 pub(crate) struct MatrixRoom<'a> {
     pub homeserver: reqwest::Url,
@@ -23,7 +22,7 @@ pub(crate) struct MatrixRoom<'a> {
 
 pub(crate) async fn execute_send_matrix_message(
     ctx: &CiContext,
-    action: TaskActionId,
+    delivery: PendingDeliveryId,
     event: &str,
     envelope: &JsonValue,
     homeserver: &str,
@@ -37,10 +36,6 @@ pub(crate) async fn execute_send_matrix_message(
         access_token.ok_or_else(|| anyhow!("Matrix action has no access token"))?,
     )?;
     let summary = EventSummary::resolve(ctx, event, envelope).await?;
-    let at = envelope
-        .get("at")
-        .and_then(JsonValue::as_str)
-        .unwrap_or_default();
     let room = MatrixRoom {
         homeserver,
         room_id,
@@ -49,7 +44,7 @@ pub(crate) async fn execute_send_matrix_message(
     post_matrix_message(
         &ctx.db.user_supplied_url_http_client,
         &room,
-        &matrix_txn_id(action, event, at),
+        &delivery.to_string(),
         &summary,
     )
     .await
@@ -91,14 +86,4 @@ pub(crate) async fn post_matrix_message(
         .map_err(reqwest::Error::without_url)
         .context("send to Matrix")?;
     action_result_from_http_response("Matrix", resp).await
-}
-
-pub(crate) fn matrix_txn_id(action: TaskActionId, event: &str, at: &str) -> String {
-    let mut hash = Sha256::new();
-    for part in [action.to_string().as_str(), event, at] {
-        hash.update(part.as_bytes());
-        hash.update([0]);
-    }
-
-    hex::encode(hash.finalize())
 }

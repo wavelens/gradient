@@ -58,6 +58,7 @@ impl From<Model> for gradient_api_types::DeliveryListItem<WebhookDeliveryId> {
             error_message: r.error_message,
             duration_ms: r.duration_ms,
             delivered_at: r.delivered_at,
+            can_resend: false,
         }
     }
 }

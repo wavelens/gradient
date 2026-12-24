@@ -585,6 +585,9 @@ pub struct TaskCommitStatusPostAttempt {
     pub response_status: Option<i32>,
     pub error_message: Option<String>,
     pub delivered_at: chrono::NaiveDateTime,
+    #[serde(default)]
+    #[schema(required = false, default = false)]
+    pub can_resend: bool,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]

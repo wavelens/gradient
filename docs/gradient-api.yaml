@@ -1182,6 +1182,42 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/admin/webhooks/{id}/deliveries/{delivery_id}/resend:
+    post:
+      tags:
+      - webhooks
+      summary: Send a failed instance webhook delivery again
+      description: Requeue a failed or pending delivery with a fresh retry window of 24 hours. Return 409 for a delivery already sent, a delivery in progress, a delivery removed from the queue, or an inactive webhook.
+      operationId: resendInstanceWebhookDelivery
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/WebhookId'
+      - name: delivery_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/WebhookDeliveryId'
+      responses:
+        '200':
+          description: The delivery waits in the queue
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message: {}
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/admin/webhooks/{id}/rotate-secret:
     post:
       tags:
@@ -6618,6 +6654,47 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/caches/{cache}/webhooks/{id}/deliveries/{delivery_id}/resend:
+    post:
+      tags:
+      - webhooks
+      summary: Send a failed cache webhook delivery again
+      description: Requeue a failed or pending delivery with a fresh retry window of 24 hours. Return 409 for a delivery already sent, a delivery in progress, a delivery removed from the queue, or an inactive webhook.
+      operationId: resendCacheWebhookDelivery
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/WebhookId'
+      - name: delivery_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/WebhookDeliveryId'
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The delivery waits in the queue
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message: {}
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/caches/{cache}/webhooks/{id}/rotate-secret:
     post:
       tags:
@@ -11791,6 +11868,47 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/projects/{project}/webhooks/{id}/deliveries/{delivery_id}/resend:
+    post:
+      tags:
+      - webhooks
+      summary: Send a failed project webhook delivery again
+      description: Requeue a failed or pending delivery with a fresh retry window of 24 hours. Return 409 for a delivery already sent, a delivery in progress, a delivery removed from the queue, or an inactive webhook.
+      operationId: resendProjectWebhookDelivery
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/WebhookId'
+      - name: delivery_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/WebhookDeliveryId'
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The delivery waits in the queue
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message: {}
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/projects/{project}/webhooks/{id}/rotate-secret:
     post:
       tags:
@@ -12688,6 +12806,52 @@ paths:
                     type: boolean
                   message:
                     $ref: '#/components/schemas/DeliveryDetail_TaskActionDeliveryId'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/tasks/{project}/{task}/actions/{id}/deliveries/{delivery_id}/resend:
+    post:
+      tags:
+      - actions
+      summary: Send a failed action delivery again
+      description: Re-queue a failed or pending delivery and start a fresh retry period of 24 hours. Return 409 for deliveries in the delivered or sending state, deliveries already deleted from the queue and inactive actions.
+      operationId: resendActionDelivery
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/TaskActionId'
+      - name: delivery_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/TaskActionDeliveryId'
+      responses:
+        '200':
+          description: The delivery waits in the queue
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message: {}
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -14039,12 +14203,53 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/tasks/{project}/{task}/repository/status-posts/{attempt_id}/resend:
+    post:
+      tags:
+      - tasks
+      summary: Send a failed commit status again
+      description: Re-queue a failed commit status with a new 24-hour retry window. Send the current state of the check to the Git host. Return 409 if the Git host already received the status, a send is underway, or new statuses wait in the queue.
+      operationId: resendTaskCommitStatusPost
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: attempt_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/TaskCommitStatusPostAttemptId'
+      responses:
+        '200':
+          description: The commit status waits in the queue
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message: {}
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/tasks/{project}/{task}/repository/status-test:
     post:
       tags:
       - tasks
       summary: Test commit status report
-      description: Post a pending commit status to the commit of the latest task evaluation. Entries in status_posts record this attempt. Return 409 for a task with no connection for status reports or no evaluated commit.
+      description: Post a successful test status to the commit of the latest task evaluation. Entries in status_posts record this attempt. Return 409 for a task with no connection for status reports or no evaluated commit.
       operationId: testTaskCommitStatusReport
       parameters:
       - name: project
@@ -15722,6 +15927,47 @@ paths:
                     type: boolean
                   message:
                     $ref: '#/components/schemas/DeliveryDetail_WebhookDeliveryId'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/teams/{team}/webhooks/{id}/deliveries/{delivery_id}/resend:
+    post:
+      tags:
+      - webhooks
+      summary: Send a failed team webhook delivery again
+      description: Requeue a failed or pending delivery with a fresh retry window of 24 hours. Return 409 for a delivery already sent, a delivery in progress, a delivery removed from the queue, or an inactive webhook.
+      operationId: resendTeamWebhookDelivery
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/WebhookId'
+      - name: delivery_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/WebhookDeliveryId'
+      - name: team
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The delivery waits in the queue
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message: {}
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -21156,6 +21402,9 @@ components:
         delivered_at:
           type: string
           format: date-time
+        can_resend:
+          type: boolean
+          default: false
     DeliveryListItem_TaskActionDeliveryId:
       type: object
       required:
@@ -21187,6 +21436,9 @@ components:
         delivered_at:
           type: string
           format: date-time
+        can_resend:
+          type: boolean
+          default: false
     DeliveryListItem_WebhookDeliveryId:
       type: object
       required:
@@ -21218,6 +21470,9 @@ components:
         delivered_at:
           type: string
           format: date-time
+        can_resend:
+          type: boolean
+          default: false
     DeliveryResult:
       type: string
       enum:
@@ -27774,6 +28029,9 @@ components:
         delivered_at:
           type: string
           format: date-time
+        can_resend:
+          type: boolean
+          default: false
     TaskCommitStatusPostAttemptId:
       type: string
       format: uuid

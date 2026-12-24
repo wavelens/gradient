@@ -59,6 +59,14 @@ pub(crate) enum TaskRefusal {
         "Send the access_token again if the homeserver URL moves to another scheme, host, or port."
     )]
     StoredAccessTokenWouldBeSentToNewMatrixHomeserver,
+    #[error(
+        "Send the signing token again to change the URL to a different host. The stored token only signs requests to the current host."
+    )]
+    WebRequestUrlChangedWithoutNewSigningToken,
+    #[error(
+        "This delivery can't be resent because the previous send already completed, a send is in progress, the delivery was deleted, or the action is inactive."
+    )]
+    FailedMessageNotResendable,
     #[error("room_id must be a Matrix room ID like !abc123 or !abc:example.org")]
     InvalidMatrixRoomId,
     #[error("SMTP is not configured on this server")]
@@ -156,8 +164,10 @@ impl Refusal for TaskRefusal {
             | Self::AttrNotConcrete
             | Self::UnknownEvaluationStatus { .. }
             | Self::GitHostConnectionMissing
+            | Self::WebRequestUrlChangedWithoutNewSigningToken
             | Self::StoredAccessTokenWouldBeSentToNewMatrixHomeserver => RefusalStatus::BadRequest,
             Self::ActionNameTaken
+            | Self::FailedMessageNotResendable
             | Self::DefaultTriggerDeletion
             | Self::TooManyTriggers { .. }
             | Self::TaskAlreadyHasActiveFlakeLockUpdateAction

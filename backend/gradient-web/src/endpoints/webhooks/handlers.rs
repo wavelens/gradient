@@ -7,7 +7,7 @@
 use super::refusal::WebhookRefusal;
 use super::responses::{
     CreateWebhookResponse, DeliveryDetail, DeliveryListItem, RotatedSecret, WebhookDeliveryItem,
-    WebhookResponse,
+    WebhookResponse, set_can_resend,
 };
 use super::scope::{Verb, WebhookOwner};
 use crate::audit::Audit;
@@ -23,6 +23,7 @@ pub use gradient_api_types::{CreateWebhookRequest, UpdateWebhookRequest};
 use gradient_ci::actions::encrypt_action_secret;
 use gradient_core::ServerState;
 use gradient_db::WebDb;
+use gradient_db::deliveries::pending::send_again;
 use gradient_types::events::{Envelope, EventFilter, webhook};
 use gradient_types::ids::PendingDeliveryId;
 use gradient_types::input::load_secret_bytes;
@@ -343,6 +344,7 @@ pub async fn rotate_secret(
 )]
 pub async fn test_webhook(
     State(state): ApiState,
+    audit: Audit,
     owner: WebhookOwner,
 ) -> WebResult<Json<BaseResponse<DeliveryListItem<WebhookDeliveryId>>>> {
     let hook = owned_webhook(&state.web_db, &owner).await?;
@@ -357,7 +359,14 @@ pub async fn test_webhook(
         return Err(WebhookRefusal::WebhookTestTooSoon.into());
     }
     let envelope = Envelope::now(webhook::Ping { webhook: hook.id }.into());
-    let delivery = gradient_ci::webhooks::deliver(
+    audit
+        .write(
+            owner.action(Verb::Update),
+            owner.event_owner(),
+            json!({ "webhook_id": hook.id, "test": true }),
+        )
+        .await;
+    let (delivery, _) = gradient_ci::webhooks::deliver(
         &state.ci(),
         &hook,
         &envelope.to_json(),
@@ -390,7 +399,10 @@ pub async fn list_deliveries(
         q.offset.unwrap_or(0),
     )
     .await?;
-    Ok(ok_json(rows.into_iter().map(Into::into).collect()))
+    let mut deliveries: Vec<DeliveryListItem<WebhookDeliveryId>> =
+        rows.into_iter().map(Into::into).collect();
+    set_can_resend(&state.web_db, &mut deliveries, hook.active).await?;
+    Ok(ok_json(deliveries))
 }
 
 #[utoipa::path(
@@ -408,8 +420,50 @@ pub async fn get_delivery(
 ) -> WebResult<Json<BaseResponse<DeliveryDetail<WebhookDeliveryId>>>> {
     let hook = owned_webhook(&state.web_db, &owner).await?;
     let delivery_id: WebhookDeliveryId = owner.param("delivery_id")?;
-    let r = gradient_db::webhooks::delivery_of(&state.web_db, hook.id, delivery_id)
+    let mut detail: DeliveryDetail<WebhookDeliveryId> =
+        gradient_db::webhooks::delivery_of(&state.web_db, hook.id, delivery_id)
+            .await?
+            .or_not_found(Resource::Delivery)?
+            .into();
+    set_can_resend(
+        &state.web_db,
+        std::slice::from_mut(&mut detail.item),
+        hook.active,
+    )
+    .await?;
+    Ok(ok_json(detail))
+}
+
+#[utoipa::path(
+    post,
+    path = "/{id}/deliveries/{delivery_id}/resend",
+    operation_id = "resend{Owner}WebhookDelivery",
+    tag = "webhooks",
+    summary = "Send a failed {owner} webhook delivery again",
+    description = "Requeue a failed or pending delivery with a fresh retry window of 24 hours. Return 409 for a delivery already sent, a delivery in progress, a delivery removed from the queue, or an inactive webhook.",
+    params(("id" = WebhookId, Path), ("delivery_id" = WebhookDeliveryId, Path)),
+    responses((status = OK, description = "The delivery waits in the queue", body = serde_json::Value), WebError)
+)]
+pub async fn retry_delivery(
+    State(state): ApiState,
+    audit: Audit,
+    owner: WebhookOwner,
+) -> WebResult<Json<BaseResponse<serde_json::Value>>> {
+    let hook = owned_webhook(&state.web_db, &owner).await?;
+    let delivery_id: WebhookDeliveryId = owner.param("delivery_id")?;
+    gradient_db::webhooks::delivery_of(&state.web_db, hook.id, delivery_id)
         .await?
         .or_not_found(Resource::Delivery)?;
-    Ok(ok_json(r.into()))
+    let queue_id = PendingDeliveryId::new(delivery_id.into_inner());
+    if !hook.active || !send_again(&state.web_db, queue_id).await? {
+        return Err(WebhookRefusal::FailedMessageNotResendable.into());
+    }
+    audit
+        .write(
+            owner.action(Verb::Update),
+            owner.event_owner(),
+            json!({ "webhook_id": hook.id, "resent_delivery_id": delivery_id }),
+        )
+        .await;
+    Ok(ok_json(serde_json::Value::Null))
 }

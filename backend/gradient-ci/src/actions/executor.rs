@@ -12,11 +12,12 @@ use super::send::{
 use super::{MAX_BODY_BYTES, truncate};
 use crate::context::CiContext;
 use anyhow::{Context, Result};
+use gradient_types::ids::PendingDeliveryId;
 use gradient_types::{
-    ActionConfig, MTask, MTaskAction, MTaskActionDelivery, PatchGeneratorKind,
+    ActionConfig, ETaskActionDelivery, MTask, MTaskAction, MTaskActionDelivery, PatchGeneratorKind,
     TaskActionDeliveryId, TaskActionId,
 };
-use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel};
+use sea_orm::ConnectionTrait;
 use serde_json::Value as JsonValue;
 use std::time::Instant;
 use tracing::warn;
@@ -32,7 +33,9 @@ pub async fn execute_action(
     action: MTaskAction,
     event: &str,
     envelope: JsonValue,
+    requesting_queue_id: Option<PendingDeliveryId>,
 ) -> Result<Option<i32>> {
+    let delivery = requesting_queue_id.unwrap_or_else(PendingDeliveryId::now_v7);
     let cfg: ActionConfig =
         serde_json::from_value(action.config.clone()).context("decode action config")?;
     let action_id = action.id;
@@ -56,11 +59,12 @@ pub async fn execute_action(
                 &envelope,
                 &recipients,
                 subject_template.as_deref(),
+                delivery,
             )
             .await
         }
         ActionConfig::SendWebRequest { url, token } => {
-            execute_send_web_request(ctx, event, &envelope, &url, token.as_deref()).await
+            execute_send_web_request(ctx, event, &envelope, &url, token.as_deref(), delivery).await
         }
         ActionConfig::OpenPr {
             generator: PatchGeneratorKind::ExecTree,
@@ -107,7 +111,7 @@ pub async fn execute_action(
         } => {
             execute_send_matrix_message(
                 ctx,
-                action_id,
+                delivery,
                 event,
                 &envelope,
                 &homeserver,
@@ -120,7 +124,7 @@ pub async fn execute_action(
             execute_send_slack_message(ctx, event, &envelope, webhook_url.as_deref()).await
         }
         ActionConfig::StartEvaluation { task } => {
-            execute_start_evaluation(ctx, &content, task_id, task).await
+            execute_start_evaluation(ctx, &content, task_id, task, requesting_queue_id).await
         }
     };
 
@@ -136,6 +140,7 @@ pub async fn execute_action(
     record_delivery(
         ctx,
         Attempt {
+            delivery,
             action_id,
             event: event.to_string(),
             request_body,
@@ -176,6 +181,7 @@ pub async fn test_git_host_action(
     record_delivery(
         ctx,
         Attempt {
+            delivery: PendingDeliveryId::now_v7(),
             action_id: action.id,
             event: CONNECTIVITY_TEST_EVENT.to_owned(),
             request_body: String::new(),
@@ -191,6 +197,7 @@ pub async fn test_git_host_action(
 }
 
 struct Attempt {
+    delivery: PendingDeliveryId,
     action_id: TaskActionId,
     event: String,
     request_body: String,
@@ -204,7 +211,7 @@ struct Attempt {
 async fn record_delivery(ctx: &CiContext, attempt: Attempt) {
     let action_id = attempt.action_id;
     let delivery = MTaskActionDelivery {
-        id: TaskActionDeliveryId::now_v7(),
+        id: TaskActionDeliveryId::new(attempt.delivery.into_inner()),
         action_id,
         event: attempt.event,
         request_body: attempt.request_body,
@@ -214,10 +221,11 @@ async fn record_delivery(ctx: &CiContext, attempt: Attempt) {
         success: attempt.success,
         duration_ms: i32::try_from(attempt.started.elapsed().as_millis()).unwrap_or(i32::MAX),
         delivered_at: gradient_types::now(),
-    }
-    .into_active_model();
+    };
 
-    if let Err(e) = delivery.insert(&ctx.db.worker_db).await {
+    if let Err(e) =
+        gradient_db::rows::upsert_row::<ETaskActionDelivery, _>(&ctx.db.worker_db, delivery).await
+    {
         warn!(error = %e, %action_id, "Failed to record action delivery");
     }
 }

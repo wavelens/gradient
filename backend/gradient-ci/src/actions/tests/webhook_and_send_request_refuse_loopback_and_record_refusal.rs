@@ -130,7 +130,7 @@ async fn webhook_delivery_to_loopback_host_name_records_refusal_without_opening_
     .await;
 
     assert_no_client_connected_to_loopback_listener(&listener);
-    assert!(matches!(delivered, Ok(Ok(_))), "{delivered:?}");
+    assert!(matches!(delivered, Ok(Ok((_, Err(_))))), "{delivered:?}");
     assert_delivery_insert_records_generic_refusal(ctx, "webhook_delivery");
 }
 
@@ -151,7 +151,7 @@ async fn test_send_web_request_to_loopback_host_opens_no_connection_and_records_
 
     let executed = tokio::time::timeout(
         Duration::from_secs(5),
-        crate::actions::execute_action(&ctx, action, "evaluation.failed", json!({})),
+        crate::actions::execute_action(&ctx, action, "evaluation.failed", json!({}), None),
     )
     .await;
 

@@ -140,6 +140,7 @@ pub fn make_ci_context_from_worker_and_web_databases(
             _: &[String],
             _: &str,
             _: &str,
+            _: Option<&str>,
         ) -> anyhow::Result<gradient_notify::MailDeliveryResult> {
             Ok(gradient_notify::MailDeliveryResult {
                 status_code: 0,

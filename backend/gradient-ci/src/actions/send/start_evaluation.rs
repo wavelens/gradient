@@ -9,6 +9,7 @@ use crate::actions::ExecutorOk;
 use crate::context::CiContext;
 use crate::{EvaluationCodeTrust, trigger_evaluation};
 use anyhow::{Context, Result, anyhow, bail};
+use gradient_db::deliveries::pending::mark_delivered;
 use gradient_db::evaluations::automatic_evaluations::{
     MAX_CONSECUTIVE_AUTO_STARTS, consecutive_auto_start_count_for_next_evaluation,
     write_evaluation_start_fields,
@@ -17,6 +18,7 @@ use gradient_db::lookup::by_id;
 use gradient_entity::evaluation::WalkMode;
 use gradient_sources::HeadCommit;
 use gradient_types::branch_key::NO_BRANCH;
+use gradient_types::ids::PendingDeliveryId;
 use gradient_types::triggers::TriggerConfig;
 use gradient_types::{ETask, EvaluationId, ExecJobId, MEvaluation, MTask, TaskId};
 use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -27,6 +29,7 @@ pub(crate) async fn execute_start_evaluation(
     payload: &JsonValue,
     action_task: TaskId,
     target: TaskId,
+    requesting_queue_id: Option<PendingDeliveryId>,
 ) -> Result<ExecutorOk> {
     let task = task_to_start(ctx, action_task, target).await?;
     if !task.active {
@@ -55,6 +58,20 @@ pub(crate) async fn execute_start_evaluation(
         .begin()
         .await
         .context("begin the evaluation start")?;
+    if let Some(delivery) = requesting_queue_id
+        && mark_delivered(&txn, &[delivery])
+            .await
+            .context("mark the evaluation start as delivered")?
+            .is_empty()
+    {
+        txn.rollback()
+            .await
+            .context("roll back the evaluation start")?;
+        return Ok(ExecutorOk {
+            status_code: Some(200),
+            response_body: Some(serde_json::json!({ "already_started": true }).to_string()),
+        });
+    }
     let evaluation = queue_evaluation(&txn, &task, head, auto_start_count, parent).await?;
     txn.commit().await.context("commit the evaluation start")?;
 

@@ -44,6 +44,7 @@ pub trait EmailSender: Send + Sync + std::fmt::Debug + 'static {
         to: &[String],
         subject: &str,
         body: &str,
+        message_id: Option<&str>,
     ) -> Result<MailDeliveryResult>;
 
     async fn send_invitation_email(
@@ -249,6 +250,7 @@ impl EmailSender for EmailService {
         to: &[String],
         subject: &str,
         body: &str,
+        message_id: Option<&str>,
     ) -> Result<MailDeliveryResult> {
         if to.is_empty() {
             bail!("send_action_mail: no recipients");
@@ -258,6 +260,10 @@ impl EmailSender for EmailService {
         let mut builder = Message::builder()
             .from(from.parse().context("invalid from address")?)
             .subject(subject);
+        if let Some(id) = message_id {
+            let domain = self.from_address.rsplit('@').next().unwrap_or_default();
+            builder = builder.message_id(Some(format!("<{id}@{domain}>")));
+        }
         for addr in to {
             builder = builder.bcc(addr.parse().context("invalid recipient")?);
         }
@@ -621,7 +627,7 @@ mod tests {
         let recipients = ["bob@example.com".to_owned()];
         let (sent, received) = tokio::join!(
             async {
-                let sent = service.send_action_mail(&recipients, "s", "b").await;
+                let sent = service.send_action_mail(&recipients, "s", "b", None).await;
                 drop(service);
                 sent
             },

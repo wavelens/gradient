@@ -4,13 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 pub use gradient_entity::pending_delivery::{DeliveryLocation, PendingDeliveryKind};
 use gradient_types::ids::{PendingDeliveryId, ServerInstanceId};
 use sea_orm::{ConnectionTrait, DbErr, Value};
 
-pub const MAX_ATTEMPTS: i32 = 6;
+pub const GIVE_UP_AFTER_SECONDS: i64 = 24 * 60 * 60;
 pub const CLAIM_LEASE_SECS: i64 = 600;
 /// The most deliveries of one project, cache or team that call outside services at the same time.
 pub const MAX_CONCURRENT_OUTSIDE_CALLS: i64 = 4;
@@ -29,7 +30,7 @@ crate::sql! {
     PENDING_DELIVERY_UPSERT_UNSETTLED = "INSERT INTO pending_delivery (id, kind, key, payload, created_at, next_attempt_at) \
          VALUES ($1, $2::smallint, $3, $4::jsonb, (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC')) \
          ON CONFLICT (kind, key) WHERE delivered_at IS NULL AND failed_at IS NULL \
-         DO UPDATE SET revision = pending_delivery.revision + 1, payload = EXCLUDED.payload, attempts = 0",
+         DO UPDATE SET revision = pending_delivery.revision + 1, payload = EXCLUDED.payload, attempts = 0, first_failed_at = NULL",
         params = [NewUuid, Int(8), Text("pending-delivery-gate-probe"), Text("{}")];
 
     PENDING_DELIVERY_ENQUEUE_MANY = "INSERT INTO pending_delivery (id, kind, key, payload, created_at, next_attempt_at, event_owner_id) \
@@ -73,7 +74,7 @@ crate::sql! {
          SELECT r.id, $2::smallint, r.key, r.payload::jsonb, (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC'), NULLIF(r.event_owner_id, '00000000-0000-0000-0000-000000000000') \
          FROM unnest($1::uuid[], $3::text[], $4::text[], $5::uuid[]) AS r(id, key, payload, event_owner_id) \
          ON CONFLICT (kind, key) WHERE delivered_at IS NULL AND failed_at IS NULL \
-         DO UPDATE SET revision = pending_delivery.revision + 1, payload = EXCLUDED.payload, attempts = 0",
+         DO UPDATE SET revision = pending_delivery.revision + 1, payload = EXCLUDED.payload, attempts = 0, first_failed_at = NULL",
         params = [NewUuids(1), Int(8), Texts("pending-delivery-gate-probe", 1), Texts("{}", 1), NewUuids(1)];
 
     /// Attempt count, dead-letter check and next attempt happen in one statement. Any separate write after the read of `attempts` can drop concurrent retries on the same row.
@@ -81,9 +82,12 @@ crate::sql! {
              claimed_by = NULL, \
              attempts = CASE WHEN r.outcome = 'delivered' THEN p.attempts ELSE p.attempts + 1 END, \
              last_error = CASE WHEN r.outcome = 'delivered' THEN p.last_error ELSE r.error END, \
+             first_failed_at = CASE WHEN r.outcome = 'delivered' THEN p.first_failed_at \
+                 ELSE COALESCE(p.first_failed_at, (now() AT TIME ZONE 'UTC')) END, \
              delivered_at = CASE WHEN r.outcome = 'delivered' AND p.revision = r.revision THEN (now() AT TIME ZONE 'UTC') END, \
              failed_at = CASE WHEN r.outcome <> 'delivered' \
-                 AND (p.attempts + 1 >= $6 OR (r.outcome = 'failed' AND p.revision = r.revision)) \
+                 AND (p.first_failed_at <= (now() AT TIME ZONE 'UTC') - make_interval(secs => $6::int) \
+                      OR (r.outcome = 'failed' AND p.revision = r.revision)) \
                  THEN (now() AT TIME ZONE 'UTC') END, \
              next_attempt_at = CASE \
                  WHEN p.revision <> r.revision OR r.outcome = 'failed' THEN (now() AT TIME ZONE 'UTC') \
@@ -91,7 +95,28 @@ crate::sql! {
                  ELSE p.next_attempt_at END \
          FROM unnest($1::uuid[], $2::int[], $3::text[], $4::text[], $5::int[]) AS r(id, revision, outcome, error, retry_after_secs) \
          WHERE p.id = r.id AND p.delivered_at IS NULL AND p.failed_at IS NULL",
-        params = [NewUuids(64), Ints(0, 64), Texts("retry", 64), Texts("probe", 64), Ints(30, 64), Int(MAX_ATTEMPTS as i64)];
+        params = [NewUuids(64), Ints(0, 64), Texts("retry", 64), Texts("probe", 64), Ints(30, 64), Int(GIVE_UP_AFTER_SECONDS)];
+
+    MARK_PENDING_DELIVERIES_DELIVERED = "UPDATE pending_delivery \
+         SET delivered_at = (now() AT TIME ZONE 'UTC'), claimed_by = NULL \
+         WHERE id = ANY($1::uuid[]) AND delivered_at IS NULL AND failed_at IS NULL \
+         RETURNING id",
+        params = [NewUuids(64)];
+
+    SEND_PENDING_DELIVERY_AGAIN = "UPDATE pending_delivery p SET attempts = 0, first_failed_at = NULL, failed_at = NULL, \
+             next_attempt_at = (now() AT TIME ZONE 'UTC') \
+         WHERE p.id = $1 AND p.delivered_at IS NULL AND p.claimed_by IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM pending_delivery newer \
+               WHERE newer.kind = p.kind AND newer.key = p.key AND newer.id <> p.id \
+                 AND newer.delivered_at IS NULL AND newer.failed_at IS NULL)",
+        params = [NewUuid];
+
+    PENDING_DELIVERIES_THAT_CAN_BE_SENT_AGAIN = "SELECT p.id FROM pending_delivery p \
+         WHERE p.id = ANY($1::uuid[]) AND p.delivered_at IS NULL AND p.claimed_by IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM pending_delivery newer \
+               WHERE newer.kind = p.kind AND newer.key = p.key AND newer.id <> p.id \
+                 AND newer.delivered_at IS NULL AND newer.failed_at IS NULL)",
+        params = [NewUuids(64)];
 
     RELEASE_DEAD_INSTANCE_PENDING_DELIVERY_CLAIMS = "UPDATE pending_delivery \
          SET next_attempt_at = (now() AT TIME ZONE 'UTC'), claimed_by = NULL \
@@ -344,11 +369,51 @@ pub async fn mark<C: ConnectionTrait>(
         outcomes.into(),
         errors.into(),
         retry_after_secs.into(),
-        Value::Int(Some(MAX_ATTEMPTS)),
+        Value::BigInt(Some(GIVE_UP_AFTER_SECONDS)),
     ]))
     .await?;
 
     Ok(())
+}
+
+pub async fn mark_delivered<C: ConnectionTrait>(
+    db: &C,
+    ids: &[PendingDeliveryId],
+) -> Result<HashSet<PendingDeliveryId>, DbErr> {
+    row_ids(db, &MARK_PENDING_DELIVERIES_DELIVERED, ids).await
+}
+
+pub async fn send_again<C: ConnectionTrait>(db: &C, id: PendingDeliveryId) -> Result<bool, DbErr> {
+    let updated = db
+        .execute_raw(SEND_PENDING_DELIVERY_AGAIN.bind([Value::Uuid(Some(id.into_inner()))]))
+        .await?;
+    Ok(updated.rows_affected() == 1)
+}
+
+pub async fn can_send_again_row_ids<C: ConnectionTrait>(
+    db: &C,
+    ids: &[PendingDeliveryId],
+) -> Result<HashSet<PendingDeliveryId>, DbErr> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    row_ids(db, &PENDING_DELIVERIES_THAT_CAN_BE_SENT_AGAIN, ids).await
+}
+
+async fn row_ids<C: ConnectionTrait>(
+    db: &C,
+    statement: &crate::sql::Query,
+    ids: &[PendingDeliveryId],
+) -> Result<HashSet<PendingDeliveryId>, DbErr> {
+    let ids: Vec<uuid::Uuid> = ids.iter().map(|id| id.into_inner()).collect();
+    db.query_all_raw(statement.bind([ids.into()]))
+        .await?
+        .iter()
+        .map(|row| {
+            row.try_get::<uuid::Uuid>("", "id")
+                .map(PendingDeliveryId::new)
+        })
+        .collect()
 }
 
 pub async fn release_dead_instance_claims<C: ConnectionTrait>(
@@ -798,68 +863,119 @@ mod tests {
         db.finish().await;
     }
 
+    async fn move_first_failure_back(db: &TestDatabase, hours: i32) {
+        db.execute(&format!(
+            "UPDATE pending_delivery SET first_failed_at = first_failed_at - interval '{hours} hours'"
+        ))
+        .await;
+    }
+
     #[tokio::test]
-    async fn mark_failed_dead_letters_row_when_revision_changed_since_claim_and_attempt_cap_reached()
-     {
+    async fn a_delivery_is_retried_for_24_hours_after_its_first_failure() {
         let db = TestDatabase::create().await;
         let conn = db.connection();
         enqueue_commit_status_post_with_event_name(&conn, "queued").await;
         let claimed = claim_due_rows_or_panic(&conn).await;
-        enqueue_commit_status_post_with_event_name(&conn, "started").await;
-        for _ in 0..MAX_ATTEMPTS - 1 {
-            mark(&conn, &[(claimed[0].clone(), Outcome::Retry("502".into()))])
+        let retry = [(claimed[0].clone(), Outcome::Retry("502".into()))];
+        for _ in 0..20 {
+            mark(&conn, &retry)
                 .await
-                .expect("Retries before the limit leave that row unsettled.");
+                .expect("mark() recorded the retry");
         }
+        move_first_failure_back(&db, 23).await;
+        mark(&conn, &retry)
+            .await
+            .expect("mark() recorded the retry");
+        let rows = db.rows::<pending_delivery::Entity>().await;
+        assert_eq!((rows[0].attempts, rows[0].failed_at), (21, None));
 
-        mark(
-            &conn,
-            &[(claimed[0].clone(), Outcome::PermanentFailure("401".into()))],
-        )
-        .await
-        .expect("mark() recorded a permanent failure");
+        move_first_failure_back(&db, 1).await;
+        mark(&conn, &retry)
+            .await
+            .expect("mark() recorded the retry");
 
         let rows = db.rows::<pending_delivery::Entity>().await;
-        assert_eq!(
-            (
-                rows[0].revision,
-                rows[0].attempts,
-                rows[0].failed_at.is_some()
-            ),
-            (1, MAX_ATTEMPTS, true),
-            "A changed row is still dead-letter at the attempt cap."
-        );
+        assert!(rows[0].failed_at.is_some(), "the delivery is given up");
         db.finish().await;
     }
 
     #[tokio::test]
-    async fn failed_retry_with_new_revision_does_not_mark_row_failed_because_new_payload_has_zero_attempts()
-     {
+    async fn a_newer_payload_gets_its_own_24_hours() {
         let db = TestDatabase::create().await;
         let conn = db.connection();
         enqueue_commit_status_post_with_event_name(&conn, "queued").await;
         let claimed = claim_due_rows_or_panic(&conn).await;
-        for _ in 0..MAX_ATTEMPTS - 1 {
-            mark(&conn, &[(claimed[0].clone(), Outcome::Retry("502".into()))])
-                .await
-                .expect("Retries before the limit leave that row unsettled.");
-        }
+        let retry = [(claimed[0].clone(), Outcome::Retry("502".into()))];
+        mark(&conn, &retry)
+            .await
+            .expect("mark() recorded the retry");
+        move_first_failure_back(&db, 25).await;
 
         enqueue_commit_status_post_with_event_name(&conn, "completed").await;
-        let newer = PendingDelivery {
-            revision: 1,
-            attempts: 0,
-            ..claimed[0].clone()
-        };
-        mark(&conn, &[(newer.clone(), Outcome::Retry("502".into()))])
+        mark(&conn, &retry)
             .await
-            .expect("Expected `mark()` to record the retry");
+            .expect("mark() recorded the retry");
 
         let rows = db.rows::<pending_delivery::Entity>().await;
+        assert_eq!((rows[0].attempts, rows[0].failed_at), (1, None));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mark_delivered_returns_each_row_once() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        enqueue_commit_status_post_with_event_name(&conn, "queued").await;
+        let id = claim_due_rows_or_panic(&conn).await[0].id;
+
+        let first = mark_delivered(&conn, &[id]).await.unwrap();
+        let second = mark_delivered(&conn, &[id]).await.unwrap();
+
+        assert_eq!((first, second), (HashSet::from([id]), HashSet::new()));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn only_a_failed_delivery_without_a_newer_one_can_be_sent_again() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        enqueue_commit_status_post_with_event_name(&conn, "queued").await;
+        let failed = claim_due_rows_or_panic(&conn).await[0].clone();
+        assert!(
+            !send_again(&conn, failed.id).await.unwrap(),
+            "a delivery that is being sent stays untouched"
+        );
+        mark(
+            &conn,
+            &[(failed.clone(), Outcome::PermanentFailure("422".into()))],
+        )
+        .await
+        .unwrap();
+
+        enqueue_commit_status_post_with_event_name(&conn, "started").await;
+        assert!(!send_again(&conn, failed.id).await.unwrap());
+        assert!(
+            can_send_again_row_ids(&conn, &[failed.id])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let newer = claim_due_rows_or_panic(&conn).await;
+        mark(&conn, &[(newer[0].clone(), Outcome::Delivered)])
+            .await
+            .unwrap();
+
         assert_eq!(
-            (rows[0].attempts, rows[0].failed_at.is_some()),
-            (1, false),
-            "A newer payload can start with a fresh retry budget."
+            can_send_again_row_ids(&conn, &[failed.id, newer[0].id])
+                .await
+                .unwrap(),
+            HashSet::from([failed.id])
+        );
+        assert!(send_again(&conn, failed.id).await.unwrap());
+        let due = claim_due_rows_or_panic(&conn).await;
+        assert_eq!(
+            due.iter().map(|r| (r.id, r.attempts)).collect::<Vec<_>>(),
+            [(failed.id, 0)]
         );
         db.finish().await;
     }

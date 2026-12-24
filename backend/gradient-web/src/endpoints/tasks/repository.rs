@@ -35,11 +35,11 @@ use axum::Json;
 use axum::extract::State;
 pub use gradient_api_types::{TaskCommitStatusPostAttempt, TaskRepositoryResponse};
 use gradient_ci::task_commit_status_posting::{
-    CommitStatusTestSendError,
-    post_pending_test_commit_status_for_last_evaluation_and_record_attempt,
+    CommitStatusTestSendError, post_success_test_status_and_record_attempt,
 };
 use gradient_core::ServerState;
 use gradient_db::DbContext;
+use gradient_db::deliveries::pending::{can_send_again_row_ids, send_again};
 use gradient_db::git_host_connection_repository_grants::{
     GitHostConnectionRepositoryAccessProof, GitHostConnectionRepositoryGrantError,
     check_git_host_connection_task_repository_access_with_grants,
@@ -47,15 +47,17 @@ use gradient_db::git_host_connection_repository_grants::{
 };
 use gradient_db::git_host_connections::list_git_host_connections_available_to_project;
 use gradient_entity::incoming_webhook_delivery::DeliveryResult;
+use gradient_entity::task_commit_status_post_attempt;
 use gradient_git_host::{GitHostRegistry, WebhookEventKind};
 use gradient_sources::format_public_key;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
+use gradient_types::ids::{PendingDeliveryId, TaskCommitStatusPostAttemptId};
 use gradient_types::input::check_repository_url_is_ssh;
 use gradient_types::triggers::TriggerType;
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
-use sea_orm::TransactionTrait;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -73,7 +75,43 @@ pub(crate) fn task_commit_status_post_attempt_from_row_with_details_only_for_tas
         response_status: row.response_status,
         error_message: error_message_if_caller_can_edit_task(row.error_message, can_edit_task),
         delivered_at: row.delivered_at,
+        can_resend: false,
     }
+}
+
+async fn load_latest_commit_status_attempts(
+    db: &gradient_db::WebDb,
+    task: TaskId,
+    can_edit_task: bool,
+) -> Result<Vec<TaskCommitStatusPostAttempt>, sea_orm::DbErr> {
+    let mut attempts: Vec<TaskCommitStatusPostAttempt> =
+        gradient_db::git_host_connections::commit_status_post_attempts_of_task(
+            db,
+            task,
+            STATUS_POST_LIST_LIMIT,
+        )
+        .await?
+        .into_iter()
+        .map(|row| {
+            task_commit_status_post_attempt_from_row_with_details_only_for_task_editor(
+                row,
+                can_edit_task,
+            )
+        })
+        .collect();
+    if can_edit_task {
+        let failed: Vec<PendingDeliveryId> = attempts
+            .iter()
+            .filter(|attempt| !attempt.success)
+            .map(|attempt| PendingDeliveryId::new(attempt.id.into_inner()))
+            .collect();
+        let resendable = can_send_again_row_ids(db, &failed).await?;
+        for attempt in &mut attempts {
+            attempt.can_resend =
+                resendable.contains(&PendingDeliveryId::new(attempt.id.into_inner()));
+        }
+    }
+    Ok(attempts)
 }
 
 #[derive(Deserialize, Debug, utoipa::ToSchema)]
@@ -193,21 +231,9 @@ async fn repository_response(
             ),
             None => (Vec::new(), false, 0),
         };
-    let status_posts: Vec<TaskCommitStatusPostAttempt> =
-        gradient_db::git_host_connections::commit_status_post_attempts_of_task(
-            &db.web_db,
-            task.id,
-            STATUS_POST_LIST_LIMIT,
-        )
-        .await?
-        .into_iter()
-        .map(|row| {
-            task_commit_status_post_attempt_from_row_with_details_only_for_task_editor(
-                row,
-                can_edit_task,
-            )
-        })
-        .collect();
+    let status_posts =
+        load_latest_commit_status_attempts(&db.web_db, task.id, can_edit_task && !task.managed)
+            .await?;
 
     let uses_ssh = check_repository_url_is_ssh(&task.repository);
     let deploy_key =
@@ -596,26 +622,64 @@ pub async fn save_task_repository_connection_and_commit_status(
     operation_id = "testTaskCommitStatusReport",
     tag = "tasks",
     summary = "Test commit status report",
-    description = "Post a pending commit status to the commit of the latest task evaluation. Entries in status_posts record this attempt. Return 409 for a task with no connection for status reports or no evaluated commit.",
+    description = "Post a successful test status to the commit of the latest task evaluation. Entries in status_posts record this attempt. Return 409 for a task with no connection for status reports or no evaluated commit.",
     params(TaskPath),
     responses((status = OK, description = "Recorded Attempts", body = TaskCommitStatusPostAttempt), WebError)
 )]
-pub async fn post_pending_commit_status_to_head_commit_for_status_test(
+pub async fn post_successful_test_status_to_head_commit(
     TaskScope { task, .. }: TaskScope<RequiresUnmanaged<can::EditTask>>,
     State(state): State<Arc<ServerState>>,
 ) -> WebResult<Json<BaseResponse<TaskCommitStatusPostAttempt>>> {
-    let attempt =
-        post_pending_test_commit_status_for_last_evaluation_and_record_attempt(&state.ci(), &task)
-            .await
-            .map_err(
-                |error| match error.downcast_ref::<CommitStatusTestSendError>() {
-                    Some(reason) => WebError::from(
-                        GitHostConnectionRefusal::StatusTestNotPossible(reason.to_string()),
-                    ),
-                    None => WebError::Internal(error),
-                },
-            )?;
+    let attempt = post_success_test_status_and_record_attempt(&state.ci(), &task)
+        .await
+        .map_err(
+            |error| match error.downcast_ref::<CommitStatusTestSendError>() {
+                Some(reason) => WebError::from(GitHostConnectionRefusal::StatusTestNotPossible(
+                    reason.to_string(),
+                )),
+                None => WebError::Internal(error),
+            },
+        )?;
     Ok(ok_json(
         task_commit_status_post_attempt_from_row_with_details_only_for_task_editor(attempt, true),
     ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/tasks/{project}/{task}/repository/status-posts/{attempt_id}/resend",
+    operation_id = "resendTaskCommitStatusPost",
+    tag = "tasks",
+    summary = "Send a failed commit status again",
+    description = "Re-queue a failed commit status with a new 24-hour retry window. Send the current state of the check to the Git host. Return 409 if the Git host already received the status, a send is underway, or new statuses wait in the queue.",
+    params(TaskPath, ("attempt_id" = TaskCommitStatusPostAttemptId, Path)),
+    responses((status = OK, description = "The commit status waits in the queue", body = serde_json::Value), WebError)
+)]
+pub async fn requeue_failed_status_report(
+    TaskScope { task, params, .. }: TaskScope<RequiresUnmanaged<can::EditTask>>,
+    State(state): State<Arc<ServerState>>,
+    audit: Audit,
+) -> WebResult<Json<BaseResponse<serde_json::Value>>> {
+    let attempt_id: TaskCommitStatusPostAttemptId = params.param("attempt_id")?;
+    task_commit_status_post_attempt::Entity::find_by_id(attempt_id)
+        .filter(task_commit_status_post_attempt::Column::Task.eq(task.id))
+        .one(&state.web_db)
+        .await?
+        .or_not_found(Resource::Delivery)?;
+    if !send_again(
+        &state.web_db,
+        PendingDeliveryId::new(attempt_id.into_inner()),
+    )
+    .await?
+    {
+        return Err(GitHostConnectionRefusal::FailedMessageNotResendable.into());
+    }
+    audit
+        .write(
+            Action::TaskUpdate,
+            EventOwner::task(task.project, task.id),
+            serde_json::json!({ "resent_commit_status_id": attempt_id }),
+        )
+        .await;
+    Ok(ok_json(serde_json::Value::Null))
 }

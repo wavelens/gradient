@@ -97,7 +97,7 @@ pub async fn save_delivery_keep_newest<C: ConnectionTrait>(
     delivery: MWebhookDelivery,
 ) -> Result<MWebhookDelivery, DbErr> {
     let webhook = delivery.webhook_id;
-    let saved = delivery.into_active_model().insert(db).await?;
+    let saved = crate::rows::upsert_row::<EWebhookDelivery, _>(db, delivery).await?;
     let newest = Query::select()
         .column(CWebhookDelivery::Id)
         .from(gradient_entity::webhook_delivery::Entity)

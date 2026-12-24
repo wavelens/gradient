@@ -270,6 +270,7 @@ async fn send_registration_attempt_email_to_existing_account_owner(
             std::slice::from_ref(&owner.email),
             "Someone tried to sign up for Gradient with this email address",
             &body,
+            None,
         )
         .await
     {

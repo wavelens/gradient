@@ -5,10 +5,11 @@
  */
 
 use crate::error::is_foreign_key_violation;
-use sea_orm::IntoActiveModel;
+use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ActiveModelBehavior, ActiveModelTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr,
-    EntityTrait, PrimaryKeyTrait, QueryFilter, TransactionTrait,
+    EntityTrait, IdenStatic, IntoActiveModel, Iterable, PrimaryKeyToColumn, PrimaryKeyTrait,
+    QueryFilter, TransactionTrait,
 };
 
 pub async fn insert<E, C>(db: &C, row: E::Model) -> Result<E::Model, DbErr>
@@ -19,6 +20,26 @@ where
     C: ConnectionTrait,
 {
     row.into_active_model().insert(db).await
+}
+
+pub async fn upsert_row<E, C>(db: &C, row: E::Model) -> Result<E::Model, DbErr>
+where
+    E: EntityTrait,
+    E::Model: IntoActiveModel<E::ActiveModel>,
+    E::ActiveModel: ActiveModelBehavior + Send,
+    C: ConnectionTrait,
+{
+    let key: Vec<E::Column> = E::PrimaryKey::iter()
+        .map(PrimaryKeyToColumn::into_column)
+        .collect();
+    let is_key = |column: &E::Column| key.iter().any(|k| k.as_str() == column.as_str());
+    let overwrite = OnConflict::columns(key.iter().copied())
+        .update_columns(E::Column::iter().filter(|column| !is_key(column)))
+        .to_owned();
+    E::insert(row.into_active_model())
+        .on_conflict(overwrite)
+        .exec_with_returning(db)
+        .await
 }
 
 pub async fn update<E, C>(db: &C, row: E::ActiveModel) -> Result<E::Model, DbErr>
