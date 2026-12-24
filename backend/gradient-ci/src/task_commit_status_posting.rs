@@ -7,7 +7,7 @@
 //! The task can post commit statuses only with report_status on and status reporting enabled on the connection to the Git host. The task can omit statuses for input_update evaluations. The commit for an input_update evaluation is empty before the push of the pull request.
 
 use crate::actions::report::{
-    build_ci_reports_from_commit_status_check_rows, persist_evaluation_check_id,
+    build_ci_reports_from_commit_status_check_rows, gitlab_ref, persist_evaluation_check_id,
     persist_first_evaluation_pipeline_id,
 };
 use crate::context::CiContext;
@@ -28,6 +28,7 @@ use gradient_git_host::reporter::{
 use gradient_types::ids::TaskCommitStatusPostAttemptId;
 use gradient_types::input::redact_credentials;
 use gradient_types::*;
+use gradient_util::outbound_http_status_error::OutboundHttpNonSuccessStatusError;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::warn;
@@ -182,6 +183,20 @@ struct PostOutcome {
     response_body: Option<String>,
 }
 
+fn is_not_retryable(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<OutboundHttpNonSuccessStatusError>())
+        .is_some_and(OutboundHttpNonSuccessStatusError::is_not_retryable)
+}
+
+fn prefer_retryable_error(first: Option<anyhow::Error>, next: anyhow::Error) -> anyhow::Error {
+    match first {
+        Some(first) if !is_not_retryable(&first) || is_not_retryable(&next) => first,
+        _ => next,
+    }
+}
+
 async fn post_reports(
     ctx: &CiContext,
     reporter: &dyn CiReporter,
@@ -190,15 +205,27 @@ async fn post_reports(
 ) -> Result<PostOutcome> {
     let mut first_id = None;
     let mut batch_pipeline_id = None;
+    let mut failure: Option<anyhow::Error> = None;
     for report in reports {
         let report = CiReport {
             gitlab_pipeline_id: report.gitlab_pipeline_id.or(batch_pipeline_id),
             ..report.clone()
         };
-        let new_id = reporter
+        let new_id = match reporter
             .report(&report)
             .await
-            .context("send Git host status report")?;
+            .context("send Git host status report")
+        {
+            Ok(new_id) => new_id,
+            Err(error) => {
+                let stop = !is_not_retryable(&error);
+                failure = Some(prefer_retryable_error(failure, error));
+                if stop {
+                    break;
+                }
+                continue;
+            }
+        };
         if let Some(CommitStatusId::AllStatusesPipelineId(pipeline_id)) = new_id {
             batch_pipeline_id = Some(pipeline_id);
         }
@@ -206,6 +233,9 @@ async fn post_reports(
             store_commit_status_id(ctx, check, &report.context, new_id).await?;
         }
         first_id = first_id.or(new_id);
+    }
+    if let Some(error) = failure {
+        return Err(error);
     }
     Ok(PostOutcome {
         response_status: Some(200),
@@ -378,6 +408,7 @@ pub async fn post_pending_test_commit_status_for_last_evaluation_and_record_atte
         details_url: None,
         existing_check_id: None,
         gitlab_pipeline_id: None,
+        gitlab_ref: gitlab_ref(&evaluation.branch),
         requested_actions: Vec::new(),
     };
 

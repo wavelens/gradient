@@ -1173,3 +1173,67 @@ async fn recovery_evaluation_keeps_pipeline_id() {
 
     assert_eq!(recovery.gitlab_pipeline_id, Some(42));
 }
+
+#[tokio::test]
+async fn an_older_evaluation_of_a_commit_only_finishes_its_own_check_runs() {
+    use crate::actions::report::build_ci_reports_from_commit_status_check_rows;
+    use crate::reporting::CommitStatusCheckWithIds;
+    use gradient_entity::evaluation::EvaluationStatus;
+
+    let first = EvaluationId::now_v7();
+    let db = gradient_fixtures::shape::shape()
+        .evaluation(first)
+        .evaluation_status(EvaluationStatus::Aborted)
+        .branch(&gradient_types::branch_key::branch("main"))
+        .commit_hash(&[7; 20])
+        .into_database()
+        .await;
+    let conn = db.connection();
+    let task = db
+        .find::<gradient_entity::task::Entity>(db.task_of(first).await)
+        .await
+        .expect("the task");
+    let older = db
+        .find::<evaluation::Entity>(first)
+        .await
+        .expect("the oldest evaluation");
+    let check_run = serde_json::json!({ format!("gradient/{}: Evaluation", task.name): 7 });
+    let evaluation = |status, wildcard: &str, check_run_ids| MEvaluation {
+        id: EvaluationId::now_v7(),
+        status,
+        wildcard: wildcard.into(),
+        check_run_ids,
+        ..older.clone()
+    };
+    let older_with_check_run =
+        evaluation(EvaluationStatus::Aborted, &older.wildcard, Some(check_run));
+    let other_wildcard = evaluation(EvaluationStatus::Completed, "packages.*.other", None);
+    let newest = evaluation(EvaluationStatus::Completed, &older.wildcard, None);
+    let aborted = evaluation(EvaluationStatus::Aborted, &older.wildcard, None);
+    for row in [&older_with_check_run, &other_wildcard, &newest, &aborted] {
+        gradient_db::rows::insert::<evaluation::Entity, _>(&conn, row.clone())
+            .await
+            .expect("evaluation");
+    }
+    let ctx = crate::actions::tests::fixtures::make_ci_context_from_worker_and_web_databases(
+        conn.clone(),
+        conn.clone(),
+    );
+
+    for (row, reported) in [
+        (older, false),
+        (older_with_check_run, true),
+        (other_wildcard, true),
+        (newest, true),
+        (aborted, true),
+    ] {
+        let reports = build_ci_reports_from_commit_status_check_rows(
+            &ctx,
+            &CommitStatusCheckWithIds::Evaluation { evaluation: row.id },
+        )
+        .await
+        .expect("reports");
+        assert_eq!(!reports.is_empty(), reported, "{row:?}");
+    }
+    db.finish().await;
+}

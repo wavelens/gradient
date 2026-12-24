@@ -15,10 +15,14 @@ use crate::pr::{BranchCommit, PrRef};
 use anyhow::Result;
 use async_trait::async_trait;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
 const MEMBERS_PER_PAGE: usize = 100;
 const MEMBER_PAGES: usize = 20;
+
+/// GitLab answers 400 with this text to a repost of the same status. The commit already has that status.
+const STATUS_ALREADY_SET: &str = "Cannot transition status";
 
 #[derive(Debug)]
 pub struct GitlabReporter {
@@ -70,6 +74,8 @@ struct GitlabStatusPayload<'a> {
     target_url: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pipeline_id: Option<i64>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    git_ref: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -132,24 +138,31 @@ fn gitlab_comment_path(owner: &str, repo: &str, pr_number: u64) -> String {
 #[async_trait]
 impl CiReporter for GitlabReporter {
     async fn report(&self, report: &CiReport) -> Result<Option<CommitStatusId>> {
-        let payload = GitlabStatusPayload {
+        let path = format!(
+            "{}/statuses/{}",
+            project_path(&report.owner, &report.repo),
+            report.sha
+        );
+        let mut payload = GitlabStatusPayload {
             state: GitlabState::from(&report.status),
             name: &report.context,
             description: report.description.as_deref(),
             target_url: report.details_url.as_deref(),
             pipeline_id: report.gitlab_pipeline_id,
+            git_ref: None,
         };
-        let created: GitlabStatusResponse = self
-            .client
-            .post_json(
-                &format!(
-                    "{}/statuses/{}",
-                    project_path(&report.owner, &report.repo),
-                    report.sha
-                ),
-                &payload,
-            )
-            .await?;
+        let mut answer = self.client.post_json(&path, &payload).await;
+        if let Err(error) = &answer
+            && error.status() == Some(StatusCode::NOT_FOUND)
+            && report.gitlab_ref.is_some()
+        {
+            payload.git_ref = report.gitlab_ref.as_deref();
+            answer = self.client.post_json(&path, &payload).await;
+        }
+        let created: GitlabStatusResponse = match answer {
+            Err(error) if error.body_start().contains(STATUS_ALREADY_SET) => return Ok(None),
+            answer => answer?,
+        };
 
         Ok(created
             .pipeline_id
@@ -349,6 +362,7 @@ mod tests {
             details_url: None,
             existing_check_id: None,
             gitlab_pipeline_id,
+            gitlab_ref: None,
             requested_actions: Vec::new(),
         }
     }
@@ -398,6 +412,77 @@ mod tests {
 
         assert_eq!(returned, None);
         assert_eq!(body["pipeline_id"], 42);
+    }
+
+    #[tokio::test]
+    async fn a_commit_on_no_branch_is_posted_with_the_ref_of_its_merge_request() {
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({ "ref": "refs/merge-requests/7/head" }),
+            ))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({ "pipeline_id": 42 })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(404))
+            .with_priority(9)
+            .expect(2)
+            .mount(&server)
+            .await;
+        let reporter = GitlabReporter::new(
+            crate::client::http_client_allow_loopback(),
+            server.uri(),
+            "tok",
+        )
+        .expect("reporter");
+
+        let of_merge_request = CiReport {
+            gitlab_ref: Some("refs/merge-requests/7/head".into()),
+            ..pending_report(None)
+        };
+        assert_eq!(
+            reporter.report(&of_merge_request).await.expect("post"),
+            Some(CommitStatusId::AllStatusesPipelineId(42))
+        );
+        assert!(reporter.report(&pending_report(None)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn only_the_refusal_of_an_equal_status_counts_as_posted() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        for (message, posted) in [
+            (
+                "Cannot transition status via :enqueue from :pending (Reason(s): Status cannot transition via \"enqueue\")",
+                true,
+            ),
+            ("name is too long", false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(400)
+                        .set_body_json(serde_json::json!({ "message": message })),
+                )
+                .mount(&server)
+                .await;
+            let reporter = GitlabReporter::new(
+                crate::client::http_client_allow_loopback(),
+                server.uri(),
+                "tok",
+            )
+            .expect("reporter");
+
+            assert_eq!(
+                reporter.report(&pending_report(Some(42))).await.is_ok(),
+                posted
+            );
+        }
     }
 
     #[test]

@@ -102,6 +102,7 @@ async fn call_report_reaction_and_branch(
         details_url: None,
         existing_check_id: None,
         gitlab_pipeline_id: None,
+        gitlab_ref: None,
         requested_actions: Vec::new(),
     };
     let target = ReactionTarget {

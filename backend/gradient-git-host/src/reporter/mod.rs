@@ -130,6 +130,7 @@ pub struct CiReport {
     pub details_url: Option<String>,
     pub existing_check_id: Option<i64>,
     pub gitlab_pipeline_id: Option<i64>,
+    pub gitlab_ref: Option<String>,
     pub requested_actions: Vec<RequestedAction>,
 }
 

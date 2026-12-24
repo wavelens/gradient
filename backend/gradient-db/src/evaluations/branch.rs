@@ -97,6 +97,26 @@ pub async fn is_superseded_by_active_evaluation<C: ConnectionTrait>(
         .is_some())
 }
 
+pub async fn has_newer_unaborted_evaluation<C: ConnectionTrait>(
+    db: &C,
+    evaluation: &MEvaluation,
+    commit_hash: &[u8],
+) -> Result<bool, DbErr> {
+    let Some(task) = evaluation.task else {
+        return Ok(false);
+    };
+    Ok(
+        evaluations_for_commit_on_branch(task, &evaluation.branch, commit_hash)
+            .filter(CEvaluation::Id.gt(evaluation.id))
+            .filter(CEvaluation::Wildcard.eq(&evaluation.wildcard))
+            .filter(CEvaluation::OnlyEvaluate.eq(evaluation.only_evaluate))
+            .filter(CEvaluation::Status.ne(EvaluationStatus::Aborted))
+            .one(db)
+            .await?
+            .is_some(),
+    )
+}
+
 pub async fn active_on_branch<C: ConnectionTrait>(
     db: &C,
     task: TaskId,

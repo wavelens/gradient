@@ -92,6 +92,7 @@ fn append_task_commit_and_empty_project_result_to_mock_database(
         ..Default::default()
     }]])
     .append_query_results([Vec::<gradient_types::MProject>::new()])
+    .append_query_results([Vec::<gradient_types::MEvaluation>::new()])
 }
 
 fn build_event_test_case_with_build_status(
@@ -312,6 +313,55 @@ fn evaluation_check_reports_success_when_no_attribute_failed_and_failure_with_fa
             };
             assert_eq!(checks, expected, "{status:?}");
         }
+    });
+}
+
+#[test]
+fn failed_attributes_get_at_most_fifty_statuses_and_none_twice() {
+    use gradient_entity::evaluation::EvaluationStatus;
+    use gradient_entity::evaluation_message::MessageLevel;
+    use gradient_types::{EvaluationId, MEvaluation, MEvaluationMessage, TaskId};
+
+    run(async {
+        let evaluation = EvaluationId::now_v7();
+        let task = TaskId::now_v7();
+        let db = mock_db().append_query_results([vec![MEvaluation {
+            id: evaluation,
+            task: Some(task),
+            status: EvaluationStatus::Failed,
+            check_run_ids: Some(serde_json::json!({ "gradient/hosts: Build a010": 7 })),
+            ..Default::default()
+        }]]);
+        let messages: Vec<_> = (0..200)
+            .map(|n| MEvaluationMessage {
+                evaluation,
+                level: MessageLevel::Error,
+                source: Some(format!("nix-eval:a{n:03}")),
+                ..Default::default()
+            })
+            .collect();
+        let ctx = make_ctx_with(
+            append_task_commit_and_empty_project_result_to_mock_database(db, task)
+                .append_query_results([messages]),
+        );
+
+        let reports = build_ci_reports_from_commit_status_check_rows(
+            &ctx,
+            &CommitStatusCheckWithIds::Evaluation { evaluation },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reports.len(), 50);
+        assert_eq!(
+            reports[0].description.as_deref(),
+            Some("200 attributes failed to evaluate")
+        );
+        assert!(
+            !reports
+                .iter()
+                .any(|report| report.context.ends_with("a010"))
+        );
     });
 }
 

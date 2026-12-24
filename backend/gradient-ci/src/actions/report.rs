@@ -11,9 +11,11 @@ use crate::context::CiContext;
 use crate::reporting::CommitStatusCheckWithIds;
 use crate::{parse_owner_repo, reporting};
 use anyhow::{Context, Result};
+use gradient_db::evaluations::branch::has_newer_unaborted_evaluation;
 use gradient_db::evaluations::failed_attributes::failed_attributes;
 use gradient_db::lookup::by_id;
 use gradient_git_host::reporter::{CiReport, CiStatus};
+use gradient_types::branch_key;
 use gradient_types::events::fork_pull_request_approval_events;
 use gradient_types::input::vec_to_hex;
 use gradient_types::waiting_reason::WaitingReason;
@@ -23,6 +25,16 @@ use gradient_types::{
     MTask, PullRequestApprovalId,
 };
 use tracing::warn;
+
+const MAX_FAILURE_STATUSES: usize = 50;
+
+fn gitlab_merge_request_ref(number: u64) -> String {
+    format!("refs/merge-requests/{number}/head")
+}
+
+pub(crate) fn gitlab_ref(branch: &str) -> Option<String> {
+    branch_key::pull_request_number(branch).map(gitlab_merge_request_ref)
+}
 
 gradient_db::sql! {
     PERSIST_EVALUATION_CHECK_ID = r#"UPDATE evaluation
@@ -115,7 +127,11 @@ pub(crate) async fn build_ci_reports_from_commit_status_check_rows(
     let EvaluationRows { task, commit } = load_evaluation_rows(ctx, &evaluation).await?;
     let target = build_report_target(ctx, &evaluation, &task, &commit).await?;
 
-    Ok(match state {
+    let newer_evaluation =
+        has_newer_unaborted_evaluation(&ctx.db.worker_db, &evaluation, &commit.hash)
+            .await
+            .context("look for a newer evaluation of the commit")?;
+    let mut reports: Vec<CiReport> = match state {
         CheckReportRow::Evaluation {
             status,
             description,
@@ -133,7 +149,11 @@ pub(crate) async fn build_ci_reports_from_commit_status_check_rows(
                 )
             })
             .collect(),
-    })
+    };
+    if newer_evaluation {
+        reports.retain(|report| report.existing_check_id.is_some());
+    }
+    Ok(reports)
 }
 
 async fn approval_reports(
@@ -167,6 +187,9 @@ async fn approval_reports(
         context: reporting::approval_check_context(&task.name),
         existing_check_id: approval.check_run_id,
         gitlab_pipeline_id: None,
+        gitlab_ref: u64::try_from(approval.pr_number)
+            .ok()
+            .map(gitlab_merge_request_ref),
         requested_actions: requested_actions_for(status.clone()),
         description: reporting::fork_pull_request_approval_check_description(approved, phase, &sha),
         sha,
@@ -313,6 +336,7 @@ impl ReportTarget<'_> {
             sha: self.sha.clone(),
             existing_check_id: check_run_id_for_context(self.evaluation, &context),
             gitlab_pipeline_id: self.evaluation.gitlab_pipeline_id,
+            gitlab_ref: gitlab_ref(&self.evaluation.branch),
             context,
             requested_actions: requested_actions_for(status.clone()),
             status,
@@ -364,13 +388,19 @@ async fn evaluation_reports(
         description,
     )];
     if attributes_failed {
-        reports.extend(failed.iter().map(|f| {
-            target.report(
-                reporting::build_check_context(&task.name, &f.attr),
-                CiStatus::Failure,
-                Some("Failed to evaluate".to_owned()),
-            )
-        }));
+        reports.extend(
+            failed
+                .iter()
+                .take(MAX_FAILURE_STATUSES)
+                .map(|f| {
+                    target.report(
+                        reporting::build_check_context(&task.name, &f.attr),
+                        CiStatus::Failure,
+                        Some("Failed to evaluate".to_owned()),
+                    )
+                })
+                .filter(|report| report.existing_check_id.is_none()),
+        );
     }
     Ok(reports)
 }
