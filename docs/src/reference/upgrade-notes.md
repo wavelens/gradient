@@ -79,9 +79,11 @@ The sections for each release cover only the work that admins do after an upgrad
 - **Retry after evaluation errors:** Retries of an evaluation with an error message evaluate the flake again. Previous versions showed such retries as completed even though attribute evaluation failed. Retries keep the input overrides of the original evaluation, not the current ones of the task.
 - **Local evaluations:** Invocations of `gradient eval` no longer write `flake.lock`. Run `nix flake lock` first for inputs without a pinned revision.
 - **Worker startup errors:** Workers fail to start when the token files are unreadable or the listener address is already in use. Earlier versions logged a warning and continued.
-- **Messages of an evaluation:** The server can store up to 1000 worker messages per evaluation and per level. One extra message can show that the rest were omitted.
-- **Worker logs in again:** New logins with valid tokens now end old sessions that use the same worker ID. Previous versions rejected the login with `496` until the old connection timed out. Two machines with the same ID now disconnect each other. Assign a unique worker ID to each machine.
-- **Logs of multi-node jobs after a server restart:** Logs over 8 MiB no longer abort multi-node jobs while jobs wait for other nodes. The server can discard them and log the discarded byte count.
+- **Limits per evaluation:** One evaluation can create at most 500 exec jobs. Exec apps take at most 50 `dependsOn` patterns and 256 KiB of configuration. Apps that exceed a limit fail with the limit name in the message. Options `exec.maxJobs`, `exec.maxDependsOnPatterns`, `exec.maxSpecBytes` set the limits.
+- **Secrets during a database outage:** Jobs go back to the queue when the server cannot read their secrets from the database. Earlier versions marked these jobs as failed.
+- **Run again after lost workers:** Only the current run can now count toward the limit of 10 consecutive worker losses. Attempts before **Run again** don't count.
+- **Continue file after Run again:** The continue file of a new run can now replace the file of an earlier run. Earlier versions ignored the new file.
+- **Memory for a waiting build:** Workers now keep memory free for a waiting build in more cases. Large builds can start sooner on busy workers.
 
 ### Virtual Machines of Exec Jobs
 
@@ -337,6 +339,8 @@ ORDER BY cache.name, stored.package;
 - The exec log endpoint has a new `limit` parameter and a new `next_offset` field. Clients can load long logs in parts with both.
 - Log searches stop after 10000 hits. `total_matches` can still count all hits.
 - The evaluation list of a task has a new `evaluation_ids` filter.
+- `GET /teams/{team}/workers/demand` can answer `404` for an unknown project name in `projects`. Earlier versions ignored the name.
+- The same answer has a new `exec` field. The field can count queued exec jobs that no connected worker can take.
 - `GET /board/jobs/counts` is new. The detail of a pending job has a new `pending_job` field.
 - `local_priority: null` can clear the local priority of a cache.
 - The admin API no longer accepts a GitHub Enterprise `host` for new GitHub Apps. Apps can only be created on github.com.
