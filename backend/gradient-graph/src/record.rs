@@ -25,7 +25,7 @@ use gradient_types::exec::{TaskExecSwitch, exec_image_attr, exec_refusal};
 use gradient_types::*;
 use gradient_wire::types::{DiscoveredDerivation, License, attr_eval_source};
 use sea_orm::{
-    ActiveEnum, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, Value,
+    ActiveEnum, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Value,
 };
 use tracing::{debug, error, warn};
 
@@ -1353,68 +1353,26 @@ impl BatchWriter<'_> {
         derivations: &[DiscoveredDerivation],
     ) -> Result<HashSet<String>> {
         let image_suffix = exec_image_attr("");
-        let images: Vec<(&str, &str)> = derivations
-            .iter()
-            .filter_map(|d| {
-                let program = d.attr.strip_suffix(image_suffix.as_str())?;
-                Some((d.attr.as_str(), program))
-            })
-            .collect();
-        if images.is_empty() && derivations.iter().all(|d| d.exec.is_none()) {
+        let is_image = |d: &DiscoveredDerivation| d.attr.ends_with(image_suffix.as_str());
+        if !derivations.iter().any(|d| d.exec.is_some() || is_image(d)) {
             return Ok(HashSet::new());
         }
 
-        let instance_enabled = self.ctx.config.exec.enable;
         let task_switch = self.task_exec_switch(task_id).await?;
+        let Some(message) = exec_refusal(self.ctx.config.exec.enable, task_switch) else {
+            return Ok(HashSet::new());
+        };
         let mut refused = HashSet::new();
-        let mut accepted = HashSet::new();
         for d in derivations {
-            if d.exec.is_none() {
+            if d.exec.is_some() {
+                self.refuse_exec(&d.attr, message).await?;
+            } else if !is_image(d) {
                 continue;
             }
-            match exec_refusal(instance_enabled, task_switch) {
-                Some(message) => {
-                    self.refuse_exec(&d.attr, message).await?;
-                    refused.insert(d.attr.clone());
-                }
-                None => {
-                    accepted.insert(d.attr.as_str());
-                }
-            }
+            refused.insert(d.attr.clone());
         }
-
-        let programs_elsewhere: Vec<&str> = images
-            .iter()
-            .map(|(_, program)| *program)
-            .filter(|program| !accepted.contains(program))
-            .collect();
-        let stored = self.stored_exec_entry_points(&programs_elsewhere).await?;
-        refused.extend(
-            images
-                .iter()
-                .filter(|(_, program)| !accepted.contains(program) && !stored.contains(*program))
-                .map(|(image, _)| (*image).to_owned()),
-        );
 
         Ok(refused)
-    }
-
-    async fn stored_exec_entry_points(&self, attrs: &[&str]) -> Result<HashSet<String>> {
-        if attrs.is_empty() {
-            return Ok(HashSet::new());
-        }
-
-        let stored: Vec<String> = EEntryPoint::find()
-            .select_only()
-            .column(CEntryPoint::Eval)
-            .filter(CEntryPoint::Evaluation.eq(self.evaluation_id))
-            .filter(CEntryPoint::Eval.is_in(attrs.iter().copied()))
-            .filter(CEntryPoint::Exec.is_not_null())
-            .into_tuple()
-            .all(self.db())
-            .await
-            .context("fetch the exec entry points of images")?;
-        Ok(stored.into_iter().collect())
     }
 
     async fn task_exec_switch(&self, task_id: TaskId) -> Result<TaskExecSwitch> {

@@ -344,6 +344,13 @@ fn created_jobs(
     };
     match (spec, waits_for) {
         (Ok(_), Err(message)) => vec![failed_job(job, candidate.exec, &message)],
+        (Ok(spec), Ok(_)) if spec.image.is_some() && job.image_derivation.is_none() => {
+            vec![failed_job(
+                job,
+                candidate.exec,
+                "the container image of this job is not part of the evaluation",
+            )]
+        }
         (Ok(spec), Ok(waits_for)) => {
             let node = MExecJob {
                 requirement: serde_json::to_value(

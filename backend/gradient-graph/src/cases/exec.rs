@@ -202,6 +202,38 @@ async fn an_accepted_exec_keeps_its_image_from_a_later_batch() {
 }
 
 #[tokio::test]
+async fn an_accepted_exec_keeps_its_image_from_an_earlier_batch() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    switch_exec_jobs_on(&case).await;
+
+    case.walk(case.tasked(e1, vec![image_root()]).await).await;
+    case.walk(case.tasked(e1, vec![exec_root()]).await).await;
+    case.stream_completed(e1).await;
+
+    assert_eq!(
+        job(&case, e1).await.image_derivation,
+        Some(case.derivation(B).await.id),
+        "the exec job has its image"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_exec_job_without_its_stored_image_fails() {
+    let (case, e1) = walked_exec(ExecSpec {
+        image: Some("image.drv".into()),
+        ..spec()
+    })
+    .await;
+
+    let job = job(&case, e1).await;
+    assert_eq!(job.status, ExecJobStatus::Failed);
+    assert!(job.message.is_some_and(|message| message.contains("image")));
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_repeated_batch_counts_no_new_exec_entry_point() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;
