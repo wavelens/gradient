@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use gradient_db::cross_instance_worker_commands::{
     clear_abort_request_if_time_matches, clear_access_recheck_if_requested_time_matches,
-    clear_stop_after_phase_request_if_time_matches,
+    clear_keep_vm_running_request_after_send, clear_stop_after_phase_request_if_time_matches,
     list_local_dispatches_with_stop_after_phase_requested,
-    list_open_abort_requests_for_local_dispatches, list_open_access_recheck_requests,
-    load_drained_worker_ids,
+    list_local_jobs_pending_keep_vm_running_change, list_open_abort_requests_for_local_dispatches,
+    list_open_access_recheck_requests, load_drained_worker_ids,
 };
 use gradient_db::notifications::{NotifyChannel, notify_channel};
 use gradient_db::scheduling::assignment_record::exec_job_of_key;
@@ -62,6 +62,7 @@ impl Scheduler {
         let results = [
             self.apply_abort_requests().await,
             self.apply_stop_after_phase_requests().await,
+            self.apply_keep_vm_running_requests().await,
             self.apply_access_recheck_requests().await,
             self.sync_worker_drain_state().await,
         ];
@@ -111,6 +112,27 @@ impl Scheduler {
                     .await
                     .map_err(Into::into),
             );
+        }
+        outcome
+    }
+
+    async fn apply_keep_vm_running_requests(&self) -> anyhow::Result<()> {
+        let db = &self.db.worker_db;
+        let mut outcome = Ok(());
+        for (dispatch, job_key, requested_at) in
+            list_local_jobs_pending_keep_vm_running_change(db, self.db.server_instance_id).await?
+        {
+            let sent = match job_key.as_deref().and_then(exec_job_of_key) {
+                Some(job) => self.send_stored_keep_vm_running(job).await,
+                None => Ok(()),
+            };
+            let applied = match sent {
+                Ok(()) => clear_keep_vm_running_request_after_send(db, dispatch, requested_at)
+                    .await
+                    .map_err(Into::into),
+                Err(e) => Err(e),
+            };
+            outcome = outcome.and(applied);
         }
         outcome
     }

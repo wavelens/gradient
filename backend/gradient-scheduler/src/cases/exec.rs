@@ -793,6 +793,53 @@ async fn the_keep_vm_running_switch_reaches_the_worker_until_the_job_ends() {
 }
 
 #[tokio::test]
+async fn the_keep_vm_running_switch_reaches_a_worker_of_another_instance() {
+    let case = with_queued_job(EvaluationId::now_v7(), spec()).await;
+    let second = case.second_instance().await;
+    second.connect(W2, w_exec(inventory())).await;
+    second.assign_exec_jobs().await;
+    let key = second
+        .request_job(W2, JobKind::Exec)
+        .await
+        .expect("W2 gets the exec job")
+        .job_id()
+        .to_owned();
+    second.scheduler.handle_exec_started(W2, &key).await;
+    second.signals(W2);
+
+    for keep in [true, false] {
+        case.scheduler
+            .keep_exec_vm_running(the_job(&case).await.id, keep)
+            .await
+            .expect("the switch runs");
+        second
+            .scheduler
+            .apply_worker_commands()
+            .await
+            .expect("the requests are applied");
+
+        let signals = second.signals(W2);
+        assert!(
+            signals.iter().any(|s| matches!(
+                s,
+                SessionSignal::ExecKeepVmRunning { job_id, keep_vm_running }
+                    if *job_id == key && *keep_vm_running == keep
+            )),
+            "the worker of {key} got the switch {keep}: {signals:?}"
+        );
+    }
+    second
+        .scheduler
+        .apply_worker_commands()
+        .await
+        .expect("no request is left");
+    assert!(second.signals(W2).is_empty(), "each switch is sent once");
+
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_refused_job_runs_again_once_its_task_switch_is_on() {
     let e1 = EvaluationId::now_v7();
     let retried = ExecSpec {

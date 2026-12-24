@@ -93,18 +93,15 @@ pub async fn request_abort_on_other_instance_dispatches<C: ConnectionTrait>(
     request_abort(db, scope, server_instance).await
 }
 
-pub async fn list_open_abort_requests_for_local_dispatches<C: ConnectionTrait>(
+async fn list_open_job_dispatches_with_pending_request<C: ConnectionTrait>(
     db: &C,
+    request: CDispatchedJob,
     server_instance: ServerInstanceId,
 ) -> Result<Vec<(DispatchedJobId, Option<String>, NaiveDateTime)>, DbErr> {
     EDispatchedJob::find()
         .select_only()
-        .columns([
-            CDispatchedJob::Id,
-            CDispatchedJob::JobId,
-            CDispatchedJob::AbortRequestedAt,
-        ])
-        .filter(CDispatchedJob::AbortRequestedAt.is_not_null())
+        .columns([CDispatchedJob::Id, CDispatchedJob::JobId, request])
+        .filter(request.is_not_null())
         .filter(CDispatchedJob::FinishedAt.is_null())
         .filter(on_open_connection_of(server_instance))
         .into_tuple()
@@ -112,21 +109,40 @@ pub async fn list_open_abort_requests_for_local_dispatches<C: ConnectionTrait>(
         .await
 }
 
+async fn clear_request_time_if_applied<C: ConnectionTrait>(
+    db: &C,
+    request: CDispatchedJob,
+    dispatch: DispatchedJobId,
+    requested_at: NaiveDateTime,
+) -> Result<(), DbErr> {
+    EDispatchedJob::update_many()
+        .col_expr(request, Expr::value(Option::<NaiveDateTime>::None))
+        .filter(CDispatchedJob::Id.eq(dispatch))
+        .filter(request.eq(requested_at))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn list_open_abort_requests_for_local_dispatches<C: ConnectionTrait>(
+    db: &C,
+    server_instance: ServerInstanceId,
+) -> Result<Vec<(DispatchedJobId, Option<String>, NaiveDateTime)>, DbErr> {
+    list_open_job_dispatches_with_pending_request(
+        db,
+        CDispatchedJob::AbortRequestedAt,
+        server_instance,
+    )
+    .await
+}
+
 pub async fn clear_abort_request_if_time_matches<C: ConnectionTrait>(
     db: &C,
     dispatch: DispatchedJobId,
     requested_at: NaiveDateTime,
 ) -> Result<(), DbErr> {
-    EDispatchedJob::update_many()
-        .col_expr(
-            CDispatchedJob::AbortRequestedAt,
-            Expr::value(Option::<NaiveDateTime>::None),
-        )
-        .filter(CDispatchedJob::Id.eq(dispatch))
-        .filter(CDispatchedJob::AbortRequestedAt.eq(requested_at))
-        .exec(db)
-        .await?;
-    Ok(())
+    clear_request_time_if_applied(db, CDispatchedJob::AbortRequestedAt, dispatch, requested_at)
+        .await
 }
 
 pub async fn request_stop_after_phase_on_other_instances<C: ConnectionTrait>(
@@ -150,19 +166,12 @@ pub async fn list_local_dispatches_with_stop_after_phase_requested<C: Connection
     db: &C,
     server_instance: ServerInstanceId,
 ) -> Result<Vec<(DispatchedJobId, Option<String>, NaiveDateTime)>, DbErr> {
-    EDispatchedJob::find()
-        .select_only()
-        .columns([
-            CDispatchedJob::Id,
-            CDispatchedJob::JobId,
-            CDispatchedJob::StopAfterPhaseRequestedAt,
-        ])
-        .filter(CDispatchedJob::StopAfterPhaseRequestedAt.is_not_null())
-        .filter(CDispatchedJob::FinishedAt.is_null())
-        .filter(on_open_connection_of(server_instance))
-        .into_tuple()
-        .all(db)
-        .await
+    list_open_job_dispatches_with_pending_request(
+        db,
+        CDispatchedJob::StopAfterPhaseRequestedAt,
+        server_instance,
+    )
+    .await
 }
 
 pub async fn clear_stop_after_phase_request_if_time_matches<C: ConnectionTrait>(
@@ -170,16 +179,56 @@ pub async fn clear_stop_after_phase_request_if_time_matches<C: ConnectionTrait>(
     dispatch: DispatchedJobId,
     requested_at: NaiveDateTime,
 ) -> Result<(), DbErr> {
-    EDispatchedJob::update_many()
-        .col_expr(
-            CDispatchedJob::StopAfterPhaseRequestedAt,
-            Expr::value(Option::<NaiveDateTime>::None),
-        )
-        .filter(CDispatchedJob::Id.eq(dispatch))
-        .filter(CDispatchedJob::StopAfterPhaseRequestedAt.eq(requested_at))
-        .exec(db)
-        .await?;
-    Ok(())
+    clear_request_time_if_applied(
+        db,
+        CDispatchedJob::StopAfterPhaseRequestedAt,
+        dispatch,
+        requested_at,
+    )
+    .await
+}
+
+pub async fn broadcast_keep_vm_running_to_workers<C: ConnectionTrait>(
+    db: &C,
+    job_keys: &[String],
+    server_instance: ServerInstanceId,
+) -> Result<u64, DbErr> {
+    if job_keys.is_empty() {
+        return Ok(0);
+    }
+    request_on_other_instances(
+        db,
+        CDispatchedJob::KeepVmRunningSendRequestedAt,
+        Condition::all().add(CDispatchedJob::JobId.is_in(job_keys.iter().cloned())),
+        server_instance,
+    )
+    .await
+}
+
+pub async fn list_local_jobs_pending_keep_vm_running_change<C: ConnectionTrait>(
+    db: &C,
+    server_instance: ServerInstanceId,
+) -> Result<Vec<(DispatchedJobId, Option<String>, NaiveDateTime)>, DbErr> {
+    list_open_job_dispatches_with_pending_request(
+        db,
+        CDispatchedJob::KeepVmRunningSendRequestedAt,
+        server_instance,
+    )
+    .await
+}
+
+pub async fn clear_keep_vm_running_request_after_send<C: ConnectionTrait>(
+    db: &C,
+    dispatch: DispatchedJobId,
+    requested_at: NaiveDateTime,
+) -> Result<(), DbErr> {
+    clear_request_time_if_applied(
+        db,
+        CDispatchedJob::KeepVmRunningSendRequestedAt,
+        dispatch,
+        requested_at,
+    )
+    .await
 }
 
 pub async fn request_access_recheck<C: ConnectionTrait>(
