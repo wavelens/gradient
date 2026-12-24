@@ -417,6 +417,20 @@ mod tests {
     use std::io::Read as _;
 
     const HEAD_COMMIT: &[u8] = &[0xa1; 20];
+
+    #[tokio::test]
+    async fn last_failed_delivery_of_a_task_is_found_through_an_index() {
+        let database = TestDatabase::create().await;
+        let query = "EXPLAIN SELECT * FROM pending_delivery WHERE kind = 7 AND key LIKE 'task:%' \
+             AND delivered_at IS NULL AND last_error IS NOT NULL ORDER BY created_at DESC LIMIT 1";
+        let plan = database.texts(query).await.join("\n");
+        assert!(
+            plan.contains("idx-pending_delivery-failed_undelivered"),
+            "{plan}"
+        );
+        database.finish().await;
+    }
+
     const OLDER_COMMIT: &[u8] = &[0x0b; 20];
     const NON_HEAD_COMMIT: &[u8] = &[0xc3; 20];
     const REPOSITORY: &str = "https://example.org/channel/repo";

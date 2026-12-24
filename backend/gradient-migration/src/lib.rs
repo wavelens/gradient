@@ -88,6 +88,7 @@ mod m20270329_000003_accounts_drop_team_source_rewrite_trigger;
 mod m20270329_000004_accounts_add_use_secrets_to_full_roles_and_api_keys;
 mod m20270329_000005_accounts_add_is_expiry_fixed_to_session;
 mod m20270329_000006_accounts_add_pending_email_and_password_reset_to_user;
+mod m20270329_000007_accounts_add_failed_undelivered_index_to_pending_delivery;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -263,6 +264,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270329_000004_accounts_add_use_secrets_to_full_roles_and_api_keys::Migration),
             Box::new(m20270329_000005_accounts_add_is_expiry_fixed_to_session::Migration),
             Box::new(m20270329_000006_accounts_add_pending_email_and_password_reset_to_user::Migration),
+            Box::new(m20270329_000007_accounts_add_failed_undelivered_index_to_pending_delivery::Migration),
         ]
     }
 }
