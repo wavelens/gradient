@@ -268,7 +268,7 @@ pub async fn upload_paths(args: &UploadArgs, out: Output) {
             uploaded.len()
         ));
     }
-    let already_in_cache: Vec<String> = present.into_iter().map(|(path, _)| path).collect();
+    let already_in_cache: Vec<String> = present.into_keys().collect();
     out.ok(&serde_json::json!({
         "uploaded": uploaded,
         "already_in_cache": already_in_cache,
