@@ -101,7 +101,7 @@ pub async fn callback(
     .await
     .context("run github exchange")?;
 
-    let details = serde_json::json!({ "host": host, "app_id": creds.id });
+    let details = serde_json::json!({ "app_id": creds.id });
     state
         .memory
         .pending_credentials

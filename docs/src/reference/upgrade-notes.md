@@ -417,6 +417,7 @@ Changes that give code or people access to project secrets need the new project 
 ### Names of People and Teams
 
 - The new option [`trust.restrictListings`](configuration.md) can hide the names of users, teams and private projects from people who don't have a shared team or project. The option is off by default. Enable the option when strangers can sign up.
+- The new option [`trust.requireActiveEvaluator`](configuration.md) can stop projects of deactivated users. Such a project starts no new evaluation while every person with the `triggerEvaluation` permission has a deactivated account. The option is off by default.
 - The user search and the access lists leave out deactivated accounts. Superusers still find them in the user search.
 - The connection test of a worker answers `404` for workers that the project cannot use.
 - Private projects and caches now answer `404` to callers without access, the same answer as for a missing name. The badge and entry point download routes answered `401` before for requests without credentials.

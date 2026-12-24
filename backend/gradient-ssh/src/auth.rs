@@ -8,6 +8,7 @@ use crate::gateway_user::parse_login;
 use crate::session::{ProjectAccess, Session, SessionIdentity, SessionOwner, SshHandles};
 use crate::store::SshBackend;
 use gradient_db::lookup::by_id;
+use gradient_db::projects::can_start_project_work;
 use gradient_types::permissions::{Permission, PermissionMask, mask_from, mask_grants};
 use gradient_types::*;
 use russh::keys::{HashAlg, PublicKey};
@@ -151,6 +152,9 @@ async fn find_project_ssh_key_login(
     else {
         return Ok(None);
     };
+    if !can_start_project_work(db, &handles.db.config.trust, project.id).await? {
+        return Ok(None);
+    }
 
     let caches = gradient_db::cache_paths::project_read_caches(db, project.id).await?;
     Ok(Some(ProjectAccess {
@@ -243,6 +247,9 @@ async fn load_project_store_backend_record_for_api_key(
             member_permissions & key_project_mask
         }
         SessionOwner::ProjectApiKey(key) if key.owned_by_project == Some(project.id) => {
+            if !can_start_project_work(db, &handles.db.config.trust, project.id).await? {
+                return Ok(None);
+            }
             key_project_mask
         }
         SessionOwner::ExecJob(_) => key_project_mask & mask_from(&[Permission::ViewProject]),
@@ -481,6 +488,91 @@ mod tests {
         );
         let log = format!("{:?}", db.into_transaction_log());
         assert!(!log.contains("project_user"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn project_keys_are_refused_without_an_active_evaluator() {
+        let test_db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .into_database()
+            .await;
+        let db = test_db.connection();
+        let project = test_db.rows::<EProject>().await.remove(0);
+        gradient_db::rows::insert::<ERole, _>(&db, gradient_fixtures::rows::admin_role())
+            .await
+            .expect("role");
+        gradient_db::rows::insert::<EProjectUser, _>(
+            &db,
+            MProjectUser {
+                project: project.id,
+                ..gradient_fixtures::rows::project_member(
+                    gradient_types::consts::BASE_ROLE_ADMIN_ID,
+                )
+            },
+        )
+        .await
+        .expect("member");
+        let permission = mask_from(&[Permission::ViewProject]);
+        let ssh_key = gradient_db::rows::insert::<ESshKey, _>(
+            &db,
+            MSshKey {
+                id: SshKeyId::now_v7(),
+                owned_by_project: Some(project.id),
+                public_key: KEY.into(),
+                fingerprint: "SHA256:deploy".into(),
+                permission: Some(permission),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("project ssh key");
+        let api_key = gradient_db::rows::insert::<EApi, _>(
+            &db,
+            MApi {
+                id: ApiId::now_v7(),
+                name: "release-bot".into(),
+                key: "hash".into(),
+                ..Default::default()
+            }
+            .set_owner_columns(ApiKeyOwner::Project(project.id)),
+        )
+        .await
+        .expect("project key");
+        let state = TestState::new()
+            .web_db(db.clone())
+            .worker_db(db)
+            .config(|config| config.trust.require_active_evaluator = true)
+            .build();
+        let handles = SshHandles::for_tests(&state);
+        let identity = SessionIdentity::ProjectApiKey(api_key.id);
+        let backend = open_project_store_backend_for_api_key(
+            handles.clone(),
+            identity,
+            project.id,
+            permission,
+        )
+        .await
+        .unwrap()
+        .expect("an active admin");
+        assert!(
+            authorize(&handles, &project.name, &ssh_key.fingerprint)
+                .await
+                .is_ok()
+        );
+
+        test_db.execute("UPDATE \"user\" SET active = false").await;
+
+        assert!(
+            authorize(&handles, &project.name, &ssh_key.fingerprint)
+                .await
+                .is_err()
+        );
+        assert!(
+            !check_session_access_still_matches_api_key(&backend, identity, permission)
+                .await
+                .unwrap()
+        );
+        test_db.finish().await;
     }
 
     #[tokio::test]

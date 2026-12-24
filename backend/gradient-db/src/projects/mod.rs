@@ -11,6 +11,7 @@ pub mod workers;
 use crate::build_request_task::is_build_request_task;
 use crate::evaluations::LatestEvaluation;
 use gradient_entity::evaluation::EvaluationStatus;
+use gradient_types::permissions::Permission;
 use gradient_types::*;
 use gradient_wire::types::CredentialScope;
 use sea_orm::ActiveValue::Set;
@@ -225,6 +226,30 @@ crate::sql! {
 
     PROJECTS_FOR_USER = "SELECT DISTINCT project AS id FROM project_access WHERE \"user\" = $1",
         params = [UserId];
+
+    PROJECT_TRIGGER_EVALUATION_USER_ACTIVE_OR_NO_PERMISSION = "SELECT COALESCE(bool_or(u.active), true) AS can_start \
+         FROM project_access pa \
+         JOIN role r ON r.id = pa.role \
+         JOIN \"user\" u ON u.id = pa.\"user\" \
+         WHERE pa.project = $1 AND (r.permission & $2) <> 0",
+        params = [ProjectId, Int(Permission::TriggerEvaluation.bit())];
+}
+
+pub async fn can_start_project_work<C: ConnectionTrait>(
+    db: &C,
+    trust: &TrustArgs,
+    project: ProjectId,
+) -> Result<bool, DbErr> {
+    if !trust.require_active_evaluator {
+        return Ok(true);
+    }
+    let statement = PROJECT_TRIGGER_EVALUATION_USER_ACTIVE_OR_NO_PERMISSION.bind([
+        Value::from(uuid::Uuid::from(project)),
+        Value::from(Permission::TriggerEvaluation.bit()),
+    ]);
+    db.query_one_raw(statement)
+        .await?
+        .map_or(Ok(true), |row| row.try_get("", "can_start"))
 }
 
 pub async fn public_ids<C: ConnectionTrait>(db: &C) -> Result<Vec<ProjectId>, DbErr> {
@@ -269,6 +294,73 @@ mod tests {
     use super::*;
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::rows;
+
+    #[tokio::test]
+    async fn project_work_needs_an_active_evaluator_only_with_the_option_and_a_holder() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        let owner = crate::rows::insert::<EUser, _>(&conn, rows::user())
+            .await
+            .expect("the owner is written");
+        let viewer = crate::rows::insert::<EUser, _>(
+            &conn,
+            MUser {
+                id: UserId::now_v7(),
+                username: "viewer".into(),
+                email: "viewer@example.com".into(),
+                ..rows::user()
+            },
+        )
+        .await
+        .expect("the viewer is written");
+        for role in [rows::admin_role(), rows::view_role()] {
+            crate::rows::insert::<ERole, _>(&conn, role)
+                .await
+                .expect("the role is written");
+        }
+        let project = crate::rows::insert::<EProject, _>(&conn, rows::project())
+            .await
+            .expect("the project is written")
+            .id;
+        let trust = |require_active_evaluator| TrustArgs {
+            isolate_projects: false,
+            restrict_listings: false,
+            require_active_evaluator,
+        };
+        crate::rows::insert::<EProjectUser, _>(
+            &conn,
+            MProjectUser {
+                id: ProjectUserId::now_v7(),
+                user: viewer.id,
+                ..rows::project_member(gradient_types::consts::BASE_ROLE_VIEW_ID)
+            },
+        )
+        .await
+        .expect("the viewer joins");
+        let can_start = async |option| {
+            can_start_project_work(&conn, &trust(option), project)
+                .await
+                .expect("the check loads")
+        };
+        assert!(can_start(true).await, "nobody holds the permission");
+
+        crate::rows::insert::<EProjectUser, _>(
+            &conn,
+            rows::project_member(gradient_types::consts::BASE_ROLE_ADMIN_ID),
+        )
+        .await
+        .expect("the owner joins");
+        assert!(can_start(true).await, "the holder is active");
+
+        db.execute(&format!(
+            "UPDATE \"user\" SET active = false WHERE id = '{}'",
+            owner.id
+        ))
+        .await;
+        assert!(!can_start(true).await, "the only holder is deactivated");
+        assert!(can_start(false).await, "the option is off");
+        db.finish().await;
+    }
 
     #[tokio::test]
     async fn test_project_running_and_waiting_evaluation_counts_use_only_latest_evaluation_per_task()

@@ -24,6 +24,7 @@ use gradient_ci::{
     should_fire_trigger_for_path_filter,
 };
 use gradient_db::lookup::by_id;
+use gradient_db::projects::can_start_project_work;
 use gradient_db::{DbContext, WebDb};
 use gradient_entity::evaluation::WalkMode;
 use gradient_entity::task_trigger as ept;
@@ -349,6 +350,22 @@ enum FilterResult {
     Skip,
 }
 
+pub(super) async fn no_active_evaluator_reason(
+    db: &DbContext,
+    task: &MTask,
+    outcome: &mut WebhookTriggerOutcome,
+) -> Option<TaskEvaluationNotStartedReason> {
+    match can_start_project_work(&db.web_db, &db.config.trust, task.project).await {
+        Ok(true) => None,
+        Ok(false) => Some(TaskEvaluationNotStartedReason::NoActiveAccountCanStart),
+        Err(e) => {
+            warn!(error = %e, task_id = %task.id, "Failed to check for active accounts in the project");
+            outcome.evaluation_start_failed = true;
+            Some(TaskEvaluationNotStartedReason::Error)
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "arg-heavy; refactor tracked in #503"
@@ -429,6 +446,11 @@ where
             FilterResult::Skip => continue,
         };
         outcome.tasks_scanned += 1;
+
+        if let Some(reason) = no_active_evaluator_reason(&ci.db, &task, &mut outcome).await {
+            push_skipped(&mut outcome, &task, project_name, reason);
+            continue;
+        }
 
         let Some(commit_hash) = commit.for_task(&ci.db, &task).await else {
             push_skipped(

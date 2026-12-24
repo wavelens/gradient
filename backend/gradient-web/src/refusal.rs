@@ -116,6 +116,10 @@ pub enum SharedRefusal {
     AuthorizationRequired,
     #[error("account is deactivated")]
     AccountDeactivated,
+    #[error(
+        "Nobody with an active account can start evaluations in this project. Ask an instance admin to activate an account or to add a member."
+    )]
+    NoActiveAccountCanStart,
     #[error("You do not have permission to perform this action.")]
     MissingPermission,
     #[error(
@@ -154,6 +158,7 @@ impl Refusal for SharedRefusal {
             | Self::BuiltinRole(_)
             | Self::SourceIpNotAllowed
             | Self::AccountDeactivated
+            | Self::NoActiveAccountCanStart
             | Self::MissingPermission
             | Self::NotAllowedToSetOwnerTeam
             | Self::AddingMemberWithoutInvitationNotAllowed => RefusalStatus::Forbidden,

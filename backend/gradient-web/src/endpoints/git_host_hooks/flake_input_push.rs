@@ -5,8 +5,8 @@
  */
 
 use super::fanout::{
-    COMMIT_LOOKUP_TIMEOUT, load_trigger_task, parse_trigger_config, project_name_for, push_skipped,
-    touch_trigger_last_fired,
+    COMMIT_LOOKUP_TIMEOUT, load_trigger_task, no_active_evaluator_reason, parse_trigger_config,
+    project_name_for, push_skipped, touch_trigger_last_fired,
 };
 use super::installation::{event_repo_matches_task, repo_identity};
 use super::response::{QueuedEvaluation, TaskEvaluationNotStartedReason, WebhookTriggerOutcome};
@@ -105,6 +105,11 @@ async fn start_input_update(
         .await
         .unwrap_or_default();
     outcome.tasks_scanned += 1;
+
+    if let Some(reason) = no_active_evaluator_reason(&ci.db, task, outcome).await {
+        push_skipped(outcome, task, project_name, reason);
+        return;
+    }
 
     let Some(head) = task_head(ci, trig, task).await else {
         push_skipped(

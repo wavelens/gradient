@@ -15,6 +15,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use gradient_db::WebDb;
 use gradient_db::lookup::by_id;
+use gradient_db::projects::can_start_project_work;
 use gradient_db::users::InsertWithAuthorisingSessionError;
 use gradient_util::debounce::Debounce;
 use uuid::Uuid;
@@ -42,6 +43,7 @@ use crate::ip_allowlist::is_allowed as ip_allowed;
 use crate::refusal::{Refusal, RefusalStatus, SharedRefusal};
 use axum::http::request::Parts;
 use axum::response::IntoResponse;
+use gradient_entity::api::ApiKeyOwner;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 use gradient_types::exec::JOB_TOKEN_PREFIX;
@@ -306,6 +308,11 @@ pub async fn authorize(
         let denial = SharedRefusal::SourceIpNotAllowed;
         return Err(deny(&audit, user_id, method, path, denial).await);
     }
+    if let Some(denial) =
+        refuse_key_without_active_account(&state.web_db, &state.config.trust, &decoded).await?
+    {
+        return Err(deny(&audit, user_id, method, path, denial).await);
+    }
 
     let (mut parts, body) = req.into_parts();
     if let Err(denial) = job_scope_of_caller(&mut parts, &decoded, &state.web_db).await {
@@ -378,8 +385,25 @@ async fn job_scope_of_caller(
     }
 }
 
+pub(super) async fn refuse_key_without_active_account(
+    db: &WebDb,
+    trust: &TrustArgs,
+    decoded: &DecodedRequest,
+) -> Result<Option<SharedRefusal>, sea_orm::DbErr> {
+    let DecodedRequest::ApiKey {
+        owner: ApiKeyOwner::Project(project),
+        ..
+    } = decoded
+    else {
+        return Ok(None);
+    };
+    let can_start = can_start_project_work(db, trust, *project).await?;
+    Ok((!can_start).then_some(SharedRefusal::NoActiveAccountCanStart))
+}
+
 async fn optional_caller(
     db: &WebDb,
+    trust: &TrustArgs,
     jwt_secret: &SecretString,
     last_used_stamps: &Debounce<Uuid>,
     headers: &HeaderMap,
@@ -391,6 +415,7 @@ async fn optional_caller(
     };
     verify_credential_and_return_user_and_decoded_credential(
         db,
+        trust,
         jwt_secret,
         last_used_stamps,
         token.to_owned(),
@@ -403,6 +428,7 @@ async fn optional_caller(
 
 async fn verify_credential_and_return_user_and_decoded_credential(
     db: &WebDb,
+    trust: &TrustArgs,
     jwt_secret: &SecretString,
     last_used_stamps: &Debounce<Uuid>,
     token: String,
@@ -430,6 +456,9 @@ async fn verify_credential_and_return_user_and_decoded_credential(
 
     if !allowed_from_here {
         return Err(SharedRefusal::SourceIpNotAllowed.into());
+    }
+    if let Some(refusal) = refuse_key_without_active_account(db, trust, &decoded).await? {
+        return Err(refusal.into());
     }
 
     let Some(user_id) = decoded.user_id() else {
@@ -472,6 +501,7 @@ pub async fn authorize_optional(
     let client_ip = resolve_client_ip(req.headers(), peer, &state.config.network.trusted_proxies);
     let caller = optional_caller(
         &state.web_db,
+        &state.config.trust,
         &state.jwt_secret,
         &state.memory.last_used_stamps,
         req.headers(),

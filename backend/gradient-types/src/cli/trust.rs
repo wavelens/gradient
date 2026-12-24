@@ -16,4 +16,7 @@ pub struct TrustArgs {
     /// Use this option to hide users, teams and private names from people who don't work together. Turn on this option when unknown people can sign up. Search results include users only for an exact username or email address. Team lists show only a user's own teams. Team members see a private project of the team only if they can open the project. Only people who manage the members of a project or cache see superusers in its access list and only people who manage the workers of a project see worker URLs. Superusers still see everything.
     #[arg(default_value = "false")]
     pub restrict_listings: bool,
+    /// Stop projects of deactivated users. A project starts no new evaluation while every person with the `triggerEvaluation` permission has a deactivated account. This applies to triggers, webhooks and actions. The server also refuses API keys and SSH keys of the project. Such API keys can still read private caches and Nix channels through basic authentication. Evaluations that already exist continue. Projects without any person with the permission, for example projects from the state file, are not affected. Turn on this option when unknown people can sign up.
+    #[arg(default_value = "false")]
+    pub require_active_evaluator: bool,
 }

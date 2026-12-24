@@ -230,6 +230,55 @@ async fn signed_push_webhook_queues_evaluation_for_task_using_git_host_connectio
 }
 
 #[tokio::test]
+async fn push_webhook_starts_nothing_without_an_active_evaluator() {
+    let secret = "webhook-secret-plaintext";
+    let s =
+        create_test_database_with_user_project_task_gitea_webhook_secret_push_trigger_and_http_server(
+            secret,
+            "https://gitea.example.com",
+            "https://gitea.example.com/test-org/repo",
+            ChangedFilePathFilter::default(),
+            Some(project_id()),
+        )
+        .await;
+    let conn = s.db.connection();
+    gradient_db::rows::insert::<gradient_entity::role::Entity, _>(&conn, rows::admin_role())
+        .await
+        .unwrap();
+    gradient_db::rows::insert::<gradient_entity::project_user::Entity, _>(
+        &conn,
+        rows::project_member(gradient_types::consts::BASE_ROLE_ADMIN_ID),
+    )
+    .await
+    .unwrap();
+    s.db.execute("UPDATE \"user\" SET active = false").await;
+    let crypt = write_content_to_new_temp_file("this-is-a-32-byte-crypt-key!!!!");
+    let server = TestState::new()
+        .web_db(conn.clone())
+        .worker_db(conn)
+        .cli(|cli| cli.secrets.crypt_file = crypt)
+        .config(|config| config.trust.require_active_evaluator = true)
+        .server();
+
+    let res = post_signed_gitea_push_webhook(
+        &server,
+        &format!("/api/v1/hooks/{}", s.connection.id),
+        secret,
+        GITEA_PUSH_WEBHOOK_JSON_BODY_FOR_MAIN_BRANCH.as_bytes(),
+    )
+    .await;
+
+    res.assert_status_ok();
+    let message = res.json::<Value>()["message"].clone();
+    assert_eq!(
+        message["skipped"][0]["reason"], "no_active_account_can_start",
+        "{message}"
+    );
+    assert!(s.db.rows::<evaluation::Entity>().await.is_empty());
+    s.db.finish().await;
+}
+
+#[tokio::test]
 async fn push_webhook_with_wrong_signature_counts_on_the_connection_without_a_delivery_row() {
     let s =
         create_test_database_with_user_project_task_gitea_webhook_secret_push_trigger_and_http_server(

@@ -29,6 +29,7 @@ use gradient_ci::{
 use gradient_db::evaluations::branch::active_on_branch;
 use gradient_db::fork_pull_request_approvals as approvals;
 use gradient_db::lookup::by_id;
+use gradient_db::projects::can_start_project_work;
 use gradient_db::{DbContext, WebDb};
 use gradient_entity::evaluation::WalkMode;
 use gradient_git_host::webhook::ApprovedCommitSource;
@@ -148,6 +149,14 @@ pub(crate) async fn approve_approval_and_start_approved_commit_evaluation(
     else {
         return Ok(false);
     };
+    if !can_start_project_work(&ci.db.web_db, &ci.db.config.trust, task.project).await? {
+        warn!(
+            task_id = %task.id,
+            reason = TaskEvaluationNotStartedReason::NoActiveAccountCanStart.text(),
+            "The approved pull request starts no evaluation"
+        );
+        return Ok(false);
+    }
 
     if let Some(base_branch_name) = pending.pr_base_branch_name.clone()
         && let Some(config) = parse_trigger_config(&trigger)

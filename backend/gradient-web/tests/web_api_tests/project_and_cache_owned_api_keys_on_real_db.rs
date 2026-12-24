@@ -222,6 +222,44 @@ async fn a_project_key_reaches_the_task_evaluation_of_its_project() {
 }
 
 #[tokio::test]
+async fn a_project_key_is_refused_without_an_active_evaluator() {
+    let instance = instance_with_project_key().await;
+    let server = TestState::new()
+        .web_db(instance.db.connection())
+        .config(|config| config.trust.require_active_evaluator = true)
+        .server();
+    let read = async || {
+        server
+            .get("/api/v1/projects/test-project")
+            .add_header("authorization", instance.secret.clone())
+            .await
+    };
+    let evaluate = async || {
+        server
+            .post("/api/v1/tasks/test-project/test-task/evaluate")
+            .add_header("authorization", instance.secret.clone())
+            .json(&json!({ "commit": "a".repeat(40) }))
+            .await
+    };
+    read().await.assert_status_ok();
+
+    instance
+        .db
+        .execute("UPDATE \"user\" SET active = false WHERE username <> 'viewer'")
+        .await;
+
+    read().await.assert_status_forbidden();
+    let refused = evaluate().await;
+    refused.assert_status_forbidden();
+    assert!(
+        refused.json::<Value>()["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("active account"))
+    );
+    instance.db.finish().await;
+}
+
+#[tokio::test]
 async fn an_evaluation_started_by_a_project_key_names_the_key() {
     let instance = instance_with_project_key().await;
     let commit = insert(&instance.db, rows::build_request_commit()).await;

@@ -315,6 +315,19 @@
     ]
   },
   {
+    "group": "trust",
+    "field": "require_active_evaluator",
+    "flag": "trust-require-active-evaluator",
+    "env": "GRADIENT_TRUST_REQUIRE_ACTIVE_EVALUATOR",
+    "type": "bool",
+    "description": "Stop projects of deactivated users. A project starts no new evaluation while every person with the `triggerEvaluation` permission has a deactivated account. This applies to triggers, webhooks and actions. The server also refuses API keys and SSH keys of the project. Such API keys can still read private caches and Nix channels through basic authentication. Evaluations that already exist continue. Projects without any person with the permission, for example projects from the state file, are not affected. Turn on this option when unknown people can sign up.",
+    "default": "false",
+    "values": [
+      "true",
+      "false"
+    ]
+  },
+  {
     "group": "gradient_ci",
     "field": "enable",
     "flag": "gradient-ci-enable",

@@ -16,12 +16,13 @@ use gradient_entity::pending_delivery::{self, DeliveryLocation, PendingDeliveryK
 use gradient_entity::task::ConcurrencyPolicy;
 use gradient_entity::task_trigger::TriggerType;
 use gradient_entity::{channel_trigger_version, commit, task};
+use gradient_fixtures::rows;
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_pool::session_port::SessionSignal;
 use gradient_types::WaitingReason;
 use gradient_types::branch_key;
 use gradient_wire::types::{BuildFailureKind, JobKind};
-use sea_orm::{EntityTrait, IntoActiveModel};
+use sea_orm::{ConnectionTrait, EntityTrait, IntoActiveModel};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -385,6 +386,69 @@ async fn t07_a_head_already_evaluated_creates_nothing_and_still_stamps() {
     );
     case.check("step 2").await;
 
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_project_without_an_active_evaluator_starts_nothing_and_still_stamps() {
+    let (e0, t1) = (EvaluationId::now_v7(), TaskTriggerId::now_v7());
+    let repo = GitRepo::new();
+    let c1 = repo.commit("c1");
+    let c2 = repo.commit("c2");
+    repo.push("main", &c2);
+    let seed = polled(
+        e0,
+        t1,
+        &repo,
+        &c1,
+        EvaluationStatus::Completed,
+        ConcurrencyPolicy::SoftAbort,
+    );
+    let case =
+        SchedulerCase::start_with(seed, |config| config.trust.require_active_evaluator = true)
+            .await;
+    let db = &case.scheduler.db.worker_db;
+    let project = gradient_types::EProject::find()
+        .one(db)
+        .await
+        .expect("the project loads")
+        .expect("a project")
+        .id;
+    gradient_db::rows::insert::<gradient_types::ERole, _>(db, rows::admin_role())
+        .await
+        .expect("the role is written");
+    gradient_db::rows::insert::<gradient_types::EProjectUser, _>(
+        db,
+        gradient_types::MProjectUser {
+            project,
+            ..rows::project_member(gradient_types::consts::BASE_ROLE_ADMIN_ID)
+        },
+    )
+    .await
+    .expect("the owner joins");
+    db.execute_unprepared("UPDATE \"user\" SET active = false")
+        .await
+        .expect("the owner is deactivated");
+    let evaluations = case.evaluations().await.len();
+
+    case.fire_once().await;
+    case.deliver_trigger_fires().await;
+
+    assert_eq!(case.evaluations().await.len(), evaluations);
+    assert!(case.trigger(t1).await.last_fired_at.is_some_and(is_recent));
+
+    db.execute_unprepared("UPDATE \"user\" SET active = true")
+        .await
+        .expect("the owner is activated");
+    db.execute_unprepared("UPDATE task_trigger SET last_fired_at = NULL")
+        .await
+        .expect("the trigger is due");
+    db.execute_unprepared("DELETE FROM pending_delivery")
+        .await
+        .expect("the earlier firing is gone");
+    case.fire_once().await;
+    case.deliver_trigger_fires().await;
+    assert_eq!(case.evaluations().await.len(), evaluations + 1);
     case.finish().await;
 }
 

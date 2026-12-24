@@ -15,6 +15,7 @@ use gradient_db::evaluations::automatic_evaluations::{
     write_evaluation_start_fields,
 };
 use gradient_db::lookup::by_id;
+use gradient_db::projects::can_start_project_work;
 use gradient_entity::evaluation::WalkMode;
 use gradient_sources::HeadCommit;
 use gradient_types::branch_key::NO_BRANCH;
@@ -109,6 +110,9 @@ async fn task_to_start(ctx: &CiContext, action_task: TaskId, target: TaskId) -> 
     let task = load(target).await?;
     if task.project != owner.project {
         bail!("the task to start belongs to another project");
+    }
+    if !can_start_project_work(&ctx.db.worker_db, &ctx.db.config.trust, task.project).await? {
+        bail!("nobody with an active account can start evaluations in this project");
     }
     Ok(task)
 }

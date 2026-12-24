@@ -50,6 +50,7 @@ use gradient_ci::{
 use gradient_db::deliveries::trigger_fire::{
     TriggerFire, enqueue_delayed_trigger_fire, enqueue_trigger_fires,
 };
+use gradient_db::projects::can_start_project_work;
 use gradient_db::{DbContext, WorkerDb};
 use gradient_entity::evaluation::WalkMode;
 use gradient_entity::task_trigger as ept;
@@ -116,6 +117,11 @@ pub async fn fire(scheduler: &Scheduler, fire: &TriggerFire) -> anyhow::Result<(
         return Ok(());
     };
     let now = gradient_types::now();
+    let db = &scheduler.db.worker_db;
+    if !can_start_project_work(db, &scheduler.db.config.trust, task.project).await? {
+        info!(task = %task.name, "The trigger starts no evaluation because nobody with an active account can start evaluations in the project");
+        return stamp_last_fired(db, &trig, None, now).await;
+    }
 
     let sources = &scheduler.db;
     let branch = cfg.trigger_branch().map(str::to_owned);

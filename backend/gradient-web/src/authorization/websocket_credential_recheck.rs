@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use super::api_key::ApiKeyContext;
 use super::jwt::{bearer_token, decode_jwt, extract_bearer_or_cookie, session_cookie_token};
-use super::middleware::MaybeUser;
+use super::middleware::{MaybeUser, refuse_key_without_active_account};
 use crate::client_ip::ClientIp;
 use crate::error::{WebError, WebResult};
 use crate::ip_allowlist::is_allowed as ip_allowed;
@@ -44,6 +44,7 @@ pub type WebsocketCredentialRecheckClosure = Arc<
 #[derive(Clone)]
 pub struct WebSocketCredentialRecheckDependencies {
     pub(crate) web_db: WebDb,
+    pub(crate) trust: TrustArgs,
     pub(crate) jwt_secret: SecretString,
     pub(crate) last_used_stamps: Arc<Debounce<Uuid>>,
     pub(crate) events: EventBus,
@@ -227,6 +228,12 @@ impl AlreadyOpenConnectionCredentialAndHandlerAccessRecheckInputs {
             .is_some_and(|key| !ip_allowed(self.client_ip, &key.allowed_ips))
         {
             return Err(WebError::invalid_credentials());
+        }
+        if let Some(refusal) =
+            refuse_key_without_active_account(&dependencies.web_db, &dependencies.trust, &decoded)
+                .await?
+        {
+            return Err(refusal.into());
         }
         let Some(user_id) = decoded.user_id() else {
             return (self.recheck)(None, api_key).await;

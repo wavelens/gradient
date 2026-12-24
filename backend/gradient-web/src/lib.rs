@@ -261,6 +261,7 @@ impl FromRef<Arc<ServerState>> for WebSocketCredentialRecheckDependencies {
     fn from_ref(state: &Arc<ServerState>) -> Self {
         Self {
             web_db: state.web_db.clone(),
+            trust: state.config.trust.clone(),
             jwt_secret: state.jwt_secret.clone(),
             last_used_stamps: Arc::clone(&state.memory.last_used_stamps),
             events: state.events.clone(),
