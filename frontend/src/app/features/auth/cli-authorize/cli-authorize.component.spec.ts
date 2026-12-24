@@ -26,7 +26,7 @@ function typeCodeAndPressLookUpButton(fixture: Fixture, typed: string) {
   fixture.detectChanges();
 }
 
-function setup(code: string | null, now = NOW, typed: string | null = 'abcdef23') {
+function setup(code: string | null, now = NOW, typed: string | null = 'abcdef23', superuser = false) {
   const get = vi.fn(() => of(INFO));
   const post = vi.fn();
   TestBed.configureTestingModule({
@@ -34,7 +34,7 @@ function setup(code: string | null, now = NOW, typed: string | null = 'abcdef23'
     providers: [
       provideRouter([]),
       { provide: ApiService, useValue: { get, post } },
-      { provide: AuthService, useValue: { initialized$: of(true), isAuthenticated: () => true, stillSignedIn: () => of(true) } },
+      { provide: AuthService, useValue: { initialized$: of(true), isAuthenticated: () => true, user: () => ({ superuser }), stillSignedIn: () => of(true) } },
       { provide: ConfigService, useValue: { logoUrl: null } },
       { provide: CurrentTimeSignal, useValue: { currentTimeMilliseconds: signal(now) } },
       { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: convertToParamMap(code === null ? {} : { code }) } } },
@@ -71,8 +71,21 @@ describe('CliAuthorizeComponent', () => {
     expect(get).toHaveBeenCalledWith(apiPath`auth/cli/info?user_code=ABCD-EF23`);
     post.mockReturnValueOnce(of(null));
     fixture.componentInstance.authorize();
-    expect(post).toHaveBeenCalledWith(apiPath`auth/cli/authorize`, { user_code: 'ABCD-EF23' });
+    expect(post).toHaveBeenCalledWith(apiPath`auth/cli/authorize`, { user_code: 'ABCD-EF23', allow_superuser: false });
     expect(fixture.componentInstance.status()).toBe('authorized');
+  });
+
+  it('asks only superusers to allow superuser actions and starts unticked', () => {
+    const checkbox = (fixture: Fixture) => (fixture.nativeElement as HTMLElement).querySelector<HTMLInputElement>('#allowSuperuser');
+    expect(checkbox(setup(null).fixture)).toBeNull();
+
+    TestBed.resetTestingModule();
+    const { fixture, post } = setup(null, NOW, 'abcdef23', true);
+    expect(checkbox(fixture)?.checked).toBe(false);
+    checkbox(fixture)!.click();
+    post.mockReturnValueOnce(of(null));
+    fixture.componentInstance.authorize();
+    expect(post).toHaveBeenCalledWith(apiPath`auth/cli/authorize`, { user_code: 'ABCD-EF23', allow_superuser: true });
   });
 
   it('returns to the code form with the server reason when authorization fails', () => {

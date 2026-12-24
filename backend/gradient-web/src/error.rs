@@ -521,7 +521,8 @@ pub fn require_superuser(
     } else {
         Err(WebError::Forbidden(
             ErrorCode::SUPERUSER_REQUIRED,
-            "superuser required".into(),
+            "superuser required. Sessions from `gradient login` also need the \"Allow superuser actions\" option, which a superuser selects in the browser on approval of the login."
+                .into(),
             vec![needed.as_wire_name()],
         ))
     }

@@ -55,11 +55,13 @@ pub async fn authorize<C: ConnectionTrait>(
     authorization: MCliDeviceAuthorization,
     user: UserId,
     approving_session: SessionId,
+    can_use_superuser: bool,
     at: NaiveDateTime,
 ) -> Result<Option<MCliDeviceAuthorization>, DbErr> {
     let mut active = authorization.into_active_model();
     active.user_id = Set(Some(user));
     active.approving_session_id = Set(Some(approving_session));
+    active.can_use_superuser = Set(can_use_superuser);
     active.authorized_at = Set(Some(at));
     crate::rows::update_where::<ECliDeviceAuthorization, _>(db, active, still_pending(at)).await
 }

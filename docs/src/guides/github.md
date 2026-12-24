@@ -266,7 +266,7 @@ Rate-limited responses from Git hosts follow the handling steps below.
 |---|---|
 | `400 manifest state invalid or expired` | Over 10 minutes elapsed. Repeat step 1 |
 | `404 Pending credentials` after App creation | The credentials got shown once already, or the server restarted. Repeat step 1 |
-| `403 superuser required` | The account lacks the superuser flag |
+| `403 superuser required` | The account has no superuser flag, or the CLI session has no **Allow superuser actions** |
 | Approved reviews don't start evaluation of pull requests from forks | The App predates the `pull_request_review` event. Enable **Pull request review** under the App's **Permissions & events** |
 | Merge queue entries wait for the Gradient check without end | The App predates the `merge_group` event. Grant **Merge queues** read access and enable **Merge group** under the App's **Permissions & events** |
 | "GitHub doesn't report the installation yet." stays after **Check again** | App webhook doesn't arrive at `https://gradient.example.com/api/v1/hooks/github`. Check the App's **Advanced -> Recent Deliveries** on GitHub |

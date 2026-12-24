@@ -132,6 +132,12 @@ impl SessionLifetime {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionClient {
+    Browser,
+    CommandLine { can_use_superuser: bool },
+}
+
 /// SCIM alone reports the people that the identity provider removed. Without SCIM, their sessions need to expire on their own.
 pub fn external_sign_in_session_duration(scim: Option<&ScimConfig>) -> SessionLifetime {
     match scim {
@@ -168,11 +174,12 @@ pub(crate) async fn create_session_and_token<C: sea_orm::ConnectionTrait>(
     jwt_secret: &SecretString,
     user_id: UserId,
     lifetime: SessionLifetime,
-    is_cli_device_sign_in_session: bool,
+    client: SessionClient,
     user_agent: Option<String>,
     ip: Option<String>,
 ) -> Result<(SessionId, String), StatusCode> {
     let now = gradient_types::now();
+    let is_cli_device_sign_in_session = client != SessionClient::Browser;
     let session = MSession {
         id: SessionId::now_v7(),
         user_id,
@@ -189,6 +196,10 @@ pub(crate) async fn create_session_and_token<C: sea_orm::ConnectionTrait>(
         remember_me: lifetime == SessionLifetime::RememberMeThirtyDays,
         is_cli_device_sign_in_session,
         is_expiry_fixed: lifetime == SessionLifetime::FixedOneDay,
+        can_use_superuser: client
+            == SessionClient::CommandLine {
+                can_use_superuser: true,
+            },
         ..Default::default()
     };
 
@@ -207,7 +218,7 @@ pub async fn create_session_and_token_with_locked_authorization_recheck(
     user_id: UserId,
     fact: VerifiedFactForSessionOrCredentialCreation,
     lifetime: SessionLifetime,
-    is_cli_device_sign_in_session: bool,
+    client: SessionClient,
     request: &crate::audit::RequestInfo,
 ) -> Result<(SessionId, String), WebError> {
     let jwt_secret = jwt_secret.clone();
@@ -219,16 +230,8 @@ pub async fn create_session_and_token_with_locked_authorization_recheck(
         fact,
         |tx| {
             Box::pin(async move {
-                create_session_and_token(
-                    tx,
-                    &jwt_secret,
-                    user_id,
-                    lifetime,
-                    is_cli_device_sign_in_session,
-                    user_agent,
-                    ip,
-                )
-                .await
+                create_session_and_token(tx, &jwt_secret, user_id, lifetime, client, user_agent, ip)
+                    .await
             })
         },
     )

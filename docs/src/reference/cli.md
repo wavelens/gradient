@@ -47,6 +47,7 @@ gradient login https://gradient.example.com
 ```
 
 - `gradient login` opens a browser window for login confirmation.
+- Superusers can select **Allow superuser actions** on the approval page in the browser. Sessions without this option have the rights of a normal account.
 - Pass `--no-browser` to get the login URL printed in the terminal instead.
 - For scripts, use `--username` and pipe the password into `gradient login`. Other users on the machine can see the value of `--password` in the process list.
 - With multiple projects available, the CLI asks which one to select.
@@ -317,7 +318,7 @@ Exec jobs are programs that `gradient run` can launch on exec workers. These com
 
 ## Administration
 
-These commands act on the whole instance. They need a superuser account. AI agents can't use them through `gradient mcp`.
+These commands act on the whole instance. They need a superuser account. The session also needs **Allow superuser actions**. A superuser can select that option in the browser during `gradient login`. AI agents can't use them through `gradient mcp`.
 
 | Command | Options | Description |
 |---|---|---|

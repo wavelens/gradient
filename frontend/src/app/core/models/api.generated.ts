@@ -669,6 +669,11 @@ export interface ChunkReceived {
 
 export interface CliDeviceAuthorizeRequest {
   user_code: string;
+  allow_superuser?: boolean;
+}
+
+export interface CliDeviceDenyRequest {
+  user_code: string;
 }
 
 export interface CliDeviceInfoResponse {

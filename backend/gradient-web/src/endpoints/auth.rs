@@ -6,7 +6,7 @@
 
 use crate::audit::Audit;
 use crate::authorization::{
-    SessionLifetime, clear_jwt_token_cookie, cookie_value,
+    SessionClient, SessionLifetime, clear_jwt_token_cookie, cookie_value,
     create_session_and_token_with_locked_authorization_recheck,
     credential_insert_error_to_http_error, external_sign_in_session_duration, jwt_cookie,
     oidc_login_create, oidc_login_verify, renew_session_expiry_and_sign_token, session_claims,
@@ -374,7 +374,7 @@ pub(crate) async fn post_basic_login(
         user.id,
         VerifiedFactForSessionOrCredentialCreation::PasswordHashStillEqual(verified_hash),
         lifetime,
-        false,
+        SessionClient::Browser,
         audit.info(),
     )
     .await?;
@@ -505,7 +505,7 @@ async fn create_oidc_login_session_and_token_with_login_success_audit_log(
         user,
         identity_link,
         lifetime,
-        false,
+        SessionClient::Browser,
         audit.info(),
     )
     .await?;
@@ -909,6 +909,13 @@ fn hash_device_code(raw: &str) -> String {
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
 pub struct CliDeviceAuthorizeRequest {
     pub user_code: String,
+    #[serde(default)]
+    pub allow_superuser: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
+pub struct CliDeviceDenyRequest {
+    pub user_code: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::IntoParams)]
@@ -1048,9 +1055,13 @@ pub async fn post_cli_device_poll(
         now,
     )
     .await?;
-    let Some((user_id, approving_session)) =
-        claimed.and_then(|row| row.user_id.zip(row.approving_session_id))
-    else {
+    let Some((user_id, approving_session, can_use_superuser)) = claimed.and_then(|row| {
+        Some((
+            row.user_id?,
+            row.approving_session_id?,
+            row.can_use_superuser,
+        ))
+    }) else {
         return Err(AuthRefusal::DeviceAuthorizationExpired.into());
     };
 
@@ -1060,7 +1071,7 @@ pub async fn post_cli_device_poll(
         user_id,
         VerifiedFactForSessionOrCredentialCreation::ExistingSignInSession(approving_session),
         SessionLifetime::RememberMeThirtyDays,
-        true,
+        SessionClient::CommandLine { can_use_superuser },
         audit.info(),
     )
     .await
@@ -1146,7 +1157,7 @@ pub async fn get_cli_device_info(
     operation_id = "cliDeviceAuthorize",
     tag = "auth",
     summary = "Authorize a pending CLI device session",
-    description = "Mark `user_code` as a device authorization that the calling browser session approved. No session and no token come back from this call. CLI clients receive their session on the next `/auth/cli/poll` request if the browser session that approved the authorization is still valid at that point.",
+    description = "Mark `user_code` as a device authorization that the calling browser session approved. No session and no token come back from this call. CLI clients receive their session on the next `/auth/cli/poll` request if the browser session that approved the authorization is still valid at that point. A superuser can set `allow_superuser` to give the new session superuser privileges. Without this field, the session gets the privileges of a normal account.",
     request_body = CliDeviceAuthorizeRequest,
     responses((status = OK, description = "Authorized", body = String, content_type = "application/json"), WebError)
 )]
@@ -1160,6 +1171,7 @@ pub async fn post_cli_device_authorize(
     let row = find_active_user_code(&state.web_db, &body.user_code).await?;
 
     let user_code = body.user_code.clone();
+    let can_use_superuser = body.allow_superuser && user.superuser;
     gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
         state.web_db.inner(),
         user.id,
@@ -1170,7 +1182,12 @@ pub async fn post_cli_device_authorize(
             Box::pin(async move {
                 let now = gradient_types::now();
                 match gradient_db::cli_device_authorizations::authorize(
-                    tx, row, user.id, session.id, now,
+                    tx,
+                    row,
+                    user.id,
+                    session.id,
+                    can_use_superuser,
+                    now,
                 )
                 .await?
                 {
@@ -1187,7 +1204,10 @@ pub async fn post_cli_device_authorize(
         .write(
             Action::CliDeviceAuthorize,
             EventOwner::default(),
-            serde_json::json!({ "user_code": body.user_code }),
+            serde_json::json!({
+                "user_code": body.user_code,
+                "can_use_superuser": can_use_superuser,
+            }),
         )
         .await;
 
@@ -1200,13 +1220,13 @@ pub async fn post_cli_device_authorize(
     operation_id = "cliDeviceDeny",
     tag = "auth",
     summary = "Deny a pending CLI device session",
-    request_body = CliDeviceAuthorizeRequest,
+    request_body = CliDeviceDenyRequest,
     responses((status = OK, description = "Denied", body = String, content_type = "application/json"), WebError)
 )]
 pub async fn post_cli_device_deny(
     state: State<Arc<ServerState>>,
     audit: Audit,
-    JsonBody(body): JsonBody<CliDeviceAuthorizeRequest>,
+    JsonBody(body): JsonBody<CliDeviceDenyRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let row = find_active_user_code(&state.web_db, &body.user_code).await?;
 

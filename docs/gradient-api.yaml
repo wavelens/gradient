@@ -1505,7 +1505,7 @@ paths:
       tags:
       - auth
       summary: Authorize a pending CLI device session
-      description: Mark `user_code` as a device authorization that the calling browser session approved. No session and no token come back from this call. CLI clients receive their session on the next `/auth/cli/poll` request if the browser session that approved the authorization is still valid at that point.
+      description: Mark `user_code` as a device authorization that the calling browser session approved. No session and no token come back from this call. CLI clients receive their session on the next `/auth/cli/poll` request if the browser session that approved the authorization is still valid at that point. A superuser can set `allow_superuser` to give the new session superuser privileges. Without this field, the session gets the privileges of a normal account.
       operationId: cliDeviceAuthorize
       requestBody:
         content:
@@ -1542,7 +1542,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CliDeviceAuthorizeRequest'
+              $ref: '#/components/schemas/CliDeviceDenyRequest'
         required: true
       responses:
         '200':
@@ -1912,7 +1912,7 @@ paths:
       tags:
       - auth
       summary: Resend verification email
-      description: Send a new verification email if the account exists and its email address is not verified yet. The answer is the same for every username. Only available when email verification is enabled.
+      description: Send a new verification email if the account exists and its email address is not verified yet. `username` is the username or the email address of the account. The answer is the same for every account. Only available when email verification is enabled.
       operationId: resendVerification
       requestBody:
         content:
@@ -20824,6 +20824,15 @@ components:
           format: int64
           minimum: 0
     CliDeviceAuthorizeRequest:
+      type: object
+      required:
+      - user_code
+      properties:
+        user_code:
+          type: string
+        allow_superuser:
+          type: boolean
+    CliDeviceDenyRequest:
       type: object
       required:
       - user_code

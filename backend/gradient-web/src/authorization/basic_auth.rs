@@ -10,7 +10,7 @@ use super::{
 use crate::error::WebResult;
 use crate::ip_allowlist::is_allowed as ip_allowed;
 use crate::refusal::SharedRefusal;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, Method};
 use base64::Engine;
 use gradient_db::WebDb;
 use gradient_db::lookup::by_id;
@@ -61,5 +61,8 @@ pub(crate) async fn try_authenticate_basic(
     Ok(by_id::<EUser, _>(db, user_id)
         .await?
         .filter(|user| user.active)
-        .map(|user| (Some(user), decoded)))
+        .map(|user| {
+            let user = decoded.user_with_superuser_allowed_for_credential(user, &Method::GET);
+            (Some(user), decoded)
+        }))
 }

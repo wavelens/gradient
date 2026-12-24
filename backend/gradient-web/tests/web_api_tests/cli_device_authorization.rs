@@ -331,6 +331,47 @@ async fn poll_after_approval_creates_cli_device_session_and_writes_login_success
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cli_session_uses_superuser_rights_only_after_a_superuser_allowed_them() {
+    for (superuser, approval, expected) in [
+        (true, serde_json::json!({}), false),
+        (true, serde_json::json!({ "allow_superuser": true }), true),
+        (false, serde_json::json!({ "allow_superuser": true }), false),
+    ] {
+        let test_db = TestDatabase::create().await;
+        let account = gradient_entity::user::Model {
+            superuser,
+            ..rows::user()
+        };
+        let (server, browser_session, cli_token) =
+            approve_cli_login(&test_db, account, approval).await;
+        let is_superuser = |token: String| {
+            let server = &server;
+            async move {
+                let response = server
+                    .get("/api/v1/user")
+                    .add_header("authorization", token)
+                    .await;
+                response.assert_status_ok();
+                response.json::<Value>()["message"]["superuser"].clone()
+            }
+        };
+
+        assert_eq!(is_superuser(bearer(browser_session.id)).await, superuser);
+        assert_eq!(is_superuser(cli_token.clone()).await, expected);
+        let users = server
+            .get("/api/v1/board/storage")
+            .add_header("authorization", cli_token)
+            .await;
+        assert_eq!(users.status_code().is_success(), expected);
+        if !expected {
+            users.assert_status_forbidden();
+            assert_eq!(users.json::<Value>()["code"], "superuser_required");
+        }
+        test_db.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn poll_after_expiry_of_approved_code_returns_expired_and_creates_no_session() {
     let test_db = TestDatabase::create().await;
     let (server, _) =
@@ -580,8 +621,16 @@ const EXAMPLE_OPENSSH_ED25519_PUBLIC_KEY: &str =
 async fn run_cli_device_start_browser_approval_and_poll_to_get_bearer_token(
     test_db: &TestDatabase,
 ) -> (TestServer, session::Model, String) {
+    approve_cli_login(test_db, rows::user(), serde_json::json!({})).await
+}
+
+async fn approve_cli_login(
+    test_db: &TestDatabase,
+    account: gradient_entity::user::Model,
+    mut approval: Value,
+) -> (TestServer, session::Model, String) {
     let db = test_db.connection();
-    gradient_db::rows::insert::<gradient_entity::user::Entity, _>(&db, rows::user())
+    gradient_db::rows::insert::<gradient_entity::user::Entity, _>(&db, account)
         .await
         .unwrap();
     let browser_session = live_session(SessionId::now_v7());
@@ -596,10 +645,11 @@ async fn run_cli_device_start_browser_approval_and_poll_to_get_bearer_token(
     let start = server.post("/api/v1/auth/cli/start").await;
     start.assert_status_ok();
     let start = start.json::<Value>();
+    approval["user_code"] = start["message"]["user_code"].clone();
     server
         .post("/api/v1/auth/cli/authorize")
         .add_header("authorization", bearer(browser_session.id))
-        .json(&serde_json::json!({ "user_code": start["message"]["user_code"] }))
+        .json(&approval)
         .await
         .assert_status_ok();
     let poll = server

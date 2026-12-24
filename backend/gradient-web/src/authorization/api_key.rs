@@ -231,7 +231,7 @@ impl DecodedRequest {
         method: &Method,
     ) -> MUser {
         user.superuser &= match self {
-            DecodedRequest::Session { .. } => true,
+            DecodedRequest::Session { session } => session.may_use_superuser(),
             DecodedRequest::ApiKey { context, .. } => {
                 context.may_use_owner_superuser_rights_for_method(method)
             }

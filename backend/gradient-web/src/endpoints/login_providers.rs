@@ -7,8 +7,8 @@
 use super::auth::{csrf_clear_cookie, csrf_set_cookie};
 use crate::audit::Audit;
 use crate::authorization::{
-    ConnectRefusal, PasswordLogin, ProviderCallback, ProviderPurpose, SessionLifetime,
-    can_disconnect, connect_identity, cookie_value,
+    ConnectRefusal, PasswordLogin, ProviderCallback, ProviderPurpose, SessionClient,
+    SessionLifetime, can_disconnect, connect_identity, cookie_value,
     create_session_and_token_with_locked_authorization_recheck, external_sign_in_session_duration,
     jwt_cookie, provider_authorize, provider_callback, session_claims, sign_in_external,
 };
@@ -240,7 +240,7 @@ async fn sign_in(
         user.id,
         identity_link,
         lifetime,
-        false,
+        SessionClient::Browser,
         audit.info(),
     )
     .await

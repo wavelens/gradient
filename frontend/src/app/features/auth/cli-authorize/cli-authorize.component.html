@@ -51,6 +51,12 @@
           The CLI can receive a session with full access to the account. Revoke that session in
           <a [routerLink]="links.settings('sessions')">Settings > Sessions</a>.
         </p>
+        @if (auth.user()?.superuser) {
+          <gr-checkbox inputId="allowSuperuser" label="Allow superuser actions" [formControl]="allowSuperuser" />
+          <p class="text-secondary">
+            The session can change every project and all server settings. Leave this off for normal work.
+          </p>
+        }
         <p class="text-secondary">
           Only authorize if you started this <code>gradient login</code> yourself
           and the confirmation code matches what your terminal displays.

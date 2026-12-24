@@ -8,6 +8,7 @@ import { Component, OnInit, computed, effect, inject, signal, untracked, ChangeD
 import { CommonModule } from '@angular/common';
 import {
   FormBuilder,
+  FormControl,
   FormGroup,
   ReactiveFormsModule,
   Validators,
@@ -21,6 +22,7 @@ import { CliDeviceInfoResponse } from '@core/models';
 import { take } from 'rxjs';
 import {
   ButtonComponent,
+  CheckboxComponent,
   FormFieldComponent,
   IconComponent,
   InputDirective,
@@ -38,7 +40,7 @@ export function formatCliConfirmationCode(raw: string): string {
 @Component({
   selector: 'app-cli-authorize',
   standalone: true,
-  imports: [CommonModule, ReactiveFormsModule, RouterLink, ButtonComponent, IconComponent, FormFieldComponent, InputDirective, MessageBannerComponent, LogoComponent],
+  imports: [CommonModule, ReactiveFormsModule, RouterLink, ButtonComponent, CheckboxComponent, IconComponent, FormFieldComponent, InputDirective, MessageBannerComponent, LogoComponent],
   templateUrl: './cli-authorize.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './cli-authorize.component.scss',
@@ -46,13 +48,14 @@ export function formatCliConfirmationCode(raw: string): string {
 export class CliAuthorizeComponent implements OnInit {
   private fb = inject(FormBuilder);
   private api = inject(ApiService);
-  private auth = inject(AuthService);
+  protected readonly auth = inject(AuthService);
   private route = inject(ActivatedRoute);
   private router = inject(Router);
   private config = inject(ConfigService);
   private clock = inject(CurrentTimeSignal);
 
   form: FormGroup;
+  readonly allowSuperuser = new FormControl(false, { nonNullable: true });
   info = signal<CliDeviceInfoResponse | null>(null);
   loading = signal(true);
   submitting = signal(false);
@@ -98,6 +101,7 @@ export class CliAuthorizeComponent implements OnInit {
   private lookup(userCode: string): void {
     this.loading.set(true);
     this.errorMessage.set(null);
+    this.allowSuperuser.setValue(false);
     this.api
       .get<CliDeviceInfoResponse>(apiPath`auth/cli/info?user_code=${userCode}`)
       .subscribe({
@@ -134,7 +138,7 @@ export class CliAuthorizeComponent implements OnInit {
     if (!userCode || this.submitting()) return;
     this.submitting.set(true);
     this.errorMessage.set(null);
-    this.api.post(apiPath`auth/cli/authorize`, { user_code: userCode }).subscribe({
+    this.api.post(apiPath`auth/cli/authorize`, { user_code: userCode, allow_superuser: this.allowSuperuser.value }).subscribe({
       next: () => {
         this.submitting.set(false);
         this.status.set('authorized');

@@ -25,6 +25,7 @@ pub struct Model {
     pub remember_me: bool,
     pub is_cli_device_sign_in_session: bool,
     pub is_expiry_fixed: bool,
+    pub can_use_superuser: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -67,6 +68,10 @@ impl Model {
             .max(self.expires_at)
     }
 
+    pub fn may_use_superuser(&self) -> bool {
+        !self.is_cli_device_sign_in_session || self.can_use_superuser
+    }
+
     pub fn is_usable_at(&self, now: NaiveDateTime) -> bool {
         self.revoked_at.is_none()
             && self.expires_at >= now
@@ -96,6 +101,7 @@ impl std::fmt::Debug for Model {
                 &self.is_cli_device_sign_in_session,
             )
             .field("is_expiry_fixed", &self.is_expiry_fixed)
+            .field("can_use_superuser", &self.can_use_superuser)
             .finish()
     }
 }

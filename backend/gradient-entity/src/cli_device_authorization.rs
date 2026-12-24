@@ -25,6 +25,7 @@ pub struct Model {
     pub expires_at: NaiveDateTime,
     pub user_agent: Option<String>,
     pub ip: Option<String>,
+    pub can_use_superuser: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -51,6 +52,7 @@ impl std::fmt::Debug for Model {
             .field("expires_at", &self.expires_at)
             .field("user_agent", &self.user_agent)
             .field("ip", &self.ip)
+            .field("can_use_superuser", &self.can_use_superuser)
             .finish()
     }
 }
