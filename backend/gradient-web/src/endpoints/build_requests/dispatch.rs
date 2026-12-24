@@ -10,7 +10,6 @@ use super::types::ManifestEntry;
 use crate::access::has_permission;
 use crate::authorization::{MaybeApiKey, Principal};
 use crate::endpoints::caches::admit::admit;
-use crate::endpoints::tasks::flake_inputs::reject_unavailable_store_override;
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Path};
 use crate::helpers::ok_json;
@@ -43,7 +42,8 @@ use gradient_types::ids::{
     CommitId, EvaluationFlakeInputOverrideId, EvaluationId, UploadSessionId,
 };
 use gradient_types::input::{
-    InputError, check_manifest_path, check_url_has_no_login, decode_blake3_hex, hex_to_vec,
+    InputError, check_flake_input_override, check_manifest_path, check_url_has_no_login,
+    decode_blake3_hex, hex_to_vec,
 };
 use gradient_types::{
     BaseResponse, BuildArgs, ECache, EExecJob, EProject, EUploadSession, MCommit, MEvaluation,
@@ -124,7 +124,6 @@ pub async fn post_dispatch(
     let options = check_build_request_before_archive(
         &db,
         &project,
-        &caller,
         BuildRequestOptions {
             target: body.target,
             input_overrides,
@@ -201,19 +200,11 @@ pub(super) struct AcceptedBuildRequestOptions {
 pub(super) async fn check_build_request_before_archive(
     db: &DbContext,
     project: &MProject,
-    caller: &BuildCaller,
     options: BuildRequestOptions,
 ) -> WebResult<AcceptedBuildRequestOptions> {
-    caller.check_flake_input_replacements(&options.input_overrides)?;
-    reject_unavailable_store_override(
-        db,
-        project.id,
-        options
-            .input_overrides
-            .iter()
-            .map(|(name, url)| (&**name, &**url)),
-    )
-    .await?;
+    for (input_name, url) in &options.input_overrides {
+        check_flake_input_override(input_name, url)?;
+    }
     let base = options.source.map(parse_base_commit).transpose()?;
     refuse_when_caches_full(&db.web_db, &db.config, project.id).await?;
     Ok(AcceptedBuildRequestOptions {

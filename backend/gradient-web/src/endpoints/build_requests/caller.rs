@@ -4,14 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::refusal::BuildRequestRefusal;
 use crate::authorization::{JobPrincipal, Principal};
-use crate::error::WebResult;
 use axum::Extension;
 use axum::extract::FromRequestParts;
 use axum::extract::rejection::ExtensionRejection;
 use axum::http::request::Parts;
-use gradient_types::input::check_flake_input_override;
 use gradient_types::{ExecJobId, MUser};
 use uuid::Uuid;
 
@@ -55,22 +52,5 @@ impl BuildCaller {
             }
             _ => self.user.id.into_inner(),
         }
-    }
-
-    pub(super) fn check_flake_input_replacements(
-        &self,
-        replacements: &[(String, String)],
-    ) -> WebResult<()> {
-        for (input_name, url) in replacements {
-            check_flake_input_override(input_name, url)?;
-            if !self.allows_project_credentials_and_privileged_actions() && url.starts_with("path:")
-            {
-                return Err(BuildRequestRefusal::StorePathFromUnapprovedFork {
-                    input_name: input_name.clone(),
-                }
-                .into());
-            }
-        }
-        Ok(())
     }
 }

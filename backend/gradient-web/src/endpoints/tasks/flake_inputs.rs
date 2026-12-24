@@ -21,8 +21,6 @@ pub use gradient_api_types::{
     CreateFlakeInputOverrideRequest, FlakeInputOverrideOut, UpdateFlakeInputOverrideRequest,
 };
 use gradient_core::ServerState;
-use gradient_db::DbContext;
-use gradient_db::upload_reference_check::project_allowed_hashes;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 use gradient_types::input::check_flake_input_override;
@@ -69,47 +67,6 @@ fn validate_url(input_name: &str, url: Option<&str>) -> WebResult<()> {
     Ok(())
 }
 
-pub(crate) async fn reject_unavailable_store_override(
-    db: &DbContext,
-    project: ProjectId,
-    overrides: impl IntoIterator<Item = (&str, &str)>,
-) -> WebResult<()> {
-    let store_paths: Vec<(&str, OriginalStorePath)> = overrides
-        .into_iter()
-        .filter_map(|(input_name, url)| {
-            let path = OriginalStorePath::parse(url.strip_prefix("path:")?).ok()?;
-            Some((input_name, path))
-        })
-        .collect();
-    if !db.config.trust.isolate_projects || store_paths.is_empty() {
-        return Ok(());
-    }
-
-    let mapper = db.project_mapper(project).await?;
-    let stored_hash =
-        |path: &OriginalStorePath| mapper.inbound_hash(path.hash().clone()).to_string();
-    let allowed = project_allowed_hashes(
-        &db.web_db,
-        project,
-        store_paths
-            .iter()
-            .map(|(_, path)| stored_hash(path))
-            .collect(),
-    )
-    .await?;
-    match store_paths
-        .iter()
-        .find(|(_, path)| !allowed.contains(&stored_hash(path)))
-    {
-        Some((input_name, path)) => Err(SharedRefusal::UnavailableStorePath {
-            input_name: (*input_name).to_owned(),
-            store_path: path.to_string(),
-        }
-        .into()),
-        None => Ok(()),
-    }
-}
-
 fn build_flake_input_override_audit_log_entry_metadata_json(
     input_override: &MTaskFlakeInputOverride,
 ) -> serde_json::Value {
@@ -154,9 +111,6 @@ pub async fn create(
 ) -> WebResult<Json<BaseResponse<FlakeInputOverrideOut>>> {
     validate_input_name(&body.input_name)?;
     validate_url(&body.input_name, body.url.as_deref())?;
-    if let Some(url) = &body.url {
-        reject_unavailable_store_override(&db, proj.project, [(&*body.input_name, &**url)]).await?;
-    }
 
     let existing =
         gradient_db::flake_input_overrides::by_input_name(&db.web_db, proj.id, &body.input_name)
@@ -257,9 +211,6 @@ pub async fn update(
     if let Some(url) = &url {
         let input_name = body.input_name.as_deref().unwrap_or(&row.input_name);
         validate_url(input_name, url.as_deref())?;
-        if let Some(url) = url {
-            reject_unavailable_store_override(&db, proj.project, [(input_name, &**url)]).await?;
-        }
     }
 
     if let Some(new_name) = &body.input_name

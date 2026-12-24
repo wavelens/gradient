@@ -92,13 +92,6 @@ pub enum SharedRefusal {
     WorkerManagedByState,
     #[error("{0} must not be empty")]
     EmptyField(&'static str),
-    #[error(
-        "Flake input `{input_name}` can't use {store_path}, because this project did not store the path and none of its caches contain it. Copy the path into a cache of the project first."
-    )]
-    UnavailableStorePath {
-        input_name: String,
-        store_path: String,
-    },
     #[error("An upload can have at most {max} chunks. Send larger chunks.")]
     TooManyUploadChunks { max: usize },
     #[error(
@@ -165,7 +158,6 @@ impl Refusal for SharedRefusal {
             | Self::NotAMember(_)
             | Self::NoPendingInvitation
             | Self::EmptyField(_)
-            | Self::UnavailableStorePath { .. }
             | Self::InvalidAllowedIp { .. }
             | Self::UploadTooSlow
             | Self::UploadIncomplete

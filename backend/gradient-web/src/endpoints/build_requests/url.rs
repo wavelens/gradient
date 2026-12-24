@@ -12,7 +12,6 @@ use super::dispatch::{
 use super::refusal::BuildRequestRefusal;
 use crate::access::{Caller, ProjectAccess, load_project};
 use crate::authorization::MaybeApiKey;
-use crate::endpoints::tasks::flake_inputs::reject_unavailable_store_override;
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::helpers::ok_json;
@@ -24,7 +23,8 @@ use gradient_core::ServerState;
 use gradient_db::projects::load_project_allowed_hosts_and_repos;
 use gradient_sources::resolve_remote_ref;
 use gradient_types::input::{
-    InputError, check_repository_url_is_ssh, check_url_has_no_login, hex_to_vec,
+    InputError, check_flake_input_override, check_repository_url_is_ssh, check_url_has_no_login,
+    hex_to_vec,
 };
 use gradient_types::{BaseResponse, RepositoryUrl, repository_url_is_allowed};
 use sea_orm::TransactionTrait;
@@ -76,6 +76,9 @@ pub async fn post_url(
     if body.git_ref.is_some() && body.rev.is_some() {
         return Err(BuildRequestRefusal::RefAndRevTogether.into());
     }
+    if body.rev.is_none() && !caller.allows_project_credentials_and_privileged_actions() {
+        return Err(BuildRequestRefusal::RevRequired.into());
+    }
 
     let url = body.url.trim();
     if url.is_empty() {
@@ -87,13 +90,9 @@ pub async fn post_url(
         .into_iter()
         .map(|o| (o.input_name, o.url))
         .collect();
-    caller.check_flake_input_replacements(&input_overrides)?;
-    reject_unavailable_store_override(
-        &state.0.db(),
-        project.id,
-        input_overrides.iter().map(|(name, url)| (&**name, &**url)),
-    )
-    .await?;
+    for (input_name, url) in &input_overrides {
+        check_flake_input_override(input_name, url)?;
+    }
 
     let repository_url_parse_error_to_invalid_repository_url_refusal =
         |e: InputError| BuildRequestRefusal::InvalidRepositoryUrl {
@@ -116,9 +115,6 @@ pub async fn post_url(
                 .filter(|h| h.len() == COMMIT_HASH_BYTES)
                 .ok_or(BuildRequestRefusal::InvalidRev)?;
             (hash, rev.to_string())
-        }
-        None if !caller.allows_project_credentials_and_privileged_actions() => {
-            return Err(BuildRequestRefusal::RevRequired.into());
         }
         None => {
             let git_ref = body.git_ref.as_deref();

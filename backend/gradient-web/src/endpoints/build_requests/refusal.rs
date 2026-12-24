@@ -78,10 +78,6 @@ pub(crate) enum BuildRequestRefusal {
         "Set `rev` to a full commit hash. The server doesn't resolve branches or tags for jobs from fork pull requests that maintainers have not approved."
     )]
     RevRequired,
-    #[error(
-        "Maintainers haven't approved this fork pull request, so its jobs can't replace the flake input `{input_name}` with a path in the Nix store. Use a remote flake reference."
-    )]
-    StorePathFromUnapprovedFork { input_name: String },
 }
 
 impl Refusal for BuildRequestRefusal {
@@ -94,9 +90,7 @@ impl Refusal for BuildRequestRefusal {
             | Self::TooManyUnfinishedBuildRequests { .. }
             | Self::BuildRequestTooDeep { .. } => RefusalStatus::Conflict,
             Self::UploadSessionExpired => RefusalStatus::Gone,
-            Self::RevRequired | Self::StorePathFromUnapprovedFork { .. } => {
-                RefusalStatus::Forbidden
-            }
+            Self::RevRequired => RefusalStatus::Forbidden,
             Self::ManifestSizeOverflow
             | Self::ManifestTooLarge { .. }
             | Self::SourceUploadTooLarge { .. }

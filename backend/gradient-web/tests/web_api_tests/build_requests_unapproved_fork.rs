@@ -14,7 +14,6 @@ use gradient_types::consts::BASE_ROLE_WRITE_ID;
 use sea_orm::MockDatabase;
 use serde_json::{Value, json};
 
-const REV: &str = "9c1a2b3c4d5e6f708192a3b4c5d6e7f809a1b2c3";
 const REPO: &str = "https://example.com/org/repo.git";
 
 fn job_db(allowed: bool) -> MockDatabase {
@@ -48,25 +47,6 @@ async fn a_url_build_without_a_commit_hash_is_refused() {
         "unexpected message: {}",
         body["message"]
     );
-}
-
-#[tokio::test]
-async fn a_store_path_as_flake_input_is_refused_only_without_approval() {
-    let body = json!({
-        "project": "test-project",
-        "url": REPO,
-        "rev": REV,
-        "input_overrides": [{
-            "input_name": "nixpkgs",
-            "url": "path:/nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-source",
-        }],
-    });
-
-    let refused = post(job_db(false), "/api/v1/build-requests/url", body.clone()).await;
-    refused.assert_status(StatusCode::FORBIDDEN);
-
-    let approved = post(job_db(true), "/api/v1/build-requests/url", body).await;
-    assert_ne!(approved.status_code(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

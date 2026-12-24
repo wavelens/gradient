@@ -187,7 +187,6 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Uploads to caches and copies over SSH need to send referenced paths first with `trust.isolateProjects = true`. The server refuses a path with a reference to an unknown path. Old versions of the `gradient` CLI upload in alphabetical order. Upgrade the CLI on such instances.
 - Build requests over SSH can only name `.drv` files and input sources that the project stored or can read from a cache with `trust.isolateProjects = true`.
 - Members of other projects can no longer read a shared build in `trust.isolateProjects = true`. Diagnostic reports leave out jobs, failure messages and stored paths of other projects.
-- Overrides that use store paths for flake inputs need a path that the project stored or can read from a cache in `trust.isolateProjects = true`. The server refuses other store paths with `400`. Overrides from before the switch remain.
 - Shared builds stay shared with `trust.isolateProjects = true` for status, outputs and logs. A public cache can distribute only build logs from public projects. Build measurements and worker names in the statistics come only from projects that users can view.
 - `trust.isolateProjects` does not separate the Nix store of a worker. Projects without trust in each other need their own workers.
 

@@ -15,7 +15,6 @@ use gradient_fixtures::ids::task_id;
 use gradient_fixtures::mock::mock_db;
 use gradient_fixtures::rows::{admin_role, project, project_member, task};
 use gradient_fixtures::test_date;
-use gradient_test_support::state::TestState;
 use gradient_test_support::web::{make_test_server, make_token, with_auth};
 use gradient_types::SessionId;
 use gradient_types::consts::BASE_ROLE_ADMIN_ID;
@@ -115,45 +114,6 @@ async fn create_then_list_returns_one() {
         body["message"]["url"],
         "github:NixOS/nixpkgs/nixos-unstable"
     );
-}
-
-#[tokio::test]
-async fn create_flake_input_override_requires_store_path_access() {
-    const STORED: &str = "0123456789abcdfghijklmnpqrsvwxyz";
-    let create_override = async |allowed: &[&str]| {
-        let session_id = SessionId::now_v7();
-        let db = with_task_edit(with_auth(mock_db(), session_id))
-            .append_query_results([allowed
-                .iter()
-                .map(|hash| {
-                    std::collections::BTreeMap::from([(
-                        "hash",
-                        sea_orm::Value::String(Some((*hash).to_owned())),
-                    )])
-                })
-                .collect::<Vec<_>>()])
-            .append_query_results([Vec::<task_flake_input_override::Model>::new()])
-            .append_query_results([vec![nixpkgs_override_row()]]);
-        TestState::new()
-            .web_db(db.into_connection())
-            .config(|c| c.trust.isolate_projects = true)
-            .server()
-            .post(BASE_URL)
-            .add_header(
-                "authorization",
-                format!("Bearer {}", make_token(session_id)),
-            )
-            .json(&serde_json::json!({
-                "input_name": "nixpkgs",
-                "url": format!("path:/nix/store/{STORED}-source")
-            }))
-            .await
-    };
-
-    let refused = create_override(&[]).await;
-    refused.assert_status_bad_request();
-    assert!(refused.text().contains(STORED), "{}", refused.text());
-    create_override(&[STORED]).await.assert_status_ok();
 }
 
 #[tokio::test]

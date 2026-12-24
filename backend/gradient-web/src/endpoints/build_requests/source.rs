@@ -90,7 +90,6 @@ pub async fn post_source(
         let options = check_build_request_before_archive(
             &db,
             &project,
-            &caller,
             BuildRequestOptions {
                 target,
                 input_overrides: Vec::new(),
@@ -294,7 +293,6 @@ pub async fn source_finalize(
     let options = check_build_request_before_archive(
         &db,
         &project,
-        &caller,
         BuildRequestOptions {
             target: body.target,
             input_overrides,
