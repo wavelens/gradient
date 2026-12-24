@@ -1159,6 +1159,68 @@ async fn fork_push_arriving_before_approval_comment_webhook_approves_nothing_sta
 }
 
 #[tokio::test]
+async fn pull_requests_of_a_task_with_an_ssh_address_and_own_port_store_whether_they_come_from_a_fork()
+ {
+    let secret = "webhook-secret-plaintext";
+    let head_sha = "abcdef0123456789abcdef0123456789abcdef01";
+    for (head_repository, is_fork) in [("external/repo", true), ("test-org/repo", false)] {
+        let s =
+            set_up_test_database_and_mock_gitea_repository_for_pull_request_with_required_approval_and_write_permission(
+                secret, 0,
+            )
+            .await;
+        let host = s.git_host.address().ip();
+        let ssh_repository = format!("ssh://git@{host}:2222/test-org/repo");
+        s.db.execute(&format!("UPDATE task SET repository = '{ssh_repository}'"))
+            .await;
+        let body = build_gitea_pull_request_webhook_json_body(
+            "opened",
+            "external",
+            head_sha,
+            "https://gitea.example.com/test-org/repo",
+        )
+        .replace("external/repo", head_repository);
+        let hook_path = format!("/api/v1/hooks/{}", s.connection.id);
+        let send = || {
+            post_signed_gitea_webhook_with_event_name(
+                &s.server,
+                &hook_path,
+                "pull_request",
+                secret,
+                body.as_bytes(),
+            )
+        };
+        let mut response = send().await;
+        if is_fork {
+            let waiting = &s
+                .db
+                .rows::<gradient_entity::fork_pull_request_approval::Entity>()
+                .await[0];
+            gradient_db::fork_pull_request_approvals::mark_pull_request_approval_approved(
+                &s.db.connection(),
+                waiting.id,
+                "maintainer",
+            )
+            .await
+            .unwrap();
+            response = send().await;
+        }
+
+        assert_webhook_queued_one_evaluation_and_evaluation_row_exists(&s.db, &response).await;
+        let stored = &s.db.rows::<evaluation::Entity>().await[0];
+        assert_eq!(
+            (
+                stored.is_from_fork_pull_request,
+                stored.repository.as_str(),
+                stored.branch.as_str(),
+            ),
+            (is_fork, ssh_repository.as_str(), "pull/7")
+        );
+        s.db.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn a_late_event_of_an_older_fork_commit_keeps_the_head_commit_waiting() {
     let secret = "webhook-secret-plaintext";
     let s =
@@ -1239,7 +1301,9 @@ async fn bare_approve_ten_minutes_after_recorded_head_commit_approves_and_starts
             true
         )]
     );
-    assert_eq!(s.db.rows::<evaluation::Entity>().await.len(), 1);
+    let evaluations = s.db.rows::<evaluation::Entity>().await;
+    assert_eq!(evaluations.len(), 1);
+    assert!(evaluations[0].is_from_fork_pull_request);
     s.git_host.verify().await;
     s.db.finish().await;
 }

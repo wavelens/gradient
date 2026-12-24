@@ -80,6 +80,7 @@ mod m20270318_000000_git_hosts_add_base_branch_and_drop_open_pr_state;
 mod m20270319_000000_git_hosts_add_git_credential_hosts_to_project;
 mod m20270320_000000_git_hosts_add_pending_approval_and_installer_github_user_id;
 mod m20270321_000000_git_hosts_add_first_failed_at_to_pending_delivery;
+mod m20270322_000000_git_hosts_add_and_fill_evaluation_is_from_fork_pull_request;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -247,6 +248,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270319_000000_git_hosts_add_git_credential_hosts_to_project::Migration),
             Box::new(m20270320_000000_git_hosts_add_pending_approval_and_installer_github_user_id::Migration),
             Box::new(m20270321_000000_git_hosts_add_first_failed_at_to_pending_delivery::Migration),
+            Box::new(m20270322_000000_git_hosts_add_and_fill_evaluation_is_from_fork_pull_request::Migration),
         ]
     }
 }

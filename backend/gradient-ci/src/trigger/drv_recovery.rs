@@ -57,6 +57,7 @@ pub async fn trigger_drv_recovery<C: ConnectionTrait>(
         only_evaluate: stuck.only_evaluate,
         allows_project_credentials_and_privileged_actions: stuck
             .allows_project_credentials_and_privileged_actions,
+        is_from_fork_pull_request: stuck.is_from_fork_pull_request,
         flake_generated: stuck.flake_generated,
         commit_was_branch_head: stuck.commit_was_branch_head,
         excluded_from_task_status: stuck.excluded_from_task_status,

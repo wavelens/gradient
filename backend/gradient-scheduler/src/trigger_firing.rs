@@ -441,6 +441,7 @@ pub(crate) async fn apply_to_task(
             manual: false,
             honors_skip_marker: trigger_config_honors_skip_marker(cfg),
             code_trust: EvaluationCodeTrust::CodeWithProjectCredentials,
+            is_from_fork_pull_request: false,
             repository_override: None,
             wildcard_override: None,
             source_comment: None,

@@ -158,6 +158,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
     walk_mode: WalkMode,
     commit_was_branch_head: bool,
     code_trust: &EvaluationCodeTrust,
+    is_from_fork_pull_request: bool,
 ) -> Result<MEvaluation, TriggerError> {
     if !concurrent {
         ensure_no_active_evaluation(db, task.id, &branch).await?;
@@ -205,6 +206,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
         waiting_reason: waiting_reason.map(|reason| reason.to_json()),
         allows_project_credentials_and_privileged_actions: code_trust
             .allows_project_credentials_and_privileged_actions(),
+        is_from_fork_pull_request,
         previous,
         created_at: now,
         updated_at: now,

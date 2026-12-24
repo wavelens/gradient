@@ -314,6 +314,7 @@ async fn dispatched_parent(
         Some(allowed) => {
             let parent_evaluation = gradient_entity::evaluation::Model {
                 allows_project_credentials_and_privileged_actions: allowed,
+                is_from_fork_pull_request: true,
                 ..queued_evaluation(task_id, commit_model.id)
             };
             db.append_query_results([vec![gradient_entity::exec_job::Model {
@@ -377,9 +378,18 @@ async fn a_build_request_from_a_job_names_its_parent_job() {
         sea_orm::Value::Bool(Some(true))
     );
 
+    assert_eq!(
+        from_job["is_from_fork_pull_request"],
+        sea_orm::Value::Bool(Some(true))
+    );
+
     let (db, auth) = signed_in();
     let from_user = dispatched_parent(db, &auth, None, json!({})).await;
     assert_eq!(from_user["parent_exec_job"], sea_orm::Value::Uuid(None));
+    assert_eq!(
+        from_user["is_from_fork_pull_request"],
+        sea_orm::Value::Bool(Some(false))
+    );
     assert_eq!(
         from_user["allows_project_credentials_and_privileged_actions"],
         sea_orm::Value::Bool(Some(true))

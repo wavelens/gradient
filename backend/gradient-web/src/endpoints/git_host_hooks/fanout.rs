@@ -547,6 +547,8 @@ where
             manual,
             honors_skip_marker,
             code_trust,
+            is_from_fork_pull_request: pr_require_approval.is_some()
+                && approval_ctx.as_ref().and_then(|ctx| ctx.is_fork) != Some(false),
             repository_override: repository_override.clone(),
             wildcard_override: wildcard_override.clone(),
             source_comment: source_comment.clone(),

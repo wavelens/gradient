@@ -293,20 +293,34 @@ pub(super) struct BuildRequestSource {
     pub base: Option<(String, Vec<u8>)>,
 }
 
-async fn parent_exec_job_evaluation_allows_project_credentials<C: ConnectionTrait>(
+#[derive(Debug, Clone, Copy)]
+struct BuildRequestTrust {
+    allows_project_credentials_and_privileged_actions: bool,
+    is_from_fork_pull_request: bool,
+}
+
+async fn lock_job_and_load_credentials_allowed<C: ConnectionTrait>(
     db: &C,
     job: gradient_types::ExecJobId,
-) -> Result<bool, sea_orm::DbErr> {
+) -> Result<BuildRequestTrust, sea_orm::DbErr> {
+    let untrusted = BuildRequestTrust {
+        allows_project_credentials_and_privileged_actions: false,
+        is_from_fork_pull_request: true,
+    };
     let Some(job) = EExecJob::find_by_id(job)
         .lock(LockType::NoKeyUpdate)
         .one(db)
         .await?
     else {
-        return Ok(false);
+        return Ok(untrusted);
     };
     Ok(by_id::<EEvaluation, _>(db, job.evaluation)
         .await?
-        .is_some_and(|evaluation| evaluation.allows_project_credentials_and_privileged_actions))
+        .map_or(untrusted, |evaluation| BuildRequestTrust {
+            allows_project_credentials_and_privileged_actions: evaluation
+                .allows_project_credentials_and_privileged_actions,
+            is_from_fork_pull_request: evaluation.is_from_fork_pull_request,
+        }))
 }
 
 async fn refuse_when_build_limits_reached<C: ConnectionTrait>(
@@ -362,13 +376,25 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
     )
     .await?;
 
-    let allows_project_credentials_and_privileged_actions = match source.parent_exec_job {
+    let BuildRequestTrust {
+        allows_project_credentials_and_privileged_actions,
+        is_from_fork_pull_request,
+    } = match source.parent_exec_job {
         Some(job) => {
-            let allowed = parent_exec_job_evaluation_allows_project_credentials(tx, job).await?;
-            refuse_when_build_limits_reached(tx, &config.build, job, allowed).await?;
-            allowed
+            let trust = lock_job_and_load_credentials_allowed(tx, job).await?;
+            refuse_when_build_limits_reached(
+                tx,
+                &config.build,
+                job,
+                trust.allows_project_credentials_and_privileged_actions,
+            )
+            .await?;
+            trust
         }
-        None => true,
+        None => BuildRequestTrust {
+            allows_project_credentials_and_privileged_actions: true,
+            is_from_fork_pull_request: false,
+        },
     };
     let (base_repository, base_commit_hash) = source.base.unzip();
     let now_ts = now();
@@ -386,6 +412,7 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
             parent_exec_job: source.parent_exec_job,
             run_options: source.run_options,
             allows_project_credentials_and_privileged_actions,
+            is_from_fork_pull_request,
             base_repository,
             base_commit_hash,
             created_at: now_ts,

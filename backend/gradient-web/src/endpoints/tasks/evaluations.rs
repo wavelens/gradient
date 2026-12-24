@@ -490,6 +490,7 @@ async fn evaluate_commit(
         walk_mode,
         false,
         &gradient_ci::EvaluationCodeTrust::CodeWithProjectCredentials,
+        false,
     )
     .await
     .map_err(|e| match e {

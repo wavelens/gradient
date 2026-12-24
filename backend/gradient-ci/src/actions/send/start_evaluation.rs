@@ -151,6 +151,7 @@ pub(crate) async fn queue_evaluation<C: ConnectionTrait>(
         WalkMode::default(),
         true,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
+        false,
     )
     .await
     .map_err(|e| anyhow!("queue the evaluation: {e}"))?;

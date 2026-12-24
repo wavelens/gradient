@@ -60,6 +60,7 @@ pub struct ApplyInput {
     pub manual: bool,
     pub honors_skip_marker: bool,
     pub code_trust: EvaluationCodeTrust,
+    pub is_from_fork_pull_request: bool,
     pub repository_override: Option<RepositoryUrl>,
     pub wildcard_override: Option<String>,
     pub source_comment: Option<serde_json::Value>,
@@ -152,6 +153,7 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
         input.walk_mode,
         true,
         &input.code_trust,
+        input.is_from_fork_pull_request,
     )
     .await
     {

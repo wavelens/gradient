@@ -55,6 +55,7 @@ async fn trigger_records_the_requested_walk_mode() {
         WalkMode::Full,
         true,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
+        false,
     )
     .await
     .unwrap();
@@ -109,6 +110,7 @@ async fn trigger_evaluation_explicit_commit_sets_commit_was_branch_head_false() 
         WalkMode::Pruned,
         false,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
+        false,
     )
     .await
     .unwrap();
@@ -167,6 +169,7 @@ async fn only_branch_head_run_sets_task_status() {
             WalkMode::Full,
             commit_was_branch_head,
             &EvaluationCodeTrust::CodeWithProjectCredentials,
+            false,
         )
         .await
         .unwrap();
@@ -246,6 +249,7 @@ async fn trigger_drops_dangling_last_evaluation_pointer() {
         WalkMode::Pruned,
         true,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
+        false,
     )
     .await;
     assert!(result.is_ok(), "expected Ok, got: {:?}", result.err());
@@ -276,6 +280,7 @@ async fn trigger_already_in_progress() {
         WalkMode::Pruned,
         true,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
+        false,
     )
     .await;
     assert!(matches!(result, Err(TriggerError::AlreadyInProgress)));
@@ -1012,6 +1017,7 @@ async fn retry_and_drv_recovery_keep_the_generated_flake_and_its_channel_pins() 
         .evaluation_option(|e| {
             e.flake_generated = true;
             e.commit_was_branch_head = true;
+            e.is_from_fork_pull_request = true;
             e.run_options = Some(RunOptions {
                 interactive: true,
                 cpus: Some(4),
@@ -1071,6 +1077,7 @@ async fn retry_and_drv_recovery_keep_the_generated_flake_and_its_channel_pins() 
     let pins = db.rows::<EEvaluationChannelPin>().await;
     let overrides = db.rows::<EEvaluationFlakeInputOverride>().await;
     for copy in [&retry, &recovery] {
+        assert!(copy.is_from_fork_pull_request);
         let copied: Vec<_> = overrides
             .iter()
             .filter(|o| o.evaluation == copy.id)

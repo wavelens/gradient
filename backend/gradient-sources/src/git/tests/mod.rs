@@ -497,6 +497,25 @@ fn a_commit_only_on_a_pull_request_ref_is_checked_out() {
 }
 
 #[test]
+fn a_pull_request_commit_missing_in_the_repository_is_an_error_naming_the_commit() {
+    let base = tempfile::TempDir::new().unwrap();
+    let repo = git2::Repository::init(base.path().join("repo")).unwrap();
+    commit_file(&repo, "refs/heads/main", "main");
+    let (_daemon, url) = start_git_daemon(base.path());
+    let missing = "abcdef0123456789abcdef0123456789abcdef01";
+
+    let error = checkout_commit(
+        &url,
+        missing,
+        SubmoduleFetch::Skip,
+        &GitOperationCredentials::default(),
+    )
+    .unwrap_err();
+
+    assert!(format!("{error:#}").contains(missing), "{error:#}");
+}
+
+#[test]
 fn a_commit_lands_in_the_given_directory() {
     let origin = tempfile::TempDir::new().unwrap();
     let repo = git2::Repository::init(origin.path()).unwrap();

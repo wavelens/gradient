@@ -239,6 +239,7 @@ pub struct Model {
     pub aborted_by_api_key_id: Option<ApiId>,
     pub superseded_by: Option<EvaluationId>,
     pub allows_project_credentials_and_privileged_actions: bool,
+    pub is_from_fork_pull_request: bool,
     pub base_repository: Option<String>,
     pub base_commit_hash: Option<Vec<u8>>,
     pub flake_generated: bool,

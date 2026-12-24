@@ -44,8 +44,7 @@ crate::sql! {
          p.name AS project_name, tk.name AS task_name, \
          COALESCE(ev.started_by, tk.created_by) AS acting_user, \
          ev.allows_project_credentials_and_privileged_actions, \
-         (ev.branch LIKE 'pull/%' AND ev.repository <> tk.repository) \
-              AS is_from_fork_pull_request \
+         ev.is_from_fork_pull_request \
          FROM exec_job_token t \
          JOIN exec_job_attempt a ON a.id = t.attempt \
          JOIN exec_job j ON j.id = a.exec_job \
@@ -144,13 +143,25 @@ mod tests {
         assert_eq!(listed.len(), 3);
         assert_eq!(listed.iter().filter(|t| t.revoked).count(), 1);
 
-        db.execute(
-            "UPDATE evaluation SET branch = 'pull/7', repository = 'https://example.com/fork/repo'",
-        )
-        .await;
-        let of_fork = resolve(&conn, "live", now).await.unwrap();
-
-        assert_eq!(of_fork.map(|t| t.is_from_fork_pull_request), Some(true));
+        for (stored_fact, expected) in [(true, true), (false, false)] {
+            db.execute(&format!(
+                "UPDATE evaluation SET branch = 'pull/7', is_from_fork_pull_request = {stored_fact}"
+            ))
+            .await;
+            for task_repository in [
+                "ssh://git@gitea.example:2222/o/r",
+                "https://gitea.example/new/r",
+            ] {
+                db.execute(&format!("UPDATE task SET repository = '{task_repository}'"))
+                    .await;
+                let resolved = resolve(&conn, "live", now).await.unwrap();
+                assert_eq!(
+                    resolved.map(|t| t.is_from_fork_pull_request),
+                    Some(expected),
+                    "{task_repository}"
+                );
+            }
+        }
         db.finish().await;
     }
 }

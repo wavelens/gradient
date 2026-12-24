@@ -62,6 +62,7 @@ pub(super) fn trigger_input(
         manual: false,
         honors_skip_marker: true,
         code_trust,
+        is_from_fork_pull_request: false,
         repository_override: None,
         wildcard_override: None,
         source_comment: None,

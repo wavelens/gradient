@@ -85,6 +85,7 @@ where
         only_evaluate: prev_eval.only_evaluate,
         allows_project_credentials_and_privileged_actions: prev_eval
             .allows_project_credentials_and_privileged_actions,
+        is_from_fork_pull_request: prev_eval.is_from_fork_pull_request,
         started_by: Some(started_by),
         walk_mode: prev_eval.walk_mode,
         building_started_at: (!retry_must_walk_again).then_some(now),

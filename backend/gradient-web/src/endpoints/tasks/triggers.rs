@@ -802,6 +802,7 @@ pub(super) async fn apply_now(
         manual: true,
         honors_skip_marker: false,
         code_trust: gradient_ci::EvaluationCodeTrust::CodeWithProjectCredentials,
+        is_from_fork_pull_request: false,
         repository_override: None,
         wildcard_override: request.wildcard_override,
         source_comment: None,

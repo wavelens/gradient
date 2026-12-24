@@ -190,6 +190,7 @@ pub(crate) async fn approve_approval_and_start_approved_commit_evaluation(
         manual: true,
         honors_skip_marker: false,
         code_trust: EvaluationCodeTrust::ForkPullRequestCodeApprovedForHeadCommit,
+        is_from_fork_pull_request: true,
         repository_override: pending.head_repo_clone_url.and_then(|url| url.parse().ok()),
         wildcard_override,
         source_comment: Some(source_comment),
