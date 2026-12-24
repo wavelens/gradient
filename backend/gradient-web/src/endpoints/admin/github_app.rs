@@ -8,7 +8,6 @@ use super::refusal::AdminRefusal;
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::ok_json;
-use crate::refusal::SharedRefusal;
 use anyhow::Context;
 use axum::extract::State;
 use axum::response::Redirect;
@@ -24,39 +23,6 @@ use std::sync::Arc;
 pub struct CallbackQuery {
     pub code: String,
     pub state: String,
-    pub host: Option<String>,
-}
-
-fn default_host() -> String {
-    "github.com".to_string()
-}
-
-pub fn clean_github_enterprise_host(raw: &str) -> Result<String, WebError> {
-    let trimmed = raw.trim();
-    let without_scheme = ["https://", "http://"]
-        .iter()
-        .find_map(|scheme| {
-            trimmed
-                .get(..scheme.len())
-                .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
-                .map(|_| &trimmed[scheme.len()..])
-        })
-        .unwrap_or(trimmed);
-    let host = without_scheme.trim_end_matches('/');
-
-    if host.is_empty() {
-        return Err(SharedRefusal::EmptyField("host").into());
-    }
-
-    let ok = host
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
-
-    if !ok {
-        return Err(AdminRefusal::InvalidHostCharacters.into());
-    }
-
-    Ok(host.to_owned())
 }
 
 pub fn clean_github_organization(raw: Option<&str>) -> Result<Option<String>, WebError> {
@@ -87,13 +53,12 @@ pub async fn request_manifest(
     Extension(user): Extension<MUser>,
     JsonBody(body): JsonBody<GithubAppManifestRequest>,
 ) -> WebResult<Json<BaseResponse<GithubAppManifestResponse>>> {
-    let host = clean_github_enterprise_host(&body.host.unwrap_or_else(default_host))?;
     let organization = clean_github_organization(body.organization.as_deref())?;
 
     let manifest = gradient_ci::github_app_manifest::build_manifest(&state.config.server.serve_url);
     let token = state.memory.manifest_state.issue_state(user.id).await;
     let post_url =
-        gradient_ci::github_app_manifest::manifest_post_url(&host, organization.as_deref(), &token);
+        gradient_ci::github_app_manifest::manifest_post_url(organization.as_deref(), &token);
 
     Ok(ok_json(GithubAppManifestResponse {
         manifest,
@@ -116,8 +81,6 @@ pub async fn callback(
     State(state): State<Arc<ServerState>>,
     Query(q): Query<CallbackQuery>,
 ) -> WebResult<Redirect> {
-    let host = clean_github_enterprise_host(&q.host.unwrap_or_else(default_host))?;
-
     let Some(user_id) = state
         .memory
         .manifest_state
@@ -129,7 +92,6 @@ pub async fn callback(
 
     let creds = gradient_ci::github_app_manifest::exchange_code(
         &state.admin_configured_endpoint_http_client,
-        &host,
         &q.code,
     )
     .await
@@ -172,34 +134,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clean_github_enterprise_host_accepts_normal_hosts() {
-        assert!(clean_github_enterprise_host("github.com").is_ok());
-        assert!(clean_github_enterprise_host("ghe.example.com").is_ok());
-        assert!(clean_github_enterprise_host("ghe-1.example.com").is_ok());
-    }
-
-    #[test]
-    fn clean_github_enterprise_host_removes_scheme_spaces_and_trailing_slashes() {
-        for raw in [
-            " https://ghe.example.com/ ",
-            "HTTP://ghe.example.com",
-            "ghe.example.com//",
-        ] {
-            assert_eq!(
-                clean_github_enterprise_host(raw).unwrap(),
-                "ghe.example.com"
-            );
-        }
-    }
-
-    #[test]
-    fn clean_github_enterprise_host_rejects_path_chars() {
-        assert!(clean_github_enterprise_host("evil.com/inject").is_err());
-        assert!(clean_github_enterprise_host("evil.com?x=1").is_err());
-        assert!(clean_github_enterprise_host("evil com").is_err());
-    }
-
-    #[test]
     fn an_empty_organization_means_the_personal_account() {
         assert_eq!(clean_github_organization(None).unwrap(), None);
         assert_eq!(clean_github_organization(Some("  ")).unwrap(), None);
@@ -215,11 +149,5 @@ mod tests {
     fn an_organization_with_path_characters_is_refused() {
         assert!(clean_github_organization(Some("acme/../evil")).is_err());
         assert!(clean_github_organization(Some("acme?x=1")).is_err());
-    }
-
-    #[test]
-    fn clean_github_enterprise_host_rejects_empty() {
-        assert!(clean_github_enterprise_host("").is_err());
-        assert!(clean_github_enterprise_host("https://").is_err());
     }
 }

@@ -1742,7 +1742,6 @@ export interface GiteaOAuthAppConfig {
 }
 
 export interface GithubAppManifestRequest {
-  host?: string | null;
   organization?: string | null;
 }
 

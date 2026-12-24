@@ -44,33 +44,22 @@ pub fn build_manifest(serve_url: &str) -> Value {
     })
 }
 
-pub fn manifest_post_url(host: &str, organization: Option<&str>, state: &str) -> String {
+pub fn manifest_post_url(organization: Option<&str>, state: &str) -> String {
     match organization {
         Some(organization) => {
-            format!("https://{host}/organizations/{organization}/settings/apps/new?state={state}")
+            format!(
+                "https://github.com/organizations/{organization}/settings/apps/new?state={state}"
+            )
         }
-        None => format!("https://{host}/settings/apps/new?state={state}"),
-    }
-}
-
-pub fn api_base_url(host: &str) -> String {
-    if host == "github.com" {
-        "https://api.github.com".to_string()
-    } else {
-        format!("https://{host}/api/v3")
+        None => format!("https://github.com/settings/apps/new?state={state}"),
     }
 }
 
 use anyhow::{Context, Result, bail};
 use tracing::debug;
 
-pub async fn exchange_code(
-    client: &reqwest::Client,
-    host: &str,
-    code: &str,
-) -> Result<ManifestResult> {
-    let base = api_base_url(host);
-    exchange_code_with_base(client, &base, code).await
+pub async fn exchange_code(client: &reqwest::Client, code: &str) -> Result<ManifestResult> {
+    exchange_code_with_base(client, gradient_git_host::GITHUB_API_URL, code).await
 }
 
 pub async fn exchange_code_with_base(
@@ -138,12 +127,12 @@ mod tests {
     #[test]
     fn an_app_for_an_organization_is_registered_in_its_settings() {
         assert_eq!(
-            manifest_post_url("github.com", None, "s1"),
+            manifest_post_url(None, "s1"),
             "https://github.com/settings/apps/new?state=s1"
         );
         assert_eq!(
-            manifest_post_url("ghe.example.com", Some("acme-corp"), "s1"),
-            "https://ghe.example.com/organizations/acme-corp/settings/apps/new?state=s1"
+            manifest_post_url(Some("acme-corp"), "s1"),
+            "https://github.com/organizations/acme-corp/settings/apps/new?state=s1"
         );
     }
 
@@ -154,19 +143,6 @@ mod tests {
         assert!(
             events.iter().any(|e| e == "pull_request_review"),
             "a native review approval must reach the approval gate: {events:?}"
-        );
-    }
-
-    #[test]
-    fn api_base_url_github_com() {
-        assert_eq!(api_base_url("github.com"), "https://api.github.com");
-    }
-
-    #[test]
-    fn api_base_url_enterprise() {
-        assert_eq!(
-            api_base_url("ghe.example.com"),
-            "https://ghe.example.com/api/v3"
         );
     }
 

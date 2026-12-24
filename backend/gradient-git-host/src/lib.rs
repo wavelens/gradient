@@ -18,6 +18,7 @@ pub mod reporter;
 pub mod repository_fit;
 pub mod webhook;
 
+pub use client::GITHUB_API_URL;
 pub use github_app::*;
 pub use pr::{BranchCommit, CommitFile, CommitIdent, PrRef};
 pub use provider::GitHostProvider;

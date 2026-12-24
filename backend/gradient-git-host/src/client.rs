@@ -14,7 +14,7 @@ use reqwest::{Method, Response, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use std::fmt;
 
-pub(crate) const GITHUB_API_URL: &str = "https://api.github.com";
+pub const GITHUB_API_URL: &str = "https://api.github.com";
 
 pub(crate) fn validated_public_github_api_base_url() -> ValidatedHttpBaseUrl {
     GITHUB_API_URL

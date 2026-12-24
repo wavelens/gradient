@@ -546,11 +546,6 @@ paths:
         required: true
         schema:
           type: string
-      - name: host
-        in: query
-        required: false
-        schema:
-          type: string
       responses:
         '302':
           description: Successful responses redirect to `/admin/git-host-connections?ready=1`.
@@ -23750,10 +23745,6 @@ components:
     GithubAppManifestRequest:
       type: object
       properties:
-        host:
-          type:
-          - string
-          - 'null'
         organization:
           type:
           - string

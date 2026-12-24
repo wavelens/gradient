@@ -222,6 +222,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - The evaluation list of a task has a new `evaluation_ids` filter.
 - `GET /board/jobs/counts` is new. The detail of a pending job has a new `pending_job` field.
 - `local_priority: null` can clear the local priority of a cache.
+- The admin API no longer accepts a GitHub Enterprise `host` for new GitHub Apps. Apps can only be created on github.com.
 - Cache subscriptions have a new `public` field. Caches have a new `public_caches_using_login` field.
 - Sign-ins with an unconfirmed email address now get the code `email_not_verified`.
 - Requests for a new verification email get the same response for every account.
