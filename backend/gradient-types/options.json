@@ -990,6 +990,26 @@
     "values": []
   },
   {
+    "group": "build",
+    "field": "max_timeout_secs",
+    "flag": "build-max-timeout-secs",
+    "env": "GRADIENT_BUILD_MAX_TIMEOUT_SECS",
+    "type": "u64",
+    "description": "Upper limit in seconds for the build timeout of every derivation, also of derivations that\ndisable their timeout. Set it to `0` to disable the limit.",
+    "default": "604800",
+    "values": []
+  },
+  {
+    "group": "build",
+    "field": "max_silent_secs",
+    "flag": "build-max-silent-secs",
+    "env": "GRADIENT_BUILD_MAX_SILENT_SECS",
+    "type": "u64",
+    "description": "Upper limit in seconds for the time without build output of every derivation, also of\nderivations that disable their `maxSilent` timeout. Set it to `0` to disable the limit.",
+    "default": "604800",
+    "values": []
+  },
+  {
     "group": "scheduler",
     "field": "scoring_policy",
     "flag": "scheduler-scoring-policy",

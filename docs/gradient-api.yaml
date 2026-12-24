@@ -3272,7 +3272,8 @@ paths:
         `GET /builds/{build}/download/{filename}` to share a link without exposing
         long-lived credentials.
 
-        Requires the caller to be a member of the project that owns the build.
+        Requires a signed-in caller who can read the build. Each download checks
+        again that the creator of the token can still read the build.
       operationId: getBuildDownloadToken
       parameters:
       - name: build
@@ -3319,7 +3320,9 @@ paths:
            `GET /builds/{build}/download-token` (1 h validity, safe to embed in URLs).
         3. `jwt_token` cookie or `Authorization: Bearer` header and the caller is a
            member of the owning project, or of any project with a build of the
-           same derivation.
+           same derivation unless `trust.isolateProjects` is on.
+
+        Files of a task with signing off require a role in the project.
       operationId: downloadBuildArtefact
       parameters:
       - name: build
@@ -3362,9 +3365,9 @@ paths:
         `nix-support/hydra-build-products` file. Each entry has a file type,
         filename, Nix store path, and file size in bytes.
 
-        Accessible without authentication when the owning project is public.
+        Accessible without authentication when the owning project is public. Files of a task with signing off are only listed for callers with a role in the project.
 
-        **Access:** Accessible to members of any project whose evaluation references this derivation (a derivation is built once and shared across projects via cache reachability). See `docs/src/concepts/overview.md#shared-builds`.
+        **Access:** Members of any project with a build of the same derivation can read this list, unless `trust.isolateProjects` is on. See `docs/src/concepts/overview.md#shared-builds`.
       operationId: getBuildDownloads
       parameters:
       - name: build
@@ -4797,7 +4800,7 @@ paths:
       tags:
       - caches
       summary: List cached NARs
-      description: Return a paginated list of NARs (cached store paths) with a current signature from this cache. Use `pinned=true` to list pinned paths only. Use `pinned=false` to list unpinned paths only. Public caches allow anonymous access. Other caches require `readStore`.
+      description: 'Return a paginated list of the NARs (cached store paths) that this cache signed. Callers with `writeStore` also get unsigned paths, marked with `signed: false`. Use `pinned=true` to list pinned paths only and `pinned=false` to list unpinned paths only. The name of the pinning user is only visible with `viewCache`. Public caches allow anonymous access. Other caches require `readStore`.'
       operationId: listCacheNars
       parameters:
       - name: cache
@@ -5004,6 +5007,7 @@ paths:
       summary: NAR aggregate statistics
       description: |-
         Returns aggregate counts and sizes for all NARs signed by this cache.
+        Callers with `writeStore` also get unsigned paths counted.
         Public caches allow anonymous access; otherwise requires `readStore`.
       operationId: getCacheNarStats
       parameters:
@@ -5040,6 +5044,7 @@ paths:
       description: |-
         Returns full metadata for a NAR signed by this cache, including references,
         deriver, content-addressed flag, fetch count, and signature presence.
+        The name of the pinning user is only visible with `viewCache`.
         Public caches allow anonymous access; otherwise requires `readStore`.
       operationId: getCacheNar
       parameters:
@@ -5785,7 +5790,7 @@ paths:
       tags:
       - caches
       summary: Get cache statistics
-      description: Returns bandwidth and hit statistics for the cache. Visible to anyone for public caches, and to cache members or members of any project subscribed to a private cache (matching `GET /caches/{cache}`); other callers receive `404`.
+      description: Returns bandwidth and hit statistics for the cache. Totals of stored paths include unsigned paths only for callers with `writeStore`. Visible to anyone for public caches, and to cache members or members of any project subscribed to a private cache (matching `GET /caches/{cache}`); other callers receive `404`.
       operationId: getCacheStats
       parameters:
       - name: cache
@@ -13310,7 +13315,8 @@ paths:
         Download the file specified by `nix-support/hydra-build-products` from the build of the specified entry point. The file is part of the current evaluation of the task. This evaluation is the latest run for the latest commit on the branch. Pull request evaluations, evaluations for pinned commits, evaluations for only some attributes and input updates never count. If no such evaluation is available, or the entry point or file is missing in that evaluation, return `404`.
 
         Authentication:
-        - **Public projects** - no credentials required.
+        - **Public projects** - no credentials required, except for a task with
+          signing off, whose files require a role in the project.
         - **Private projects** - supply `?token=GRADxxxx` (API key), **or**
           authenticate via `Authorization: Bearer` header / `jwt_token` session cookie.
 
@@ -25104,6 +25110,7 @@ components:
       - store_path
       - package
       - created_at
+      - signed
       properties:
         hash:
           type: string
@@ -25138,6 +25145,8 @@ components:
           type:
           - string
           - 'null'
+        signed:
+          type: boolean
     NarUploadForm:
       type: object
       required:
