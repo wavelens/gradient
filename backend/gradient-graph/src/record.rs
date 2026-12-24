@@ -11,7 +11,10 @@ use anyhow::{Context, Result, anyhow};
 use gradient_db::scheduling::dependency_graph::EvaluationDerivation;
 use gradient_db::{
     DbContext, MissingRow, WorkerDb,
-    status::{EvaluationFailure, insert_worker_message, update_evaluation_status_with_error},
+    status::{
+        EvaluationFailure, insert_evaluation_messages, insert_worker_message,
+        update_evaluation_status_with_error,
+    },
 };
 use gradient_entity::StorePath;
 use gradient_entity::build::BuildStatus;
@@ -1223,22 +1226,18 @@ impl BatchWriter<'_> {
 
     #[tracing::instrument(level = "debug", skip_all)]
     async fn record_eval_messages(&self, warnings: &[String], errors: &[String]) -> Result<()> {
-        let messages = warnings
+        let messages: Vec<(MessageLevel, String)> = warnings
             .iter()
-            .map(|warning| (MessageLevel::Warning, warning))
-            .chain(errors.iter().map(|error| (MessageLevel::Error, error)));
-        for (level, message) in messages {
-            insert_worker_message(
-                self.db(),
-                self.evaluation_id,
-                level,
-                message.clone(),
-                "nix-eval".to_owned(),
+            .map(|warning| (MessageLevel::Warning, warning.clone()))
+            .chain(
+                errors
+                    .iter()
+                    .map(|error| (MessageLevel::Error, error.clone())),
             )
+            .collect();
+        insert_evaluation_messages(self.db(), self.evaluation_id, &messages, "nix-eval")
             .await
-            .context("Recording of Evaluation Messages")?;
-        }
-        Ok(())
+            .context("Recording of Evaluation Messages")
     }
 
     #[tracing::instrument(level = "debug", skip_all)]

@@ -47,6 +47,6 @@ pub use evaluation_status::{
     update_evaluation_status, update_evaluation_status_with_error,
 };
 pub use logging::{
-    PhaseSubjectKind, enqueue_log_finalize, finalize_build_log, insert_worker_message,
-    record_phase_event, record_phase_events, report_worker_message,
+    PhaseSubjectKind, enqueue_log_finalize, finalize_build_log, insert_evaluation_messages,
+    insert_worker_message, record_phase_event, record_phase_events, report_worker_message,
 };

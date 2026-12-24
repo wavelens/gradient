@@ -43,6 +43,8 @@ use crate::messages::{
 use crate::policy::{self, FailureOutcome, OrphanedBuild};
 use crate::{continuation, exec};
 
+const MAX_MISSING_PRODUCT_PATHS_PER_WARNING: usize = 5;
+
 pub(crate) async fn apply(ctx: &DbContext, transition: Transition) -> Result<TransitionReport> {
     match transition {
         Transition::EvalStreamCompleted { evaluation } => {
@@ -684,20 +686,22 @@ pub(crate) async fn report_missing_artefacts(
         let Some(mapper) = load_store_path_mapper_for_evaluation(ctx, evaluation.id).await else {
             continue;
         };
-        for product in missing {
-            let Some(path) =
+        let paths: Vec<String> = missing
+            .iter()
+            .take(MAX_MISSING_PRODUCT_PATHS_PER_WARNING)
+            .filter_map(|product| {
                 map_stored_store_path_to_original_store_path(&mapper, evaluation.id, &product.path)
-            else {
-                continue;
-            };
-            EvaluationWarning::ArtefactMissing {
-                path: &path,
-                file_type: &product.file_type,
-                subtype: &product.subtype,
-            }
-            .report(&ctx.worker_db, evaluation.id)
-            .await;
+            })
+            .collect();
+        if paths.is_empty() {
+            continue;
         }
+        EvaluationWarning::ArtefactMissing {
+            missing: missing.len(),
+            paths: &paths,
+        }
+        .report(&ctx.worker_db, evaluation.id)
+        .await;
     }
     Ok(())
 }
@@ -998,17 +1002,10 @@ async fn orphaned_builds(
     cause: OrphanCause,
     observed_peak_ram_mb: &std::collections::HashMap<DerivationBuildId, u64>,
 ) -> Result<()> {
-    let rows = match EDerivationBuild::find()
+    let rows = EDerivationBuild::find()
         .filter(gradient_entity::derivation_build::Column::Id.is_in(shared_builds))
         .all(&ctx.worker_db)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            warn!(error = %e, "requeue orphaned builds: load failed");
-            return Ok(());
-        }
-    };
+        .await?;
 
     let building: Vec<_> = rows
         .into_iter()

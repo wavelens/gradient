@@ -210,6 +210,42 @@ async fn missing_hydra_build_product_warning_names_original_path_not_stored_path
 }
 
 #[tokio::test]
+async fn many_missing_products_of_a_report_store_one_warning_with_their_count() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    case.walk(case.tasked(e1, vec![content_addressed(A)]).await)
+        .await;
+
+    let output = BuildOutput {
+        products: (0..200)
+            .map(|i| BuildProduct {
+                file_type: "file".into(),
+                subtype: "doc".into(),
+                name: format!("file-{i}"),
+                path: format!("/nix/store/{A_OUT}-a/file-{i}"),
+                size: None,
+            })
+            .collect(),
+        ..realised(A_OUT, "a")
+    };
+    case.built_outputs(A, vec![output], false).await;
+
+    let messages: Vec<String> = case
+        .db
+        .rows::<evaluation_message::Entity>()
+        .await
+        .into_iter()
+        .map(|m| m.message)
+        .collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].starts_with("200 ") && messages[0].ends_with("file-4 and 195 more"),
+        "{messages:?}"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_substituted_report_without_products_keeps_the_recorded_products() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;

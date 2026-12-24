@@ -4,16 +4,44 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashSet;
+
 use super::build_log_upload::BuildLogChunkWriter;
 use crate::DbContext;
 use anyhow::{Context, Result};
 use gradient_entity::ids::BuildAttemptId;
 use gradient_types::*;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, Iterable, PaginatorTrait,
-    QueryFilter, QuerySelect,
+    ActiveEnum, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, Iterable,
+    PaginatorTrait, QueryFilter, QuerySelect, Value,
 };
 use tracing::{error, warn};
+
+const MAX_MESSAGES_PER_EVALUATION: usize = 10_000;
+const MAX_EVALUATION_MESSAGE_BYTES: usize = 64 * 1024;
+
+crate::sql! {
+    INSERT_EVALUATION_MESSAGES = r#"
+WITH fresh AS (
+    SELECT n.id, n.level, n.message, n.position
+    FROM unnest($2::uuid[], $3::int[], $4::text[]) WITH ORDINALITY AS n(id, level, message, position)
+    WHERE NOT EXISTS (SELECT 1 FROM evaluation_message m
+                      WHERE m.evaluation = $1 AND m.level = n.level AND m.message = n.message)
+), stored AS (
+    INSERT INTO evaluation_message (id, evaluation, level, message, source, created_at)
+    SELECT f.id, $1, f.level, f.message, $5, $6
+    FROM fresh f
+    ORDER BY f.position
+    LIMIT (SELECT greatest(0, $7::bigint - count(*)) FROM evaluation_message WHERE evaluation = $1)
+    RETURNING id
+)
+SELECT (SELECT count(*) FROM fresh) > (SELECT count(*) FROM stored) AS some_dropped
+"#,
+        params = [
+            EvaluationId, NewUuids(16), Ints(1, 16), Texts("evaluation warning", 16),
+            Text("nix-eval"), Now, Int(10_000),
+        ];
+}
 
 fn build_log_writer(ctx: &DbContext) -> BuildLogChunkWriter {
     BuildLogChunkWriter::new(
@@ -176,10 +204,7 @@ pub(super) async fn insert_evaluation_message<C: ConnectionTrait>(
     message: String,
     source: Option<String>,
 ) -> Result<(), sea_orm::DbErr> {
-    let message =
-        gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text(
-            &message,
-        );
+    let message = storable_message_text(&message);
     let recorded = EEvaluationMessage::find()
         .filter(CEvaluationMessage::Evaluation.eq(evaluation_id))
         .filter(CEvaluationMessage::Level.eq(level.clone()))
@@ -204,6 +229,19 @@ pub(super) async fn insert_evaluation_message<C: ConnectionTrait>(
     Ok(())
 }
 
+fn storable_message_text(message: &str) -> String {
+    let mut text =
+        gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text(
+            message,
+        )
+        .replace('\0', "");
+    if text.len() > MAX_EVALUATION_MESSAGE_BYTES {
+        text.truncate(text.floor_char_boundary(MAX_EVALUATION_MESSAGE_BYTES));
+        text.push_str(" [truncated]");
+    }
+    text
+}
+
 pub async fn insert_worker_message<C: ConnectionTrait>(
     db: &C,
     evaluation_id: EvaluationId,
@@ -211,7 +249,55 @@ pub async fn insert_worker_message<C: ConnectionTrait>(
     message: String,
     source: String,
 ) -> Result<(), sea_orm::DbErr> {
-    insert_evaluation_message(db, evaluation_id, level, message, Some(source)).await
+    insert_evaluation_messages(db, evaluation_id, &[(level, message)], &source).await
+}
+
+pub async fn insert_evaluation_messages<C: ConnectionTrait>(
+    db: &C,
+    evaluation_id: EvaluationId,
+    messages: &[(MessageLevel, String)],
+    source: &str,
+) -> Result<(), sea_orm::DbErr> {
+    let mut texts_by_level = HashSet::new();
+    let (levels, texts): (Vec<i32>, Vec<String>) = messages
+        .iter()
+        .map(|(level, message)| (level.to_value(), storable_message_text(message)))
+        .filter(|row| texts_by_level.insert(row.clone()))
+        .take(MAX_MESSAGES_PER_EVALUATION + 1)
+        .unzip();
+    if texts.is_empty() {
+        return Ok(());
+    }
+
+    let ids: Vec<uuid::Uuid> = texts
+        .iter()
+        .map(|_| EvaluationMessageId::now_v7().into_inner())
+        .collect();
+    let some_dropped = db
+        .query_one_raw(INSERT_EVALUATION_MESSAGES.bind([
+            evaluation_id.into_inner().into(),
+            ids.into(),
+            levels.into(),
+            texts.into(),
+            source.to_owned().into(),
+            Value::ChronoDateTime(Some(gradient_types::now())),
+            (MAX_MESSAGES_PER_EVALUATION as i64).into(),
+        ]))
+        .await?
+        .map(|row| row.try_get::<bool>("", "some_dropped"))
+        .transpose()?
+        .unwrap_or(false);
+    if some_dropped {
+        insert_evaluation_message(
+            db,
+            evaluation_id,
+            MessageLevel::Warning,
+            "This evaluation has too many messages. The server dropped the rest.".to_owned(),
+            Some("scheduler".to_owned()),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn report_worker_message(
@@ -244,6 +330,50 @@ mod tests {
             .await;
         let [attempt] = db.attempts(LOGGED).await.try_into().expect("one attempt");
         (db, attempt.id)
+    }
+
+    #[tokio::test]
+    async fn messages_over_the_limit_leave_one_row_that_says_so() {
+        let evaluation = EvaluationId::now_v7();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .into_database()
+            .await;
+        let connection = db.connection();
+        let warnings = |texts: std::ops::Range<usize>| -> Vec<(MessageLevel, String)> {
+            texts
+                .map(|i| (MessageLevel::Warning, format!("warning {i}")))
+                .collect()
+        };
+        let stored = || async { db.rows::<EEvaluationMessage>().await.len() };
+        let insert = |messages: Vec<(MessageLevel, String)>| {
+            let connection = &connection;
+            async move {
+                insert_evaluation_messages(connection, evaluation, &messages, "nix-eval")
+                    .await
+                    .unwrap();
+            }
+        };
+
+        insert(warnings(0..MAX_MESSAGES_PER_EVALUATION - 1)).await;
+        insert(warnings(0..10)).await;
+        assert_eq!(stored().await, MAX_MESSAGES_PER_EVALUATION - 1);
+
+        insert(warnings(5..MAX_MESSAGES_PER_EVALUATION + 20)).await;
+        assert_eq!(stored().await, MAX_MESSAGES_PER_EVALUATION + 1);
+
+        insert(warnings(20_000..20_010)).await;
+        assert_eq!(stored().await, MAX_MESSAGES_PER_EVALUATION + 1);
+        db.finish().await;
+    }
+
+    #[test]
+    fn a_long_message_is_cut_and_a_nul_byte_is_removed() {
+        let text =
+            storable_message_text(&format!("a\0{}", "é".repeat(MAX_EVALUATION_MESSAGE_BYTES)));
+
+        assert!(text.starts_with("aé") && text.ends_with(" [truncated]"));
+        assert!(text.len() <= MAX_EVALUATION_MESSAGE_BYTES + " [truncated]".len());
     }
 
     #[tokio::test]

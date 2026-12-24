@@ -24,13 +24,10 @@ pub enum EvaluationWarning<'a> {
     )]
     NoWorker { unmet: &'a [UnmetRequirement] },
     #[error(
-        "artefact {path} ({file_type} {subtype}) is declared in hydra-build-products but missing from the build output"
+        "{missing} artefact(s) declared in hydra-build-products but missing from the build output: {}",
+        first_paths(.paths, .missing)
     )]
-    ArtefactMissing {
-        path: &'a str,
-        file_type: &'a str,
-        subtype: &'a str,
-    },
+    ArtefactMissing { missing: usize, paths: &'a [String] },
     #[error("substitution of {store_path} exhausted after {misses} misses; it will be built")]
     SubstitutionExhausted { store_path: &'a str, misses: i64 },
     #[error("target '{attr}' matched no derivations in the flake")]
@@ -43,6 +40,14 @@ fn systems(unmet: &[UnmetRequirement]) -> String {
     let systems: Vec<String> = unmet.iter().map(ToString::to_string).collect();
 
     systems.join("; ")
+}
+
+fn first_paths(paths: &[String], missing: &usize) -> String {
+    let listed = paths.join(", ");
+    match missing.saturating_sub(paths.len()) {
+        0 => listed,
+        more => format!("{listed} and {more} more"),
+    }
 }
 
 impl EvaluationWarning<'_> {
