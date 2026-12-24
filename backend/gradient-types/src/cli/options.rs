@@ -154,6 +154,7 @@ mod tests {
             sorted,
             [
                 "database-url",
+                "email-unregistered-recipient-domains",
                 "eval-allowed-uri-prefixes",
                 "gitea-app-instance-base-url",
                 "metrics-otlp-endpoint",

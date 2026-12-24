@@ -323,16 +323,19 @@ async fn dispatched_parent(
                 started_by: Some(starter()),
                 ..queued_evaluation(task_id, commit_model.id)
             };
-            db.append_query_results([vec![gradient_entity::exec_job::Model {
-                id: job_id(),
-                ..Default::default()
-            }]])
-            .append_query_results([vec![count_row("levels", 1)]])
-            .append_query_results([vec![count_row("num_items", 0)]]),
-        false => db,
+            db.append_query_results([vec![commit_model.clone()]])
+                .append_query_results([vec![gradient_entity::exec_job::Model {
+                    id: job_id(),
+                    evaluation: parent_evaluation.id,
+                    ..Default::default()
+                }]])
+                .append_query_results([vec![parent_evaluation]])
+                .append_query_results([vec![count_row("levels", 1)]])
+                .append_query_results([vec![count_row("num_items", 0)]])
+        }
+        None => db.append_query_results([vec![commit_model.clone()]]),
     };
     let db = db
-        .append_query_results([vec![commit_model.clone()]])
         .append_exec_results([executed()])
         .append_query_results([vec![queued_evaluation(task_id, commit_model.id)]])
         .append_exec_results([executed()])
@@ -450,8 +453,6 @@ async fn build_requests_of_a_job_stop_at_the_depth_limit_and_the_count_limit() {
         let task = model_to_row_with_was_inserted(build_request_task(task_id), true);
         let mut db = job_token_auth(allowed)
             .append_query_results([vec![upload_session(upload, vec![], false, false)]])
-            .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
-            .append_query_results([vec![write_role()]])
             .append_query_results([vec![gradient_fixtures::rows::project()]])
             .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
             .append_query_results([vec![task]])
