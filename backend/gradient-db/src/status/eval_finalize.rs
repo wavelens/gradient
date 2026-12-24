@@ -9,7 +9,10 @@ use crate::DbContext;
 use crate::evaluations::EvaluationItemFailureAndAbortFlags;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect,
+};
 use tracing::info;
 
 /// The counters are only answering "not yet".
@@ -140,11 +143,31 @@ pub async fn finalize_evals_for_derivations(
     let evaluations =
         crate::graph::reachability::evals_referencing_derivations(&ctx.worker_db, derivations)
             .await?;
-    for evaluation_id in evaluations {
+    for evaluation_id in unfinished_evaluations(&ctx.worker_db, &evaluations).await? {
         check_evaluation_done(ctx, evaluation_id).await?;
     }
 
     Ok(())
+}
+
+pub(super) async fn unfinished_evaluations<C: ConnectionTrait>(
+    db: &C,
+    evaluations: &[EvaluationId],
+) -> Result<Vec<EvaluationId>, DbErr> {
+    crate::fetch_in_chunks(evaluations, |chunk| async move {
+        EEvaluation::find()
+            .select_only()
+            .column(CEvaluation::Id)
+            .filter(CEvaluation::Id.is_in(chunk))
+            .filter(
+                CEvaluation::Status.is_in([EvaluationStatus::Building, EvaluationStatus::Waiting]),
+            )
+            .order_by_asc(CEvaluation::Id)
+            .into_tuple()
+            .all(db)
+            .await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -216,6 +239,34 @@ mod tests {
 
     fn status_value(status: EvaluationStatus) -> String {
         format!("{:?}", Value::Int(Some(status as i32)))
+    }
+
+    #[tokio::test]
+    async fn only_building_and_waiting_evaluations_are_unfinished() {
+        let ids: [EvaluationId; 4] = std::array::from_fn(|_| EvaluationId::now_v7());
+        let db = [
+            (ids[0], EvaluationStatus::Building),
+            (ids[1], EvaluationStatus::Completed),
+            (ids[2], EvaluationStatus::Waiting),
+            (ids[3], EvaluationStatus::EvaluatingFlake),
+        ]
+        .into_iter()
+        .fold(
+            gradient_fixtures::shape::shape(),
+            |shape, (evaluation, status)| shape.evaluation(evaluation).evaluation_status(status),
+        )
+        .into_database()
+        .await;
+
+        let mut unfinished = unfinished_evaluations(&db.connection(), &ids)
+            .await
+            .expect("the query runs");
+        unfinished.sort_unstable();
+
+        db.finish().await;
+        let mut expected = [ids[0], ids[2]];
+        expected.sort_unstable();
+        assert_eq!(unfinished, expected);
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::NaiveDateTime;
 use gradient_entity::cluster_job::{ClusterJobStatus, Entity as EClusterJob, Model as MClusterJob};
 use gradient_entity::cluster_member::{Entity as EClusterMember, Model as MClusterMember};
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::{self, ExecJobStatus};
 use gradient_entity::ids::{ClusterJobId, ClusterMemberId};
 use gradient_types::exec::{ExecDefaults, ExecSpec, exec_image_attr};
@@ -26,6 +27,7 @@ use std::sync::LazyLock;
 
 const CLUSTER_RETRY_BUDGET: i32 = 3;
 const NODE_ROLE: &str = "node";
+const ROWS_PER_INSERT: usize = 1_000;
 
 #[derive(Debug, FromQueryResult)]
 struct Candidate {
@@ -45,11 +47,14 @@ static CANDIDATES_SQL: LazyLock<String> = LazyLock::new(|| {
          FROM entry_point e \
          JOIN derivation d ON d.id = e.derivation \
          JOIN evaluation ev ON ev.id = e.evaluation AND NOT ev.only_evaluate \
+              AND ev.status IN ({building}) \
          LEFT JOIN entry_point img ON img.evaluation = e.evaluation \
               AND img.eval = e.eval || '{image_suffix}' \
          WHERE e.evaluation = $1 AND e.exec IS NOT NULL \
          AND NOT EXISTS (SELECT 1 FROM exec_job r WHERE r.entry_point = e.id)",
         image_suffix = exec_image_attr(""),
+        building =
+            crate::sql::status::eval_in(&[EvaluationStatus::Building, EvaluationStatus::Waiting,]),
     )
 });
 
@@ -123,14 +128,19 @@ where
         .collect();
 
     let txn = db.begin().await?;
-    let created = EExecJob::insert_many(rows)
-        .on_conflict(
-            OnConflict::columns([CExecJob::EntryPoint, CExecJob::NodeIndex])
-                .do_nothing()
-                .to_owned(),
-        )
-        .exec_with_returning(&txn)
-        .await?;
+    let mut created = Vec::with_capacity(rows.len());
+    for chunk in rows.chunks(ROWS_PER_INSERT) {
+        created.extend(
+            EExecJob::insert_many(chunk.to_vec())
+                .on_conflict(
+                    OnConflict::columns([CExecJob::EntryPoint, CExecJob::NodeIndex])
+                        .do_nothing()
+                        .to_owned(),
+                )
+                .exec_with_returning(&txn)
+                .await?,
+        );
+    }
     insert_clusters(&txn, &created).await?;
     txn.commit().await?;
     Ok(created)
@@ -168,9 +178,11 @@ pub(crate) async fn insert_clusters<C: ConnectionTrait>(
         EClusterJob::insert(cluster.into_active_model())
             .exec(db)
             .await?;
-        EClusterMember::insert_many(members.into_iter().map(IntoActiveModel::into_active_model))
-            .exec(db)
-            .await?;
+        let members: Vec<_> = members
+            .into_iter()
+            .map(IntoActiveModel::into_active_model)
+            .collect();
+        crate::chunked::insert_in_chunks(db, members, ROWS_PER_INSERT, None).await?;
     }
     Ok(())
 }

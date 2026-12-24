@@ -246,7 +246,8 @@ async fn announce(ctx: &DbContext, changes: &[TransitionChange]) -> Result<(), D
                 .map(|j| j.evaluation)
         })
         .collect();
-    for evaluation_id in terminal_evals {
+    let terminal_evals: Vec<EvaluationId> = terminal_evals.into_iter().collect();
+    for evaluation_id in super::eval_finalize::unfinished_evaluations(db, &terminal_evals).await? {
         super::eval_finalize::check_evaluation_done(ctx, evaluation_id).await?;
     }
 
