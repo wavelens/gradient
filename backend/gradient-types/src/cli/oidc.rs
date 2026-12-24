@@ -17,10 +17,13 @@ pub struct OidcArgs {
     #[arg(default_value = "false")]
     pub required: bool,
     /// OIDC client ID.
+    #[show_in_admin_config_view]
     pub client_id: Option<String>,
+    #[show_in_admin_config_view]
     pub client_secret_file: Option<String>,
     /// OIDC scopes to request.
     #[arg(value_delimiter = ',', default_value = "openid,email,profile")]
+    #[show_in_admin_config_view]
     pub scopes: Vec<String>,
     /// OIDC discovery URL.
     pub discovery_url: Option<String>,

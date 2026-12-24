@@ -14,6 +14,7 @@ use gradient_derive::config_group;
 pub struct MetricsArgs {
     /// Path to a file containing the bearer token required to scrape `/metrics`. An unset path is
     /// disabling the metrics endpoint with 404. The server reads the file once at startup.
+    #[show_in_admin_config_view]
     pub token_file: Option<String>,
 
     /// Seconds between metric rollup passes.
@@ -65,6 +66,7 @@ pub struct MetricsArgs {
 
     /// The service name that OTLP metrics and traces report.
     #[arg(default_value = "gradient")]
+    #[show_in_admin_config_view]
     pub otlp_service_name: String,
 
     /// Ratio of traces to export, from `0.0` (none) to `1.0` (all).

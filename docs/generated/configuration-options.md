@@ -344,7 +344,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
 | `sentry.dsn` | null or string | `null` | `GRADIENT_SENTRY_DSN` | Sentry DSN to use with `sentry.enable` set. Set it to `null` to send reports to the upstream Wavelens instance at `reports.wavelens.io`. |
-| `sentry.enable` | bool | `false` | `GRADIENT_SENTRY_ENABLE` | Whether to enable error reporting to Sentry. |
+| `sentry.enable` | bool | `false` | `GRADIENT_SENTRY_ENABLE` | Whether to send crash reports to a Sentry server. These reports go to Wavelens at `reports.wavelens.io` by default. Reports include the error text, call stack, server version and operating system. Reports don't include host names or logins from URLs. |
 
 ## `ssh`
 

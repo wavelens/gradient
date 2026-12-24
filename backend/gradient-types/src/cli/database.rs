@@ -12,8 +12,8 @@ use gradient_derive::config_group;
 #[config_group("database")]
 #[derive(Args, Debug, Clone)]
 pub struct DatabaseArgs {
-    #[hide_in_admin_config_view]
     pub url: Option<String>,
+    #[show_in_admin_config_view]
     pub url_file: Option<String>,
 
     /// Maximum connections of the scheduler and worker pool. Server processes each open up to

@@ -14,10 +14,12 @@ use gradient_derive::config_group;
 pub struct NixStoreArgs {
     /// Unix socket of the Nix daemon. Use this socket to add a store path to `/nix/store`.
     #[arg(default_value = "/nix/var/nix/daemon-socket/socket")]
+    #[show_in_admin_config_view]
     pub daemon_socket: PathBuf,
     /// Directory for symlinks that serve as garbage collector roots for store paths cached in
     /// `/nix/store`. Place this directory inside `/nix/var/nix/gcroots/`.
     #[arg(default_value = "/nix/var/nix/gcroots/gradient-server")]
+    #[show_in_admin_config_view]
     pub gcroots_dir: PathBuf,
     /// The compression level of zstd (-7 to 9) for NAR files served by the server from
     /// `/nix/store`.

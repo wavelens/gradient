@@ -141,6 +141,32 @@ mod tests {
     }
 
     #[test]
+    fn text_options_are_hidden_unless_they_are_listed_as_safe() {
+        let hidden: Vec<_> = Cli::options()
+            .iter()
+            .filter(|option| option.secret)
+            .map(|option| option.flag)
+            .collect();
+
+        let mut sorted = hidden.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            [
+                "database-url",
+                "eval-allowed-uri-prefixes",
+                "gitea-app-instance-base-url",
+                "metrics-otlp-endpoint",
+                "metrics-otlp-traces-endpoint",
+                "oidc-discovery-url",
+                "s3-access-key-id",
+                "s3-endpoint",
+                "sentry-dsn",
+            ]
+        );
+    }
+
+    #[test]
     fn each_option_names_its_source_and_secrets_carry_no_value() {
         let command = Cli::command().mut_args(|arg| arg.env(None));
         let matches = command.clone().get_matches_from([

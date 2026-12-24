@@ -17,9 +17,11 @@ pub struct PullRequestsArgs {
     /// - Gitea, Forgejo and GitLab: the token owner, with
     ///   `Gradient <gradient@users.noreply.HOST>` as fallback. Grant the token the `read:user`
     ///   or `read_user` scope for the owner lookup.
+    #[show_in_admin_config_view]
     pub commit_name: Option<String>,
     /// Git author and committer email for commits of the `open_pr` action. Set it to `null` to
     /// use the default of the Git host, as listed for
     /// {option}`services.gradient.pullRequests.commitName`.
+    #[show_in_admin_config_view]
     pub commit_email: Option<String>,
 }

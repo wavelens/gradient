@@ -30,9 +30,12 @@ pub struct GiteaOAuth2ApplicationArgs {
     pub instance_base_url: Option<String>,
     /// Software to host Git on an instance. Gitea and Forgejo share one API, so this value can only affect UI labels.
     #[arg(value_enum, default_value_t = GitHostSoftwareChoice::Forgejo)]
+    #[show_in_admin_config_view]
     pub git_host_type: GitHostSoftwareChoice,
     /// The client ID for the OAuth2 application.
+    #[show_in_admin_config_view]
     pub client_id: Option<String>,
     /// Path to the client secret file for the OAuth2 application. Register the application on the Git host with the redirect URI `<serve URL>/api/v1/git-host-connections/oauth/callback`.
+    #[show_in_admin_config_view]
     pub client_secret_file: Option<String>,
 }

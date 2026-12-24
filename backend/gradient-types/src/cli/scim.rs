@@ -13,6 +13,7 @@ pub struct ScimArgs {
     /// Whether to enable SCIM provisioning.
     #[arg(default_value = "false")]
     pub enable: bool,
+    #[show_in_admin_config_view]
     pub token_file: Option<String>,
     /// Whether to enable deleting users on SCIM `DELETE` instead of disabling them.
     #[arg(default_value = "false")]

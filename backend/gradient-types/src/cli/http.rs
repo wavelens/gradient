@@ -28,6 +28,7 @@ pub struct HttpArgs {
     /// proxy on the same host. Add the addresses of a load balancer in front of the built-in
     /// nginx or Caddy as well. Both ignore loopback ranges from this list for their own clients.
     #[arg(value_delimiter = ',', default_value = "127.0.0.1/8,::1/128")]
+    #[show_in_admin_config_view]
     pub trusted_proxies: Vec<String>,
 
     /// Clients in these CIDR ranges receive a cache's `local_priority`, if set and non-zero.
@@ -35,6 +36,7 @@ pub struct HttpArgs {
         value_delimiter = ',',
         default_value = "192.168.0.0/16,172.16.0.0/12,100.64.0.0/10,10.0.0.0/8,fc00::/7"
     )]
+    #[show_in_admin_config_view]
     pub local_ips: Vec<String>,
 
     /// Sustained requests per second each client IP can make to the binary cache (`narinfo`,

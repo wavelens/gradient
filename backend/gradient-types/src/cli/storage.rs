@@ -17,5 +17,6 @@ pub struct StorageKindArgs {
     /// `/nix/store`. Garbage collector roots in {option}`services.gradient.nixStore.gcrootsDir`
     /// keep those paths on that host.
     #[arg(value_enum, default_value_t = NarStoreKind::File)]
+    #[show_in_admin_config_view]
     pub backend: NarStoreKind,
 }

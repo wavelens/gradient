@@ -15,10 +15,12 @@ pub struct GitHubAppArgs {
     /// GitHub App ID, shown on the App's settings page.
     pub id: Option<NonZeroU64>,
     /// Path to the GitHub App RS256 private key PEM file.
+    #[show_in_admin_config_view]
     pub private_key_file: Option<String>,
     /// Path to a file containing the shared secret used to verify incoming
     /// GitHub App webhook payloads (`X-Hub-Signature-256`). The file's
     /// contents must match the value configured on the GitHub App's webhook
     /// settings page.
+    #[show_in_admin_config_view]
     pub webhook_secret_file: Option<String>,
 }

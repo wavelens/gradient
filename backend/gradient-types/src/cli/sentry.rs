@@ -13,12 +13,13 @@ pub const DEFAULT_SENTRY_DSN: &str =
 #[config_group("sentry")]
 #[derive(Args, Debug, Clone)]
 pub struct SentryArgs {
-    /// Whether to enable error reporting to Sentry.
+    /// Whether to send crash reports to a Sentry server. These reports go to Wavelens at
+    /// `reports.wavelens.io` by default. Reports include the error text, call stack, server version
+    /// and operating system. Reports don't include host names or logins from URLs.
     #[arg(default_value = "false")]
     pub enable: bool,
     /// Sentry DSN to use with {option}`services.gradient.sentry.enable` set. Set it to `null`
     /// to send reports to the upstream Wavelens instance at `reports.wavelens.io`.
-    #[hide_in_admin_config_view]
     pub dsn: Option<String>,
 }
 

@@ -14,10 +14,12 @@ pub struct PermissionsArgs {
     /// Who can create projects through the API: `none` (only the declarative state),
     /// `superusers`, or `everyone` (any authenticated user).
     #[arg(value_enum, default_value_t = CreatePermission::Everyone)]
+    #[show_in_admin_config_view]
     pub create_project: CreatePermission,
     /// Who can create caches through the API: `none` (only the declarative state),
     /// `superusers`, or `everyone` (any authenticated user).
     #[arg(value_enum, default_value_t = CreatePermission::Everyone)]
+    #[show_in_admin_config_view]
     pub create_cache: CreatePermission,
     /// Who can create teams through the API: `none` (only the declarative state),
     /// `superusers`, or `everyone` (any authenticated user).
@@ -25,5 +27,6 @@ pub struct PermissionsArgs {
         value_enum,
         default_value_t = CreatePermission::Everyone,
     )]
+    #[show_in_admin_config_view]
     pub create_team: CreatePermission,
 }

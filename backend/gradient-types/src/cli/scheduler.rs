@@ -25,6 +25,7 @@ pub struct SchedulerArgs {
     /// CPU, disk and network affinity and `preferLocalBuild`. `round-robin` can give the oldest
     /// queued job to every worker with a free slot and skip resource checks.
     #[arg(value_enum, default_value_t = ScoringPolicy::ResourceAware)]
+    #[show_in_admin_config_view]
     pub scoring_policy: ScoringPolicy,
 
     /// Seconds for every member of a cluster job attempt to accept its assignment. Attempts not

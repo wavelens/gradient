@@ -17,5 +17,6 @@ pub struct GitHubTokenArgs {
     /// for the project. The installation of the GitHub App for the task cannot provide a token.
     /// Workers never receive this token. Use a fine-grained token with read access to public
     /// repositories only.
+    #[show_in_admin_config_view]
     pub access_token_file: Option<String>,
 }

@@ -323,7 +323,7 @@
     "flag": "sentry-enable",
     "env": "GRADIENT_SENTRY_ENABLE",
     "type": "bool",
-    "description": "Whether to enable error reporting to Sentry.",
+    "description": "Whether to send crash reports to a Sentry server. These reports go to Wavelens at\n`reports.wavelens.io` by default. Reports include the error text, call stack, server version\nand operating system. Reports don't include host names or logins from URLs.",
     "default": "false",
     "values": [
       "true",

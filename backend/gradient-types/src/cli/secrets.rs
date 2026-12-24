@@ -14,8 +14,10 @@ use gradient_derive::config_group;
 #[derive(Args, Debug, Clone)]
 pub struct SecretsArgs {
     #[arg(default_value = "")]
+    #[show_in_admin_config_view]
     pub crypt_file: String,
     #[arg(default_value = "")]
+    #[show_in_admin_config_view]
     pub jwt_file: String,
 }
 

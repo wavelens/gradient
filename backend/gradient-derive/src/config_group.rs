@@ -145,9 +145,9 @@ fn name_option(field: &mut Field, group: &Group) -> syn::Result<TokenStream> {
     let marked =
         |field: &Field, name: &str| field.attrs.iter().any(|attr| attr.path().is_ident(name));
     let flag_only = marked(field, "flag_only");
-    let secret = marked(field, "hide_in_admin_config_view");
+    let shown = marked(field, "show_in_admin_config_view");
     field.attrs.retain(|attr| {
-        !attr.path().is_ident("flag_only") && !attr.path().is_ident("hide_in_admin_config_view")
+        !attr.path().is_ident("flag_only") && !attr.path().is_ident("show_in_admin_config_view")
     });
 
     let flag = format!(
@@ -172,6 +172,7 @@ fn name_option(field: &mut Field, group: &Group) -> syn::Result<TokenStream> {
     let field_name = ident.to_string();
     let ty = &field.ty;
     let rust_type = quote!(#ty).to_string().replace(' ', "");
+    let secret = !shown && !is_scalar_type(&rust_type);
     let description = description(&field.attrs);
 
     Ok(quote! {
@@ -185,6 +186,29 @@ fn name_option(field: &mut Field, group: &Group) -> syn::Result<TokenStream> {
             secret: #secret,
         }
     })
+}
+
+fn is_scalar_type(rust_type: &str) -> bool {
+    let inner = rust_type
+        .strip_prefix("Option<")
+        .and_then(|inner| inner.strip_suffix('>'))
+        .unwrap_or(rust_type);
+    matches!(
+        inner.strip_prefix("NonZero").unwrap_or(inner),
+        "bool"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "i32"
+            | "i64"
+            | "f64"
+            | "U16"
+            | "U32"
+            | "U64"
+            | "Usize"
+    )
 }
 
 fn reject_hand_written_names(attr: &Attribute) -> syn::Result<()> {

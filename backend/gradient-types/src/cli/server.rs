@@ -15,6 +15,7 @@ use gradient_derive::config_group;
 pub struct ServerArgs {
     /// IP address for the Gradient server to listen on.
     #[arg(default_value = "127.0.0.1")]
+    #[show_in_admin_config_view]
     pub listen_addr: String,
     /// Port for the Gradient server to listen on.
     #[arg(value_parser = port_in_range, default_value_t = 3000)]
@@ -22,12 +23,15 @@ pub struct ServerArgs {
     /// Public URL of Gradient. Set this for a URL other than
     /// {option}`services.gradient.domain`, for example behind a port mapping.
     #[arg(default_value = "http://127.0.0.1:8000")]
+    #[show_in_admin_config_view]
     pub serve_url: String,
     /// Public URL of the Gradient frontend, used for links in CI status reports.
     #[arg(default_value = "http://127.0.0.1:8000")]
+    #[show_in_admin_config_view]
     pub frontend_url: String,
     /// URL of an image to display instead of the Gradient logo on the sign-in pages, in its
     /// original colors. Set it to `null` to keep the Gradient logo.
+    #[show_in_admin_config_view]
     pub frontend_logo_url: Option<String>,
     /// Whether requests for an HTML page on a URL of a binary cache redirect to the matching page in
     /// the web frontend. A click on a link to a store path in a terminal is one example. Redirects
@@ -40,6 +44,7 @@ pub struct ServerArgs {
     /// Git commit of the Gradient source on this server. The web interface can display this commit
     /// next to the version in the footer. The NixOS module of the Gradient flake can set this value
     /// from the flake revision. Set this value to `null` to show the version only.
+    #[show_in_admin_config_view]
     pub source_commit_hash: Option<String>,
     /// Whether to enable TLS.
     #[arg(default_value = "true")]
@@ -49,9 +54,11 @@ pub struct ServerArgs {
     pub use_quic: bool,
     /// Directory holding Gradient's state, NAR files and caches.
     #[arg(default_value = "/var/lib/gradient")]
+    #[show_in_admin_config_view]
     pub base_dir: PathBuf,
     /// Directory holding the credential files of the declarative state.
     #[arg(default_value = "/run/credentials/gradient-server")]
+    #[show_in_admin_config_view]
     pub credentials_dir: PathBuf,
     /// Whether to list public projects and caches to everyone. Set this option to `false` for `404`
     /// from `GET /api/v1/projects/public` and `GET /api/v1/caches/public`. Search, the job board
