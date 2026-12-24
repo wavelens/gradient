@@ -52,9 +52,7 @@ use super::nar_serve::{NarStreamResume, ServeSlot, serve_nar_batch_request, serv
 use super::refusal::{refusal, refuse, refuse_waiting_requests};
 use super::session_actor::SessionMsg;
 use super::socket::{ProtoWriter, send_error, send_server_msg};
-use super::store_paths::{
-    inbound_message, inbound_or_refuse, outbound_message, project_mapper, unmapped_project,
-};
+use super::store_paths::{inbound_message, outbound_message, project_mapper, unmapped_project};
 use super::upload::{UploadSession, UploadedStorePathDeriverChoice};
 use gradient_db::cache_paths::project_read_caches;
 use gradient_db::store_path_content_variant_reader_choice::{
@@ -1159,12 +1157,43 @@ impl<'a> InboundContext<'a> {
         let mapper = match self.handles.db.project_mapper(project).await {
             Ok(mapper) => mapper,
             Err(e) => {
-                refuse(self.writer, &msg, &unmapped_project(&e)).await;
+                self.on_refuse(&msg, unmapped_project(&e)).await;
                 return None;
             }
         };
-        let mapped = inbound_or_refuse(self.writer, &mapper, msg).await?;
-        Some((mapped, Some(mapper)))
+        match inbound_message(msg.clone(), &mapper) {
+            Ok(mapped) => Some((mapped, Some(mapper))),
+            Err(e) => {
+                self.on_refuse(&msg, e.to_string()).await;
+                None
+            }
+        }
+    }
+
+    async fn on_refuse(&self, msg: &ClientMessage, reason: String) {
+        refuse(self.writer, msg, &reason).await;
+        let ClientMessage::JobUpdate {
+            job_id,
+            assignment_id,
+            update: update @ (JobUpdateKind::EvalResult { .. } | JobUpdateKind::FetchResult { .. }),
+        } = msg
+        else {
+            return;
+        };
+        let Some(dispatch) = self.owned(job_id, assignment_id).await else {
+            return;
+        };
+        if matches!(update, JobUpdateKind::EvalResult { .. }) {
+            self.scheduler
+                .count_eval_result(self.peer_id, job_id, dispatch)
+                .await;
+        }
+        self.job_events
+            .push(JobEvent::ResultRejected {
+                job_id: job_id.clone(),
+                reason,
+            })
+            .await;
     }
 
     async fn on_job_update(&self, job_id: String, update: JobUpdateKind) {
@@ -4728,6 +4757,61 @@ mod job_limit_tests {
                 .await
                 .and_then(|row| row.outcome),
             Some(gradient_entity::dispatched_job::DispatchedJobOutcome::Failed)
+        );
+        stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_result_message_fails_the_evaluation_with_the_reason() {
+        let e1 = EvaluationId::now_v7();
+        let (_secret, mut setup) = session_with_queued_evaluations(&[e1]).await;
+        setup.worker.send(eval_job_limit(1)).await;
+        let (job_id, assignment_id) = assigned(&mut setup.worker, WAIT)
+            .await
+            .expect("the evaluation job goes out");
+        setup
+            .worker
+            .send(ClientMessage::JobUpdate {
+                job_id: job_id.clone(),
+                assignment_id: assignment_id.clone(),
+                update: JobUpdateKind::EvalResult {
+                    derivations: vec![DiscoveredDerivation {
+                        attr: "a".into(),
+                        drv_path: "abc-a.drv".into(),
+                        ..Default::default()
+                    }],
+                    warnings: vec![],
+                    errors: vec![],
+                },
+            })
+            .await;
+        setup
+            .worker
+            .send(ClientMessage::JobCompleted {
+                job_id,
+                assignment_id,
+                spans: Vec::new(),
+                elapsed_ms: 0,
+                sent_result_count: Some(1),
+            })
+            .await;
+
+        eventually(&setup.db, async |db| {
+            db.find::<gradient_entity::evaluation::Entity>(e1)
+                .await
+                .is_some_and(|eval| eval.status == EvaluationStatus::Failed)
+        })
+        .await;
+        let messages =
+            <gradient_entity::evaluation_message::Entity as sea_orm::EntityTrait>::find()
+                .all(&setup.db.connection())
+                .await
+                .unwrap();
+        assert!(
+            messages.iter().any(|m| m
+                .message
+                .contains("The server rejected the evaluation result")),
+            "{messages:?}"
         );
         stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
     }

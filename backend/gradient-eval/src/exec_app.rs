@@ -144,9 +144,18 @@ pub(crate) fn exec_app(
     image_drv: Option<&str>,
     repository: Option<&str>,
 ) -> Result<ExecApp, String> {
-    if !app.program.starts_with("/nix/store/") {
+    let Some(program) = app.program.strip_prefix("/nix/store/") else {
         return Err(format!(
             "meta.gradient: program {:?} is not a store path",
+            app.program
+        ));
+    };
+    if program
+        .split('/')
+        .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        return Err(format!(
+            "meta.gradient: program {:?} has an empty, \".\" or \"..\" path segment",
             app.program
         ));
     }
@@ -216,6 +225,25 @@ mod tests {
             exec_app_from_json(json, None).unwrap_err(),
             "meta.gradient: program \"/bin/sh\" is not a store path"
         );
+    }
+
+    #[test]
+    fn a_program_with_an_empty_or_dot_segment_is_a_field_error() {
+        for program in [
+            "/nix/store/aaaa-x//bin/x",
+            "/nix/store/aaaa-x/./bin/x",
+            "/nix/store/aaaa-x/bin/../bin/x",
+        ] {
+            let json = format!(
+                r#"{{"block":{{}},"program":"{program}","programDrvs":["/nix/store/aaaa-x.drv"]}}"#
+            );
+            assert!(
+                exec_app_from_json(&json, None)
+                    .unwrap_err()
+                    .contains("path segment"),
+                "{program}"
+            );
+        }
     }
 
     #[test]

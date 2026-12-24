@@ -766,6 +766,16 @@ impl Scheduler {
         }
     }
 
+    pub async fn mark_evaluation_failed_for_refused_message(&self, job_id: &str, message: &str) {
+        match self.active_or_held_job(job_id).await {
+            Some(PendingJob::Eval(job)) => {
+                self.mark_evaluation_failed_with_message(job.evaluation_id, message)
+                    .await;
+            }
+            _ => warn!(%job_id, "refused evaluation result of a job that is not running"),
+        }
+    }
+
     pub(crate) async fn mark_evaluation_failed_with_message(
         &self,
         evaluation_id: EvaluationId,

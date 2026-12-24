@@ -39,6 +39,10 @@ pub(super) enum JobEvent {
         job_id: String,
         update: JobUpdateKind,
     },
+    ResultRejected {
+        job_id: String,
+        reason: String,
+    },
     Completed {
         job_id: String,
         assignment_id: DispatchedJobId,
@@ -89,6 +93,7 @@ impl JobEvent {
     fn job_id(&self) -> &str {
         match self {
             JobEvent::Update { job_id, .. }
+            | JobEvent::ResultRejected { job_id, .. }
             | JobEvent::Completed { job_id, .. }
             | JobEvent::Failed { job_id, .. }
             | JobEvent::ImportRequest { job_id, .. }
@@ -121,6 +126,7 @@ impl JobEvent {
                 ..
             } => "build_output",
             JobEvent::Update { .. } => "update",
+            JobEvent::ResultRejected { .. } => "result_rejected",
             JobEvent::Completed { .. } => "completed",
             JobEvent::Failed { .. } => "failed",
             JobEvent::ImportRequest { .. } => "import_request",
@@ -542,6 +548,16 @@ impl ApplyJobEvent for SchedulerJobEvents {
     async fn apply(&self, event: JobEvent) {
         match event {
             JobEvent::Update { job_id, update } => self.update(job_id, update).await,
+            JobEvent::ResultRejected { job_id, reason } => {
+                self.scheduler
+                    .mark_evaluation_failed_for_refused_message(
+                        &job_id,
+                        &format!(
+                            "The server rejected the evaluation result from the worker: {reason}"
+                        ),
+                    )
+                    .await;
+            }
             JobEvent::Completed {
                 job_id,
                 assignment_id,
