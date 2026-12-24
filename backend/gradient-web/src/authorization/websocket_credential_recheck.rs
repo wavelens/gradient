@@ -35,6 +35,8 @@ use crate::ip_allowlist::is_allowed as ip_allowed;
 use crate::open_connection_limits::ConnectionSlot;
 use crate::refusal::{Refusal, RefusalStatus};
 
+const DEFAULT_CLIENT_MESSAGE_SIZE_BYTES: usize = 64 * 1024;
+
 pub type WebsocketCredentialRecheckClosure = Arc<
     dyn Fn(Option<MUser>, Option<ApiKeyContext>) -> BoxFuture<'static, WebResult<()>> + Send + Sync,
 >;
@@ -108,6 +110,7 @@ impl WebSocketUpgradeCredentialRecheckRequestExtractor {
                 .credential
                 .watch_caller_access_with_recheck(superuser_permission_check_http_method, recheck),
         }
+        .set_max_message_and_frame_size_in_bytes(DEFAULT_CLIENT_MESSAGE_SIZE_BYTES)
     }
 }
 

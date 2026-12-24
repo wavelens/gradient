@@ -339,6 +339,7 @@ ORDER BY cache.name, stored.package;
 - Cache subscriptions have a new `public` field. Caches have a new `public_caches_using_login` field.
 - Sign-ins with an unconfirmed email address now get the code `email_not_verified`.
 - Requests for a new verification email get the same response for every account.
+- WebSocket messages from clients have a 64 KiB limit. Messages in the job terminal have a 1 MiB limit.
 
 ### Sign-In Cookies and Links in Mails
 

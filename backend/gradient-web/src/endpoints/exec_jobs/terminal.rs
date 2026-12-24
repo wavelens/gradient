@@ -36,6 +36,8 @@ use std::sync::Arc;
 
 use super::ExecJobAccessContext;
 
+const MAX_TERMINAL_MESSAGE_BYTES: usize = 1024 * 1024;
+
 const OPEN_FAILED: &str = "the terminal could not be opened";
 
 #[derive(Debug, PartialEq, Eq, Deserialize, utoipa::IntoParams)]
@@ -238,11 +240,13 @@ fn upgrade(
     });
     let cancel = shutdown.token();
     let shutdown = shutdown.clone();
-    guard.on_upgrade(move |socket, guard| async move {
-        let _ = shutdown
-            .spawn(serve_terminal(socket, scheduler, request, guard, cancel))
-            .await;
-    })
+    guard
+        .set_max_message_and_frame_size_in_bytes(MAX_TERMINAL_MESSAGE_BYTES)
+        .on_upgrade(move |socket, guard| async move {
+            let _ = shutdown
+                .spawn(serve_terminal(socket, scheduler, request, guard, cancel))
+                .await;
+        })
 }
 
 async fn serve_terminal(
