@@ -134,6 +134,13 @@ impl UploadTable {
         true
     }
 
+    pub(in crate::handler) fn queued(&self, id: u64) -> Option<&Queued> {
+        match self.entries.get(&id)? {
+            Entry::Queued(q) => Some(q),
+            Entry::Granted(_) => None,
+        }
+    }
+
     pub(in crate::handler) fn take_queued(&mut self, id: u64) -> Option<Queued> {
         match self.entries.remove(&id)? {
             Entry::Queued(q) => Some(q),

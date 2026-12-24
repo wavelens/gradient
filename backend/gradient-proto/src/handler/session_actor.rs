@@ -23,7 +23,7 @@ use gradient_types::ids::{DispatchedJobId, ProjectId, WorkerConnectionId};
 use gradient_types::{RuntimeConfig, SecretString};
 use gradient_util::shutdown::Shutdown;
 use gradient_util::sync::Mutex;
-use ractor::{Actor, ActorId, ActorProcessingErr, ActorRef, RpcReplyPort};
+use ractor::{Actor, ActorId, ActorProcessingErr, ActorRef, MessagingErr, RpcReplyPort};
 use sea_orm::DbErr;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
@@ -45,7 +45,7 @@ use super::socket::{
     send_server_msg,
 };
 use super::store_paths::{outbound_message, project_mapper};
-use super::upload::{UploadSession, UploadTable, abandon_transfer};
+use super::upload::{TransferReply, UploadSession, UploadTable, abandon_transfer};
 use gradient_wire::Rejection;
 use gradient_wire::messages::{ClientMessage, FailedPeer, GradientCapabilities, ServerMessage};
 use gradient_wire::session::frame::ProtoReader;
@@ -67,6 +67,7 @@ pub enum SessionMsg {
     Reattach,
     ReaderClosed,
     Admitted(gradient_storage::admission::Admitted),
+    TransferReply(TransferReply),
     SweepUploads,
     RecheckAuthorization(RpcReplyPort<bool>),
     WithdrawAssignment {
@@ -393,7 +394,21 @@ impl Actor for SessionActor {
             }
             SessionMsg::Admitted(admitted) => {
                 let (mut ctx, uploads) = split_uploads(st);
-                ctx.on_upload_admitted(admitted, uploads).await;
+                if let Some(opening) = ctx.on_upload_admitted(admitted, uploads).await {
+                    let db = st.handles.db.clone();
+                    st.handles.db.shutdown.spawn(async move {
+                        let reply = SessionMsg::TransferReply(opening.await);
+                        if let Err(MessagingErr::SendErr(SessionMsg::TransferReply(reply))) =
+                            myself.send_message(reply)
+                        {
+                            reply.abandon(&db).await;
+                        }
+                    });
+                }
+            }
+            SessionMsg::TransferReply(reply) => {
+                let (mut ctx, uploads) = split_uploads(st);
+                ctx.on_upload_admission_result(reply, uploads).await;
             }
             SessionMsg::SweepUploads => {
                 let (mut ctx, uploads) = split_uploads(st);
@@ -677,7 +692,7 @@ impl Actor for SessionActor {
         st.upload_sweep_loop_task.abort();
         st.dispatch_task.abort();
         for granted in st.uploads.table.drain_granted() {
-            abandon_transfer(&st.handles.db, granted).await;
+            abandon_transfer(&st.handles.db, &granted.key, granted.transfer).await;
         }
         st.job_events.finish().await;
         st.scheduler

@@ -20,13 +20,13 @@ use gradient_db::open_multipart_upload_queries::{
 };
 use gradient_db::scheduling::assignment_record::exec_job_of_key;
 use gradient_db::store_path_content_variant_reader_choice::trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash;
-use gradient_storage::admission::{AdmissionSession, Admitted, ObjectKey};
+use gradient_storage::admission::{AdmissionSession, Admitted, ObjectKey, UploadPermit};
 use gradient_storage::eval_cache_segment::{
     CheckedEvalCacheFingerprint, SEGMENT_MAX_BYTES, eval_cache_segment_key,
 };
 use gradient_storage::{PartialStore, PartialWriter, StorageTarget, exec_output_key, upload_lease};
 use gradient_types::exec::{ContinueFileError, MAX_CONTINUE_FILE_BYTES};
-use gradient_types::ids::{CacheId, ProjectId};
+use gradient_types::ids::{CacheId, ProjectId, WorkerConnectionId};
 use gradient_types::{StorePath, StorePathMapper};
 use gradient_wire::messages::ServerMessage;
 use gradient_wire::types::{
@@ -37,6 +37,7 @@ use sha2::{Digest, Sha256};
 use tracing::warn;
 use uuid::Uuid;
 
+use super::SessionHandles;
 use super::inbound::InboundContext;
 use super::socket::{ProtoWriter, send_server_msg};
 use super::store_paths::outbound_message;
@@ -214,20 +215,54 @@ impl InboundContext<'_> {
         &mut self,
         admitted: Admitted,
         uploads: &mut UploadSession,
-    ) {
+    ) -> Option<impl Future<Output = TransferReply> + Send + 'static> {
         let Admitted {
             id,
             object: key,
             permit,
         } = admitted;
-        let Some(queued) = uploads.table.take_queued(id) else {
-            return;
-        };
-        if self.project_trusts_uploaded_derivation_file(&queued).await {
+        let queued = uploads.table.queued(id)?;
+        if self.project_trusts_uploaded_derivation_file(queued).await {
+            uploads.table.remove(id);
             drop(permit);
-            return self.grant(id, GrantTarget::Skip).await;
+            self.grant(id, GrantTarget::Skip).await;
+            return None;
         }
-        match self.open_transfer(&key, queued.size, uploads).await {
+        let opener = UploadTransferOpener {
+            handles: self.handles.clone(),
+            worker_connection: self.scheduler.current_worker_connection_id(self.peer_id),
+            peer_id: self.peer_id.to_owned(),
+            partials: uploads.partials.clone(),
+            retain_up_to: uploads.retain_up_to,
+            idle_lease: uploads.idle_lease,
+        };
+        let size = queued.size;
+        Some(async move {
+            TransferReply {
+                opened: opener.open(&key, size).await,
+                id,
+                key,
+                permit,
+            }
+        })
+    }
+
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub(super) async fn on_upload_admission_result(
+        &mut self,
+        reply: TransferReply,
+        uploads: &mut UploadSession,
+    ) {
+        let Some(queued) = uploads.table.take_queued(reply.id) else {
+            return reply.abandon(&self.handles.db).await;
+        };
+        let TransferReply {
+            id,
+            key,
+            permit,
+            opened,
+        } = reply;
+        match opened {
             Ok((target, transfer, lease)) => {
                 uploads.table.grant(
                     id,
@@ -259,6 +294,14 @@ impl InboundContext<'_> {
                 )
                 .await;
             }
+        }
+    }
+
+    #[cfg(test)]
+    async fn admit_upload_and_wait(&mut self, admitted: Admitted, uploads: &mut UploadSession) {
+        if let Some(opening) = self.on_upload_admitted(admitted, uploads).await {
+            let reply = opening.await;
+            self.on_upload_admission_result(reply, uploads).await;
         }
     }
 
@@ -364,100 +407,6 @@ impl InboundContext<'_> {
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
-    async fn open_transfer(
-        &self,
-        key: &ObjectKey,
-        size: u64,
-        uploads: &UploadSession,
-    ) -> anyhow::Result<(GrantTarget, Transfer, Lease)> {
-        let target = self
-            .handles
-            .db
-            .storage
-            .nar_storage
-            .upload_target(key, size)
-            .await?;
-        let now = Instant::now();
-        let ttl = upload_lease(&target, size);
-        let lease = match ttl {
-            Some(ttl) => Lease::Until(now + ttl),
-            None => Lease::Idle {
-                last: now,
-                idle: uploads.idle_lease,
-            },
-        };
-        Ok(match target {
-            StorageTarget::Passthrough => {
-                let token = partial_token(key);
-                let partial = format!("{}/{token}", self.peer_id);
-                let received = match key {
-                    ObjectKey::Nar(_) => uploads.partials.received_len(&partial, &token).await?,
-                    ObjectKey::EvalCache(_) | ObjectKey::Rest(_) => 0,
-                };
-                let received = if received > max_passthrough_upload_bytes_for_declared_size(size) {
-                    0
-                } else {
-                    received
-                };
-                let writer = uploads
-                    .partials
-                    .open_writer(&partial, &token, received, uploads.retain_up_to)
-                    .await?;
-                (
-                    GrantTarget::Passthrough {
-                        resume_offset: received,
-                    },
-                    Transfer::Passthrough(Box::new(writer)),
-                    lease,
-                )
-            }
-            StorageTarget::Put { url } => (GrantTarget::Put { url }, Transfer::Put, lease),
-            StorageTarget::PresignedPutToTemporaryUploadObject {
-                url,
-                temporary_nar_storage_key,
-            } => (
-                GrantTarget::Put { url },
-                Transfer::PutToTemporaryUploadObject {
-                    temporary_nar_storage_key,
-                },
-                lease,
-            ),
-            StorageTarget::Multipart {
-                grant,
-                temporary_nar_storage_key,
-            } => {
-                let upload_id = grant.upload_id.clone();
-                let recorded = record_nar_upload_grant(
-                    &self.handles.db.worker_db,
-                    &temporary_nar_storage_key,
-                    &upload_id,
-                    self.scheduler.current_worker_connection_id(self.peer_id),
-                    chrono::Utc::now().naive_utc()
-                        + chrono::TimeDelta::from_std(ttl.unwrap_or_default())?,
-                )
-                .await;
-                if let Err(error) = recorded {
-                    abort_upload_and_delete_record(
-                        &self.handles.db,
-                        &temporary_nar_storage_key,
-                        &upload_id,
-                    )
-                    .await;
-                    return Err(error.into());
-                }
-                (
-                    GrantTarget::Multipart(grant),
-                    Transfer::Multipart {
-                        upload_id,
-                        temporary_nar_storage_key,
-                    },
-                    lease,
-                )
-            }
-        })
-    }
-
-    #[tracing::instrument(level = "debug", skip_all)]
     pub(super) async fn on_upload_chunk(
         &mut self,
         request_id: u64,
@@ -510,7 +459,7 @@ impl InboundContext<'_> {
                 removed => {
                     uploads.admission.cancel(request_id);
                     if let Some(granted) = removed {
-                        abandon_transfer(&self.handles.db, granted).await;
+                        abandon_transfer(&self.handles.db, &granted.key, granted.transfer).await;
                     }
                     UploadOutcome::Rejected { reason }
                 }
@@ -631,7 +580,7 @@ impl InboundContext<'_> {
     pub(super) async fn on_upload_cancel(&mut self, request_id: u64, uploads: &mut UploadSession) {
         uploads.admission.cancel(request_id);
         if let Some(granted) = uploads.table.remove(request_id) {
-            abandon_transfer(&self.handles.db, granted).await;
+            abandon_transfer(&self.handles.db, &granted.key, granted.transfer).await;
         }
     }
 
@@ -713,14 +662,14 @@ impl InboundContext<'_> {
         for (id, granted) in uploads.table.forget_job(job_id) {
             uploads.admission.cancel(id);
             if let Some(granted) = granted {
-                abandon_transfer(&self.handles.db, granted).await;
+                abandon_transfer(&self.handles.db, &granted.key, granted.transfer).await;
             }
         }
     }
 
     pub(super) async fn sweep_uploads(&mut self, uploads: &mut UploadSession) {
         for (id, granted) in uploads.table.expired(Instant::now()) {
-            abandon_transfer(&self.handles.db, granted).await;
+            abandon_transfer(&self.handles.db, &granted.key, granted.transfer).await;
             self.settle(
                 id,
                 UploadOutcome::Retry {
@@ -729,6 +678,126 @@ impl InboundContext<'_> {
             )
             .await;
         }
+    }
+}
+
+struct UploadTransferOpener {
+    handles: SessionHandles,
+    worker_connection: Option<WorkerConnectionId>,
+    peer_id: String,
+    partials: PartialStore,
+    retain_up_to: u64,
+    idle_lease: Duration,
+}
+
+impl UploadTransferOpener {
+    #[tracing::instrument(level = "debug", skip_all)]
+    async fn open(
+        &self,
+        key: &ObjectKey,
+        size: u64,
+    ) -> anyhow::Result<(GrantTarget, Transfer, Lease)> {
+        let target = self
+            .handles
+            .db
+            .storage
+            .nar_storage
+            .upload_target(key, size)
+            .await?;
+        let now = Instant::now();
+        let ttl = upload_lease(&target, size);
+        let lease = match ttl {
+            Some(ttl) => Lease::Until(now + ttl),
+            None => Lease::Idle {
+                last: now,
+                idle: self.idle_lease,
+            },
+        };
+        Ok(match target {
+            StorageTarget::Passthrough => {
+                let token = partial_token(key);
+                let partial = format!("{}/{token}", self.peer_id);
+                let received = match key {
+                    ObjectKey::Nar(_) => self.partials.received_len(&partial, &token).await?,
+                    ObjectKey::EvalCache(_) | ObjectKey::Rest(_) => 0,
+                };
+                let received = if received > max_passthrough_upload_bytes_for_declared_size(size) {
+                    0
+                } else {
+                    received
+                };
+                let writer = self
+                    .partials
+                    .open_writer(&partial, &token, received, self.retain_up_to)
+                    .await?;
+                (
+                    GrantTarget::Passthrough {
+                        resume_offset: received,
+                    },
+                    Transfer::Passthrough(Box::new(writer)),
+                    lease,
+                )
+            }
+            StorageTarget::Put { url } => (GrantTarget::Put { url }, Transfer::Put, lease),
+            StorageTarget::PresignedPutToTemporaryUploadObject {
+                url,
+                temporary_nar_storage_key,
+            } => (
+                GrantTarget::Put { url },
+                Transfer::PutToTemporaryUploadObject {
+                    temporary_nar_storage_key,
+                },
+                lease,
+            ),
+            StorageTarget::Multipart {
+                grant,
+                temporary_nar_storage_key,
+            } => {
+                let upload_id = grant.upload_id.clone();
+                let recorded = record_nar_upload_grant(
+                    &self.handles.db.worker_db,
+                    &temporary_nar_storage_key,
+                    &upload_id,
+                    self.worker_connection,
+                    chrono::Utc::now().naive_utc()
+                        + chrono::TimeDelta::from_std(ttl.unwrap_or_default())?,
+                )
+                .await;
+                if let Err(error) = recorded {
+                    abort_upload_and_delete_record(
+                        &self.handles.db,
+                        &temporary_nar_storage_key,
+                        &upload_id,
+                    )
+                    .await;
+                    return Err(error.into());
+                }
+                (
+                    GrantTarget::Multipart(grant),
+                    Transfer::Multipart {
+                        upload_id,
+                        temporary_nar_storage_key,
+                    },
+                    lease,
+                )
+            }
+        })
+    }
+}
+
+pub struct TransferReply {
+    id: u64,
+    key: ObjectKey,
+    permit: UploadPermit,
+    opened: anyhow::Result<(GrantTarget, Transfer, Lease)>,
+}
+
+impl TransferReply {
+    pub(super) async fn abandon(self, db: &DbContext) {
+        if let Ok((_, transfer, _)) = self.opened {
+            abandon_transfer(db, &self.key, transfer).await;
+        }
+        drop(self.permit);
     }
 }
 
@@ -745,15 +814,15 @@ async fn send_upload_path_results(
     let _ = send_server_msg(writer, &outbound_message(results, mapper)).await;
 }
 
-pub(super) async fn abandon_transfer(db: &DbContext, granted: Granted) {
-    if let Some(upload) = granted.transfer.to_temporary_nar_upload_object() {
+pub(super) async fn abandon_transfer(db: &DbContext, key: &ObjectKey, transfer: Transfer) {
+    if let Some(upload) = transfer.to_temporary_nar_upload_object() {
         let context = db.clone();
         db.shutdown.spawn(async move {
             abort_multipart_upload_and_delete_nar_upload_object(&context, upload).await;
         });
     }
-    if let Transfer::Passthrough(writer) = granted.transfer
-        && !matches!(granted.key, ObjectKey::Nar(_))
+    if let Transfer::Passthrough(writer) = transfer
+        && !matches!(key, ObjectKey::Nar(_))
     {
         discard_received_bytes(*writer).await;
     }
@@ -925,7 +994,7 @@ mod tests {
         let (mut ctx, uploads) = session.split();
         ctx.on_upload_request(JOB.into(), 1, nar('h'), SMALL_UPLOAD_BYTES + 1, uploads)
             .await;
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         assert!(matches!(
             decode(sent.try_recv().unwrap()),
@@ -951,7 +1020,7 @@ mod tests {
         };
         ctx.on_upload_request(JOB.into(), 1, drv, SMALL_UPLOAD_BYTES, uploads)
             .await;
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         let ServerMessage::UploadGrant {
             request_id: 1,
@@ -996,7 +1065,7 @@ mod tests {
         let (mut ctx, uploads) = session.split();
         ctx.on_upload_request(JOB.into(), 1, nar('s'), SMALL_UPLOAD_BYTES, uploads)
             .await;
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         assert!(matches!(
             decode(sent.try_recv().unwrap()),
@@ -1088,7 +1157,7 @@ mod tests {
         ctx.on_upload_request("build:own".into(), 1, object, SMALL_UPLOAD_BYTES, uploads)
             .await;
         assert!(sent.try_recv().is_err());
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         assert!(matches!(
             decode(sent.try_recv().unwrap()),
@@ -1128,7 +1197,7 @@ mod tests {
                 uploads,
             )
             .await;
-            ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+            ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
                 .await;
             assert!(matches!(
                 decode(sent.try_recv().unwrap()),
@@ -1144,7 +1213,7 @@ mod tests {
         let (mut ctx, uploads) = session.split();
         ctx.on_upload_request(JOB.into(), 1, nar('b'), 1024, uploads)
             .await;
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         assert!(matches!(
             decode(sent.try_recv().unwrap()),
@@ -1178,7 +1247,7 @@ mod tests {
         let (mut ctx, uploads) = session.split();
         ctx.on_upload_request(JOB.into(), 1, nar('c'), 1024, uploads)
             .await;
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         let _grant = sent.try_recv().unwrap();
 
@@ -1206,7 +1275,7 @@ mod tests {
         uploads.idle_lease = Duration::ZERO;
         ctx.on_upload_request(JOB.into(), 1, nar('d'), 8, uploads)
             .await;
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         let _grant = sent.try_recv().unwrap();
 
@@ -1251,7 +1320,7 @@ mod tests {
         let body = zstd::encode_all(&uncompressed_nar_bytes[..], 3).unwrap();
         ctx.on_upload_request("build:f".into(), 1, nar('f'), 64, uploads)
             .await;
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         let _grant = sent.try_recv().unwrap();
 
@@ -1308,7 +1377,7 @@ mod tests {
         let (mut ctx, uploads) = session.split();
         ctx.on_upload_request(JOB.into(), 1, nar('f'), 8, uploads)
             .await;
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         ctx.on_upload_request(JOB.into(), 2, nar('g'), 8, uploads)
             .await;
@@ -1337,7 +1406,7 @@ mod tests {
         let (mut ctx, uploads) = session.split();
         ctx.on_upload_request(JOB.into(), 1, nar('f'), 8, uploads)
             .await;
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         ctx.on_upload_request(JOB.into(), 2, nar('g'), 8, uploads)
             .await;
@@ -1383,7 +1452,7 @@ mod tests {
         let body = zstd::encode_all(&uncompressed_nar_bytes[..], 3).unwrap();
         ctx.on_upload_request("build:w".into(), 1, nar('w'), 64, uploads)
             .await;
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         let _grant = sent.try_recv().unwrap();
         ctx.on_upload_chunk(1, 0, &body, false, uploads).await;
@@ -1620,7 +1689,7 @@ mod tests {
             let object = exec_output(&job, &format!("model/w{request_id}.bin"));
             ctx.on_upload_request(key.clone(), request_id, object, size, uploads)
                 .await;
-            ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+            ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
                 .await;
             assert!(matches!(
                 decode(sent.try_recv().unwrap()),
@@ -1655,7 +1724,7 @@ mod tests {
             let object = exec_output(&job, "model/w.bin");
             ctx.on_upload_request(key.clone(), request_id, object, 64, uploads)
                 .await;
-            ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+            ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
                 .await;
             assert!(matches!(
                 decode(sent.try_recv().unwrap()),
@@ -1670,6 +1739,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn upload_cancelled_while_opening_frees_slot_and_leaves_no_file() {
+        let state = gradient_test_support::state::TestState::new()
+            .worker_db(empty_db())
+            .config(|config| config.exec.max_output_bytes_per_job = 0)
+            .build();
+        let (mut session, mut sent, mut admitted) = TestSession::new(&state).await;
+        let (key, job) = running_exec_job(&session);
+        let (mut ctx, uploads) = session.split();
+        ctx.on_upload_request(key, 1, exec_output(&job, "w.bin"), 64, uploads)
+            .await;
+
+        let opening = ctx
+            .on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+            .await
+            .unwrap();
+        ctx.on_upload_cancel(1, uploads).await;
+        let reply = opening.await;
+        ctx.on_upload_admission_result(reply, uploads).await;
+
+        assert!(sent.try_recv().is_err(), "no grant for a cancelled upload");
+        assert_eq!(state.memory.upload_admission.in_flight(), 0);
+        let left = std::fs::read_dir(uploads.partials.root()).unwrap().count();
+        assert_eq!(left, 0);
+    }
+
     async fn resume_offset_of_second_nar_request(second_size: u64) -> u64 {
         let state = test_state(
             mock_db()
@@ -1682,7 +1777,7 @@ mod tests {
         let received = vec![0u8; 2 * 1024 * 1024];
         ctx.on_upload_request(JOB.into(), 1, nar('c'), received.len() as u64, uploads)
             .await;
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         let _grant = sent.try_recv().unwrap();
         ctx.on_upload_chunk(1, 0, &received, false, uploads).await;
@@ -1690,7 +1785,7 @@ mod tests {
 
         ctx.on_upload_request(JOB.into(), 2, nar('c'), second_size, uploads)
             .await;
-        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
             .await;
         match decode(sent.try_recv().unwrap()) {
             ServerMessage::UploadGrant {
@@ -1723,7 +1818,7 @@ mod tests {
         for request_id in [1, 2] {
             ctx.on_upload_request(JOB.into(), request_id, nar('c'), 8, uploads)
                 .await;
-            ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+            ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
                 .await;
             let _grant = sent.try_recv().unwrap();
             if request_id == 1 {
