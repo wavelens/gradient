@@ -74,7 +74,7 @@ Gradient requires two secrets. Each one must contain 48 random bytes in base64.
 The server loads these files as systemd credentials. Leave ownership with root.
 
 !!! warning
-    Without `cryptFile`, no secret in the database can be recovered. Back up `cryptFile` together with the database, see [Back Up and Restore](../guides/back-up-and-restore.md).
+    Without `cryptFile`, no secret in the database can be recovered. Keep a copy of `cryptFile` in a separate place from the database backup. See [Back Up and Restore](../guides/back-up-and-restore.md).
 
 ## 3. Database
 

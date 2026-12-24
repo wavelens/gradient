@@ -62,7 +62,6 @@ in {
             paths = [
               "/var/backup/postgresql"
               "/var/lib/gradient"
-              secretsDir
             ];
             pruneOpts = [ "--keep-daily 7" "--keep-weekly 4" "--keep-monthly 6" ];
           };

@@ -355,6 +355,12 @@ in {
           type = secretFilePathType;
           description = "File containing the key used to encrypt secrets in the database.";
         };
+
+        oldCryptFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = "File containing the previous key of {option}`services.gradient.secrets.cryptFile`. The server encrypts all stored secrets again with the key in `cryptFile` at start. Remove the option after that start.";
+        };
       };
 
       postgres = {
@@ -815,6 +821,8 @@ in {
               "gradient_gitea_app_client_secret:${cfg.giteaApp.clientSecretFile}"
             ] ++ lib.optional (cfg.ssh.enable && cfg.ssh.hostKeyFile != null)
               "gradient_ssh_host_key:${cfg.ssh.hostKeyFile}"
+            ++ lib.optional (cfg.secrets.oldCryptFile != null)
+              "gradient_old_crypt_secret:${cfg.secrets.oldCryptFile}"
             ++ lib.optional (cfg.metrics.tokenFile != null)
               "gradient_metrics_token:${cfg.metrics.tokenFile}"
             ++ lib.optional (cfg.github.accessTokenFile != null)
@@ -853,6 +861,8 @@ in {
             GRADIENT_GITEA_APP_CLIENT_SECRET_FILE = "%d/gradient_gitea_app_client_secret";
           } // lib.optionalAttrs (cfg.ssh.enable && cfg.ssh.hostKeyFile != null) {
             GRADIENT_SSH_HOST_KEY_FILE = "%d/gradient_ssh_host_key";
+          } // lib.optionalAttrs (cfg.secrets.oldCryptFile != null) {
+            GRADIENT_SECRETS_OLD_CRYPT_FILE = "%d/gradient_old_crypt_secret";
           } // lib.optionalAttrs (cfg.metrics.tokenFile != null) {
             GRADIENT_METRICS_TOKEN_FILE = "%d/gradient_metrics_token";
           } // lib.optionalAttrs (cfg.github.accessTokenFile != null) {

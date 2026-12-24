@@ -11,6 +11,7 @@ import json
 SERVER = "http://127.0.0.1:3000"
 API = f"{SERVER}/api/v1"
 SECRETS = "/var/lib/gradient-secrets"
+KEY_COPY = "/root/gradient-secrets-copy"
 DUMP = "/var/backup/postgresql/gradient.sql.zstd"
 
 
@@ -70,6 +71,7 @@ nar_url = next(
 banner("Backup while the server is active")
 machine.succeed("systemctl start restic-backups-gradient.service")
 machine.succeed(f"test -s {DUMP}")
+machine.succeed(f"cp -a {SECRETS} {KEY_COPY}")
 create_cache("cache-after-backup", admin)
 
 banner("Loss of the host: empty database, empty state directory, new secrets")
@@ -84,6 +86,7 @@ assert status("caches/main/public-key", admin) == "404"
 
 banner("Restore with the commands of the guide")
 machine.succeed("systemctl stop gradient-server.service")
+machine.succeed(f"cp -a {KEY_COPY}/. {SECRETS}/")
 machine.succeed("restic-gradient restore latest --target /")
 machine.succeed("chown -R gradient:gradient /var/lib/gradient")
 machine.succeed("sudo -u postgres dropdb --if-exists gradient")

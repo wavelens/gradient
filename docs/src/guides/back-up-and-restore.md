@@ -52,13 +52,12 @@ services.restic.backups.gradient = {
   paths = [
     "/var/backup/postgresql"
     "/var/lib/gradient"
-    "/var/lib/gradient-secrets" # (3)!
   ];
-  pruneOpts = [ "--keep-daily 7" "--keep-weekly 4" "--keep-monthly 6" ]; # (4)!
+  pruneOpts = [ "--keep-daily 7" "--keep-weekly 4" "--keep-monthly 6" ]; # (3)!
   timerConfig.OnCalendar = "01:15";
 };
 
-systemd.services.restic-backups-gradient = { # (5)!
+systemd.services.restic-backups-gradient = { # (4)!
   requires = [ "postgresqlBackup-gradient.service" ];
   after = [ "postgresqlBackup-gradient.service" ];
 };
@@ -66,9 +65,8 @@ systemd.services.restic-backups-gradient = { # (5)!
 
 1.  Set any restic repository type here. Pick a location on another machine. Store the credentials for the repository outside the host as well, such as SSH keys and `environmentFile`.
 2.  Generate the password with `openssl rand -base64 32`. Store a copy off-host. The repository is unreadable without this password.
-3.  Directory for `jwtFile` and `cryptFile` as plain files. Skip this line for sops-nix and agenix. See step 3.
-4.  restic can keep every snapshot without this option and the repository can only grow.
-5.  All backups start from a new dump. No file backup can start after a failed dump.
+3.  restic can keep every snapshot without this option and the repository can only grow.
+4.  All backups start from a new dump. No file backup can start after a failed dump.
 
 `systemctl start restic-backups-gradient.service` can take a backup at once, for example before an upgrade.
 
@@ -76,14 +74,14 @@ systemd.services.restic-backups-gradient = { # (5)!
 
 | Setup | Backup |
 |---|---|
-| Plain files | The directory in `paths` of step 2. Add the files for every other `*File` option from `services.gradient` to `paths`. |
+| Plain files | A copy of `jwtFile`, `cryptFile` and the files of all other `*File` options in a password manager or on another host. These files change only when admins replace them. |
 | sops-nix, agenix | The encrypted files in the configuration repository. Keep the key for decryption outside the host. |
 
-A database without the matching `cryptFile` has lost every secret. Store both in the same backup.
+A database without the matching `cryptFile` has lost every secret. Keep the key files in a separate place and leave them out of the database backup. Leaked backups then contain only encrypted secrets.
 
 ## 4. Restore
 
-Deploy the NixOS configuration to the new host with the same Gradient release or a newer one. Create `/var/lib/gradient-secrets` with `install -d -m 700`. Copy the restic password to the path in `passwordFile`. Copy the credentials for the repository to the right place. Then run the following commands as root.
+Deploy the NixOS configuration to the new host with the same Gradient release or a newer one. Create `/var/lib/gradient-secrets` with `install -d -m 700`. Copy `jwtFile` and `cryptFile` to their paths. Copy the restic password to the path in `passwordFile`. Copy the credentials for the repository to the right place. Then run the following commands as root.
 
 ```sh
 systemctl stop gradient-server.service
@@ -107,6 +105,27 @@ systemctl start gradient-server.service
 - Find the key from before the loss in **Public Key** on each cache settings page. Clients keep `trusted-public-keys`.
 - Check `journalctl -u gradient-server` for errors about the database or secrets.
 - Open the logs of builds from before the loss.
+
+## Encryption Key Change
+
+Create a new key after a leak of `cryptFile`. Do the same after an admin with access to the file left.
+
+1. Move the old file to `/var/lib/gradient-secrets/crypt-old`.
+2. Create the new file with `openssl rand -base64 48 > /var/lib/gradient-secrets/crypt`.
+3. Set both options and deploy the configuration. Stop all other [server instances](multiple-server-instances.md) before the start.
+
+    ```nix
+    services.gradient.secrets = {
+      cryptFile = "/var/lib/gradient-secrets/crypt";
+      oldCryptFile = "/var/lib/gradient-secrets/crypt-old";
+    };
+    ```
+
+4. Wait for the log line `The change of the encryption key is complete`. Look for a warning about each secret that neither key can read. Enter those secrets again.
+5. Remove `oldCryptFile` from the configuration and delete the old file. Copy the new file to the place from step 3 of the backup.
+
+- The old key can still read the secrets in older database backups. Delete those backups after a leak.
+- A new key can't protect secrets that already leaked. Replace the affected tokens, SSH keys and signing keys too.
 
 ## Data Newer than the Dump
 

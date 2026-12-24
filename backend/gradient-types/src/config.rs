@@ -395,6 +395,7 @@ mod tests {
             },
             secrets: SecretsArgs {
                 crypt_file: "test-secret".into(),
+                old_crypt_file: None,
                 jwt_file: "test-jwt".into(),
             },
             registration: RegistrationArgs { enable: false },

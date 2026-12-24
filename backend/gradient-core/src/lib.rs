@@ -37,6 +37,9 @@ use gradient_db::{
 use gradient_entity::StorePathMapping;
 use gradient_entity::server_instance::{Column as CServerInstance, Entity as EServerInstance};
 use gradient_notify::EmailService;
+use gradient_sources::server_key_columns::{
+    check_encrypted_columns, reencrypt_secrets_with_current_key,
+};
 use gradient_state::load_and_apply_state;
 use gradient_storage::nix_store::{GcRootSymlinkDirectory, NixDaemonStore};
 use gradient_storage::{FileLogStorage, S3LogStorage};
@@ -102,6 +105,8 @@ pub enum InitError {
     },
     #[error("Failed to register the server instance: {0}")]
     InstanceRegistrationFailed(#[source] anyhow::Error),
+    #[error("Failed to check or re-encrypt the stored secrets: {0}")]
+    SecretReencryptionFailed(#[source] anyhow::Error),
     #[error("Failed to listen for Postgres notifications: {0}")]
     PostgresNotifyListener(#[source] anyhow::Error),
 }
@@ -476,6 +481,14 @@ pub async fn init_state(
     )
     .await
     .map_err(InitError::InstanceRegistrationFailed)?;
+    if let Some(old_key_file) = &cli.secrets.old_crypt_file {
+        reencrypt_secrets_with_current_key(&db, old_key_file, &cli.secrets.crypt_file)
+            .await
+            .map_err(InitError::SecretReencryptionFailed)?;
+    }
+    check_encrypted_columns(&db, &cli.secrets.crypt_file)
+        .await
+        .map_err(InitError::SecretReencryptionFailed)?;
     let postgres_notify = gradient_db::notifications::Listener::connect_and_listen(
         db.get_postgres_connection_pool(),
         &shutdown,

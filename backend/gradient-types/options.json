@@ -179,6 +179,16 @@
   },
   {
     "group": "secrets",
+    "field": "old_crypt_file",
+    "flag": "secrets-old-crypt-file",
+    "env": "GRADIENT_SECRETS_OLD_CRYPT_FILE",
+    "type": "Option<String>",
+    "description": "File with the previous key of `crypt-file`. The server encrypts all stored secrets again with\nthe current key at start.",
+    "default": null,
+    "values": []
+  },
+  {
+    "group": "secrets",
     "field": "jwt_file",
     "flag": "secrets-jwt-file",
     "env": "GRADIENT_SECRETS_JWT_FILE",

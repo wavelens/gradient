@@ -336,8 +336,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
-| `secrets.cryptFile` | path not in the Nix store | - | `GRADIENT_SECRETS_CRYPT_FILE` | File containing the key used to encrypt secrets in the database. |
-| `secrets.jwtFile` | path not in the Nix store | - | `GRADIENT_SECRETS_JWT_FILE` | File containing the secret used to sign JWTs. |
+| `secrets.cryptFile` | path | - | `GRADIENT_SECRETS_CRYPT_FILE` | File containing the key used to encrypt secrets in the database. |
+| `secrets.jwtFile` | path | - | `GRADIENT_SECRETS_JWT_FILE` | File containing the secret used to sign JWTs. |
+| `secrets.oldCryptFile` | null or path | `null` | `GRADIENT_SECRETS_OLD_CRYPT_FILE` | File containing the previous key of `secrets.cryptFile`. The server encrypts all stored secrets again with the key in `cryptFile` at start. Remove the option after that start. |
 
 ## `sentry`
 

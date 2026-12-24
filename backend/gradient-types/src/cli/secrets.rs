@@ -16,6 +16,10 @@ pub struct SecretsArgs {
     #[arg(default_value = "")]
     #[show_in_admin_config_view]
     pub crypt_file: String,
+    /// File with the previous key of `crypt-file`. The server encrypts all stored secrets again with
+    /// the current key at start.
+    #[show_in_admin_config_view]
+    pub old_crypt_file: Option<String>,
     #[arg(default_value = "")]
     #[show_in_admin_config_view]
     pub jwt_file: String,

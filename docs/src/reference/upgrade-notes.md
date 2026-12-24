@@ -418,6 +418,17 @@ Changes that give code or people access to project secrets need the new project 
 - The route for a new verification email now gives the same answer for every username.
 - The server no longer names the registered projects to a connecting worker before the worker proves a token. Workers from before this release still receive the project IDs. Update all workers to stop this.
 
+### Stored Secrets and Logs
+
+- Keep `cryptFile` out of the database backup. Older backups with both files can reveal every stored secret. Remove the key files from the backup paths and store them [in a separate place](../guides/back-up-and-restore.md#3-secrets).
+- The new option `secrets.oldCryptFile` can [change the encryption key](../guides/back-up-and-restore.md#encryption-key-change). The server can encrypt all stored secrets again at start.
+- A `cryptFile` that can't decrypt the stored secrets now causes an error in the server log at start.
+- The server options on the Administration page hide the values of all URLs that can contain a login.
+- Members without `manageActions` see only the host of the URL of a web request action.
+- The state export has a placeholder in place of the path of these URLs. Logins in URLs of workers, Git host connections and Nix channels are absent from the export. Comments in the file list each place.
+- Crash reports contain no host name and no logins from URLs.
+- The audit log no longer stores the typed name of a failed sign-in without an account.
+
 ### Flake Inputs on Workers
 
 - Flake inputs no longer use logins of the worker host. Workers ignore `access-tokens` in `nix.conf`, netrc files, SSH keys, SSH agents, `ssh_config`, Git config and `.hgrc` of the host for flake inputs.

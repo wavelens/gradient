@@ -165,6 +165,7 @@ pub fn make_ci_context_from_worker_and_web_databases(
         },
         secrets: gradient_types::SecretsArgs {
             crypt_file: "test-secret".into(),
+            old_crypt_file: None,
             jwt_file: "test-jwt".into(),
         },
         ..Default::default()

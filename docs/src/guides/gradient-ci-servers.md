@@ -79,7 +79,7 @@ Workers that are offline display their most recent failure. Only members who man
 | `no project grants this team's workers` | Grant the team's workers on a project. |
 | `no connection token stored; register the worker again` | The worker has a `url` and was registered before Gradient.CI Servers existed. Delete the worker and register it again. |
 | `495 project has no cache subscribed` | Subscribe the project to a cache. |
-| `stored connection token cannot be decrypted with the current crypt key` | The value of `secrets.cryptFile` changed. **Disconnect**, then connect again with a new key. |
+| `stored connection token cannot be decrypted with the current crypt key` | The value of `secrets.cryptFile` changed without `secrets.oldCryptFile`. Set the [old key file](back-up-and-restore.md#encryption-key-change), or use **Disconnect** and connect again with a new key. |
 
 ## Disconnect
 
