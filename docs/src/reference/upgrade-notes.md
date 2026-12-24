@@ -213,12 +213,14 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - A project can also record a stored path as its own when workers for that project report the path as already stored. A signature for the path can then go into that project's cache.
 - Instances whose users don't trust each other set `trust.isolateProjects = true`.
 - Paths that a project recorded before remain after a later switch of `trust.isolateProjects` from off to on. Set this option before the upgrade on instances with no trust between users.
-- A project in `trust.isolateProjects = true` can use only its own paths, paths from caches that the project can read and .drv files or content-addressed paths. The server checked those .drv files and content-addressed paths against the contents.
+- Projects in `trust.isolateProjects = true` use only paths that their own workers, members, or jobs saved and paths in caches that the projects can read. These restrictions also cover build inputs, `.drv` files, content-addressed paths and evaluation reports that name another project's `.drv` files as inputs.
 - Uploads to caches and copies over SSH need to send referenced paths first with `trust.isolateProjects = true`. The server refuses a path with a reference to an unknown path. Old versions of the `gradient` CLI upload in alphabetical order. Upgrade the CLI on such instances.
 - Build requests over SSH can only name `.drv` files and input sources that the project stored or can read from a cache with `trust.isolateProjects = true`.
 - Members of other projects can no longer read a shared build in `trust.isolateProjects = true`. Diagnostic reports leave out jobs, failure messages and stored paths of other projects.
-- Shared builds stay shared with `trust.isolateProjects = true` for status, outputs and logs. A public cache can distribute only build logs from public projects. Build measurements and worker names in the statistics come only from projects that users can view.
-- `trust.isolateProjects` does not separate the Nix store of a worker. Projects without trust in each other need their own workers.
+- Shared builds stay shared with `trust.isolateProjects = true` for status and logs. A public cache can distribute only build logs from public projects. Build measurements and worker names in the statistics come only from projects that users can view.
+- Every worker works for only one project under `trust.isolateProjects = true`. The project of the first connection is stored for each worker ID. New worker IDs with access to more than one project are rejected. Team workers need a grant from exactly one project and `grantLocalWorkerToNewProjects` must stay off.
+- The Nix store of a worker keeps paths from earlier projects. Clear the Nix store of every worker that built for multiple projects before enabling `trust.isolateProjects`, or replace that worker. Workers that move to another project need a new worker ID and an empty Nix store.
+- Two projects that build the same derivation still share one build in `trust.isolateProjects = true`. The second project can't download the output of the first. A build in the second project with that output as input can fail with `InputsUnavailable`. For these dependencies, provide a cache shared by both projects or an upstream cache with that output.
 
 ### Cache Contents and Download Links
 
@@ -852,6 +854,8 @@ The task has a running evaluation or exec job. Wait for the evaluation or exec j
 ```
 
 ### Trusted Build Outputs
+
+The rules in this section apply with `trust.isolateProjects = false`, the default. See [Stored Paths Between Projects](#stored-paths-between-projects) for isolated projects.
 
 Trust rules affect only what a cache can sign and serve to outside readers. A build can use any stored copy as input. Trusted outputs come from a worker of the project, or carry a signature from a cache that the project can read.
 

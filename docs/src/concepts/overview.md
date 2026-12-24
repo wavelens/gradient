@@ -38,7 +38,7 @@ flowchart LR
 
 The whole instance will build a derivation only once. Two projects depending on the same derivation share one build. The first evaluation reaching the derivation will start the build. The other evaluations wait for the same result.
 
-Projects still share the status, the outputs and the log of a build with `trust.isolateProjects = true`. Evaluations, jobs and failure messages of other projects stay hidden.
+Projects still share the status and the log of a build with `trust.isolateProjects = true`. Evaluations, jobs, failure messages and stored files of other projects stay hidden. A project can download an output only from its own workers or from a cache that the project can read.
 
 ## Related
 
