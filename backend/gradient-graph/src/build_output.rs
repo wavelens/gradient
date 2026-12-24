@@ -262,6 +262,9 @@ async fn replace_build_products_with_size(
                 warn!(build_id = %shared_build.id, output_name = %output.name, "derivation_output row not found");
                 continue;
             };
+            if report.substituted && output.products.is_empty() {
+                continue;
+            }
             replaced.insert(row);
             products.extend(
                 output

@@ -208,3 +208,33 @@ async fn missing_hydra_build_product_warning_names_original_path_not_stored_path
     assert!(!messages[0].contains(EXAMPLE_STORED_HASH), "{messages:?}");
     case.finish().await;
 }
+
+#[tokio::test]
+async fn a_substituted_report_without_products_keeps_the_recorded_products() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    case.walk(case.tasked(e1, vec![content_addressed(A)]).await)
+        .await;
+    let built = BuildOutput {
+        products: vec![BuildProduct {
+            file_type: "file".into(),
+            subtype: "doc".into(),
+            name: "file".into(),
+            path: format!("{}/file", store_path(A_OUT, "a")),
+            size: Some(1),
+        }],
+        ..realised(A_OUT, "a")
+    };
+    case.built_outputs(A, vec![built], false).await;
+    let products = "SELECT count(*) FROM build_product";
+    assert_eq!(case.count(products).await, 1, "after 1: one product");
+
+    case.built_outputs(A, vec![realised(A_OUT, "a")], true)
+        .await;
+    assert_eq!(case.count(products).await, 1, "after 2: product kept");
+
+    case.built_outputs(A, vec![realised(A_OUT, "a")], false)
+        .await;
+    assert_eq!(case.count(products).await, 0, "after 3: product replaced");
+    case.finish().await;
+}
