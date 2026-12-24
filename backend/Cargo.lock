@@ -2978,6 +2978,7 @@ dependencies = [
  "hex",
  "mime_guess",
  "ractor",
+ "rand 0.10.3",
  "sea-orm",
  "serde_json",
  "sha2 0.11.1",

@@ -25,6 +25,7 @@ use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use sea_orm::DbErr;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::SessionHandles;
@@ -51,6 +52,7 @@ const IN_FLIGHT_STAMP: Duration = Duration::from_secs(5);
 const AUTHORIZATION_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const WORKER_SESSION_UPLOAD_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const FAILED_AUTHORIZATION_RECHECKS_BEFORE_CLOSE: u32 = 3;
+const REAUTH_MIN_INTERVAL_SECS: u64 = 5;
 
 pub enum SessionMsg {
     Frame {
@@ -100,6 +102,8 @@ pub struct SessionState {
     authorized_peers: HashSet<ProjectId>,
     proof: HandshakeProof,
     failed_authorization_rechecks: u32,
+    last_accepted_reauth_at: Option<Instant>,
+    last_auth_response_at: Option<Instant>,
     connection: ConnectionFacts,
     uploads: UploadSession,
     nar_serve_semaphore: Arc<Semaphore>,
@@ -239,6 +243,8 @@ impl Actor for SessionActor {
             authorized_peers,
             proof,
             failed_authorization_rechecks: 0,
+            last_accepted_reauth_at: None,
+            last_auth_response_at: None,
             connection,
             uploads,
             nar_serve_semaphore: Arc::new(Semaphore::new(max_serves)),
@@ -647,8 +653,7 @@ async fn read_loop(
     };
     let mut unanswered: VecDeque<(oneshot::Receiver<bool>, usize)> = VecDeque::new();
     let mut unanswered_bytes = 0;
-    let mut in_flight =
-        tokio::time::interval_at(tokio::time::Instant::now() + stamp_every, stamp_every);
+    let mut in_flight = tokio::time::interval_at(Instant::now() + stamp_every, stamp_every);
     loop {
         tokio::select! {
             biased;
@@ -752,7 +757,8 @@ where
     let session = myself.clone();
     let server_shutdown_cancel_token = shutdown.token();
     shutdown.spawn(async move {
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        let first_tick = Instant::now() + interval.mul_f64(rand::random::<f64>());
+        let mut tick = tokio::time::interval_at(first_tick, interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -806,8 +812,30 @@ async fn reauthorize_reporting_failed_tokens(
     apply_session_authorization(st, decision, AuthUpdateRule::Always).await
 }
 
+async fn reject_early_reauthentication(
+    writer: &ProtoWriter,
+    last_accepted_at: &mut Option<Instant>,
+) -> bool {
+    let now = Instant::now();
+    let min_interval = Duration::from_secs(REAUTH_MIN_INTERVAL_SECS);
+    if last_accepted_at.is_some_and(|last| now.duration_since(last) < min_interval) {
+        send_error(
+            writer,
+            429,
+            format!("The last message of this type was less than {REAUTH_MIN_INTERVAL_SECS} seconds ago. Send it again later."),
+        )
+        .await;
+        return true;
+    }
+    *last_accepted_at = Some(now);
+    false
+}
+
 async fn answer_reauth_request(st: &mut SessionState) -> bool {
     debug!(peer_id = %st.peer_id, "ReauthRequest");
+    if reject_early_reauthentication(&st.writer, &mut st.last_accepted_reauth_at).await {
+        return true;
+    }
     if !reauthorize(st).await {
         return false;
     }
@@ -844,6 +872,9 @@ async fn record_auth_response(st: &mut SessionState, tokens: Vec<(String, Secret
         .await;
         return false;
     }
+    if reject_early_reauthentication(&st.writer, &mut st.last_auth_response_at).await {
+        return true;
+    }
     let db = &st.handles.db.worker_db;
     let checked = match load_inbound_worker_challenge(db, &st.peer_id).await {
         Ok((_, registered)) => check_worker_tokens(&registered, &tokens).await,
@@ -852,8 +883,14 @@ async fn record_auth_response(st: &mut SessionState, tokens: Vec<(String, Secret
     let checked = match checked {
         Ok(checked) => checked,
         Err(e) => {
-            warn!(peer_id = %st.peer_id, error = %e, "Failed to look up data for re-authentication. Closing connection.");
-            return false;
+            warn!(peer_id = %st.peer_id, error = %e, "Failed to check the tokens of a re-authentication. The session stays open with its current projects.");
+            send_error(
+                &st.writer,
+                503,
+                "The tokens could not be checked. The session keeps its projects. Send the tokens again later.".into(),
+            )
+            .await;
+            return true;
         }
     };
     st.proof = HandshakeProof::WorkerDialed {

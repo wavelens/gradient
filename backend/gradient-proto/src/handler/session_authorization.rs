@@ -952,6 +952,60 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_repeated_reauth_message_gets_an_error_and_keeps_the_session() {
+            let (db, projects) = database_with_cached_projects(1).await;
+            insert::<worker_registration::Entity>(&db, registration(projects[0], TOKEN_HASH)).await;
+            let (scheduler, _session, mut worker) = open_session(&db, projects[0]).await;
+            let auth_response = || auth_response_with_valid_tokens_for(&[projects[0]]);
+
+            send_worker_message(&mut worker, ClientMessage::ReauthRequest).await;
+            next_server_message(&mut worker).await;
+            next_server_message(&mut worker).await;
+            send_worker_message(&mut worker, auth_response()).await;
+            next_server_message(&mut worker).await;
+
+            for repeated in [ClientMessage::ReauthRequest, auth_response()] {
+                send_worker_message(&mut worker, repeated).await;
+                assert!(matches!(
+                    next_server_message(&mut worker).await,
+                    ServerMessage::Error { code: 429, .. }
+                ));
+            }
+            assert!(
+                scheduler
+                    .worker_authorized_for_project(WORKER_ID, projects[0])
+                    .await
+            );
+            db.finish().await;
+        }
+
+        #[tokio::test]
+        async fn an_auth_response_during_a_database_failure_gets_an_error_and_keeps_the_session() {
+            let (db, projects) = database_with_cached_projects(1).await;
+            insert::<worker_registration::Entity>(&db, registration(projects[0], TOKEN_HASH)).await;
+            let (scheduler, _session, mut worker) = open_session(&db, projects[0]).await;
+            db.execute("ALTER TABLE worker_registration RENAME TO worker_registration_away")
+                .await;
+
+            send_worker_message(
+                &mut worker,
+                auth_response_with_valid_tokens_for(&[projects[0]]),
+            )
+            .await;
+
+            assert!(matches!(
+                next_server_message(&mut worker).await,
+                ServerMessage::Error { code: 503, .. }
+            ));
+            assert!(
+                scheduler
+                    .worker_authorized_for_project(WORKER_ID, projects[0])
+                    .await
+            );
+            db.finish().await;
+        }
+
+        #[tokio::test]
         async fn a_reauth_request_and_auth_response_cannot_bring_back_a_switched_off_capability() {
             let (db, projects) = database_with_cached_projects(1).await;
             insert::<worker_registration::Entity>(
