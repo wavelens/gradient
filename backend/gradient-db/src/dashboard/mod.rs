@@ -23,8 +23,8 @@ macro_rules! project_readable {
 macro_rules! user_can_see_cache_sql {
     () => {
         "(EXISTS (SELECT 1 FROM cache_access cu WHERE cu.cache = c.id AND cu.\"user\" = $1) \
-        OR EXISTS (SELECT 1 FROM project_cache pc JOIN project_access pu ON pu.project = pc.project \
-        WHERE pc.cache = c.id AND pu.\"user\" = $1))"
+        OR (c.active AND EXISTS (SELECT 1 FROM project_cache pc JOIN project_access pu ON pu.project = pc.project \
+        WHERE pc.cache = c.id AND pc.mode <> 2 AND pu.\"user\" = $1)))"
     };
 }
 
@@ -82,6 +82,7 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_entity::project_cache::CacheSubscriptionMode;
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::rows;
     use gradient_types::*;
@@ -181,10 +182,19 @@ mod tests {
             unreachable!()
         };
         let mut caches = Vec::new();
-        for name in ["direct-cache", "subscribed-cache", "unreachable-cache"] {
+        for name in [
+            "direct-cache",
+            "subscribed-cache",
+            "unreachable-cache",
+            "write-only-cache",
+            "inactive-cache",
+        ] {
             let cache = crate::rows::insert::<ECache, _>(
                 &conn,
-                rows::cache_with_id(CacheId::now_v7(), name, cache_role_holder),
+                gradient_entity::cache::Model {
+                    active: name != "inactive-cache",
+                    ..rows::cache_with_id(CacheId::now_v7(), name, cache_role_holder)
+                },
             )
             .await
             .expect("the cache is written");
@@ -199,17 +209,18 @@ mod tests {
         )
         .await
         .expect("the project is written");
-        crate::rows::insert::<EProjectCache, _>(
-            &conn,
-            rows::project_cache_link(
-                ProjectCacheId::now_v7(),
-                project.id,
-                caches[1],
-                gradient_entity::project_cache::CacheSubscriptionMode::ReadOnly,
-            ),
-        )
-        .await
-        .expect("the subscription is written");
+        for (cache, mode) in [
+            (caches[1], CacheSubscriptionMode::ReadOnly),
+            (caches[3], CacheSubscriptionMode::WriteOnly),
+            (caches[4], CacheSubscriptionMode::ReadWrite),
+        ] {
+            crate::rows::insert::<EProjectCache, _>(
+                &conn,
+                rows::project_cache_link(ProjectCacheId::now_v7(), project.id, cache, mode),
+            )
+            .await
+            .expect("the subscription is written");
+        }
         crate::rows::insert::<ERole, _>(&conn, rows::view_role())
             .await
             .expect("the view role is written");

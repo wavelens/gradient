@@ -20,7 +20,7 @@ use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, LockBehavior, LockType, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, Select, TransactionTrait,
+    QueryOrder, QuerySelect, QueryTrait, Select, TransactionTrait,
 };
 
 pub async fn by_name<C: ConnectionTrait>(db: &C, name: &str) -> Result<Option<MCache>, DbErr> {
@@ -203,11 +203,11 @@ pub fn subscribed_binary_caches_of_projects_visible_to_user(
     if let Some(projects) = api_key_projects {
         reachable_projects.and_where(CProjectAccess::Project.is_in(projects));
     }
-    let subscribed = Query::select()
+    let subscribed = crate::cache_paths::project_cache_read_subscription_rows_select()
+        .select_only()
         .column(CProjectCache::Cache)
-        .from(gradient_entity::project_cache::Entity)
-        .and_where(CProjectCache::Project.in_subquery(reachable_projects))
-        .to_owned();
+        .filter(CProjectCache::Project.in_subquery(reachable_projects))
+        .into_query();
     Condition::all().add(CCache::Id.in_subquery(subscribed))
 }
 
