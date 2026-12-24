@@ -16,6 +16,10 @@ Superusers open **Admin** in the header. Operations and lists in this area affec
 | Notices | Notices at the top of the dashboard and the overview pages for signed-in users, and at the top of every project and cache page. Rows include level, time frame, creator. | **Create notice**, **Edit**, **Delete** |
 | Settings | All server options, their flags, environment variables, values and source. Secret values stay hidden. | None. Change the option in the NixOS module or environment, then restart the server. |
 
+## Private Projects and Caches
+
+Superusers can open the pages of private projects and caches without a role. A banner on the project or cache page shows this. Changes and downloads from private caches still need a role.
+
 ## Draining
 
 Draining can block new job dispatch on all server instances that share the database. Running evaluations wait. Database rows hold this flag across server restarts. The flag can stay on until superusers select **Disable Draining**. Admins can stop a server without draining. The server can requeue interrupted work at next start.

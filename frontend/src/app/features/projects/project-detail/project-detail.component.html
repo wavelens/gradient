@@ -19,6 +19,7 @@
     }
   </div>
   <app-notice-banners [scope]="{ kind: 'project', name: projectName }" />
+  <app-non-member-banner kind="project" [isPublic]="project.public" [isMember]="isViewerProjectMember(project)" />
   @if (activePublicOutputCaches().length) {
     <gr-message-banner type="warning" data-testid="public-cache-warning">
       Anyone can download the builds of this private project. Public {{ activePublicOutputCaches().length === 1 ? 'cache' : 'caches' }}:

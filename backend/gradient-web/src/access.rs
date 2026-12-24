@@ -295,7 +295,8 @@ impl ProjectItemLocation {
 /// The one access check for anything in a project. The API key cap and the task binding of a job
 /// token apply before any requirement. Private projects also need ViewProject and a caller
 /// without it gets the same 404 as for a missing row.
-/// An instance admin can bypass project permissions only to abort running work.
+/// Superusers can also read private projects without a role. Changes still need a role in the
+/// project, except for aborting running work.
 pub async fn can_access_project_resource(
     db: &WebDb,
     caller: Caller<'_>,
@@ -315,7 +316,10 @@ pub async fn can_access_project_resource(
     }
     match (requirement, caller) {
         (PublicProjectOrCanViewProject, _) if project.public => return Ok(()),
-        (CanAbortRunningWork, Caller::User(user)) if user.superuser => return Ok(()),
+        (
+            PublicProjectOrCanViewProject | ProjectMemberOnlyViewProject | CanAbortRunningWork,
+            Caller::User(user),
+        ) if user.superuser => return Ok(()),
         _ => {}
     }
 
@@ -326,7 +330,8 @@ pub async fn can_access_project_resource(
             load_membership_with_permissions(db, user.id, project.id, api_key).await?
         }
     };
-    let can_view = mask.is_some_and(|mask| mask_grants(mask, Permission::ViewProject));
+    let can_view = matches!(caller, Caller::User(user) if user.superuser)
+        || mask.is_some_and(|mask| mask_grants(mask, Permission::ViewProject));
     let permission = match requirement {
         PublicProjectOrCanViewProject | ProjectMemberOnlyViewProject => {
             return if can_view {
@@ -364,6 +369,7 @@ pub async fn load_cache(
         return Err(WebError::not_found(label));
     }
 
+    let is_superuser = matches!(caller, Caller::User(user) if user.superuser);
     match access {
         CacheAccess::ReadStoreAllowed => {
             if !cache.public && !can_read_store(&db.web_db, caller, cache.id, api_key).await? {
@@ -379,7 +385,8 @@ pub async fn load_cache(
                             || is_cache_readable_by_key_projects(&db.web_db, key, cache.id).await?
                     }
                     Caller::User(user) => {
-                        can_view_cache(&db.web_db, user.id, cache.id, api_key).await?
+                        user.superuser
+                            || can_view_cache(&db.web_db, user.id, cache.id, api_key).await?
                             || is_cache_project_subscriber(&db.web_db, user.id, cache.id, api_key)
                                 .await?
                     }
@@ -391,7 +398,7 @@ pub async fn load_cache(
         }
         CacheAccess::Member { reject_managed } => {
             let mask = caller_cache_mask(&db.web_db, caller, cache.id, api_key).await?;
-            if !cache_mask_grants(mask, CachePermission::ViewCache) {
+            if !is_superuser && !cache_mask_grants(mask, CachePermission::ViewCache) {
                 return Err(WebError::not_found(label));
             }
             if reject_managed {
@@ -403,7 +410,7 @@ pub async fn load_cache(
             reject_managed,
         } => {
             let mask = caller_cache_mask(&db.web_db, caller, cache.id, api_key).await?;
-            if mask == 0 {
+            if mask == 0 && !is_superuser {
                 return Err(WebError::not_found(label));
             }
             if !cache_mask_grants(mask, permission) {
@@ -437,11 +444,12 @@ fn listed_or(public_listing: bool, visible: Option<Condition>) -> Condition {
 
 pub async fn can_view_project(
     db: &WebDb,
-    user_id: UserId,
+    user: &MUser,
     project_id: ProjectId,
     api_key: Option<&ApiKeyContext>,
 ) -> WebResult<bool> {
-    has_permission(db, user_id, project_id, Permission::ViewProject, api_key).await
+    Ok(user.superuser
+        || has_permission(db, user.id, project_id, Permission::ViewProject, api_key).await?)
 }
 
 pub async fn can_view_project_people(
@@ -1451,7 +1459,7 @@ mod tests {
     }
 
     #[test]
-    fn superuser_without_project_role_gets_404_for_trigger_evaluation_but_can_abort() {
+    fn superuser_without_project_role_can_read_and_abort_but_not_start() {
         run(async {
             let user = MUser {
                 superuser: true,
@@ -1478,10 +1486,16 @@ mod tests {
             ))
             .await
             .expect_err("a superuser holds no project permission");
-            assert!(matches!(err, WebError::NotFound(..)));
-            check(ProjectItemAccessRequirement::CanAbortRunningWork)
-                .await
-                .expect("a superuser may stop running work");
+            assert!(matches!(err, WebError::Forbidden(..)), "{err:?}");
+            for allowed in [
+                ProjectItemAccessRequirement::CanAbortRunningWork,
+                ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
+                ProjectItemAccessRequirement::ProjectMemberOnlyViewProject,
+            ] {
+                check(allowed)
+                    .await
+                    .expect("a superuser may read and stop running work");
+            }
         });
     }
 
@@ -1546,7 +1560,7 @@ mod tests {
                 0
             );
             assert!(
-                !can_view_project(&state.web_db, UserId::now_v7(), project, Some(&key))
+                !can_view_project(&state.web_db, &user_fixture(), project, Some(&key))
                     .await
                     .expect("no query runs for a cache-pinned key")
             );

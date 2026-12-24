@@ -299,7 +299,7 @@ async fn a_superuser_api_key_with_only_read_permission_cannot_open_a_shell_in_an
         .add_header("authorization", format!("Bearer GRAD{raw}"))
         .await;
 
-    assert_eq!(res.status_code(), StatusCode::NOT_FOUND, "{}", res.text());
+    assert_eq!(res.status_code(), StatusCode::FORBIDDEN, "{}", res.text());
 }
 
 #[tokio::test]
@@ -515,12 +515,12 @@ async fn a_superuser_without_a_role_cannot_open_terminals_or_start_jobs_in_a_for
         .add_header("authorization", auth)
         .await;
 
-        assert_eq!(res.status_code(), StatusCode::NOT_FOUND, "{method} {path}");
+        assert_eq!(res.status_code(), StatusCode::FORBIDDEN, "{method} {path}");
     }
 }
 
 #[tokio::test]
-async fn an_instance_admin_api_key_with_view_project_read_superuser_and_write_superuser_but_no_project_role_gets_not_found_on_shell_console_and_port_forward_of_an_exec_job_in_a_foreign_private_project()
+async fn an_instance_admin_api_key_with_view_project_read_superuser_and_write_superuser_but_no_project_role_is_refused_on_shell_console_and_port_forward_of_an_exec_job_in_a_foreign_private_project()
  {
     for path in TERMINAL_PATHS {
         let (db, auth) = mock_db_and_auth_header_for_api_key_owned_by_user(
@@ -539,7 +539,7 @@ async fn an_instance_admin_api_key_with_view_project_read_superuser_and_write_su
         assert_eq!(
             get_exec_job_terminal_endpoint_status_code_with_authorization_header(db, auth, path)
                 .await,
-            StatusCode::NOT_FOUND,
+            StatusCode::FORBIDDEN,
             "{path}"
         );
     }

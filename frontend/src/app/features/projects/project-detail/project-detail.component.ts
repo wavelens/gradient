@@ -25,7 +25,12 @@ import { CacheSubscriptionItem, StarTarget, ProjectResponse, TaskResponse } from
 import { ProjectAccessData } from '@core/resolvers/project-access.resolver';
 import { links } from '@shared/routing';
 import { AddRepositoryComponent } from '@shared/forms';
-import { canOpenProjectSettings, exposesOutputsPublicly, isViewerProjectMember } from '@shared/access';
+import {
+  NonMemberBannerComponent,
+  canOpenProjectSettings,
+  exposesOutputsPublicly,
+  isViewerProjectMember,
+} from '@shared/access';
 import { pagedList, runReloadIntervalWhileTabVisible } from '@shared/paging';
 import { ProjectsService } from '@core/services/projects.service';
 import { EMPTY, catchError, merge, tap } from 'rxjs';
@@ -38,6 +43,7 @@ import { ProjectChannelTable } from '../project-channel-table/project-channel-ta
   standalone: true,
   imports: [
     NoticeBannersComponent,
+    NonMemberBannerComponent,
     CommonModule,
     RouterModule,
     ButtonComponent,

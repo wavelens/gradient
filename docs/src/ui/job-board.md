@@ -125,7 +125,7 @@ Per-worker CPU, memory, disk, upload and download history appear under **Project
 
 | Viewer | Visible Scope |
 |---|---|
-| Superuser | Everything on the board |
+| Superuser | Everything on the board, with links to every project page |
 | Signed in | Jobs, workers and statistics of own projects. Jobs of public projects without worker names. Other projects show as counts only |
 | Signed out | Jobs and statistics of public projects without worker names. No counts of other projects |
 

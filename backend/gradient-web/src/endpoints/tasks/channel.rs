@@ -88,10 +88,7 @@ pub async fn get_task_channel(
     };
 
     let caller_is_member = match &user {
-        Some(user) => {
-            user.superuser
-                || can_view_project(&state.web_db, user.id, project.id, api_key.as_ref()).await?
-        }
+        Some(user) => can_view_project(&state.web_db, user, project.id, api_key.as_ref()).await?,
         None => false,
     };
     let last_failure = pending_delivery_error_with_time(&state.web_db, task.id)

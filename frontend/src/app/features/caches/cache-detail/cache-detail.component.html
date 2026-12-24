@@ -22,6 +22,7 @@
     </div>
 
   <app-notice-banners [scope]="{ kind: 'cache', name: cacheName }" />
+  <app-non-member-banner kind="cache" [isPublic]="c.public" [isMember]="isViewerCacheMember(c)" />
   @if (publicDownloadEntries().length) {
   <gr-message-banner type="warning" data-testid="login-bypass-warning">
     Anyone can download packages through this public cache from upstream caches that need a login:

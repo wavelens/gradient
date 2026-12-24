@@ -57,7 +57,12 @@ import { oneOf, queryParamSignal } from '@shared/routing';
 import { FormsModule } from '@angular/forms';
 import { links } from '@shared/routing';
 import { EMPTY, catchError } from 'rxjs';
-import { canOpenCacheMembersPage, getPublicPullThroughUpstreamEntries } from '@shared/access';
+import {
+  NonMemberBannerComponent,
+  canOpenCacheMembersPage,
+  getPublicPullThroughUpstreamEntries,
+  isViewerCacheMember,
+} from '@shared/access';
 
 type Window = 'minutes' | 'hours' | 'days' | 'weeks';
 
@@ -73,6 +78,7 @@ const CHART_COLORS = {
   standalone: true,
   imports: [
     NoticeBannersComponent,
+    NonMemberBannerComponent,
     CommonModule,
     RouterModule,
     ButtonComponent,
@@ -116,6 +122,7 @@ export class CacheDetailComponent implements OnInit {
   private access = injectCacheAccessData();
   protected editAccess = injectCacheAccess();
   cache = computed<CacheResponse | null>(() => this.access()?.cache ?? null);
+  protected readonly isViewerCacheMember = isViewerCacheMember;
   canShowSettingsButton = computed(() => this.editAccess().canEdit || canOpenCacheMembersPage(this.cache(), this.authService.user()));
   private upstreamCaches = signal<UpstreamCacheItem[]>([]);
   protected publicDownloadEntries = computed(() => getPublicPullThroughUpstreamEntries(this.cache(), this.upstreamCaches()));

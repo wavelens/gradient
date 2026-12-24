@@ -167,7 +167,14 @@ async fn resolve_project_for_api_key(
     let project = get_any_project_by_name(db, trimmed.into())
         .await?
         .ok_or_else(unknown)?;
-    let is_member = crate::access::can_view_project(&db.web_db, user_id, project.id, None).await?;
+    let is_member = crate::access::has_permission(
+        &db.web_db,
+        user_id,
+        project.id,
+        Permission::ViewProject,
+        None,
+    )
+    .await?;
     if !is_member {
         return Err(unknown().into());
     }

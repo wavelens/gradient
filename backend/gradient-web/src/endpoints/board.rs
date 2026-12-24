@@ -878,7 +878,7 @@ async fn load_running_build_package_names<C: ConnectionTrait>(
     operation_id = "getBoardJob",
     tag = "board",
     summary = "Assigned job detail",
-    description = "Assignment records describe a single job and its timeline. The `phases` of an exec job can also store the reported phases as spans. `assigned_scheduler_reasoning` (score, per-rule breakdown, worker, job and instance context, runner-up candidates) is for superusers only. The value is null for other users. ``can_open_worker_metrics_page`` is true when the caller is a member of the job's project. Only members can open the statistics page for a worker. `can_view_project` is true when the caller can open the project page for that job (the project is public or the caller can view that project). Superusers can view jobs in every project. They cannot always view those project pages. `retried_by`: the next assignment after this one on the same job (if any). `evaluation.status`: the current status of the whole evaluation. `outcome`: the result of this job. `cpu_ram_phases`: CPU and RAM usage that workers measure for the build of this job. The segments follow build order, one per phase. The list is empty when no measurements exist. `running_build_packages` can map each dispatched job ID to the package name of a build that ran on the worker when the scheduler scored this job.",
+    description = "Assignment records describe a single job and its timeline. The `phases` of an exec job can also store the reported phases as spans. `assigned_scheduler_reasoning` (score, per-rule breakdown, worker, job and instance context, runner-up candidates) is for superusers only. The value is null for other users. ``can_open_worker_metrics_page`` is true when the caller is a member of the job's project or a superuser. Only they can open the statistics page for a worker. `can_view_project` is true when the caller can open the project page for that job (the project is public or the caller can view that project). Superusers can view the jobs and project pages of every project. `retried_by`: the next assignment after this one on the same job (if any). `evaluation.status`: the current status of the whole evaluation. `outcome`: the result of this job. `cpu_ram_phases`: CPU and RAM usage that workers measure for the build of this job. The segments follow build order, one per phase. The list is empty when no measurements exist. `running_build_packages` can map each dispatched job ID to the package name of a build that ran on the worker when the scheduler scored this job.",
     params(("id" = Uuid, Path)),
     responses((status = OK, description = "Job detail", body = DispatchedJobDetail), WebError)
 )]
@@ -1203,7 +1203,9 @@ async fn can_open_worker_metrics_page<C: ConnectionTrait>(
     project: ProjectId,
 ) -> Result<bool, sea_orm::DbErr> {
     match viewer {
-        Some(user) => gradient_db::access::reaches_project(db, project, user.id).await,
+        Some(user) => Ok(
+            user.superuser || gradient_db::access::reaches_project(db, project, user.id).await?
+        ),
         None => Ok(false),
     }
 }
@@ -1216,7 +1218,7 @@ async fn can_open_project_page(
     public: bool,
 ) -> WebResult<bool> {
     match viewer {
-        Some(user) if !public => can_view_project(db, user.id, project, api_key).await,
+        Some(user) if !public => can_view_project(db, user, project, api_key).await,
         _ => Ok(public),
     }
 }
