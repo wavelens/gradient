@@ -155,40 +155,6 @@ async fn delete_eval_cache_blob(sqlite_path: &str) {
     }
 }
 
-fn explicit_attr_set(wildcards: &[String]) -> HashSet<String> {
-    wildcards
-        .iter()
-        .filter_map(|w| {
-            let (exclude, segs) = wildcard_walk::parse_pattern(w);
-            (!exclude && !segs.iter().any(|s| s.contains('*')))
-                .then(|| wildcard_walk::segments_to_pattern(&segs))
-        })
-        .collect()
-}
-
-fn missing_target_messages(
-    targets: HashSet<String>,
-    found: &[String],
-    failed: &[AttrError],
-) -> Vec<String> {
-    let contains = |set: &str, attr: &str| {
-        attr.strip_prefix(set)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-    };
-    let mut messages: Vec<String> = targets
-        .into_iter()
-        .filter(|target| !found.iter().any(|attr| contains(target, attr)))
-        .filter(|target| {
-            !failed
-                .iter()
-                .any(|error| contains(&error.attr, target) || contains(target, &error.attr))
-        })
-        .map(|target| format!("target '{target}' matched no derivations in the flake"))
-        .collect();
-    messages.sort_unstable();
-    messages
-}
-
 const MAX_ATTR_NAME_LEN: usize = 1024;
 const MAX_ENCODED_ATTRIBUTE_BYTES: usize = 4 << 20;
 const MAX_INDIVIDUAL_ATTRIBUTE_ERRORS: usize = 1000;
@@ -651,7 +617,7 @@ pub(super) async fn walk_and_publish(
 
 #[derive(Default)]
 struct FoundAttrs {
-    names: Vec<String>,
+    attrs: usize,
     roots: Vec<Root>,
     failed: Vec<AttrError>,
 }
@@ -677,7 +643,7 @@ fn attribute_size_error(attr: &str, resolved: &Resolved) -> Option<String> {
 
 impl FoundAttrs {
     fn take(&mut self, (attr, resolved): ResolvedDerivation) -> Vec<Root> {
-        self.names.push(attr.clone());
+        self.attrs += 1;
         let resolved = resolved.and_then(|resolved| match attribute_size_error(&attr, &resolved) {
             Some(error) => Err(anyhow::anyhow!(error)),
             None => Ok(resolved),
@@ -1204,7 +1170,7 @@ pub async fn evaluate_derivations_with(
 
     let failed = listed.errors.iter().chain(&streamed.found.failed);
     check_own_corrupt_cache_error(resolver, job, local_flake_path, failed).await?;
-    finish_evaluation(updater, job, listed, streamed.found, streamed.rest).await
+    finish_evaluation(updater, listed, streamed.found, streamed.rest).await
 }
 
 async fn check_own_corrupt_cache_error(
@@ -1231,7 +1197,6 @@ pub(super) enum Listing {
 pub(super) struct EvaluationPlan {
     pub(super) shards: Vec<ShardSpec>,
     pub(super) errors: Vec<AttrError>,
-    pub(super) missing_target_messages: Vec<String>,
 }
 
 pub(super) struct ShardOutcome {
@@ -1258,16 +1223,7 @@ pub(super) async fn plan_shards_with(
     };
     check_own_corrupt_cache_error(resolver, job, local_flake_path, &errors).await?;
 
-    let planned: Vec<String> = shards.iter().map(|shard| shard.pattern.clone()).collect();
-    Ok(EvaluationPlan {
-        missing_target_messages: missing_target_messages(
-            explicit_attr_set(&job.wildcards),
-            &planned,
-            &errors,
-        ),
-        shards,
-        errors,
-    })
+    Ok(EvaluationPlan { shards, errors })
 }
 
 pub(super) async fn evaluate_shard_with(
@@ -1279,8 +1235,6 @@ pub(super) async fn evaluate_shard_with(
     abort: &super::AbortSignal,
     shards: Vec<ShardSpec>,
 ) -> Result<ShardOutcome> {
-    let mut targets = explicit_attr_set(&job.wildcards);
-    let patterns: HashSet<String> = shards.iter().map(|shard| shard.pattern.clone()).collect();
     let listing = Listing::Given(shards);
     let streamed = discover_and_walk(
         resolver,
@@ -1303,15 +1257,7 @@ pub(super) async fn evaluate_shard_with(
     let mut failed = errors;
     failed.extend(streamed.found.failed);
     check_own_corrupt_cache_error(resolver, job, local_flake_path, &failed).await?;
-    if deferred.is_empty() {
-        targets.retain(|target| patterns.contains(target));
-        warnings.extend(missing_target_messages(
-            targets,
-            &streamed.found.names,
-            &failed,
-        ));
-    }
-    report_rest(updater, failed, warnings, Vec::new(), streamed.rest).await?;
+    report_rest(updater, failed, warnings, streamed.rest).await?;
 
     Ok(ShardOutcome {
         deferred,
@@ -1419,7 +1365,6 @@ async fn discover(
 
 async fn finish_evaluation(
     updater: &mut dyn JobReporter,
-    job: &FlakeJob,
     listed: FlakeDiscovery,
     found: FoundAttrs,
     rest: Vec<DiscoveredDerivation>,
@@ -1430,18 +1375,12 @@ async fn finish_evaluation(
         ..
     } = listed;
     failed.extend(found.failed);
-    let missing = missing_target_messages(explicit_attr_set(&job.wildcards), &found.names, &failed);
-    let errors = if found.names.is_empty() {
+    if found.attrs == 0 {
         warn!("no derivations found for evaluation");
-        missing
-    } else {
-        if found.roots.is_empty() {
-            warn!("all attr resolutions failed");
-        }
-        warnings.extend(missing);
-        Vec::new()
-    };
-    report_rest(updater, failed, warnings, errors, rest).await?;
+    } else if found.roots.is_empty() {
+        warn!("all attr resolutions failed");
+    }
+    report_rest(updater, failed, warnings, rest).await?;
 
     Ok(EvalOutcome {
         flake_nodes: flake_nodes_from_roots(&found.roots),
@@ -1452,7 +1391,6 @@ async fn report_rest(
     updater: &mut dyn JobReporter,
     failed: Vec<AttrError>,
     mut warnings: Vec<String>,
-    errors: Vec<String>,
     rest: Vec<DiscoveredDerivation>,
 ) -> Result<()> {
     report_failed_attrs(updater, &failed).await?;
@@ -1469,7 +1407,7 @@ async fn report_rest(
         ));
     }
 
-    updater.report_eval_result(rest, warnings, errors).await
+    updater.report_eval_result(rest, warnings, Vec::new()).await
 }
 
 #[cfg(test)]
@@ -1613,62 +1551,6 @@ mod tests {
     }
 
     #[test]
-    fn unmatched_explicit_target_errors_but_wildcard_is_silent() {
-        let missing = |target: &str, found: &[String]| {
-            missing_target_messages(explicit_attr_set(&[target.to_owned()]), found, &[])
-        };
-        let found = ["packages.x86_64-linux.uxc".to_owned()];
-        assert_eq!(
-            missing("packages.x86_64-linux.uxc", &[]),
-            ["target 'packages.x86_64-linux.uxc' matched no derivations in the flake"]
-        );
-        assert_eq!(missing("packages.x86_64-linux.ux", &found).len(), 1);
-        assert!(missing("packages.x86_64-linux.uxc", &found).is_empty());
-        assert!(missing("packages.x86_64-linux", &found).is_empty());
-        for silent in [
-            "packages.x86_64-linux.*",
-            "packages.x86_64-linux.**",
-            "packages.x86_64-*.hello",
-            "!nixosConfigurations.foo",
-        ] {
-            assert!(missing(silent, &[]).is_empty(), "{silent}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_named_target_that_disappeared_is_a_warning_when_another_target_exists() {
-        let repo = "https://example.com/repo";
-        let resolver =
-            FakeDerivationResolver::new().with_flake_attrs(repo, vec!["packages.app".into()]);
-        let mut job = make_flake_job(repo);
-        job.wildcards = vec!["packages.app".into(), "checks.test".into()];
-        let mut reporter = RecordingJobReporter::new();
-
-        evaluate_derivations_with(
-            &resolver,
-            &FakeDrvReader::new(),
-            &job,
-            None,
-            &mut reporter,
-            &mut never_abort(),
-        )
-        .await
-        .expect("the evaluation ends");
-
-        let Some(ReportedEvent::EvalResult {
-            warnings, errors, ..
-        }) = reporter.last_eval_result()
-        else {
-            panic!("no evaluation result was reported");
-        };
-        assert_eq!(
-            warnings,
-            ["target 'checks.test' matched no derivations in the flake"]
-        );
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
     fn an_attribute_too_large_for_the_server_fails_alone() {
         let resolved = |sops_bytes: usize| Resolved {
             drv_path: numbered_drv(1),
@@ -1701,7 +1583,7 @@ mod tests {
             .collect();
         let mut reporter = RecordingJobReporter::new();
 
-        report_rest(&mut reporter, vec![], warnings, vec![], vec![])
+        report_rest(&mut reporter, vec![], warnings, vec![])
             .await
             .unwrap();
 
@@ -1734,16 +1616,6 @@ mod tests {
             .collect();
         assert_eq!(messages.len(), MAX_INDIVIDUAL_ATTRIBUTE_ERRORS + 1);
         assert!(messages.last().unwrap().starts_with("7 more attributes"));
-    }
-
-    #[test]
-    fn a_target_that_failed_to_evaluate_is_not_also_reported_unmatched() {
-        let failed = [AttrError {
-            attr: "packages.x86_64-linux.broken".into(),
-            message: "error: undefined variable".into(),
-        }];
-        let targets = explicit_attr_set(&["packages.x86_64-linux.broken".to_string()]);
-        assert!(missing_target_messages(targets, &[], &failed).is_empty());
     }
 
     fn make_flake_job(repo: &str) -> FlakeJob {
@@ -1879,29 +1751,6 @@ mod tests {
             with_flake_dir("path:/nix/store/x-source".into(), None),
             "path:/nix/store/x-source"
         );
-    }
-
-    #[test]
-    fn explicit_attr_set_keeps_only_wildcard_free_includes() {
-        let set = explicit_attr_set(&[
-            "packages.x86_64-linux.hello".into(),
-            "packages.x86_64-linux.*".into(),
-            "packages.x86_64-linux.**".into(),
-            "packages.x86_64-*.hello".into(),
-            "!packages.x86_64-linux.broken".into(),
-            "checks.\"py.3\".unit".into(),
-        ]);
-
-        assert!(set.contains("packages.x86_64-linux.hello"));
-        assert!(
-            set.contains(r#"checks."py.3".unit"#),
-            "quoted dots keep the discovered path form"
-        );
-        assert!(
-            !set.contains("packages.x86_64-linux.broken"),
-            "exclusions are not explicit requests"
-        );
-        assert_eq!(set.len(), 2, "wildcard patterns contribute nothing");
     }
 
     fn setup_from_fixture(

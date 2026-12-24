@@ -8,6 +8,7 @@ use gradient_db::graph::repair::RepairScope;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation_message::MessageLevel;
 use gradient_entity::ids::EvaluationId;
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_wire::types::BuildFailureKind;
@@ -1075,6 +1076,65 @@ async fn v16_a_generated_flake_without_matching_attribute_fails_with_the_legacy_
     );
     case.zero_drift("step 1").await;
     case.finish().await;
+}
+
+#[tokio::test]
+async fn targets_that_match_nothing_are_reported_and_fail_the_evaluation_only_when_nothing_matched()
+{
+    const FOUND: &str = "packages.x86_64-linux.a";
+    const MISSING: &str = "checks.x86_64-linux.test";
+    let both = format!("{FOUND},{MISSING}");
+    for (wildcard, has_entry_point, status, level) in [
+        (
+            both.as_str(),
+            true,
+            EvaluationStatus::Completed,
+            Some(MessageLevel::Warning),
+        ),
+        (
+            MISSING,
+            false,
+            EvaluationStatus::Failed,
+            Some(MessageLevel::Error),
+        ),
+        (
+            "packages.*.*",
+            false,
+            EvaluationStatus::Completed,
+            Some(MessageLevel::Warning),
+        ),
+        (
+            "packages.*.*,!packages.x86_64-linux.b",
+            true,
+            EvaluationStatus::Completed,
+            None,
+        ),
+    ] {
+        let e1 = EvaluationId::now_v7();
+        let case = Case::start(
+            shape()
+                .evaluation(e1)
+                .only_evaluate()
+                .evaluation_option(|e| e.wildcard = wildcard.to_owned()),
+        )
+        .await;
+        if has_entry_point {
+            let batch = case.tasked(e1, vec![with_attr(drv(A, &[]), FOUND)]).await;
+            case.walk(batch).await;
+        }
+
+        case.stream_completed(e1).await;
+
+        assert_eq!(case.evaluation_status(e1).await, status, "{wildcard}");
+        let messages = case.db.rows::<gradient_types::EEvaluationMessage>().await;
+        let levels: Vec<_> = messages.iter().map(|m| m.level.clone()).collect();
+        assert_eq!(levels, Vec::from_iter(level), "{wildcard}: {messages:?}");
+        assert!(
+            messages.iter().all(|m| !m.message.contains(FOUND)),
+            "{messages:?}"
+        );
+        case.finish().await;
+    }
 }
 
 #[tokio::test]

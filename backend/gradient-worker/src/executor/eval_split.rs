@@ -388,11 +388,7 @@ impl<'a> PoolShardWork<'a> {
 #[async_trait]
 impl ShardWork for PoolShardWork<'_> {
     async fn plan(&mut self) -> Result<Vec<EvalShardSpec>> {
-        let EvaluationPlan {
-            shards,
-            errors,
-            missing_target_messages,
-        } = plan_shards_with(
+        let EvaluationPlan { shards, errors } = plan_shards_with(
             &**self.context.evaluator.resolver(),
             self.context.drv_reader,
             self.context.job,
@@ -402,12 +398,8 @@ impl ShardWork for PoolShardWork<'_> {
         )
         .await?;
         report_failed_attrs(&mut *self.updater, &errors).await?;
-        let (missing_errors, missing_warnings) = match shards.is_empty() {
-            true => (missing_target_messages, Vec::new()),
-            false => (Vec::new(), missing_target_messages),
-        };
         self.updater
-            .report_eval_result(Vec::new(), missing_warnings, missing_errors)
+            .report_eval_result(Vec::new(), Vec::new(), Vec::new())
             .await?;
 
         Ok(shards.into_iter().map(shard_spec).collect())

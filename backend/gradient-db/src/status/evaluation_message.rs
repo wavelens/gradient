@@ -33,6 +33,10 @@ pub enum EvaluationWarning<'a> {
     },
     #[error("substitution of {store_path} exhausted after {misses} misses; it will be built")]
     SubstitutionExhausted { store_path: &'a str, misses: i64 },
+    #[error("target '{attr}' matched no derivations in the flake")]
+    ExactTargetNoDerivation { attr: &'a str },
+    #[error("No attribute in the flake matched the wildcard '{wildcard}'.")]
+    WildcardMatchedNoAttribute { wildcard: &'a str },
 }
 
 fn systems(unmet: &[UnmetRequirement]) -> String {
@@ -47,6 +51,9 @@ impl EvaluationWarning<'_> {
             Self::UpstreamUnanswered { .. } => "upstream-probe",
             Self::NoWorker { .. } | Self::SubstitutionExhausted { .. } => "scheduler",
             Self::ArtefactMissing { .. } => "builder",
+            Self::ExactTargetNoDerivation { .. } | Self::WildcardMatchedNoAttribute { .. } => {
+                "nix-eval"
+            }
         }
     }
 
@@ -55,15 +62,18 @@ impl EvaluationWarning<'_> {
         db: &impl ConnectionTrait,
         evaluation: EvaluationId,
     ) -> Result<(), DbErr> {
+        self.insert_with_level(db, evaluation, MessageLevel::Warning)
+            .await
+    }
+
+    pub async fn insert_with_level(
+        &self,
+        db: &impl ConnectionTrait,
+        evaluation: EvaluationId,
+        level: MessageLevel,
+    ) -> Result<(), DbErr> {
         let source = Some(self.source().to_owned());
-        insert_evaluation_message(
-            db,
-            evaluation,
-            MessageLevel::Warning,
-            self.to_string(),
-            source,
-        )
-        .await
+        insert_evaluation_message(db, evaluation, level, self.to_string(), source).await
     }
 
     pub async fn report(&self, db: &impl ConnectionTrait, evaluation: EvaluationId) {

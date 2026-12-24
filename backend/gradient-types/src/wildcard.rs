@@ -41,6 +41,30 @@ impl Wildcard {
 
         included
     }
+
+    pub fn missing_targets(&self, found: &[String], failed: &[String]) -> Vec<&str> {
+        let is_exact = |pattern: &&str| {
+            let segments = pattern_segments(pattern);
+            segments.iter().all(|seg| matches!(seg, Seg::Lit(_)))
+        };
+        let paths = |attrs: &[String]| -> Vec<Vec<String>> {
+            attrs.iter().map(|attr| unquote_segments(attr)).collect()
+        };
+        let (found, failed) = (paths(found), paths(failed));
+        self.patterns
+            .iter()
+            .map(String::as_str)
+            .filter(|pattern| !pattern.starts_with('!'))
+            .filter(is_exact)
+            .filter(|pattern| self.matches(pattern))
+            .filter(|pattern| {
+                let target = unquote_segments(pattern);
+                let mut evaluated = found.iter().chain(&failed);
+                !evaluated.any(|path| path.starts_with(&target))
+                    && !failed.iter().any(|path| target.starts_with(path))
+            })
+            .collect()
+    }
 }
 
 enum Seg {
@@ -223,6 +247,51 @@ impl fmt::Display for Wildcard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_targets_are_exact_paths_that_were_not_found() {
+        type Case<'a> = (&'a str, &'a [&'a str], &'a [&'a str], &'a [&'a str]);
+        let cases: [Case<'_>; 9] = [
+            (
+                "packages.x.app,checks.x.test",
+                &["packages.x.app"],
+                &[],
+                &["checks.x.test"],
+            ),
+            (
+                "packages.x.*,packages.x.**,packages.x86_64-*.app",
+                &[],
+                &[],
+                &[],
+            ),
+            (
+                r#"my."python3.12".app"#,
+                &[r#"my."python3.12".app"#],
+                &[],
+                &[],
+            ),
+            ("packages.x.app", &["packages.x.app.nested"], &[], &[]),
+            (
+                "packages.x.app",
+                &["packages.x.app2"],
+                &[],
+                &["packages.x.app"],
+            ),
+            ("packages.x.app", &["packages.x"], &[], &["packages.x.app"]),
+            ("packages.x.app", &[], &["packages.x.app"], &[]),
+            ("packages.x.app", &[], &["packages.x"], &[]),
+            ("packages.x.app,!packages.x.app", &[], &[], &[]),
+        ];
+        let owned = |attrs: &[&str]| -> Vec<String> { attrs.iter().map(|&a| a.into()).collect() };
+        for (input, found, failed, expected) in cases {
+            let wildcard: Wildcard = input.parse().unwrap();
+            assert_eq!(
+                wildcard.missing_targets(&owned(found), &owned(failed)),
+                expected,
+                "{input}"
+            );
+        }
+    }
 
     #[test]
     fn patterns_round_trip_through_to_string() {

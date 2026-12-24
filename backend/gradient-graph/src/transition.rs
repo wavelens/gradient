@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
+use gradient_db::evaluations::failed_attributes::failed_attributes;
 use gradient_db::{
     DbContext,
     get_or_insert::{StoredRowWithInsertStatus, insert_row_or_return_stored_row_on_conflict},
@@ -25,6 +26,7 @@ use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation_message::MessageLevel;
 use gradient_storage::eval_cache_segment::CheckedEvalCacheFingerprint;
 use gradient_types::*;
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildProduct};
@@ -360,7 +362,7 @@ pub(crate) async fn settle_evaluation_after_repair(
             EvaluationStatus::EvaluatingFlake | EvaluationStatus::EvaluatingDerivation
         )
     {
-        if generated_flake_matched_nothing(ctx, &eval).await? {
+        if !has_matched_attribute(ctx, &eval).await? && eval.flake_generated {
             update_evaluation_status_with_error(
                 ctx,
                 eval,
@@ -370,6 +372,7 @@ pub(crate) async fn settle_evaluation_after_repair(
             .await?;
             return Ok(());
         }
+        record_unmatched_targets(ctx, &eval).await?;
         if eval.only_evaluate {
             gradient_db::status::settle_without_builds(ctx, eval).await?;
             return Ok(());
@@ -383,23 +386,51 @@ pub(crate) async fn settle_evaluation_after_repair(
     Ok(())
 }
 
-async fn generated_flake_matched_nothing(ctx: &DbContext, eval: &MEvaluation) -> Result<bool> {
-    if !eval.flake_generated {
-        return Ok(false);
+async fn record_unmatched_targets(ctx: &DbContext, eval: &MEvaluation) -> Result<()> {
+    let Ok(wildcard) = eval.wildcard.parse::<Wildcard>() else {
+        return Ok(());
+    };
+    let db = &ctx.worker_db;
+    let (mut found, mut failed) = (Vec::new(), Vec::new());
+    if !wildcard.missing_targets(&found, &failed).is_empty() {
+        found = EEntryPoint::find()
+            .select_only()
+            .column(CEntryPoint::Eval)
+            .filter(CEntryPoint::Evaluation.eq(eval.id))
+            .into_tuple::<String>()
+            .all(db)
+            .await?;
+        let errors = failed_attributes(db, eval.id).await?;
+        failed = errors.into_iter().map(|error| error.attr).collect();
     }
-    let has_entry_point = EEntryPoint::find()
+    let missing = wildcard.missing_targets(&found, &failed);
+    let has_match = has_matched_attribute(ctx, eval).await?;
+    let level = if has_match {
+        MessageLevel::Warning
+    } else {
+        MessageLevel::Error
+    };
+    for attr in &missing {
+        EvaluationWarning::ExactTargetNoDerivation { attr }
+            .insert_with_level(db, eval.id, level.clone())
+            .await?;
+    }
+    if !has_match && missing.is_empty() {
+        EvaluationWarning::WildcardMatchedNoAttribute {
+            wildcard: &eval.wildcard,
+        }
+        .insert(db, eval.id)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn has_matched_attribute(ctx: &DbContext, eval: &MEvaluation) -> Result<bool> {
+    let entry_point = EEntryPoint::find()
         .filter(CEntryPoint::Evaluation.eq(eval.id))
         .one(&ctx.worker_db)
-        .await?
-        .is_some();
-    if has_entry_point {
-        return Ok(false);
-    }
-    Ok(
-        gradient_db::evaluations::failed_attributes::failed_attributes(&ctx.worker_db, eval.id)
-            .await?
-            .is_empty(),
-    )
+        .await?;
+    Ok(entry_point.is_some() || !failed_attributes(&ctx.worker_db, eval.id).await?.is_empty())
 }
 
 async fn eval_failed(
