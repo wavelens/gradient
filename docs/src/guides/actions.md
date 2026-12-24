@@ -28,6 +28,8 @@ Actions send notifications when evaluation or build events occur. Examples: a ma
 
     **Mail** works only after email has been configured on the server.
 
+    Use only confirmed addresses of active accounts on this server for **Recipients**. Other addresses need a domain from [`email.unregisteredRecipientDomains`](../reference/configuration.md#email). One action can hold at most 50 recipients and the subject template can have at most 200 characters.
+
     A `team:<name>` recipient names a [team](../concepts/teams.md) granted with users on the project. Mail goes to its verified members.
 
 === "Declarative"
@@ -86,6 +88,7 @@ The [events reference](../reference/events.md) list every available event.
 - Subject placeholders: `{event}`, `{task}`, `{project}`, `{id}`, `{status}`.
 - Default subject: `[Gradient] {event}: {task}`.
 - Body: the [message line](#matrix-and-slack), the event, the time and a link to the evaluation log.
+- Gradient can skip addresses outside the rules for **Recipients** at delivery time. The response text of the delivery can list each skipped address. Deliveries with no allowed address fail.
 
 ## Web Request
 
@@ -102,11 +105,12 @@ Every delivery arrives as a `POST` request with a JSON body. The `content` field
 | Header | Value |
 |---|---|
 | `X-Gradient-Event` | Name of the event |
+| `X-Gradient-Delivery` | ID of the delivery. Retries of one delivery have the same ID |
 | `X-Gradient-Signature` | `sha256=<HMAC-SHA256 of the body, with the token as key>` with the token only |
 
 A receiver can verify the signature to reject requests not sent by Gradient.
 
-- Gradient can retry rate limits (`429`) and server errors (`5xx`). The wait can last for the delay from `Retry-After`.
+- Gradient can retry timeouts (`408`), rate limits (`425`, `429`) and server errors (`5xx`) for up to 24 hours. The wait can last for the delay from `Retry-After`. Other error responses end the delivery as failed.
 
 ## Matrix and Slack
 
@@ -123,8 +127,8 @@ web/app: hello-2.12.1 failed on 3f9c2ab
 | `failed` | Status, taken from the event name |
 | `3f9c2ab` | Short commit hash |
 
-- Gradient retries rate limits (`429`) and server errors (`5xx`).
-- Any other HTTP error ends the delivery as failed. Failed deliveries show up under **Deliveries**.
+- Gradient can retry rate limits (`429`) and server errors (`5xx`) for up to 24 hours.
+- Other HTTP errors end the delivery as failed. Failed deliveries appear under **Deliveries**. Use **Send again** to retry failed deliveries there.
 - The access token and the webhook URL sit in storage in encrypted form. The UI and the API never send them back.
 
 ### Matrix Access Token
@@ -159,12 +163,12 @@ The **Report commit status** option on the **Repository** page of a task can pos
 
 An evaluation started with `/gradient run <wildcard>` reports as `gradient/<task>: Evaluation: <wildcard>` in addition to the default checks.
 
-Use **Test the status report** to post a `pending` status on the latest evaluated commit and display the response from the Git host.
+Use **Test the status report** to post a `success` status on the latest evaluated commit and display the response from the Git host.
 
 ## Verify Deployment
 
-- Each action row contains a **Test** button. A click sends a sample event to the receiver with `"synthetic": true` set.
-- The **Deliveries** view on each action row shows all requests with their status, duration, request body and response body.
+- Each action row contains a **Test** button. Click the button to send a sample event to the receiver, with `"synthetic": true` set. A new test needs a 5-second pause after the last delivery of an action.
+- The **Deliveries** view on each action row can list every request with status, duration, request body and response body. **Send again** can repeat failed deliveries.
 
 ## Troubleshooting
 

@@ -209,7 +209,7 @@ pub enum TaskRepositoryCommands {
         #[arg(long)]
         report_status: Option<bool>,
     },
-    /// Post a pending test commit status to the commit of the latest evaluation.
+    /// Post a successful test commit status to the commit of the latest evaluation.
     #[command(add = McpToolMayRunCommand)]
     CheckCommitStatus,
     /// Add the SSH key of the project as a read-only deploy key to the repository on the Git host

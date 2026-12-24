@@ -183,7 +183,7 @@ gradient account switch work
 | `gradient task transfer <PROJECT>` | - | Move the selected task to another project. |
 | `gradient task repository show` | - | Show four steps from the task to the Git host. The four steps are Repository, Connection, Incoming Events, and Commit Status. Each step can show status, details, and the next command to fix that step. |
 | `gradient task repository set-connection` | `--connection <NAME_OR_ID>`, `--no-connection`, `--report-status <BOOL>` | Select the connection to the Git host for a task and turn commit status reports on or off. The command needs at least one flag. `--no-connection` removes the connection from the task. Omitted flags keep the current values. The server can decide the commit status setting when only `--connection` is given. |
-| `gradient task repository check-commit-status` | - | Post a pending test commit status on the last evaluated commit through the task connection. |
+| `gradient task repository check-commit-status` | - | Post a successful test commit status on the last evaluated commit through the task connection. |
 | `gradient task repository install-deploy-key` | - | Add the project's SSH key as a read-only deploy key on the Git host through the task connection. |
 | `gradient task repository install-webhook` | - | Create a webhook on the Git host. The webhook can send repository events to the task's connection. |
 | `gradient task action list` | - | List actions of the selected task. |
