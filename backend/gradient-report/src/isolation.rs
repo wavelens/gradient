@@ -7,8 +7,8 @@
 use std::collections::HashSet;
 
 use anyhow::{Context as _, Result};
-use gradient_entity::build_job;
-use gradient_entity::ids::{BuildJobId, CachedPathId, EvaluationId, ProjectId};
+use gradient_entity::ids::{BuildJobId, CacheUpstreamId, CachedPathId, EvaluationId, ProjectId};
+use gradient_entity::{build_job, cache_upstream};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 use serde_json::Value;
 
@@ -81,6 +81,36 @@ async fn retain_trusted_paths<C: ConnectionTrait>(
     Ok(())
 }
 
+async fn clear_unshared_upstream_in_derivation_output<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+    spec: &TableSpec,
+    rows: &mut [Row],
+) -> Result<()> {
+    let caches = gradient_db::cache_paths::project_read_caches(db, project)
+        .await
+        .context("query the caches that the project reads")?;
+    let upstreams = cache_upstream::Entity::find()
+        .select_only()
+        .column(cache_upstream::Column::Id)
+        .filter(cache_upstream::Column::Cache.is_in(caches))
+        .into_tuple::<CacheUpstreamId>()
+        .all(db)
+        .await
+        .context("query the upstream caches that the project uses")?
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect();
+    blank_unless_own(
+        rows,
+        spec,
+        "verified_by_upstream",
+        &upstreams,
+        &["external_url", "verified_by_upstream"],
+    );
+    Ok(())
+}
+
 pub(crate) async fn remove_other_projects<C: ConnectionTrait>(
     db: &C,
     access: &ExportAccess,
@@ -92,6 +122,9 @@ pub(crate) async fn remove_other_projects<C: ConnectionTrait>(
         "cached_path" => retain_trusted_paths(db, project, rows, column(spec, "id")).await?,
         "cached_path_signature" => {
             retain_trusted_paths(db, project, rows, column(spec, "cached_path")).await?;
+        }
+        "derivation_output" => {
+            clear_unshared_upstream_in_derivation_output(db, project, spec, rows).await?;
         }
         "build_attempt" => {
             let own_jobs = build_job::Entity::find()
@@ -153,6 +186,56 @@ mod tests {
             Some(r#"{"estimate":{"ram_mb":900}}"#)
         );
         assert_eq!(strip_other_project_package_fields("not json"), None);
+    }
+
+    #[tokio::test]
+    async fn isolated_report_names_only_upstream_caches_that_the_project_uses() {
+        let evaluation = EvaluationId::now_v7();
+        let upstream = CacheUpstreamId::now_v7();
+        let drv = format!("{}-a.drv", "a".repeat(32));
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(&drv)
+            .job()
+            .output(&"1".repeat(32))
+            .into_cache(gradient_entity::ids::CacheId::now_v7())
+            .upstream(
+                upstream,
+                "https://upstream.example",
+                "upstream-1:key",
+                gradient_entity::cache_upstream::CacheUpstreamKind::Http,
+                gradient_entity::project_cache::CacheSubscriptionMode::ReadOnly,
+                true,
+            )
+            .verified_by(upstream)
+            .into_database()
+            .await;
+        db.execute("UPDATE derivation_output SET external_url = 'https://upstream.example/nar/a'")
+            .await;
+        let access = ExportAccess {
+            evaluation: evaluation.into_inner(),
+            project: db.project_of(evaluation).await.into_inner(),
+            superuser: false,
+            readable_caches: Vec::new(),
+        };
+        let connection = db.connection();
+        let spec = eval_scope_tables()
+            .iter()
+            .find(|spec| spec.name == "derivation_output")
+            .expect("table");
+        let named = async || {
+            let mut rows = fetch_rows(&connection, spec, &access).await.expect("rows");
+            remove_other_projects(&connection, &access, spec, &mut rows)
+                .await
+                .expect("filter");
+            ["external_url", "verified_by_upstream"]
+                .map(|name| rows[0][column(spec, name)].is_some())
+        };
+
+        assert_eq!(named().await, [true, true]);
+        db.execute("DELETE FROM project_cache").await;
+        assert_eq!(named().await, [false, false]);
+        db.finish().await;
     }
 
     #[tokio::test]
