@@ -85,7 +85,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `UploadFinished` | Marks an upload done and carries NAR metadata | `request_id`, `metadata` |
 | `UploadCancel` | Cancels an upload in progress | `request_id` |
 | `UploadOutputs` (bulk) | Upload compressed output NARs in one message. Each NAR: 1 MiB limit. Whole message: 4 MiB limit (since 75). | `job_id`, `request_id`, `nars` |
-| `ImportRequest` (bulk) | Tell the server to build the listed derivations now for the evaluation. Uses the bulk lane, a FIFO send queue. Reaches the server only after the earlier `EvalResult` batch that reported the same derivations | `job_id`, `request_id`, `drv_paths` |
+| `ImportRequest` (bulk) | Tell the server to build the listed derivations now for the evaluation. Uses the bulk lane, a FIFO send queue. Reaches the server only after the earlier `EvalResult` batch that reported the same derivations. Sent again with the same `request_id` after 5 minutes without a reply | `job_id`, `request_id`, `drv_paths` |
 | `InputRequest` | Asks for an input missing from the store and the cache, because the evaluation needs the input | `job_id`, `request_id`, `request` |
 | `InputFetchProgress` | Reports download bytes of a `FetchInput` | `fetch_id`, `bytes_done`, `bytes_total` |
 | `InputFetched` | Reply to `FetchInput` after the push: the fetch answer or the download error. `Unplaced` answers return the fetch to the server for another worker | `fetch_id`, `outcome` |

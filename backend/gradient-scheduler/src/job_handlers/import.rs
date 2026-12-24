@@ -183,15 +183,15 @@ impl Scheduler {
             .filter(|e| EvaluationStatus::TERMINAL.contains(&e.status))
             .map(|e| e.id)
             .collect();
-        let mut answers = self
+        let settled = self
             .import_waits
             .drop_finished_and_settle(&finished, &statuses)
             .await;
-        answers.extend(
-            self.answer_unbuildable_imports(&shared_builds, &evaluations)
-                .await?,
-        );
-        self.answer_imports(answers).await;
+        self.answer_imports(settled).await;
+        let unbuildable = self
+            .answer_unbuildable_imports(&shared_builds, &evaluations)
+            .await?;
+        self.answer_imports(unbuildable).await;
         self.refresh_import_lift().await
     }
 

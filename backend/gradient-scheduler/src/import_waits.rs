@@ -63,9 +63,14 @@ impl Waits {
         self.waits.is_empty()
     }
 
-    pub fn register(&mut self, wait: ImportWait) {
-        self.waits
-            .retain(|w| !(w.job_id == wait.job_id && w.request_id == wait.request_id));
+    pub fn register(&mut self, mut wait: ImportWait) {
+        let earlier = self
+            .waits
+            .iter()
+            .position(|w| w.job_id == wait.job_id && w.request_id == wait.request_id);
+        if let Some(earlier) = earlier {
+            wait.unbuildable_since = self.waits.remove(earlier).unbuildable_since;
+        }
         self.waits.push(wait);
     }
 
@@ -388,5 +393,24 @@ mod tests {
             }
         );
         assert_eq!(waits.waiting_evaluations(), vec![other]);
+    }
+
+    #[test]
+    fn repeated_import_does_not_restart_fail_wait() {
+        let build = imported("a.drv");
+        let repeated = wait(EvaluationId::now_v7(), vec![build.clone()]);
+        let unbuildable = HashMap::from([(
+            repeated.evaluation,
+            HashMap::from([(build.derivation_build, "no worker".to_owned())]),
+        )]);
+        let start = gradient_types::now();
+        let mut waits = Waits::default();
+        waits.register(repeated.clone());
+        assert!(waits.answer_unbuildable(&unbuildable, start).is_empty());
+
+        waits.register(repeated);
+
+        let grace_end = start + chrono::Duration::seconds(UNBUILDABLE_GRACE_SECS);
+        assert_eq!(waits.answer_unbuildable(&unbuildable, grace_end).len(), 1);
     }
 }

@@ -23,6 +23,8 @@ use tokio::sync::oneshot::error::RecvError;
 use crate::connection::Unresponsive;
 use crate::connection::reconnecting::ReconnectingWriter;
 
+const IMPORT_REQUEST_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheQueryError {
     pub message: String,
@@ -189,9 +191,13 @@ pub async fn request_import(
         request_id,
         drv_paths,
     };
-    request_across_sessions(writer, request, &mut rx, None)
-        .await?
-        .map_err(|_| anyhow::anyhow!("import waiter dropped - the job ended"))
+    loop {
+        let delay = Some(IMPORT_REQUEST_RETRY_DELAY);
+        if let Ok(answered) = request_across_sessions(writer, request.clone(), &mut rx, delay).await
+        {
+            return answered.map_err(|_| anyhow::anyhow!("import waiter dropped - the job ended"));
+        }
+    }
 }
 
 pub struct InputWaiter {
@@ -685,6 +691,39 @@ mod tests {
 
         assert!(deliver_cache_reply(&waiters, &query_id, Ok(vec![])));
         assert_eq!(query.await.unwrap().unwrap(), Ok(vec![]));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test stands in for the server by hand"
+    )]
+    async fn an_import_request_resent_after_a_delay_is_completed_by_the_later_answer() {
+        let waiters: ImportWaiters = Arc::new(Mutex::new(HashMap::new()));
+        let writer = ReconnectingWriter::new();
+        let mut session = crate::testing::mock_session().await;
+        writer.attach(session.writer.clone()).await.unwrap();
+
+        let import = tokio::spawn({
+            let (writer, waiters) = (writer.clone(), Arc::clone(&waiters));
+            async move {
+                request_import("eval:1", &writer, &waiters, vec!["/nix/store/a.drv".into()]).await
+            }
+        });
+        let first = session.server.recv().await.unwrap();
+        let ClientMessage::ImportRequest { request_id, .. } = &first else {
+            panic!("an import request first");
+        };
+
+        tokio::time::pause();
+        let second = session.server.recv().await.unwrap();
+        assert_eq!(second, first);
+
+        let outcome = ImportOutcome::Unknown {
+            drv_path: "/nix/store/a.drv".into(),
+        };
+        assert!(deliver_import_result(&waiters, request_id, outcome.clone()));
+        assert_eq!(import.await.unwrap().unwrap(), outcome);
     }
 
     #[tokio::test]
