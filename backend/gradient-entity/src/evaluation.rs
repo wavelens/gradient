@@ -246,6 +246,7 @@ pub struct Model {
     pub commit_was_branch_head: bool,
     pub excluded_from_task_status: bool,
     pub prior_auto_start_count: i16,
+    pub abort_pending: bool,
 }
 
 impl Model {

@@ -71,7 +71,7 @@ fn dispatch_rows_sql(filter: &str) -> String {
 
 static QUEUED_UNTRACKED_SQL: LazyLock<String> = LazyLock::new(|| {
     dispatch_rows_sql(&format!(
-        "r.status = {queued} AND {untracked}",
+        "r.status = {queued} AND NOT ev.abort_pending AND {untracked}",
         queued = exec(ExecJobStatus::Queued),
         untracked = no_open_assignment_predicate(&exec_job_key_sql("r.id")),
     ))

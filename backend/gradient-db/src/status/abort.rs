@@ -5,6 +5,7 @@
  */
 
 use super::logging::{PhaseSubjectKind, record_phase_events};
+use crate::sql::StatusWrite;
 use crate::{DbContext, fetch_in_chunks, for_each_chunk};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptOutcome, Column as CAttempt, Entity as EAttempt};
@@ -66,6 +67,19 @@ pub async fn abort_evaluation_build_jobs(
     Ok(())
 }
 
+pub async fn clear_abort_marker(
+    ctx: &DbContext,
+    evaluation: EvaluationId,
+) -> Result<(), sea_orm::DbErr> {
+    EEvaluation::update_many()
+        .col_expr(CEvaluation::AbortPending, Expr::value(false))
+        .filter(CEvaluation::Id.eq(evaluation))
+        .filter(CEvaluation::AbortPending.eq(true))
+        .exec(&ctx.worker_db)
+        .await?;
+    Ok(())
+}
+
 /// The abort only moves abortable shared builds. A failed attempt waiting for its retry stays as
 /// it is, and its need has to go with the evaluation.
 #[tracing::instrument(level = "debug", skip_all)]
@@ -89,53 +103,73 @@ pub async fn release_evaluation_need(
     Ok(())
 }
 
+fn abort_builds_sql() -> String {
+    format!(
+        "UPDATE derivation_build db SET status = {aborted}, \
+             updated_at = (now() AT TIME ZONE 'UTC') \
+         WHERE db.id = ANY($1::uuid[]) AND db.status IN ({abortable}) \
+         RETURNING db.id, db.derivation, old.status AS status",
+        aborted = crate::sql::status::to(BuildStatus::ABORT),
+        abortable = crate::sql::status::from(BuildStatus::ABORT),
+    )
+}
+
+crate::sql_fn! {
+    ABORT_BUILDS = abort_builds_sql,
+        params = [SharedBuildIds(64)],
+        status_write = StatusWrite::build(BuildStatus::ABORT);
+}
+
+#[derive(Debug, FromQueryResult)]
+struct BuildBeforeAbort {
+    id: DerivationBuildId,
+    derivation: DerivationId,
+    status: BuildStatus,
+}
+
 #[tracing::instrument(level = "debug", skip_all, fields(shared_builds = to_abort.len()))]
 pub(super) async fn abort_shared_builds(
     ctx: &DbContext,
     evaluation: &MEvaluation,
     to_abort: &[&MDerivationBuild],
 ) -> Result<Vec<DerivationBuildId>, sea_orm::DbErr> {
-    let abort_ids: Vec<DerivationBuildId> = to_abort.iter().map(|a| a.id).collect();
-    let building_ids: Vec<DerivationBuildId> = to_abort
-        .iter()
-        .filter(|a| a.status == BuildStatus::Building)
-        .map(|a| a.id)
-        .collect();
+    let ids: Vec<DerivationBuildId> = to_abort.iter().map(|a| a.id).collect();
     let now = gradient_types::now();
 
-    for_each_chunk(&abort_ids, |chunk| async move {
-        super::build_change(BuildStatus::ABORT)
-            .col_expr(CDerivationBuild::UpdatedAt, Expr::value(now))
-            .filter(CDerivationBuild::Id.is_in(chunk))
-            .exec(&ctx.worker_db)
+    let aborted = fetch_in_chunks(&ids, |chunk| async move {
+        let ids: Vec<uuid::Uuid> = chunk.iter().map(|id| id.into_inner()).collect();
+        BuildBeforeAbort::find_by_statement(ABORT_BUILDS.bind([ids.into()]))
+            .all(&ctx.worker_db)
             .await
     })
     .await?;
+    if aborted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let abort_ids: Vec<DerivationBuildId> = aborted.iter().map(|build| build.id).collect();
 
     // This bulk transition is bypassing `update_derivation_build_status`.
     // Its exact changes must go through the one emitter.
-    let changes: Vec<super::TransitionChange> = to_abort
+    let changes: Vec<super::TransitionChange> = aborted
         .iter()
-        .map(|a| super::TransitionChange {
-            derivation: a.derivation,
-            from: a.status,
+        .map(|build| super::TransitionChange {
+            derivation: build.derivation,
+            from: build.status,
             to: BuildStatus::Aborted,
         })
         .collect();
     super::emit_transition_effects(ctx, &changes).await?;
 
-    if !building_ids.is_empty() {
-        for_each_chunk(&building_ids, |chunk| async move {
-            EAttempt::update_many()
-                .col_expr(CAttempt::Outcome, Expr::value(AttemptOutcome::Aborted))
-                .col_expr(CAttempt::BuildFinishedAt, Expr::value(Some(now)))
-                .filter(CAttempt::DerivationBuild.is_in(chunk))
-                .filter(CAttempt::BuildFinishedAt.is_null())
-                .exec(&ctx.worker_db)
-                .await
-        })
-        .await?;
-    }
+    for_each_chunk(&abort_ids, |chunk| async move {
+        EAttempt::update_many()
+            .col_expr(CAttempt::Outcome, Expr::value(AttemptOutcome::Aborted))
+            .col_expr(CAttempt::BuildFinishedAt, Expr::value(Some(now)))
+            .filter(CAttempt::DerivationBuild.is_in(chunk))
+            .filter(CAttempt::BuildFinishedAt.is_null())
+            .exec(&ctx.worker_db)
+            .await
+    })
+    .await?;
 
     let pe_ids: Vec<uuid::Uuid> = abort_ids.iter().map(|id| id.into_inner()).collect();
     record_phase_events(
@@ -226,6 +260,7 @@ mod tests {
     use crate::WorkerDb;
     use crate::test_ctx::ctx;
     use gradient_fixtures::mock::mock_db;
+    use gradient_fixtures::shape::shape;
     use sea_orm::{DatabaseConnection, MockExecResult, Value};
     use std::collections::BTreeMap;
 
@@ -250,15 +285,25 @@ mod tests {
         BTreeMap::from([("derivation_build".to_owned(), Value::from(id.into_inner()))])
     }
 
+    fn aborted_row(id: DerivationBuildId, derivation: DerivationId) -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("id".to_owned(), Value::from(id.into_inner())),
+            ("derivation".to_owned(), derivation.into_inner().into()),
+            ("status".to_owned(), (BuildStatus::Building as i32).into()),
+        ])
+    }
+
     fn scripted_db(
         shared_builds: Vec<BTreeMap<String, Value>>,
         active: Vec<MDerivationBuild>,
         wanting: Vec<BTreeMap<String, Value>>,
+        aborted: Vec<BTreeMap<String, Value>>,
     ) -> DatabaseConnection {
         mock_db()
             .append_query_results([shared_builds])
             .append_query_results([active])
             .append_query_results([wanting])
+            .append_query_results([aborted])
             .append_query_results(vec![Vec::<MBuildJob>::new(); 4])
             .append_query_results([crate::test_ctx::inserted_phase_event()])
             .append_exec_results(vec![
@@ -275,7 +320,7 @@ mod tests {
         pool.into_transaction_log()
             .iter()
             .map(|t| format!("{t:?}"))
-            .find(|s| s.contains(r#"UPDATE \"derivation_build\""#))
+            .find(|s| s.contains("UPDATE derivation_build"))
             .expect("the abort writes derivation_build")
     }
 
@@ -293,6 +338,7 @@ mod tests {
                 shared_build_row(mine, mine_drv),
             ],
             vec![wanting_row(&other, shared)],
+            vec![aborted_row(mine, mine_drv)],
         ))
         .await;
 
@@ -331,6 +377,7 @@ mod tests {
                 shared_build_row(mine, mine_drv),
             ],
             vec![wanting_row(&aborting, shared)],
+            vec![aborted_row(shared, shared_drv), aborted_row(mine, mine_drv)],
         ))
         .await;
 
@@ -345,5 +392,46 @@ mod tests {
             aborted, expected,
             "only another evaluation's want spares a build"
         );
+    }
+
+    #[tokio::test]
+    async fn an_abort_follows_the_stored_statuses_when_the_rows_were_read_earlier() {
+        const COMPLETED: &str = "/nix/store/cccccccccccccccccccccccccccccccc-completed.drv";
+        const CLAIMED: &str = "/nix/store/dddddddddddddddddddddddddddddddd-claimed.drv";
+        let evaluation = EvaluationId::now_v7();
+        let db = shape()
+            .evaluation(evaluation)
+            .evaluation_status(EvaluationStatus::Aborted)
+            .derivation(COMPLETED)
+            .build_status(BuildStatus::Completed)
+            .job()
+            .derivation(CLAIMED)
+            .build_status(BuildStatus::Building)
+            .attempt(AttemptOutcome::Running, None)
+            .job()
+            .into_database()
+            .await;
+        let read_earlier =
+            |status: BuildStatus, row: MDerivationBuild| MDerivationBuild { status, ..row };
+        let completed = read_earlier(BuildStatus::Building, db.shared_build(COMPLETED).await);
+        let claimed = read_earlier(BuildStatus::Queued, db.shared_build(CLAIMED).await);
+        let row = db.find::<EEvaluation>(evaluation).await.expect("the row");
+        let (ctx, _pool) = ctx(db.connection()).await;
+
+        let aborted = abort_shared_builds(&ctx, &row, &[&completed, &claimed])
+            .await
+            .expect("the abort runs");
+
+        assert_eq!(aborted, vec![claimed.id]);
+        assert_eq!(
+            db.shared_build(COMPLETED).await.status,
+            BuildStatus::Completed
+        );
+        assert_eq!(db.shared_build(CLAIMED).await.status, BuildStatus::Aborted);
+        let [attempt] = db.attempts(CLAIMED).await.try_into().expect("one attempt");
+        assert_eq!(attempt.outcome, AttemptOutcome::Aborted);
+        assert!(attempt.build_finished_at.is_some());
+        drop((ctx, _pool));
+        db.finish().await;
     }
 }

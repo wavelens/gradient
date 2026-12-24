@@ -5,14 +5,20 @@
  */
 
 use gradient_entity::dispatched_job::{DispatchedJobKind, DispatchedJobOutcome};
-use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
+use gradient_entity::evaluation::{AbortReason, EvaluationKind, EvaluationStatus};
 use gradient_types::EvaluationId;
-use sea_orm::{ConnectionTrait, DbErr};
+use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LostCompletion {
     pub evaluation: EvaluationId,
     pub outcome: DispatchedJobOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromQueryResult)]
+pub struct UnstoppedAbortedEvaluation {
+    pub evaluation: EvaluationId,
+    pub superseded: bool,
 }
 
 /// Two times matter for the grace. One is `evaluation.updated_at`, which status writes update.
@@ -51,12 +57,29 @@ fn ssh_evaluations_without_process_sql(grace_secs: i64) -> String {
     )
 }
 
+fn aborted_evaluations_with_unstopped_jobs_sql(grace_secs: i64) -> String {
+    format!(
+        "SELECT ev.id AS evaluation, \
+                COALESCE(ev.abort_reason = {superseded}, false) AS superseded \
+         FROM evaluation ev \
+         WHERE ev.abort_pending AND ev.status = {aborted} \
+           AND ev.finished_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs}) \
+         ORDER BY ev.id",
+        superseded = i32::from(AbortReason::Superseded),
+        aborted = i32::from(EvaluationStatus::Aborted),
+    )
+}
+
 crate::sql_fn! {
     LOST_EVAL_COMPLETIONS = || lost_eval_completions_sql(900),
         params = [],
         tier = Sweep;
 
     SSH_EVALUATIONS_WITHOUT_PROCESS = || ssh_evaluations_without_process_sql(900),
+        params = [],
+        tier = Sweep;
+
+    ABORTED_EVALUATIONS_WITH_UNSTOPPED_JOBS = || aborted_evaluations_with_unstopped_jobs_sql(60),
         params = [],
         tier = Sweep;
 }
@@ -99,6 +122,17 @@ pub async fn find_ssh_evaluations_without_process<C: ConnectionTrait>(
                 .map(EvaluationId::new)
         })
         .collect()
+}
+
+pub async fn find_aborted_evaluations_with_unstopped_jobs<C: ConnectionTrait>(
+    db: &C,
+    grace_secs: i64,
+) -> Result<Vec<UnstoppedAbortedEvaluation>, DbErr> {
+    let query = ABORTED_EVALUATIONS_WITH_UNSTOPPED_JOBS
+        .bind_built(aborted_evaluations_with_unstopped_jobs_sql(grace_secs), []);
+    UnstoppedAbortedEvaluation::find_by_statement(query)
+        .all(db)
+        .await
 }
 
 #[cfg(test)]
@@ -180,6 +214,50 @@ mod tests {
         ];
         expected.sort_by_key(|l| l.evaluation);
         assert_eq!(lost, expected);
+    }
+
+    #[tokio::test]
+    async fn only_an_old_pending_abort_has_unstopped_jobs() {
+        let long_ago = gradient_types::now() - chrono::Duration::hours(1);
+        let [by_user, superseded, recent, stopped] =
+            std::array::from_fn(|_| EvaluationId::now_v7());
+        let db = [
+            (by_user, AbortReason::User, long_ago, true),
+            (superseded, AbortReason::Superseded, long_ago, true),
+            (recent, AbortReason::User, gradient_types::now(), true),
+            (stopped, AbortReason::User, long_ago, false),
+        ]
+        .into_iter()
+        .fold(shape(), |shape, (evaluation, reason, finished, pending)| {
+            shape
+                .evaluation(evaluation)
+                .evaluation_status(EvaluationStatus::Aborted)
+                .evaluation_option(|e| {
+                    e.abort_reason = Some(reason);
+                    e.finished_at = Some(finished);
+                    e.abort_pending = pending;
+                })
+        })
+        .into_database()
+        .await;
+
+        let found = find_aborted_evaluations_with_unstopped_jobs(&db.connection(), 60)
+            .await
+            .expect("the query runs");
+
+        db.finish().await;
+        let mut expected = vec![
+            UnstoppedAbortedEvaluation {
+                evaluation: by_user,
+                superseded: false,
+            },
+            UnstoppedAbortedEvaluation {
+                evaluation: superseded,
+                superseded: true,
+            },
+        ];
+        expected.sort_by_key(|row| row.evaluation);
+        assert_eq!(found, expected);
     }
 
     #[tokio::test]

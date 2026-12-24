@@ -30,6 +30,8 @@ const LIVENESS_POLLS_PER_DEADLINE: u64 = 3;
 /// transition is then never mistaken for a dropped one.
 const LOST_COMPLETION_GRACE_SECS: i64 = 900;
 
+const ABORTED_JOB_STOP_GRACE_SECS: i64 = 60;
+
 const MAX_LOST_COMPLETION_REPAIRS_PER_PASS: usize = 3;
 
 const DEAD_INSTANCE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -580,7 +582,23 @@ async fn fail_ssh_evaluations_without_process(scheduler: &Scheduler) -> anyhow::
     Ok(())
 }
 
+async fn stop_aborted_evaluation_jobs(scheduler: &Scheduler) -> anyhow::Result<()> {
+    let unstopped =
+        gradient_db::evaluations::watchdog::find_aborted_evaluations_with_unstopped_jobs(
+            &scheduler.db.worker_db,
+            ABORTED_JOB_STOP_GRACE_SECS,
+        )
+        .await?;
+    for aborted in unstopped {
+        scheduler
+            .stop_aborted_evaluation(aborted.evaluation, !aborted.superseded)
+            .await;
+    }
+    Ok(())
+}
+
 pub(crate) async fn eval_completion_watchdog_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
+    stop_aborted_evaluation_jobs(scheduler).await?;
     fail_ssh_evaluations_without_process(scheduler).await?;
     let lost = gradient_db::evaluations::watchdog::lost_eval_completions(
         &scheduler.db.worker_db,

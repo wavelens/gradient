@@ -12,10 +12,12 @@ use chrono::NaiveDateTime;
 use gradient_entity::evaluation::{AbortReason, EvaluationStatus};
 use gradient_entity::transition::Transition;
 use gradient_types::events::EventBus;
+use gradient_types::events::evaluation::{Phase, Reported};
 use gradient_types::*;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter, UpdateMany,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, FromQueryResult,
+    QueryFilter, TransactionTrait, UpdateMany,
 };
 use tracing::{debug, warn};
 
@@ -68,6 +70,7 @@ impl EvaluationAbortReasonWithUserIdAndReplacementId {
             .col_expr(CEvaluation::AbortedBy, Expr::value(user))
             .col_expr(CEvaluation::AbortedByApiKeyId, Expr::value(api_key))
             .col_expr(CEvaluation::SupersededBy, Expr::value(self.superseded_by))
+            .col_expr(CEvaluation::AbortPending, Expr::value(true))
     }
 }
 
@@ -176,6 +179,7 @@ async fn update_status_with(
         ctx,
         &evaluation,
         status,
+        None,
         extra_columns,
     ))
     .await?
@@ -199,6 +203,7 @@ async fn update_evaluation_status_only_if_changed(
     ctx: &DbContext,
     evaluation: &MEvaluation,
     status: EvaluationStatus,
+    failure: Option<&EvaluationFailure<'_>>,
     extra_columns: impl FnOnce(UpdateMany<EEvaluation>) -> UpdateMany<EEvaluation>,
 ) -> Result<Option<MEvaluation>, DbErr> {
     if evaluation.status != status && !status.sources().contains(&evaluation.status) {
@@ -208,7 +213,6 @@ async fn update_evaluation_status_only_if_changed(
 
     debug!(evaluation_id = %evaluation.id, status = ?status, "Updating evaluation status");
 
-    let event_status = status;
     let now = gradient_types::now();
 
     let mut update = EEvaluation::update_many()
@@ -244,42 +248,66 @@ async fn update_evaluation_status_only_if_changed(
         );
     }
 
-    let updated = extra_columns(update)
+    let update = extra_columns(update)
         .filter(CEvaluation::Id.eq(evaluation.id))
-        .filter(CEvaluation::Status.is_in(sources_in_the_row(status)))
-        .exec(&ctx.worker_db)
-        .await?;
+        .filter(CEvaluation::Status.is_in(sources_in_the_row(status)));
+    let updated = if let Some(txn) = ctx.worker_db.as_transaction() {
+        update_status_and_report_in_transaction(txn, update, evaluation, status, failure, now)
+            .await?
+    } else {
+        let txn = ctx.worker_db.begin().await?;
+        let updated =
+            update_status_and_report_in_transaction(&txn, update, evaluation, status, failure, now)
+                .await?;
+        txn.commit().await?;
+        updated
+    };
 
-    if updated.rows_affected == 0 {
+    if let Some(updated) = &updated {
+        if matches!(
+            status,
+            EvaluationStatus::Completed | EvaluationStatus::Failed
+        ) {
+            ctx.queue_request_signature_sweep_to_check_all_parent_builds();
+        }
+        ctx.events.publish(new_status_event(updated, status));
+    }
+    Ok(updated)
+}
+
+async fn update_status_and_report_in_transaction(
+    txn: &DatabaseTransaction,
+    update: UpdateMany<EEvaluation>,
+    evaluation: &MEvaluation,
+    status: EvaluationStatus,
+    failure: Option<&EvaluationFailure<'_>>,
+    now: NaiveDateTime,
+) -> Result<Option<MEvaluation>, DbErr> {
+    if update.exec(txn).await?.rows_affected == 0 {
         return Ok(None);
     }
 
-    if matches!(
-        status,
-        EvaluationStatus::Completed | EvaluationStatus::Failed
-    ) {
-        ctx.queue_request_signature_sweep_to_check_all_parent_builds();
+    let updated = EEvaluation::find_by_id(evaluation.id)
+        .one(txn)
+        .await?
+        .unwrap_or_else(|| MEvaluation {
+            status,
+            updated_at: now,
+            ..evaluation.clone()
+        });
+    store_status_event(txn, &updated, status, now).await?;
+    if let Some(failure) = failure {
+        insert_evaluation_message(
+            txn,
+            evaluation.id,
+            MessageLevel::Error,
+            failure.to_string(),
+            Some(failure.source().to_owned()),
+        )
+        .await?;
     }
 
-    let updated_eval = EEvaluation::find_by_id(evaluation.id)
-        .one(&ctx.worker_db)
-        .await?
-        .unwrap_or_else(|| {
-            let mut e = evaluation.clone();
-            e.status = status;
-            e.updated_at = now;
-            e
-        });
-
-    report_evaluation_status(
-        &ctx.worker_db,
-        &ctx.events,
-        &updated_eval,
-        event_status,
-        now,
-    )
-    .await?;
-    Ok(Some(updated_eval))
+    Ok(Some(updated))
 }
 
 pub fn evaluation_change(transition: Transition<EvaluationStatus>) -> UpdateMany<EEvaluation> {
@@ -367,19 +395,29 @@ pub async fn report_evaluation_status<C: ConnectionTrait>(
     status: EvaluationStatus,
     now: NaiveDateTime,
 ) -> Result<(), DbErr> {
-    crate::deliveries::events::record(
-        db,
-        bus,
-        gradient_types::events::evaluation::Reported {
-            evaluation_id: evaluation.id,
-            phase: gradient_types::events::evaluation::Phase::from(status),
-            status: i16::from(status),
-            task: evaluation.task,
-            ..Default::default()
-        },
-    )
-    .await?;
+    store_status_event(db, evaluation, status, now).await?;
+    bus.publish(new_status_event(evaluation, status));
+    Ok(())
+}
 
+fn new_status_event(evaluation: &MEvaluation, status: EvaluationStatus) -> Reported {
+    Reported {
+        evaluation_id: evaluation.id,
+        phase: Phase::from(status),
+        status: i16::from(status),
+        task: evaluation.task,
+        ..Default::default()
+    }
+}
+
+async fn store_status_event<C: ConnectionTrait>(
+    db: &C,
+    evaluation: &MEvaluation,
+    status: EvaluationStatus,
+    now: NaiveDateTime,
+) -> Result<(), DbErr> {
+    let event = new_status_event(evaluation, status).into();
+    crate::deliveries::events::record_pending(db, &[event]).await?;
     record_phase_event(
         db,
         PhaseSubjectKind::Evaluation,
@@ -408,21 +446,13 @@ pub async fn update_evaluation_status_with_error(
         ctx,
         &evaluation,
         status,
+        Some(failure),
         |update| update,
     ))
     .await?
     else {
         return read_evaluation_row_or_return_given_evaluation(ctx, evaluation).await;
     };
-
-    insert_evaluation_message(
-        &ctx.worker_db,
-        evaluation.id,
-        MessageLevel::Error,
-        failure.to_string(),
-        Some(source.to_owned()),
-    )
-    .await?;
 
     Ok(updated)
 }
@@ -459,6 +489,49 @@ mod tests {
 
         assert_eq!(returned.status, EvaluationStatus::Completed);
         assert!(db.error_messages(evaluation).await.is_empty());
+        drop(ctx);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_message_insert_leaves_the_status_and_reports_nothing() {
+        let evaluation = EvaluationId::now_v7();
+        let db = shape()
+            .evaluation(evaluation)
+            .evaluation_status(EvaluationStatus::Building)
+            .into_database()
+            .await;
+        db.execute(
+            "ALTER TABLE evaluation_message ADD CONSTRAINT no_message CHECK (false) NOT VALID",
+        )
+        .await;
+        let current = db
+            .find::<EEvaluation>(evaluation)
+            .await
+            .expect("the evaluation exists");
+        let (ctx, _pool) = crate::test_ctx::ctx(db.connection()).await;
+        let mut published = ctx.events.subscribe();
+
+        update_evaluation_status_with_error(
+            &ctx,
+            current,
+            EvaluationStatus::Failed,
+            &EvaluationFailure::ReportedByWorker("no space left"),
+        )
+        .await
+        .expect_err("the message insert fails");
+
+        let stored = db
+            .find::<EEvaluation>(evaluation)
+            .await
+            .expect("the evaluation exists");
+        assert_eq!(stored.status, EvaluationStatus::Building);
+        assert!(
+            db.rows::<gradient_entity::pending_delivery::Entity>()
+                .await
+                .is_empty()
+        );
+        assert!(published.try_recv().is_err());
         drop(ctx);
         db.finish().await;
     }

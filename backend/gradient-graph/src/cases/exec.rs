@@ -403,6 +403,62 @@ async fn a_failed_program_build_fails_the_job() {
 }
 
 #[tokio::test]
+async fn a_stream_end_after_the_abort_creates_no_exec_job() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    switch_exec_jobs_on(&case).await;
+    case.walk(case.tasked(e1, vec![exec_root_with(spec())]).await)
+        .await;
+    case.set_evaluation_status(e1, EvaluationStatus::Aborted)
+        .await;
+
+    case.stream_completed(e1).await;
+
+    assert!(case.db.rows::<exec_job::Entity>().await.is_empty());
+    assert_eq!(case.evaluation_status(e1).await, EvaluationStatus::Aborted);
+    case.transition(Transition::AbortEvaluationSharedBuilds {
+        evaluation: e1,
+        hard: true,
+    })
+    .await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_queued_job_is_not_dispatched_while_the_abort_of_its_evaluation_is_pending() {
+    let (case, e1) = queued_case(spec()).await;
+    let db = case.db.connection();
+    let queued = async || {
+        gradient_db::exec_jobs::dispatch::queued_untracked(&db)
+            .await
+            .expect("the queue reads")
+            .len()
+    };
+    assert_eq!(queued().await, 1);
+
+    case.set_evaluation_status(e1, EvaluationStatus::Aborted)
+        .await;
+    case.sql("UPDATE evaluation SET abort_pending = true").await;
+    assert_eq!(queued().await, 0);
+
+    case.transition(Transition::AbortEvaluationSharedBuilds {
+        evaluation: e1,
+        hard: true,
+    })
+    .await;
+    assert_eq!(job(&case, e1).await.status, ExecJobStatus::Aborted);
+    assert!(
+        !case
+            .db
+            .find::<gradient_types::EEvaluation>(e1)
+            .await
+            .expect("the evaluation exists")
+            .abort_pending
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_job_whose_task_switched_exec_jobs_off_fails_at_settle() {
     let (case, e1) = exec_case(spec()).await;
     case.sql("UPDATE task SET exec_enabled = false").await;

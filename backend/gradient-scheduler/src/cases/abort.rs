@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use gradient_db::status::{BuildRefusal, EvaluationAborter};
+use gradient_db::status::{
+    BuildRefusal, EvaluationAbortReasonWithUserIdAndReplacementId, EvaluationAborter,
+};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::cache_upstream::CacheUpstreamKind;
@@ -621,6 +623,49 @@ async fn a05b_pending_build_switches_to_live_evaluation_after_resync() {
     );
     case.check("step 3").await;
 
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn the_watchdog_stops_the_build_of_an_abort_that_ended_at_the_status_write() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().chain(e1)).await;
+    case.connect(W1, w_all()).await;
+    let b = case.key(B).await;
+    case.admit_startable_moves().await;
+    case.request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets build:B");
+    case.report_building(W1, &b).await;
+    case.signals(W1);
+
+    gradient_db::status::mark_evaluation_aborted(
+        &case.scheduler.db,
+        case.evaluation(e1).await,
+        EvaluationAbortReasonWithUserIdAndReplacementId::by_user(None),
+    )
+    .await
+    .expect("the status is written");
+    case.eval_completion_watchdog().await;
+    assert_eq!(
+        case.sb(B).await.status,
+        BuildStatus::Building,
+        "a fresh abort is left to its own request"
+    );
+
+    case.db
+        .execute("UPDATE evaluation SET finished_at = finished_at - interval '5 minutes'")
+        .await;
+    case.eval_completion_watchdog().await;
+    case.settled().await;
+
+    assert_eq!(case.sb(B).await.status, BuildStatus::Aborted);
+    assert!(!case.evaluation(e1).await.abort_pending);
+    let signals = case.signals(W1);
+    assert!(
+        matches!(signals.as_slice(), [SessionSignal::Abort { job_id, .. }] if *job_id == b),
+        "{signals:?}"
+    );
     case.finish().await;
 }
 

@@ -30,7 +30,7 @@ use gradient_entity::evaluation_message::MessageLevel;
 use gradient_storage::eval_cache_segment::CheckedEvalCacheFingerprint;
 use gradient_types::*;
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildProduct};
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel,
     QueryFilter, QuerySelect,
@@ -362,14 +362,18 @@ pub(crate) async fn settle_evaluation_after_repair(
     ctx: &DbContext,
     evaluation_id: EvaluationId,
 ) -> Result<()> {
-    if let Some(eval) = EEvaluation::find_by_id(evaluation_id)
+    let Some(eval) = EEvaluation::find_by_id(evaluation_id)
+        .lock(LockType::NoKeyUpdate)
         .one(&ctx.worker_db)
         .await?
-        && matches!(
-            eval.status,
-            EvaluationStatus::EvaluatingFlake | EvaluationStatus::EvaluatingDerivation
-        )
-    {
+    else {
+        return Ok(());
+    };
+
+    if matches!(
+        eval.status,
+        EvaluationStatus::EvaluatingFlake | EvaluationStatus::EvaluatingDerivation
+    ) {
         if !has_matched_attribute(ctx, &eval).await? && eval.flake_generated {
             update_evaluation_status_with_error(
                 ctx,
@@ -516,6 +520,7 @@ async fn abort_evaluation_shared_builds(
     };
     gradient_db::status::release_evaluation_need(ctx, eval.id).await?;
     let exec_aborts = exec::abort_evaluation(ctx, eval.id, false).await?;
+    gradient_db::status::clear_abort_marker(ctx, eval.id).await?;
     Ok(TransitionReport {
         aborted_shared_builds,
         aborted_exec_jobs: exec_aborts.aborted,

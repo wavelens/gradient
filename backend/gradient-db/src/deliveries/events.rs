@@ -36,6 +36,15 @@ pub async fn record_many<C: ConnectionTrait>(
     bus: &EventBus,
     events: Vec<Event>,
 ) -> Result<(), DbErr> {
+    record_pending(db, &events).await?;
+    for event in events {
+        bus.publish(event);
+    }
+
+    Ok(())
+}
+
+pub async fn record_pending<C: ConnectionTrait>(db: &C, events: &[Event]) -> Result<(), DbErr> {
     let consumed = evaluation_ids_with_report_event_consumers(
         db,
         events
@@ -52,12 +61,7 @@ pub async fn record_many<C: ConnectionTrait>(
         })
         .map(delivery_row)
         .collect::<Result<Vec<_>, DbErr>>()?;
-    enqueue_many(db, PendingDeliveryKind::Event, rows).await?;
-    for event in events {
-        bus.publish(event);
-    }
-
-    Ok(())
+    enqueue_many(db, PendingDeliveryKind::Event, rows).await
 }
 
 /// Only evaluation tasks and projects have consumers for these events (task actions, status reports to the Git host, webhooks). The server doesn't store events without any of these consumers.
