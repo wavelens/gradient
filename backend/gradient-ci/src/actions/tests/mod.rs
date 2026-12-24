@@ -877,6 +877,42 @@ fn start_evaluation_refuses_a_task_of_another_project() {
 }
 
 #[test]
+fn start_evaluation_needs_an_active_evaluator_with_that_option() {
+    use gradient_types::{MTask, ProjectId, TaskId};
+
+    run(async {
+        let task = MTask {
+            id: TaskId::now_v7(),
+            project: ProjectId::now_v7(),
+            ..Default::default()
+        };
+        let mut ctx = make_ctx_with(
+            mock_db()
+                .append_query_results([vec![task.clone()]])
+                .append_query_results([vec![task.clone()]])
+                .append_query_results([vec![std::collections::BTreeMap::from([(
+                    "can_start",
+                    sea_orm::Value::from(false),
+                )])]]),
+        );
+        std::sync::Arc::make_mut(&mut ctx.db.config)
+            .trust
+            .require_active_evaluator = true;
+
+        let refused =
+            super::send::execute_start_evaluation(&ctx, &json!({}), task.id, task.id, None)
+                .await
+                .err()
+                .expect("a project without an active evaluator is refused");
+
+        assert_eq!(
+            refused.to_string(),
+            "nobody with an active account can start evaluations in this project"
+        );
+    });
+}
+
+#[test]
 fn a_failed_connectivity_test_lands_in_the_delivery_history() {
     use gradient_fixtures::mock::raw_statements;
 
