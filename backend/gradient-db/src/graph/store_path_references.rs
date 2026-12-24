@@ -65,8 +65,7 @@ pub fn select_referencing_derivations(dependency: &str) -> String {
 
 crate::sql! {
     /// A reference can close a cycle when derivations that produce the referenced path have a direct build edge to the producer of the referrer.
-    /// Real Nix references never form a cycle. The two closures wait on each other forever.
-    /// The insert does not write such a reference.
+    /// Real Nix references never form such a cycle. The insert does not write such a reference.
     INSERT_REFERENCES_FROM_ARRAYS = "WITH inserted AS (INSERT INTO store_path_reference (referrer, referenced) \
          SELECT DISTINCT r.referrer, r.referenced \
          FROM unnest($1::text[], $2::text[]) AS r(referrer, referenced) \
@@ -85,12 +84,9 @@ crate::sql! {
          SELECT hash FROM inserted_reference_path_hashes ORDER BY hash",
         params = [CachedPathHashes(64), CachedPathHashes(64)];
 
-    /// Two transactions can deadlock on these shared locks.
-    /// One transaction can insert a reference to path B. That transaction can then settle path C.
-    /// The other transaction can insert a reference to path C. That transaction can then settle path B.
-    /// Each settle call can wait on the shared lock of the other transaction.
-    /// Postgres can abort one of the two transactions with 40P01. The graph writer can retry that transaction.
-    /// Never-copy upstream writes in `write_never_copy_outputs` don't retry. Those writes log a warning and discard that record.
+    /// Two transactions can deadlock on these share locks. One transaction can insert a reference to path B, then settle path C.
+    /// The other can insert a reference to path C, then settle path B. The deadlock causes Postgres to abort one of them with 40P01.
+    /// The graph writer and never-copy upstream output writes retry that.
     LOCK_PATH_CLOSURE_COMPLETENESS_ROWS = "SELECT hash FROM path_closure_completeness \
          WHERE hash = ANY($1::text[]) ORDER BY hash FOR SHARE",
         params = [CachedPathHashes(64)];

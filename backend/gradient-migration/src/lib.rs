@@ -87,16 +87,7 @@ mod m20270325_000000_storage_create_unapproved_fork_store_paths;
 mod m20270326_000000_storage_add_storage_limit_user;
 mod m20270327_000000_storage_create_cache_subscription_request_mail_time;
 mod m20270328_000000_storage_one_open_attempt_per_job;
-mod m20270329_000000_accounts_add_team_roles_to_access_views;
-mod m20270329_000001_accounts_created_by_null_on_user_delete;
-mod m20270329_000002_accounts_add_created_by_to_api_and_ssh_keys;
-mod m20270329_000003_accounts_drop_team_source_rewrite_trigger;
-mod m20270329_000004_accounts_add_use_secrets_to_full_roles_and_api_keys;
-mod m20270329_000005_accounts_add_is_expiry_fixed_to_session;
-mod m20270329_000006_accounts_add_pending_email_and_password_reset_to_user;
-mod m20270329_000007_accounts_add_failed_undelivered_index_to_pending_delivery;
-mod m20270329_000008_accounts_add_can_use_superuser_to_session_and_cli_device_authorization;
-mod m20270329_000009_accounts_reserve_old_project_and_cache_names;
+mod m20270404_000000_graph_end_missing_runtime_deps_recount_on_reference_cycles;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -123,6 +114,7 @@ pub fn function_sql(name: &str) -> &'static str {
         m20270307_000000_count_incomplete_runtime_shared_builds::EVALUATION_SHARED_BUILD_COUNTS_SQL,
         m20270303_000000_store_path_closure::ADJUST_UNRECORDED_INPUT_COUNTS_SQL,
         m20270302_000000_rename_derivation_input_names::ADJUST_UNRECORDED_INPUT_COUNTS_SQL,
+        m20270404_000000_graph_end_missing_runtime_deps_recount_on_reference_cycles::RECOMPUTE_MISSING_RUNTIME_DEPS_SQL,
         m20270303_000000_store_path_closure::RECOMPUTE_MISSING_RUNTIME_DEPS_SQL,
         m20270123_000000_add_never_copy_to_cache_and_upstream_narinfo::RIPPLE_MISSING_RUNTIME_DEPS_SQL,
         BASELINE_MIGRATION_SQL,
@@ -273,16 +265,9 @@ impl MigratorTrait for Migrator {
                 m20270327_000000_storage_create_cache_subscription_request_mail_time::Migration,
             ),
             Box::new(m20270328_000000_storage_one_open_attempt_per_job::Migration),
-            Box::new(m20270329_000000_accounts_add_team_roles_to_access_views::Migration),
-            Box::new(m20270329_000001_accounts_created_by_null_on_user_delete::Migration),
-            Box::new(m20270329_000002_accounts_add_created_by_to_api_and_ssh_keys::Migration),
-            Box::new(m20270329_000003_accounts_drop_team_source_rewrite_trigger::Migration),
-            Box::new(m20270329_000004_accounts_add_use_secrets_to_full_roles_and_api_keys::Migration),
-            Box::new(m20270329_000005_accounts_add_is_expiry_fixed_to_session::Migration),
-            Box::new(m20270329_000006_accounts_add_pending_email_and_password_reset_to_user::Migration),
-            Box::new(m20270329_000007_accounts_add_failed_undelivered_index_to_pending_delivery::Migration),
-            Box::new(m20270329_000008_accounts_add_can_use_superuser_to_session_and_cli_device_authorization::Migration),
-            Box::new(m20270329_000009_accounts_reserve_old_project_and_cache_names::Migration),
+            Box::new(
+                m20270404_000000_graph_end_missing_runtime_deps_recount_on_reference_cycles::Migration,
+            ),
         ]
     }
 }

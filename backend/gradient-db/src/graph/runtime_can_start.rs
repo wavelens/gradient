@@ -1079,4 +1079,117 @@ mod tests {
             (2, 1, 1, 1)
         );
     }
+
+    async fn settled_reference_cycle(
+        start_missing: &[bool],
+        references_absent_path: bool,
+    ) -> (Vec<String>, Vec<String>, Seeded) {
+        let digits = ["5", "6", "7"];
+        let path = |c: &str| format!("/nix/store/{}-chain.drv", c.repeat(32));
+        let mut shape = gradient_fixtures::shape::shape().evaluation(EvaluationId::now_v7());
+        for digit in &digits[..start_missing.len()] {
+            shape = shape
+                .derivation(&path(digit))
+                .output(&digit.repeat(32))
+                .cached_path(&digit.repeat(32), "cycle");
+        }
+        let db = shape
+            .derivation(&path("8"))
+            .output(&"8".repeat(32))
+            .into_database()
+            .await;
+        for (index, missing) in start_missing.iter().enumerate() {
+            let next = (index + 1) % start_missing.len();
+            db.execute(&format!(
+                "INSERT INTO store_path_reference (referrer, referenced) VALUES ('{referrer}', '{referenced}'); \
+                 INSERT INTO path_closure_completeness (hash, missing_references, is_missing) \
+                 VALUES ('{referrer}', {next_missing}, {missing}) \
+                 ON CONFLICT (hash) DO UPDATE SET missing_references = excluded.missing_references, is_missing = excluded.is_missing",
+                referrer = digits[index].repeat(32),
+                referenced = digits[next].repeat(32),
+                next_missing = i32::from(start_missing[next]),
+            ))
+            .await;
+        }
+        if references_absent_path {
+            db.execute(&format!(
+                "INSERT INTO store_path_reference (referrer, referenced) VALUES ('{}', '{}')",
+                "5".repeat(32),
+                "8".repeat(32)
+            ))
+            .await;
+        }
+        db.execute(
+            "UPDATE path_closure_completeness SET is_missing = true WHERE hash = repeat('8', 32); \
+             UPDATE derivation_build b SET missing_runtime_deps = 1 \
+             FROM derivation_output o JOIN path_closure_completeness pc ON pc.hash = o.hash \
+             WHERE o.derivation = b.derivation AND pc.missing_references > 0",
+        )
+        .await;
+
+        let connection = db.connection();
+        let txn = connection.begin().await.unwrap();
+        txn.execute_unprepared("SET LOCAL statement_timeout = '10s'")
+            .await
+            .unwrap();
+        let hashes: Vec<String> = digits.iter().map(|digit| digit.repeat(32)).collect();
+        let settled = settle_store_paths(&txn, &hashes[..start_missing.len()])
+            .await
+            .expect("The recount ends on a reference cycle.");
+        txn.commit().await.unwrap();
+        let paths = db
+            .texts(
+                "SELECT left(hash, 1) || ' ' || missing_references || ' ' || is_missing \
+                 FROM path_closure_completeness WHERE hash < repeat('8', 32) ORDER BY hash",
+            )
+            .await;
+        let builds = db
+            .texts(
+                "SELECT b.missing_runtime_deps::text FROM derivation_build b \
+                 JOIN derivation_output o ON o.derivation = b.derivation \
+                 WHERE o.hash < repeat('8', 32) ORDER BY o.hash",
+            )
+            .await;
+        db.finish().await;
+
+        (paths, builds, settled)
+    }
+
+    #[tokio::test]
+    async fn settle_clears_two_stored_paths_that_reference_each_other_from_every_start_state() {
+        for start in [[true, true], [true, false], [false, true], [false, false]] {
+            let (paths, builds, settled) = settled_reference_cycle(&start, false).await;
+
+            assert_eq!(paths, ["5 0 false", "6 0 false"], "{start:?}");
+            assert_eq!(builds, ["0", "0"], "{start:?}");
+            assert_eq!(
+                (settled.complete.len(), settled.incomplete.len()),
+                (start.iter().filter(|missing| **missing).count(), 0),
+                "{start:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_clears_a_cycle_of_three_stored_paths_from_every_start_state() {
+        for bits in 0..8 {
+            let start = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+            let (paths, builds, _) = settled_reference_cycle(&start, false).await;
+
+            assert_eq!(paths, ["5 0 false", "6 0 false", "7 0 false"], "{start:?}");
+            assert_eq!(builds, ["0", "0", "0"], "{start:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_keeps_a_reference_cycle_waiting_for_an_absent_path() {
+        for bits in 0..8 {
+            let start = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+            let (paths, builds, settled) = settled_reference_cycle(&start, true).await;
+
+            assert_eq!(paths, ["5 2 true", "6 1 true", "7 1 true"], "{start:?}");
+            assert_eq!(builds, ["1", "1", "1"], "{start:?}");
+            assert!(settled.complete.is_empty(), "{start:?}");
+        }
+    }
 }
