@@ -60,7 +60,17 @@ impl Scheduler {
             request_id,
             evaluation: job.evaluation_id,
         };
-        let parsed = match InputRequest::parse(&request) {
+        let mapper = match self.db.project_mapper(job.project_id).await {
+            Ok(mapper) => mapper,
+            Err(error) => {
+                let message =
+                    format!("Failed to load the store path mapping for the project: {error}");
+                self.answer_inputs(vec![waiter], InputOutcome::Failed { message })
+                    .await;
+                return Ok(());
+            }
+        };
+        let parsed = match InputRequest::parse(&request, &mapper) {
             Ok(parsed) => parsed,
             Err(message) => {
                 self.answer_inputs(vec![waiter], InputOutcome::Failed { message })

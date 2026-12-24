@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_types::StorePathMapper;
 use gradient_types::fetch_source_allowlist_and_request_validation::AllowedFetchRequest;
 use gradient_types::https_git_url_host::https_host_from_repository_url;
 use gradient_types::input::check_repository_url_is_ssh;
@@ -19,10 +20,14 @@ pub struct InputRequest {
 }
 
 impl InputRequest {
-    pub fn parse(request: &str) -> Result<Self, String> {
+    pub fn parse(request: &str, mapper: &StorePathMapper) -> Result<Self, String> {
         let request = AllowedFetchRequest::parse(request).map_err(|e| e.to_string())?;
         let canonical_input_request_json = request.get_canonical_fetch_request_json();
-        let content_hash_store_path = request.pin();
+        let content_hash_store_path = request
+            .pin()
+            .map(|pin| mapper.inbound_text_if_exact_store_path(&pin))
+            .transpose()
+            .map_err(|e| e.to_string())?;
         if let Some(pin) = &content_hash_store_path
             && let Some(claimed) = request.store_path()
             && claimed != pin
@@ -64,14 +69,26 @@ impl InputRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_entity::RotatedHashMapping;
+    use gradient_types::ids::CacheId;
+    use gradient_types::{IdentityMapping, StorePathMapping};
+    use std::sync::Arc;
+
+    fn mapper(mapping: impl StorePathMapping + 'static) -> StorePathMapper {
+        StorePathMapper::for_cache(Arc::new(mapping), CacheId::nil())
+    }
+
+    fn parse(request: &str) -> Result<InputRequest, String> {
+        InputRequest::parse(request, &mapper(IdentityMapping))
+    }
 
     #[test]
     fn requests_without_a_store_path_share_a_key_regardless_of_attribute_order() {
-        let first = InputRequest::parse(
+        let first = parse(
             r#"{"builtin":"fetchTree","args":{"type":"git","url":"git+ssh://git@example.com/r","rev":"abc"}}"#,
         )
         .unwrap();
-        let second = InputRequest::parse(
+        let second = parse(
             r#"{"args":{"rev":"abc","url":"git+ssh://git@example.com/r","type":"git"},"builtin":"fetchTree"}"#,
         )
         .unwrap();
@@ -105,14 +122,14 @@ mod tests {
         let request = github_fetch_tree_request_json_with_optional_store_path(None);
         let pin = nix_store_path_from_fetch_request_content_hash(&request);
 
-        let parsed = InputRequest::parse(&request).unwrap();
+        let parsed = parse(&request).unwrap();
         assert_eq!(parsed.fetch_key, pin);
         assert_eq!(
             parsed.content_hash_store_path.as_deref(),
             Some(pin.as_str())
         );
         assert_eq!(
-            InputRequest::parse(&github_fetch_tree_request_json_with_optional_store_path(
+            parse(&github_fetch_tree_request_json_with_optional_store_path(
                 Some(&pin)
             ))
             .unwrap()
@@ -127,12 +144,25 @@ mod tests {
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-source",
         ));
 
-        assert!(InputRequest::parse(&request).is_err());
+        assert!(parse(&request).is_err());
+    }
+
+    #[test]
+    fn the_pinned_store_path_has_the_stored_form_of_the_project() {
+        let request = github_fetch_tree_request_json_with_optional_store_path(None);
+        let pin = nix_store_path_from_fetch_request_content_hash(&request);
+        let mapper = mapper(RotatedHashMapping);
+        let stored = mapper.inbound_text_if_exact_store_path(&pin).unwrap();
+        assert_ne!(stored, pin);
+
+        let request = github_fetch_tree_request_json_with_optional_store_path(Some(&stored));
+        let parsed = InputRequest::parse(&request, &mapper).unwrap();
+        assert_eq!(parsed.content_hash_store_path, Some(stored));
     }
 
     #[test]
     fn fetch_request_without_content_hash_does_not_use_worker_store_path_as_fetch_key() {
-        let request = InputRequest::parse(
+        let request = parse(
             r#"{"builtin":"fetchTree","args":{"type":"tarball","url":"https://example.com/x.tar.gz"},"storePath":"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-source"}"#,
         )
         .unwrap();
@@ -140,16 +170,16 @@ mod tests {
         assert_eq!(request.fetch_key, request.canonical_input_request_json);
         assert_eq!(request.content_hash_store_path, None);
         assert_eq!(request.ssh_git_url, None);
-        assert!(InputRequest::parse(r#"{"builtin":"fetchTree"}"#).is_err());
+        assert!(parse(r#"{"builtin":"fetchTree"}"#).is_err());
     }
 
     #[test]
     fn parsing_git_input_request_sets_https_host_only_for_https_urls() {
-        let https = InputRequest::parse(
+        let https = parse(
             r#"{"builtin":"fetchTree","args":{"type":"git","url":"https://Git.Example.org:8443/r.git"}}"#,
         )
         .unwrap();
-        let ssh = InputRequest::parse(
+        let ssh = parse(
             r#"{"builtin":"fetchTree","args":{"type":"git","url":"git+ssh://git@example.com/r"}}"#,
         )
         .unwrap();
@@ -170,13 +200,13 @@ mod tests {
             r#"{"builtin":"fetchTree","args":{"type":"tarball","url":"file:///etc/passwd"}}"#,
             r#"{"builtin":"fetchTree","args":{"type":"git","url":"/srv/repo"}}"#,
         ] {
-            assert!(InputRequest::parse(request).is_err(), "{request}");
+            assert!(parse(request).is_err(), "{request}");
         }
     }
 
     #[test]
     fn the_canonical_request_is_the_parsed_one() {
-        let request = InputRequest::parse(
+        let request = parse(
             r#"{"args":{"url":"https://example.com/x.tar.gz","type":"tarball"},"builtin":"fetchTree"}"#,
         )
         .unwrap();
@@ -189,7 +219,7 @@ mod tests {
 
     #[test]
     fn only_a_tarball_fetch_tree_without_nar_hash_has_an_unpinned_tarball_url() {
-        let url = |request: &str| InputRequest::parse(request).unwrap().unpinned_tarball_url;
+        let url = |request: &str| parse(request).unwrap().unpinned_tarball_url;
 
         assert_eq!(
             url(

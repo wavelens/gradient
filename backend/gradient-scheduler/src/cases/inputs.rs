@@ -1993,7 +1993,11 @@ fn build_fetched_input_outcome_with_store_path(store_path: &str) -> InputOutcome
 }
 
 fn content_pin_store_path_for_request_constant() -> String {
-    gradient_pool::InputRequest::parse(FETCH_TREE_GITHUB_REQUEST_JSON_WITH_NAR_HASH)
+    let mapper = gradient_types::StorePathMapper::for_cache(
+        std::sync::Arc::new(gradient_types::IdentityMapping),
+        gradient_types::ids::CacheId::nil(),
+    );
+    gradient_pool::InputRequest::parse(FETCH_TREE_GITHUB_REQUEST_JSON_WITH_NAR_HASH, &mapper)
         .expect("the pinned test request parses")
         .content_hash_store_path
         .expect("the narHash pins the content")

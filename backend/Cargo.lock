@@ -2935,6 +2935,7 @@ version = "2.1.1"
 dependencies = [
  "chrono",
  "gradient-api-types",
+ "gradient-entity",
  "gradient-types",
  "gradient-util",
  "gradient-wire",

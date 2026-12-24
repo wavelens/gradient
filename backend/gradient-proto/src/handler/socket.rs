@@ -258,7 +258,7 @@ pub(super) async fn send_input_fetch(
         return Ok(());
     };
     let caps = scheduler.worker_gradient_caps(worker_id).await;
-    let request = InputRequest::parse(&fetch.request).ok();
+    let request = InputRequest::parse(&fetch.request, &mapper).ok();
     let credentials = if sends_input_ssh_key(caps.as_ref(), &fetch, request.as_ref()) {
         load_project_ssh_key_and_saved_git_server_ssh_host_keys(db, fetch.project).await
     } else {
@@ -394,6 +394,14 @@ async fn project_ssh_key(db: &DbContext, project_id: ProjectId) -> Option<Secret
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn identity_mapper() -> gradient_types::StorePathMapper {
+        gradient_types::StorePathMapper::for_cache(
+            std::sync::Arc::new(gradient_types::IdentityMapping),
+            gradient_types::ids::CacheId::nil(),
+        )
+    }
+
     use gradient_wire::types::{
         ExecJob, FlakeJob, FlakeSource, FlakeStep, GradientCapabilities, Job, JobContext,
     };
@@ -568,8 +576,8 @@ mod tests {
         };
 
         let (ssh, https) = (
-            InputRequest::parse(ssh).ok(),
-            InputRequest::parse(https).ok(),
+            InputRequest::parse(ssh, &identity_mapper()).ok(),
+            InputRequest::parse(https, &identity_mapper()).ok(),
         );
 
         let fetch = |needs_secrets: bool| InputFetch {
@@ -663,7 +671,7 @@ mod tests {
                 needs_pure_eval_off: false,
                 hide_other_evaluations: false,
             };
-            let request = InputRequest::parse(&fetch.request).ok();
+            let request = InputRequest::parse(&fetch.request, &identity_mapper()).ok();
             load_https_git_credentials_for_fetch_input(&ctx, caps, &fetch, request.as_ref()).await
         };
 

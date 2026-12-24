@@ -27,4 +27,5 @@ tracing = { workspace = true }
 utoipa  = { workspace = true }
 
 [dev-dependencies]
+gradient-entity = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["sync", "macros", "rt"] }
