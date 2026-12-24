@@ -64,7 +64,7 @@ server
 17:EvalCacheChunk{job_id:str,data:bytes,offset:u64,is_final:bool}
 18:CacheStatus{query_id:str,cached:seq<{path:str,cached:bool,file_size:opt<u64>,nar_size:opt<u64>,url:opt<str>,nar_hash:opt<str>,file_hash:opt<str>,references:opt<seq<str>>,signatures:opt<seq<str>>,deriver:opt<str>,ca:opt<str>}>}
 19:KnownDerivations{query_id:str,known:seq<str>}
-20:CacheError{query_id:str,message:str}
+20:CacheError{query_id:str,message:str,answer_too_large:bool}
 21:UploadGrant{request_id:u64,target:[0:Skip{},1:Passthrough{resume_offset:u64},2:Put{url:str},3:Multipart{{upload_id:str,part_size:u64,part_urls:seq<str>}}]}
 22:UploadCommitted{request_id:u64,outcome:[0:Ok{},1:Retry{reason:str},2:Rejected{reason:str},3:CacheFull{reason:str}]}
 23:Authenticate{worker_id:str,tokens:seq<(str,str)>}

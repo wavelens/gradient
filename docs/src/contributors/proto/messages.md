@@ -34,7 +34,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `EvalCacheChunk` (bulk) | One chunk of an inline evaluation cache segment | `job_id`, `data`, `offset`, `is_final` |
 | `CacheStatus` | Reply to `CacheQuery` | `query_id`, `cached` |
 | `KnownDerivations` | Reply to `QueryKnownDerivations` | `query_id`, `known` |
-| `CacheError` | Cache state unknown. The worker will retry | `query_id`, `message` |
+| `CacheError` | Cache state unknown. The worker can retry. After `answer_too_large`, the worker can query again with half of the paths | `query_id`, `message`, `answer_too_large` |
 | `UploadGrant` | Upload admission: skip, passthrough (with resume offset), presigned PUT or multipart | `request_id`, `target` |
 | `UploadCommitted` | Upload outcome: ok, retry or rejected | `request_id`, `outcome` |
 | `UploadPathResults` | Reply to `UploadOutputs`: the paths that the server did not store, with the reason for each. Server versions since 75 store all other paths. | `request_id`, `rejected` |

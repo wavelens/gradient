@@ -13,15 +13,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use gradient_pool::ProjectAccess;
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_scheduler::jobs::AssignmentMessage;
 use gradient_scheduler::{ConnectionFacts, Scheduler};
 use gradient_storage::admission::UploadAdmission;
-use gradient_types::ids::ProjectId;
+use gradient_types::ids::{DispatchedJobId, ProjectId};
 use gradient_types::{RuntimeConfig, SecretString};
 use gradient_util::shutdown::Shutdown;
-use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
+use gradient_util::sync::Mutex;
+use ractor::{Actor, ActorId, ActorProcessingErr, ActorRef, RpcReplyPort};
 use sea_orm::DbErr;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
@@ -72,6 +74,63 @@ pub enum SessionMsg {
     },
 }
 
+pub(super) struct CoreRegistration {
+    peer_id: String,
+    scheduler: Arc<Scheduler>,
+    capabilities: GradientCapabilities,
+    authorized_peers: HashSet<ProjectId>,
+    port: Arc<dyn SessionPort>,
+    connection: ConnectionFacts,
+    assignment_sender: tokio::sync::mpsc::UnboundedSender<AssignmentMessage>,
+    core: Mutex<Option<ActorId>>,
+    last_seen: Arc<ArcSwap<AtomicI64>>,
+}
+
+impl CoreRegistration {
+    pub(super) fn is_current(&self) -> bool {
+        *self.core.lock() == self.scheduler.published_core_id()
+    }
+
+    pub(super) async fn register_if_core_changed(&self, active: &ActiveJobs) -> anyhow::Result<()> {
+        if self.is_current() {
+            return Ok(());
+        }
+        let core = self.scheduler.published_core_id();
+        let mut running = active.pending();
+        let ids: Vec<DispatchedJobId> = running.iter().map(|job| job.assignment_id).collect();
+        let ended = self
+            .scheduler
+            .finished_or_missing_dispatch_ids(&ids)
+            .await
+            .unwrap_or_else(|error| {
+                warn!(peer_id = %self.peer_id, %error, "The session could not read which of its jobs still run. The restarted scheduler gets all of them.");
+                HashSet::new()
+            });
+        for job in running.extract_if(.., |job| ended.contains(&job.assignment_id)) {
+            let _ = self.assignment_sender.send(AssignmentMessage::CancelJob {
+                job_id: job.job_id,
+                assignment_id: Some(job.assignment_id),
+                reason: "the server no longer runs this assignment".to_owned(),
+            });
+        }
+        let registered = self
+            .scheduler
+            .reattach_worker(
+                &self.peer_id,
+                self.capabilities.clone(),
+                ProjectAccess::OnlyListedProjects(self.authorized_peers.clone()),
+                Arc::clone(&self.port),
+                running,
+                self.connection,
+                self.assignment_sender.clone(),
+            )
+            .await?;
+        self.last_seen.store(registered.last_seen);
+        *self.core.lock() = core;
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionRef(pub ActorRef<SessionMsg>);
 
@@ -102,9 +161,7 @@ pub struct SessionState {
     authorized_peers: HashSet<ProjectId>,
     proof: HandshakeProof,
     failed_authorization_rechecks: u32,
-    last_accepted_reauth_at: Option<Instant>,
-    last_auth_response_at: Option<Instant>,
-    connection: ConnectionFacts,
+    registration: CoreRegistration,
     uploads: UploadSession,
     nar_serve_semaphore: Arc<Semaphore>,
     worker_store_path_bloom_filter_chunk_collector: WorkerStorePathBloomFilterChunkCollector,
@@ -156,12 +213,13 @@ impl Actor for SessionActor {
             protocol_version: protocol_version.unwrap_or_default(),
         };
         let (assignment_sender, picked) = tokio::sync::mpsc::unbounded_channel();
+        let registered_core = scheduler.published_core_id();
         let registered = match scheduler
             .register_worker(
                 &peer_id,
                 capabilities.clone(),
                 ProjectAccess::OnlyListedProjects(authorized_peers.clone()),
-                port,
+                Arc::clone(&port),
                 connection,
                 assignment_sender.clone(),
             )
@@ -173,6 +231,17 @@ impl Actor for SessionActor {
                 socket.send_reject(Rejection::SchedulerUnavailable).await;
                 return Err(ActorProcessingErr::from(e.to_string()));
             }
+        };
+        let registration = CoreRegistration {
+            peer_id: peer_id.clone(),
+            scheduler: Arc::clone(&scheduler),
+            capabilities: capabilities.clone(),
+            authorized_peers: authorized_peers.clone(),
+            port,
+            connection,
+            assignment_sender: assignment_sender.clone(),
+            core: Mutex::new(registered_core),
+            last_seen: Arc::new(ArcSwap::new(registered.last_seen)),
         };
         let authorization_recheck_task =
             spawn_authorization_rechecks(&handles.db.shutdown, &myself);
@@ -213,7 +282,7 @@ impl Actor for SessionActor {
         let reader = handles.db.shutdown.spawn(read_loop(
             reader,
             myself,
-            registered.last_seen,
+            Arc::clone(&registration.last_seen),
             IN_FLIGHT_STAMP,
             move |msg| rpc.serve(msg),
         ));
@@ -243,9 +312,7 @@ impl Actor for SessionActor {
             authorized_peers,
             proof,
             failed_authorization_rechecks: 0,
-            last_accepted_reauth_at: None,
-            last_auth_response_at: None,
-            connection,
+            registration,
             uploads,
             nar_serve_semaphore: Arc::new(Semaphore::new(max_serves)),
             worker_store_path_bloom_filter_chunk_collector: Default::default(),
@@ -306,6 +373,7 @@ impl Actor for SessionActor {
                         job_events: &st.job_events,
                         logs: &st.logs,
                         dialed: st.proof.dialed_session(),
+                        registration: Some(&st.registration),
                         worker_store_path_bloom_filter_chunk_collector: &mut st
                             .worker_store_path_bloom_filter_chunk_collector,
                     };
@@ -327,6 +395,9 @@ impl Actor for SessionActor {
                 let (mut ctx, uploads) = split_uploads(st);
                 ctx.sweep_uploads(uploads).await;
                 ctx.expire_takeover_waits(std::time::Instant::now()).await;
+                st.active
+                    .remove_aborted_jobs(&st.scheduler, &st.peer_id)
+                    .await;
             }
             SessionMsg::WithdrawAssignment { job_id, message } => {
                 let (mut ctx, uploads) = split_uploads(st);
@@ -345,16 +416,17 @@ impl Actor for SessionActor {
                 }
             }
             SessionMsg::Signal(SessionSignal::Abort { job_id, reason }) => {
-                info!(peer_id = %st.peer_id, %job_id, %reason, "sending AbortJob to worker");
                 {
                     let (mut ctx, uploads) = split_uploads(st);
                     ctx.end_takeover_wait(&job_id).await;
                     ctx.forget_uploads(&job_id, uploads).await;
                 }
-                if send_server_msg(&st.writer, &ServerMessage::AbortJob { job_id, reason })
-                    .await
-                    .is_err()
-                {
+                let cancel = AssignmentMessage::CancelJob {
+                    assignment_id: st.active.assignment_id(&job_id),
+                    job_id,
+                    reason,
+                };
+                if st.assignment_sender.send(cancel).is_err() {
                     myself.stop(Some("write failed".into()));
                 }
             }
@@ -580,21 +652,7 @@ impl Actor for SessionActor {
                 myself.stop(Some(reason));
             }
             SessionMsg::Reattach => {
-                let port: Arc<dyn SessionPort> = Arc::new(SessionRef(myself.clone()));
-                let active = st.active.pending();
-                if let Err(e) = st
-                    .scheduler
-                    .reattach_worker(
-                        &st.peer_id,
-                        st.capabilities.clone(),
-                        ProjectAccess::OnlyListedProjects(st.authorized_peers.clone()),
-                        port,
-                        active,
-                        st.connection,
-                        st.assignment_sender.clone(),
-                    )
-                    .await
-                {
+                if let Err(e) = st.registration.register_if_core_changed(&st.active).await {
                     warn!(peer_id = %st.peer_id, error = %e, "re-registration after scheduler restart failed; closing");
                     myself.stop(Some("reattach failed".into()));
                 }
@@ -641,12 +699,12 @@ const READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
 async fn read_loop(
     mut reader: ProtoReader,
     session: ActorRef<SessionMsg>,
-    last_seen: Arc<AtomicI64>,
+    last_seen: Arc<ArcSwap<AtomicI64>>,
     stamp_every: Duration,
     serve: impl Fn(ClientMessage) -> Option<ClientMessage> + Send + 'static,
 ) {
     let stamp = || {
-        last_seen.store(
+        last_seen.load().store(
             gradient_types::now().and_utc().timestamp_millis(),
             Ordering::Relaxed,
         )
@@ -978,6 +1036,7 @@ fn split_uploads(st: &mut SessionState) -> (InboundContext<'_>, &mut UploadSessi
             job_events: &st.job_events,
             logs: &st.logs,
             dialed: st.proof.dialed_session(),
+            registration: Some(&st.registration),
             worker_store_path_bloom_filter_chunk_collector: &mut st
                 .worker_store_path_bloom_filter_chunk_collector,
         },
@@ -1000,6 +1059,118 @@ pub(in crate::handler) mod tests {
     use tokio::sync::Notify;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    async fn registration_and_a_running_job(
+        db: sea_orm::DatabaseConnection,
+        assignment_id: DispatchedJobId,
+    ) -> (
+        CoreRegistration,
+        ActiveJobs,
+        tokio::sync::mpsc::UnboundedReceiver<AssignmentMessage>,
+    ) {
+        use super::super::inbound::ActiveJob;
+        use super::super::inbound::fixture::{JOB, pending_eval};
+
+        let scheduler = Arc::new(Scheduler::new(test_state(db)));
+        scheduler.spawn_core(None).await.expect("core actor");
+        let pending = pending_eval();
+        let authorized_peers = HashSet::from([pending.project_id()]);
+        let active = ActiveJobs::from(std::collections::HashMap::from([(
+            JOB.to_owned(),
+            ActiveJob {
+                assignment_id,
+                pending,
+                cluster: None,
+                input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
+            },
+        )]));
+        let (session, _) = Actor::spawn(None, DecliningSession, ())
+            .await
+            .expect("session actor");
+        let (assignment_sender, assignments) = tokio::sync::mpsc::unbounded_channel();
+        let registration = CoreRegistration {
+            peer_id: "w1".into(),
+            scheduler,
+            capabilities: GradientCapabilities {
+                eval: true,
+                ..Default::default()
+            },
+            authorized_peers,
+            port: Arc::new(SessionRef(session)),
+            connection: ConnectionFacts {
+                reclaims_jobs: true,
+                protocol_version: *PROTO_VERSIONS.end(),
+            },
+            assignment_sender,
+            core: Mutex::new(None),
+            last_seen: Arc::new(ArcSwap::from_pointee(AtomicI64::new(0))),
+        };
+        (registration, active, assignments)
+    }
+
+    #[tokio::test]
+    async fn a_new_scheduler_core_gets_the_running_jobs_and_the_liveness_stamp() {
+        use super::super::inbound::fixture::JOB;
+
+        let assignment_id = DispatchedJobId::now_v7();
+        let running = gradient_entity::dispatched_job::Model {
+            id: assignment_id,
+            ..Default::default()
+        };
+        let db = gradient_fixtures::mock::mock_db()
+            .append_query_results([vec![running]])
+            .into_connection();
+        let (registration, active, _assignments) =
+            registration_and_a_running_job(db, assignment_id).await;
+        let before = registration.last_seen.load_full();
+
+        registration
+            .register_if_core_changed(&active)
+            .await
+            .unwrap();
+
+        assert!(registration.is_current());
+        assert!(!Arc::ptr_eq(&before, &registration.last_seen.load_full()));
+        assert!(
+            registration
+                .scheduler
+                .owns_dispatch("w1", JOB, assignment_id)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_assignment_that_ended_is_cancelled_instead_of_handed_to_the_new_core() {
+        use super::super::inbound::fixture::JOB;
+
+        let db = gradient_fixtures::mock::mock_db()
+            .append_query_results([Vec::<gradient_entity::dispatched_job::Model>::new()])
+            .into_connection();
+        let assignment_id = DispatchedJobId::now_v7();
+        let (registration, active, mut assignments) =
+            registration_and_a_running_job(db, assignment_id).await;
+
+        registration
+            .register_if_core_changed(&active)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            assignments.try_recv(),
+            Ok(AssignmentMessage::CancelJob { job_id, assignment_id: Some(id), .. })
+                if job_id == JOB && id == assignment_id
+        ));
+        assert!(
+            !registration
+                .scheduler
+                .owns_dispatch("w1", JOB, assignment_id)
+                .await
+                .unwrap()
+        );
+    }
 
     pub(in crate::handler) struct DecliningSession;
 
@@ -1471,7 +1642,7 @@ pub(in crate::handler) mod tests {
         let state = test_state(empty_db());
         let (reader, _writer) = socket.split(Duration::from_secs(5), None, &state.shutdown);
         let (session, join) = Actor::spawn(None, DecliningSession, ()).await.unwrap();
-        let last_seen = Arc::new(AtomicI64::new(0));
+        let last_seen = Arc::new(ArcSwap::from_pointee(AtomicI64::new(0)));
 
         client
             .send(Message::Binary(
@@ -1491,7 +1662,7 @@ pub(in crate::handler) mod tests {
         join.await.unwrap();
 
         assert!(
-            last_seen.load(Ordering::Relaxed) > 0,
+            last_seen.load().load(Ordering::Relaxed) > 0,
             "the reader, not the handler, stamps the frame it just received"
         );
     }
@@ -1505,7 +1676,7 @@ pub(in crate::handler) mod tests {
         let (session, join) = Actor::spawn(None, HoldingSession, Arc::clone(&received))
             .await
             .unwrap();
-        let last_seen = Arc::new(AtomicI64::new(0));
+        let last_seen = Arc::new(ArcSwap::from_pointee(AtomicI64::new(0)));
 
         client
             .send(Message::Binary(
@@ -1521,9 +1692,9 @@ pub(in crate::handler) mod tests {
             Some,
         ));
         received.notified().await;
-        last_seen.store(0, Ordering::Relaxed);
+        last_seen.load().store(0, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let stamped = last_seen.load(Ordering::Relaxed);
+        let stamped = last_seen.load().load(Ordering::Relaxed);
 
         session.send_message(SessionMsg::Reattach).unwrap();
         reading.await.unwrap();
@@ -1568,7 +1739,7 @@ pub(in crate::handler) mod tests {
         let reading = state.shutdown.spawn(read_loop(
             reader,
             session.clone(),
-            Arc::new(AtomicI64::new(0)),
+            Arc::new(ArcSwap::from_pointee(AtomicI64::new(0))),
             IN_FLIGHT_STAMP,
             move |msg| match msg {
                 ClientMessage::CacheQuery { query_id, .. } => {
@@ -1626,7 +1797,7 @@ pub(in crate::handler) mod tests {
         let reading = state.shutdown.spawn(read_loop(
             reader,
             session.clone(),
-            Arc::new(AtomicI64::new(0)),
+            Arc::new(ArcSwap::from_pointee(AtomicI64::new(0))),
             IN_FLIGHT_STAMP,
             move |msg| match msg {
                 ClientMessage::CacheQuery { query_id, .. } => {

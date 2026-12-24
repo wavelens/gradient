@@ -18,6 +18,7 @@ fn refusal_for_waiting_request(msg: &ClientMessage, message: String) -> Option<V
             vec![ServerMessage::CacheError {
                 query_id: query_id.clone(),
                 message,
+                answer_too_large: false,
             }]
         }
         ClientMessage::NarRequest { job_id, paths } => paths

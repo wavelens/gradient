@@ -79,6 +79,9 @@ The sections for each release cover only the work that admins do after an upgrad
 - **Retry after evaluation errors:** Retries of an evaluation with an error message evaluate the flake again. Previous versions showed such retries as completed even though attribute evaluation failed. Retries keep the input overrides of the original evaluation, not the current ones of the task.
 - **Local evaluations:** Invocations of `gradient eval` no longer write `flake.lock`. Run `nix flake lock` first for inputs without a pinned revision.
 - **Worker startup errors:** Workers fail to start when the token files are unreadable or the listener address is already in use. Earlier versions logged a warning and continued.
+- **Messages of an evaluation:** The server can store up to 1000 worker messages per evaluation and per level. One extra message can show that the rest were omitted.
+- **Worker logs in again:** New logins with valid tokens now end old sessions that use the same worker ID. Previous versions rejected the login with `496` until the old connection timed out. Two machines with the same ID now disconnect each other. Assign a unique worker ID to each machine.
+- **Logs of multi-node jobs after a server restart:** Logs over 8 MiB no longer abort multi-node jobs while jobs wait for other nodes. The server can discard them and log the discarded byte count.
 
 ### Virtual Machines of Exec Jobs
 

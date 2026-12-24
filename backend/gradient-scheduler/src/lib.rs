@@ -204,6 +204,19 @@ impl Scheduler {
         self.core.subscribe()
     }
 
+    pub fn published_core_id(&self) -> Option<ractor::ActorId> {
+        self.core.borrow().as_ref().map(|core| core.get_id())
+    }
+
+    pub async fn wait_for_other_core(&self, than: Option<ractor::ActorId>) -> bool {
+        let mut rx = self.core.subscribe();
+        let other = rx.wait_for(|core| {
+            core.as_ref()
+                .is_some_and(|core| Some(core.get_id()) != than)
+        });
+        matches!(tokio::time::timeout(CALL_TIMEOUT, other).await, Ok(Ok(_)))
+    }
+
     async fn core(&self) -> anyhow::Result<ActorRef<SchedulerMsg>> {
         let mut rx = self.core.subscribe();
         let live = tokio::time::timeout(CALL_TIMEOUT, rx.wait_for(|c| c.is_some()))
@@ -380,7 +393,7 @@ impl Scheduler {
         worker: &str,
         job_id: &str,
         assignment_id: gradient_types::ids::DispatchedJobId,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         let (worker, job_id) = (worker.to_owned(), job_id.to_owned());
         self.call(|reply| SchedulerMsg::OwnsDispatch {
             worker,
@@ -389,7 +402,6 @@ impl Scheduler {
             reply,
         })
         .await
-        .unwrap_or(false)
     }
 
     pub async fn count_eval_result(

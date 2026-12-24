@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use tokio::task::JoinHandle;
-use tracing::{Instrument as _, warn};
+use tracing::{Instrument as _, info, warn};
 
 use gradient_db::DbContext;
 use gradient_db::scheduling::build_input_closure::{
@@ -72,6 +72,53 @@ impl Scheduler {
         kept.extend(assignments_to_send);
         kept.sort_unstable_by_key(|(position, _)| *position);
         kept.into_iter().map(|(_, a)| a).collect()
+    }
+
+    pub async fn keep_still_assigned(
+        &self,
+        worker_id: &str,
+        claimed: Vec<Assignment>,
+    ) -> Vec<Assignment> {
+        let assignments: Vec<(String, DispatchedJobId)> = claimed
+            .iter()
+            .filter(|a| matches!(a.assignment_kind, DispatchAction::ClaimAndAssign))
+            .map(|a| (a.job_id().to_owned(), a.assignment_id()))
+            .collect();
+        if assignments.is_empty() {
+            return claimed;
+        }
+        let worker = worker_id.to_owned();
+        let asked = assignments.clone();
+        let owned = match self
+            .call(|reply| SchedulerMsg::OwnsDispatches {
+                worker,
+                assignments: asked,
+                reply,
+            })
+            .await
+        {
+            Ok(owned) => owned,
+            Err(e) => {
+                warn!(%worker_id, error = %e, "ownership of claimed assignments not checked before the send");
+                return claimed;
+            }
+        };
+        let lost: HashSet<String> = assignments
+            .into_iter()
+            .zip(owned)
+            .filter_map(|((job_id, _), owned)| (!owned).then_some(job_id))
+            .collect();
+        if lost.is_empty() {
+            return claimed;
+        }
+        info!(%worker_id, jobs = ?lost, "assignments taken back before they were sent");
+        self.requeue_unaccepted_assignments(worker_id, lost.iter().cloned().collect())
+            .await;
+        self.build_kick.kick();
+        claimed
+            .into_iter()
+            .filter(|a| !lost.contains(a.job_id()))
+            .collect()
     }
 
     async fn claim_other_assignments(

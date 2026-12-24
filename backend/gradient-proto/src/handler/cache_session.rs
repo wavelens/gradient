@@ -201,6 +201,7 @@ impl CacheSession {
             Err(message) => ServerMessage::CacheError {
                 query_id,
                 message: message.to_owned(),
+                answer_too_large: false,
             },
         };
         tokio::time::timeout_at(total_deadline, self.send(reply))

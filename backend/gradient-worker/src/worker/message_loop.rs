@@ -38,7 +38,7 @@ use crate::proto::job::JobUpdater;
 use gradient_util::error_cause_chain_formatting::truncate_error_text;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_worker_client::connection::{ProtoReader, ProtoWriter};
-use gradient_worker_client::correlation::AssignmentHandle;
+use gradient_worker_client::correlation::{AssignmentHandle, CacheQueryError};
 
 use super::cluster::{ClusterChannels, ClusterHolds, ClusterStart, HeldJob};
 use super::jobs::{GuestCommandDelivery, Readoption, WorkerJobs, report_when_drained};
@@ -521,8 +521,18 @@ impl MessageLoopState {
             ServerMessage::CacheStatus { query_id, cached } => {
                 self.on_cache_status(query_id, cached);
             }
-            ServerMessage::CacheError { query_id, message } => {
-                self.on_cache_error(query_id, message);
+            ServerMessage::CacheError {
+                query_id,
+                message,
+                answer_too_large,
+            } => {
+                self.on_cache_error(
+                    query_id,
+                    CacheQueryError {
+                        message,
+                        answer_too_large,
+                    },
+                );
             }
             msg @ (ServerMessage::UploadGrant { .. }
             | ServerMessage::UploadCommitted { .. }
@@ -1254,11 +1264,11 @@ impl MessageLoopState {
         }
     }
 
-    fn on_cache_error(&mut self, query_id: String, message: String) {
+    fn on_cache_error(&mut self, query_id: String, error: CacheQueryError) {
         if !gradient_worker_client::correlation::deliver_cache_reply(
             &self.jobs.cache_waiters,
             &query_id,
-            Err(message),
+            Err(error),
         ) {
             debug!(%query_id, "CacheError arrived after waiter cleared");
         }

@@ -417,6 +417,7 @@ impl SchedulerCase {
                     );
                     self.apply_assignment_message(worker, cancel);
                 }
+                AssignmentMessage::CancelJob { .. } => {}
             }
         }
         claimed.extend(self.claim_picked_assignments(worker, picked).await);
@@ -437,6 +438,7 @@ impl SchedulerCase {
                 }
                 None
             }
+            AssignmentMessage::CancelJob { .. } => None,
         }
     }
 
@@ -503,7 +505,11 @@ impl SchedulerCase {
             .and_then(|s| s.jobs.get(key))
             .map(|j| j.assignment_id);
         match remembered {
-            Some(assignment) => self.scheduler.owns_dispatch(worker, key, assignment).await,
+            Some(assignment) => self
+                .scheduler
+                .owns_dispatch(worker, key, assignment)
+                .await
+                .unwrap_or(false),
             None => false,
         }
     }
@@ -637,7 +643,12 @@ impl SchedulerCase {
         elapsed_ms: u64,
     ) {
         self.forget(worker, key);
-        if !self.scheduler.owns_dispatch(worker, key, assignment).await {
+        if !self
+            .scheduler
+            .owns_dispatch(worker, key, assignment)
+            .await
+            .unwrap_or(false)
+        {
             return;
         }
         self.scheduler
@@ -665,7 +676,11 @@ impl SchedulerCase {
         failure: Failure,
     ) {
         self.forget(worker, key);
-        if !self.scheduler.owns_dispatch(worker, key, assignment).await
+        if !self
+            .scheduler
+            .owns_dispatch(worker, key, assignment)
+            .await
+            .unwrap_or(false)
             || self.scheduler.cluster_member_released(key).await
         {
             return;

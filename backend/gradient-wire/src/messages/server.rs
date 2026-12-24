@@ -153,6 +153,8 @@ pub enum ServerMessage {
     CacheError {
         query_id: String,
         message: String,
+        #[proto(78, default)]
+        answer_too_large: bool,
     },
 
     UploadGrant {

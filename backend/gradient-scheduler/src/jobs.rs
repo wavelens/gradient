@@ -534,7 +534,15 @@ pub struct Assignment {
 )]
 pub enum AssignmentMessage {
     JobAssignment(Assignment),
-    CancelAssignmentAwaitingUpload { job_id: String, reason: String },
+    CancelAssignmentAwaitingUpload {
+        job_id: String,
+        reason: String,
+    },
+    CancelJob {
+        job_id: String,
+        assignment_id: Option<DispatchedJobId>,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

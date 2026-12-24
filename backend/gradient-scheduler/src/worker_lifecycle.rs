@@ -268,6 +268,24 @@ impl Scheduler {
             .await
     }
 
+    pub async fn finished_or_missing_dispatch_ids(
+        &self,
+        ids: &[DispatchedJobId],
+    ) -> Result<HashSet<DispatchedJobId>> {
+        let open: HashSet<DispatchedJobId> =
+            gradient_db::scheduling::assignment_record::assignment_rows(&self.db.worker_db, ids)
+                .await?
+                .into_iter()
+                .filter(|row| row.finished_at.is_none())
+                .map(|row| row.id)
+                .collect();
+        Ok(ids
+            .iter()
+            .copied()
+            .filter(|id| !open.contains(id))
+            .collect())
+    }
+
     pub(crate) fn held_jobs_wait_deadline(&self) -> Instant {
         Instant::now() + Duration::from_secs(self.db.config.proto.assignment_reclaim_grace_secs)
     }

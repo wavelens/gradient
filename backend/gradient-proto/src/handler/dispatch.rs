@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use gradient_scheduler::Scheduler;
 use gradient_scheduler::jobs::{Assignment, AssignmentMessage, DispatchAction, PendingJob};
-use gradient_types::ids::DerivationBuildId;
+use gradient_types::ids::{DerivationBuildId, DispatchedJobId};
 use gradient_util::telemetry::{STATS, metric};
 use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage};
 use gradient_wire::types::{GradientCapabilities, Job};
@@ -58,6 +58,19 @@ pub(super) async fn claim_and_assign_jobs(
                         return;
                     }
                 }
+                AssignmentMessage::CancelJob {
+                    job_id,
+                    assignment_id,
+                    reason,
+                } => {
+                    if !claim_and_send_assignments(&session, std::mem::take(&mut picked)).await {
+                        return;
+                    }
+                    if !abort_running_job(&session, job_id, assignment_id, reason).await {
+                        session.session_actor.stop(Some("write failed".into()));
+                        return;
+                    }
+                }
             }
         }
         if !claim_and_send_assignments(&session, picked).await {
@@ -92,6 +105,10 @@ async fn claim_and_send_assignments(session: &DispatchSession, picked: Vec<Assig
     } else {
         HashMap::new()
     };
+    let claimed = session
+        .scheduler
+        .keep_still_assigned(&session.peer_id, claimed)
+        .await;
     let started = Instant::now();
     let sent = send_claimed_assignments(session, claimed, build_probe_words).await;
     record_step_duration_ms("send", started);
@@ -339,6 +356,29 @@ async fn abort_and_remove_job(session: &DispatchSession, job_id: String, reason:
         .is_ok()
 }
 
+async fn abort_running_job(
+    session: &DispatchSession,
+    job_id: String,
+    assignment_id: Option<DispatchedJobId>,
+    reason: String,
+) -> bool {
+    let running = session.active.assignment_id(&job_id);
+    if assignment_id.is_some() && running.is_some() && assignment_id != running {
+        info!(peer_id = %session.peer_id, %job_id, "abort of an earlier assignment of this job not sent");
+        return true;
+    }
+    info!(peer_id = %session.peer_id, %job_id, %reason, "sending AbortJob to worker");
+    session.active.mark_job_aborted(&job_id);
+    let sent = send_server_msg(&session.writer, &ServerMessage::AbortJob { job_id, reason })
+        .await
+        .is_ok();
+    session
+        .active
+        .remove_aborted_jobs(&session.scheduler, &session.peer_id)
+        .await;
+    sent
+}
+
 const UNMAPPABLE_STORE_PATHS: &str = "the project's store paths cannot be mapped";
 
 async fn fail_unmappable(session: &DispatchSession, job_id: &str) {
@@ -452,6 +492,47 @@ mod tests {
         assert!(matches!(
             decode(frame),
             ServerMessage::AbortJob { job_id, .. } if job_id == "build:waiting"
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_abort_reaches_only_the_assignment_that_was_aborted() {
+        let current = DispatchedJobId::now_v7();
+        let active = ActiveJobs::from(HashMap::from([(
+            "build:a".to_owned(),
+            ActiveJob {
+                assignment_id: current,
+                pending: pending_build(DerivationBuildId::now_v7()),
+                cluster: None,
+                input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
+            },
+        )]));
+        let (session, mut sent) = make_dispatch_session(TestState::new(), active).await;
+        session
+            .scheduler
+            .spawn_core(None)
+            .await
+            .expect("core actor");
+        let abort = |assignment_id| {
+            abort_running_job(
+                &session,
+                "build:a".into(),
+                Some(assignment_id),
+                "aborted".into(),
+            )
+        };
+
+        assert!(abort(DispatchedJobId::now_v7()).await);
+        assert!(session.active.contains("build:a"));
+        assert!(sent.try_recv().is_err());
+
+        assert!(abort(current).await);
+        assert!(!session.active.contains("build:a"));
+        assert!(matches!(
+            decode(sent.recv().await.unwrap()),
+            ServerMessage::AbortJob { job_id, .. } if job_id == "build:a"
         ));
     }
 

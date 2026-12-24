@@ -451,6 +451,11 @@ pub enum SchedulerMsg {
         assignment_id: DispatchedJobId,
         reply: RpcReplyPort<bool>,
     },
+    OwnsDispatches {
+        worker: String,
+        assignments: Vec<(String, DispatchedJobId)>,
+        reply: RpcReplyPort<Vec<bool>>,
+    },
     CountEvalResult {
         worker: String,
         job_id: String,
@@ -690,6 +695,7 @@ impl SchedulerMsg {
             }
             Self::ActiveExecAttempt { .. } => "ActiveExecAttempt",
             Self::OwnsDispatch { .. } => "OwnsDispatch",
+            Self::OwnsDispatches { .. } => "OwnsDispatches",
             Self::CountEvalResult { .. } => "CountEvalResult",
             Self::ReceivedFewerResultsThanSent { .. } => "ReceivedFewerResultsThanSent",
             Self::PendingJob { .. } => "PendingJob",
@@ -3123,6 +3129,17 @@ impl CoreActor {
             } => {
                 let _ = reply.send(core.tracker.owns_dispatch(&worker, &job_id, assignment_id));
             }
+            SchedulerMsg::OwnsDispatches {
+                worker,
+                assignments,
+                reply,
+            } => {
+                let owned = assignments
+                    .iter()
+                    .map(|(job_id, id)| core.tracker.owns_dispatch(&worker, job_id, *id))
+                    .collect();
+                let _ = reply.send(owned);
+            }
             SchedulerMsg::CountEvalResult {
                 worker,
                 job_id,
@@ -4274,7 +4291,8 @@ mod tests {
     ) -> Option<Assignment> {
         match receiver.try_recv().ok()? {
             AssignmentMessage::JobAssignment(assignment) => Some(assignment),
-            AssignmentMessage::CancelAssignmentAwaitingUpload { .. } => None,
+            AssignmentMessage::CancelAssignmentAwaitingUpload { .. }
+            | AssignmentMessage::CancelJob { .. } => None,
         }
     }
 
@@ -4286,7 +4304,8 @@ mod tests {
                 AssignmentMessage::JobAssignment(assignment) => {
                     Some(assignment.job_id().to_owned())
                 }
-                AssignmentMessage::CancelAssignmentAwaitingUpload { .. } => None,
+                AssignmentMessage::CancelAssignmentAwaitingUpload { .. }
+                | AssignmentMessage::CancelJob { .. } => None,
             })
             .collect()
     }

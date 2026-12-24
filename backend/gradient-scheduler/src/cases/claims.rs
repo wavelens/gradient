@@ -1015,6 +1015,30 @@ async fn c16_a_rejected_assignment_returns_the_build_to_queued_with_an_aborted_a
     case.finish().await;
 }
 
+#[tokio::test]
+async fn a_claimed_job_taken_back_before_the_send_is_queued_again_and_not_sent() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evaluation(e1).startable(A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    let job_key = case.key(A).await;
+    case.admit_startable_moves().await;
+    let claimed = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets build:A");
+
+    let kept = case.scheduler.keep_still_assigned(W1, vec![claimed]).await;
+    assert_eq!(kept.len(), 1);
+
+    case.respawn_core().await;
+    let kept = case.scheduler.keep_still_assigned(W1, kept).await;
+
+    assert!(kept.is_empty());
+    assert!(case.open_assignment(&job_key).await.is_none());
+    assert_eq!(case.sb(A).await.status, BuildStatus::Queued);
+    case.finish().await;
+}
+
 async fn picked_build_assignments(
     case: &SchedulerCase,
     worker: &str,
@@ -3136,6 +3160,7 @@ async fn c54_the_waiting_job_builds_only_after_inputs_committed() {
         case.scheduler
             .owns_dispatch(W1, &chain.a, waiting.assignment_id)
             .await
+            .unwrap()
     );
     chain.case.finish().await;
 }
@@ -3425,6 +3450,7 @@ async fn c62_a_rejection_racing_the_claim_closes_the_claimed_row() {
             .scheduler
             .owns_dispatch(W1, &chain.a, waiting.assignment_id)
             .await
+            .unwrap()
     );
     assert!(!case.tracked(&chain.a).await);
     assert_eq!(case.pool_reserved_cores(W1).await, 0);

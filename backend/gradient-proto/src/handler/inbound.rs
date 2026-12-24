@@ -50,7 +50,7 @@ use super::job_events::{JobEvent, JobEvents};
 use super::log_lane::{LogLane, LogTarget};
 use super::nar_serve::{NarStreamResume, ServeSlot, serve_nar_batch_request, serve_nar_request};
 use super::refusal::{refusal, refuse, refuse_waiting_requests};
-use super::session_actor::SessionMsg;
+use super::session_actor::{CoreRegistration, SessionMsg};
 use super::socket::{ProtoWriter, send_error, send_server_msg};
 use super::store_paths::{inbound_message, outbound_message, project_mapper, unmapped_project};
 use super::upload::{UploadSession, UploadedStorePathDeriverChoice};
@@ -58,6 +58,7 @@ use gradient_db::cache_paths::project_read_caches;
 use gradient_db::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader, StorePathInputClosureHashes,
 };
+use gradient_wire::session::frame::SendError;
 
 #[derive(Clone)]
 pub(crate) struct ActiveJob {
@@ -70,6 +71,7 @@ pub(crate) struct ActiveJob {
 }
 
 const MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
+const OWNERSHIP_ATTEMPTS: u32 = 3;
 const TAKEOVER_DEADLINE_FALLBACK_DELAY: Duration = Duration::from_secs(60);
 const UNTRANSLATABLE_STORE_PATH: &str = "failed to translate the store path for the project";
 pub(super) const NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL: &str =
@@ -80,7 +82,43 @@ pub(crate) struct WaitingJob {
     deadline: Instant,
     pub(super) messages: Vec<ClientMessage>,
     total_message_bytes: usize,
+    droppable_bytes: usize,
+    dropped_log_bytes: usize,
     messages_over_budget: bool,
+}
+
+impl WaitingJob {
+    fn into_messages_after_wait(self, job_id: &str) -> Vec<ClientMessage> {
+        let mut messages = self.messages;
+        if self.dropped_log_bytes > 0 {
+            messages.push(ClientMessage::LogChunk {
+                job_id: job_id.to_owned(),
+                data: format!(
+                    "\n[gradient] {} bytes of log dropped while the job waited for its other nodes\n",
+                    self.dropped_log_bytes
+                )
+                .into_bytes()
+                .into(),
+            });
+        }
+        messages
+    }
+}
+
+fn can_drop(msg: &ClientMessage) -> bool {
+    matches!(
+        msg,
+        ClientMessage::LogChunk { .. }
+            | ClientMessage::BuildProgress { .. }
+            | ClientMessage::EvalProgress { .. }
+    )
+}
+
+fn log_text_bytes(msg: &ClientMessage) -> usize {
+    match msg {
+        ClientMessage::LogChunk { data, .. } => data.len(),
+        _ => 0,
+    }
 }
 
 pub(crate) enum TakeOverWaitOffer {
@@ -98,6 +136,7 @@ pub(crate) struct ActiveJobs(
     Arc<gradient_util::sync::Mutex<HashMap<String, ActiveJob>>>,
     Arc<gradient_util::sync::Mutex<HashMap<String, ProjectId>>>,
     Arc<gradient_util::sync::Mutex<HashMap<String, WaitingJob>>>,
+    Arc<gradient_util::sync::Mutex<HashMap<String, DispatchedJobId>>>,
 );
 
 impl ActiveJobs {
@@ -112,6 +151,8 @@ impl ActiveJobs {
                     deadline,
                     messages: Vec::new(),
                     total_message_bytes: 0,
+                    droppable_bytes: 0,
+                    dropped_log_bytes: 0,
                     messages_over_budget: false,
                 });
             wait.attempt = job.attempt;
@@ -153,8 +194,22 @@ impl ActiveJobs {
         else {
             return TakeOverWaitOffer::NotWaiting(Box::new(msg));
         };
+        let message_bytes = frame_size + size_of::<ClientMessage>();
+        let fits =
+            wait.total_message_bytes + message_bytes <= MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB;
+        if can_drop(&msg) {
+            if !fits {
+                wait.dropped_log_bytes += log_text_bytes(&msg);
+                return TakeOverWaitOffer::StoredForReplay;
+            }
+            wait.droppable_bytes += message_bytes;
+        } else if !fits {
+            wait.dropped_log_bytes += wait.messages.iter().map(log_text_bytes).sum::<usize>();
+            wait.messages.retain(|held| !can_drop(held));
+            wait.total_message_bytes -= std::mem::take(&mut wait.droppable_bytes);
+        }
         wait.messages.push(msg);
-        wait.total_message_bytes += frame_size + size_of::<ClientMessage>();
+        wait.total_message_bytes += message_bytes;
         if wait.total_message_bytes <= MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB {
             return TakeOverWaitOffer::StoredForReplay;
         }
@@ -196,6 +251,41 @@ impl ActiveJobs {
 
     pub(crate) fn remove(&self, job_id: &str) -> Option<ActiveJob> {
         self.0.lock().remove(job_id)
+    }
+
+    pub(crate) fn mark_job_aborted(&self, job_id: &str) {
+        if let Some(assignment_id) = self.assignment_id(job_id) {
+            self.3.lock().insert(job_id.to_owned(), assignment_id);
+        }
+    }
+
+    pub(crate) async fn remove_aborted_jobs(&self, scheduler: &Scheduler, peer_id: &str) {
+        let aborted: Vec<(String, DispatchedJobId)> = self
+            .3
+            .lock()
+            .iter()
+            .map(|(job_id, assignment_id)| (job_id.clone(), *assignment_id))
+            .collect();
+        for (job_id, assignment_id) in aborted {
+            if self.assignment_id(&job_id) == Some(assignment_id) {
+                match scheduler
+                    .owns_dispatch(peer_id, &job_id, assignment_id)
+                    .await
+                {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(_) => return,
+                }
+            }
+            self.3.lock().remove(&job_id);
+            let mut jobs = self.0.lock();
+            if jobs
+                .get(&job_id)
+                .is_some_and(|job| job.assignment_id == assignment_id)
+            {
+                jobs.remove(&job_id);
+            }
+        }
     }
 
     pub(crate) fn mark_cache_full(&self, job_id: &str, assignment_id: DispatchedJobId) {
@@ -422,6 +512,7 @@ impl From<HashMap<String, ActiveJob>> for ActiveJobs {
             Arc::new(gradient_util::sync::Mutex::new(jobs)),
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         )
     }
 }
@@ -436,6 +527,7 @@ pub(super) struct InboundContext<'a> {
     pub job_events: &'a JobEvents,
     pub logs: &'a LogLane,
     pub dialed: Option<&'a DialedSession>,
+    pub registration: Option<&'a CoreRegistration>,
     pub worker_store_path_bloom_filter_chunk_collector:
         &'a mut WorkerStorePathBloomFilterChunkCollector,
 }
@@ -579,15 +671,18 @@ impl<'a> InboundContext<'a> {
                 assignment_id,
                 update,
             } => {
-                if let Some(dispatch) = self.owned(&job_id, &assignment_id).await {
-                    trace!(peer_id = %self.peer_id, %job_id, ?update, "JobUpdate");
-                    if matches!(update, JobUpdateKind::EvalResult { .. }) {
-                        self.scheduler
-                            .count_eval_result(self.peer_id, &job_id, dispatch)
-                            .await;
-                    }
-                    self.on_job_update(job_id, update).await;
+                let dispatch = match self.owned(&job_id, &assignment_id).await {
+                    Ok(Some(dispatch)) => dispatch,
+                    Ok(None) => return true,
+                    Err(_) => return false,
+                };
+                trace!(peer_id = %self.peer_id, %job_id, update = update.variant_name(), "JobUpdate");
+                if matches!(update, JobUpdateKind::EvalResult { .. }) {
+                    self.scheduler
+                        .count_eval_result(self.peer_id, &job_id, dispatch)
+                        .await;
                 }
+                self.on_job_update(job_id, update).await;
                 true
             }
             ClientMessage::BuildProgress {
@@ -632,8 +727,10 @@ impl<'a> InboundContext<'a> {
                 let report = ReportedTimeline::received(spans, elapsed_ms);
                 self.forget_uploads(&job_id, uploads).await;
                 let logs_flushed = self.logs.finished(self.log_target(&job_id)).await;
-                let Some(assignment_id) = self.owned(&job_id, &assignment_id).await else {
-                    return true;
+                let assignment_id = match self.owned(&job_id, &assignment_id).await {
+                    Ok(Some(assignment_id)) => assignment_id,
+                    Ok(None) => return true,
+                    Err(_) => return false,
                 };
                 let results_lost = match sent_result_count {
                     Some(sent) => {
@@ -695,8 +792,10 @@ impl<'a> InboundContext<'a> {
                 let report = ReportedTimeline::received(spans, elapsed_ms);
                 self.forget_uploads(&job_id, uploads).await;
                 let logs_flushed = self.logs.finished(self.log_target(&job_id)).await;
-                let Some(assignment_id) = self.owned(&job_id, &assignment_id).await else {
-                    return true;
+                let assignment_id = match self.owned(&job_id, &assignment_id).await {
+                    Ok(Some(assignment_id)) => assignment_id,
+                    Ok(None) => return true,
+                    Err(_) => return false,
                 };
                 let cache_full_refusal = self
                     .active
@@ -767,7 +866,7 @@ impl<'a> InboundContext<'a> {
                 fingerprint,
                 applied,
             } => {
-                self.on_eval_cache_pull(job_id, fingerprint, applied).await;
+                self.spawn_eval_cache_answer(job_id, fingerprint, applied);
                 true
             }
             ClientMessage::EvalSourceReady {
@@ -775,7 +874,7 @@ impl<'a> InboundContext<'a> {
                 store_path,
                 fingerprint,
             } => {
-                if self.owns_split_member(&job_id).await {
+                if self.owns_split_member(&job_id).await.unwrap_or(false) {
                     handle_eval_source_ready(
                         self.scheduler,
                         self.peer_id,
@@ -788,8 +887,10 @@ impl<'a> InboundContext<'a> {
                 true
             }
             ClientMessage::EvalShardsPlanned { job_id, shards } => {
-                if self.owns_split_member(&job_id).await {
-                    handle_eval_shards_planned(self.scheduler, job_id, shards).await;
+                match self.owns_split_member(&job_id).await {
+                    Ok(true) => handle_eval_shards_planned(self.scheduler, job_id, shards).await,
+                    Ok(false) => {}
+                    Err(_) => return false,
                 }
                 true
             }
@@ -799,13 +900,17 @@ impl<'a> InboundContext<'a> {
                 finished,
                 held,
             } => {
-                if self.owns_split_member(&job_id).await {
-                    self.queue_owned_split_member_finished_shard_hold_unapplied_finished_shards_and_spawn_answer_task(
-                        job_id, have_source, finished, held,
-                    )
-                    .await;
-                } else {
-                    send_reply(self.writer, job_id, EvalShardOutcome::Finished).await;
+                match self.owns_split_member(&job_id).await {
+                    Ok(true) => {
+                        self.queue_owned_split_member_finished_shard_hold_unapplied_finished_shards_and_spawn_answer_task(
+                            job_id, have_source, finished, held,
+                        )
+                        .await;
+                    }
+                    Ok(false) => {
+                        send_reply(self.writer, job_id, EvalShardOutcome::Finished).await;
+                    }
+                    Err(_) => return false,
                 }
                 true
             }
@@ -819,7 +924,7 @@ impl<'a> InboundContext<'a> {
                 request_id,
                 drv_paths,
             } => {
-                let owned = self.owns_handed_dispatch(&job_id).await;
+                let owned = self.owns_handed_dispatch(&job_id).await.unwrap_or(false);
                 match self.active.eval(&job_id) {
                     Some((evaluation, _)) if owned => {
                         self.job_events
@@ -852,7 +957,8 @@ impl<'a> InboundContext<'a> {
                 request_id,
                 request,
             } => {
-                if self.owns_handed_dispatch(&job_id).await && self.active.eval(&job_id).is_some() {
+                let owned = self.owns_handed_dispatch(&job_id).await.unwrap_or(false);
+                if owned && self.active.eval(&job_id).is_some() {
                     self.job_events
                         .push(JobEvent::InputRequest {
                             job_id,
@@ -861,7 +967,17 @@ impl<'a> InboundContext<'a> {
                         })
                         .await;
                 } else {
-                    warn!(peer_id = %self.peer_id, %job_id, "input request for an evaluation this session does not run");
+                    let request = ClientMessage::InputRequest {
+                        job_id,
+                        request_id,
+                        request,
+                    };
+                    refuse(
+                        self.writer,
+                        &request,
+                        "the session does not run the evaluation",
+                    )
+                    .await;
                 }
                 true
             }
@@ -1064,7 +1180,8 @@ impl<'a> InboundContext<'a> {
             warn!(peer_id = %self.peer_id, %job_id, %reason, "phase of the program dropped");
             return;
         }
-        if self.active.exec_attempt(&job_id).is_none() || !self.owns_handed_dispatch(&job_id).await
+        if self.active.exec_attempt(&job_id).is_none()
+            || !self.owns_handed_dispatch(&job_id).await.unwrap_or(false)
         {
             warn!(peer_id = %self.peer_id, %job_id, "phase for an exec job this session does not run");
             return;
@@ -1080,7 +1197,8 @@ impl<'a> InboundContext<'a> {
     }
 
     async fn on_exec_metrics(&self, job_id: String, metrics: ExecMetrics) {
-        if self.active.exec_attempt(&job_id).is_none() || !self.owns_handed_dispatch(&job_id).await
+        if self.active.exec_attempt(&job_id).is_none()
+            || !self.owns_handed_dispatch(&job_id).await.unwrap_or(false)
         {
             debug!(peer_id = %self.peer_id, %job_id, "usage window discarded: no exec job for this session");
             return;
@@ -1180,7 +1298,7 @@ impl<'a> InboundContext<'a> {
         else {
             return;
         };
-        let Some(dispatch) = self.owned(job_id, assignment_id).await else {
+        let Ok(Some(dispatch)) = self.owned(job_id, assignment_id).await else {
             return;
         };
         if matches!(update, JobUpdateKind::EvalResult { .. }) {
@@ -1207,38 +1325,66 @@ impl<'a> InboundContext<'a> {
         }
     }
 
-    async fn owned(&self, job_id: &str, reported: &str) -> Option<DispatchedJobId> {
-        if let Ok(assignment_id) = reported.parse::<DispatchedJobId>()
-            && self
+    async fn owns_assignment(
+        &self,
+        job_id: &str,
+        assignment_id: DispatchedJobId,
+    ) -> anyhow::Result<bool> {
+        let mut attempts_left = OWNERSHIP_ATTEMPTS;
+        loop {
+            attempts_left -= 1;
+            if let Some(registration) = self.registration {
+                registration.register_if_core_changed(self.active).await?;
+            }
+            let asked_core = self.scheduler.published_core_id();
+            let answer = self
                 .scheduler
                 .owns_dispatch(self.peer_id, job_id, assignment_id)
+                .await;
+            let Some(registration) = self.registration.filter(|_| attempts_left > 0) else {
+                return answer;
+            };
+            match answer {
+                Ok(owned) if owned || registration.is_current() => return Ok(owned),
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(peer_id = %self.peer_id, %job_id, %error, "The scheduler did not say whether the worker runs this job. The session asks again when the scheduler is back.");
+                    self.scheduler.wait_for_other_core(asked_core).await;
+                }
+            }
+        }
+    }
+
+    async fn owned(&self, job_id: &str, reported: &str) -> anyhow::Result<Option<DispatchedJobId>> {
+        if let Ok(assignment_id) = reported.parse::<DispatchedJobId>()
+            && self
+                .owns_assignment(job_id, assignment_id)
                 .await
+                .inspect_err(|error| {
+                    warn!(peer_id = %self.peer_id, %job_id, %error, "The scheduler is not available. The session closes so that the worker can report the job again.");
+                })?
         {
-            return Some(assignment_id);
+            return Ok(Some(assignment_id));
         }
 
         warn!(peer_id = %self.peer_id, %job_id, reported, "report from another dispatch; dropped");
-        None
+        Ok(None)
     }
 
     async fn owns(&self, job_id: &str, reported: &str) -> bool {
-        self.owned(job_id, reported).await.is_some()
+        matches!(self.owned(job_id, reported).await, Ok(Some(_)))
     }
 
-    async fn owns_handed_dispatch(&self, job_id: &str) -> bool {
+    async fn owns_handed_dispatch(&self, job_id: &str) -> anyhow::Result<bool> {
         match self.active.assignment_id(job_id) {
-            Some(assignment_id) => {
-                self.scheduler
-                    .owns_dispatch(self.peer_id, job_id, assignment_id)
-                    .await
-            }
-            None => false,
+            Some(assignment_id) => self.owns_assignment(job_id, assignment_id).await,
+            None => Ok(false),
         }
     }
 
-    async fn owns_split_member(&self, job_id: &str) -> bool {
+    async fn owns_split_member(&self, job_id: &str) -> anyhow::Result<bool> {
         let owned = self.owns_handed_dispatch(job_id).await;
-        if !owned {
+        if !matches!(owned, Ok(true)) {
             warn!(peer_id = %self.peer_id, %job_id, "split evaluation message for a job this session does not run");
         }
 
@@ -1285,34 +1431,40 @@ impl<'a> InboundContext<'a> {
         });
     }
 
-    async fn on_eval_cache_pull(
-        &mut self,
-        job_id: String,
-        fingerprint: String,
-        applied: Vec<String>,
-    ) {
-        let db = &self.handles.db.worker_db;
+    fn spawn_eval_cache_answer(&self, job_id: String, fingerprint: String, applied: Vec<String>) {
         let evaluation_project = self
             .active
             .eval(&job_id)
             .and_then(|_| self.active.project(&job_id));
-        let readable = match evaluation_project {
-            Some(project) => project_read_caches(db, project).await.unwrap_or_else(|e| {
-                warn!(peer_id = %self.peer_id, %job_id, error = %e, "readable caches lookup failed");
-                Vec::new()
-            }),
-            None => Vec::new(),
-        };
-        handle_eval_cache_pull(
-            &self.handles.db.storage.nar_storage,
-            self.writer,
-            &readable,
-            evaluation_project,
-            job_id,
-            fingerprint,
-            applied,
-        )
-        .await;
+        let handles = self.handles.clone();
+        let writer = self.writer.clone();
+        let peer_id = self.peer_id.to_owned();
+        let session = Arc::clone(self.nar_serve_semaphore);
+        self.handles.db.shutdown.spawn(async move {
+            let server = Arc::clone(&handles.nar_downloads);
+            let Some(_slot) = ServeSlot::acquire([session, server]).await else {
+                return;
+            };
+            let readable = match evaluation_project {
+                Some(project) => project_read_caches(&handles.db.worker_db, project)
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!(%peer_id, %job_id, error = %e, "readable caches lookup failed");
+                        Vec::new()
+                    }),
+                None => Vec::new(),
+            };
+            handle_eval_cache_pull(
+                &handles.db.storage.nar_storage,
+                &writer,
+                &readable,
+                evaluation_project,
+                job_id,
+                fingerprint,
+                applied,
+            )
+            .await;
+        });
     }
 
     async fn on_eval_message(
@@ -1481,7 +1633,10 @@ impl<'a> InboundContext<'a> {
             return send_server_msg(self.writer, &abort).await.is_ok();
         }
         self.active.reattach(&[job]);
-        for msg in wait.map(|wait| wait.messages).unwrap_or_default() {
+        for msg in wait
+            .map(|wait| wait.into_messages_after_wait(job_id))
+            .unwrap_or_default()
+        {
             if !self.handle(msg, uploads).await {
                 return false;
             }
@@ -1801,10 +1956,10 @@ impl RpcContext {
             msg,
             ClientMessage::CacheQuery { .. } | ClientMessage::QueryKnownDerivations { .. }
         );
+        let job_id = msg.job_id().unwrap_or_default();
         if !is_query
-            || self
-                .active
-                .keeps_messages_for_replay(msg.job_id().unwrap_or_default())
+            || self.active.keeps_messages_for_replay(job_id)
+            || self.active.session_project(job_id).is_none()
         {
             return Some(msg);
         }
@@ -1822,7 +1977,20 @@ impl RpcContext {
 
     async fn send_reply_or_close(&self, reply: &ServerMessage, deadline: tokio::time::Instant) {
         let variant = reply.variant_name();
-        let sent = tokio::time::timeout_at(deadline, send_server_msg(&self.writer, reply)).await;
+        let mut sent =
+            tokio::time::timeout_at(deadline, send_server_msg(&self.writer, reply)).await;
+        if let (
+            Ok(Err(error @ SendError::MessageTooLarge(_))),
+            ServerMessage::CacheStatus { query_id, .. },
+        ) = (&sent, reply)
+        {
+            let refusal = ServerMessage::CacheError {
+                query_id: query_id.clone(),
+                message: error.to_string(),
+                answer_too_large: true,
+            };
+            sent = tokio::time::timeout_at(deadline, send_server_msg(&self.writer, &refusal)).await;
+        }
         if !matches!(sent, Ok(Ok(()))) {
             warn!(
                 peer_id = %self.peer_id,
@@ -1857,6 +2025,7 @@ impl RpcContext {
                 ServerMessage::CacheError {
                     query_id: query_id.clone(),
                     message: "cache query exceeded server budget".to_owned(),
+                    answer_too_large: false,
                 }
             }
             ClientMessage::QueryKnownDerivations {
@@ -2043,6 +2212,7 @@ impl RpcContext {
                 ServerMessage::CacheError {
                     query_id,
                     message: format!("cache lookup failed: {e}"),
+                    answer_too_large: false,
                 }
             }
             Err(_) => {
@@ -2050,6 +2220,7 @@ impl RpcContext {
                 ServerMessage::CacheError {
                     query_id,
                     message: "cache query exceeded server budget".to_string(),
+                    answer_too_large: false,
                 }
             }
         }
@@ -2719,6 +2890,7 @@ pub(in crate::handler) mod fixture {
                     job_events: &self.job_events,
                     logs: &self.logs,
                     dialed: None,
+                    registration: None,
                     worker_store_path_bloom_filter_chunk_collector: &mut self
                         .worker_store_path_bloom_filter_chunk_collector,
                 },
@@ -2797,6 +2969,7 @@ mod assignment_response_tests {
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
             dialed: None,
+            registration: None,
             worker_store_path_bloom_filter_chunk_collector: &mut Default::default(),
         };
         let (mut uploads, _admitted) = make_empty_upload_session_for_test(&state);
@@ -2864,6 +3037,7 @@ mod assignment_response_tests {
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
             dialed: None,
+            registration: None,
             worker_store_path_bloom_filter_chunk_collector: &mut Default::default(),
         };
         let (mut uploads, _admitted) = make_empty_upload_session_for_test(&state);
@@ -2904,6 +3078,7 @@ mod assignment_response_tests {
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
             dialed: None,
+            registration: None,
             worker_store_path_bloom_filter_chunk_collector: &mut Default::default(),
         };
         let (mut uploads, _admitted) = make_empty_upload_session_for_test(&state);
@@ -2984,6 +3159,7 @@ mod assignment_response_tests {
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
             dialed: None,
+            registration: None,
             worker_store_path_bloom_filter_chunk_collector: &mut Default::default(),
         };
         ctx.on_build_progress("j1", &shared_build.to_string(), progress);
@@ -3053,6 +3229,7 @@ mod assignment_response_tests {
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
             dialed: None,
+            registration: None,
             worker_store_path_bloom_filter_chunk_collector: &mut Default::default(),
         };
         ctx.on_eval_progress("job-1", WireEvalProgress::Evaluating { thunks: 42 });
@@ -3122,6 +3299,7 @@ mod assignment_response_tests {
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
             dialed: None,
+            registration: None,
             worker_store_path_bloom_filter_chunk_collector: &mut Default::default(),
         };
 
@@ -3184,6 +3362,7 @@ mod assignment_response_tests {
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
             dialed: None,
+            registration: None,
             worker_store_path_bloom_filter_chunk_collector: &mut Default::default(),
         };
         assert!(
@@ -3234,7 +3413,7 @@ mod assignment_response_tests {
             .into_connection();
         let state = TestState::new().cache_db(cache_db).build();
         let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
-        let (ctx, _uploads) = session.split();
+        let (mut ctx, uploads) = session.split();
         let query = |job_id: &str, query_id: &str| ClientMessage::CacheQuery {
             job_id: job_id.into(),
             query_id: query_id.into(),
@@ -3251,7 +3430,9 @@ mod assignment_response_tests {
             decode(bytes)
         };
 
-        ctx.rpc().serve(query("unknown", "q1"));
+        let unknown = query("unknown", "q1");
+        let unknown = ctx.rpc().serve(unknown).expect("left to the session");
+        assert!(ctx.handle(unknown, uploads).await);
         let refused = reply().await;
         assert!(
             matches!(&refused, ServerMessage::CacheError { query_id, .. } if query_id == "q1"),
@@ -3992,6 +4173,52 @@ mod exec_report_tests {
     }
 
     #[test]
+    fn a_waiting_node_with_too_much_log_text_loses_log_text_and_keeps_its_reports() {
+        let active = ActiveJobs::default();
+        active.mark_waiting_for_takeover(&[JobWaitingForNodes {
+            job_id: "node".into(),
+            attempt: ClusterAttemptId::now_v7(),
+            deadline: Instant::now(),
+        }]);
+        let chunk_bytes = MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB / 4;
+        let offer = |msg, frame_size| {
+            assert!(matches!(
+                active.offer_message_to_takeover(msg, frame_size),
+                TakeOverWaitOffer::StoredForReplay
+            ));
+        };
+
+        for _ in 0..6 {
+            let chunk = ClientMessage::LogChunk {
+                job_id: "node".into(),
+                data: vec![b'x'; chunk_bytes].into(),
+            };
+            offer(chunk, chunk_bytes);
+        }
+        offer(phase("node", "p", Vec::new()), 3 * chunk_bytes);
+
+        let messages = active
+            .stop_takeover_wait("node")
+            .expect("the node still waits")
+            .into_messages_after_wait("node");
+        let [
+            ClientMessage::JobPhase { .. },
+            ClientMessage::LogChunk { data, .. },
+        ] = messages.as_slice()
+        else {
+            panic!(
+                "the report and one log line, got {} messages",
+                messages.len()
+            );
+        };
+        let line = String::from_utf8_lossy(data);
+        assert!(
+            line.contains(&format!("{} bytes of log dropped", 6 * chunk_bytes)),
+            "{line}"
+        );
+    }
+
+    #[test]
     fn empty_frames_of_a_waiting_node_still_use_up_its_message_budget() {
         let active = ActiveJobs::default();
         active.mark_waiting_for_takeover(&[JobWaitingForNodes {
@@ -4050,6 +4277,33 @@ mod exec_report_tests {
     }
 
     #[tokio::test]
+    async fn a_cache_answer_above_the_message_limit_becomes_a_refusal_that_says_so() {
+        let state = test_state(empty_db());
+        let (mut session, _node, _reports, mut sent) =
+            session_with_node_waiting_for_takeover(&state).await;
+        let (ctx, _uploads) = session.split();
+        let answer = ServerMessage::CacheStatus {
+            query_id: "q1".into(),
+            cached: vec![gradient_wire::types::CachedPath {
+                path: "x".repeat(gradient_wire::session::frame::MAX_PROTO_MESSAGE_SIZE),
+                ..Default::default()
+            }],
+        };
+
+        ctx.rpc()
+            .send_reply_or_close(
+                &answer,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+
+        assert!(matches!(
+            decode(sent.try_recv().expect("an answer")),
+            ServerMessage::CacheError { query_id, answer_too_large: true, .. } if query_id == "q1"
+        ));
+    }
+
+    #[tokio::test]
     async fn requests_of_a_node_waiting_for_its_take_over_are_answered_once_taken_over() {
         let state = test_state(empty_db());
         let (mut session, node, _reports, mut sent) =
@@ -4105,7 +4359,9 @@ mod exec_report_tests {
         session.job_events.finish().await;
 
         match decode(sent.try_recv().expect("a refused query")) {
-            ServerMessage::CacheError { query_id, message } => {
+            ServerMessage::CacheError {
+                query_id, message, ..
+            } => {
                 assert_eq!(query_id, "q1");
                 assert!(message.contains(NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL));
             }
@@ -4198,7 +4454,9 @@ mod exec_report_tests {
         session.job_events.finish().await;
 
         match decode(sent.try_recv().expect("a refused query")) {
-            ServerMessage::CacheError { query_id, message } => {
+            ServerMessage::CacheError {
+                query_id, message, ..
+            } => {
                 assert_eq!(query_id, "q1");
                 assert!(message.contains(NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL));
             }
@@ -4398,12 +4656,11 @@ mod eval_cache_pull_tests {
             .expect("the session runs an evaluation");
         let mine = put_segment(&session, cache, project).await;
         put_segment(&session, cache, ProjectId::now_v7()).await;
-        let (mut ctx, _uploads) = session.split();
+        let (ctx, _uploads) = session.split();
 
-        ctx.on_eval_cache_pull(JOB.into(), FINGERPRINT.into(), Vec::new())
-            .await;
+        ctx.spawn_eval_cache_answer(JOB.into(), FINGERPRINT.into(), Vec::new());
 
-        let EvalCachePullOutcome::Segments { keys, .. } = pull_outcome(sent.try_recv().unwrap())
+        let EvalCachePullOutcome::Segments { keys, .. } = pull_outcome(sent.recv().await.unwrap())
         else {
             panic!("the evaluation gets the segment of its project")
         };
@@ -4429,13 +4686,12 @@ mod eval_cache_pull_tests {
                 cache_full_refusal: false,
             },
         );
-        let (mut ctx, _uploads) = session.split();
+        let (ctx, _uploads) = session.split();
 
-        ctx.on_eval_cache_pull(key, FINGERPRINT.into(), Vec::new())
-            .await;
+        ctx.spawn_eval_cache_answer(key, FINGERPRINT.into(), Vec::new());
 
         assert!(matches!(
-            pull_outcome(sent.try_recv().unwrap()),
+            pull_outcome(sent.recv().await.unwrap()),
             EvalCachePullOutcome::Miss
         ));
     }
@@ -4459,13 +4715,12 @@ mod eval_cache_pull_tests {
                 cache_full_refusal: false,
             },
         );
-        let (mut ctx, _uploads) = session.split();
+        let (ctx, _uploads) = session.split();
 
-        ctx.on_eval_cache_pull(key, FINGERPRINT.into(), Vec::new())
-            .await;
+        ctx.spawn_eval_cache_answer(key, FINGERPRINT.into(), Vec::new());
 
         assert!(matches!(
-            pull_outcome(sent.try_recv().unwrap()),
+            pull_outcome(sent.recv().await.unwrap()),
             EvalCachePullOutcome::Miss
         ));
     }

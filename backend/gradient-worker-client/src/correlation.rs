@@ -23,9 +23,17 @@ use tokio::sync::oneshot::error::RecvError;
 use crate::connection::Unresponsive;
 use crate::connection::reconnecting::ReconnectingWriter;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheQueryError {
+    pub message: String,
+    pub answer_too_large: bool,
+}
+
+pub type CacheQueryReply = Result<Vec<CachedPath>, CacheQueryError>;
+
 pub struct CacheWaiter {
     job_id: String,
-    reply: oneshot::Sender<Result<Vec<CachedPath>, String>>,
+    reply: oneshot::Sender<CacheQueryReply>,
 }
 
 pub type CacheWaiters = Arc<Mutex<HashMap<String, CacheWaiter>>>;
@@ -34,7 +42,7 @@ pub fn register_cache_waiter(
     waiters: &CacheWaiters,
     query_id: String,
     job_id: String,
-) -> oneshot::Receiver<Result<Vec<CachedPath>, String>> {
+) -> oneshot::Receiver<CacheQueryReply> {
     let (reply, rx) = oneshot::channel();
     waiters
         .lock()
@@ -45,7 +53,7 @@ pub fn register_cache_waiter(
 pub fn deliver_cache_reply(
     waiters: &CacheWaiters,
     query_id: &str,
-    result: Result<Vec<CachedPath>, String>,
+    result: CacheQueryReply,
 ) -> bool {
     match waiters.lock().remove(query_id) {
         Some(w) => {
@@ -370,13 +378,67 @@ pub async fn cache_query_with_timeout(
         .collect();
     let answers: Vec<Vec<CachedPath>> = futures::stream::iter(chunks)
         .map(|(chunk, sizes)| {
-            cache_query_chunk(job_id, writer, cache_waiters, chunk, sizes, mode, external)
+            query_cache_split_if_too_large(
+                job_id,
+                writer,
+                cache_waiters,
+                chunk,
+                sizes,
+                mode,
+                external,
+            )
         })
         .buffered(CACHE_QUERY_WINDOW)
         .try_collect()
         .await?;
 
     Ok(answers.into_iter().flatten().collect())
+}
+
+async fn query_cache_split_if_too_large(
+    job_id: &str,
+    writer: &ReconnectingWriter,
+    cache_waiters: &CacheWaiters,
+    paths: Vec<String>,
+    nar_sizes: Vec<Option<u64>>,
+    mode: QueryMode,
+    external: bool,
+) -> Result<Vec<CachedPath>> {
+    let mut unanswered = vec![(paths, nar_sizes)];
+    let mut cached = Vec::new();
+    while let Some((paths, sizes)) = unanswered.pop() {
+        let half = paths.len() / 2;
+        let answer = cache_query_chunk(
+            job_id,
+            writer,
+            cache_waiters,
+            paths.clone(),
+            sizes.clone(),
+            mode,
+            external,
+        )
+        .await?;
+        match answer {
+            Ok(entries) => cached.extend(entries),
+            Err(error) if error.answer_too_large && half > 0 => {
+                let (first_paths, second_paths) = paths.split_at(half);
+                let (first_sizes, second_sizes) = sizes.split_at(half.min(sizes.len()));
+                unanswered.push((second_paths.to_vec(), second_sizes.to_vec()));
+                unanswered.push((first_paths.to_vec(), first_sizes.to_vec()));
+            }
+            Err(error) if error.answer_too_large => {
+                anyhow::bail!("CacheQuery for {paths:?} failed: {}", error.message)
+            }
+            // A server-side `CacheError` is indeterminate, not "absent". Prefetch must retry it as
+            // an outage instead of a terminal `InputsUnavailable`.
+            Err(error) => {
+                return Err(anyhow::Error::new(crate::connection::Unresponsive)
+                    .context(format!("CacheQuery failed server-side: {}", error.message)));
+            }
+        }
+    }
+
+    Ok(cached)
 }
 
 async fn cache_query_chunk(
@@ -387,7 +449,7 @@ async fn cache_query_chunk(
     nar_sizes: Vec<Option<u64>>,
     mode: QueryMode,
     external: bool,
-) -> Result<Vec<CachedPath>> {
+) -> Result<CacheQueryReply> {
     let path_count = paths.len();
     let query_id = uuid::Uuid::now_v7().to_string();
     let mut rx = register_cache_waiter(cache_waiters, query_id.clone(), job_id.to_owned());
@@ -400,11 +462,7 @@ async fn cache_query_chunk(
         external,
     };
     match request_across_sessions(writer, request, &mut rx, Some(CACHE_QUERY_TIMEOUT)).await {
-        Ok(Ok(Ok(cached))) => Ok(cached),
-        // A server-side `CacheError` is indeterminate, not "absent". Prefetch must retry it as an
-        // outage instead of a terminal `InputsUnavailable`.
-        Ok(Ok(Err(message))) => Err(anyhow::Error::new(crate::connection::Unresponsive)
-            .context(format!("CacheQuery failed server-side: {message}"))),
+        Ok(Ok(answer)) => Ok(answer),
         Ok(Err(_)) => Err(anyhow::anyhow!(
             "cache waiter dropped - the job ended or the query was superseded"
         )),
@@ -583,6 +641,69 @@ mod tests {
         assert_eq!(again, query_id);
 
         assert!(deliver_cache_reply(&waiters, &query_id, Ok(vec![])));
+        assert_eq!(query.await.unwrap().unwrap(), Ok(vec![]));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test stands in for the server by hand"
+    )]
+    async fn a_query_with_a_too_large_answer_is_asked_again_in_halves() {
+        let waiters: CacheWaiters = Arc::new(Mutex::new(HashMap::new()));
+        let writer = ReconnectingWriter::new();
+        let mut session = crate::testing::mock_session().await;
+        writer.attach(session.writer.clone()).await.unwrap();
+        let all: Vec<String> = ["a", "b", "c"].map(str::to_owned).to_vec();
+
+        let query = tokio::spawn({
+            let (writer, waiters, all) = (writer.clone(), Arc::clone(&waiters), all.clone());
+            async move {
+                cache_query_with_timeout(
+                    "build:1",
+                    &writer,
+                    &waiters,
+                    all,
+                    vec![Some(1), Some(2), Some(3)],
+                    QueryMode::Push,
+                    false,
+                )
+                .await
+            }
+        });
+        let mut answered = Vec::new();
+        while answered.len() < all.len() {
+            let ClientMessage::CacheQuery {
+                query_id,
+                paths,
+                nar_sizes,
+                ..
+            } = session.server.recv().await.unwrap()
+            else {
+                panic!("a cache query");
+            };
+            let too_large = paths.len() > 1;
+            let answer = match too_large {
+                true => Err(CacheQueryError {
+                    message: "too large".into(),
+                    answer_too_large: true,
+                }),
+                false => Ok(vec![]),
+            };
+            if !too_large {
+                answered.extend(paths.into_iter().zip(nar_sizes));
+            }
+            assert!(deliver_cache_reply(&waiters, &query_id, answer));
+        }
+
         assert_eq!(query.await.unwrap().unwrap(), vec![]);
+        assert_eq!(
+            answered,
+            [
+                ("a".to_owned(), Some(1)),
+                ("b".to_owned(), Some(2)),
+                ("c".to_owned(), Some(3))
+            ]
+        );
     }
 }

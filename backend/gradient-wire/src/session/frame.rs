@@ -992,6 +992,7 @@ mod tests {
             !ServerMessage::CacheError {
                 query_id: "q1".into(),
                 message: "boom".into(),
+                answer_too_large: false,
             }
             .is_bulk()
         );
