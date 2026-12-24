@@ -14,7 +14,7 @@ use super::{
 use crate::ExternalIdentity;
 use gradient_db::git_host_connections::GitHostConnectionOwnerByDatabaseId;
 use gradient_entity::api::ApiKeyOwner;
-use gradient_entity::cache_upstream::CacheUpstreamKind;
+use gradient_entity::cache_upstream::{CacheUpstreamKind, UpstreamCredentialScheme};
 use gradient_entity::ids::*;
 use gradient_entity::team_project::TeamGrantSource;
 use gradient_entity::team_user::{TeamMemberSource, TeamRole};
@@ -30,18 +30,13 @@ use gradient_util::nix_literal::nix_string;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
 use std::collections::{BTreeMap, HashMap};
 
-const SECRET_KEYS: &[&str] = &[
-    "password_file",
-    "private_key_file",
-    "signing_key_file",
-    "token_file",
-    "key_file",
-    "secret_file",
-    "access_token_file",
-    "webhook_url_file",
-    "basic_auth_password_file",
-    "bearer_token_file",
-];
+pub(crate) const CREDENTIAL_FILE_PLACEHOLDER: &str = "REPLACE_WITH_CREDENTIAL_FILE";
+const USER_NAME_PLACEHOLDER: &str = "REPLACE_WITH_USER_NAME";
+
+pub struct ExportedState {
+    pub configuration: StateConfiguration,
+    pub omission_notes_for_admin: Vec<String>,
+}
 
 /// The scope of the export is the whole running system. Rows that an admin cannot write by hand
 /// stay out. Those rows are `build-request` tasks, Gradient.CI connections, members that SSO groups
@@ -49,15 +44,16 @@ const SECRET_KEYS: &[&str] = &[
 /// the state file go into the export. Applying an export cannot take over registered accounts,
 /// SCIM accounts, or accounts with an external sign-in. References to other accounts stay empty,
 /// or an export removes them.
-pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfiguration, DbErr> {
-    let users = gradient_entity::user::Entity::find()
-        .filter(
-            gradient_entity::user::Column::AccountOrigin
-                .eq(gradient_types::AccountOrigin::DeclaredInStateFile),
-        )
-        .filter(gradient_entity::user::Column::Active.eq(true))
-        .all(db)
-        .await?;
+pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<ExportedState, DbErr> {
+    let accounts = gradient_entity::user::Entity::find().all(db).await?;
+    let account_name = id_name_map(accounts.iter().map(|u| (u.id, u.username.clone())));
+    let users: Vec<_> = accounts
+        .into_iter()
+        .filter(|account| {
+            account.active
+                && account.account_origin == gradient_types::AccountOrigin::DeclaredInStateFile
+        })
+        .collect();
     let projects = gradient_entity::project::Entity::find().all(db).await?;
     let tasks = gradient_entity::task::Entity::find().all(db).await?;
     let caches = gradient_entity::cache::Entity::find().all(db).await?;
@@ -153,6 +149,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         duplicate_entry_errors: Vec::new(),
         server_team_auto_added: false,
     };
+    let mut omission_notes_for_admin = Vec::new();
 
     for u in &users {
         config.users.insert(
@@ -162,7 +159,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 name: u.name.clone(),
                 email: u.email.clone(),
                 existing_account_id: Some(u.id.to_string()),
-                password_file: None,
+                password_file: placeholder_if_stored(&u.password),
                 email_verified: u.email_verified,
                 superuser: u.superuser,
                 sign_in_identities: identities
@@ -178,14 +175,15 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
     }
 
     for o in &projects {
-        let members = export_declared_memberships(
-            project_users.iter().filter(|member| member.project == o.id),
-            |member| {
-                Some(StateProjectMemberEntry {
-                    user: username.get(&member.user)?.clone(),
-                    role: role_name.get(&member.role)?.clone(),
-                })
-            },
+        let members = export_memberships_or_note_undeclared_accounts(
+            &format!("projects.{}", o.name),
+            project_users
+                .iter()
+                .filter(|member| member.project == o.id)
+                .map(|member| (member.user, name_or_blank(&role_name, member.role))),
+            (&username, &account_name),
+            |user, role| StateProjectMemberEntry { user, role },
+            &mut omission_notes_for_admin,
         );
         let teams = team_projects
             .iter()
@@ -204,7 +202,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         project.secret_files = managed_secrets
             .iter()
             .filter(|s| s.project == o.id)
-            .map(|s| (s.name.clone(), String::new()))
+            .map(|s| (s.name.clone(), CREDENTIAL_FILE_PLACEHOLDER.to_owned()))
             .collect();
         project.git_https_credentials = git_https_credentials
             .iter()
@@ -212,7 +210,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
             .map(|credential| StateHostLoginEntry {
                 host: credential.host.clone(),
                 username: credential.username.clone(),
-                password_file: String::new(),
+                password_file: CREDENTIAL_FILE_PLACEHOLDER.to_owned(),
             })
             .collect();
         let channels: BTreeMap<String, String> = nix_channels
@@ -262,7 +260,12 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         task.triggers = (!task_triggers.is_empty()).then_some(task_triggers);
         task.flake_input_overrides = flake_input_overrides;
         task.actions = task_actions;
-        config.tasks.insert(p.name.clone(), task);
+        let label = if tasks.iter().filter(|other| other.name == p.name).count() > 1 {
+            format!("{}-{}", task.project, task.name)
+        } else {
+            task.name.clone()
+        };
+        insert_with_unique_label(&mut config.tasks, label, task);
     }
 
     for c in &caches {
@@ -292,13 +295,16 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                     .collect(),
             })
             .collect();
-        let members =
-            export_declared_memberships(cache_users.iter().filter(|cu| cu.cache == c.id), |cu| {
-                Some(StateCacheMemberEntry {
-                    user: username.get(&cu.user)?.clone(),
-                    role: cache_role_name.get(&cu.role)?.clone(),
-                })
-            });
+        let members = export_memberships_or_note_undeclared_accounts(
+            &format!("caches.{}", c.name),
+            cache_users
+                .iter()
+                .filter(|member| member.cache == c.id)
+                .map(|member| (member.user, name_or_blank(&cache_role_name, member.role))),
+            (&username, &account_name),
+            |user, role| StateCacheMemberEntry { user, role },
+            &mut omission_notes_for_admin,
+        );
         let teams = team_caches
             .iter()
             .filter(|g| g.cache == c.id)
@@ -321,7 +327,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 local_priority: c.local_priority,
                 max_storage_gb: c.max_storage_gb,
                 pull_through: c.pull_through,
-                signing_key_file: String::new(),
+                signing_key_file: CREDENTIAL_FILE_PLACEHOLDER.to_owned(),
                 projects,
                 upstream_caches,
                 public: c.public,
@@ -351,16 +357,20 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         if is_builtin_role(r.id) {
             continue;
         }
-        config.roles.insert(
-            r.name.clone(),
+        let project = name_or_blank(&project_name, project_id);
+        let label = if roles.iter().filter(|other| other.name == r.name).count() > 1 {
+            format!("{project}-{}", r.name)
+        } else {
+            r.name.clone()
+        };
+        insert_with_unique_label(
+            &mut config.roles,
+            label,
             StateRole {
                 name: r.name.clone(),
                 id: Some(r.id.to_string()),
-                project: name_or_blank(&project_name, project_id),
-                permissions: mask_to_vec(r.permission)
-                    .into_iter()
-                    .map(|p| p.as_wire_name().to_string())
-                    .collect(),
+                project,
+                permissions: permission_wire_names(r.permission),
             },
         );
     }
@@ -370,10 +380,20 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         let (None, Some(owner)) = (k.revoked_at, k.owner()) else {
             continue;
         };
+        if let ApiKeyOwner::User(user) = owner
+            && !username.contains_key(&user)
+        {
+            omission_notes_for_admin.push(format!(
+                "api_keys: The key '{}' of the user '{}' is not in this export. The state file has no account for that user.",
+                k.name,
+                name_or_blank(&account_name, user)
+            ));
+            continue;
+        }
         let targets = api_key_targets.remove(&k.id).unwrap_or_default();
         exported_api_keys.push(StateApiKey {
             name: k.name.clone(),
-            key_file: String::new(),
+            key_file: CREDENTIAL_FILE_PLACEHOLDER.to_owned(),
             owned_by: format_owned_by(owner, &username, &project_name, &cache_name),
             permissions: permission_wire_names(k.permission),
             cache_permissions: cache_permission_wire_names(k.cache_permission),
@@ -396,47 +416,52 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 .collect(),
         });
     }
-    config.api_keys = exported_api_keys
-        .iter()
-        .map(|key| (unique_api_key_name(key, &exported_api_keys), key.clone()))
-        .collect();
-
-    let mut worker_projects: HashMap<String, Vec<String>> = HashMap::new();
-    for reg in &registrations {
-        if let Some(project) = project_name.get(&reg.peer_id) {
-            worker_projects
-                .entry(reg.worker_id.clone())
-                .or_default()
-                .push(project.clone());
-        }
+    for key in &exported_api_keys {
+        let label = unique_api_key_name(key, &exported_api_keys);
+        insert_with_unique_label(&mut config.api_keys, label, key.clone());
     }
-    let mut seen_worker: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for reg in &registrations {
-        if !seen_worker.insert(reg.worker_id.as_str()) {
-            continue;
+
+    let mut registrations_by_worker_id: BTreeMap<
+        &str,
+        Vec<&gradient_entity::worker_registration::Model>,
+    > = BTreeMap::new();
+    for registration in &registrations {
+        registrations_by_worker_id
+            .entry(&registration.worker_id)
+            .or_default()
+            .push(registration);
+    }
+    for (worker_id, registrations) in registrations_by_worker_id {
+        let exported: Vec<StateWorker> = registrations
+            .into_iter()
+            .map(|registration| export_project_worker(registration, &project_name, &username))
+            .collect();
+        if exported
+            .iter()
+            .any(|worker| worker_switches_and_url(worker) != worker_switches_and_url(&exported[0]))
+        {
+            omission_notes_for_admin.push(format!(
+                "workers.{worker_id}: The projects of this worker have different settings. The export turns on only the options that every one of these projects has on."
+            ));
         }
-        config.workers.insert(
-            reg.worker_id.clone(),
-            StateWorker {
-                worker_id: reg.worker_id.clone(),
-                url: reg.url.clone(),
-                projects: worker_projects.remove(&reg.worker_id).unwrap_or_default(),
-                token_file: String::new(),
-                display_name: reg.display_name.clone(),
-                created_by: reg.created_by.and_then(|id| username.get(&id).cloned()),
-                enable_network: reg.enable_network,
-                enable_secrets: reg.enable_secrets,
-                enable_exec: reg.enable_exec,
-                enable_eval: reg.enable_eval,
-                enable_build: reg.enable_build,
-                team: None,
-                enabled: reg.active,
-            },
-        );
+        if let Some(worker) = exported.into_iter().reduce(|mut worker, other| {
+            worker.projects.extend(other.projects);
+            worker.url = worker.url.or(other.url);
+            worker.enable_network &= other.enable_network;
+            worker.enable_secrets &= other.enable_secrets;
+            worker.enable_exec &= other.enable_exec;
+            worker.enable_eval &= other.enable_eval;
+            worker.enable_build &= other.enable_build;
+            worker.enabled &= other.enabled;
+            worker
+        }) {
+            insert_with_unique_label(&mut config.workers, worker_id.to_owned(), worker);
+        }
     }
 
     for worker in &team_workers {
-        config.workers.insert(
+        insert_with_unique_label(
+            &mut config.workers,
             worker.worker_id.clone(),
             export_team_worker(worker, &team_name, &username),
         );
@@ -452,7 +477,8 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 name: name_or_blank(&project_name, id),
             },
         };
-        config.git_host_connections.insert(
+        insert_with_unique_label(
+            &mut config.git_host_connections,
             build_exported_git_host_connection_label(&owner, &c.name),
             StateGitHostConnection {
                 id: Some(c.id.to_string()),
@@ -460,10 +486,12 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 display_name: Some(c.display_name.clone()),
                 owner: owner.to_string(),
                 git_host_type: c.git_host_type.as_path_segment().to_string(),
-                secret_file: None,
+                secret_file: placeholder_if_stored(&c.secret)
+                    .filter(|_| !c.oauth2_sign_in && c.github_installation_id.is_none()),
                 base_url: c.base_url.clone(),
                 allowed_repository_hosts: c.allowed_repository_hosts.clone(),
-                access_token_file: None,
+                access_token_file: placeholder_if_stored(&c.access_token)
+                    .filter(|_| !c.oauth2_sign_in),
                 oauth2_sign_in: c.oauth2_sign_in,
                 receives_events: c.receives_events,
                 reports_status: Some(c.reports_status),
@@ -483,7 +511,40 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         );
     }
 
-    Ok(config)
+    Ok(ExportedState {
+        configuration: config,
+        omission_notes_for_admin,
+    })
+}
+
+fn insert_with_unique_label<T>(entries: &mut HashMap<String, T>, label: String, entry: T) {
+    let mut unique_label = label.clone();
+    let mut number = 2;
+    while entries.contains_key(&unique_label) {
+        unique_label = format!("{label}-{number}");
+        number += 1;
+    }
+    entries.insert(unique_label, entry);
+}
+
+fn placeholder_if_stored(credential: &Option<String>) -> Option<String> {
+    credential
+        .is_some()
+        .then(|| CREDENTIAL_FILE_PLACEHOLDER.to_owned())
+}
+
+fn worker_switches_and_url(worker: &StateWorker) -> ([bool; 6], &Option<String>) {
+    (
+        [
+            worker.enable_network,
+            worker.enable_secrets,
+            worker.enable_exec,
+            worker.enable_eval,
+            worker.enable_build,
+            worker.enabled,
+        ],
+        &worker.url,
+    )
 }
 
 fn build_exported_git_host_connection_label(owner: &GitHostConnectionOwner, name: &str) -> String {
@@ -510,14 +571,31 @@ fn cache_permission_wire_names(mask: PermissionMask) -> Vec<String> {
         .collect()
 }
 
-fn export_declared_memberships<M, E>(
-    memberships: impl Iterator<Item = M>,
-    export: impl Fn(M) -> Option<E>,
+fn export_memberships_or_note_undeclared_accounts<E>(
+    entity: &str,
+    memberships: impl Iterator<Item = (UserId, String)>,
+    (declared, all_accounts): (&HashMap<UserId, String>, &HashMap<UserId, String>),
+    entry: impl Fn(String, String) -> E,
+    omission_notes_for_admin: &mut Vec<String>,
 ) -> Option<Vec<E>> {
-    let memberships: Vec<M> = memberships.collect();
-    let is_empty = memberships.is_empty();
-    let declared: Vec<E> = memberships.into_iter().filter_map(export).collect();
-    (is_empty || !declared.is_empty()).then_some(declared)
+    let mut exported = Vec::new();
+    let mut undeclared = Vec::new();
+    for (user, role) in memberships {
+        match declared.get(&user) {
+            Some(name) => exported.push(entry(name.clone(), role)),
+            None => undeclared.push(name_or_blank(all_accounts, user)),
+        }
+    }
+    if undeclared.is_empty() {
+        return Some(exported);
+    }
+
+    undeclared.sort();
+    omission_notes_for_admin.push(format!(
+        "{entity}.members is not in this export. These members have accounts outside the state file: {}. All current members keep access.",
+        undeclared.join(", ")
+    ));
+    None
 }
 
 fn export_project(
@@ -531,7 +609,7 @@ fn export_project(
         display_name: project.display_name.clone(),
         id: Some(project.id.to_string()),
         description: opt(&project.description),
-        private_key_file: String::new(),
+        private_key_file: CREDENTIAL_FILE_PLACEHOLDER.to_owned(),
         secret_files: Default::default(),
         git_https_credentials: Vec::new(),
         git_credential_hosts: Some(project.git_credential_hosts.clone()),
@@ -628,6 +706,34 @@ fn export_team(
     }
 }
 
+fn export_project_worker(
+    registration: &gradient_entity::worker_registration::Model,
+    project_name: &HashMap<ProjectId, String>,
+    username: &HashMap<UserId, String>,
+) -> StateWorker {
+    StateWorker {
+        worker_id: registration.worker_id.clone(),
+        url: registration.url.clone(),
+        projects: project_name
+            .get(&registration.peer_id)
+            .cloned()
+            .into_iter()
+            .collect(),
+        team: None,
+        token_file: CREDENTIAL_FILE_PLACEHOLDER.to_owned(),
+        display_name: registration.display_name.clone(),
+        created_by: registration
+            .created_by
+            .and_then(|id| username.get(&id).cloned()),
+        enable_network: registration.enable_network,
+        enable_secrets: registration.enable_secrets,
+        enable_exec: registration.enable_exec,
+        enable_eval: registration.enable_eval,
+        enable_build: registration.enable_build,
+        enabled: registration.active,
+    }
+}
+
 fn export_team_worker(
     worker: &gradient_entity::team_worker::Model,
     team_name: &HashMap<TeamId, String>,
@@ -638,7 +744,7 @@ fn export_team_worker(
         url: worker.url.clone(),
         projects: Vec::new(),
         team: team_name.get(&worker.team).cloned(),
-        token_file: String::new(),
+        token_file: CREDENTIAL_FILE_PLACEHOLDER.to_owned(),
         display_name: worker.display_name.clone(),
         created_by: worker.created_by.and_then(|id| username.get(&id).cloned()),
         enable_network: worker.enable_network,
@@ -661,7 +767,7 @@ pub(crate) fn export_trigger(t: &gradient_entity::task_trigger::Model) -> Option
         config,
         active: t.active,
         is_default: t.is_default,
-        secret_file: None,
+        secret_file: placeholder_if_stored(&t.encrypted_secret),
         id: Some(t.id.to_string()),
     })
 }
@@ -677,9 +783,10 @@ pub(crate) fn export_action(
     a: &gradient_entity::task_action::Model,
     task_name: &HashMap<TaskId, String>,
 ) -> Option<super::StateAction> {
-    let cfg: ActionConfig = serde_json::from_value(a.config.clone()).ok()?;
+    let mut cfg: ActionConfig = serde_json::from_value(a.config.clone()).ok()?;
+    let stores_credential = cfg.secret_mut().is_some_and(|secret| secret.is_some());
     let events: Vec<String> = serde_json::from_value(a.events.clone()).unwrap_or_default();
-    let (action_type, config) = match cfg {
+    let (action_type, mut config) = match cfg {
         ActionConfig::SendMail {
             recipients,
             subject_template,
@@ -744,6 +851,9 @@ pub(crate) fn export_action(
             (ActionType::StartEvaluation, c)
         }
     };
+    if let Some(field) = action_type.secret_field().filter(|_| stores_credential) {
+        config.insert(format!("{field}_file"), CREDENTIAL_FILE_PLACEHOLDER.into());
+    }
     Some(super::StateAction {
         name: a.name.clone(),
         action_type: action_type.as_str().to_string(),
@@ -788,9 +898,12 @@ fn export_upstream(
             http1_only: u.http1_only,
             never_copy_to_cache: u.never_copy_to_cache,
             active: u.active,
-            basic_auth_user: None,
-            basic_auth_password_file: None,
-            bearer_token_file: None,
+            basic_auth_user: (u.credential_scheme == Some(UpstreamCredentialScheme::Basic))
+                .then(|| USER_NAME_PLACEHOLDER.to_owned()),
+            basic_auth_password_file: placeholder_if_stored(&u.encrypted_credential)
+                .filter(|_| u.credential_scheme == Some(UpstreamCredentialScheme::Basic)),
+            bearer_token_file: placeholder_if_stored(&u.encrypted_credential)
+                .filter(|_| u.credential_scheme == Some(UpstreamCredentialScheme::Bearer)),
         }),
         // GradientProto upstream caches have no `state` representation yet.
         CacheUpstreamKind::GradientProto => None,
@@ -811,33 +924,15 @@ fn opt(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
-pub fn redact(config: &StateConfiguration) -> serde_json::Value {
-    let mut value = serde_json::to_value(config).unwrap_or(serde_json::Value::Null);
-    redact_value(&mut value);
-    value
-}
-
-fn redact_value(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if SECRET_KEYS.contains(&k.as_str()) {
-                    *v = serde_json::Value::Null;
-                } else {
-                    redact_value(v);
-                }
-            }
-        }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_value),
-        _ => {}
-    }
-}
-
-pub fn to_nix(value: &serde_json::Value) -> String {
-    let mut out = String::from(
-        "# Generated by `GET /admin/state`. Secret `*_file` fields are null and\n\
-         # must be filled in with the credential paths on your host.\n",
+pub fn to_nix(value: &serde_json::Value, omission_notes_for_admin: &[String]) -> String {
+    let mut out = format!(
+        "# `GET /admin/state` generated this file.\n\
+         # The server stores a password, token or key for each {CREDENTIAL_FILE_PLACEHOLDER}.\n\
+         # Replace each one with the path of a file on the host that holds this credential.\n"
     );
+    for note in omission_notes_for_admin {
+        out.push_str(&format!("# {}\n", note.replace(['\n', '\r'], " ")));
+    }
     render_nix(value, 0, &mut out);
     out.push('\n');
     out
@@ -998,7 +1093,7 @@ mod tests {
         assert!(sw.enabled);
         assert!(!sw.enable_eval);
         assert_eq!(sw.created_by, Some("alice".to_string()));
-        assert!(sw.token_file.is_empty());
+        assert_eq!(sw.token_file, CREDENTIAL_FILE_PLACEHOLDER);
     }
 
     #[test]
@@ -1112,7 +1207,7 @@ mod tests {
     }
 
     #[test]
-    fn test_export_state_writes_trigger_id_and_null_secret_file_for_post_request_trigger() {
+    fn test_export_state_writes_trigger_id_and_placeholder_secret_file_for_post_request_trigger() {
         let trigger = gradient_entity::task_trigger::Model {
             id: TaskTriggerId::now_v7(),
             trigger_type: TriggerType::PostRequest,
@@ -1124,26 +1219,12 @@ mod tests {
         let exported = serde_json::to_value(export_trigger(&trigger).unwrap()).unwrap();
 
         assert_eq!(exported["id"], trigger.id.to_string());
-        assert!(exported["secret_file"].is_null(), "{exported}");
+        assert_eq!(exported["secret_file"], CREDENTIAL_FILE_PLACEHOLDER);
         assert_eq!(
             exported["config"],
             json!({ "branch": "main", "include_paths": [], "exclude_paths": [] })
         );
         assert!(!exported.to_string().contains("ciphertext"), "{exported}");
-    }
-
-    #[test]
-    fn redact_nulls_secret_files_at_any_depth() {
-        let mut v = json!({
-            "users": { "alice": { "username": "alice", "password_file": "/etc/pw" } },
-            "caches": { "main": { "signing_key_file": "/etc/key", "name": "main" } },
-            "workers": { "w1": { "token_file": "/etc/tok" } }
-        });
-        redact_value(&mut v);
-        assert!(v["users"]["alice"]["password_file"].is_null());
-        assert!(v["caches"]["main"]["signing_key_file"].is_null());
-        assert!(v["workers"]["w1"]["token_file"].is_null());
-        assert_eq!(v["users"]["alice"]["username"], "alice");
     }
 
     #[test]
@@ -1167,20 +1248,21 @@ mod tests {
             },
             "empty": {}
         });
-        let nix = to_nix(&v);
+        let nix = to_nix(&v, &["users.bob: line\n one".to_owned()]);
+        assert!(nix.contains("\n# users.bob: line  one\n{"), "{nix}");
         assert!(nix.contains("users = {"));
         assert!(nix.contains("alice = {"));
         assert!(nix.contains("superuser = true;"));
         assert!(nix.contains("password_file = null;"));
         assert!(nix.contains("tags = [\n"));
         assert!(nix.contains("empty = { };"));
-        assert!(nix.starts_with("# Generated by"));
+        assert!(nix.starts_with("# `GET /admin/state` generated"));
     }
 
     #[test]
     fn to_nix_renders_empty_state() {
         let v = json!({});
-        let nix = to_nix(&v);
+        let nix = to_nix(&v, &[]);
         assert!(nix.contains("{ }"));
     }
 }

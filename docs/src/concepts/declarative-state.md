@@ -131,7 +131,7 @@ Two kinds of entities remain even with the option on.
 
 A `GET /api/v1/admin/state` request returns the live configuration in the `services.gradient.state` format. This output can serve as a starting point for a Nix setup built through the UI.
 
-Accounts that the state file doesn't manage, like accounts created through registration, don't appear in the export. Their memberships are missing from the `members` list. Add them before applying the export, or delete the `members` line. Otherwise these users lose their roles.
+Accounts that the state file doesn't manage (for example, accounts created through registration) don't show up in the export. The export omits `members` lists that contain those accounts. Existing memberships stay unchanged without that line. API keys for these accounts don't appear either. Comments at the top of the file list everything that the export omitted.
 
 ## Related
 

@@ -23,7 +23,7 @@ File `state.nix` holds the users on record in the state file. This file also hol
 
 ## 2. Fill In the Secrets
 
-The export stores secrets in hashed or encrypted form. Every `*_file` field comes back as `null` and needs to point at a secret file on the server.
+The database stores secrets in hashed or encrypted form and the export doesn't include them. A `*_file` field with the value `REPLACE_WITH_CREDENTIAL_FILE` needs a secret file path on the server. A `*_file` field with the value `null` has no stored secret.
 
 | Field | Content | Generate |
 |---|---|---|

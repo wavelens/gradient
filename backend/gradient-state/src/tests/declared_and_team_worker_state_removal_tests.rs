@@ -81,7 +81,10 @@ async fn test_delete_state_off_removed_workers_become_inactive_and_unmanaged() {
         load_managed_and_active_flags(&test_db).await,
         [(false, false), (false, false)]
     );
-    let exported = crate::export::export_state(&db).await.unwrap();
+    let exported = crate::export::export_state(&db)
+        .await
+        .unwrap()
+        .configuration;
     assert_eq!(exported.workers.len(), 2);
     assert!(exported.workers.values().all(|worker| !worker.enabled));
 
@@ -176,6 +179,7 @@ async fn servers_on_one_database_keep_local_workers_of_other_hosts() {
         crate::export::export_state(&db)
             .await
             .unwrap()
+            .configuration
             .workers
             .is_empty()
     );

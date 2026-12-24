@@ -94,7 +94,10 @@ async fn exported_project_member_list_none_for_undeclared_and_empty_for_no_membe
         .await
         .unwrap();
 
-    let exported = crate::export::export_state(&db).await.unwrap();
+    let exported = crate::export::export_state(&db)
+        .await
+        .unwrap()
+        .configuration;
     assert!(
         exported.projects["acme"]
             .members
@@ -115,7 +118,10 @@ async fn exported_project_member_list_none_for_undeclared_and_empty_for_no_membe
     .await
     .unwrap();
 
-    let exported = crate::export::export_state(&db).await.unwrap();
+    let exported = crate::export::export_state(&db)
+        .await
+        .unwrap()
+        .configuration;
     assert!(exported.projects["acme"].members.is_none());
     test_db.finish().await;
 }

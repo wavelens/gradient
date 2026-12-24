@@ -275,6 +275,8 @@ ORDER BY cache.name, stored.package;
 - In `services.gradient.state.delete = false`, workers that are no longer declared stay in the database as inactive workers. Earlier versions deleted them.
 - State files with unknown fields fail validation and all unknown fields appear in the output. The server ignored most of them before.
 - Two entries with the same name fail validation. References such as `tasks.<name>.project` use the declared name, not the attribute name.
+- Duplicate project entries in one cache fail validation too.
+- The `GET /admin/state` export has `REPLACE_WITH_CREDENTIAL_FILE` in each `*_file` field with a stored secret. All `*_file` fields were `null` before. Comments at the top list the members, API keys and worker settings that the export left out.
 - Errors in the `config` of a task action now fail the build. Unknown fields such as `token` in place of `token_file` are errors too.
 - Tasks with a `send_mail` action need `services.gradient.email.enable = true`.
 - The server does not start when a user created a team named `server` and the local worker needs that name. Rename the team, or declare `teams.server` in the state file to manage the existing team there.

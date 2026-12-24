@@ -36,7 +36,14 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
             );
         }
 
+        let mut subscribed_projects_seen = HashSet::new();
         for subscription in &cache.projects {
+            if !subscribed_projects_seen.insert(&subscription.name) {
+                errors.push(
+                    format!("caches.{}.projects", cache.name),
+                    format!("Project '{}' is listed more than once", subscription.name),
+                );
+            }
             if !lookup.project_exists(&subscription.name) {
                 errors.push(
                     format!("caches.{}.projects", cache.name),

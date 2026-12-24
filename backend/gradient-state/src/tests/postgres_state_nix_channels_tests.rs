@@ -66,7 +66,10 @@ async fn declared_git_credential_hosts_replace_the_hosts_of_the_https_credential
 
     let hosts = vec!["git.example:8443".to_owned(), "github.com".to_owned()];
     assert_eq!(stored.git_credential_hosts, hosts);
-    assert_eq!(exported.projects["acme"].git_credential_hosts, Some(hosts));
+    assert_eq!(
+        exported.configuration.projects["acme"].git_credential_hosts,
+        Some(hosts)
+    );
     assert!(refused.is_err());
     assert_eq!(without_list.git_credential_hosts, Vec::<String>::new());
     test_db.finish().await;
@@ -106,7 +109,10 @@ async fn declared_nix_channels_are_stored_as_managed_and_exported_back() {
 
     let project = test_db.rows::<EProject>().await.remove(0);
     let channels = test_db.rows::<EProjectNixChannel>().await;
-    let exported = crate::export::export_state(&db).await.unwrap();
+    let exported = crate::export::export_state(&db)
+        .await
+        .unwrap()
+        .configuration;
     let exported_project = &exported.projects["acme"];
 
     assert!(project.enable_nix_channels);
@@ -148,7 +154,10 @@ async fn api_created_channels_are_left_out_of_the_export_and_removed_by_the_next
     )
     .await
     .unwrap();
-    let exported = crate::export::export_state(&db).await.unwrap();
+    let exported = crate::export::export_state(&db)
+        .await
+        .unwrap()
+        .configuration;
     state.apply(&db, &declared, true).await.unwrap();
     let names: Vec<String> = test_db
         .rows::<EProjectNixChannel>()
@@ -249,7 +258,10 @@ async fn task_kind_and_channel_branch_are_stored_and_exported_back() {
         .await
         .unwrap();
     let stored = test_db.rows::<ETask>().await.remove(0);
-    let exported = crate::export::export_state(&db).await.unwrap();
+    let exported = crate::export::export_state(&db)
+        .await
+        .unwrap()
+        .configuration;
     state
         .apply(
             &db,

@@ -30,7 +30,7 @@ pub struct ExportQuery {
     operation_id = "exportState",
     tag = "admin",
     summary = "Export the live state configuration",
-    description = "This endpoint can rebuild a set of resources into declarative `services.gradient.state` format.\nThe resources are current users, projects, tasks, cache,\ncustom roles, API keys, teams with members and grants, workers\n(team workers list their own team name) and connections to Git hosts.\nAdmins can copy the running system back into their own nix config.\n\nFields of the credentials file (`password_file`, `private_key_file`,\n`signing_key_file`, `token_file`, `key_file`, `secret_file`,\n`access_token_file`) go into `null` as redacted values. The admin can't restore hashed or encrypted\nsecrets. Enter the secrets by hand. Connections for GitHub App\ngo into the export with `installation_id` /\n`account_login`. Automatically managed `build-request` tasks and\nbuilt-in roles `Admin`/`Write`/`View` stay out of the export.\n\nThe export needs `superuser`.",
+    description = "This endpoint can rebuild a set of resources into declarative `services.gradient.state` format.\nThe resources are current users, projects, tasks, cache,\ncustom roles, API keys, teams with members and grants, workers\n(team workers list their own team name) and connections to Git hosts.\nAdmins can copy the running system back into their own nix config.\n\nCredential files can't go into the export. Only hashes and encrypted values stay on the server.\nFields such as `password_file`, `token_file` and `signing_key_file` hold `REPLACE_WITH_CREDENTIAL_FILE`\nwhere the server stores a credential and `null` where the server stores none. Replace each placeholder with\nthe path of a file. Member lists with accounts outside the state file and API keys of such accounts stay out of the export.\nComments at the top of the Nix output list them. Connections for GitHub App\ngo into the export with `installation_id` /\n`account_login`. Automatically managed `build-request` tasks and\nbuilt-in roles `Admin`/`Write`/`View` stay out of the export.\n\nThe export needs `superuser`.",
     params(ExportQuery),
     responses((status = OK, description = "Exported state configuration", content((String = "text/plain"), (serde_json::Value = "application/json"))), WebError)
 )]
@@ -46,16 +46,17 @@ pub async fn export_state(
         .into());
     }
 
-    let config = export::export_state(&state.web_db)
+    let exported = export::export_state(&state.web_db)
         .await
         .context("export_state")?;
-    let redacted = export::redact(&config);
+    let configuration =
+        serde_json::to_value(&exported.configuration).context("serialize the exported state")?;
 
     Ok(match format {
-        "json" => ok_json(redacted).into_response(),
+        "json" => ok_json(configuration).into_response(),
         _ => (
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            export::to_nix(&redacted),
+            export::to_nix(&configuration, &exported.omission_notes_for_admin),
         )
             .into_response(),
     })

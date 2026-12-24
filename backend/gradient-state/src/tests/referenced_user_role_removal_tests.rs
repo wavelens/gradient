@@ -264,7 +264,10 @@ async fn still_referenced_user_removal_keeps_disabled_account_clears_credentials
         assert_user_inactive_unmanaged_not_superuser(&test_db, bob.id).await;
     }
 
-    let exported = crate::export::export_state(&db).await.unwrap();
+    let exported = crate::export::export_state(&db)
+        .await
+        .unwrap()
+        .configuration;
     assert_eq!(exported.users.keys().collect::<Vec<_>>(), ["admin"]);
     assert_eq!(test_db.rows::<ESession>().await, vec![]);
     assert_eq!(test_db.rows::<EApi>().await, vec![]);

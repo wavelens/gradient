@@ -810,10 +810,11 @@ paths:
         (team workers list their own team name) and connections to Git hosts.
         Admins can copy the running system back into their own nix config.
 
-        Fields of the credentials file (`password_file`, `private_key_file`,
-        `signing_key_file`, `token_file`, `key_file`, `secret_file`,
-        `access_token_file`) go into `null` as redacted values. The admin can't restore hashed or encrypted
-        secrets. Enter the secrets by hand. Connections for GitHub App
+        Credential files can't go into the export. Only hashes and encrypted values stay on the server.
+        Fields such as `password_file`, `token_file` and `signing_key_file` hold `REPLACE_WITH_CREDENTIAL_FILE`
+        where the server stores a credential and `null` where the server stores none. Replace each placeholder with
+        the path of a file. Member lists with accounts outside the state file and API keys of such accounts stay out of the export.
+        Comments at the top of the Nix output list them. Connections for GitHub App
         go into the export with `installation_id` /
         `account_login`. Automatically managed `build-request` tasks and
         built-in roles `Admin`/`Write`/`View` stay out of the export.

@@ -63,6 +63,7 @@ impl<'a> StateApplicator<'a> {
         for state_team in order_state_entries_with_declared_id_first(state_teams.values(), |team| {
             (&team.id, &team.name)
         }) {
+            self.remove_scim_group_from_other_teams(state_team).await?;
             let team_id = self.upsert_team(state_team).await?;
             self.reconcile_team_members(team_id, state_team, state_users)
                 .await?;
@@ -70,6 +71,31 @@ impl<'a> StateApplicator<'a> {
         }
 
         Ok(team_ids)
+    }
+
+    async fn remove_scim_group_from_other_teams(
+        &self,
+        state_team: &StateTeam,
+    ) -> Result<(), DynError> {
+        let Some(scim_group) = &state_team.scim_group else {
+            return Ok(());
+        };
+        let holders = team::Entity::find()
+            .filter(team::Column::ScimGroup.eq(scim_group))
+            .filter(team::Column::Managed.eq(true))
+            .filter(team::Column::Name.ne(&state_team.name))
+            .all(self.db)
+            .await?;
+        for holder in holders.into_iter().filter(|holder| {
+            state_team.id.as_deref().map(str::trim) != Some(&holder.id.to_string())
+        }) {
+            let mut active: team::ActiveModel = holder.clone().into();
+            active.scim_group = Set(None);
+            let updated = active.update(self.db).await?;
+            gradient_db::teams::members::delete_old_group_memberships(self.db, &holder, &updated)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn upsert_team(&self, state_team: &StateTeam) -> Result<TeamId, DynError> {

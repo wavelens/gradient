@@ -7,6 +7,7 @@
 mod apply_state_twice_below_parent_tests;
 mod apply_user_identity_tests;
 mod declared_and_team_worker_state_removal_tests;
+mod exported_state_completeness_tests;
 mod fixtures;
 mod postgres_state_apply_account_identity_tests;
 mod postgres_state_apply_twice_keeps_ids_changes_names_tests;

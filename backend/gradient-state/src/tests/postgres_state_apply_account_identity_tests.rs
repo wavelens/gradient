@@ -435,7 +435,10 @@ async fn test_export_and_apply_project_created_by_public_account_keeps_stored_cr
     .unwrap();
     let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
     state.write_project_private_key("acme");
-    let mut exported = crate::export::export_state(&db).await.unwrap();
+    let mut exported = crate::export::export_state(&db)
+        .await
+        .unwrap()
+        .configuration;
     exported.projects.get_mut("acme").unwrap().private_key_file = "k".into();
 
     let validation = exported.validate();
@@ -505,7 +508,13 @@ async fn test_export_then_apply_changes_no_account_of_any_origin() {
         accounts.push(insert_user_account(&db, new_user).await.unwrap());
     }
     let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
-    let exported = serde_json::to_string(&crate::export::export_state(&db).await.unwrap()).unwrap();
+    let exported = serde_json::to_string(
+        &crate::export::export_state(&db)
+            .await
+            .unwrap()
+            .configuration,
+    )
+    .unwrap();
 
     state.apply(&db, &exported, true).await.unwrap();
     state.apply(&db, &exported, true).await.unwrap();
@@ -531,7 +540,10 @@ async fn test_export_state_users_contains_only_declared_account_not_public_regis
     .unwrap();
     insert_user_account(&db, declared).await.unwrap();
 
-    let exported = crate::export::export_state(&db).await.unwrap();
+    let exported = crate::export::export_state(&db)
+        .await
+        .unwrap()
+        .configuration;
 
     let mut usernames: Vec<_> = exported.users.keys().cloned().collect();
     usernames.sort();
@@ -777,7 +789,10 @@ async fn declared_sign_in_identities_are_linked_exported_and_replaced_per_issuer
             ("https://other.example.com".to_owned(), "ops".to_owned()),
         ]
     );
-    let exported = crate::export::export_state(&db).await.unwrap();
+    let exported = crate::export::export_state(&db)
+        .await
+        .unwrap()
+        .configuration;
     let exported: Vec<_> = exported.users["ops"]
         .sign_in_identities
         .iter()
