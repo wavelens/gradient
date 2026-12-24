@@ -9,7 +9,7 @@ use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, FromQueryResult, Tran
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::graph::runtime_closure::parse_reference_hash;
-use crate::graph::walks::{ClosureDirection, begin_walk, dependency_closure_cte};
+use crate::graph::walks::{begin_walk, build_input_closure_cte};
 use crate::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader,
     get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache,
@@ -94,7 +94,7 @@ struct DependencyRow {
 }
 
 fn build_closure_cte() -> String {
-    dependency_closure_cte("closure", "SELECT $1::uuid", ClosureDirection::Dependencies)
+    build_input_closure_cte("closure", "SELECT $1::uuid")
 }
 
 fn build_closure_outputs_sql() -> String {
@@ -315,6 +315,7 @@ pub async fn derivation_names<C: ConnectionTrait>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::closure::{reachable_through_build_inputs, transitive_closure_reachable};
     use gradient_entity::entry_point::License;
     use gradient_fixtures::mock::mock_db;
     use gradient_fixtures::shape::shape;
@@ -349,6 +350,24 @@ mod tests {
             db.derivation(APP).await.id,
             db.derivation(GCC).await.id,
             db.derivation(SOURCE).await.id,
+        );
+        let other_producer = db.derivation(UNRELATED).await.id;
+        db.execute(&format!(
+            "INSERT INTO derivation_runtime_dependency (derivation, dependency) \
+             VALUES ('{app}', '{other_producer}')"
+        ))
+        .await;
+        assert_eq!(
+            reachable_through_build_inputs(&db.connection(), &[app])
+                .await
+                .unwrap(),
+            HashSet::from([app, gcc, source])
+        );
+        assert_eq!(
+            transitive_closure_reachable(&db.connection(), &[app])
+                .await
+                .unwrap(),
+            HashSet::from([app, gcc, source, other_producer])
         );
 
         let graph = load_derivation_dependencies(&db.connection(), app)

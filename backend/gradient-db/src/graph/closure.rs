@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::graph::walks::{ClosureDirection, dependency_closure_cte};
+use crate::graph::walks::{ClosureDirection, build_input_closure_cte, dependency_closure_cte};
 use crate::scheduling::dependency_graph::DependencyGraph;
 use crate::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader,
@@ -49,6 +49,20 @@ crate::sql_fn! {
         flags = [Walk];
 }
 
+fn reachable_through_build_inputs_sql() -> String {
+    format!(
+        "{} SELECT derivation FROM closure",
+        build_input_closure_cte("closure", "SELECT unnest($1::uuid[])")
+    )
+}
+
+crate::sql_fn! {
+    REACHABLE_THROUGH_BUILD_INPUTS = reachable_through_build_inputs_sql,
+        params = [DerivationIds(64)],
+        tier = Walk,
+        flags = [Walk];
+}
+
 /// The edge lookup is fenced like the walk.
 /// A plain join is giving the planner no closure size.
 /// The planner would then hash-join every edge in the database.
@@ -77,34 +91,46 @@ where
         + TransactionTrait<Transaction = DatabaseTransaction>
         + crate::HasOpenTransaction,
 {
-    if roots.is_empty() {
-        return Ok(HashSet::new());
-    }
-
-    let walk = crate::graph::walks::begin_walk(db, &TRANSITIVE_CLOSURE_REACHABLE).await?;
-    let reached = transitive_closure_reachable_in(&walk, roots).await?;
-    walk.commit().await?;
-
-    Ok(reached)
+    query_reachable_derivations(db, &TRANSITIVE_CLOSURE_REACHABLE, roots).await
 }
 
-pub async fn transitive_closure_reachable_in(
-    walk: &DatabaseTransaction,
+pub async fn reachable_through_build_inputs<C>(
+    db: &C,
     roots: &[DerivationId],
-) -> Result<HashSet<DerivationId>, DbErr> {
+) -> Result<HashSet<DerivationId>, DbErr>
+where
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
+{
+    query_reachable_derivations(db, &REACHABLE_THROUGH_BUILD_INPUTS, roots).await
+}
+
+async fn query_reachable_derivations<C>(
+    db: &C,
+    closure: &crate::sql::Query,
+    roots: &[DerivationId],
+) -> Result<HashSet<DerivationId>, DbErr>
+where
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
+{
     if roots.is_empty() {
         return Ok(HashSet::new());
     }
 
     let ids: Vec<uuid::Uuid> = roots.iter().map(|d| d.into_inner()).collect();
-    let reached = DerivationRow::find_by_statement(TRANSITIVE_CLOSURE_REACHABLE.bind([ids.into()]))
-        .all(walk)
-        .await?
+    let walk = crate::graph::walks::begin_walk(db, closure).await?;
+    let reached = DerivationRow::find_by_statement(closure.bind([ids.into()]))
+        .all(&*walk)
+        .await?;
+    walk.commit().await?;
+
+    Ok(reached
         .into_iter()
         .map(|r| DerivationId::new(r.derivation))
-        .collect();
-
-    Ok(reached)
+        .collect())
 }
 
 pub async fn output_sizes_by_drv<C: ConnectionTrait>(
@@ -649,27 +675,6 @@ mod tests {
 
         assert_eq!(sizes, HashMap::from([(fixture.roots[0], 6)]));
         assert_eq!(cached, vec![Some(1), None]);
-    }
-
-    #[tokio::test]
-    async fn one_raise_serves_many_root_sets_on_the_same_walk() {
-        let a = DerivationId::now_v7();
-        let b = DerivationId::now_v7();
-        let db = mock_db()
-            .append_exec_results([raise()])
-            .append_query_results([vec![derivation_dependency(a, a)]])
-            .append_query_results([vec![derivation_dependency(b, b)]])
-            .into_connection();
-
-        let walk = crate::graph::walks::begin_walk(&db, &TRANSITIVE_CLOSURE_REACHABLE)
-            .await
-            .unwrap();
-        let first = transitive_closure_reachable_in(&walk, &[a]).await.unwrap();
-        let second = transitive_closure_reachable_in(&walk, &[b]).await.unwrap();
-        walk.commit().await.unwrap();
-
-        assert_eq!(first, HashSet::from([a]));
-        assert_eq!(second, HashSet::from([b]));
     }
 
     async fn insert_two_content_variants_with_derivation_output()

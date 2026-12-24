@@ -18,7 +18,7 @@ pub use gradient_api_types::{
 use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_db::graph::{
-    closure::transitive_closure_reachable,
+    closure::reachable_through_build_inputs,
     runtime_closure::{output_hashes_for_drvs, runtime_closure_size},
 };
 use gradient_db::lookup::by_ids;
@@ -97,7 +97,7 @@ pub async fn get_task_metrics(
             .unwrap_or_default();
 
         let entry_point_count = ep_drv_ids.len() as i64;
-        let closure = transitive_closure_reachable(&state.web_db, &ep_drv_ids).await?;
+        let closure = reachable_through_build_inputs(&state.web_db, &ep_drv_ids).await?;
         let dependencies_count = (closure.len() as i64) - entry_point_count;
 
         let output_size_bytes =
@@ -145,7 +145,7 @@ async fn derivation_metrics(
     reader: StorePathContentVariantReader,
     derivation: DerivationId,
 ) -> WebResult<DerivationMetrics> {
-    let closure = transitive_closure_reachable(db, &[derivation]).await?;
+    let closure = reachable_through_build_inputs(db, &[derivation]).await?;
     let dependencies_count = (closure.len() as i64).saturating_sub(1);
     let output_size_bytes = sum_output_sizes(db, reader.clone(), vec![derivation]).await?;
     let closure_size_bytes =

@@ -71,7 +71,7 @@ where
         + sea_orm::TransactionTrait<Transaction = sea_orm::DatabaseTransaction>
         + gradient_db::HasOpenTransaction,
 {
-    Ok(gradient_db::graph::closure::transitive_closure_reachable(db, &seed_drv_ids).await?)
+    Ok(gradient_db::graph::closure::reachable_through_build_inputs(db, &seed_drv_ids).await?)
 }
 
 pub async fn sum_output_sizes<C: sea_orm::ConnectionTrait>(

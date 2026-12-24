@@ -239,6 +239,20 @@ fn lateral_step(name: &str, project: &str, probe_select: &str) -> String {
     format!("SELECT {project} FROM {name} c, LATERAL ({probe_select} OFFSET 0) s")
 }
 
+pub fn build_input_closure_cte(name: &str, seed_select: &str) -> String {
+    format!(
+        "WITH RECURSIVE {}",
+        bounded_dependency_closure_cte_body(
+            name,
+            seed_select,
+            ClosureDirection::Dependencies,
+            "",
+            None,
+            None,
+        )
+    )
+}
+
 pub fn runtime_closure_cte(name: &str, seed_select: &str) -> String {
     format!(
         "WITH RECURSIVE {}",

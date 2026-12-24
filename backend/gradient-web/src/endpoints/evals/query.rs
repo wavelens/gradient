@@ -309,7 +309,7 @@ pub async fn get_evaluation_builds(
                 .ok_or_else(|| WebError::not_found(Resource::Build))?
                 .derivation;
         let allowed =
-            gradient_db::graph::closure::transitive_closure_reachable(&state.web_db, &[root])
+            gradient_db::graph::closure::reachable_through_build_inputs(&state.web_db, &[root])
                 .await?;
 
         jobs.into_iter()
