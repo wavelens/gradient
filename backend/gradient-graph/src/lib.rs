@@ -38,7 +38,8 @@ use std::time::Instant;
 use anyhow::Context as _;
 use gradient_db::DbContext;
 use gradient_db::graph::consistency::{
-    ConsistencyCheckRepairScopeChunkProgress, ConsistencyReport, run_consistency_check_steps,
+    BuildGraphConsistencyCheckStep, ConsistencyCheckRepairScopeChunkProgress, ConsistencyReport,
+    run_consistency_check_steps,
 };
 use gradient_types::events::{Event, EventBus, graph};
 use gradient_types::ids::WorkerConnectionId;
@@ -63,22 +64,24 @@ pub use policy::retry_backoff_elapsed;
 use writer::{CALL_TIMEOUT, GraphArgs, GraphMsg, GraphWriter, HEALTH_NAME};
 
 #[derive(Debug)]
-pub struct ConsistencyCheckDemotionFailed {
-    pub consistency_report_after_failed_demotion: Option<ConsistencyReport>,
-    demotion_error: anyhow::Error,
+pub struct ConsistencyCheckErrors {
+    pub report: ConsistencyReport,
+    step_errors: Vec<anyhow::Error>,
 }
 
-impl std::fmt::Display for ConsistencyCheckDemotionFailed {
+impl std::fmt::Display for ConsistencyCheckErrors {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Failed to demote a completed build with no stored copy for a required output.")
+        let errors: Vec<String> = self.step_errors.iter().map(|e| format!("{e:#}")).collect();
+        write!(
+            f,
+            "{} steps of the consistency check failed: {}",
+            errors.len(),
+            errors.join("; ")
+        )
     }
 }
 
-impl std::error::Error for ConsistencyCheckDemotionFailed {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.demotion_error.as_ref())
-    }
-}
+impl std::error::Error for ConsistencyCheckErrors {}
 
 pub struct Graph {
     writer: watch::Sender<Option<ActorRef<GraphMsg>>>,
@@ -86,6 +89,7 @@ pub struct Graph {
     events: OnceLock<EventBus>,
     ctx: OnceLock<DbContext>,
     consistency_check_count: AtomicU64,
+    timed_out_check_progress: Mutex<Option<ConsistencyCheckRepairScopeChunkProgress>>,
     publish_failure_page_size_and_waiting_parent_builds:
         Mutex<PublishFailurePageSizeAndWaitingParentBuilds>,
     #[cfg(feature = "stub")]
@@ -126,6 +130,7 @@ impl Graph {
             events: OnceLock::new(),
             ctx: OnceLock::new(),
             consistency_check_count: AtomicU64::new(0),
+            timed_out_check_progress: Default::default(),
             publish_failure_page_size_and_waiting_parent_builds: Default::default(),
             #[cfg(feature = "stub")]
             stub: false,
@@ -140,6 +145,7 @@ impl Graph {
             events: OnceLock::new(),
             ctx: OnceLock::new(),
             consistency_check_count: AtomicU64::new(0),
+            timed_out_check_progress: Default::default(),
             publish_failure_page_size_and_waiting_parent_builds: Default::default(),
             stub: true,
         })
@@ -750,10 +756,14 @@ impl Graph {
     }
 
     pub async fn run_consistency_checks(&self) -> anyhow::Result<ConsistencyReport> {
-        let earlier_checks = self.consistency_check_count.fetch_add(1, Ordering::Relaxed);
-        let mut progress = ConsistencyCheckRepairScopeChunkProgress::default();
-        progress.recount_missing_runtime_deps =
-            (earlier_checks + 1).is_multiple_of(FULL_RECOUNT_EVERY_CHECKS);
+        let timed_out_progress = self.timed_out_check_progress.lock().take();
+        let progress = timed_out_progress.unwrap_or_else(|| {
+            let earlier_checks = self.consistency_check_count.fetch_add(1, Ordering::Relaxed);
+            let mut progress = ConsistencyCheckRepairScopeChunkProgress::default();
+            progress.recount_missing_runtime_deps =
+                earlier_checks.is_multiple_of(FULL_RECOUNT_EVERY_CHECKS);
+            progress
+        });
         self.run_consistency_check_steps_from_progress(progress)
             .await
     }
@@ -782,7 +792,8 @@ impl Graph {
         let is_postgres_lock_timeout_error = |e: &anyhow::Error| {
             writer::postgres_sqlstate_from_error_chain(e).as_deref() == Some("55P03")
         };
-        let demotion_error_to_return_after_consistency_check_steps = match self
+        let mut step_errors = Vec::new();
+        match self
             .call(|reply| {
                 GraphMsg::Transition(
                     Transition::DemoteCompletedBuildsMissingNeededStoredOutputCopies,
@@ -791,51 +802,78 @@ impl Graph {
             })
             .await
         {
-            Ok(_) => None,
+            Ok(_) => {}
             Err(e) if is_postgres_lock_timeout_error(&e) => {
                 tracing::warn!(
                     step = writer::DEMOTE_COMPLETED_BUILDS_MISSING_NEEDED_STORED_OUTPUT_COPIES_STEP_NAME,
                     error = %format_args!("{e:#}"),
                     "consistency check step hit a lock timeout. skipping to the next step"
                 );
-                None
             }
-            Err(e) => Some(e),
-        };
-        let consistency_check_steps_result = run_consistency_check_steps(
+            Err(e) => step_errors.push(e.context(
+                "Failed to demote a completed build with no stored copy for a required output.",
+            )),
+        }
+        let checked = run_consistency_check_steps(
             starting_progress,
             is_postgres_lock_timeout_error,
-            move |step, progress| async move {
-                let message = Transition::RunConsistencyCheckStep { step, progress };
-                self.call(|reply| GraphMsg::Transition(message, reply))
-                    .await
-                    .and_then(|report| {
-                        report.consistency_check_progress.context(
-                            "The graph writer did not return the progress of the consistency check",
-                        )
-                    })
-                    .with_context(|| {
-                        format!("Step {} of the consistency check failed", step.step_name())
-                    })
+            |step, progress| {
+                *self.timed_out_check_progress.lock() = Some(progress.clone());
+                self.run_consistency_check_step(step, progress)
             },
         )
         .await;
-        let Some(demotion_error) = demotion_error_to_return_after_consistency_check_steps else {
-            return consistency_check_steps_result;
+        *self.timed_out_check_progress.lock() = None;
+        let report = match checked {
+            Ok(report) => report,
+            Err(failed) => {
+                step_errors.extend(failed.failed_steps.into_iter().map(|(_, e)| e));
+                failed.report
+            }
         };
-        let consistency_report_after_failed_demotion = consistency_check_steps_result
-            .inspect_err(|e| {
-                tracing::error!(
-                    error = %format_args!("{e:#}"),
-                    "The demotion failed. The integrity check failed as well."
-                );
-            })
-            .ok();
-        Err(ConsistencyCheckDemotionFailed {
-            consistency_report_after_failed_demotion,
-            demotion_error,
+        if step_errors.is_empty() {
+            return Ok(report);
+        }
+        Err(ConsistencyCheckErrors {
+            report,
+            step_errors,
         }
         .into())
+    }
+
+    async fn run_consistency_check_step(
+        &self,
+        step: BuildGraphConsistencyCheckStep,
+        progress: ConsistencyCheckRepairScopeChunkProgress,
+    ) -> anyhow::Result<ConsistencyCheckRepairScopeChunkProgress> {
+        let message = Transition::RunConsistencyCheckStep { step, progress };
+        self.call(|reply| GraphMsg::Transition(message, reply))
+            .await
+            .and_then(|report| {
+                report.consistency_check_progress.context(
+                    "The graph writer did not return the progress of the consistency check",
+                )
+            })
+            .with_context(|| format!("Step {} of the consistency check failed", step.step_name()))
+    }
+
+    pub async fn recheck_pending_runtime_dependencies(&self) -> anyhow::Result<()> {
+        #[cfg(feature = "stub")]
+        if self.stub {
+            return Ok(());
+        }
+        let mut progress = ConsistencyCheckRepairScopeChunkProgress::default();
+        loop {
+            progress = self
+                .run_consistency_check_step(
+                    BuildGraphConsistencyCheckStep::RepairDerivationReferenceEdges,
+                    progress,
+                )
+                .await?;
+            if !progress.repair_derivation_pairs_again {
+                return Ok(());
+            }
+        }
     }
 
     pub async fn requeue(&self, scope: RequeueScope) -> anyhow::Result<u64> {

@@ -67,7 +67,7 @@ A `workers` verdict with an empty `unmet` set triggers the heal. `attempt_graph_
 | Driver | When |
 |---|---|
 | Waiting pass | On entry to `graph_stuck` and on every change of `pending_shared_builds` (`unstick_due`) |
-| `graph-stuck-reheal` pass | Every `metrics.graphConsistencyIntervalSecs` (300 s) for each `graph_stuck` evaluation |
+| `graph-stuck-reheal` pass | Every `metrics.graphConsistencyIntervalSecs` (300 s, also with value `0`) for each `graph_stuck` evaluation |
 | Counters | Queueing the set the moment its queue conditions hold |
 
 - **Lost `.drv`:** `recover_drv_stuck_evals` checks evaluations stuck in `graph_stuck` for over 120 s. The target is a shared build with recorded inputs that needs a build and is not available in a cache. Such a build has every dependency done and no `.drv` NAR. `trigger_drv_recovery` starts a `DrvRecovery` evaluation of the same commit for it. A `DrvRecovery` evaluation stuck the same way fails.

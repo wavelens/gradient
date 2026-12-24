@@ -175,6 +175,7 @@ impl Default for OpenBuildAdoptionPhase {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsistencyCheckRepairScopeChunkProgress {
+    pub current_step: BuildGraphConsistencyCheckStep,
     pub recount_missing_runtime_deps: bool,
     covered_derivation_ids: Vec<DerivationId>,
     adopt_unnamed_builds_phase: OpenBuildAdoptionPhase,
@@ -182,7 +183,7 @@ pub struct ConsistencyCheckRepairScopeChunkProgress {
     derivation_ids_pending_forgotten_probe_rewalk: Vec<DerivationId>,
     derivation_ids_waiting_for_promotion_after_rewalks: Vec<DerivationId>,
     next_transaction_start_index: usize,
-    repair_derivation_pairs_again: bool,
+    pub repair_derivation_pairs_again: bool,
     report_so_far: ConsistencyReport,
 }
 
@@ -197,6 +198,8 @@ impl ConsistencyCheckRepairScopeChunkProgress {
         open_builds_scanned_per_transaction: usize,
     ) -> Self {
         Self {
+            current_step: BuildGraphConsistencyCheckStep::ALL_CONSISTENCY_CHECK_STEPS_IN_RUN_ORDER
+                [0],
             recount_missing_runtime_deps: false,
             covered_derivation_ids: Vec::new(),
             adopt_unnamed_builds_phase: OpenBuildAdoptionPhase::default(),
@@ -220,7 +223,7 @@ impl ConsistencyCheckRepairScopeChunkProgress {
         finished.next_step_in_run_order()
     }
 
-    fn reset_chunk_start_index_and_get_next_step_after_lock_timeout_failed_step(
+    fn reset_chunk_start_index_and_get_next_step_after_failed_step(
         &mut self,
         failed: BuildGraphConsistencyCheckStep,
     ) -> Option<BuildGraphConsistencyCheckStep> {
@@ -258,40 +261,59 @@ impl ConsistencyCheckRepairScopeChunkProgress {
     }
 }
 
+#[derive(Debug)]
+pub struct ConsistencyCheckError<E> {
+    pub report: ConsistencyReport,
+    pub failed_steps: Vec<(BuildGraphConsistencyCheckStep, E)>,
+}
+
 pub async fn run_consistency_check_steps<E, F, Fut>(
     starting_progress: ConsistencyCheckRepairScopeChunkProgress,
     is_postgres_lock_timeout_error: impl Fn(&E) -> bool,
     mut run_step: F,
-) -> Result<ConsistencyReport, E>
+) -> Result<ConsistencyReport, ConsistencyCheckError<E>>
 where
     E: std::fmt::Display,
     F: FnMut(BuildGraphConsistencyCheckStep, ConsistencyCheckRepairScopeChunkProgress) -> Fut,
     Fut: Future<Output = Result<ConsistencyCheckRepairScopeChunkProgress, E>>,
 {
     let mut progress = starting_progress;
-    let mut step =
-        Some(BuildGraphConsistencyCheckStep::ALL_CONSISTENCY_CHECK_STEPS_IN_RUN_ORDER[0]);
-    while let Some(current) = step {
-        step = match run_step(current, progress.clone()).await {
+    let mut failed_steps = Vec::new();
+    loop {
+        let current = progress.current_step;
+        let next_step = match run_step(current, progress.clone()).await {
             Ok(finished) => {
                 progress = finished;
                 progress.next_step_after_finished_step(current)
             }
-            Err(e) if is_postgres_lock_timeout_error(&e) => {
-                tracing::warn!(
-                    step = current.step_name(),
-                    error = %format_args!("{e:#}"),
-                    "consistency check step hit a lock timeout. skipping to the next step"
-                );
-                progress.reset_chunk_start_index_and_get_next_step_after_lock_timeout_failed_step(
-                    current,
-                )
+            Err(e) => {
+                if is_postgres_lock_timeout_error(&e) {
+                    tracing::warn!(
+                        step = current.step_name(),
+                        error = %format_args!("{e:#}"),
+                        "consistency check step hit a lock timeout. skipping to the next step"
+                    );
+                } else {
+                    failed_steps.push((current, e));
+                }
+                progress.reset_chunk_start_index_and_get_next_step_after_failed_step(current)
             }
-            Err(e) => return Err(e),
         };
+        let Some(next_step) = next_step else {
+            break;
+        };
+        progress.current_step = next_step;
     }
 
-    Ok(progress.report_so_far)
+    let report = progress.report_so_far;
+    if failed_steps.is_empty() {
+        Ok(report)
+    } else {
+        Err(ConsistencyCheckError {
+            report,
+            failed_steps,
+        })
+    }
 }
 
 pub async fn graph_consistency_report(ctx: &DbContext) -> Result<ConsistencyReport, DbErr> {
@@ -301,6 +323,7 @@ pub async fn graph_consistency_report(ctx: &DbContext) -> Result<ConsistencyRepo
         |step, progress| run_one_consistency_check_step(ctx, step, progress),
     )
     .await
+    .map_err(|mut failed| failed.failed_steps.swap_remove(0).1)
 }
 
 pub async fn run_one_consistency_check_step(

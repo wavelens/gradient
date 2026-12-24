@@ -46,10 +46,10 @@ pub struct MetricsArgs {
     #[arg(default_value = "30")]
     pub instance_interval_secs: NonZeroU64,
 
-    /// Seconds between build graph consistency checks. These checks also repair the NAR
-    /// reference counter and the runtime dependency pairs of derivations. Set it to `0` to
-    /// disable all three. Without the checks, a pair that two concurrent writes missed stays
-    /// missing and can delay a build.
+    /// Interval in seconds between consistency checks of the build graph. These checks also repair
+    /// the reference counters of NARs and the pairs of runtime dependencies of derivations. Set `0`
+    /// to disable the checks and the repair of counters. The server can still repair pairs of
+    /// runtime dependencies and stuck evaluations every 300 seconds in that case.
     #[arg(default_value_t = 300)]
     pub graph_consistency_interval_secs: u64,
 

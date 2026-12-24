@@ -447,8 +447,9 @@ fn successful_build_attempt_outcome_numbers_sql_list() -> String {
 /// `end_cache_hold` end a hold and reset the build at once. The sweep can skip demotion for that
 /// build.
 ///
-/// A store path with several stored copies counts as incomplete only if every copy points to a
-/// missing path. One bad upload can't delete the other copies.
+/// A store path with several stored copies counts as incomplete in two cases. Every copy points
+/// directly to a missing path, or all copies share a reference to an incomplete path. One bad upload
+/// can't delete the other copies.
 fn store_path_hashes_of_needed_outputs_without_stored_copy_oldest_first_limit_sql() -> String {
     use gradient_entity::evaluation::EvaluationStatus;
 

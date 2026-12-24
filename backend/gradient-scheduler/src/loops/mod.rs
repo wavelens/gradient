@@ -28,9 +28,9 @@ mod exec;
 
 use background::{
     BuildHistoryRefit, ClosedWorkerJobRequeuer, DeadInstanceTermination, EvalCompletionWatchdog,
-    GraphConsistency, GraphStuckReheal, InstanceMetrics, MissingRuntimeDepsRecheckQueueDrainPass,
-    NeededOutputRequeue, OrphanedDispatchRequeue, PlannerStatisticsRefresh, TransientRetryRequeue,
-    UnreclaimedJobSweep, WorkerLiveness, WorkerSample,
+    GraphConsistency, GraphStuckReheal, InstanceMetrics, NeededOutputRequeue,
+    OrphanedDispatchRequeue, PlannerStatisticsRefresh, RuntimeDepRecheckQueuesClearPass,
+    TransientRetryRequeue, UnreclaimedJobSweep, WorkerLiveness, WorkerSample,
 };
 use eval::EvalDispatch;
 use exec::ExecDispatch;
@@ -69,7 +69,7 @@ pub const STARTABLE_ENQUEUE_BUDGET: usize = 2_000;
 const METRICS_BUDGET: Duration = Duration::from_secs(60);
 const CONSISTENCY_BUDGET: Duration = Duration::from_secs(600);
 const BUILD_HISTORY_REFIT_PERIOD: Duration = Duration::from_secs(300);
-const MISSING_RUNTIME_DEPS_RECHECK_QUEUE_EMPTY_PERIOD_WHILE_CONSISTENCY_SWEEP_DISABLED: Duration =
+const RECHECK_QUEUE_AND_STUCK_EVAL_RETRY_PERIOD_WITHOUT_CONSISTENCY_CHECK: Duration =
     Duration::from_secs(300);
 const EVAL_WATCHDOG_TICK: Duration = Duration::from_secs(60);
 
@@ -214,16 +214,18 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
         None => info!("worker liveness watchdog disabled (worker_heartbeat_timeout_secs = 0)"),
     }
 
-    match metrics.graph_consistency_interval_secs {
+    let stuck_eval_retry_period = match metrics.graph_consistency_interval_secs {
         0 => {
             info!("graph consistency check disabled (graph_consistency_interval_secs = 0)");
             children.push(once_per_period(
                 scheduler,
                 FleetPass::MissingRuntimeDepsRecheckQueueDrain,
-                MissingRuntimeDepsRecheckQueueDrainPass {
+                RuntimeDepRecheckQueuesClearPass {
                     db: scheduler.db.worker_db.clone(),
+                    graph: Arc::clone(&scheduler.graph),
                 },
             ));
+            RECHECK_QUEUE_AND_STUCK_EVAL_RETRY_PERIOD_WITHOUT_CONSISTENCY_CHECK
         }
         secs => {
             let period = Duration::from_secs(secs);
@@ -235,17 +237,18 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
                     period,
                 },
             ));
-            children.push(once_per_period(
-                scheduler,
-                FleetPass::GraphStuckReheal,
-                GraphStuckReheal {
-                    db: scheduler.db.worker_db.clone(),
-                    graph: Arc::clone(&scheduler.graph),
-                    period,
-                },
-            ));
+            period
         }
-    }
+    };
+    children.push(once_per_period(
+        scheduler,
+        FleetPass::GraphStuckReheal,
+        GraphStuckReheal {
+            db: scheduler.db.worker_db.clone(),
+            graph: Arc::clone(&scheduler.graph),
+            period: stuck_eval_retry_period,
+        },
+    ));
 
     children
 }

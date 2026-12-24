@@ -14,7 +14,7 @@ use gradient_db::evaluations::watchdog::LostCompletion;
 use gradient_db::maintenance::recovery::{FreeLockSince, end_dead_instances};
 use gradient_db::planner_statistics::analyze_outdated_tables;
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
-use gradient_graph::{ConsistencyCheckDemotionFailed, Graph, RequeueScope, Transition};
+use gradient_graph::{ConsistencyCheckErrors, Graph, RequeueScope, Transition};
 
 use gradient_types::{EvaluationId, RuntimeConfig};
 use gradient_util::supervision::{Pass, PassError};
@@ -73,8 +73,9 @@ pub(crate) async fn consistency_check_pass(graph: &Graph) -> anyhow::Result<()> 
     let consistency_report = match &consistency {
         Ok(report) => Some(*report),
         Err(e) => e
-            .downcast_ref::<ConsistencyCheckDemotionFailed>()
-            .and_then(|failed| failed.consistency_report_after_failed_demotion),
+            .downcast_ref::<ConsistencyCheckErrors>()
+            .map(|failed| failed.report)
+            .filter(|report| report.total() > 0),
     };
     if let Some(report) = &consistency_report {
         log_periodic_graph_consistency_report(report);
@@ -171,16 +172,17 @@ impl Pass for GraphStuckReheal {
     }
 }
 
-pub(crate) struct MissingRuntimeDepsRecheckQueueDrainPass {
+pub(crate) struct RuntimeDepRecheckQueuesClearPass {
     pub(crate) db: WorkerDb,
+    pub(crate) graph: Arc<Graph>,
 }
 
-impl Pass for MissingRuntimeDepsRecheckQueueDrainPass {
+impl Pass for RuntimeDepRecheckQueuesClearPass {
     const NAME: &'static str = "missing-runtime-deps-recheck-queue-drain";
-    const BUDGET: Duration = super::METRICS_BUDGET;
+    const BUDGET: Duration = super::CONSISTENCY_BUDGET;
 
     fn period(&self) -> Duration {
-        super::MISSING_RUNTIME_DEPS_RECHECK_QUEUE_EMPTY_PERIOD_WHILE_CONSISTENCY_SWEEP_DISABLED
+        super::RECHECK_QUEUE_AND_STUCK_EVAL_RETRY_PERIOD_WITHOUT_CONSISTENCY_CHECK
     }
 
     async fn run(&self) -> Result<(), PassError> {
@@ -188,7 +190,10 @@ impl Pass for MissingRuntimeDepsRecheckQueueDrainPass {
             &self.db,
         )
         .await?;
-        Ok(())
+        self.graph
+            .recheck_pending_runtime_dependencies()
+            .await
+            .map_err(Into::into)
     }
 }
 

@@ -1601,9 +1601,8 @@ async fn test_completed_build_demotion_non_lock_database_error_returns_round_rep
 
     assert_eq!(
         error
-            .downcast_ref::<crate::ConsistencyCheckDemotionFailed>()
-            .and_then(|failed| failed.consistency_report_after_failed_demotion)
-            .map(|report| report.walk_drift),
+            .downcast_ref::<crate::ConsistencyCheckErrors>()
+            .map(|failed| failed.report.walk_drift),
         Some(1),
         "After 1: demotion failed with an error other than a lock timeout. The consistency check still repaired C's walk counter and returned the demotion error with the report."
     );
@@ -1617,6 +1616,88 @@ async fn test_completed_build_demotion_non_lock_database_error_returns_round_rep
     )
     .await;
     case.finish_with_drift().await;
+}
+
+#[tokio::test]
+async fn test_failed_consistency_check_step_does_not_stop_later_steps() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(chain(e1)).await;
+    let c = case.db.id_of(B).await;
+    case.sql(&format!(
+        "UPDATE derivation SET unrecorded_input_closure_count = 3 WHERE id = '{c}'; \
+         UPDATE evaluation SET active_shared_builds = active_shared_builds + 5 WHERE id = '{e1}'; \
+         CREATE FUNCTION reject_derivation_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           RAISE EXCEPTION 'injected'; END $$; \
+         CREATE TRIGGER reject_derivation_update BEFORE UPDATE ON derivation \
+           FOR EACH ROW EXECUTE FUNCTION reject_derivation_update();"
+    ))
+    .await;
+
+    let error = case
+        .graph
+        .run_consistency_checks()
+        .await
+        .expect_err("the recount of the walk counter failed");
+
+    let failed = error
+        .downcast_ref::<crate::ConsistencyCheckErrors>()
+        .expect("the error lists the failed steps");
+    assert!(
+        error
+            .to_string()
+            .contains("recount_unrecorded_input_closure_counts"),
+        "{error:#}"
+    );
+    assert_eq!(failed.report.walk_drift, 0);
+    assert_eq!(
+        failed.report.eval_counter_drift, 1,
+        "the last step repaired the counter of the evaluation"
+    );
+    case.sql("DROP TRIGGER reject_derivation_update ON derivation")
+        .await;
+    case.finish_with_drift().await;
+}
+
+#[tokio::test]
+async fn test_consistency_check_after_timeout_continues_at_same_step() {
+    let case = Case::start(chain(EvaluationId::now_v7())).await;
+    let c = case.db.id_of(B).await;
+    case.sql(&format!(
+        "UPDATE derivation SET unrecorded_input_closure_count = 3 WHERE id = '{c}'"
+    ))
+    .await;
+    let mut progress = ConsistencyCheckRepairScopeChunkProgress::default();
+    progress.current_step = BuildGraphConsistencyCheckStep::ReadRepairScope;
+    *case.graph.timed_out_check_progress.lock() = Some(progress);
+
+    let continued = case.graph.run_consistency_checks().await.unwrap();
+    let from_first_step = case.graph.run_consistency_checks().await.unwrap();
+
+    assert_eq!(continued.walk_drift, 0, "the earlier step was not repeated");
+    assert_eq!(from_first_step.walk_drift, 1);
+    case.finish_with_drift().await;
+}
+
+#[tokio::test]
+async fn test_recheck_of_pending_runtime_dependencies_empties_queue() {
+    let case = Case::start(chain(EvaluationId::now_v7())).await;
+    case.sql(
+        "INSERT INTO store_path_pending_runtime_dependency_recheck (hash) \
+         SELECT 'hash' || n FROM generate_series(1, 2001) n",
+    )
+    .await;
+
+    case.graph
+        .recheck_pending_runtime_dependencies()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        case.count("SELECT count(*) FROM store_path_pending_runtime_dependency_recheck")
+            .await,
+        0
+    );
+    case.finish().await;
 }
 
 async fn test_case_with_finished_walk(evaluation: EvaluationId) -> Case {

@@ -54,8 +54,8 @@ root
 ├── worker-sample, instance-metrics      metrics collection passes
 ├── unreclaimed-job-sweep                every 10 s: requeue jobs of disconnected workers that outlive the grace period before reclaim and discard aborts that no worker acknowledged within 300 seconds
 ├── closed-worker-job-requeuer           every 10 s: requeue jobs whose worker connection closed and stayed closed past its hold
-├── worker-liveness, graph-consistency,
-│   graph-stuck-reheal                   absent when disabled
+├── worker-liveness, graph-consistency   absent when disabled
+├── graph-stuck-reheal                   at the consistency check interval, or every 300 s without the check
 ├── eval-completion-watchdog,
 │   orphaned-dispatch-requeue            every 60 s
 ├── cache-maintenance, sign-sweep,

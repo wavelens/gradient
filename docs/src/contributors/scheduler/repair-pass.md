@@ -110,7 +110,7 @@ Changes to `evaluation.graph_version` can invalidate the per-entry-point status 
 - Each step is a separate transaction by the graph writer. Steps 5 and 8 process up to 8,000 derivations in one transaction. Step 9 can scan up to 20,000 open builds in one transaction. Step 9 can then update the wanted flag for adopted builds at 8,000 per transaction. Steps 5 and 8 first use `try_lock_shared_builds` to lock each slice of 1,000 derivations. They recount that slice. Failed or canceled checks put only the in-progress transaction at risk. Committed steps stay intact.
 - A recount can read one snapshot and spread nothing. A chain of drifted rows will converge one level per interval.
 - Drift counts are rows already repaired. A warning naming only those rows is a successful self-repair.
-- Interval `0` will disable the check and the `graph-stuck-reheal` pass.
+- Interval `0` will disable the check. The `graph-stuck-reheal` pass and step 1 can then start every 300 seconds. The queue of step 4 clears without a recheck.
 
 ## Watchdogs
 
@@ -122,7 +122,7 @@ Scheduler loops live in `backend/gradient-scheduler/src/loops/background.rs`. A 
 | `orphaned-dispatch-requeue` | 60 s | A shared build in `Building` or a running exec job with open attempts where the latest assignment closed `Abandoned` at least 900 seconds ago. There are also no writes to the shared build for 900 seconds. | Sending `OrphanedBuilds` for shared builds, moving only rows still `Building`. Ending the open exec attempt `Lost` and requeuing its job |
 | `closed-worker-job-requeuer` | 10 s | Open `dispatched_job` row outside a cluster attempt whose worker connection closed, with the hold over and no reconnect | Closing the row `Abandoned`, then requeuing the job as a lost worker |
 | `unreclaimed-job-sweep` | 10 s | Job of an abort that the worker did not confirm within 300 s | Closing the row `Abandoned` and dropping the job |
-| `graph-stuck-reheal` | Consistency check interval | `Waiting` evaluations with reason `GraphStuck` | Sending `Repair { Unstick }` |
+| `graph-stuck-reheal` | Consistency check interval, or 300 s with interval `0` | `Waiting` evaluations with reason `GraphStuck` | Sending `Repair { Unstick }` |
 
 - The graph writer can hold a queued transition for up to 900 s. A re-send that races such a transition does no harm.
 - Both re-sent transitions can run repeatedly with the same result.
