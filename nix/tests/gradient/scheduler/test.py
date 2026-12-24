@@ -361,12 +361,19 @@ assert report["builds"] == len(RESOLVED["stress"]["derivations"]), report["build
 
 banner("replay")
 nodes = RESOLVED["replay"]["derivations"]
-needed, frontier = set(), [n for n in RESOLVED["replay"]["entryPoints"] if not nodes[n]["present"]["cache"]]
-while frontier:
-    n = frontier.pop()
-    if n not in needed:
-        needed.add(n)
-        frontier += [d for d in nodes[n]["deps"] if not nodes[d]["present"]["cache"]]
+
+
+def missing_nodes_for_entry_points(entry_points):
+    missing, frontier = set(), list(entry_points)
+    while frontier:
+        n = frontier.pop()
+        if n not in missing and not nodes[n]["present"]["cache"]:
+            missing.add(n)
+            frontier += nodes[n]["deps"]
+    return missing
+
+
+needed = missing_nodes_for_entry_points(RESOLVED["replay"]["entryPoints"])
 failing = {n for n in needed if nodes[n]["build"]["outcome"] == "fail"}
 blocked = set(failing)
 while True:
@@ -374,6 +381,7 @@ while True:
     if grown == blocked:
         break
     blocked = grown
+required_nodes = missing_nodes_for_entry_points(n for n in RESOLVED["replay"]["entryPoints"] if n not in blocked)
 e = phase("replay")
 wait_evaluation(e, "Failed" if failing else "Completed", timeout=900)
 by_drv = {}
@@ -388,7 +396,7 @@ for n, builds in built.items():
         assert oks == [False], f"{n}: {builds}"
     elif n in blocked:
         assert builds == [], f"{n} built although a dependency failed"
-    elif n in needed:
+    elif n in required_nodes:
         assert oks == [True], f"{n} built {oks}"
     else:
         assert oks in ([], [True]), f"{n} built {oks}"

@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import json
-import shlex
 
 API = "http://server/api/v1"
 REPOSITORY = "/var/lib/git/acme/widgets"

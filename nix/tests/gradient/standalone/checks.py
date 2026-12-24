@@ -4,7 +4,6 @@
 
 from datetime import timedelta
 import json
-import shlex
 
 
 def request(machine, base, method, path, token=None, body=None):

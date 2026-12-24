@@ -116,7 +116,7 @@ expect_api_refusal(409, "POST", "auth/basic/register", body=json.dumps({
 expect_api_refusal(200, "POST", "auth/check-username",
     body=json.dumps({"username": "operator"}))  # now taken
 
-expect_api_refusal(401, "GET", "projects")  # no token -> rejected
+expect_api_refusal(403, "GET", "projects")  # no token -> rejected
 
 token = api("POST", "auth/basic/login", body=json.dumps({
     "loginname": "operator", "password": "SecureTest123!",

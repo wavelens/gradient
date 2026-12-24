@@ -29,6 +29,6 @@ in {
       systemd.tmpfiles.rules = [ "d /srv/git 0755 git git" "L+ /srv/flake.nix - - - - ${flake}" ];
     };
 
-    testScript = builtins.readFile ../standalone/checks.py + builtins.readFile ./test.py;
+    testScript = "import shlex\n" + builtins.readFile ../standalone/checks.py + builtins.readFile ./test.py;
   };
 }

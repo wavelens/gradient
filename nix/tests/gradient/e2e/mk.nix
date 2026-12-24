@@ -2626,7 +2626,8 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         poll(f"SELECT count(*) {input_evals};", "2", "both tasks did not start an evaluation of the input commit")
         poll(f"SELECT string_agg(DISTINCT status::text, ',') {input_evals};", "5",
              "the evaluations of the input flake did not complete", timeout=600)
-        server.succeed(f"{CURL} -sf {CACHE}/{input_narinfo}")
+        assert sql(f"SELECT count(*) FROM cached_path WHERE hash = '{input_narinfo.removesuffix('.narinfo')}' AND file_hash IS NOT NULL;") == "1"
+        server.fail(f"{CURL} -sf {CACHE}/{input_narinfo}")
         builder.succeed(f"journalctl -u gradient-worker --no-pager --since=@{fetch_since} | grep -q 'fetching an input'")
         assert count_unit_lines_with_text(
             builder2, "gradient-worker", "fetching an input", since=f"@{fetch_since}") == 0, \
@@ -2687,7 +2688,8 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             for node, unit in fleet_units()
         )
         raise Exception(f"evaluation of the private HTTPS flake ended with {status!r}: {logs}")
-    server.succeed(f"{CURL} -sf {CACHE}/{https_input_narinfo}")
+    assert sql(f"SELECT count(*) FROM cached_path WHERE hash = '{https_input_narinfo.removesuffix('.narinfo')}' AND file_hash IS NOT NULL;") == "1"
+    server.fail(f"{CURL} -sf {CACHE}/{https_input_narinfo}")
     assert any(
         node.execute(
             f"journalctl -u {unit} --no-pager --since=@{https_since} | grep -q 'fetching an input'"
