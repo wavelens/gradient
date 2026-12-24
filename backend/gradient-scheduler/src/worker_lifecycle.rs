@@ -30,8 +30,8 @@ use gradient_db::scheduling::assignment_record::{
     abandon_jobs_on_closed_connections, abandon_unreported_jobs, assignment_rows,
 };
 use gradient_db::worker_connection::{
-    close_connection_and_hold_jobs, has_open_connection, replace_worker_connection,
-    set_jobs_held_until,
+    close_connection_and_hold_jobs, has_open_connection, is_connection_closed,
+    replace_worker_connection, set_jobs_held_until,
 };
 use gradient_entity::ids::{DispatchedJobId, WorkerConnectionId};
 use gradient_entity::worker_connection::ConnectionCloseReason;
@@ -538,6 +538,27 @@ impl Scheduler {
             return;
         }
         self.unregister_worker(worker_id).await;
+    }
+
+    pub(crate) async fn unregister_worker_if_connection_closed(&self, worker_id: &str) {
+        let Some(connection) = self.current_worker_connection_id(worker_id) else {
+            return;
+        };
+        match is_connection_closed(&self.db.worker_db, connection).await {
+            Ok(true) => {
+                if let Some(session) = self.worker_port(worker_id).await {
+                    session.signal(SessionSignal::Close {
+                        reason: "the worker connected to another server instance".to_owned(),
+                    });
+                }
+                self.unregister_worker_if_current(worker_id, Some(connection))
+                    .await;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                warn!(%worker_id, error = %e, "Failed to read whether the worker connected to another server instance")
+            }
+        }
     }
 
     pub async fn unregister_worker(&self, worker_id: &str) {

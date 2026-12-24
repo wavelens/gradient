@@ -717,6 +717,9 @@ impl Scheduler {
             .await
             .ok()
             .flatten();
+        if reason == UnclaimedReason::ClaimLost {
+            self.unregister_worker_if_connection_closed(worker_id).await;
+        }
         match (reason, &a.pending, exec_attempt) {
             (UnclaimedReason::ClaimLost, crate::jobs::PendingJob::Build(b), _) => {
                 self.db.memory.startable_set.enter([b.derivation]);

@@ -1064,6 +1064,30 @@ fn worker_connection_id(case: &SchedulerCase, worker: &str) -> WorkerConnectionI
 }
 
 #[tokio::test]
+async fn a_lost_claim_removes_a_worker_that_moved_to_another_instance() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    let second = case.second_instance().await;
+    case.connect(W1, w_all()).await;
+    case.admit_startable_moves().await;
+    second.connect(W1, w_all()).await;
+
+    let taken = case.request_job(W1, JobKind::Build).await;
+
+    assert!(taken.is_none(), "the moved worker gets no job");
+    assert!(case.scheduler.worker_port(W1).await.is_none());
+    assert!(second.scheduler.worker_port(W1).await.is_some());
+    second.resync_startable_set().await;
+    let taken = second.request_job(W1, JobKind::Build).await;
+    assert_eq!(
+        taken.map(|job| job.job_id().to_owned()),
+        Some(case.key(A).await),
+        "the new connection of the worker gets the build"
+    );
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn c14_admission_enqueues_a_build_that_left_and_reentered_queued_once() {
     let e1 = EvaluationId::now_v7();
     let b_derivation_base_store_path =

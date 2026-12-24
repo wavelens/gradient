@@ -113,6 +113,17 @@ pub async fn has_open_connection<C: ConnectionTrait>(
         > 0)
 }
 
+pub async fn is_connection_closed<C: ConnectionTrait>(
+    db: &C,
+    connection: WorkerConnectionId,
+) -> Result<bool, DbErr> {
+    Ok(EWorkerConnection::find_by_id(connection)
+        .filter(CWorkerConnection::DisconnectedAt.is_not_null())
+        .count(db)
+        .await?
+        > 0)
+}
+
 pub async fn write_live_state_to_worker_row<C: ConnectionTrait>(
     db: &C,
     worker_id: &str,
