@@ -41,4 +41,12 @@ pub struct BuildArgs {
     /// can start one level.
     #[arg(default_value = "3")]
     pub max_build_request_depth: NonZeroU32,
+    /// Upper limit in seconds for the build timeout of every derivation, also of derivations that
+    /// disable their timeout. Set it to `0` to disable the limit.
+    #[arg(default_value = "604800")]
+    pub max_timeout_secs: u64,
+    /// Upper limit in seconds for the time without build output of every derivation, also of
+    /// derivations that disable their `maxSilent` timeout. Set it to `0` to disable the limit.
+    #[arg(default_value = "604800")]
+    pub max_silent_secs: u64,
 }

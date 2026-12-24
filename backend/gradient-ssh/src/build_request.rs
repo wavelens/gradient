@@ -488,19 +488,18 @@ async fn admit(session: &Session) -> anyhow::Result<OwnedSemaphorePermit> {
             session.owner.author_name()
         );
     };
-    let blocked = session
-        .upload_storage
-        .lock()
-        .await
-        .is_upload_blocked(
+    let storage = handles
+        .upload_capacity
+        .reserve_project_upload(
             &handles.db.web_db,
             &handles.db.wake,
             session.project.id,
             handles.db.config.cache.max_storage_gb,
+            0,
         )
         .await?;
     anyhow::ensure!(
-        !blocked,
+        storage.is_ok(),
         "Project {} has no free storage for a new build. Delete stored paths first, or raise the storage limit of its caches or of the instance.",
         session.project.name
     );

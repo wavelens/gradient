@@ -1242,6 +1242,11 @@ The checks in [Uploads](#uploads) apply to uploads from all workers.
 - A build job can upload paths that are not enumerated outputs of the derivation. Those uploads have no deriver. Closure paths and floating content-addressed outputs are examples.
 - All readers of a cache several projects write to get a path's first signed content from any project's worker. They trust all these workers.
 
+### Build Time Limits
+
+- Builds now stop within 7 days, even without `timeout` or when the derivation has `timeout = 0`. Builds without build output stop after 7 days too. The `build.maxTimeoutSecs` and `build.maxSilentSecs` options set both limits. To disable a limit, set the option to `0`.
+- The server records at most 2000 phases per attempt of an exec job. Later phases of the attempt are ignored.
+
 ### Build Estimates and Memory
 
 - Estimates of peak RAM for a build now leave out page cache. Workers that use `worker.build.cgroup` sample RAM the kernel cannot reclaim every 2 seconds. Builds that handle many files, such as the kernel, get lower estimates and more cores. Old, too-high samples drop out of the estimate as new builds arrive. The newest 20 samples per package remain. No action needed.

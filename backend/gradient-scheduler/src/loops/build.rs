@@ -457,6 +457,8 @@ struct BuildAssignMaps {
 struct AssignConfig {
     default_timeout_secs: Option<u64>,
     default_max_silent_secs: Option<u64>,
+    max_timeout_secs: Option<u64>,
+    max_silent_secs: Option<u64>,
 }
 
 impl AssignConfig {
@@ -464,6 +466,8 @@ impl AssignConfig {
         Self {
             default_timeout_secs: nonzero(config.build.default_timeout_secs),
             default_max_silent_secs: nonzero(config.build.default_max_silent_secs),
+            max_timeout_secs: nonzero(config.build.max_timeout_secs),
+            max_silent_secs: nonzero(config.build.max_silent_secs),
         }
     }
 }
@@ -875,10 +879,12 @@ impl BuildAssignMaps {
                 timeout_secs: resolve_limit(
                     derivation.timeout_secs,
                     self.config.default_timeout_secs,
+                    self.config.max_timeout_secs,
                 ),
                 max_silent_secs: resolve_limit(
                     derivation.max_silent_secs,
                     self.config.default_max_silent_secs,
+                    self.config.max_silent_secs,
                 ),
                 build_cores: None,
                 input_realisations: self
@@ -1553,11 +1559,15 @@ fn nonzero(v: u64) -> Option<u64> {
     (v != 0).then_some(v)
 }
 
-fn resolve_limit(stored: Option<i64>, default: Option<u64>) -> Option<u64> {
-    match stored {
+fn resolve_limit(stored: Option<i64>, default: Option<u64>, max: Option<u64>) -> Option<u64> {
+    let limit = match stored {
         Some(0) => None,
         Some(v) if v > 0 => Some(v as u64),
         _ => default,
+    };
+    match (limit, max) {
+        (Some(limit), Some(max)) => Some(limit.min(max)),
+        (limit, max) => limit.or(max),
     }
 }
 
@@ -1567,19 +1577,30 @@ mod limit_tests {
 
     #[test]
     fn per_drv_overrides_default() {
-        assert_eq!(resolve_limit(Some(120), Some(3600)), Some(120));
+        assert_eq!(resolve_limit(Some(120), Some(3600), None), Some(120));
     }
 
     #[test]
     fn zero_means_no_limit() {
-        assert_eq!(resolve_limit(Some(0), Some(3600)), None);
+        assert_eq!(resolve_limit(Some(0), Some(3600), None), None);
         assert_eq!(nonzero(0), None);
     }
 
     #[test]
     fn falls_back_to_default_when_absent() {
-        assert_eq!(resolve_limit(None, Some(3600)), Some(3600));
-        assert_eq!(resolve_limit(None, None), None);
+        assert_eq!(resolve_limit(None, Some(3600), None), Some(3600));
+        assert_eq!(resolve_limit(None, None, None), None);
+    }
+
+    #[test]
+    fn instance_limit_caps_every_derivation() {
+        assert_eq!(
+            resolve_limit(Some(i64::MAX), Some(3600), Some(7200)),
+            Some(7200)
+        );
+        assert_eq!(resolve_limit(Some(0), Some(3600), Some(7200)), Some(7200));
+        assert_eq!(resolve_limit(Some(120), Some(3600), Some(7200)), Some(120));
+        assert_eq!(resolve_limit(None, Some(9000), Some(7200)), Some(7200));
     }
 }
 

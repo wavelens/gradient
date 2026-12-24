@@ -25,7 +25,7 @@ A failed build ends in one of three states.
 | `FailedTransient` | Yes, `build.maxAttempts` times with a doubling `build.retryBackoffSecs` | Out of memory, full disk, network or substitution failure, builder crash |
 | `FailedTimeout` | No | `build.defaultTimeoutSecs` or `build.defaultMaxSilentSecs` exceeded |
 
-Derivations can override the server defaults through `timeout`, `maxSilent` and `preferLocalBuild`. The `meta.*` attributes never reach the `.drv`, so they have no effect here.
+Derivations can override the server defaults through `timeout`, `maxSilent` and `preferLocalBuild`. The options `build.maxTimeoutSecs` and `build.maxSilentSecs` cap both timeouts at 7 days by default. The `meta.*` attributes never reach the `.drv`, so they have no effect here.
 
 ## Local Worker
 
