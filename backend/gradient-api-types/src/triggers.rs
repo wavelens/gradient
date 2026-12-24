@@ -119,6 +119,33 @@ pub enum TriggerConfig {
     },
 }
 
+pub(crate) fn deserialize_strict_trigger_config<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: serde::de::DeserializeOwned + Serialize,
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    let given = serde_json::Value::deserialize(deserializer)?;
+    let config = T::deserialize(&given).map_err(D::Error::custom)?;
+    let known = serde_json::to_value(&config).map_err(D::Error::custom)?;
+    let unknown: Vec<&str> = given
+        .as_object()
+        .into_iter()
+        .flat_map(|fields| fields.keys())
+        .filter(|field| known.get(field.as_str()).is_none())
+        .map(String::as_str)
+        .collect();
+    if unknown.is_empty() {
+        Ok(config)
+    } else {
+        Err(D::Error::custom(format!(
+            "Unknown fields {}",
+            unknown.join(", ")
+        )))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(default)]
 pub struct ChangedFilePathFilter {
@@ -377,4 +404,31 @@ pub fn default_pr_actions() -> Vec<String> {
 
 pub fn default_require_approval() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tasks::{CreateTriggerRequest, UpdateTriggerRequest};
+    use serde_json::json;
+
+    #[test]
+    fn a_misspelled_trigger_field_is_refused_by_name() {
+        let known = json!({ "config": { "type": "polling", "interval_secs": 60 } });
+        assert!(serde_json::from_value::<CreateTriggerRequest>(known).is_ok());
+        let error = serde_json::from_value::<CreateTriggerRequest>(
+            json!({ "config": { "type": "polling", "interval_secs": 60, "intervall": 60 } }),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Unknown fields intervall"));
+    }
+
+    #[test]
+    fn an_update_may_leave_out_the_trigger_config() {
+        let update: UpdateTriggerRequest =
+            serde_json::from_value(json!({ "active": false })).unwrap();
+        assert!(update.config.is_none());
+        let update: UpdateTriggerRequest =
+            serde_json::from_value(json!({ "config": null, "active": true })).unwrap();
+        assert!(update.config.is_none());
+    }
 }

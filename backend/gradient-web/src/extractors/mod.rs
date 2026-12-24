@@ -9,12 +9,31 @@ use axum::Json;
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
 use gradient_core::ServerState;
-use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde::de::{DeserializeOwned, Deserializer, Error as _};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::OwnedSemaphorePermit;
 
 pub struct JsonBody<T>(pub T);
+
+struct DenyUnknownFields<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for DenyUnknownFields<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut unknown = Vec::new();
+        let value =
+            serde_ignored::deserialize(deserializer, |path| unknown.push(path.to_string()))?;
+        if unknown.is_empty() {
+            Ok(Self(value))
+        } else {
+            Err(D::Error::custom(format!(
+                "Unknown fields {}",
+                unknown.join(", ")
+            )))
+        }
+    }
+}
 
 impl<T, S> FromRequest<S> for JsonBody<T>
 where
@@ -24,7 +43,8 @@ where
     type Rejection = WebError;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, WebError> {
-        let Json(value) = Json::<T>::from_request(request, state).await?;
+        let Json(DenyUnknownFields(value)) =
+            Json::<DenyUnknownFields<T>>::from_request(request, state).await?;
         Ok(Self(value))
     }
 }

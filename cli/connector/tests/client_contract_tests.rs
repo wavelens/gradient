@@ -215,7 +215,7 @@ fn sample_json_for_schema(schema: &Value, with_optional_fields: bool, depth: usi
     if allows(schema, "string") {
         return json!(match schema["format"].as_str() {
             Some("uuid") => ID,
-            Some("date-time") => "2026-01-01T00:00:00",
+            Some("date-time" | "date-time-local") => "2026-01-01T00:00:00",
             Some("date") => "2026-01-01",
             Some("uri") => "https://example.com/",
             _ => "a",
@@ -297,7 +297,7 @@ fn find_schema_differences(schema: &Value, value: &Value, path: &str, found: &mu
                     Some(schema) => {
                         find_schema_differences(schema, field, &format!("{path}.{name}"), found);
                     }
-                    None if schema["additionalProperties"].is_null() => {
+                    None if !schema["additionalProperties"].is_object() => {
                         found.push(format!("{path}.{name} is unknown"));
                     }
                     None => {}

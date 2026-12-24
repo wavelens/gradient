@@ -16,7 +16,9 @@ use gradient_types::{ApiId, PullRequestApprovalId, SessionId, SshKeyId};
 use std::collections::{BTreeMap, BTreeSet};
 use utoipa::openapi::path::{Operation, PathItem};
 use utoipa::openapi::response::{Response, ResponseBuilder};
-use utoipa::openapi::schema::{KnownFormat, ObjectBuilder, Schema, SchemaFormat, Type, empty};
+use utoipa::openapi::schema::{
+    AdditionalProperties, ArrayItems, KnownFormat, ObjectBuilder, Schema, SchemaFormat, Type, empty,
+};
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme};
 use utoipa::openapi::{Content, OpenApi as Spec, Ref, RefOr};
 use utoipa::{IntoParams, IntoResponses, Modify, OpenApi, PartialSchema, ToSchema};
@@ -338,8 +340,109 @@ pub enum SpecError {
     RepeatedOperationId(String),
     #[error("operation without an operation id")]
     MissingOperationId,
+    #[error("change the schemas: {0}")]
+    Schemas(#[from] serde_json::Error),
     #[error("write the spec as YAML: {0}")]
     Yaml(String),
+}
+
+fn collect_reachable_schema_names(
+    value: &serde_json::Value,
+    schemas: &serde_json::Value,
+    names: &mut BTreeSet<String>,
+) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (key, field) in fields {
+                let name = field
+                    .as_str()
+                    .filter(|_| key == "$ref")
+                    .and_then(|path| path.strip_prefix("#/components/schemas/"));
+                match name {
+                    Some(name) if names.insert(name.to_owned()) => {
+                        collect_reachable_schema_names(&schemas[name], schemas, names);
+                    }
+                    _ => collect_reachable_schema_names(field, schemas, names),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_reachable_schema_names(item, schemas, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn forbid_unknown_request_fields(spec: &mut Spec) -> Result<(), SpecError> {
+    let Some(mut components) = spec.components.take() else {
+        return Ok(());
+    };
+    let schemas = serde_json::to_value(&components.schemas)?;
+    let mut in_requests = BTreeSet::new();
+    let mut in_responses = BTreeSet::new();
+    for operation in operations_mut(spec) {
+        if operation.tags.iter().flatten().any(|tag| tag == "scim") {
+            continue;
+        }
+        let request = serde_json::to_value(&operation.request_body)?;
+        let responses = serde_json::to_value(&operation.responses)?;
+        collect_reachable_schema_names(&request, &schemas, &mut in_requests);
+        collect_reachable_schema_names(&responses, &schemas, &mut in_responses);
+    }
+
+    for name in in_requests.difference(&in_responses) {
+        if let Some(RefOr::T(Schema::Object(object))) = components.schemas.get_mut(name)
+            && !object.properties.is_empty()
+        {
+            object
+                .additional_properties
+                .get_or_insert_with(|| Box::new(AdditionalProperties::FreeForm(false)));
+        }
+    }
+    spec.components = Some(components);
+    Ok(())
+}
+
+fn set_time_fields_to_date_time_local(schema: &mut RefOr<Schema>) {
+    let RefOr::T(schema) = schema else {
+        return;
+    };
+    match schema {
+        Schema::Object(object) => {
+            if let Some(SchemaFormat::KnownFormat(KnownFormat::DateTime)) = object.format {
+                object.format = Some(SchemaFormat::Custom("date-time-local".to_owned()));
+            }
+            object
+                .properties
+                .values_mut()
+                .for_each(set_time_fields_to_date_time_local);
+            if let Some(AdditionalProperties::RefOr(values)) =
+                object.additional_properties.as_deref_mut()
+            {
+                set_time_fields_to_date_time_local(values);
+            }
+        }
+        Schema::Array(array) => {
+            if let ArrayItems::RefOrSchema(items) = &mut array.items {
+                set_time_fields_to_date_time_local(items);
+            }
+        }
+        Schema::OneOf(one_of) => one_of
+            .items
+            .iter_mut()
+            .for_each(set_time_fields_to_date_time_local),
+        Schema::AllOf(all_of) => all_of
+            .items
+            .iter_mut()
+            .for_each(set_time_fields_to_date_time_local),
+        Schema::AnyOf(any_of) => any_of
+            .items
+            .iter_mut()
+            .for_each(set_time_fields_to_date_time_local),
+        _ => {}
+    }
 }
 
 pub fn api_spec() -> Result<Spec, SpecError> {
@@ -375,6 +478,14 @@ pub fn api_spec() -> Result<Spec, SpecError> {
         .nest("/scim/v2", routes::scim_routes())
         .into_openapi();
 
+    if let Some(components) = &mut spec.components {
+        components
+            .schemas
+            .values_mut()
+            .for_each(set_time_fields_to_date_time_local);
+    }
+    forbid_unknown_request_fields(&mut spec)?;
+
     let mut seen = BTreeSet::new();
     for operation in operations_mut(&mut spec) {
         let id = operation
@@ -392,4 +503,26 @@ pub fn api_spec_yaml() -> Result<String, SpecError> {
     api_spec()?
         .to_yaml()
         .map_err(|error| SpecError::Yaml(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn schemas_declare_times_without_an_offset() {
+        let spec = super::api_spec().unwrap();
+        let schemas = serde_json::to_string(&spec.components.unwrap().schemas).unwrap();
+        assert!(schemas.contains(r#""format":"date-time-local""#));
+        assert!(!schemas.contains(r#""format":"date-time""#));
+    }
+
+    #[test]
+    fn only_request_schemas_forbid_unknown_fields() {
+        let spec = serde_json::to_value(super::api_spec().unwrap()).unwrap();
+        let schemas = &spec["components"]["schemas"];
+        assert_eq!(
+            schemas["CreateTriggerRequest"]["additionalProperties"],
+            false
+        );
+        assert!(schemas["TriggerOut"]["additionalProperties"].is_null());
+    }
 }

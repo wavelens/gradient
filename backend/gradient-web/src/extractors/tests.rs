@@ -69,6 +69,17 @@ async fn other_malformed_json_stays_json_parsing() {
 }
 
 #[tokio::test]
+async fn unknown_fields_are_refused_by_name() {
+    let (code, message) =
+        rejection(r#"{"name": "my-project", "displayname": "x", "tag": 1}"#).await;
+    assert_eq!(code, ErrorCode::JSON_PARSING);
+    assert!(
+        message.contains("Unknown fields displayname, tag"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn valid_names_are_accepted() {
     let request = Request::builder()
         .header(CONTENT_TYPE, "application/json")

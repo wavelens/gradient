@@ -90,12 +90,14 @@ async fn instance_with_project_and_cache() -> Instance {
 
 impl Instance {
     async fn create(&self, kind: &str, name: &str, auth: &str) -> TestResponse {
+        let mut body = json!({ "name": name, "display_name": "New", "description": "" });
+        if kind == "caches" {
+            body["priority"] = json!(40);
+        }
         self.server
             .put(&format!("/api/v1/{kind}"))
             .add_header("authorization", auth)
-            .json(&json!({
-                "name": name, "display_name": "New", "description": "", "priority": 40,
-            }))
+            .json(&body)
             .await
     }
 

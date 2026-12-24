@@ -22,7 +22,7 @@ max-examples = 5
 [phases.stateful]
 enabled = false
 
-# Known issues remain. Timestamps are NaiveDateTime values from chrono with no UTC offset. The specification label for these values is RFC 3339 date-time. Format checks stay off until the server can send an offset. Some operations reject input that conforms to the schema. No rules for those inputs exist in the schema. These operations cover checks for resource names, display names, URL schemes for workers, names of webhook events, version strings, integer ranges, cross-field checks, and saved state. The schema does not include name rules. Builds of the CLI client for that specification fail at tag `pattern`.
+# Known issues remain. The timestamps lack a UTC offset and use the date-time-local format that the checker doesn't recognize. Format checks stay off. Some operations reject input that conforms to the schema. No rules for those inputs exist in the schema. These operations cover checks for resource names, display names, URL schemes for workers, names of webhook events, version strings, integer ranges, cross-field checks, and saved state. The schema does not include name rules. Builds of the CLI client for that specification fail at tag `pattern`.
 [checks.response_schema_conformance]
 validate-formats = false
 
@@ -44,6 +44,7 @@ include-operation-id = [
   "createServerNotice",
   "createTask",
   "createTaskAction",
+  "createTaskTrigger",
   "createTeam",
   "createTeamGitHostConnection",
   "createTeamWebhook",
@@ -53,11 +54,14 @@ include-operation-id = [
   "exportState",
   "grantProjectTeam",
   "listEvaluationBuilds",
+  "patchCacheKey",
   "patchCacheMember",
   "patchInstanceGitHostConnection",
   "patchProjectGitHostConnection",
+  "patchProjectKey",
   "patchTeamGitHostConnection",
   "patchTeamMember",
+  "patchUpstreamCache",
   "patchUserSettings",
   "putUserSeenVersion",
   "registerProjectWorker",
@@ -70,6 +74,7 @@ include-operation-id = [
   "updateProjectNotice",
   "updateProjectWebhook",
   "updateServerNotice",
+  "updateTaskTrigger",
   "updateTeamWebhook",
 ]
 checks.positive_data_acceptance.enabled = false

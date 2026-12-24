@@ -55,7 +55,7 @@ async fn an_admin_of_a_state_managed_team_registers_a_worker_and_sees_its_token_
     let res = server
         .post("/api/v1/teams/platform/workers")
         .add_header("authorization", auth)
-        .json(&json!({ "worker_id": worker_id(), "display_name": "Builder" }))
+        .json(&json!({ "display_name": "Builder" }))
         .await;
 
     res.assert_status_ok();

@@ -3746,6 +3746,8 @@ paths:
         the first line. Hand- and CLI-friendly; the frontend also uses this as its
         lazy fetch path.
 
+        The response has at most 10000 lines. Request the next range to read further.
+
         **Access:** Same as `GET /builds/{build}/log`.
       operationId: getBuildLogLines
       parameters:
@@ -7160,7 +7162,7 @@ paths:
       tags:
       - evals
       summary: Evaluation action
-      description: Run actions on an evaluation. `"abort"` can cancel all in-progress and queued builds and exec jobs. Exec jobs in a phase that starts with `gradient-phase --abort finish` continue to run until that phase ends. With `"force_abort"`, those jobs stop immediately as well. Callers need the `triggerEvaluation` permission on the project, or superuser access.
+      description: Run actions on an evaluation. `"abort"` can cancel all in-progress and queued builds and exec jobs. Exec jobs in a phase that starts with `gradient-phase --abort finish` continue to run until that phase ends. With `"force_abort"`, those jobs stop immediately as well. Callers need the `triggerEvaluation` permission on the project, or superuser access. The endpoint can return 409 if the evaluation already finished. Callers can still use `"force_abort"` after an abort, because exec jobs can continue running until the end of the current phase.
       operationId: postEvaluation
       parameters:
       - name: evaluation
@@ -8639,7 +8641,7 @@ paths:
         the caller's scope (superuser = all projects, member = own + public projects,
         anonymous = public projects). Unknown metrics or out-of-scope projects return 404.
 
-        `from` and `to` are RFC 3339 timestamps. The default for `to` is the current time. The default for `from` is 2000 buckets before `to`. A longer range or an unreadable timestamp can return 400.
+        The points start 30 days before `to` or before now when `from` is absent.
       operationId: getMetricsQuery
       parameters:
       - name: metric
@@ -18856,6 +18858,7 @@ components:
       properties:
         force:
           type: boolean
+      additionalProperties: false
     AbortReason:
       type: string
       enum:
@@ -18876,6 +18879,7 @@ components:
       properties:
         active:
           type: boolean
+      additionalProperties: false
     ActionConfig:
       oneOf:
       - type: object
@@ -19007,7 +19011,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         last_delivery:
           oneOf:
           - $ref: '#/components/schemas/DeliveryListItem'
@@ -19018,10 +19022,10 @@ components:
           - type: 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         updated_at:
           type: string
-          format: date-time
+          format: date-time-local
     Activity:
       type: object
       required:
@@ -19059,6 +19063,7 @@ components:
           type: string
         add_as_member_immediately:
           type: boolean
+      additionalProperties: false
     AddNixChannelRequest:
       type: object
       required:
@@ -19069,6 +19074,7 @@ components:
           type: string
         url:
           type: string
+      additionalProperties: false
     AddTeamMemberRequest:
       type: object
       required:
@@ -19081,6 +19087,7 @@ components:
           $ref: '#/components/schemas/TeamRole'
         add_as_member_immediately:
           type: boolean
+      additionalProperties: false
     AddUpstreamRequest:
       oneOf:
       - type: object
@@ -19213,17 +19220,17 @@ components:
           type: string
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         started_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         finished_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         progress: {}
         checkpoint:
           type:
@@ -19372,6 +19379,7 @@ components:
       properties:
         name:
           type: string
+      additionalProperties: false
     ApiKeyVisibleProjectOrCacheWithPermissions:
       type: object
       required:
@@ -19411,6 +19419,7 @@ components:
           oneOf:
           - $ref: '#/components/schemas/CacheSubscriptionMode'
           - type: 'null'
+      additionalProperties: false
     ArtefactTree:
       type: object
       required:
@@ -19422,7 +19431,7 @@ components:
           $ref: '#/components/schemas/EvaluationId'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         entry_points:
           type: array
           items:
@@ -19610,6 +19619,7 @@ components:
           type: string
         commit:
           type: string
+      additionalProperties: false
     Binary:
       type: string
       format: binary
@@ -20018,12 +20028,12 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         finished_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         worker:
           type:
           - string
@@ -20078,7 +20088,7 @@ components:
           type: boolean
         updated_at:
           type: string
-          format: date-time
+          format: date-time-local
         build_time_ms:
           type:
           - integer
@@ -20088,7 +20098,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         dispatched_job:
           oneOf:
           - $ref: '#/components/schemas/DispatchedJobId'
@@ -20263,10 +20273,10 @@ components:
           type: boolean
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         updated_at:
           type: string
-          format: date-time
+          format: date-time-local
         progress:
           oneOf:
           - $ref: '#/components/schemas/BuildProgress'
@@ -20349,7 +20359,7 @@ components:
           - type: 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         managed:
           type: boolean
         max_storage_gb:
@@ -20415,7 +20425,7 @@ components:
           type: string
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         retired:
           type: array
           items:
@@ -20472,7 +20482,7 @@ components:
           - type: 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         managed:
           type: boolean
         owner_team:
@@ -20704,6 +20714,7 @@ components:
           type: string
         role:
           type: string
+      additionalProperties: false
     ChangeUserPasswordRequest:
       type: object
       required:
@@ -20714,6 +20725,7 @@ components:
           type: string
         new_password:
           type: string
+      additionalProperties: false
     ChangedFilePathFilter:
       type: object
       properties:
@@ -20745,7 +20757,7 @@ components:
           $ref: '#/components/schemas/EvaluationStatus'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         total_builds:
           type: integer
           format: int64
@@ -20770,7 +20782,7 @@ components:
           type: string
         advanced_at:
           type: string
-          format: date-time
+          format: date-time-local
         has_default_nix:
           type: boolean
         tarball_url:
@@ -20794,12 +20806,12 @@ components:
           format: int32
         next_attempt_at:
           type: string
-          format: date-time
+          format: date-time-local
         failed_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
     CheckCacheUrlRequest:
       type: object
       required:
@@ -20807,6 +20819,7 @@ components:
       properties:
         url:
           type: string
+      additionalProperties: false
     CheckRepositoryRequest:
       type: object
       properties:
@@ -20814,6 +20827,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     CheckUsernameRequest:
       type: object
       required:
@@ -20821,6 +20835,7 @@ components:
       properties:
         username:
           type: string
+      additionalProperties: false
     ChunkReceived:
       type: object
       required:
@@ -20839,6 +20854,7 @@ components:
           type: string
         allow_superuser:
           type: boolean
+      additionalProperties: false
     CliDeviceDenyRequest:
       type: object
       required:
@@ -20846,6 +20862,7 @@ components:
       properties:
         user_code:
           type: string
+      additionalProperties: false
     CliDeviceInfoResponse:
       type: object
       required:
@@ -20857,7 +20874,7 @@ components:
           type: string
         expires_at:
           type: string
-          format: date-time
+          format: date-time-local
         user_agent:
           type:
           - string
@@ -20875,6 +20892,7 @@ components:
       properties:
         device_code:
           type: string
+      additionalProperties: false
     CliDeviceStartResponse:
       type: object
       required:
@@ -21120,7 +21138,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
     CommitAttributeEvaluation:
       type: object
       required:
@@ -21167,6 +21185,7 @@ components:
         state:
           type: string
           description: '`state` from the redirect of the Git host.'
+      additionalProperties: false
     CompletedGitHostOAuthConnection:
       type: object
       required:
@@ -21221,7 +21240,7 @@ components:
           type: string
         at:
           type: string
-          format: date-time
+          format: date-time-local
         direction:
           $ref: '#/components/schemas/ConnectionDirection'
         before_auth:
@@ -21244,6 +21263,7 @@ components:
           - 'null'
         token:
           type: string
+      additionalProperties: false
     ConnectionResponse:
       type: object
       required:
@@ -21307,6 +21327,7 @@ components:
             type: string
         active:
           type: boolean
+      additionalProperties: false
     CreateActionResponse:
       type: object
       required:
@@ -21365,6 +21386,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     CreateGitHostConnectionRequest:
       type: object
       required:
@@ -21421,6 +21443,7 @@ components:
           - $ref: '#/components/schemas/AutoAddedTaskDefaults'
             description: Only GitHub App connections accept this field. This field can configure tasks that Gradient can add later to new repositories. Omit this field to use server defaults. `post_request` triggers need a secret and fail validation.
           - type: 'null'
+      additionalProperties: false
     CreateNoticeRequest:
       type: object
       required:
@@ -21437,12 +21460,13 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         show_until:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
+      additionalProperties: false
     CreatePermission:
       type: string
       enum:
@@ -21476,6 +21500,7 @@ components:
           type: string
         public_key:
           type: string
+      additionalProperties: false
     CreatePullRequestRequest:
       type: object
       required:
@@ -21502,6 +21527,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     CreateRepositoryGrantRequest:
       type: object
       required:
@@ -21516,6 +21542,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     CreateRoleRequest:
       type: object
       required:
@@ -21528,6 +21555,7 @@ components:
           type: array
           items:
             type: string
+      additionalProperties: false
     CreateSshKeyRequest:
       type: object
       required:
@@ -21538,6 +21566,7 @@ components:
           type: string
         public_key:
           type: string
+      additionalProperties: false
     CreateTriggerRequest:
       type: object
       required:
@@ -21547,6 +21576,7 @@ components:
           $ref: '#/components/schemas/TriggerConfig'
         active:
           type: boolean
+      additionalProperties: false
     CreateWebhookRequest:
       type: object
       required:
@@ -21564,6 +21594,7 @@ components:
             type: string
         active:
           type: boolean
+      additionalProperties: false
     CreateWebhookResponse:
       type: object
       required:
@@ -21720,6 +21751,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     DeletedResponse:
       type: object
       required:
@@ -21782,7 +21814,7 @@ components:
           format: int32
         delivered_at:
           type: string
-          format: date-time
+          format: date-time-local
         can_resend:
           type: boolean
           default: false
@@ -21816,7 +21848,7 @@ components:
           format: int32
         delivered_at:
           type: string
-          format: date-time
+          format: date-time-local
         can_resend:
           type: boolean
           default: false
@@ -21850,7 +21882,7 @@ components:
           format: int32
         delivered_at:
           type: string
-          format: date-time
+          format: date-time-local
         can_resend:
           type: boolean
           default: false
@@ -21904,7 +21936,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
     DependencyUse:
       type: string
       description: |-
@@ -21986,6 +22018,7 @@ components:
           oneOf:
           - $ref: '#/components/schemas/BaseCommitRequest'
           - type: 'null'
+      additionalProperties: false
     DispatchResponse:
       type: object
       required:
@@ -22219,6 +22252,7 @@ components:
           $ref: '#/components/schemas/DisplayName'
         branch:
           type: string
+      additionalProperties: false
     DurationsHeatmap:
       type: object
       required:
@@ -22318,7 +22352,7 @@ components:
           $ref: '#/components/schemas/BuildJobId'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         build_status:
           $ref: '#/components/schemas/BuildStatus'
         build_time_ms:
@@ -22406,7 +22440,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         deps:
           $ref: '#/components/schemas/BuildStatusCounts'
         deps_total:
@@ -22428,7 +22462,7 @@ components:
           type: boolean
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
     ErrorResponseBody:
       type: object
       required:
@@ -22469,6 +22503,7 @@ components:
           oneOf:
           - $ref: '#/components/schemas/WalkMode'
           - type: 'null'
+      additionalProperties: false
     EvaluationAbortReplacementRetryPhaseStartsAndExpectedDuration:
       type: object
       required:
@@ -22569,7 +22604,7 @@ components:
           - 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         entry_points:
           type: array
           items:
@@ -22581,22 +22616,22 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         eval_flake:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         eval_derivation:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         building:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
     EvaluationProgress:
       oneOf:
       - type: object
@@ -22680,20 +22715,20 @@ components:
             - type: 'null'
           created_at:
             type: string
-            format: date-time
+            format: date-time-local
           started_at:
             type:
             - string
             - 'null'
-            format: date-time
+            format: date-time-local
           finished_at:
             type:
             - string
             - 'null'
-            format: date-time
+            format: date-time-local
           updated_at:
             type: string
-            format: date-time
+            format: date-time-local
           error_count:
             type: integer
             format: int64
@@ -22835,20 +22870,20 @@ components:
             type: boolean
           created_at:
             type: string
-            format: date-time
+            format: date-time-local
           started_at:
             type:
             - string
             - 'null'
-            format: date-time
+            format: date-time-local
           finished_at:
             type:
             - string
             - 'null'
-            format: date-time
+            format: date-time-local
           updated_at:
             type: string
-            format: date-time
+            format: date-time-local
           progress:
             oneOf:
             - $ref: '#/components/schemas/EvaluationProgress'
@@ -22887,17 +22922,17 @@ components:
           type: string
         started_at:
           type: string
-          format: date-time
+          format: date-time-local
         program_started_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         ended_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         end_reason:
           oneOf:
           - $ref: '#/components/schemas/AttemptEndReason'
@@ -23045,10 +23080,10 @@ components:
           type: string
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         updated_at:
           type: string
-          format: date-time
+          format: date-time-local
     ExecJobPhaseView:
       type: object
       required:
@@ -23065,7 +23100,7 @@ components:
           type: boolean
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
     ExecJobPullRequestView:
       type: object
       required:
@@ -23086,7 +23121,7 @@ components:
           $ref: '#/components/schemas/GitHostConnectionId'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
     ExecJobResponse:
       type: object
       required:
@@ -23208,7 +23243,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         program_exit_code:
           type:
           - integer
@@ -23216,17 +23251,17 @@ components:
           format: int32
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         started_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         finished_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         worker:
           type:
           - string
@@ -23337,7 +23372,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         program_exit_code:
           type:
           - integer
@@ -23347,7 +23382,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         last_phase:
           type:
           - string
@@ -23377,10 +23412,10 @@ components:
           format: int32
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         expires_at:
           type: string
-          format: date-time
+          format: date-time-local
         revoked:
           type: boolean
     ExecOffer:
@@ -23810,10 +23845,10 @@ components:
           - 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         updated_at:
           type: string
-          format: date-time
+          format: date-time-local
     GetUserSettingsResponse:
       type: object
       required:
@@ -23924,7 +23959,7 @@ components:
             - type: 'null'
           created_at:
             type: string
-            format: date-time
+            format: date-time-local
           generated_secret:
             type:
             - string
@@ -23985,7 +24020,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         access_token_refreshes_automatically:
           type: boolean
           default: false
@@ -24004,7 +24039,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         last_status_post:
           oneOf:
           - $ref: '#/components/schemas/TaskCommitStatusPostAttempt'
@@ -24082,7 +24117,7 @@ components:
           type: string
         updated_at:
           type: string
-          format: date-time
+          format: date-time-local
     GitSshHostKeyResponse:
       type: object
       required:
@@ -24110,12 +24145,12 @@ components:
           type: string
         learned_at:
           type: string
-          format: date-time
+          format: date-time-local
         changed_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         different_key_fingerprint:
           type:
           - string
@@ -24137,6 +24172,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     GithubAppManifestResponse:
       type: object
       required:
@@ -24208,6 +24244,7 @@ components:
           type: string
         role:
           type: string
+      additionalProperties: false
     GrantProjectRequest:
       type: object
       required:
@@ -24223,6 +24260,7 @@ components:
           type: boolean
         workers:
           type: boolean
+      additionalProperties: false
     GraphDirection:
       type: string
       enum:
@@ -24324,17 +24362,17 @@ components:
           format: int64
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         started_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         finished_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
     HitKind:
       type: string
       enum:
@@ -24462,7 +24500,7 @@ components:
           format: int32
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
     IncomingWebhookResponse:
       type: object
       required:
@@ -24529,6 +24567,7 @@ components:
           type: string
         url:
           type: string
+      additionalProperties: false
     InviteItem:
       type: object
       required:
@@ -24560,10 +24599,10 @@ components:
           - 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         expires_at:
           type: string
-          format: date-time
+          format: date-time-local
     InviteKind:
       type: string
       enum:
@@ -24577,6 +24616,7 @@ components:
       properties:
         token:
           type: string
+      additionalProperties: false
     JobCountsResponse:
       type: object
       required:
@@ -24725,12 +24765,12 @@ components:
           - 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         last_used_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         managed:
           type: boolean
     LabelledPoint:
@@ -24780,7 +24820,7 @@ components:
           type: string
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         waiting_reason:
           oneOf:
           - $ref: '#/components/schemas/WaitingReason'
@@ -25038,6 +25078,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     MakeEvaluationRequest:
       type: object
       required:
@@ -25045,6 +25086,7 @@ components:
       properties:
         method:
           $ref: '#/components/schemas/EvaluationAction'
+      additionalProperties: false
     MakeLoginRequest:
       type: object
       required:
@@ -25057,6 +25099,7 @@ components:
           type: string
         remember_me:
           type: boolean
+      additionalProperties: false
     MakeProjectRequest:
       type: object
       properties:
@@ -25086,6 +25129,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     MakeTaskRequest:
       type: object
       required:
@@ -25163,6 +25207,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     MakeTeamRequest:
       type: object
       required:
@@ -25173,6 +25218,7 @@ components:
           $ref: '#/components/schemas/IndexName'
         display_name:
           $ref: '#/components/schemas/DisplayName'
+      additionalProperties: false
     MakeUserRequest:
       type: object
       required:
@@ -25189,6 +25235,7 @@ components:
           type: string
         password:
           type: string
+      additionalProperties: false
     ManifestEntry:
       type: object
       required:
@@ -25203,6 +25250,7 @@ components:
         size:
           type: integer
           format: int64
+      additionalProperties: false
     ManifestRequest:
       type: object
       required:
@@ -25215,6 +25263,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ManifestEntry'
+      additionalProperties: false
     ManifestResponse:
       type: object
       required:
@@ -25334,6 +25383,7 @@ components:
           type: array
           items:
             type: string
+      additionalProperties: false
     MissingNarsResponse:
       type: object
       required:
@@ -25437,12 +25487,12 @@ components:
           - 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         last_fetched_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         fetch_count:
           type: integer
           format: int64
@@ -25452,7 +25502,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         pinned_by_username:
           type:
           - string
@@ -25497,12 +25547,12 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         oldest_fetched_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
     NarStoreKind:
       type: string
       enum:
@@ -25536,17 +25586,17 @@ components:
           format: int64
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         last_fetched_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         pinned_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         pinned_by_username:
           type:
           - string
@@ -25564,6 +25614,7 @@ components:
         nar:
           type: string
           format: binary
+      additionalProperties: false
     NarinfoPart:
       type: object
       required:
@@ -25593,6 +25644,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     NixCacheInfo:
       type: object
       required:
@@ -25706,7 +25758,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         latest_error:
           type:
           - string
@@ -25733,13 +25785,14 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         show_until:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
           description: To keep the end time, omit the field. To show the notice with no end time, send null.
+      additionalProperties: false
     NoticeResponse:
       type: object
       required:
@@ -25764,22 +25817,22 @@ components:
           type: string
         show_from:
           type: string
-          format: date-time
+          format: date-time-local
         show_until:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         created_by:
           type:
           - string
           - 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         updated_at:
           type: string
-          format: date-time
+          format: date-time-local
     NoticeScope:
       type: string
       enum:
@@ -26042,6 +26095,7 @@ components:
       properties:
         loginname:
           type: string
+      additionalProperties: false
     PatchApiKeyRequest:
       type: object
       properties:
@@ -26087,6 +26141,7 @@ components:
       properties:
         role:
           type: string
+      additionalProperties: false
     PatchCacheRequest:
       type: object
       properties:
@@ -26191,6 +26246,7 @@ components:
           - $ref: '#/components/schemas/AutoAddedTaskDefaults'
             description: Omit this field to keep the current defaults. Defaults in this field replace all three values of tasks that are later added by Gradient for new repositories. Existing tasks keep their values. `post_request` triggers need a secret, so they fail validation.
           - type: 'null'
+      additionalProperties: false
     PatchHttpUpstreamCredentialRequest:
       oneOf:
       - type: object
@@ -26253,6 +26309,7 @@ components:
           type:
           - boolean
           - 'null'
+      additionalProperties: false
     PatchProjectNixChannelRequest:
       type: object
       required:
@@ -26260,6 +26317,7 @@ components:
       properties:
         url:
           type: string
+      additionalProperties: false
     PatchProjectRequest:
       type: object
       properties:
@@ -26299,6 +26357,7 @@ components:
           - string
           - 'null'
           description: Omitted fields leave the owner team unchanged. A team name can set the owner team. JSON null can clear the owner team.
+      additionalProperties: false
     PatchRequest:
       type: object
       required:
@@ -26321,6 +26380,7 @@ components:
           - 'null'
           items:
             type: string
+      additionalProperties: false
     PatchTaskRequest:
       type: object
       properties:
@@ -26395,6 +26455,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     PatchTeamRequest:
       type: object
       properties:
@@ -26422,6 +26483,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     PatchUpstreamRequest:
       type: object
       properties:
@@ -26461,6 +26523,7 @@ components:
           oneOf:
           - $ref: '#/components/schemas/PatchHttpUpstreamCredentialRequest'
           - type: 'null'
+      additionalProperties: false
     PatchUserSettingsRequest:
       type: object
       properties:
@@ -26480,6 +26543,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     PatchWorkerRequest:
       type: object
       properties:
@@ -26515,6 +26579,7 @@ components:
           type:
           - boolean
           - 'null'
+      additionalProperties: false
     PendingForkCommit:
       type: object
       required:
@@ -26539,7 +26604,7 @@ components:
           - 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
     PendingInstallation:
       type: object
       required:
@@ -26555,7 +26620,7 @@ components:
           - 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
     PendingInvitationItem:
       type: object
       required:
@@ -26573,10 +26638,10 @@ components:
           type: string
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         expires_at:
           type: string
-          format: date-time
+          format: date-time-local
     PendingJobDetail:
       type: object
       required:
@@ -26883,7 +26948,7 @@ components:
           - 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
     ProjectPermissions:
       type: object
       required:
@@ -26990,7 +27055,7 @@ components:
           - type: 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         role:
           type:
           - string
@@ -27017,7 +27082,7 @@ components:
           type: string
         updated_at:
           type: string
-          format: date-time
+          format: date-time-local
         updated_by:
           type:
           - string
@@ -27048,12 +27113,12 @@ components:
             type: string
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         last_used_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         created_by:
           type:
           - string
@@ -27134,7 +27199,7 @@ components:
           - type: 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         running_evaluations:
           type: integer
           format: int64
@@ -27204,7 +27269,7 @@ components:
             type: string
           registered_at:
             type: string
-            format: date-time
+            format: date-time-local
           active:
             type: boolean
           url:
@@ -27280,7 +27345,7 @@ components:
           type: string
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
     PullRequestApprovalId:
       type: string
       format: uuid
@@ -27305,6 +27370,7 @@ components:
       properties:
         value:
           type: string
+      additionalProperties: false
     QueueSummary:
       type: object
       required:
@@ -27430,7 +27496,7 @@ components:
           default: null
         recorded_at:
           type: string
-          format: date-time
+          format: date-time-local
           default: 1970-01-01T00:00:00
     RecapProject:
       type: object
@@ -27474,6 +27540,7 @@ components:
           type: boolean
         enable_build:
           type: boolean
+      additionalProperties: false
     RemoveMemberRequest:
       type: object
       required:
@@ -27481,6 +27548,7 @@ components:
       properties:
         user:
           type: string
+      additionalProperties: false
     RemoveTeamMemberRequest:
       type: object
       required:
@@ -27488,6 +27556,7 @@ components:
       properties:
         user:
           type: string
+      additionalProperties: false
     ReportGap:
       type: object
       properties:
@@ -27513,6 +27582,7 @@ components:
       properties:
         repository:
           type: string
+      additionalProperties: false
     RepositoryFetchStatus:
       type: object
       required:
@@ -27521,12 +27591,12 @@ components:
       properties:
         checked_at:
           type: string
-          format: date-time
+          format: date-time-local
         ok_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         failed:
           type: boolean
         error:
@@ -27586,7 +27656,7 @@ components:
           - type: 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
     RepositoryGrantSource:
       type: string
       enum:
@@ -27610,6 +27680,7 @@ components:
           type: string
         new_password:
           type: string
+      additionalProperties: false
     ResourceKind:
       type: string
       enum:
@@ -27628,10 +27699,10 @@ components:
           type: string
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         retired_at:
           type: string
-          format: date-time
+          format: date-time-local
     RevokeInvitationRequest:
       type: object
       required:
@@ -27639,6 +27710,7 @@ components:
       properties:
         user:
           type: string
+      additionalProperties: false
     RevokedUserAccessCounts:
       type: object
       required:
@@ -27838,6 +27910,7 @@ components:
             type: integer
             format: int32
             minimum: 0
+      additionalProperties: false
     SaveGitHttpsCredentialRequestBody:
       type: object
       required:
@@ -27851,6 +27924,7 @@ components:
           type: string
         password:
           type: string
+      additionalProperties: false
     SaveHostKeyRequestBody:
       type: object
       required:
@@ -27866,6 +27940,7 @@ components:
           minimum: 0
         public_key:
           type: string
+      additionalProperties: false
     ScannedHostKey:
       type: object
       required:
@@ -27967,6 +28042,7 @@ components:
       properties:
         version:
           type: string
+      additionalProperties: false
     SeriesPoint:
       type: object
       required:
@@ -28131,6 +28207,7 @@ components:
       properties:
         enabled:
           type: boolean
+      additionalProperties: false
     SkippedTask:
       type: object
       required:
@@ -28184,6 +28261,7 @@ components:
           oneOf:
           - $ref: '#/components/schemas/BaseCommitRequest'
           - type: 'null'
+      additionalProperties: false
     SourceUploadForm:
       type: object
       required:
@@ -28196,6 +28274,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     SshKeyId:
       type: string
       format: uuid
@@ -28215,12 +28294,12 @@ components:
           type: string
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         last_used_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
     StarredNames:
       type: object
       required:
@@ -28286,7 +28365,7 @@ components:
           $ref: '#/components/schemas/EvaluationStatus'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
     StorageMetricPoint:
       type: object
       required:
@@ -28351,6 +28430,7 @@ components:
           oneOf:
           - $ref: '#/components/schemas/CacheSubscriptionMode'
           - type: 'null'
+      additionalProperties: false
     SubscriptionRequestItem:
       type: object
       required:
@@ -28380,7 +28460,7 @@ components:
           - 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
     SubscriptionStatus:
       type: string
       enum:
@@ -28499,7 +28579,7 @@ components:
           - 'null'
         delivered_at:
           type: string
-          format: date-time
+          format: date-time-local
         can_resend:
           type: boolean
           default: false
@@ -28519,7 +28599,7 @@ components:
           $ref: '#/components/schemas/ChannelUpdateId'
         advanced_at:
           type: string
-          format: date-time
+          format: date-time-local
     TaskDetailsResponse:
       type: object
       required:
@@ -28558,7 +28638,7 @@ components:
           type: boolean
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         keep_evaluations:
           type: integer
           format: int32
@@ -28566,7 +28646,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         repository_fetch:
           oneOf:
           - $ref: '#/components/schemas/RepositoryFetchStatus'
@@ -28581,7 +28661,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         queue:
           $ref: '#/components/schemas/QueueSummary'
         last_evaluations:
@@ -28650,7 +28730,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         action:
           oneOf:
           - $ref: '#/components/schemas/TaskGitHostChainStepAction'
@@ -28807,7 +28887,7 @@ components:
           $ref: '#/components/schemas/EvaluationId'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         build_time_total_ms:
           type: integer
           format: int64
@@ -28857,6 +28937,7 @@ components:
           - type: 'null'
         report_status:
           type: boolean
+      additionalProperties: false
     TaskRepositoryFetchStatus:
       type: string
       enum:
@@ -28983,7 +29064,7 @@ components:
           - type: 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         managed:
           type: boolean
         keep_evaluations:
@@ -29023,7 +29104,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         can_edit:
           type: boolean
         can_trigger:
@@ -29116,7 +29197,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         packages:
           type: integer
           format: int64
@@ -29288,6 +29369,7 @@ components:
           type: string
         role:
           $ref: '#/components/schemas/TeamRole'
+      additionalProperties: false
     TeamMemberSource:
       type: string
       enum:
@@ -29373,7 +29455,7 @@ components:
           - 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
     TeamResponse:
       type: object
       required:
@@ -29454,7 +29536,7 @@ components:
             type: string
           registered_at:
             type: string
-            format: date-time
+            format: date-time-local
           active:
             type: boolean
           managed:
@@ -29523,6 +29605,7 @@ components:
       properties:
         project:
           type: string
+      additionalProperties: false
     TriggerConfig:
       oneOf:
       - allOf:
@@ -29676,13 +29759,13 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         updated_at:
           type: string
-          format: date-time
+          format: date-time-local
         has_secret:
           type: boolean
         post_request_url:
@@ -29740,6 +29823,7 @@ components:
           type:
           - boolean
           - 'null'
+      additionalProperties: false
     UpdateAllWorkersRequest:
       type: object
       required:
@@ -29747,6 +29831,7 @@ components:
       properties:
         draining:
           type: boolean
+      additionalProperties: false
     UpdateCacheSubscriptionRequest:
       type: object
       properties:
@@ -29755,6 +29840,7 @@ components:
           - boolean
           - 'null'
           description: 'Left out: on for a subscription that writes to the cache, off for a read-only one.'
+      additionalProperties: false
     UpdateFlakeInputOverrideRequest:
       type: object
       properties:
@@ -29766,6 +29852,7 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
     UpdateTriggerRequest:
       type: object
       properties:
@@ -29777,6 +29864,7 @@ components:
           type:
           - boolean
           - 'null'
+      additionalProperties: false
     UpdateWebhookRequest:
       type: object
       properties:
@@ -29799,6 +29887,7 @@ components:
           type:
           - boolean
           - 'null'
+      additionalProperties: false
     UpdateWorkerRequest:
       type: object
       properties:
@@ -29806,6 +29895,7 @@ components:
           type:
           - boolean
           - 'null'
+      additionalProperties: false
     UploadSessionId:
       type: string
       format: uuid
@@ -29928,6 +30018,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/InputOverrideBody'
+      additionalProperties: false
     UserAccessSummary:
       type: object
       required:
@@ -30277,7 +30368,7 @@ components:
           type: boolean
         delivered_at:
           type: string
-          format: date-time
+          format: date-time-local
         response_status:
           type:
           - integer
@@ -30317,7 +30408,7 @@ components:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
         last_delivery:
           oneOf:
           - $ref: '#/components/schemas/WebhookNewestDeliveryAttemptSummary'
@@ -30328,10 +30419,10 @@ components:
           - type: 'null'
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         updated_at:
           type: string
-          format: date-time
+          format: date-time-local
     WebhookScope:
       type: string
       enum:
@@ -30357,12 +30448,12 @@ components:
       properties:
         connected_at:
           type: string
-          format: date-time
+          format: date-time-local
         disconnected_at:
           type:
           - string
           - 'null'
-          format: date-time
+          format: date-time-local
     WorkerInfo:
       type: object
       required:
@@ -30594,7 +30685,7 @@ components:
       properties:
         at:
           type: string
-          format: date-time
+          format: date-time-local
         cpu_usage_pct:
           type:
           - number
@@ -30732,7 +30823,7 @@ components:
           format: int32
         created_at:
           type: string
-          format: date-time
+          format: date-time-local
         data_since:
           type: string
           format: date

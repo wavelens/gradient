@@ -690,6 +690,7 @@ pub struct TriggerOut {
 
 #[derive(Deserialize, Serialize, Debug, ToSchema)]
 pub struct CreateTriggerRequest {
+    #[serde(deserialize_with = "crate::triggers::deserialize_strict_trigger_config")]
     pub config: TriggerConfig,
     #[serde(default = "default_true")]
     pub active: bool,
@@ -697,7 +698,11 @@ pub struct CreateTriggerRequest {
 
 #[derive(Deserialize, Serialize, Debug, ToSchema)]
 pub struct UpdateTriggerRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::triggers::deserialize_strict_trigger_config"
+    )]
     pub config: Option<TriggerConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
