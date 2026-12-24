@@ -65,11 +65,8 @@ impl Scheduler {
         let (waiting_attempts, mut jobs_waiting_for_nodes, mut unknown) = self
             .mark_takeover_waiting(worker_id, connection, unmoved)
             .await;
-        let mut held = self.reclaim_held(worker_id, &listed).await;
-        self.requeue_revoked(worker_id, &std::mem::take(&mut held.revoked))
-            .await;
-        self.report_lost_members(std::mem::take(&mut held.revoked_cluster_members))
-            .await;
+        let held = self.reclaim_held(worker_id, &listed).await;
+        self.requeue_revoked_jobs(worker_id, &held.revoked).await;
         let rows = match assignment_rows(&self.db.worker_db, &held.unresolved).await {
             Ok(rows) => rows,
             Err(e) => {
@@ -99,8 +96,6 @@ impl Scheduler {
             .iter()
             .map(|job| job.assignment_id)
             .collect();
-        let job_keys_taken_back_from_worker: HashSet<String> =
-            restored.revoked.into_iter().map(|(key, _)| key).collect();
         unknown.extend(
             restored
                 .refused
@@ -115,8 +110,7 @@ impl Scheduler {
 
         let mut reattached = held.reattached;
         reattached.extend(settled.restored.into_iter().filter(|job| {
-            !refused_ids.contains(&job.assignment_id)
-                && !job_keys_taken_back_from_worker.contains(&job.job_id)
+            !refused_ids.contains(&job.assignment_id) && !restored.revoked.contains_job(&job.job_id)
         }));
         for attempt in waiting_attempts {
             let own = self.take_over_held_attempt(attempt, Some(worker_id)).await;
@@ -390,13 +384,9 @@ impl Scheduler {
                 warn!(error = %e, %worker_id, "restoring reclaimed jobs did not reach the scheduler");
                 RefusedAndRevokedReattachedJobs::default()
             });
-        self.requeue_revoked(worker_id, &restored.revoked).await;
+        self.requeue_revoked_jobs(worker_id, &restored.revoked)
+            .await;
         restored
-    }
-
-    async fn requeue_revoked(&self, worker_id: &str, revoked: &[(String, DispatchedJobId)]) {
-        let jobs: Vec<DispatchedJobId> = revoked.iter().map(|(_, id)| *id).collect();
-        self.requeue_revoked_jobs(worker_id, &jobs).await;
     }
 
     async fn requeue_unlisted(&self, worker_id: &str, listed: &[DispatchedJobId]) {

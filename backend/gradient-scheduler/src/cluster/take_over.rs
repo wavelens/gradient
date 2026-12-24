@@ -28,7 +28,9 @@ use tracing::warn;
 use super::{AttemptMember, AttemptState, ExecCluster, PendingCluster};
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
-use crate::jobs::{LostMember, PendingJob, Reattached, RefusedAndRevokedReattachedJobs};
+use crate::jobs::{
+    LostMember, PendingJob, Reattached, RefusedAndRevokedReattachedJobs, RevokedJobs,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconnectedWorkerNode {
@@ -322,7 +324,7 @@ impl Scheduler {
                 .await
                 .unwrap_or_else(|_| RefusedAndRevokedReattachedJobs {
                     refused: vec![reattached.clone()],
-                    revoked: Vec::new(),
+                    revoked: RevokedJobs::default(),
                 });
             if !restored.refused.is_empty() || !restored.revoked.is_empty() {
                 lost.push(LostMember {

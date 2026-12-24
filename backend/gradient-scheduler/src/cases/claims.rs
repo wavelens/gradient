@@ -29,7 +29,7 @@ use super::{
     failure, from_now, is_recent, narinfo, output_nar, span, store_path,
     test_derivation_store_file_name, w_all, w_network_build, with_attr, with_output,
 };
-use crate::actor::{INSUFFICIENT_CAPACITY_REASON, PROJECT_ACCESS_LOST_REASON};
+use crate::actor::INSUFFICIENT_CAPACITY_REASON;
 use crate::jobs::{Assignment, AssignmentMessage, DispatchAction};
 use crate::pending_job_input_store_paths::PendingJobInputStorePath;
 use crate::test_jobs::{RESTRICTED_WORKER, TRUSTED_KEY, TrustedSubstitutionsOnly};
@@ -3289,7 +3289,7 @@ async fn c57_a_lost_inputs_committed_is_requeued_after_reconnect() {
 }
 
 #[tokio::test]
-async fn c58_a_worker_that_lost_access_gets_its_waiting_job_withdrawn_at_commit() {
+async fn c58_a_worker_that_lost_access_gets_its_waiting_job_withdrawn_at_once() {
     let chain = chain_with_b_building_on(W1, 1).await;
     let case = &chain.case;
     case.connect(W2, w_all().slots(2)).await;
@@ -3299,15 +3299,16 @@ async fn c58_a_worker_that_lost_access_gets_its_waiting_job_withdrawn_at_commit(
 
     case.replace_authorization(W2, ProjectAccess::no_project_access(), w_all().caps)
         .await;
-    complete_input_build(&chain, W1).await;
-    case.admit_startable_moves().await;
 
     assert_eq!(
         case.last_abort_job_with_reason(W2).await,
-        Some((chain.a.clone(), PROJECT_ACCESS_LOST_REASON.to_owned()))
+        Some((chain.a.clone(), "project deactivated worker".to_owned()))
     );
-    assert!(case.last_inputs_committed(W2).await.is_none());
     assert_eq!(case.job_waits_for_input_commit(W2, &chain.a).await, None);
+
+    complete_input_build(&chain, W1).await;
+    case.admit_startable_moves().await;
+    assert!(case.last_inputs_committed(W2).await.is_none());
     assert!(case.tracked(&chain.a).await, "A queues normally");
     case.check("after the withdrawal").await;
     chain.case.finish().await;

@@ -1242,12 +1242,29 @@ impl Reattached {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LostMember {
     pub attempt: ClusterAttemptId,
     pub assignment_id: DispatchedJobId,
     pub key: String,
     pub job: PendingJob,
+}
+
+#[derive(Debug, Default)]
+pub struct RevokedJobs {
+    pub requeued_jobs: Vec<(String, DispatchedJobId)>,
+    pub cluster_members: Vec<LostMember>,
+}
+
+impl RevokedJobs {
+    pub fn is_empty(&self) -> bool {
+        self.requeued_jobs.is_empty() && self.cluster_members.is_empty()
+    }
+
+    pub fn contains_job(&self, job_id: &str) -> bool {
+        self.requeued_jobs.iter().any(|(key, _)| key == job_id)
+            || self.cluster_members.iter().any(|lost| lost.key == job_id)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1274,14 +1291,13 @@ pub struct HeldReclaim {
     pub reattached: Vec<Reattached>,
     pub unresolved: Vec<DispatchedJobId>,
     pub seeded: Vec<(String, AwaitingReclaim)>,
-    pub revoked: Vec<(String, DispatchedJobId)>,
-    pub revoked_cluster_members: Vec<LostMember>,
+    pub revoked: RevokedJobs,
 }
 
 #[derive(Debug, Default)]
 pub struct RefusedAndRevokedReattachedJobs {
     pub refused: Vec<Reattached>,
-    pub revoked: Vec<(String, DispatchedJobId)>,
+    pub revoked: RevokedJobs,
 }
 
 pub fn reclaim_grace(configured: Duration, exits_at: Option<Instant>, now: Instant) -> Duration {
@@ -2471,6 +2487,12 @@ impl JobTracker {
         if let Some(active) = self.active.get_mut(job_id) {
             active.end_reported = true;
         }
+    }
+
+    pub fn end_reported(&self, job_id: &str) -> bool {
+        self.active
+            .get(job_id)
+            .is_some_and(|active| active.end_reported)
     }
 
     pub fn dispatches_with_reported_end(&self, worker_id: &str) -> Vec<DispatchedJobId> {

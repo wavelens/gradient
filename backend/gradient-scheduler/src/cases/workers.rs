@@ -29,7 +29,7 @@ use super::{
     eval_key, failure, is_recent, output_nar, w_all, w_build, w_eval, w_exec, w_network_build,
     w_network_eval,
 };
-use crate::jobs::PendingJob;
+use crate::jobs::{PendingJob, RevokedJobs};
 use crate::reclaim::Reclaimed;
 
 const W1: &str = "w1";
@@ -2141,7 +2141,11 @@ async fn a_late_revoke_leaves_a_build_another_instance_reclaimed() {
     second.connect_reclaiming(W1, w_all()).await;
     let reclaimed = second.reclaim(W1, &[a1]).await;
 
-    case.scheduler.requeue_revoked_jobs(W1, &[a1]).await;
+    let revoked = RevokedJobs {
+        requeued_jobs: vec![(a.clone(), a1)],
+        cluster_members: Vec::new(),
+    };
+    case.scheduler.requeue_revoked_jobs(W1, &revoked).await;
 
     assert_eq!(reattached_keys(&reclaimed), vec![(a.clone(), a1)]);
     assert_eq!(

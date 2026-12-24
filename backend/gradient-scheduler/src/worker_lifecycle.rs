@@ -20,7 +20,7 @@ use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 use crate::Scheduler;
 use crate::actor::{Registered, Registration, SchedulerMsg, WorkerCapabilities, WorkerMetrics};
 use crate::build;
-use crate::jobs::{AssignmentMessage, AwaitingReclaim, LostMember, reclaim_grace};
+use crate::jobs::{AssignmentMessage, AwaitingReclaim, LostMember, RevokedJobs, reclaim_grace};
 use crate::waiting_state::WaitingRefresh;
 use crate::worker_memory::{WorkerProjectAccessAndCapabilities, WorkerReports};
 use gradient_db::cross_instance_worker_commands::{
@@ -303,10 +303,7 @@ impl Scheduler {
                 anyhow::anyhow!("Worker {worker_id} already connected to this scheduler")
             })?;
         let worker_id = worker_id.as_str();
-        let revoked: Vec<DispatchedJobId> = std::mem::take(&mut registered.revoked)
-            .into_iter()
-            .map(|(_, assignment_id)| assignment_id)
-            .collect();
+        let revoked = std::mem::take(&mut registered.revoked);
         self.requeue_revoked_jobs(worker_id, &revoked).await;
         if let Some(caps) = reports.capabilities {
             self.update_worker_capabilities(worker_id, caps).await;
@@ -395,7 +392,7 @@ impl Scheduler {
             })
         });
         let worker = worker_id.to_owned();
-        let revoked_jobs = self
+        let revoked = self
             .call(|reply| SchedulerMsg::ReplaceWorkerAuthorization {
                 worker,
                 project_access,
@@ -405,22 +402,25 @@ impl Scheduler {
             .await
             .unwrap_or_default();
         debug!(%worker_id, "replaced worker authorization");
-        self.requeue_revoked_jobs(worker_id, &revoked_jobs).await;
+        self.requeue_revoked_jobs(worker_id, &revoked).await;
     }
 
-    pub(crate) async fn requeue_revoked_jobs(
-        &self,
-        worker_id: &str,
-        revoked_jobs: &[DispatchedJobId],
-    ) {
-        if revoked_jobs.is_empty() {
+    pub(crate) async fn requeue_revoked_jobs(&self, worker_id: &str, revoked: &RevokedJobs) {
+        if revoked.is_empty() {
             return;
         }
-        info!(%worker_id, aborted = revoked_jobs.len(), "aborted jobs that the worker can no longer run");
+        let requeued: Vec<DispatchedJobId> = revoked
+            .requeued_jobs
+            .iter()
+            .map(|(_, assignment_id)| *assignment_id)
+            .collect();
+        info!(%worker_id, aborted = requeued.len() + revoked.cluster_members.len(), "aborted jobs that the worker can no longer run");
+        self.report_lost_members(revoked.cluster_members.clone())
+            .await;
         build::close_dispatch_rows_and_requeue_jobs(
             &self.db,
             &self.graph,
-            revoked_jobs,
+            &requeued,
             &Default::default(),
             gradient_graph::OrphanCause::AccessRevoked,
         )

@@ -288,6 +288,40 @@ async fn one_failed_node_restarts_both_from_their_last_phase() {
 }
 
 #[tokio::test]
+async fn a_node_whose_worker_lost_the_project_restarts_both() {
+    let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
+    connect_pair(&case).await;
+    let started = start_pair(&case).await;
+    case.signals(started[0].worker);
+
+    case.replace_authorization(
+        started[1].worker,
+        ProjectAccess::no_project_access(),
+        w_exec(pair_inventory()).caps,
+    )
+    .await;
+
+    assert!(
+        aborts_cluster(case.signals(started[0].worker)),
+        "after 2: the other node stops too"
+    );
+    assert_eq!(
+        case.cluster(cluster).await.status,
+        ClusterJobStatus::Queued,
+        "after 2: the cluster waits for new workers"
+    );
+    let open = case
+        .db
+        .rows::<dispatched_job::Entity>()
+        .await
+        .into_iter()
+        .filter(|row| row.finished_at.is_none())
+        .count();
+    assert_eq!(open, 0, "after 2: no dispatch row stays open");
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn keep_running_lets_node_0_finish_and_the_job_fails() {
     let (case, cluster) = with_queued_cluster(pair_spec(1, true)).await;
     connect_pair(&case).await;

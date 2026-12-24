@@ -26,9 +26,9 @@ use tracing::{info, warn};
 use crate::jobs::{
     AssignDecision, Assignment, AssignmentMessage, AssignmentRecord, AwaitingReclaim,
     BoardActiveJob, CandidateDetail, DispatchAction, HeldReclaim, HigherScoringWorker, JobTracker,
-    PendingBuildJob, PendingJob, PendingJobInfo, Reattached, RefusedAndRevokedReattachedJobs,
-    WorkerJobScore, score_worker_job_by_missing_inputs, visible_to,
-    worker_capability_flags_allow_job,
+    LostMember, PendingBuildJob, PendingJob, PendingJobInfo, Reattached,
+    RefusedAndRevokedReattachedJobs, RevokedJobs, WorkerJobScore,
+    score_worker_job_by_missing_inputs, visible_to, worker_capability_flags_allow_job,
 };
 use crate::storage_backlog::{AssignedJobTransfers, BuildTransfer, TransferLoadSnapshot};
 use crate::uncommitted_job_assignments::{UncommittedJobAssignment, UncommittedJobAssignments};
@@ -99,7 +99,7 @@ pub struct Registration {
 pub struct Registered {
     pub last_seen: Arc<AtomicI64>,
     pub unreclaimed: Vec<(String, AwaitingReclaim)>,
-    pub revoked: Vec<(String, DispatchedJobId)>,
+    pub revoked: RevokedJobs,
 }
 
 pub type WorkerCapabilities = gradient_pool::WorkerProfile;
@@ -153,7 +153,21 @@ pub struct CanceledJobs {
 const WAITING_ASSIGNMENT_ABORT_REASON: &str =
     "The server withdrew the job before the build started on this worker.";
 pub(crate) const INSUFFICIENT_CAPACITY_REASON: &str = "The input uploads finished. The worker no longer had capacity for that job, so the server withdrew the job and requeued the build.";
-pub(crate) const PROJECT_ACCESS_LOST_REASON: &str = "The input uploads finished. The worker no longer had access to the project of that build, so the server withdrew the job and requeued the build.";
+fn job_release_reason(
+    job: &PendingJob,
+    project_access: &ProjectAccess,
+    capabilities: &GradientCapabilities,
+) -> Option<&'static str> {
+    if !project_access.contains(&job.project_id()) {
+        Some("project deactivated worker")
+    } else if !worker_capability_flags_allow_job(job, capabilities) {
+        Some("worker lost a capability needed by this job")
+    } else {
+        None
+    }
+}
+
+const PROJECT_ACCESS_LOST_REASON: &str = "The input uploads finished. The worker no longer had access to the project of that build, so the server withdrew the job and requeued the build.";
 const CLUSTER_JOB_WITHDRAWAL_REASON: &str =
     "The server withdrew the build from this worker because the build was part of a cluster job.";
 pub(crate) const BUILD_ALREADY_TAKEN_REASON: &str =
@@ -234,7 +248,7 @@ pub enum SchedulerMsg {
         worker: String,
         project_access: ProjectAccess,
         capabilities: GradientCapabilities,
-        reply: RpcReplyPort<Vec<DispatchedJobId>>,
+        reply: RpcReplyPort<RevokedJobs>,
     },
     Reauth {
         worker: String,
@@ -1489,7 +1503,7 @@ impl SchedulerCore {
                 outputs_present: score.outputs_present,
                 project_id: job.project_id(),
                 assignment_record: record,
-                pending: job,
+                pending: job.clone(),
                 input_closure_rows: input_closure_rows_by_build
                     .remove(&parent.derivation)
                     .unwrap_or_default(),
@@ -1511,13 +1525,15 @@ impl SchedulerCore {
                 reserved_ram_mb,
                 reserved_cpu_millicores,
             );
-            self.uncommitted_assignments.insert(
-                job_id,
-                worker.clone(),
-                assignment.assignment_id(),
-                parent.pending_input,
-                uncommitted_input_paths.to_vec(),
-            );
+            self.uncommitted_assignments
+                .insert(UncommittedJobAssignment {
+                    job_id,
+                    worker: worker.clone(),
+                    assignment_id: assignment.assignment_id(),
+                    pending_input: parent.pending_input,
+                    uncommitted_input_paths: uncommitted_input_paths.to_vec(),
+                    job,
+                });
             self.request_worker_fill();
             self.send_assignment_to_worker(&worker, assignment);
         }
@@ -1816,8 +1832,8 @@ impl SchedulerCore {
         worker: &str,
         project_access: ProjectAccess,
         capabilities: GradientCapabilities,
-    ) -> Vec<DispatchedJobId> {
-        let aborted = self.abort_and_requeue_jobs_worker_is_not_allowed_to_run(
+    ) -> RevokedJobs {
+        let revoked = self.abort_and_requeue_jobs_worker_is_not_allowed_to_run(
             worker,
             &project_access,
             &capabilities,
@@ -1829,10 +1845,7 @@ impl SchedulerCore {
                 && !core.every_seated_worker_can_run_its_assigned_member(&held.placement)
         });
         self.request_worker_fill();
-        aborted
-            .into_iter()
-            .map(|(_, assignment_id)| assignment_id)
-            .collect()
+        revoked
     }
 
     fn release_cluster_reservation_if(
@@ -1871,24 +1884,32 @@ impl SchedulerCore {
         worker: &str,
         project_access: &ProjectAccess,
         capabilities: &GradientCapabilities,
-    ) -> Vec<(String, DispatchedJobId)> {
+    ) -> RevokedJobs {
+        let lost_early_assignments: Vec<(String, &'static str)> = self
+            .uncommitted_assignments
+            .early_assignments_for_worker(worker)
+            .filter_map(|waiting| {
+                let reason = job_release_reason(&waiting.job, project_access, capabilities)?;
+                Some((waiting.job_id.clone(), reason))
+            })
+            .collect();
+        for (job_id, reason) in lost_early_assignments {
+            self.abort_waiting_assignment(&job_id, reason);
+        }
         let lost: Vec<(String, &'static str)> = self
             .tracker
             .active_jobs()
-            .filter(|(job_id, on, _)| *on == worker && !self.tracker.is_aborting(job_id))
+            .filter(|(job_id, on, _)| {
+                *on == worker
+                    && !self.tracker.is_aborting(job_id)
+                    && !self.tracker.end_reported(job_id)
+            })
             .filter_map(|(job_id, _, job)| {
-                let reason = if !project_access.contains(&job.project_id()) {
-                    "project deactivated worker"
-                } else if !worker_capability_flags_allow_job(job, capabilities) {
-                    "worker lost a capability needed by this job"
-                } else {
-                    return None;
-                };
+                let reason = job_release_reason(job, project_access, capabilities)?;
                 Some((job_id.to_owned(), reason))
             })
             .collect();
-        let mut job_ids = Vec::with_capacity(lost.len());
-        let mut aborted = Vec::with_capacity(lost.len());
+        let mut revoked = RevokedJobs::default();
         for (job_id, reason) in lost {
             let Some(assignment_id) = self.tracker.active_dispatch_id(worker, &job_id) else {
                 continue;
@@ -1896,11 +1917,22 @@ impl SchedulerCore {
             self.pool
                 .send_abort(worker, job_id.clone(), reason.to_owned());
             self.release_job(worker, &job_id);
-            job_ids.push(job_id.clone());
-            aborted.push((job_id, assignment_id));
+            let Some(attempt) = self.tracker.active_cluster(&job_id) else {
+                self.return_to_pending(std::slice::from_ref(&job_id));
+                revoked.requeued_jobs.push((job_id, assignment_id));
+                continue;
+            };
+            self.cancel_assignments_waiting_on_job(&job_id);
+            if let Some(job) = self.tracker.remove_active(&job_id) {
+                revoked.cluster_members.push(LostMember {
+                    attempt,
+                    assignment_id,
+                    key: job_id,
+                    job,
+                });
+            }
         }
-        self.return_to_pending(&job_ids);
-        aborted
+        revoked
     }
 
     /// A build lost with its worker keeps the peak RAM the worker last reported for it. The
@@ -1965,11 +1997,7 @@ impl SchedulerCore {
         }
     }
 
-    fn restore(
-        &mut self,
-        worker: &str,
-        reattached: Vec<Reattached>,
-    ) -> Vec<(String, DispatchedJobId)> {
+    fn restore(&mut self, worker: &str, reattached: Vec<Reattached>) -> RevokedJobs {
         for reattached in reattached {
             let job_id = reattached.job_id.clone();
             let job = reattached.job.clone();
@@ -2536,31 +2564,10 @@ impl CoreActor {
                 reply,
             } => {
                 let mut taken = core.tracker.take_reclaimable(&worker, &listed);
-                let revoked = core.restore(&worker, taken.reattached.clone());
-                let (revoked_reattached, reattached): (Vec<_>, Vec<_>) = taken
+                taken.revoked = core.restore(&worker, taken.reattached.clone());
+                taken
                     .reattached
-                    .into_iter()
-                    .partition(|job| revoked.iter().any(|(id, _)| *id == job.job_id));
-                taken.reattached = reattached;
-                let members: Vec<Reattached> = revoked_reattached
-                    .into_iter()
-                    .filter(|job| job.cluster.is_some())
-                    .collect();
-                taken.revoked = revoked
-                    .into_iter()
-                    .filter(|(id, _)| !members.iter().any(|job| job.job_id == *id))
-                    .collect();
-                taken.revoked_cluster_members = members
-                    .into_iter()
-                    .filter_map(|job| {
-                        Some(crate::jobs::LostMember {
-                            attempt: job.cluster?,
-                            assignment_id: job.assignment_id,
-                            key: job.job_id,
-                            job: job.job,
-                        })
-                    })
-                    .collect();
+                    .retain(|job| !taken.revoked.contains_job(&job.job_id));
                 let _ = reply.send(taken);
             }
             SchedulerMsg::RestoreReclaimed {
@@ -2629,9 +2636,9 @@ impl CoreActor {
                 capabilities,
                 reply,
             } => {
-                let aborted =
+                let revoked =
                     core.replace_worker_authorization(&worker, project_access, capabilities);
-                let _ = reply.send(aborted);
+                let _ = reply.send(revoked);
             }
             SchedulerMsg::Reauth { worker } => core.pool.request_reauth(&worker),
             SchedulerMsg::UpdateCapabilities {

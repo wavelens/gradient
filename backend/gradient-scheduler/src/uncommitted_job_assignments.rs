@@ -8,13 +8,16 @@ use std::collections::HashMap;
 
 use gradient_types::ids::{DerivationId, DispatchedJobId};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::jobs::PendingJob;
+
+#[derive(Debug, Clone)]
 pub struct UncommittedJobAssignment {
     pub job_id: String,
     pub worker: String,
     pub assignment_id: DispatchedJobId,
     pub pending_input: DerivationId,
     pub uncommitted_input_paths: Vec<String>,
+    pub job: PendingJob,
 }
 
 #[derive(Debug, Default)]
@@ -23,28 +26,22 @@ pub struct UncommittedJobAssignments {
 }
 
 impl UncommittedJobAssignments {
-    pub fn insert(
-        &mut self,
-        job_id: String,
-        worker: String,
-        assignment_id: DispatchedJobId,
-        pending_input: DerivationId,
-        uncommitted_input_paths: Vec<String>,
-    ) {
-        self.assignments_by_job_id.insert(
-            job_id.clone(),
-            UncommittedJobAssignment {
-                job_id,
-                worker,
-                assignment_id,
-                pending_input,
-                uncommitted_input_paths,
-            },
-        );
+    pub fn insert(&mut self, assignment: UncommittedJobAssignment) {
+        self.assignments_by_job_id
+            .insert(assignment.job_id.clone(), assignment);
     }
 
     pub fn early_assignment_for_job(&self, job_id: &str) -> Option<&UncommittedJobAssignment> {
         self.assignments_by_job_id.get(job_id)
+    }
+
+    pub fn early_assignments_for_worker(
+        &self,
+        worker: &str,
+    ) -> impl Iterator<Item = &UncommittedJobAssignment> {
+        self.assignments_by_job_id
+            .values()
+            .filter(move |assignment| assignment.worker == worker)
     }
 
     pub fn take_assignments_for_input(
