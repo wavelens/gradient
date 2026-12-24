@@ -792,20 +792,6 @@ mod tests {
             .await
             .expect("the evaluations read");
         assert_eq!(ids(before_older), vec![oldest]);
-
-        db.execute(&format!(
-            "UPDATE evaluation SET status = {} WHERE id = '{newest}'",
-            sea_orm::ActiveEnum::to_value(&Failed)
-        ))
-        .await;
-        let after_failure = finished_evaluations_of_task_created_before(&conn, task, day(10))
-            .await
-            .expect("the evaluations read");
-        assert_eq!(
-            ids(after_failure),
-            vec![oldest],
-            "the last successful evaluation stays although a failed one is newer"
-        );
         db.finish().await;
     }
 

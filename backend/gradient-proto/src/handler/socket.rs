@@ -784,6 +784,7 @@ mod tests {
                     repository: "https://example.com/repo.git".into(),
                     ..gradient_fixtures::rows::task()
                 }]])
+                .append_query_results([Vec::<MTaskFlakeInputOverride>::new()])
                 .append_query_results([vec![project]])
                 .append_query_results([Vec::<MProjectSshHostKey>::new()])
                 .append_query_results([https_credentials]),
