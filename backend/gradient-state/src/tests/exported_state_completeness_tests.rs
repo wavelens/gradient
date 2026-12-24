@@ -9,7 +9,7 @@ use super::postgres_state_apply_account_identity_tests::{
     insert_publicly_registered_account_with_password_hash,
 };
 use crate::StateConfiguration;
-use crate::export::{CREDENTIAL_FILE_PLACEHOLDER, export_state};
+use crate::export::{CREDENTIAL_FILE_PLACEHOLDER, PATH_PLACEHOLDER, export_state};
 use gradient_db::rows::insert;
 use gradient_entity::cache_upstream::{CacheUpstreamKind, UpstreamCredentialScheme};
 use gradient_fixtures::database::TestDatabase;
@@ -115,6 +115,75 @@ async fn members_and_keys_of_accounts_outside_the_state_file_are_named_in_notes(
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes[0].starts_with("projects.api.members") && notes[0].contains("founder"));
     assert!(notes[1].contains("'deploy'") && notes[1].contains("'founder'"));
+    test_db.finish().await;
+}
+
+#[tokio::test]
+async fn secrets_in_urls_are_left_out_of_the_export_and_named_in_notes() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    let founder =
+        insert_publicly_registered_account_with_password_hash(&db, "founder", "founder@x.io").await;
+    let [project, _] = insert_projects(&db, founder.id).await;
+    let task = MTask {
+        project: project.id,
+        created_by: Some(founder.id),
+        ..rows::task()
+    };
+    insert::<ETask, _>(&db, task.clone()).await.unwrap();
+    for (name, url) in [
+        ("chat", "https://chat.example/hooks/hunter2"),
+        ("plain", "https://plain.example/"),
+    ] {
+        insert::<ETaskAction, _>(
+            &db,
+            MTaskAction {
+                id: TaskActionId::now_v7(),
+                task: task.id,
+                name: name.into(),
+                action_type: gradient_types::actions::ActionType::SendWebRequest,
+                config: json!({ "type": "send_web_request", "url": url }),
+                events: json!([]),
+                active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    insert::<EWorkerRegistration, _>(
+        &db,
+        MWorkerRegistration {
+            id: WorkerRegistrationId::now_v7(),
+            peer_id: project.id,
+            worker_id: "builder".into(),
+            token_hash: "hash".into(),
+            url: Some("wss://ci:hunter2@worker.example/proto".into()),
+            active: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let exported = export_state(&db).await.unwrap();
+
+    let state = &exported.configuration;
+    let url = |name: &str| {
+        let actions = &state.tasks[&task.name].actions;
+        let action = actions.iter().find(|action| action.name == name).unwrap();
+        action.config["url"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        url("chat"),
+        format!("https://chat.example/{PATH_PLACEHOLDER}")
+    );
+    assert_eq!(url("plain"), "https://plain.example/");
+    let worker_url = state.workers["builder"].url.as_deref();
+    assert_eq!(worker_url, Some("wss://worker.example/proto"));
+    let notes = exported.omission_notes_for_admin;
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes[0].contains("'chat'") && notes[1].starts_with("workers.builder"));
     test_db.finish().await;
 }
 

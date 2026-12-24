@@ -25,12 +25,16 @@ use gradient_types::permissions::{
     PermissionMask, cache_mask_to_vec, is_builtin_cache_role, is_builtin_role, mask_to_vec,
 };
 use gradient_types::triggers::TriggerConfig;
-use gradient_util::http_base_url::upstream_cache_url_for_display_without_username_password_query_and_fragment;
+use gradient_util::http_base_url::{
+    upstream_cache_url_for_display_without_username_password_query_and_fragment,
+    url_origin_without_credentials,
+};
 use gradient_util::nix_literal::nix_string;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
 use std::collections::{BTreeMap, HashMap};
 
 pub(crate) const CREDENTIAL_FILE_PLACEHOLDER: &str = "REPLACE_WITH_CREDENTIAL_FILE";
+pub(crate) const PATH_PLACEHOLDER: &str = "REPLACE_WITH_PATH";
 const USER_NAME_PLACEHOLDER: &str = "REPLACE_WITH_USER_NAME";
 
 pub struct ExportedState {
@@ -232,11 +236,20 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<ExportedState, D
             .filter(|t| t.task == p.id)
             .filter_map(export_trigger)
             .collect();
-        let task_actions = actions
+        let task_actions: Vec<super::StateAction> = actions
             .iter()
             .filter(|a| a.task == p.id)
             .filter_map(|a| export_action(a, &task_name))
             .collect();
+        for action in &task_actions {
+            let url = action.config.get("url").and_then(|url| url.as_str());
+            if url.is_some_and(|url| url.ends_with(PATH_PLACEHOLDER)) {
+                omission_notes_for_admin.push(format!(
+                    "tasks.{}.actions: The URL of the web request action '{}' can contain a secret after the host. The export wrote {PATH_PLACEHOLDER} for that part. Enter the full URL.",
+                    p.name, action.name
+                ));
+            }
+        }
         let flake_input_overrides = overrides
             .iter()
             .filter(|o| o.task == p.id)
@@ -511,10 +524,43 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<ExportedState, D
         );
     }
 
+    let notes = &mut omission_notes_for_admin;
+    for (label, project) in &mut config.projects {
+        for (name, url) in project.nix_channels.iter_mut().flatten() {
+            strip_url_private_parts(url, &format!("projects.{label}.nix_channels.{name}"), notes);
+        }
+    }
+    for (label, worker) in &mut config.workers {
+        if let Some(url) = &mut worker.url {
+            strip_url_private_parts(url, &format!("workers.{label}"), notes);
+        }
+    }
+    for (label, connection) in &mut config.git_host_connections {
+        if let Some(url) = &mut connection.base_url {
+            strip_url_private_parts(url, &format!("git_host_connections.{label}"), notes);
+        }
+    }
+
     Ok(ExportedState {
         configuration: config,
         omission_notes_for_admin,
     })
+}
+
+fn strip_url_private_parts(
+    url: &mut String,
+    place: &str,
+    omission_notes_for_admin: &mut Vec<String>,
+) {
+    if let Some(shown) =
+        upstream_cache_url_for_display_without_username_password_query_and_fragment(url)
+        && shown.had_removed_url_parts
+    {
+        *url = shown.url;
+        omission_notes_for_admin.push(format!(
+            "{place}: The stored URL contains a login, a query or a fragment. This export leaves them out."
+        ));
+    }
 }
 
 fn insert_with_unique_label<T>(entries: &mut HashMap<String, T>, label: String, entry: T) {
@@ -800,7 +846,10 @@ pub(crate) fn export_action(
         }
         ActionConfig::SendWebRequest { url, .. } => {
             let mut c = serde_json::Map::new();
-            c.insert("url".into(), url.into());
+            let exported = url_origin_without_credentials(&url)
+                .filter(|origin| url.trim_end_matches('/') != origin)
+                .map_or(url, |origin| format!("{origin}/{PATH_PLACEHOLDER}"));
+            c.insert("url".into(), exported.into());
             (ActionType::SendWebRequest, c)
         }
         ActionConfig::OpenPr {
