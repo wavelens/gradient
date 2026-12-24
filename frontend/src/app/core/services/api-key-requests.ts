@@ -21,7 +21,7 @@ export interface ApiKeyRequests {
   update(id: string, body: PatchApiKeyRequest): Observable<ApiKeyInfo>;
   permissions(): Observable<ApiKeyPermissionsResponse>;
   reach?(key: ApiKeyInfo): Observable<ApiKeyVisibleProjectsAndCachesWithPermissionsResponse>;
-  delete(key: ApiKeyInfo): Observable<string>;
+  delete(key: Pick<ApiKeyInfo, 'id' | 'name'>): Observable<string>;
   revoke(id: string): Observable<string>;
   regenerate(id: string): Observable<string>;
 }

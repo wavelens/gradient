@@ -31,6 +31,7 @@ import {
   PublicProjectSummary,
   CreateProjectResponse,
   PersonWithAccessToProjectOrCache,
+  KeyOrWorkerWithAccessToProjectOrCache,
   AddMemberRequest,
   ProjectReadinessResponse,
 } from '@core/models';
@@ -101,6 +102,14 @@ export class ProjectsService {
 
   removeMember(project: string, user: string): Observable<string> {
     return this.api.delete<string>(apiPath`projects/${project}/users`, { user });
+  }
+
+  removeOwnMembership(project: string): Observable<string> {
+    return this.api.delete<string>(apiPath`projects/${project}/users/me`);
+  }
+
+  keysAndWorkers(project: string): Observable<KeyOrWorkerWithAccessToProjectOrCache[]> {
+    return this.api.get<KeyOrWorkerWithAccessToProjectOrCache[]>(apiPath`projects/${project}/access/keys-and-workers`);
   }
 
   getInvitations(project: string): Observable<PendingInvitationItem[]> {

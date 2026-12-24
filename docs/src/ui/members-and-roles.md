@@ -8,7 +8,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 Members and roles define who can access a project, cache, or team and what each person can do there. Projects, caches, and teams each have a separate member list. Open **Settings** in the header of a project, cache, or team page. Select **Members** in the side navigation. The URL is `/project/<name>/members/people`, `/caches/<name>/members/people`, or `/team/<name>/members/people`.
 
 - Project pages and cache pages display **Settings** for members and instance admins. Members who can't change settings see the same button on those pages. Those members view settings pages in read-only mode. Team pages display **Settings** for all team members. Anonymous visitors and signed-in users without access don't see the buttons.
-- Members with the `View` role see the page in read-only mode. They get no **Invite Member**, no role changes, and no **Remove**.
+- Members with the `View` role see the page in read-only mode. They get no **Invite Member**, no role changes, and no **Remove**. **Leave** on their own row still works.
 
 ![Members](../assets/screenshots/members_and_roles.png)
 
@@ -35,6 +35,10 @@ Use **Invite Member** to open a dialog with a username, a role, and a way to add
 ## Remove a Member
 
 The first step is a confirmation from **Remove** on the row in the People tab. Access rights that remain after removal appear in the dialog. People with team grants keep their team roles. Links to those team pages appear in the dialog as well. People who remove their own access return to the list of projects or caches.
+
+The dialog also lists the API keys, SSH keys and workers that the person created in this project or cache. They keep working after the removal. Select the ones to delete along with the membership. Items without a known creator (such as keys from before release 2.2) and workers of teams don't appear in the list.
+
+Use **Leave** on your own row to end a direct membership in a project, cache or team. The last person with `Admin` can't leave. Grant that role to another member first.
 
 ## Grant a Team
 

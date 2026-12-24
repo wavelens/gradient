@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ChangeDetectionStrategy, Component, OnInit, computed, inject, linkedSignal, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, OnInit, computed, inject, linkedSignal, signal } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, Router } from '@angular/router';
-import { EMPTY, Observable, finalize, tap } from 'rxjs';
+import { EMPTY, Observable, catchError, finalize, forkJoin, map, of, switchMap, tap } from 'rxjs';
 import {
   ButtonComponent,
   LinkTabsComponent,
@@ -15,7 +16,14 @@ import {
   SettingsSectionComponent,
   type LinkTab,
 } from '@gradient/ui/ui';
-import { accessTo, type AccessState, type PermissionEntry, type TeamRole } from '@core/models';
+import {
+  accessTo,
+  type AccessState,
+  type KeyOrWorkerWithAccessToProjectOrCache,
+  type PermissionEntry,
+  type ResourceKind,
+  type TeamRole,
+} from '@core/models';
 import { AuthService } from '@core/services/auth.service';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { NotifyService } from '@core/services/notify.service';
@@ -62,6 +70,7 @@ import {
   buildMemberRequestForKindAndName,
   buildRoleListCreateEditDeleteRequestsForKindAndName,
 } from './members-page-requests';
+import { buildRemovalCheckboxGroups, getKindIdCheckboxValue } from './removal-checkbox-groups';
 import { ProjectMembersAccessListComponent } from './project-members-access-list.component';
 import { InvitePersonDialogComponent } from './invite-person-dialog.component';
 import { ProjectOrCacheRolesListComponent } from './project-or-cache-roles-list.component';
@@ -94,6 +103,7 @@ const roleNamesForUnavailableRoleList = ['View', 'Write', 'Admin'];
   changeDetection: ChangeDetectionStrategy.Eager,
 })
 export class MembersPageComponent implements OnInit {
+  private destroyRef = inject(DestroyRef);
   private route = inject(ActivatedRoute);
   private router = inject(Router);
   private auth = inject(AuthService);
@@ -108,6 +118,7 @@ export class MembersPageComponent implements OnInit {
   private params = this.route.snapshot.paramMap;
   readonly kind: MemberPlace = this.params.has('project') ? 'project' : this.params.has('cache') ? 'cache' : 'team';
   readonly name = this.params.get(this.kind) ?? '';
+  private readonly createdResourcesLabel = this.kind === 'cache' ? 'keys' : 'keys and workers';
   readonly tab = (this.route.snapshot.data['membersPageTab'] as MembersPageTab | undefined) ?? 'people';
   readonly requests = buildMemberRequestForKindAndName(this.kind, this.name);
   readonly roleRequests = this.kind === 'team' ? null : buildRoleListCreateEditDeleteRequestsForKindAndName(this.kind, this.name);
@@ -129,6 +140,14 @@ export class MembersPageComponent implements OnInit {
   roleAccess = computed<AccessState>(() =>
     this.kind === 'project' ? accessTo(this.project(), 'manageRoles') : accessTo(this.cache(), 'manageCacheRoles'),
   );
+  deletableKinds = computed<ResourceKind[]>(() => {
+    if (this.kind === 'cache') return accessTo(this.cache(), 'manageCacheKeys').canEdit ? ['api_key'] : [];
+    const kinds: ResourceKind[] = [];
+    if (accessTo(this.project(), 'manageProjectApiAndLoginKeys').canEdit) kinds.push('api_key', 'ssh_key');
+    if (this.manageWorkersAccess().canEdit) kinds.push('worker');
+    return kinds;
+  });
+  currentUsername = computed(() => this.auth.user()?.username ?? null);
   isViewerMember = computed(() => {
     if (this.kind === 'project') return isViewerProjectMember(this.project());
     if (this.kind === 'cache') return isViewerCacheMember(this.cache());
@@ -276,28 +295,72 @@ export class MembersPageComponent implements OnInit {
   removeMember(user: string): void {
     const row = this.rows().find((entry) => entry.user === user);
     if (!row) return;
+    if (this.isSignedInUser(user)) {
+      this.confirmRemoveMember(row, []);
+      return;
+    }
+    this.requests
+      .keysAndWorkers()
+      .pipe(
+        catchError((error: unknown) => {
+          this.notify.failure(`Failed to load the ${this.createdResourcesLabel} that ${user} created. They continue to work after removal.`, error);
+          return of([]);
+        }),
+        takeUntilDestroyed(this.destroyRef),
+      )
+      .subscribe((keysAndWorkers) => this.confirmRemoveMember(row, keysAndWorkers));
+  }
+
+  private confirmRemoveMember(row: PeopleListRow, keysAndWorkers: readonly KeyOrWorkerWithAccessToProjectOrCache[]): void {
+    const user = row.user;
     const signedInUser = this.isSignedInUser(user);
     const [keepingTeam] = this.kind === 'team' ? [] : getTeamsProvidingAccessAfterDirectRoleRemoval(row);
     this.confirm
       .confirm({
-        title: 'Remove member',
-        target: formatMemberNameForConfirmDialog(row.displayName, user),
+        title: signedInUser ? `Leave ${this.kind}` : 'Remove member',
+        target: signedInUser
+          ? formatEntityLabel(this.project() ?? this.cache() ?? this.team() ?? { name: this.name })
+          : formatMemberNameForConfirmDialog(row.displayName, user),
         consequence: this.kind === 'team'
           ? getMemberRemovalConsequenceSentence('team', user, signedInUser)
           : getRemoveMemberDialogSentence(this.kind, row, signedInUser),
         consequenceLink: keepingTeam
           ? { label: `Open ${formatEntityLabel(keepingTeam)}`, link: links.team(keepingTeam.name) }
           : undefined,
-        confirmLabel: 'Remove',
-        failure: "Couldn't delete member",
-        action: () => this.requests.removeMember(user),
+        checkGroupsExplanation: `${user} created the ${this.createdResourcesLabel} below. They keep working after the removal unless you select them for deletion.`,
+        checkGroups: buildRemovalCheckboxGroups(keysAndWorkers, user, this.deletableKinds()),
+        confirmLabel: signedInUser ? 'Leave' : 'Remove',
+        failure: signedInUser ? `Failed to leave the ${this.kind}` : "Couldn't delete member",
+        action: (selectedItemIds = []) =>
+          (signedInUser ? this.requests.removeOwnMembership() : this.requests.removeMember(user)).pipe(
+            switchMap(() =>
+              this.deleteMemberKeysAndWorkers(keysAndWorkers.filter((entry) => selectedItemIds.includes(getKindIdCheckboxValue(entry)))),
+            ),
+          ),
       })
       .subscribe(() => {
-        this.notify.success('Member deleted');
+        this.notify.success(signedInUser ? `You left the ${this.kind}` : 'Member deleted');
         if (row.reasons.some((reason) => reason.kind !== 'direct')) this.reloadPeopleRowsInBackgroundKeepingOldRowsOnFailure();
         else this.rows.update((rows) => rows.filter((entry) => entry.user !== user));
         if (signedInUser) this.reloadResolvedEntityAfterOwnMembershipChangeOrReturnToListOnFailure();
       });
+  }
+
+  private deleteMemberKeysAndWorkers(selected: readonly KeyOrWorkerWithAccessToProjectOrCache[]): Observable<unknown> {
+    if (selected.length === 0) return of(null);
+    return forkJoin(
+      selected.map((entry) =>
+        this.requests.deleteKeyOrWorker(entry).pipe(
+          map(() => null),
+          catchError((error: unknown) => of({ name: entry.name, error })),
+        ),
+      ),
+    ).pipe(
+      tap((results) => {
+        const failures = results.filter((result) => result !== null);
+        if (failures.length) this.notify.failure(`Failed to delete: ${failures.map(({ name }) => name).join(', ')}`, failures[0].error);
+      }),
+    );
   }
 
   reloadResolvedEntityAfterOwnMembershipChangeOrReturnToListOnFailure(): void {
@@ -312,6 +375,6 @@ export class MembersPageComponent implements OnInit {
   }
 
   private isSignedInUser(user: string): boolean {
-    return this.auth.user()?.username === user;
+    return this.currentUsername() === user;
   }
 }

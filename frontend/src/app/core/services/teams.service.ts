@@ -78,6 +78,10 @@ export class TeamsService {
     return this.api.delete<string>(apiPath`teams/${team}/members`, { user });
   }
 
+  removeOwnMembership(team: string): Observable<string> {
+    return this.api.delete<string>(apiPath`teams/${team}/members/me`);
+  }
+
   invitations(team: string): Observable<PendingInvitationItem[]> {
     return this.api.get<PendingInvitationItem[]>(apiPath`teams/${team}/invitations`);
   }

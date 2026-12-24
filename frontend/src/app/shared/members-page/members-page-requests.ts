@@ -5,12 +5,14 @@
  */
 
 import { inject } from '@angular/core';
-import { Observable, map } from 'rxjs';
+import { Observable, map, of } from 'rxjs';
 import { ProjectsService } from '@core/services/projects.service';
 import { CachesService } from '@core/services/caches.service';
 import { TeamsService } from '@core/services/teams.service';
+import { WorkersService } from '@core/services/workers.service';
 import type {
   CreateRoleRequest,
+  KeyOrWorkerWithAccessToProjectOrCache,
   PatchRoleRequest,
   PendingInvitationItem,
   PermissionEntry,
@@ -29,6 +31,9 @@ export interface MembersPageRequests {
   addMember(user: string, role: string, addNow: boolean): Observable<string>;
   changeRole(user: string, role: string): Observable<string>;
   removeMember(user: string): Observable<string>;
+  removeOwnMembership(): Observable<string>;
+  keysAndWorkers(): Observable<KeyOrWorkerWithAccessToProjectOrCache[]>;
+  deleteKeyOrWorker(row: KeyOrWorkerWithAccessToProjectOrCache): Observable<unknown>;
   revokeInvitation(user: string): Observable<string>;
 }
 
@@ -68,6 +73,9 @@ export function buildMemberRequestForKindAndName(kind: MemberPlace, name: string
       addMember: (user, role, addNow) => teams.addMember(name, user, role as TeamRole, addNow),
       changeRole: (user, role) => teams.updateMember(name, user, role as TeamRole),
       removeMember: (user) => teams.removeMember(name, user),
+      removeOwnMembership: () => teams.removeOwnMembership(name),
+      keysAndWorkers: () => of([]),
+      deleteKeyOrWorker: () => of(null),
       revokeInvitation: (user) => teams.revokeInvitation(name, user),
     };
   }
@@ -79,16 +87,27 @@ export function buildMemberRequestForKindAndName(kind: MemberPlace, name: string
       addMember: (user, role, addNow) => caches.addMember(name, user, role, addNow),
       changeRole: (user, role) => caches.updateMember(name, user, role),
       removeMember: (user) => caches.removeMember(name, user),
+      removeOwnMembership: () => caches.removeOwnMembership(name),
+      keysAndWorkers: () => caches.keysAndWorkers(name),
+      deleteKeyOrWorker: (row) => caches.getApiKeyRequestsClient(name).delete(row),
       revokeInvitation: (user) => caches.revokeInvitation(name, user),
     };
   }
   const projects = inject(ProjectsService);
+  const workers = inject(WorkersService);
   return {
     people: () => projects.getAccess(name).pipe(map((people) => people.map(toPeopleListRowFromAccessPerson))),
     invitations: () => projects.getInvitations(name),
     addMember: (user, role, addNow) => projects.addMember(name, user, role, addNow),
     changeRole: (user, role) => projects.updateMemberRole(name, user, role),
     removeMember: (user) => projects.removeMember(name, user),
+    removeOwnMembership: () => projects.removeOwnMembership(name),
+    keysAndWorkers: () => projects.keysAndWorkers(name),
+    deleteKeyOrWorker: (row) => {
+      if (row.kind === 'api_key') return projects.getApiKeyRequests(name).delete(row);
+      if (row.kind === 'ssh_key') return projects.getSshKeyRequests(name).delete(row.id);
+      return workers.deleteWorker(name, row.id);
+    },
     revokeInvitation: (user) => projects.revokeInvitation(name, user),
   };
 }

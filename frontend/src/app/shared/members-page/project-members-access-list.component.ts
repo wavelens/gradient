@@ -39,7 +39,20 @@ import type { PeopleListRow } from './access-reason-label';
                 [ariaLabel]="'Role: ' + row.user"
                 (ngModelChange)="personRoleChange.emit({ user: row.user, role: $event })"
               />
-              @if (row.directRole) {
+            } @else if (row.role) {
+              <gr-badge severity="neutral">{{ teamRoleValueToDisplayLabel(row.role) }}</gr-badge>
+            }
+            @if (row.directRole && !row.locked) {
+              @if (row.user === currentUsername()) {
+                <button
+                  grButton
+                  label="Leave"
+                  icon="logout"
+                  severity="danger"
+                  [disabled]="pending !== null"
+                  (click)="removeMember.emit(row.user)"
+                ></button>
+              } @else {
                 <button
                   *appWritable="access()"
                   grButton
@@ -52,8 +65,6 @@ import type { PeopleListRow } from './access-reason-label';
                   (click)="removeMember.emit(row.user)"
                 ></button>
               }
-            } @else if (row.role) {
-              <gr-badge severity="neutral">{{ teamRoleValueToDisplayLabel(row.role) }}</gr-badge>
             }
           </div>
         </gr-row>
@@ -67,6 +78,7 @@ export class ProjectMembersAccessListComponent {
   rows = input.required<readonly PeopleListRow[]>();
   roleOptions = input.required<readonly { label: string; value: string }[]>();
   access = input.required<AccessState>();
+  currentUsername = input<string | null>(null);
   pendingMemberRoleSelection = input<{ user: string; role: string } | null>(null);
   memberOnlyAdminDisabledReason = input<(user: string) => string>(() => '');
   personRoleChange = output<{ user: string; role: string }>();

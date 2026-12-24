@@ -38,6 +38,7 @@ import {
   CreateRoleRequest,
   PatchRoleRequest,
   PersonWithAccessToProjectOrCache,
+  KeyOrWorkerWithAccessToProjectOrCache,
   AddMemberRequest,
 } from '@core/models';
 
@@ -226,6 +227,14 @@ export class CachesService {
 
   removeMember(cache: string, user: string): Observable<string> {
     return this.api.delete<string>(apiPath`caches/${cache}/members`, { user });
+  }
+
+  removeOwnMembership(cache: string): Observable<string> {
+    return this.api.delete<string>(apiPath`caches/${cache}/members/me`);
+  }
+
+  keysAndWorkers(cache: string): Observable<KeyOrWorkerWithAccessToProjectOrCache[]> {
+    return this.api.get<KeyOrWorkerWithAccessToProjectOrCache[]>(apiPath`caches/${cache}/access/keys`);
   }
 
   getRoles(cache: string): Observable<RoleListResponse_CacheRoleOwner> {
