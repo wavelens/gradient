@@ -6,6 +6,7 @@
 
 use chrono::DateTime;
 use gradient_db::WebDb;
+use gradient_db::metrics::observations::ObservedCountsCache;
 use gradient_storage::admission::UploadAdmission;
 use std::sync::{Arc, LazyLock};
 
@@ -456,13 +457,12 @@ fn render_uploads(registry: &Registry, uploads: &gradient_storage::admission::Ad
 
 pub(crate) async fn collect(
     db: &WebDb,
+    observed_counts: &ObservedCountsCache,
     started_at: DateTime<Utc>,
     upload_admission: &UploadAdmission,
     scheduler: &Scheduler,
 ) -> WebResult<Observations> {
-    let rows = gradient_db::metrics::observations::observed_counts(db)
-        .await
-        .map_err(WebError::from)?;
+    let rows = observed_counts.get(db).await.map_err(WebError::from)?;
 
     let mut obs = Observations {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -479,7 +479,7 @@ pub(crate) async fn collect(
         s.and_then(|n| EvaluationStatus::try_from(n).ok())
             .map(|v| format!("{v:?}"))
     };
-    for row in rows {
+    for row in rows.iter() {
         match row.kind.as_str() {
             "build_total" => {
                 if let Some(l) = build_label(row.status) {
@@ -580,6 +580,7 @@ pub async fn get_metrics(
 ) -> Response {
     match collect(
         &state.web_db,
+        &state.memory.observed_counts,
         state.started_at,
         &state.memory.upload_admission,
         &scheduler,

@@ -10,6 +10,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use gradient_core::ServerState;
 use gradient_db::WebDb;
+use gradient_db::metrics::observations::ObservedCountsCache;
 use gradient_scheduler::Scheduler;
 use gradient_storage::admission::UploadAdmission;
 use gradient_types::cli::MetricsArgs;
@@ -87,6 +88,7 @@ struct Snapshot {
 
 struct OtlpSnapshot {
     web_db: WebDb,
+    observed_counts: Arc<ObservedCountsCache>,
     started_at: DateTime<Utc>,
     upload_admission: Arc<UploadAdmission>,
     scheduler: Arc<Scheduler>,
@@ -105,6 +107,7 @@ impl Pass for OtlpSnapshot {
     async fn run(&self) -> Result<(), PassError> {
         if let Ok(obs) = crate::endpoints::metrics::collect(
             &self.web_db,
+            &self.observed_counts,
             self.started_at,
             &self.upload_admission,
             &self.scheduler,
@@ -176,6 +179,7 @@ pub fn build_otlp_exporter_child_spec(
     info!("OTLP metric push enabled");
     Ok(Some(ChildSpec::pass(OtlpSnapshot {
         web_db: state.web_db.clone(),
+        observed_counts: Arc::clone(&state.memory.observed_counts),
         started_at: state.started_at,
         upload_admission: Arc::clone(&state.memory.upload_admission),
         scheduler,

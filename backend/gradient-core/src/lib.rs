@@ -592,7 +592,7 @@ pub async fn init_state(
             eval_progress: eval_progress(),
             eval_member_thunks: eval_member_thunks(),
             build_status_counts: build_status_counts(),
-            cache_traffic_series: cache_traffic_series(),
+            observed_counts: Default::default(),
             flake_nix_presence: flake_nix_presence(),
             github_app_page_url: Default::default(),
             manifest_state: Default::default(),

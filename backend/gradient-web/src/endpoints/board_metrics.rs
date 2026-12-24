@@ -467,6 +467,7 @@ pub async fn get_board_health(
     require_superuser(&user, Permission::ReadSuperuser)?;
     let obs = collect(
         &state.web_db,
+        &state.memory.observed_counts,
         state.started_at,
         &state.memory.upload_admission,
         &scheduler,

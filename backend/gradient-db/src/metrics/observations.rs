@@ -7,6 +7,11 @@
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult, Iterable};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+const OBSERVED_COUNTS_MAX_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, FromQueryResult)]
 pub struct ObservedCount {
@@ -80,10 +85,27 @@ crate::sql_fn! {
         tier = Bulk;
 }
 
-pub async fn observed_counts<C: ConnectionTrait>(db: &C) -> Result<Vec<ObservedCount>, DbErr> {
+async fn observed_counts<C: ConnectionTrait>(db: &C) -> Result<Vec<ObservedCount>, DbErr> {
     ObservedCount::find_by_statement(OBSERVATIONS.stmt())
         .all(db)
         .await
+}
+
+#[derive(Debug, Default)]
+pub struct ObservedCountsCache(Mutex<Option<(Instant, Arc<[ObservedCount]>)>>);
+
+impl ObservedCountsCache {
+    pub async fn get<C: ConnectionTrait>(&self, db: &C) -> Result<Arc<[ObservedCount]>, DbErr> {
+        let mut last = self.0.lock().await;
+        if let Some((counted_at, counts)) = last.as_ref()
+            && counted_at.elapsed() < OBSERVED_COUNTS_MAX_AGE
+        {
+            return Ok(Arc::clone(counts));
+        }
+        let counts: Arc<[ObservedCount]> = observed_counts(db).await?.into();
+        *last = Some((Instant::now(), Arc::clone(&counts)));
+        Ok(counts)
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +193,19 @@ mod tests {
             assert_eq!(value_of(&rows, kind), [0], "{kind}");
         }
         assert_eq!(rows.len(), 5);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn callers_within_the_maximum_age_share_one_result_instead_of_counting_again() {
+        let db = shape().into_database().await;
+        let cache = ObservedCountsCache::default();
+        let first = cache.get(&db.connection()).await.expect("first count");
+        let second = cache
+            .get(&sea_orm::DatabaseConnection::default())
+            .await
+            .expect("no second query");
+        assert!(Arc::ptr_eq(&first, &second));
         db.finish().await;
     }
 }

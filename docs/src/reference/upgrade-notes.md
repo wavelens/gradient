@@ -326,6 +326,7 @@ ORDER BY cache.name, stored.package;
 - Statistics per minute expire after 30 days. Set `metrics.retention.minuteDays` to keep them longer, or to `0` to keep them forever. Statistics per hour still expire after `metrics.retention.rollupDays`.
 - Daily and weekly statistics for deleted projects, caches, workers, and upstream caches expire after `metrics.retention.rollupDays`. Previously they stayed around forever.
 - Gradient recalculates the existing annual summary (Gradient Wrapped) after the statistics repair if that summary comes from an old calculation version.
+- The `/metrics` totals, the metrics push and the board's cache and health pages share one result that Gradient can compute at most every 30 seconds.
 
 ### REST API
 

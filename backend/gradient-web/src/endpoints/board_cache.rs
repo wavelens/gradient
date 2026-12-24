@@ -24,6 +24,7 @@ use axum::{Extension, Json};
 use chrono::{DateTime, SecondsFormat, Utc};
 use gradient_core::ServerState;
 use gradient_db::WebDb;
+use gradient_db::metrics::observations::ObservedCountsCache;
 use gradient_db::metrics::series;
 use gradient_scheduler::Scheduler;
 use gradient_storage::admission::UploadAdmission;
@@ -133,6 +134,7 @@ pub async fn get_board_cache(
 ) -> WebResult<Json<BaseResponse<BoardCacheStats>>> {
     let obs = collect(
         &state.web_db,
+        &state.memory.observed_counts,
         state.started_at,
         &state.memory.upload_admission,
         &scheduler,
@@ -216,6 +218,7 @@ pub async fn cache_live_ws(
     });
     let feed = CacheFeed {
         db: state.web_db.clone(),
+        observed_counts: Arc::clone(&state.memory.observed_counts),
         started_at: state.started_at,
         admission: state.memory.upload_admission.clone(),
         scheduler,
@@ -412,6 +415,7 @@ fn upstream_host(url: &str) -> String {
 
 struct CacheFeed {
     db: WebDb,
+    observed_counts: Arc<ObservedCountsCache>,
     started_at: DateTime<Utc>,
     admission: Arc<UploadAdmission>,
     scheduler: Arc<Scheduler>,
@@ -423,7 +427,14 @@ struct CacheFeed {
 
 impl CacheFeed {
     async fn snapshot(&self) -> WebResult<Value> {
-        let obs = collect(&self.db, self.started_at, &self.admission, &self.scheduler).await?;
+        let obs = collect(
+            &self.db,
+            &self.observed_counts,
+            self.started_at,
+            &self.admission,
+            &self.scheduler,
+        )
+        .await?;
         let stats = cache_stats(&self.db, &obs, self.window, self.traffic, &self.visible).await?;
         let snapshot = BoardCacheSnapshot {
             stats: if self.scope.can_see_all_project_counts() {

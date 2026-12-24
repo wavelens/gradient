@@ -18,7 +18,7 @@ use uuid::Uuid;
 use gradient_ci::CiContext;
 use gradient_ci::manifest_state::{ManifestStateStore, PendingCredentialsStore};
 use gradient_db::metrics::cache_traffic::CacheTraffic;
-use gradient_db::metrics::series::LatestCacheTrafficSeries;
+use gradient_db::metrics::observations::ObservedCountsCache;
 use gradient_db::task_board::BuildStatusCountsCache;
 use gradient_db::{CacheDb, DbContext, DbMemory, Wakeups, WebDb, WorkerDb};
 use gradient_entity::ids::{CacheId, ProjectId, ServerInstanceId};
@@ -52,7 +52,7 @@ pub struct InstanceMemory {
     pub eval_progress: Arc<Latest<EvaluationId, EvaluationProgress>>,
     pub eval_member_thunks: Arc<EvalMemberThunks>,
     pub build_status_counts: Arc<BuildStatusCountsCache>,
-    pub cache_traffic_series: Arc<LatestCacheTrafficSeries>,
+    pub observed_counts: Arc<ObservedCountsCache>,
     pub flake_nix_presence: Arc<FlakeNixAnswerCache>,
     pub github_app_page_url: Arc<gradient_git_host::github_app::GitHubAppPageUrlCache>,
     pub manifest_state: ManifestStateStore,
