@@ -164,7 +164,11 @@ async fn migration_removes_url_logins_from_stored_history_and_keeps_what_still_n
         "SELECT request_body FROM webhook_delivery",
         "SELECT metadata::text FROM audit_log",
     ] {
-        assert_eq!(db.texts(query).await, [clean_body.clone()], "{query}");
+        assert_eq!(
+            db.texts(query).await,
+            std::slice::from_ref(&clean_body),
+            "{query}"
+        );
     }
     assert_eq!(
         db.texts("SELECT repository_url FROM task_flake_input_source")

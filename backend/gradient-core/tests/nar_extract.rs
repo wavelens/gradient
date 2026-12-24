@@ -277,7 +277,7 @@ fn directory_with_one_large_file(size: usize) -> Vec<u8> {
         seed ^= seed << 13;
         seed ^= seed >> 17;
         seed ^= seed << 5;
-        seed as u8
+        seed.to_le_bytes()[0]
     })
     .take(size)
     .collect();

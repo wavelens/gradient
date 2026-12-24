@@ -343,9 +343,13 @@ impl WaitingRefresh<'_> {
                 &eval,
                 reason.as_ref(),
                 project,
-                fetch_needs_secrets,
-                project_workers,
-                eval_job_can_finish,
+                decide_pre_build_target(
+                    eval.kind,
+                    EvaluationStatus::Queued,
+                    fetch_needs_secrets,
+                    project_workers,
+                    eval_job_can_finish,
+                ),
                 &mut pass.has_writable_cache_by_project,
             )
             .await?;
@@ -466,9 +470,7 @@ impl WaitingRefresh<'_> {
         eval: &MEvaluation,
         reason: Option<&WaitingReason>,
         project: Option<ProjectId>,
-        fetch_needs_secrets: bool,
-        workers: ProjectWorkerCounts,
-        eval_job_can_finish: bool,
+        no_worker_state: Option<(EvaluationStatus, Option<WaitingReason>)>,
         has_writable_cache_by_project: &mut HashMap<ProjectId, bool>,
     ) -> Result<Option<(EvaluationStatus, Option<WaitingReason>)>> {
         let parked_for_cache = matches!(reason, Some(WaitingReason::NoCache));
@@ -501,16 +503,7 @@ impl WaitingRefresh<'_> {
 
         Ok(match (has_writable_cache, parked_for_cache) {
             (false, _) => Some((EvaluationStatus::Waiting, Some(WaitingReason::NoCache))),
-            (true, true) => Some(
-                decide_pre_build_target(
-                    eval.kind,
-                    EvaluationStatus::Queued,
-                    fetch_needs_secrets,
-                    workers,
-                    eval_job_can_finish,
-                )
-                .unwrap_or((EvaluationStatus::Queued, None)),
-            ),
+            (true, true) => Some(no_worker_state.unwrap_or((EvaluationStatus::Queued, None))),
             (true, false) => None,
         })
     }

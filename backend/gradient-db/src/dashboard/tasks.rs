@@ -80,18 +80,6 @@ fn outcomes_sql() -> String {
     )
 }
 
-fn history_sql() -> String {
-    format!(
-        "SELECT l.id AS latest, h.id, h.status, h.created_at, h.fetch_started_at AS started_at, h.finished_at, \
-            (extract(epoch FROM (h.finished_at - h.fetch_started_at)) * 1000)::bigint AS duration_ms \
-        FROM evaluation l CROSS JOIN LATERAL (SELECT e.id, e.status, e.created_at, e.fetch_started_at, e.finished_at \
-            FROM evaluation e \
-            WHERE e.task = l.task AND NOT e.excluded_from_task_status AND e.created_at <= l.created_at \
-            ORDER BY e.created_at DESC LIMIT $2) h \
-        WHERE l.id = ANY($1::uuid[]) ORDER BY h.created_at"
-    )
-}
-
 crate::sql_fn! {
     TASK_FACTS = task_facts_sql,
         params = [UserId],
@@ -100,8 +88,16 @@ crate::sql_fn! {
     ENTRY_POINT_OUTCOMES = outcomes_sql,
         params = [EvaluationIds(64)],
         tier = Bulk;
+}
 
-    HISTORIES = history_sql,
+crate::sql! {
+    HISTORIES = "SELECT l.id AS latest, h.id, h.status, h.created_at, h.fetch_started_at AS started_at, h.finished_at, \
+            (extract(epoch FROM (h.finished_at - h.fetch_started_at)) * 1000)::bigint AS duration_ms \
+        FROM evaluation l CROSS JOIN LATERAL (SELECT e.id, e.status, e.created_at, e.fetch_started_at, e.finished_at \
+            FROM evaluation e \
+            WHERE e.task = l.task AND NOT e.excluded_from_task_status AND e.created_at <= l.created_at \
+            ORDER BY e.created_at DESC LIMIT $2) h \
+        WHERE l.id = ANY($1::uuid[]) ORDER BY h.created_at",
         params = [EvaluationIds(64), Int(30)],
         tier = Bulk;
 }
