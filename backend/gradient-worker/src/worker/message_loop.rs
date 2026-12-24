@@ -1992,7 +1992,7 @@ mod tests {
                 fetch_id: "f1".into(),
                 project: "p1".into(),
                 request:
-                    r#"{"builtin":"fetchTree","args":{"type":"github","owner":"o","repo":"r"}}"#
+                    r#"{"builtin":"fetchTree","args":{"type":"git","url":"https://1.1.1.1/r"}}"#
                         .into(),
                 ssh_key: None,
                 ssh_host_keys: Vec::new(),
