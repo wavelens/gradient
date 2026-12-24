@@ -30,8 +30,8 @@ use gradient_wire::constants::{
 };
 use harmonia_store_path::StorePath;
 use harmonia_utils_hash::{Algorithm, Context as HashContext};
+pub use object_store::MultipartUpload;
 use object_store::{ClientOptions, ObjectStore, ObjectStoreExt as _, PutPayload, path::Path};
-pub use object_store::{MultipartUpload, WriteMultipart};
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -621,47 +621,65 @@ impl NarStore {
     pub(crate) async fn put_reader_at<R: AsyncRead + Unpin + Send>(
         &self,
         object: Path,
-        mut reader: R,
+        reader: R,
     ) -> Result<u64> {
-        const PART_SIZE: usize = 8 * 1024 * 1024;
-        const MAX_INFLIGHT_PARTS: usize = 2;
-        const READ_CHUNK: usize = 256 * 1024;
-
-        let multipart = self
+        let mut upload = self
             .object_or_host
             .file_store()
             .put_multipart(&object)
             .await
             .context("initiate multipart upload")?;
-        let mut upload = WriteMultipart::new_with_chunk_size(multipart, PART_SIZE);
+        let uploaded = Self::upload_multipart_stream(upload.as_mut(), reader).await;
+        if uploaded.is_err()
+            && let Err(e) = bounded(
+                upload.abort(),
+                OBJECT_STORAGE_TIMEOUT,
+                "abort multipart upload",
+            )
+            .await
+        {
+            tracing::debug!(error = format!("{e:#}"), object = %object, "multipart upload not aborted");
+        }
+        uploaded
+    }
+
+    async fn upload_multipart_stream<R: AsyncRead + Unpin + Send>(
+        upload: &mut dyn MultipartUpload,
+        mut reader: R,
+    ) -> Result<u64> {
+        const PART_SIZE: usize = 8 * 1024 * 1024;
+        const MAX_INFLIGHT_PARTS: usize = 2;
+
         let mut written = 0;
-        let mut buf = vec![0u8; READ_CHUNK];
+        let mut parts = tokio::task::JoinSet::new();
         loop {
-            let read = reader
-                .read(&mut buf)
+            let mut part = Vec::with_capacity(PART_SIZE);
+            (&mut reader)
+                .take(PART_SIZE as u64)
+                .read_to_end(&mut part)
                 .await
-                .context("read the object while streaming to storage");
-            let n = match read {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = upload.abort().await;
-                    return Err(e);
+                .context("read the object while streaming to storage")?;
+            let last = part.len() < PART_SIZE;
+            if !part.is_empty() {
+                written += part.len() as u64;
+                parts.spawn(upload.put_part(part.into()));
+            }
+            let max_open = if last { 0 } else { MAX_INFLIGHT_PARTS };
+            while parts.len() > max_open {
+                let finished = tokio::time::timeout(WRITE_STALL_TIMEOUT, parts.join_next())
+                    .await
+                    .context("multipart upload made no progress")?;
+                if let Some(part) = finished {
+                    part.context("multipart upload task")?
+                        .context("upload a part")?;
                 }
-            };
-            if n == 0 {
+            }
+            if last {
                 break;
             }
-            upload.write(&buf[..n]);
-            written += n as u64;
-            bounded(
-                upload.wait_for_capacity(MAX_INFLIGHT_PARTS),
-                WRITE_STALL_TIMEOUT,
-                "multipart upload backpressure",
-            )
-            .await?;
         }
         bounded(
-            upload.finish(),
+            upload.complete(),
             WRITE_STALL_TIMEOUT,
             "finish multipart upload",
         )
@@ -1929,6 +1947,52 @@ mod tests {
             .expect("present");
         assert_eq!(source.size(), Some(payload.len() as u64));
         assert_eq!(collect_source(source).await, payload[100..]);
+    }
+
+    #[tokio::test]
+    async fn failed_part_aborts_multipart_upload() {
+        use wiremock::matchers::{method, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for (request, status, body) in [
+            (
+                Mock::given(method("POST")).and(query_param("uploads", "")),
+                200,
+                "<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>",
+            ),
+            (
+                Mock::given(method("PUT")).and(query_param("uploadId", "up-1")),
+                403,
+                "",
+            ),
+            (
+                Mock::given(method("DELETE")).and(query_param("uploadId", "up-1")),
+                204,
+                "",
+            ),
+        ] {
+            request
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let store = NarStore::s3(
+            "bucket",
+            "us-east-1",
+            Some(&server.uri()),
+            Some("key"),
+            Some("secret"),
+            "",
+            false,
+            S3Timeouts::default(),
+        )
+        .unwrap();
+
+        let error = store.put_reader("streamed", &b"nar"[..]).await.unwrap_err();
+
+        assert!(format!("{error:#}").contains("upload a part"), "{error:#}");
     }
 
     #[tokio::test]
