@@ -90,6 +90,7 @@ pub struct Graph {
     ctx: OnceLock<DbContext>,
     consistency_check_count: AtomicU64,
     timed_out_check_progress: Mutex<Option<ConsistencyCheckRepairScopeChunkProgress>>,
+    last_check_times: tokio::sync::Mutex<self_heal::LastCheckTimes>,
     publish_failure_page_size_and_waiting_parent_builds:
         Mutex<PublishFailurePageSizeAndWaitingParentBuilds>,
     #[cfg(feature = "stub")]
@@ -131,6 +132,7 @@ impl Graph {
             ctx: OnceLock::new(),
             consistency_check_count: AtomicU64::new(0),
             timed_out_check_progress: Default::default(),
+            last_check_times: Default::default(),
             publish_failure_page_size_and_waiting_parent_builds: Default::default(),
             #[cfg(feature = "stub")]
             stub: false,
@@ -146,6 +148,7 @@ impl Graph {
             ctx: OnceLock::new(),
             consistency_check_count: AtomicU64::new(0),
             timed_out_check_progress: Default::default(),
+            last_check_times: Default::default(),
             publish_failure_page_size_and_waiting_parent_builds: Default::default(),
             stub: true,
         })
@@ -897,6 +900,22 @@ impl Graph {
             others_remain: report.others_remain,
         });
         Ok(report)
+    }
+
+    pub async fn check_and_repair_store_paths(&self, store_paths: &[String]) -> anyhow::Result<()> {
+        #[cfg(feature = "stub")]
+        if self.stub {
+            return Ok(());
+        }
+        let ctx = self.ctx.get().context("graph writer never started")?;
+        let mut last_check_times = self.last_check_times.lock().await;
+        let damaged =
+            self_heal::delete_damaged_objects(ctx, &mut last_check_times, store_paths).await?;
+        for content_variant in damaged {
+            self.demote(Demotion::MissingNarOfContentVariant { content_variant })
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn gc(&self, request: GcRequest) -> Result<GcReport, Box<GcPartFailure>> {

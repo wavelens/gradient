@@ -1574,3 +1574,36 @@ async fn a_substituted_cached_build_returns_its_substitute_log() {
     );
     case.finish().await;
 }
+
+#[tokio::test]
+async fn check_after_worker_report_deletes_damaged_object_and_keeps_intact_object() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        chain_done(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .cached_path(R_OUT, "r"),
+    )
+    .await;
+    case.sql(&format!(
+        "UPDATE cached_path SET file_hash = '{}'",
+        gradient_storage::file_hash_sri(&[0])
+    ))
+    .await;
+    let damaged = case.cached_path(B_OUT).await.nar_object_storage_key;
+    let intact = case.cached_path(R_OUT).await.nar_object_storage_key;
+    let nar_storage = &case.ctx.storage.nar_storage;
+    nar_storage.put(&damaged, vec![1]).await.unwrap();
+    case.store_object(&intact).await;
+
+    case.graph
+        .check_and_repair_store_paths(&[store_path(B_OUT, "b"), store_path(R_OUT, "r")])
+        .await
+        .unwrap();
+
+    assert!(!nar_storage.exists(&damaged).await.unwrap());
+    assert!(case.find_cached_path(B_OUT).await.is_none());
+    assert_eq!(case.status(B).await, BuildStatus::Queued);
+    assert!(nar_storage.exists(&intact).await.unwrap());
+    assert!(case.find_cached_path(R_OUT).await.is_some());
+    case.finish().await;
+}

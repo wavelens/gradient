@@ -50,6 +50,7 @@ Stored paths keep one `cached_path` row per stored content. Storage keys are uni
 - **Narinfo:** Narinfo requests get exactly one signed row in that cache. Rows that were uploaded to that cache come first. Rows that jobs built on Gradient workers come next. Rows with the oldest age come last.
 - **Concurrent Uploads:** Uploads of a path take turns on a server, and each upload rechecks the row on its turn, see [Transfer](../proto/transfer.md#upload).
 - **Self-Heal:** Missing objects retire only the `cached_path` row for that content.
+- **Damaged Objects:** Workers can report an input with a wrong hash. The server can then read the stored object once and compare the SHA-256 of the file with the recorded `file_hash`. The server can delete a damaged object and repair the path the same way as for a missing object. Checks of the same object take place at most once every 10 minutes per server.
 
 !!! warning "Bucket Requirements"
     - No object versioning, object lock or replication. Object lock and replication force versioning.

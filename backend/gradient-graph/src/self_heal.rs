@@ -11,10 +11,75 @@ use gradient_db::caches::demotion::{
 };
 use gradient_db::store_path_content_variant_reader_choice::list_all_content_variant_rows_for_store_path_hashes;
 use gradient_types::*;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 const MISSING_INPUT_REPAIR_TIMEOUT: Duration = Duration::from_secs(20);
+const MIN_CONTENT_CHECK_INTERVAL: Duration = Duration::from_secs(600);
+
+#[derive(Default)]
+pub(crate) struct LastCheckTimes(HashMap<String, Instant>);
+
+impl LastCheckTimes {
+    fn start_check(&mut self, object_key: &str, now: Instant) -> bool {
+        self.0
+            .retain(|_, checked| now.duration_since(*checked) < MIN_CONTENT_CHECK_INTERVAL);
+        match self.0.entry(object_key.to_owned()) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(entry) => {
+                entry.insert(now);
+                true
+            }
+        }
+    }
+}
+
+pub(crate) async fn delete_damaged_objects(
+    ctx: &DbContext,
+    last_check_times: &mut LastCheckTimes,
+    store_paths: &[String],
+) -> Result<Vec<CachedPathId>> {
+    let hashes: Vec<String> = store_paths
+        .iter()
+        .filter_map(|path| StorePath::parse_stored(path).ok())
+        .map(|path| path.hash().to_owned())
+        .collect();
+    let copies =
+        list_all_content_variant_rows_for_store_path_hashes(&ctx.worker_db, &hashes).await?;
+    let nar_storage = &ctx.storage.nar_storage;
+    let started = Instant::now();
+    let mut damaged = Vec::new();
+    for copy in copies {
+        if started.elapsed() > MIN_CONTENT_CHECK_INTERVAL {
+            break;
+        }
+        let key = &copy.nar_object_storage_key;
+        let Some(file_hash) = copy
+            .file_hash
+            .as_ref()
+            .filter(|_| copy.server_computed_hashes_and_sizes)
+        else {
+            continue;
+        };
+        if !last_check_times.start_check(key, Instant::now()) {
+            continue;
+        }
+        match nar_storage.verify_stored_object(key, file_hash).await {
+            Ok(true) => {}
+            Ok(false) => match nar_storage.delete(key).await {
+                Ok(()) => {
+                    warn!(%key, store_path = %copy.store_path(), "Deleted a damaged stored NAR after a worker reported it. The server can build or fetch the path again.");
+                    damaged.push(copy.id);
+                }
+                Err(e) => warn!(%key, error = %e, "damaged NAR object could not be deleted"),
+            },
+            Err(e) => warn!(%key, error = %e, "stored NAR object could not be read for a check"),
+        }
+    }
+    Ok(damaged)
+}
 
 async fn any_reachable<C: sea_orm::ConnectionTrait>(db: &C, derivations: &[DerivationId]) -> bool {
     for d in derivations {

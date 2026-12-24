@@ -1428,6 +1428,12 @@ async fn a_worker_that_lost_a_source_of_a_held_drv_still_builds() {
         .cached_output(B)
         .add_input_source_and_cache_path(&source_path);
     let case = SchedulerCase::start(seed).await;
+    case.db
+        .execute(&format!(
+            "UPDATE cached_path SET file_hash = '{}'",
+            gradient_storage::file_hash_sri(b"source-nar")
+        ))
+        .await;
     let stored_source = case.cached_path(S_OUT).await.expect("the source is cached");
     case.ctx
         .storage

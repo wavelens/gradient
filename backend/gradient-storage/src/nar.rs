@@ -8,7 +8,8 @@ use crate::HotNarCache;
 use crate::admission::ObjectKey;
 use crate::digest::{
     ClientClaimedNarUploadHashesAndSizes, ServerComputedNarAndCompressedFileHashesAndSizes,
-    VerifyError, verify_zstd_nar_stream_sha256_and_sizes_against_claims,
+    VerifyError, finish_sha256_context_to_nix32_string,
+    verify_zstd_nar_stream_sha256_and_sizes_against_claims,
 };
 use crate::eval_cache_segment::{CheckedEvalCacheFingerprint, eval_cache_segment_prefix};
 use crate::nar_reader::nar_reader_from_stream;
@@ -22,11 +23,13 @@ use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use gradient_types::NarStoreKind;
 use gradient_types::ids::{CacheId, ProjectId};
+use gradient_util::nix_hash::normalize_nar_hash;
 use gradient_util::telemetry::{GAUGES, STATS};
 use gradient_wire::constants::{
     BULK_CHUNK_SIZE, MULTIPART_NAR_BYTES, PRESIGN_TTL, WRITE_STALL_TIMEOUT,
 };
 use harmonia_store_path::StorePath;
+use harmonia_utils_hash::{Algorithm, Context as HashContext};
 use object_store::{ClientOptions, ObjectStore, ObjectStoreExt as _, PutPayload, path::Path};
 pub use object_store::{MultipartUpload, WriteMultipart};
 use std::io::SeekFrom;
@@ -568,6 +571,21 @@ impl NarStore {
             return host.store_path_has_gc_root_and_is_valid(&path).await;
         }
         Ok(self.head_object(&self.object_path(hash)).await?.is_some())
+    }
+
+    pub async fn verify_stored_object(&self, key: &str, file_hash: &str) -> Result<bool> {
+        if self.host_store_and_path_for_key(key).is_some() {
+            return self.exists(key).await;
+        }
+        let Some((_, mut stream)) = self.get_stream_object(&self.object_path(key), None).await?
+        else {
+            return Ok(false);
+        };
+        let mut hash = HashContext::new(Algorithm::SHA256);
+        while let Some(chunk) = stream.next().await {
+            hash.update(&chunk?);
+        }
+        Ok(finish_sha256_context_to_nix32_string(hash)? == normalize_nar_hash(file_hash))
     }
 
     pub async fn read_uploaded_nar_at_temporary_key_and_check_client_hash_and_sizes(

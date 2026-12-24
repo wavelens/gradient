@@ -594,7 +594,7 @@ fn verify_content_address_and_uploaded_store_path(
     Ok(())
 }
 
-fn finish_sha256_context_to_nix32_string(hash: Context) -> Result<String, VerifyError> {
+pub(crate) fn finish_sha256_context_to_nix32_string(hash: Context) -> Result<String, VerifyError> {
     let digest = Sha256::try_from(hash.finish())
         .map_err(|_| VerifyError::Store(anyhow::anyhow!("sha256 finalize produced non-sha256")))?;
     Ok(normalize_nar_hash(&digest.as_sri().to_string()))

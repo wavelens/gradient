@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use chrono::NaiveDateTime;
 use gradient_db::graph::can_start::ParentWithPendingInput;
@@ -453,6 +455,15 @@ impl Scheduler {
                 input: build.derivation,
             })
             .await?;
+        }
+        if kind == BuildFailureKind::InputsUnavailable && !missing_paths.is_empty() {
+            let graph = Arc::clone(&self.graph);
+            let store_paths = missing_paths.to_vec();
+            tokio::spawn(async move {
+                if let Err(e) = graph.check_and_repair_store_paths(&store_paths).await {
+                    warn!(error = %e, "check of reported stored paths failed");
+                }
+            });
         }
         let failure = Failure {
             error: error.to_owned(),
