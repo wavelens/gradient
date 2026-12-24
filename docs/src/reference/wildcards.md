@@ -63,6 +63,12 @@ Flake outputs hold derivations at a fixed depth. A single `*` therefore suffices
 
 A path begins with one of these roots: `checks`, `packages`, `formatter`, `legacyPackages`, `nixosConfigurations`, `devShells`, `hydraJobs`.
 
+## Wildcards Without a Match
+
+- Wildcards with no matches produce a warning at evaluation time.
+- Exact paths with no match get the same warning.
+- Evaluations with no matches at all fail.
+
 ## Rejected Wildcards
 
 - Whitespace at the start or end of a pattern, whitespace within a pattern, and empty patterns such as `a,,b` or a pattern with a trailing comma.

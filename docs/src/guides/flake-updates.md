@@ -58,11 +58,12 @@ Supported input types: `github`, `gitlab` and `git`, including `git` over SSH wi
 | Branch Pattern | `gradient/flake-lock-update` | With `per_input`, `{input}` must appear in the pattern |
 | Title Template | `flake.lock: update <inputs>` | Accepts the placeholders `{input}`, `{inputs}`, `{count}` |
 | Body Template | Old and new revision for each input | Accepts the same placeholders as the title |
-| Update existing PR | on | An open pull request gets refreshed instead of a second one being opened |
+| Update existing PR | on | An open pull request from the same branch gets refreshed. When off, that pull request stays unchanged and no second one opens |
 
 ## Update Run
 
-- A trigger fire and a **Fire Now** click start the update evaluation alone.
+- Triggers that fire on a commit without a normal evaluation can start both a normal evaluation and an update evaluation. The trigger can start only an update evaluation on an already evaluated commit.
+- A task can have only one active **PR** action for updates to `flake.lock`. The API does not accept a second one.
 - Click **Run** to start an update evaluation alongside the normal evaluation.
 - Only a Push trigger with `include_flake_inputs` can start update evaluation on a push to the repository of a tracked input. See [Pushes to Flake Inputs](../concepts/triggers.md#pushes-to-flake-inputs).
 
@@ -72,7 +73,7 @@ flowchart LR
 ```
 
 - Force updates from Gradient go through the connection to the Git host of the task. These updates set each branch to the current base branch plus one new commit. Branch protection on the Git host is the only guard for a branch.
-- Pull requests never lag behind.
+- Pull requests target the branch that the trigger followed. Updates end without a pull request when that branch received a different `flake.lock` in the meantime.
 - Unchanged `flake.lock` files trigger no pull request.
 - A failed build with the default `build` check blocks pull request creation.
 

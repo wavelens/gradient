@@ -25,7 +25,9 @@ flowchart LR
 
 A task can have triggers in any combination. Use [declarative state reference](../reference/state.md#trigger-types) to list the options for each type. Use [concurrency table](projects-and-tasks.md#concurrency) to get the branch name of each evaluation.
 
-Git host connections do not add triggers to a task. The **Triggers** page of a task and the last step of **Connect repository** suggest push and pull request triggers. These suggestions appear when the project can use a Git host connection that can receive events and match the repository host. Suggested triggers start unchecked. The same suggestions come from `GET /projects/{project}/trigger-suggestions?repository=<URL>`.
+Select a connection on the **Repository** page to replace a task's unmodified default triggers. A connection with **Receives events** enabled can replace the default **New commits** trigger with a push trigger and a pull request trigger. Remove that connection to restore the default **New commits** trigger. Edited triggers stay as they are.
+
+The **Triggers** page of a task and the last step of **Connect repository** also suggest push and pull request triggers. These suggestions appear when the project can use a Git host connection that can receive events and match the repository host. Suggested triggers start unchecked. The same suggestions come from `GET /projects/{project}/trigger-suggestions?repository=<URL>`.
 
 ## Polling
 
@@ -41,6 +43,7 @@ Git host connections do not add triggers to a task. The **Triggers** page of a t
 
 - **Schedule**: `cron` expression. Always UTC. Schedule checks happen on the server every 5 seconds.
 - **First Fire**: The first scheduled time after trigger creation. A new trigger doesn't run right away.
+- **Shortest Interval**: Two fires of one trigger are at least 10 seconds apart. Schedules that fire more often fail validation in the API.
 - **Commit**: the HEAD of `branch`, or the HEAD of the remote default branch if `branch` is absent. A trigger can evaluate that HEAD even with no new commits.
 - **Downtime**: A restart can combine all schedule times missed while the server was down into one evaluation.
 - **Fields**: 5 fields as in crontab, or 6 or 7 fields with a seconds field added at the start. Gradient stores a 5-field expression with the seconds field `0`.
@@ -85,7 +88,7 @@ Git host connections do not add triggers to a task. The **Triggers** page of a t
 
 ## Flake Input Updates
 
-Tasks with an active **PR** action and tracked flake inputs start an input update at each polling or cron fire. These updates replace a normal evaluation. See [Update Flake Inputs](../guides/flake-updates.md).
+Tasks with an active **PR** action and tracked flake inputs start an input update at each polling or cron fire. Triggers that fire on a commit without a normal evaluation can start both a normal evaluation and an update evaluation. The trigger can start only an update evaluation on an already evaluated commit. See [Update Flake Inputs](../guides/flake-updates.md).
 
 A push trigger with `include_flake_inputs` set can also start an input update on a push to the repository of a tracked input. See [Pushes to Flake Inputs](#pushes-to-flake-inputs).
 
@@ -111,7 +114,7 @@ Push triggers need a connection to a Git host that can receive events. Select th
 
 `include_flake_inputs` is off by default. When on, a push to the repository of a tracked flake input starts the task's input update. Such a push never starts a normal evaluation.
 
-- **Repositories**: Match only repositories other than the task's own repository. Use owner name and repository name for matching on any host.
+- **Repositories**: Match only repositories other than the task's own repository. A match needs the same host, owner name and repository name.
 - **Input Types**: `github`, `gitlab`, `sourcehut`, and `git`. Tarballs, paths, and indirect inputs never match. An input that follows another input never matches.
 - **Branch**: Use the ref or branch of an input in `flake.lock`. Inputs without that ref or branch follow the default branch from the webhook.
 - **Ignored Events**: Pushes of tags and releases.
@@ -129,10 +132,13 @@ Pull request events from the Git host activate this trigger. Push events don't a
 | `actions` | Action names of the event, by default `opened`, `synchronize`, `reopened`. An empty list fires on every action except `closed` and `merged`. |
 | `branches` | Target branch of the pull request (e.g. `main`). An empty list can match all target branches. |
 | `include_paths`, `exclude_paths` | Files changed between the tip of the target branch and the head of the pull request. See [Path Filters](#path-filters). Empty by default. |
-| `require_approval` | Commits in pull requests from forks wait for maintainer approval by default. Evaluations from Gradient start only after approval. Each new commit must get a new approval. Pull requests from the same repository start immediately. Fork pull requests start immediately only when their authors own the fork and can push to the repository. Fork pull requests on forks that belong to another person or an organization wait. Off: Fork pull requests start immediately without project secrets, project SSH keys, project HTTPS Git logins, or the `open_pr` and `start_evaluation` actions. Merge requests from forks always wait for approval on GitLab, even with the option off. The webhook from GitLab doesn't include the author of the merge request. |
+| `require_approval` | Commits in pull requests from forks wait for maintainer approval by default. Evaluations from Gradient start only after approval. Each new commit must get a new approval. Pull requests from the same repository start immediately. Fork pull requests start immediately only when their authors own the fork and can push to the repository. The user who pushed the commit needs push access to the repository too. Fork pull requests on forks that belong to another person or an organization wait. Off: Fork pull requests start immediately without project secrets, project SSH keys, project HTTPS Git logins, or the `open_pr` and `start_evaluation` actions. Merge requests from forks always wait for approval on GitLab, even with the option off. The webhook from GitLab doesn't include the author of the merge request. |
 
 - **Action Names**: GitHub names stay as sent. GitLab names map to `opened`, `synchronize`, `reopened`, `closed` and `merged`.
 - **Missing Event**: Webhooks without a pull request event, or `actions` without `synchronize`, block evaluation for a push to a branch with a pull request.
+- **Closed Pull Requests**: Gradient can cancel unfinished evaluations of a closed pull request and delete its approvals. Gradient doesn't run commands on closed pull requests. A reply gives the reason.
+- **Approval in the UI**: The task page can list each waiting commit with an **Approve** button. The button needs the `triggerEvaluation` permission and no account on the Git host.
+- **Dismissed Reviews**: Gradient can cancel the evaluation of a commit after dismissal of an approving review on GitHub. The commit then waits for approval again. Gitea, Forgejo and GitLab don't send dismissal events.
 - **Other Actions**: Events with an action other than `actions` don't start an evaluation. The webhook response can list each skipped event with reason `pull_request_action_not_in_trigger`.
 
 Users with write permission to the repository can steer a pull request with comments. One command per comment. Quoted lines that start with `>` contain no command.

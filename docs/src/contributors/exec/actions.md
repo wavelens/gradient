@@ -57,9 +57,9 @@ flowchart LR
 
 1. Check that the task has a connection to a Git host. No connection: `NoGitHostConnection`.
 2. Build the client for the task's connection to the Git host and check the repository grant of the connection (`build_task_git_host_client`).
-3. Clone the start commit into a fresh checkout (`checkout_commit`, project SSH key).
-4. Apply the patch (`apply::patched_files`). Added and modified paths keep their new contents.
-5. Push the files onto the base branch with `upsert_branch`, one commit with the title as message.
+3. Fetch the start commit and the latest commit of the base branch with the project's SSH key or the project's HTTPS credentials.
+4. Apply the patch to the start commit (`apply::patched_files`). Merge the result with the newest base commit (`update_patch_on_latest_base`). Changes to the same lines end with `ConflictsWithBase`.
+5. Push the files with `upsert_branch`, as one commit on top of the newest base commit and with the title as message.
 6. Call `open_or_update_pr`. Record the pull request on `exec_job_pull_request` for a job caller.
 
 The first step of the in-job endpoint is a check for the active `open_pr` action on the task. No active action on the task -> `NoOpenPullRequestAction`. This check doesn't apply to the `ExecTree` generator, because the generator itself is part of such an action.
@@ -69,6 +69,7 @@ The first step of the in-job endpoint is a check for the active `open_pr` action
 | `NoOpenPullRequestAction` | `409` | `The task has no active open_pr action. Add one to allow pull requests.` |
 | `NoGitHostConnection` | `409` | `The task has no connection to a Git host.` |
 | `NoCommit` | `409` | `the job's evaluation has no git commit to apply the patch to` |
+| `ConflictsWithBase` | `409` | `the patch and newer commits on the base branch change the same lines of: <paths>. Start again from the newest commit.` |
 | `DeletesFile` | `422` | `the patch deletes <path>; deleting files is not supported` |
 | `DoesNotApply` | `422` | The `git2` reason |
 | `Empty` | `422` | `the patch changes nothing` |
@@ -98,7 +99,7 @@ The first step of the in-job endpoint is a check for the active `open_pr` action
 - `execute_exec_tree_pr` can read the job from the event payload, then the output `gradient/tree.patch`.
 - Missing or empty patches end with `204`, without a pull request.
 - `title_template` and `body_template` accept `{entry_point}` and `{job}`. Defaults: `update from {entry_point}` and `Opened by Gradient from exec job {job}.`
-- `branch_pattern` can hold `{entry_point}`. `update_existing` acts like in the flake lock generator.
+- `branch_pattern` can hold `{entry_point}`. With `update_existing` off, an open pull request from the same branch stays unchanged and no second one opens.
 
 ### `StartEvaluation`
 
@@ -108,7 +109,8 @@ The first step of the in-job endpoint is a check for the active `open_pr` action
 | Config | `{ "task": "<task id>" }`, a task of the action's project |
 | Refusal | `400` with `the task to start belongs to another project` |
 
-- `execute_start_evaluation` can resolve the head commit of the target task and call `trigger_evaluation` with `concurrent = true`.
+- `execute_start_evaluation` can resolve the head commit on the branch of the target task's default trigger and call `trigger_evaluation` with `concurrent = true`.
+- The action result is `409` for a paused target task and after 10 consecutive automatic starts. Column `evaluation.prior_auto_start_count` holds the count of consecutive automatic starts.
 - New evaluations take `parent_exec_job` from the payload's `job`. The action result is `{"evaluation": "<id>"}`.
 - Jobs of that evaluation see the parent in `GRADIENT_PARENT_JOB`.
 

@@ -53,6 +53,7 @@ gradient pr open --title "flake: update inputs" --branch update/flake flake.lock
 - Listed paths limit the diff. Calls without paths take the whole tree, new untracked files included.
 - Equal paths without `--branch` update the same pull request.
 - Force updates from Gradient move the branch from `--branch` or `branch_pattern` to the base branch and the new commit. These force updates go through the connection to the Git host of the task. Only the protection measures for branches on the Git host protect the branch.
+- Changes merge into the latest commit of the base branch. A patch that changes the same lines as a newer commit fails with status 409. Start again from the latest commit in that case.
 - Patches deleting a file fail with `the patch deletes <path>; deleting files is not supported`.
 - Secret values in the title, text, branch and patch receive masks before the upload.
 - Masks cover exact values of at least 8 bytes and their Base64, hex and URL-encoded forms. Shorter values, Base64 with line breaks, escaped values and binary files stay unmasked. Review each pull request before the merge.

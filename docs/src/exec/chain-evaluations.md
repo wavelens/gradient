@@ -36,6 +36,9 @@ Completed exec jobs start evaluations and entry points.
     ```
 
 - Exec jobs of the started evaluation find the starting job in `GRADIENT_PARENT_JOB`.
+- Paused tasks start no evaluation. Active tasks use the newest commit on the branch of their default trigger.
+- Chains of automatic starts end after 10 consecutive evaluations. The next evaluation needs a manual start.
+- The API does not allow circular `start_evaluation` actions, such as two tasks that start each other. It also does not allow `build.*` events for this action type.
 
 ## 3. Add Entry Points
 
