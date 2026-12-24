@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,6 +19,8 @@ use crate::ipc::{
 };
 use crate::nix_eval::{EvalMode, FetchHook, NixEvaluator, RealiseHook, StatsReader};
 use crate::stats::{AttrCost, StatsDelta};
+
+const MAX_WARNING_STDERR_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) struct ParentPipe<R, W> {
     reader: Mutex<R>,
@@ -205,7 +208,6 @@ fn answer_requests<R: Read, W: Write>(
             }
         };
 
-        trace!(?req, "eval worker received request");
         let resp = match req {
             EvalRequest::Shutdown => {
                 trace!("eval worker shutting down on request");
@@ -463,9 +465,12 @@ where
     // the evaluating thread for good, with nobody left to read it.
     let mut reader = unsafe { std::fs::File::from_raw_fd(pipefd[0]) };
     let drain = std::thread::spawn(move || {
-        let mut captured = String::new();
-        let _ = reader.read_to_string(&mut captured);
-        captured
+        let mut captured = Vec::new();
+        let _ = (&mut reader)
+            .take(MAX_WARNING_STDERR_BYTES)
+            .read_to_end(&mut captured);
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        String::from_utf8_lossy(&captured).into_owned()
     });
 
     let result = f();
@@ -502,6 +507,7 @@ fn parse_warnings(captured: &str) -> Vec<String> {
         .collect();
 
     let mut warnings = Vec::new();
+    let mut seen = HashSet::new();
     let mut i = 0;
     while i < lines.len() {
         if !lines[i].to_ascii_lowercase().contains("warning:") {
@@ -516,7 +522,7 @@ fn parse_warnings(captured: &str) -> Vec<String> {
         }
 
         let block = lines[start..i].join("\n").trim().to_string();
-        if !warnings.contains(&block) {
+        if seen.insert(block.clone()) {
             warnings.push(block);
         }
     }

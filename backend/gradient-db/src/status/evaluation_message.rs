@@ -117,8 +117,12 @@ impl EvaluationFailure<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::logging::{
+        MAX_MESSAGES_PER_LEVEL, MESSAGE_LIMIT_ROW_TEXT, insert_worker_message,
+    };
     use super::*;
     use gradient_fixtures::shape::shape;
+    use sea_orm::{EntityTrait, IntoActiveModel};
 
     fn unmet(architecture: &str, features: &[&str], build_count: u32) -> UnmetRequirement {
         UnmetRequirement {
@@ -138,6 +142,49 @@ mod tests {
 
         assert!(warning.contains("aarch64-linux (142 builds)"));
         assert!(warning.contains("x86_64-linux with features kvm, nixos-test (3 builds)"));
+    }
+
+    #[tokio::test]
+    async fn worker_messages_past_the_limit_become_one_message() {
+        let evaluation = EvaluationId::now_v7();
+        let db = shape().evaluation(evaluation).into_database().await;
+        let connection = db.connection();
+        let rows = (0..MAX_MESSAGES_PER_LEVEL).map(|number| {
+            MEvaluationMessage {
+                id: EvaluationMessageId::now_v7(),
+                evaluation,
+                level: MessageLevel::Warning,
+                message: format!("warning {number}"),
+                ..Default::default()
+            }
+            .into_active_model()
+        });
+        EEvaluationMessage::insert_many(rows)
+            .exec(&connection)
+            .await
+            .expect("the warnings are written");
+
+        for (level, text) in [
+            (MessageLevel::Warning, "one more"),
+            (MessageLevel::Warning, "another one"),
+            (MessageLevel::Error, "the error"),
+        ] {
+            insert_worker_message(&connection, evaluation, level, text.into(), "worker".into())
+                .await
+                .expect("the message is written");
+        }
+
+        let texts: Vec<String> = db
+            .rows::<EEvaluationMessage>()
+            .await
+            .into_iter()
+            .map(|row| row.message)
+            .filter(|text| !text.starts_with("warning "))
+            .collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts.iter().any(|text| text == MESSAGE_LIMIT_ROW_TEXT));
+        assert_eq!(db.error_messages(evaluation).await, ["the error"]);
+        db.finish().await;
     }
 
     #[tokio::test]
