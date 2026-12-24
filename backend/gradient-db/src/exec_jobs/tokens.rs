@@ -51,7 +51,8 @@ crate::sql! {
          JOIN evaluation ev ON ev.id = j.evaluation \
          JOIN task tk ON tk.id = t.task \
          JOIN project p ON p.id = t.project \
-         WHERE t.token_hash = $1 AND NOT t.revoked AND t.expires_at > $2",
+         WHERE t.token_hash = $1 AND NOT t.revoked AND t.expires_at > $2 \
+         AND a.ended_at IS NULL",
         params = [Text("0000"), Now];
     JOB_TOKENS_OF_JOB = "SELECT a.number AS attempt_number, t.created_at, t.expires_at, t.revoked \
          FROM exec_job_token t JOIN exec_job_attempt a ON a.id = t.attempt \

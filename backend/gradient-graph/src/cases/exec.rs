@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_db::exec_jobs::phases::MAX_PHASE_ROWS_PER_ATTEMPT;
 use gradient_db::exec_jobs::{continuations, outputs};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
@@ -1836,5 +1837,65 @@ async fn a_follower_of_a_manual_job_lets_the_evaluation_finish_and_starts_after_
         ],
         "after 4: the follower is queued"
     );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_restart_closes_the_attempt_of_a_node_without_a_report() {
+    let (case, e1) = exec_cluster_case(2, false, 1).await;
+    let attempts = running_cluster(&case, e1).await;
+
+    case.transition(Transition::ExecClusterSettled {
+        nodes: vec![node_end(attempts[0], AttemptEndReason::Lost)],
+        next: ClusterNext::Restart {
+            consume_retry: false,
+        },
+    })
+    .await;
+
+    let open = "SELECT count(*) FROM exec_job_attempt WHERE ended_at IS NULL";
+    assert_eq!(case.count(open).await, 0, "after 1: no open attempt");
+    for node in node_rows(&case, e1).await {
+        assert_eq!(node.status, ExecJobStatus::Queued, "after 1: queued");
+        assign_node(&case, &node, 2).await;
+    }
+    case.transition(Transition::ExecAttemptEnded {
+        attempt: attempts[1],
+        reason: AttemptEndReason::Lost,
+        message: None,
+    })
+    .await;
+    for node in node_rows(&case, e1).await {
+        assert_eq!(node.status, ExecJobStatus::Starting, "after 3: unchanged");
+    }
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn phases_above_the_limit_of_an_attempt_are_ignored() {
+    let (case, e1) = queued_case(spec()).await;
+    let attempt = assign(&case, e1, 1, 5).await;
+    let exec_job = job(&case, e1).await.id;
+    case.sql(&format!(
+        "INSERT INTO exec_job_phase (id, exec_job, attempt, name, payload, created_at) \
+         SELECT gen_random_uuid(), '{exec_job}', '{attempt}', 'step-' || i, '', now() \
+         FROM generate_series(1, {}) i",
+        MAX_PHASE_ROWS_PER_ATTEMPT - 1
+    ))
+    .await;
+
+    for name in ["last", "ignored"] {
+        case.transition(Transition::ExecPhase {
+            attempt,
+            name: name.into(),
+            payload: Vec::new(),
+            finish_on_abort: false,
+        })
+        .await;
+    }
+
+    let phases = case.db.rows::<exec_job_phase::Entity>().await;
+    assert_eq!(phases.len() as u64, MAX_PHASE_ROWS_PER_ATTEMPT);
+    assert!(phases.iter().any(|phase| phase.name == "last"));
     case.finish().await;
 }

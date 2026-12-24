@@ -10,10 +10,13 @@ use gradient_types::{
     ExecJobId, ExecJobPhaseId, MExecJob, MExecJobPhase,
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect,
 };
 
 use super::reads::ExecJobPhaseRow;
+
+pub const MAX_PHASE_ROWS_PER_ATTEMPT: u64 = 2_000;
 
 pub async fn record<C: ConnectionTrait>(
     db: &C,
@@ -29,6 +32,16 @@ pub async fn record<C: ConnectionTrait>(
     else {
         return Ok(None);
     };
+    let recorded = EExecJobPhase::find()
+        .filter(CExecJobPhase::Attempt.eq(attempt))
+        .count(db)
+        .await?;
+    if recorded >= MAX_PHASE_ROWS_PER_ATTEMPT {
+        return Ok(None);
+    }
+    if recorded + 1 == MAX_PHASE_ROWS_PER_ATTEMPT {
+        tracing::warn!(%attempt, limit = MAX_PHASE_ROWS_PER_ATTEMPT, "The attempt reached the limit of recorded phases. The server ignores further phases of this attempt.");
+    }
     crate::rows::insert::<EExecJobPhase, _>(
         db,
         MExecJobPhase {

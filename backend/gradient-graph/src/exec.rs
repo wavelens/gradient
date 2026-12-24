@@ -233,7 +233,7 @@ pub(crate) async fn cluster_settled(
     ends: Vec<ExecNodeEnd>,
     next: ClusterNext,
 ) -> Result<()> {
-    let closed = close_node_attempts(ctx, ends).await?;
+    let mut closed = close_node_attempts(ctx, ends).await?;
     let Some(first) = closed.first() else {
         info!(
             ?next,
@@ -243,6 +243,7 @@ pub(crate) async fn cluster_settled(
     };
 
     let job = first.job.id;
+    closed.extend(close_open_attempts_for_cluster_job(ctx, job).await?);
     match next {
         ClusterNext::Restart { consume_retry } => {
             restart_cluster(ctx, job, &closed, consume_retry).await
@@ -266,6 +267,30 @@ async fn close_node_attempts(ctx: &DbContext, ends: Vec<ExecNodeEnd>) -> Result<
                 attempt: end.attempt,
                 reason: end.reason,
                 message,
+            });
+        }
+    }
+
+    Ok(closed)
+}
+
+async fn close_open_attempts_for_cluster_job(
+    ctx: &DbContext,
+    job: ExecJobId,
+) -> Result<Vec<ClosedNode>> {
+    let mut closed = Vec::new();
+    for row in nodes::nodes_of(&ctx.worker_db, job).await? {
+        let Some(open) = attempts::open_of_job(&ctx.worker_db, row.id).await? else {
+            continue;
+        };
+        if let Some((job, ended)) =
+            attempts::close(&ctx.worker_db, open.id, AttemptEndReason::Aborted, None).await?
+        {
+            closed.push(ClosedNode {
+                job,
+                attempt: ended.id,
+                reason: AttemptEndReason::Aborted,
+                message: None,
             });
         }
     }

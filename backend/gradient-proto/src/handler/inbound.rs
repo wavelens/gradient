@@ -3774,6 +3774,10 @@ mod exec_report_tests {
         let long_name = phase(&key, &"n".repeat(129), Vec::new());
         assert!(ctx.handle(long_name, uploads).await);
         assert!(
+            ctx.handle(phase(&key, "bad\nname", Vec::new()), uploads)
+                .await
+        );
+        assert!(
             ctx.handle(phase(&key, "epoch-3", vec![1, 2]), uploads)
                 .await
         );

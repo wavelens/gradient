@@ -301,19 +301,6 @@ impl FreeBytesForUploads {
         Ok(self.snapshot.insert(snapshot))
     }
 
-    pub async fn is_upload_blocked<C: ConnectionTrait>(
-        &mut self,
-        db: &C,
-        wake: &Wakeups,
-        project: ProjectId,
-        instance_limit_gb: u32,
-    ) -> Result<bool, sea_orm::DbErr> {
-        let snapshot = self
-            .fresh_free_bytes(db, wake, project, instance_limit_gb)
-            .await?;
-        Ok(!snapshot.has_room_for(0))
-    }
-
     pub async fn admit_upload_to_project_writable_caches<C: ConnectionTrait>(
         &mut self,
         db: &C,

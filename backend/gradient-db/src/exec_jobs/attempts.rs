@@ -25,7 +25,7 @@ static OPEN_SQL: LazyLock<String> = LazyLock::new(|| {
          program_exit_code = NULL, retries_left = LEAST(retries_left, $2) \
          WHERE id = $1 AND status = {queued} \
          AND NOT EXISTS (SELECT 1 FROM exec_job_attempt a \
-              WHERE a.exec_job = $1 AND a.number >= $3)",
+              WHERE a.exec_job = $1 AND (a.number >= $3 OR a.ended_at IS NULL))",
         starting = exec(ExecJobStatus::Starting),
         queued = exec(ExecJobStatus::Queued),
     )
