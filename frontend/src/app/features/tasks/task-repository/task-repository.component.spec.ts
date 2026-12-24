@@ -85,7 +85,9 @@ describe('TaskRepositoryComponent', () => {
   it('reloads the repository status once the GitHub App installation from the GitHub redirect shows up', () => {
     const getRepository = vi.fn(() => of(state));
     const list = vi.fn(() => of([{ id: 'c1', github_installation_id: 77 }]));
-    render(getRepository, true, true, {}, { installation_id: '77', setup_action: 'install' }, { list });
+    const approveGitHubAppInstallation = vi.fn(() => of(true));
+    render(getRepository, true, true, {}, { installation_id: '77', setup_action: 'install' }, { list, approveGitHubAppInstallation });
+    expect(approveGitHubAppInstallation).toHaveBeenCalledWith('acme', 77, true);
     expect(list).toHaveBeenCalledWith({ type: 'project', name: 'acme' });
     expect(getRepository).toHaveBeenCalledTimes(2);
   });

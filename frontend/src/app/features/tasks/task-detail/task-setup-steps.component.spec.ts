@@ -9,6 +9,7 @@ import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angul
 import { of } from 'rxjs';
 import type { GitHostConnectionSummary, TaskRepositoryResponse } from '@core/models';
 import { ConfigService } from '@core/services/config.service';
+import { GitHostConnectionsApi } from '@core/services/git-host-connections.service';
 import { TasksService } from '@core/services/tasks.service';
 import { TaskSetupStepsComponent } from './task-setup-steps.component';
 
@@ -37,11 +38,13 @@ interface Setup {
 function render({ repository = 'https://github.com/acme/infra', canEdit = true, installUrl = INSTALL_URL, installationId = null, responses = [null] }: Setup = {}) {
   let call = 0;
   const getRepository = vi.fn(() => of(repositoryUsing(responses[Math.min(call++, responses.length - 1)])));
+  const approveGitHubAppInstallation = vi.fn(() => of(true));
   TestBed.configureTestingModule({
     imports: [TaskSetupStepsComponent],
     providers: [
       { provide: ConfigService, useValue: { githubAppInstallUrl: installUrl } },
       { provide: TasksService, useValue: { getRepository } },
+      { provide: GitHostConnectionsApi, useValue: { approveGitHubAppInstallation } },
       provideRouter([]),
       { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: convertToParamMap(installationId ? { installation_id: installationId } : {}) } } },
     ],
@@ -60,7 +63,7 @@ function render({ repository = 'https://github.com/acme/infra', canEdit = true, 
     return (fixture.nativeElement as HTMLElement).querySelector('[data-testid="setup-step-install-github-app"]');
   };
   const warning = () => (fixture.nativeElement as HTMLElement).querySelector('[data-testid="setup-step-install-not-linked"]');
-  return { step, warning, getRepository, navigate, linked };
+  return { step, warning, getRepository, navigate, linked, approveGitHubAppInstallation };
 }
 
 describe('TaskSetupStepsComponent', () => {
@@ -87,7 +90,8 @@ describe('TaskSetupStepsComponent', () => {
 
   it('waits after the return from GitHub until the task uses the installation, then hides the step', () => {
     vi.useFakeTimers();
-    const { step, linked, navigate } = render({ installationId: '77', responses: [null, null, githubApp] });
+    const { step, linked, navigate, approveGitHubAppInstallation } = render({ installationId: '77', responses: [null, null, githubApp] });
+    expect(approveGitHubAppInstallation).toHaveBeenCalledWith('acme', 77, true);
 
     expect(step()?.textContent).toContain('Linking the GitHub App');
     expect(navigate).toHaveBeenCalledWith([], expect.objectContaining({ queryParams: { installation_id: null, setup_action: null } }));

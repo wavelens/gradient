@@ -44,7 +44,7 @@ function render(query: Record<string, string>, tasks: object, projects: object =
       { provide: TasksService, useValue: { checkTaskNameAvailable: () => of(true), testRepositoryCloneAccess: () => of('abc123'), ...tasks } },
       { provide: ProjectsService, useValue: { getProject: () => of({ display_name: 'Acme' }), getSSHKey: () => of('ssh-ed25519 AAAA'), ...projects } },
       { provide: TeamsService, useValue: {} },
-      { provide: GitHostConnectionsApi, useValue: { list: listConnections } },
+      { provide: GitHostConnectionsApi, useValue: { list: listConnections, approveGitHubAppInstallation: () => throwError(() => new ApiError('not found', 404)) } },
       { provide: ConfigService, useValue: { execEnabled: false, ...config } },
       { provide: AuthService, useValue: { user: () => ({ superuser }) } },
       { provide: TriggersService, useValue: { getSuggestedPushAndPullRequestTriggerConfigs: vi.fn(() => of(suggestions)) } },
@@ -545,6 +545,20 @@ describe('ConnectRepositoryComponent', () => {
 
       expect(fixture.componentInstance.selectedConnectionId()).toBe('c1');
       expect(el.textContent).not.toContain('Waiting for the GitHub App installation');
+      expect(el.querySelector('[data-testid="installation-connection-failed"]')).toBeNull();
+      vi.useRealTimers();
+    });
+
+    it('points to the approval in the project settings when no connection shows up after the return from GitHub', () => {
+      vi.useFakeTimers();
+      saveProjectWizardDraftToSessionStorage({ project: 'acme', step: 'git-host', form: savedForm, selectedConnectionId: null });
+      const fixture = render({ installation_id: '77' }, {});
+      vi.advanceTimersByTime(16000);
+      fixture.detectChanges();
+
+      const hint = (fixture.nativeElement as HTMLElement).querySelector('[data-testid="installation-connection-failed"]');
+      expect(hint?.textContent).toContain('the approval is still pending');
+      expect(hint?.querySelector('a')?.getAttribute('href')).toBe('/project/acme/git-host-connections');
       vi.useRealTimers();
     });
 

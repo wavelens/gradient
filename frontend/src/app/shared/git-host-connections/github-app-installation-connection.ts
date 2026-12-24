@@ -11,12 +11,14 @@ const INSTALLATION_CHECK_INTERVAL_MILLISECONDS = 2000;
 const INSTALLATION_CHECK_ATTEMPTS = 8;
 
 export function waitForConnectionByInstallation(
+  approveAsInstaller: (installationId: number) => Observable<boolean>,
   listConnections: () => Observable<GitHostConnectionSummary[]>,
   installationId: number,
 ): Observable<GitHostConnectionSummary> {
   return interval(INSTALLATION_CHECK_INTERVAL_MILLISECONDS).pipe(
     startWith(-1),
     take(INSTALLATION_CHECK_ATTEMPTS),
+    concatMap(() => approveAsInstaller(installationId).pipe(catchError(() => of(false)))),
     concatMap(() => listConnections().pipe(catchError(() => of<GitHostConnectionSummary[]>([])))),
     map((list) => list.find((connection) => connection.github_installation_id === installationId)),
     filter((connection): connection is GitHostConnectionSummary => !!connection),

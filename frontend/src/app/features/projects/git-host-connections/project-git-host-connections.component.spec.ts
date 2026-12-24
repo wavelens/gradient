@@ -9,7 +9,7 @@ import { ActivatedRoute, provideRouter } from '@angular/router';
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { of } from 'rxjs';
-import type { AccessState, GitHostConnectionSummary, ProjectResponse } from '@core/models';
+import type { AccessState, GitHostConnectionSummary, PendingInstallation, ProjectResponse } from '@core/models';
 import { GitHostConnectionsApi } from '@core/services/git-host-connections.service';
 import { projectRouteStub } from '@core/resolvers/access-route.testing';
 import { ProjectGitHostConnectionsComponent } from './project-git-host-connections.component';
@@ -32,8 +32,10 @@ const ownConnection: GitHostConnectionSummary = {
   task_count: 0,
 };
 
-function setup(access: AccessState, fields: Partial<ProjectResponse> = {}, connections: GitHostConnectionSummary[] = []) {
+function setup(access: AccessState, fields: Partial<ProjectResponse> = {}, connections: GitHostConnectionSummary[] = [], pending: PendingInstallation[] = []) {
   const list = vi.fn().mockReturnValue(of(connections));
+  const listPendingGithubAppInstallations = vi.fn(() => of(pending));
+  const approveGitHubAppInstallation = vi.fn(() => of(true));
   TestBed.configureTestingModule({
     imports: [ProjectGitHostConnectionsComponent],
     providers: [
@@ -41,12 +43,12 @@ function setup(access: AccessState, fields: Partial<ProjectResponse> = {}, conne
       provideHttpClient(),
       provideHttpClientTesting(),
       { provide: ActivatedRoute, useFactory: () => projectRouteStub('acme', access, fields) },
-      { provide: GitHostConnectionsApi, useValue: { list } },
+      { provide: GitHostConnectionsApi, useValue: { list, listPendingGithubAppInstallations, approveGitHubAppInstallation } },
     ],
   });
   const fixture = TestBed.createComponent(ProjectGitHostConnectionsComponent);
   fixture.detectChanges();
-  return { root: fixture.nativeElement as HTMLElement, list };
+  return { root: fixture.nativeElement as HTMLElement, fixture, list, listPendingGithubAppInstallations, approveGitHubAppInstallation };
 }
 
 describe('ProjectGitHostConnectionsComponent', () => {
@@ -68,6 +70,21 @@ describe('ProjectGitHostConnectionsComponent', () => {
     expect(newConnectionButtons(setup(writable).root).map((button) => button.closest('app-git-host-connection-list'))).not.toContain(null);
     TestBed.resetTestingModule();
     expect(newConnectionButtons(setup(readOnly, {}, [ownConnection]).root)).toHaveLength(0);
+  });
+
+  it('lets a project admin approve a waiting GitHub App installation and reloads the connections', () => {
+    const waiting: PendingInstallation = { github_installation_id: 77, created_at: '2026-12-01T00:00:00Z' };
+    const { root, fixture, list, approveGitHubAppInstallation } = setup(writable, {}, [], [waiting]);
+    expect(root.querySelector('[data-testid="pending-installations"]')?.textContent).toContain('Installation 77');
+    root.querySelector<HTMLButtonElement>('[data-testid="approve-installation"]')?.click();
+    fixture.detectChanges();
+    expect(approveGitHubAppInstallation).toHaveBeenCalledWith('acme', 77, false);
+    expect(root.querySelector('[data-testid="pending-installations"]')).toBeNull();
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it('asks for no waiting installations without permission to manage the project settings', () => {
+    expect(setup(readOnly).listPendingGithubAppInstallations).not.toHaveBeenCalled();
   });
 
   it('lists the connections read-only for a member without manageIntegrations', () => {

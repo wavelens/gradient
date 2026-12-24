@@ -44,6 +44,13 @@ describe('GitHostConnectionsApi repository grants', () => {
     request.flush({ error: false, message: {} });
   });
 
+  it('approves an installation of the GitHub App through the project', () => {
+    gitHostConnectionsApi.approveGitHubAppInstallation('acme', 77, true).subscribe();
+    const request = httpMock.expectOne(`${apiUrl}/projects/acme/github-app-installations/77/approve?require_installer=true`);
+    expect(request.request.method).toBe('POST');
+    request.flush({ error: false, message: true });
+  });
+
   it('deletes a grant by its id', () => {
     gitHostConnectionsApi.deleteRepositoryGrantOfGitHostConnection(teamGitHostConnectionOwner, 'connection-1', 'grant-1').subscribe();
     const request = httpMock.expectOne(`${apiUrl}/teams/platform/git-host-connections/connection-1/repository-grants/grant-1`);

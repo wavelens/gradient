@@ -111,6 +111,20 @@ function rows(el: HTMLElement, testId: string): HTMLElement[] {
 }
 
 describe('GitHostConnectionListComponent', () => {
+  it('approves a waiting GitHub App installation from the row of an admin', () => {
+    const waiting: GitHostConnectionSummary = {
+      ...own, name: 'github-acme', git_host_type: 'github', github_installation_id: 77, pending_approval: true,
+    };
+    const create = vi.fn(() => of(full));
+    const { el, list } = render(writable, [waiting], { create });
+    expect(rows(el, 'waiting-for-approval')).toHaveLength(1);
+    rows(el, 'approve-connection')[0].click();
+    expect(create).toHaveBeenCalledWith(project, { name: 'github-acme', git_host_type: 'github', installation_id: 77 });
+    expect(list).toHaveBeenCalledTimes(2);
+    TestBed.resetTestingModule();
+    expect(rows(render(writable, [own]).el, 'waiting-for-approval')).toHaveLength(0);
+  });
+
   describe('OAuth2 sign-in of a declared connection', () => {
     const managedProject: AccessState = { managed: true, canEdit: true, canTrigger: true };
     const declared: GitHostConnectionSummary = { ...own, managed: true, oauth2_sign_in: true };

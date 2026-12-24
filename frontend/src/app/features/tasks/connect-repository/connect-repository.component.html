@@ -74,6 +74,12 @@
       }
       @case ('git-host') {
         <gr-settings-section title="Git Host">
+          @if (installationConnectionFailed()) {
+            <gr-message-banner type="warning" data-testid="installation-connection-failed">
+              GitHub did not report this installation yet, or the approval is still pending. A project administrator can approve the installation under
+              <a [routerLink]="links.projectPage(projectName, 'git-host-connections')">Git host connections</a> in the project settings.
+            </gr-message-banner>
+          }
           @if (installationConnectionPending()) {
             <gr-load-state [loading]="true" empty loadingMessage="Waiting for the GitHub App installation..." />
           } @else if (connectionsError(); as error) {

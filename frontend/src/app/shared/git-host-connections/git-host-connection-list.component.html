@@ -58,6 +58,9 @@
                     <span class="text-secondary">No events yet</span>
                   }
                 }
+                @if (connection.pending_approval) {
+                  <gr-badge severity="warning" data-testid="waiting-for-approval">Waiting for approval</gr-badge>
+                }
                 @if (isWaitingForSignIn(connection)) {
                   <gr-badge severity="warning" data-testid="waiting-for-sign-in">Waiting for sign-in</gr-badge>
                 } @else if (tokenState(connection); as token) {
@@ -121,6 +124,11 @@
               }
             </div>
             <div class="connection-actions">
+              @if (connection.pending_approval && writable()) {
+                <button grButton label="Approve" icon="check" size="small" [loading]="updatingConnectionId() === connection.id"
+                  [disabled]="!!updatingConnectionId()" [attr.aria-label]="'Approve ' + connection.display_name" (click)="approve(connection)"
+                  data-testid="approve-connection"></button>
+              }
               @if (canShowSignInButton(connection)) {
                 <button grButton label="Sign in" icon="login" size="small" [severity]="isWaitingForSignIn(connection) ? 'primary' : 'secondary'"
                   [attr.aria-label]="'Sign in for ' + connection.display_name" (click)="signInToConnection(connection)"

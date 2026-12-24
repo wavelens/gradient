@@ -10,6 +10,7 @@ import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { defaultIfEmpty, finalize, map } from 'rxjs';
 import { MessageBannerComponent } from '@gradient/ui/ui';
 import { ConfigService } from '@core/services/config.service';
+import { GitHostConnectionsApi } from '@core/services/git-host-connections.service';
 import { TasksService } from '@core/services/tasks.service';
 import { repositoryHost } from '@shared/git';
 import { links } from '@shared/routing/links';
@@ -58,6 +59,7 @@ export class TaskSetupStepsComponent implements OnInit {
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly gitHostConnections = inject(GitHostConnectionsApi);
   private readonly installUrl = inject(ConfigService).githubAppInstallUrl;
 
   readonly project = input.required<string>();
@@ -112,6 +114,7 @@ export class TaskSetupStepsComponent implements OnInit {
       replaceUrl: true,
     });
     waitForConnectionByInstallation(
+      (id) => this.gitHostConnections.approveGitHubAppInstallation(this.project(), id, true),
       () => this.tasks.getRepository(this.project(), this.task()).pipe(map((repository) => (repository.git_host_connection ? [repository.git_host_connection] : []))),
       installationId,
     )

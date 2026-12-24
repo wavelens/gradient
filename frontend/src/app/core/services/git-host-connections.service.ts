@@ -17,6 +17,7 @@ import {
   GitHostConnectionTaskResponse,
   GitHostConnectionTestResponse,
   IncomingWebhookDeliveryResponse,
+  PendingInstallation,
   PatchGitHostConnectionRequest,
   RepositoryGrantResponse,
 } from '@core/models';
@@ -68,6 +69,16 @@ export class GitHostConnectionsApi {
 
   test(owner: GitHostConnectionOwner, id: string): Observable<GitHostConnectionTestResponse> {
     return this.api.post<GitHostConnectionTestResponse>(apiPath`${getOwnerGitHostConnectionsPathPrefix(owner)}/${id}/test`);
+  }
+
+  listPendingGithubAppInstallations(project: string): Observable<PendingInstallation[]> {
+    return this.api.get<PendingInstallation[]>(`projects/${encodeURIComponent(project)}/github-app-installations`);
+  }
+
+  approveGitHubAppInstallation(project: string, installationId: number, requireInstaller: boolean): Observable<boolean> {
+    return this.api.post<boolean>(
+      `projects/${encodeURIComponent(project)}/github-app-installations/${installationId}/approve?require_installer=${requireInstaller}`,
+    );
   }
 
   getGitHostConnectionRepositoryGrants(owner: GitHostConnectionOwner, id: string): Observable<RepositoryGrantResponse[]> {

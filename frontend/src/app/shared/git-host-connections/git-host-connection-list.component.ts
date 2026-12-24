@@ -7,6 +7,7 @@
 import { ChangeDetectionStrategy, Component, Injector, OnInit, afterNextRender, computed, inject, input, signal, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, RouterLink } from '@angular/router';
+import { finalize } from 'rxjs';
 import {
   BadgeComponent,
   ButtonComponent,
@@ -208,6 +209,25 @@ export class GitHostConnectionListComponent implements OnInit {
         this.load();
       },
     });
+  }
+
+  approve(connection: GitHostConnectionSummary): void {
+    if (this.updatingConnectionId()) return;
+    this.updatingConnectionId.set(connection.id);
+    this.api
+      .create(this.gitHostConnectionOwner(), {
+        name: connection.name,
+        git_host_type: connection.git_host_type,
+        installation_id: connection.github_installation_id,
+      })
+      .pipe(finalize(() => this.updatingConnectionId.set(null)))
+      .subscribe({
+        next: () => {
+          this.notify.success('Approved the GitHub App installation');
+          this.load();
+        },
+        error: (error: unknown) => this.notify.failure("Couldn't approve the GitHub App installation", error),
+      });
   }
 
   get wildcardErrorMessage(): string | null {

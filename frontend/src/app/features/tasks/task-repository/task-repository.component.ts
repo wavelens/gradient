@@ -96,7 +96,11 @@ export class TaskRepositoryComponent implements OnInit, CanComponentDeactivate {
     this.load();
     const installationId = parseInstallationId(this.route.snapshot.queryParamMap.get('installation_id'));
     if (installationId) {
-      waitForConnectionByInstallation(() => this.gitHostConnections.list({ type: 'project', name: this.projectName }), installationId)
+      waitForConnectionByInstallation(
+        (id) => this.gitHostConnections.approveGitHubAppInstallation(this.projectName, id, true),
+        () => this.gitHostConnections.list({ type: 'project', name: this.projectName }),
+        installationId,
+      )
         .pipe(takeUntilDestroyed(this.destroyRef))
         .subscribe({ complete: () => this.load() });
     }

@@ -7,7 +7,7 @@
 import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, OnInit, computed, inject, signal, viewChild } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
-import { Subscription, distinctUntilChanged, finalize, map } from 'rxjs';
+import { Subscription, defaultIfEmpty, distinctUntilChanged, finalize, map } from 'rxjs';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { links, repositoryUrlParam } from '@shared/routing';
 import { createMissingPermissionLoadStateError, isViewerProjectMember } from '@shared/access';
@@ -201,6 +201,7 @@ export class ConnectRepositoryComponent implements OnInit {
   private connectionsRequest?: Subscription;
   private installationConnectionPoll?: Subscription;
   installationConnectionPending = signal(false);
+  installationConnectionFailed = signal(false);
   selectedConnectionId = signal<string | null>(null);
   fittingConnections = computed(() => (this.connections() ?? []).filter((connection) => connection.repository_fit?.fits));
   missingAllowedHostConnection = computed(() => {
@@ -281,16 +282,22 @@ export class ConnectRepositoryComponent implements OnInit {
 
   private waitForInstallationConnection(installationId: number): void {
     this.installationConnectionPending.set(true);
+    this.installationConnectionFailed.set(false);
     this.installationConnectionPoll?.unsubscribe();
     this.installationConnectionPoll = waitForConnectionByInstallation(
+      (id) => this.gitHostConnections.approveGitHubAppInstallation(this.projectName, id, true),
       () => this.gitHostConnections.list(this.connectionOwner(), this.form.repository.trim()),
       installationId,
     )
       .pipe(
+        defaultIfEmpty(null),
         finalize(() => this.installationConnectionPending.set(false)),
         takeUntilDestroyed(this.destroyRef),
       )
-      .subscribe((connection) => this.loadConnections(connection.id));
+      .subscribe((connection) => {
+        if (connection) this.loadConnections(connection.id);
+        else this.installationConnectionFailed.set(true);
+      });
   }
 
   saveWizardInputAndStepToSessionStorage(): void {
