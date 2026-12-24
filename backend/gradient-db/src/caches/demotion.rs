@@ -86,15 +86,20 @@ crate::sql! {
         params = [DerivationIds(64)];
 }
 
+pub const OBJECT_EXISTS_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub async fn object_exists_in_storage_or_error(
     ctx: &crate::DbContext,
     content_variant: &MCachedPath,
 ) -> bool {
-    ctx.storage
+    let probe = ctx
+        .storage
         .nar_storage
-        .exists(&content_variant.nar_object_storage_key)
-        .await
-        .unwrap_or(true)
+        .exists(&content_variant.nar_object_storage_key);
+    match tokio::time::timeout(OBJECT_EXISTS_RESPONSE_TIMEOUT, probe).await {
+        Ok(found) => found.unwrap_or(true),
+        Err(_) => true,
+    }
 }
 
 /// Acquire the [`crate::graph::runtime_can_start::lock_cached_paths`] first. Clear `cache_available` under that lock before a concurrent retire can read that value. All writers follow the class order `cached_path`, then `derivation`, then `derivation_build`. A concurrent retire can deadlock with this path on any other order.

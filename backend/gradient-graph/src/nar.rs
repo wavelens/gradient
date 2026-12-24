@@ -483,7 +483,13 @@ pub(crate) async fn find_object_keys_in_storage_at_batch_start(
         let key =
             facts.object_storage_key_for_store_path_hash_and_compressed_file_sha256(sp.hash());
         Some(async move {
-            let found = ctx.storage.nar_storage.exists(&key).await;
+            let found = tokio::time::timeout(
+                gradient_db::caches::demotion::OBJECT_EXISTS_RESPONSE_TIMEOUT,
+                ctx.storage.nar_storage.exists(&key),
+            )
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|found| found);
             (key, found)
         })
     });
