@@ -88,7 +88,9 @@ Roles map to individual permissions. Each permission covers one area of the proj
 
 Only Admins have `useSecrets` by default.
 
-- Exec task changes need `useSecrets` in a project with secrets. This covers a new repository, a flake input override, a move into the project and turning exec jobs on.
+- Changes to an exec task require the `useSecrets` permission in a project with secrets. These changes include new repositories, overrides of flake inputs, moves to a project, copies of tasks and enabling exec jobs.
+- A member with `triggerEvaluation` can evaluate every commit of the task repository. Exec jobs on those commits retrieve the secrets. Anyone with push access to the repository can reach the secrets.
+- Teams can give their workers to every new project. Only callers with `manageWorkers` and `useSecrets` in a project can make such a team the owner.
 - Workers with secrets and team workers need `useSecrets` in every project.
 - Terminals and SSH logins need `useSecrets` and `openJobTerminal` when the job lists secrets.
 

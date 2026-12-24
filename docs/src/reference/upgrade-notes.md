@@ -180,6 +180,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - All API keys of one user share the request limit of that user.
 - The NixOS module lets nginx hold 16384 connections per worker process instead of 512. A single client address can open 2048 requests and live connections at once (`reverseProxy.nginx.maxConnectionsPerAddress`). Requests over the limit receive a `429`. Raise the limit if another proxy forwards requests to nginx or many users share one address.
 - Live streams, terminals, gRPC store calls and SSH sessions stay open during short database outages. Access checks repeat for two minutes. After that, connections close. WebSocket clients receive close code `1013` instead of `1008`.
+- Streams of build logs end when callers lose access to the project. Clients then get an aborted response.
 - Events `cache.nar.fetched` and `cache.narinfo.served` no longer appear in the event stream. Download counts remain in the cache statistics.
 
 ### Storage Backend
@@ -349,6 +350,7 @@ ORDER BY cache.name, stored.package;
 
 - Users with a password can change that password in the profile settings, or with `PUT /user/password` and the current password. All other sessions of the user end.
 - The sign-in page has a link for a forgotten password on servers with a configured mail server. The mailed link works once and for one hour. All sessions of the user end after the change. API keys and SSH keys stay valid.
+- Password changes and password resets cancel any unconfirmed change of the email address.
 - A new email address of an account with a password needs `current_password` in `PATCH /user/settings`. Older clients receive status 403 without that field.
 - Servers with `email.requireVerification` keep the old address in use until the user opens the link in the email to the new address. The old address receives a notice about the change.
 - Five wrong password attempts from one network against one account begin a wait. A network is an IPv4 address or an IPv6 /64. Wrong attempts from other networks no longer delay the account owner.
@@ -391,7 +393,8 @@ Changes that give code or people access to project secrets need the new project 
 
 - Only the Admin role has `useSecrets`. Custom roles and API keys with every earlier project permission get `useSecrets` on upgrade.
 - Members with the Write role can no longer register workers with secrets, allow team workers or open terminals of jobs with secrets.
-- Members with the Write role can no longer change the repository of an exec task in a project with secrets. They also can't turn on exec jobs for a task there.
+- Members with the Write role can no longer change the repository of an exec task in a project with secrets. They also can't turn on exec jobs for a task there or copy an exec task.
+- Members also need `manageWorkers` and `useSecrets` to make a team the owner of a project if that team gives its workers to every new project.
 - Existing workers, team grants and tasks stay as they are.
 - Admins add `useSecrets` to declared roles, API keys and custom roles that still need this access.
 - Existing project SSH keys can't log in to jobs with secrets. Admins delete the key and add the key again.
