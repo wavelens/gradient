@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -395,50 +395,16 @@ pub async fn cache_query_with_timeout(
     Ok(answers.into_iter().flatten().collect())
 }
 
-async fn query_cache_split_if_too_large(
-    job_id: &str,
-    writer: &ReconnectingWriter,
-    cache_waiters: &CacheWaiters,
-    paths: Vec<String>,
-    nar_sizes: Vec<Option<u64>>,
-    mode: QueryMode,
-    external: bool,
-) -> Result<Vec<CachedPath>> {
-    let mut unanswered = vec![(paths, nar_sizes)];
-    let mut cached = Vec::new();
-    while let Some((paths, sizes)) = unanswered.pop() {
-        let half = paths.len() / 2;
-        let answer = cache_query_chunk(
-            job_id,
-            writer,
-            cache_waiters,
-            paths.clone(),
-            sizes.clone(),
-            mode,
-            external,
-        )
-        .await?;
-        match answer {
-            Ok(entries) => cached.extend(entries),
-            Err(error) if error.answer_too_large && half > 0 => {
-                let (first_paths, second_paths) = paths.split_at(half);
-                let (first_sizes, second_sizes) = sizes.split_at(half.min(sizes.len()));
-                unanswered.push((second_paths.to_vec(), second_sizes.to_vec()));
-                unanswered.push((first_paths.to_vec(), first_sizes.to_vec()));
-            }
-            Err(error) if error.answer_too_large => {
-                anyhow::bail!("CacheQuery for {paths:?} failed: {}", error.message)
-            }
-            // A server-side `CacheError` is indeterminate, not "absent". Prefetch must retry it as
-            // an outage instead of a terminal `InputsUnavailable`.
-            Err(error) => {
-                return Err(anyhow::Error::new(crate::connection::Unresponsive)
-                    .context(format!("CacheQuery failed server-side: {}", error.message)));
-            }
-        }
-    }
+fn keep_requested_cache_answers(
+    requested: &HashSet<String>,
+    mut answers: Vec<CachedPath>,
+) -> Vec<CachedPath> {
+    answers.retain(|answer| requested.contains(store_base_name(&answer.path)));
+    answers
+}
 
-    Ok(cached)
+fn store_base_name(path: &str) -> &str {
+    path.strip_prefix("/nix/store/").unwrap_or(path)
 }
 
 async fn cache_query_chunk(
@@ -451,6 +417,10 @@ async fn cache_query_chunk(
     external: bool,
 ) -> Result<CacheQueryReply> {
     let path_count = paths.len();
+    let requested = paths
+        .iter()
+        .map(|path| store_base_name(path).to_owned())
+        .collect::<HashSet<_>>();
     let query_id = uuid::Uuid::now_v7().to_string();
     let mut rx = register_cache_waiter(cache_waiters, query_id.clone(), job_id.to_owned());
     let request = ClientMessage::CacheQuery {
@@ -462,7 +432,11 @@ async fn cache_query_chunk(
         external,
     };
     match request_across_sessions(writer, request, &mut rx, Some(CACHE_QUERY_TIMEOUT)).await {
-        Ok(Ok(answer)) => Ok(answer),
+        Ok(Ok(Ok(cached))) => Ok(keep_requested_cache_answers(&requested, cached)),
+        // A server-side `CacheError` is indeterminate, not "absent". Prefetch must retry it as an
+        // outage instead of a terminal `InputsUnavailable`.
+        Ok(Ok(Err(message))) => Err(anyhow::Error::new(crate::connection::Unresponsive)
+            .context(format!("CacheQuery failed server-side: {message}"))),
         Ok(Err(_)) => Err(anyhow::anyhow!(
             "cache waiter dropped - the job ended or the query was superseded"
         )),
@@ -496,6 +470,33 @@ mod tests {
 
         forget_cache_waiters_for_job(&waiters, "job-A");
         assert_eq!(rx1.try_recv(), Err(TryRecvError::Closed));
+    }
+
+    #[test]
+    fn cache_answers_for_paths_that_were_not_requested_are_dropped() {
+        let answer = |path: &str| CachedPath {
+            path: path.to_owned(),
+            cached: true,
+            file_size: None,
+            nar_size: None,
+            url: None,
+            nar_hash: None,
+            file_hash: None,
+            references: None,
+            signatures: None,
+            deriver: None,
+            ca: None,
+        };
+        let requested = HashSet::from(["a-requested".to_owned()]);
+        let kept = keep_requested_cache_answers(
+            &requested,
+            vec![
+                answer("/nix/store/b-other"),
+                answer("/nix/store/a-requested"),
+            ],
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, "/nix/store/a-requested");
     }
 
     #[test]
