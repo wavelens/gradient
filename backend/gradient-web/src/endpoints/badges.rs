@@ -130,12 +130,13 @@ async fn check_badge_project_access(
     resolved_user: &Option<MUser>,
     api_key: Option<&ApiKeyContext>,
 ) -> Result<(), WebError> {
-    if !project.public && resolved_user.is_none() {
+    let caller = Caller::from_user_and_api_key(resolved_user, api_key);
+    if !project.public && matches!(caller, Caller::Anon) {
         return Err(SharedRefusal::AuthorizationRequired.into());
     }
     can_access_project_resource(
         db,
-        Caller::from_user_and_api_key(resolved_user, api_key),
+        caller,
         api_key,
         project,
         ProjectItemLocation::ProjectAsWhole,

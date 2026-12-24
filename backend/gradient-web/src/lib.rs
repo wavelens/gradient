@@ -448,7 +448,8 @@ pub fn create_router_with_scheduler(
         ))
         .route_layer(middleware::from_fn(
             authorization::move_token_query_parameter_into_authorization_header,
-        ));
+        ))
+        .route_layer(axum::Extension(authorization::AllowProjectOrCacheKey));
 
     let (auth_sensitive, _) = routes::auth_sensitive().split_for_parts();
     let auth_sensitive = auth_sensitive
@@ -618,6 +619,7 @@ pub fn create_router_with_scheduler(
             authorization::authorize_optional,
         ))
         .route_layer(GovernorLayer::new(nar_cache_limit()?))
+        .route_layer(axum::Extension(authorization::AllowProjectOrCacheKey))
         .layer(axum::Extension(cache_connection_limits))
         .layer(axum::Extension(Arc::clone(&sessions)));
 

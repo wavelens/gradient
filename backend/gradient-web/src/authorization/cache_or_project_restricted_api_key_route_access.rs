@@ -11,7 +11,7 @@ use axum::http::request::Parts;
 use super::api_key::ApiKeyContext;
 
 const CACHE_KEY_ROUTES: &[&str] = &["/caches", "/user/keys/permissions"];
-const CACHE_KEY_PREFIX: &str = "/caches/{cache}";
+const CACHE_KEY_PREFIXES: &[&str] = &["/caches/{cache}", "/cache/{cache}"];
 const ALL_PROJECTS_ROUTE_PREFIXES: &[&str] = &[
     "/dashboard",
     "/search",
@@ -37,7 +37,11 @@ fn is_under(route: &str, prefix: &str) -> bool {
 
 pub(crate) fn api_key_cache_scope_allows_route(matched_path: &str) -> Result<(), AccessRefusal> {
     let route = api_route(matched_path);
-    if is_under(route, CACHE_KEY_PREFIX) || CACHE_KEY_ROUTES.contains(&route) {
+    if CACHE_KEY_PREFIXES
+        .iter()
+        .any(|prefix| is_under(route, prefix))
+        || CACHE_KEY_ROUTES.contains(&route)
+    {
         Ok(())
     } else {
         Err(AccessRefusal::CacheOnlyKeyOnProject)
@@ -98,6 +102,7 @@ mod tests {
             "/api/v1/caches/{cache}",
             "/api/v1/caches/{cache}/nars/{hash}/chunk",
             "/api/v1/caches/{cache}/webhooks/{webhook}",
+            "/cache/{cache}/proto",
             "/api/v1/user/keys/permissions",
         ] {
             assert!(api_key_cache_scope_allows_route(path).is_ok(), "{path}");

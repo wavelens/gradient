@@ -1080,18 +1080,21 @@ pub async fn get_entry_point_download(
     Path((project, task)): Path<(String, String)>,
     Query(params): Query<EntryPointDownloadQuery>,
 ) -> Result<Response, WebError> {
+    let caller = Caller::from_user_and_api_key(&maybe_user, api_key.as_ref());
+    let is_anonymous = matches!(caller, Caller::Anon);
     let found = get_any_task_by_name(&state.db(), project, task)
         .await?
-        .filter(|(project, _)| project.public || maybe_user.is_some());
+        .filter(|(project, _)| project.public || !is_anonymous);
     let Some((project, task)) = found else {
-        return Err(match maybe_user {
-            None => SharedRefusal::AuthorizationRequired.into(),
-            Some(_) => WebError::not_found(Resource::Task),
+        return Err(if is_anonymous {
+            SharedRefusal::AuthorizationRequired.into()
+        } else {
+            WebError::not_found(Resource::Task)
         });
     };
     can_access_project_resource(
         &state.web_db,
-        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
+        caller,
         api_key.as_ref(),
         &project,
         ProjectItemLocation::ItemInTask {
@@ -1125,7 +1128,7 @@ pub async fn get_entry_point_download(
 
     let build_outputs = downloadable_outputs(
         &state.web_db,
-        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
+        caller,
         api_key.as_ref(),
         &project,
         &task,
