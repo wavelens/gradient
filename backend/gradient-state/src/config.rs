@@ -52,6 +52,8 @@ pub struct StateProject {
     pub secret_files: BTreeMap<String, String>,
     #[serde(default)]
     pub git_https_credentials: Vec<StateHostLoginEntry>,
+    #[serde(default)]
+    pub git_credential_hosts: Option<Vec<String>>,
     pub public: bool,
     #[serde(default)]
     pub hide_build_requests: bool,

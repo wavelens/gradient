@@ -214,7 +214,16 @@
           ]
         '';
         description = ''
-          Credentials for cloning Git repositories over HTTPS. One per host. Evaluations, flake inputs and workers use this credential for every HTTPS repository URL on that host. Server processes read each password file as a systemd credential. Those processes store the password in encrypted form. The next state apply deletes all project credentials that are absent from this list.
+          Credentials for cloning Git repositories over HTTPS. One credential per host. Evaluations, flake inputs and workers use the credentials for repositories of project tasks and for every host in `git_credential_hosts`. Server processes read each password file as a systemd credential. Those processes store passwords in encrypted form. Later state applications delete every project credential that doesn't appear in this list.
+        '';
+      };
+
+      git_credential_hosts = mkOption {
+        type = types.nullOr (types.listOf types.str);
+        default = null;
+        example = [ "github.com" "git.example.com:8443" ];
+        description = ''
+          These are the hosts where Gradient can use project SSH keys and stored HTTPS credentials (for example, `github.com` or `git.example.com:8443`). Gradient can always use the project SSH keys and stored HTTPS credentials for all repositories of project tasks. Gradient can fetch submodules, flake inputs and build requests from other hosts without credentials. `null` stands for the hosts in `git_https_credentials`.
         '';
       };
 

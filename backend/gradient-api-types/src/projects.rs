@@ -88,6 +88,9 @@ pub struct PatchProjectRequest {
     pub allow_exec_in_build_requests: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_nix_channels: Option<bool>,
+    /// Replace the list of hosts that can receive the SSH key and the stored HTTPS credentials of the project. This field needs the `manageSshKey` permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_credential_hosts: Option<Vec<String>>,
     /// Omitted fields leave the owner team unchanged. A team name can set the owner team. JSON null can clear the owner team.
     #[serde(
         default,
@@ -133,6 +136,9 @@ pub struct ProjectResponse {
     #[serde(default)]
     #[schema(required = true)]
     pub enable_nix_channels: bool,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub git_credential_hosts: Vec<String>,
     pub managed: bool,
     pub owner_team: Option<TeamNameAndDisplayName>,
     pub created_by: UserId,

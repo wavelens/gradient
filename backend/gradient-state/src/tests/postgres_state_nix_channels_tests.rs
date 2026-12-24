@@ -29,6 +29,50 @@ fn state_with_channels(channels: Value) -> String {
 }
 
 #[tokio::test]
+async fn declared_git_credential_hosts_replace_the_hosts_of_the_https_credentials() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    rows::admin_role()
+        .into_active_model()
+        .insert(&db)
+        .await
+        .unwrap();
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    state.write_project_private_key("acme");
+    let declared = |hosts: Value| {
+        let mut state: Value = serde_json::from_str(&state_with_channels(json!({}))).unwrap();
+        state["projects"]["acme"]["git_credential_hosts"] = hosts;
+        state.to_string()
+    };
+
+    state
+        .apply(
+            &db,
+            &declared(json!(["GitHub.com", " git.example:8443 "])),
+            true,
+        )
+        .await
+        .unwrap();
+    let stored = test_db.rows::<EProject>().await.remove(0);
+    let exported = crate::export::export_state(&db).await.unwrap();
+    let refused = state
+        .apply(&db, &declared(json!(["https://github.com/acme"])), true)
+        .await;
+    state
+        .apply(&db, &declared(Value::Null), true)
+        .await
+        .unwrap();
+    let without_list = test_db.rows::<EProject>().await.remove(0);
+
+    let hosts = vec!["git.example:8443".to_owned(), "github.com".to_owned()];
+    assert_eq!(stored.git_credential_hosts, hosts);
+    assert_eq!(exported.projects["acme"].git_credential_hosts, Some(hosts));
+    assert!(refused.is_err());
+    assert_eq!(without_list.git_credential_hosts, Vec::<String>::new());
+    test_db.finish().await;
+}
+
+#[tokio::test]
 async fn declared_nix_channels_are_stored_as_managed_and_exported_back() {
     let test_db = TestDatabase::create().await;
     let db = test_db.connection();

@@ -38,6 +38,7 @@ function projectFor(access: AccessState): ProjectResponse {
     hide_build_requests: false,
     allow_exec_in_build_requests: false,
     enable_nix_channels: false,
+    git_credential_hosts: ['github.com'],
     managed: access.managed,
     created_by: 'u1',
     created_at: '2026-01-01T00:00:00',
@@ -182,6 +183,24 @@ describe('ProjectSettingsComponent - validation and unsaved edits', () => {
     expect(writes.updateProject).toHaveBeenCalledWith('acme', { display_name: 'Renamed' });
     expect(writes.setPublic).not.toHaveBeenCalled();
     expect(writes.setPrivate).not.toHaveBeenCalled();
+  });
+
+  it('sends the hosts for Git credentials as a list', async () => {
+    const fixture = setup(admin);
+    const writes = spyOnWrites();
+    await settled(fixture);
+    const field = (fixture.nativeElement as HTMLElement).querySelector<HTMLTextAreaElement>('#git-credential-hosts')!;
+    expect(field.value).toBe('github.com');
+    field.value = 'github.com\n\ngit.example.com:8443\n';
+    field.dispatchEvent(new Event('input'));
+    fixture.componentInstance.saveSettings();
+    expect(writes.updateProject).toHaveBeenCalledWith('acme', { git_credential_hosts: ['github.com', 'git.example.com:8443'] });
+  });
+
+  it('locks the hosts for Git credentials without the SSH key permission', async () => {
+    const fixture = setup(admin, ['viewProject', 'manageProjectSettings']);
+    await settled(fixture);
+    expect((fixture.nativeElement as HTMLElement).querySelector<HTMLTextAreaElement>('#git-credential-hosts')!.disabled).toBe(true);
   });
 
   it('sends enable_nix_channels when the Nix channels checkbox changed', async () => {

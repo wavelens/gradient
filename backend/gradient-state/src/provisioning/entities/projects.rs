@@ -12,12 +12,26 @@ use super::super::{
     read_credential,
 };
 use crate::config::*;
+use crate::validation::invalid_git_host_error_message;
 use anyhow::Result;
 use gradient_entity::*;
 use gradient_types::consts::{BASE_ROLE_ADMIN_ID, BASE_ROLE_VIEW_ID, BASE_ROLE_WRITE_ID};
 use gradient_types::*;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
 use std::collections::{HashMap, HashSet};
+
+fn git_credential_hosts(state_project: &StateProject) -> Vec<String> {
+    state_project
+        .git_credential_hosts
+        .clone()
+        .unwrap_or_else(|| {
+            state_project
+                .git_https_credentials
+                .iter()
+                .map(|credential| credential.host.clone())
+                .collect()
+        })
+}
 
 impl<'a> StateApplicator<'a> {
     /// Membership reconciliation is happening later in `apply_project_members`. It must run after
@@ -77,6 +91,10 @@ impl<'a> StateApplicator<'a> {
                 existing_project.as_ref().map(|project| project.created_by),
             )?;
 
+            let git_credential_hosts =
+                normalize_git_credential_hosts(&git_credential_hosts(state_project))
+                    .map_err(|host| invalid_git_host_error_message(&host))?;
+
             let now = now();
 
             if let Some(existing) = existing_project {
@@ -93,6 +111,7 @@ impl<'a> StateApplicator<'a> {
                 project.allow_exec_in_build_requests =
                     Set(state_project.allow_exec_in_build_requests);
                 project.enable_nix_channels = Set(state_project.enable_nix_channels);
+                project.git_credential_hosts = Set(git_credential_hosts);
                 project.managed = Set(true);
                 project.owner_team = Set(owner_team);
                 project.update(self.db).await?;
@@ -115,7 +134,7 @@ impl<'a> StateApplicator<'a> {
                     hide_build_requests: state_project.hide_build_requests,
                     allow_exec_in_build_requests: state_project.allow_exec_in_build_requests,
                     enable_nix_channels: state_project.enable_nix_channels,
-                    git_credential_hosts: Default::default(),
+                    git_credential_hosts,
                     created_by: created_by_id,
                     created_at: now,
                     managed: true,

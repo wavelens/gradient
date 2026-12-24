@@ -2457,6 +2457,7 @@ export interface PatchProjectRequest {
   hide_build_requests?: boolean | null;
   allow_exec_in_build_requests?: boolean | null;
   enable_nix_channels?: boolean | null;
+  git_credential_hosts?: string[] | null;
   owner_team?: string | null;
 }
 
@@ -2671,6 +2672,7 @@ export interface ProjectResponse {
   hide_build_requests: boolean;
   allow_exec_in_build_requests: boolean;
   enable_nix_channels: boolean;
+  git_credential_hosts: string[];
   managed: boolean;
   owner_team?: TeamNameAndDisplayName | null;
   created_by: UserId;

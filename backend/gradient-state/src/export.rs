@@ -514,6 +514,7 @@ fn export_project(
         private_key_file: String::new(),
         secret_files: Default::default(),
         git_https_credentials: Vec::new(),
+        git_credential_hosts: Some(project.git_credential_hosts.clone()),
         public: project.public,
         hide_build_requests: project.hide_build_requests,
         allow_exec_in_build_requests: project.allow_exec_in_build_requests,

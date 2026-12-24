@@ -17,6 +17,7 @@ use crate::endpoints::projects::project_creation::{
     UserWithApiKey, after_create_from_repository_commit,
     create_repository_task_cache_and_evaluation, resolve_project_names,
 };
+use crate::endpoints::projects::refusal::ProjectRefusal;
 use crate::endpoints::tasks::management::parse_task_repository_url;
 use crate::endpoints::teams::grants::{
     apply_owner_team_grant_change_to_workers,
@@ -121,6 +122,7 @@ fn build_project_response_api_body_from_project_owner_team_names_caller_role_and
         hide_build_requests: project.hide_build_requests,
         allow_exec_in_build_requests: project.allow_exec_in_build_requests,
         enable_nix_channels: project.enable_nix_channels,
+        git_credential_hosts: project.git_credential_hosts,
         managed: project.managed,
         created_by: project.created_by,
         created_at: project.created_at,
@@ -608,8 +610,31 @@ pub async fn patch_project(
             .await?;
         }
     }
+    let git_credential_hosts = match &body.git_credential_hosts {
+        Some(hosts) => {
+            if !has_permission(
+                &db.web_db,
+                user.id,
+                project.id,
+                Permission::ManageSshKey,
+                api_key.as_ref(),
+            )
+            .await?
+            {
+                return Err(
+                    AccessRefusal::MissingProjectPermission(Permission::ManageSshKey).into(),
+                );
+            }
+            Some(
+                normalize_git_credential_hosts(hosts)
+                    .map_err(|host| ProjectRefusal::GitCredentialHostIsNotBareHost { host })?,
+            )
+        }
+        None => None,
+    };
     let fields = changed_fields([
         ("owner_team", owner_team.is_some()),
+        ("git_credential_hosts", git_credential_hosts.is_some()),
         ("name", body.name.is_some()),
         ("display_name", body.display_name.is_some()),
         ("description", body.description.is_some()),
@@ -645,6 +670,10 @@ pub async fn patch_project(
     crate::patch_field!(aproject, body, hide_build_requests);
     crate::patch_field!(aproject, body, allow_exec_in_build_requests);
     crate::patch_field!(aproject, body, enable_nix_channels);
+
+    if let Some(hosts) = git_credential_hosts {
+        aproject.git_credential_hosts = Set(hosts);
+    }
 
     if let Some(owner_team) = owner_team {
         aproject.owner_team = Set(owner_team);

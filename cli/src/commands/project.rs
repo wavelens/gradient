@@ -548,6 +548,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                         hide_build_requests: None,
                         allow_exec_in_build_requests: None,
                         enable_nix_channels,
+                        git_credential_hosts: None,
                         owner_team: None,
                     },
                 )

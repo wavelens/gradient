@@ -6,7 +6,9 @@
 
 use super::helpers::{EntityLookup, ErrorCollector};
 use crate::config::StateProject;
-use gradient_types::https_git_url_host::normalize_bare_https_git_host;
+use gradient_types::https_git_url_host::{
+    normalize_bare_https_git_host, normalize_git_credential_hosts,
+};
 use gradient_types::input::check_index_name;
 use gradient_types::nix_channel::validate_nix_channel_name;
 use std::collections::{BTreeMap, HashSet};
@@ -69,6 +71,7 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
         }
 
         validate_project_https_git_credentials(project, errors);
+        validate_git_credential_hosts(project, errors);
         validate_project_nix_channel_names(project, errors);
     }
 }
@@ -109,6 +112,16 @@ fn validate_project_https_git_credentials(project: &StateProject, errors: &mut E
                 "password_file cannot be empty",
             );
         }
+    }
+}
+
+fn validate_git_credential_hosts(project: &StateProject, errors: &mut ErrorCollector) {
+    let hosts = project.git_credential_hosts.as_deref().unwrap_or_default();
+    if let Err(host) = normalize_git_credential_hosts(hosts) {
+        errors.push(
+            format!("projects.{}.git_credential_hosts", project.name),
+            invalid_git_host_error_message(&host),
+        );
     }
 }
 

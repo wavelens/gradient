@@ -34,7 +34,7 @@ import { LabelHelpComponent, formatEntityLabel } from '@shared/ui';
 import { RelativeTimePipe, ServerTimestampToLocalDateTimePipe } from '@shared/text';
 import { AccessService, ManagedDisableDirective, ServerConfigurationManagedLockButtonComponent, SettingsAccessStateBadgeComponent, requestIfProjectMember, isViewerProjectMember, injectSaveSettingsWithPrivateToPublicConfirmation } from '@shared/access';
 import { ConfirmRequest, ConfirmService } from '@shared/confirm';
-import { RenameUrlNameComponent, maxDisplayNameCharacterCount, nameAvailability, unsavedChanges } from '@shared/forms';
+import { RenameUrlNameComponent, maxDisplayNameCharacterCount, nameAvailability, splitLines, unsavedChanges } from '@shared/forms';
 import { CanComponentDeactivate } from '@core/guards/unsaved-changes.guard';
 import { GitHttpsCredentialResponse, GitSshHostKeyResponse, PatchProjectRequest, ProjectResponse, accessTo } from '@core/models';
 import { injectProject } from '@core/resolvers/project-access.resolver';
@@ -48,6 +48,7 @@ interface ProjectForm {
   hide_build_requests: boolean;
   allow_exec_in_build_requests: boolean;
   enable_nix_channels: boolean;
+  git_credential_hosts: string;
 }
 
 function getChangedHostKeyDialogText(
@@ -182,6 +183,7 @@ export class ProjectSettingsComponent implements OnInit, CanComponentDeactivate 
     hide_build_requests: false,
     allow_exec_in_build_requests: false,
     enable_nix_channels: false,
+    git_credential_hosts: '',
   };
   private savedForm: ProjectForm = { ...this.formData };
   readonly unsaved = unsavedChanges(() => this.formData, 'Project Settings');
@@ -229,6 +231,7 @@ export class ProjectSettingsComponent implements OnInit, CanComponentDeactivate 
           hide_build_requests: project.hide_build_requests,
           allow_exec_in_build_requests: project.allow_exec_in_build_requests,
           enable_nix_channels: project.enable_nix_channels,
+          git_credential_hosts: project.git_credential_hosts.join('\n'),
         };
         this.savedForm = { ...this.formData };
         this.unsaved.mark();
@@ -289,10 +292,13 @@ export class ProjectSettingsComponent implements OnInit, CanComponentDeactivate 
   saveSettings(): void {
     if (this.saving() || !this.accessService.isWritable(this.access()) || this.saveBlockedReason) return;
     const saved = this.savedForm;
-    const { public: visibility, ...fields } = this.formData;
+    const { public: visibility, git_credential_hosts, ...fields } = this.formData;
     const patch: PatchProjectRequest = Object.fromEntries(
       Object.entries(fields).filter(([key, value]) => saved[key as keyof ProjectForm] !== value),
     );
+    if (git_credential_hosts !== saved.git_credential_hosts) {
+      patch.git_credential_hosts = splitLines(git_credential_hosts);
+    }
     const save = () => {
       this.saving.set(true);
       const requests: Observable<unknown>[] = [];

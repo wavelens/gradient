@@ -95,6 +95,61 @@ async fn audit_events(s: &TestSetup) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn hosts_for_git_credentials_need_bare_host_names_and_the_ssh_key_permission() {
+    let s = create_test_database_with_project_nix_channels_and_start_web_test_server(
+        rows::admin_role(),
+        false,
+        false,
+    )
+    .await;
+    let patch = async |hosts: Value| {
+        s.server
+            .patch(PROJECT_URL)
+            .add_header("authorization", s.auth.clone())
+            .json(&json!({ "git_credential_hosts": hosts }))
+            .await
+    };
+
+    patch(json!(["GitHub.com", "git.example:8443", "github.com"]))
+        .await
+        .assert_status_ok();
+    patch(json!(["https://github.com/acme"]))
+        .await
+        .assert_status_bad_request();
+    let project: Value = s
+        .server
+        .get(PROJECT_URL)
+        .add_header("authorization", s.auth.clone())
+        .await
+        .json();
+    let mut settings_only = rows::view_role();
+    settings_only.id = gradient_types::ids::RoleId::now_v7();
+    settings_only.name = "settings".into();
+    settings_only.permission = gradient_web::permissions::Permission::ManageProjectSettings.bit()
+        | gradient_web::permissions::Permission::ViewProject.bit();
+    let without_ssh_key = create_test_database_with_project_nix_channels_and_start_web_test_server(
+        settings_only,
+        false,
+        false,
+    )
+    .await;
+    let refused = without_ssh_key
+        .server
+        .patch(PROJECT_URL)
+        .add_header("authorization", without_ssh_key.auth.clone())
+        .json(&json!({ "git_credential_hosts": ["github.com"] }))
+        .await;
+
+    assert_eq!(
+        project["message"]["git_credential_hosts"],
+        json!(["git.example:8443", "github.com"])
+    );
+    refused.assert_status_forbidden();
+    s.db.finish().await;
+    without_ssh_key.db.finish().await;
+}
+
+#[tokio::test]
 async fn channel_writes_are_refused_while_the_project_setting_is_off() {
     let s = create_test_database_with_project_nix_channels_and_start_web_test_server(
         rows::admin_role(),

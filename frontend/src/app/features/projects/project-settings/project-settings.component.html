@@ -84,6 +84,23 @@
       />
     </gr-form-field>
 
+    @if (isViewerProjectMember()) {
+      <gr-form-field
+        label="Hosts for Git Credentials"
+        for="git-credential-hosts"
+        hint="One host per line, with optional ports. Gradient can use this project's SSH key and HTTPS credentials for every repository on these hosts. Repositories of tasks in this project always work. Submodules, flake inputs and build requests from other hosts get fetched without credentials."
+      >
+        <textarea
+          grInput
+          id="git-credential-hosts"
+          rows="3"
+          [(ngModel)]="formData.git_credential_hosts"
+          [disabled]="!accessService.isWritable(access()) || !accessService.isWritable(sshKeyAccess())"
+          placeholder="github.com&#10;git.example.com:8443"
+        ></textarea>
+      </gr-form-field>
+    }
+
     @if (saveError()) {
       <gr-message-banner type="error">{{ saveError() }}</gr-message-banner>
     }

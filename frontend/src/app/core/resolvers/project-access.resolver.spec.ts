@@ -37,6 +37,7 @@ describe('projectAccessResolver', () => {
     hide_build_requests: false,
     allow_exec_in_build_requests: false,
     enable_nix_channels: false,
+    git_credential_hosts: [],
     managed: false,
     created_by: 'u1',
     created_at: '2026-01-01T00:00:00',
