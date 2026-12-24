@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
@@ -12,6 +12,7 @@ use futures::StreamExt as _;
 use gradient_db::lookup::by_id;
 use gradient_db::status::{EvaluationFailure, update_evaluation_status_with_error};
 use gradient_db::store_path_content_variant_trust::find_worker_credentials_for_project_job;
+use gradient_db::upload_reference_check::project_allowed_hashes;
 use gradient_entity::cached_path::join_sorted_deduplicated_references_with_spaces;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_storage::{
@@ -402,6 +403,26 @@ impl Scheduler {
                 return Ok(());
             }
         };
+        if self.db.config.trust.isolate_projects {
+            let message = match self.find_disallowed_input(project, &reported).await {
+                Ok(None) => None,
+                Ok(Some((drv, input))) => Some(format!(
+                    "{drv} needs {input}, but the project did not store {input} and none of its caches contain it."
+                )),
+                Err(error) => {
+                    warn!(%project, error = %error, "Failed to check which input derivations of the evaluation report the project stored");
+                    Some("The server can't look up the stored derivation files in the database. The server log records the cause. Run the evaluation again.".to_owned())
+                }
+            };
+            if let Some(message) = message {
+                self.mark_evaluation_failed_with_message(
+                    job.evaluation_id,
+                    &mapper.rewrite_stored_store_paths_in_text_to_outbound(&message),
+                )
+                .await;
+                return Ok(());
+            }
+        }
         let source = ReportedInputDerivationFileAndHashModuloSource {
             db: &self.db,
             reported,
@@ -558,6 +579,32 @@ impl Scheduler {
             );
         }
         Ok((verified, commits))
+    }
+
+    async fn find_disallowed_input(
+        &self,
+        project: ProjectId,
+        reported: &HashMap<String, StorePathVerifiedDerivationRecord>,
+    ) -> Result<Option<(String, String)>> {
+        let mut inputs = BTreeMap::new();
+        for (drv, record) in reported {
+            for input in record.to_discovered_derivation().dependencies {
+                let input = StorePath::parse_stored(&input)?;
+                if !reported.contains_key(&input.full()) {
+                    inputs.insert(input.hash().to_owned(), (drv.clone(), input.full()));
+                }
+            }
+        }
+        let hashes: Vec<String> = inputs.keys().cloned().collect();
+        let mut allowed = HashSet::new();
+        for chunk in hashes.chunks(gradient_db::IN_CHUNK_SIZE) {
+            allowed
+                .extend(project_allowed_hashes(&self.db.worker_db, project, chunk.to_vec()).await?);
+        }
+        Ok(inputs
+            .into_iter()
+            .find(|(hash, _)| !allowed.contains(hash))
+            .map(|(_, pair)| pair))
     }
 
     async fn evaluation_worker_producer(

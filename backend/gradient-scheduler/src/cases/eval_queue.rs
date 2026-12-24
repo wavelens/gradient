@@ -8,6 +8,7 @@ use gradient_db::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader, StorePathInputClosureHashes,
     get_content_variants_served_by_binary_cache_for_store_path_hashes,
     get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache,
+    highest_ranked_trusted_content_variant_by_store_path_hash_for_project,
 };
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
@@ -3154,6 +3155,59 @@ async fn inline_drv_bytes_that_do_not_hash_to_the_path_fail_the_batch() {
     assert!(case.cached_path(&hash).await.is_none());
 
     case.finish().await;
+}
+
+#[tokio::test]
+async fn isolated_project_may_not_name_an_unreported_input_derivation_of_another_project() {
+    for (isolate_projects, reports_input) in [(false, false), (true, false), (true, true)] {
+        let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let case = SchedulerCase::start_with(
+            shape()
+                .evalq(e1)
+                .worker_registration(W1)
+                .evalq(e2)
+                .worker_registration(W2)
+                .projects_isolated(isolate_projects),
+            move |config| config.trust.isolate_projects = isolate_projects,
+        )
+        .await;
+        let leaf = drv_file(B, B_OUT);
+        let (leaf_base, _) = base_and_hash(&leaf.derivation);
+        let parent = DerivationFileFromReportedFacts::from_reported_derivation_facts(&with_attr(
+            with_output(drv(A, &[&leaf_base]), A_OUT),
+            &attr_of(A),
+        ));
+        let key = evaluating_derivations_on(&case, W1, e1).await;
+        case.eval_result(&key, vec![with_inline_bytes(&leaf, &leaf.text)])
+            .await
+            .unwrap();
+
+        let key = evaluating_derivations_on(&case, W2, e2).await;
+        if reports_input {
+            case.eval_result(&key, vec![with_inline_bytes(&leaf, &leaf.text)])
+                .await
+                .unwrap();
+            let (_, leaf_hash) = base_and_hash(&leaf.derivation);
+            let readable = highest_ranked_trusted_content_variant_by_store_path_hash_for_project(
+                &case.db.connection(),
+                case.db.project_of(e2).await,
+                std::slice::from_ref(&leaf_hash),
+            )
+            .await
+            .unwrap();
+            assert!(readable.contains_key(&leaf_hash));
+        }
+        let reported = case
+            .eval_result(&key, vec![with_inline_bytes(&parent, &parent.text)])
+            .await;
+        if isolate_projects && !reports_input {
+            let error = reported.unwrap_err().to_string();
+            assert!(error.contains("did not store"), "{error}");
+        } else {
+            reported.unwrap();
+        }
+        case.finish().await;
+    }
 }
 
 #[tokio::test]
