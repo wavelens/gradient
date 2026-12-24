@@ -124,7 +124,7 @@ The `cache-maintenance` pass in `gradient-cache/src/schedule.rs` can run every `
 |---|---|---|
 | Evaluation GC | Finished evaluations past task `keep_evaluations`. Cancelled first, then oldest | The latest evaluation of the task and the latest successful evaluation remain. Active evaluations remain and don't count toward the limit |
 | Derivation GC | `derivation` rows with no path from `entry_point` or `build_job` roots and their attempt logs | Created before `gc.orphanDerivationHours` (24) |
-| Stale-path eviction | Per-cache `cached_path_signature` rows for paths other than `.drv` files, input sources or outputs of root-reachable derivations, then unclaimed `cached_path` rows and their objects | That cache's last fetch (or the claim's creation) older than `max(gc.narTtlHours, gc.narUploadGraceHours)` (336 h). Claims with `pinned_at` set don't expire, so pinned paths stay valid. |
+| Stale-path eviction | Per-cache `cached_path_signature` rows for paths other than `.drv` files, input sources or outputs of root-reachable derivations, then unclaimed `cached_path` rows and their objects | That cache's last fetch (or the claim's creation) older than `max(gc.narTtlHours, gc.narUploadGraceHours)` (336 h). Claims with `pinned_at` set don't expire. A claim also stays while a pinned or recently read claim of the same cache can reach its path through references. |
 | Zombie purge | Rows with no object in storage | Storage probe per row. A probe error will preserve the row |
 | Orphan NAR files | Objects without any referencing row | Older than `gc.narUploadGraceHours` (24 h) |
 
@@ -133,7 +133,7 @@ The `cache-maintenance` pass in `gradient-cache/src/schedule.rs` can run every `
 - **Unowned paths:** Derivation GC can remove references to output paths that lose their last producer and lack a `cached_path` row. Shared builds that reference one of these paths then update their complete closure and `fetchable`. GC can eventually remove path rows with no cache copy, no producer and no path with a reference to them.
 - **Parts:** `Graph::gc` can split each request into chunks of 64 paths, 64 claims, 64 object keys, 16 evaluations, or 1024 orphan derivations. Candidates can arrive in an order with each derivation before its dependencies. One run can delete a whole orphan chain across chunks. A chunk can start only while the record writer is idle. The record writer can process NAR commits and record batches before the next chunk can start. A cleanup step outside the graph writer can delete build logs, run outputs and commit records for removed rows from storage after each chunk.
 - **Live paths:** outputs of root-reachable derivations, plus the `.drv` NAR and `inputSrcs` of all recorded derivations.
-- **Fetch time:** every NAR download bumps `cached_path_signature.last_fetched_at` and `fetch_count` (`gradient-web/src/endpoints/caches/nar.rs`).
+- **Fetch time:** reads by HTTP clients, SSH, gRPC, cache clients and workers all count. Each signed download link for a worker or a cache client also counts. The server can collect reads in memory and write them to `cached_path_signature.last_fetched_at` and `fetch_count` at each `metrics.cacheFlushIntervalSecs` interval (`gradient-db/src/metrics/cache_traffic.rs`). Reads by a project count toward every cache that the project can read.
 - **Per-cache storage use:** a cache's use is the sum over its own claims. Evicting a cache's unused claim lowers that cache's use, even while another cache keeps the path.
 
 ## Access

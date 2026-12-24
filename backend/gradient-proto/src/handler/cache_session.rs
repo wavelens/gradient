@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gradient_db::metrics::cache_traffic::minute_bucket;
 use gradient_db::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader,
     get_content_variants_served_by_binary_cache_for_store_path_hashes,
@@ -282,11 +281,7 @@ impl CacheSession {
                 )
                 .await
                 {
-                    Ok(served) => handles.cache_traffic.record(
-                        cache_id,
-                        minute_bucket(gradient_types::now()),
-                        i64::try_from(served.bytes).unwrap_or(i64::MAX),
-                    ),
+                    Ok(served) => served.record_cache_download(&handles, cache_id),
                     Err(e) => debug!(%store_path, error = %e, "cache NAR serve task failed"),
                 }
             });

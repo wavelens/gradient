@@ -15,7 +15,7 @@ use gradient_daemon::backend::{Backend, ConnInfo};
 use gradient_daemon::journal::Journal;
 use gradient_daemon::store_features_beyond_nix_daemon_protocol::StoreFeaturesBeyondDaemonProtocol;
 use gradient_db::cache_paths::{ServedPath, served_hashes, served_paths};
-use gradient_db::metrics::cache_traffic::minute_bucket;
+use gradient_db::metrics::cache_traffic::{StorePathReader, minute_bucket};
 use gradient_db::store_path_content_variant_reader_choice::highest_ranked_trusted_content_variant_by_store_path_hash_for_project;
 use gradient_types::{OriginalStorePath, StorePathMapper};
 use gradient_util::nix_hash::normalize_nar_hash;
@@ -139,13 +139,18 @@ async fn read_small_nar(
     Ok(nar)
 }
 
-fn record_nar_download(session: &Session, served: &ServedPath) {
-    session.handles.cache_traffic.record_user_download(
+fn record_nar_download(session: &Session, served: &ServedPath) -> DaemonResult<()> {
+    let traffic = &session.handles.cache_traffic;
+    for cache in session.readable_cache_ids_or_closed_error().map_err(err)? {
+        traffic.record_path_read(StorePathReader::Cache(*cache), &served.hash);
+    }
+    traffic.record_user_download(
         session.project.id,
         served.id,
         minute_bucket(gradient_types::now()),
         served.nar_size,
     );
+    Ok(())
 }
 
 impl CacheStore {
@@ -376,7 +381,7 @@ impl DaemonStore for CacheStore {
             };
 
             let nar = open_stored_nar(&self.session, path, &served).await?;
-            record_nar_download(&self.session, &served);
+            record_nar_download(&self.session, &served)?;
             Ok(nar)
         }
         .empty_logs()
@@ -615,7 +620,7 @@ impl StoreFeaturesBeyondDaemonProtocol for CacheStore {
                         Some(nar) => Box::pin(std::io::Cursor::new(nar)),
                         None => open_stored_nar(&session, &path, &row).await?,
                     };
-                    record_nar_download(&session, &row);
+                    record_nar_download(&session, &row)?;
                     Ok(reader)
                 }
             })
@@ -994,6 +999,14 @@ mod tests {
         assert!(
             nar.contains("variant of project B") && !nar.contains("variant of project A"),
             "Sessions over cache C2 read the bytes of the variant that C2 serves."
+        );
+        assert_eq!(
+            state.memory.cache_traffic.pending_reads(),
+            [(
+                StorePathReader::Cache(readers.cache_two),
+                SHARED.to_owned(),
+                1
+            )]
         );
         drop(client);
         readers.db.finish().await;

@@ -60,13 +60,6 @@ crate::sql_fn! {
         params = [DerivationHash, Text("hello"), CacheId];
 }
 
-crate::sql! {
-    TOUCH_CACHED_PATH_SIGNATURE_FETCH = "UPDATE cached_path_signature \
-         SET last_fetched_at = $1, fetch_count = fetch_count + 1 \
-         WHERE cache = $2 AND store_path_hash = $3",
-        params = [Now, CacheId, CachedPathHash];
-}
-
 const FETCHABLE_PATH_SQL: &str = "coalesce(cps.signature, cps.previous_signing_key_signature) IS NOT NULL \
      AND EXISTS (SELECT 1 FROM cache served_cache WHERE served_cache.id = cps.cache AND served_cache.active)";
 
@@ -199,24 +192,6 @@ pub async fn build_attempt_that_produced_derivation_output_served_by_cache<C: Co
     Ok(row
         .and_then(|r| r.try_get::<uuid::Uuid>("", "id").ok())
         .map(BuildAttemptId::new))
-}
-
-pub async fn count_fetch<C: ConnectionTrait>(
-    db: &C,
-    cache: CacheId,
-    hash: &str,
-) -> Result<(), DbErr> {
-    let now = gradient_types::now();
-    let now_val = Value::ChronoDateTimeUtc(Some(chrono::DateTime::from_naive_utc_and_offset(
-        now,
-        chrono::Utc,
-    )));
-    let cache_val = Value::Uuid(Some(cache.into_inner()));
-    let hash_val = Value::String(Some(hash.to_owned()));
-
-    db.execute_raw(TOUCH_CACHED_PATH_SIGNATURE_FETCH.bind([now_val, cache_val, hash_val]))
-        .await?;
-    Ok(())
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -532,40 +507,6 @@ mod tests {
     use super::*;
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::rows;
-
-    #[tokio::test]
-    async fn count_fetch_for_hash_with_two_stored_contents_bumps_signature_row_counter() {
-        let db = TestDatabase::create().await;
-        let conn = db.connection();
-        crate::rows::insert::<EUser, _>(&conn, rows::user())
-            .await
-            .expect("the owner is written");
-        let cache = crate::rows::insert::<ECache, _>(&conn, rows::cache())
-            .await
-            .expect("the cache is written");
-        let signed = CachedPathId::now_v7();
-        db.execute(&format!(
-            "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_hash, nar_size, created_at) \
-             VALUES ('{signed}', 'twicehash', 'twicehash', 'twice', 'sha256:file-first', 'sha256:first', 1, now()), \
-                    (uuidv7(), 'twicehash', 'twicehash-other', 'twice', 'sha256:file-second', 'sha256:second', 1, now()); \
-             INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at) \
-             VALUES (uuidv7(), '{signed}', '{cache}', 0, now());",
-            cache = cache.id,
-        ))
-        .await;
-
-        count_fetch(&conn, cache.id, "twicehash")
-            .await
-            .expect("the fetch is counted");
-
-        assert_eq!(
-            db.texts("SELECT fetch_count::text FROM cached_path_signature")
-                .await,
-            vec!["1".to_owned()],
-            "A signature row in the cache counts as one fetch."
-        );
-        db.finish().await;
-    }
 
     #[tokio::test]
     async fn unsigned_paths_are_listed_and_counted_only_for_callers_that_may_see_them() {

@@ -23,7 +23,8 @@ pub struct GcArgs {
     /// claim creation when the cache never had a fetch. The system can remove the cached path
     /// itself once the claims on that path drop to zero. Always add this number to
     /// {option}`services.gradient.gc.narUploadGraceHours`. Set this option to `0` to keep nothing
-    /// beyond this grace period.
+    /// beyond this grace period. Pinned and recently read paths of a cache also keep all
+    /// paths that they reference in that cache.
     #[arg(default_value_t = 336)]
     pub nar_ttl_hours: u64,
 

@@ -6,17 +6,21 @@
 
 //! Serves are accumulating in memory, and a flush is writing each bucket once (#644).
 //! A per-serve upsert was serialising concurrent downloads of one cache on one row lock.
-//! A failed flush is dropping its interval, because telemetry must never hold a serve up.
+//! Failed flushes discard traffic numbers, because metrics must never delay downloads. Store path
+//! reads stay in memory until a flush can save them, because garbage collection uses the time of the
+//! last read.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{NaiveDateTime, Timelike};
 use gradient_entity::ids::{CacheId, CachedPathId, ProjectId};
+use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_util::supervision::{Pass, PassError};
 use gradient_util::sync::Mutex;
-use sea_orm::{ConnectionTrait, Statement};
+use sea_orm::{ActiveEnum, ConnectionTrait, DbErr, Statement};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -36,8 +40,17 @@ pub struct ProjectPathTraffic {
     pub users: Traffic,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StorePathReader {
+    Cache(CacheId),
+    Project(ProjectId),
+}
+
+const MAX_READS_PER_UPDATE: usize = 2_000;
+
 #[derive(Debug, Default)]
 pub struct CacheTraffic {
+    path_reads: Mutex<HashMap<(StorePathReader, String), i64>>,
     buckets: Mutex<HashMap<(CacheId, NaiveDateTime), Traffic>>,
     project_downloads: Mutex<HashMap<(NaiveDateTime, ProjectId, CachedPathId), ProjectPathTraffic>>,
     upstream_metrics: Mutex<HashMap<(NaiveDateTime, String), UpstreamAccum>>,
@@ -95,6 +108,34 @@ impl CacheTraffic {
             .or_default();
         traffic.all.add(bytes);
         traffic.users.add(bytes);
+    }
+
+    pub fn record_path_read(&self, reader: StorePathReader, hash: &str) {
+        *self
+            .path_reads
+            .lock()
+            .entry((reader, hash.to_owned()))
+            .or_default() += 1;
+    }
+
+    pub fn pending_reads(&self) -> Vec<(StorePathReader, String, i64)> {
+        self.path_reads
+            .lock()
+            .iter()
+            .map(|((reader, hash), count)| (*reader, hash.clone(), *count))
+            .collect()
+    }
+
+    pub fn subtract_written_reads(&self, written: &[(StorePathReader, String, i64)]) {
+        let mut path_reads = self.path_reads.lock();
+        for (reader, hash, count) in written {
+            if let Entry::Occupied(mut pending) = path_reads.entry((*reader, hash.clone())) {
+                *pending.get_mut() -= count;
+                if *pending.get() <= 0 {
+                    pending.remove();
+                }
+            }
+        }
     }
 
     pub fn record_upstream_accum(
@@ -171,6 +212,14 @@ pub async fn flush(ctx: &DbContext, traffic: &CacheTraffic) {
             .await
         {
             warn!(error = %e, "cache metric flush of project downloads failed");
+        }
+    }
+    for reads in traffic.pending_reads().chunks(MAX_READS_PER_UPDATE) {
+        match update_signature_fetch_counts(ctx, reads).await {
+            Ok(()) => traffic.subtract_written_reads(reads),
+            Err(e) => {
+                warn!(error = %e, "Failed to save the time of the last read of stored paths.")
+            }
         }
     }
     for (bucket, by_url) in traffic.drain_minute_metrics() {
@@ -270,6 +319,69 @@ crate::sql_fn! {
         reads = reading_subscription("download.project"),
     ),
         params = [RepeatedProjectIds(16), CachedPathIds(16), Ints(4096, 16), Ints(1, 16), Ints(4096, 16), Ints(1, 16), Now];
+}
+
+crate::sql_fn! {
+    UPDATE_SIGNATURE_READS_SQL = || format!(
+        r#"WITH read_by_cache(cache, hash, count) AS (
+               SELECT * FROM unnest($1::uuid[], $2::text[], $3::int8[])
+               UNION ALL
+               SELECT subscription.cache, read.hash, read.count
+               FROM unnest($4::uuid[], $5::text[], $6::int8[]) AS read(project, hash, count)
+               JOIN project_cache subscription ON subscription.project = read.project AND subscription.mode <> {write_only}
+           ),
+           read_signature AS (
+               SELECT signature.id, sum(read.count)::int8 AS count
+               FROM read_by_cache read
+               JOIN cached_path_signature signature ON signature.cache = read.cache AND signature.store_path_hash = read.hash
+               GROUP BY signature.id
+           ),
+           locked_in_order AS (
+               SELECT signature.id FROM cached_path_signature signature
+               WHERE signature.id IN (SELECT id FROM read_signature)
+               ORDER BY signature.id
+               FOR NO KEY UPDATE
+           )
+           UPDATE cached_path_signature signature
+           SET last_fetched_at = $7, fetch_count = signature.fetch_count + read_signature.count
+           FROM locked_in_order JOIN read_signature ON read_signature.id = locked_in_order.id
+           WHERE signature.id = locked_in_order.id"#,
+        write_only = CacheSubscriptionMode::WriteOnly.to_value(),
+    ),
+        params = [
+            RepeatedCacheIds(16), CachedPathHashes(16), Ints(1, 16),
+            RepeatedProjectIds(16), CachedPathHashes(16), Ints(1, 16),
+            Now
+        ];
+}
+
+async fn update_signature_fetch_counts(
+    ctx: &DbContext,
+    reads: &[(StorePathReader, String, i64)],
+) -> Result<(), DbErr> {
+    let mut by_cache = (Vec::new(), Vec::new(), Vec::new());
+    let mut by_project = (Vec::new(), Vec::new(), Vec::new());
+    for (reader, hash, count) in reads {
+        let (id, (ids, hashes, counts)) = match reader {
+            StorePathReader::Cache(cache) => (cache.into_inner(), &mut by_cache),
+            StorePathReader::Project(project) => (project.into_inner(), &mut by_project),
+        };
+        ids.push(id);
+        hashes.push(hash.clone());
+        counts.push(*count);
+    }
+    ctx.worker_db
+        .execute_raw(UPDATE_SIGNATURE_READS_SQL.bind([
+            by_cache.0.into(),
+            by_cache.1.into(),
+            by_cache.2.into(),
+            by_project.0.into(),
+            by_project.1.into(),
+            by_project.2.into(),
+            sea_orm::Value::ChronoDateTime(Some(gradient_types::now())),
+        ]))
+        .await?;
+    Ok(())
 }
 
 fn add_traffic_stmt(cache: CacheId, bucket: NaiveDateTime, traffic: Traffic) -> Statement {
@@ -377,6 +489,22 @@ mod tests {
         );
         assert!(log[0].contains("5120"), "the bytes are summed: {log:?}");
         assert!(!log[0].to_uppercase().contains("SELECT"), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn reads_of_a_failed_flush_are_written_by_the_next_flush() {
+        let db = mock_db()
+            .append_exec_errors([DbErr::Custom("connection reset".into())])
+            .append_exec_results(exec_results(1))
+            .into_connection();
+        let (ctx, _pool) = crate::test_ctx::ctx(db).await;
+        let traffic = CacheTraffic::new();
+        traffic.record_path_read(StorePathReader::Cache(cache(1)), "path");
+
+        flush(&ctx, &traffic).await;
+        assert_eq!(traffic.pending_reads().len(), 1);
+        flush(&ctx, &traffic).await;
+        assert!(traffic.pending_reads().is_empty());
     }
 
     #[tokio::test]
@@ -583,6 +711,57 @@ mod tests {
                 format!("35 {read_write_name} 5 1 0 0"),
             ]
         );
+        crate::test_ctx::settle(ctx).await;
+        readers.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_read_renews_every_claim_of_the_caches_the_reader_reads() {
+        use gradient_fixtures::store_path_content_variants::{
+            UNTRUSTED, two_variants_of_one_hash_and_one_untrusted_hash,
+        };
+
+        let readers = two_variants_of_one_hash_and_one_untrusted_hash().await;
+        readers
+            .db
+            .execute(&format!(
+                "DELETE FROM project_cache WHERE project IN ('{a}', '{b}'); \
+                 INSERT INTO project_cache (id, project, cache, mode) VALUES \
+                 (uuidv7(), '{a}', '{one}', 0), (uuidv7(), '{b}', '{one}', 0), (uuidv7(), '{b}', '{two}', 2); \
+                 DELETE FROM cached_path_signature; \
+                 INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at) \
+                 SELECT uuidv7(), cached_path.id, cache.id, 0, now() FROM cached_path, cache \
+                 WHERE cached_path.hash = '{UNTRUSTED}' AND cache.id IN ('{one}', '{two}')",
+                a = readers.project_a,
+                b = readers.project_b,
+                one = readers.cache_one,
+                two = readers.cache_two,
+            ))
+            .await;
+        let counts = || async {
+            readers
+                .db
+                .texts(&format!(
+                    "SELECT concat_ws(' ', CASE cache WHEN '{}' THEN 'one' ELSE 'two' END, \
+                     fetch_count, last_fetched_at IS NOT NULL) FROM cached_path_signature ORDER BY 1",
+                    readers.cache_one
+                ))
+                .await
+        };
+        let (ctx, _pool) = crate::test_ctx::ctx(readers.db.connection()).await;
+        let traffic = CacheTraffic::new();
+
+        traffic.record_path_read(StorePathReader::Project(readers.project_a), UNTRUSTED);
+        traffic.record_path_read(StorePathReader::Project(readers.project_b), UNTRUSTED);
+        traffic.record_path_read(StorePathReader::Cache(readers.cache_one), UNTRUSTED);
+        traffic.record_path_read(StorePathReader::Cache(readers.cache_one), "unknown");
+        flush(&ctx, &traffic).await;
+        assert_eq!(counts().await, ["one 3 t", "two 0 f"]);
+
+        traffic.record_path_read(StorePathReader::Cache(readers.cache_two), UNTRUSTED);
+        flush(&ctx, &traffic).await;
+        assert_eq!(counts().await, ["one 3 t", "two 1 t"]);
+
         crate::test_ctx::settle(ctx).await;
         readers.db.finish().await;
     }

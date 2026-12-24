@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
-use gradient_db::metrics::cache_traffic::minute_bucket;
+use gradient_db::metrics::cache_traffic::{StorePathReader, minute_bucket};
 use gradient_db::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader,
     get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache,
@@ -21,7 +21,7 @@ use gradient_storage::NarSource;
 use gradient_storage::passthrough::{
     PassthroughError, PassthroughLimits, PassthroughRequest, send_nar,
 };
-use gradient_types::ids::{CachedPathId, ProjectId};
+use gradient_types::ids::{CacheId, CachedPathId, ProjectId};
 use gradient_types::{MCachedPath, StorePath, StorePathMapper};
 use gradient_util::telemetry::{GAUGES, Gauges};
 use gradient_wire::messages::{CompressedNar, ServerMessage};
@@ -83,6 +83,7 @@ impl Drop for ServeSlot {
 pub(super) struct ServedNar {
     pub(super) bytes: u64,
     pub(super) content_variant: CachedPathId,
+    pub(super) hash: String,
 }
 
 impl ServedNar {
@@ -93,6 +94,20 @@ impl ServedNar {
             minute_bucket(gradient_types::now()),
             i64::try_from(self.bytes).unwrap_or(i64::MAX),
         );
+        handles
+            .cache_traffic
+            .record_path_read(StorePathReader::Project(project), &self.hash);
+    }
+
+    pub(super) fn record_cache_download(&self, handles: &SessionHandles, cache: CacheId) {
+        handles.cache_traffic.record(
+            cache,
+            minute_bucket(gradient_types::now()),
+            i64::try_from(self.bytes).unwrap_or(i64::MAX),
+        );
+        handles
+            .cache_traffic
+            .record_path_read(StorePathReader::Cache(cache), &self.hash);
     }
 }
 
@@ -146,6 +161,7 @@ pub(super) async fn serve_nar_request(
         Ok(bytes) => Ok(ServedNar {
             bytes,
             content_variant: content_variant.id,
+            hash: content_variant.hash,
         }),
         Err(PassthroughError::NotFound(reason)) => {
             unavailable(writer, job_id, &original, &reason).await;
@@ -220,11 +236,17 @@ async fn read_small_readable_nars(
     let remaining_read_bytes = AtomicUsize::new(MAX_PROTO_BATCH_BYTES);
     let remaining_read_bytes = &remaining_read_bytes;
     futures::stream::iter(wanted)
-        .map(|(store_path, key, content_variant)| async move {
-            let data = read_small_nar(handles, &key, remaining_read_bytes).await?;
+        .map(|(store_path, variant)| async move {
+            let data = read_small_nar(
+                handles,
+                &variant.nar_object_storage_key,
+                remaining_read_bytes,
+            )
+            .await?;
             let served = ServedNar {
                 bytes: data.len() as u64,
-                content_variant,
+                content_variant: variant.id,
+                hash: variant.hash,
             };
             Some((CompressedNar { store_path, data }, served))
         })
@@ -238,7 +260,7 @@ fn pick_variants_within_budget(
     mapper: &StorePathMapper,
     parsed: &[(&String, StorePath)],
     selected: &HashMap<String, MCachedPath>,
-) -> Vec<(String, String, CachedPathId)> {
+) -> Vec<(String, MCachedPath)> {
     let limit = i64::try_from(MAX_NAR_SIZE_IN_MULTI_NAR).unwrap_or(i64::MAX);
     let mut budget = MAX_PROTO_BATCH_BYTES;
     let mut wanted = Vec::new();
@@ -260,8 +282,7 @@ fn pick_variants_within_budget(
             break;
         };
         budget = left;
-        let key = variant.nar_object_storage_key.clone();
-        wanted.push((store_path, key, variant.id));
+        wanted.push((store_path, variant.clone()));
     }
     wanted
 }

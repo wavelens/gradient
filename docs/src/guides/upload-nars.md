@@ -62,7 +62,7 @@ The cache page shows the same entries under **NARs**, filterable by hash and pac
 | `gradient cache nar pin <cache> <hash>` | Pin the NAR so garbage collection doesn't delete it. Add `--include-referenced-paths` to pin its closure too. |
 | `gradient cache nar unpin <cache> <hash>` | Unpin the NAR. Add `--include-referenced-paths` to unpin that closure too. |
 
-Pinned NARs survive garbage collection and stay in the cache, no matter `gc.narTtlHours` or the evaluations that remain. Use `gradient cache nar list --pinned true` to list pinned NARs. NARs that leave the cache lose their pin.
+Pinned NARs survive garbage collection and stay in the cache, no matter `gc.narTtlHours` or the evaluations that remain. Use `gradient cache nar list --pinned true` to list pinned NARs. NARs that leave the cache lose their pin. Pinned NARs also protect all NARs that they reference in the same cache.
 
 A NAR can live in several caches at once. Storage of a NAR continue until the last cache delete it. A delete in one cache leave all other caches intact.
 

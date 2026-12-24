@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use gradient_core::{WorkerJob, WorkerJobPolicy};
 use gradient_db::CacheDb;
+use gradient_db::metrics::cache_traffic::StorePathReader;
 use gradient_db::store_path_content_variant_reader_choice::StorePathContentVariantReader;
 use gradient_storage::NarStore;
 use gradient_types::ids::{CacheId, CacheUpstreamId, CachedPathId, ProjectId};
@@ -139,8 +140,8 @@ fn pull_fields(row: &gradient_entity::cached_path::Model, meta: &PullMetadata) -
 }
 
 async fn build_cached_entry(
-    config: &RuntimeConfig,
-    nar_storage: &NarStore,
+    handles: &SessionHandles,
+    reader: StorePathReader,
     path: &str,
     mode: gradient_wire::types::QueryMode,
     expire: std::time::Duration,
@@ -167,10 +168,11 @@ async fn build_cached_entry(
 
     let (url, fields) = match mode {
         QueryMode::Pull => {
+            let nar_storage: &NarStore = &handles.db.storage.nar_storage;
             let size = row.file_size.unwrap_or(0).max(0) as u64;
             let transport = pull_transport(
                 size,
-                config.nar.small_bytes,
+                handles.db.config.nar.small_bytes,
                 nar_storage.presigner_available(),
             );
             let key = &row.nar_object_storage_key;
@@ -184,6 +186,9 @@ async fn build_cached_entry(
                     }
                 },
             };
+            if url.is_some() {
+                handles.cache_traffic.record_path_read(reader, &row.hash);
+            }
             (url, pull_fields(row, meta))
         }
         _ => (None, PullFields::default()),
@@ -742,8 +747,8 @@ async fn query(
         if let Some(row) = trusted.get(*hash) {
             result.push(
                 build_cached_entry(
-                    &handles.db.config,
-                    &handles.db.storage.nar_storage,
+                    handles,
+                    StorePathReader::Project(project_id),
                     path,
                     mode,
                     expire,
@@ -866,6 +871,7 @@ pub(super) async fn query_for_cache(
 
     Ok(cached_paths_in_request_order(
         handles,
+        StorePathReader::Cache(cache_id),
         &hash_path_pairs,
         |hash| served.get(hash),
         &meta,
@@ -946,6 +952,7 @@ pub(super) async fn query_local_cache_entries_for_builds(
             .collect();
         let entries = cached_paths_in_request_order(
             handles,
+            StorePathReader::Project(request.project),
             &hash_path_pairs,
             |hash| trusted.get(&(request.derivation_build, hash.to_owned())),
             &meta.filter_by_caches(readable),
@@ -959,6 +966,7 @@ pub(super) async fn query_local_cache_entries_for_builds(
 
 async fn cached_paths_in_request_order<'a>(
     handles: &SessionHandles,
+    reader: StorePathReader,
     hash_path_pairs: &[(&str, &str)],
     row_for_hash: impl Fn(&str) -> Option<&'a gradient_entity::cached_path::Model>,
     meta: &PullMetadata,
@@ -968,18 +976,7 @@ async fn cached_paths_in_request_order<'a>(
     let mut result = Vec::new();
     for (hash, path) in hash_path_pairs {
         if let Some(row) = row_for_hash(hash) {
-            result.push(
-                build_cached_entry(
-                    &handles.db.config,
-                    &handles.db.storage.nar_storage,
-                    path,
-                    mode,
-                    expire,
-                    row,
-                    meta,
-                )
-                .await,
-            );
+            result.push(build_cached_entry(handles, reader, path, mode, expire, row, meta).await);
         }
     }
     result
@@ -2122,6 +2119,49 @@ mod tests {
 
     fn make_s3_state() -> Arc<ServerState> {
         cache_state_builder().nar_storage(s3_nar_storage()).build()
+    }
+
+    #[tokio::test]
+    async fn a_download_link_counts_as_a_read_of_the_path() {
+        let hash = "a".repeat(32);
+        let stored = gradient_entity::cached_path::Model {
+            hash: hash.clone(),
+            nar_object_storage_key: hash.clone(),
+            file_hash: Some("sha256:f".into()),
+            file_size: Some(8 * 1024 * 1024 * 1024),
+            ..Default::default()
+        };
+        let empty = Vec::<gradient_entity::cached_path::Model>::new;
+        let db = mock_db()
+            .append_query_results([
+                vec![stored.clone()],
+                vec![stored],
+                empty(),
+                empty(),
+                empty(),
+            ])
+            .into_connection();
+        let state = TestState::new()
+            .cache_db(db)
+            .nar_storage(s3_nar_storage())
+            .build();
+        let handles = SessionHandles::from_state(&state);
+        let paths = [format!("/nix/store/{hash}-large")];
+        let cache = CacheId::nil();
+
+        query_for_cache(&handles, cache, &paths, QueryMode::Normal)
+            .await
+            .unwrap();
+        assert!(handles.cache_traffic.pending_reads().is_empty());
+
+        let found = query_for_cache(&handles, cache, &paths, QueryMode::Pull)
+            .await
+            .unwrap();
+        assert!(found[0].url.is_some());
+        assert_eq!(
+            handles.cache_traffic.pending_reads(),
+            [(StorePathReader::Cache(cache), hash, 1)]
+        );
     }
 
     #[tokio::test]

@@ -29,12 +29,10 @@ use gradient_core::upstream::FileLookup;
 use gradient_core::upstream_source::{
     UpstreamSource, fetch_from_upstream_caches, substitution_sources,
 };
-use gradient_db::WorkerDb;
 use gradient_db::caches::upstream::pull_through_upstream_caches;
+use gradient_db::metrics::cache_traffic::StorePathReader;
 use gradient_sources::get_hash_from_url;
 use gradient_types::events::cache::NarFetched;
-use gradient_types::*;
-use gradient_util::shutdown::Shutdown;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -101,12 +99,10 @@ pub async fn nar(
         }
         None => counted_stream(stream, record_served),
     };
-    spawn_fetch_stamp(
-        &state.shutdown,
-        &state.worker_db,
-        ctx.cache.id,
-        effective_hash,
-    );
+    state
+        .memory
+        .cache_traffic
+        .record_path_read(StorePathReader::Cache(cache_id), &effective_hash);
 
     nar_response(size, stream)
 }
@@ -220,13 +216,6 @@ fn named_first(sources: Vec<UpstreamSource>, named: Uuid) -> Vec<UpstreamSource>
     ordered
 }
 
-fn spawn_fetch_stamp(shutdown: &Shutdown, worker_db: &WorkerDb, cache_id: CacheId, hash: String) {
-    let worker_db = worker_db.clone();
-    shutdown.spawn(async move {
-        let _ = gradient_db::cached_paths::count_fetch(&worker_db, cache_id, &hash).await;
-    });
-}
-
 /// axum's `{*path}` capture is dropping the query. Hash-routed upstreams like
 /// `cache.nixos-cuda.org` need `?hash=<storehash>` and answer 404 without it.
 fn upstream_nar_path(path: &str, query: Option<&str>) -> Result<String, CacheRefusal> {
@@ -252,6 +241,7 @@ fn is_valid_nar_path_segment(segment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_types::MCacheUpstream;
 
     fn upstream_row(id: u128, url: Option<&str>) -> MCacheUpstream {
         MCacheUpstream {

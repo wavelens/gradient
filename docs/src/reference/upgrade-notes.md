@@ -236,6 +236,9 @@ ORDER BY cache.name, stored.package;
 - Uploads that no cache holds any more are removable after the upload grace time. A storage clean-up can start early below 10 % free storage under `cache.maxStorageGb`.
 - The server unit now needs the mount of `baseDir`. The server can't start before that mount.
 - The server won't start if both `storage.backend = "nix-store"` and `trust.isolateProjects = true` are active at the same time. All projects share the host's Nix store. Use the `"file"` or `"s3"` backend together with `trust.isolateProjects` instead.
+- Garbage collection now leaves every path in a cache that a pinned or recently read path of that cache can reach through references. The cache can need more storage than before.
+- Reads over SSH and gRPC, reads by workers and direct download links from S3 now also renew the time in `gc.narTtlHours`. Earlier, only HTTP downloads did.
+- The deletion of all evaluations before a date now leaves the latest successful evaluation of a task in place, even after newer failed evaluations.
 
 ### Cache Client Connections
 
