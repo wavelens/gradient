@@ -204,7 +204,7 @@ pub async fn post_basic_register(
 
     let user = gradient_db::users::insert_user_account(&state.web_db, new_user)
         .await
-        .map_err(|e| WebError::from_db_err(e, Resource::Username))?;
+        .map_err(WebError::user_write_error)?;
 
     audit
         .write_as(

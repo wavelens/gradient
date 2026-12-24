@@ -502,6 +502,14 @@ impl WebError {
     pub(crate) fn from_db_err(err: DbErr, label: Resource) -> Self {
         Self::from_unique_violation(err, Self::already_exists(label))
     }
+
+    pub(crate) fn user_write_error(err: DbErr) -> Self {
+        let taken = match unique_violation(&err) {
+            Some(constraint) if constraint.contains("email") => Resource::Email,
+            _ => Resource::Username,
+        };
+        Self::from_db_err(err, taken)
+    }
 }
 
 pub fn require_superuser(
@@ -548,6 +556,38 @@ mod tests {
         let err = DbErr::Custom("boom".into());
         let mapped = WebError::from_db_err(err, Resource::Project);
         assert!(matches!(mapped, WebError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn a_race_for_a_user_row_names_the_taken_field() {
+        use gradient_fixtures::rows;
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let insert = |username: &str, email: &str| {
+            let user = gradient_types::MUser {
+                id: gradient_types::UserId::now_v7(),
+                username: username.into(),
+                email: email.into(),
+                ..rows::user()
+            };
+            let conn = db.connection();
+            async move { gradient_db::rows::insert::<gradient_types::EUser, _>(&conn, user).await }
+        };
+        insert("ada", "ada@example.com")
+            .await
+            .expect("the user is written");
+        for (username, email, code) in [
+            (
+                "bob",
+                "ada@example.com",
+                ErrorCode::EMAIL_ADDRESS_ALREADY_IN_USE,
+            ),
+            ("ada", "bob@example.com", ErrorCode::USERNAME_ALREADY_IN_USE),
+        ] {
+            let error = insert(username, email).await.expect_err("taken");
+            let mapped = WebError::user_write_error(error);
+            assert_eq!(mapped.code(), code, "{username} {email}");
+        }
+        db.finish().await;
     }
 
     #[derive(Debug)]

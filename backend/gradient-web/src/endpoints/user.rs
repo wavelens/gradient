@@ -8,7 +8,7 @@ use crate::access::{Caller, caller_cache_mask};
 use crate::audit::{Audit, changed_fields};
 use crate::authorization::{ApiKeyContext, MaybeUser, can_disconnect, session_claims};
 use crate::endpoints::api_key::{self, fmt_dt};
-use crate::error::{WebError, WebResult, require_create_permission, unique_violation};
+use crate::error::{WebError, WebResult, require_create_permission};
 use crate::extractors::{JsonBody, Path, Query};
 use crate::helpers::{OptionExt, ok_json, paginate};
 use crate::lookup::require;
@@ -812,13 +812,7 @@ pub(crate) async fn patch_settings(
 
     gradient_db::rows::update::<EUser, _>(&state.web_db, auser)
         .await
-        .map_err(|e| match unique_violation(&e) {
-            Some(constraint) if constraint.contains("email") => {
-                WebError::already_exists(Resource::Email)
-            }
-            Some(_) => WebError::already_exists(Resource::Username),
-            None => e.into(),
-        })?;
+        .map_err(WebError::user_write_error)?;
 
     if let Some((email, token)) = new_email_verification_token
         && let Err(e) = state
