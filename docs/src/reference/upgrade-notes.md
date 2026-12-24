@@ -59,6 +59,8 @@ The sections for each release cover only the work that admins do after an upgrad
 
 - **Full disks:** Workers with less than 2 GiB of free disk space don't accept new jobs. The board worker page can display "disk full". Older workers continue to run and report no free disk space.
 - **Failed attempts:** Builds that fail because of a worker go to a different worker on the next attempt. The first worker can take them again after 30 minutes, or when no other worker can run them.
+- **Limits for messages and build products:** Evaluations record at most 10000 warnings and errors, each at most 64 KiB. Builds store at most 1000 build products. Evaluation warnings report the number of missing files for build products once.
+- **Image of exec jobs:** Exec jobs that use a container image fail if evaluation doesn't report this image. Earlier versions started those jobs with the default image for the guest.
 - **Eval cache size:** Workers keep at most 10 GiB of eval cache on disk. Change that limit in `services.gradient.worker.eval.maxEvalCacheMb`.
 - **Guest disk space:** The default of `exec.guestDiskMb` can now follow the free disk space. Workers measure free space before the start of each guest, not only at worker startup.
 - **Nix build logs:** Worker hosts use this module to delete files in `/nix/var/log/nix/drvs` after 30 days. Separate copies of each log remain on the server.
@@ -161,6 +163,8 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 
 ### Server Settings
 
+- **Encryption key check:** The server stores the fingerprint of the encryption key on first start of 2.2. Later starts fail when `secrets.cryptFile` contains a different key. Restore the original key file in that case. Check that this file contains the correct key before the upgrade. Delete the row in table `first_key_hash` only if the original key is lost. Nobody can decrypt old secrets after that.
+- **Duration of the first start:** The 2.2 database migrations rewrite the largest tables and build new indexes. Instances with millions of builds need a long time and extra free disk space. Interrupted migrations restart from the beginning. The NixOS module sets no time limit for the start. Other setups, such as containers with health checks, need a longer startup timeout.
 - **Mail over TLS:** `email.smtp.useTls` now switches to TLS with `STARTTLS` on every port except 465. Mail on the default port 587 failed before. Attempts to send mail fail after 60 seconds without an answer from the mail server.
 - **Missing settings:** The server refuses to start with OIDC, SCIM or email enabled and a required setting without a value. Earlier versions started without that feature.
 - **Passwords in repository URLs:** The server rejects new repository URLs and new flake input URLs with a password. The API and webhooks no longer show passwords of existing repository URLs. Move the login to the HTTPS logins of the project.
@@ -318,6 +322,7 @@ ORDER BY cache.name, stored.package;
 
 ### REST API
 
+- **Deletion of an account:** Users who created objects that still exist, such as projects and caches, receive status 409 with a list of those objects. Earlier versions responded with status 500. Delete or transfer the objects in the list first.
 - The exec log endpoint has a new `limit` parameter and a new `next_offset` field. Clients can load long logs in parts with both.
 - Log searches stop after 10000 hits. `total_matches` can still count all hits.
 - The evaluation list of a task has a new `evaluation_ids` filter.

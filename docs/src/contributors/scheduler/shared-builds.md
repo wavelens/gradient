@@ -69,7 +69,7 @@ Three writers share one graph. `GraphWriter` can start two linked children. `Eva
 | Build outputs, job completions, other NAR commits and other transitions | Graph writer |
 | Claims (`ClaimBuildBatch`) and ready times (`MarkReadyBuilds`) | Writer for build dispatch |
 
-All other messages of the graph writer first write queued build work. Three types of queued build work exist. The three types are build outputs, NAR uploads and job completion. Claims queue in the writer for build dispatch instead. `Gc`, `Demote`, repair chunks and consistency check steps start only with no unfinished work in the record writer. These steps can delete rows and objects that open record groups still reference. `Requeue` can start next to an open record group.
+All other messages of the graph writer first write queued build work. Three types of queued build work exist. The three types are build outputs, NAR uploads and job completion. Claims queue in the writer for build dispatch instead. `Gc`, `Demote`, repair chunks and consistency check steps start only with no unfinished work in the record writer. These steps can delete rows and objects that open record groups still reference. The record writer can pause between two evaluation batches once any of these steps wait 10 seconds or more. During the pause, the graph writer can execute one pending step. Pauses never split a batch. `Requeue` can start next to an open record group.
 
 `Gc`, `Demote`, `Requeue`, and the consistency check steps wait in the maintenance queue behind foreground messages. The writer can run one maintenance transaction per mailbox turn. Callers keep each `Gc` request small. Cache expiry and shard repair send at most 64 cached path hashes per request.
 
