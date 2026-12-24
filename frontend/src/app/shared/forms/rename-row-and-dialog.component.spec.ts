@@ -78,6 +78,7 @@ describe('RenameUrlNameComponent', () => {
     await open();
     expect(document.querySelector<HTMLInputElement>('#cache-new-name')!.value).toBe('demo');
     expect(document.querySelector('.gr-dialog')!.textContent).toContain('stop working');
+    expect(document.querySelector('.gr-dialog')!.textContent).toContain('the people who had access to this cache at the time of the rename');
     expect(confirmButton().disabled).toBe(true);
   });
 

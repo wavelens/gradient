@@ -29,7 +29,7 @@
       </gr-settings-section>
     } @else {
       <gr-settings-section title="Personal Information">
-        <gr-form-field label="Username" for="username" [invalid]="!!fieldError('username')" [error]="fieldError('username') ?? ''">
+        <gr-form-field label="Username" for="username" [hint]="formData.username !== savedUsername() ? 'Old usernames become free right away. Anyone else can take them.' : ''" [invalid]="!!fieldError('username')" [error]="fieldError('username') ?? ''">
           <input grInput id="username" [(ngModel)]="formData.username" (ngModelChange)="clearFieldServerErrorAndStartUsernameCheck('username')" (keyup.enter)="saveSettings()" />
         </gr-form-field>
 

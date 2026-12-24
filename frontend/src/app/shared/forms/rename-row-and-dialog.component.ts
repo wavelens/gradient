@@ -64,6 +64,9 @@ import { NameAvailability, maxSlugNameCharacterCount } from './name-availability
         @if (noun() === 'cache') {
           Signing key names also change. Replace the old entry in <code>trusted-public-keys</code> with the new public key from the cache settings.
         }
+        @if (noun() !== 'task') {
+          Rename operations reserve the old name for 90 days. Instance admins can use that name during those 90 days and so can the people who had access to this {{ noun() }} at the time of the rename.
+        }
       </gr-message-banner>
       <gr-name-field
         label="New name"
