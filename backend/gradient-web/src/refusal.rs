@@ -90,6 +90,10 @@ pub enum SharedRefusal {
     LastAdmin(Resource),
     #[error("worker is managed by server state")]
     WorkerManagedByState,
+    #[error(
+        "This name belonged to another project or cache. Only its former members and superusers can use the name within 90 days after the rename or deletion."
+    )]
+    NameReservedForFormerMembers,
     #[error("{0} must not be empty")]
     EmptyField(&'static str),
     #[error("An upload can have at most {max} chunks. Send larger chunks.")]
@@ -162,10 +166,9 @@ impl Refusal for SharedRefusal {
             | Self::UploadTooSlow
             | Self::UploadIncomplete
             | Self::RepositoryStateFetchFailed { .. } => RefusalStatus::BadRequest,
-            Self::LastAdmin(_) | Self::WorkerManagedByState => RefusalStatus::Conflict,
-            Self::TooManyUploadChunks { .. } | Self::RequestBodyTooLarge => {
-                RefusalStatus::PayloadTooLarge
-            }
+            Self::LastAdmin(_)
+            | Self::WorkerManagedByState
+            | Self::NameReservedForFormerMembers => RefusalStatus::Conflict,
             Self::InvalidToken | Self::AuthorizationRequired => RefusalStatus::Unauthorized,
         }
     }

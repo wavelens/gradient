@@ -5,7 +5,7 @@
  */
 
 use crate::access::{
-    AccessRefusal, Caller, caller_project_mask, key_limited_project_mask,
+    AccessRefusal, Caller, caller_project_mask, ensure_name_not_reserved, key_limited_project_mask,
     load_caller_project_permissions_and_require_can_grant, require_permission,
 };
 use crate::api_spec::ProjectPath;
@@ -15,7 +15,8 @@ use crate::endpoints::access::{TeamNameAndDisplayName, team_names};
 use crate::endpoints::membership::load_permission_mask_by_role_id;
 use crate::endpoints::projects::project_creation::{
     UserWithApiKey, after_create_from_repository_commit,
-    create_repository_task_cache_and_evaluation, resolve_project_names,
+    create_repository_task_cache_and_evaluation, is_project_name_unavailable,
+    resolve_project_names,
 };
 use crate::endpoints::projects::refusal::ProjectRefusal;
 use crate::endpoints::tasks::management::parse_task_repository_url;
@@ -44,6 +45,7 @@ use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_db::lookup::by_id;
 use gradient_db::projects::ProjectEvaluationProgressCounts;
+use gradient_db::reserved_names::ReservedNameKind;
 use gradient_db::status::EvaluationAborter;
 use gradient_db::teams::grants::OwnerTeamGrantChange;
 use gradient_scheduler::Scheduler;
@@ -139,22 +141,21 @@ fn build_project_response_api_body_from_project_owner_team_names_caller_role_and
     operation_id = "checkProjectNameAvailable",
     tag = "projects",
     summary = "Check project name availability",
-    description = "Returns `true` if no project with the given name exists, `false` if it is already taken.",
+    description = "Returns `true` if the caller can use the name. Returns `false` for a name in use and for a name that is reserved after a rename or deletion.",
     params(("name" = Option<String>, Query)),
     responses((status = OK, description = "Availability result", body = bool, content_type = "application/json"), WebError)
 )]
 pub async fn get_project_name_available(
     state: State<Arc<ServerState>>,
+    Extension(user): Extension<MUser>,
     Query(params): Query<HashMap<String, String>>,
 ) -> WebResult<Json<BaseResponse<bool>>> {
     let name = params.get("name").cloned().unwrap_or_default();
     let Ok(name) = ProjectName::try_from(name) else {
         return Ok(ok_json(false));
     };
-    let exists = gradient_db::projects::by_name(&state.web_db, name.as_str())
-        .await?
-        .is_some();
-    Ok(ok_json(!exists))
+    let unavailable = is_project_name_unavailable(&state.web_db, name.as_str(), &user).await?;
+    Ok(ok_json(!unavailable))
 }
 
 type PaginatedProjectSummary = Paginated<ProjectSummary>;
@@ -271,8 +272,14 @@ pub async fn put(
     };
 
     let tx = state.web_db.inner().begin().await?;
-    let names =
-        resolve_project_names(&tx, body.name, body.display_name, repository.as_ref()).await?;
+    let names = resolve_project_names(
+        &tx,
+        &user,
+        body.name,
+        body.display_name,
+        repository.as_ref(),
+    )
+    .await?;
     let (private_key, public_key) =
         generate_ssh_key(&state.config.secrets.crypt_file).map_err(|e| {
             tracing::error!(error = %e, "Failed to generate SSH key");
@@ -665,8 +672,20 @@ pub async fn patch_project(
     if let Some(name) = body.name {
         let existing_project = gradient_db::projects::by_name(&db.web_db, name.as_str()).await?;
 
-        if existing_project.is_some_and(|existing| existing.id != project_id) {
-            return Err(WebError::already_exists(Resource::ProjectName));
+        match existing_project {
+            Some(existing) if existing.id != project_id => {
+                return Err(WebError::already_exists(Resource::ProjectName));
+            }
+            Some(_) => {}
+            None => {
+                ensure_name_not_reserved(
+                    &db.web_db,
+                    ReservedNameKind::Project,
+                    name.as_str(),
+                    &user,
+                )
+                .await?;
+            }
         }
 
         aproject.name = Set(name.into_inner());

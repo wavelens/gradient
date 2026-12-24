@@ -253,6 +253,7 @@ async fn unpinned_api_key_with_create_project_permission_creates_project() {
     };
     let db = with_key(mock_db(), &key)
         .append_query_results([Vec::<gradient_entity::project::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::project::Model>::new()])
         .append_query_results([vec![inserted.clone()]])
         .append_query_results([vec![membership]])
         .append_query_results([Vec::<gradient_entity::team_project::Model>::new()])

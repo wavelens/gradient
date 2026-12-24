@@ -87,6 +87,7 @@ async fn put_cache_creates_cache_and_default_upstream() {
 
     let db = db
         .append_query_results::<cache::Model, _, _>([Vec::<cache::Model>::new()])
+        .append_query_results([Vec::<cache::Model>::new()])
         .append_query_results([vec![inserted]])
         .append_query_results([vec![upstream]])
         .append_query_results([vec![creator_admin]])

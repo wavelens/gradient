@@ -5,7 +5,9 @@
  */
 
 use super::refusal::CacheRefusal;
-use crate::access::{AccessRefusal, effective_cache_role_and_mask, has_cache_permission};
+use crate::access::{
+    AccessRefusal, effective_cache_role_and_mask, ensure_name_not_reserved, has_cache_permission,
+};
 use crate::api_spec::CachePath;
 use crate::audit::{Audit, changed_fields};
 use crate::authorization::{ApiKeyContext, MaybeApiKey, reject_api_key_authentication};
@@ -31,6 +33,7 @@ pub use gradient_api_types::{
 use gradient_core::{CacheCreationLimit, ServerState};
 use gradient_db::WebDb;
 use gradient_db::access::CacheRoleAndPermissionMask;
+use gradient_db::reserved_names::{ReservedNameKind, is_reserved_for_others};
 use gradient_entity::cache_upstream::CacheUpstreamKind;
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_sources::{format_cache_public_key, generate_signing_key};
@@ -39,7 +42,9 @@ use gradient_types::events::audit::Action;
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, Condition, DatabaseTransaction, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr, TransactionTrait,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -89,22 +94,30 @@ fn validate_max_storage_gb(value: i64) -> WebResult<i32> {
     operation_id = "checkCacheNameAvailable",
     tag = "caches",
     summary = "Check cache name availability",
-    description = "Returns `true` if no cache with the given name exists, `false` if it is already taken.",
+    description = "Returns `true` if the caller can use the name. Returns `false` for a name in use and for a name that is reserved after a rename or deletion.",
     params(("name" = String, Query)),
     responses((status = OK, description = "Availability result", body = bool, content_type = "application/json"), WebError)
 )]
 pub async fn get_cache_name_available(
     state: State<Arc<ServerState>>,
+    Extension(user): Extension<MUser>,
     Query(params): Query<HashMap<String, String>>,
 ) -> WebResult<Json<BaseResponse<bool>>> {
     let name = params.get("name").cloned().unwrap_or_default();
     let Ok(name) = CacheName::try_from(name) else {
         return Ok(ok_json(false));
     };
-    let exists = gradient_db::caches::by_name(&state.web_db, name.as_str())
-        .await?
-        .is_some();
-    Ok(ok_json(!exists))
+    let unavailable = is_cache_name_unavailable(&state.web_db, name.as_str(), &user).await?;
+    Ok(ok_json(!unavailable))
+}
+
+pub(crate) async fn is_cache_name_unavailable<C: ConnectionTrait>(
+    db: &C,
+    name: &str,
+    user: &MUser,
+) -> Result<bool, DbErr> {
+    Ok(gradient_db::caches::by_name(db, name).await?.is_some()
+        || is_reserved_for_others(db, ReservedNameKind::Cache, name, user).await?)
 }
 
 type PaginatedCache = Paginated<gradient_api_types::Cache>;
@@ -204,6 +217,13 @@ pub async fn put(
     if existing_cache.is_some() {
         return Err(WebError::already_exists(Resource::CacheName));
     }
+    ensure_name_not_reserved(
+        &state.web_db,
+        ReservedNameKind::Cache,
+        body.name.as_str(),
+        &user,
+    )
+    .await?;
 
     let owner_team = match body.owner_team.as_deref() {
         Some(name) => Some(
@@ -477,6 +497,8 @@ pub async fn patch_cache(
         {
             return Err(WebError::already_exists(Resource::CacheName));
         }
+        ensure_name_not_reserved(&state.web_db, ReservedNameKind::Cache, name.as_str(), &user)
+            .await?;
         acache.name = Set(name.into_inner());
     }
 

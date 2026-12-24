@@ -4052,7 +4052,7 @@ paths:
       tags:
       - caches
       summary: Check cache name availability
-      description: Returns `true` if no cache with the given name exists, `false` if it is already taken.
+      description: Returns `true` if the caller can use the name. Returns `false` for a name in use and for a name that is reserved after a rename or deletion.
       operationId: checkCacheNameAvailable
       parameters:
       - name: name
@@ -8872,7 +8872,7 @@ paths:
       tags:
       - projects
       summary: Check project name availability
-      description: Returns `true` if no project with the given name exists, `false` if it is already taken.
+      description: Returns `true` if the caller can use the name. Returns `false` for a name in use and for a name that is reserved after a rename or deletion.
       operationId: checkProjectNameAvailable
       parameters:
       - name: name

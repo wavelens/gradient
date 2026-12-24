@@ -406,6 +406,7 @@ Changes that give code or people access to project secrets need the new project 
 - The job board and its statistics leave out public projects after a change of `publicListing` to `false`.
 - Superusers can read every project and cache in the web interface and through the API, also without a role. The project and cache pages show a banner in that case. Changes and downloads from private caches still need a role.
 - Projects with a write-only subscription to a cache give members no read access to that cache in lists, search, or totals. Inactive caches follow the same rule.
+- Old names of renamed or deleted projects and caches stay reserved for 90 days. During that time, only former members and superusers can use the name. A new project or cache with that name, also one from the state file, ends the reservation.
 
 ### Names of People and Teams
 

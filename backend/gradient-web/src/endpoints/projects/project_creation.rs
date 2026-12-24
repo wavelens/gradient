@@ -6,11 +6,12 @@
 
 use super::refusal::ProjectRefusal;
 use super::settings::{insert_project_cache_subscription, on_cache_subscription_committed};
-use crate::access::has_cache_permission;
+use crate::access::{ensure_name_not_reserved, has_cache_permission};
 use crate::audit::Audit;
 use crate::authorization::ApiKeyContext;
 use crate::endpoints::caches::management::{
-    cache_creation_refusal, insert_cache_with_upstream_and_admin, write_binary_cache_audit_log,
+    cache_creation_refusal, insert_cache_with_upstream_and_admin, is_cache_name_unavailable,
+    write_binary_cache_audit_log,
 };
 use crate::endpoints::tasks::management::{
     create_task_with_triggers, write_task_creation_audit_log,
@@ -26,13 +27,14 @@ use gradient_api_types::MakeTaskRequest;
 use gradient_core::CacheCreationLimit;
 use gradient_db::DbContext;
 use gradient_db::deliveries::trigger_fire::{TriggerFire, enqueue_trigger_fires};
+use gradient_db::reserved_names::{ReservedNameKind, is_reserved_for_others};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_scheduler::Scheduler;
 use gradient_sources::generate_signing_key;
 use gradient_types::consts::DEFAULT_TASK_WILDCARD;
 use gradient_types::permissions::CachePermission;
 use gradient_types::*;
-use sea_orm::{DatabaseTransaction, DbErr};
+use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ProjectNames {
@@ -56,8 +58,18 @@ struct SubscribedCache {
     created_cache: Option<MCache>,
 }
 
+pub(crate) async fn is_project_name_unavailable<C: ConnectionTrait>(
+    db: &C,
+    name: &str,
+    user: &MUser,
+) -> Result<bool, DbErr> {
+    Ok(gradient_db::projects::by_name(db, name).await?.is_some()
+        || is_reserved_for_others(db, ReservedNameKind::Project, name, user).await?)
+}
+
 pub(crate) async fn resolve_project_names(
     tx: &DatabaseTransaction,
+    user: &MUser,
     name: Option<ProjectName>,
     display_name: Option<ProjectDisplayName>,
     repository: Option<&RepositoryUrl>,
@@ -71,17 +83,14 @@ pub(crate) async fn resolve_project_names(
             {
                 return Err(WebError::already_exists(Resource::ProjectName));
             }
+            ensure_name_not_reserved(tx, ReservedNameKind::Project, name.as_str(), user).await?;
             name.into_inner()
         }
         (None, Some(derived)) => {
             first_available_name(
                 &derived.name,
                 Resource::ProjectName,
-                |candidate| async move {
-                    Ok(gradient_db::projects::by_name(tx, &candidate)
-                        .await?
-                        .is_some())
-                },
+                |candidate| async move { is_project_name_unavailable(tx, &candidate, user).await },
             )
             .await?
         }
@@ -276,11 +285,7 @@ async fn create_cache_for_caller(
     let name = first_available_name(
         &make_slug(&user.username, "cache"),
         Resource::CacheName,
-        |candidate| async move {
-            Ok(gradient_db::caches::by_name(tx, &candidate)
-                .await?
-                .is_some())
-        },
+        |candidate| async move { is_cache_name_unavailable(tx, &candidate, user).await },
     )
     .await?;
     let display_name = CacheDisplayName::try_from(user.username.clone())

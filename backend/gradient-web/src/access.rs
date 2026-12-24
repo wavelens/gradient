@@ -15,6 +15,7 @@ use crate::refusal::{Change, Refusal, RefusalStatus, SharedRefusal};
 use crate::resource::Resource;
 use gradient_db::access::CacheRoleAndPermissionMask;
 use gradient_db::lookup::{get_any_cache_by_name, get_any_project_by_name, get_any_task_by_name};
+use gradient_db::reserved_names::{ReservedNameKind, is_reserved_for_others};
 use gradient_db::{DbContext, WebDb};
 use gradient_types::consts::{BASE_CACHE_ROLE_ADMIN_ID, BASE_ROLE_ADMIN_ID};
 use gradient_types::ids::{CacheId, ExecJobId, ProjectId, TaskId, UserId};
@@ -82,6 +83,18 @@ impl Refusal for AccessRefusal {
             | Self::KeyHasNoUser => Vec::new(),
         }
     }
+}
+
+pub(crate) async fn ensure_name_not_reserved<C: ConnectionTrait>(
+    db: &C,
+    kind: ReservedNameKind,
+    name: &str,
+    user: &MUser,
+) -> WebResult<()> {
+    if is_reserved_for_others(db, kind, name, user).await? {
+        return Err(SharedRefusal::NameReservedForFormerMembers.into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

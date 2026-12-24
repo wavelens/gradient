@@ -90,6 +90,7 @@ mod m20270329_000005_accounts_add_is_expiry_fixed_to_session;
 mod m20270329_000006_accounts_add_pending_email_and_password_reset_to_user;
 mod m20270329_000007_accounts_add_failed_undelivered_index_to_pending_delivery;
 mod m20270329_000008_accounts_add_can_use_superuser_to_session_and_cli_device_authorization;
+mod m20270329_000009_accounts_reserve_old_project_and_cache_names;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -267,6 +268,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270329_000006_accounts_add_pending_email_and_password_reset_to_user::Migration),
             Box::new(m20270329_000007_accounts_add_failed_undelivered_index_to_pending_delivery::Migration),
             Box::new(m20270329_000008_accounts_add_can_use_superuser_to_session_and_cli_device_authorization::Migration),
+            Box::new(m20270329_000009_accounts_reserve_old_project_and_cache_names::Migration),
         ]
     }
 }
