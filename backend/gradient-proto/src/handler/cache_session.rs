@@ -734,7 +734,7 @@ mod tests {
         .unwrap();
         let send_refused_messages = async {
             loop {
-                let frame = tokio_tungstenite::tungstenite::Message::Binary(refused.clone().into());
+                let frame = tokio_tungstenite::tungstenite::Message::Binary(refused.clone());
                 if client.send(frame).await.is_err() {
                     std::future::pending::<()>().await;
                 }

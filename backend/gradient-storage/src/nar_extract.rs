@@ -118,16 +118,22 @@ where
     W: Future<Output = io::Result<()>> + Send + 'static,
 {
     let (sender, receiver) = mpsc::channel(DOWNLOAD_QUEUE_CAPACITY);
-    let writer = tokio::spawn(write(sender));
+    let mut writer = tokio::task::JoinSet::new();
+    writer.spawn(write(sender));
     futures::stream::unfold(
-        (receiver, Some(writer)),
+        (receiver, writer),
         |(mut receiver, mut writer)| async move {
             if let Some(chunk) = receiver.recv().await {
                 return Some((Ok(chunk), (receiver, writer)));
             }
-            match writer.take()?.await.map_err(io::Error::other).flatten() {
+            match writer
+                .join_next()
+                .await?
+                .map_err(io::Error::other)
+                .flatten()
+            {
                 Ok(()) => None,
-                Err(error) => Some((Err(error), (receiver, None))),
+                Err(error) => Some((Err(error), (receiver, writer))),
             }
         },
     )

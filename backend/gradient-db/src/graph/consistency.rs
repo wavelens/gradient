@@ -271,7 +271,7 @@ pub async fn run_consistency_check_steps<E, F, Fut>(
     starting_progress: ConsistencyCheckRepairScopeChunkProgress,
     is_postgres_lock_timeout_error: impl Fn(&E) -> bool,
     mut run_step: F,
-) -> Result<ConsistencyReport, ConsistencyCheckError<E>>
+) -> Result<ConsistencyReport, Box<ConsistencyCheckError<E>>>
 where
     E: std::fmt::Display,
     F: FnMut(BuildGraphConsistencyCheckStep, ConsistencyCheckRepairScopeChunkProgress) -> Fut,
@@ -309,10 +309,10 @@ where
     if failed_steps.is_empty() {
         Ok(report)
     } else {
-        Err(ConsistencyCheckError {
+        Err(Box::new(ConsistencyCheckError {
             report,
             failed_steps,
-        })
+        }))
     }
 }
 
