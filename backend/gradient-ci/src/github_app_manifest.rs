@@ -25,7 +25,7 @@ pub fn build_manifest(serve_url: &str) -> Value {
         "public": false,
         "default_permissions": {
             "metadata": "read",
-            "contents": "read",
+            "contents": "write",
             "statuses": "write",
             "checks": "write",
             "pull_requests": "write",

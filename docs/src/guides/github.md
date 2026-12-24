@@ -219,7 +219,7 @@ A wildcard, commit status settings and triggers for added tasks belong to each c
     |---|---|
     | Webhook URL | `https://gradient.example.com/api/v1/hooks/github` |
     | Setup URL | `https://gradient.example.com/github-app/installed` |
-    | Permissions | `metadata: read`, `contents: read`, `pull_requests: write`, `issues: write`, `statuses: write`, `checks: write`, `merge_queues: read` |
+    | Permissions | `metadata: read`, `contents: write`, `pull_requests: write`, `issues: write`, `statuses: write`, `checks: write`, `merge_queues: read` |
     | Events | `push`, `pull_request`, `release`, `check_run`, `issue_comment`, `pull_request_review`, `merge_group` |
 
 ### Read Requests to github.com
