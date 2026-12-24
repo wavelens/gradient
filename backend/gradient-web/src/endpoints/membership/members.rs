@@ -24,6 +24,7 @@ pub use gradient_api_types::{
 use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_notify::{InvitationMail, generate_token};
+use gradient_types::frontend_page_urls::invitation_page_url;
 use gradient_types::*;
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use std::collections::HashMap;
@@ -211,10 +212,7 @@ pub async fn add<O: Owner>(
                     scope_display_name: scope.display_name(),
                     role: &role.name,
                     inviter: &user.username,
-                    accept_url: format!(
-                        "{}/settings/invites?token={}",
-                        state.config.server.serve_url, token
-                    ),
+                    accept_url: invitation_page_url(&state.config.server.frontend_url, &token),
                 },
             )
             .await

@@ -142,6 +142,13 @@ async fn fetch_jwks(http_client: &reqwest::Client, jwks_uri: &str) -> Result<Jwk
     Ok(jwks)
 }
 
+fn oidc_redirect_uri(config: &RuntimeConfig) -> String {
+    format!(
+        "{}/api/v1/auth/oidc/callback",
+        config.server.serve_url.trim_end_matches('/')
+    )
+}
+
 pub async fn oidc_login_create(
     config: &RuntimeConfig,
     http: &reqwest::Client,
@@ -158,7 +165,7 @@ pub async fn oidc_login_create(
         .as_str()
         .context("no authorization_endpoint in OIDC metadata")?;
 
-    let redirect_uri = format!("{}/api/v1/auth/oidc/callback", config.server.serve_url);
+    let redirect_uri = oidc_redirect_uri(config);
     let scope = oidc.scopes.join(" ");
 
     let csrf_state = random_url_safe(32);
@@ -243,10 +250,7 @@ pub async fn oidc_login_verify(
 
     let http_client = &state.admin_configured_endpoint_http_client;
 
-    let redirect_uri = format!(
-        "{}/api/v1/auth/oidc/callback",
-        state.config.server.serve_url
-    );
+    let redirect_uri = oidc_redirect_uri(&state.config);
     let client_secret = load_secret(&oidc.client_secret_file).context("read OIDC client secret")?;
 
     let token_response = http_client

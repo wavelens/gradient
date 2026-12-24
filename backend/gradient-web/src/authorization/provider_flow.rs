@@ -50,7 +50,7 @@ struct CsrfClaims {
 pub fn provider_redirect_uri(config: &RuntimeConfig, provider: &dyn LoginProvider) -> String {
     format!(
         "{}/api/v1/auth/providers/{}/callback",
-        config.server.serve_url,
+        config.server.serve_url.trim_end_matches('/'),
         provider.id()
     )
 }

@@ -60,6 +60,15 @@ pub fn password_reset_page_url(frontend_url: &str, token: &str) -> String {
     )
 }
 
+pub fn invitation_page_url(frontend_url: &str, token: &str) -> String {
+    let token = utf8_percent_encode(token, NON_UNRESERVED_URL_BYTES_PERCENT_ENCODE_SET);
+    format!("{}/settings/invites?token={token}", base(frontend_url))
+}
+
+pub fn sign_in_approval_page_url(frontend_url: &str) -> String {
+    format!("{}/account/cli-authorize", base(frontend_url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +99,14 @@ mod tests {
         assert_eq!(
             password_reset_page_url(base, "a&b"),
             "https://ci.example/account/reset-password?token=a%26b"
+        );
+        assert_eq!(
+            invitation_page_url(base, "a&b"),
+            "https://ci.example/settings/invites?token=a%26b"
+        );
+        assert_eq!(
+            sign_in_approval_page_url(base),
+            "https://ci.example/account/cli-authorize"
         );
     }
 

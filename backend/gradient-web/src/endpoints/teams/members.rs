@@ -25,6 +25,7 @@ use gradient_db::WebDb;
 use gradient_notify::{InvitationMail, InviteScope, generate_token};
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
+use gradient_types::frontend_page_urls::invitation_page_url;
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -200,10 +201,7 @@ pub async fn post_team_members(
                     scope_display_name: &team.display_name,
                     role: role_label(body.role),
                     inviter: &user.username,
-                    accept_url: format!(
-                        "{}/settings/invites?token={}",
-                        state.config.server.serve_url, token
-                    ),
+                    accept_url: invitation_page_url(&state.config.server.frontend_url, &token),
                 },
             )
             .await

@@ -43,6 +43,7 @@ pub use gradient_api_types::{
 };
 use gradient_core::ServerState;
 use gradient_notify::{EmailSender, generate_token};
+use gradient_types::frontend_page_urls::sign_in_approval_page_url;
 use gradient_types::input::{InputError, validate_password, validate_username};
 use gradient_types::*;
 use gradient_util::net::rate_limit_key_for_client_ip;
@@ -1003,8 +1004,7 @@ pub async fn post_cli_device_start(
         )
         .await;
 
-    let base = state.config.server.serve_url.trim_end_matches('/');
-    let verification_uri = format!("{}/account/cli-authorize", base);
+    let verification_uri = sign_in_approval_page_url(&state.config.server.frontend_url);
 
     Ok(ok_json(CliDeviceStartResponse {
         device_code,
