@@ -24,10 +24,15 @@ use gradient_storage::sgr::SgrState;
 use gradient_types::*;
 use serde::Deserialize;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 use super::BuildAccessContext;
 
 const MAX_SEARCH_HITS: u64 = 10_000;
+const MAX_LINES_PER_RESPONSE: u64 = 10_000;
+const MAX_CONCURRENT_SEARCHES: usize = 4;
+
+static SEARCH_SEMAPHORE: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SEARCHES);
 
 type ChunkRow = gradient_entity::build_log_chunk::Model;
 
@@ -162,8 +167,8 @@ pub struct LineRangeQuery {
     pub range: Option<String>,
 }
 
-fn parse_line_range(q: &LineRangeQuery) -> Result<(u64, Option<u64>), WebError> {
-    if let Some(range) = &q.range {
+fn parse_line_range(q: &LineRangeQuery) -> Result<(u64, u64), WebError> {
+    let (start, end) = if let Some(range) = &q.range {
         let cleaned = range.replace(['L', 'l'], "");
         let (lo, hi) = cleaned
             .split_once('-')
@@ -179,9 +184,12 @@ fn parse_line_range(q: &LineRangeQuery) -> Result<(u64, Option<u64>), WebError> 
             .parse()
             .map_err(|_| BuildReadRefusal::InvalidRangeBound("end"))?;
 
-        return Ok((start.max(1), Some(end)));
-    }
-    Ok((q.start.unwrap_or(1).max(1), q.end))
+        (start.max(1), Some(end))
+    } else {
+        (q.start.unwrap_or(1).max(1), q.end)
+    };
+    let last_allowed = start.saturating_add(MAX_LINES_PER_RESPONSE - 1);
+    Ok((start, end.map_or(last_allowed, |end| end.min(last_allowed))))
 }
 
 #[utoipa::path(
@@ -190,7 +198,7 @@ fn parse_line_range(q: &LineRangeQuery) -> Result<(u64, Option<u64>), WebError> 
     operation_id = "getBuildLogLines",
     tag = "builds",
     summary = "Get a build log line range",
-    description = "Returns the plaintext for an inclusive 1-based logical line range, resolving\nthe covering chunk(s) server-side and prepending the correct color prefix for\nthe first line. Hand- and CLI-friendly; the frontend also uses this as its\nlazy fetch path.\n\n**Access:** Same as `GET /builds/{build}/log`.",
+    description = "Returns the plaintext for an inclusive 1-based logical line range, resolving\nthe covering chunk(s) server-side and prepending the correct color prefix for\nthe first line. Hand- and CLI-friendly; the frontend also uses this as its\nlazy fetch path.\n\nThe response has at most 10000 lines. Request the next range to read further.\n\n**Access:** Same as `GET /builds/{build}/log`.",
     params(("build" = BuildJobId, Path), LineRangeQuery, super::BuildLogAttemptQuery),
     responses((status = OK, description = "Line range plaintext", body = String, content_type = "text/plain"), WebError)
 )]
@@ -221,12 +229,12 @@ pub async fn get_build_log_lines(
 
     let rows = gradient_db::build_log_chunks::of_attempt(&state.web_db, log_key).await?;
 
-    let (start, end_opt) = parse_line_range(&q)?;
+    let (start, end) = parse_line_range(&q)?;
     let total_lines = rows
         .last()
         .map(|r| r.line_start as u64 + r.line_count as u64)
         .unwrap_or(0);
-    let end = end_opt.unwrap_or(total_lines).min(total_lines);
+    let end = end.min(total_lines);
 
     let mut out = String::new();
     if total_lines == 0 || start > end {
@@ -321,47 +329,80 @@ pub async fn get_build_log_search(
     Ok(StreamBodyAs::json_nl(frames).into_response())
 }
 
+fn search_chunk_lines(
+    compressed: &[u8],
+    row: &ChunkRow,
+    needle: &str,
+    case: bool,
+    max_hits: u64,
+) -> (Vec<LogSearchHit>, u64) {
+    let Ok(bytes) = zstd::stream::decode_all(compressed) else {
+        return (Vec::new(), 0);
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut hits = Vec::new();
+    let mut matches = 0;
+    let mut byte_off = row.byte_start as u64;
+    for (line_no, line) in (row.line_start as u64..).zip(text.split_inclusive('\n')) {
+        let is_match = if case {
+            line.contains(needle)
+        } else {
+            line.to_lowercase().contains(needle)
+        };
+        if is_match {
+            matches += 1;
+            if matches <= max_hits {
+                hits.push(LogSearchHit {
+                    line_number: line_no + 1,
+                    chunk_index: row.chunk_index as u32,
+                    byte_offset: byte_off,
+                    preview: line.trim_end_matches('\n').chars().take(200).collect(),
+                });
+            }
+        }
+        byte_off += line.len() as u64;
+    }
+    (hits, matches)
+}
+
 fn stream_log_search_frames(
     logs: Arc<dyn LogStorage>,
     log_key: BuildAttemptId,
     rows: Vec<ChunkRow>,
     LogSearchQuery { q, case }: LogSearchQuery,
 ) -> impl Stream<Item = serde_json::Value> {
-    let needle = if case { q } else { q.to_lowercase() };
+    let needle: Arc<str> = if case { q } else { q.to_lowercase() }.into();
 
     stream! {
         let mut total: u64 = 0;
         if !needle.is_empty() {
-            for row in &rows {
+            for row in rows {
                 let raw = match logs.read_chunk(log_key, row.chunk_index as u32).await {
                     Ok(r) => r,
                     Err(_) => continue,
                 };
 
-                let bytes = match zstd::stream::decode_all(&raw[..]) {
-                    Ok(b) => b,
-                    Err(_) => continue,
+                let Ok(permit) = SEARCH_SEMAPHORE.acquire().await else {
+                    break;
+                };
+                let needle = Arc::clone(&needle);
+                let max_hits = MAX_SEARCH_HITS.saturating_sub(total);
+                let searched = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    search_chunk_lines(&raw, &row, &needle, case, max_hits)
+                })
+                .await;
+                let (hits, matches) = match searched {
+                    Ok(found) => found,
+                    Err(e) => {
+                        tracing::warn!(error = %e, build_attempt_id = %log_key, "The log search failed");
+                        continue;
+                    }
                 };
 
-                let text = String::from_utf8_lossy(&bytes);
-                let mut byte_off = row.byte_start as u64;
-                for (line_no, line) in (row.line_start as u64..).zip(text.split_inclusive('\n')) {
-                    let haystack = if case { line.to_string() } else { line.to_lowercase() };
-                    if haystack.contains(&needle) {
-                        total += 1;
-                        if total <= MAX_SEARCH_HITS {
-                            let hit = LogSearchHit {
-                                line_number: line_no + 1,
-                                chunk_index: row.chunk_index as u32,
-                                byte_offset: byte_off,
-                                preview: line.trim_end_matches('\n').chars().take(200).collect(),
-                            };
-
-                            yield serde_json::to_value(&hit).unwrap_or(serde_json::Value::Null);
-                        }
-                    }
-
-                    byte_off += line.len() as u64;
+                total += matches;
+                for hit in hits {
+                    yield serde_json::to_value(&hit).unwrap_or(serde_json::Value::Null);
                 }
             }
         }
@@ -388,31 +429,37 @@ mod tests {
     #[test]
     fn parse_line_range_reads_start_end_and_range() {
         let cases = [
-            (
-                "start and end",
-                q(Some(5), Some(9), None),
-                Some((5, Some(9))),
-            ),
+            ("start and end", q(Some(5), Some(9), None), Some((5, 9))),
             (
                 "nothing given starts at line 1",
                 q(None, None, None),
-                Some((1, None)),
+                Some((1, 10_000)),
             ),
             (
                 "start below 1 is raised to 1",
                 q(Some(0), None, None),
-                Some((1, None)),
+                Some((1, 10_000)),
             ),
             (
                 "range with L prefixes",
                 q(None, None, Some("L120-L130")),
-                Some((120, Some(130))),
+                Some((120, 130)),
             ),
-            ("bare range", q(None, None, Some("3-8")), Some((3, Some(8)))),
+            ("bare range", q(None, None, Some("3-8")), Some((3, 8))),
+            (
+                "a long range is cut to the most lines of a response",
+                q(Some(11), Some(u64::MAX), None),
+                Some((11, 10_010)),
+            ),
+            (
+                "a start near the largest number",
+                q(Some(u64::MAX), None, None),
+                Some((u64::MAX, u64::MAX)),
+            ),
             (
                 "range wins over start and end",
                 q(Some(1), Some(2), Some("3-8")),
-                Some((3, Some(8))),
+                Some((3, 8)),
             ),
             (
                 "range without a dash",
