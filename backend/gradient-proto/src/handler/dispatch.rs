@@ -105,10 +105,12 @@ async fn claim_and_send_assignments(session: &DispatchSession, picked: Vec<Assig
     } else {
         HashMap::new()
     };
+    let started = Instant::now();
     let claimed = session
         .scheduler
         .keep_still_assigned(&session.peer_id, claimed)
         .await;
+    record_step_duration_ms("check before send", started);
     let started = Instant::now();
     let sent = send_claimed_assignments(session, claimed, build_probe_words).await;
     record_step_duration_ms("send", started);
@@ -154,20 +156,6 @@ async fn send_claimed_assignments(
                 return false;
             }
             continue;
-        }
-        if matches!(assignment.assignment_kind, DispatchAction::ClaimAndAssign) {
-            let assignment_id = assignment.assignment_id();
-            let (scheduler, peer_id) = (&session.scheduler, &session.peer_id);
-            if !scheduler
-                .can_send_assignment(peer_id, &job_id, assignment_id)
-                .await
-            {
-                info!(%peer_id, %job_id, "A user aborted the job, or the worker lost access to the project, before the server sent it.");
-                scheduler
-                    .close_unsent_assignment(peer_id, &job_id, assignment_id)
-                    .await;
-                continue;
-            }
         }
         let drv_probe_words = match &assignment.pending {
             PendingJob::Build(build) => build_probe_words

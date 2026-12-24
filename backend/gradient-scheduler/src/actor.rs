@@ -465,16 +465,10 @@ pub enum SchedulerMsg {
         assignment_id: DispatchedJobId,
         reply: RpcReplyPort<bool>,
     },
-    OwnsDispatches {
+    CanSendAssignments {
         worker: String,
         assignments: Vec<(String, DispatchedJobId)>,
         reply: RpcReplyPort<Vec<bool>>,
-    },
-    CanSendAssignment {
-        worker: String,
-        job_id: String,
-        assignment_id: DispatchedJobId,
-        reply: RpcReplyPort<bool>,
     },
     CountEvalResult {
         worker: String,
@@ -718,8 +712,7 @@ impl SchedulerMsg {
             }
             Self::ActiveExecAttempt { .. } => "ActiveExecAttempt",
             Self::OwnsDispatch { .. } => "OwnsDispatch",
-            Self::OwnsDispatches { .. } => "OwnsDispatches",
-            Self::CanSendAssignment { .. } => "CanSendAssignment",
+            Self::CanSendAssignments { .. } => "CanSendAssignments",
             Self::CountEvalResult { .. } => "CountEvalResult",
             Self::ReceivedFewerResultsThanSent { .. } => "ReceivedFewerResultsThanSent",
             Self::PendingJob { .. } => "PendingJob",
@@ -3163,28 +3156,16 @@ impl CoreActor {
             } => {
                 let _ = reply.send(core.tracker.owns_dispatch(&worker, &job_id, assignment_id));
             }
-            SchedulerMsg::OwnsDispatches {
+            SchedulerMsg::CanSendAssignments {
                 worker,
                 assignments,
                 reply,
             } => {
-                let owned = assignments
+                let can_send = assignments
                     .iter()
-                    .map(|(job_id, id)| core.tracker.owns_dispatch(&worker, job_id, *id))
+                    .map(|(job_id, id)| core.tracker.can_send_assignment(&worker, job_id, *id))
                     .collect();
-                let _ = reply.send(owned);
-            }
-            SchedulerMsg::CanSendAssignment {
-                worker,
-                job_id,
-                assignment_id,
-                reply,
-            } => {
-                let _ = reply.send(core.tracker.can_send_assignment(
-                    &worker,
-                    &job_id,
-                    assignment_id,
-                ));
+                let _ = reply.send(can_send);
             }
             SchedulerMsg::CountEvalResult {
                 worker,

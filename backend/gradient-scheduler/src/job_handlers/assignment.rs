@@ -89,38 +89,48 @@ impl Scheduler {
         if assignments.is_empty() {
             return claimed;
         }
-        let worker = worker_id.to_owned();
-        let asked = assignments.clone();
-        let owned = match self
-            .call(|reply| SchedulerMsg::OwnsDispatches {
-                worker,
-                assignments: asked,
-                reply,
-            })
-            .await
-        {
-            Ok(owned) => owned,
-            Err(e) => {
-                warn!(%worker_id, error = %e, "ownership of claimed assignments not checked before the send");
+        let asked_core = self.published_core_id();
+        let mut answer = self.can_send_assignments(worker_id, &assignments).await;
+        if let Err(error) = &answer {
+            warn!(%worker_id, %error, "The scheduler did not answer whether the worker still held the claimed jobs. The server sent the same question again.");
+            self.wait_for_other_core(asked_core).await;
+            answer = self.can_send_assignments(worker_id, &assignments).await;
+        }
+        let can_send = match answer {
+            Ok(can_send) => can_send,
+            Err(error) => {
+                warn!(%worker_id, %error, "The scheduler gave no answer on whether the worker still held the claimed jobs. The server sent the jobs without this check.");
                 return claimed;
             }
         };
-        let lost: HashSet<String> = assignments
+        let refused: HashMap<String, DispatchedJobId> = assignments
             .into_iter()
-            .zip(owned)
-            .filter_map(|((job_id, _), owned)| (!owned).then_some(job_id))
+            .zip(can_send)
+            .filter_map(|(assignment, can_send)| (!can_send).then_some(assignment))
             .collect();
-        if lost.is_empty() {
-            return claimed;
+        for (job_id, assignment_id) in &refused {
+            info!(%worker_id, %job_id, "A user aborted the job, or the worker lost access to the project, before the server sent it.");
+            self.close_unsent_assignment(worker_id, job_id, *assignment_id)
+                .await;
         }
-        info!(%worker_id, jobs = ?lost, "assignments taken back before they were sent");
-        self.requeue_unaccepted_assignments(worker_id, lost.iter().cloned().collect())
-            .await;
-        self.build_kick.kick();
         claimed
             .into_iter()
-            .filter(|a| !lost.contains(a.job_id()))
+            .filter(|a| refused.get(a.job_id()) != Some(&a.assignment_id()))
             .collect()
+    }
+
+    async fn can_send_assignments(
+        &self,
+        worker_id: &str,
+        assignments: &[(String, DispatchedJobId)],
+    ) -> anyhow::Result<Vec<bool>> {
+        let (worker, assignments) = (worker_id.to_owned(), assignments.to_vec());
+        self.call(|reply| SchedulerMsg::CanSendAssignments {
+            worker,
+            assignments,
+            reply,
+        })
+        .await
     }
 
     async fn claim_other_assignments(
@@ -633,7 +643,7 @@ impl Scheduler {
             .await;
     }
 
-    pub async fn close_unsent_assignment(
+    async fn close_unsent_assignment(
         &self,
         worker_id: &str,
         job_id: &str,

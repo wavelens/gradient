@@ -29,7 +29,7 @@ use super::{
     eval_key, failure, is_recent, output_nar, w_all, w_build, w_eval, w_exec, w_network_build,
     w_network_eval,
 };
-use crate::jobs::{PendingJob, RevokedJobs};
+use crate::jobs::{Assignment, PendingJob, RevokedJobs};
 use crate::reclaim::Reclaimed;
 
 const W1: &str = "w1";
@@ -2914,17 +2914,17 @@ async fn the_late_end_of_an_evicted_session_keeps_the_new_connection_of_its_work
     case.finish().await;
 }
 
-async fn claimed_but_not_sent(case: &SchedulerCase) -> (String, DispatchedJobId) {
+async fn claimed_but_not_sent(case: &SchedulerCase) -> (String, Vec<Assignment>) {
     case.connect(W1, w_all()).await;
     let a = case.key(A).await;
     case.admit_startable_moves().await;
-    let a1 = case
+    let claimed = case
         .request_job(W1, JobKind::Build)
         .await
-        .expect("W1 gets build:A")
-        .assignment_id();
-    assert!(case.scheduler.can_send_assignment(W1, &a, a1).await);
-    (a, a1)
+        .expect("W1 gets build:A");
+    let kept = case.scheduler.keep_still_assigned(W1, vec![claimed]).await;
+    assert_eq!(kept.len(), 1);
+    (a, kept)
 }
 
 #[tokio::test]
@@ -2936,14 +2936,14 @@ async fn a_job_taken_from_the_worker_during_its_claim_is_requeued_instead_of_sen
     case.scheduler.update_job_limit(W1, JobKind::Build, 1).await;
     case.wait_for_scheduler().await;
     let picked = case.drain_picked_assignments(W1);
-    let a1 = picked.first().expect("W1 is picked").assignment_id();
     case.replace_authorization(W1, ProjectAccess::no_project_access(), w_all().caps)
         .await;
     let claimed = case.claim_picked_assignments(W1, picked).await;
     assert_eq!(claimed.len(), 1, "the claim does not check the access");
 
-    assert!(!case.scheduler.can_send_assignment(W1, &a, a1).await);
-    case.scheduler.close_unsent_assignment(W1, &a, a1).await;
+    let kept = case.scheduler.keep_still_assigned(W1, claimed).await;
+
+    assert!(kept.is_empty());
 
     assert!(case.open_assignment(&a).await.is_none());
     assert_eq!(case.sb(A).await.status, BuildStatus::Queued);
@@ -2955,11 +2955,12 @@ async fn a_job_taken_from_the_worker_during_its_claim_is_requeued_instead_of_sen
 async fn a_job_aborted_after_its_claim_is_closed_instead_of_sent() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().one(e1, A, A_OUT)).await;
-    let (a, a1) = claimed_but_not_sent(&case).await;
+    let (a, claimed) = claimed_but_not_sent(&case).await;
     case.abort_evaluation(e1).await;
 
-    assert!(!case.scheduler.can_send_assignment(W1, &a, a1).await);
-    case.scheduler.close_unsent_assignment(W1, &a, a1).await;
+    let kept = case.scheduler.keep_still_assigned(W1, claimed).await;
+
+    assert!(kept.is_empty());
 
     case.scheduler.write_queued_job_timelines().await;
     assert!(case.open_assignment(&a).await.is_none());

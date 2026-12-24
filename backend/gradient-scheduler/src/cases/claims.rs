@@ -1021,6 +1021,29 @@ async fn c16_a_rejected_assignment_returns_the_build_to_queued_with_an_aborted_a
 }
 
 #[tokio::test]
+async fn claimed_jobs_are_checked_again_after_the_scheduler_did_not_answer() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evaluation(e1).startable(A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    case.admit_startable_moves().await;
+    let claimed = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets build:A");
+
+    case.stop_core().await;
+    let (kept, ()) = tokio::join!(
+        biased;
+        case.scheduler.keep_still_assigned(W1, vec![claimed]),
+        case.start_core()
+    );
+
+    assert!(kept.is_empty());
+    assert_eq!(case.sb(A).await.status, BuildStatus::Queued);
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_claimed_job_taken_back_before_the_send_is_queued_again_and_not_sent() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evaluation(e1).startable(A, A_OUT)).await;

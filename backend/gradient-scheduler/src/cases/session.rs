@@ -934,10 +934,18 @@ impl SchedulerCase {
     }
 
     pub async fn respawn_core(&self) {
+        self.stop_core().await;
+        self.start_core().await;
+    }
+
+    pub async fn stop_core(&self) {
         let old = lock(&self.core).clone();
         old.stop_and_wait(None, None)
             .await
             .expect("the scheduler core stops");
+    }
+
+    pub async fn start_core(&self) {
         let new = self
             .scheduler
             .spawn_core(None)
@@ -947,18 +955,10 @@ impl SchedulerCase {
     }
 
     pub async fn restart_server(&self) {
-        let old = lock(&self.core).clone();
-        old.stop_and_wait(None, None)
-            .await
-            .expect("the scheduler core stops");
+        self.stop_core().await;
         lock(&self.connected_workers).clear();
         self.startup_recovery().await;
-        let new = self
-            .scheduler
-            .spawn_core(None)
-            .await
-            .expect("the scheduler core starts again");
-        *lock(&self.core) = new;
+        self.start_core().await;
     }
 
     pub async fn reclaim(&self, worker: &str, listed: &[DispatchedJobId]) -> Reclaimed {

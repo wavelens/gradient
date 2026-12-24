@@ -404,23 +404,6 @@ impl Scheduler {
         .await
     }
 
-    pub async fn can_send_assignment(
-        &self,
-        worker: &str,
-        job_id: &str,
-        assignment_id: gradient_types::ids::DispatchedJobId,
-    ) -> bool {
-        let (worker, job_id) = (worker.to_owned(), job_id.to_owned());
-        self.call(|reply| SchedulerMsg::CanSendAssignment {
-            worker,
-            job_id,
-            assignment_id,
-            reply,
-        })
-        .await
-        .unwrap_or(false)
-    }
-
     pub async fn count_eval_result(
         &self,
         worker: &str,
