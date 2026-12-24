@@ -59,10 +59,13 @@ pub(crate) const TRIP_AFTER: u32 = 8;
 
 const BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
 
+const OFFLINE_AFTER: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Debug, Default, Clone)]
 struct Breaker {
     consecutive_errors: u32,
     open_until: Option<Instant>,
+    failing_since: Option<Instant>,
     last_answer_at: Option<Instant>,
     last_warned_outbound_address_refusal: Option<String>,
 }
@@ -112,6 +115,14 @@ impl UpstreamBreakers {
             .filter(|until| now < *until)
     }
 
+    fn is_offline_at(&self, id: CacheUpstreamId, now: Instant) -> bool {
+        self.inner
+            .lock()
+            .get(&id)
+            .and_then(|b| b.failing_since)
+            .is_some_and(|since| now.saturating_duration_since(since) >= OFFLINE_AFTER)
+    }
+
     pub fn record_at(&self, id: CacheUpstreamId, kind: SampleKind, sent_at: Instant, now: Instant) {
         let mut guard = self.inner.lock();
         let b = guard.entry(id).or_default();
@@ -119,6 +130,7 @@ impl UpstreamBreakers {
             SampleKind::Hit | SampleKind::Miss => {
                 b.consecutive_errors = 0;
                 b.open_until = None;
+                b.failing_since = None;
                 b.last_answer_at = Some(now);
                 b.last_warned_outbound_address_refusal = None;
             }
@@ -127,6 +139,7 @@ impl UpstreamBreakers {
                 b.consecutive_errors = b.consecutive_errors.saturating_add(1);
                 if b.consecutive_errors >= TRIP_AFTER {
                     b.open_until = Some(now + BREAKER_COOLDOWN);
+                    b.failing_since.get_or_insert(now);
                 }
             }
         }
@@ -543,7 +556,11 @@ impl<T> FileLookup<T> {
     }
 
     pub(crate) fn without_file(unanswered: &[CacheUpstreamId]) -> Self {
-        if unanswered.is_empty() {
+        let now = Instant::now();
+        if unanswered
+            .iter()
+            .all(|id| breakers().is_offline_at(*id, now))
+        {
             return Self::NotFoundUpstream;
         }
         Self::Unavailable {
@@ -1204,7 +1221,10 @@ pub(crate) fn http_client_for_user_supplied_urls_allowing_loopback() -> HttpClie
 
 #[cfg(test)]
 mod tests {
-    use super::{BREAKER_COOLDOWN, SampleKind, TRIP_AFTER, UpstreamBreakers, breakers};
+    use super::{
+        BREAKER_COOLDOWN, FileLookup, OFFLINE_AFTER, SampleKind, TRIP_AFTER, UpstreamBreakers,
+        breakers,
+    };
     use gradient_types::ids::CacheUpstreamId;
     use std::time::{Duration, Instant};
 
@@ -1314,6 +1334,53 @@ mod tests {
             !b.allows_at(id, later),
             "one failure re-trips a half-open upstream"
         );
+    }
+
+    #[test]
+    fn an_upstream_is_offline_after_minutes_of_failures_until_the_first_answer() {
+        let b = UpstreamBreakers::new();
+        let id = upstream(7);
+        let t0 = Instant::now();
+        let later = t0 + OFFLINE_AFTER;
+
+        b.record_at(id, SampleKind::Error, t0, t0);
+        assert!(!b.is_offline_at(id, later), "a single failure is no outage");
+        for _ in 1..TRIP_AFTER {
+            b.record_at(id, SampleKind::Error, t0, t0);
+        }
+        assert!(!b.is_offline_at(id, later - Duration::from_secs(1)));
+
+        b.record_at(id, SampleKind::Error, later, later);
+        assert!(b.is_offline_at(id, later), "a new failure keeps the start");
+        assert!(
+            b.allows_at(id, later + BREAKER_COOLDOWN),
+            "an offline upstream is still asked after each pause"
+        );
+
+        b.record_at(id, SampleKind::Miss, later, later);
+        assert!(!b.is_offline_at(id, later));
+    }
+
+    #[test]
+    fn a_path_is_missing_only_while_every_unanswered_upstream_is_offline() {
+        let (offline, failing) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
+        let now = Instant::now();
+        let Some(earlier) = now.checked_sub(OFFLINE_AFTER) else {
+            return;
+        };
+        for _ in 0..TRIP_AFTER {
+            breakers().record_at(offline, SampleKind::Error, earlier, earlier);
+            breakers().record_at(failing, SampleKind::Error, now, now);
+        }
+
+        assert!(matches!(
+            FileLookup::<()>::without_file(&[offline]),
+            FileLookup::NotFoundUpstream
+        ));
+        assert!(matches!(
+            FileLookup::<()>::without_file(&[offline, failing]),
+            FileLookup::Unavailable { .. }
+        ));
     }
 
     async fn black_hole() -> (super::ValidatedHttpBaseUrl, tokio::net::TcpListener) {

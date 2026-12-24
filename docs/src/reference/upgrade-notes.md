@@ -137,7 +137,8 @@ The sections for each release cover only the work that admins do after an upgrad
 - Upstream caches with credentials cannot use `never_copy_to_cache`.
 - A Gradient Proto upstream cache now needs the public key of the cache on the other server. Gradient skips existing Gradient Proto upstream caches until an admin adds the key in the edit form. Copy the key from the Settings page of the other cache.
 - The cache can return `503` with the `Retry-After` header when the path does not exist and an upstream cache sent no response. The earlier reply was `404`. Nix clients keep that reply as missing.
-- Delete upstream caches that are offline for good. Nix clients without `fallback` fail on missing paths otherwise.
+- Missing paths receive `404` again after an outage of about 5 minutes. The first answer of the upstream cache ends this state.
+- Evaluations of unapproved fork pull requests use the channel pins of the project's newest trusted evaluation. They fail until the project has such a pin.
 - Requests that two Gradient caches already forwarded are no longer forwarded to further upstream caches. Chains of more than three Gradient caches need a direct upstream entry for the last cache.
 - Lookups of missing paths in upstream caches have limits now. One client network can cause 200 lookups per second and 20,000 at once. Extra lookups get a `429` response.
 - At most 256 of these lookups can run in parallel. Further lookups wait up to 5 seconds and then get a `503` response.
