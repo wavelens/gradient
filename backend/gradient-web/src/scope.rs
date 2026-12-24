@@ -122,6 +122,17 @@ impl WorkCaller {
             Self::User(_) | Self::ApiKey(_) => None,
         }
     }
+
+    pub(crate) fn allows_project_credentials_and_privileged_actions(&self) -> bool {
+        match self {
+            Self::Job(job) => job.allows_project_credentials_and_privileged_actions,
+            Self::User(_) | Self::ApiKey(_) => true,
+        }
+    }
+
+    pub(crate) fn is_from_fork_pull_request(&self) -> bool {
+        matches!(self, Self::Job(job) if job.is_from_fork_pull_request)
+    }
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for WorkCaller {

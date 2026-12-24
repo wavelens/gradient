@@ -5,6 +5,7 @@
  */
 
 use crate::authorization::WebSocketAuthorizationRecheck;
+use crate::error::WebResult;
 use async_stream::stream;
 use axum::body::Body;
 use futures::stream::BoxStream;
@@ -118,10 +119,10 @@ pub async fn stream_filtered_log(
     let mut tail = LogTail::default();
     let first = match attempt {
         Some(attempt) => {
-            tail.read_next_part(&state.web_db, state.log_storage.as_ref(), attempt)
+            tail.appended(&state.web_db, state.log_storage.as_ref(), attempt)
                 .await?
         }
-        None => String::new(),
+        None => None,
     };
     let parts = async_stream::try_stream! {
         if format == LogBodyFormat::JsonAnswer {
@@ -129,15 +130,15 @@ pub async fn stream_filtered_log(
         }
         let mut part = first;
         while let Some(attempt) = attempt
-            && !part.is_empty()
+            && let Some(stored) = part
         {
-            let text = filter(part);
+            let text = filter(stored);
             yield match format {
                 LogBodyFormat::Text => text,
                 LogBodyFormat::JsonAnswer => json_string_content(&text)?,
             };
             part = tail
-                .read_next_part(&state.web_db, state.log_storage.as_ref(), attempt)
+                .appended(&state.web_db, state.log_storage.as_ref(), attempt)
                 .await
                 .inspect_err(|error| {
                     tracing::warn!(%attempt, error = format!("{error:#}"), "Failed to read the rest of a build log.");

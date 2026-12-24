@@ -240,7 +240,7 @@ mod tests {
         let db = WebDb::new(
             mock_db()
                 .append_query_results([vec![attempt_row(BuildAttemptId::now_v7(), shared_build)]])
-                .append_query_results([Vec::<build_log_chunk::Model>::new()])
+                .append_query_results([const { Vec::<build_log_chunk::Model>::new() }; 2])
                 .into_connection(),
         );
         let log_storage: Arc<dyn LogStorage> = Arc::new(ReadErrorLogStorage);
@@ -259,9 +259,9 @@ mod tests {
         let db = WebDb::new(
             mock_db()
                 .append_query_results([vec![attempt_row(first, shared_build)]])
-                .append_query_results([Vec::<build_log_chunk::Model>::new()])
+                .append_query_results([const { Vec::<build_log_chunk::Model>::new() }; 2])
                 .append_query_results([vec![attempt_row(retry, shared_build)]])
-                .append_query_results([Vec::<build_log_chunk::Model>::new()])
+                .append_query_results([const { Vec::<build_log_chunk::Model>::new() }; 2])
                 .into_connection(),
         );
         let storage = InMemoryLogStorage::new();

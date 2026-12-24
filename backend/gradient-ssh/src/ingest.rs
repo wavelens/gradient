@@ -78,10 +78,7 @@ pub async fn stage(
 
     let handles = &session.handles;
     let stored_bytes = estimate_stored_bytes(handles.db.config.nar_store_kind, info.nar_size);
-    let user = session
-        .owner
-        .user_id()
-        .unwrap_or(session.project.created_by);
+    let user = session.owner.user_id().or(session.project.created_by);
     let reservation = handles
         .upload_capacity
         .reserve_project_upload(

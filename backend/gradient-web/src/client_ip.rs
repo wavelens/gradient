@@ -49,7 +49,13 @@ pub fn resolve_client_ip(headers: &HeaderMap, peer: IpAddr, trusted_proxies: &[I
         .get_all("x-forwarded-for")
         .iter()
         .flat_map(|line| line.to_str().unwrap_or_default().split(','))
-        .map(|entry| entry.trim().parse().ok().map(normalize))
+        .map(|entry| {
+            entry
+                .trim()
+                .parse()
+                .ok()
+                .map(|ip: IpAddr| ip.to_canonical())
+        })
         .collect();
 
     let mut nearest_known = peer;

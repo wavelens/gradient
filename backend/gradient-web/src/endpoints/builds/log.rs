@@ -9,10 +9,11 @@ use crate::authorization::{
     MaybeApiKey, MaybeUser, StreamingResponseCredentialRecheckRequestExtractor,
 };
 use crate::endpoints::accept_header_parsing::request_accepts_media_type;
-use crate::endpoints::log_stream::{chunks_until_access_lost, keepalive_chunks};
+use crate::endpoints::log_stream::{
+    LogBodyFormat, chunks_until_access_lost, keepalive_chunks, stream_filtered_log,
+};
 use crate::error::{WebError, WebResult};
 use crate::extractors::{Path, Query};
-use crate::helpers::ok_json;
 use crate::live_log_readers::LiveLogReaders;
 use axum::Extension;
 use axum::extract::State;
@@ -21,7 +22,6 @@ use axum::response::{IntoResponse, Response};
 use axum_streams::StreamBodyAs;
 use gradient_core::ServerState;
 use gradient_types::*;
-use gradient_util::net::rate_limit_key_for_client_ip;
 use serde::Deserialize;
 use std::sync::Arc;
 

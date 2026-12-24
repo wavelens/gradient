@@ -629,8 +629,7 @@ pub fn create_router_with_scheduler(
         ))
         .route_layer(GovernorLayer::new(nar_cache_limit()?))
         .layer(axum::Extension(authorization::AllowProjectOrCacheKey))
-        .layer(axum::Extension(cache_per_ip))
-        .layer(axum::Extension(Arc::clone(&proto_limiter)))
+        .layer(axum::Extension(cache_connection_limits))
         .layer(axum::Extension(Arc::clone(&sessions)));
 
     let (channel_routes, _) = routes::channel_routes().split_for_parts();

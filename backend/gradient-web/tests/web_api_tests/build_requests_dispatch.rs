@@ -259,7 +259,9 @@ pub(crate) fn job_id() -> ExecJobId {
     ExecJobId::new(uuid::Uuid::from_u128(0x7a))
 }
 
-fn job_token_auth() -> sea_orm::MockDatabase {
+pub(crate) fn job_token_auth(
+    allows_project_credentials_and_privileged_actions: bool,
+) -> sea_orm::MockDatabase {
     use gradient_fixtures::ids::{project_id, task_id};
     use sea_orm::Value as Column;
 
@@ -274,7 +276,7 @@ fn job_token_auth() -> sea_orm::MockDatabase {
             "allows_project_credentials_and_privileged_actions",
             Column::from(allows_project_credentials_and_privileged_actions),
         ),
-        ("is_from_fork_pull_request", Column::from(false)),
+        ("is_from_fork_pull_request", Column::from(true)),
         ("abort_requested", Column::from(false)),
     ]);
     gradient_fixtures::mock::mock_db().append_query_results([vec![resolved]])
@@ -302,9 +304,9 @@ async fn dispatched_parent(
         rows_affected: 1,
     };
     let db = db.append_query_results([vec![upload_session(upload, vec![], false, false)]]);
-    let db = match parent_exec_job_allows_project_credentials_and_privileged_actions {
-        Some(_) => db,
-        None => db
+    let db = match from_job {
+        true => db,
+        false => db
             .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
             .append_query_results([vec![write_role()]]),
     };
@@ -314,26 +316,24 @@ async fn dispatched_parent(
         .append_query_results([vec![model_to_row_with_was_inserted(
             build_request_task(task_id),
             true,
-        )]]);
-    let db = match parent_exec_job_allows_project_credentials_and_privileged_actions {
-        Some(allowed) => {
+        )]])
+        .append_query_results([vec![commit_model.clone()]]);
+    let db = match from_job {
+        true => {
             let parent_evaluation = gradient_entity::evaluation::Model {
-                allows_project_credentials_and_privileged_actions: allowed,
-                is_from_fork_pull_request: true,
                 started_by: Some(starter()),
                 ..queued_evaluation(task_id, commit_model.id)
             };
-            db.append_query_results([vec![commit_model.clone()]])
-                .append_query_results([vec![gradient_entity::exec_job::Model {
-                    id: job_id(),
-                    evaluation: parent_evaluation.id,
-                    ..Default::default()
-                }]])
-                .append_query_results([vec![parent_evaluation]])
-                .append_query_results([vec![count_row("levels", 1)]])
-                .append_query_results([vec![count_row("num_items", 0)]])
+            db.append_query_results([vec![gradient_entity::exec_job::Model {
+                id: job_id(),
+                evaluation: parent_evaluation.id,
+                ..Default::default()
+            }]])
+            .append_query_results([vec![parent_evaluation]])
+            .append_query_results([vec![count_row("levels", 1)]])
+            .append_query_results([vec![count_row("num_items", 0)]])
         }
-        None => db.append_query_results([vec![commit_model.clone()]]),
+        false => db,
     };
     let db = db
         .append_exec_results([executed()])
@@ -438,8 +438,10 @@ async fn build_requests_of_a_job_stop_at_the_depth_limit_and_the_count_limit() {
         let (upload, task_id) = (UploadSessionId::now_v7(), TaskId::now_v7());
         let commit = build_request_commit();
         let evaluation = queued_evaluation(task_id, commit.id);
+        let parent_evaluation = queued_evaluation(task_id, commit.id);
         let parent_job = gradient_entity::exec_job::Model {
             id: job_id(),
+            evaluation: parent_evaluation.id,
             ..Default::default()
         };
         let dispatched = gradient_entity::upload_session::Model {
@@ -458,6 +460,7 @@ async fn build_requests_of_a_job_stop_at_the_depth_limit_and_the_count_limit() {
             .append_query_results([vec![task]])
             .append_query_results([vec![commit]])
             .append_query_results([vec![parent_job]])
+            .append_query_results([vec![parent_evaluation]])
             .append_query_results([vec![count_row("levels", levels)]]);
         if expected == StatusCode::OK || unfinished > 0 {
             db = db.append_query_results([vec![count_row("num_items", unfinished)]]);

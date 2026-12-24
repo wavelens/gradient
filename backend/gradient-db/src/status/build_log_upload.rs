@@ -830,24 +830,16 @@ mod tests {
 
         let mut tail = LogTail::default();
         let mut parts = Vec::new();
-        loop {
-            let part = tail
-                .read_next_part(&db.connection(), &instance.logs, attempt)
-                .await
-                .unwrap();
-            if part.is_empty() {
-                break;
-            }
+        while let Some(part) = tail
+            .appended(&db.connection(), &instance.logs, attempt)
+            .await
+            .unwrap()
+        {
             parts.push(part);
         }
 
-        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|part| part.len() < log.len() / 10));
         assert_eq!(parts.concat(), log);
-        let whole = LogTail::default()
-            .appended(&db.connection(), &instance.logs, attempt)
-            .await
-            .unwrap();
-        assert_eq!(whole, log);
         db.finish().await;
     }
 

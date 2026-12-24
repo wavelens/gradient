@@ -213,11 +213,15 @@ pub async fn path(
         &mapper,
         store_hash,
     )
-    .await
-    {
-        let response =
-            build_narinfo_http_response(path_info, flag.is_set(), &stored_hash, ctx.cache.id)?;
-        return Ok(with_narinfo_headers(response, "HIT"));
+    .await;
+    match own_path {
+        Ok(path_info) => {
+            let response =
+                build_narinfo_http_response(path_info, flag.is_set(), &stored_hash, ctx.cache.id)?;
+            return Ok(with_narinfo_headers(response, "HIT"));
+        }
+        Err(error) if error.status() == StatusCode::NOT_FOUND => {}
+        Err(error) => return Err(error),
     }
 
     let Some(http) =

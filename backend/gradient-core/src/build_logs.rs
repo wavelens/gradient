@@ -68,10 +68,10 @@ async fn stored_log(
         return Ok(None);
     };
 
-    let first = LogTail::default()
-        .read_next_part(db, log_storage, attempt)
-        .await;
-    Ok(first.is_ok_and(|text| !text.is_empty()).then_some(attempt))
+    let first = LogTail::default().appended(db, log_storage, attempt).await;
+    Ok(first
+        .is_ok_and(|text| text.is_some_and(|text| !text.is_empty()))
+        .then_some(attempt))
 }
 
 async fn upstream_log(

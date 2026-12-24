@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::caller::BuildCaller;
 use super::refusal::BuildRequestRefusal;
 use crate::access::caller_project_mask;
 use crate::api_spec::Binary;
@@ -16,6 +15,7 @@ use crate::lookup::require;
 use crate::permissions::{Permission, mask_grants};
 use crate::resource::Resource;
 use crate::scope::{RequestUser as _, WorkCaller};
+use crate::upload_body::{UploadBody, upload_error_to_http};
 use anyhow::Context;
 use axum::Extension;
 use axum::Json;

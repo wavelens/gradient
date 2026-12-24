@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::dispatch::{BuildRequestOptions, DispatchResponse, finalize_build_request};
+use super::dispatch::{
+    BuildRequestOptions, DispatchResponse, check_build_request_before_archive,
+    finalize_build_request,
+};
 use super::refusal::BuildRequestRefusal;
 use crate::access::{ProjectAccess, load_project};
 use crate::api_spec::Binary;
@@ -17,7 +20,7 @@ use crate::extractors::{JsonBody, Path, Query};
 use crate::helpers::ok_json;
 use crate::permissions::Permission;
 use crate::scope::{RequestUser as _, WorkCaller};
-use anyhow::Context;
+use crate::upload_body::{UploadBody, into_async_read, upload_error_to_http};
 use axum::Extension;
 use axum::Json;
 use axum::body::Body;
@@ -28,7 +31,7 @@ use gradient_db::chunked_upload_queries::{
     ChunkedUploadKey, UploadKind, delete_chunked_upload_if_try_id_matches, find_chunked_upload,
     sum_received_bytes,
 };
-use gradient_storage::source_nar::source_nar_from_bytes;
+use gradient_storage::NarStore;
 use gradient_types::BaseResponse;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -69,7 +72,7 @@ pub async fn post_source(
 ) -> WebResult<Json<BaseResponse<DispatchResponse>>> {
     let db = state.db();
     let project = load_project(
-        &state.0.db(),
+        &db,
         sender.caller(api_key.as_ref()),
         api_key.as_ref(),
         query.project,
@@ -101,7 +104,7 @@ pub async fn post_source(
             &db,
             &state.graph,
             &project,
-            &caller,
+            &sender,
             options,
             state
                 .nar_storage
@@ -147,28 +150,7 @@ async fn read_source_upload(
     if size == 0 {
         return Err(BuildRequestRefusal::EmptyNarField.into());
     }
-
-    let nar = source_nar_from_bytes(nar_bytes)
-        .await
-        .context("read source NAR")?;
-
-    let response = finalize_build_request(
-        &state.db(),
-        &state.graph,
-        &project,
-        &sender,
-        &nar,
-        BuildRequestOptions {
-            target,
-            input_overrides: Vec::new(),
-            run: None,
-            source: None,
-            session: None,
-        },
-    )
-    .await?;
-
-    Ok(ok_json(response))
+    Ok((chunk, size, target))
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -243,8 +225,9 @@ pub async fn source_chunk(
     let staged = find_chunked_upload(&state.web_db, key)
         .await?
         .map_or(0, |staged| staged.received_bytes);
-    let staged_by_sender = sum_received_bytes(&state.web_db, UploadKind::Source, key.owner).await?;
-    if staged_by_sender.saturating_sub(staged).saturating_add(end) > max {
+    let staged_by_owner = sum_received_bytes(&state.web_db, UploadKind::Source, key.owner).await?;
+    let max_end = max.saturating_sub(staged_by_owner.saturating_sub(staged));
+    if stated_end > max_end {
         return Err(BuildRequestRefusal::StagedSourceUploadsTooLarge { max }.into());
     }
     let received = write_chunk_at_offset(
@@ -283,7 +266,7 @@ pub async fn source_finalize(
 
     let db = state.db();
     let project = load_project(
-        &state.0.db(),
+        &db,
         sender.caller(api_key.as_ref()),
         api_key.as_ref(),
         query.project,
@@ -295,11 +278,12 @@ pub async fn source_finalize(
     .await?;
 
     let key = source_upload_key(&sender, &upload);
-    let staged = find_chunked_upload(&state.web_db, key).await?.ok_or(
-        BuildRequestRefusal::NoStagedSourceUpload {
-            reason: "no chunks arrived for this upload".into(),
-        },
-    )?;
+    let not_staged = || BuildRequestRefusal::NoStagedSourceUpload {
+        reason: "no chunks arrived for this upload".into(),
+    };
+    let staged = find_chunked_upload(&state.web_db, key)
+        .await?
+        .ok_or_else(not_staged)?;
     if staged.received_bytes == 0 {
         return Err(BuildRequestRefusal::EmptySourceUpload.into());
     }
@@ -313,8 +297,6 @@ pub async fn source_finalize(
     let options = check_build_request_before_archive(
         &db,
         &project,
-        &sender,
-        &nar,
         BuildRequestOptions {
             target: body.target,
             input_overrides,
@@ -338,7 +320,7 @@ pub async fn source_finalize(
         &db,
         &state.graph,
         &project,
-        &caller,
+        &sender,
         options,
         state
             .nar_storage

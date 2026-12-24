@@ -32,6 +32,7 @@ All attempts start with their own job token. The `gradient` CLI in the guest can
 - Job tokens act as their project. The account of the person who started the evaluation has no effect on their rights.
 - Job tokens can only read from the gRPC store. The worker uploads the outputs of the job.
 - The job token can't start an evaluation or open a pull request after an abort. Programs that finish their current phase can still read.
+- Build requests from jobs of unapproved fork pull requests have limits. `POST /build-requests/url` needs a full commit hash in `rev`. Flake input overrides can't use a `path:` URL.
 - Tokens end with the attempt. Job pages list each token with its expiry, never its value.
 - Logs show the token as `[secret:job-token]`.
 - Build requests from jobs have limits. `build.maxUnfinishedBuildRequestsPerExecJob` (10) limits unfinished ones. `build.maxBuildRequestDepth` (3) limits nested ones. Jobs of unapproved forks can start one level.

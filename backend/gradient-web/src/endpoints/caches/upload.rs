@@ -14,6 +14,7 @@ use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::ok_json;
 use crate::scope::{CacheScope, RequiresOrJobToken, WorkCaller, can};
+use crate::upload_body::{UploadBody, into_async_read, upload_error_to_http};
 use anyhow::Context;
 use axum::Extension;
 use axum::body::Body;
@@ -455,7 +456,12 @@ fn parse_upload_path_to_store_hash(segment: &str, mapper: &StorePathMapper) -> W
     responses((status = OK, description = "Chunk staged", body = ChunkReceived), WebError)
 )]
 pub async fn nar_chunk(
-    CacheScope { cache, params, .. }: CacheScope<RequiresOrJobToken<can::WriteStore>>,
+    CacheScope {
+        cache,
+        user,
+        params,
+        ..
+    }: CacheScope<RequiresOrJobToken<can::WriteStore>>,
     state: State<Arc<ServerState>>,
     Query(NarChunkQuery { offset }): Query<NarChunkQuery>,
     UploadBody {

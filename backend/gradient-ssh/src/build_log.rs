@@ -185,10 +185,10 @@ impl BuildLogs {
                 Ok(Some(appended)) => {
                     activity.read(attempt, &appended).into_iter().for_each(log);
                 }
-                Ok(None) => return Ok(()),
+                Ok(None) => return,
                 Err(e) => {
                     tracing::warn!(%build, error = %e, "build log could not be read");
-                    return Ok(());
+                    return;
                 }
             }
         }

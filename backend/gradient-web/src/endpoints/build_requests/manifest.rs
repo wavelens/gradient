@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::caller::BuildCaller;
 use super::refusal::BuildRequestRefusal;
 use crate::access::{ProjectAccess, load_project};
 use crate::authorization::MaybeApiKey;
@@ -116,7 +115,7 @@ pub async fn post_manifest(
     let missing_hex: Vec<String> = unique_hashes
         .iter()
         .filter(|h| {
-            !caller.allows_project_credentials_and_privileged_actions()
+            !sender.allows_project_credentials_and_privileged_actions()
                 || !existing_set.contains(*h)
         })
         .map(hex::encode)

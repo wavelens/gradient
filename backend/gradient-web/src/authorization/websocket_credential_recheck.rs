@@ -34,8 +34,6 @@ use crate::error::{WebError, WebResult};
 use crate::ip_allowlist::is_allowed as ip_allowed;
 use crate::open_connection_limits::ConnectionSlot;
 use crate::refusal::{Refusal, RefusalStatus};
-use gradient_util::net::rate_limit_key_for_client_ip;
-use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
 
 pub type WebsocketCredentialRecheckClosure = Arc<
     dyn Fn(Option<MUser>, Option<ApiKeyContext>) -> BoxFuture<'static, WebResult<()>> + Send + Sync,

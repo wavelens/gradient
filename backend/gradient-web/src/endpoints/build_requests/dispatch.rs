@@ -4,11 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::caller::BuildCaller;
 use super::refusal::BuildRequestRefusal;
 use super::types::ManifestEntry;
 use crate::access::caller_project_mask;
 use crate::authorization::MaybeApiKey;
+use crate::endpoints::caches::admit::admit;
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Path};
 use crate::helpers::ok_json;
@@ -124,8 +124,6 @@ pub async fn post_dispatch(
     let options = check_build_request_before_archive(
         &db,
         &project,
-        &sender,
-        &nar,
         BuildRequestOptions {
             target: body.target,
             input_overrides,
@@ -154,7 +152,7 @@ pub async fn post_dispatch(
         &db,
         &state.graph,
         &project,
-        &caller,
+        &sender,
         options,
         directory_nar_reader(staging.path()),
         permit,
@@ -185,11 +183,17 @@ fn parse_base_commit(source: BaseCommitRequest) -> Result<(String, Vec<u8>), Bui
     Ok((repository.to_string(), commit_hash))
 }
 
-pub(super) async fn finalize_build_request(
+pub(super) struct AcceptedBuildRequestOptions {
+    target: Option<String>,
+    input_overrides: Vec<(String, String)>,
+    run: Option<RunOptions>,
+    base: Option<(String, Vec<u8>)>,
+    session: Option<MUploadSession>,
+}
+
+pub(super) async fn check_build_request_before_archive(
     db: &DbContext,
     project: &MProject,
-    sender: &WorkCaller,
-    nar: &SourceNar,
     options: BuildRequestOptions,
 ) -> WebResult<AcceptedBuildRequestOptions> {
     for (input_name, url) in &options.input_overrides {
@@ -209,12 +213,12 @@ pub(super) async fn finalize_build_request(
 async fn store_verified_source_archive(
     db: &DbContext,
     project: &MProject,
-    caller: &BuildCaller,
+    sender: &WorkCaller,
     nar: &SourceNar,
 ) -> WebResult<StorePath> {
     if !upload_fits_storage_limit(
         &db.web_db,
-        caller.user.id,
+        sender.user_id().or(project.created_by),
         db.config.cache.max_user_storage_gb,
         nar.verified.file_size(),
     )
@@ -236,7 +240,7 @@ pub(super) async fn finalize_build_request<R: AsyncRead + Send + Unpin>(
     db: &DbContext,
     graph: &Arc<Graph>,
     project: &MProject,
-    caller: &BuildCaller,
+    sender: &WorkCaller,
     options: AcceptedBuildRequestOptions,
     source: R,
     permit: HeldPermit,
@@ -246,7 +250,7 @@ pub(super) async fn finalize_build_request<R: AsyncRead + Send + Unpin>(
         .store_source_nar(source)
         .await
         .context("compress and store the source NAR")?;
-    let stored = match store_verified_source_archive(db, project, caller, &nar).await {
+    let stored = match store_verified_source_archive(db, project, sender, &nar).await {
         Ok(stored) => stored,
         Err(e) => {
             let _ = nar_storage
@@ -289,7 +293,7 @@ pub(super) async fn finalize_build_request<R: AsyncRead + Send + Unpin>(
             target: options.target,
             input_overrides: options.input_overrides,
             run_options: options.run,
-            base,
+            base: options.base,
         },
     )
     .await?;
@@ -333,22 +337,6 @@ pub(super) struct BuildRequestSource {
     pub base: Option<(String, Vec<u8>)>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct BuildRequestTrust {
-    allows_project_credentials_and_privileged_actions: bool,
-    is_from_fork_pull_request: bool,
-}
-
-impl BuildRequestTrust {
-    fn from_parent_evaluation(parent: Option<&MEvaluation>) -> Self {
-        Self {
-            allows_project_credentials_and_privileged_actions: parent
-                .is_some_and(|parent| parent.allows_project_credentials_and_privileged_actions),
-            is_from_fork_pull_request: parent.is_none_or(|parent| parent.is_from_fork_pull_request),
-        }
-    }
-}
-
 async fn load_evaluation_with_job_lock<C: ConnectionTrait>(
     db: &C,
     job: gradient_types::ExecJobId,
@@ -369,10 +357,6 @@ async fn refuse_when_build_limits_reached<C: ConnectionTrait>(
     job: gradient_types::ExecJobId,
     allows_project_credentials: bool,
 ) -> WebResult<()> {
-    EExecJob::find_by_id(job)
-        .lock(LockType::NoKeyUpdate)
-        .one(db)
-        .await?;
     let depth = match allows_project_credentials {
         true => limits.max_build_request_depth.get(),
         false => 1,
@@ -425,24 +409,19 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
     )
     .await?;
 
-    let trusted = BuildRequestTrust {
-        allows_project_credentials_and_privileged_actions: true,
-        is_from_fork_pull_request: false,
-    };
-    let (started_by, trust) = match sender {
-        WorkCaller::User(user) => (Some(StartedBy::User(user.id)), trusted),
-        WorkCaller::ApiKey(key) => (Some(StartedBy::ApiKey(*key)), trusted),
+    let started_by = match sender {
+        WorkCaller::User(user) => Some(StartedBy::User(user.id)),
+        WorkCaller::ApiKey(key) => Some(StartedBy::ApiKey(*key)),
         WorkCaller::Job(job) => {
             let parent = load_evaluation_with_job_lock(tx, job.job).await?;
-            let trust = BuildRequestTrust::from_parent_evaluation(parent.as_ref());
             refuse_when_build_limits_reached(
                 tx,
                 &config.build,
                 job.job,
-                trust.allows_project_credentials_and_privileged_actions,
+                sender.allows_project_credentials_and_privileged_actions(),
             )
             .await?;
-            (parent.as_ref().and_then(StartedBy::from_evaluation), trust)
+            parent.as_ref().and_then(StartedBy::from_evaluation)
         }
     };
     let (started_by, started_by_api_key_id) = StartedBy::split_started_by(started_by);
@@ -463,9 +442,9 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
             started_by,
             started_by_api_key_id,
             run_options: source.run_options,
-            allows_project_credentials_and_privileged_actions: trust
-                .allows_project_credentials_and_privileged_actions,
-            is_from_fork_pull_request: trust.is_from_fork_pull_request,
+            allows_project_credentials_and_privileged_actions: sender
+                .allows_project_credentials_and_privileged_actions(),
+            is_from_fork_pull_request: sender.is_from_fork_pull_request(),
             base_repository,
             base_commit_hash,
             created_at: now_ts,

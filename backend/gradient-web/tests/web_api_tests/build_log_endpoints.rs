@@ -10,9 +10,12 @@ use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::ids::*;
 use gradient_fixtures::ids::{project_id, task_id};
 use gradient_fixtures::mock::mock_db;
-use gradient_fixtures::rows::{eval_at, project, public_project};
+use gradient_fixtures::rows::{admin_role, eval_at, project, project_member, public_project};
 use gradient_test_support::log_storage::{InMemoryLogStorage, ReadErrorLogStorage};
 use gradient_test_support::state::TestState;
+use gradient_test_support::web::{make_token, with_auth};
+use gradient_types::SessionId;
+use gradient_types::consts::BASE_ROLE_ADMIN_ID;
 use sea_orm::{DatabaseConnection, MockDatabase};
 use serde_json::Value;
 use std::sync::Arc;
@@ -44,25 +47,32 @@ fn mock_database_connection_with_build_access_check_rows_and_project(
     status: BuildStatus,
     project: gradient_entity::project::Model,
 ) -> MockDatabase {
-    mock_db()
-        .append_query_results([vec![gradient_entity::build_job::Model {
-            id: build_job_id(),
-            evaluation: evaluation_id(),
-            derivation_build: shared_build_id(),
-            ..Default::default()
-        }]])
-        .append_query_results([vec![gradient_entity::derivation_build::Model {
-            id: shared_build_id(),
-            status,
-            ..Default::default()
-        }]])
-        .append_query_results([vec![eval_at(evaluation_id(), 0)]])
-        .append_query_results([vec![gradient_entity::task::Model {
-            id: task_id(),
-            project: project_id(),
-            ..Default::default()
-        }]])
-        .append_query_results([vec![project]])
+    with_build_access_check_rows(mock_db(), status, project)
+}
+
+fn with_build_access_check_rows(
+    db: MockDatabase,
+    status: BuildStatus,
+    project: gradient_entity::project::Model,
+) -> MockDatabase {
+    db.append_query_results([vec![gradient_entity::build_job::Model {
+        id: build_job_id(),
+        evaluation: evaluation_id(),
+        derivation_build: shared_build_id(),
+        ..Default::default()
+    }]])
+    .append_query_results([vec![gradient_entity::derivation_build::Model {
+        id: shared_build_id(),
+        status,
+        ..Default::default()
+    }]])
+    .append_query_results([vec![eval_at(evaluation_id(), 0)]])
+    .append_query_results([vec![gradient_entity::task::Model {
+        id: task_id(),
+        project: project_id(),
+        ..Default::default()
+    }]])
+    .append_query_results([vec![project]])
 }
 
 fn mock_database_connection_with_build_log_endpoint_rows(
@@ -74,10 +84,7 @@ fn mock_database_connection_with_build_log_endpoint_rows(
             derivation_build: shared_build_id(),
             ..Default::default()
         }]])
-        .append_query_results([
-            Vec::<gradient_entity::build_log_chunk::Model>::new(),
-            Vec::new(),
-        ])
+        .append_query_results([const { Vec::<gradient_entity::build_log_chunk::Model>::new() }; 4])
         .into_connection()
 }
 
@@ -291,29 +298,41 @@ async fn get_build_attempts_lists_both_attempts_oldest_first_with_outcome() {
 
 #[tokio::test]
 async fn attempts_list_hides_worker_of_hidden_project() {
-    let worker_shown_to_anonymous = async |visible_projects: Vec<ProjectId>| {
+    let worker_shown_to_member = async |visible_projects: Vec<ProjectId>| {
+        let session_id = SessionId::now_v7();
         let res = TestState::new()
             .web_db(
-                mock_database_connection_with_build_access_check_rows(BuildStatus::Completed)
-                    .append_query_results([failed_and_retried_attempts()])
-                    .append_query_results([vec![gradient_entity::dispatched_job::Model {
-                        id: DispatchedJobId::new(Uuid::from_u128(0xd2)),
-                        worker_id: "worker-2".into(),
-                        project: project_id(),
-                        ..Default::default()
-                    }]])
-                    .append_query_results([visible_projects
-                        .into_iter()
-                        .map(|id| gradient_entity::project::Model {
-                            id,
-                            ..public_project()
-                        })
-                        .collect::<Vec<_>>()])
-                    .into_connection(),
+                with_build_access_check_rows(
+                    with_auth(mock_db(), session_id),
+                    BuildStatus::Completed,
+                    public_project(),
+                )
+                .append_query_results([vec![project_member(BASE_ROLE_ADMIN_ID)]])
+                .append_query_results([vec![admin_role()]])
+                .append_query_results([failed_and_retried_attempts()])
+                .append_query_results([vec![gradient_entity::dispatched_job::Model {
+                    id: DispatchedJobId::new(Uuid::from_u128(0xd2)),
+                    worker_id: "worker-2".into(),
+                    project: project_id(),
+                    ..Default::default()
+                }]])
+                .append_query_results([Vec::<gradient_entity::project::Model>::new()])
+                .append_query_results([visible_projects
+                    .into_iter()
+                    .map(|id| gradient_entity::project::Model {
+                        id,
+                        ..public_project()
+                    })
+                    .collect::<Vec<_>>()])
+                .into_connection(),
             )
             .config(|c| c.trust.isolate_projects = true)
             .server()
             .get(&format!("/api/v1/builds/{}/attempts", build_job_id()))
+            .add_header(
+                "authorization",
+                format!("Bearer {}", make_token(session_id)),
+            )
             .await;
         res.assert_status_ok();
         let attempts: Value = res.json();
@@ -321,11 +340,11 @@ async fn attempts_list_hides_worker_of_hidden_project() {
     };
 
     assert_eq!(
-        worker_shown_to_anonymous(vec![ProjectId::now_v7()]).await,
+        worker_shown_to_member(vec![ProjectId::now_v7()]).await,
         None
     );
     assert_eq!(
-        worker_shown_to_anonymous(vec![project_id()]).await,
+        worker_shown_to_member(vec![project_id()]).await,
         Some("worker-2".into())
     );
 }
@@ -342,11 +361,9 @@ async fn get_build_log_returns_requested_attempt_log_and_latest_attempt_log_with
             .web_db(
                 mock_database_connection_with_build_access_check_rows(BuildStatus::Completed)
                     .append_query_results([attempts])
-                    .append_query_results([
-                        Vec::<gradient_entity::build_log_chunk::Model>::new(),
-                        Vec::new(),
-                        Vec::new(),
-                    ])
+                    .append_query_results(
+                        [const { Vec::<gradient_entity::build_log_chunk::Model>::new() }; 6],
+                    )
                     .into_connection(),
             )
             .log_storage(Arc::new(logs))

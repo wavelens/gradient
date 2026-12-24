@@ -10,6 +10,7 @@ use crate::gateway_user::{GatewayTarget, gateway_shell_kind};
 use crate::roots::Roots;
 use crate::session::{Session, SshHandles};
 use gradient_types::events::access_recheck::{AccessRecheckResult, wait_until_access_check_fails};
+use gradient_util::shutdown::CancellationToken;
 use russh::keys::PrivateKey;
 use russh::server::{
     Auth, ChannelOpenHandle, Handle, Msg, Session as SshSession, VerifiedPublicKey,

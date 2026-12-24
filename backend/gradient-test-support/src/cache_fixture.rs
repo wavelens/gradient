@@ -226,7 +226,7 @@ pub async fn cache_with_completed_build_in_cache() -> (Arc<ServerState>, String)
         ]])
         .append_query_results(vec![
             Vec::<gradient_entity::build_log_chunk::Model>::new();
-            3
+            6
         ])
         .into_connection();
 
@@ -283,7 +283,7 @@ pub async fn cache_with_two_completed_builds() -> (Arc<ServerState>, String) {
         ]])
         .append_query_results(vec![
             Vec::<gradient_entity::build_log_chunk::Model>::new();
-            3
+            6
         ])
         .into_connection();
 

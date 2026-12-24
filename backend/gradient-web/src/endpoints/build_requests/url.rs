@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::caller::BuildCaller;
 use super::dispatch::{
     BuildRequestSource, COMMIT_HASH_BYTES, DispatchResponse, InputOverrideBody,
     queue_build_request, refuse_when_caches_full,
@@ -77,7 +76,7 @@ pub async fn post_url(
     if body.git_ref.is_some() && body.rev.is_some() {
         return Err(BuildRequestRefusal::RefAndRevTogether.into());
     }
-    if body.rev.is_none() && !caller.allows_project_credentials_and_privileged_actions() {
+    if body.rev.is_none() && !sender.allows_project_credentials_and_privileged_actions() {
         return Err(BuildRequestRefusal::RevRequired.into());
     }
 

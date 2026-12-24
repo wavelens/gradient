@@ -6,8 +6,8 @@
 use super::helpers::{content_variant_served_by_cache, delete_nar_from_cache};
 use super::refusal::CacheRefusal;
 use crate::access::{
-    Caller, ProjectItemAccessRequirement, ProjectItemLocation, can_access_project_resource,
-    can_view_cache_people,
+    Caller, ProjectItemAccessRequirement, ProjectItemLocation, caller_cache_mask,
+    can_access_project_resource, can_view_cache_people,
 };
 use crate::api_spec::CachePath;
 use crate::audit::Audit;
@@ -170,7 +170,7 @@ type PaginatedNarSummary = Paginated<NarSummary>;
     operation_id = "listCacheNars",
     tag = "caches",
     summary = "List cached NARs",
-    description = "Return a paginated list of NARs (cached store paths) with a current signature from this cache. Use `pinned=true` to list pinned paths only. Use `pinned=false` to list unpinned paths only. Only members of the cache see `pinned_by_username`. Public caches allow anonymous access. Other caches require `readStore`.",
+    description = "Return a paginated list of the NARs (cached store paths) that this cache signed. Callers with `writeStore` also get unsigned paths, marked with `signed: false`. Use `pinned=true` to list pinned paths only and `pinned=false` to list unpinned paths only. The name of the pinning user is only visible with `viewCache`. Public caches allow anonymous access. Other caches require `readStore`.",
     params(CachePath, NarListQuery, PaginationParams),
     responses((status = OK, description = "Paginated NAR list", body = PaginatedNarSummary), WebError)
 )]
@@ -218,7 +218,6 @@ pub async fn list(
     };
     let caller = Caller::from_user_and_api_key(&user, api_key.as_ref());
     let cache_mask = caller_cache_mask(&db.web_db, caller, cache.id, api_key.as_ref()).await?;
-    let can_view_cache = cache_mask_grants(cache_mask, CachePermission::ViewCache);
     let filter = NarFilter {
         cache: cache.id,
         hash_prefix: hash_prefix.as_deref(),
@@ -227,13 +226,8 @@ pub async fn list(
         include_unsigned_paths: cache_mask_grants(cache_mask, CachePermission::WriteStore),
     };
 
-    let shows_people = can_view_cache_people(
-        &db.web_db,
-        Caller::from_user_and_api_key(&user, api_key.as_ref()),
-        api_key.as_ref(),
-        cache.id,
-    )
-    .await?;
+    let shows_people =
+        can_view_cache_people(&db.web_db, caller, api_key.as_ref(), cache.id).await?;
     let total = gradient_db::cached_paths::count_in_cache(&db.web_db, filter).await?;
     let items = gradient_db::cached_paths::page_in_cache(
         &db.web_db, filter, order, ascending, per_page, offset,

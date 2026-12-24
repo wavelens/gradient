@@ -109,11 +109,11 @@ pub async fn sum_user_file_bytes<C: ConnectionTrait>(
 
 pub async fn upload_fits_storage_limit<C: ConnectionTrait>(
     db: &C,
-    user: UserId,
+    user: Option<UserId>,
     user_limit_gb: u32,
     declared: u64,
 ) -> Result<bool, sea_orm::DbErr> {
-    let Some(limit) = limit_to_bytes(i64::from(user_limit_gb)) else {
+    let (Some(user), Some(limit)) = (user, limit_to_bytes(i64::from(user_limit_gb))) else {
         return Ok(true);
     };
     let declared = i64::try_from(declared).unwrap_or(i64::MAX);

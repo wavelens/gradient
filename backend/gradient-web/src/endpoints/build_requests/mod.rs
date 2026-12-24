@@ -5,7 +5,6 @@
  */
 
 pub mod blobs;
-mod caller;
 pub mod dispatch;
 pub mod manifest;
 mod refusal;

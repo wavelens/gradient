@@ -121,7 +121,7 @@ impl UploadCapacity {
         wake: &Wakeups,
         limits: StorageLimits,
         project: ProjectId,
-        user: UserId,
+        user: Option<UserId>,
         declared: u64,
     ) -> Result<Result<UploadReservation, UploadRefusalReason>, sea_orm::DbErr> {
         let caches = project_writable_caches(db, project).await?;
@@ -135,7 +135,7 @@ impl UploadCapacity {
         wake: &Wakeups,
         limits: StorageLimits,
         caches: &[MCache],
-        user: UserId,
+        user: Option<UserId>,
         declared: u64,
     ) -> Result<Result<UploadReservation, UploadRefusalReason>, sea_orm::DbErr> {
         let caches_full = || {
@@ -151,10 +151,14 @@ impl UploadCapacity {
             return Ok(Err(caches_full()));
         };
 
-        let user_target = LimitTarget::User(user);
-        let user_usage = self
-            .read_usage(db, user_target, i64::from(limits.user_gb), bytes.max(1))
-            .await?;
+        let user_target = user.map(LimitTarget::User);
+        let user_usage = match user_target {
+            Some(target) => {
+                let limit_gb = i64::from(limits.user_gb);
+                self.read_usage(db, target, limit_gb, bytes.max(1)).await?
+            }
+            None => None,
+        };
         let instance_gb = i64::from(limits.instance_gb);
         let instance_usage = self
             .read_usage(db, LimitTarget::Instance, instance_gb, with_headroom)
@@ -184,8 +188,9 @@ impl UploadCapacity {
             return Ok(Err(caches_full()));
         }
 
-        let targets: Vec<LimitTarget> = [user_target, LimitTarget::Instance]
+        let targets: Vec<LimitTarget> = user_target
             .into_iter()
+            .chain([LimitTarget::Instance])
             .chain(caches.iter().map(|cache| LimitTarget::Cache(cache.id)))
             .collect();
         for target in &targets {
@@ -291,7 +296,7 @@ mod tests {
             caches: &[MCache],
             bytes: u64,
         ) -> Result<UploadReservation, UploadRefusalReason> {
-            let user = rows::user().id;
+            let user = Some(rows::user().id);
             self.capacity
                 .reserve_upload(&self.db, &self.wake, limits, caches, user, bytes)
                 .await

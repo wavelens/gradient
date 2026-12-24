@@ -4930,7 +4930,7 @@ paths:
       tags:
       - caches
       summary: List cached NARs
-      description: Return a paginated list of NARs (cached store paths) with a current signature from this cache. Use `pinned=true` to list pinned paths only. Use `pinned=false` to list unpinned paths only. Only members of the cache see `pinned_by_username`. Public caches allow anonymous access. Other caches require `readStore`.
+      description: 'Return a paginated list of the NARs (cached store paths) that this cache signed. Callers with `writeStore` also get unsigned paths, marked with `signed: false`. Use `pinned=true` to list pinned paths only and `pinned=false` to list unpinned paths only. The name of the pinning user is only visible with `viewCache`. Public caches allow anonymous access. Other caches require `readStore`.'
       operationId: listCacheNars
       parameters:
       - name: cache

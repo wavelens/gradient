@@ -32,8 +32,6 @@ use gradient_core::upstream_source::{
 use gradient_db::caches::upstream::pull_through_upstream_caches;
 use gradient_db::metrics::cache_traffic::StorePathReader;
 use gradient_sources::get_hash_from_url;
-use gradient_types::*;
-use gradient_util::shutdown::Shutdown;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -85,11 +83,7 @@ pub async fn nar(
     let cache_id = ctx.cache.id;
     let served_state = Arc::clone(&state);
     let record_served = move |size: u64| {
-        super::super::stats::record_nar_traffic(
-            &served_state.memory.cache_traffic,
-            cache_id,
-            size as i64,
-        );
+        record_nar_traffic(&served_state.memory.cache_traffic, cache_id, size as i64);
     };
     let stream = match size {
         Some(size) => {

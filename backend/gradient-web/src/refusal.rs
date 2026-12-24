@@ -174,6 +174,9 @@ impl Refusal for SharedRefusal {
             Self::LastAdmin(_)
             | Self::WorkerManagedByState
             | Self::NameReservedForFormerMembers => RefusalStatus::Conflict,
+            Self::TooManyUploadChunks { .. } | Self::RequestBodyTooLarge => {
+                RefusalStatus::PayloadTooLarge
+            }
             Self::InvalidToken | Self::AuthorizationRequired => RefusalStatus::Unauthorized,
         }
     }

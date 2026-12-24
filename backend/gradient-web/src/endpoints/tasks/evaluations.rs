@@ -17,6 +17,8 @@ use crate::access::{
 use crate::api_spec::{Binary, TaskPath};
 use crate::audit::Audit;
 use crate::authorization::{MaybeApiKey, MaybeUser};
+use crate::client_ip::ClientIp;
+use crate::endpoints::builds::downloads::{downloadable_outputs, find_and_serve_file};
 use crate::endpoints::evals::types::{
     load_aborted_by_names, load_started_by_keys,
     new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration,
@@ -1124,6 +1126,7 @@ pub async fn get_entry_point_download(
     Path((project, task)): Path<(String, String)>,
     Query(params): Query<EntryPointDownloadQuery>,
 ) -> Result<Response, WebError> {
+    let caller = Caller::from_user_and_api_key(&maybe_user, api_key.as_ref());
     let (project, task) = get_any_task_by_name(&state.db(), project, task)
         .await?
         .or_not_found(Resource::Task)?;

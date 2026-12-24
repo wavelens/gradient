@@ -8,19 +8,15 @@ use crate::build_requests_dispatch::{JOB_TOKEN, job_token_auth};
 use axum::http::StatusCode;
 use gradient_entity::build_request_blob;
 use gradient_entity::ids::*;
-use gradient_fixtures::rows::{project, project_member, upload_session, write_role};
+use gradient_fixtures::rows::{project, upload_session};
 use gradient_test_support::web::make_test_server;
-use gradient_types::consts::BASE_ROLE_WRITE_ID;
 use sea_orm::MockDatabase;
 use serde_json::{Value, json};
 
 const REPO: &str = "https://example.com/org/repo.git";
 
 fn job_db(allowed: bool) -> MockDatabase {
-    job_token_auth(allowed)
-        .append_query_results([vec![project()]])
-        .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
-        .append_query_results([vec![write_role()]])
+    job_token_auth(allowed).append_query_results([vec![project()]])
 }
 
 async fn post(db: MockDatabase, url: &str, body: Value) -> axum_test::TestResponse {

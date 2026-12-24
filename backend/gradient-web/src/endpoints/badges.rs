@@ -129,6 +129,7 @@ async fn check_badge_project_access(
     resolved_user: &Option<MUser>,
     api_key: Option<&ApiKeyContext>,
 ) -> Result<(), WebError> {
+    let caller = Caller::from_user_and_api_key(resolved_user, api_key);
     can_access_project_resource(
         db,
         caller,

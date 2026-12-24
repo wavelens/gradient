@@ -71,7 +71,11 @@ impl LogTail {
         self.start_new_attempt(attempt);
         let Some(chunk) = Entity::find()
             .filter(Column::BuildAttempt.eq(attempt))
-            .filter(unread.or(Column::ChunkIndex.gte(self.last_chunk_index)))
+            .filter(
+                Expr::col(Column::ByteStart)
+                    .add(Expr::col(Column::ByteLen))
+                    .gt(self.offset as i64),
+            )
             .order_by_asc(Column::ChunkIndex)
             .one(db)
             .await?

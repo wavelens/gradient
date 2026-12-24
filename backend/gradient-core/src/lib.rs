@@ -577,6 +577,9 @@ pub async fn init_state(
             manifest_state: Default::default(),
             pending_credentials: Default::default(),
             upstream_query,
+            cache_client_query_permits: Arc::new(tokio::sync::Semaphore::new(
+                cache_query_tasks.available_permits().div_ceil(2),
+            )),
             cache_query_tasks,
             nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads)),
             cache_nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads.div_ceil(2))),

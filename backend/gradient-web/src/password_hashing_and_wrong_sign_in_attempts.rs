@@ -29,9 +29,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::authorization::{cookie_value, sign_claims, verify_claims};
-use crate::client_ip::{
-    rate_limit_key_for_client_ip, read_tcp_peer_ip_from_extensions, resolve_client_ip,
-};
+use crate::client_ip::{read_tcp_peer_ip_from_extensions, resolve_client_ip};
 use crate::error::{WebError, WebResult};
 use gradient_util::net::rate_limit_key_for_client_ip;
 

@@ -152,12 +152,16 @@ pub fn flake_nix_presence() -> Arc<FlakeNixAnswerCache> {
 impl AppState {
     pub fn with_visitor_pool(&self) -> Arc<Self> {
         let connections = self.visitor_db.inner().clone();
+        let cache_query_tasks = cache_query_tasks(self.config.database.visitor_max_connections);
         Arc::new(Self {
             worker_db: WorkerDb::new(connections.clone()),
             web_db: self.visitor_db.clone(),
             cache_db: CacheDb::new(connections),
             memory: InstanceMemory {
-                cache_query_tasks: cache_query_tasks(self.config.database.visitor_max_connections),
+                cache_client_query_permits: Arc::new(Semaphore::new(
+                    cache_query_tasks.available_permits().div_ceil(2),
+                )),
+                cache_query_tasks,
                 ..self.memory.clone()
             },
             ..self.clone()

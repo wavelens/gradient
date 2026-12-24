@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gradient_db::projects::load_project_allowed_hosts_and_repos;
-
 use gradient_db::unapproved_fork_store_paths::insert_missing_evaluation_paths;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_pool::session_port::SessionSignal;

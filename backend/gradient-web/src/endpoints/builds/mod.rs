@@ -152,24 +152,9 @@ async fn reachable_projects_accessible(
     api_key: Option<&ApiKeyContext>,
     derivation: DerivationId,
 ) -> WebResult<bool> {
-    let jobs = gradient_db::graph::reachability::build_jobs_for_derivation(db, derivation).await?;
-    if jobs.is_empty() {
-        return Ok(false);
-    }
-
-    let eval_ids: Vec<EvaluationId> = jobs.into_iter().map(|j| j.evaluation).collect();
-    let evals = gradient_db::evaluations::with_ids(db, &eval_ids).await?;
-
-    let task_ids: Vec<TaskId> = evals.iter().filter_map(|ev| ev.task).collect();
-    let project_ids: std::collections::HashSet<ProjectId> =
-        gradient_db::tasks::with_ids(db, &task_ids)
-            .await?
-            .into_iter()
-            .map(|t| t.project)
-            .collect();
-
-    for project_id in project_ids {
-        if can_view_project(db, user, project_id, api_key).await? {
+    for project in gradient_db::graph::reachability::projects_with_build_job(db, derivation).await?
+    {
+        if can_view_project(db, user, project, api_key).await? {
             return Ok(true);
         }
     }

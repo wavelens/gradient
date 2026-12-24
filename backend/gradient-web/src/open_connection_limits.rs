@@ -5,13 +5,14 @@
  */
 
 use crate::authorization::RateLimitBucketOwner;
-use crate::client_ip::{ClientIp, rate_limit_key_for_client_ip};
+use crate::client_ip::ClientIp;
 use crate::error::WebError;
-use crate::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use crate::refusal::{Refusal, RefusalStatus};
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use gradient_types::HttpArgs;
+use gradient_util::net::rate_limit_key_for_client_ip;
+use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};

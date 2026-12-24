@@ -58,7 +58,12 @@ pub async fn list_build_attempts(
     .await?;
     let show_worker =
         can_view_project_people(&state.web_db, caller, api_key.as_ref(), ctx.project.id).await?;
-    let attempts = load_build_attempts_with_worker_ids(&state.web_db, ctx.shared_build.id).await?;
+    let attempts = load_build_attempts_with_jobs(&state.web_db, ctx.shared_build.id).await?;
+    let scope = if state.config.trust.isolate_projects {
+        MetricsScope::resolve(&state.web_db, &maybe_user).await?
+    } else {
+        MetricsScope::All
+    };
 
     Ok(ok_json(
         attempts
@@ -70,7 +75,9 @@ pub async fn list_build_attempts(
                 reason: attempt.reason,
                 started_at: attempt.build_started_at,
                 finished_at: attempt.build_finished_at,
-                worker: worker.filter(|_| show_worker),
+                worker: job
+                    .filter(|job| show_worker && scope.allows(&job.project.into()))
+                    .map(|job| job.worker_id),
             })
             .collect(),
     ))
