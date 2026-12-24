@@ -266,15 +266,14 @@ impl Scheduler {
         if self.cluster.book.attempt_of(job_id).await.is_some()
             && !crate::jobs::is_fetch_only_job(&job)
         {
-            return self
-                .on_cluster_member_closed(
-                    job_id,
-                    MemberReport::Completed {
-                        job,
-                        job_completion,
-                    },
-                )
-                .await;
+            return Box::pin(self.on_cluster_member_closed(
+                job_id,
+                MemberReport::Completed {
+                    job,
+                    job_completion,
+                },
+            ))
+            .await;
         }
 
         self.settle_completed(job, job_completion, released.worker_idle)
@@ -442,12 +441,11 @@ impl Scheduler {
             missing_paths: missing_paths.to_vec(),
         };
         if self.cluster.book.attempt_of(job_id).await.is_some() {
-            return self
-                .on_cluster_member_closed(
-                    job_id,
-                    MemberReport::from_failure(job, dispatched_job, failure),
-                )
-                .await;
+            return Box::pin(self.on_cluster_member_closed(
+                job_id,
+                MemberReport::from_failure(job, dispatched_job, failure),
+            ))
+            .await;
         }
 
         let PendingJob::Build(build) = &job else {

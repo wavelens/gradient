@@ -671,7 +671,8 @@ impl Actor for SessionActor {
                 myself.stop(Some(reason));
             }
             SessionMsg::Reattach => {
-                if let Err(e) = st.registration.register_if_core_changed(&st.active).await {
+                if let Err(e) = Box::pin(st.registration.register_if_core_changed(&st.active)).await
+                {
                     warn!(peer_id = %st.peer_id, error = %e, "re-registration after scheduler restart failed; closing");
                     myself.stop(Some("reattach failed".into()));
                 }

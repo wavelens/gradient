@@ -546,7 +546,7 @@ impl<'a> InboundContext<'a> {
         uploads: &mut UploadSession,
     ) -> bool {
         match self.active.offer_message_to_takeover(msg, frame_size) {
-            TakeOverWaitOffer::NotWaiting(msg) => self.handle(*msg, uploads).await,
+            TakeOverWaitOffer::NotWaiting(msg) => Box::pin(self.handle(*msg, uploads)).await,
             TakeOverWaitOffer::StoredForReplay => true,
             TakeOverWaitOffer::ByteBudgetExceeded {
                 job_id,
@@ -1340,7 +1340,7 @@ impl<'a> InboundContext<'a> {
         loop {
             attempts_left -= 1;
             if let Some(registration) = self.registration {
-                registration.register_if_core_changed(self.active).await?;
+                Box::pin(registration.register_if_core_changed(self.active)).await?;
             }
             let asked_core = self.scheduler.published_core_id();
             let answer = self

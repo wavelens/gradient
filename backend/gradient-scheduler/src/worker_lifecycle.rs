@@ -546,7 +546,9 @@ impl Scheduler {
         };
         match is_connection_closed(&self.db.worker_db, connection).await {
             Ok(true) => {
-                if let Some(session) = self.worker_port(worker_id).await {
+                if self.current_worker_connection_id(worker_id) == Some(connection)
+                    && let Some(session) = self.worker_port(worker_id).await
+                {
                     session.signal(SessionSignal::Close {
                         reason: "the worker connected to another server instance".to_owned(),
                     });
@@ -761,7 +763,7 @@ impl Scheduler {
                 job: lost.job,
                 assignment_id: lost.assignment_id,
             };
-            if let Err(e) = self.on_cluster_member_closed(&lost.key, report).await {
+            if let Err(e) = Box::pin(self.on_cluster_member_closed(&lost.key, report)).await {
                 warn!(error = %e, key = %lost.key, "settling a lost cluster member failed");
             }
         }
