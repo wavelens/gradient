@@ -60,6 +60,6 @@ export class WebhooksService {
   }
 
   resendDelivery(scope: WebhookScopeRef, id: string, deliveryId: string): Observable<null> {
-    return this.api.post<null>(`${webhooksBase(scope)}/${id}/deliveries/${deliveryId}/resend`);
+    return this.api.post<null>(apiPath`${webhooksBase(scope)}/${id}/deliveries/${deliveryId}/resend`);
   }
 }

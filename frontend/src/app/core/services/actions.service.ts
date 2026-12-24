@@ -63,6 +63,6 @@ export class ActionsService {
   }
 
   resendDelivery(project: string, proj: string, actionId: string, deliveryId: string): Observable<null> {
-    return this.api.post<null>(`${this.base(project, proj)}/${actionId}/deliveries/${deliveryId}/resend`);
+    return this.api.post<null>(apiPath`${this.base(project, proj)}/${actionId}/deliveries/${deliveryId}/resend`);
   }
 }

@@ -120,11 +120,11 @@ export class TasksService {
   }
 
   listCommitsWaitingForApproval(project: string, task: string): Observable<PendingForkCommit[]> {
-    return this.api.get<PendingForkCommit[]>(`tasks/${project}/${task}/pull-request-approvals`);
+    return this.api.get<PendingForkCommit[]>(apiPath`tasks/${project}/${task}/pull-request-approvals`);
   }
 
   approvePullRequestCommit(project: string, task: string, approval: string): Observable<string> {
-    return this.api.post<string>(`tasks/${project}/${task}/pull-request-approvals/${approval}/approve`);
+    return this.api.post<string>(apiPath`tasks/${project}/${task}/pull-request-approvals/${approval}/approve`);
   }
 
   getTaskChannel(project: string, task: string): Observable<TaskChannelResponse> {
@@ -153,7 +153,7 @@ export class TasksService {
   }
 
   resendFailedCommitStatus(project: string, task: string, id: string): Observable<null> {
-    return this.api.post<null>(`tasks/${project}/${task}/repository/status-posts/${id}/resend`);
+    return this.api.post<null>(apiPath`tasks/${project}/${task}/repository/status-posts/${id}/resend`);
   }
 
   postPendingTestCommitStatus(project: string, task: string): Observable<TaskCommitStatusPostAttempt> {

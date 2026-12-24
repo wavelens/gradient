@@ -72,12 +72,12 @@ export class GitHostConnectionsApi {
   }
 
   listPendingGithubAppInstallations(project: string): Observable<PendingInstallation[]> {
-    return this.api.get<PendingInstallation[]>(`projects/${encodeURIComponent(project)}/github-app-installations`);
+    return this.api.get<PendingInstallation[]>(apiPath`projects/${project}/github-app-installations`);
   }
 
   approveGitHubAppInstallation(project: string, installationId: number, requireInstaller: boolean): Observable<boolean> {
     return this.api.post<boolean>(
-      `projects/${encodeURIComponent(project)}/github-app-installations/${installationId}/approve?require_installer=${requireInstaller}`,
+      apiPath`projects/${project}/github-app-installations/${installationId}/approve?require_installer=${requireInstaller}`,
     );
   }
 
