@@ -2164,11 +2164,18 @@ impl JobTracker {
                 .and_then(|worker| self.active_dispatch_id(worker, key))
         });
         let choice = choice.filter(|_| matches!(job, PendingJob::Build(_)));
+        let vetoed_only_by_running_builds = breakdown
+            .vetoes
+            .iter()
+            .all(|veto| is_resource_saturation_veto(veto));
         ScoredCandidate {
             total: breakdown.total,
             vetoed: !breakdown.vetoes.is_empty(),
-            held_for_ram: breakdown.vetoes
-                == [gradient_pool::score::rules::ResourceSaturationRule::NAME]
+            held_for_ram: vetoed_only_by_running_builds
+                && breakdown
+                    .vetoes
+                    .iter()
+                    .any(|veto| veto == gradient_pool::score::rules::ResourceSaturationRule::NAME)
                 && choice
                     .as_ref()
                     .is_none_or(|c| c.fit != RamFit::WaitsForLargerWorker),
@@ -5347,6 +5354,63 @@ mod tests {
         });
 
         assert_eq!(visible_build_job_ids(&tracker)[0], "leaf:2");
+    }
+
+    #[test]
+    fn waiting_build_keeps_ram_reservation_and_vetoes_second_rule() {
+        let mut tracker = JobTracker::new();
+        let policy = gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware);
+        let inst = gradient_pool::score::InstanceContext::default();
+        let ready_at = gradient_types::now() - chrono::Duration::hours(1);
+        for (key, peak_ram_mb) in [("heavy", 40_000), ("light", 5_000)] {
+            let mut job = build_predicted(peak_ram_mb);
+            if let PendingJob::Build(build) = &mut job {
+                build.ready_at = ready_at;
+            }
+            tracker.add_pending(key.into(), job);
+        }
+        let mut caps = build_worker(64_000, 64_000, 45_000);
+        caps.running_build_phases = vec![gradient_pool::estimate::BuildResourceTimeline {
+            job_key: "running".into(),
+            elapsed_ms: 1_000,
+            remaining_ms: Some(600_000),
+            usage_phases: vec![gradient_wire::types::ResourceUsageSegment {
+                duration_ms: 601_000,
+                avg_millicores: 1_000,
+                peak_ram_mb: 45_000,
+            }],
+            flat_cpu_millicores: 1_000,
+            flat_ram_mb: 45_000,
+            observed_peak_ram_mb: 45_000,
+            observed_current_ram_mb: Some(45_000),
+            observed_cpu_millicores: Some(1_000),
+        }];
+        if let Some(metrics) = &mut caps.metrics {
+            metrics.cpu_count = 64;
+            metrics.assigned_build_job_count = 1;
+        }
+
+        for _ in 0..2 {
+            let _ = tracker.take_best_of_kind(
+                "w1",
+                &ProjectAccess::AllProjects,
+                Some(&caps),
+                None,
+                &JobKind::Build,
+                &*policy,
+                &inst,
+                &[],
+                &[],
+            );
+
+            assert_eq!(
+                tracker
+                    .waiting_builds
+                    .get("w1")
+                    .map(|waiting| waiting.job_id.as_str()),
+                Some("heavy")
+            );
+        }
     }
 
     #[test]
