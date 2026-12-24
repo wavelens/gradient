@@ -568,18 +568,13 @@ async fn probe_never_copy_upstream(
     }
 
     let never_copy_store_hashes: HashSet<String> =
-        match gradient_db::caches::upstream::write_never_copy_outputs(
+        gradient_db::caches::upstream::write_never_copy_outputs(
             &handles.db,
             &upstream_never_copy_paths,
         )
-        .await
-        {
-            Ok(held) => held.into_iter().collect(),
-            Err(e) => {
-                warn!(%project_id, error = %e, "failed to record never-copy upstream outputs");
-                return Ok(());
-            }
-        };
+        .await?
+        .into_iter()
+        .collect();
     let requested_store_paths_by_hash =
         requested_store_paths_by_hash(requested_non_derivation_paths);
     let upstream_cached_paths: HashSet<&str> = never_copy_store_hashes
@@ -1629,6 +1624,42 @@ mod tests {
         )
         .await;
         assert_eq!(output_hold(&db, FRESH_OUT).await, (None, None));
+        drop((handles, state));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn push_query_fails_when_the_never_copy_output_cannot_be_recorded() {
+        let never_copy = CacheUpstreamId::now_v7();
+        let (server, key) = upstream_serving_held_narinfo().await;
+        let db = database_with_outputs(
+            None,
+            &[SeededUpstream {
+                id: never_copy,
+                url: &server.uri(),
+                key: &key,
+                never_copy_to_cache: true,
+            }],
+        )
+        .await;
+        db.execute("DROP FUNCTION recompute_missing_runtime_deps(text[])")
+            .await;
+        let project = fixture_project_id(&db).await;
+        let state = state_allowing_loopback_upstreams(&db, None);
+        let handles = SessionHandles::from_state(&state);
+
+        let answer = query(
+            &handles,
+            "worker",
+            CacheQueryJob::for_test_project(project),
+            &[held_path()],
+            &[Some(1)],
+            QueryMode::Push,
+            false,
+        )
+        .await;
+
+        assert!(answer.is_err(), "{answer:?}");
         drop((handles, state));
         db.finish().await;
     }

@@ -1252,6 +1252,39 @@ async fn a_locally_built_output_held_upstream_completes() {
 }
 
 #[tokio::test]
+async fn never_copy_outputs_that_reference_each_other_complete() {
+    let (e1, never_copy) = (
+        EvaluationId::now_v7(),
+        gradient_entity::ids::CacheUpstreamId::now_v7(),
+    );
+    let case = Case::start(never_copy_upstream_graph(e1, never_copy)).await;
+
+    let held = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        gradient_db::caches::upstream::write_never_copy_outputs(
+            &case.ctx,
+            &[
+                build_verified_upstream_nar_info(never_copy, B_OUT, &[(C_OUT, "c")]),
+                build_verified_upstream_nar_info(never_copy, C_OUT, &[(B_OUT, "b")]),
+            ],
+        ),
+    )
+    .await
+    .expect("the write ends")
+    .expect("the hold is written");
+
+    assert!(held.contains(&B_OUT.to_owned()), "{held:?}");
+    for derivation in [A, B, C] {
+        assert_eq!(
+            case.sb(derivation).await.missing_runtime_deps,
+            0,
+            "{derivation}"
+        );
+    }
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn external_never_copy_hold_unblocks_600_parents() {
     let (e1, never_copy) = (
         EvaluationId::now_v7(),

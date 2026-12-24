@@ -494,10 +494,36 @@ pub async fn write_never_copy_outputs(
     let narinfo_rows = serde_json::to_string(hits)
         .map_err(|e| DbErr::Custom(format!("serialize never-copy narinfo: {e}")))?;
 
-    let txn = ctx.worker_db.begin().await?;
-    txn.execute_unprepared("SET LOCAL lock_timeout = '5s'")
-        .await?;
-    let mut producers = crate::graph::reachability::lock_producers_of_hashes(&txn, &hashes).await?;
+    let written = crate::caches::demotion::retry_upstream_hold_write_after_lock_conflict(|| {
+        write_never_copy_outputs_in_transaction(ctx, hits, &hashes, &narinfo_rows)
+    })
+    .await?;
+    ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
+        written.fetchable,
+        written.parents_still_blocked,
+    );
+    if let Err(error) = crate::status::emit_transition_effects(ctx, &written.changes).await {
+        tracing::warn!(%error, "failed to emit never-copy upstream retention effects");
+    }
+
+    Ok(written.held)
+}
+
+struct WrittenNeverCopyOutputs {
+    held: Vec<String>,
+    changes: Vec<crate::status::TransitionChange>,
+    fetchable: Vec<DerivationId>,
+    parents_still_blocked: bool,
+}
+
+async fn write_never_copy_outputs_in_transaction(
+    ctx: &crate::DbContext,
+    hits: &[VerifiedUpstreamNarInfo],
+    hashes: &[String],
+    narinfo_rows: &str,
+) -> Result<WrittenNeverCopyOutputs, DbErr> {
+    let txn = crate::caches::demotion::begin_upstream_hold_transaction(ctx).await?;
+    let mut producers = crate::graph::reachability::lock_producers_of_hashes(&txn, hashes).await?;
     producers.sort_unstable();
     producers.dedup();
 
@@ -543,7 +569,8 @@ pub async fn write_never_copy_outputs(
     let producer_ids: Vec<uuid::Uuid> = producers.iter().map(|d| d.into_inner()).collect();
     let rows = txn
         .query_all_raw(
-            WRITE_NEVER_COPY_OUTPUTS_SQL.bind([narinfo_rows.into(), producer_ids.into()]),
+            WRITE_NEVER_COPY_OUTPUTS_SQL
+                .bind([narinfo_rows.to_owned().into(), producer_ids.into()]),
         )
         .await?;
     let mut held = rows
@@ -562,13 +589,13 @@ pub async fn write_never_copy_outputs(
         &touched,
     )
     .await?;
-    let (mut marked, mut parents_still_blocked) = (Vec::new(), false);
+    let (mut fetchable, mut parents_still_blocked) = (Vec::new(), false);
     if !seeded.complete.is_empty() {
         let lock = crate::graph::can_start::lock_shared_builds(&txn, &seeded.complete).await?;
-        let fetchable = crate::graph::can_start::became_fetchable(&lock).await?;
-        changes.extend(fetchable.changes);
-        marked = fetchable.marked;
-        parents_still_blocked = fetchable.parents_still_blocked;
+        let became_fetchable = crate::graph::can_start::became_fetchable(&lock).await?;
+        changes.extend(became_fetchable.changes);
+        fetchable = became_fetchable.marked;
+        parents_still_blocked = became_fetchable.parents_still_blocked;
     }
     if !seeded.incomplete.is_empty() {
         let lock = crate::graph::can_start::lock_shared_builds(&txn, &seeded.incomplete).await?;
@@ -577,14 +604,12 @@ pub async fn write_never_copy_outputs(
     changes.extend(seeded.build_status_transitions);
     txn.commit().await?;
 
-    ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
-        marked,
+    Ok(WrittenNeverCopyOutputs {
+        held,
+        changes,
+        fetchable,
         parents_still_blocked,
-    );
-    if let Err(error) = crate::status::emit_transition_effects(ctx, &changes).await {
-        tracing::warn!(%error, "failed to emit never-copy upstream retention effects");
-    }
-    Ok(held)
+    })
 }
 
 crate::sql! {

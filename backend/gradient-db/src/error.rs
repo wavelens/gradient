@@ -40,6 +40,13 @@ pub(crate) fn is_foreign_key_violation(err: &DbErr) -> bool {
     matches!(postgres_sqlstate(err).as_deref(), Some("23503" | "23001"))
 }
 
+pub(crate) fn is_lock_conflict(err: &DbErr) -> bool {
+    matches!(
+        postgres_sqlstate(err).as_deref(),
+        Some("40P01" | "40001" | "55P03")
+    )
+}
+
 fn postgres_sqlstate(err: &DbErr) -> Option<String> {
     match err {
         DbErr::Conn(RuntimeErr::SqlxError(e))

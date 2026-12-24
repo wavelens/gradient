@@ -331,18 +331,56 @@ pub async fn end_cache_hold(
     Ok(transitions)
 }
 
+const UPSTREAM_HOLD_WRITE_ATTEMPTS: u32 = 3;
+const UPSTREAM_HOLD_WRITE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+pub(crate) async fn begin_upstream_hold_transaction(
+    ctx: &crate::DbContext,
+) -> Result<sea_orm::DatabaseTransaction, sea_orm::DbErr> {
+    use sea_orm::{ConnectionTrait as _, TransactionTrait};
+
+    let txn = ctx.worker_db.begin().await?;
+    txn.execute_unprepared("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s'")
+        .await?;
+
+    Ok(txn)
+}
+
+pub(crate) async fn retry_upstream_hold_write_after_lock_conflict<T, F, Fut>(
+    write: F,
+) -> Result<T, sea_orm::DbErr>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<T, sea_orm::DbErr>>,
+{
+    let mut attempt = 1;
+    loop {
+        match write().await {
+            Err(error)
+                if attempt < UPSTREAM_HOLD_WRITE_ATTEMPTS
+                    && crate::error::is_lock_conflict(&error) =>
+            {
+                tracing::debug!(%error, attempt, "retry the write of never-copy upstream outputs");
+                tokio::time::sleep(UPSTREAM_HOLD_WRITE_RETRY_DELAY * attempt).await;
+                attempt += 1;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
 pub async fn end_upstream_hold(
     ctx: &crate::DbContext,
     upstream: gradient_types::CacheUpstreamId,
     store_hashes: Option<&[String]>,
 ) -> Result<(), sea_orm::DbErr> {
-    use sea_orm::{ConnectionTrait as _, TransactionTrait};
-
-    let txn = ctx.worker_db.begin().await?;
-    txn.execute_unprepared("SET LOCAL lock_timeout = '5s'")
-        .await?;
-    let transitions = end_cache_hold(&txn, upstream, store_hashes).await?;
-    txn.commit().await?;
+    let transitions = retry_upstream_hold_write_after_lock_conflict(|| async {
+        let txn = begin_upstream_hold_transaction(ctx).await?;
+        let transitions = end_cache_hold(&txn, upstream, store_hashes).await?;
+        txn.commit().await?;
+        Ok(transitions)
+    })
+    .await?;
     crate::status::emit_transition_effects(ctx, &transitions).await
 }
 
@@ -1801,6 +1839,32 @@ mod tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn upstream_hold_write_runs_again_after_lock_conflicts_only() {
+        let db = gradient_fixtures::shape::shape().into_database().await;
+        let connection = db.connection();
+        let mut attempts_by_sqlstate = Vec::new();
+        for sqlstate in ["55P03", "40P01", "57014"] {
+            let attempts = std::sync::atomic::AtomicU32::new(0);
+            let outcome = retry_upstream_hold_write_after_lock_conflict(|| async {
+                if attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
+                    return Ok(());
+                }
+                connection
+                    .execute_unprepared(&format!(
+                        "DO $$ BEGIN RAISE EXCEPTION 'conflict' USING ERRCODE = '{sqlstate}'; END $$"
+                    ))
+                    .await
+                    .map(|_| ())
+            })
+            .await;
+            attempts_by_sqlstate.push((outcome.is_ok(), attempts.into_inner()));
+        }
+        db.finish().await;
+
+        assert_eq!(attempts_by_sqlstate, [(true, 2), (true, 2), (false, 1)]);
     }
 
     #[tokio::test]
