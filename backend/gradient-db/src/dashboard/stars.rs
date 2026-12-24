@@ -78,15 +78,16 @@ pub async fn star<C: ConnectionTrait>(
     user: UserId,
     kind: StarKind,
     target: Uuid,
-) -> Result<(), DbErr> {
+) -> Result<bool, DbErr> {
     let query = match kind {
         StarKind::Project => &STAR_PROJECT,
         StarKind::Task => &STAR_TASK,
         StarKind::Cache => &STAR_CACHE,
     };
-    db.execute_raw(query.bind([user_value(user), target.into()]))
+    let result = db
+        .execute_raw(query.bind([user_value(user), target.into()]))
         .await?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn unstar<C: ConnectionTrait>(
@@ -94,15 +95,16 @@ pub async fn unstar<C: ConnectionTrait>(
     user: UserId,
     kind: StarKind,
     target: Uuid,
-) -> Result<(), DbErr> {
+) -> Result<bool, DbErr> {
     let query = match kind {
         StarKind::Project => &UNSTAR_PROJECT,
         StarKind::Task => &UNSTAR_TASK,
         StarKind::Cache => &UNSTAR_CACHE,
     };
-    db.execute_raw(query.bind([user_value(user), target.into()]))
+    let result = db
+        .execute_raw(query.bind([user_value(user), target.into()]))
         .await?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn starred<C: ConnectionTrait>(db: &C, user: UserId) -> Result<Vec<NameHitRow>, DbErr> {

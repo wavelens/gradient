@@ -58,11 +58,13 @@ async fn apply(
     target: StarTarget,
     op: Op,
 ) -> StarResponse {
-    match op {
+    let changed = match op {
         Op::Star => star(&db.web_db, user.id, target.kind, target.id).await?,
         Op::Unstar => unstar(&db.web_db, user.id, target.kind, target.id).await?,
+    };
+    if changed {
+        audit.write(target.action(op), target.owner, None).await;
     }
-    audit.write(target.action(op), target.owner, None).await;
     Ok(ok_json(matches!(op, Op::Star)))
 }
 

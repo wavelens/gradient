@@ -39,7 +39,11 @@ async fn starring_twice_is_fine() {
             rows_affected: 0,
         }]);
     let db = db.into_connection();
-    let server = make_test_server(db.clone());
+    let worker_db = mock_db().into_connection();
+    let server = TestState::new()
+        .web_db(db.clone())
+        .worker_db(worker_db.clone())
+        .server();
 
     let res = server
         .put("/api/v1/user/stars/projects/test-project")
@@ -51,6 +55,7 @@ async fn starring_twice_is_fine() {
     assert_eq!(body["error"], false);
     assert_eq!(body["message"], true);
     assert!(ran(db, "INSERT INTO user_project_star"));
+    assert!(!ran(worker_db, "INSERT INTO pending_delivery"));
 }
 
 #[tokio::test]
