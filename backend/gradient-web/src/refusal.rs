@@ -106,6 +106,8 @@ pub enum SharedRefusal {
     UploadIncomplete,
     #[error("The request body is larger than the limit of this endpoint.")]
     RequestBodyTooLarge,
+    #[error("`{0}` is not a valid time. Use a value such as `2026-01-31T12:00:00Z`.")]
+    InvalidTimeQueryParameter(&'static str),
     #[error("API key not allowed from this source IP")]
     SourceIpNotAllowed,
     #[error("invalid allowed_ips entry '{entry}': {reason}")]
@@ -170,6 +172,7 @@ impl Refusal for SharedRefusal {
             | Self::InvalidAllowedIp { .. }
             | Self::UploadTooSlow
             | Self::UploadIncomplete
+            | Self::InvalidTimeQueryParameter(_)
             | Self::RepositoryStateFetchFailed { .. } => RefusalStatus::BadRequest,
             Self::LastAdmin(_)
             | Self::WorkerManagedByState
