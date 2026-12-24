@@ -24,7 +24,7 @@ use crate::error::{WebError, WebResult, require_superuser};
 use crate::extractors::{Path, Query};
 use crate::helpers::ok_json;
 use crate::lookup::require;
-use crate::metrics_scope::MetricsScope;
+use crate::metrics_scope::{CallerProjectAccess, MetricsScope};
 use crate::permissions::{Permission, mask_to_vec};
 use crate::resource::Resource;
 use crate::store_paths::original_text;
@@ -186,17 +186,32 @@ pub async fn get_pending_jobs(
     Extension(MaybeApiKey(api_key)): Extension<MaybeApiKey>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
 ) -> WebResult<Json<BaseResponse<PendingJobsResponse>>> {
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
     let (visible, hidden): (Vec<_>, Vec<_>) = pending_jobs(&state, &scheduler)
         .await?
         .into_iter()
         .partition(|j| scope.allows(&Uuid::from(j.project)));
-    let jobs =
-        build_pending_job_summaries(&state, visible, maybe_user.as_ref(), api_key.as_ref()).await?;
+    let jobs = build_pending_job_summaries(
+        &state,
+        &scope,
+        visible,
+        maybe_user.as_ref(),
+        api_key.as_ref(),
+    )
+    .await?;
 
     Ok(ok_json(PendingJobsResponse {
         jobs,
-        other_pending: hidden.len() as u64,
+        other_pending: if scope.can_see_all_project_counts() {
+            hidden.len() as u64
+        } else {
+            0
+        },
     }))
 }
 
@@ -228,6 +243,7 @@ async fn pending_jobs(
 
 async fn build_pending_job_summaries(
     state: &ServerState,
+    scope: &MetricsScope,
     pending: Vec<PendingJobInfo>,
     user: Option<&MUser>,
     api_key: Option<&ApiKeyContext>,
@@ -252,6 +268,7 @@ async fn build_pending_job_summaries(
         _ => HashMap::new(),
     };
 
+    let members = scope.restrict_to_member_projects();
     Ok(pending
         .into_iter()
         .map(|j| {
@@ -270,7 +287,14 @@ async fn build_pending_job_summaries(
                 commit: evaluation.commit,
                 commit_message: evaluation.commit_message,
                 waiting_reason: subjects
-                    .waiting_reason_for_pending_job(pending, evaluation.waiting_reason),
+                    .waiting_reason_for_pending_job(pending, evaluation.waiting_reason)
+                    .map(|reason| {
+                        if members.allows(&Uuid::from(j.project)) {
+                            reason
+                        } else {
+                            reason.without_secret_names()
+                        }
+                    }),
                 permissions: mask_to_vec(permissions),
                 kind: i16::from(j.kind),
                 project: j.project.into(),
@@ -312,7 +336,12 @@ pub async fn get_job_counts(
         count_running_dispatched_jobs_not_in_project_ids, count_running_jobs_in_projects,
     };
 
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
     let projects: Option<Vec<ProjectId>> = scope
         .project_ids()
         .map(|ids| ids.into_iter().map(ProjectId::from).collect());
@@ -322,15 +351,19 @@ pub async fn get_job_counts(
         .filter(|j| scope.allows(&Uuid::from(j.project)))
         .count();
     let other_running = match &projects {
-        Some(projects) => {
+        Some(projects) if scope.can_see_all_project_counts() => {
             count_running_dispatched_jobs_not_in_project_ids(&state.web_db, projects).await?
         }
-        None => 0,
+        _ => 0,
     };
 
     Ok(ok_json(JobCountsResponse {
         pending: pending as u64,
-        other_pending: (all_pending.len() - pending) as u64,
+        other_pending: if scope.can_see_all_project_counts() {
+            (all_pending.len() - pending) as u64
+        } else {
+            0
+        },
         running: count_running_jobs_in_projects(&state.web_db, projects.as_deref()).await?,
         other_running,
     }))
@@ -376,10 +409,15 @@ pub async fn get_latest_dispatched_job_for_pending_job_page(
             return Err(WebError::not_found(Resource::Job));
         }
         let evaluation_id = job.evaluation_id.into();
-        let pending_job =
-            build_pending_job_summaries(&state, vec![job], maybe_user.as_ref(), api_key.as_ref())
-                .await?
-                .pop();
+        let pending_job = build_pending_job_summaries(
+            &state,
+            &scope,
+            vec![job],
+            maybe_user.as_ref(),
+            api_key.as_ref(),
+        )
+        .await?
+        .pop();
         return Ok(ok_json(PendingJobDetail {
             dispatched_job_id: None,
             evaluation_id,
@@ -430,33 +468,44 @@ pub async fn get_dispatched_jobs(
     State(state): State<Arc<ServerState>>,
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
 ) -> WebResult<Json<BaseResponse<DispatchedJobsResponse>>> {
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
     let projects: Option<Vec<ProjectId>> = scope
         .project_ids()
         .map(|ids| ids.into_iter().map(ProjectId::from).collect());
-    let visible = gradient_db::worker_registrations::open_dispatched_jobs(
+    let mut visible = gradient_db::worker_registrations::open_dispatched_jobs(
         &state.web_db,
         projects.as_deref(),
         500,
     )
     .await?;
     let other_running = match &projects {
-        Some(projects) => {
+        Some(projects) if scope.can_see_all_project_counts() => {
             gradient_db::worker_registrations::count_running_dispatched_jobs_not_in_project_ids(
                 &state.web_db,
                 projects,
             )
             .await?
         }
-        None => 0,
+        _ => 0,
     };
 
     let subjects = JobSubjects::load(&state.web_db, visible.iter().filter_map(subject_of)).await?;
     let ids: Vec<DispatchedJobId> = visible.iter().map(|j| j.id).collect();
     let clusters = clusters_of_assignments(&state.web_db, &ids).await?;
+    let members = scope.restrict_to_member_projects();
+    for job in &mut visible {
+        if !members.allows(&Uuid::from(job.project)) {
+            job.worker_id.clear();
+        }
+    }
     let worker_names = WorkerNames::load(
         &state.web_db,
-        &scope,
+        &members,
         visible.iter().map(|j| j.worker_id.clone()),
     )
     .await?;
@@ -844,9 +893,14 @@ pub async fn get_dispatched_job(
 
     let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
 
+    let members = scope.restrict_to_member_projects();
+
     if let Some(mut c) = scheduler.candidate_detail(DispatchedJobId::from(id)).await {
         if !scope.allows(&Uuid::from(c.project)) {
             return Err(WebError::not_found(Resource::Job));
+        }
+        if !members.allows(&Uuid::from(c.project)) {
+            c.worker_id.clear();
         }
 
         state
@@ -855,7 +909,7 @@ pub async fn get_dispatched_job(
             .rewrite_stored_drv_paths_in_json_to_outbound(&mut c.job_context);
 
         let (project, worker_name) =
-            job_names(&state.web_db, &scope, c.project, &c.worker_id).await?;
+            job_names(&state.web_db, &members, c.project, &c.worker_id).await?;
 
         let derivations = job_derivations(&state.web_db, c.evaluation_id, &c.job_context).await?;
         let build_id = match c.derivation_build {
@@ -947,6 +1001,10 @@ pub async fn get_dispatched_job(
     if !scope.allows(&Uuid::from(j.project)) {
         return Err(WebError::not_found(Resource::Job));
     }
+    let is_member = members.allows(&Uuid::from(j.project));
+    if !is_member {
+        j.worker_id.clear();
+    }
 
     let mapper = state.project_mapper(j.project).await?;
     mapper.rewrite_stored_drv_paths_in_json_to_outbound(&mut j.job_context);
@@ -954,7 +1012,8 @@ pub async fn get_dispatched_job(
         mapper.rewrite_stored_drv_paths_in_json_to_outbound(candidates);
     }
 
-    let (project, worker_name) = job_names(&state.web_db, &scope, j.project, &j.worker_id).await?;
+    let (project, worker_name) =
+        job_names(&state.web_db, &members, j.project, &j.worker_id).await?;
 
     let shared_build_id = shared_build_of(&j);
     let build_id: Option<Uuid> = match shared_build_id {
@@ -988,7 +1047,9 @@ pub async fn get_dispatched_job(
         }
         None => worker_spans,
     };
-    let exec_attempt = attempt.as_ref().map(attempt_view);
+    let exec_attempt = attempt
+        .as_ref()
+        .map(|attempt| attempt_view(attempt, is_member));
 
     let pname = match shared_build_id {
         Some(aid) => {
@@ -1206,13 +1267,20 @@ pub async fn get_board_workers(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
 ) -> WebResult<Json<BaseResponse<Vec<BoardWorker>>>> {
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
+    let members = scope.restrict_to_member_projects();
     let workers: Vec<_> = scheduler
         .all_connected_workers()
         .await
         .unwrap_or_default()
         .into_iter()
         .map(|w| (scope.worker_projects(&w.project_access), w))
+        .filter(|(projects, _)| projects.is_some() || scope.can_see_all_project_counts())
         .collect();
 
     let visible_projects: Vec<Uuid> = workers
@@ -1224,10 +1292,10 @@ pub async fn get_board_workers(
     let projects_by_id = board_projects(&state.web_db, &visible_projects).await?;
     let worker_names = WorkerNames::load(
         &state.web_db,
-        &scope,
+        &members,
         workers
             .iter()
-            .filter(|(projects, _)| projects.is_some())
+            .filter(|(_, w)| members.worker_projects(&w.project_access).is_some())
             .map(|(_, w)| w.id.clone()),
     )
     .await?;
@@ -1235,15 +1303,15 @@ pub async fn get_board_workers(
     let out = workers
         .into_iter()
         .map(|(projects, w)| {
-            let accessible = projects.is_some();
+            let accessible = members.worker_projects(&w.project_access).is_some();
             let disk_space = w.disk_space.filter(|_| accessible);
 
             BoardWorker {
                 id: accessible.then(|| w.id.clone()),
                 name: accessible.then(|| worker_names.name(&w.id)).flatten(),
                 projects: projects
-                    .unwrap_or_default()
                     .iter()
+                    .flatten()
                     .filter_map(|p| projects_by_id.get(p).cloned())
                     .collect(),
                 draining: w.draining,
@@ -1252,7 +1320,11 @@ pub async fn get_board_workers(
                 eval: w.capabilities.eval,
                 network: w.capabilities.network,
                 build: w.capabilities.build,
-                architectures: if accessible { w.architectures } else { vec![] },
+                architectures: if projects.is_some() {
+                    w.architectures
+                } else {
+                    vec![]
+                },
                 cpu_usage_pct: accessible.then_some(w.cpu_usage_pct).flatten(),
                 ram_free_mb: accessible
                     .then_some(w.ram_free_mb.map(|v| v as i64))
@@ -1394,7 +1466,12 @@ pub async fn get_board_worker_load(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
 ) -> WebResult<Json<BaseResponse<WorkerLoad>>> {
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
     let (workers, jobs) = scheduler
         .all_instances_workers_and_active_jobs()
         .await
@@ -1442,7 +1519,12 @@ pub async fn get_expensive_jobs(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Query(params): Query<ExpensiveParams>,
 ) -> WebResult<Json<BaseResponse<Vec<ExpensiveBuild>>>> {
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
 
     let project_filter = scope.project_in_list();
     if let Some(list) = &project_filter
@@ -1453,8 +1535,15 @@ pub async fn get_expensive_jobs(
 
     let window = bounded_board_window_days(params.window_days);
 
-    let out =
+    let mut out =
         build_times::expensive_builds(&state.web_db, window, project_filter.as_deref()).await?;
+    let members = scope.restrict_to_member_projects();
+    for build in &mut out {
+        if !members.allows(&build.project) {
+            build.worker = None;
+            build.worker_name = None;
+        }
+    }
 
     Ok(ok_json(out))
 }
@@ -1668,7 +1757,12 @@ pub async fn get_expensive_by_resource(
 ) -> WebResult<Json<BaseResponse<Vec<ExpensiveResource>>>> {
     let metric = ResourceMetric::of_build(&params.metric)
         .ok_or_else(|| WebError::not_found(Resource::Metric))?;
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
 
     let project_filter = scope.project_in_list();
     if let Some(list) = &project_filter
@@ -1679,13 +1773,20 @@ pub async fn get_expensive_by_resource(
 
     let window = bounded_board_window_days(params.window_days);
 
-    let out = resource_usage::expensive_derivations(
+    let mut out = resource_usage::expensive_derivations(
         &state.web_db,
         metric,
         window,
         project_filter.as_deref(),
     )
     .await?;
+    let members = scope.restrict_to_member_projects();
+    for row in &mut out {
+        if !members.allows(&row.project) {
+            row.worker.clear();
+            row.worker_name = None;
+        }
+    }
 
     Ok(ok_json(out))
 }
@@ -1705,9 +1806,13 @@ pub async fn board_live_ws(
     Extension(scheduler): Extension<Arc<Scheduler>>,
     credentials: WebSocketUpgradeCredentialRecheckRequestExtractor,
 ) -> Response {
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user)
-        .await
-        .unwrap_or(MetricsScope::Projects(vec![]));
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await
+    .unwrap_or(MetricsScope::Projects(CallerProjectAccess::default()));
     let db = state.web_db.clone();
     let admitted = scope.clone();
     let guard = credentials.watch_caller_access_with_recheck(Method::GET, move |user, _| {
@@ -1764,12 +1869,28 @@ async fn board_live_loop(
 }
 
 fn mask_event(env: &Envelope, scope: &MetricsScope) -> Option<String> {
+    if scope.is_all() {
+        return Some(env.to_line());
+    }
+    let members = scope.restrict_to_member_projects();
     match &env.event {
-        Event::WorkerQueueDepth(_) => Some(env.to_line()),
+        Event::WorkerQueueDepth(_) if scope.can_see_all_project_counts() => Some(env.to_line()),
         Event::WorkerJobDispatched(j) if scope.allows(&j.project.into_inner()) => {
-            Some(env.to_line())
+            let mut content = serde_json::to_value(j).unwrap_or_default();
+            content["score"] = serde_json::Value::Null;
+            if !members.allows(&j.project.into_inner()) {
+                content["worker_id"] = "".into();
+            }
+            Some(
+                serde_json::json!({
+                    "event": names::WORKER_JOB_DISPATCHED,
+                    "at": env.at,
+                    "content": content,
+                })
+                .to_string(),
+            )
         }
-        Event::WorkerConnected(w) if w.projects.iter().any(|p| scope.allows(&p.into_inner())) => {
+        Event::WorkerConnected(w) if w.projects.iter().any(|p| members.allows(&p.into_inner())) => {
             Some(
                 serde_json::json!({
                     "event": names::WORKER_CONNECTED,
@@ -1779,7 +1900,6 @@ fn mask_event(env: &Envelope, scope: &MetricsScope) -> Option<String> {
                 .to_string(),
             )
         }
-        Event::WorkerDisconnected(_) if scope.is_all() => Some(env.to_line()),
         _ => None,
     }
 }
@@ -1808,7 +1928,12 @@ pub async fn get_expensive_evals_by_resource(
 ) -> WebResult<Json<BaseResponse<Vec<ExpensiveEval>>>> {
     let metric = ResourceMetric::of_evaluation(&params.metric)
         .ok_or_else(|| WebError::not_found(Resource::Metric))?;
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
 
     let project_filter = scope.project_in_list();
     if let Some(list) = &project_filter
@@ -1819,13 +1944,20 @@ pub async fn get_expensive_evals_by_resource(
 
     let window = bounded_board_window_days(params.window_days);
 
-    let out = resource_usage::expensive_evaluations(
+    let mut out = resource_usage::expensive_evaluations(
         &state.web_db,
         metric,
         window,
         project_filter.as_deref(),
     )
     .await?;
+    let members = scope.restrict_to_member_projects();
+    for row in &mut out {
+        if !members.allows(&row.project) {
+            row.worker.clear();
+            row.worker_name = None;
+        }
+    }
 
     Ok(ok_json(out))
 }
@@ -1914,6 +2046,48 @@ mod tests {
         }
     }
 
+    fn member_of(projects: Vec<String>) -> MetricsScope {
+        MetricsScope::Projects(CallerProjectAccess::member_of(projects))
+    }
+
+    #[test]
+    fn visitors_get_job_starts_of_public_projects_without_worker_and_score() {
+        let project = ProjectId::now_v7();
+        let ids = vec![uuid::Uuid::from(project).to_string()];
+        let visitor = MetricsScope::Projects(CallerProjectAccess::visitor_of(ids.clone()));
+        let started = Envelope::now(
+            worker::JobDispatched {
+                project,
+                worker_id: "rack-7".into(),
+                kind: 1,
+                score: 0.5,
+                build_id: None,
+                evaluation_id: EvaluationId::now_v7(),
+            }
+            .into(),
+        );
+        let content = |scope: &MetricsScope| -> serde_json::Value {
+            let line = mask_event(&started, scope).expect("the job start is sent");
+            serde_json::from_str::<serde_json::Value>(&line).expect("json")["content"].clone()
+        };
+
+        assert_eq!(content(&visitor)["worker_id"], "");
+        assert_eq!(content(&visitor)["score"], serde_json::Value::Null);
+        assert_eq!(content(&member_of(ids))["worker_id"], "rack-7");
+        assert_eq!(content(&MetricsScope::All)["score"], 0.5);
+
+        let depth = Envelope::now(
+            worker::QueueDepth {
+                workers: 1,
+                pending: 2,
+                active: 3,
+            }
+            .into(),
+        );
+        assert!(mask_event(&depth, &visitor).is_none());
+        assert!(mask_event(&depth, &member_of(vec![])).is_some());
+    }
+
     #[test]
     fn a_worker_connection_reaches_each_served_project_without_naming_the_others() {
         let mine = uuid::Uuid::now_v7();
@@ -1926,16 +2100,10 @@ mod tests {
             .into(),
         );
 
-        let text = mask_event(&ev, &MetricsScope::Projects(vec![mine.to_string()]))
+        let text = mask_event(&ev, &member_of(vec![mine.to_string()]))
             .expect("a member of a served project sees the connection");
         assert!(!text.contains(&other.to_string()), "{text}");
-        assert!(
-            mask_event(
-                &ev,
-                &MetricsScope::Projects(vec![uuid::Uuid::now_v7().to_string()])
-            )
-            .is_none()
-        );
+        assert!(mask_event(&ev, &member_of(vec![uuid::Uuid::now_v7().to_string()])).is_none());
     }
 
     fn phase(seq: i32, start_ms: i64, end_ms: i64) -> JobPhaseView {

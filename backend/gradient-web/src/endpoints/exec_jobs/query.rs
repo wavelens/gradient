@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::access::{Caller, ProjectItemAccessRequirement};
+use crate::access::{Caller, ProjectItemAccessRequirement, can_view_project_people};
 use crate::authorization::{MaybeApiKey, MaybeUser};
 use crate::error::{WebError, WebResult};
 use crate::extractors::Path;
@@ -58,10 +58,14 @@ fn ssh_access(
     }
 }
 
-pub(crate) fn attempt_view(attempt: &MExecJobAttempt) -> ExecJobAttemptView {
+pub(crate) fn attempt_view(attempt: &MExecJobAttempt, show_worker: bool) -> ExecJobAttemptView {
     ExecJobAttemptView {
         number: attempt.number,
-        worker: attempt.worker.clone(),
+        worker: if show_worker {
+            attempt.worker.clone()
+        } else {
+            String::new()
+        },
         started_at: attempt.started_at,
         program_started_at: attempt.program_started_at,
         ended_at: attempt.ended_at,
@@ -77,8 +81,8 @@ fn placed_attempt(job: &MExecJob, attempts: &[MExecJobAttempt]) -> Option<MExecJ
         .cloned()
 }
 
-fn node_view(node: &ExecNodeDetail, names: &WorkerNames) -> ExecJobNode {
-    let placed = placed_attempt(&node.job, &node.attempts);
+fn node_view(node: &ExecNodeDetail, names: &WorkerNames, show_worker: bool) -> ExecJobNode {
+    let placed = placed_attempt(&node.job, &node.attempts).filter(|_| show_worker);
     ExecJobNode {
         node: u32::try_from(node.job.node_index).unwrap_or_default(),
         id: node.job.id,
@@ -90,7 +94,11 @@ fn node_view(node: &ExecNodeDetail, names: &WorkerNames) -> ExecJobNode {
             .as_ref()
             .and_then(|a| a.master_port)
             .and_then(|port| u16::try_from(port).ok()),
-        attempts: node.attempts.iter().map(attempt_view).collect(),
+        attempts: node
+            .attempts
+            .iter()
+            .map(|attempt| attempt_view(attempt, show_worker))
+            .collect(),
     }
 }
 
@@ -128,6 +136,7 @@ fn response(
     names: &WorkerNames,
     config: &RuntimeConfig,
     mapper: &StorePathMapper,
+    is_member: bool,
 ) -> ExecJobResponse {
     let ExecJobDetail {
         job,
@@ -143,8 +152,14 @@ fn response(
     let spec = spec_of(&job);
     let requirement: ExecRequirement =
         serde_json::from_value(job.requirement.clone()).unwrap_or_default();
-    let (ssh_command, forward_commands) = ssh_access(config, &ctx.project.name, &job, &spec);
-    let worker = placed_attempt(&job, &attempts).map(|a| a.worker);
+    let (ssh_command, forward_commands) = if is_member {
+        ssh_access(config, &ctx.project.name, &job, &spec)
+    } else {
+        (None, Vec::new())
+    };
+    let worker = placed_attempt(&job, &attempts)
+        .filter(|_| is_member)
+        .map(|a| a.worker);
     let number_of = |attempt: ExecJobAttemptId| {
         attempts
             .iter()
@@ -173,7 +188,7 @@ fn response(
         guest: spec.guest,
         architecture: requirement.architecture,
         mounts: requirement.mounts,
-        secrets: spec.secrets,
+        secrets: if is_member { spec.secrets } else { Vec::new() },
         network: requirement.network,
         ssh: requirement.ssh,
         ports: spec.ports,
@@ -183,7 +198,7 @@ fn response(
         timeout_secs: spec.timeout_secs,
         max_silent_secs: spec.max_silent_secs,
         retries: spec.retries,
-        waiting_reason: exec_job_waiting_reason(&job),
+        waiting_reason: waiting_reason_for_caller(&job, is_member),
         message: job.message,
         retries_left: job.retries_left,
         depends_on: (!spec.manual_start).then_some(spec.depends_on),
@@ -197,11 +212,21 @@ fn response(
         worker,
         dispatched_job: attempts.last().map(|a| a.assignment_id),
         cluster_job,
-        attempts: attempts.iter().map(attempt_view).collect(),
-        node_jobs: nodes.iter().map(|node| node_view(node, names)).collect(),
+        attempts: attempts
+            .iter()
+            .map(|attempt| attempt_view(attempt, is_member))
+            .collect(),
+        node_jobs: nodes
+            .iter()
+            .map(|node| node_view(node, names, is_member))
+            .collect(),
         phases,
         timeline,
-        tokens: tokens.into_iter().map(token_view).collect(),
+        tokens: tokens
+            .into_iter()
+            .filter(|_| is_member)
+            .map(token_view)
+            .collect(),
         started_evaluations: started_evaluations
             .into_iter()
             .map(started_evaluation_view)
@@ -212,7 +237,20 @@ fn response(
     }
 }
 
-fn summary(row: ExecJobRow, clusters: &HashMap<DispatchedJobId, ClusterJobId>) -> ExecJobSummary {
+fn waiting_reason_for_caller(job: &MExecJob, is_member: bool) -> Option<WaitingReason> {
+    let reason = exec_job_waiting_reason(job)?;
+    Some(if is_member {
+        reason
+    } else {
+        reason.without_secret_names()
+    })
+}
+
+fn summary(
+    row: ExecJobRow,
+    clusters: &HashMap<DispatchedJobId, ClusterJobId>,
+    is_member: bool,
+) -> ExecJobSummary {
     let spec = spec_of(&row.job);
     ExecJobSummary {
         cluster_job: row
@@ -222,7 +260,7 @@ fn summary(row: ExecJobRow, clusters: &HashMap<DispatchedJobId, ClusterJobId>) -
         id: row.job.id,
         entry_point: row.entry_point,
         status: row.status,
-        waiting_reason: exec_job_waiting_reason(&row.job),
+        waiting_reason: waiting_reason_for_caller(&row.job, is_member),
         message: row.job.message,
         nodes: spec.nodes,
         labels: spec.labels,
@@ -254,10 +292,11 @@ pub async fn get_exec_job(
     Extension(api_key): Extension<MaybeApiKey>,
     Path(job): Path<ExecJobId>,
 ) -> WebResult<Json<BaseResponse<ExecJobResponse>>> {
+    let caller = Caller::from_user_and_api_key(&maybe_user, api_key.as_ref());
     let ctx = ExecJobAccessContext::load(
         &state.web_db,
         job,
-        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
+        caller,
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
@@ -267,8 +306,14 @@ pub async fn get_exec_job(
         .iter()
         .map(|output| output.size)
         .sum();
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
-    let names = WorkerNames::load(&state.web_db, &scope, attempt_workers(&ctx.detail)).await?;
+    let is_member =
+        can_view_project_people(&state.web_db, caller, api_key.as_ref(), ctx.project.id).await?;
+    let names = if is_member {
+        let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+        WorkerNames::load(&state.web_db, &scope, attempt_workers(&ctx.detail)).await?
+    } else {
+        WorkerNames::default()
+    };
     let mapper = state.project_mapper(ctx.project.id).await?;
     let latest = ctx.detail.attempts.last();
     let timeline = match latest {
@@ -290,6 +335,7 @@ pub async fn get_exec_job(
         &names,
         &state.config,
         &mapper,
+        is_member,
     )))
 }
 
@@ -309,20 +355,23 @@ pub async fn list_evaluation_exec_jobs(
     Extension(api_key): Extension<MaybeApiKey>,
     Path(evaluation): Path<EvaluationId>,
 ) -> WebResult<Json<BaseResponse<Vec<ExecJobSummary>>>> {
+    let caller = Caller::from_user_and_api_key(&maybe_user, api_key.as_ref());
     let ctx = EvalAccessContext::load(
         &state.web_db,
         evaluation,
-        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
+        caller,
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
     .await?;
+    let is_member =
+        can_view_project_people(&state.web_db, caller, api_key.as_ref(), ctx.project_id).await?;
     let rows = reads::of_evaluation(&state.web_db, ctx.evaluation.id).await?;
     let jobs: Vec<DispatchedJobId> = rows.iter().filter_map(|r| r.last_dispatched_job).collect();
     let clusters = clusters_of_assignments(&state.web_db, &jobs).await?;
     Ok(ok_json(
         rows.into_iter()
-            .map(|row| summary(row, &clusters))
+            .map(|row| summary(row, &clusters, is_member))
             .collect(),
     ))
 }
@@ -399,6 +448,7 @@ mod tests {
             &WorkerNames::default(),
             &state.config,
             &mapper,
+            true,
         );
 
         assert_eq!(response.image, Some(format!("/nix/store/{O}-img")));

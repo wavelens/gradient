@@ -264,11 +264,12 @@ mod tests {
         .expect("the grant is written");
 
         let recipients =
-            resolve_mail_recipients(&conn, project.id, &[format!("team:{}", team.name)])
+            resolve_mail_recipients(&conn, project.id, &[format!("team:{}", team.name)], &[])
                 .await
                 .expect("resolve");
 
-        assert_eq!(recipients, ["alice@example.com"]);
+        assert_eq!(recipients.allowed, ["alice@example.com"]);
+        assert!(recipients.refused.is_empty());
         db.finish().await;
     }
 }

@@ -124,7 +124,7 @@
     "flag": "public-listing",
     "env": "GRADIENT_PUBLIC_LISTING",
     "type": "bool",
-    "description": "Whether to list public projects and caches to everyone. Set this option to `false` for `404`\nfrom `GET /api/v1/projects/public` and `GET /api/v1/caches/public`. Search operations skip\npublic items. These items don't have the user's membership, share, subscription, or star.\nCache dashboards skip public caches. These caches don't have membership, share, or\nsubscription. Stars, dashboards, and direct links still work for public projects, tasks, and\ncaches.",
+    "description": "Whether to list public projects and caches to everyone. Set this option to `false` for `404`\nfrom `GET /api/v1/projects/public` and `GET /api/v1/caches/public`. Search, the job board\nand the statistics of the job board skip public items without the user's membership, share,\nsubscription or star. Direct links to public projects, tasks and caches continue to work.",
     "default": "true",
     "values": [
       "true",

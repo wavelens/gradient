@@ -96,11 +96,20 @@ pub async fn get_board_network(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Query(params): Query<WindowParams>,
 ) -> WebResult<Json<BaseResponse<BoardNetworkStats>>> {
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
     let window = window_clause(&params);
-    let nar_egress = infra_series(&state.web_db, metric::CACHE_BYTES_SENT, window).await?;
+    let nar_egress = if scope.can_see_all_project_counts() {
+        infra_series(&state.web_db, metric::CACHE_BYTES_SENT, window).await?
+    } else {
+        vec![]
+    };
 
-    let project_filter = scope.project_in_list();
+    let project_filter = scope.restrict_to_member_projects().project_in_list();
     let workers = match &project_filter {
         Some(list) if list.is_empty() => vec![],
         _ => worker_samples::latest_speeds(&state.web_db, project_filter.as_deref()).await?,
@@ -156,7 +165,12 @@ pub async fn get_board_fleet(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Query(params): Query<WindowParams>,
 ) -> WebResult<Json<BaseResponse<Vec<BoardFleetPoint>>>> {
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
     let window = window_clause(&params);
 
     let project_filter = scope.project_in_list();
@@ -251,7 +265,12 @@ pub async fn get_board_worker_load_average(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Query(params): Query<WindowParams>,
 ) -> WebResult<Json<BaseResponse<WorkerLoadAverage>>> {
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
     let window = window_clause(&params);
 
     let project_filter = scope.project_in_list();
@@ -298,7 +317,12 @@ pub async fn get_board_durations_heatmap(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Query(params): Query<WindowParams>,
 ) -> WebResult<Json<BaseResponse<DurationsHeatmap>>> {
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
     let window = window_clause(&params);
 
     let project_filter = scope.project_in_list();

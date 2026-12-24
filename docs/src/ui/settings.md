@@ -41,7 +41,7 @@ The project settings pages share a side navigation. Navigation items include Gen
 
 The **Notices** page can store a short message to show at the top of the project page. Each notice can carry a level (Info, Warning, Urgent), a title, an optional message and an optional time window. Web addresses in the message become links. Changes need `manageNotices` permission. Cache settings provide the same page for the cache page and need `manageCacheNotices` permission.
 
-Anyone can view every evaluation and build on a public project, signed in or not.
+Anyone can read evaluations, builds, logs, outputs and status in a public project. Only project members can see names of people, workers, addresses and names of secrets.
 
 Public projects and caches also appear in lists of projects and caches, search, and the command palette. The server option [`publicListing`](../reference/configuration.md) can turn off those lists. Only members, shared users, subscribers, and users who starred an item can find that item in that case. Stars and direct links still work for everyone.
 

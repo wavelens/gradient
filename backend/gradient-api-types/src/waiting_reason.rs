@@ -207,6 +207,13 @@ impl WaitingReason {
         }
     }
 
+    pub fn without_secret_names(mut self) -> Self {
+        if let Self::ExecWorkers { unmet, .. } = &mut self {
+            unmet.secrets.clear();
+        }
+        self
+    }
+
     pub fn worker_gap(&self) -> Option<String> {
         match self {
             Self::Workers { unmet, .. } if !unmet.is_empty() => {

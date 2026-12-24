@@ -73,7 +73,16 @@ fn missing_workers(reason: &WaitingReason) -> Option<String> {
             ..
         } => Some("No connected worker runs exec jobs".to_owned()),
         WaitingReason::ExecWorkers { unmet, .. } if !unmet.is_empty() => {
-            Some(format!("No connected worker offers {unmet}"))
+            let mut without_names = unmet.clone();
+            without_names.secrets.clear();
+            let missing = [
+                (!without_names.is_empty()).then(|| without_names.to_string()),
+                (!unmet.secrets.is_empty()).then(|| "secrets".to_owned()),
+            ];
+            Some(format!(
+                "No connected worker offers {}",
+                missing.into_iter().flatten().collect::<Vec<_>>().join(",")
+            ))
         }
         WaitingReason::ExecWorkers {
             matching_workers: 0,
@@ -123,6 +132,21 @@ mod tests {
                     .to_owned()
             )
         );
+    }
+
+    #[test]
+    fn unrunnable_job_error_omits_secret_names() {
+        for (ssh, offers) in [(false, "secrets"), (true, "ssh,secrets")] {
+            let unmet = ExecUnmet {
+                ssh,
+                secrets: vec!["deploy-password".into()],
+                ..ExecUnmet::default()
+            };
+            assert_eq!(
+                missing_workers(&waiting(unmet, 0)).unwrap(),
+                format!("No connected worker offers {offers}")
+            );
+        }
     }
 
     #[test]

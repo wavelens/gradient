@@ -64,7 +64,12 @@ pub async fn get_stats(
     Extension(user): Extension<MUser>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
 ) -> WebResult<Json<BaseResponse<DashboardStats>>> {
-    let scope = MetricsScope::resolve(&state.web_db, &Some(user.clone())).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &Some(user.clone()),
+        state.config.server.public_listing,
+    )
+    .await?;
     let totals = scoped_totals(&state.web_db, scope.project_in_list().as_deref()).await?;
     Ok(ok_json(DashboardStats {
         cpu_time_ms: totals.cpu_time_ms,

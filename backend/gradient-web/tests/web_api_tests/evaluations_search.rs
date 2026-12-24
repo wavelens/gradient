@@ -162,6 +162,7 @@ async fn attr_filter_matches_queued_evaluation() {
                 EvaluationStatus::Completed,
             ),
         ]])
+        .append_query_results([Vec::<commit::Model>::new()])
         .append_query_results([vec![commit_row()]]);
     let server = make_test_server(
         with_summary_rollups(db)

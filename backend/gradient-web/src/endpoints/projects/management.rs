@@ -124,7 +124,9 @@ fn build_project_response_api_body_from_project_owner_team_names_caller_role_and
         enable_nix_channels: project.enable_nix_channels,
         git_credential_hosts: project.git_credential_hosts,
         managed: project.managed,
-        created_by: project.created_by,
+        created_by: project
+            .created_by
+            .filter(|_| mask_grants(permissions, Permission::ViewProject)),
         created_at: project.created_at,
         role,
         permissions: mask_to_vec(permissions),

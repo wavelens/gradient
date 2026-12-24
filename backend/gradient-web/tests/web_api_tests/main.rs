@@ -109,6 +109,7 @@ mod projects_create;
 mod projects_list;
 mod projects_public;
 mod proto_connection_limit;
+mod public_project_details_on_real_db;
 mod pull_requests;
 mod rate_limit;
 mod registration_email_taken;

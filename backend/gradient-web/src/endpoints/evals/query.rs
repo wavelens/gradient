@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::access::{Caller, ProjectItemAccessRequirement};
+use crate::access::{Caller, ProjectItemAccessRequirement, can_view_project_people};
 use crate::authorization::{ApiKeyContext, MaybeApiKey, MaybeUser};
 use crate::error::{WebError, WebResult};
 use crate::extractors::{DependencyClosurePermit, Path, Query};
@@ -53,15 +53,18 @@ pub async fn get_evaluation(
     Extension(api_key): Extension<MaybeApiKey>,
     Path(evaluation_id): Path<EvaluationId>,
 ) -> WebResult<Json<BaseResponse<EvaluationResponse>>> {
+    let caller = Caller::from_user_and_api_key(&maybe_user, api_key.as_ref());
     let ctx = EvalAccessContext::load(
         &state.web_db,
         evaluation_id,
-        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
+        caller,
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
     .await?;
     let evaluation = ctx.evaluation;
+    let show_people =
+        can_view_project_people(&state.web_db, caller, api_key.as_ref(), ctx.project_id).await?;
 
     let commit_hash = by_id::<ECommit, _>(&state.web_db, evaluation.commit)
         .await?
@@ -120,14 +123,19 @@ pub async fn get_evaluation(
         evaluation.waiting_reason.as_ref(),
     );
 
-    let triggered_by = match evaluation.started_by {
+    let triggered_by = match evaluation.started_by.filter(|_| show_people) {
         Some(uid) => by_id::<EUser, _>(&state.web_db, uid).await?.map(|u| u.name),
         None => None,
     };
-    let started_by_key = load_started_by_keys(&state.web_db, std::slice::from_ref(&evaluation))
+    let evaluation_with_people = if show_people {
+        std::slice::from_ref(&evaluation)
+    } else {
+        &[]
+    };
+    let started_by_key = load_started_by_keys(&state.web_db, evaluation_with_people)
         .await?
         .remove(&evaluation.id);
-    let aborted_by = load_aborted_by_names(&state.web_db, std::slice::from_ref(&evaluation))
+    let aborted_by = load_aborted_by_names(&state.web_db, evaluation_with_people)
         .await?
         .remove(&evaluation.id);
     let expected_duration_ms = match evaluation.task.filter(|_| evaluation.status.is_active()) {

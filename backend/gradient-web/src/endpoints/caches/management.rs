@@ -64,7 +64,9 @@ fn build_cache_response_body_from_cache_row_owner_team_names_public_key_and_call
         pull_through: cache.pull_through,
         public_key,
         public: cache.public,
-        created_by: cache.created_by,
+        created_by: cache
+            .created_by
+            .filter(|_| cache_mask_grants(permissions, CachePermission::ViewCache)),
         created_at: cache.created_at,
         managed: cache.managed,
         can_edit: cache_mask_grants(permissions, CachePermission::ManageCacheSettings),
@@ -332,7 +334,10 @@ pub async fn get_public_caches(
     Ok(ok_json(
         caches
             .into_iter()
-            .map(gradient_api_types::Cache::from)
+            .map(|cache| gradient_api_types::Cache {
+                created_by: None,
+                ..cache.into()
+            })
             .collect(),
     ))
 }

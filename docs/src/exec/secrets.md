@@ -35,6 +35,10 @@ meta.gradient = {
 
 Pull requests from forks don't get secrets before maintainer approval of the head commit. See [Pull Request](../concepts/triggers.md#pull-request) for details. Maintainer approval releases secrets for that commit only.
 
+!!! warning "Outputs of Public Projects"
+
+    Anyone can read the logs and outputs of public project jobs. Gradient masks secret values in logs only. Gradient does not mask outputs. Never write secrets to outputs.
+
 ## 2. Set Project Secrets
 
 === "UI"

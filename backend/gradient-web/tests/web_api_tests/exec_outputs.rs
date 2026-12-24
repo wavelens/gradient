@@ -9,7 +9,7 @@ use gradient_entity::exec_job::ExecJobStatus;
 use gradient_entity::ids::{DerivationId, EntryPointId, EvaluationId, ExecJobId};
 use gradient_entity::{entry_point, exec_job, exec_job_output, project, project_access};
 use gradient_fixtures::mock::mock_db;
-use gradient_fixtures::rows::{eval_at, public_project, task, user};
+use gradient_fixtures::rows::{eval_at, public_project, superuser, task, user};
 use gradient_fixtures::test_date;
 use gradient_storage::NarStore;
 use gradient_test_support::state::TestState;
@@ -147,12 +147,14 @@ async fn an_outsider_cannot_read_a_private_jobs_outputs() {
 
 #[tokio::test]
 async fn the_job_page_lists_tokens_without_their_value() {
-    let db = with_job(mock_db(), vec![token_row(true)], public_project())
+    let (db, auth) = signed_in_as(superuser());
+    let db = with_job(db, vec![token_row(true)], public_project())
         .append_query_results([vec![output("a.txt", 3), output("b.txt", 4)]])
         .append_query_results([Vec::<Row>::new(), Vec::<Row>::new(), Vec::<Row>::new()]);
 
     let res = make_test_server(db.into_connection())
         .get(&format!("/api/v1/exec/{}", job_id()))
+        .add_header("authorization", auth)
         .await;
 
     res.assert_status_ok();

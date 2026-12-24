@@ -125,9 +125,11 @@ Per-worker CPU, memory, disk, upload and download history appear under **Project
 
 | Viewer | Visible Scope |
 |---|---|
-| Superuser | Everything |
-| Member | Full access to own and public projects. Other projects show infrastructure as counts only |
-| Signed out | Public project totals |
+| Superuser | Everything on the board |
+| Signed in | Jobs, workers and statistics of own projects. Jobs of public projects without worker names. Other projects show as counts only |
+| Signed out | Jobs and statistics of public projects without worker names. No counts of other projects |
+
+Public projects appear on the board only with the server option [`publicListing`](../reference/configuration.md) turned on. Members always see their projects.
 
 The resource tabs require build metrics from the workers. Enable them with [`services.gradient.worker.build.metrics`](../reference/configuration.md#workerbuild). Retention of these metrics is configured under [metrics pipeline and retention](../reference/configuration.md#metrics).
 

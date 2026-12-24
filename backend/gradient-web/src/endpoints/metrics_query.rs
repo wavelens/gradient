@@ -161,35 +161,25 @@ pub async fn get_metrics_query(
     }
 
     let gran = RollupGranularity::from_query_param(params.granularity.as_deref());
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
-
-    let project_filter: Option<Vec<String>> = match (&scope, params.project) {
-        (MetricsScope::All, Some(o)) => Some(vec![o.to_string()]),
-        (MetricsScope::All, None) => None,
-        (MetricsScope::Projects(projects), Some(o)) => {
-            let o = o.to_string();
-            if !projects.contains(&o) {
+    let project_list = match params.project {
+        Some(project) => {
+            let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+            if !scope.allows(&project) {
                 return Err(WebError::not_found(Resource::Metric));
             }
-
-            Some(vec![o])
+            Some(format!("'{project}'"))
         }
-        (MetricsScope::Projects(projects), None) => {
-            if projects.is_empty() {
-                return Ok(ok_json(vec![]));
-            }
-
-            Some(projects.clone())
-        }
+        None => MetricsScope::resolve_listed_projects(
+            &state.web_db,
+            &maybe_user,
+            state.config.server.public_listing,
+        )
+        .await?
+        .project_in_list(),
     };
-
-    let project_list = project_filter.as_ref().map(|projects| {
-        projects
-            .iter()
-            .map(|o| format!("'{o}'"))
-            .collect::<Vec<_>>()
-            .join(",")
-    });
+    if project_list.as_deref() == Some("") {
+        return Ok(ok_json(vec![]));
+    }
     let from = parse_ts(params.from.as_deref());
     let to = parse_ts(params.to.as_deref());
 

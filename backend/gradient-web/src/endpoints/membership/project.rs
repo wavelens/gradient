@@ -15,7 +15,7 @@ use crate::permissions::{
 };
 use crate::refusal::SharedRefusal;
 use crate::resource::Resource;
-use crate::scope::{Member, ProjectScope, Readable, Requires, RequiresUnmanaged, can};
+use crate::scope::{Member, ProjectScope, Requires, RequiresUnmanaged, can};
 pub use gradient_api_types::ProjectRoleOwner;
 use gradient_db::WebDb;
 use gradient_db::access::DirectMembershipsOfUser;
@@ -184,7 +184,7 @@ fn project_grant_row(
 
 impl Owner for ProjectOwner {
     type Id = ProjectId;
-    type ListMembersScope = ProjectScope<Readable>;
+    type ListMembersScope = ProjectScope<Member>;
     type ManageMembersScope = ProjectScope<RequiresUnmanaged<can::ManageMembers>>;
     type ListInvitationsScope = ProjectScope<Requires<can::ManageMembers>>;
     type ReadRolesScope = ProjectScope<Member>;

@@ -14,7 +14,20 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub enum MetricsScope {
     All,
-    Projects(Vec<String>),
+    Projects(CallerProjectAccess),
+}
+
+#[derive(Clone, Default)]
+pub struct CallerProjectAccess {
+    readable: Vec<String>,
+    member: Vec<String>,
+    signed_in: bool,
+}
+
+fn has_all_of(current: &[String], admitted: &[String]) -> bool {
+    admitted
+        .iter()
+        .all(|project| current.binary_search(project).is_ok())
 }
 
 impl MetricsScope {
@@ -22,23 +35,41 @@ impl MetricsScope {
         db: &impl ConnectionTrait,
         user: &Option<MUser>,
     ) -> Result<Self, WebError> {
+        Self::resolve_listed_projects(db, user, true).await
+    }
+
+    pub async fn resolve_listed_projects(
+        db: &impl ConnectionTrait,
+        user: &Option<MUser>,
+        public_listing: bool,
+    ) -> Result<Self, WebError> {
         if user.as_ref().is_some_and(|u| u.superuser) {
             return Ok(MetricsScope::All);
         }
 
-        let mut projects: Vec<String> = Vec::new();
-        for id in gradient_db::projects::public_ids(db).await? {
-            projects.push(id.to_string());
+        let mut readable: Vec<String> = Vec::new();
+        if public_listing {
+            for id in gradient_db::projects::public_ids(db).await? {
+                readable.push(id.to_string());
+            }
         }
+        let mut member: Vec<String> = Vec::new();
         if let Some(u) = user {
             for id in gradient_db::projects::ids_reachable_by(db, u.id).await? {
-                projects.push(id.to_string());
+                member.push(id.to_string());
             }
         }
 
-        projects.sort();
-        projects.dedup();
-        Ok(MetricsScope::Projects(projects))
+        readable.extend(member.iter().cloned());
+        readable.sort();
+        readable.dedup();
+        member.sort();
+        member.dedup();
+        Ok(MetricsScope::Projects(CallerProjectAccess {
+            readable,
+            member,
+            signed_in: user.is_some(),
+        }))
     }
 
     pub async fn recheck_metrics_scope_still_visible(
@@ -56,9 +87,27 @@ impl MetricsScope {
         match (self, current) {
             (_, MetricsScope::All) => false,
             (MetricsScope::All, MetricsScope::Projects(_)) => true,
-            (MetricsScope::Projects(admitted), MetricsScope::Projects(current)) => admitted
-                .iter()
-                .any(|project| current.binary_search(project).is_err()),
+            (MetricsScope::Projects(admitted), MetricsScope::Projects(current)) => {
+                !has_all_of(&current.readable, &admitted.readable)
+                    || !has_all_of(&current.member, &admitted.member)
+            }
+        }
+    }
+
+    pub fn restrict_to_member_projects(&self) -> Self {
+        match self {
+            MetricsScope::All => MetricsScope::All,
+            MetricsScope::Projects(access) => MetricsScope::Projects(CallerProjectAccess {
+                readable: access.member.clone(),
+                ..access.clone()
+            }),
+        }
+    }
+
+    pub fn can_see_all_project_counts(&self) -> bool {
+        match self {
+            MetricsScope::All => true,
+            MetricsScope::Projects(access) => access.signed_in,
         }
     }
 
@@ -69,7 +118,7 @@ impl MetricsScope {
     pub fn allows(&self, project: &Uuid) -> bool {
         match self {
             MetricsScope::All => true,
-            MetricsScope::Projects(projects) => projects.contains(&project.to_string()),
+            MetricsScope::Projects(access) => access.readable.contains(&project.to_string()),
         }
     }
 
@@ -89,17 +138,22 @@ impl MetricsScope {
     pub fn project_ids(&self) -> Option<Vec<Uuid>> {
         match self {
             MetricsScope::All => None,
-            MetricsScope::Projects(projects) => {
-                Some(projects.iter().filter_map(|p| p.parse().ok()).collect())
-            }
+            MetricsScope::Projects(access) => Some(
+                access
+                    .readable
+                    .iter()
+                    .filter_map(|p| p.parse().ok())
+                    .collect(),
+            ),
         }
     }
 
     pub fn project_in_list(&self) -> Option<String> {
         match self {
             MetricsScope::All => None,
-            MetricsScope::Projects(projects) => Some(
-                projects
+            MetricsScope::Projects(access) => Some(
+                access
+                    .readable
                     .iter()
                     .map(|o| format!("'{o}'"))
                     .collect::<Vec<_>>()
@@ -110,21 +164,76 @@ impl MetricsScope {
 }
 
 #[cfg(test)]
+impl CallerProjectAccess {
+    pub fn member_of(mut projects: Vec<String>) -> Self {
+        projects.sort();
+        Self {
+            readable: projects.clone(),
+            member: projects,
+            signed_in: true,
+        }
+    }
+
+    pub fn visitor_of(mut projects: Vec<String>) -> Self {
+        projects.sort();
+        Self {
+            readable: projects,
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gradient_types::ids::ProjectId;
     use std::collections::HashSet;
+
+    fn member_of(projects: Vec<String>) -> MetricsScope {
+        MetricsScope::Projects(CallerProjectAccess::member_of(projects))
+    }
+
+    fn visitor_of(projects: Vec<String>) -> MetricsScope {
+        MetricsScope::Projects(CallerProjectAccess::visitor_of(projects))
+    }
+
+    #[tokio::test]
+    async fn lists_leave_public_projects_out_without_public_listing() {
+        use gradient_fixtures::rows;
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        gradient_db::rows::insert::<gradient_types::EUser, _>(&conn, rows::user())
+            .await
+            .expect("the user is written");
+        let public = rows::public_project();
+        gradient_db::rows::insert::<gradient_types::EProject, _>(&conn, public.clone())
+            .await
+            .expect("the project is written");
+        let project = Uuid::from(public.id);
+
+        for user in [None, Some(rows::user())] {
+            let listed = MetricsScope::resolve_listed_projects(&conn, &user, true).await;
+            assert!(listed.expect("a scope").allows(&project));
+            let hidden = MetricsScope::resolve_listed_projects(&conn, &user, false).await;
+            assert!(!hidden.expect("a scope").allows(&project));
+            let direct = MetricsScope::resolve(&conn, &user).await.expect("a scope");
+            assert!(direct.allows(&project));
+            assert!(!direct.restrict_to_member_projects().allows(&project));
+            assert_eq!(direct.can_see_all_project_counts(), user.is_some());
+        }
+        db.finish().await;
+    }
 
     #[test]
     fn a_worker_is_seen_through_any_project_it_serves_and_names_only_those() {
         let mine = ProjectId::now_v7();
         let other = ProjectId::now_v7();
         let peers = ProjectAccess::OnlyListedProjects(HashSet::from([mine, other]));
-        let member = MetricsScope::Projects(vec![Uuid::from(mine).to_string()]);
+        let member = member_of(vec![Uuid::from(mine).to_string()]);
 
         assert_eq!(member.worker_projects(&peers), Some(vec![Uuid::from(mine)]));
         assert_eq!(
-            MetricsScope::Projects(vec![Uuid::now_v7().to_string()]).worker_projects(&peers),
+            member_of(vec![Uuid::now_v7().to_string()]).worker_projects(&peers),
             None
         );
     }
@@ -133,32 +242,24 @@ mod tests {
     fn project_set_that_lost_projects_narrows_admitted_metrics_scope() {
         let mut ids: Vec<String> = (0..3).map(|_| Uuid::now_v7().to_string()).collect();
         ids.sort();
-        let admitted = MetricsScope::Projects(ids[..2].to_vec());
+        let admitted = member_of(ids[..2].to_vec());
 
         assert!(
-            admitted.some_admitted_projects_are_no_longer_visible(&MetricsScope::Projects(
-                ids[..1].to_vec()
-            ))
+            admitted.some_admitted_projects_are_no_longer_visible(&member_of(ids[..1].to_vec()))
         );
         assert!(
-            admitted.some_admitted_projects_are_no_longer_visible(&MetricsScope::Projects(
-                ids[1..].to_vec()
-            ))
+            admitted.some_admitted_projects_are_no_longer_visible(&member_of(ids[1..].to_vec()))
+        );
+        assert!(!admitted.some_admitted_projects_are_no_longer_visible(&member_of(ids.clone())));
+        assert!(
+            !admitted.some_admitted_projects_are_no_longer_visible(&member_of(ids[..2].to_vec()))
         );
         assert!(
-            !admitted
-                .some_admitted_projects_are_no_longer_visible(&MetricsScope::Projects(ids.clone()))
-        );
-        assert!(
-            !admitted.some_admitted_projects_are_no_longer_visible(&MetricsScope::Projects(
-                ids[..2].to_vec()
-            ))
+            admitted.some_admitted_projects_are_no_longer_visible(&visitor_of(ids.clone())),
+            "a lost membership ends a stream that shows worker names"
         );
         assert!(!admitted.some_admitted_projects_are_no_longer_visible(&MetricsScope::All));
-        assert!(
-            MetricsScope::All
-                .some_admitted_projects_are_no_longer_visible(&MetricsScope::Projects(ids))
-        );
+        assert!(MetricsScope::All.some_admitted_projects_are_no_longer_visible(&member_of(ids)));
     }
 
     #[test]
@@ -168,7 +269,7 @@ mod tests {
             Some(vec![])
         );
         assert_eq!(
-            MetricsScope::Projects(vec![]).worker_projects(&ProjectAccess::AllProjects),
+            member_of(vec![]).worker_projects(&ProjectAccess::AllProjects),
             None
         );
     }

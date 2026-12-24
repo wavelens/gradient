@@ -150,7 +150,7 @@ fn append_exec_job_row_of_task_to_mock_database(
 
 fn without_worker_names(db: MockDatabase) -> MockDatabase {
     let empty = Vec::<BTreeMap<String, sea_orm::Value>>::new;
-    db.append_query_results([empty(), empty(), empty()])
+    db.append_query_results([empty(), empty()])
 }
 
 fn without_timeline_or_cluster(db: MockDatabase) -> MockDatabase {
@@ -205,13 +205,15 @@ async fn an_exec_job_shows_its_wait_reason_and_attempts() {
 
 #[tokio::test]
 async fn a_started_exec_job_names_the_worker_of_its_attempt() {
-    let db = with_job(mock_db(), ExecJobStatus::Running)
+    let (db, auth) = signed_in_as(superuser());
+    let db = with_job(db, ExecJobStatus::Running)
         .append_query_results([vec![public_project()]])
         .append_query_results([Vec::<exec_job_output::Model>::new()]);
     let db = without_timeline_or_cluster(db);
 
     let res = make_test_server(db.into_connection())
         .get(&format!("/api/v1/exec/{}", job_id()))
+        .add_header("authorization", auth)
         .await;
 
     res.assert_status_ok();
@@ -741,12 +743,14 @@ fn with_two_nodes_and_attempts(
 
 #[tokio::test]
 async fn a_two_node_job_lists_both_nodes() {
+    let (db, auth) = signed_in_as(superuser());
     let db = without_timeline_or_cluster(
-        with_two_nodes(mock_db()).append_query_results([Vec::<exec_job_output::Model>::new()]),
+        with_two_nodes(db).append_query_results([Vec::<exec_job_output::Model>::new()]),
     );
 
     let res = make_test_server(db.into_connection())
         .get(&format!("/api/v1/exec/{}", node_id(0)))
+        .add_header("authorization", auth)
         .await;
 
     res.assert_status_ok();
@@ -781,13 +785,15 @@ async fn a_node_row_id_answers_the_same_job() {
 #[tokio::test]
 async fn a_two_node_job_names_its_cluster_job() {
     let cluster = ClusterJobId::new(Uuid::from_u128(0xc1));
+    let (db, auth) = signed_in_as(superuser());
     let db = in_cluster(
-        with_two_nodes(mock_db()).append_query_results([Vec::<exec_job_output::Model>::new()]),
+        with_two_nodes(db).append_query_results([Vec::<exec_job_output::Model>::new()]),
         cluster,
     );
 
     let res = make_test_server(db.into_connection())
         .get(&format!("/api/v1/exec/{}", node_id(0)))
+        .add_header("authorization", auth)
         .await;
 
     res.assert_status_ok();

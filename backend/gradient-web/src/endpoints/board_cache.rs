@@ -43,7 +43,7 @@ const SNAPSHOT_EVENT: &str = "board.cache";
 const MIN_SNAPSHOT_GAP: Duration = Duration::from_secs(2);
 const BUSIEST_CACHES: usize = 10;
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Serialize, Default, utoipa::ToSchema)]
 pub struct CacheTotals {
     pub bytes: i64,
     pub nar_bytes: i64,
@@ -78,6 +78,17 @@ pub struct BoardCacheStats {
     pub traffic: Vec<SeriesPoint>,
     pub storage: Vec<SeriesPoint>,
     pub caches: Vec<BoardCacheTraffic>,
+}
+
+impl BoardCacheStats {
+    fn keep_only_caches(self) -> Self {
+        Self {
+            totals: CacheTotals::default(),
+            traffic: vec![],
+            storage: vec![],
+            caches: self.caches,
+        }
+    }
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -136,6 +147,11 @@ pub async fn get_board_cache(
         &visible,
     )
     .await?;
+    let stats = if maybe_user.is_some() {
+        stats
+    } else {
+        stats.keep_only_caches()
+    };
     Ok(ok_json(stats))
 }
 
@@ -154,7 +170,12 @@ pub async fn get_board_upstream_caches(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Query(params): Query<WindowParams>,
 ) -> WebResult<Json<BaseResponse<BoardUpstreamCacheStats>>> {
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
     let upstream = upstream_caches(&state.web_db, &scope, window_clause(&params)).await?;
     Ok(ok_json(upstream))
 }
@@ -177,7 +198,12 @@ pub async fn cache_live_ws(
     Query(TrafficParams { traffic }): Query<TrafficParams>,
     credentials: WebSocketUpgradeCredentialRecheckRequestExtractor,
 ) -> WebResult<Response> {
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &maybe_user,
+        state.config.server.public_listing,
+    )
+    .await?;
     let db = state.web_db.clone();
     let admitted = scope.clone();
     let guard = credentials.watch_caller_access_with_recheck(Method::GET, move |user, _| {
@@ -400,7 +426,11 @@ impl CacheFeed {
         let obs = collect(&self.db, self.started_at, &self.admission, &self.scheduler).await?;
         let stats = cache_stats(&self.db, &obs, self.window, self.traffic, &self.visible).await?;
         let snapshot = BoardCacheSnapshot {
-            stats,
+            stats: if self.scope.can_see_all_project_counts() {
+                stats
+            } else {
+                stats.keep_only_caches()
+            },
             upstream: upstream_caches(&self.db, &self.scope, self.window).await?,
         };
         Ok(serde_json::to_value(snapshot).unwrap_or_default())

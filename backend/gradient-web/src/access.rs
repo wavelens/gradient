@@ -447,6 +447,32 @@ pub async fn can_view_project(
     has_permission(db, user_id, project_id, Permission::ViewProject, api_key).await
 }
 
+pub async fn can_view_project_people(
+    db: &WebDb,
+    caller: Caller<'_>,
+    api_key: Option<&ApiKeyContext>,
+    project_id: ProjectId,
+) -> WebResult<bool> {
+    if matches!(caller, Caller::User(user) if user.superuser) {
+        return Ok(true);
+    }
+    let mask = caller_project_mask(db, caller, project_id, api_key).await?;
+    Ok(mask_grants(mask, Permission::ViewProject))
+}
+
+pub async fn can_view_cache_people(
+    db: &WebDb,
+    caller: Caller<'_>,
+    api_key: Option<&ApiKeyContext>,
+    cache_id: CacheId,
+) -> WebResult<bool> {
+    if matches!(caller, Caller::User(user) if user.superuser) {
+        return Ok(true);
+    }
+    let mask = caller_cache_mask(db, caller, cache_id, api_key).await?;
+    Ok(cache_mask_grants(mask, CachePermission::ViewCache))
+}
+
 pub async fn load_project_membership(
     db: &WebDb,
     user_id: UserId,

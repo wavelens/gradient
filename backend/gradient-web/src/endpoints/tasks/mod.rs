@@ -129,7 +129,9 @@ pub fn build_task_response_from_task_row_latest_evaluation_recent_evaluation_bar
         last_evaluation_status: latest_evaluation.map(|e| e.status),
         recent_evaluations,
         force_evaluation: task.force_evaluation,
-        created_by: task.created_by,
+        created_by: task
+            .created_by
+            .filter(|_| mask_grants(permissions, Permission::ViewProject)),
         created_at: task.created_at,
         managed: task.managed,
         keep_evaluations: task.keep_evaluations,

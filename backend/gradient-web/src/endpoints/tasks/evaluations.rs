@@ -12,7 +12,7 @@ use super::{
 };
 use crate::access::{
     Caller, ProjectItemAccessRequirement, ProjectItemLocation, caller_project_mask,
-    can_access_project_resource,
+    can_access_project_resource, can_view_project_people,
 };
 use crate::api_spec::{Binary, TaskPath};
 use crate::audit::Audit;
@@ -78,6 +78,7 @@ pub(super) async fn evaluations_to_summaries(
     web_db: &WebDb,
     memory: &InstanceMemory,
     evaluations: Vec<MEvaluation>,
+    show_people: bool,
 ) -> Result<Vec<EvaluationSummary>, WebError> {
     if evaluations.is_empty() {
         return Ok(Vec::new());
@@ -96,14 +97,22 @@ pub(super) async fn evaluations_to_summaries(
     let commit_ids: Vec<CommitId> = evaluations.iter().map(|e| e.commit).collect();
     let commits: HashMap<CommitId, MCommit> = by_ids::<ECommit, _>(db, &commit_ids).await?;
 
-    let user_ids: Vec<UserId> = evaluations.iter().filter_map(|e| e.started_by).collect();
+    let evaluations_with_people = if show_people {
+        evaluations.as_slice()
+    } else {
+        &[]
+    };
+    let user_ids: Vec<UserId> = evaluations_with_people
+        .iter()
+        .filter_map(|e| e.started_by)
+        .collect();
     let user_names: HashMap<UserId, String> = by_ids::<EUser, _>(db, &user_ids)
         .await?
         .into_iter()
         .map(|(id, u)| (id, u.name))
         .collect();
-    let mut started_by_keys = load_started_by_keys(db, &evaluations).await?;
-    let mut aborted_by_names = load_aborted_by_names(db, &evaluations).await?;
+    let mut started_by_keys = load_started_by_keys(db, evaluations_with_people).await?;
+    let mut aborted_by_names = load_aborted_by_names(db, evaluations_with_people).await?;
 
     let status_counts = gradient_db::task_board::cached_build_status_counts(
         db,
@@ -518,7 +527,13 @@ async fn evaluate_commit(
     responses((status = OK, description = "List of evaluation summaries", body = Vec<EvaluationSummary>), WebError)
 )]
 pub async fn get_task_evaluations(
-    TaskScope { task, .. }: TaskScope<Readable>,
+    TaskScope {
+        project,
+        task,
+        user: maybe_user,
+        api_key,
+        ..
+    }: TaskScope<Readable>,
     state: State<Arc<ServerState>>,
     Query(params): Query<EvaluationsQuery>,
 ) -> WebResult<Json<BaseResponse<Vec<EvaluationSummary>>>> {
@@ -586,7 +601,16 @@ pub async fn get_task_evaluations(
         }
     };
 
-    let summaries = evaluations_to_summaries(&state.0.web_db, &state.0.memory, evaluations).await?;
+    let show_people = can_view_project_people(
+        &state.web_db,
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
+        api_key.as_ref(),
+        project.id,
+    )
+    .await?;
+    let summaries =
+        evaluations_to_summaries(&state.0.web_db, &state.0.memory, evaluations, show_people)
+            .await?;
 
     Ok(ok_json(summaries))
 }
@@ -613,8 +637,12 @@ pub async fn get_task_details(
 ) -> WebResult<Json<BaseResponse<TaskDetailsResponse>>> {
     let evaluations = gradient_db::evaluations::latest_of_task(&state.web_db, task.id, 10).await?;
 
+    let caller = Caller::from_user_and_api_key(&maybe_user, api_key.as_ref());
+    let show_people =
+        can_view_project_people(&state.web_db, caller, api_key.as_ref(), project.id).await?;
     let evaluation_summaries =
-        evaluations_to_summaries(&state.0.web_db, &state.0.memory, evaluations).await?;
+        evaluations_to_summaries(&state.0.web_db, &state.0.memory, evaluations, show_people)
+            .await?;
 
     let (building, queued) =
         gradient_db::task_board::task_queue_summary(&state.web_db, task.id).await?;

@@ -66,6 +66,7 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                     projects::settings::delete_project_public
                 ))
                 .routes(routes!(
+                    membership::endpoints::project::list_members,
                     membership::endpoints::project::add_member,
                     membership::endpoints::project::change_role,
                     membership::endpoints::project::remove_member
@@ -513,7 +514,6 @@ pub(crate) fn optional_api() -> OpenApiRouter<Arc<ServerState>> {
             OpenApiRouter::new()
                 .routes(routes!(user::get))
                 .routes(routes!(notices::handlers::list_visible_project_notices))
-                .routes(routes!(membership::endpoints::project::list_members))
                 .routes(routes!(tasks::management::get))
                 .routes(routes!(tasks::evaluations::get_task_details))
                 .routes(routes!(tasks::channel::get_task_channel))

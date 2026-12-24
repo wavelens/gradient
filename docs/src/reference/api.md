@@ -98,7 +98,7 @@ Each path below upgrades to a WebSocket. On every resource change, the server pu
 | `/tasks/{project}/{task}/live` | `evaluation.<phase>`, `evaluation.progress`, `evaluation.activity` and `build.status_changed` for the task's evaluations |
 | `/evals/{evaluation}/live` | The same set, scoped to one evaluation |
 | `/builds/{build}/live` | `evaluation.<phase>`, `evaluation.progress` and `build.status_changed` for the build's evaluation, plus `build.progress` with the phase, bytes and paths of the build's transfers |
-| `/board/live` | `worker.queue_depth`, `worker.job_dispatched`, `worker.connected` and `worker.disconnected`, restricted to superusers |
+| `/board/live` | `worker.queue_depth`, `worker.job_dispatched`, `worker.connected` and `worker.disconnected`. Superusers get every event. Other callers get job starts of visible projects, without the score. Worker ids and connections need membership in a project of the worker. Queue counts need a signed-in user |
 | `/board/cache/live` | `board.cache` with the full cache statistics and upstream caches, at most one frame per 2 seconds and only after a change |
 
 ## Binary Cache

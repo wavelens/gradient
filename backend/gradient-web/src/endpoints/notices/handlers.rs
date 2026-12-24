@@ -119,7 +119,16 @@ async fn owned_notice(
 
 async fn visible(db: &impl ConnectionTrait, filter: NoticeOwner) -> NoticeList {
     let rows = gradient_db::notices::visible_notices(db, filter, gradient_types::now()).await?;
-    Ok(ok_json(notice_rows_to_responses(db, rows).await?))
+    let without_authors = rows
+        .into_iter()
+        .map(|row| MNotice {
+            created_by: None,
+            ..row
+        })
+        .collect();
+    Ok(ok_json(
+        notice_rows_to_responses(db, without_authors).await?,
+    ))
 }
 
 #[utoipa::path(

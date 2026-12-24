@@ -54,11 +54,9 @@ pub struct ServerArgs {
     #[arg(default_value = "/run/credentials/gradient-server")]
     pub credentials_dir: PathBuf,
     /// Whether to list public projects and caches to everyone. Set this option to `false` for `404`
-    /// from `GET /api/v1/projects/public` and `GET /api/v1/caches/public`. Search operations skip
-    /// public items. These items don't have the user's membership, share, subscription, or star.
-    /// Cache dashboards skip public caches. These caches don't have membership, share, or
-    /// subscription. Stars, dashboards, and direct links still work for public projects, tasks, and
-    /// caches.
+    /// from `GET /api/v1/projects/public` and `GET /api/v1/caches/public`. Search, the job board
+    /// and the statistics of the job board skip public items without the user's membership, share,
+    /// subscription or star. Direct links to public projects, tasks and caches continue to work.
     #[arg(default_value = "true")]
     pub public_listing: bool,
     /// Days to keep job assignment records, finished deliveries, worker connection history,

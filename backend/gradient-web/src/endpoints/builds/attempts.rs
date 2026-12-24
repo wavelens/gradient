@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::access::{Caller, ProjectItemAccessRequirement};
+use crate::access::{Caller, ProjectItemAccessRequirement, can_view_project_people};
 use crate::authorization::{MaybeApiKey, MaybeUser};
 use crate::error::WebResult;
 use crate::extractors::Path;
@@ -47,20 +47,18 @@ pub async fn list_build_attempts(
     Extension(api_key): Extension<MaybeApiKey>,
     Path(build_id): Path<BuildJobId>,
 ) -> WebResult<Json<BaseResponse<Vec<BuildAttemptResponse>>>> {
+    let caller = Caller::from_user_and_api_key(&maybe_user, api_key.as_ref());
     let ctx = BuildAccessContext::load(
         &state.web_db,
         build_id,
-        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
+        caller,
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
     .await?;
-    let attempts = load_build_attempts_with_jobs(&state.web_db, ctx.shared_build.id).await?;
-    let scope = if state.config.trust.isolate_projects {
-        MetricsScope::resolve(&state.web_db, &maybe_user).await?
-    } else {
-        MetricsScope::All
-    };
+    let show_worker =
+        can_view_project_people(&state.web_db, caller, api_key.as_ref(), ctx.project.id).await?;
+    let attempts = load_build_attempts_with_worker_ids(&state.web_db, ctx.shared_build.id).await?;
 
     Ok(ok_json(
         attempts
@@ -72,9 +70,7 @@ pub async fn list_build_attempts(
                 reason: attempt.reason,
                 started_at: attempt.build_started_at,
                 finished_at: attempt.build_finished_at,
-                worker: job
-                    .filter(|job| scope.allows(&job.project.into()))
-                    .map(|job| job.worker_id),
+                worker: worker.filter(|_| show_worker),
             })
             .collect(),
     ))

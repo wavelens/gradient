@@ -42,7 +42,12 @@ pub async fn get_activity(
     Extension(user): Extension<MUser>,
     Query(query): Query<ActivityQuery>,
 ) -> WebResult<Json<BaseResponse<Activity>>> {
-    let scope = MetricsScope::resolve(&state.web_db, &Some(user)).await?;
+    let scope = MetricsScope::resolve_listed_projects(
+        &state.web_db,
+        &Some(user),
+        state.config.server.public_listing,
+    )
+    .await?;
     let filter = scope.project_in_list();
     Ok(ok_json(Activity {
         days: activity(

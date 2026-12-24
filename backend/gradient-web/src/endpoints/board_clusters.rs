@@ -132,7 +132,7 @@ pub async fn get_cluster_job(
     Path(id): Path<Uuid>,
 ) -> WebResult<Json<BaseResponse<ClusterJobDetail>>> {
     let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
-    let view = cluster_job_view(&state.web_db, ClusterJobId::from(id))
+    let mut view = cluster_job_view(&state.web_db, ClusterJobId::from(id))
         .await?
         .ok_or_else(|| WebError::not_found(Resource::Job))?;
     let project_id = view
@@ -151,9 +151,15 @@ pub async fn get_cluster_job(
         .filter_map(|m| m.exec_job.map(JobSubject::Exec));
     let subject = cluster_subject(&view);
     let subjects = JobSubjects::load(&state.web_db, member_exec_jobs.chain(subject)).await?;
+    let members = scope.restrict_to_member_projects();
+    if !members.allows(&project_id) {
+        for assignment in &mut view.assignments {
+            assignment.worker_id.clear();
+        }
+    }
     let worker_names = WorkerNames::load(
         &state.web_db,
-        &scope,
+        &members,
         view.assignments.iter().map(|j| j.worker_id.clone()),
     )
     .await?;

@@ -396,6 +396,14 @@ Changes that give code or people access to project secrets need the new project 
 - Job tokens can only read from the gRPC store. Uploads and builds over `grpc://` with a job token fail. `gradient build` in a job still works.
 - An API key of a project can read the private caches that the project can read. Downloads need no separate cache permission on the key.
 
+### Public Projects and Caches
+
+- Public projects and caches hide person names, worker names, addresses, secret names and SSH commands from visitors. Only project members and superusers can see them. Affected API fields become empty or `null`.
+- The member list of a public project needs membership in the project. Other callers get `404` or `401`.
+- Signed-out visitors don't see instance totals on the job board.
+- The job board and its statistics leave out public projects after a change of `publicListing` to `false`.
+- Projects with a write-only subscription to a cache give members no read access to that cache in lists, search, or totals. Inactive caches follow the same rule.
+
 ### Flake Inputs on Workers
 
 - Flake inputs no longer use logins of the worker host. Workers ignore `access-tokens` in `nix.conf`, netrc files, SSH keys, SSH agents, `ssh_config`, Git config and `.hgrc` of the host for flake inputs.

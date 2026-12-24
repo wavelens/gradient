@@ -258,7 +258,7 @@ async fn successful_build_log_is_returned_exactly_as_stored() {
 }
 
 #[tokio::test]
-async fn get_build_attempts_lists_both_attempts_oldest_first_with_outcome_and_worker_id() {
+async fn get_build_attempts_lists_both_attempts_oldest_first_with_outcome() {
     let res = server_with_failed_and_retried_attempts(
         mock_database_connection_with_build_access_check_rows(BuildStatus::Completed),
     )
@@ -284,7 +284,7 @@ async fn get_build_attempts_lists_both_attempts_oldest_first_with_outcome_and_wo
         summary,
         vec![
             (1, "Failed", Some("BuilderNonzero"), None),
-            (2, "Built", None, Some("worker-2")),
+            (2, "Built", None, None),
         ]
     );
 }
