@@ -97,11 +97,11 @@ export class AuthService {
   }
 
   requestPasswordReset(data: PasswordResetRequest) {
-    return this.api.post<string>('auth/password-reset/request', data);
+    return this.api.post<string>(apiPath`auth/password-reset/request`, data);
   }
 
   resetPassword(data: ResetPasswordRequest) {
-    return this.api.post<string>('auth/password-reset', data, asSectionRequest());
+    return this.api.post<string>(apiPath`auth/password-reset`, data, asSectionRequest());
   }
 
   /**

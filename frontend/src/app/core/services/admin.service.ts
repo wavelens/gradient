@@ -50,7 +50,7 @@ export class AdminService {
   }
 
   setUserActive(user: string, active: boolean): Observable<UserAccessSummary> {
-    return this.api.patch<UserAccessSummary>(`users/${encodeURIComponent(user)}`, { active });
+    return this.api.patch<UserAccessSummary>(apiPath`users/${user}`, { active });
   }
 
   removeUserMembershipsAndInvitationsAndReturnCounts(user: string): Observable<RevokedUserAccessCounts> {

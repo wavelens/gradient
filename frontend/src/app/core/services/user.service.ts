@@ -38,7 +38,7 @@ export class UserService {
   }
 
   changePassword(data: ChangeUserPasswordRequest): Observable<string> {
-    return this.api.put<string>('user/password', data);
+    return this.api.put<string>(apiPath`user/password`, data);
   }
 
   deleteUser(confirmation: DeleteUserRequest): Observable<string> {
