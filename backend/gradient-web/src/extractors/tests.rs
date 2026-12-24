@@ -150,3 +150,18 @@ async fn unparsable_query_string_is_bad_request() {
         Ok(_) => panic!("query string was accepted"),
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn dependency_closure_permit_is_refused_while_all_are_taken() {
+    let state = gradient_test_support::state::TestState::new().build();
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(DependencyClosurePermit::acquire(&state).await.unwrap());
+    }
+
+    let refused = DependencyClosurePermit::acquire(&state).await.err();
+
+    assert!(matches!(refused, Some(WebError::DependencyWalkBusy { .. })));
+    held.pop();
+    assert!(DependencyClosurePermit::acquire(&state).await.is_ok());
+}

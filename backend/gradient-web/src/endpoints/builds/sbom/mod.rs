@@ -7,7 +7,7 @@
 use crate::access::{Caller, ProjectItemAccessRequirement};
 mod document;
 
-use crate::extractors::Path;
+use crate::extractors::{DependencyClosurePermit, Path};
 use anyhow::Context;
 use axum::Extension;
 use axum::body::Body;
@@ -49,6 +49,7 @@ pub async fn get_build_sbom(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(build_id): Path<BuildJobId>,
+    _permit: DependencyClosurePermit,
 ) -> WebResult<Response> {
     let ctx = BuildAccessContext::load(
         &state.web_db,

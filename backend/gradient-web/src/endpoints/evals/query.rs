@@ -7,7 +7,7 @@
 use crate::access::{Caller, ProjectItemAccessRequirement};
 use crate::authorization::{ApiKeyContext, MaybeApiKey, MaybeUser};
 use crate::error::{WebError, WebResult};
-use crate::extractors::{Path, Query};
+use crate::extractors::{DependencyClosurePermit, Path, Query};
 use crate::helpers::ok_json;
 use crate::resource::Resource;
 use crate::store_paths::original_text;
@@ -308,6 +308,7 @@ pub async fn get_evaluation_builds(
                 .await?
                 .ok_or_else(|| WebError::not_found(Resource::Build))?
                 .derivation;
+        let _permit = DependencyClosurePermit::acquire(&state).await?;
         let allowed =
             gradient_db::graph::closure::reachable_through_build_inputs(&state.web_db, &[root])
                 .await?;

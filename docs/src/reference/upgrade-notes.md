@@ -203,6 +203,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Stored paths with a file path longer than 4096 bytes have no file listing and no single file downloads.
 - Servers accept at most 64 concurrent uploads over HTTP. Additional uploads wait 30 seconds and then receive `503` with `Retry-After`. Uploads end with an error after 60 seconds without data, or with an average speed below 16 KiB/s after the first minute.
 - NARs uploaded over HTTP can have an unpacked size of at most 128 times `services.gradient.nar.maxUploadSize`, 64 GiB by default.
+- Each server can compute up to 8 closure pages, SBOM pages and pages for task metrics at the same time. Further requests wait 10 seconds and can then get `503` with `Retry-After`.
 
 ### Signed Paths
 

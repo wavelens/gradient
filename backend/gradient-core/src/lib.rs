@@ -564,6 +564,7 @@ pub async fn init_state(
             nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads)),
             cache_nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads.div_ceil(2))),
             file_downloads: Arc::new(tokio::sync::Semaphore::new(64)),
+            dependency_closure_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             upload_request_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
             upload_admission: gradient_storage::admission::UploadAdmission::new(upload_limits),
             upload_capacity: Default::default(),

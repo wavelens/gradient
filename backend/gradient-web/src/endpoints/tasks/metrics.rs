@@ -6,7 +6,7 @@
 
 use crate::endpoints::builds::closure::sum_output_sizes;
 use crate::error::{WebError, WebResult};
-use crate::extractors::Query;
+use crate::extractors::{DependencyClosurePermit, Query};
 use crate::helpers::ok_json;
 use crate::resource::Resource;
 use crate::scope::{Readable, TaskScope};
@@ -41,6 +41,7 @@ use std::sync::Arc;
 pub async fn get_task_metrics(
     TaskScope { task, .. }: TaskScope<Readable>,
     state: State<Arc<ServerState>>,
+    _permit: DependencyClosurePermit,
 ) -> WebResult<Json<BaseResponse<TaskMetricsResponse>>> {
     let reader = StorePathContentVariantReader::Project(task.project);
     let evaluations = gradient_db::evaluations::get_newest_completed_or_failed_task_evaluations(
@@ -181,6 +182,7 @@ pub async fn get_entry_point_metrics(
     TaskScope { task, .. }: TaskScope<Readable>,
     state: State<Arc<ServerState>>,
     Query(params): Query<EntryPointMetricsQuery>,
+    _permit: DependencyClosurePermit,
 ) -> WebResult<Json<BaseResponse<EntryPointMetricsResponse>>> {
     let reader = StorePathContentVariantReader::Project(task.project);
     let entry_points = gradient_db::entry_points::newest_entry_points_for_task_attribute_path(
@@ -396,8 +398,9 @@ mod tests {
 pub async fn task_evaluation_metrics(
     scope: TaskScope<Readable>,
     state: State<Arc<ServerState>>,
+    permit: DependencyClosurePermit,
 ) -> WebResult<Json<BaseResponse<TaskMetricsResponse>>> {
-    get_task_metrics(scope, state).await
+    get_task_metrics(scope, state, permit).await
 }
 
 #[utoipa::path(
@@ -414,6 +417,7 @@ pub async fn task_entry_point_metrics(
     scope: TaskScope<Readable>,
     state: State<Arc<ServerState>>,
     query: Query<EntryPointMetricsQuery>,
+    permit: DependencyClosurePermit,
 ) -> WebResult<Json<BaseResponse<EntryPointMetricsResponse>>> {
-    get_entry_point_metrics(scope, state, query).await
+    get_entry_point_metrics(scope, state, query, permit).await
 }

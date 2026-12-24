@@ -8,7 +8,7 @@ use crate::access::{Caller, ProjectItemAccessRequirement};
 use crate::authorization::{MaybeApiKey, MaybeUser};
 use crate::endpoints::evals::EvalAccessContext;
 use crate::error::{WebError, WebResult};
-use crate::extractors::Path;
+use crate::extractors::{DependencyClosurePermit, Path};
 use crate::helpers::ok_json;
 use crate::store_paths::original_text;
 use axum::extract::State;
@@ -245,6 +245,7 @@ pub async fn get_build_closure(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(build_id): Path<BuildJobId>,
+    _permit: DependencyClosurePermit,
 ) -> WebResult<Json<BaseResponse<ClosureGraph>>> {
     let ctx = BuildAccessContext::load(
         &state.web_db,
@@ -281,6 +282,7 @@ pub async fn get_eval_closure(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(evaluation_id): Path<EvaluationId>,
+    _permit: DependencyClosurePermit,
 ) -> WebResult<Json<BaseResponse<ClosureGraph>>> {
     let ctx = EvalAccessContext::load(
         &state.web_db,
@@ -368,6 +370,7 @@ pub async fn get_build_runtime_closure(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(build_id): Path<BuildJobId>,
+    _permit: DependencyClosurePermit,
 ) -> WebResult<Json<BaseResponse<ClosureGraph>>> {
     let ctx = BuildAccessContext::load(
         &state.web_db,
@@ -410,6 +413,7 @@ pub async fn get_eval_runtime_closure(
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(evaluation_id): Path<EvaluationId>,
+    _permit: DependencyClosurePermit,
 ) -> WebResult<Json<BaseResponse<ClosureGraph>>> {
     let ctx = EvalAccessContext::load(
         &state.web_db,

@@ -8,7 +8,11 @@ use crate::error::WebError;
 use axum::Json;
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
+use gradient_core::ServerState;
 use serde::de::DeserializeOwned;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::OwnedSemaphorePermit;
 
 pub struct JsonBody<T>(pub T);
 
@@ -54,6 +58,34 @@ where
         let axum::extract::Query(value) =
             axum::extract::Query::<T>::from_request_parts(parts, state).await?;
         Ok(Self(value))
+    }
+}
+
+const DEPENDENCY_CLOSURE_PERMIT_WAIT: Duration = Duration::from_secs(10);
+
+pub struct DependencyClosurePermit {
+    _permit: OwnedSemaphorePermit,
+}
+
+impl DependencyClosurePermit {
+    pub async fn acquire(state: &ServerState) -> Result<Self, WebError> {
+        let permits = Arc::clone(&state.memory.dependency_closure_permits);
+        let busy = || WebError::DependencyWalkBusy {
+            retry_after: DEPENDENCY_CLOSURE_PERMIT_WAIT,
+        };
+        tokio::time::timeout(DEPENDENCY_CLOSURE_PERMIT_WAIT, permits.acquire_owned())
+            .await
+            .map_err(|_| busy())?
+            .map(|_permit| Self { _permit })
+            .map_err(|_| busy())
+    }
+}
+
+impl FromRequestParts<Arc<ServerState>> for DependencyClosurePermit {
+    type Rejection = WebError;
+
+    async fn from_request_parts(_: &mut Parts, state: &Arc<ServerState>) -> Result<Self, WebError> {
+        Self::acquire(state).await
     }
 }
 

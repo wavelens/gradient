@@ -61,6 +61,7 @@ pub struct InstanceMemory {
     pub nar_downloads: Arc<Semaphore>,
     pub cache_nar_downloads: Arc<Semaphore>,
     pub file_downloads: Arc<Semaphore>,
+    pub dependency_closure_permits: Arc<Semaphore>,
     pub upload_request_bodies: Arc<Semaphore>,
     pub upload_admission: Arc<gradient_storage::admission::UploadAdmission>,
     pub upload_capacity: Arc<gradient_db::caches::upload_capacity::UploadCapacity>,
