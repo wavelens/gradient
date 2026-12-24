@@ -43,6 +43,7 @@ bytes                 = { workspace = true }
 chrono                = { workspace = true }
 futures               = { workspace = true }
 harmonia-file-nar              = { workspace = true }
+governor              = { workspace = true }
 hex                   = { workspace = true }
 sha2                  = { workspace = true }
 reqwest               = { workspace = true }

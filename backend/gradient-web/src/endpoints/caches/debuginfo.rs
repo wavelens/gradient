@@ -7,7 +7,9 @@
 //! An unknown build id must be a `404`, never another error status. debuginfod clients are
 //! abandoning the whole lookup on anything else.
 
-use super::helpers::{CacheContext, cache_client_ip, client_with_incremented_forward_count};
+use super::helpers::{
+    CacheContext, acquire_upstream_lookup, cache_client_ip, client_with_incremented_forward_count,
+};
 use crate::client_ip::OptionalPeer;
 use crate::error::{WebError, WebResult};
 use crate::extractors::Path;
@@ -16,18 +18,26 @@ use crate::store_paths::original_text;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use futures::StreamExt as _;
+use futures::stream::BoxStream;
 use gradient_core::ServerState;
-use gradient_core::upstream_source::{UpstreamSource, credential_of_upstream_row};
-use gradient_db::WebDb;
+use gradient_core::upstream::FileLookup;
+use gradient_core::upstream_source::{
+    UpstreamSource, fetch_from_upstream_caches, substitution_sources,
+};
 use gradient_db::caches::debug_info::DebugInfoTarget;
 use gradient_db::caches::upstream::pull_through_upstream_caches;
+use gradient_types::StorePathMapper;
 use gradient_types::ids::CacheUpstreamId;
-use gradient_types::{MCache, StorePathMapper};
-use gradient_util::http::{HttpProtocolSelection, read_response_body_with_limit};
+use gradient_util::http::HttpClientForUserSuppliedUrls;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 
 const MAX_UPSTREAM_DEBUGINFO_RESPONSE_BYTES: usize = 64 * 1024;
+const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
 struct DebugInfoRedirect {
@@ -90,9 +100,20 @@ pub async fn debuginfo(
     else {
         return Err(WebError::not_found(Resource::DebugInfo));
     };
-    let upstream_caches =
-        upstream_caches_for(&state.web_db, &ctx.cache, &state.config.secrets.crypt_file).await;
-    match fetch_from_upstream_caches(&http, &upstream_caches, &build_id).await {
+    let _lookup = acquire_upstream_lookup(client_ip)
+        .await
+        .map_err(|_| WebError::not_found(Resource::DebugInfo))?;
+    let upstream_caches = substitution_sources(
+        &pull_through_upstream_caches(&state.web_db, &ctx.cache).await?,
+        &state.config.secrets.crypt_file,
+    )
+    .await;
+    let found = tokio::time::timeout(
+        SEARCH_TIMEOUT,
+        search_upstream_caches(&http, &upstream_caches, &build_id),
+    )
+    .await;
+    match found.ok().flatten() {
         Some(doc) => Ok(redirect_response(doc, "MISS")),
         None => Err(WebError::not_found(Resource::DebugInfo)),
     }
@@ -109,61 +130,26 @@ fn redirect_response(doc: DebugInfoRedirect, cache_status: &'static str) -> Resp
     response
 }
 
-async fn upstream_caches_for(db: &WebDb, cache: &MCache, crypt_file: &str) -> Vec<UpstreamSource> {
-    let mut sources = Vec::new();
-    for upstream in pull_through_upstream_caches(db, cache)
-        .await
-        .unwrap_or_default()
-    {
-        let Some(url) = upstream.url.as_deref().and_then(|stored| {
-            gradient_db::caches::upstream::parse_stored_upstream_cache_url(upstream.id, stored)
-        }) else {
-            continue;
-        };
-        let Ok(credential) = credential_of_upstream_row(crypt_file, &upstream).await else {
-            tracing::warn!(upstream = %upstream.id, "can't decrypt credentials for the upstream cache. skipping this upstream.");
-            continue;
-        };
-        sources.push(UpstreamSource {
-            id: upstream.id,
-            url,
-            http1_only: upstream.http1_only,
-            credential,
-        });
-    }
-    sources
-}
-
-async fn fetch_from_upstream_caches(
-    http: &gradient_util::http::HttpClientForUserSuppliedUrls,
+async fn search_upstream_caches(
+    http: &HttpClientForUserSuppliedUrls,
     upstream_caches: &[UpstreamSource],
     build_id: &str,
 ) -> Option<DebugInfoRedirect> {
     for upstream in upstream_caches {
         for key in [build_id.to_owned(), format!("{build_id}.debug")] {
-            let url = upstream
-                .url
-                .append_api_path_to_base_url(&format!("debuginfo/{key}"));
-            let protocol =
-                HttpProtocolSelection::select_http_protocol_from_cache_row(upstream.http1_only);
-            let Ok(request) =
-                http.download_get_request_builder(&url, protocol, upstream.credential.as_deref())
-            else {
-                continue;
+            let object = match fetch_from_upstream_caches(
+                http,
+                std::slice::from_ref(upstream),
+                &format!("debuginfo/{key}"),
+                Some(UPSTREAM_REQUEST_TIMEOUT),
+            )
+            .await
+            {
+                FileLookup::Found(object) => object,
+                FileLookup::NotFoundUpstream => continue,
+                FileLookup::Unavailable { .. } => break,
             };
-            let Ok(response) = request.send().await else {
-                continue;
-            };
-            if !response.status().is_success() {
-                continue;
-            }
-            let Ok(body) =
-                read_response_body_with_limit(response, MAX_UPSTREAM_DEBUGINFO_RESPONSE_BYTES)
-                    .await
-            else {
-                continue;
-            };
-            let Ok(mut doc) = serde_json::from_slice::<DebugInfoRedirect>(&body) else {
+            let Some(mut doc) = read_redirect(object.body).await else {
                 continue;
             };
             if let Some(archive) = proxied_archive(upstream.id, &doc.archive) {
@@ -174,6 +160,20 @@ async fn fetch_from_upstream_caches(
     }
 
     None
+}
+
+async fn read_redirect(
+    mut body: BoxStream<'static, reqwest::Result<Bytes>>,
+) -> Option<DebugInfoRedirect> {
+    let mut json = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.ok()?;
+        if json.len() + chunk.len() > MAX_UPSTREAM_DEBUGINFO_RESPONSE_BYTES {
+            return None;
+        }
+        json.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&json).ok()
 }
 
 /// The upstream link is relative to its own `debuginfo/` key. One leading `..` is walking to the
@@ -195,7 +195,7 @@ fn parse_build_id(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{UpstreamSource, fetch_from_upstream_caches, parse_build_id, proxied_archive};
+    use super::{UpstreamSource, parse_build_id, proxied_archive, search_upstream_caches};
     use gradient_types::ids::CacheUpstreamId;
     use gradient_util::http::HttpClientForUserSuppliedUrls;
     use gradient_util::http_validation::UserUrlDestinationAllowlist;
@@ -258,11 +258,51 @@ mod tests {
         }];
         let fetched = tokio::time::timeout(
             Duration::from_secs(5),
-            fetch_from_upstream_caches(&http, &upstream_caches, BUILD_ID),
+            search_upstream_caches(&http, &upstream_caches, BUILD_ID),
         )
         .await
         .expect("the fetch stops reading after the size limit");
         assert!(fetched.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failing_upstream_cache_is_asked_once_and_the_next_one_answers() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let failing = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&failing)
+            .await;
+        let healthy = MockServer::start().await;
+        Mock::given(path(format!("/debuginfo/{BUILD_ID}.debug")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(
+                    r#"{"archive":"../nar/abc.nar.xz","member":"lib/debug/x.debug"}"#,
+                ),
+            )
+            .mount(&healthy)
+            .await;
+        let http = HttpClientForUserSuppliedUrls::new(
+            UserUrlDestinationAllowlist::parse(&["127.0.0.0/8".to_owned()]).expect("allowlist"),
+        )
+        .expect("client");
+        let upstream_caches =
+            [(0x0b03_1300, &failing), (0x0b03_1301, &healthy)].map(|(id, server)| UpstreamSource {
+                id: CacheUpstreamId::new(uuid::Uuid::from_u128(id)),
+                url: server.uri().parse().expect("base url"),
+                http1_only: true,
+                credential: None,
+            });
+
+        let found = search_upstream_caches(&http, &upstream_caches, BUILD_ID)
+            .await
+            .expect("the second upstream cache answers");
+
+        assert!(found.archive.ends_with("/nar/abc.nar.xz"));
+        assert_eq!(found.member, "lib/debug/x.debug");
     }
 
     #[test]

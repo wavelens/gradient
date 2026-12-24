@@ -139,6 +139,8 @@ The sections for each release cover only the work that admins do after an upgrad
 - The cache can return `503` with the `Retry-After` header when the path does not exist and an upstream cache sent no response. The earlier reply was `404`. Nix clients keep that reply as missing.
 - Delete upstream caches that are offline for good. Nix clients without `fallback` fail on missing paths otherwise.
 - Requests that two Gradient caches already forwarded are no longer forwarded to further upstream caches. Chains of more than three Gradient caches need a direct upstream entry for the last cache.
+- Lookups of missing paths in upstream caches have limits now. One client network can cause 200 lookups per second and 20,000 at once. Extra lookups get a `429` response.
+- At most 256 of these lookups can run in parallel. Further lookups wait up to 5 seconds and then get a `503` response.
 - Files from upstream caches now count in the traffic statistics of the cache. The server refuses files above 16 GiB from upstream caches.
 - API clients see a new `kind` field in the `POST /caches/{cache}/upstream-caches/{id}/test` response. The `http1` and `http2` fields live in `http`. Clients find `websocket_handshake` in `gradient_proto`. API clients use `kind` to select fields.
 

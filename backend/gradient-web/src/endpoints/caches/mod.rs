@@ -26,6 +26,7 @@ pub(crate) mod upstream_caches;
 
 pub use self::build_log::log;
 pub use self::debuginfo::debuginfo;
+pub(crate) use self::helpers::remove_unused_client_networks;
 pub use self::keys::{get_cache_key, get_cache_public_key};
 pub use self::management::{
     delete_cache, delete_cache_active, delete_cache_public, get, get_cache,

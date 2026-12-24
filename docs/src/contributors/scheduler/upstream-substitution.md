@@ -91,7 +91,7 @@ Misses follow the gain walk (`gain_need`). Builds that are newly available in th
 | Timeout | 2 s per narinfo request. 30 s to wait for a free lookup slot |
 | Concurrency | Upstream caches with `WantMassQuery: 1` in `nix-cache-info` and no `http1_only` each get a separate pool of `cache.upstreamHttp2QueryConcurrency` lookup slots (default 128). All other upstream caches share one pool of `cache.upstreamQueryConcurrency` slots (default 32). The probe can reread `nix-cache-info` once per hour (`refresh_stale_upstream_cache_info`). |
 
-**Breaker:** 3 consecutive errors trip an upstream for 60 s. Transport failures count, as do any status codes outside 2xx except 403, 404 and 410. After the cooldown, requests pass again and a single further error trips the breaker again. These three codes count as a miss and reset the error count. Breakers live process-wide and the cache narinfo endpoint shares them.
+**Breaker:** 8 consecutive errors trip an upstream for 60 s. Transport failures count, as do any status codes outside 2xx except 403, 404 and 410. The path of a download comes from the client. Among the other 4xx codes, only 401, 408 and 429 count for downloads. After the cooldown, requests pass again and a single further error trips the breaker again. These three codes count as a miss and reset the error count. Breakers live process-wide and the cache narinfo endpoint shares them.
 
 **HTTP/1.1 only:** requests offer HTTP/2 by default. Some upstream caches negotiate HTTP/2 and then reset streams mid-body. A NAR passed through then breaks after the `200`. Nix clients then see `HTTP error 200 (curl error: Stream error in the HTTP/2 framing layer)`.
 
@@ -168,6 +168,7 @@ The code is in the `gradient-web/src/endpoints/caches/` directory. All endpoints
 |---|---|
 | `narinfo.rs` | The endpoint will ask every such upstream with a `public_key` in parallel for a narinfo missing from the cache. The `Sig` must verify against `public_key`, and the `StorePath` must match the asked hash. The endpoint will rewrite `URL:` to `nar/upstream/<id>/...` and append the cache's own `Sig` next to the upstream's |
 | `nar.rs` (`upstream_nar`) | Trying the named upstream first, then every other one. The NAR path is content-addressed, and an upstream row may have been deleted |
+| `debuginfo.rs` | Asking the upstream caches one after another, 5 s per request and 10 s in total. Every failure ends in a `404` |
 | `build_log.rs` | `/log/<drv>` will answer with the local log (`X-Cache: HIT`), else the first non-empty upstream log (`X-Cache: MISS`) |
 
 ## Build Log Substitution

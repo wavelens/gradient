@@ -2603,6 +2603,7 @@ dependencies = [
  "chrono",
  "ed25519-compact",
  "futures",
+ "governor",
  "gradient-api-types",
  "gradient-ci",
  "gradient-db",

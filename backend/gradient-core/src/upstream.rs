@@ -5,9 +5,11 @@
  */
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::num::NonZeroU32;
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
+use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use gradient_util::sync::Mutex;
 use sea_orm::ConnectionTrait;
 use tokio::sync::{Semaphore, watch};
@@ -65,11 +67,9 @@ struct Breaker {
     last_warned_outbound_address_refusal: Option<String>,
 }
 
-/// Only transport failures count toward a trip. A 404 is a normal answer when the path doesn't
-/// exist. Never take the cache out of rotation for a 404. A cache can accept connections but never
-/// send an answer. That's the costly case. Failures count only for requests that were sent after
-/// the last answer came in. Slow requests on a healthy cache complete last, one after another.
-/// Don't let them cause a trip.
+/// Transport failures and error statuses count toward a trip, a 404 never does. A cache that accepts
+/// connections but never answers is the costly case. Failures count only for requests sent after the
+/// last response, because slow requests on a healthy cache complete last, one after another.
 #[derive(Debug, Default)]
 pub struct UpstreamBreakers {
     inner: Mutex<HashMap<CacheUpstreamId, Breaker>>,
@@ -571,6 +571,22 @@ pub(crate) fn sample_kind_from_status(status: reqwest::StatusCode) -> SampleKind
     }
 }
 
+pub(crate) fn server_broken_from_status(status: reqwest::StatusCode) -> bool {
+    use reqwest::StatusCode;
+    !status.is_client_error()
+        || matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
+static MISS_CACHE_WRITES_PER_SECOND: LazyLock<DefaultDirectRateLimiter> = LazyLock::new(|| {
+    RateLimiter::direct(
+        Quota::per_second(NonZeroU32::new(50).unwrap_or(NonZeroU32::MIN))
+            .allow_burst(NonZeroU32::new(5_000).unwrap_or(NonZeroU32::MIN)),
+    )
+});
+
 pub async fn find_first_signed_upstream_narinfo<C: ConnectionTrait>(
     db: &C,
     http: &HttpClientForUserSuppliedUrls,
@@ -657,7 +673,9 @@ pub async fn find_first_signed_upstream_narinfo<C: ConnectionTrait>(
             continue;
         };
         found = body.as_deref().and_then(|body| verify(u, body));
-        if found.is_some() || http.cache_forwarded_count() <= 1 {
+        let is_stored = found.is_some()
+            || (http.cache_forwarded_count() <= 1 && MISS_CACHE_WRITES_PER_SECOND.check().is_ok());
+        if is_stored {
             answers.push(StoredNarinfoAnswer {
                 upstream: u.id,
                 store_hash: path_hash.to_owned(),

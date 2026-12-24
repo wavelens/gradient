@@ -5,7 +5,8 @@
  */
 
 use super::helpers::{
-    CacheContext, JsonFlag, cache_client_ip, client_with_incremented_forward_count, get_nar_by_hash,
+    CacheContext, JsonFlag, acquire_upstream_lookup, cache_client_ip,
+    client_with_incremented_forward_count, get_nar_by_hash,
 };
 use crate::client_ip::OptionalPeer;
 use crate::error::{WebError, WebResult};
@@ -234,6 +235,7 @@ pub async fn path(
     else {
         return Err(WebError::not_found(Resource::Path));
     };
+    let _lookup = acquire_upstream_lookup(client_ip).await?;
     let proxied =
         fetch_from_upstream(&state.web_db, &http, &state.config, &ctx.cache, &path_hash).await?;
     if let Some(path_info) = proxied {

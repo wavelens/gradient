@@ -29,7 +29,9 @@ use gradient_util::http_base_url::ValidatedHttpBaseUrl;
 use sea_orm::ConnectionTrait;
 use tokio::sync::{OnceCell, Semaphore};
 
-use crate::upstream::{FileLookup, SampleKind, breakers, sample_kind_from_status};
+use crate::upstream::{
+    FileLookup, SampleKind, breakers, sample_kind_from_status, server_broken_from_status,
+};
 pub use gradient_api_types::ProtocolProbe;
 
 const LOG_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -337,10 +339,14 @@ pub async fn fetch_from_upstream_caches(
         }
         .send()
         .await;
-        let kind = response.as_ref().map_or(SampleKind::Error, |response| {
-            sample_kind_from_status(response.status())
-        });
-        breakers().record(source.id, kind, sent_at);
+        let status = response.as_ref().ok().map(reqwest::Response::status);
+        let kind = status.map_or(SampleKind::Error, sample_kind_from_status);
+        let answered = kind == SampleKind::Error && !status.is_none_or(server_broken_from_status);
+        breakers().record(
+            source.id,
+            if answered { SampleKind::Miss } else { kind },
+            sent_at,
+        );
         match (kind, response) {
             (SampleKind::Hit, Ok(response)) => {
                 return FileLookup::Found(UpstreamObject {
@@ -712,6 +718,33 @@ mod tests {
         .await;
 
         assert_eq!(log.as_deref(), Some("from storage\n"));
+    }
+
+    async fn is_asked_after_answers_with(status: u16, id: u128) -> bool {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        for _ in 0..crate::upstream::TRIP_AFTER {
+            let answer = fetch_from_upstream_caches(
+                &crate::upstream::http_client_for_user_supplied_urls_allowing_loopback(),
+                &[source(id, server.uri())],
+                "nar/x?junk",
+                None,
+            )
+            .await;
+            assert!(matches!(answer, FileLookup::Unavailable { .. }));
+        }
+        breakers().allows(CacheUpstreamId::new(uuid::Uuid::from_u128(id)))
+    }
+
+    #[tokio::test]
+    async fn statuses_that_a_client_can_provoke_do_not_pause_the_upstream() {
+        assert!(is_asked_after_answers_with(400, 0x0b03_1100).await);
+        assert!(is_asked_after_answers_with(414, 0x0b03_1101).await);
+        assert!(!is_asked_after_answers_with(429, 0x0b03_1102).await);
+        assert!(!is_asked_after_answers_with(500, 0x0b03_1103).await);
     }
 
     #[tokio::test]

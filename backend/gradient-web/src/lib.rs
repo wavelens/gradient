@@ -360,6 +360,8 @@ pub fn create_router_with_scheduler(
     let wrong_password_counts_by_account = Arc::new(
         password_hashing_and_wrong_sign_in_attempts::WrongPasswordAttemptCountsAndLastAttemptTimesByUserId::default(),
     );
+    rate_limiter_cleanup_functions
+        .add_minute_cleanup_closure(endpoints::caches::remove_unused_client_networks);
     rate_limiter_cleanup_functions.add_minute_cleanup_closure({
         let wrong_password_counts_by_account = Arc::clone(&wrong_password_counts_by_account);
         move || {

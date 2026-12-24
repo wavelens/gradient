@@ -8,7 +8,7 @@ use super::refusal::CacheRefusal;
 use crate::access::{Caller, can_read_store};
 use crate::authorization::try_authenticate_basic;
 use crate::client_ip::resolve_client_ip;
-use crate::error::{WebError, WebResult};
+use crate::error::{ErrorCode, WebError, WebResult};
 use crate::helpers::OptionExt;
 use crate::resource::Resource;
 use crate::store_paths::original_text;
@@ -17,6 +17,7 @@ use axum::http::HeaderMap;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use gradient_db::WebDb;
 use gradient_graph::Demotion;
 use gradient_graph::Graph;
@@ -25,12 +26,53 @@ use gradient_storage::NarStore;
 use gradient_types::*;
 use gradient_util::debounce::Debounce;
 use gradient_util::http::{HttpClientForUserSuppliedUrls, UPSTREAM_CACHE_COUNT_HEADER};
+use gradient_util::net::rate_limit_key_for_client_ip;
 use gradient_util::nix_hash::normalize_nar_hash;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::num::NonZeroU32;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 const MAX_CACHE_FORWARD_COUNT: u8 = 2;
+
+const UPSTREAM_LOOKUP_WAIT: Duration = Duration::from_secs(5);
+
+static UPSTREAM_CACHE_LOOKUP_LIMITER: LazyLock<DefaultKeyedRateLimiter<IpAddr>> =
+    LazyLock::new(|| {
+        RateLimiter::keyed(
+            Quota::per_second(NonZeroU32::new(200).unwrap_or(NonZeroU32::MIN))
+                .allow_burst(NonZeroU32::new(20_000).unwrap_or(NonZeroU32::MIN)),
+        )
+    });
+
+static PATH_INFO_SEMAPHORE: Semaphore = Semaphore::const_new(256);
+
+pub(super) async fn acquire_upstream_lookup(
+    client_ip: IpAddr,
+) -> WebResult<SemaphorePermit<'static>> {
+    let network = rate_limit_key_for_client_ip(client_ip);
+    if UPSTREAM_CACHE_LOOKUP_LIMITER.check_key(&network).is_err() {
+        return Err(WebError::TooManyRequests(
+            ErrorCode::RATE_LIMIT_EXCEEDED,
+            "Too many lookups in upstream caches came from this network. Try again in a few seconds."
+                .to_owned(),
+        ));
+    }
+    tokio::time::timeout(UPSTREAM_LOOKUP_WAIT, PATH_INFO_SEMAPHORE.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(WebError::CacheUnavailable {
+            retry_after: UPSTREAM_LOOKUP_WAIT,
+        })
+}
+
+pub(crate) fn remove_unused_client_networks() {
+    UPSTREAM_CACHE_LOOKUP_LIMITER.retain_recent();
+    UPSTREAM_CACHE_LOOKUP_LIMITER.shrink_to_fit();
+}
 
 async fn require_cache_auth(
     db: &WebDb,
@@ -328,4 +370,28 @@ pub(super) async fn delete_nar_from_cache(
             ref_counted_others: report.others_remain,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::acquire_upstream_lookup;
+    use axum::http::StatusCode;
+    use std::net::IpAddr;
+
+    #[tokio::test]
+    async fn one_network_cannot_use_up_the_upstream_lookups_of_another() {
+        let busy: IpAddr = "2001:db8:b03:6::1".parse().expect("an address");
+        let other: IpAddr = "2001:db8:b03:7::1".parse().expect("an address");
+
+        let mut refused = None;
+        for _ in 0..100_000 {
+            if let Err(error) = acquire_upstream_lookup(busy).await {
+                refused = Some(error.status());
+                break;
+            }
+        }
+
+        assert_eq!(refused, Some(StatusCode::TOO_MANY_REQUESTS));
+        assert!(acquire_upstream_lookup(other).await.is_ok());
+    }
 }
