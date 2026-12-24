@@ -7,6 +7,7 @@
 use gradient_entity::build::BuildStatus;
 use gradient_entity::cluster_job::ClusterJobStatus;
 use gradient_entity::exec_job::ExecJobStatus;
+use gradient_entity::exec_job_continuation::ContinuationStatus;
 use gradient_types::exec::{ExecSpec, TaskExecSwitch, exec_refusal};
 use gradient_types::{ExecJobId, MExecJob};
 use sea_orm::{
@@ -86,7 +87,9 @@ static REQUEUE_FINISHED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE exec_job SET status = {created}, retries_left = $2, message = NULL, \
          waiting_reason = NULL, started_at = NULL, finished_at = NULL, \
-         waits_for_manual_start = false \
+         waits_for_manual_start = false, \
+         attempts_before_run = COALESCE((SELECT max(a.number) FROM exec_job_attempt a \
+              WHERE a.exec_job = exec_job.id), 0) \
          WHERE entry_point = (SELECT entry_point FROM exec_job WHERE id = $1) \
          AND status IN ({finished}) RETURNING *",
         created = exec(ExecJobStatus::Created),
@@ -103,7 +106,18 @@ static START_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+static DELETE_ENDED_CONTINUATIONS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "DELETE FROM exec_job_continuation c USING exec_job j \
+         WHERE j.id = c.exec_job AND c.status <> {queued} \
+         AND j.entry_point = (SELECT entry_point FROM exec_job WHERE id = $1)",
+        queued = i16::from(ContinuationStatus::Queued),
+    )
+});
+
 crate::sql_lazy! {
+    DELETE_ENDED_CONTINUATIONS_OF_EXEC_JOB = || DELETE_ENDED_CONTINUATIONS_SQL.as_str(),
+        params = [NewUuid];
     EXEC_JOB_RUN_STATE = || RUN_STATE_SQL.as_str(),
         params = [NewUuid];
     REQUEUE_FINISHED_EXEC_JOB = || REQUEUE_FINISHED_SQL.as_str(),
@@ -158,6 +172,8 @@ where
     )
     .all(&txn)
     .await?;
+    txn.execute_raw(DELETE_ENDED_CONTINUATIONS_OF_EXEC_JOB.bind([id.clone()]))
+        .await?;
     txn.execute_raw(DELETE_CLUSTER_JOB_OF_EXEC_JOB.bind([id]))
         .await?;
     insert_clusters(&txn, &rows).await?;

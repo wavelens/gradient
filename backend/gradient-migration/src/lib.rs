@@ -87,7 +87,7 @@ mod m20270325_000000_storage_create_unapproved_fork_store_paths;
 mod m20270326_000000_storage_add_storage_limit_user;
 mod m20270327_000000_storage_create_cache_subscription_request_mail_time;
 mod m20270328_000000_storage_one_open_attempt_per_job;
-mod m20270403_000000_protocol_message_duplicate_index;
+mod m20270402_000000_jobs_and_workers_add_attempts_before_run;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -265,7 +265,7 @@ impl MigratorTrait for Migrator {
                 m20270327_000000_storage_create_cache_subscription_request_mail_time::Migration,
             ),
             Box::new(m20270328_000000_storage_one_open_attempt_per_job::Migration),
-            Box::new(m20270403_000000_protocol_message_duplicate_index::Migration),
+            Box::new(m20270402_000000_jobs_and_workers_add_attempts_before_run::Migration),
         ]
     }
 }

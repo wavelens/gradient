@@ -38,6 +38,7 @@ pub struct Model {
     pub waits_for_manual_start: bool,
     pub waits_for_entry_points: Vec<Uuid>,
     pub abort_requested_at: Option<NaiveDateTime>,
+    pub attempts_before_run: i32,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

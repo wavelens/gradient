@@ -600,6 +600,53 @@ async fn ten_losses_in_a_row_fail_the_job() {
     case.finish().await;
 }
 
+#[tokio::test]
+async fn run_again_resets_consecutive_lost_worker_limit() {
+    let (case, e1) = queued_case(with_retries(3)).await;
+    let failed =
+        assign_and_end_lost_attempts_for_messages_and_return_exec_job(&case, e1, 1, &[None; 10])
+            .await;
+    assert_eq!(failed.status, ExecJobStatus::Failed, "after 1: the job");
+
+    run(&case, failed.id).await;
+    let after_loss =
+        assign_and_end_lost_attempts_for_messages_and_return_exec_job(&case, e1, 11, &[None]).await;
+
+    assert_eq!(
+        after_loss.status,
+        ExecJobStatus::Queued,
+        "after 2: one loss of the new run re-queues the job"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn rerun_replaces_evaluation_request() {
+    let (case, e1) = queued_case(with_retries(0)).await;
+    let attempt = assign(&case, e1, 1, 5).await;
+    record_continue_file(&case, e1, &[ATTR]).await;
+    end_attempt(&case, attempt, AttemptEndReason::Failed).await;
+    let failed = job(&case, e1).await;
+    case.sql(&format!(
+        "UPDATE exec_job_continuation SET status = {}",
+        i16::from(ContinuationStatus::Done)
+    ))
+    .await;
+
+    run(&case, failed.id).await;
+    record_continue_file(&case, e1, &[B_ATTR]).await;
+
+    let rows = continuation_rows(&case).await;
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.status, row.attributes.clone()))
+            .collect::<Vec<_>>(),
+        vec![(ContinuationStatus::Recorded, serde_json::json!([B_ATTR]))],
+        "after 2: only the file of the new run is recorded"
+    );
+    case.finish().await;
+}
+
 const WORKER_FAILURE_MESSAGE_GUEST_DID_NOT_START: &str = "guest did not start";
 
 #[tokio::test]

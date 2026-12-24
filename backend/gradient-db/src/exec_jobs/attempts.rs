@@ -63,6 +63,7 @@ static LOSSES_IN_A_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
               THEN min(a.message) END AS shared_loss_failure_text \
          FROM exec_job_attempt a \
          WHERE a.exec_job = $1 AND a.end_reason = {lost} \
+         AND a.number > (SELECT j.attempts_before_run FROM exec_job j WHERE j.id = $1) \
          AND a.number > COALESCE((SELECT max(b.number) FROM exec_job_attempt b \
               WHERE b.exec_job = $1 AND b.end_reason <> {lost}), 0)"
     )
