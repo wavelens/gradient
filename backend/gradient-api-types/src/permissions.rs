@@ -187,7 +187,7 @@ impl Permission {
             Permission::ManageProjectApiAndLoginKeys => {
                 "Manage a project's API keys and SSH keys for login."
             }
-            Permission::UseSecrets => "Point tasks, workers and job terminals at project secrets.",
+            Permission::UseSecrets => "Start jobs and register workers that get the secrets.",
             Permission::CreateProject => "Create a new project on the server.",
             Permission::ReadSuperuser => "Use owner's superuser rights on GET, HEAD, OPTIONS",
             Permission::WriteSuperuser => {
