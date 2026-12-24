@@ -39,6 +39,7 @@ pub use self::ssh_key::{decrypt_ssh_private_key, format_public_key, generate_ssh
 pub use self::store::*;
 
 use chrono::{DateTime, Utc};
+use gradient_types::input::redact_credentials;
 use gradient_util::outbound_http_status_error::OutboundHttpNonSuccessStatusError;
 use thiserror::Error;
 
@@ -128,7 +129,8 @@ pub enum SourceError {
     #[error("{reason}")]
     GitServerAddressRefusedByAdminAllowlist { reason: String },
     #[error(
-        "Input `{url}` cannot use the project's Git credentials (the project's SSH key and the credentials stored for HTTPS Git). These credentials apply only to the repositories of the project's tasks and the hosts in the project setting `git_credential_hosts`. Add the input's host to this setting."
+        "Input `{}` cannot use the project's Git credentials (the project's SSH key and the credentials stored for HTTPS Git). These credentials apply only to the repositories of the project's tasks and the hosts in the project setting `git_credential_hosts`. Add the input's host to this setting.",
+        redact_credentials(.url)
     )]
     RepositoryNotInProjectTasksOrAllowedHosts { url: String },
     #[error("{}", format_rate_limit_refusal(.host, .rate_limit_reset_at))]
@@ -306,6 +308,17 @@ mod short_reason_tests {
             assert_eq!(reason(raw), refused, "{raw}");
         }
         assert!(!refused.contains("os error"), "{refused}");
+    }
+
+    #[test]
+    fn refusal_of_a_repository_on_an_unlisted_host_hides_the_login() {
+        let refusal = SourceError::RepositoryNotInProjectTasksOrAllowedHosts {
+            url: "git+https://user:s3cr3t@git.example/input.git".into(),
+        };
+        for text in [refusal.to_string(), refusal.short_reason_for_user()] {
+            assert!(!text.contains("s3cr3t"), "{text}");
+            assert!(text.contains("git.example/input.git"), "{text}");
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ use gradient_ci::actions::decrypt_secret_with_file;
 use gradient_pool::{DeviceCount, WorkerInfo};
 use gradient_sops::{SopsError, SopsKey, SopsSecrets, decrypt_file};
 use gradient_types::exec::{ExecRequirement, ExecSpec};
+use gradient_types::input::redact_credentials;
 use gradient_types::{EProject, ProjectId, RuntimeConfig, SecretBytes};
 use sea_orm::{ConnectionTrait, EntityTrait};
 
@@ -78,7 +79,8 @@ pub enum SecretResolutionError {
     )]
     ProjectGitCredentialsWithheldForUnapprovedForkPullRequest,
     #[error(
-        "Input `{url}` needs SSH authorization, but the project has no SSH key. Fetch the input over HTTPS instead, for example with a `github:` or `git+https://` URL."
+        "Input `{}` needs SSH authorization, but the project has no SSH key. Fetch the input over HTTPS instead, for example with a `github:` or `git+https://` URL.",
+        redact_credentials(.url)
     )]
     SshPrivateKeyMissing { url: String },
 }
