@@ -70,6 +70,7 @@ pub mod evaluation_input_update;
 pub mod evaluation_message;
 pub mod evaluation_metric;
 pub mod feature;
+pub mod first_key_hash;
 pub mod flake_output_node;
 pub mod fleet_pass_run;
 pub mod fleet_settings;

@@ -10,6 +10,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::NaiveDateTime;
+use gradient_entity::first_key_hash::{
+    ActiveModel as AFirstKeyHash, Entity as EFirstKeyHash, ROW_ID as FIRST_KEY_HASH_ROW_ID,
+};
 use gradient_entity::server_instance::{
     Column as CServerInstance, Entity as EServerInstance, Model as MServerInstance,
 };
@@ -18,8 +21,8 @@ use gradient_util::shutdown::Shutdown;
 use sea_orm::sea_query::Expr;
 use sea_orm::sqlx::{AssertSqlSafe, PgConnection, query_scalar, raw_sql};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
-    Select,
+    ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr,
+    EntityTrait, QueryFilter, Select,
 };
 use tokio::sync::Mutex;
 use tracing::{error, info};
@@ -218,6 +221,22 @@ pub async fn wait_for_previous_release_to_stop(
     Ok(())
 }
 
+pub async fn store_or_verify_key_hash(db: &DatabaseConnection, key_hash: &str) -> Result<bool> {
+    EFirstKeyHash::insert(AFirstKeyHash {
+        id: Set(FIRST_KEY_HASH_ROW_ID),
+        first_key_hash: Set(key_hash.to_owned()),
+    })
+    .on_conflict_do_nothing()
+    .exec_without_returning(db)
+    .await
+    .context("store the hash of the encryption key")?;
+    let stored = EFirstKeyHash::find_by_id(FIRST_KEY_HASH_ROW_ID)
+        .one(db)
+        .await
+        .context("read the stored hash of the encryption key")?;
+    Ok(stored.is_some_and(|row| row.first_key_hash == key_hash))
+}
+
 fn select_running_servers() -> Select<EServerInstance> {
     EServerInstance::find()
         .filter(CServerInstance::EndedAt.is_null())
@@ -372,6 +391,22 @@ mod tests {
         .exec_without_returning(db)
         .await
         .expect("the sample is written");
+    }
+
+    #[tokio::test]
+    async fn the_first_encryption_key_of_a_database_is_the_only_accepted_one() {
+        let db = shape().into_database().await;
+        let conn = db.connection();
+        for (key_hash, accepted) in [("first", true), ("first", true), ("second", false)] {
+            assert_eq!(
+                store_or_verify_key_hash(&conn, key_hash)
+                    .await
+                    .expect("the key hash is compared"),
+                accepted,
+                "{key_hash}"
+            );
+        }
+        db.finish().await;
     }
 
     #[tokio::test]

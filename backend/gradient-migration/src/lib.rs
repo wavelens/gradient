@@ -90,6 +90,7 @@ mod m20270328_000000_storage_one_open_attempt_per_job;
 mod m20270404_000000_graph_end_missing_runtime_deps_recount_on_reference_cycles;
 mod m20270404_000001_graph_add_evaluation_abort_pending;
 mod m20270404_000002_graph_add_save_tries_to_exec_job_continuation;
+mod m20270404_000003_create_first_key_hash;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -272,6 +273,7 @@ impl MigratorTrait for Migrator {
             ),
             Box::new(m20270404_000001_graph_add_evaluation_abort_pending::Migration),
             Box::new(m20270404_000002_graph_add_save_tries_to_exec_job_continuation::Migration),
+            Box::new(m20270404_000003_create_first_key_hash::Migration),
         ]
     }
 }

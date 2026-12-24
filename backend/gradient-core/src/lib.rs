@@ -27,7 +27,7 @@ pub use state_root::{
 };
 
 use gradient_db::server_instance::{
-    LockedServerInstance, ServerInstanceRow, register_server_instance,
+    LockedServerInstance, ServerInstanceRow, register_server_instance, store_or_verify_key_hash,
     wait_for_previous_release_to_stop,
 };
 use gradient_db::{
@@ -82,6 +82,10 @@ pub enum InitError {
     InvalidAdminNetworkAllowlistEntry(#[source] InvalidAdminAllowListEntryError),
     #[error("failed to load encryption key file: {0}")]
     EncryptionKeyFile(#[source] anyhow::Error),
+    #[error(
+        "The encryption key for `secrets.cryptFile` does not match the key from the first use of this database. Secrets in the database don't decrypt with this key. Restore the original key file. To continue with a new key and lose all stored secrets, delete the row in table `first_key_hash`."
+    )]
+    EncryptionKeyMismatch,
     #[error("failed to load JWT secret: {0}")]
     JwtSecret(#[source] anyhow::Error),
     #[error("failed to load SCIM token: {0}")]
@@ -120,6 +124,7 @@ struct ValidatedStartupSettings {
     admin_configured_endpoint_http_client: reqwest::Client,
     jwt_secret: SecretString,
     secrets_fingerprint: String,
+    crypt_key_hash: String,
     email: Arc<dyn gradient_notify::EmailSender>,
     nar_storage: NarStore,
     log_storage: Arc<dyn gradient_storage::LogStorage>,
@@ -222,6 +227,7 @@ async fn load_and_check_secret_files_and_external_endpoints_before_database(
         admin_configured_endpoint_http_client,
         jwt_secret,
         secrets_fingerprint,
+        crypt_key_hash: crypt_key_hash_hex(&crypt_key),
         email: Arc::new(email_service),
         nar_storage,
         log_storage,
@@ -322,6 +328,14 @@ fn secrets_fingerprint(crypt_key: &SecretBytes, jwt_secret: &SecretString) -> St
     hasher.update([0]);
     hasher.update(jwt_secret.expose().as_bytes());
     hex::encode(&hasher.finalize()[..16])
+}
+
+fn crypt_key_hash_hex(crypt_key: &SecretBytes) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"gradient encryption key\0");
+    hasher.update(crypt_key.expose());
+    hex::encode(hasher.finalize())
 }
 
 fn read_host_name() -> String {
@@ -432,6 +446,7 @@ pub async fn init_state(
         admin_configured_endpoint_http_client,
         jwt_secret,
         secrets_fingerprint,
+        crypt_key_hash,
         email,
         nar_storage,
         log_storage,
@@ -460,6 +475,12 @@ pub async fn init_state(
     .await
     .map_err(InitError::InstanceRegistrationFailed)?;
     check_storage_backend_kind(&db, &cli, &host_name).await?;
+    if !store_or_verify_key_hash(&db, &crypt_key_hash)
+        .await
+        .map_err(InitError::Database)?
+    {
+        return Err(InitError::EncryptionKeyMismatch);
+    }
     let state_file_hash = cli
         .state
         .file
