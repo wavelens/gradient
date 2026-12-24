@@ -36,7 +36,6 @@ use fixtures::{
     build_v0_ref_advertisement_for_main_with_multi_ack,
 };
 use gradient_types::RepositoryUrl;
-use gradient_types::branch_key::NO_BRANCH;
 use std::io::{Read, Write};
 
 fn advertised(name: &str, oid: u8, symref_target: Option<&str>) -> AdvertisedRef {
@@ -80,12 +79,16 @@ fn without_a_symref_the_default_branch_is_the_branch_at_the_head_commit() {
 }
 
 #[test]
-fn a_detached_head_belongs_to_no_branch() {
+fn a_head_commit_without_a_branch_has_no_default_branch() {
     let refs = [
         advertised("HEAD", 2, None),
         advertised("refs/heads/main", 1, None),
     ];
-    assert_eq!(head_of(&refs, None), (NO_BRANCH.to_owned(), vec![2; 20]));
+    assert!(matches!(
+        branch_head(&refs, None),
+        Err(SourceError::HeadWithoutBranch)
+    ));
+    assert_eq!(ref_commit(&refs, None).unwrap(), vec![2; 20]);
 }
 
 #[test]

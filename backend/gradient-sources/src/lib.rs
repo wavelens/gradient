@@ -117,6 +117,10 @@ pub enum SourceError {
     TagNotFound { tag: String },
     #[error("the remote has no branches")]
     EmptyRemote,
+    #[error(
+        "Gradient can't find the name of the default branch, because no branch points at the HEAD commit of the remote. Set a branch in the trigger."
+    )]
+    HeadWithoutBranch,
     #[error("Host key read failed: {reason}")]
     SshHostKeyReadFailed { reason: String },
     #[error("Project not found with ID: {id}")]
@@ -145,6 +149,7 @@ impl SourceError {
             Self::BranchNotFound { .. }
             | Self::TagNotFound { .. }
             | Self::EmptyRemote
+            | Self::HeadWithoutBranch
             | Self::InvalidUrl
             | Self::UrlParsing
             | Self::GitServerAddressRefusedByAdminAllowlist { .. }

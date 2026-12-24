@@ -77,7 +77,7 @@ pub(in crate::git) fn branch_head(
                 branch: name.to_owned(),
             })
         }
-        None => default_branch_head(refs).ok_or(SourceError::EmptyRemote),
+        None => default_branch_head(refs),
     }
 }
 
@@ -101,7 +101,10 @@ pub(in crate::git) fn ref_commit(
     name: Option<&str>,
 ) -> Result<Vec<u8>, SourceError> {
     let Some(name) = name else {
-        return branch_head(refs, None).map(|head| head.commit);
+        return match head_ref(refs) {
+            Some(head) => Ok(head.oid.clone()),
+            None => default_branch_head(refs).map(|head| head.commit),
+        };
     };
     branch_head(refs, Some(name))
         .map(|head| head.commit)
@@ -126,17 +129,23 @@ fn tip_of(refs: &[AdvertisedRef], name: String) -> Option<BranchHead> {
     })
 }
 
-fn default_branch_head(refs: &[AdvertisedRef]) -> Option<BranchHead> {
-    let Some(head) = refs.iter().find(|r| r.name == "HEAD") else {
-        let first = branches(refs).next()?;
-        return tip_of(refs, first.name.clone());
+fn head_ref(refs: &[AdvertisedRef]) -> Option<&AdvertisedRef> {
+    refs.iter().find(|r| r.name == "HEAD")
+}
+
+fn default_branch_head(refs: &[AdvertisedRef]) -> Result<BranchHead, SourceError> {
+    let Some(head) = head_ref(refs) else {
+        return branches(refs)
+            .next()
+            .and_then(|first| tip_of(refs, first.name.clone()))
+            .ok_or(SourceError::EmptyRemote);
     };
     let branch = head
         .symref_target
         .clone()
         .or_else(|| branch_at_commit(refs, &head.oid))
-        .unwrap_or_else(|| branch_key::NO_BRANCH.to_owned());
-    Some(BranchHead {
+        .ok_or(SourceError::HeadWithoutBranch)?;
+    Ok(BranchHead {
         branch,
         commit: head.oid.clone(),
     })
