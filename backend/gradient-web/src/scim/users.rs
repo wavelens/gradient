@@ -280,7 +280,11 @@ pub async fn delete(
     )
     .await?;
     if hard
-        && let Err(error) = gradient_db::users::delete_by_id(state.web_db.inner(), user.id).await
+        && let Err(error) = gradient_db::rows::delete_with_cascade::<gradient_types::EUser>(
+            state.web_db.inner(),
+            user.clone(),
+        )
+        .await
     {
         tracing::warn!(user = %user.id, %error, "Deleting the account failed. The account is still deactivated.");
     }

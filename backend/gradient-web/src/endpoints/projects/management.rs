@@ -756,7 +756,7 @@ pub async fn delete_project(
     scheduler
         .abort_and_delete_evaluations(evaluations, Some(EvaluationAborter::User(user.id)))
         .await?;
-    gradient_db::rows::delete::<EProject, _>(&db.web_db, project).await?;
+    gradient_db::rows::delete_with_cascade::<EProject>(db.web_db.inner(), project).await?;
     for worker_id in &workers {
         scheduler.request_reauth(worker_id).await;
     }

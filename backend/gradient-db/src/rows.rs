@@ -7,9 +7,9 @@
 use crate::error::is_foreign_key_violation;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ActiveModelBehavior, ActiveModelTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr,
-    EntityTrait, IdenStatic, IntoActiveModel, Iterable, PrimaryKeyToColumn, PrimaryKeyTrait,
-    QueryFilter, TransactionTrait,
+    ActiveModelBehavior, ActiveModelTrait, Condition, ConnectionTrait, DatabaseConnection,
+    DatabaseTransaction, DbErr, EntityTrait, IdenStatic, IntoActiveModel, Iterable,
+    PrimaryKeyToColumn, PrimaryKeyTrait, QueryFilter, TransactionTrait,
 };
 
 pub async fn insert<E, C>(db: &C, row: E::Model) -> Result<E::Model, DbErr>
@@ -79,6 +79,22 @@ where
 {
     row.into_active_model().delete(db).await?;
     Ok(())
+}
+
+/// Projects, caches, tasks and users can have millions of rows. Deleting those rows can take
+/// longer than the statement timeout of a web request.
+pub async fn delete_with_cascade<E>(db: &DatabaseConnection, row: E::Model) -> Result<(), DbErr>
+where
+    E: EntityTrait,
+    E::Model: IntoActiveModel<E::ActiveModel>,
+    E::ActiveModel: ActiveModelBehavior + Send,
+{
+    let transaction = db.begin().await?;
+    transaction
+        .execute_unprepared("SET LOCAL statement_timeout = 0")
+        .await?;
+    delete::<E, _>(&transaction, row).await?;
+    transaction.commit().await
 }
 
 pub async fn delete_was_present<E, C>(db: &C, row: E::Model) -> Result<bool, DbErr>

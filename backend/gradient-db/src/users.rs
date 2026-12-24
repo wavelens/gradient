@@ -683,11 +683,6 @@ pub async fn clear_user_email<C: ConnectionTrait>(db: &C, user: UserId) -> Resul
     Ok(())
 }
 
-pub async fn delete_by_id<C: ConnectionTrait>(db: &C, id: UserId) -> Result<(), DbErr> {
-    EUser::delete_by_id(id).exec(db).await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1172,7 +1167,8 @@ mod tests {
         .await
         .expect("the connection is written");
 
-        delete_by_id(&connection, user_id())
+        EUser::delete_by_id(user_id())
+            .exec(&connection)
             .await
             .expect("the creator is deleted");
 

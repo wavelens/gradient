@@ -588,9 +588,7 @@ pub async fn delete_cache(
             .map(|oc| oc.project)
             .collect();
 
-    ensure_user_manages_cache_subscriptions(&db.web_db, &user, &subscribing_projects).await?;
-
-    gradient_db::caches::demotion::delete_cache_releasing_upstream_holds(&db, cache).await?;
+    gradient_db::rows::delete_with_cascade::<ECache>(db.web_db.inner(), cache).await?;
     for project in &subscribing_projects {
         reauth_project_workers(&db.web_db, &scheduler, *project).await;
     }

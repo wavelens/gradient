@@ -266,12 +266,13 @@ pub async fn connect_web_db(cli: &Cli) -> Result<DatabaseConnection> {
         cli,
         cli.database.web_max_connections.get(),
         cli.database.web_min_connections,
-        None,
+        Some(WEB_STATEMENT_TIMEOUT),
     )?)
     .await
     .context("connect web database pool")
 }
 
+const WEB_STATEMENT_TIMEOUT: Duration = Duration::from_secs(60);
 const VISITOR_STATEMENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn connect_visitor_db(cli: &Cli) -> Result<DatabaseConnection> {

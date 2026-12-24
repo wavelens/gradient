@@ -723,7 +723,7 @@ pub async fn delete_task(
     scheduler
         .abort_and_delete_evaluations(evaluations, Some(EvaluationAborter::User(user.id)))
         .await?;
-    gradient_db::tasks::delete(&db.web_db, task).await?;
+    gradient_db::rows::delete_with_cascade::<ETask>(db.web_db.inner(), task).await?;
 
     audit.write(Action::TaskDelete, EventOwner::task(project_row.id, task_id), serde_json::json!({ "project_id": project_row.id.to_string(), "task_id": task_id.to_string(), "task_name": task_name, }))
     .await;

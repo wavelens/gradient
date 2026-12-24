@@ -111,11 +111,6 @@ pub async fn record_fetch<C: ConnectionTrait>(
     Ok(())
 }
 
-pub async fn delete<C: ConnectionTrait>(db: &C, task: MTask) -> Result<(), DbErr> {
-    task.into_active_model().delete(db).await?;
-    Ok(())
-}
-
 pub async fn with_ids<C: ConnectionTrait>(db: &C, ids: &[TaskId]) -> Result<Vec<MTask>, DbErr> {
     crate::fetch_in_chunks(ids, |chunk| async move {
         ETask::find().filter(CTask::Id.is_in(chunk)).all(db).await

@@ -311,7 +311,7 @@ pub(crate) async fn delete(
         }
     }
 
-    gradient_db::rows::delete::<EUser, _>(&state.web_db, user).await?;
+    gradient_db::rows::delete_with_cascade::<EUser>(state.web_db.inner(), user).await?;
 
     audit
         .write(Action::UserDelete, EventOwner::default(), None)
