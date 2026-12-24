@@ -434,13 +434,16 @@ impl MessageLoopState {
                 ssh_host_keys,
                 https_git_credentials,
                 uncommitted_input_paths,
+                git_credential_scope,
             } => {
-                let credentials = self.take_credentials_for_job_assignment(
-                    &job_id,
-                    ssh_key,
-                    ssh_host_keys,
-                    https_git_credentials,
-                );
+                let credentials = self
+                    .take_credentials_for_job_assignment(
+                        &job_id,
+                        ssh_key,
+                        ssh_host_keys,
+                        https_git_credentials,
+                    )
+                    .with_scope(git_credential_scope);
                 self.on_assign_job(
                     job_id,
                     assignment_id,
@@ -1707,6 +1710,7 @@ mod tests {
             ssh_host_keys: Vec::new(),
             https_git_credentials: Vec::new(),
             uncommitted_input_paths: Vec::new(),
+            git_credential_scope: None,
         }
     }
 

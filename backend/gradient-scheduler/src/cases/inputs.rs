@@ -10,8 +10,9 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{EvaluationId, ProjectId};
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_pool::session_port::SessionSignal;
-use gradient_types::InputError;
+use gradient_types::{AProject, InputError};
 use gradient_wire::types::{InputOutcome, JobKind};
+use sea_orm::{ActiveModelTrait, Set};
 
 use super::{
     A, A_OUT, CaseShapes, Profile, SchedulerCase, eval_key, output_nar, w_all, w_network_eval,
@@ -1702,6 +1703,95 @@ async fn store_example_invalid_https_git_credential_in_project(
     )
     .await
     .unwrap();
+}
+
+async fn allow_git_credentials_for_hosts(case: &SchedulerCase, project: ProjectId, hosts: &[&str]) {
+    let hosts = hosts.iter().map(|host| host.to_string()).collect();
+    AProject {
+        id: Set(project),
+        git_credential_hosts: Set(hosts),
+        ..Default::default()
+    }
+    .update(&case.db.connection())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn https_input_from_an_unlisted_host_is_fetched_without_credentials_and_names_the_setting() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let project = case.db.project_of(e1).await;
+    evaluating(&case, W1, e1).await;
+    store_example_invalid_https_git_credential_in_project(&case, project).await;
+    allow_git_credentials_for_hosts(&case, project, &["other.invalid"]).await;
+    case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
+
+    case.input_request(
+        W1,
+        &eval_key(e1),
+        "r1",
+        HTTPS_GIT_FETCH_TREE_REQUEST_WITHOUT_STORE_PATH,
+    )
+    .await;
+    let fetch = single_fetch(&case, &[W1, W2]);
+    assert!(!fetch.needs_secrets, "after 1: a fetch without credentials");
+    case.check("step 1").await;
+
+    let failed = InputOutcome::Failed {
+        message: "HTTP error 401".into(),
+    };
+    case.input_fetched(&fetch.worker, &fetch.fetch_id, failed)
+        .await;
+    let refusal = gradient_sources::SourceError::RepositoryNotInProjectTasksOrAllowedHosts {
+        url: "git+https://example.invalid/input.git".into(),
+    };
+    assert_eq!(
+        case.signals(W1),
+        vec![result(
+            e1,
+            "r1",
+            InputOutcome::Failed {
+                message: format!("{refusal}\nHTTP error 401"),
+            },
+        )],
+        "after 2: the answer names the project setting"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn ssh_input_from_an_unlisted_host_fails_without_fetch_or_wait() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let project = case.db.project_of(e1).await;
+    evaluating(&case, W1, e1).await;
+    allow_git_credentials_for_hosts(&case, project, &["other.invalid"]).await;
+    case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
+
+    case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
+        .await;
+
+    let answers = case.signals(W1);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SessionSignal::InputResult {
+                outcome: InputOutcome::Failed { message },
+                ..
+            }] if message.contains("git_credential_hosts")
+        ),
+        "after 1: W1 gets a refusal, got {answers:?}"
+    );
+    assert_eq!(fetches_of(&case, &[W2]), vec![], "after 1: no fetch");
+    assert_eq!(case.input_waits(), 0, "after 1: no wait opened");
+    case.check("step 1").await;
+
+    case.finish().await;
 }
 
 fn build_failed_input_answer_with_withheld_credentials_error_and_worker_message(

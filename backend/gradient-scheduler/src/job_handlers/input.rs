@@ -8,9 +8,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use gradient_db::projects::load_project_allowed_hosts_and_repos;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_pool::session_port::SessionSignal;
 use gradient_pool::{InputRequest, WorkerCaps, WorkerInfo, WorkerJob};
+use gradient_sources::SourceError;
+use gradient_types::flake_url::repository_url_is_allowed;
 use gradient_types::https_git_url_host::https_host_from_repository_url;
 use gradient_types::input::check_repository_url_is_ssh;
 use gradient_types::*;
@@ -86,7 +89,36 @@ impl Scheduler {
                 .await;
             return Ok(());
         }
+        let url_outside_scope = match parsed
+            .ssh_git_url
+            .as_ref()
+            .or(parsed.https_git_url.as_ref())
+        {
+            Some(url) if needs_secrets && allowed => {
+                match load_project_allowed_hosts_and_repos(&self.db.worker_db, job.project_id).await
+                {
+                    Ok(scope) => (!repository_url_is_allowed(&scope, url)).then(|| url.to_owned()),
+                    Err(e) => {
+                        let message = format!(
+                            "Server failed to read the repositories and hosts that can use the project's Git credentials: {e}"
+                        );
+                        self.answer_inputs(vec![waiter], InputOutcome::Failed { message })
+                            .await;
+                        return Ok(());
+                    }
+                }
+            }
+            _ => None,
+        };
         if let Some(url) = &parsed.ssh_git_url {
+            if url_outside_scope.is_some() {
+                let message =
+                    SourceError::RepositoryNotInProjectTasksOrAllowedHosts { url: url.clone() }
+                        .to_string();
+                self.answer_inputs(vec![waiter], InputOutcome::Failed { message })
+                    .await;
+                return Ok(());
+            }
             let message = match self.has_ssh_private_key(job.project_id).await {
                 Ok(true) => None,
                 Ok(false) => Some(
@@ -102,19 +134,26 @@ impl Scheduler {
                 return Ok(());
             }
         }
-        let project_git_credentials = match (needs_secrets, allowed) {
-            (false, _) => InputFetchProjectGitCredentials::FetchWithoutProjectCredentials,
-            (true, true) => InputFetchProjectGitCredentials::FetchWithProjectCredentials,
-            (true, false) => {
-                InputFetchProjectGitCredentials::HttpsCredentialsWithheldForUnapprovedForkPullRequest
-            }
-        };
-        let fetch_key = match allowed {
-            true => format!("{}/{}", job.project_id, parsed.fetch_key),
-            false => format!(
+        let fetch_key = match (allowed, needs_secrets && url_outside_scope.is_some()) {
+            (true, false) => format!("{}/{}", job.project_id, parsed.fetch_key),
+            (true, true) => format!(
+                "{}/https-host-unlisted/{}",
+                job.project_id, parsed.fetch_key
+            ),
+            (false, _) => format!(
                 "{}/without-project-credentials/{}",
                 job.project_id, parsed.fetch_key
             ),
+        };
+        let project_git_credentials = match (needs_secrets, allowed, url_outside_scope) {
+            (false, _, _) => InputFetchProjectGitCredentials::FetchWithoutProjectCredentials,
+            (true, true, None) => InputFetchProjectGitCredentials::FetchWithProjectCredentials,
+            (true, true, Some(url)) => {
+                InputFetchProjectGitCredentials::FetchWithoutUnlistedHostCredentials { url }
+            }
+            (true, false, _) => {
+                InputFetchProjectGitCredentials::HttpsCredentialsWithheldForUnapprovedForkPullRequest
+            }
         };
         let needs_pure_eval_off = parsed
             .unpinned_tarball_url
@@ -150,7 +189,8 @@ impl Scheduler {
         project: ProjectId,
         request: &InputRequest,
     ) -> Result<bool, sea_orm::DbErr> {
-        let pairs = match request.https_git_host {
+        let https_git_host = request.https_git_host();
+        let pairs = match https_git_host {
             Some(_) if request.ssh_git_url.is_none() => {
                 gradient_db::project_git_https_credentials::list_project_host_pairs_with_https_git_credential_for_project_ids(
                     &self.db.worker_db,
@@ -163,7 +203,7 @@ impl Scheduler {
         Ok(fetch_needs_secrets_capability(
             project,
             request.ssh_git_url.is_some(),
-            request.https_git_host.as_deref(),
+            https_git_host.as_deref(),
             &pairs,
         ))
     }
@@ -209,19 +249,22 @@ impl Scheduler {
             debug!(%worker_id, %fetch_id, "input fetch answered without waiters; dropped");
             return;
         };
-        let outcome = match outcome {
-            InputOutcome::Failed { message }
-                if project_git_credentials
-                    == InputFetchProjectGitCredentials::HttpsCredentialsWithheldForUnapprovedForkPullRequest =>
-            {
-                InputOutcome::Failed {
-                    message: format!(
-                        "{}\n{message}",
-                        SecretResolutionError::ProjectGitCredentialsWithheldForUnapprovedForkPullRequest
-                    ),
-                }
+        let withheld_reason = match project_git_credentials {
+            InputFetchProjectGitCredentials::HttpsCredentialsWithheldForUnapprovedForkPullRequest => Some(
+                SecretResolutionError::ProjectGitCredentialsWithheldForUnapprovedForkPullRequest
+                    .to_string(),
+            ),
+            InputFetchProjectGitCredentials::FetchWithoutUnlistedHostCredentials { url } => {
+                Some(SourceError::RepositoryNotInProjectTasksOrAllowedHosts { url }.to_string())
             }
-            outcome => outcome,
+            InputFetchProjectGitCredentials::FetchWithoutProjectCredentials
+            | InputFetchProjectGitCredentials::FetchWithProjectCredentials => None,
+        };
+        let outcome = match (outcome, withheld_reason) {
+            (InputOutcome::Failed { message }, Some(reason)) => InputOutcome::Failed {
+                message: format!("{reason}\n{message}"),
+            },
+            (outcome, _) => outcome,
         };
 
         self.answer_inputs(waiters, outcome).await;

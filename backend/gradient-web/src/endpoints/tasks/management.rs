@@ -81,7 +81,7 @@ async fn fetch_remote_repository_head_commit_with_project_ssh_key(
     project: &MProject,
     repository: &RepositoryUrl,
 ) -> Result<Vec<u8>, String> {
-    resolve_remote_ref(db, project, repository, None)
+    resolve_remote_ref(db, project, repository, None, None)
         .await
         .map_err(|e| {
             warn_repository_check_failed_without_username_and_password(&e, repository);

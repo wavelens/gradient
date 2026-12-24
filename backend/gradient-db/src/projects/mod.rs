@@ -8,9 +8,11 @@ pub mod caches;
 pub mod derivations;
 pub mod workers;
 
+use crate::build_request_task::is_build_request_task;
 use crate::evaluations::LatestEvaluation;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
+use gradient_wire::types::CredentialScope;
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::Query;
 use sea_orm::{
@@ -96,6 +98,33 @@ pub async fn get_running_and_waiting_evaluation_counts_by_project_id<C: Connecti
     }
 
     Ok(per_project)
+}
+
+pub async fn load_project_allowed_hosts_and_repos<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+) -> Result<CredentialScope, DbErr> {
+    let hosts = EProject::find_by_id(project)
+        .select_only()
+        .column(CProject::GitCredentialHosts)
+        .into_tuple::<Vec<String>>()
+        .one(db)
+        .await?
+        .unwrap_or_default();
+    let mut repositories: Vec<String> = ETask::find()
+        .filter(CTask::Project.eq(project))
+        .all(db)
+        .await?
+        .iter()
+        .filter(|task| !is_build_request_task(task))
+        .filter_map(|task| repository_url_key(&task.repository))
+        .collect();
+    repositories.sort();
+    repositories.dedup();
+    Ok(CredentialScope {
+        hosts,
+        repositories,
+    })
 }
 
 pub async fn set_public<C: ConnectionTrait>(

@@ -19,10 +19,13 @@ use crate::refusal::SharedRefusal;
 use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_core::ServerState;
+use gradient_db::projects::load_project_allowed_hosts_and_repos;
 use gradient_sources::resolve_remote_ref;
-use gradient_types::input::check_url_has_no_login;
-use gradient_types::input::{InputError, check_flake_input_override, hex_to_vec};
-use gradient_types::{BaseResponse, MUser, RepositoryUrl};
+use gradient_types::input::{
+    InputError, check_flake_input_override, check_repository_url_is_ssh, check_url_has_no_login,
+    hex_to_vec,
+};
+use gradient_types::{BaseResponse, MUser, RepositoryUrl, repository_url_is_allowed};
 use sea_orm::TransactionTrait;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -96,6 +99,12 @@ pub async fn post_url(
         .and_then(|()| url.parse())
         .map_err(repository_url_parse_error_to_invalid_repository_url_refusal)?;
 
+    let scope = load_project_allowed_hosts_and_repos(&state.web_db, project.id).await?;
+    let clone_url = repository_url.git_connection_url();
+    if check_repository_url_is_ssh(clone_url) && !repository_url_is_allowed(&scope, clone_url) {
+        return Err(BuildRequestRefusal::SshRepositoryNotAllowed.into());
+    }
+
     let (commit_hash, label) = match body.rev.as_deref() {
         Some(rev) => {
             let hash = hex_to_vec(rev)
@@ -106,8 +115,14 @@ pub async fn post_url(
         }
         None => {
             let git_ref = body.git_ref.as_deref();
-            let hash = resolve_remote_ref(&state.db(), &project, &repository_url, git_ref)
-                .await
+            let hash = resolve_remote_ref(
+                &state.db(),
+                &project,
+                &repository_url,
+                git_ref,
+                Some(&scope),
+            )
+            .await
                 .map_err(|e| {
                     tracing::warn!(project_id = %project.id, error = %e, "reject build request because of failure to resolve git ref of repository");
                     SharedRefusal::repository_state_fetch_failed_from_git_source_error(&e)

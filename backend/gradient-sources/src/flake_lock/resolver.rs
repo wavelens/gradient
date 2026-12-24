@@ -77,13 +77,14 @@ impl HttpRevisionResolver {
     ) -> Result<ResolvedRev> {
         let r = ref_.clone().unwrap_or_else(|| "HEAD".to_owned());
         let github = &self.github_api_base_url;
+        let token = self.github_token_for_repo(owner, repo).await?;
         let url =
             url_with_percent_encoded_path_segments(github, &["repos", owner, repo, "commits", &r])?;
         let commit = self
-            .get_with_rate_limit_wait(GITHUB_HOST, || self.github_get(url.clone()))
+            .get_with_rate_limit_wait(GITHUB_HOST, || self.github_get(url.clone(), token))
             .await
             .context("look up the github commit")?;
-        let commit: GithubCommit = read_commit_json(commit)
+        let commit: GithubCommit = read_reply_json(commit)
             .await
             .context("parse github commit")?;
 
@@ -93,7 +94,7 @@ impl HttpRevisionResolver {
             &["repos", owner, repo, "tarball", &commit.sha],
         )?;
         let tarball = self
-            .get_with_rate_limit_wait(GITHUB_HOST, || self.github_get(tarball.clone()))
+            .get_with_rate_limit_wait(GITHUB_HOST, || self.github_get(tarball.clone(), token))
             .await
             .context("request the source tarball")?;
         let nar_hash = tarball_source_nar_hash(tarball, progress).await?;
@@ -122,7 +123,7 @@ impl HttpRevisionResolver {
             .get_with_rate_limit_wait(host, || self.gitlab_get(url.clone()))
             .await
             .context("look up the gitlab commit")?;
-        let commit: GitlabCommit = read_commit_json(commit)
+        let commit: GitlabCommit = read_reply_json(commit)
             .await
             .context("parse gitlab commit")?;
 
@@ -223,12 +224,41 @@ impl HttpRevisionResolver {
             .map(|credential| credential.password.expose())
     }
 
-    fn github_get(&self, url: Url) -> Result<reqwest::RequestBuilder> {
+    async fn github_token_for_repo(&self, owner: &str, repo: &str) -> Result<Option<&str>> {
+        let Some(token) = self.github_token() else {
+            return Ok(None);
+        };
+        let url = format!("https://{GITHUB_HOST}/{owner}/{repo}");
+        if self.git_credentials.allows_url(&url) {
+            return Ok(Some(token));
+        }
+        let repository = url_with_percent_encoded_path_segments(
+            &self.github_api_base_url,
+            &["repos", owner, repo],
+        )?;
+        let reply = self.github_get(repository, Some(token))?.send().await;
+        let visibility = match reply.and_then(reqwest::Response::error_for_status) {
+            Ok(reply) => read_reply_json::<GithubRepositoryVisibility>(reply).await,
+            Err(error) => Err(error.into()),
+        };
+        match visibility {
+            Ok(GithubRepositoryVisibility { private: false }) => Ok(Some(token)),
+            Ok(GithubRepositoryVisibility { private: true }) => {
+                Err(SourceError::RepositoryNotInProjectTasksOrAllowedHosts { url }.into())
+            }
+            Err(error) => {
+                tracing::debug!(%error, "GitHub did not report the visibility of an input");
+                Ok(None)
+            }
+        }
+    }
+
+    fn github_get(&self, url: Url, token: Option<&str>) -> Result<reqwest::RequestBuilder> {
         let req = self
             .gitlab_get(url)?
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
-        Ok(match self.github_token() {
+        Ok(match token {
             Some(token) => req.bearer_auth(token),
             None => req,
         })
@@ -277,7 +307,7 @@ impl RevisionResolver for HttpRevisionResolver {
     }
 }
 
-async fn read_commit_json<Commit: serde::de::DeserializeOwned>(
+async fn read_reply_json<Commit: serde::de::DeserializeOwned>(
     response: reqwest::Response,
 ) -> Result<Commit> {
     let body =
@@ -352,6 +382,11 @@ fn parse_rfc3339(s: &str) -> Result<i64> {
     Ok(chrono::DateTime::parse_from_rfc3339(s)
         .with_context(|| format!("parse commit date `{s}`"))?
         .timestamp())
+}
+
+#[derive(Deserialize)]
+struct GithubRepositoryVisibility {
+    private: bool,
 }
 
 #[derive(Deserialize)]
@@ -477,8 +512,56 @@ mod tests {
         let resolver = resolver_with_github_credential_against(server);
         let url = Url::parse(&format!("{}/repos/o/r/commits/HEAD", server.uri())).unwrap();
         resolver
-            .get_with_rate_limit_wait(GITHUB_HOST, || resolver.github_get(url.clone()))
+            .get_with_rate_limit_wait(GITHUB_HOST, || {
+                resolver.github_get(url.clone(), resolver.github_token())
+            })
             .await
+    }
+
+    #[tokio::test]
+    async fn the_token_reads_listed_or_public_repositories_only() {
+        let server = wiremock::MockServer::start().await;
+        for (repository, private) in [("open", false), ("closed", true)] {
+            wiremock::Mock::given(wiremock::matchers::path(format!(
+                "/repos/acme/{repository}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "private": private })),
+            )
+            .mount(&server)
+            .await;
+        }
+        let mut resolver = resolver_with_github_credential_against(&server);
+        resolver.git_credentials = resolver.git_credentials.restrict_to_allowed_urls(Some(
+            gradient_wire::types::CredentialScope {
+                hosts: Vec::new(),
+                repositories: vec!["github.com/acme/app".into()],
+            },
+        ));
+
+        for (repository, token) in [
+            ("app", Some("ghp_project")),
+            ("open", Some("ghp_project")),
+            ("missing", None),
+        ] {
+            assert_eq!(
+                resolver
+                    .github_token_for_repo("acme", repository)
+                    .await
+                    .unwrap(),
+                token,
+                "{repository}"
+            );
+        }
+        assert!(matches!(
+            resolver
+                .github_token_for_repo("acme", "closed")
+                .await
+                .unwrap_err()
+                .downcast_ref(),
+            Some(SourceError::RepositoryNotInProjectTasksOrAllowedHosts { .. })
+        ));
     }
 
     fn rate_limit_reply(status: u16) -> wiremock::ResponseTemplate {

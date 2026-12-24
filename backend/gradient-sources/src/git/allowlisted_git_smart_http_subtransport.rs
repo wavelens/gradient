@@ -33,10 +33,11 @@ pub(super) fn create_smart_transport_for_http_or_https_remote(
     remote: &git2::Remote<'_>,
 ) -> Result<Transport, git2::Error> {
     let subtransport = CURRENT_THREAD_GIT_CREDENTIALS.with_borrow(|credentials| {
-        GitHttpSmartSubtransport::new(
-            credentials.http_client().clone(),
-            credentials.https_git_credentials.clone(),
-        )
+        let https_credentials = match remote.url() {
+            Ok(url) if credentials.allows_url(url) => credentials.https_git_credentials.clone(),
+            _ => Vec::new(),
+        };
+        GitHttpSmartSubtransport::new(credentials.http_client().clone(), https_credentials)
     });
     Transport::smart(remote, true, subtransport)
 }

@@ -10,9 +10,9 @@ use gradient_secret::{SecretBytes, SecretString};
 use crate::codec::Proto;
 use crate::types::{
     CachedPath, ClusterAddress, ClusterMembership, ClusterPeer, CompressedNar, CredentialKind,
-    EvalCachePullOutcome, EvalShardOutcome, GitServerSshHostKey, GradientCapabilities, GrantTarget,
-    GuestChannelKind, HttpsGitCredential, ImportOutcome, InputOutcome, Job, JobKind, UploadOutcome,
-    WarmGuests,
+    CredentialScope, EvalCachePullOutcome, EvalShardOutcome, GitServerSshHostKey,
+    GradientCapabilities, GrantTarget, GuestChannelKind, HttpsGitCredential, ImportOutcome,
+    InputOutcome, Job, JobKind, UploadOutcome, WarmGuests,
 };
 
 #[derive(Proto, Debug, Clone, PartialEq)]
@@ -67,6 +67,8 @@ pub enum ServerMessage {
         https_git_credentials: Vec<HttpsGitCredential>,
         #[proto(75, default)]
         uncommitted_input_paths: Vec<String>,
+        #[proto(78, default)]
+        git_credential_scope: Option<CredentialScope>,
     },
 
     AbortJob {

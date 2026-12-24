@@ -32,6 +32,10 @@ pub(crate) enum BuildRequestRefusal {
     InvalidCommitHash,
     #[error("Invalid repository URL: {reason}")]
     InvalidRepositoryUrl { reason: String },
+    #[error(
+        "The project SSH key works for repositories in the project's tasks and for hosts in the project setting `git_credential_hosts` only. Add the host of this repository to the setting, or use an HTTPS URL for public repositories."
+    )]
+    SshRepositoryNotAllowed,
     #[error("Invalid multipart payload: {reason}")]
     InvalidMultipartPayload { reason: String },
     #[error("Missing field name")]
@@ -90,6 +94,7 @@ impl Refusal for BuildRequestRefusal {
             | Self::InvalidRev
             | Self::InvalidCommitHash
             | Self::InvalidRepositoryUrl { .. }
+            | Self::SshRepositoryNotAllowed
             | Self::InvalidMultipartPayload { .. }
             | Self::MissingFieldName
             | Self::BlobNotExpected { .. }

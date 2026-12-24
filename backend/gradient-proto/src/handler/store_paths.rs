@@ -711,6 +711,7 @@ mod tests {
             uncommitted_input_paths: Vec::new(),
             ssh_host_keys: Vec::new(),
             https_git_credentials: Vec::new(),
+            git_credential_scope: None,
         };
         let ServerMessage::AssignJob {
             job: Job::Build(job),
@@ -745,6 +746,7 @@ mod tests {
             uncommitted_input_paths: vec![format!("/nix/store/{S}-dep")],
             ssh_host_keys: Vec::new(),
             https_git_credentials: Vec::new(),
+            git_credential_scope: None,
         };
         let ServerMessage::AssignJob {
             uncommitted_input_paths,
@@ -803,6 +805,7 @@ mod tests {
             uncommitted_input_paths: Vec::new(),
             ssh_host_keys: Vec::new(),
             https_git_credentials: Vec::new(),
+            git_credential_scope: None,
         };
         let ServerMessage::AssignJob {
             job: Job::Exec(job),

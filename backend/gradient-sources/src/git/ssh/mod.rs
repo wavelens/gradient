@@ -9,10 +9,11 @@ mod target;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use super::git_credentials::CURRENT_THREAD_GIT_CREDENTIALS;
+use super::git_credentials::{CURRENT_THREAD_GIT_CREDENTIALS, CURRENT_THREAD_GIT_TRANSPORT_ERROR};
 use super::git_network_limits::{
     GitNetworkStreamReadDeadlineAndByteLimitChecker, RefAdvertisementEnd,
 };
+use crate::SourceError;
 use connection::SshCommandStream;
 use git2::transport::{Service, SmartSubtransport, SmartSubtransportStream, Transport};
 use gradient_types::SecretString;
@@ -81,11 +82,22 @@ impl SshGitPrivateKeyKnownHostsAndObservations {
 pub(super) fn transport(remote: &git2::Remote<'_>) -> Result<Transport, git2::Error> {
     let (credentials, http_client_with_outbound_address_allowlist) = CURRENT_THREAD_GIT_CREDENTIALS
         .with_borrow(|credentials| {
-            (
+            let url = remote.url()?;
+            if credentials.ssh_git_private_key_and_known_hosts.is_some()
+                && !credentials.allows_url(url)
+            {
+                let refusal = SourceError::RepositoryNotInProjectTasksOrAllowedHosts {
+                    url: url.to_owned(),
+                };
+                let message = refusal.to_string();
+                CURRENT_THREAD_GIT_TRANSPORT_ERROR.set(Some(refusal));
+                return Err(git2::Error::from_str(&message));
+            }
+            Ok((
                 credentials.ssh_git_private_key_and_known_hosts.clone(),
                 credentials.http_client().clone(),
-            )
-        });
+            ))
+        })?;
     Transport::smart(
         remote,
         false,

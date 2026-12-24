@@ -57,10 +57,12 @@ pub use self::events::evaluation::EvaluationProgress;
 pub use self::events::{Envelope, Event, EventBus, EventRx};
 pub use self::flake_url::{
     NixFlakeUrl, RepositoryLocation, RepositoryUrl, check_flake_dir, is_plain_name_segment,
-    parse_owner_repo,
+    parse_owner_repo, repository_url_is_allowed, repository_url_key,
 };
 pub use self::git_host::GitHostType;
-pub use self::https_git_url_host::{https_host_from_repository_url, normalize_bare_https_git_host};
+pub use self::https_git_url_host::{
+    https_host_from_repository_url, normalize_bare_https_git_host, normalize_git_credential_hosts,
+};
 pub use self::ids::*;
 pub use self::input::*;
 pub use self::io::*;

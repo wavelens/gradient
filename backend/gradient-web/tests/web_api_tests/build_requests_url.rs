@@ -14,6 +14,7 @@ use gradient_types::consts::BASE_ROLE_WRITE_ID;
 use gradient_types::{ConcurrencyPolicy, SessionId};
 use sea_orm::{MockDatabase, MockExecResult};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 const URL: &str = "/api/v1/build-requests/url";
 const REV: &str = "9c1a2b3c4d5e6f708192a3b4c5d6e7f809a1b2c3";
@@ -39,6 +40,11 @@ fn reserved_task() -> task::Model {
 }
 
 fn base_db(session_id: SessionId) -> MockDatabase {
+    db_with_credential_hosts(session_id, &[])
+}
+
+fn db_with_credential_hosts(session_id: SessionId, hosts: &[&str]) -> MockDatabase {
+    let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
     let session = live_session(session_id);
     mock_db()
         .append_query_results([vec![session.clone()]])
@@ -47,6 +53,11 @@ fn base_db(session_id: SessionId) -> MockDatabase {
         .append_query_results([vec![project()]])
         .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
         .append_query_results([vec![write_role()]])
+        .append_query_results([vec![BTreeMap::from([(
+            "git_credential_hosts",
+            sea_orm::Value::from(hosts),
+        )])]])
+        .append_query_results([Vec::<task::Model>::new()])
 }
 
 async fn post(db: MockDatabase, session_id: SessionId, body: Value) -> axum_test::TestResponse {
@@ -158,6 +169,31 @@ async fn rejects_a_rev_that_is_not_a_full_hash() {
         "unexpected message: {}",
         body["message"]
     );
+}
+
+#[tokio::test]
+async fn ssh_url_needs_a_host_in_the_project_setting() {
+    for (hosts, expected) in [
+        (&[][..], "git_credential_hosts"),
+        (&["other.example"][..], "git_credential_hosts"),
+        (&["git.example"][..], "40-character"),
+    ] {
+        let session_id = SessionId::now_v7();
+        let res = post(
+            db_with_credential_hosts(session_id, hosts),
+            session_id,
+            json!({"project": "test-project", "url": "git@git.example:org/repo.git", "rev": "9c1a2b3"}),
+        )
+        .await;
+
+        res.assert_status_bad_request();
+        let body: Value = res.json();
+        assert!(
+            body["message"].as_str().unwrap().contains(expected),
+            "{hosts:?}: unexpected message: {}",
+            body["message"]
+        );
+    }
 }
 
 #[tokio::test]

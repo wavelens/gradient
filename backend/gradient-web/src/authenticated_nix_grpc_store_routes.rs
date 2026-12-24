@@ -352,6 +352,7 @@ mod tests {
                 "allows_project_credentials_and_privileged_actions",
                 Value::from(allows_project_credentials_and_privileged_actions),
             ),
+            ("is_from_fork_pull_request", Value::from(false)),
         ])
     }
 

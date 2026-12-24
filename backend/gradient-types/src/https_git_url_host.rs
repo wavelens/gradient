@@ -25,6 +25,19 @@ pub fn normalize_bare_https_git_host(host: &str) -> Option<String> {
     .then_some(normalized)
 }
 
+/// Returns the first invalid entry as the error.
+pub fn normalize_git_credential_hosts(hosts: &[String]) -> Result<Vec<String>, String> {
+    let mut normalized = hosts
+        .iter()
+        .map(|host| host.trim())
+        .filter(|host| !host.is_empty())
+        .map(|host| normalize_bare_https_git_host(host).ok_or_else(|| host.to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    normalized.sort();
+    normalized.dedup();
+    Ok(normalized)
+}
+
 fn parsed_https_url_host_and_port(url: &str) -> Option<String> {
     let url = Url::parse(url).ok()?;
     if url.scheme() != "https" {
@@ -159,6 +172,19 @@ mod tests {
                 "{host}"
             );
         }
+    }
+
+    #[test]
+    fn git_credential_hosts_are_sorted_unique_lowercase_hosts_with_an_optional_port() {
+        let hosts = ["git.example:2222", " GitHub.com ", "", "github.com"].map(str::to_owned);
+        assert_eq!(
+            normalize_git_credential_hosts(&hosts).unwrap(),
+            ["git.example:2222", "github.com"]
+        );
+        assert_eq!(
+            normalize_git_credential_hosts(&["https://github.com".to_owned()]),
+            Err("https://github.com".to_owned())
+        );
     }
 
     #[test]

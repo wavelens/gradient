@@ -11,7 +11,9 @@ use super::git_transport_registration::initialize_libgit2_once;
 use super::guarded_git_network_connections::clone_git_http_client_or_public_client;
 use super::ssh::SshGitPrivateKeyKnownHostsAndObservations;
 use crate::SourceError;
+use gradient_types::repository_url_is_allowed;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
+use gradient_wire::types::CredentialScope;
 pub use gradient_wire::types::HttpsGitCredential;
 use std::cell::RefCell;
 use std::thread::LocalKey;
@@ -27,6 +29,7 @@ thread_local! {
 pub struct GitOperationCredentials {
     pub ssh_git_private_key_and_known_hosts: Option<SshGitPrivateKeyKnownHostsAndObservations>,
     pub https_git_credentials: Vec<HttpsGitCredential>,
+    allowed_hosts_and_repositories: Option<CredentialScope>,
     allowlisted_http_client: HttpClientForUserSuppliedUrls,
 }
 
@@ -50,6 +53,7 @@ impl GitOperationCredentials {
         Self {
             ssh_git_private_key_and_known_hosts,
             https_git_credentials,
+            allowed_hosts_and_repositories: None,
             allowlisted_http_client: clone_git_http_client_or_public_client(),
         }
     }
@@ -57,6 +61,17 @@ impl GitOperationCredentials {
     pub fn with_guarded_http_client(mut self, client: HttpClientForUserSuppliedUrls) -> Self {
         self.allowlisted_http_client = client;
         self
+    }
+
+    pub fn restrict_to_allowed_urls(mut self, scope: Option<CredentialScope>) -> Self {
+        self.allowed_hosts_and_repositories = scope;
+        self
+    }
+
+    pub fn allows_url(&self, url: &str) -> bool {
+        self.allowed_hosts_and_repositories
+            .as_ref()
+            .is_none_or(|scope| repository_url_is_allowed(scope, url))
     }
 
     pub fn http_client(&self) -> &HttpClientForUserSuppliedUrls {

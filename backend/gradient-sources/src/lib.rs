@@ -122,6 +122,10 @@ pub enum SourceError {
     ProjectNotFound { id: gradient_types::ids::ProjectId },
     #[error("{reason}")]
     GitServerAddressRefusedByAdminAllowlist { reason: String },
+    #[error(
+        "Input `{url}` cannot use the project's Git credentials (the project's SSH key and the credentials stored for HTTPS Git). These credentials apply only to the repositories of the project's tasks and the hosts in the project setting `git_credential_hosts`. Add the input's host to this setting."
+    )]
+    RepositoryNotInProjectTasksOrAllowedHosts { url: String },
     #[error("{}", format_rate_limit_refusal(.host, .rate_limit_reset_at))]
     HostRateLimitRefused {
         host: String,
@@ -143,6 +147,7 @@ impl SourceError {
             | Self::InvalidUrl
             | Self::UrlParsing
             | Self::GitServerAddressRefusedByAdminAllowlist { .. }
+            | Self::RepositoryNotInProjectTasksOrAllowedHosts { .. }
             | Self::HostRateLimitRefused { .. } => self.to_string(),
             _ => "Gradient failed to check the repository. Details live in the server log."
                 .to_owned(),

@@ -8,21 +8,36 @@ use super::git_credentials::HttpsGitCredential;
 use crate::flake_lock::lock::GITHUB_HOST;
 use gradient_db::DbContext;
 use gradient_db::git_host_connection_repository_grants::load_task_git_host_connection_project_and_grants_and_check_repository_access;
-use gradient_types::{MTask, SecretString};
+use gradient_types::{MTask, RepositoryUrl, SecretString};
 
-pub async fn add_server_read_credential(
+pub(super) async fn add_server_read_credential(
     ctx: &DbContext,
     task: Option<&MTask>,
+    url: &RepositoryUrl,
     credentials: &mut Vec<HttpsGitCredential>,
 ) {
     if has_github_credential(credentials) {
         return;
     }
-    let token = match read_token_for_task(ctx, task).await {
-        Some(token) => Some(token),
-        None => read_github_access_token(ctx).await,
+    let login = match read_token_for_task(ctx, task).await {
+        Some(token) => Some(github_token_to_credential(token)),
+        None => public_repo_https_login(ctx, url).await,
     };
-    credentials.extend(token.map(github_token_to_credential));
+    credentials.extend(login);
+}
+
+async fn public_repo_https_login(
+    ctx: &DbContext,
+    url: &RepositoryUrl,
+) -> Option<HttpsGitCredential> {
+    let token = read_github_access_token(ctx).await?;
+    gradient_git_host::repository_is_public(
+        &ctx.user_supplied_url_http_client,
+        &token,
+        url.git_connection_url(),
+    )
+    .await
+    .then(|| github_token_to_credential(token))
 }
 
 pub async fn add_worker_read_credential(

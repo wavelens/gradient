@@ -27,6 +27,7 @@ use context::TaskGitContext;
 use gradient_db::DbContext;
 use gradient_types::input::vec_to_hex;
 use gradient_types::*;
+use gradient_wire::types::CredentialScope;
 use sea_orm::ConnectionTrait;
 use tracing::instrument;
 
@@ -48,7 +49,7 @@ pub use git_credentials::{GitOperationCredentials, HttpsGitCredential};
 pub use git_repository_limits::RepositoryLimitExceeded;
 pub(crate) use git_repository_limits::UnpackedRepositoryTotals;
 pub use git_transport_registration::initialize_libgit2_once;
-pub use github_read_token::{add_server_read_credential, add_worker_read_credential};
+pub use github_read_token::add_worker_read_credential;
 pub use guarded_git_network_connections::set_default_git_http_client;
 pub use remote::BranchHead;
 
@@ -142,9 +143,10 @@ pub async fn resolve_remote_ref(
     project: &MProject,
     url: &RepositoryUrl,
     ref_: Option<&str>,
+    scope: Option<&CredentialScope>,
 ) -> Result<Vec<u8>, SourceError> {
     let credentials =
-        load_project_git_credentials_for_repository_url(ctx, project, None, url).await?;
+        load_project_git_credentials_for_repository_url(ctx, project, None, url, scope).await?;
     list_remote_refs_find_branch_head_and_save_host_keys(
         &ctx.worker_db,
         project.id,

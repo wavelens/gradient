@@ -265,7 +265,7 @@ async fn send_assign_job_with_capabilities(
         worker_caps,
         &session.peer_id,
         assignment,
-        |job, ssh_key, ssh_host_keys, https_git_credentials| {
+        |job, ssh_key, ssh_host_keys, https_git_credentials, git_credential_scope| {
             let assign = ServerMessage::AssignJob {
                 job_id: job_id.clone(),
                 assignment_id,
@@ -275,6 +275,7 @@ async fn send_assign_job_with_capabilities(
                 ssh_host_keys,
                 https_git_credentials,
                 uncommitted_input_paths,
+                git_credential_scope,
             };
             outbound_message(assign, &mapper)
         },

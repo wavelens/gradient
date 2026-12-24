@@ -29,6 +29,7 @@ pub struct Model {
     pub managed: bool,
     pub owner_team: Option<TeamId>,
     pub enable_nix_channels: bool,
+    pub git_credential_hosts: Vec<String>,
 }
 
 impl std::fmt::Debug for Model {
@@ -50,6 +51,7 @@ impl std::fmt::Debug for Model {
             .field("created_at", &self.created_at)
             .field("owner_team", &self.owner_team)
             .field("enable_nix_channels", &self.enable_nix_channels)
+            .field("git_credential_hosts", &self.git_credential_hosts)
             .finish()
     }
 }

@@ -13,7 +13,7 @@ pub struct InputRequest {
     pub fetch_key: String,
     pub canonical_input_request_json: String,
     pub ssh_git_url: Option<String>,
-    pub https_git_host: Option<String>,
+    pub https_git_url: Option<String>,
     pub content_hash_store_path: Option<String>,
     pub unpinned_tarball_url: Option<String>,
 }
@@ -31,15 +31,13 @@ impl InputRequest {
                 "Store path {claimed} does not match the store path {pin} from the content hash of the request."
             ));
         }
-        let https_git_host =
+        let https_git_url =
             serde_json::from_str::<serde_json::Value>(&canonical_input_request_json)
                 .is_ok_and(|json| json["args"]["type"] == "git")
-                .then(|| {
-                    request
-                        .url_to_fetch()
-                        .and_then(https_host_from_repository_url)
-                })
-                .flatten();
+                .then(|| request.url_to_fetch())
+                .flatten()
+                .filter(|url| https_host_from_repository_url(url).is_some())
+                .map(str::to_owned);
         Ok(Self {
             fetch_key: content_hash_store_path
                 .clone()
@@ -48,7 +46,7 @@ impl InputRequest {
                 .url_to_fetch()
                 .filter(|url| check_repository_url_is_ssh(url))
                 .map(str::to_owned),
-            https_git_host,
+            https_git_url,
             unpinned_tarball_url: request
                 .is_tarball_fetch_tree_without_nar_hash()
                 .then(|| request.url_to_fetch().map(str::to_owned))
@@ -56,6 +54,10 @@ impl InputRequest {
             content_hash_store_path,
             canonical_input_request_json,
         })
+    }
+
+    pub fn https_git_host(&self) -> Option<String> {
+        https_host_from_repository_url(self.https_git_url.as_deref()?)
     }
 }
 
@@ -154,10 +156,10 @@ mod tests {
 
         assert_eq!(https.ssh_git_url, None);
         assert_eq!(
-            https.https_git_host.as_deref(),
+            https.https_git_host().as_deref(),
             Some("git.example.org:8443")
         );
-        assert_eq!(ssh.https_git_host, None);
+        assert_eq!(ssh.https_git_url, None);
     }
 
     #[test]

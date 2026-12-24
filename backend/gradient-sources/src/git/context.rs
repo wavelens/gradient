@@ -17,6 +17,7 @@ use gradient_db::project_ssh_host_keys::{
 use gradient_types::https_git_url_host::https_host_from_repository_url;
 use gradient_types::input::check_repository_url_is_ssh;
 use gradient_types::*;
+use gradient_wire::types::CredentialScope;
 use sea_orm::{ConnectionTrait, EntityTrait};
 
 pub(super) struct TaskGitContext<'a> {
@@ -38,8 +39,14 @@ impl<'a> TaskGitContext<'a> {
                 .await
                 .map_err(database_error)?
                 .ok_or(SourceError::ProjectNotFound { id: task.project })?;
-            load_project_git_credentials_for_repository_url(ctx, &project, Some(task), &repository)
-                .await?
+            load_project_git_credentials_for_repository_url(
+                ctx,
+                &project,
+                Some(task),
+                &repository,
+                None,
+            )
+            .await?
         } else {
             GitOperationCredentials::default()
         };
@@ -62,15 +69,26 @@ pub async fn load_project_git_credentials_for_repository_url(
     project: &MProject,
     task: Option<&MTask>,
     url: &RepositoryUrl,
+    scope: Option<&CredentialScope>,
 ) -> Result<GitOperationCredentials, SourceError> {
-    let mut https_credentials =
-        load_decrypted_project_https_credentials_for_repository_url_host(ctx, project, url).await?;
+    let can_use_project_credentials =
+        scope.is_none_or(|scope| repository_url_is_allowed(scope, url.git_connection_url()));
+    let (ssh, mut https_credentials) = if can_use_project_credentials {
+        (
+            load_ssh_private_key_and_known_hosts(ctx, project, url).await?,
+            load_decrypted_project_https_credentials_for_repository_url_host(ctx, project, url)
+                .await?,
+        )
+    } else {
+        (None, Vec::new())
+    };
     if https_host_from_repository_url(url.git_connection_url()).as_deref() == Some(GITHUB_HOST) {
-        add_server_read_credential(ctx, task, &mut https_credentials).await;
+        let task = task.filter(|_| can_use_project_credentials);
+        add_server_read_credential(ctx, task, url, &mut https_credentials).await;
     }
     Ok(
         GitOperationCredentials::from_ssh_key_known_hosts_and_https_credentials(
-            load_ssh_private_key_and_known_hosts(ctx, project, url).await?,
+            ssh,
             https_credentials,
         ),
     )

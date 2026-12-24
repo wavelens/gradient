@@ -9,6 +9,8 @@ use std::str::FromStr;
 
 use gradient_util::http_base_url::upstream_cache_url_for_display_without_username_password_query_and_fragment;
 
+use gradient_wire::types::CredentialScope;
+
 use crate::input::InputError;
 
 const ALLOWED_TASK_REPOSITORY_URL_SCHEMES: [&str; 4] = ["https", "http", "ssh", "git"];
@@ -262,6 +264,35 @@ fn query_pairs(query: &str) -> impl Iterator<Item = (&str, &str)> {
         .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
 }
 
+pub fn repository_url_key(url: &str) -> Option<String> {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let parsed: RepositoryUrl = split_query(without_fragment).0.parse().ok()?;
+    let default_port = match parsed.git_connection_url.split_once("://") {
+        Some(("https", _)) => 443,
+        Some(("http", _)) => 80,
+        Some(("git", _)) => 9418,
+        _ => 22,
+    };
+    let port = parsed
+        .git_server_port
+        .filter(|port| *port != default_port)
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    let path = parsed.repository_path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    Some(format!("{}{port}/{path}", parsed.git_server_host_name).to_ascii_lowercase())
+}
+
+pub fn repository_url_is_allowed(scope: &CredentialScope, url: &str) -> bool {
+    let Some(key) = repository_url_key(url) else {
+        return false;
+    };
+    scope.repositories.contains(&key)
+        || key
+            .split_once('/')
+            .is_some_and(|(host, _)| scope.hosts.iter().any(|allowed| allowed == host))
+}
+
 pub fn parse_owner_repo(repository_url: &str) -> Option<(String, String)> {
     let clone_url = RepositoryLocation::of(repository_url).clone_url;
     let url = clone_url.strip_prefix("git+").unwrap_or(clone_url);
@@ -382,6 +413,53 @@ mod tests {
     use super::*;
 
     const REV: &str = "11c2f8505c234697ccabbc96e5b8a76daf0f31d3";
+
+    #[test]
+    fn repository_url_key_is_equal_for_each_spelling_of_one_repository() {
+        for url in [
+            "https://GitHub.com/Acme/app",
+            "git+https://github.com:443/acme/app.git?ref=main&rev=0",
+            "git@github.com:acme/app.git",
+            "ssh://git@github.com:22/acme/app/",
+            "git+ssh://git@github.com/acme/app?submodules=1",
+        ] {
+            assert_eq!(
+                repository_url_key(url).as_deref(),
+                Some("github.com/acme/app"),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            repository_url_key("ssh://git@git.example:2222/r").as_deref(),
+            Some("git.example:2222/r")
+        );
+        assert_eq!(repository_url_key("github:acme/app"), None);
+    }
+
+    #[test]
+    fn repository_url_is_allowed_for_a_listed_repository_or_host_only() {
+        let scope = CredentialScope {
+            hosts: vec!["git.example:2222".into()],
+            repositories: vec!["github.com/acme/app".into()],
+        };
+        for url in [
+            "git@github.com:acme/app.git",
+            "https://github.com/acme/app",
+            "ssh://git@git.example:2222/any/repo",
+        ] {
+            assert!(repository_url_is_allowed(&scope, url), "{url}");
+        }
+        for url in [
+            "https://github.com/acme/app2",
+            "https://github.com/acme/app/../secret",
+            "https://github.com/other/app",
+            "https://github.com.evil.example/acme/app",
+            "ssh://git@git.example/any/repo",
+            "not a url",
+        ] {
+            assert!(!repository_url_is_allowed(&scope, url), "{url}");
+        }
+    }
 
     #[test]
     fn repo_url_remote_transport_gets_git_prefix() {

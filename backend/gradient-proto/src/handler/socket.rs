@@ -4,9 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashSet;
+
 use gradient_db::DbContext;
 use gradient_db::lookup::by_id;
+use gradient_db::projects::load_project_allowed_hosts_and_repos;
 use gradient_pool::InputRequest;
+use gradient_types::flake_url::repository_url_is_allowed;
 use gradient_types::ids::ProjectId;
 use gradient_types::*;
 use tracing::{debug, warn};
@@ -16,7 +20,7 @@ use gradient_scheduler::exec_secrets::{SecretResolutionError, server_secret_valu
 use gradient_scheduler::jobs::{Assignment, PendingJob};
 use gradient_wire::messages::{GitServerSshHostKey, HttpsGitCredential, ServerMessage};
 use gradient_wire::session::frame::SendError;
-use gradient_wire::types::{CredentialKind, Job};
+use gradient_wire::types::{CredentialKind, CredentialScope, FlakeSource, Job};
 
 use super::store_paths::{outbound_message, project_mapper};
 
@@ -36,15 +40,17 @@ pub(super) async fn send_job_with_credentials(
         Option<SecretString>,
         Vec<GitServerSshHostKey>,
         Vec<HttpsGitCredential>,
+        Option<CredentialScope>,
     ) -> ServerMessage,
 ) -> Result<bool, String> {
     let credentials = resolve_job_credentials(db, caps, worker_id, &assignment).await?;
-    for frame in credentials.frames(|ssh_key, ssh_host_keys, https_git_credentials| {
+    for frame in credentials.frames(|ssh_key, ssh_host_keys, https_git_credentials, scope| {
         assign_job(
             assignment.job,
             ssh_key,
             ssh_host_keys,
             https_git_credentials,
+            scope,
         )
     }) {
         match send_server_msg(writer, &frame).await {
@@ -61,6 +67,7 @@ pub(super) async fn send_job_with_credentials(
 struct JobCredentials {
     ssh_key_and_host_keys: Option<(SecretString, Vec<GitServerSshHostKey>)>,
     https_git_credentials: Vec<HttpsGitCredential>,
+    scope: Option<CredentialScope>,
     job_secrets: Vec<ServerMessage>,
 }
 
@@ -71,6 +78,7 @@ impl JobCredentials {
             Option<SecretString>,
             Vec<GitServerSshHostKey>,
             Vec<HttpsGitCredential>,
+            Option<CredentialScope>,
         ) -> ServerMessage,
     ) -> Vec<ServerMessage> {
         let (ssh_key, ssh_host_keys) = self.ssh_key_and_host_keys.unzip();
@@ -79,6 +87,7 @@ impl JobCredentials {
             ssh_key,
             ssh_host_keys.unwrap_or_default(),
             self.https_git_credentials,
+            self.scope,
         ));
         frames
     }
@@ -113,12 +122,23 @@ async fn resolve_job_credentials(
         }
     }
 
-    let (ssh_key_and_host_keys, https_git_credentials) =
-        if should_send_project_git_credentials_to_worker(
-            caps,
-            &assignment.job,
-            allows_project_credentials_and_privileged_actions,
-        ) {
+    let scope = match job_clone_url(&assignment.job) {
+        Some(url)
+            if should_send_project_git_credentials_to_worker(
+                caps,
+                &assignment.job,
+                allows_project_credentials_and_privileged_actions,
+            ) =>
+        {
+            load_project_allowed_hosts_and_repos(&db.worker_db, assignment.project_id)
+                .await
+                .map_err(|e| format!("Server failed to read the repositories and hosts that can use the project's Git credentials: {e}"))
+                .map(|scope| Some(scope).filter(|scope| repository_url_is_allowed(scope, url)))?
+        }
+        _ => None,
+    };
+    let (ssh_key_and_host_keys, https_git_credentials) = match &scope {
+        Some(scope) => {
             let ssh_key_and_host_keys =
                 load_project_ssh_key_and_saved_git_server_ssh_host_keys(db, assignment.project_id)
                     .await;
@@ -135,10 +155,13 @@ async fn resolve_job_credentials(
                 &mut https_git_credentials,
             )
             .await;
-            (ssh_key_and_host_keys, https_git_credentials)
-        } else {
-            (None, Vec::new())
-        };
+            (
+                ssh_key_and_host_keys,
+                logins_for_allowed_hosts(https_git_credentials, scope),
+            )
+        }
+        None => (None, Vec::new()),
+    };
 
     let job_secrets = match server_secrets {
         Some((names, spec)) => {
@@ -158,8 +181,41 @@ async fn resolve_job_credentials(
     Ok(JobCredentials {
         ssh_key_and_host_keys,
         https_git_credentials,
+        scope,
         job_secrets,
     })
+}
+
+fn job_clone_url(job: &Job) -> Option<&str> {
+    match job {
+        Job::Flake(flake_job) => match &flake_job.source {
+            FlakeSource::Repository { url, .. } => Some(url),
+            FlakeSource::Cached { .. } => None,
+        },
+        Job::Exec(exec) => Some(&exec.context.repository),
+        Job::Build(_) => None,
+    }
+}
+
+fn logins_for_allowed_hosts(
+    logins: Vec<HttpsGitCredential>,
+    scope: &CredentialScope,
+) -> Vec<HttpsGitCredential> {
+    let allowed: HashSet<&str> = scope
+        .hosts
+        .iter()
+        .map(String::as_str)
+        .chain(
+            scope
+                .repositories
+                .iter()
+                .filter_map(|repository| Some(repository.split_once('/')?.0)),
+        )
+        .collect();
+    logins
+        .into_iter()
+        .filter(|login| allowed.contains(login.host.as_str()))
+        .collect()
 }
 
 fn job_secret_credentials(job_id: &str, values: Vec<(String, SecretBytes)>) -> Vec<ServerMessage> {
@@ -249,13 +305,13 @@ async fn load_https_git_credentials_for_fetch_input(
     request: Option<&InputRequest>,
 ) -> Vec<HttpsGitCredential> {
     let host = request
-        .and_then(|r| r.https_git_host.as_deref())
+        .and_then(InputRequest::https_git_host)
         .filter(|_| fetch.needs_secrets && caps.is_some_and(|c| c.secrets));
     let Some(host) = host else {
         return Vec::new();
     };
     let project_id = fetch.project;
-    match gradient_sources::git::load_decrypted_project_git_https_credential(db, project_id, host)
+    match gradient_sources::git::load_decrypted_project_git_https_credential(db, project_id, &host)
         .await
     {
         Ok(credential) => credential.into_iter().collect(),
@@ -339,6 +395,7 @@ mod tests {
     use gradient_wire::types::{
         ExecJob, FlakeJob, FlakeSource, FlakeStep, GradientCapabilities, Job, JobContext,
     };
+    use std::collections::BTreeMap;
 
     fn fetch_job() -> Job {
         Job::Flake(Box::new(FlakeJob {
@@ -706,6 +763,14 @@ mod tests {
             .collect();
         let worker_db = then_secret_lookup(
             gradient_fixtures::mock::mock_db()
+                .append_query_results([vec![BTreeMap::from([(
+                    "git_credential_hosts",
+                    sea_orm::Value::from(vec!["github.com".to_owned()]),
+                )])]])
+                .append_query_results([vec![MTask {
+                    repository: "https://example.com/repo.git".into(),
+                    ..gradient_fixtures::rows::task()
+                }]])
                 .append_query_results([vec![project]])
                 .append_query_results([Vec::<MProjectSshHostKey>::new()])
                 .append_query_results([https_credentials]),
@@ -762,6 +827,7 @@ mod tests {
         ssh_key: Option<SecretString>,
         ssh_host_keys: Vec<GitServerSshHostKey>,
         https_git_credentials: Vec<HttpsGitCredential>,
+        git_credential_scope: Option<CredentialScope>,
     ) -> ServerMessage {
         ServerMessage::AssignJob {
             job_id: "exec:1".into(),
@@ -772,6 +838,7 @@ mod tests {
             ssh_host_keys,
             https_git_credentials,
             uncommitted_input_paths: Vec::new(),
+            git_credential_scope,
         }
     }
 
@@ -872,6 +939,69 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_job_of_an_unlisted_repository_gets_no_git_credentials() {
+        let mut assignment = exec_assignment(true, &[]);
+        if let Job::Exec(exec) = &mut assignment.job {
+            exec.context.repository = "git+ssh://git@example.com/other".into();
+        }
+
+        let frames = frames_sent_for(assignment, Some("token"), None).await;
+
+        assert!(matches!(
+            frames.as_slice(),
+            [ServerMessage::AssignJob {
+                ssh_key: None,
+                https_git_credentials,
+                ..
+            }] if https_git_credentials.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_assignment_names_the_hosts_and_repositories_for_the_credentials() {
+        let frames = frames_sent_for(exec_assignment(true, &[]), None, None).await;
+
+        let [
+            ServerMessage::AssignJob {
+                git_credential_scope,
+                ..
+            },
+        ] = frames.as_slice()
+        else {
+            panic!("Expected one AssignJob frame, but got {frames:?}.");
+        };
+        assert_eq!(
+            *git_credential_scope,
+            Some(CredentialScope {
+                hosts: vec!["github.com".into()],
+                repositories: vec!["example.com/repo".into()],
+            })
+        );
+    }
+
+    #[test]
+    fn a_worker_gets_logins_only_for_listed_hosts_and_task_hosts() {
+        let login = |host: &str| HttpsGitCredential {
+            host: host.into(),
+            username: "u".into(),
+            password: "p".into(),
+        };
+        let scope = CredentialScope {
+            hosts: vec!["git.example:8443".into()],
+            repositories: vec!["github.com/acme/app".into()],
+        };
+
+        let sent = logins_for_allowed_hosts(
+            ["git.example:8443", "github.com", "git.example"]
+                .map(login)
+                .into(),
+            &scope,
+        );
+
+        assert_eq!(sent, [login("git.example:8443"), login("github.com")]);
+    }
+
     fn github_credentials_of(frames: &[ServerMessage]) -> Vec<HttpsGitCredential> {
         match frames {
             [
@@ -885,29 +1015,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_github_reads_use_admin_token_worker_jobs_use_project_token() {
-        let server_db = super::super::SessionHandles::from_state(&state_with_project_ssh_key(
-            None,
-            Some("ghp_admin"),
-            |db| db,
-        ))
-        .db;
-        let mut server_read_credentials = Vec::new();
-        gradient_sources::git::add_server_read_credential(
-            &server_db,
-            None,
-            &mut server_read_credentials,
-        )
-        .await;
-        assert_eq!(
-            server_read_credentials,
-            [HttpsGitCredential {
-                host: "github.com".into(),
-                username: "x-access-token".into(),
-                password: "ghp_admin".into(),
-            }]
-        );
-
+    async fn a_worker_job_never_gets_the_github_token_of_the_server() {
         let approved = frames_sent_for(exec_assignment(true, &[]), None, Some("ghp_admin")).await;
         assert!(github_credentials_of(&approved).is_empty());
 

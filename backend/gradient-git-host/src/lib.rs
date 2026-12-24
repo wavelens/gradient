@@ -12,6 +12,7 @@ pub mod pr;
 pub mod provider;
 pub mod providers;
 pub mod provision;
+pub mod public_repo_cache;
 pub mod registry;
 pub mod reporter;
 pub mod repository_fit;
@@ -20,6 +21,7 @@ pub mod webhook;
 pub use github_app::*;
 pub use pr::{BranchCommit, CommitFile, CommitIdent, PrRef};
 pub use provider::GitHostProvider;
+pub use public_repo_cache::repository_is_public;
 pub use registry::GitHostRegistry;
 pub use reporter::*;
 pub use webhook::{

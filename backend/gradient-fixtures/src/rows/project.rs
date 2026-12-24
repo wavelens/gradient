@@ -42,6 +42,7 @@ pub fn project_with_id(id: ProjectId, slug: &str) -> project::Model {
         display_name: slug.into(),
         public_key: "ssh-ed25519 AAAA test".into(),
         private_key: "encrypted".into(),
+        git_credential_hosts: vec!["example.invalid".into()],
         created_by: user_id(),
         created_at: test_date(),
         ..Default::default()

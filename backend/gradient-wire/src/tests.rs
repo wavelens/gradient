@@ -1252,6 +1252,7 @@ fn assign_job_message_for_flake_with_git_ssh_key_and_host_keys() -> crate::messa
         ssh_host_keys: vec![elektrat_host_key()],
         https_git_credentials: Vec::new(),
         uncommitted_input_paths: Vec::new(),
+        git_credential_scope: None,
     }
 }
 
@@ -1297,6 +1298,7 @@ fn assign_job_https_git_credentials_round_trip_at_protocol_version_66() {
             password: "ghp-secret".into(),
         }],
         uncommitted_input_paths: Vec::new(),
+        git_credential_scope: None,
     };
     assert!(msg.carries_secret());
     assert_eq!(
@@ -1386,6 +1388,7 @@ fn assign_job_carries_secret_with_ssh_key_and_does_not_without_ssh_key_or_https_
         ssh_host_keys,
         https_git_credentials: Vec::new(),
         uncommitted_input_paths: Vec::new(),
+        git_credential_scope: None,
     };
     assert!(!without_key.carries_secret());
 }
@@ -1791,6 +1794,7 @@ fn inputs_committed_round_trips_and_uncommitted_input_paths_is_dropped_below_job
         ssh_host_keys: Vec::new(),
         https_git_credentials: Vec::new(),
         uncommitted_input_paths: vec!["/nix/store/a-x".into()],
+        git_credential_scope: None,
     };
     let paths_at =
         |version| match from_bytes::<ServerMessage>(to_bytes(&assign, version).unwrap(), version)

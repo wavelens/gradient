@@ -18,6 +18,7 @@ use gradient_types::{SecretBytes, SecretString};
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_validation::UserUrlDestinationAllowlist;
 use gradient_wire::messages::{CredentialKind, GitServerSshHostKey};
+use gradient_wire::types::CredentialScope;
 use std::collections::BTreeMap;
 
 pub fn parse_allowlist_entries_and_build_http_client(
@@ -65,6 +66,7 @@ impl CredentialStore {
             ssh_key,
             ssh_host_keys,
             https_git_credentials,
+            scope: None,
             http_client_for_git_urls_limited_to_allowed_destinations: self
                 .http_client_for_git_urls_limited_to_allowed_destinations
                 .clone(),
@@ -81,6 +83,7 @@ pub struct JobCredentials {
     ssh_key: Option<SecretString>,
     ssh_host_keys: Vec<GitServerSshHostKey>,
     https_git_credentials: Vec<HttpsGitCredential>,
+    scope: Option<CredentialScope>,
     http_client_for_git_urls_limited_to_allowed_destinations: Option<HttpClientForUserSuppliedUrls>,
     #[cfg_attr(
         not(feature = "exec"),
@@ -90,11 +93,17 @@ pub struct JobCredentials {
 }
 
 impl JobCredentials {
+    pub fn with_scope(mut self, scope: Option<CredentialScope>) -> Self {
+        self.scope = scope;
+        self
+    }
+
     pub fn git_credentials_for_clone_and_fetch(&self) -> GitOperationCredentials {
         let credentials = GitOperationCredentials::from_ssh_key_known_hosts_and_https_credentials(
             self.ssh_git_private_key_known_hosts_and_observations(),
             self.https_git_credentials.clone(),
-        );
+        )
+        .restrict_to_allowed_urls(self.scope.clone());
         match &self.http_client_for_git_urls_limited_to_allowed_destinations {
             Some(client) => credentials.with_guarded_http_client(client.clone()),
             None => credentials,
@@ -252,6 +261,23 @@ mod tests {
             ("github.com", "x-access-token", "ghp-secret")
         );
         assert!(second.https_git_credentials.is_empty());
+    }
+
+    #[test]
+    fn git_credentials_keep_the_scope_of_the_job() {
+        let credentials = take_credentials_for_job_without_ssh_key_or_host_keys(
+            &mut Default::default(),
+            "eval:1",
+        )
+        .with_scope(Some(CredentialScope {
+            hosts: vec!["git.example".into()],
+            repositories: vec!["github.com/acme/app".into()],
+        }))
+        .git_credentials_for_clone_and_fetch();
+
+        assert!(credentials.allows_url("https://git.example/any/repo"));
+        assert!(credentials.allows_url("https://github.com/acme/app.git"));
+        assert!(!credentials.allows_url("https://github.com/acme/other"));
     }
 
     fn bind_loopback_tcp_listener_and_count_accepted_connections() -> (u16, Arc<AtomicUsize>) {

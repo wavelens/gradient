@@ -115,6 +115,7 @@ impl<'a> StateApplicator<'a> {
                     hide_build_requests: state_project.hide_build_requests,
                     allow_exec_in_build_requests: state_project.allow_exec_in_build_requests,
                     enable_nix_channels: state_project.enable_nix_channels,
+                    git_credential_hosts: Default::default(),
                     created_by: created_by_id,
                     created_at: now,
                     managed: true,

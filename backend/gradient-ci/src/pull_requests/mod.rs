@@ -293,6 +293,7 @@ async fn load_task_repository_git_credentials(
         &project,
         Some(task),
         repository,
+        None,
     )
     .await
     .map_err(|e| PullRequestError::Forge(anyhow!("read the project's Git credentials: {e}")))

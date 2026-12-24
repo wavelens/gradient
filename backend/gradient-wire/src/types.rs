@@ -885,6 +885,12 @@ pub struct HttpsGitCredential {
     pub password: gradient_secret::SecretString,
 }
 
+#[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
+pub struct CredentialScope {
+    pub hosts: Vec<String>,
+    pub repositories: Vec<String>,
+}
+
 #[derive(Proto, Debug, Clone, PartialEq, Eq)]
 pub struct GitServerSshHostKey {
     pub host: String,

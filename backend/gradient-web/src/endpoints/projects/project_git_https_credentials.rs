@@ -78,7 +78,7 @@ pub async fn list_project_git_https_credentials(
     operation_id = "saveProjectGitHttpsCredential",
     tag = "projects",
     summary = "Save Credentials for Git over HTTPS",
-    description = "Create or replace the credentials for a host. Use a bare hostname for the host, with an optional port (for example `github.com` or `git.example:8443`). IPv6 addresses are invalid. Gradient does password encryption before storage. These credentials apply to every clone of a repository over HTTPS from that host. Gradient does not accept an empty username or password. Requests need the `manageSshKey` permission on the project. Projects in declarative state reject this request.",
+    description = "Create or replace the credentials for a host. Use a bare hostname for the host, with an optional port (for example `github.com` or `git.example:8443`). IPv6 addresses are invalid. Gradient does password encryption before storage. Credentials apply to the repositories of the project's tasks on that host. Other repositories on that host get the same credentials, but only when that host is in project setting `git_credential_hosts`. Gradient does not accept an empty username or password. Requests need the `manageSshKey` permission on the project. Projects in declarative state reject this request.",
     params(ProjectPath),
     request_body = SaveGitHttpsCredentialRequestBody,
     responses((status = OK, description = "Credentials saved", body = GitHttpsCredentialResponse), WebError)

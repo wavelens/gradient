@@ -37,11 +37,12 @@ pub struct UnassignedFetch {
     pub excluded: HashSet<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputFetchProjectGitCredentials {
     FetchWithoutProjectCredentials,
     FetchWithProjectCredentials,
     HttpsCredentialsWithheldForUnapprovedForkPullRequest,
+    FetchWithoutUnlistedHostCredentials { url: String },
 }
 
 #[derive(Debug)]
