@@ -84,17 +84,37 @@ pub async fn by_email_verification_token<C: ConnectionTrait>(
 pub async fn search_by_username<C: ConnectionTrait>(
     db: &C,
     text: &str,
+    include_inactive: bool,
     limit: u64,
 ) -> Result<Vec<MUser>, DbErr> {
     use sea_orm::sea_query::extension::postgres::PgExpr;
 
-    EUser::find()
-        .filter(PgExpr::ilike(
-            Expr::col(CUser::Username),
-            crate::dashboard::ilike_contains(text),
-        ))
+    let mut query = EUser::find().filter(PgExpr::ilike(
+        Expr::col(CUser::Username),
+        crate::dashboard::ilike_contains(text),
+    ));
+    if !include_inactive {
+        query = query.filter(CUser::Active.eq(true));
+    }
+    query
         .order_by_asc(CUser::Username)
         .limit(limit)
+        .all(db)
+        .await
+}
+
+pub async fn search_by_exact_match<C: ConnectionTrait>(
+    db: &C,
+    text: &str,
+) -> Result<Vec<MUser>, DbErr> {
+    EUser::find()
+        .filter(CUser::Active.eq(true))
+        .filter(
+            Condition::any()
+                .add(username_equals_ignoring_case_sql_filter(text))
+                .add(email_equals_ignoring_case_sql_filter(text)),
+        )
+        .order_by_asc(CUser::Username)
         .all(db)
         .await
 }
@@ -721,8 +741,8 @@ mod tests {
         let email_login_of_other_account =
             find_user_for_password_login(&conn, "other@example.com").await;
         let username_login = find_user_for_password_login(&conn, "bob").await;
-        let found = search_by_username(&conn, "a_b%", 10).await.unwrap();
-        let limited = search_by_username(&conn, "a_b%", 1).await.unwrap();
+        let found = search_by_username(&conn, "a_b%", true, 10).await.unwrap();
+        let limited = search_by_username(&conn, "a_b%", true, 1).await.unwrap();
 
         assert_eq!(
             username_of(by_mixed_case.unwrap()).as_deref(),

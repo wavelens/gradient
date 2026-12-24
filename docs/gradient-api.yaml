@@ -14506,7 +14506,7 @@ paths:
       tags:
       - tasks
       summary: Move task to another project
-      description: Move the task to the project in the request body. The caller needs edit-task permission in the current project and create-task permission in the target project. Reject tasks and target projects under state management. Return `409` while the task has running evaluations or exec jobs. A task can use a connection to a Git host in repository settings or in an action to open a pull request. Reject that task if the connection is unavailable to the target project. A connection of the instance or of a team also needs a grant for the task repository in the target project. Return `409` for a name already present in the target project. Both projects receive the audit event.
+      description: Move the task to the project in the request body. The caller needs edit-task permission in the current project and create-task permission in the target project. Reject tasks and target projects under state management. Return `409` while the task has running evaluations or exec jobs. A task can use a connection to a Git host in repository settings or in an action to open a pull request. Reject that task if the connection is unavailable to the target project. A connection of the instance or of a team also needs a grant for the task repository in the target project. Return `409` for a name already present in the target project. Both projects receive the audit event. People with access to the target project can read the task's earlier evaluations, builds and logs after the transfer.
       operationId: transferTask
       parameters:
       - name: project
@@ -14940,7 +14940,7 @@ paths:
       tags:
       - teams
       summary: List all teams
-      description: List all teams in the Grant Team picker for a project or cache. Response fields include the number of members, the number of workers, and whether the caller is an admin of that team. Grants to a team where the caller isn't an admin require approval from that team.
+      description: List all teams in the Grant Team picker for a project or cache. Response fields include the number of members, the number of workers, and whether the caller is an admin of that team. Grants to a team where the caller isn't an admin require approval from that team. The list includes only the caller's teams when server option `trust.restrictListings` is on.
       operationId: listAllTeams
       responses:
         '200':
@@ -17089,7 +17089,7 @@ paths:
       tags:
       - user
       summary: Search users by username
-      description: The endpoint can return up to 10 users with usernames that contain the specified query string. No users match an empty query. The member and ownership dialogs use this endpoint for autocomplete.
+      description: Return up to 10 active users whose usernames contain the query. No users match an empty query. The `trust.restrictListings` server option can limit matches to exact usernames or email addresses. Superusers always search all accounts, including inactive accounts.
       operationId: searchUsers
       parameters:
       - name: q

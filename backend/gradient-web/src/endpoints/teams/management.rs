@@ -12,7 +12,7 @@ use crate::audit::Audit;
 use crate::authorization::{ApiKeyContext, MaybeApiKey, reject_api_key_authentication};
 use crate::error::{WebError, WebResult, require_create_permission, require_superuser};
 use crate::extractors::{JsonBody, Query};
-use crate::helpers::{CreatedEntityResponse, ok_json};
+use crate::helpers::{CreatedEntityResponse, listings_restricted_for_user, ok_json};
 use crate::names::TeamName;
 use crate::permissions::Permission;
 use crate::resource::Resource;
@@ -139,7 +139,7 @@ pub struct TeamGrantPickerRow {
     operation_id = "listAllTeams",
     tag = "teams",
     summary = "List all teams",
-    description = "List all teams in the Grant Team picker for a project or cache. Response fields include the number of members, the number of workers, and whether the caller is an admin of that team. Grants to a team where the caller isn't an admin require approval from that team.",
+    description = "List all teams in the Grant Team picker for a project or cache. Response fields include the number of members, the number of workers, and whether the caller is an admin of that team. Grants to a team where the caller isn't an admin require approval from that team. The list includes only the caller's teams when server option `trust.restrictListings` is on.",
     responses((status = OK, description = "OK", body = Vec<TeamGrantPickerRow>), WebError)
 )]
 pub async fn get_all_teams(
@@ -150,9 +150,11 @@ pub async fn get_all_teams(
     reject_api_key_authentication(api_key.as_ref())?;
     let rows =
         gradient_db::teams::all_teams_with_counts_and_role_of_user(&state.web_db, user.id).await?;
+    let only_own_teams = listings_restricted_for_user(&state.config, &user);
 
     Ok(ok_json(
         rows.into_iter()
+            .filter(|row| !only_own_teams || row.user_role.is_some())
             .map(|row| TeamGrantPickerRow {
                 caller_is_admin: user.superuser || row.user_role == Some(TeamRole::Admin),
                 name: row.team.name,

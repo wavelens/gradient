@@ -333,6 +333,11 @@ pub async fn get_project_workers(
             team, worker, connection, live,
         )
     }));
+    if db.config.trust.restrict_listings && !manages_workers {
+        for entry in &mut entries {
+            entry.url = None;
+        }
+    }
 
     Ok(ok_json(entries))
 }
@@ -355,24 +360,9 @@ pub async fn get_project_worker_metrics(
 ) -> WebResult<Json<BaseResponse<WorkerMetricsResponse>>> {
     let worker_id: String = params.param("worker_id")?;
 
-    let registration_name = gradient_db::worker_registrations::by_project_and_worker_id(
-        &state.web_db,
-        project.id,
-        &worker_id,
-    )
-    .await?
-    .map(|r| r.display_name);
-    let team_name = match registration_name {
-        Some(_) => None,
-        None => gradient_db::teams::workers::team_workers_for_project(&state.web_db, project.id)
-            .await?
-            .into_iter()
-            .find(|(_, worker)| worker.worker_id == worker_id)
-            .map(|(_, worker)| worker.display_name),
-    };
-    let display_name = registration_name
-        .or(team_name)
-        .ok_or_else(|| WebError::not_found(Resource::Worker))?;
+    let display_name = usable_worker_name(&state.web_db, project.id, &worker_id)
+        .await?
+        .or_not_found(Resource::Worker)?;
 
     let samples = gradient_db::worker_registrations::latest_resource_samples_by_worker_id(
         &state.web_db,
@@ -407,6 +397,25 @@ pub async fn get_project_worker_metrics(
     }))
 }
 
+async fn usable_worker_name(
+    db: &WebDb,
+    project: ProjectId,
+    worker_id: &str,
+) -> WebResult<Option<String>> {
+    let registration =
+        gradient_db::worker_registrations::by_project_and_worker_id(db, project, worker_id).await?;
+    if let Some(registration) = registration {
+        return Ok(Some(registration.display_name));
+    }
+    Ok(
+        gradient_db::teams::workers::team_workers_for_project(db, project)
+            .await?
+            .into_iter()
+            .find(|(_, worker)| worker.worker_id == worker_id)
+            .map(|(_, worker)| worker.display_name),
+    )
+}
+
 fn worker_test_result(connected: bool, authorized_for_project: bool) -> (bool, String) {
     if !connected {
         (false, "worker is not connected".to_string())
@@ -432,11 +441,17 @@ fn worker_test_result(connected: bool, authorized_for_project: bool) -> (bool, S
 )]
 pub async fn post_project_worker_test(
     ProjectScope {
-        project, params, ..
+        project,
+        params,
+        db,
+        ..
     }: ProjectScope<Requires<can::ManageWorkers>>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
 ) -> WebResult<Json<BaseResponse<WorkerTestResponse>>> {
     let worker_id: String = params.param("worker_id")?;
+    usable_worker_name(&db.web_db, project.id, &worker_id)
+        .await?
+        .or_not_found(Resource::Worker)?;
 
     let connected = scheduler.is_worker_connected_anywhere(&worker_id).await?;
     let authorized_for_project = scheduler

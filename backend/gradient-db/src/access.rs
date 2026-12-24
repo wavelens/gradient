@@ -412,6 +412,7 @@ pub async fn list_cache_ids_where_user_has_permission<C: ConnectionTrait>(
 pub async fn superusers<C: ConnectionTrait>(db: &C) -> Result<Vec<MUser>, DbErr> {
     EUser::find()
         .filter(CUser::Superuser.eq(true))
+        .filter(CUser::Active.eq(true))
         .all(db)
         .await
 }

@@ -10,7 +10,7 @@ use crate::authorization::{ApiKeyContext, MaybeUser, can_disconnect, session_cla
 use crate::endpoints::api_key::{self, fmt_dt};
 use crate::error::{WebError, WebResult, require_create_permission};
 use crate::extractors::{JsonBody, Path, Query};
-use crate::helpers::{OptionExt, ok_json, paginate};
+use crate::helpers::{OptionExt, listings_restricted_for_user, ok_json, paginate};
 use crate::lookup::require;
 use crate::permissions::{
     available_cache_permissions, available_permissions, available_server_permissions,
@@ -191,12 +191,13 @@ impl From<MUser> for UserSearchResult {
     operation_id = "searchUsers",
     tag = "user",
     summary = "Search users by username",
-    description = "The endpoint can return up to 10 users with usernames that contain the specified query string. No users match an empty query. The member and ownership dialogs use this endpoint for autocomplete.",
+    description = "Return up to 10 active users whose usernames contain the query. No users match an empty query. The `trust.restrictListings` server option can limit matches to exact usernames or email addresses. Superusers always search all accounts, including inactive accounts.",
     params(("q" = Option<String>, Query)),
     responses((status = OK, description = "Matching users", body = Vec<UserSearchResult>), WebError)
 )]
 pub async fn get_search(
     state: State<Arc<ServerState>>,
+    Extension(user): Extension<MUser>,
     Query(params): Query<HashMap<String, String>>,
 ) -> WebResult<Json<BaseResponse<Vec<UserSearchResult>>>> {
     let q = params.get("q").map(|q| q.trim()).unwrap_or_default();
@@ -204,7 +205,11 @@ pub async fn get_search(
         return Ok(ok_json(Vec::new()));
     }
 
-    let users = gradient_db::users::search_by_username(&state.web_db, q, 10).await?;
+    let users = if listings_restricted_for_user(&state.config, &user) {
+        gradient_db::users::search_by_exact_match(&state.web_db, q).await?
+    } else {
+        gradient_db::users::search_by_username(&state.web_db, q, user.superuser, 10).await?
+    };
 
     let results = users.into_iter().map(UserSearchResult::from).collect();
 

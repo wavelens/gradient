@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::access::{has_cache_permission, has_permission};
 use crate::api_spec::{CachePath, ProjectPath};
 use crate::audit::Audit;
 use crate::endpoints::membership::cache::CacheOwner;
@@ -13,9 +14,8 @@ use crate::endpoints::membership::{
 };
 use crate::error::{WebError, WebResult, require_superuser};
 use crate::extractors::{JsonBody, Path};
-use crate::helpers::ok_json;
-use crate::permissions::Permission;
-use crate::permissions::PermissionMask;
+use crate::helpers::{listings_restricted_for_user, ok_json};
+use crate::permissions::{CachePermission, Permission, PermissionMask};
 use crate::refusal::{Change, Refusal, RefusalStatus, SharedRefusal};
 use crate::resource::Resource;
 use crate::scope::{CacheScope, Member, ProjectScope, Requires, can};
@@ -237,6 +237,20 @@ pub(crate) async fn people_with_access<O: Owner>(
         .collect())
 }
 
+fn remove_superuser_access(
+    people: Vec<PersonWithAccessToProjectOrCache>,
+) -> Vec<PersonWithAccessToProjectOrCache> {
+    people
+        .into_iter()
+        .filter_map(|mut person| {
+            person
+                .reasons
+                .retain(|reason| reason.kind != AccessReason::Superuser);
+            (!person.reasons.is_empty()).then_some(person)
+        })
+        .collect()
+}
+
 async fn api_keys_and_creators(
     db: &WebDb,
     owner: ApiKeyOwner,
@@ -444,9 +458,21 @@ async fn user_access_summary(db: &WebDb, user: &MUser) -> WebResult<UserAccessSu
 pub async fn get_project_access(
     scope: ProjectScope<Member>,
 ) -> WebResult<Json<BaseResponse<Vec<PersonWithAccessToProjectOrCache>>>> {
-    Ok(ok_json(
-        people_with_access::<ProjectOwner>(&scope.db().web_db, scope.id(), scope.managed()).await?,
-    ))
+    let db = &scope.db().web_db;
+    let mut people = people_with_access::<ProjectOwner>(db, scope.id(), scope.managed()).await?;
+    if listings_restricted_for_user(&scope.db().config, &scope.user)
+        && !has_permission(
+            db,
+            scope.user.id,
+            scope.id(),
+            Permission::ManageMembers,
+            scope.api_key.as_ref(),
+        )
+        .await?
+    {
+        people = remove_superuser_access(people);
+    }
+    Ok(ok_json(people))
 }
 
 #[utoipa::path(
@@ -462,9 +488,21 @@ pub async fn get_project_access(
 pub async fn get_cache_access(
     scope: CacheScope<Requires<can::ViewCache>>,
 ) -> WebResult<Json<BaseResponse<Vec<PersonWithAccessToProjectOrCache>>>> {
-    Ok(ok_json(
-        people_with_access::<CacheOwner>(&scope.db().web_db, scope.id(), scope.managed()).await?,
-    ))
+    let db = &scope.db().web_db;
+    let mut people = people_with_access::<CacheOwner>(db, scope.id(), scope.managed()).await?;
+    if listings_restricted_for_user(&scope.db().config, &scope.user)
+        && !has_cache_permission(
+            db,
+            scope.user.id,
+            scope.id(),
+            CachePermission::ManageCacheMembers,
+            scope.api_key.as_ref(),
+        )
+        .await?
+    {
+        people = remove_superuser_access(people);
+    }
+    Ok(ok_json(people))
 }
 
 #[utoipa::path(

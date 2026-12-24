@@ -404,6 +404,12 @@ Changes that give code or people access to project secrets need the new project 
 - The job board and its statistics leave out public projects after a change of `publicListing` to `false`.
 - Projects with a write-only subscription to a cache give members no read access to that cache in lists, search, or totals. Inactive caches follow the same rule.
 
+### Names of People and Teams
+
+- The new option [`trust.restrictListings`](configuration.md) can hide the names of users, teams and private projects from people who don't have a shared team or project. The option is off by default. Enable the option when strangers can sign up.
+- The user search and the access lists leave out deactivated accounts. Superusers still find them in the user search.
+- The connection test of a worker answers `404` for workers that the project cannot use.
+
 ### Flake Inputs on Workers
 
 - Flake inputs no longer use logins of the worker host. Workers ignore `access-tokens` in `nix.conf`, netrc files, SSH keys, SSH agents, `ssh_config`, Git config and `.hgrc` of the host for flake inputs.

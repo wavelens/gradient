@@ -12,7 +12,7 @@ use crate::endpoints::invites::{
 use crate::endpoints::membership::load_permission_mask_by_role_id;
 use crate::endpoints::teams::grants::grant_workers;
 use crate::error::{WebError, WebResult};
-use crate::helpers::{OptionExt, ok_json, role_names};
+use crate::helpers::{OptionExt, listings_restricted_for_user, ok_json, role_names};
 use crate::permissions::{CachePermission, Permission};
 use crate::resource::Resource;
 use crate::scope::{Admin, Member, TeamScope};
@@ -113,14 +113,20 @@ async fn cache_role_names(db: &WebDb, ids: Vec<RoleId>) -> WebResult<HashMap<Rol
     responses((status = OK, description = "OK", body = TeamGrants), WebError)
 )]
 pub async fn get_team_grants(
-    TeamScope { team, db, .. }: TeamScope<Member>,
+    TeamScope {
+        team,
+        role,
+        user,
+        db,
+        ..
+    }: TeamScope<Member>,
 ) -> WebResult<Json<BaseResponse<TeamGrants>>> {
     let project_grants =
         gradient_db::teams::grants::project_grants_of_team(&db.web_db, team.id).await?;
     let cache_grants =
         gradient_db::teams::grants::cache_grants_of_team(&db.web_db, team.id).await?;
 
-    let projects = by_ids::<EProject, _>(
+    let mut projects = by_ids::<EProject, _>(
         &db.web_db,
         &project_grants.iter().map(|g| g.project).collect::<Vec<_>>(),
     )
@@ -130,6 +136,10 @@ pub async fn get_team_grants(
         &cache_grants.iter().map(|g| g.cache).collect::<Vec<_>>(),
     )
     .await?;
+    if listings_restricted_for_user(&db.config, &user) && role != Some(TeamRole::Admin) {
+        let reachable = gradient_db::projects::ids_reachable_by(&db.web_db, user.id).await?;
+        projects.retain(|id, project| project.public || reachable.contains(id));
+    }
     let project_roles = role_names(
         &db.web_db,
         project_grants.iter().filter_map(|g| g.role).collect(),

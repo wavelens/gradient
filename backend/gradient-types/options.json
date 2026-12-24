@@ -292,6 +292,19 @@
     ]
   },
   {
+    "group": "trust",
+    "field": "restrict_listings",
+    "flag": "trust-restrict-listings",
+    "env": "GRADIENT_TRUST_RESTRICT_LISTINGS",
+    "type": "bool",
+    "description": "Use this option to hide users, teams and private names from people who don't work together. Turn on this option when unknown people can sign up. Search results include users only for an exact username or email address. Team lists show only a user's own teams. Team members see a private project of the team only if they can open the project. Only people who manage the members of a project or cache see superusers in its access list and only people who manage the workers of a project see worker URLs. Superusers still see everything.",
+    "default": "false",
+    "values": [
+      "true",
+      "false"
+    ]
+  },
+  {
     "group": "gradient_ci",
     "field": "enable",
     "flag": "gradient-ci-enable",

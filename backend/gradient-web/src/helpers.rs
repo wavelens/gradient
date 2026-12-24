@@ -10,7 +10,7 @@ use axum::Json;
 pub use gradient_api_types::CreatedEntityResponse;
 use gradient_db::lookup::by_ids;
 use gradient_types::ids::RoleId;
-use gradient_types::{BaseResponse, ERole, Paginated, PaginationParams};
+use gradient_types::{BaseResponse, ERole, MUser, Paginated, PaginationParams, RuntimeConfig};
 use sea_orm::{ConnectionTrait, PaginatorTrait, SelectorTrait};
 use std::collections::HashMap;
 
@@ -20,6 +20,10 @@ pub fn ok_json<T>(message: T) -> Json<BaseResponse<T>> {
         error: false,
         message,
     })
+}
+
+pub fn listings_restricted_for_user(config: &RuntimeConfig, user: &MUser) -> bool {
+    config.trust.restrict_listings && !user.superuser
 }
 
 pub trait OptionExt<T> {
