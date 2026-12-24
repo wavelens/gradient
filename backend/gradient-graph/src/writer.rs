@@ -26,7 +26,7 @@ use gradient_db::status::{
     find_needed_output_paths_missing_from_store_by_build,
 };
 use gradient_db::store_path_content_variant_trust::request_unsigned_signature_backfill;
-use gradient_db::{DbContext, StepIsolation};
+use gradient_db::{DbContext, StepIsolation, is_retryable_connection_failure};
 use gradient_entity::StorePath;
 use gradient_types::ids::{CacheId, ExecJobId, WorkerConnectionId};
 use gradient_types::{DerivationBuildId, DerivationId};
@@ -79,6 +79,14 @@ pub const GRAPH_WRITER_SIGNED_DEPENDENCY_OUTPUT_ROW_INSERT_TRANSACTION_LIMITS:
     max_transaction_attempts: 1,
 };
 const GRAPH_TX_RETRY_DELAY: Duration = Duration::from_millis(250);
+const RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
+const FAILED_BATCH_REPORT_BUDGET: Duration = Duration::from_secs(120);
+const FAILED_BATCH_SINGLE_REPORT_BUDGET: Duration = Duration::from_secs(30);
 pub const RECORD_TRANSACTION_TIME_TARGET: Duration = Duration::from_millis(200);
 pub const RECORD_ROW_COUNT_RANGE: std::ops::RangeInclusive<usize> = 100..=5000;
 pub const INITIAL_ROW_BUDGET: usize = 250;
@@ -196,6 +204,19 @@ impl std::fmt::Display for GraphWriterTransactionWallClockTimeLimitExceededError
 }
 
 impl std::error::Error for GraphWriterTransactionWallClockTimeLimitExceededError {}
+
+#[derive(Debug)]
+pub(crate) struct CommitOutcomeUnknown;
+
+impl std::fmt::Display for CommitOutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The server got no answer about whether the database saved the transaction. The connection closed during commit.",
+        )
+    }
+}
+
+impl std::error::Error for CommitOutcomeUnknown {}
 
 pub enum GraphMsg {
     Record(RecordBatch, Reply<RecordReport>),
@@ -1396,30 +1417,63 @@ async fn write_queued_build_reports_and_check_completion(
     queued: Vec<(QueuedBuildOutput, Reply<BuildOutputReportReply>)>,
 ) {
     let (reports, replies): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
-    let result = write_report_batch(st, &reports).await;
-    if reports.len() > 1 && result.as_ref().is_err_and(is_invalid_value_error) {
-        for (report, reply) in reports.iter().zip(replies) {
-            let written = write_report_batch(st, std::slice::from_ref(report)).await;
-            let _ = reply.send(written.map(|mut answers| answers.pop().unwrap_or_default()));
-        }
-        return;
-    }
-
-    match result {
+    let limits = GraphWriterTransactionLimits::for_message_kind("build_output");
+    match write_report_batch(st, &reports, limits).await {
         Ok(report_replies) => {
             for (reply, report_reply) in replies.into_iter().zip(report_replies) {
                 let _ = reply.send(Ok(report_reply));
             }
         }
-        Err(e) => send_error_to_replies(replies, &e),
+        Err(e) => {
+            write_reports_in_separate_transactions(&reports, replies, limits, &e, |one, limits| {
+                write_report_batch(st, one, limits)
+            })
+            .await;
+        }
+    }
+}
+
+async fn write_reports_in_separate_transactions<'r, R, T, F, Fut>(
+    reports: &'r [R],
+    replies: Vec<Reply<T>>,
+    batch_limits: GraphWriterTransactionLimits,
+    batch_error: &anyhow::Error,
+    write: F,
+) where
+    T: Default,
+    F: Fn(&'r [R], GraphWriterTransactionLimits) -> Fut,
+    Fut: Future<Output = anyhow::Result<Vec<T>>>,
+{
+    if reports.len() <= 1 || is_retryable_connection_failure(batch_error) {
+        return send_error_to_replies(replies, batch_error);
+    }
+
+    warn!(
+        reports = reports.len(),
+        message_kind = batch_limits.message_kind,
+        error = format!("{batch_error:#}"),
+        "Saving the reports in one batch failed. The reports now each get their own transaction."
+    );
+    let limits = GraphWriterTransactionLimits {
+        transaction_wall_clock_time_limit: FAILED_BATCH_SINGLE_REPORT_BUDGET,
+        ..batch_limits
+    };
+    let started = Instant::now();
+    for (report, reply) in reports.iter().zip(replies) {
+        let written = if started.elapsed() < FAILED_BATCH_REPORT_BUDGET {
+            write(std::slice::from_ref(report), limits).await
+        } else {
+            Err(anyhow!("{batch_error:#}"))
+        };
+        let _ = reply.send(written.map(|mut answers| answers.pop().unwrap_or_default()));
     }
 }
 
 async fn write_report_batch(
     st: &GraphState,
     reports: &[QueuedBuildOutput],
+    limits: GraphWriterTransactionLimits,
 ) -> anyhow::Result<Vec<BuildOutputReportReply>> {
-    let limits = GraphWriterTransactionLimits::for_message_kind("build_output");
     let result = transact(&st.ctx, limits, move |scoped| async move {
         let (written_build_id_pairs, filled_path_hashes) =
             build_output::write_build_outputs(&scoped, reports).await?;
@@ -1447,11 +1501,6 @@ async fn write_report_batch(
     .await;
     st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
     result
-}
-
-fn is_invalid_value_error(err: &anyhow::Error) -> bool {
-    postgres_sqlstate_from_error_chain(err)
-        .is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
 }
 
 fn split_batch_result_into_replies(
@@ -1531,25 +1580,41 @@ async fn commit_queued_job_completed_reports(
     queued: Vec<(BuildCompleted, Reply<Option<SubstituteLog>>)>,
 ) {
     let (reports, replies): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
-    let reports_ref = &reports;
     let limits = GraphWriterTransactionLimits::for_message_kind("build_completed");
+    let st = &*st;
+    match write_build_completed_report_batch(st, &reports, limits).await {
+        Ok(logs) => {
+            for (reply, log) in replies.into_iter().zip(logs) {
+                let _ = reply.send(Ok(log));
+            }
+        }
+        Err(e) => {
+            write_reports_in_separate_transactions(&reports, replies, limits, &e, |one, limits| {
+                write_build_completed_report_batch(st, one, limits)
+            })
+            .await;
+        }
+    }
+}
+
+async fn write_build_completed_report_batch(
+    st: &GraphState,
+    reports: &[BuildCompleted],
+    limits: GraphWriterTransactionLimits,
+) -> anyhow::Result<Vec<Option<SubstituteLog>>> {
     let result = transact(&st.ctx, limits, move |scoped| async move {
-        commit_job_completed_reports(&scoped, reports_ref).await
+        commit_job_completed_reports(&scoped, reports).await
     })
     .await;
     st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-    match result {
-        Ok(logs) => {
-            let mut substitute_logs_by_build_id: HashMap<_, _> = logs
-                .into_iter()
-                .map(|log| (log.shared_build, log))
-                .collect();
-            for (report, reply) in reports.iter().zip(replies) {
-                let _ = reply.send(Ok(substitute_logs_by_build_id.remove(&report.shared_build)));
-            }
-        }
-        Err(e) => send_error_to_replies(replies, &e),
-    }
+    let mut substitute_logs_by_build_id: HashMap<_, _> = result?
+        .into_iter()
+        .map(|log| (log.shared_build, log))
+        .collect();
+    Ok(reports
+        .iter()
+        .map(|report| substitute_logs_by_build_id.remove(&report.shared_build))
+        .collect())
 }
 
 async fn commit_job_completed_reports(
@@ -1892,7 +1957,7 @@ where
 {
     if scoped.step_isolation == StepIsolation::OnTransaction {
         return work(scoped.clone()).await.map_err(|e| {
-            if is_retryable(&e) {
+            if must_abort_transaction(&e) {
                 e
             } else {
                 e.context(FlushStepFailed { step_kind })
@@ -1965,23 +2030,36 @@ where
     Fut: Future<Output = anyhow::Result<T>>,
 {
     let mut attempt = 1;
+    let mut connection_retry_delays = RETRY_DELAYS.into_iter();
     loop {
         let started = Instant::now();
-        match transact_once(ctx, limits, &work).await {
-            Err(e) if attempt < limits.max_transaction_attempts && is_retryable(&e) => {
-                record_metric(metric::GRAPH_TRANSACTION_RETRIES, limits.message_kind, 1.0);
-                warn!(
-                    message_kind = limits.message_kind,
-                    attempt,
-                    failed_attempt_duration_milliseconds = started.elapsed().as_millis(),
-                    error = %e,
-                    "graph transaction retried"
-                );
-                tokio::time::sleep(GRAPH_TX_RETRY_DELAY * attempt).await;
-                attempt += 1;
-            }
-            outcome => return outcome,
-        }
+        let error = match transact_once(ctx, limits, &work).await {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        let delay = if limits.max_transaction_attempts <= 1 {
+            None
+        } else if is_retryable(&error) {
+            attempt += 1;
+            (attempt <= limits.max_transaction_attempts)
+                .then(|| GRAPH_TX_RETRY_DELAY * (attempt - 1))
+        } else if is_retryable_connection_failure(&error) && !error.is::<CommitOutcomeUnknown>() {
+            connection_retry_delays.next()
+        } else {
+            None
+        };
+        let Some(delay) = delay else {
+            return Err(error);
+        };
+        record_metric(metric::GRAPH_TRANSACTION_RETRIES, limits.message_kind, 1.0);
+        warn!(
+            message_kind = limits.message_kind,
+            failed_attempt_duration_milliseconds = started.elapsed().as_millis(),
+            retry_delay_milliseconds = delay.as_millis(),
+            error = %error,
+            "graph transaction retried"
+        );
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -2015,7 +2093,12 @@ pub(crate) fn postgres_sqlstate_from_error_chain(err: &anyhow::Error) -> Option<
 }
 
 fn must_abort_transaction(err: &anyhow::Error) -> bool {
-    is_retryable(err) || err.downcast_ref::<FlushStepFailed>().is_some()
+    is_retryable(err) || is_retryable_connection_failure(err) || err.is::<FlushStepFailed>()
+}
+
+pub(crate) fn graph_transaction_timed_out(err: &anyhow::Error) -> bool {
+    err.is::<GraphWriterTransactionWallClockTimeLimitExceededError>()
+        || postgres_sqlstate_from_error_chain(err).as_deref() == Some("57014")
 }
 
 fn is_retryable(err: &anyhow::Error) -> bool {
@@ -2163,7 +2246,14 @@ where
                 },
             );
 
-            tx.commit().await.context("commit")?;
+            if let Err(e) = tx.commit().await {
+                let error = anyhow::Error::new(e).context("commit");
+                return Err(if is_retryable_connection_failure(&error) {
+                    error.context(CommitOutcomeUnknown)
+                } else {
+                    error
+                });
+            }
             startable_set.publish();
             derivation_dependencies.publish();
             probe_requests.publish();

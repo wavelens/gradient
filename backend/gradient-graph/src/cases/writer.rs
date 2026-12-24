@@ -47,7 +47,8 @@ use super::{
     with_attr, with_output, with_references,
 };
 use crate::messages::{
-    BuildClaimResult, GcRequest, NarCommit, QueuedBuildOutput, RequeueScope, Transition,
+    BuildClaimResult, BuildCompleted, GcRequest, NarCommit, QueuedBuildOutput, RequeueScope,
+    Transition,
 };
 use crate::test_ctx::{Batch, BatchReport};
 use crate::writer::{
@@ -2627,6 +2628,79 @@ async fn an_output_report_with_an_invalid_text_does_not_fail_the_other_reports()
     assert!(b.is_err(), "the invalid report is refused: {b:?}");
     c.expect("the output of c is written");
     assert_eq!(case.status(C).await, BuildStatus::Completed, "sb(C)");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_refused_completion_does_not_fail_the_other_completions() {
+    let e1 = EvaluationId::now_v7();
+    let building = shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building);
+    let case = Case::start(
+        building_with_open_dispatch(building_with_open_dispatch(building, B, B_OUT), C, C_OUT)
+            .cached_output(B)
+            .cached_output(C),
+    )
+    .await;
+    let mut completions = Vec::new();
+    for path in [B, C] {
+        completions.push(BuildCompleted {
+            shared_build: case.sb(path).await.id,
+            dispatched_job: case.open_assignment(path).await.expect("a dispatch").id,
+            received_at: gradient_types::now(),
+        });
+    }
+    let refused = completions[0].dispatched_job;
+    case.sql(&format!(
+        "CREATE FUNCTION refuse_close() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'refused'; END $$;
+         CREATE TRIGGER refuse_close BEFORE UPDATE ON dispatched_job
+             FOR EACH ROW WHEN (NEW.id = '{refused}') EXECUTE FUNCTION refuse_close();"
+    ))
+    .await;
+    let mut completions = completions.into_iter();
+
+    let (b, c) = together(
+        case.graph
+            .queue_build_result(completions.next().expect("B")),
+        case.graph
+            .queue_build_result(completions.next().expect("C")),
+    )
+    .await;
+
+    assert!(b.is_err(), "the refused completion: {b:?}");
+    c.expect("the completion of c is written");
+    assert_eq!(case.status(C).await, BuildStatus::Completed, "sb(C)");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_transaction_whose_connection_ended_is_repeated_on_a_new_connection() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let walk = &case.tasked(e1, vec![entry_point(A, A_OUT, "pkg.a")]).await;
+    let attempts = &AtomicU32::new(0);
+
+    let written = case
+        .run_in_transaction_with_limits(
+            DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+            move |scoped| async move {
+                Case::walk_in(&scoped, walk).await?;
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    scoped
+                        .worker_db
+                        .execute_unprepared("SELECT pg_terminate_backend(pg_backend_pid())")
+                        .await?;
+                }
+                Ok(())
+            },
+        )
+        .await;
+
+    written.expect("the second attempt commits");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2, "attempts");
+    assert!(case.find_derivation(A).await.is_some(), "derivation(A)");
     case.finish().await;
 }
 

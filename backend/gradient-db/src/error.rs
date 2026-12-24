@@ -5,7 +5,7 @@
  */
 
 use gradient_types::ids::EvaluationId;
-use sea_orm::{DbErr, RuntimeErr};
+use sea_orm::{DbErr, RuntimeErr, SqlxError};
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,29 @@ pub fn database_error_kind_text_and_sqlstate_for_warning_log(
     };
 
     (kind, postgres_sqlstate(db_err))
+}
+
+pub fn is_retryable_connection_failure(err: &anyhow::Error) -> bool {
+    let Some(err) = err.chain().find_map(|cause| cause.downcast_ref::<DbErr>()) else {
+        return false;
+    };
+    if let Some(code) = postgres_sqlstate(err) {
+        return code == "25006"
+            || ["08", "53", "57P"]
+                .iter()
+                .any(|class| code.starts_with(class));
+    }
+
+    match err {
+        DbErr::ConnectionAcquire(_) => true,
+        DbErr::Conn(RuntimeErr::SqlxError(e))
+        | DbErr::Exec(RuntimeErr::SqlxError(e))
+        | DbErr::Query(RuntimeErr::SqlxError(e)) => matches!(
+            &**e,
+            SqlxError::Io(_) | SqlxError::PoolTimedOut | SqlxError::WorkerCrashed
+        ),
+        _ => false,
+    }
 }
 
 /// Postgres 18 and later report a delete blocked by `ON DELETE RESTRICT` as 23001.
