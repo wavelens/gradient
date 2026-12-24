@@ -9,17 +9,20 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { NavigationEnd, Router, type UrlTree } from '@angular/router';
 import { Observable, Subscriber, distinctUntilChanged, filter, map, skip, startWith } from 'rxjs';
 import type { ButtonSeverity } from '@gradient/ui/ui';
+import type { CheckGroup } from '@shared/ui';
 
 export interface ConfirmRequest<T = unknown> {
   title: string;
   target: string;
   consequence: string;
   consequenceLink?: { label: string; link: UrlTree };
+  checkGroupsExplanation?: string;
+  checkGroups?: readonly CheckGroup[];
   confirmLabel: string;
   failure?: string;
   severity?: ButtonSeverity;
   isIrreversible?: boolean;
-  action: () => Observable<T>;
+  action: (selectedItemIds?: readonly string[]) => Observable<T>;
 }
 
 export interface PendingConfirm {

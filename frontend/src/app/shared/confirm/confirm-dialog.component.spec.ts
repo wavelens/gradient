@@ -151,6 +151,38 @@ describe('ConfirmDialogComponent', () => {
     expect(results).toEqual(['second']);
   });
 
+  it('passes the ticked items to the action and starts the next request without any', () => {
+    const { fixture, panel, button } = setup();
+    const action = vi.fn(() => of('removed'));
+    const ask = () => {
+      TestBed.inject(ConfirmService)
+        .confirm({
+          title: 'Remove member',
+          target: 'carol',
+          consequence: 'carol loses access.',
+          checkGroupsExplanation: 'carol created the keys below.',
+          checkGroups: [{ label: 'API Keys', items: [{ value: 'api_key:1', label: 'deploy' }, { value: 'api_key:2', label: 'state', disabled: true }] }],
+          confirmLabel: 'Remove',
+          action,
+        })
+        .subscribe();
+      fixture.detectChanges();
+    };
+    ask();
+    expect(panel()?.textContent).toContain('carol created the keys below.');
+    const [deploy, state] = Array.from(panel()!.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+    expect(state.disabled).toBe(true);
+    deploy.click();
+    fixture.detectChanges();
+    button('Remove')!.click();
+    fixture.detectChanges();
+    expect(action).toHaveBeenLastCalledWith(['api_key:1']);
+
+    ask();
+    button('Remove')!.click();
+    expect(action).toHaveBeenLastCalledWith([]);
+  });
+
   it('links the consequence to a related page and cancels the action when followed', async () => {
     TestBed.configureTestingModule({ imports: [ConfirmDialogComponent], providers: [provideRouter([{ path: '**', children: [] }])] });
     const fixture = TestBed.createComponent(ConfirmDialogComponent);

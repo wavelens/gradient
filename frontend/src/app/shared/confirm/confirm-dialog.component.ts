@@ -10,12 +10,13 @@ import { defaultIfEmpty, take } from 'rxjs';
 import { ButtonComponent, DialogComponent } from '@gradient/ui/ui';
 import { apiErrorMessage } from '@core/services/api.service';
 import { NotifyService } from '@core/services/notify.service';
+import { CheckGroupsComponent } from '@shared/ui';
 import { ConfirmService } from './confirm.service';
 
 @Component({
   selector: 'app-confirm-dialog',
   standalone: true,
-  imports: [RouterLink, ButtonComponent, DialogComponent],
+  imports: [RouterLink, ButtonComponent, CheckGroupsComponent, DialogComponent],
   template: `
     @let current = confirm.pending();
     <gr-dialog
@@ -33,6 +34,10 @@ import { ConfirmService } from './confirm.service';
         @if (pending.request.consequenceLink; as consequenceLink) {
           <p><a [routerLink]="consequenceLink.link" (click)="cancel()">{{ consequenceLink.label }}</a></p>
         }
+        @if (pending.request.checkGroups?.length) {
+          <p>{{ pending.request.checkGroupsExplanation }}</p>
+          <app-check-groups [groups]="pending.request.checkGroups" [(selected)]="selectedItemIds" [disabled]="running()" />
+        }
       }
       <div grDialogFooter>
         <button grButton label="Cancel" severity="secondary" [disabled]="running()" (click)="cancel()"></button>
@@ -48,6 +53,7 @@ export class ConfirmDialogComponent {
   private notify = inject(NotifyService);
   protected running = signal(false);
   protected error = signal<string | null>(null);
+  protected selectedItemIds = signal<string[]>([]);
   private resolveConfirmAfterDialogClosed: (() => void) | null = null;
 
   constructor() {
@@ -56,6 +62,7 @@ export class ConfirmDialogComponent {
       untracked(() => {
         this.error.set(null);
         this.running.set(false);
+        this.selectedItemIds.set([]);
       });
     });
   }
@@ -82,7 +89,7 @@ export class ConfirmDialogComponent {
     if (!pending || this.running()) return;
     this.running.set(true);
     this.error.set(null);
-    pending.request.action().pipe(take(1), defaultIfEmpty(undefined)).subscribe({
+    pending.request.action(this.selectedItemIds()).pipe(take(1), defaultIfEmpty(undefined)).subscribe({
       next: (value) => {
         if (this.confirm.pending() !== pending) return;
         this.running.set(false);
