@@ -3271,7 +3271,7 @@ export interface TaskDetailsResponse {
   channel_branch: string | null;
 }
 
-export type TaskEvaluationNotStartedReason = "same_commit" | "filter" | "pull_request_action_not_in_trigger" | "no_changed_file_matches_path_filter" | "tag_not_found" | "concurrency" | "commit_message" | "error" | "input_update_running" | "input_update_not_configured" | "fork_pull_request_commit_waits_for_maintainer_approval";
+export type TaskEvaluationNotStartedReason = "same_commit" | "filter" | "pull_request_action_not_in_trigger" | "no_changed_file_matches_path_filter" | "tag_not_found" | "concurrency" | "commit_message" | "error" | "input_update_running" | "input_update_not_configured" | "fork_pull_request_commit_waits_for_maintainer_approval" | "commit_is_not_current_head";
 
 export interface TaskGitHostChain {
   repository: TaskGitHostChainStep;

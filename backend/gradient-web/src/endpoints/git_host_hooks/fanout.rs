@@ -8,6 +8,7 @@ use super::approval::{
     PullRequestApprovalContext, abort_branch_evaluations, login_can_push_to_repository,
     store_pending_approval_for_untrusted_fork_pull_request_commit_and_post_approval_check,
 };
+use super::commands::fetch_pr_snapshot;
 use super::flake_input_push::trigger_input_updates_for_push;
 use super::installation::event_repo_matches_task;
 use super::response::{
@@ -37,6 +38,7 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 pub(super) const CHANGED_PATHS_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+const PULL_REQUEST_HEAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
 pub(super) const COMMIT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy)]
@@ -770,6 +772,40 @@ fn decide_evaluation_code_trust_for_pull_request_commit(
     PullRequestCommitEvaluationStartDecision::StartWithEvaluationCodeTrust(code_trust)
 }
 
+async fn commit_event_arrived_late(
+    ci: &CiContext,
+    task: &MTask,
+    pr_number: u64,
+    commit_hash: &[u8],
+) -> bool {
+    let waiting =
+        gradient_db::fork_pull_request_approvals::get_newest_pending_pull_request_approval_for_task(
+            &ci.db.web_db,
+            task.id,
+            pr_number,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, task_id = %task.id, "Failed to load commits of pull requests that wait for approval");
+            None
+        });
+    let Some(waiting) = waiting.filter(|waiting| waiting.commit_hash != commit_hash) else {
+        return false;
+    };
+    let Some((owner, repo)) = parse_owner_repo(&task.repository) else {
+        return false;
+    };
+    tokio::time::timeout(
+        PULL_REQUEST_HEAD_LOOKUP_TIMEOUT,
+        fetch_pr_snapshot(ci, &[task.id], &owner, &repo, pr_number),
+    )
+    .await
+    .ok()
+    .flatten()
+    .and_then(|snapshot| hex::decode(snapshot.head_sha).ok())
+    .is_some_and(|head| head == waiting.commit_hash)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "arg-heavy; refactor tracked in #503"
@@ -800,6 +836,10 @@ async fn require_maintainer_approval_for_untrusted_fork_pull_request_commit(
     if approved {
         return None;
     }
+    let created_at = gradient_types::now();
+    if commit_event_arrived_late(ci, task, pr_number, commit_hash).await {
+        return Some(TaskEvaluationNotStartedReason::CommitIsNotCurrentHead);
+    }
 
     let pending = MForkPullRequestApproval {
         id: PullRequestApprovalId::now_v7(),
@@ -815,7 +855,7 @@ async fn require_maintainer_approval_for_untrusted_fork_pull_request_commit(
         check_run_id: None,
         approving_maintainer_login: None,
         approved_at: None,
-        created_at: gradient_types::now(),
+        created_at,
     };
     let stored =
         store_pending_approval_for_untrusted_fork_pull_request_commit_and_post_approval_check(

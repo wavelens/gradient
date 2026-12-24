@@ -1159,6 +1159,53 @@ async fn fork_push_arriving_before_approval_comment_webhook_approves_nothing_sta
 }
 
 #[tokio::test]
+async fn a_late_event_of_an_older_fork_commit_keeps_the_head_commit_waiting() {
+    let secret = "webhook-secret-plaintext";
+    let s =
+        set_up_test_database_and_mock_gitea_repository_for_pull_request_with_required_approval_and_write_permission(
+            secret, 0,
+        )
+        .await;
+    let older_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let head_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    insert_pending_approval_for_pull_request_7_with_commit_and_gradient_recorded_time(
+        &s,
+        head_sha,
+        gradient_types::now() - chrono::TimeDelta::seconds(5),
+    )
+    .await;
+    register_mock_gitea_pull_request_7_with_head_commit(&s, head_sha).await;
+
+    let res = post_signed_gitea_webhook_with_event_name(
+        &s.server,
+        &format!("/api/v1/hooks/{}", s.connection.id),
+        "pull_request",
+        secret,
+        build_gitea_pull_request_webhook_json_body(
+            "synchronize",
+            "external",
+            older_sha,
+            &s.repository_clone_url,
+        )
+        .as_bytes(),
+    )
+    .await;
+
+    res.assert_status_ok();
+    let message = res.json::<Value>()["message"].clone();
+    assert_eq!(
+        message["skipped"][0]["reason"],
+        json!("commit_is_not_current_head"),
+        "{message}"
+    );
+    assert_eq!(
+        read_stored_pull_request_approval_rows(&s.db).await,
+        vec![(hex::decode(head_sha).unwrap(), None, false)]
+    );
+    s.db.finish().await;
+}
+
+#[tokio::test]
 async fn bare_approve_ten_minutes_after_recorded_head_commit_approves_and_starts_evaluation() {
     let secret = "webhook-secret-plaintext";
     let s =

@@ -22,6 +22,7 @@ pub async fn add_pending_approval_for_pull_request_commit_and_remove_older_pendi
         .filter(CForkPullRequestApproval::PrNumber.eq(approval.pr_number))
         .filter(CForkPullRequestApproval::CommitHash.ne(approval.commit_hash.clone()))
         .filter(CForkPullRequestApproval::ApprovedAt.is_null())
+        .filter(CForkPullRequestApproval::CreatedAt.lte(approval.created_at))
         .exec(db)
         .await?;
 
@@ -301,6 +302,30 @@ mod tests {
         .await
         .expect("the pending approval loads");
         assert_eq!(pending.map(|row| row.id), Some(newest.id));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_event_received_earlier_keeps_the_newer_waiting_commit() {
+        let (db, task, trigger) = create_test_database_with_task_and_pull_request_trigger().await;
+        let conn = db.connection();
+        for (commit, received_at_minute) in [(2, 1), (1, 0)] {
+            add_pending_approval_for_pull_request_commit_and_remove_older_pending_approvals(
+                &conn,
+                build_pending_fork_pull_request_approval(task, trigger, commit, received_at_minute),
+            )
+            .await
+            .expect("the commit is stored");
+        }
+
+        let newest = get_newest_pending_pull_request_approval_for_task(
+            &conn,
+            task,
+            APPROVAL_TEST_PULL_REQUEST_NUMBER,
+        )
+        .await
+        .expect("the pending approval loads");
+        assert_eq!(newest.map(|row| row.commit_hash), Some(vec![2; 20]));
         db.finish().await;
     }
 

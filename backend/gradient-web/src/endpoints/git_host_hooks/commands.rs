@@ -846,7 +846,7 @@ fn filter_task_ids_by_repository_url_owner_and_name(
         .collect()
 }
 
-async fn fetch_pr_snapshot(
+pub(super) async fn fetch_pr_snapshot(
     ci: &CiContext,
     task_ids: &[TaskId],
     owner: &str,

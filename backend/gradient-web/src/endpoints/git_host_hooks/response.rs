@@ -75,6 +75,7 @@ pub enum TaskEvaluationNotStartedReason {
     InputUpdateRunning,
     InputUpdateNotConfigured,
     ForkPullRequestCommitWaitsForMaintainerApproval,
+    CommitIsNotCurrentHead,
 }
 
 impl TaskEvaluationNotStartedReason {
@@ -103,6 +104,7 @@ impl TaskEvaluationNotStartedReason {
             Self::ForkPullRequestCommitWaitsForMaintainerApproval => {
                 "The commits of the pull request from a fork await approval from a maintainer."
             }
+            Self::CommitIsNotCurrentHead => "The pull request already has a newer commit.",
         }
     }
 }
