@@ -243,6 +243,7 @@ in {
             proto.public = true;
             outbound.allowedNonPublicNetworkTargets = [ "server" ];
             ssh.enable = true;
+            registration.enable = true;
             state = {
               users.admin = {
                 email = "admin@example.com";

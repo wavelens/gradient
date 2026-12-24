@@ -2703,11 +2703,11 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
 
     banner("Phase 10o2: A flake input that names a host file and is missing from the lock is refused")
     host_file_input = server.succeed(
-        "printf host-content > /root/host-file"
-        f" && {NIX} --extra-experimental-features nix-command hash path /root/host-file"
+        "printf host-content > /srv/host-file"
+        f" && {NIX} --extra-experimental-features nix-command hash path /srv/host-file"
     ).strip().replace("+", "%2B").replace("=", "%3D")
     host_file_flake = (
-        '{ inputs.extra = { url = "path:/root/host-file?narHash=' + host_file_input
+        '{ inputs.extra = { url = "path:/srv/host-file?narHash=' + host_file_input
         + '"; flake = false; }; outputs = { extra, ... }: throw "outputs evaluated"; }'
     )
     empty_lock = '{"nodes":{"root":{}},"root":"root","version":7}'
@@ -2728,7 +2728,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "SELECT string_agg(message, chr(10)) FROM evaluation_message"
         f" WHERE evaluation IN (SELECT e.id {refused_evals});"
     )
-    assert "Rejected flake.lock input `extra`" in refusal, refusal
+    assert "The path is not inside a valid path of the Nix store." in refusal, refusal
     assert "outputs evaluated" not in refusal, refusal
 
     if requires("Phase 10p", "distinct-upstream-workers"):
