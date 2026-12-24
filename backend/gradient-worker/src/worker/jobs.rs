@@ -721,7 +721,7 @@ impl WorkerJobs {
         let waiting = registry.abort_awaiting_last_input();
         drop(registry);
         self.recount_running_jobs();
-        debug!(members, waiting, "session ended; running jobs continue");
+        debug!(members, waiting, "session ended");
     }
 }
 

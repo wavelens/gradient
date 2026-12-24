@@ -423,8 +423,12 @@ impl EvalWorker {
 
     async fn send(&mut self, req: &EvalRequest) -> Result<()> {
         self.in_flight = true;
-        trace!(pid = self.child.id(), ?req, "sending eval worker request");
         let payload = encode_request(req).context("encode eval worker request")?;
+        trace!(
+            pid = self.child.id(),
+            bytes = payload.len(),
+            "sending eval worker request"
+        );
         let len = u32::try_from(payload.len())?.to_le_bytes();
         let written = async {
             self.stdin.write_all(&len).await?;

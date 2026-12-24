@@ -265,6 +265,29 @@ pub enum JobUpdateKind {
     },
 }
 
+impl JobUpdateKind {
+    pub fn variant_name(&self) -> &'static str {
+        match self {
+            Self::Fetching => "Fetching",
+            Self::FetchResult { .. } => "FetchResult",
+            Self::EvaluatingFlake => "EvaluatingFlake",
+            Self::EvaluatingDerivations => "EvaluatingDerivations",
+            Self::EvalResult { .. } => "EvalResult",
+            Self::Building { .. } => "Building",
+            Self::BuildOutput { .. } => "BuildOutput",
+            Self::Compressing => "Compressing",
+            Self::EvalStats(_) => "EvalStats",
+            Self::InputUpdateResult { .. } => "InputUpdateResult",
+            Self::InputUpdateExpansion { .. } => "InputUpdateExpansion",
+            Self::Stage(_) => "Stage",
+            Self::ProgramStarted => "ProgramStarted",
+            Self::AbortRequested => "AbortRequested",
+            Self::ProgramExited { .. } => "ProgramExited",
+            Self::InputSources { .. } => "InputSources",
+        }
+    }
+}
+
 #[derive(Proto, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuildStage {
     Prefetch,
