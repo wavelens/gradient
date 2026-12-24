@@ -177,7 +177,7 @@ pub struct PendingJobsResponse {
     operation_id = "getBoardPendingJobs",
     tag = "board",
     summary = "Pending (unassigned) jobs",
-    description = "Callers see queued jobs without a worker assignment yet, plus waiting evaluations not yet in the scheduler queue. Jobs outside the range go into one aggregate count, `other_pending`. Subjobs carry the cluster job name in `cluster_job`. The values of `project_name` and `task` and their display names come from the job evaluation. The values of `commit` (full hash) and `commit_message` (first line) also come from the job evaluation. The sources for `waiting_reason` are the exec job for an exec job and the evaluation otherwise. Permissions in the caller's project appear in `permissions`.",
+    description = "Callers see queued jobs without a worker assignment yet, plus waiting evaluations not yet in the scheduler queue. Jobs outside the range go into one aggregate count, `other_pending`. The value is always 0 for callers without a login. Subjobs carry the cluster job name in `cluster_job`. The values of `project_name` and `task` and their display names come from the job evaluation. The values of `commit` (full hash) and `commit_message` (first line) also come from the job evaluation. The sources for `waiting_reason` are the exec job for an exec job and the evaluation otherwise. Permissions in the caller's project appear in `permissions`.",
     responses((status = OK, description = "Pending jobs plus other_pending count", body = PendingJobsResponse), WebError)
 )]
 pub async fn get_pending_jobs(
@@ -324,7 +324,7 @@ pub struct JobCountsResponse {
     operation_id = "getBoardJobCounts",
     tag = "board",
     summary = "Number of pending and running jobs",
-    description = "Counts of jobs with no worker (`pending`) and jobs that currently have a worker (`running`) for projects that the caller can view. Fields `other_pending` and `other_running` count the same jobs in all other projects.",
+    description = "Counts of jobs with no worker (`pending`) and jobs that currently have a worker (`running`) for projects that the caller can view. Fields `other_pending` and `other_running` count the same jobs in all other projects. Both are always 0 for callers without a login.",
     responses((status = OK, description = "Job counts", body = JobCountsResponse), WebError)
 )]
 pub async fn get_job_counts(

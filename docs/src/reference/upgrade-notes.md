@@ -564,7 +564,7 @@ Changes that give code or people access to project secrets need the new project 
 - Gradient can answer webhooks with status 500 when the server can't process the event. Admins can then resend the delivery on the Git host.
 - The webhook log of a shared connection shows only deliveries for repositories of projects that the user can view. Superusers and admins of the owning team see all deliveries.
 - Gradient retries failed deliveries of outgoing webhooks and notifications for 24 hours. The delivery history has a **Send again** button.
-- Mail actions send only to confirmed addresses of active accounts, to teams and to domains in `email.unregisteredRecipientDomains`. Other addresses get no mail after the upgrade. Set the option together with the upgrade. One action can have at most 50 recipients.
+- Mail actions send only to verified addresses of active accounts, including through a team and to domains in `email.unregisteredRecipientDomains`. Other addresses get no mail after the upgrade. Instances without `email.requireVerification` behave the same way. New password accounts on those instances have unverified addresses. Add the domain to `email.unregisteredRecipientDomains` and list the address as a recipient. Existing accounts keep their verified status. Set the option together with the upgrade. One action can have at most 50 recipients.
 
 ## 2.1
 

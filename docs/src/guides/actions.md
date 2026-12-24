@@ -28,7 +28,7 @@ Actions send notifications when evaluation or build events occur. Examples: a ma
 
     **Mail** works only after email has been configured on the server.
 
-    Use only confirmed addresses of active accounts on this server for **Recipients**. Other addresses need a domain from [`email.unregisteredRecipientDomains`](../reference/configuration.md#email). One action can hold at most 50 recipients and the subject template can have at most 200 characters.
+    Use only confirmed addresses of active accounts on this server for **Recipients**. Other addresses need a domain from [`email.unregisteredRecipientDomains`](../reference/configuration.md#email). New password accounts have an unverified address on servers without `email.requireVerification`. Such accounts need a domain from the same option. One action can hold at most 50 recipients and the subject template can have at most 200 characters.
 
     A `team:<name>` recipient names a [team](../concepts/teams.md) granted with users on the project. Mail goes to its verified members.
 

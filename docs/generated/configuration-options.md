@@ -59,7 +59,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `database.maxConnections` | positive int | `16` | `GRADIENT_DATABASE_MAX_CONNECTIONS` | Maximum connections of the scheduler and worker pool. Server processes each open up to the sum of `database.maxConnections`, `database.cache.maxConnections`, `database.web.maxConnections` and `database.visitor.maxConnections`. PostgreSQL's `max_connections` must accommodate that sum. The scheduler opens 2 more connections in a separate pool for refreshing waiting evaluations. `max_connections` must also accommodate them. |
 | `database.minConnections` | unsigned int | `2` | `GRADIENT_DATABASE_MIN_CONNECTIONS` | Minimum connections kept open in the scheduler and worker pool. |
 | `database.url` | string | `"postgresql://gradient@localhost/gradient?host=/run/postgresql"` | `GRADIENT_DATABASE_URL` | Use a connection URL for PostgreSQL without a password. Files in the Nix store are world-readable and contain the connection URL. Use `database.urlFile` for a URL with a password. |
-| `database.urlFile` | path | derived | `GRADIENT_DATABASE_URL_FILE` | File containing the PostgreSQL connection URL, taking precedence over `database.url`. |
+| `database.urlFile` | null or path not in the Nix store | `null` | `GRADIENT_DATABASE_URL_FILE` | File containing the PostgreSQL connection URL, taking precedence over `database.url`. |
 | `database.visitor.maxConnections` | positive int | `8` | `GRADIENT_DATABASE_VISITOR_MAX_CONNECTIONS` | Maximum number of connections in the pool for binary cache requests, HTTP channel requests, and records of refused worker connections. These requests use this separate pool, so they don't block the web interface. Queries in this pool can take up to 10 seconds. |
 | `database.visitor.minConnections` | unsigned int | `1` | `GRADIENT_DATABASE_VISITOR_MIN_CONNECTIONS` | Minimum connections kept open in the pool for binary cache and channel requests. |
 | `database.web.maxConnections` | positive int | `8` | `GRADIENT_DATABASE_WEB_MAX_CONNECTIONS` | Maximum connections of the HTTP API pool. |
@@ -336,8 +336,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
-| `secrets.cryptFile` | path | - | `GRADIENT_SECRETS_CRYPT_FILE` | File containing the key used to encrypt secrets in the database. |
-| `secrets.jwtFile` | path | - | `GRADIENT_SECRETS_JWT_FILE` | File containing the secret used to sign JWTs. |
+| `secrets.cryptFile` | path not in the Nix store | - | `GRADIENT_SECRETS_CRYPT_FILE` | File containing the key used to encrypt secrets in the database. |
+| `secrets.jwtFile` | path not in the Nix store | - | `GRADIENT_SECRETS_JWT_FILE` | File containing the secret used to sign JWTs. |
 | `secrets.oldCryptFile` | null or path | `null` | `GRADIENT_SECRETS_OLD_CRYPT_FILE` | File containing the previous key of `secrets.cryptFile`. The server encrypts all stored secrets again with the key in `cryptFile` at start. Remove the option after that start. |
 
 ## `sentry`
