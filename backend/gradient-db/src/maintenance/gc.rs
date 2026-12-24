@@ -457,8 +457,8 @@ fn evaluations_to_gc(newest_first: &[EvaluationStatus], keep: usize) -> Vec<usiz
     let mut delete: Vec<usize> = aborted
         .into_iter()
         .chain(rest)
-        .take(excess)
         .filter(|&i| !must_keep_evaluation(newest_first, i))
+        .take(excess)
         .collect();
 
     delete.sort_unstable();
@@ -607,13 +607,13 @@ mod tests {
     #[test]
     fn newest_successful_evaluation_is_kept_even_when_outside_the_keep_limit() {
         assert!(gc(&[Failed, Completed], 1).is_empty());
-        assert_eq!(gc(&[Failed, Failed, Completed, Completed], 2), vec![3]);
+        assert_eq!(gc(&[Failed, Failed, Completed, Completed], 2), vec![1, 3]);
         assert_eq!(gc(&[Failed, Aborted, Failed], 1), vec![1, 2]);
     }
 
     #[test]
     fn newest_aborted_evaluation_is_kept_even_when_outside_the_keep_limit() {
-        assert_eq!(gc(&[Aborted, Failed, Failed], 1), vec![2]);
+        assert_eq!(gc(&[Aborted, Failed, Failed], 1), vec![1, 2]);
         assert_eq!(gc(&[Aborted, Aborted, Completed], 1), vec![1]);
     }
 
@@ -629,7 +629,7 @@ mod tests {
             .map(|i| task[i])
             .collect();
 
-        assert_eq!(survivors, vec![Building, Failed, Failed, Failed, Completed]);
+        assert_eq!(survivors, vec![Building, Failed, Failed, Completed]);
     }
 
     #[test]
