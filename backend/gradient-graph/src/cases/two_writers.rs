@@ -34,8 +34,9 @@ use crate::messages::{
 };
 use crate::test_ctx::Batch;
 use crate::writer::{
-    CLAIM_TRANSACTION_KIND, GraphMsg, GraphWriterTransactionLimits, MAX_SKIPPED_BUILDS_PER_RECHECK,
-    RECORD_ROW_BUDGET_OVERRIDE, WAIT_AFTER_LAST_STATEMENT, recheck_skipped_builds, transact,
+    CLAIM_TRANSACTION_KIND, GraphMsg, GraphWriterTransactionLimits, MAINTENANCE_WAIT_OVERRIDE,
+    MAX_SKIPPED_BUILDS_PER_RECHECK, RECORD_ROW_BUDGET_OVERRIDE, WAIT_AFTER_LAST_STATEMENT,
+    recheck_skipped_builds, transact,
 };
 
 const REPLY_WAIT: Duration = Duration::from_secs(2);
@@ -672,6 +673,41 @@ async fn w_maintenance_starts_after_the_open_record_group() {
     release.notify_one();
     answer(recorded, "the batch").await;
     answer(collected, "the Gc").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_overdue_maintenance_runs_between_two_queued_record_groups() {
+    MAINTENANCE_WAIT_OVERRIDE.set(Some(Duration::ZERO));
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(shape().evaluation(e1).evaluation(e2)).await;
+    let first = case.tasked(e1, vec![entry_point(A, A_OUT, "pkg.a")]).await;
+    let second = case.tasked(e2, vec![entry_point(B, B_OUT, "pkg.b")]).await;
+
+    let release_first = pause_before_commit("record");
+    let first = ask(&case, |reply| GraphMsg::Record(first, reply));
+    until_paused().await;
+    let second = ask(&case, |reply| GraphMsg::Record(second, reply));
+    let mut collected = ask(&case, |reply| {
+        GraphMsg::Gc(
+            GcRequest::OrphanObjects {
+                object_storage_keys: Vec::new(),
+            },
+            reply,
+        )
+    });
+    assert!(
+        still_open(&mut collected).await,
+        "the Gc waits for the open record group"
+    );
+
+    let release_second = pause_before_commit("record");
+    release_first.notify_one();
+    answer(first, "the first batch").await;
+    until_paused().await;
+    answer_while_paused(collected, "the overdue Gc").await;
+    release_second.notify_one();
+    answer(second, "the second batch").await;
     case.finish().await;
 }
 

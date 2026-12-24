@@ -90,6 +90,7 @@ const FAILED_BATCH_SINGLE_REPORT_BUDGET: Duration = Duration::from_secs(30);
 pub const RECORD_TRANSACTION_TIME_TARGET: Duration = Duration::from_millis(200);
 pub const RECORD_ROW_COUNT_RANGE: std::ops::RangeInclusive<usize> = 100..=5000;
 pub const INITIAL_ROW_BUDGET: usize = 250;
+const MAX_MAINTENANCE_WAIT: Duration = Duration::from_secs(10);
 pub const NAR_COMMIT_BUDGET: usize = 128;
 pub const NAR_FLUSH_TIME: Duration = Duration::from_millis(100);
 pub const CLAIM_TRANSACTION_KIND: &str = "claim_transaction_overhead";
@@ -136,6 +137,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     pub(crate) static REPAIR_STEP_FAIL_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static QUEUE_BUILDS_STEP_FAIL_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static MAINTENANCE_WAIT_OVERRIDE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
     pub(crate) static RECORD_ROW_BUDGET_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     pub(crate) static WAIT_AFTER_LAST_STATEMENT: std::cell::RefCell<Option<(&'static str, Arc<tokio::sync::Notify>)>> =
@@ -238,6 +241,7 @@ pub enum GraphMsg {
     Flush,
     RunNextMaintenanceUnit,
     RecordWriterIdle,
+    RecordWriterPausedForMaintenance,
     RecheckWantedFromSkipped(Vec<DerivationId>),
     UnblockMoreParents,
 }
@@ -261,6 +265,7 @@ impl GraphMsg {
             Self::Flush => "flush",
             Self::RunNextMaintenanceUnit => "run_next_maintenance_unit",
             Self::RecordWriterIdle => "record_writer_idle",
+            Self::RecordWriterPausedForMaintenance => "record_writer_paused_for_maintenance",
             Self::RecheckWantedFromSkipped(..) => "recheck_wanted_from_skipped",
             Self::UnblockMoreParents => "unblock_parents",
         }
@@ -284,10 +289,15 @@ pub struct GraphState {
     build_outputs: Vec<(QueuedBuildOutput, Reply<BuildOutputReportReply>)>,
     build_completions: Vec<(BuildCompleted, Reply<Option<SubstituteLog>>)>,
     flush_pending: bool,
-    maintenance_work_waiting_behind_foreground_messages: VecDeque<QueuedMaintenanceWork>,
+    maintenance_work_waiting_behind_foreground_messages: VecDeque<MaintenanceWorkQueueEntry>,
     run_next_maintenance_unit_message_is_queued: bool,
     unblock_more_parents_message_is_queued: Arc<AtomicBool>,
     _unblock_forward_task: AbortOnDropHandle<()>,
+}
+
+struct MaintenanceWorkQueueEntry {
+    first_queued_at: Instant,
+    work: QueuedMaintenanceWork,
 }
 
 enum QueuedMaintenanceWork {
@@ -458,6 +468,12 @@ fn handle_graph_message(
                 send_run_next_maintenance_unit_if_not_queued(&myself, st);
             }
             GraphMsg::RecordWriterIdle => send_run_next_maintenance_unit_if_not_queued(&myself, st),
+            GraphMsg::RecordWriterPausedForMaintenance => {
+                flush(&myself, st).await?;
+                run_overdue_maintenance(st).await;
+                st.evaluation_record_writer
+                    .send_message(RecordWriterMsg::WriteNext)?;
+            }
             GraphMsg::Transition(
                 t @ (Transition::RunConsistencyCheckStep { .. }
                 | Transition::DemoteCompletedBuildsMissingNeededStoredOutputCopies),
@@ -663,7 +679,11 @@ fn queue_maintenance_work(
     work: QueuedMaintenanceWork,
 ) {
     st.maintenance_work_waiting_behind_foreground_messages
-        .push_back(work);
+        .push_back(MaintenanceWorkQueueEntry {
+            first_queued_at: Instant::now(),
+            work,
+        });
+    update_oldest_wait_start(st);
     send_run_next_maintenance_unit_if_not_queued(myself, st);
 }
 
@@ -681,7 +701,25 @@ fn first_runnable_maintenance_index(st: &GraphState) -> Option<usize> {
     let record_writer_idle = st.pending_work.unfinished_work_count() == 0;
     st.maintenance_work_waiting_behind_foreground_messages
         .iter()
-        .position(|work| record_writer_idle || !maintenance_waits_for_record_writer(work))
+        .position(|entry| record_writer_idle || !maintenance_waits_for_record_writer(&entry.work))
+}
+
+fn update_oldest_wait_start(st: &GraphState) {
+    let oldest = st
+        .maintenance_work_waiting_behind_foreground_messages
+        .iter()
+        .filter(|entry| maintenance_waits_for_record_writer(&entry.work))
+        .map(|entry| entry.first_queued_at)
+        .min();
+    st.pending_work.set_oldest_wait_start(oldest);
+}
+
+pub(crate) fn maintenance_wait_overdue(wait_start: Instant) -> bool {
+    #[cfg(test)]
+    if let Some(max_wait) = MAINTENANCE_WAIT_OVERRIDE.get() {
+        return wait_start.elapsed() >= max_wait;
+    }
+    wait_start.elapsed() >= MAX_MAINTENANCE_WAIT
 }
 
 fn maintenance_waits_for_record_writer(work: &QueuedMaintenanceWork) -> bool {
@@ -704,24 +742,50 @@ pub(crate) async fn apply_transition(
 }
 
 async fn run_next_maintenance_work(st: &mut GraphState) {
-    let Some(work) = first_runnable_maintenance_index(st).and_then(|index| {
-        st.maintenance_work_waiting_behind_foreground_messages
-            .remove(index)
-    }) else {
+    if let Some(index) = first_runnable_maintenance_index(st) {
+        run_maintenance_at(st, index).await;
+    }
+}
+
+async fn run_overdue_maintenance(st: &mut GraphState) {
+    let overdue = st
+        .maintenance_work_waiting_behind_foreground_messages
+        .iter()
+        .position(|entry| {
+            maintenance_waits_for_record_writer(&entry.work)
+                && maintenance_wait_overdue(entry.first_queued_at)
+        });
+    if let Some(index) = overdue {
+        run_maintenance_at(st, index).await;
+    }
+}
+
+async fn run_maintenance_at(st: &mut GraphState, index: usize) {
+    let Some(MaintenanceWorkQueueEntry {
+        first_queued_at,
+        work,
+    }) = st
+        .maintenance_work_waiting_behind_foreground_messages
+        .remove(index)
+    else {
         return;
     };
-    match work {
+    let next_step = match work {
         QueuedMaintenanceWork::Transition(t, reply) => {
             let _ = reply.send(apply_transition(&st.ctx, st.health.as_deref(), *t).await);
+            None
         }
         QueuedMaintenanceWork::Requeue(scope, reply) => {
             let _ = reply.send(requeue(st, scope).await);
+            None
         }
         QueuedMaintenanceWork::Demote(demotion, reply) => {
             let _ = reply.send(demote(st, demotion).await);
+            None
         }
         QueuedMaintenanceWork::Gc(request, reply) => {
             let _ = reply.send(collect_garbage(st, request).await);
+            None
         }
         QueuedMaintenanceWork::RepairBuildGraphChunk {
             scope,
@@ -729,10 +793,16 @@ async fn run_next_maintenance_work(st: &mut GraphState) {
             failure_count,
             earlier_repair_report,
             reply,
-        } => {
-            run_repair_step(st, scope, step, failure_count, earlier_repair_report, reply).await;
-        }
+        } => run_repair_step(st, scope, step, failure_count, earlier_repair_report, reply).await,
+    };
+    if let Some(work) = next_step {
+        st.maintenance_work_waiting_behind_foreground_messages
+            .push_back(MaintenanceWorkQueueEntry {
+                first_queued_at,
+                work,
+            });
     }
+    update_oldest_wait_start(st);
 }
 
 async fn run_repair_step(
@@ -742,7 +812,7 @@ async fn run_repair_step(
     failure_count: u32,
     earlier_repair_report: RepairReport,
     reply: Reply<TransitionReport>,
-) {
+) -> Option<QueuedMaintenanceWork> {
     let evaluation = scope.evaluation();
     let (current, earlier, repaired) = (&step, &earlier_repair_report, &scope);
     let result = transact(
@@ -771,18 +841,17 @@ async fn run_repair_step(
     .await;
     st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
     match result {
-        Ok((Some(next), report)) => st
-            .maintenance_work_waiting_behind_foreground_messages
-            .push_back(QueuedMaintenanceWork::RepairBuildGraphChunk {
-                scope,
-                step: next,
-                failure_count,
-                earlier_repair_report: report,
-                reply,
-            }),
+        Ok((Some(next), report)) => Some(QueuedMaintenanceWork::RepairBuildGraphChunk {
+            scope,
+            step: next,
+            failure_count,
+            earlier_repair_report: report,
+            reply,
+        }),
         Ok((None, report)) => {
             log_repair_progress(&scope, &report);
             let _ = reply.send(Ok(TransitionReport::default()));
+            None
         }
         Err(e) if failure_count < MAX_REPAIR_STEP_RETRIES => {
             warn!(
@@ -790,14 +859,13 @@ async fn run_repair_step(
                 error = format!("{e:#}"),
                 "A repair step failed after the evaluation stream ended. The graph writer put that step back at the end of the queue."
             );
-            st.maintenance_work_waiting_behind_foreground_messages
-                .push_back(QueuedMaintenanceWork::RepairBuildGraphChunk {
-                    scope,
-                    step,
-                    failure_count: failure_count + 1,
-                    earlier_repair_report,
-                    reply,
-                });
+            Some(QueuedMaintenanceWork::RepairBuildGraphChunk {
+                scope,
+                step,
+                failure_count: failure_count + 1,
+                earlier_repair_report,
+                reply,
+            })
         }
         Err(e) if matches!(scope, RepairScope::RepairAfterContinuation { .. }) => {
             warn!(
@@ -806,6 +874,7 @@ async fn run_repair_step(
                 "Failed to save the result of the evaluation requested with continue.json. A later check tries again."
             );
             let _ = reply.send(Err(e));
+            None
         }
         Err(e) => {
             warn!(
@@ -828,6 +897,7 @@ async fn run_repair_step(
             let _ = reply.send(
                 apply_transition(&st.ctx, st.health.as_deref(), retry_in_one_transaction).await,
             );
+            None
         }
     }
 }

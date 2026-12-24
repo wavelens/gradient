@@ -28,7 +28,7 @@ use crate::writer::{
     CommitOutcomeUnknown, GraphMsg, GraphWriterTransactionLimits, INITIAL_ROW_BUDGET,
     NAR_COMMIT_BUDGET, RECORD_ROW_COUNT_RANGE, RECORD_TRANSACTION_TIME_TARGET, Reply,
     apply_transition, apply_upstream_cache_hits, ask_probe, commit_queued_nar_uploads,
-    derivation_save_failure_user_message, graph_transaction_timed_out,
+    derivation_save_failure_user_message, graph_transaction_timed_out, maintenance_wait_overdue,
     queue_builds_for_stored_inputs, recheck_skipped_builds, record_cached_nar_added,
     record_graph_health, run_transaction_with_savepoint_retry, store_path_hash, transact,
 };
@@ -38,6 +38,7 @@ use crate::{nar, record};
 pub(crate) struct PendingWork {
     queued_job_counts_by_store_path_hash: Arc<Mutex<HashMap<String, usize>>>,
     unfinished_message_count: Arc<AtomicUsize>,
+    oldest_wait_start: Arc<Mutex<Option<Instant>>>,
 }
 
 impl PendingWork {
@@ -74,6 +75,16 @@ impl PendingWork {
 
     pub(crate) fn unfinished_work_count(&self) -> usize {
         self.unfinished_message_count.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_oldest_wait_start(&self, wait_start: Option<Instant>) {
+        *self.oldest_wait_start.lock() = wait_start;
+    }
+
+    fn maintenance_overdue(&self) -> bool {
+        self.oldest_wait_start
+            .lock()
+            .is_some_and(maintenance_wait_overdue)
     }
 }
 
@@ -214,7 +225,12 @@ fn handle_record_writer_message(
         send_skipped_builds_to_graph_writer(st)?;
         if st.has_records_to_write() {
             if !st.write_next_queued {
-                myself.send_message(RecordWriterMsg::WriteNext)?;
+                if st.committed_parts_report.is_none() && st.pending_work.maintenance_overdue() {
+                    st.graph_writer
+                        .send_message(GraphMsg::RecordWriterPausedForMaintenance)?;
+                } else {
+                    myself.send_message(RecordWriterMsg::WriteNext)?;
+                }
                 st.write_next_queued = true;
             }
         } else {
