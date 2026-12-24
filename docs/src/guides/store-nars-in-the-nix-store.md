@@ -61,6 +61,8 @@ NAR storage changed from `nix-store` to `file`. Cached paths in `nix-store` rema
 !!! warning
     The `gradient` user is a Nix trusted user on this host. A trusted user can add any path to the store and that is close to root access. Every local user of the host can read every cached path in `/nix/store`, also paths of private caches. Run this backend on a host only for Gradient, with no other user accounts.
 
+The server cannot start with this storage and `services.gradient.trust.isolateProjects` on. Use local files or S3 for isolated projects.
+
 ## Disk Usage and Cache Limits
 
 - Cached paths take up space on the `/nix/store` filesystem. Uploads wait for import as staged zstd files under `baseDir`. Import commits trigger the server to remove each staged file.
