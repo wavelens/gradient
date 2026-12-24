@@ -150,7 +150,7 @@ pub struct CanceledJobs {
     pub removed_member_dispatches: Vec<(String, DispatchedJobId)>,
 }
 
-const WAITING_ASSIGNMENT_ABORT_REASON: &str =
+pub(crate) const WAITING_ASSIGNMENT_ABORT_REASON: &str =
     "The server withdrew the job before the build started on this worker.";
 pub(crate) const INSUFFICIENT_CAPACITY_REASON: &str = "The input uploads finished. The worker no longer had capacity for that job, so the server withdrew the job and requeued the build.";
 fn job_release_reason(
@@ -490,6 +490,9 @@ pub enum SchedulerMsg {
         job_ids: Vec<String>,
         reply: RpcReplyPort<Vec<String>>,
     },
+    BuildsWithPendingInput {
+        reply: RpcReplyPort<Vec<(DerivationBuildId, DerivationId)>>,
+    },
     PrunePendingBuilds {
         stale: Box<dyn Fn(&PendingBuildJob) -> bool + Send>,
         reply: RpcReplyPort<usize>,
@@ -715,6 +718,7 @@ impl SchedulerMsg {
             Self::ReceivedFewerResultsThanSent { .. } => "ReceivedFewerResultsThanSent",
             Self::PendingJob { .. } => "PendingJob",
             Self::Untracked { .. } => "Untracked",
+            Self::BuildsWithPendingInput { .. } => "BuildsWithPendingInput",
             Self::PrunePendingBuilds { .. } => "PrunePendingBuilds",
             Self::RemovePendingBuildsForDerivations { .. } => "RemovePendingBuildsForDerivations",
             Self::RerankPendingBuilds { .. } => "RerankPendingBuilds",
@@ -1801,6 +1805,21 @@ impl SchedulerCore {
         let waiting = self.uncommitted_assignments.remove(job_id)?;
         self.abort_uncommitted_assignment(&waiting, reason);
         Some(waiting)
+    }
+
+    fn builds_with_pending_input(&self) -> Vec<(DerivationBuildId, DerivationId)> {
+        self.uncommitted_assignments
+            .iter()
+            .filter(|waiting| {
+                !self
+                    .tracker
+                    .owns_dispatch(&waiting.worker, &waiting.job_id, waiting.assignment_id)
+            })
+            .filter_map(|waiting| match &waiting.job {
+                PendingJob::Build(build) => Some((build.derivation_build, waiting.pending_input)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn abort_uncommitted_assignment(&mut self, waiting: &UncommittedJobAssignment, reason: &str) {
@@ -3177,6 +3196,9 @@ impl CoreActor {
                     .filter(|id| !core.tracker.contains_job(id))
                     .collect();
                 let _ = reply.send(unknown);
+            }
+            SchedulerMsg::BuildsWithPendingInput { reply } => {
+                let _ = reply.send(core.builds_with_pending_input());
             }
             SchedulerMsg::PendingSharedBuilds { reply } => {
                 let _ = reply.send(core.tracker.pending_shared_builds());

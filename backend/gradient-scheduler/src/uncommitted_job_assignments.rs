@@ -35,6 +35,10 @@ impl UncommittedJobAssignments {
         self.assignments_by_job_id.get(job_id)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &UncommittedJobAssignment> {
+        self.assignments_by_job_id.values()
+    }
+
     pub fn early_assignments_for_worker(
         &self,
         worker: &str,

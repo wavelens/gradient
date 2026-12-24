@@ -49,7 +49,7 @@ pub(crate) use build::{
 pub(crate) use build::{
     admit_startable_moves, admit_untracked_startable_builds, build_kick_pass, build_timer_pass,
     child_spec as build_dispatch_child_spec, rerank_changed_evaluations, resync_startable_set,
-    spawn_critical_path_refresh,
+    spawn_critical_path_refresh, withdraw_early_assignments,
 };
 #[cfg(test)]
 pub(crate) use eval::assign_queued_evals;

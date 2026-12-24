@@ -21,7 +21,7 @@ use gradient_db::scheduling::dependency_graph_load::{
 use gradient_db::scheduling::startable_set::{StartableMoves, StartableSet};
 use gradient_db::{DbContext, WorkerDb};
 use gradient_types::*;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 
 use gradient_types::events::{Event, EventRx};
 use gradient_util::shutdown::Shutdown;
@@ -32,7 +32,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, error, warn};
 
 use crate::Scheduler;
-use crate::actor::SchedulerMsg;
+use crate::actor::{SchedulerMsg, WAITING_ASSIGNMENT_ABORT_REASON};
 use crate::build_time_longest_chain::{
     CriticalPathRecomputeRule, EvaluationCriticalPathCache, all_cached_evaluations,
     critical_path_and_rank, derivation_rank_map, refresh_critical_paths, take_changed_evaluations,
@@ -45,6 +45,7 @@ use crate::pending_job_input_store_paths::{
     stored_store_path_to_bloom_filter_probe_words,
 };
 use crate::scoring::Scoring;
+use gradient_entity::build::BuildStatus;
 use gradient_entity::store_path_mapping::StorePathMapper;
 use gradient_pool::estimate::{BuildEstimate, DerivationTraits, GroupKey, estimated_build_seconds};
 use gradient_wire::types::{
@@ -100,6 +101,16 @@ pub(crate) async fn build_timer_pass(scheduler: &Arc<Scheduler>, resync: bool) {
             measure_pass_part(stats, "timer.resync", resync_startable_set(scheduler)).await
     {
         error!(error = %e, "startable-set resync error");
+    }
+    if resync
+        && let Err(e) = measure_pass_part(
+            stats,
+            "timer.early_assignments",
+            withdraw_early_assignments(scheduler),
+        )
+        .await
+    {
+        error!(error = %e, "Failed to check the builds that wait for an input upload.");
     }
     refresh_evaluation_graph(scheduler);
     if scheduler.scoring.policy.uses_history() {
@@ -1183,6 +1194,47 @@ pub(crate) async fn resync_startable_set(scheduler: &Scheduler) -> anyhow::Resul
     }
 
     admit_untracked_startable_builds(scheduler, shared_builds).await
+}
+
+pub(crate) async fn withdraw_early_assignments(scheduler: &Scheduler) -> anyhow::Result<()> {
+    let waiting = scheduler.builds_with_pending_input().await;
+    for waiting in waiting.chunks(gradient_db::IN_CHUNK_SIZE / 2) {
+        let (builds, inputs): (Vec<_>, Vec<_>) = waiting.iter().copied().unzip();
+        let rows = EDerivationBuild::find()
+            .filter(
+                Condition::any()
+                    .add(CDerivationBuild::Id.is_in(builds))
+                    .add(CDerivationBuild::Derivation.is_in(inputs)),
+            )
+            .all(&scheduler.db.worker_db)
+            .await?;
+        let build_status: HashMap<_, _> = rows.iter().map(|row| (row.id, row.status)).collect();
+        let input_status: HashMap<_, _> = rows
+            .iter()
+            .map(|row| (row.derivation, row.status))
+            .collect();
+        for (build, input) in waiting {
+            let can_still_start = match build_status.get(build) {
+                Some(BuildStatus::Queued) => true,
+                Some(BuildStatus::Created) => input_status.get(input).is_some_and(|status| {
+                    matches!(
+                        status,
+                        BuildStatus::Created | BuildStatus::Queued | BuildStatus::Building
+                    )
+                }),
+                _ => false,
+            };
+            if !can_still_start {
+                scheduler
+                    .abort_waiting_assignment(
+                        &crate::jobs::build_job_key(*build),
+                        WAITING_ASSIGNMENT_ABORT_REASON,
+                    )
+                    .await;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn admit_untracked_startable_builds(
