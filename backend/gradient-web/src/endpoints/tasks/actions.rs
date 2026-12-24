@@ -704,18 +704,6 @@ pub async fn test_action(
         .await?
         .or_not_found(Resource::Action)?;
 
-    if !gradient_db::actions::record_test_action_fired_if_due(
-        &state.web_db,
-        action.id,
-        gradient_types::now(),
-        MIN_ACTION_TEST_INTERVAL,
-    )
-    .await?
-    {
-        return Err(TaskRefusal::TestTooSoon.into());
-    }
-
-    record_action_updated_event(&audit, proj.project, &action, "test", true.into()).await;
     let action_type = action.action_type;
     if action_type == ActionType::StartEvaluation {
         require_permission(
@@ -730,6 +718,19 @@ pub async fn test_action(
             return Err(TaskRefusal::ActionSwitchedOff.into());
         }
     }
+
+    if !gradient_db::actions::record_test_action_fired_if_due(
+        &state.web_db,
+        action.id,
+        gradient_types::now(),
+        MIN_ACTION_TEST_INTERVAL,
+    )
+    .await?
+    {
+        return Err(TaskRefusal::TestTooSoon.into());
+    }
+
+    record_action_updated_event(&audit, proj.project, &action, "test", true.into()).await;
 
     // Git hosts reject pull requests for the placeholder owner, repository, and commit that synthetic tests use. The open_pr action can only check connectivity.
     if action_type == ActionType::OpenPr {
