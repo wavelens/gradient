@@ -12713,6 +12713,7 @@ paths:
       tags:
       - actions
       summary: List task actions
+      description: Callers without the permission `manageActions` can see only the scheme, host and port of the URL for a `send_web_request` action.
       operationId: listTaskActions
       parameters:
       - name: project
@@ -12792,6 +12793,7 @@ paths:
       tags:
       - actions
       summary: Get task action
+      description: Callers without the permission `manageActions` can see only the scheme, host and port of the URL for a `send_web_request` action.
       operationId: getTaskAction
       parameters:
       - name: project

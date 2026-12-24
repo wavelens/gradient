@@ -7,7 +7,7 @@
 use crate::actions::send::matrix::{MatrixRoom, post_matrix_message};
 use crate::actions::send::slack::post_slack_message;
 use crate::actions::summary::EventSummary;
-use crate::actions::{MAX_BODY_BYTES, read_capped};
+use crate::actions::{MAX_BODY_BYTES, read_capped, strip_url_path};
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -30,6 +30,19 @@ async fn slack_transport_error_hides_the_webhook_url() {
         panic!("nothing listens on port 1");
     };
     assert!(!format!("{err:#}").contains("SECRET"), "{err:#}");
+}
+
+#[tokio::test]
+async fn a_failed_request_names_the_host_without_the_url_path() {
+    let error = reqwest::get("http://127.0.0.1:1/hooks/SECRET?key=SECRET")
+        .await
+        .map_err(strip_url_path)
+        .expect_err("nothing listens on port 1");
+    let text = format!("{error:?} {error}");
+    assert!(
+        !text.contains("SECRET") && text.contains("127.0.0.1"),
+        "{text}"
+    );
 }
 
 #[tokio::test]

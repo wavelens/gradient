@@ -7,9 +7,10 @@
 use super::DeletedResponse;
 use super::refusal::TaskRefusal;
 use super::repository::check_git_host_connection_fits_task;
-use crate::access::require_permission;
+use crate::access::{has_permission, require_permission};
 use crate::api_spec::TaskPath;
 use crate::audit::Audit;
+use crate::authorization::ApiKeyContext;
 use crate::endpoints::git_host_connections::GitHostConnectionRefusal;
 use crate::endpoints::webhooks::{
     ActionDeliveryItem, DeliveryDetail, DeliveryListItem, set_can_resend,
@@ -38,7 +39,9 @@ use gradient_types::events::{EventOwner, names};
 use gradient_types::ids::PendingDeliveryId;
 use gradient_types::input::{load_secret_bytes, validate_email};
 use gradient_types::*;
-use gradient_util::http_base_url::urls_differ_in_scheme_host_or_port;
+use gradient_util::http_base_url::{
+    url_origin_without_credentials, urls_differ_in_scheme_host_or_port,
+};
 use gradient_util::http_validation::{
     DestinationUrlRejectedError, parse_and_check_allowed_outbound_url,
 };
@@ -253,17 +256,54 @@ fn validate_destination(
     operation_id = "listTaskActions",
     tag = "actions",
     summary = "List task actions",
+    description = "Callers without the permission `manageActions` can see only the scheme, host and port of the URL for a `send_web_request` action.",
     params(TaskPath),
     responses((status = OK, description = "List of actions", body = Vec<ActionResponse>), WebError)
 )]
 pub async fn list_actions(
-    TaskScope { task: proj, db, .. }: TaskScope<Member>,
+    TaskScope {
+        project,
+        task: proj,
+        user,
+        api_key,
+        db,
+        ..
+    }: TaskScope<Member>,
 ) -> WebResult<Json<BaseResponse<Vec<ActionResponse>>>> {
-    let rows = gradient_db::actions::of_task(&db.web_db, proj.id).await?;
+    let mut rows = gradient_db::actions::of_task(&db.web_db, proj.id).await?;
+    remove_url_paths_without_manage_actions(
+        &db.web_db,
+        user.id,
+        project.id,
+        api_key.as_ref(),
+        &mut rows,
+    )
+    .await?;
 
     Ok(ok_json(
         action_rows_to_api_responses_with_newest_delivery(&db.web_db, rows).await?,
     ))
+}
+
+async fn remove_url_paths_without_manage_actions(
+    db: &WebDb,
+    user: UserId,
+    project: ProjectId,
+    api_key: Option<&ApiKeyContext>,
+    rows: &mut [MTaskAction],
+) -> WebResult<()> {
+    let sends_web_request = |row: &MTaskAction| row.action_type == ActionType::SendWebRequest;
+    if !rows.iter().any(sends_web_request)
+        || has_permission(db, user, project, Permission::ManageActions, api_key).await?
+    {
+        return Ok(());
+    }
+    for row in rows.iter_mut().filter(|row| sends_web_request(row)) {
+        if let Some(url) = row.config.get_mut("url") {
+            *url = url.as_str().and_then(url_origin_without_credentials).into();
+        }
+    }
+    Ok(())
 }
 
 async fn action_rows_to_api_responses_with_newest_delivery(
@@ -409,12 +449,16 @@ pub async fn create_action(
     operation_id = "getTaskAction",
     tag = "actions",
     summary = "Get task action",
+    description = "Callers without the permission `manageActions` can see only the scheme, host and port of the URL for a `send_web_request` action.",
     params(TaskPath, ("id" = TaskActionId, Path)),
     responses((status = OK, description = "Action (token stripped)", body = ActionResponse), WebError)
 )]
 pub async fn read_action(
     TaskScope {
+        project,
         task: proj,
+        user,
+        api_key,
         db,
         params,
         ..
@@ -422,9 +466,17 @@ pub async fn read_action(
 ) -> WebResult<Json<BaseResponse<ActionResponse>>> {
     let id: TaskActionId = params.param("id")?;
 
-    let row = gradient_db::actions::by_id_in_task(&db.web_db, proj.id, id)
+    let mut row = gradient_db::actions::by_id_in_task(&db.web_db, proj.id, id)
         .await?
         .or_not_found(Resource::Action)?;
+    remove_url_paths_without_manage_actions(
+        &db.web_db,
+        user.id,
+        project.id,
+        api_key.as_ref(),
+        std::slice::from_mut(&mut row),
+    )
+    .await?;
 
     action_row_to_api_response_with_newest_delivery(&db.web_db, row).await
 }

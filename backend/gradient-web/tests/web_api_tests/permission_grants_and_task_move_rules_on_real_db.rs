@@ -1767,6 +1767,57 @@ async fn sharing_team_workers_with_a_project_needs_use_secrets() {
 }
 
 #[tokio::test]
+async fn the_path_of_a_web_request_action_needs_the_permission_to_manage_actions() {
+    use axum::http::Method;
+    let (instance, _carol) = create_test_instance_with_caller_and_carol_and_start_server().await;
+    let caller_role = insert_project_and_caller_role_and_add_calling_user_as_member_returning_role(
+        &instance,
+        &[Permission::ViewProject],
+    )
+    .await;
+    let task = insert(&instance.db, rows::task()).await;
+    let url = "https://chat.example:8443/hooks/secret-path?key=secret";
+    let action = insert(
+        &instance.db,
+        task_action::Model {
+            id: TaskActionId::now_v7(),
+            task: task.id,
+            name: "notify".into(),
+            action_type: gradient_types::actions::ActionType::SendWebRequest,
+            config: json!({ "type": "send_web_request", "url": url }),
+            events: json!(["evaluation.completed"]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let path = "/api/v1/tasks/test-project/test-task/actions";
+    let shown = async || {
+        let get = |path| {
+            send_json_request_with_user_bearer_token(&instance, Method::GET, path, Value::Null)
+        };
+        let list: Value = get(path).await.json();
+        let one: Value = get(&format!("{path}/{}", action.id)).await.json();
+        [
+            list["message"][0]["config"]["url"].clone(),
+            one["message"]["config"]["url"].clone(),
+        ]
+    };
+
+    assert_eq!(shown().await, ["https://chat.example:8443"; 2]);
+    let mut stronger = caller_role.into_active_model();
+    stronger.permission = sea_orm::Set(mask_from(&[
+        Permission::ViewProject,
+        Permission::ManageActions,
+    ]));
+    stronger
+        .update(&instance.db.connection())
+        .await
+        .expect("the role is changed");
+    assert_eq!(shown().await, [url; 2]);
+    instance.db.finish().await;
+}
+
+#[tokio::test]
 async fn copies_of_triggers_and_actions_and_starts_of_evaluations_need_their_own_permissions() {
     use axum::http::Method;
     let (instance, _carol) = create_test_instance_with_caller_and_carol_and_start_server().await;

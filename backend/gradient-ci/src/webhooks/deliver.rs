@@ -6,7 +6,9 @@
 
 use super::sign;
 use crate::ActionError;
-use crate::actions::{MAX_BODY_BYTES, decrypt_secret_with_file, read_capped, truncate};
+use crate::actions::{
+    MAX_BODY_BYTES, decrypt_secret_with_file, read_capped, strip_url_path, truncate,
+};
 use crate::context::CiContext;
 use anyhow::{Context, Result, anyhow};
 use gradient_types::ids::PendingDeliveryId;
@@ -106,6 +108,7 @@ async fn post(
         .body(body.to_owned())
         .send()
         .await
+        .map_err(strip_url_path)
         .context("send HTTP request")?;
     let (status, headers) = (resp.status(), resp.headers().clone());
     Ok((status, headers, read_capped(resp, MAX_BODY_BYTES).await))

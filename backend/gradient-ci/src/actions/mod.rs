@@ -33,6 +33,15 @@ pub(crate) struct ExecutorOk {
     pub(crate) response_body: Option<String>,
 }
 
+pub(crate) fn strip_url_path(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        url.set_path("");
+        url.set_query(None);
+        url.set_fragment(None);
+    }
+    error
+}
+
 pub(crate) async fn read_capped(mut resp: reqwest::Response, max: usize) -> String {
     let mut body = Vec::new();
     while body.len() < max {
