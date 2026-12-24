@@ -59,6 +59,8 @@ Workers in a single datacenter can share a zone label, `services.gradient.worker
 | Team worker | Under one [team](teams.md) | Every project granting the team's workers |
 | Local worker | On the server host, automatically | Projects that grant team `server` the workers flag, or all new projects when `grantLocalWorkerToNewProjects` is true |
 
+All jobs on a worker share the Nix store of that worker. Every worker therefore works for only one project under `trust.isolateProjects = true`. The project of the first connection is stored for each worker ID. Workers with access to more than one project at the first connection are rejected. Later registrations for other projects have no effect. A move to another project needs a new worker ID and an empty Nix store.
+
 Workers receive jobs only from projects with a writable cache subscription. The **Readiness** card on the project page can list the workers that serve that project, the cache subscriptions, and the Git access. Each row can show the changes that its role can grant. Viewers see rows without buttons. The Git access row can show tasks that can't clone the repository on the task's **Repository** page. [Git host connection](../guides/gitea.md#git-host-connections) and deploy keys are on this page.
 
 The server can generate a worker ID for each worker registration through the UI or CLI. The NixOS configuration and the peers line appear in the registration result one time only. See [Add a Remote Worker](../guides/remote-worker.md).

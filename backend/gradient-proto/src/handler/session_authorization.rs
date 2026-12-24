@@ -102,7 +102,7 @@ pub(crate) async fn derive_session_authorization(
     proof: &HandshakeProof,
     advertised: GradientCapabilities,
 ) -> Result<SessionAuthorization, DbErr> {
-    match proof {
+    let authorization = match proof {
         HandshakeProof::WorkerDialed {
             proven_peer_token_hashes,
         } => {
@@ -119,7 +119,49 @@ pub(crate) async fn derive_session_authorization(
             derive_server_dialed_session_authorization(db, config, worker_id, session, advertised)
                 .await
         }
+    }?;
+    if config.trust.isolate_projects {
+        select_isolated_project(db, worker_id, authorization).await
+    } else {
+        Ok(authorization)
     }
+}
+
+async fn select_isolated_project(
+    db: &WorkerDb,
+    worker_id: &str,
+    authorization: SessionAuthorization,
+) -> Result<SessionAuthorization, DbErr> {
+    let SessionAuthorization::Authorized {
+        projects,
+        mut failed_peers,
+        capabilities,
+    } = authorization
+    else {
+        return Ok(authorization);
+    };
+    let served = gradient_db::isolated_worker::worker_project(db, worker_id, &projects).await?;
+    let Some(served) = served.filter(|project| projects.contains(project)) else {
+        return Ok(SessionAuthorization::Rejected(
+            Rejection::WorkerProjectConflict,
+        ));
+    };
+    failed_peers.extend(
+        projects
+            .iter()
+            .filter(|project| **project != served)
+            .map(|project| FailedPeer {
+                peer_id: project.to_string(),
+                reason:
+                    "worker assigned to another project, project isolation enabled on this server"
+                        .into(),
+            }),
+    );
+    Ok(SessionAuthorization::Authorized {
+        projects: HashSet::from([served]),
+        failed_peers,
+        capabilities,
+    })
 }
 
 async fn derive_worker_dialed_session_authorization(
@@ -373,7 +415,18 @@ mod tests {
     }
 
     async fn derive(db: &TestDatabase, proven: &[(String, String)]) -> SessionAuthorization {
-        let state = gradient_test_support::prelude::test_state(db.connection());
+        derive_with_isolation(db, proven, false).await
+    }
+
+    async fn derive_with_isolation(
+        db: &TestDatabase,
+        proven: &[(String, String)],
+        isolate_projects: bool,
+    ) -> SessionAuthorization {
+        let state = gradient_test_support::state::TestState::new()
+            .worker_db(db.connection())
+            .config(move |config| config.trust.isolate_projects = isolate_projects)
+            .build();
         let proof = HandshakeProof::WorkerDialed {
             proven_peer_token_hashes: proven.to_vec(),
         };
@@ -626,6 +679,53 @@ mod tests {
             SessionAuthorization::Rejected(Rejection::WorkerDeactivated)
         );
         db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn isolated_worker_stays_with_the_first_project_it_served() {
+        let (db, projects) = database_with_cached_projects(2).await;
+        insert::<worker_registration::Entity>(&db, registration(projects[0], TOKEN_HASH)).await;
+        let first = proof_for(&[projects[0].to_string()]);
+        let alone = derive_with_isolation(&db, &first, true).await;
+        insert::<worker_registration::Entity>(&db, registration(projects[1], TOKEN_HASH)).await;
+        let both = proof_for(&[projects[0].to_string(), projects[1].to_string()]);
+        let shared = derive_with_isolation(&db, &both, true).await;
+        let moved = derive_with_isolation(&db, &proof_for(&[projects[1].to_string()]), true).await;
+        let not_isolated = derive(&db, &both).await;
+        db.finish().await;
+
+        assert_eq!(authorized_projects(alone), HashSet::from([projects[0]]));
+        let SessionAuthorization::Authorized {
+            projects: served,
+            failed_peers,
+            ..
+        } = shared
+        else {
+            panic!("expected an authorized session, got {shared:?}");
+        };
+        assert_eq!(served, HashSet::from([projects[0]]));
+        assert_eq!(failed_peers.len(), 1);
+        assert_eq!(failed_peers[0].peer_id, projects[1].to_string());
+        assert_eq!(
+            moved,
+            SessionAuthorization::Rejected(Rejection::WorkerProjectConflict)
+        );
+        assert_eq!(authorized_projects(not_isolated).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn isolated_team_worker_of_several_projects_is_rejected() {
+        let (db, projects) = database_with_cached_projects(2).await;
+        insert_team_worker(&db, &projects, true).await;
+
+        let decision =
+            derive_with_isolation(&db, &proof_for(&[rows::team().id.to_string()]), true).await;
+        db.finish().await;
+
+        assert_eq!(
+            decision,
+            SessionAuthorization::Rejected(Rejection::WorkerProjectConflict)
+        );
     }
 
     mod reauth {

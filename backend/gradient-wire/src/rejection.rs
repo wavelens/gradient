@@ -26,6 +26,8 @@ pub enum Rejection {
     NoProjectGrant,
     #[error("no project authorizes this worker")]
     NoProjectAuthorization,
+    #[error("a worker can serve only one project when projects are isolated")]
+    WorkerProjectConflict,
     #[error("Push not allowed on a read-only cache session")]
     PushOnCacheSession,
     #[error("the message has too many paths or a text that is too long")]
@@ -61,6 +63,7 @@ impl Rejection {
             | Self::WorkerDeactivated
             | Self::NoProjectGrant
             | Self::NoProjectAuthorization
+            | Self::WorkerProjectConflict
             | Self::PushOnCacheSession
             | Self::NotAllowedOnCacheSession
             | Self::NoStoredToken
