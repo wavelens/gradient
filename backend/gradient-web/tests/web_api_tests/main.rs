@@ -5,6 +5,7 @@
  */
 
 mod actions;
+mod admin_audit_log_on_real_db;
 mod admin_state;
 mod admin_storage;
 mod admin_workers;
