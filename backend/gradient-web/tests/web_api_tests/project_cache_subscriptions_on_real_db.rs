@@ -599,7 +599,10 @@ async fn setup_signed_in_admin_project_with_stored_build_and_unsubscribed_signin
     .await;
     let session_id = SessionId::now_v7();
     insert(&db, rows::live_session(session_id)).await;
-    let state = TestState::new().web_db(db.connection()).build();
+    let state = TestState::new()
+        .web_db(db.connection())
+        .worker_db(db.connection())
+        .build();
     let run_signature_backfill_now = Arc::clone(&state.wake.run_signature_backfill_now);
     let server = TestServer::new(gradient_web::create_router(state).expect("the router builds"));
     TestCacheSubscriptionSetup {

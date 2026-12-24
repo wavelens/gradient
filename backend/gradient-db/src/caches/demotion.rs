@@ -372,6 +372,32 @@ pub async fn end_all_upstream_holds(
     }
 }
 
+pub async fn delete_cache_releasing_upstream_holds(
+    ctx: &crate::DbContext,
+    cache: gradient_entity::cache::Model,
+) -> Result<(), sea_orm::DbErr> {
+    use crate::caches::upstream;
+    use sea_orm::TransactionTrait;
+
+    let upstreams: Vec<_> = upstream::of_cache(&ctx.worker_db, cache.id)
+        .await?
+        .into_iter()
+        .filter(|row| upstream::row_change_ends_holds(row, None, false))
+        .collect();
+    for row in &upstreams {
+        end_all_upstream_holds(ctx, row.id).await?;
+    }
+
+    let txn = ctx.worker_db.begin().await?;
+    let mut transitions = Vec::new();
+    for row in &upstreams {
+        transitions.extend(end_cache_hold(&txn, row.id, None).await?);
+    }
+    crate::rows::delete::<gradient_entity::cache::Entity, _>(&txn, cache).await?;
+    txn.commit().await?;
+    crate::status::emit_transition_effects(ctx, &transitions).await
+}
+
 /// The parents keep their cached outputs. Their next walk names the orphan producer below
 /// them again.
 pub async fn clear_inputs_recorded_of_parents(
@@ -1796,6 +1822,37 @@ mod tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_cache_resets_builds_held_by_its_upstream() {
+        let (db, _) = seed_held_output_demotion().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _pool) = crate::test_ctx::ctx_at(db.connection(), tmp.path()).await;
+        crate::graph::consistency::graph_consistency_report(&ctx)
+            .await
+            .unwrap();
+        let cache = db
+            .rows::<gradient_entity::cache::Entity>()
+            .await
+            .pop()
+            .unwrap();
+
+        delete_cache_releasing_upstream_holds(&ctx, cache)
+            .await
+            .unwrap();
+
+        let held = db.shared_build(&held_build()).await;
+        let caches = db.texts("SELECT name FROM cache").await;
+        let report = crate::graph::consistency::graph_consistency_report(&ctx)
+            .await
+            .unwrap();
+        drop(ctx);
+        db.finish().await;
+        assert!(caches.is_empty());
+        assert!(!held.fetchable);
+        assert!(!BuildStatus::TERMINAL_SUCCESS.contains(&held.status));
+        assert_eq!((report.counter_drift, report.runtime_drift), (0, 0));
     }
 
     #[tokio::test]
