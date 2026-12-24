@@ -127,7 +127,7 @@ Each role combines the permissions below.
 - Delete a custom role only after removal of all member assignments.
 - Custom roles each contain `viewProject` or `viewCache`. Roles that leave one out get the missing one from the server.
 - Keep at least one Admin per cache. Removal of the last Admin fails.
-- Identity provider groups can supply roles. See [Set Up Single Sign-On](../guides/sso.md#3-map-groups-to-roles) for the group-to-role mapping.
+- Identity provider groups can supply roles. See [Set Up Single Sign-On](../guides/sso.md#3-map-groups-to-teams) for the mapping of groups to teams.
 
 ## Related
 

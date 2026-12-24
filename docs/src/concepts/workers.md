@@ -41,6 +41,12 @@ Builds only go to workers supporting the derivation's system (e.g. `aarch64-linu
 
 The scheduler will score each queued job among the matching workers. The scheduler will also keep heavy builds and evaluations away from workers lacking free memory for the predicted peak. Earlier builds are the source of this prediction. `services.gradient.worker.build.metrics` can record the per-build measurements behind this prediction. The same measurements let the scheduler limit parallel builds per worker.
 
+## Build Sandbox
+
+- **NixOS module:** Builds use the Nix build sandbox.
+- **macOS:** Nix has no sandbox by default. Turn it on with `sandbox = true` in `nix.conf`.
+- **Kubernetes pods:** Builds fail in pods that can't create a sandbox. The pool setting `sandboxFallback` allows builds without a sandbox. Use it only for trusted projects. Such builds share the network and the readable files of the worker.
+
 ## Free Disk Space
 
 Workers with less than 2 GiB of free disk space don't accept new jobs. The limit is 5% of the size on smaller disks. Workers inspect the disk for the base directory and the disk for the Nix store. New jobs start again once enough free space is available.
