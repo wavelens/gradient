@@ -14,6 +14,7 @@ use gradient_entity::dispatched_job::{
 };
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
+use gradient_entity::exec_job_continuation::ContinuationStatus;
 use gradient_entity::fleet_settings::{Column as CFleetSettings, Entity as EFleetSettings};
 use gradient_entity::ids::{
     DerivationBuildId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId, ServerInstanceId,
@@ -22,7 +23,9 @@ use gradient_entity::ids::{
 use gradient_entity::worker_connection::{
     Column as CWorkerConnection, Entity as EWorkerConnection,
 };
-use gradient_types::{CDerivationBuild, CDerivationOutput, CEvaluation, CExecJob};
+use gradient_types::{
+    CDerivationBuild, CDerivationOutput, CEvaluation, CExecJob, CExecJobContinuation,
+};
 use gradient_wire::types::ResourceUsageSegment;
 use sea_orm::sea_query::{
     Expr, InsertStatement, IntoCondition, LockType, OnConflict, Query, SelectStatement, Value,
@@ -120,6 +123,7 @@ pub enum ClaimGate {
     },
     Continue {
         evaluation: EvaluationId,
+        exec_job: ExecJobId,
     },
     Exec {
         exec_job: ExecJobId,
@@ -159,10 +163,28 @@ impl ClaimGate {
                 }
                 build
             }
-            ClaimGate::Eval { evaluation } => select_nonterminal_evaluation_by_id(evaluation)
-                .and_where(CEvaluation::Status.ne(EvaluationStatus::Waiting))
+            ClaimGate::Eval { evaluation } => Query::select()
+                .expr(Expr::val(1))
+                .from(gradient_entity::evaluation::Entity)
+                .and_where(CEvaluation::Id.eq(evaluation))
+                .and_where(
+                    CEvaluation::Status
+                        .is_in([EvaluationStatus::Queued, EvaluationStatus::Fetching]),
+                )
                 .to_owned(),
-            ClaimGate::Continue { evaluation } => select_nonterminal_evaluation_by_id(evaluation),
+            ClaimGate::Continue {
+                evaluation,
+                exec_job,
+            } => select_nonterminal_evaluation_by_id(evaluation)
+                .and_where(Expr::exists(
+                    Query::select()
+                        .expr(Expr::val(1))
+                        .from(gradient_entity::exec_job_continuation::Entity)
+                        .and_where(CExecJobContinuation::ExecJob.eq(exec_job))
+                        .and_where(CExecJobContinuation::Status.eq(ContinuationStatus::Queued))
+                        .to_owned(),
+                ))
+                .to_owned(),
             ClaimGate::Exec { exec_job } => Query::select()
                 .expr(Expr::val(1))
                 .from(gradient_entity::exec_job::Entity)
@@ -973,6 +995,7 @@ mod tests {
         .collect();
         let mut seed = shape()
             .evaluation(running)
+            .evaluation_status(EvaluationStatus::Queued)
             .derivation("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-a.drv")
             .entry_point("pkg.a");
         for (evaluation, status) in &ended {
@@ -1021,6 +1044,35 @@ mod tests {
         assert_eq!(lost_evals, [false; 3]);
         assert!(!lost_exec);
         assert_eq!(stored, 2);
+    }
+
+    #[tokio::test]
+    async fn claim_accepted_before_evaluating() {
+        let mut claimed = Vec::new();
+        for status in [
+            EvaluationStatus::Queued,
+            EvaluationStatus::Fetching,
+            EvaluationStatus::EvaluatingFlake,
+            EvaluationStatus::EvaluatingDerivation,
+            EvaluationStatus::Building,
+            EvaluationStatus::Waiting,
+        ] {
+            let evaluation = EvaluationId::now_v7();
+            let db = shape()
+                .evaluation(evaluation)
+                .evaluation_status(status)
+                .into_database()
+                .await;
+            if claim_eval(&db, evaluation).await {
+                claimed.push(status);
+            }
+            db.finish().await;
+        }
+
+        assert_eq!(
+            claimed,
+            [EvaluationStatus::Queued, EvaluationStatus::Fetching]
+        );
     }
 
     #[tokio::test]
@@ -1443,7 +1495,11 @@ mod tests {
     async fn claim_on_a_closed_connection_loses() {
         let now = gradient_types::now();
         let evaluation = EvaluationId::now_v7();
-        let db = shape().evaluation(evaluation).into_database().await;
+        let db = shape()
+            .evaluation(evaluation)
+            .evaluation_status(EvaluationStatus::Queued)
+            .into_database()
+            .await;
         let conn = db.connection();
         let closed = connection(&conn, "w1", Some(now), None).await;
         let open = connection(&conn, "w2", None, None).await;

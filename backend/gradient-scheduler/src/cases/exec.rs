@@ -1493,6 +1493,25 @@ async fn the_watchdog_fails_a_continuation_after_its_last_save_attempt() {
 }
 
 #[tokio::test]
+async fn continuation_claim_requires_queued_row() {
+    let case = with_queued_continuation(EvaluationId::now_v7()).await;
+    case.connect(W1, w_all()).await;
+    case.assign_queued_evals().await;
+    case.db
+        .execute(&format!(
+            "UPDATE exec_job_continuation SET status = {}",
+            i16::from(ContinuationStatus::Done),
+        ))
+        .await;
+
+    assert!(
+        case.request_job(W1, JobKind::Flake).await.is_none(),
+        "after 1: the finished continuation is not dispatched again"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_finished_continuation_job_ends_the_continuation_not_the_stream() {
     let e1 = EvaluationId::now_v7();
     let case = with_queued_continuation(e1).await;
