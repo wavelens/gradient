@@ -55,7 +55,7 @@ pub async fn serve(
     .await?;
     let mapper = state.cache_mapper(ctx.cache.id);
     let stored = stored_hash(&mapper, &hash)?;
-    let slot = acquire_file_download_slot(&state.memory.file_downloads).await?;
+    let slot = acquire_file_download_slot(&state.memory.file_downloads, client_ip).await?;
     let (_size, stream) =
         fetch_nar_stream(&state.web_db, &state.nar_storage, ctx.cache.id, &stored).await?;
     let reader = nar_reader_from_stream(stream);

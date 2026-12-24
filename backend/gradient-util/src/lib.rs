@@ -5,6 +5,7 @@
  */
 
 pub mod debounce;
+pub mod download_limit;
 pub mod error_cause_chain_formatting;
 pub mod glob;
 pub mod http;

@@ -12,6 +12,7 @@ use crate::authorization::{
     ApiKeyContext, MaybeApiKey, MaybeUser, decode_download_token, encode_download_token,
     load_api_key_access,
 };
+use crate::client_ip::ClientIp;
 use crate::error::{WebError, WebResult};
 use crate::extractors::{Path, Query};
 use crate::helpers::ok_json;
@@ -28,9 +29,10 @@ use gradient_db::lookup::by_id;
 use gradient_storage::NarStore;
 use gradient_storage::nar_extract::{ExtractError, Extracted, extract_path_from_reader};
 use gradient_types::*;
+use gradient_util::download_limit::DownloadLimit;
 use serde::Deserialize;
+use std::net::IpAddr;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
 
 use super::BuildAccessContext;
 use crate::endpoints::{acquire_file_download_slot, archive_headers, build_product_headers};
@@ -100,7 +102,7 @@ pub(crate) async fn downloadable_outputs(
 pub(crate) async fn find_and_serve_file(
     db: &WebDb,
     nar_storage: &NarStore,
-    file_downloads: &Arc<Semaphore>,
+    (file_downloads, client_ip): (&DownloadLimit, IpAddr),
     project: ProjectId,
     build_outputs: Vec<MDerivationOutput>,
     filename: &str,
@@ -145,7 +147,7 @@ pub(crate) async fn find_and_serve_file(
 
         let response = product_response(
             nar_storage,
-            file_downloads,
+            (file_downloads, client_ip),
             &product,
             output,
             &variant.nar_object_storage_key,
@@ -171,7 +173,7 @@ fn is_named(product: &MBuildProduct, filename: &str) -> bool {
 
 async fn product_response(
     nar_storage: &NarStore,
-    file_downloads: &Arc<Semaphore>,
+    (file_downloads, client_ip): (&DownloadLimit, IpAddr),
     product: &MBuildProduct,
     output: &MDerivationOutput,
     nar_object_storage_key: &str,
@@ -186,7 +188,7 @@ async fn product_response(
     let output_root = output_path.full();
     let rel = relative_in_output(&product.path, &output_root);
 
-    let slot = acquire_file_download_slot(file_downloads).await?;
+    let slot = acquire_file_download_slot(file_downloads, client_ip).await?;
     let reader = match nar_storage.open_uncompressed(nar_object_storage_key).await {
         Ok(Some(reader)) => reader,
         Ok(None) => {
@@ -378,6 +380,7 @@ pub async fn get_build_download(
     state: State<Arc<ServerState>>,
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Extension(api_key): Extension<MaybeApiKey>,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
     Path((build_id, filename)): Path<(BuildJobId, String)>,
     Query(query): Query<DownloadQuery>,
 ) -> Result<Response, WebError> {
@@ -413,7 +416,7 @@ pub async fn get_build_download(
     find_and_serve_file(
         &state.web_db,
         &state.nar_storage,
-        &state.memory.file_downloads,
+        (&state.memory.file_downloads, client_ip),
         ctx.project.id,
         build_outputs,
         &filename,

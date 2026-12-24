@@ -60,6 +60,7 @@ use gradient_core::ServerState;
 use gradient_git_host::github_app::GitHubAppPageUrlCache;
 use gradient_types::BaseResponse;
 use gradient_types::config::GitHubAppConfig;
+use gradient_util::download_limit::{DownloadLimit, DownloadPermitPair};
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::shutdown::Shutdown;
 use std::sync::Arc;
@@ -84,18 +85,16 @@ pub fn untrusted_content_headers() -> [(axum::http::HeaderName, &'static str); 2
 const FILE_DOWNLOAD_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) async fn acquire_file_download_slot(
-    file_downloads: &Arc<tokio::sync::Semaphore>,
-) -> WebResult<tokio::sync::OwnedSemaphorePermit> {
-    tokio::time::timeout(
-        FILE_DOWNLOAD_SLOT_WAIT,
-        Arc::clone(file_downloads).acquire_owned(),
-    )
-    .await
-    .map_err(|_| WebError::NarDownloadBusy {
-        retry_after: FILE_DOWNLOAD_SLOT_WAIT,
-    })?
-    .context("the limit of file downloads was closed")
-    .map_err(Into::into)
+    file_downloads: &DownloadLimit,
+    client_ip: std::net::IpAddr,
+) -> WebResult<DownloadPermitPair> {
+    tokio::time::timeout(FILE_DOWNLOAD_SLOT_WAIT, file_downloads.acquire(client_ip))
+        .await
+        .map_err(|_| WebError::NarDownloadBusy {
+            retry_after: FILE_DOWNLOAD_SLOT_WAIT,
+        })?
+        .context("the limit of file downloads was closed")
+        .map_err(Into::into)
 }
 
 pub fn build_product_headers(

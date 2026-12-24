@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 #[derive(Debug)]
 pub struct OpenSlotLimitPerKey<K> {
@@ -24,11 +24,22 @@ impl<K: Eq + Hash> OpenSlotLimitPerKey<K> {
     }
 
     pub fn try_acquire_open_slot_for_key(&self, key: K) -> Option<OwnedSemaphorePermit> {
+        self.semaphore_for_key(key).try_acquire_owned().ok()
+    }
+
+    pub async fn acquire_open_slot_for_key(
+        &self,
+        key: K,
+    ) -> Result<OwnedSemaphorePermit, AcquireError> {
+        self.semaphore_for_key(key).acquire_owned().await
+    }
+
+    fn semaphore_for_key(&self, key: K) -> Arc<Semaphore> {
         let mut semaphores = self
             .semaphores
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let semaphore = match semaphores.get(&key).and_then(Weak::upgrade) {
+        match semaphores.get(&key).and_then(Weak::upgrade) {
             Some(semaphore) => semaphore,
             None => {
                 semaphores.retain(|_, semaphore| semaphore.strong_count() > 0);
@@ -36,7 +47,6 @@ impl<K: Eq + Hash> OpenSlotLimitPerKey<K> {
                 semaphores.insert(key, Arc::downgrade(&semaphore));
                 semaphore
             }
-        };
-        semaphore.try_acquire_owned().ok()
+        }
     }
 }

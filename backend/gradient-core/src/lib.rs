@@ -41,6 +41,7 @@ use gradient_storage::nix_store::{GcRootSymlinkDirectory, NixDaemonStore};
 use gradient_storage::{FileLogStorage, S3LogStorage};
 use gradient_storage::{HotNarCache, NarStore};
 use gradient_types::*;
+use gradient_util::download_limit::DownloadLimit;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_validation::{
     InvalidAdminAllowListEntryError, UserUrlDestinationAllowlist,
@@ -563,7 +564,7 @@ pub async fn init_state(
             )),
             nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads)),
             cache_nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads.div_ceil(2))),
-            file_downloads: Arc::new(tokio::sync::Semaphore::new(64)),
+            file_downloads: Arc::new(DownloadLimit::new(64)),
             dependency_closure_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             upload_request_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
             upload_admission: gradient_storage::admission::UploadAdmission::new(upload_limits),

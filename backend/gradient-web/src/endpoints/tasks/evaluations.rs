@@ -17,6 +17,7 @@ use crate::access::{
 use crate::api_spec::{Binary, TaskPath};
 use crate::audit::Audit;
 use crate::authorization::{MaybeApiKey, MaybeUser, Principal};
+use crate::client_ip::ClientIp;
 use crate::endpoints::build_requests::dispatch::parent_job;
 use crate::endpoints::builds::downloads::{downloadable_outputs, find_and_serve_file};
 use crate::endpoints::evals::types::{
@@ -1077,6 +1078,7 @@ pub async fn get_entry_point_download(
     state: State<Arc<ServerState>>,
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Extension(api_key): Extension<MaybeApiKey>,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
     Path((project, task)): Path<(String, String)>,
     Query(params): Query<EntryPointDownloadQuery>,
 ) -> Result<Response, WebError> {
@@ -1139,7 +1141,7 @@ pub async fn get_entry_point_download(
     find_and_serve_file(
         &state.web_db,
         &state.nar_storage,
-        &state.memory.file_downloads,
+        (&state.memory.file_downloads, client_ip),
         project.id,
         build_outputs,
         &params.filename,
@@ -1197,6 +1199,8 @@ mod entry_point_build_product_nar_file_download_tests {
     };
     use gradient_storage::NarStore;
     use gradient_test_support::cache_fixture::create_temp_directory_with_one_file_and_get_zstd_compressed_nar;
+    use gradient_util::download_limit::DownloadLimit;
+    use std::net::IpAddr;
 
     #[tokio::test]
     async fn download_returns_bytes_of_content_variant_trusted_by_each_project() {
@@ -1236,13 +1240,13 @@ mod entry_point_build_product_nar_file_download_tests {
             .filter(|derivation_output_row| derivation_output_row.hash.as_deref() == Some(SHARED))
             .collect();
 
-        let file_downloads = Arc::new(tokio::sync::Semaphore::new(1));
+        let file_downloads = DownloadLimit::new(1);
         let mut downloaded_report_texts = Vec::new();
         for project in [readers.project_a, readers.project_b] {
             let response = find_and_serve_file(
                 &web_db,
                 &nar_storage,
-                &file_downloads,
+                (&file_downloads, IpAddr::from([192, 0, 2, 1])),
                 project,
                 shared_hash_derivation_outputs.clone(),
                 "report.txt",

@@ -16,6 +16,7 @@ use gradient_fixtures::mock::empty_db;
 use gradient_notify::EmailSender;
 use gradient_storage::{LogStorage, NarStore};
 use gradient_types::{Cli, RuntimeConfig, SecretString};
+use gradient_util::download_limit::DownloadLimit;
 use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
@@ -185,7 +186,7 @@ impl TestState {
                 cache_client_query_permits: Arc::new(tokio::sync::Semaphore::new(32)),
                 nar_downloads: Arc::new(tokio::sync::Semaphore::new(16)),
                 cache_nar_downloads: Arc::new(tokio::sync::Semaphore::new(8)),
-                file_downloads: Arc::new(tokio::sync::Semaphore::new(16)),
+                file_downloads: Arc::new(DownloadLimit::new(16)),
                 dependency_closure_permits: Arc::new(tokio::sync::Semaphore::new(8)),
                 upload_request_bodies: Arc::new(tokio::sync::Semaphore::new(16)),
                 upload_admission: gradient_storage::admission::UploadAdmission::new(

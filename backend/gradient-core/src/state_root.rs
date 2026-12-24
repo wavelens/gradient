@@ -31,6 +31,7 @@ use gradient_types::{
     BuildProgress, DerivationBuildId, EvaluationId, EvaluationProgress, RuntimeConfig, SecretString,
 };
 use gradient_util::debounce::Debounce;
+use gradient_util::download_limit::DownloadLimit;
 use gradient_util::latest::Latest;
 use gradient_util::member_sums::MemberSums;
 use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
@@ -60,7 +61,7 @@ pub struct InstanceMemory {
     pub cache_client_query_permits: Arc<Semaphore>,
     pub nar_downloads: Arc<Semaphore>,
     pub cache_nar_downloads: Arc<Semaphore>,
-    pub file_downloads: Arc<Semaphore>,
+    pub file_downloads: Arc<DownloadLimit>,
     pub dependency_closure_permits: Arc<Semaphore>,
     pub upload_request_bodies: Arc<Semaphore>,
     pub upload_admission: Arc<gradient_storage::admission::UploadAdmission>,
