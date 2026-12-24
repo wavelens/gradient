@@ -49,6 +49,7 @@ gradient-fixtures = { workspace = true }
 clap     = { workspace = true }
 object_store = { workspace = true }
 proptest = { workspace = true }
+tokio    = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 
 harmonia-file-nar = { workspace = true }

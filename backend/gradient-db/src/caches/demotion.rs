@@ -446,6 +446,9 @@ fn successful_build_attempt_outcome_numbers_sql_list() -> String {
 /// belong to the upstream. Traversal can stop at such outputs and treat them as leaves. Calls to
 /// `end_cache_hold` end a hold and reset the build at once. The sweep can skip demotion for that
 /// build.
+///
+/// A store path with several stored copies counts as incomplete only if every copy points to a
+/// missing path. One bad upload can't delete the other copies.
 fn store_path_hashes_of_needed_outputs_without_stored_copy_oldest_first_limit_sql() -> String {
     use gradient_entity::evaluation::EvaluationStatus;
 
@@ -501,21 +504,33 @@ fn store_path_hashes_of_needed_outputs_without_stored_copy_oldest_first_limit_sq
                           JOIN derivation_build producer ON producer.derivation = producer_output.derivation
                           WHERE producer_output.hash = reached.hash AND {pending})
     ),
-    reached_store_path_references AS MATERIALIZED (
-        SELECT r.referencing_hash, {token_hash} AS referenced_hash
-        FROM (SELECT stored_copy.hash AS referencing_hash,
+    reached_copy_references AS MATERIALIZED (
+        SELECT DISTINCT r.copy, r.referencing_hash, {token_hash} AS referenced_hash
+        FROM (SELECT stored_copy.id AS copy, stored_copy.hash AS referencing_hash,
                      unnest(string_to_array(stored_copy."references", ' ')) AS token
               FROM all_reachable_store_paths reached
               JOIN cached_path stored_copy ON stored_copy.hash = reached.hash
               WHERE EXISTS (SELECT 1 FROM store_path_hashes_without_stored_copy_or_pending_build)) r
         WHERE r.token <> ''
     ),
+    references_of_every_copy AS MATERIALIZED (
+        SELECT r.referencing_hash, r.referenced_hash
+        FROM reached_copy_references r
+        GROUP BY r.referencing_hash, r.referenced_hash
+        HAVING count(*) = (SELECT count(*) FROM cached_path cp WHERE cp.hash = r.referencing_hash)
+    ),
     store_path_hashes_referencing_missing_paths(hash) AS (
         SELECT hash FROM store_path_hashes_without_stored_copy_or_pending_build
         UNION
+        SELECT r.referencing_hash
+        FROM reached_copy_references r
+        JOIN store_path_hashes_without_stored_copy_or_pending_build missing ON missing.hash = r.referenced_hash
+        GROUP BY r.referencing_hash
+        HAVING count(DISTINCT r.copy) = (SELECT count(*) FROM cached_path cp WHERE cp.hash = r.referencing_hash)
+        UNION
         SELECT edge.referencing_hash
         FROM store_path_hashes_referencing_missing_paths referenced
-        JOIN reached_store_path_references edge ON edge.referenced_hash = referenced.hash
+        JOIN references_of_every_copy edge ON edge.referenced_hash = referenced.hash
     )
     SELECT start.hash
     FROM closure_start_needed_output_hashes_with_oldest_build_time start
@@ -1008,6 +1023,68 @@ mod tests {
             seed_parent_job_depending_on_output_referencing_store_path_without_copy_and_optional_producer_and_return_selected_store_path_hashes(None, false).await,
             vec![DEPENDENCY_BUILD_OUTPUT_STORE_PATH_HASH.to_owned()],
             "The query picked a stored output X even though the store path R it points to has no stored copy and no build ever produced R."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_complete_copy_keeps_a_store_path_out_of_the_demotion_candidates() {
+        use gradient_fixtures::shape::shape;
+        use gradient_types::ids::EvaluationId;
+
+        let (x, y, missing) = ("8".repeat(32), "7".repeat(32), "9".repeat(32));
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .cached_path(&y, "middle")
+            .references(&[(&missing, "missing")])
+            .derivation(&format!("{}-dependency.drv", "x".repeat(32)))
+            .output(&x)
+            .build_status(BuildStatus::Completed)
+            .cached_path(&x, "dependency")
+            .references(&[(&y, "middle")])
+            .derivation(&format!("{}-parent.drv", "p".repeat(32)))
+            .depends_on(&format!("{}-dependency.drv", "x".repeat(32)))
+            .inputs_recorded()
+            .probed()
+            .shared_build_option(|b| b.wanted = true)
+            .job()
+            .into_database()
+            .await;
+        let connection = db.connection();
+        let candidates = async || -> Vec<String> {
+            connection
+                .query_all_raw(
+                    STORE_PATH_HASHES_OF_NEEDED_OUTPUTS_WITHOUT_STORED_COPY_OLDEST_FIRST_LIMIT
+                        .bind([64_i64.into()]),
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.try_get("", "hash").unwrap())
+                .collect()
+        };
+
+        let one_incomplete_copy = candidates().await;
+        db.execute(&format!(
+            "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, nar_hash, nar_size, created_at) \
+             VALUES (gen_random_uuid(), '{y}', 'second', 'middle', 'sha256:second', 1, now())"
+        ))
+        .await;
+        let with_complete_copy = candidates().await;
+        db.execute(&format!(
+            "UPDATE cached_path SET \"references\" = '{}-other' WHERE nar_object_storage_key = 'second'",
+            "6".repeat(32)
+        ))
+        .await;
+        let each_copy_misses_another_path = candidates().await;
+        db.finish().await;
+
+        assert_eq!(
+            (
+                one_incomplete_copy,
+                with_complete_copy,
+                each_copy_misses_another_path
+            ),
+            (vec![x.clone()], Vec::new(), vec![x])
         );
     }
 
