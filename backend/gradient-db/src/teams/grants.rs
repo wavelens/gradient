@@ -70,12 +70,7 @@ pub async fn upsert_project_owner_team_grant<C: ConnectionTrait>(
 ) -> Result<OwnerTeamGrantChange, DbErr> {
     let removed =
         load_project_owned_team_grants_to_remove_on_owner_change(db, project, owner).await?;
-    if !removed.is_empty() {
-        ETeamProject::delete_many()
-            .filter(CTeamProject::Id.is_in(removed.iter().map(|grant| grant.id)))
-            .exec(db)
-            .await?;
-    }
+    remove_former_owner_grants(db, &removed).await?;
 
     let Some(owner) = owner else {
         return Ok(OwnerTeamGrantChange {
@@ -90,29 +85,55 @@ pub async fn upsert_project_owner_team_grant<C: ConnectionTrait>(
         });
     };
     let users = team.new_project_users && team.new_project_role.is_some();
-    if (!users && !team.new_project_workers) || project_grant(db, owner, project).await?.is_some() {
-        return Ok(OwnerTeamGrantChange {
-            added: None,
-            removed,
-        });
-    }
+    let role = team.new_project_role.filter(|_| users);
+    let added = match project_grant(db, owner, project).await? {
+        Some(grant) if users && grant.grant_source == TeamGrantSource::EveryProjectWorkerGrant => {
+            let mut grant = grant.into_active_model();
+            grant.role = Set(role);
+            grant.includes_users = Set(true);
+            grant.grant_source = Set(TeamGrantSource::Owner);
+            Some(grant.update(db).await?)
+        }
+        None if users || team.new_project_workers => Some(
+            ATeamProject {
+                id: Set(TeamProjectId::now_v7()),
+                team: Set(owner),
+                project: Set(project),
+                role: Set(role),
+                includes_users: Set(users),
+                includes_workers: Set(team.new_project_workers),
+                grant_source: Set(TeamGrantSource::Owner),
+                created_at: Set(gradient_types::now()),
+            }
+            .insert(db)
+            .await?,
+        ),
+        _ => None,
+    };
+    Ok(OwnerTeamGrantChange { added, removed })
+}
 
-    let added = ATeamProject {
-        id: Set(TeamProjectId::now_v7()),
-        team: Set(owner),
-        project: Set(project),
-        role: Set(team.new_project_role.filter(|_| users)),
-        includes_users: Set(users),
-        includes_workers: Set(team.new_project_workers),
-        grant_source: Set(TeamGrantSource::Owner),
-        created_at: Set(gradient_types::now()),
+async fn remove_former_owner_grants<C: ConnectionTrait>(
+    db: &C,
+    former: &[MTeamProject],
+) -> Result<(), DbErr> {
+    for grant in former {
+        let keeps_workers = grant.includes_workers
+            && ETeam::find_by_id(grant.team)
+                .one(db)
+                .await?
+                .is_some_and(|team| team.new_project_workers);
+        let mut grant = grant.clone().into_active_model();
+        if keeps_workers {
+            grant.role = Set(None);
+            grant.includes_users = Set(false);
+            grant.grant_source = Set(TeamGrantSource::EveryProjectWorkerGrant);
+            grant.update(db).await?;
+        } else {
+            grant.delete(db).await?;
+        }
     }
-    .insert(db)
-    .await?;
-    Ok(OwnerTeamGrantChange {
-        added: Some(added),
-        removed,
-    })
+    Ok(())
 }
 
 pub async fn insert_worker_grants_for_teams_that_grant_workers_on_every_new_project<
@@ -443,7 +464,45 @@ mod tests {
             change.removed.iter().map(|g| g.team).collect::<Vec<_>>(),
             [owner.id]
         );
-        assert_eq!(db.rows::<ETeamProject>().await, [manual]);
+        let grants = db.rows::<ETeamProject>().await;
+        assert!(grants.contains(&manual));
+        assert_eq!(grants.len(), 2);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn users_of_the_new_owner_team_get_access_and_both_teams_keep_their_workers() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        let (team_with_users, worker_team, project) = two_teams_and_a_project(&db).await;
+        upsert_project_owner_team_grant(&conn, project, Some(worker_team.id))
+            .await
+            .expect("the first owner grant is written");
+        insert_worker_grants_for_teams_that_grant_workers_on_every_new_project(&conn, project)
+            .await
+            .expect("the worker grant is written");
+
+        for owner in [team_with_users.id, worker_team.id] {
+            upsert_project_owner_team_grant(&conn, project, Some(owner))
+                .await
+                .expect("the owner moves");
+
+            let grants = db.rows::<ETeamProject>().await;
+            assert_eq!(grants.len(), 2);
+            assert!(grants.iter().all(|grant| grant.includes_workers));
+            let grant = grants
+                .iter()
+                .find(|grant| grant.team == team_with_users.id)
+                .expect("the team keeps a grant");
+            assert_eq!(
+                (grant.role, grant.includes_users, grant.grant_source),
+                if owner == team_with_users.id {
+                    (Some(BASE_ROLE_WRITE_ID), true, TeamGrantSource::Owner)
+                } else {
+                    (None, false, TeamGrantSource::EveryProjectWorkerGrant)
+                }
+            );
+        }
         db.finish().await;
     }
 }

@@ -108,6 +108,7 @@ async fn team_emails<C: ConnectionTrait>(
 
     Ok(EUser::find()
         .filter(CUser::Id.is_in(users))
+        .filter(CUser::Email.ne(""))
         .filter(CUser::EmailVerified.eq(true))
         .filter(CUser::Active.eq(true))
         .all(db)
@@ -194,5 +195,80 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[tokio::test]
+    async fn members_without_an_email_address_are_left_out() {
+        use gradient_fixtures::rows;
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        let team = crate::rows::insert::<ETeam, _>(
+            &conn,
+            MTeam {
+                created_by: None,
+                ..rows::team()
+            },
+        )
+        .await
+        .expect("the team is written");
+        for (username, email) in [("alice", "alice@example.com"), ("bob", "")] {
+            let user = crate::rows::insert::<EUser, _>(
+                &conn,
+                MUser {
+                    id: UserId::now_v7(),
+                    username: username.into(),
+                    email: email.into(),
+                    email_verified: true,
+                    ..rows::user()
+                },
+            )
+            .await
+            .expect("the user is written");
+            crate::rows::insert::<ETeamUser, _>(
+                &conn,
+                MTeamUser {
+                    id: TeamUserId::now_v7(),
+                    team: team.id,
+                    user: user.id,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the member is written");
+        }
+        let project = crate::rows::insert::<EProject, _>(
+            &conn,
+            MProject {
+                created_by: None,
+                ..rows::project()
+            },
+        )
+        .await
+        .expect("the project is written");
+        crate::rows::insert::<ERole, _>(&conn, rows::view_role())
+            .await
+            .expect("the role is written");
+        crate::rows::insert::<ETeamProject, _>(
+            &conn,
+            MTeamProject {
+                id: TeamProjectId::now_v7(),
+                team: team.id,
+                project: project.id,
+                role: Some(gradient_types::consts::BASE_ROLE_VIEW_ID),
+                includes_users: true,
+                created_at: gradient_types::now(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the grant is written");
+
+        let recipients =
+            resolve_mail_recipients(&conn, project.id, &[format!("team:{}", team.name)])
+                .await
+                .expect("resolve");
+
+        assert_eq!(recipients, ["alice@example.com"]);
+        db.finish().await;
     }
 }
