@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-use gradient_db::status::build_log_upload::BuildLogChunkWriter;
+use gradient_db::status::build_log_upload::{
+    BuildLogChunkWriter, append_exec_log_with_limit_notice,
+};
 use gradient_db::{DbContext, WorkerDb};
 use gradient_storage::LogStorage;
 use gradient_types::ids::{BuildAttemptId, DerivationBuildId, ExecJobAttemptId};
@@ -178,9 +180,7 @@ async fn append_to_storage(
     let text = String::from_utf8_lossy(data);
     let appended = match target {
         LogTarget::ExecAttempt(attempt) => {
-            log_storage
-                .append(gradient_db::exec_jobs::log_key(attempt), &text)
-                .await
+            append_exec_log_with_limit_notice(log_storage, attempt, &text).await
         }
         LogTarget::Build(build) => {
             match gradient_db::scheduling::build_attempt::running_attempt_id(db, build)

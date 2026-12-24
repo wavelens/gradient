@@ -1246,6 +1246,7 @@ The checks in [Uploads](#uploads) apply to uploads from all workers.
 
 - Builds now stop within 7 days, even without `timeout` or when the derivation has `timeout = 0`. Builds without build output stop after 7 days too. The `build.maxTimeoutSecs` and `build.maxSilentSecs` options set both limits. To disable a limit, set the option to `0`.
 - The server records at most 2000 phases per attempt of an exec job. Later phases of the attempt are ignored.
+- The log of one build attempt can hold 128 MiB. Later output is left out and the log ends with a note.
 
 ### Build Estimates and Memory
 

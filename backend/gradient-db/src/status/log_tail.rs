@@ -8,9 +8,10 @@ use anyhow::Result;
 use gradient_entity::build_log_chunk::{Column, Entity, Model};
 use gradient_entity::ids::BuildAttemptId;
 use gradient_storage::LogStorage;
+use gradient_storage::log::MAX_CONCURRENT_CHUNK_READS;
 use gradient_storage::log_chunk::{ChunkSpan, read_chunk_text, read_chunks_from};
 use sea_orm::sea_query::{Expr, ExprTrait};
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 
 /// The stored chunks are the log itself. The live reader can add bytes from the local file only
 /// after the end of the last stored chunk. The local file must hold the same bytes at the same
@@ -30,6 +31,36 @@ impl LogTail {
         logs: &dyn LogStorage,
         attempt: BuildAttemptId,
     ) -> Result<String> {
+        let mut text = String::new();
+        loop {
+            let (part, more_stored) = self.read_part(db, logs, attempt).await?;
+            text.push_str(&part);
+            if !more_stored {
+                return Ok(text);
+            }
+        }
+    }
+
+    pub async fn read_next_part(
+        &mut self,
+        db: &impl ConnectionTrait,
+        logs: &dyn LogStorage,
+        attempt: BuildAttemptId,
+    ) -> Result<String> {
+        loop {
+            let (part, more_stored) = self.read_part(db, logs, attempt).await?;
+            if !part.is_empty() || !more_stored {
+                return Ok(part);
+            }
+        }
+    }
+
+    async fn read_part(
+        &mut self,
+        db: &impl ConnectionTrait,
+        logs: &dyn LogStorage,
+        attempt: BuildAttemptId,
+    ) -> Result<(String, bool)> {
         if self.attempt != Some(attempt) {
             *self = Self {
                 attempt: Some(attempt),
@@ -45,6 +76,7 @@ impl LogTail {
             .filter(Column::BuildAttempt.eq(attempt))
             .filter(unread.or(Column::ChunkIndex.gte(self.last_chunk_index)))
             .order_by_asc(Column::ChunkIndex)
+            .limit(MAX_CONCURRENT_CHUNK_READS as u64)
             .all(db)
             .await?;
         let spans: Vec<ChunkSpan> = chunks
@@ -55,20 +87,24 @@ impl LogTail {
         let (mut text, end) = read_chunks_from(logs, attempt, &spans, offset).await?;
         self.offset = end;
 
+        let more_stored = chunks.len() == MAX_CONCURRENT_CHUNK_READS;
         let last = chunks.pop();
         if let Some(last) = &last {
             self.last_chunk_index = last.chunk_index;
         }
+        if more_stored {
+            return Ok((text, more_stored));
+        }
         let local_from = last.as_ref().map_or(0, |last| last.byte_start as u64);
         let Some(local) = logs.read_inline_from(attempt, local_from).await? else {
-            return Ok(text);
+            return Ok((text, more_stored));
         };
         if let Some(last) = &last
             && !self
                 .local_file_matches_stored_chunk(logs, attempt, last, &local)
                 .await?
         {
-            return Ok(text);
+            return Ok((text, more_stored));
         }
 
         let unread_local =
@@ -76,7 +112,7 @@ impl LogTail {
         let (local_text, consumed) = complete_utf8(local.get(unread_local..).unwrap_or_default());
         text.push_str(&local_text);
         self.offset += consumed as u64;
-        Ok(text)
+        Ok((text, more_stored))
     }
 
     async fn local_file_matches_stored_chunk(

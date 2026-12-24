@@ -32,7 +32,11 @@ pub async fn read_log(
     )
     .await?;
 
-    Ok(found.map(BuildLog::into_text))
+    Ok(match found {
+        Some(BuildLog::Stored(attempt)) => Some(db.storage.log_storage.read(attempt).await?),
+        Some(BuildLog::Upstream(text)) => Some(text),
+        None => None,
+    })
 }
 
 async fn derivation_of(

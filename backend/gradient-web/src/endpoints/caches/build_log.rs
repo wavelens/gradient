@@ -5,6 +5,7 @@
 
 use super::helpers::{CacheContext, cache_client_ip};
 use crate::client_ip::OptionalPeer;
+use crate::endpoints::log_stream::{LogBodyFormat, stream_filtered_log};
 use crate::error::{WebError, WebResult};
 use crate::extractors::Path;
 use crate::resource::Resource;
@@ -61,13 +62,22 @@ pub async fn log(
     .await?;
 
     match found {
-        Some(BuildLog::Stored(body)) => log_response(body, "HIT"),
-        Some(BuildLog::Upstream(body)) => log_response(body, "MISS"),
+        Some(BuildLog::Stored(attempt)) => {
+            let body = stream_filtered_log(
+                Arc::clone(&state),
+                Some(attempt),
+                LogBodyFormat::Text,
+                |part| part,
+            )
+            .await?;
+            log_response(body, "HIT")
+        }
+        Some(BuildLog::Upstream(body)) => log_response(Body::from(body), "MISS"),
         None => Err(not_found()),
     }
 }
 
-fn log_response(body: String, cache_status: &'static str) -> WebResult<Response> {
+fn log_response(body: Body, cache_status: &'static str) -> WebResult<Response> {
     Response::builder()
         .header(
             header::CONTENT_TYPE,
@@ -78,7 +88,7 @@ fn log_response(body: String, cache_status: &'static str) -> WebResult<Response>
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             HeaderValue::from_static("*"),
         )
-        .body(Body::from(body))
+        .body(body)
         .context("build response")
         .map_err(Into::into)
 }

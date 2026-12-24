@@ -4,26 +4,37 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use gradient_entity::build_log_chunk::{ActiveModel, Column, Entity, Model};
-use gradient_entity::ids::{BuildAttemptId, BuildLogChunkId};
+use gradient_entity::ids::{BuildAttemptId, BuildLogChunkId, ExecJobAttemptId};
 use gradient_storage::LogStorage;
-use gradient_storage::log_chunk::{chunk_log_from, compress_chunks, read_chunk_text, read_chunks};
+use gradient_storage::log::MAX_CONCURRENT_CHUNK_READS;
+use gradient_storage::log_chunk::{
+    StoredChunkDesc, chunk_log_from, compress_chunks, read_chunk_text, read_chunks,
+};
 use gradient_storage::sgr::SgrState;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
     QueryOrder, TransactionTrait,
 };
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 
 const STORE_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_STORE_INTERVAL: Duration = Duration::from_secs(30);
 const CHUNK_INDEX_RETRY_COUNT: usize = 3;
+const MAX_LOG_BYTES: u64 = 128 * 1024 * 1024;
+const LOG_LIMIT_NOTICE: &str =
+    "\nThe log reached its size limit. Gradient left out all later output.\n";
+const MAX_CONCURRENT_LOG_UPLOADS: usize = 4;
+const LOG_CHUNK_UPLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+
+static LOG_UPLOAD_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_LOG_UPLOADS);
 
 #[derive(Clone)]
 struct StoredLogEnd {
@@ -183,7 +194,8 @@ impl BuildLogChunkWriter {
             Some(open) => open,
             None => state.insert(open_write_state(db, logs, attempt).await?),
         };
-        logs.append(attempt, text).await?;
+        let text = text_within_log_limit(open.stored.byte_end + open.unstored, text);
+        logs.append(attempt, &text).await?;
         open.unstored += text.len() as u64;
         let full_chunk = open.unstored >= self.chunk_bytes as u64;
         let waited = open.unstored > 0 && open.stored_at.elapsed() >= open.next_store_wait;
@@ -336,6 +348,52 @@ async fn log_starts_with_stored_chunks(
     Ok(stored_text.len() as u64 == stored.byte_end && local.starts_with(&stored_text))
 }
 
+pub async fn append_exec_log_with_limit_notice(
+    logs: &dyn LogStorage,
+    attempt: ExecJobAttemptId,
+    text: &str,
+) -> Result<()> {
+    let log = crate::exec_jobs::log_key(attempt);
+    let written = logs
+        .read_local_file(log, 0, 0)
+        .await?
+        .map_or(0, |file| file.total_bytes);
+    let text = text_within_log_limit(written, text);
+    if text.is_empty() {
+        return Ok(());
+    }
+    logs.append(log, &text).await
+}
+
+fn text_within_log_limit(written: u64, text: &str) -> Cow<'_, str> {
+    let room = MAX_LOG_BYTES.saturating_sub(written);
+    if text.len() as u64 <= room {
+        return Cow::Borrowed(text);
+    }
+    if room == 0 {
+        return Cow::Borrowed("");
+    }
+    let end = text.floor_char_boundary(usize::try_from(room).unwrap_or(text.len()));
+    Cow::Owned(format!("{}{LOG_LIMIT_NOTICE}", &text[..end]))
+}
+
+async fn write_chunk_objects(
+    logs: &dyn LogStorage,
+    attempt: BuildAttemptId,
+    first_index: u32,
+    chunks: &[(StoredChunkDesc, Vec<u8>)],
+) -> Result<()> {
+    let first_indexes = (first_index..).step_by(MAX_CONCURRENT_CHUNK_READS);
+    for (batch, first_index) in chunks.chunks(MAX_CONCURRENT_CHUNK_READS).zip(first_indexes) {
+        let writes = batch
+            .iter()
+            .zip(first_index..)
+            .map(|((_, compressed), index)| logs.write_chunk(attempt, index, compressed));
+        futures::future::try_join_all(writes).await?;
+    }
+    Ok(())
+}
+
 async fn insert_and_write_chunks<
     C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
 >(
@@ -372,6 +430,7 @@ async fn insert_and_write_chunks<
         })
         .collect();
     let count = rows.len() as u64;
+    let _slot = LOG_UPLOAD_SLOTS.acquire().await?;
     let transaction = db.begin().await?;
     let inserted = Entity::insert_many(rows)
         .on_conflict(
@@ -386,10 +445,14 @@ async fn insert_and_write_chunks<
         transaction.rollback().await?;
         return Ok(false);
     }
-    for ((_, compressed), chunk_index) in chunks.iter().zip(end.chunk_index..) {
-        logs.write_chunk(attempt, chunk_index as u32, compressed)
-            .await?;
-    }
+    tokio::time::timeout(
+        LOG_CHUNK_UPLOAD_TIMEOUT,
+        write_chunk_objects(logs, attempt, end.chunk_index as u32, &chunks),
+    )
+    .await
+    .with_context(|| {
+        format!("The object storage took too long to store new log chunks of attempt {attempt}.")
+    })??;
     transaction.commit().await?;
 
     end.chunk_index += i32::try_from(chunks.len())?;
@@ -691,5 +754,125 @@ mod tests {
             ("build output\nbuild failed\n".to_owned(), String::new()),
         );
         db.finish().await;
+    }
+
+    #[test]
+    fn log_text_ends_with_one_notice_at_the_size_limit() {
+        assert_eq!(text_within_log_limit(0, "short"), "short");
+        assert_eq!(text_within_log_limit(MAX_LOG_BYTES - 2, "ab"), "ab");
+        assert_eq!(
+            text_within_log_limit(MAX_LOG_BYTES - 2, "aäb"),
+            format!("a{LOG_LIMIT_NOTICE}")
+        );
+        assert_eq!(text_within_log_limit(MAX_LOG_BYTES, "more"), "");
+        assert_eq!(text_within_log_limit(MAX_LOG_BYTES + 60, "more"), "");
+    }
+
+    #[tokio::test]
+    async fn exec_job_log_stops_at_limit_with_one_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = gradient_storage::FileLogStorage::new(dir.path())
+            .await
+            .unwrap();
+        let attempt = ExecJobAttemptId::now_v7();
+        let log = crate::exec_jobs::log_key(attempt);
+        append_exec_log_with_limit_notice(&logs, attempt, "start")
+            .await
+            .unwrap();
+        assert_eq!(logs.read(log).await.unwrap(), "start");
+        std::fs::File::options()
+            .write(true)
+            .open(logs.log_path(log))
+            .unwrap()
+            .set_len(MAX_LOG_BYTES - 2)
+            .unwrap();
+
+        for text in ["abc", "more"] {
+            append_exec_log_with_limit_notice(&logs, attempt, text)
+                .await
+                .unwrap();
+        }
+
+        let end = logs
+            .read_inline_from(log, MAX_LOG_BYTES - 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(end).unwrap(),
+            format!("ab{LOG_LIMIT_NOTICE}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_log_is_read_in_parts_of_limited_size() {
+        let (db, attempt) = running_attempt().await;
+        let shared = Arc::new(object_store::memory::InMemory::new());
+        let instance = Instance::start(&shared).await;
+        let log: String = (0..40)
+            .map(|line| format!("output line {line:03}\n"))
+            .collect();
+        instance.append(&db.connection(), attempt, &[&log]).await;
+        instance.finish(&db.connection(), attempt).await;
+
+        let mut tail = LogTail::default();
+        let mut parts = Vec::new();
+        loop {
+            let part = tail
+                .read_next_part(&db.connection(), &instance.logs, attempt)
+                .await
+                .unwrap();
+            if part.is_empty() {
+                break;
+            }
+            parts.push(part);
+        }
+
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts.concat(), log);
+        let whole = LogTail::default()
+            .appended(&db.connection(), &instance.logs, attempt)
+            .await
+            .unwrap();
+        assert_eq!(whole, log);
+        db.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_object_storage_ends_the_transaction() {
+        let db = gradient_fixtures::mock::mock_db()
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let mut end = StoredLogEnd {
+            chunk_index: 0,
+            byte_end: 0,
+            line_end: 0,
+            sgr: SgrState::default(),
+        };
+
+        let slow = object_store::throttle::ThrottledStore::new(
+            object_store::memory::InMemory::new(),
+            object_store::throttle::ThrottleConfig {
+                wait_put_per_call: Duration::from_secs(3600),
+                ..Default::default()
+            },
+        );
+        let base_dir = tempfile::tempdir().unwrap();
+        let logs = S3LogStorage::new(
+            FileLogStorage::new(base_dir.path()).await.unwrap(),
+            Arc::new(slow),
+            "",
+        );
+
+        let error =
+            insert_and_write_chunks(&db, &logs, BuildAttemptId::now_v7(), &mut end, "line\n", 16)
+                .await
+                .unwrap_err();
+
+        assert!(error.to_string().contains("took too long"), "{error:#}");
+        assert_eq!(end.chunk_index, 0);
     }
 }

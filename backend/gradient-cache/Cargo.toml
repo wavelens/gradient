@@ -31,6 +31,7 @@ server = [
     "dep:gradient-entity",
     "dep:harmonia-store-path",
     "dep:base64",
+    "dep:bytes",
     "dep:chrono",
     "dep:futures",
     "dep:object_store",
@@ -60,6 +61,7 @@ harmonia-store-path = { workspace = true, optional = true }
 anyhow              = { workspace = true }
 async-trait         = { workspace = true }
 base64              = { workspace = true, optional = true }
+bytes               = { workspace = true, optional = true }
 chrono              = { workspace = true, optional = true }
 futures             = { workspace = true, optional = true }
 object_store        = { workspace = true, optional = true }

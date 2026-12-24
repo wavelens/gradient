@@ -7,23 +7,18 @@
 use crate::upstream_source::{fetch_upstream_log, substitution_sources};
 use gradient_db::WebDb;
 use gradient_db::caches::upstream::pull_through_upstream_caches;
+use gradient_db::status::log_tail::LogTail;
 use gradient_storage::LogStorage;
-use gradient_types::{CacheId, MCache, OriginalStorePath, StorePath, StorePathMapper};
+use gradient_types::{
+    BuildAttemptId, CacheId, MCache, OriginalStorePath, StorePath, StorePathMapper,
+};
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use sea_orm::DbErr;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BuildLog {
-    Stored(String),
+    Stored(BuildAttemptId),
     Upstream(String),
-}
-
-impl BuildLog {
-    pub fn into_text(self) -> String {
-        match self {
-            BuildLog::Stored(text) | BuildLog::Upstream(text) => text,
-        }
-    }
 }
 
 pub async fn find_build_log(
@@ -37,8 +32,8 @@ pub async fn find_build_log(
 ) -> Result<Option<BuildLog>, DbErr> {
     let stored = mapper.inbound(drv);
     for cache in caches {
-        if let Some(text) = stored_log(db, log_storage, cache.id, &stored).await? {
-            return Ok(Some(BuildLog::Stored(text)));
+        if let Some(attempt) = stored_log(db, log_storage, cache.id, &stored).await? {
+            return Ok(Some(BuildLog::Stored(attempt)));
         }
     }
 
@@ -52,7 +47,7 @@ async fn stored_log(
     log_storage: &dyn LogStorage,
     cache: CacheId,
     drv: &StorePath,
-) -> Result<Option<String>, DbErr> {
+) -> Result<Option<BuildAttemptId>, DbErr> {
     let Some(drv_name) = drv
         .name()
         .strip_suffix(".drv")
@@ -73,11 +68,10 @@ async fn stored_log(
         return Ok(None);
     };
 
-    Ok(log_storage
-        .read(attempt)
-        .await
-        .ok()
-        .filter(|text| !text.is_empty()))
+    let first = LogTail::default()
+        .read_next_part(db, log_storage, attempt)
+        .await;
+    Ok(first.is_ok_and(|text| !text.is_empty()).then_some(attempt))
 }
 
 async fn upstream_log(

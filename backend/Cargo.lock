@@ -2512,6 +2512,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
+ "bytes",
  "chrono",
  "ed25519-compact",
  "futures",

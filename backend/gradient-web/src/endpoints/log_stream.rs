@@ -4,8 +4,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::error::WebResult;
 use async_stream::stream;
+use axum::body::Body;
+use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, pin_mut};
+use gradient_core::ServerState;
+use gradient_db::status::log_tail::LogTail;
+use gradient_types::BuildAttemptId;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -64,6 +71,61 @@ fn char_boundary_at_or_below(text: &str, mut at: usize) -> usize {
         at -= 1;
     }
     at
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LogBodyFormat {
+    Text,
+    JsonAnswer,
+}
+
+pub async fn stream_filtered_log(
+    state: Arc<ServerState>,
+    attempt: Option<BuildAttemptId>,
+    format: LogBodyFormat,
+    filter: impl Fn(String) -> String + Send + 'static,
+) -> WebResult<Body> {
+    let mut tail = LogTail::default();
+    let first = match attempt {
+        Some(attempt) => {
+            tail.read_next_part(&state.web_db, state.log_storage.as_ref(), attempt)
+                .await?
+        }
+        None => String::new(),
+    };
+    let parts = async_stream::try_stream! {
+        if format == LogBodyFormat::JsonAnswer {
+            yield r#"{"error":false,"message":""#.to_owned();
+        }
+        let mut part = first;
+        while let Some(attempt) = attempt
+            && !part.is_empty()
+        {
+            let text = filter(part);
+            yield match format {
+                LogBodyFormat::Text => text,
+                LogBodyFormat::JsonAnswer => json_string_content(&text)?,
+            };
+            part = tail
+                .read_next_part(&state.web_db, state.log_storage.as_ref(), attempt)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(%attempt, error = format!("{error:#}"), "Failed to read the rest of a build log.");
+                })?;
+        }
+        if format == LogBodyFormat::JsonAnswer {
+            yield r#""}"#.to_owned();
+        }
+    };
+    let parts: BoxStream<'static, anyhow::Result<String>> = Box::pin(parts);
+    Ok(Body::from_stream(parts))
+}
+
+fn json_string_content(text: &str) -> serde_json::Result<String> {
+    let mut quoted = serde_json::to_string(text)?;
+    quoted.pop();
+    quoted.remove(0);
+    Ok(quoted)
 }
 
 #[cfg(test)]

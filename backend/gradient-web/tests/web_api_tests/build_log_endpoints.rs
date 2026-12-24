@@ -74,6 +74,10 @@ fn mock_database_connection_with_build_log_endpoint_rows(
             derivation_build: shared_build_id(),
             ..Default::default()
         }]])
+        .append_query_results([
+            Vec::<gradient_entity::build_log_chunk::Model>::new(),
+            Vec::new(),
+        ])
         .into_connection()
 }
 
@@ -331,38 +335,36 @@ async fn attempts_list_hides_worker_of_hidden_project() {
 async fn get_build_log_returns_requested_attempt_log_and_latest_attempt_log_without_attempt_parameter()
  {
     let path = format!("/api/v1/builds/{}/log", build_job_id());
+    let log_text = async |path: &str, attempts: Vec<gradient_entity::build_attempt::Model>| {
+        let logs = InMemoryLogStorage::new();
+        logs.seed(attempt_id(), "first try failed\n");
+        logs.seed(retry_attempt_id(), "second try built\n");
+        let res = TestState::new()
+            .web_db(
+                mock_database_connection_with_build_access_check_rows(BuildStatus::Completed)
+                    .append_query_results([attempts])
+                    .append_query_results([
+                        Vec::<gradient_entity::build_log_chunk::Model>::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    ])
+                    .into_connection(),
+            )
+            .log_storage(Arc::new(logs))
+            .server()
+            .get(path)
+            .add_header("accept", "text/plain")
+            .await;
+        res.assert_status_ok();
+        res.text()
+    };
 
-    let first = server_with_failed_and_retried_attempts(
-        mock_database_connection_with_build_access_check_rows(BuildStatus::Completed),
-    )
-    .get(&format!("{path}?attempt=1"))
-    .add_header("accept", "text/plain")
-    .await;
-    let latest = TestState::new()
-        .web_db(
-            mock_database_connection_with_build_access_check_rows(BuildStatus::Completed)
-                .append_query_results([vec![failed_and_retried_attempts().remove(1)]])
-                .into_connection(),
-        )
-        .log_storage(Arc::new({
-            let logs = InMemoryLogStorage::new();
-            logs.seed(attempt_id(), "first try failed\n");
-            logs.seed(retry_attempt_id(), "second try built\n");
-            logs
-        }))
-        .server()
-        .get(&path)
-        .add_header("accept", "text/plain")
-        .await;
+    let first = log_text(&format!("{path}?attempt=1"), failed_and_retried_attempts()).await;
+    let latest = log_text(&path, vec![failed_and_retried_attempts().remove(1)]).await;
 
-    first.assert_status_ok();
-    latest.assert_status_ok();
     assert_eq!(
-        (first.text(), latest.text()),
-        (
-            "first try failed\n".to_owned(),
-            "second try built\n".to_owned()
-        )
+        (first.as_str(), latest.as_str()),
+        ("first try failed\n", "second try built\n")
     );
 }
 

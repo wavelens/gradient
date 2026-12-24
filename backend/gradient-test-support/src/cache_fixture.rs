@@ -224,6 +224,10 @@ pub async fn cache_with_completed_build_in_cache() -> (Arc<ServerState>, String)
         .append_query_results([vec![
             mock_served_derivation_output_row_with_build_attempt_id(),
         ]])
+        .append_query_results(vec![
+            Vec::<gradient_entity::build_log_chunk::Model>::new();
+            3
+        ])
         .into_connection();
 
     (make_state(db, log_storage), log_body)
@@ -277,6 +281,10 @@ pub async fn cache_with_two_completed_builds() -> (Arc<ServerState>, String) {
         .append_query_results([vec![
             mock_served_derivation_output_row_with_build_attempt_id(),
         ]])
+        .append_query_results(vec![
+            Vec::<gradient_entity::build_log_chunk::Model>::new();
+            3
+        ])
         .into_connection();
 
     (make_state(db, log_storage), newer_log)

@@ -11,9 +11,9 @@ use crate::authorization::{
 };
 use crate::client_ip::ClientIp;
 use crate::endpoints::accept_header_parsing::request_accepts_media_type;
+use crate::endpoints::log_stream::{LogBodyFormat, stream_filtered_log};
 use crate::error::{WebError, WebResult};
 use crate::extractors::{Path, Query};
-use crate::helpers::ok_json;
 use async_stream::stream;
 use axum::Extension;
 use axum::extract::State;
@@ -81,30 +81,30 @@ pub async fn get_build_log(
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
     .await?;
-    let mut log = match super::effective_log_id(&state.web_db, &ctx.shared_build, &attempt).await? {
-        Some(key) => state.log_storage.read(key).await?,
-        None => String::new(),
-    };
-
-    if ctx.shared_build.status.is_failure() {
-        log = gradient_sources::strip_nix_log_pointer_from_build_log(&log);
-    }
-
+    let log_attempt = super::effective_log_id(&state.web_db, &ctx.shared_build, &attempt).await?;
     let wants_text = request_accepts_media_type(&headers, "text/plain");
     let format = query.format.unwrap_or(if wants_text {
         BuildLogOutputFormat::Plain
     } else {
         BuildLogOutputFormat::Ansi
     });
-    if format == BuildLogOutputFormat::Plain {
-        log = gradient_sources::strip_ansi_escape_sequences(&log);
-    }
-
-    Ok(if wants_text {
-        ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], log).into_response()
+    let failed = ctx.shared_build.status.is_failure();
+    let filter = move |mut part: String| {
+        if failed {
+            part = gradient_sources::strip_nix_log_pointer_from_build_log(&part);
+        }
+        if format == BuildLogOutputFormat::Plain {
+            part = gradient_sources::strip_ansi_escape_sequences(&part);
+        }
+        part
+    };
+    let (body_format, content_type) = if wants_text {
+        (LogBodyFormat::Text, "text/plain; charset=utf-8")
     } else {
-        ok_json(log).into_response()
-    })
+        (LogBodyFormat::JsonAnswer, "application/json")
+    };
+    let body = stream_filtered_log(Arc::clone(&state), log_attempt, body_format, filter).await?;
+    Ok(([(header::CONTENT_TYPE, content_type)], body).into_response())
 }
 
 #[utoipa::path(
@@ -152,7 +152,7 @@ pub(crate) async fn post_build_log(
         let mut poll = tokio::time::interval(POLL_INTERVAL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        loop {
+        'follow: loop {
             poll.tick().await;
 
             let shared_build = match by_id::<EDerivationBuild, _>(&state.web_db, shared_build_id).await {
@@ -179,13 +179,15 @@ pub(crate) async fn post_build_log(
                 }
             };
 
-            match tail.appended(&state.web_db, state.log_storage.as_ref(), attempt).await {
-                Ok(text) if text.is_empty() => {}
-                Ok(text) => yield Ok(text),
-                Err(e) => {
-                    tracing::warn!(%shared_build_id, error = %e, "build log stream could not read the log");
-                    yield Err(axum::Error::new(e));
-                    break;
+            loop {
+                match tail.read_next_part(&state.web_db, state.log_storage.as_ref(), attempt).await {
+                    Ok(text) if text.is_empty() => break,
+                    Ok(text) => yield Ok(text),
+                    Err(e) => {
+                        tracing::warn!(%shared_build_id, error = %e, "build log stream could not read the log");
+                        yield Err(axum::Error::new(e));
+                        break 'follow;
+                    }
                 }
             }
 
