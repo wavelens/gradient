@@ -148,7 +148,9 @@ where
 {
     let evaluation = Value::Uuid(Some(scope.evaluation().into_inner()));
     let (query, values) = match scope {
-        RepairScope::Eval(_) => (&REQUEUE_FAILED_CLOSURE_FRESH, vec![evaluation]),
+        RepairScope::Eval(_) | RepairScope::RepairAfterContinuation { .. } => {
+            (&REQUEUE_FAILED_CLOSURE_FRESH, vec![evaluation])
+        }
         RepairScope::Unstick(_) => (
             &REQUEUE_FAILED_CLOSURE_BLOCKED,
             vec![evaluation, i64::from(max_attempts).into()],

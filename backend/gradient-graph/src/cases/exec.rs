@@ -23,6 +23,7 @@ use super::{A, A_OUT, B, B_OUT, Case, drv, nar, with_attr, with_output, with_ref
 use crate::messages::{
     ClusterNext, ContinuationOutcome, ExecNodeEnd, Transition, TransitionReport,
 };
+use crate::writer::{MAX_REPAIR_STEP_RETRIES, REPAIR_STEP_FAIL_COUNT};
 
 const ATTR: &str = "apps.x86_64-linux.a";
 const MISSING_SECRET: &str =
@@ -1215,6 +1216,45 @@ async fn a_continue_file_adds_entry_points_once_and_keeps_the_evaluation_buildin
 }
 
 #[tokio::test]
+async fn an_unsaved_continuation_counts_its_attempt_and_a_later_attempt_ends_it() {
+    let (case, e1, exec_job) = continued_case().await;
+    let done = || Transition::ContinuationEnded {
+        exec_job,
+        outcome: ContinuationOutcome::Done,
+    };
+    REPAIR_STEP_FAIL_COUNT.set(MAX_REPAIR_STEP_RETRIES + 1);
+
+    let failed = case.graph.transition(done()).await;
+    assert!(failed.is_err(), "after 1: the save fails");
+    let rows = continuation_rows(&case).await;
+    assert_eq!(
+        (rows[0].status, rows[0].evaluation_save_attempts),
+        (ContinuationStatus::Queued, 1),
+        "after 1: the failed save is counted"
+    );
+    let dispatchable = continuations::queued_untracked(&case.db.connection())
+        .await
+        .expect("the queued continuations load");
+    assert!(
+        dispatchable.is_empty(),
+        "after 1: the finished evaluation job is not dispatched again"
+    );
+
+    case.transition(done()).await;
+    assert_eq!(
+        continuation_rows(&case).await[0].status,
+        ContinuationStatus::Done,
+        "after 2: the continuation"
+    );
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Completed,
+        "after 2: the evaluation"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_continue_file_from_a_failed_attempt_is_forgotten_on_restart() {
     let (case, e1) = queued_case(with_retries(1)).await;
     let first = assign(&case, e1, 1, 5).await;
@@ -1400,6 +1440,19 @@ async fn settle_cluster(
 fn events_of(events: &[String], job: ExecJobId) -> usize {
     let prefix = format!("exec_job:{job}:");
     events.iter().filter(|key| key.starts_with(&prefix)).count()
+}
+
+#[tokio::test]
+async fn an_exec_job_with_more_nodes_than_one_insert_can_bind_gets_all_its_rows() {
+    let (case, e1) = exec_cluster_case(3_300, false, 1).await;
+
+    assert_eq!(node_rows(&case, e1).await.len(), 3_300, "one row per node");
+    assert_eq!(
+        case.db.rows::<cluster_member::Entity>().await.len(),
+        3_300,
+        "one member per node"
+    );
+    case.finish().await;
 }
 
 #[tokio::test]

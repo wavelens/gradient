@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDateTime;
 use gradient_entity::cluster_job::{ClusterJobStatus, Entity as EClusterJob, Model as MClusterJob};
-use gradient_entity::cluster_member::{Entity as EClusterMember, Model as MClusterMember};
+use gradient_entity::cluster_member::Model as MClusterMember;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::{self, ExecJobStatus};
 use gradient_entity::ids::{ClusterJobId, ClusterMemberId};

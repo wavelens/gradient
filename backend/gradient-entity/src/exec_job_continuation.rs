@@ -54,6 +54,7 @@ pub struct Model {
     pub message: Option<String>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
+    pub evaluation_save_attempts: i16,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

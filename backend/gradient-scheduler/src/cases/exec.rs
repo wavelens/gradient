@@ -1443,6 +1443,55 @@ async fn a_queued_continuation_is_dispatched_while_its_evaluation_is_waiting() {
     case.finish().await;
 }
 
+async fn with_unsaved_continuation(attempts: i16) -> SchedulerCase {
+    let case = with_queued_continuation(EvaluationId::now_v7()).await;
+    case.db
+        .execute(&format!(
+            "UPDATE exec_job_continuation SET evaluation_save_attempts = {attempts}, \
+             updated_at = now() AT TIME ZONE 'UTC' - interval '1 hour'"
+        ))
+        .await;
+    case
+}
+
+async fn continuation_status(case: &SchedulerCase) -> ContinuationStatus {
+    case.db.rows::<exec_job_continuation::Entity>().await[0].status
+}
+
+#[tokio::test]
+async fn the_watchdog_saves_an_unsaved_continuation_again() {
+    let case = with_unsaved_continuation(2).await;
+
+    case.connect(W1, w_all()).await;
+    case.assign_queued_evals().await;
+    assert!(
+        case.request_job(W1, JobKind::Flake).await.is_none(),
+        "after 1: the evaluation job is not dispatched again"
+    );
+
+    case.eval_completion_watchdog().await;
+    assert_eq!(
+        continuation_status(&case).await,
+        ContinuationStatus::Done,
+        "after 2: the continuation"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn the_watchdog_fails_a_continuation_after_its_last_save_attempt() {
+    let case = with_unsaved_continuation(3).await;
+
+    case.eval_completion_watchdog().await;
+
+    assert_eq!(
+        continuation_status(&case).await,
+        ContinuationStatus::Failed,
+        "after 1: the continuation"
+    );
+    case.finish().await;
+}
+
 #[tokio::test]
 async fn a_finished_continuation_job_ends_the_continuation_not_the_stream() {
     let e1 = EvaluationId::now_v7();

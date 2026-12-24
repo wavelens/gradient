@@ -7,7 +7,6 @@
 use anyhow::Result;
 use gradient_db::DbContext;
 use gradient_db::exec_jobs::{continuations, create};
-use gradient_db::graph::repair::{RepairScope, repair_build_graph};
 use gradient_db::status::{check_evaluation_done, insert_worker_message};
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_entity::exec_job_continuation::ContinuationStatus;
@@ -36,7 +35,6 @@ async fn done(ctx: &DbContext, exec_job: ExecJobId) -> Result<()> {
         return Ok(());
     };
 
-    repair_build_graph(ctx, RepairScope::Eval(evaluation)).await?;
     create::for_evaluation(&ctx.worker_db, evaluation).await?;
     check_evaluation_done(ctx, evaluation).await?;
     Ok(())

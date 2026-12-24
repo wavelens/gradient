@@ -85,7 +85,8 @@ static QUEUED_UNTRACKED_SQL: LazyLock<String> = LazyLock::new(|| {
          JOIN evaluation ev ON ev.id = c.evaluation \
          JOIN commit cm ON cm.id = ev.commit \
          JOIN task t ON t.id = ev.task \
-         WHERE c.status = {queued} AND ev.status NOT IN ({terminal}) AND {untracked} \
+         WHERE c.status = {queued} AND c.evaluation_save_attempts = 0 \
+         AND ev.status NOT IN ({terminal}) AND {untracked} \
          ORDER BY c.updated_at",
         queued = code(ContinuationStatus::Queued),
         terminal = eval_in(&[
@@ -94,6 +95,26 @@ static QUEUED_UNTRACKED_SQL: LazyLock<String> = LazyLock::new(|| {
             EvaluationStatus::Aborted,
         ]),
         untracked = no_open_assignment_predicate(&continuation_job_key_sql("c.exec_job")),
+    )
+});
+
+static INCREMENT_SAVE_ATTEMPT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE exec_job_continuation \
+         SET evaluation_save_attempts = evaluation_save_attempts + 1, \
+         updated_at = (now() AT TIME ZONE 'UTC') \
+         WHERE exec_job = $1 AND status = {queued} RETURNING *",
+        queued = code(ContinuationStatus::Queued),
+    )
+});
+
+static UNSAVED_AFTER_GRACE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT * FROM exec_job_continuation \
+         WHERE status = {queued} AND evaluation_save_attempts > 0 \
+         AND updated_at < (now() AT TIME ZONE 'UTC') - $1::bigint * interval '1 second' \
+         ORDER BY updated_at",
+        queued = code(ContinuationStatus::Queued),
     )
 });
 
@@ -130,6 +151,10 @@ crate::sql_lazy! {
         params = [NewUuid];
     QUEUED_UNTRACKED_EXEC_JOB_CONTINUATIONS = || QUEUED_UNTRACKED_SQL.as_str(),
         params = [];
+    INCREMENT_EXEC_JOB_CONTINUATION_SAVE_ATTEMPT = || INCREMENT_SAVE_ATTEMPT_SQL.as_str(),
+        params = [NewUuid];
+    UNSAVED_EXEC_JOB_CONTINUATIONS_AFTER_GRACE = || UNSAVED_AFTER_GRACE_SQL.as_str(),
+        params = [Int(600)];
     END_EXEC_JOB_CONTINUATION = || END_SQL.as_str(),
         params = [NewUuid, Int(2), Text("")];
     FAIL_OPEN_EXEC_JOB_CONTINUATIONS_OF_EVALUATION = || FAIL_OPEN_OF_EVALUATION_SQL.as_str(),
@@ -199,6 +224,28 @@ fn continuation_row(row: &QueryResult) -> Result<ContinuationRow, DbErr> {
             .map_err(|e| DbErr::Json(format!("continuation attributes: {e}")))?,
         project: row.try_get("", "project_id")?,
     })
+}
+
+pub async fn increment_finished_result_save_attempt<C: ConnectionTrait>(
+    db: &C,
+    job: ExecJobId,
+) -> Result<Option<MExecJobContinuation>, DbErr> {
+    MExecJobContinuation::find_by_statement(
+        INCREMENT_EXEC_JOB_CONTINUATION_SAVE_ATTEMPT.bind([job_value(job)]),
+    )
+    .one(db)
+    .await
+}
+
+pub async fn list_unsaved_after_grace<C: ConnectionTrait>(
+    db: &C,
+    grace_secs: i64,
+) -> Result<Vec<MExecJobContinuation>, DbErr> {
+    MExecJobContinuation::find_by_statement(
+        UNSAVED_EXEC_JOB_CONTINUATIONS_AFTER_GRACE.bind([grace_secs.into()]),
+    )
+    .all(db)
+    .await
 }
 
 pub async fn end<C: ConnectionTrait>(

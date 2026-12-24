@@ -18,7 +18,9 @@ use gradient_entity::ids::{CacheId, CacheUpstreamId, EvaluationId};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::{Shape, shape};
 
-use crate::probe::{PROBE_IN_FLIGHT, PROBE_RETRY_BASE_DELAY};
+use crate::probe::{
+    MAX_SINGLE_BUILD_UPSTREAM_HIT_WRITE_FAILURES, PROBE_IN_FLIGHT, PROBE_RETRY_BASE_DELAY,
+};
 
 use super::{
     A, A_DEV, A_OUT, A1, A1_OUT, A2, A2_OUT, A3, A3_OUT, B, B_OUT, C, C_OUT, CacheRequestCounts, D,
@@ -1111,6 +1113,57 @@ async fn p21b_an_unanswered_build_is_asked_again_after_the_retry_delay_without_a
         "after 2: asked again without a new request or a sweep"
     );
     case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn p24_a_hit_that_cannot_be_saved_blocks_no_other_build_and_ends_as_a_miss() {
+    let e1 = EvaluationId::now_v7();
+    let u1 = UpstreamServer::start().await;
+    u1.hit(A_OUT, "a", &[]).await;
+    u1.hit(B_OUT, "b", &[]).await;
+    u1.miss(C_OUT).await;
+    let given = shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building)
+        .unprobed(A, A_OUT)
+        .unprobed(B, B_OUT)
+        .unprobed(C, C_OUT)
+        .into_cache(CacheId::now_v7())
+        .http_upstream(&u1, CacheSubscriptionMode::ReadWrite, true);
+    let case = SchedulerCase::start(given).await;
+    let b = case.db.id_of(B).await;
+    for sql in [
+        "CREATE FUNCTION refuse_hit() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused'; END $$"
+            .to_owned(),
+        format!(
+            "CREATE TRIGGER refuse_hit BEFORE UPDATE OF external_url ON derivation_output \
+             FOR EACH ROW WHEN (NEW.derivation = '{b}') EXECUTE FUNCTION refuse_hit()"
+        ),
+    ] {
+        case.db.execute(&sql).await;
+    }
+    let state = async || {
+        let mut state = Vec::new();
+        for path in [A, B, C] {
+            let build = case.sb(path).await;
+            state.push((build.probed, build.cache_available));
+        }
+        state
+    };
+
+    case.probe_pass_requesting(&[A, B, C]).await;
+    assert_eq!(state().await[2], (true, false));
+    case.probe.probe_pass().await.expect("the probe pass runs");
+    assert_eq!(state().await, [(true, true), (false, false), (true, false)]);
+
+    for _ in 1..MAX_SINGLE_BUILD_UPSTREAM_HIT_WRITE_FAILURES {
+        case.probe_pass_requesting(&[B]).await;
+    }
+    assert_eq!(state().await, [(true, true), (true, false), (true, false)]);
+    case.check("step 1").await;
 
     case.finish().await;
 }

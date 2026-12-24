@@ -295,7 +295,10 @@ fn send_skipped_builds_to_graph_writer(st: &RecordWriterState) -> Result<(), Act
 async fn write_next_turn(st: &mut RecordWriterState) {
     write_queued_probe_answers_and_reply(st).await;
     for (hits, reply) in std::mem::take(&mut st.hits_before_queue) {
-        let _ = reply.send(apply_upstream_cache_hits(&st.ctx, st.health.as_deref(), &hits).await);
+        if !reply.is_closed() {
+            let _ =
+                reply.send(apply_upstream_cache_hits(&st.ctx, st.health.as_deref(), &hits).await);
+        }
         st.mark_unit_finished(&[], 1);
     }
     write_next_queue_item(st).await;
@@ -351,8 +354,10 @@ async fn write_next_queue_item(st: &mut RecordWriterState) {
             st.mark_unit_finished(&hashes, 1);
         }
         RecordWriteJob::UpstreamCacheOutputs(hits, reply) => {
-            let _ =
-                reply.send(apply_upstream_cache_hits(&st.ctx, st.health.as_deref(), &hits).await);
+            if !reply.is_closed() {
+                let _ = reply
+                    .send(apply_upstream_cache_hits(&st.ctx, st.health.as_deref(), &hits).await);
+            }
             st.mark_unit_finished(&hashes, 1);
         }
         RecordWriteJob::EvaluationTransition(transition, reply) => {

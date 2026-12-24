@@ -13,6 +13,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use gradient_db::connection::find_sessions_with_transaction_older_than;
 use gradient_db::context::TransactionBlockedParents;
+use gradient_db::exec_jobs::continuations::increment_finished_result_save_attempt;
 use gradient_db::graph::can_start::{ParentWithPendingInput, find_startable_parent_builds};
 use gradient_db::graph::consistency::BuildGraphConsistencyCheckStep;
 use gradient_db::graph::repair::{
@@ -27,7 +28,7 @@ use gradient_db::status::{
 use gradient_db::store_path_content_variant_trust::request_unsigned_signature_backfill;
 use gradient_db::{DbContext, StepIsolation};
 use gradient_entity::StorePath;
-use gradient_types::ids::{CacheId, WorkerConnectionId};
+use gradient_types::ids::{CacheId, ExecJobId, WorkerConnectionId};
 use gradient_types::{DerivationBuildId, DerivationId};
 use gradient_util::supervision::SupervisorHealth;
 use gradient_util::telemetry::{STATS, metric};
@@ -45,16 +46,16 @@ use crate::build_dispatch_writer::{
 };
 use crate::messages::{
     BatchClaimResult, BuildClaim, BuildCompleted, BuildOutputReportReply, BuildStart,
-    CachedNarAddedToStore, ClusterClaim, DemoteReport, Demotion, GcReport, GcRequest, NarCommit,
-    NarCommitted, QueuedBuildOutput, RecordBatch, RecordReport, RequeueScope, SubstituteLog,
-    Transition, TransitionReport, UpstreamHit,
+    CachedNarAddedToStore, ClusterClaim, ContinuationOutcome, DemoteReport, Demotion, GcReport,
+    GcRequest, NarCommit, NarCommitted, QueuedBuildOutput, RecordBatch, RecordReport, RequeueScope,
+    SubstituteLog, Transition, TransitionReport, UpstreamHit,
 };
 use crate::record;
 use crate::record_writer::{
     EvaluationRecordWriter, EvaluationRecordWriterArgs, PendingWork, RecordWriteJob,
     RecordWriterMsg, job_store_path_hashes,
 };
-use crate::{build_output, claims, demote, gc, nar, requeue, transition};
+use crate::{build_output, claims, continuation, demote, gc, nar, requeue, transition};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// This budget is the only bound on a caller waiting out the queue ahead of its message.
@@ -524,6 +525,16 @@ fn handle_graph_message(
                 queue_repair_after_builds_were_saved(&myself, st, scope, reply);
             }
             GraphMsg::Transition(
+                Transition::ContinuationEnded {
+                    exec_job,
+                    outcome: ContinuationOutcome::Done,
+                },
+                reply,
+            ) => {
+                flush(&myself, st).await?;
+                commit_save_and_queue_repairs(&myself, st, exec_job, reply).await;
+            }
+            GraphMsg::Transition(
                 t @ (Transition::EvalFailed { .. }
                 | Transition::AbortEvaluationSharedBuilds { .. }
                 | Transition::AbortEvaluationBuildJobs { .. }
@@ -594,6 +605,35 @@ fn queue_repair_after_builds_were_saved(
             reply,
         },
     );
+}
+
+async fn commit_save_and_queue_repairs(
+    myself: &ActorRef<GraphMsg>,
+    st: &mut GraphState,
+    exec_job: ExecJobId,
+    reply: Reply<TransitionReport>,
+) {
+    let limits = GraphWriterTransactionLimits::for_message_kind("transition");
+    let result = transact(&st.ctx, limits, move |scoped| async move {
+        Ok(increment_finished_result_save_attempt(&scoped.worker_db, exec_job).await?)
+    })
+    .await;
+    st.record(&result);
+    match result {
+        Ok(Some(continuation)) => {
+            let scope = RepairScope::RepairAfterContinuation {
+                evaluation: continuation.evaluation,
+                exec_job,
+            };
+            queue_repair_after_builds_were_saved(myself, st, scope, reply);
+        }
+        Ok(None) => {
+            let _ = reply.send(Ok(TransitionReport::default()));
+        }
+        Err(e) => {
+            let _ = reply.send(Err(e));
+        }
+    }
 }
 
 fn queue_maintenance_work(
@@ -694,8 +734,15 @@ async fn run_repair_step(
             }
             let mut report = earlier.clone();
             let next = next_repair_step(&scoped, repaired, current.clone(), &mut report).await?;
-            if next.is_none() {
-                transition::settle_evaluation_after_repair(&scoped, evaluation).await?;
+            match (&next, repaired) {
+                (Some(_), _) => {}
+                (None, RepairScope::RepairAfterContinuation { exec_job, .. }) => {
+                    continuation::continuation_ended(&scoped, *exec_job, ContinuationOutcome::Done)
+                        .await?;
+                }
+                (None, _) => {
+                    transition::settle_evaluation_after_repair(&scoped, evaluation).await?;
+                }
             }
             Ok((next, report))
         },
@@ -730,6 +777,14 @@ async fn run_repair_step(
                     earlier_repair_report,
                     reply,
                 });
+        }
+        Err(e) if matches!(scope, RepairScope::RepairAfterContinuation { .. }) => {
+            warn!(
+                %evaluation,
+                error = format!("{e:#}"),
+                "Failed to save the result of the evaluation requested with continue.json. A later check tries again."
+            );
+            let _ = reply.send(Err(e));
         }
         Err(e) => {
             warn!(
@@ -828,7 +883,10 @@ pub(crate) async fn apply_upstream_cache_hits(
     health: Option<&SupervisorHealth>,
     hits: &HashMap<String, UpstreamHit>,
 ) -> anyhow::Result<()> {
-    let limits = GraphWriterTransactionLimits::for_message_kind("upstream_hits");
+    let limits = GraphWriterTransactionLimits {
+        transaction_wall_clock_time_limit: Duration::from_secs(30),
+        ..GraphWriterTransactionLimits::for_message_kind("upstream_hits")
+    };
     let result = transact(ctx, limits, move |scoped| async move {
         record::apply_upstream_hits(&scoped, hits).await
     })

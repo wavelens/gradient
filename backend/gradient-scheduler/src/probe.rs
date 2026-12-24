@@ -28,7 +28,7 @@ use sea_orm::{
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Mutex, Notify};
-use tracing::debug;
+use tracing::{debug, error, warn};
 
 use crate::eval::{EvaluationUpstreams, ProbeAnswer};
 
@@ -39,6 +39,7 @@ const PROBE_SWEEP: Duration = Duration::from_secs(60);
 const PROBE_DESCENT: Duration = Duration::from_secs(60);
 pub(crate) const PROBE_RETRY_BASE_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+pub(crate) const MAX_SINGLE_BUILD_UPSTREAM_HIT_WRITE_FAILURES: u32 = 5;
 
 type Inbox = Mutex<Option<UnboundedReceiver<Vec<DerivationId>>>>;
 
@@ -53,6 +54,13 @@ pub(crate) struct UpstreamProbe {
     swept: Mutex<Instant>,
     unprobed_build_ids: Mutex<HashSet<DerivationId>>,
     unanswered_build_ids: Mutex<BuildRetryQueue>,
+    failed_writes: Mutex<HashMap<DerivationId, FailedHitWrite>>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FailedHitWrite {
+    max_chunk_builds: usize,
+    single_build_failed_writes: u32,
 }
 
 impl UpstreamProbe {
@@ -72,6 +80,7 @@ impl UpstreamProbe {
             swept: Mutex::new(Instant::now()),
             unprobed_build_ids: Mutex::default(),
             unanswered_build_ids: Mutex::default(),
+            failed_writes: Mutex::default(),
         }
     }
 
@@ -92,7 +101,10 @@ impl UpstreamProbe {
         requested.sort_unstable();
         requested.dedup();
 
-        let mut queue = BuildQueue::default();
+        let mut queue = BuildQueue {
+            failed_writes: self.failed_writes.lock().await.clone(),
+            ..Default::default()
+        };
         match wanted_uncached(&self.db, &requested).await {
             Ok(roots) => queue.push_roots(roots),
             Err(e) => {
@@ -136,6 +148,19 @@ impl UpstreamProbe {
                         .lock()
                         .await
                         .schedule_retry(result.unanswered, Instant::now());
+                    match result.unwritten_builds {
+                        Some((builds, error)) => {
+                            if let Err(e) = self.on_write_failed(builds, &error).await {
+                                first_error.get_or_insert(e);
+                            }
+                        }
+                        None => {
+                            let mut failed_writes = self.failed_writes.lock().await;
+                            chunk.iter().for_each(|build| {
+                                failed_writes.remove(build);
+                            });
+                        }
+                    }
                 }
                 Err(e) => {
                     self.unprobed_build_ids.lock().await.extend(chunk);
@@ -188,14 +213,32 @@ impl UpstreamProbe {
             hits.extend(answer.hits);
         }
 
-        if !hits.is_empty() {
-            self.graph
-                .upstream_hits(hits)
-                .await
-                .context("apply what the upstream probe found")?;
+        let mut builds_with_hits: Vec<DerivationId> = hits
+            .keys()
+            .filter_map(|hash| plan.owners.get(hash))
+            .flatten()
+            .copied()
+            .collect();
+        builds_with_hits.sort_unstable();
+        builds_with_hits.dedup();
+        let mut unwritten_builds = None;
+        if !hits.is_empty()
+            && let Err(e) = self.graph.upstream_hits(hits).await
+        {
+            unwritten_builds = Some((
+                builds_with_hits,
+                e.context("apply what the upstream probe found"),
+            ));
         }
-        let all_hit = progress.builds_with_all_hits();
-        let answered = progress.take_answered_builds();
+        let is_written = |build: &DerivationId| {
+            unwritten_builds
+                .as_ref()
+                .is_none_or(|(unwritten, _)| unwritten.binary_search(build).is_err())
+        };
+        let mut all_hit = progress.builds_with_all_hits();
+        all_hit.retain(is_written);
+        let mut answered = progress.take_answered_builds();
+        answered.retain(is_written);
         if !answered.is_empty() {
             self.graph
                 .upstream_probed(answered)
@@ -203,16 +246,74 @@ impl UpstreamProbe {
                 .context("record the shared builds the upstream caches answered for")?;
         }
 
+        let mut unanswered = progress.take_unanswered_builds();
+        unanswered.retain(|(build, _)| is_written(build));
         Ok(ChunkProbeResult {
             all_hit,
-            unanswered: progress.take_unanswered_builds(),
+            unanswered,
+            unwritten_builds,
         })
+    }
+
+    async fn on_write_failed(
+        &self,
+        builds: Vec<DerivationId>,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        let [build] = builds[..] else {
+            warn!(
+                builds = builds.len(),
+                error = format!("{error:#}"),
+                "Failed to save the outputs found in upstream caches. The next attempts save fewer builds at once."
+            );
+            let mut failed_writes = self.failed_writes.lock().await;
+            for build in &builds {
+                failed_writes.entry(*build).or_default().max_chunk_builds = builds.len() / 2;
+            }
+            self.unprobed_build_ids.lock().await.extend(builds);
+            return Ok(());
+        };
+
+        let failures = {
+            let mut failed_writes = self.failed_writes.lock().await;
+            let failed = failed_writes.entry(build).or_default();
+            failed.max_chunk_builds = 1;
+            failed.single_build_failed_writes += 1;
+            failed.single_build_failed_writes
+        };
+        if failures < MAX_SINGLE_BUILD_UPSTREAM_HIT_WRITE_FAILURES {
+            warn!(
+                derivation = %build,
+                failures,
+                error = format!("{error:#}"),
+                "Failed to save the outputs of a build found in an upstream cache."
+            );
+            self.unanswered_build_ids
+                .lock()
+                .await
+                .schedule_retry(vec![(build, None)], Instant::now());
+            return Ok(());
+        }
+
+        error!(
+            derivation = %build,
+            failures,
+            error = format!("{error:#}"),
+            "Failed to save the outputs of a build found in an upstream cache too many times. A worker builds them instead."
+        );
+        if let Err(e) = self.graph.upstream_probed(vec![build]).await {
+            self.unprobed_build_ids.lock().await.insert(build);
+            return Err(e.context("mark a build as not found in the upstream caches"));
+        }
+        self.failed_writes.lock().await.remove(&build);
+        Ok(())
     }
 }
 
 struct ChunkProbeResult {
     all_hit: Vec<DerivationId>,
     unanswered: Vec<(DerivationId, Option<Instant>)>,
+    unwritten_builds: Option<(Vec<DerivationId>, anyhow::Error)>,
 }
 
 #[derive(Debug, Default)]
@@ -260,6 +361,7 @@ struct BuildQueue {
     seen: HashSet<DerivationId>,
     hits: HashSet<DerivationId>,
     roots: HashSet<DerivationId>,
+    failed_writes: HashMap<DerivationId, FailedHitWrite>,
 }
 
 impl BuildQueue {
@@ -284,12 +386,21 @@ impl BuildQueue {
     fn next_chunk(&mut self, size: usize) -> Vec<DerivationId> {
         let mut unneeded_by_build = HashMap::new();
         let mut chunk = Vec::new();
-        while chunk.len() < size
+        let mut max_builds = size;
+        while chunk.len() < max_builds
             && let Some(build) = self.waiting.pop_front()
         {
-            if !self.all_parents_cached(build, &mut unneeded_by_build) {
-                chunk.push(build);
+            if self.all_parents_cached(build, &mut unneeded_by_build) {
+                continue;
             }
+            if let Some(failed) = self.failed_writes.get(&build) {
+                max_builds = max_builds.min(failed.max_chunk_builds.max(1));
+                if chunk.len() >= max_builds {
+                    self.waiting.push_front(build);
+                    break;
+                }
+            }
+            chunk.push(build);
         }
 
         chunk

@@ -9,7 +9,7 @@
 
 use crate::DbContext;
 use crate::status::{TransitionChange, emit_transition_effects};
-use gradient_types::{DerivationId, EvaluationId};
+use gradient_types::{DerivationId, EvaluationId, ExecJobId};
 use sea_orm::DbErr;
 use tracing::debug;
 
@@ -22,13 +22,18 @@ pub enum RepairScope {
         evaluation: EvaluationId,
         requested: Vec<DerivationId>,
     },
+    RepairAfterContinuation {
+        evaluation: EvaluationId,
+        exec_job: ExecJobId,
+    },
 }
 
 impl RepairScope {
     pub fn evaluation(&self) -> EvaluationId {
         match self {
             RepairScope::Eval(id) | RepairScope::Unstick(id) | RepairScope::Retry(id) => *id,
-            RepairScope::RestartRequested { evaluation, .. } => *evaluation,
+            RepairScope::RestartRequested { evaluation, .. }
+            | RepairScope::RepairAfterContinuation { evaluation, .. } => *evaluation,
         }
     }
 }
