@@ -7,8 +7,10 @@
 use chrono::NaiveDateTime;
 use gradient_entity::ids::CacheId;
 use gradient_entity::metric_rollup::RollupGranularity;
+use gradient_util::latest::Latest;
 use gradient_util::telemetry::metric;
 use sea_orm::{ConnectionTrait, DbErr, Value};
+use std::time::Instant;
 
 fn infra_series_sql(window_hours: i64) -> String {
     format!(
@@ -237,13 +239,37 @@ crate::sql_fn! {
         params = [Text(metric::CACHE_BYTES_SENT), Text("11111111-1111-1111-1111-111111111111")];
 }
 
-pub async fn of_cache<C: ConnectionTrait>(
+pub type LatestCacheTrafficSeries =
+    Latest<(CacheId, &'static str, RollupGranularity), Vec<(NaiveDateTime, i64, i64)>>;
+
+pub async fn cached_traffic_series<C: ConnectionTrait>(
+    memory: &LatestCacheTrafficSeries,
+    db: &C,
+    cache: CacheId,
+    metric: &'static str,
+    granularity: RollupGranularity,
+) -> Result<Vec<(NaiveDateTime, i64, i64)>, DbErr> {
+    let key = (cache, metric, granularity);
+    if let Some(series) = memory.get(&key, Instant::now()) {
+        return Ok(series);
+    }
+    let series = of_cache(db, cache, metric, granularity).await?;
+    memory.set(key, series.clone(), Instant::now());
+    Ok(series)
+}
+
+async fn of_cache<C: ConnectionTrait>(
     db: &C,
     cache: CacheId,
     metric: &str,
     granularity: RollupGranularity,
-    back_interval: &str,
 ) -> Result<Vec<(NaiveDateTime, i64, i64)>, DbErr> {
+    let back_interval = match granularity {
+        RollupGranularity::Minute => "59 minutes",
+        RollupGranularity::Hour => "23 hours",
+        RollupGranularity::Day => "29 days",
+        RollupGranularity::Week => "11 weeks",
+    };
     let sql = cache_series_sql(
         granularity.trunc_unit(),
         back_interval,

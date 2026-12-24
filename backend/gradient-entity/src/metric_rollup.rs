@@ -19,6 +19,7 @@ use crate::ids::MetricRollupId;
     Default,
     PartialEq,
     Eq,
+    Hash,
     DeriveActiveEnum,
     EnumIter,
     Deserialize,

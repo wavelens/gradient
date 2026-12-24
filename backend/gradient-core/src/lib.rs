@@ -23,7 +23,7 @@ pub use login_provider::{
 pub use state_root::{
     AppState, BUILD_PROGRESS_TTL, EVAL_PROGRESS_TTL, EvalMemberThunks, FlakeNixAnswerCache,
     InstanceMemory, LAST_USED_STAMP_INTERVAL, ServerState, build_progress, build_status_counts,
-    eval_member_thunks, eval_progress, flake_nix_presence, last_used_stamps,
+    cache_traffic_series, eval_member_thunks, eval_progress, flake_nix_presence, last_used_stamps,
 };
 
 use gradient_db::server_instance::{
@@ -559,6 +559,7 @@ pub async fn init_state(
             eval_progress: eval_progress(),
             eval_member_thunks: eval_member_thunks(),
             build_status_counts: build_status_counts(),
+            cache_traffic_series: cache_traffic_series(),
             flake_nix_presence: flake_nix_presence(),
             github_app_page_url: Default::default(),
             manifest_state: Default::default(),

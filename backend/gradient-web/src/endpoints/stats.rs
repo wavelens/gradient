@@ -15,6 +15,7 @@ pub use gradient_api_types::{CacheMetricPoint, CacheStatsResponse, StorageMetric
 use gradient_core::ServerState;
 use gradient_db::metrics::cache_traffic;
 use gradient_db::metrics::cache_traffic::CacheTraffic;
+use gradient_db::metrics::series::cached_traffic_series;
 use gradient_entity::metric_rollup::RollupGranularity;
 use gradient_types::*;
 use gradient_util::telemetry::metric;
@@ -53,17 +54,20 @@ pub fn record_nar_traffic(cache_traffic: &CacheTraffic, cache_id: CacheId, bytes
     cache_traffic.record(cache_id, bucket, bytes);
 }
 
-async fn aggregate_traffic<C: sea_orm::ConnectionTrait>(
-    db: &C,
-    cache_id: CacheId,
-    sent: &str,
+async fn aggregate_traffic(
+    state: &ServerState,
+    cache: CacheId,
+    sent: &'static str,
     granularity: RollupGranularity,
-    back_interval: &str,
 ) -> Result<Vec<CacheMetricPoint>, WebError> {
-    let series =
-        gradient_db::metrics::series::of_cache(db, cache_id, sent, granularity, back_interval)
-            .await
-            .map_err(WebError::from)?;
+    let series = cached_traffic_series(
+        &state.memory.cache_traffic_series,
+        &state.web_db,
+        cache,
+        sent,
+        granularity,
+    )
+    .await?;
     Ok(series
         .into_iter()
         .map(|(time, requests, bytes)| CacheMetricPoint {
@@ -74,21 +78,19 @@ async fn aggregate_traffic<C: sea_orm::ConnectionTrait>(
         .collect())
 }
 
-async fn aggregate_storage<C: sea_orm::ConnectionTrait>(
-    db: &C,
-    cache_id: CacheId,
+async fn aggregate_storage(
+    state: &ServerState,
+    cache: CacheId,
     granularity: RollupGranularity,
-    back_interval: &str,
 ) -> Result<Vec<StorageMetricPoint>, WebError> {
-    let series = gradient_db::metrics::series::of_cache(
-        db,
-        cache_id,
+    let series = cached_traffic_series(
+        &state.memory.cache_traffic_series,
+        &state.web_db,
+        cache,
         metric::CACHE_BYTES_ADDED,
         granularity,
-        back_interval,
     )
-    .await
-    .map_err(WebError::from)?;
+    .await?;
     Ok(series
         .into_iter()
         .map(|(time, packages, bytes)| StorageMetricPoint {
@@ -138,59 +140,18 @@ pub async fn get_cache_stats(
     .await
     .map_err(WebError::from)?;
 
-    let (storage_minutes, storage_hours, storage_days, storage_weeks, minutes, hours, days, weeks) =
-        tokio::try_join!(
-            aggregate_storage(
-                &state.web_db,
-                cache.id,
-                RollupGranularity::Minute,
-                "59 minutes"
-            ),
-            aggregate_storage(&state.web_db, cache.id, RollupGranularity::Hour, "23 hours"),
-            aggregate_storage(&state.web_db, cache.id, RollupGranularity::Day, "29 days"),
-            aggregate_storage(&state.web_db, cache.id, RollupGranularity::Week, "11 weeks"),
-            aggregate_traffic(
-                &state.web_db,
-                cache.id,
-                sent,
-                RollupGranularity::Minute,
-                "59 minutes"
-            ),
-            aggregate_traffic(
-                &state.web_db,
-                cache.id,
-                sent,
-                RollupGranularity::Hour,
-                "23 hours"
-            ),
-            aggregate_traffic(
-                &state.web_db,
-                cache.id,
-                sent,
-                RollupGranularity::Day,
-                "29 days"
-            ),
-            aggregate_traffic(
-                &state.web_db,
-                cache.id,
-                sent,
-                RollupGranularity::Week,
-                "11 weeks"
-            ),
-        )?;
-
     Ok(ok_json(CacheStatsResponse {
         total_bytes: totals.as_ref().and_then(|t| t.total_file_size).unwrap_or(0),
         total_nar_bytes: totals.as_ref().and_then(|t| t.total_nar_size).unwrap_or(0),
         total_packages: totals.as_ref().map_or(0, |t| t.total_nars),
-        storage_minutes,
-        storage_hours,
-        storage_days,
-        storage_weeks,
-        minutes,
-        hours,
-        days,
-        weeks,
+        storage_minutes: aggregate_storage(&state, cache.id, RollupGranularity::Minute).await?,
+        storage_hours: aggregate_storage(&state, cache.id, RollupGranularity::Hour).await?,
+        storage_days: aggregate_storage(&state, cache.id, RollupGranularity::Day).await?,
+        storage_weeks: aggregate_storage(&state, cache.id, RollupGranularity::Week).await?,
+        minutes: aggregate_traffic(&state, cache.id, sent, RollupGranularity::Minute).await?,
+        hours: aggregate_traffic(&state, cache.id, sent, RollupGranularity::Hour).await?,
+        days: aggregate_traffic(&state, cache.id, sent, RollupGranularity::Day).await?,
+        weeks: aggregate_traffic(&state, cache.id, sent, RollupGranularity::Week).await?,
     }))
 }
 
@@ -199,6 +160,32 @@ mod tests {
     use super::*;
     use chrono::Timelike;
     use gradient_fixtures::mock::empty_db;
+
+    #[tokio::test]
+    async fn statistics_of_one_cache_are_read_once_within_ten_seconds() {
+        let db = gradient_fixtures::mock::mock_db()
+            .append_query_results([vec![std::collections::BTreeMap::from([
+                ("period", sea_orm::Value::from(gradient_types::now())),
+                ("cnt", 3i64.into()),
+                ("total", 4096i64.into()),
+            ])]])
+            .into_connection();
+        let state = gradient_test_support::state::TestState::new()
+            .web_db(db)
+            .build();
+
+        for _ in 0..2 {
+            let series = aggregate_traffic(
+                &state,
+                CacheId::nil(),
+                TrafficKind::Total.metric(),
+                RollupGranularity::Hour,
+            )
+            .await
+            .expect("the second request finds the series in memory");
+            assert_eq!((series[0].requests, series[0].bytes), (3, 4096));
+        }
+    }
 
     #[tokio::test]
     async fn two_serves_accumulate_instead_of_writing() {
