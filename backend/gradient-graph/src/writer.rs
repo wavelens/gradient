@@ -1595,12 +1595,23 @@ pub(crate) async fn commit_queued_nar_uploads(
         Ok((committed, substitute_logs)) => {
             let mut landed: Vec<_> = commits.into_iter().zip(commit_replies).collect();
             let deferred = landed.split_off(committed.len());
+            let mut unreferenced = Vec::new();
+            for ((commit, _), outcome) in landed.iter().zip(&committed) {
+                if let Ok(done) = outcome {
+                    unreferenced.extend(
+                        nar::uploaded_object_key_if_unreferenced_and_same_content_kept(
+                            ctx, commit, done,
+                        )
+                        .await,
+                    );
+                }
+            }
+            nar::delete_unreferenced_objects(ctx, unreferenced).await;
             for (((commit, reply), mut outcome), logs) in
                 landed.into_iter().zip(committed).zip(substitute_logs)
             {
                 if let Ok(done) = &mut outcome {
                     done.substitute_logs = logs;
-                    nar::delete_uploaded_object_if_no_row_references_it(ctx, &commit, done).await;
                     nar::after_commit(ctx, done, &commit.store_path);
                 }
                 let _ = reply.send(outcome);

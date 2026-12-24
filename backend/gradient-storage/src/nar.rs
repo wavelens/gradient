@@ -52,6 +52,7 @@ impl Default for S3Timeouts {
     }
 }
 
+const OBJECT_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const TEMPORARY_NAR_UPLOADS: &str = "nar-uploads";
 const S3_COPY_OBJECT_MAX_SIZE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const S3_HTTP2_STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
@@ -397,11 +398,14 @@ impl NarStore {
     }
 
     async fn head_object(&self, path: &Path) -> Result<Option<object_store::ObjectMeta>> {
-        match self.object_or_host.file_store().head(path).await {
-            Ok(meta) => Ok(Some(meta)),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(e).context("head object"),
-        }
+        let head = async {
+            match self.object_or_host.file_store().head(path).await {
+                Ok(meta) => Ok(Some(meta)),
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        bounded(head, OBJECT_STORAGE_TIMEOUT, "head object").await
     }
 
     pub(crate) async fn put_object(&self, path: Path, data: Vec<u8>) -> Result<()> {
@@ -429,10 +433,13 @@ impl NarStore {
     }
 
     pub(crate) async fn delete_object(&self, path: &Path) -> Result<()> {
-        match self.object_or_host.file_store().delete(path).await {
-            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e).context("delete object"),
-        }
+        let delete = async {
+            match self.object_or_host.file_store().delete(path).await {
+                Err(object_store::Error::NotFound { .. }) => Ok(()),
+                deleted => deleted,
+            }
+        };
+        bounded(delete, OBJECT_STORAGE_TIMEOUT, "delete object").await
     }
 
     pub(crate) async fn get_stream_object(

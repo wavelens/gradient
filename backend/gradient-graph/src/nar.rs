@@ -5,6 +5,7 @@
  */
 
 use anyhow::Context as _;
+use futures::StreamExt as _;
 use gradient_db::cache_paths::delete_removed_path_rows;
 use gradient_db::store_path_content_variant_trust::{
     AllowedCache, CACHED_PATH_SIGNATURE_CONFLICT_CLAUSE, CommittedContentVariantSigningCandidates,
@@ -29,6 +30,7 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::{debug, trace, warn};
 
 use crate::messages::{
@@ -37,6 +39,8 @@ use crate::messages::{
 use gradient_entity::nar_awaiting_store_path;
 use gradient_storage::nix_store::NarObjectLocation;
 use std::slice::from_ref;
+
+const MAX_CONCURRENT_NAR_OBJECT_DELETES: usize = 16;
 
 /// The commit must run inside the graph writer's transaction only.
 /// A pooled handle would release the presence row lock with its statement and race the retires.
@@ -499,21 +503,19 @@ pub(crate) async fn find_object_keys_in_storage_at_batch_start(
     found
 }
 
-pub(crate) async fn delete_uploaded_object_if_no_row_references_it(
+pub(crate) async fn uploaded_object_key_if_unreferenced_and_same_content_kept(
     ctx: &DbContext,
     commit: &NarCommit,
     committed: &NarCommitted,
-) {
+) -> Option<String> {
     let NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(facts) = &commit.content
     else {
-        return;
+        return None;
     };
-    let Ok(sp) = StorePath::parse_stored(&commit.store_path) else {
-        return;
-    };
+    let sp = StorePath::parse_stored(&commit.store_path).ok()?;
     let placed = facts.object_storage_key_for_store_path_hash_and_compressed_file_sha256(sp.hash());
     if placed == committed.nar_object_storage_key {
-        return;
+        return None;
     }
 
     let referenced = ECachedPath::find()
@@ -521,18 +523,32 @@ pub(crate) async fn delete_uploaded_object_if_no_row_references_it(
         .count(&ctx.worker_db)
         .await;
     match referenced {
-        Ok(0) => match ctx.storage.nar_storage.delete(&placed).await {
-            Ok(()) => {
-                debug!(store_path = %commit.store_path, nar_object_storage_key = %placed, "Deleted the uploaded object. The same content is already in storage.")
-            }
-            Err(e) => {
-                warn!(store_path = %commit.store_path, nar_object_storage_key = %placed, error = %e, "Deletion of an uploaded object failed for content that's already stored. Orphan cleanup passes delete that object later.")
-            }
-        },
-        Ok(_) => {}
+        Ok(0) => Some(placed),
+        Ok(_) => None,
         Err(e) => {
-            warn!(store_path = %commit.store_path, nar_object_storage_key = %placed, error = %e, "A check for rows that still use the uploaded object failed. Orphan cleanup can remove that object later.")
+            warn!(store_path = %commit.store_path, nar_object_storage_key = %placed, error = %e, "A check for rows that still use the uploaded object failed. Orphan cleanup can remove that object later.");
+            None
         }
+    }
+}
+
+pub(crate) async fn delete_unreferenced_objects(ctx: &DbContext, keys: Vec<String>) {
+    let failures = &AtomicUsize::new(0);
+    futures::stream::iter(keys)
+        .for_each_concurrent(MAX_CONCURRENT_NAR_OBJECT_DELETES, |key| async move {
+            if failures.load(Ordering::Relaxed) >= MAX_CONCURRENT_NAR_OBJECT_DELETES {
+                return;
+            }
+            if let Err(e) = ctx.storage.nar_storage.delete(&key).await {
+                warn!(%key, error = %e, "Failed to delete a NAR object that no database row uses.");
+                failures.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .await;
+    if failures.load(Ordering::Relaxed) >= MAX_CONCURRENT_NAR_OBJECT_DELETES {
+        warn!(
+            "Stopped deleting objects after repeated errors of the object storage. Orphan cleanup can delete the remaining objects later."
+        );
     }
 }
 

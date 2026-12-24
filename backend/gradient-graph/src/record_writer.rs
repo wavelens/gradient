@@ -486,9 +486,16 @@ async fn write_record_batch_group_in_own_transaction(
 
     match outcome {
         Ok((report, committed)) => {
+            let mut unreferenced = Vec::new();
             for (commit, done) in group.inline_drv_nar_commits.iter().zip(&committed) {
-                nar::delete_uploaded_object_if_no_row_references_it(&st.ctx, commit, done).await;
+                unreferenced.extend(
+                    nar::uploaded_object_key_if_unreferenced_and_same_content_kept(
+                        &st.ctx, commit, done,
+                    )
+                    .await,
+                );
             }
+            nar::delete_unreferenced_objects(&st.ctx, unreferenced).await;
             record::after_commit(&st.ctx, &group, &report).await;
             if first_batch_split {
                 st.committed_parts_report = Some(merge_record_reports(

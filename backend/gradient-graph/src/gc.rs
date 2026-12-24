@@ -8,7 +8,6 @@ use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
-use futures::StreamExt;
 use gradient_db::DbContext;
 use gradient_db::graph::runtime_can_start::{StoreContentToRetire, retire_outputs};
 use gradient_db::graph::walks::{ClosureDirection, live_store_path_closure_cte_body};
@@ -20,8 +19,6 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::messages::{GcReport, GcRequest};
-
-const MAX_CONCURRENT_NAR_OBJECT_DELETES: usize = 16;
 
 const MAX_DEPENDENT_DERIVATION_UPWARD_WALK_STEPS: usize = 5_000;
 
@@ -293,18 +290,15 @@ async fn orphan_object_storage_keys_without_references(
 }
 
 pub(crate) async fn delete_gc_removed_and_orphan_nar_objects(ctx: &DbContext, report: &GcReport) {
-    let nar_storage = &ctx.storage.nar_storage;
-    futures::stream::iter(
+    crate::nar::delete_unreferenced_objects(
+        ctx,
         report
             .unreferenced_cached_path_object_storage_keys
             .iter()
-            .chain(&report.unreferenced_orphan_object_storage_keys),
+            .chain(&report.unreferenced_orphan_object_storage_keys)
+            .cloned()
+            .collect(),
     )
-    .for_each_concurrent(MAX_CONCURRENT_NAR_OBJECT_DELETES, |key| async move {
-        if let Err(e) = nar_storage.delete(key).await {
-            warn!(%key, error = %e, "GC: failed to delete NAR object from storage");
-        }
-    })
     .await;
 }
 

@@ -11,7 +11,10 @@ use gradient_db::caches::demotion::{
 };
 use gradient_db::store_path_content_variant_reader_choice::list_all_content_variant_rows_for_store_path_hashes;
 use gradient_types::*;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+const MISSING_INPUT_REPAIR_TIMEOUT: Duration = Duration::from_secs(20);
 
 async fn any_reachable<C: sea_orm::ConnectionTrait>(db: &C, derivations: &[DerivationId]) -> bool {
     for d in derivations {
@@ -90,7 +93,15 @@ pub(crate) async fn repair_missing_inputs(
     let mut cleared_parent_count = 0usize;
     let mut kept: Vec<&str> = Vec::new();
     let mut demoted_producers: Vec<DerivationId> = Vec::new();
+    let started = Instant::now();
     for path in missing_paths {
+        if started.elapsed() > MISSING_INPUT_REPAIR_TIMEOUT {
+            warn!(
+                paths = missing_paths.len(),
+                "Repair of missing inputs took too long and stopped. The next failed build can continue the repair."
+            );
+            break;
+        }
         let Ok(stored) = StorePath::parse_stored(path) else {
             continue;
         };

@@ -82,11 +82,7 @@ pub(crate) async fn delete_nar_object_from_object_storage_after_demotion_commit(
     ctx: &DbContext,
     demoted: DemotionReportAndNarObjectKeysToDelete,
 ) -> DemoteReport {
-    for key in &demoted.nar_object_keys_to_delete {
-        if let Err(e) = ctx.storage.nar_storage.delete(key).await {
-            warn!(%key, error = %e, "demote: failed to delete NAR object from storage");
-        }
-    }
+    crate::nar::delete_unreferenced_objects(ctx, demoted.nar_object_keys_to_delete).await;
     demoted.report
 }
 
