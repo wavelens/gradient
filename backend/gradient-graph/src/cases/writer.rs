@@ -2516,6 +2516,40 @@ pub(super) async fn output_report(
 }
 
 #[tokio::test]
+async fn an_output_report_with_an_invalid_text_does_not_fail_the_other_reports() {
+    let e1 = EvaluationId::now_v7();
+    let building = shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building);
+    let case = Case::start(
+        building_with_open_dispatch(building_with_open_dispatch(building, B, B_OUT), C, C_OUT)
+            .cached_output(B)
+            .cached_output(C),
+    )
+    .await;
+    let mut of_b = output_report(&case, B, B_OUT, "b").await;
+    of_b.outputs[0].products = vec![types::BuildProduct {
+        file_type: "file".into(),
+        subtype: "doc".into(),
+        name: "bad\0name".into(),
+        path: format!("/nix/store/{B_OUT}-b/file"),
+        size: Some(1),
+    }];
+    let of_c = output_report(&case, C, C_OUT, "c").await;
+
+    let (b, c) = together(
+        case.graph.queue_build_output(of_b),
+        case.graph.queue_build_output(of_c),
+    )
+    .await;
+
+    assert!(b.is_err(), "the invalid report is refused: {b:?}");
+    c.expect("the output of c is written");
+    assert_eq!(case.status(C).await, BuildStatus::Completed, "sb(C)");
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_transaction_bumps_each_evaluation_once_as_its_last_statement() {
     let e1 = EvaluationId::now_v7();
     let building = shape()

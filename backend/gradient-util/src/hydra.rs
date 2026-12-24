@@ -11,6 +11,12 @@ pub fn parse_hydra_product_line(line: &str) -> Option<(String, String, String)> 
     let file_type = parts.next()?.to_string();
     let subtype = parts.next()?.to_string();
     let path = parts.next()?.to_string();
+    if [&file_type, &subtype, &path]
+        .into_iter()
+        .any(|field| field.contains(char::is_control))
+    {
+        return None;
+    }
     Some((file_type, subtype, path))
 }
 
@@ -67,5 +73,14 @@ mod tests {
         assert_eq!(parse_hydra_product_line("file binary-dist"), None);
         assert_eq!(parse_hydra_product_line("file"), None);
         assert_eq!(parse_hydra_product_line(""), None);
+    }
+
+    #[test]
+    fn a_nul_byte_in_a_field_drops_the_line() {
+        assert_eq!(
+            parse_hydra_product_line("file doc\0 /nix/store/xyz/a"),
+            None
+        );
+        assert!(parse_hydra_product_line("file\tdoc\t/nix/store/xyz/a").is_some());
     }
 }

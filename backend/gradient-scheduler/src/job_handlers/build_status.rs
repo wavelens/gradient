@@ -105,7 +105,7 @@ impl Scheduler {
         &self,
         worker_id: &str,
         job_id: &str,
-        outputs: Vec<BuildOutput>,
+        mut outputs: Vec<BuildOutput>,
         metrics: Option<BuildMetrics>,
         substituted: bool,
     ) -> Result<()> {
@@ -124,6 +124,7 @@ impl Scheduler {
         let metrics = self
             .request_limited_build_metrics(worker_id, job_id, metrics, build.job.build.build_cores)
             .await?;
+        remove_build_products_with_control_chars(job_id, &mut outputs);
         let uncommitted_input_paths: Vec<String> = outputs
             .iter()
             .map(|output| output.store_path.clone())
@@ -590,5 +591,56 @@ fn continuation_outcome(failure: &Failure) -> ContinuationOutcome {
         _ => ContinuationOutcome::Failed {
             error: failure.error.clone(),
         },
+    }
+}
+
+fn remove_build_products_with_control_chars(job_id: &str, outputs: &mut [BuildOutput]) {
+    let is_storable = |text: &str| !text.contains(char::is_control);
+    let mut removed = 0;
+    for output in outputs {
+        let reported = output.products.len();
+        output.products.retain(|product| {
+            [
+                &product.file_type,
+                &product.subtype,
+                &product.name,
+                &product.path,
+            ]
+            .into_iter()
+            .all(|text| is_storable(text))
+        });
+        removed += reported - output.products.len();
+    }
+    if removed > 0 {
+        warn!(%job_id, removed, "Discarded build products with control characters in their text. The database cannot store them.");
+    }
+}
+
+#[cfg(test)]
+mod build_product_tests {
+    use super::*;
+    use gradient_wire::types::BuildProduct;
+
+    #[test]
+    fn a_product_with_a_nul_byte_is_removed() {
+        let product = |name: &str| BuildProduct {
+            file_type: "file".into(),
+            subtype: "doc".into(),
+            name: name.into(),
+            path: "/nix/store/a/file".into(),
+            size: None,
+        };
+        let mut outputs = vec![BuildOutput {
+            products: vec![product("manual.pdf"), product("bad\0name")],
+            name: "out".into(),
+            store_path: "/nix/store/a".into(),
+            hash: String::new(),
+            nar_size: None,
+            nar_hash: None,
+        }];
+
+        remove_build_products_with_control_chars("build:a", &mut outputs);
+
+        assert_eq!(outputs[0].products, vec![product("manual.pdf")]);
     }
 }

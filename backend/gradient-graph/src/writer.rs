@@ -1338,11 +1338,33 @@ async fn write_queued_build_reports_and_check_completion(
     queued: Vec<(QueuedBuildOutput, Reply<BuildOutputReportReply>)>,
 ) {
     let (reports, replies): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
-    let reports_ref = &reports;
+    let result = write_report_batch(st, &reports).await;
+    if reports.len() > 1 && result.as_ref().is_err_and(is_invalid_value_error) {
+        for (report, reply) in reports.iter().zip(replies) {
+            let written = write_report_batch(st, std::slice::from_ref(report)).await;
+            let _ = reply.send(written.map(|mut answers| answers.pop().unwrap_or_default()));
+        }
+        return;
+    }
+
+    match result {
+        Ok(report_replies) => {
+            for (reply, report_reply) in replies.into_iter().zip(report_replies) {
+                let _ = reply.send(Ok(report_reply));
+            }
+        }
+        Err(e) => send_error_to_replies(replies, &e),
+    }
+}
+
+async fn write_report_batch(
+    st: &GraphState,
+    reports: &[QueuedBuildOutput],
+) -> anyhow::Result<Vec<BuildOutputReportReply>> {
     let limits = GraphWriterTransactionLimits::for_message_kind("build_output");
     let result = transact(&st.ctx, limits, move |scoped| async move {
         let (written_build_id_pairs, filled_path_hashes) =
-            build_output::write_build_outputs(&scoped, reports_ref).await?;
+            build_output::write_build_outputs(&scoped, reports).await?;
         if !filled_path_hashes.is_empty() {
             record_signatures(&scoped, &filled_path_hashes).await?;
         }
@@ -1358,7 +1380,7 @@ async fn write_queued_build_reports_and_check_completion(
         )
         .await?;
         Ok(split_batch_result_into_replies(
-            reports_ref,
+            reports,
             &written_build_id_pairs,
             substitute_logs,
             parents,
@@ -1366,14 +1388,12 @@ async fn write_queued_build_reports_and_check_completion(
     })
     .await;
     st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-    match result {
-        Ok(report_replies) => {
-            for (reply, report_reply) in replies.into_iter().zip(report_replies) {
-                let _ = reply.send(Ok(report_reply));
-            }
-        }
-        Err(e) => send_error_to_replies(replies, &e),
-    }
+    result
+}
+
+fn is_invalid_value_error(err: &anyhow::Error) -> bool {
+    postgres_sqlstate_from_error_chain(err)
+        .is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
 }
 
 fn split_batch_result_into_replies(
