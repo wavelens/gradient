@@ -656,6 +656,7 @@ impl JobExecutor {
             updater as &mut dyn gradient_wire::traits::JobReporter,
             credentials,
             &*self.store,
+            &**self.evaluator.resolver(),
         )
         .await
     }

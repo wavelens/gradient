@@ -14,7 +14,7 @@ use crate::stats::{AttrCost, StatsDelta};
 
 /// The version must be bumped whenever the frame layout or a type's rkyv shape changes.
 /// A mismatch can only happen when the binary is replaced mid-run.
-pub const EVAL_IPC_VERSION: u8 = 21;
+pub const EVAL_IPC_VERSION: u8 = 22;
 
 pub const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 
@@ -147,6 +147,11 @@ pub enum EvalRequest {
         #[serde(flatten)]
         eval_target: FlakeEvalTarget,
     },
+    UpdateNestedInputs {
+        #[serde(flatten)]
+        eval_target: FlakeEvalTarget,
+        updated_inputs: Vec<String>,
+    },
     FetchInput {
         request: String,
         #[serde(default)]
@@ -185,6 +190,9 @@ pub enum EvalResponse {
     },
     FingerprintOk {
         fingerprint: Option<String>,
+    },
+    LockNestedOk {
+        flake_lock: String,
     },
     FetchOk {
         response: String,

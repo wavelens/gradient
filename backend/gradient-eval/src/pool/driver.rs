@@ -82,6 +82,13 @@ pub async fn run_eval_driver(
                 .fingerprint(eval_target)
                 .await
                 .map(|fingerprint| json!({"kind": "fingerprint_ok", "fingerprint": fingerprint})),
+            EvalRequest::UpdateNestedInputs {
+                eval_target,
+                updated_inputs,
+            } => worker
+                .compute_flake_lock(eval_target, updated_inputs, &dependencies)
+                .await
+                .map(|flake_lock| json!({"kind": "lock_nested_ok", "flake_lock": flake_lock})),
             EvalRequest::FetchInput { .. } => {
                 Err(anyhow::anyhow!("the eval driver does not fetch inputs"))
             }

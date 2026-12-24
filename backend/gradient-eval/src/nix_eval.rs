@@ -215,6 +215,41 @@ impl NixEvaluator {
         Ok(locked.fingerprint(&self.store, &self.fetch_settings)?)
     }
 
+    pub fn compute_flake_lock(
+        &self,
+        flake_ref: &str,
+        overrides: &[(String, String)],
+        updated_inputs: &[String],
+    ) -> Result<String> {
+        let exported = self
+            .lock_flake_with_overrides_and_run_flake_lock_allowlist_check(flake_ref, overrides)?
+            .export_json()?;
+        let input_names = serde_json::to_string(updated_inputs)?;
+        let revision_urls = self
+            .state
+            .eval_from_string(
+                crate::flake_walk::LOCKED_INPUT_REVISION_URLS_NIX_EXPRESSION,
+                "/",
+            )?
+            .call(&self.state.make_string(&exported)?)?
+            .call(&self.state.make_string(&input_names)?)?
+            .as_string()?;
+        let mut all_overrides = overrides.to_vec();
+        all_overrides.extend(serde_json::from_str::<Vec<(String, String)>>(
+            &revision_urls,
+        )?);
+
+        let exported: serde_json::Value = serde_json::from_str(
+            &self
+                .lock_flake_with_overrides_and_run_flake_lock_allowlist_check(
+                    flake_ref,
+                    &all_overrides,
+                )?
+                .export_json()?,
+        )?;
+        Ok(exported["lockFile"].to_string())
+    }
+
     fn lock_flake_with_overrides_and_run_flake_lock_allowlist_check(
         &self,
         flake_ref: &str,
@@ -513,6 +548,84 @@ mod tests {
             format!("{stale:#}").contains("disallowed input: absolute path input"),
             "{stale:#}"
         );
+    }
+
+    #[test]
+    fn compute_flake_lock_adds_nested_inputs_of_an_updated_input_and_keeps_other_locks() {
+        let dir = std::env::temp_dir().join(format!("gradient-eval-nested-{}", std::process::id()));
+        let source_url = |name: &str| format!("https://example.invalid/{name}.tar.gz");
+        let add_source = |name: &str, flake_nix: String| {
+            let source = dir.join(name);
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("flake.nix"), flake_nix).unwrap();
+            let hash = nix_output(&["hash", "path"], &source);
+            let path = nix_output(&["store", "add-path", "--name", "source"], &source);
+            (path, hash)
+        };
+        let leaf = add_source("leaf", "{ outputs = _: { }; }".into());
+        let updated = add_source(
+            "updated",
+            format!(
+                r#"{{ inputs.leaf.url = "{}"; outputs = _: {{ }}; }}"#,
+                source_url("leaf")
+            ),
+        );
+        let node = |name: &str, hash: &str| {
+            serde_json::json!({
+                "locked": {
+                    "lastModified": 1, "narHash": hash, "type": "tarball", "url": source_url(name),
+                },
+                "original": { "type": "tarball", "url": source_url(name) },
+            })
+        };
+        let committed = serde_json::json!({
+            "nodes": {
+                "kept": node("kept", "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+                "root": { "inputs": { "kept": "kept", "updated": "updated" } },
+                "updated": node("updated", &updated.1),
+            },
+            "root": "root",
+            "version": 7,
+        });
+        let flake = dir.join("flake");
+        std::fs::create_dir_all(&flake).unwrap();
+        std::fs::write(flake.join("flake.lock"), committed.to_string()).unwrap();
+        std::fs::write(
+            flake.join("flake.nix"),
+            format!(
+                r#"{{ inputs.updated.url = "{}"; inputs.kept.url = "{}"; outputs = _: {{ }}; }}"#,
+                source_url("updated"),
+                source_url("kept")
+            ),
+        )
+        .unwrap();
+        let flake = nix_output(&["store", "add-path", "--name", "source"], &flake);
+        let sources = [
+            (source_url("leaf"), leaf.clone()),
+            (source_url("updated"), updated),
+        ];
+        let hook: FetchHook = Box::new(move |request| {
+            let request: serde_json::Value = serde_json::from_str(request).unwrap();
+            let mut attrs = request["args"].clone();
+            let (_, (path, hash)) = sources
+                .iter()
+                .find(|(url, _)| attrs["url"] == url.as_str())
+                .ok_or_else(|| format!("unexpected fetch {request}"))?;
+            attrs["narHash"] = hash.as_str().into();
+            attrs["lastModified"] = 1.into();
+            Ok(serde_json::json!({ "storePath": path, "attrs": attrs }).to_string())
+        });
+        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, Some(hook), None).unwrap();
+
+        let computed =
+            evaluator.compute_flake_lock(&format!("path:{flake}"), &[], &["updated".to_owned()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let computed: serde_json::Value = serde_json::from_str(&computed.unwrap()).unwrap();
+        let mut expected = committed;
+        expected["nodes"]["leaf"] = node("leaf", &leaf.1);
+        expected["nodes"]["updated"]["inputs"] = serde_json::json!({ "leaf": "leaf" });
+        assert_eq!(computed, expected);
     }
 
     #[test]

@@ -429,6 +429,22 @@ impl EvalPool {
         }
     }
 
+    pub async fn compute_flake_lock(
+        &self,
+        eval_target: &FlakeEvalTarget,
+        updated_inputs: Vec<String>,
+        dependencies: &dyn EvalDependencies,
+    ) -> Result<String> {
+        let mut worker = self.workers.acquire_with_retries().await?;
+        let computed = worker
+            .compute_flake_lock(eval_target.clone(), updated_inputs, dependencies)
+            .await;
+        if computed.is_err() {
+            worker.mark_dead();
+        }
+        computed
+    }
+
     pub async fn fingerprint(&self, eval_target: &FlakeEvalTarget) -> Result<Option<String>> {
         let mut worker = self.workers.acquire_with_retries().await?;
         match worker.fingerprint(eval_target.clone()).await {

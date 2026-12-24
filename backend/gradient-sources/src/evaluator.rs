@@ -110,6 +110,15 @@ pub trait DerivationResolver: Send + Sync + std::fmt::Debug + 'static {
         Ok(None)
     }
 
+    async fn compute_flake_lock(
+        &self,
+        _eval_target: &FlakeEvalTarget,
+        _updated_inputs: Vec<String>,
+        _dependencies: &dyn EvalDependencies,
+    ) -> Result<String> {
+        anyhow::bail!("this resolver cannot lock flakes")
+    }
+
     async fn release_evaluators(&self);
 
     async fn get_derivation(&self, drv_path: String) -> Result<Derivation>;

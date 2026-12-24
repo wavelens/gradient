@@ -28,6 +28,8 @@ pub struct Node {
     pub locked: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +94,18 @@ impl FlakeLock {
         match self.nodes.get(&self.root)?.inputs.get(input)? {
             InputRef::Direct(name) => Some(name),
             InputRef::Follows(_) => None,
+        }
+    }
+
+    pub fn copy_updated_locked_attributes(&mut self, source: &Self, inputs: &[String]) {
+        for input in inputs {
+            let locked = source
+                .input_node_name(input)
+                .and_then(|name| source.nodes.get(name)?.locked.clone());
+            let node_name = self.input_node_name(input).map(str::to_owned);
+            if let Some(node) = node_name.and_then(|name| self.nodes.get_mut(&name)) {
+                node.locked = locked;
+            }
         }
     }
 

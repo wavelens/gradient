@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 use async_trait::async_trait;
 use futures::future::{BoxFuture, FutureExt as _, Shared, join_all, ready};
 use gradient_derivation::{Derivation, ProducedDrv, parse_drv};
-use gradient_sources::EvalDependencies;
+use gradient_sources::{EvalDependencies, RefuseDependencies};
 use gradient_types::fetch_source_allowlist_and_request_validation::AllowedFetchRequest;
 use gradient_util::store_path::strip_store_prefix;
 use gradient_util::sync::Mutex;
@@ -214,6 +214,19 @@ impl<'a> InputSource<'a> {
             })
             .clone();
         fetch.await
+    }
+}
+
+#[async_trait]
+impl EvalDependencies for InputSource<'_> {
+    async fn build_imports(&self, derived_paths: Vec<String>) -> Result<(), String> {
+        RefuseDependencies("an input update")
+            .build_imports(derived_paths)
+            .await
+    }
+
+    async fn fetch_input(&self, request: String) -> Result<String, String> {
+        self.fetch(request, Arc::new(NoProgress)).await
     }
 }
 

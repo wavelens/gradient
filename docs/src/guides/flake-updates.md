@@ -65,6 +65,7 @@ Supported input types: `github`, `gitlab` and `git`, including `git` over SSH wi
 - Triggers that fire on a commit without a normal evaluation can start both a normal evaluation and an update evaluation. The trigger can start only an update evaluation on an already evaluated commit.
 - A task can have only one active **PR** action for updates to `flake.lock`. The API does not accept a second one.
 - Click **Run** to start an update evaluation alongside the normal evaluation.
+- A new revision of an input can add or change its own inputs. Those inputs get the same `flake.lock` entries as with `nix flake update <input>`. Old entries remain after a failure, and the evaluation can show a warning.
 - Only a Push trigger with `include_flake_inputs` can start update evaluation on a push to the repository of a tracked input. See [Pushes to Flake Inputs](../concepts/triggers.md#pushes-to-flake-inputs).
 
 ```mermaid

@@ -9,15 +9,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use gradient_sources::flake_lock::FlakeLock;
 use gradient_sources::{
-    GitOperationCredentials, SshGitPrivateKeyKnownHostsAndObservations, SubmoduleFetch,
+    DerivationResolver, FlakeEvalTarget, GitOperationCredentials,
+    SshGitPrivateKeyKnownHostsAndObservations, SubmoduleFetch,
 };
 use gradient_types::RepositoryUrl;
 use gradient_types::fetch_source_allowlist_and_request_validation::{
     AllowedFetchRequest, ValidatedFlakeLock, check_flake_input_override_is_remote,
 };
 use gradient_util::sync::Mutex;
-use gradient_wire::messages::{FlakeJob, FlakeSource};
+use gradient_wire::messages::{BumpedInputWire, FlakeJob, FlakeSource};
 use gradient_wire::traits::{EvalProgressSink, InputProgressSink, JobReporter, WorkerStore};
 use gradient_wire::types::{
     EvalProgress, InputFetch, InputFetchState, NixChannelInput, NixChannelInputPinned,
@@ -87,9 +89,11 @@ pub async fn fetch_repository(
     updater: &mut dyn JobReporter,
     credentials: &JobCredentials,
     store: &dyn WorkerStore,
+    resolver: &dyn DerivationResolver,
 ) -> Result<FetchOutcome> {
     let source = ValidatedFlakeSource::of(&job.source)?;
-    fetch_flake_inputs_from_validated_job_source(job, source, updater, credentials, store).await
+    fetch_flake_inputs_from_validated_job_source(job, source, updater, credentials, store, resolver)
+        .await
 }
 
 async fn fetch_flake_inputs_from_validated_job_source(
@@ -98,6 +102,7 @@ async fn fetch_flake_inputs_from_validated_job_source(
     updater: &mut dyn JobReporter,
     credentials: &JobCredentials,
     store: &dyn WorkerStore,
+    resolver: &dyn DerivationResolver,
 ) -> Result<FetchOutcome> {
     let git_credentials = credentials.git_credentials_for_clone_and_fetch();
     let fetched = clone_job_repository_and_update_inputs_with_git_credentials(
@@ -106,6 +111,7 @@ async fn fetch_flake_inputs_from_validated_job_source(
         updater,
         &git_credentials,
         store,
+        resolver,
     )
     .await;
     if let Some(ssh) = &git_credentials.ssh_git_private_key_and_known_hosts {
@@ -132,6 +138,7 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
     updater: &mut dyn JobReporter,
     git_credentials: &GitOperationCredentials,
     store: &dyn WorkerStore,
+    resolver: &dyn DerivationResolver,
 ) -> Result<FetchOutcome> {
     updater.report_fetching().await?;
 
@@ -187,30 +194,55 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
             let (lock_bytes, existing) = flake_files?;
 
             let generated = lock_channels_and_generate_flake(job, existing, &*updater).await?;
-            let (lock, added, generated_flake_pins) = match generated {
-                Some((pins, added)) => (validate_flake_lock(&added, job)?, added, Some(pins)),
+            let (mut lock, added, generated_flake_pins, update) = match generated {
+                Some((pins, added)) => (validate_flake_lock(&added, job)?, added, Some(pins), None),
                 None => {
                     let lock = parse_and_validate_optional_flake_lock(lock_bytes, job)?;
                     if let Some(spec) = &job.input_update
-                        && let Some(updated) =
+                        && let Some(update) =
                             run_input_update(spec, lock.as_ref(), git_credentials, updater).await?
                     {
-                        let (lock, added) = validate_updated_flake_lock(updated, job)?;
-                        (lock, added, None)
+                        let (lock, added) = validate_updated_flake_lock(update.bytes.clone(), job)?;
+                        (lock, added, None, Some(update))
                     } else {
-                        (lock, Vec::new(), None)
+                        (lock, Vec::new(), None, None)
                     }
                 }
             };
 
-            let source_path = super::source::add_git_tree(
-                store,
-                &repository_path,
-                &commit,
-                submodule_commits_by_path,
-                added,
-            )
-            .await?;
+            let add_source = |added| {
+                super::source::add_git_tree(
+                    store,
+                    &repository_path,
+                    &commit,
+                    submodule_commits_by_path.clone(),
+                    added,
+                )
+            };
+            let mut source_path = add_source(added).await?;
+            if let Some(update) = update {
+                let nested =
+                    resolve_nested_lock(&update, job, &source_path, resolver, &*updater).await;
+                let candidate = match nested {
+                    Ok(None) => update.bytes,
+                    Ok(Some((nested_lock, added))) => {
+                        source_path = add_source(added).await?;
+                        let bytes = nested_lock.raw_lock_file_bytes().to_vec();
+                        lock = Some(nested_lock);
+                        bytes
+                    }
+                    Err(error) => {
+                        send_fetch_warnings(updater, &[nested_lock_warning(&error)]).await?;
+                        update.bytes
+                    }
+                };
+                updater
+                    .report_input_update(
+                        String::from_utf8_lossy(&candidate).into_owned(),
+                        update.bumped,
+                    )
+                    .await?;
+            }
             (
                 source_path,
                 flake_root,
@@ -741,13 +773,59 @@ async fn fetch_inputs(
     })
 }
 
+#[derive(Debug)]
+struct LockUpdate {
+    bytes: Vec<u8>,
+    bumped: Vec<BumpedInputWire>,
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn resolve_nested_lock(
+    update: &LockUpdate,
+    job: &FlakeJob,
+    source_path: &str,
+    resolver: &dyn DerivationResolver,
+    updater: &dyn JobReporter,
+) -> Result<Option<(ValidatedFlakeLock, Vec<AddedFile>)>> {
+    let flake_dir = job.flake_dir.as_deref();
+    let eval_target = FlakeEvalTarget {
+        repository: super::eval::with_flake_dir(format!("path:{source_path}"), flake_dir),
+        input_overrides: Vec::new(),
+        nix_evaluation_fetch_url_access: job.nix_evaluation_fetch_url_access.clone(),
+    };
+    let updated_inputs: Vec<String> = update.bumped.iter().map(|b| b.name.clone()).collect();
+    let computed = resolver
+        .compute_flake_lock(
+            &eval_target,
+            updated_inputs.clone(),
+            &InputSource::new(updater),
+        )
+        .await?;
+
+    let current = FlakeLock::parse(&update.bytes)?;
+    let mut nested = FlakeLock::parse(computed.as_bytes())?;
+    nested.copy_updated_locked_attributes(&current, &updated_inputs);
+    if nested == current {
+        return Ok(None);
+    }
+    let bytes = nested.to_bytes()?;
+    let lock = ValidatedFlakeLock::parse(bytes.clone(), flake_dir)?;
+    Ok(Some((lock, vec![flake_lock_entry(job, bytes)])))
+}
+
+fn nested_lock_warning(reason: &anyhow::Error) -> String {
+    format!(
+        "Gradient updated the flake inputs, but Nix failed to lock the inputs of those inputs: {reason:#}. Old entries for them remain in flake.lock."
+    )
+}
+
 #[tracing::instrument(level = "debug", skip_all)]
 async fn run_input_update(
     spec: &gradient_wire::messages::InputUpdateSpec,
     lock: Option<&ValidatedFlakeLock>,
     git_credentials: &GitOperationCredentials,
     updater: &mut dyn JobReporter,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<LockUpdate>> {
     let Some(lock) = lock else {
         anyhow::bail!("input update: flake.lock missing from commit");
     };
@@ -788,25 +866,21 @@ async fn run_input_update(
     let updated_lock = patch
         .edits
         .into_iter()
-        .find(|e| e.path.as_os_str() == "flake.lock")
-        .map(|e| e.contents);
-    let candidate = updated_lock
-        .as_deref()
-        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-        .unwrap_or_default();
-
+        .find(|e| e.path.as_os_str() == "flake.lock");
     let bumped = patch
         .bumped
         .into_iter()
-        .map(|b| gradient_wire::messages::BumpedInputWire {
+        .map(|b| BumpedInputWire {
             name: b.name,
             old_rev: b.old_rev,
             new_rev: b.new_rev,
         })
         .collect();
 
-    updater.report_input_update(candidate, bumped).await?;
-    Ok(updated_lock)
+    Ok(updated_lock.map(|edit| LockUpdate {
+        bytes: edit.contents,
+        bumped,
+    }))
 }
 
 async fn report_input_sources(tracked: &[String], lock: &[u8], updater: &mut dyn JobReporter) {
@@ -1017,6 +1091,7 @@ fn declared_inputs_from_lock(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_test_support::fakes::derivation_resolver::FakeDerivationResolver;
     use gradient_test_support::fakes::job_reporter::{RecordingJobReporter, ReportedEvent};
     use gradient_test_support::fakes::worker_store::FakeWorkerStore;
     use gradient_wire::messages::FlakeStep;
@@ -1046,8 +1121,14 @@ mod tests {
         let credentials = crate::proto::credentials::JobCredentials::default();
         let mut reporter = RecordingJobReporter::new();
 
-        let result =
-            fetch_repository(&job, &mut reporter, &credentials, &FakeWorkerStore::new()).await;
+        let result = fetch_repository(
+            &job,
+            &mut reporter,
+            &credentials,
+            &FakeWorkerStore::new(),
+            &FakeDerivationResolver::new(),
+        )
+        .await;
 
         assert_eq!(reporter.len(), 1);
         assert!(matches!(reporter.events()[0], ReportedEvent::Fetching));
@@ -1073,8 +1154,14 @@ mod tests {
         };
         let credentials = crate::proto::credentials::JobCredentials::default();
         let mut reporter = RecordingJobReporter::new();
-        let result =
-            fetch_repository(&job, &mut reporter, &credentials, &FakeWorkerStore::new()).await;
+        let result = fetch_repository(
+            &job,
+            &mut reporter,
+            &credentials,
+            &FakeWorkerStore::new(),
+            &FakeDerivationResolver::new(),
+        )
+        .await;
         let msg = format!("{:?}", result.err());
         assert!(
             !msg.contains("requires FlakeSource::Repository"),
@@ -1152,8 +1239,15 @@ mod tests {
             },
             other => ValidatedFlakeSource::of(other)?,
         };
-        fetch_flake_inputs_from_validated_job_source(job, source, reporter, credentials, store)
-            .await
+        fetch_flake_inputs_from_validated_job_source(
+            job,
+            source,
+            reporter,
+            credentials,
+            store,
+            &FakeDerivationResolver::new(),
+        )
+        .await
     }
 
     async fn fetch(job: &FlakeJob, store: &FakeWorkerStore) -> Result<FetchOutcome> {
@@ -1181,8 +1275,14 @@ mod tests {
             };
             let mut reporter = RecordingJobReporter::new();
             let store = FakeWorkerStore::new();
-            let result =
-                fetch_repository(&job, &mut reporter, &JobCredentials::default(), &store).await;
+            let result = fetch_repository(
+                &job,
+                &mut reporter,
+                &JobCredentials::default(),
+                &store,
+                &FakeDerivationResolver::new(),
+            )
+            .await;
             assert!(result.is_err(), "{url}");
             assert_eq!(reporter.len(), 0, "{url}");
         }
@@ -1499,6 +1599,98 @@ mod tests {
         let nar = String::from_utf8_lossy(&nar);
         assert!(nar.contains(updated), "{nar}");
         assert!(!nar.contains(committed), "{nar}");
+    }
+
+    fn github_node(repository: &str, revision: char) -> serde_json::Value {
+        let original = serde_json::json!({ "owner": "o", "repo": repository, "type": "github" });
+        let mut locked = original.clone();
+        locked["lastModified"] = 1.into();
+        locked["narHash"] = nar_hash('A').into();
+        locked["rev"] = revision.to_string().repeat(40).into();
+        serde_json::json!({ "locked": locked, "original": original })
+    }
+
+    fn lock_update_of_dep() -> (LockUpdate, serde_json::Value) {
+        let lock = serde_json::json!({
+            "nodes": {
+                "dep": github_node("dep", '2'),
+                "root": { "inputs": { "dep": "dep" } },
+            },
+            "root": "root",
+            "version": 7,
+        });
+        let update = LockUpdate {
+            bytes: lock.to_string().into_bytes(),
+            bumped: vec![BumpedInputWire {
+                name: "dep".into(),
+                old_rev: Some("1".repeat(40)),
+                new_rev: "2".repeat(40),
+            }],
+        };
+        (update, lock)
+    }
+
+    async fn resolve_nested_lock_with(
+        flake_lock: &serde_json::Value,
+    ) -> Result<Option<(ValidatedFlakeLock, Vec<AddedFile>)>> {
+        let job = FlakeJob {
+            flake_dir: Some("nix".into()),
+            ..make_flake_job()
+        };
+        resolve_nested_lock(
+            &lock_update_of_dep().0,
+            &job,
+            "/nix/store/[hash44]-source",
+            &FakeDerivationResolver::new().with_flake_lock(flake_lock.to_string()),
+            &RecordingJobReporter::new(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn nested_inputs_from_nix_join_the_updated_lock_and_updated_inputs_keep_their_attributes()
+    {
+        let (_, updated) = lock_update_of_dep();
+        let mut computed = updated.clone();
+        computed["nodes"]["dep"]["locked"]["ref"] = "main".into();
+        computed["nodes"]["dep"]["inputs"] = serde_json::json!({ "leaf": "leaf" });
+        computed["nodes"]["leaf"] = github_node("leaf", '3');
+
+        let (lock, added) = resolve_nested_lock_with(&computed).await.unwrap().unwrap();
+
+        let nodes = &lock.parsed_json_value()["nodes"];
+        assert_eq!(nodes["leaf"], computed["nodes"]["leaf"]);
+        assert_eq!(nodes["dep"]["inputs"]["leaf"], "leaf");
+        assert_eq!(nodes["dep"]["locked"], updated["nodes"]["dep"]["locked"]);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].path, Path::new("nix/flake.lock"));
+        assert_eq!(added[0].contents, lock.raw_lock_file_bytes());
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_lock_from_nix_adds_no_second_source() {
+        let (_, updated) = lock_update_of_dep();
+
+        let nested = resolve_nested_lock_with(&updated).await.unwrap();
+
+        assert!(nested.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_local_nested_input_from_nix_is_refused() {
+        let (_, mut computed) = lock_update_of_dep();
+        computed["nodes"]["dep"]["inputs"] = serde_json::json!({ "leaf": "leaf" });
+        computed["nodes"]["leaf"] = serde_json::json!({
+            "locked": { "type": "path", "path": "/run/credentials/x", "narHash": nar_hash('A') },
+            "original": { "type": "path", "path": "/run/credentials/x" },
+        });
+
+        let error = resolve_nested_lock_with(&computed).await.unwrap_err();
+
+        assert!(
+            error.downcast_ref::<gradient_types::InputError>().is_some(),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]

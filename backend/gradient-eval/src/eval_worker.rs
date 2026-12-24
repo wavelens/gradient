@@ -286,6 +286,27 @@ fn answer_requests<R: Read, W: Write>(
                         .map(|fingerprint| EvalResponse::FingerprintOk { fingerprint }),
                 )
             }
+            EvalRequest::UpdateNestedInputs {
+                eval_target,
+                updated_inputs,
+            } => {
+                let allowed_uris = eval_target
+                    .nix_evaluation_fetch_url_access
+                    .nix_allowed_uris_from_locked_flake_input_fetch_urls_and_extra_prefixes(
+                        Vec::new(),
+                    );
+                or_err(
+                    ev.set_restrict_eval_and_allowed_uris(allowed_uris.as_deref())
+                        .and_then(|()| {
+                            ev.compute_flake_lock(
+                                &eval_target.repository,
+                                &eval_target.input_overrides,
+                                &updated_inputs,
+                            )
+                        })
+                        .map(|flake_lock| EvalResponse::LockNestedOk { flake_lock }),
+                )
+            }
         };
 
         trace!(kind = response_kind(&resp), "eval worker sending response");
@@ -396,6 +417,9 @@ fn response_kind(resp: &EvalResponse) -> String {
         EvalResponse::ListOk { items, .. } => format!("ListOk({} items)", items.len()),
         EvalResponse::FingerprintOk { fingerprint } => {
             format!("FingerprintOk({})", fingerprint.is_some())
+        }
+        EvalResponse::LockNestedOk { flake_lock } => {
+            format!("LockNestedOk({} bytes)", flake_lock.len())
         }
         EvalResponse::FetchOk { response } => format!("FetchOk({response})"),
         EvalResponse::Stats { delta } => format!("Stats({} thunks)", delta.nr_thunks),

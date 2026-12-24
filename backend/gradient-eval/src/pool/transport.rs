@@ -625,6 +625,27 @@ impl EvalWorker {
         .await
     }
 
+    pub(super) async fn compute_flake_lock(
+        &mut self,
+        eval_target: FlakeEvalTarget,
+        updated_inputs: Vec<String>,
+        dependencies: &dyn EvalDependencies,
+    ) -> Result<String> {
+        self.call(
+            EvalRequest::UpdateNestedInputs {
+                eval_target,
+                updated_inputs,
+            },
+            "UpdateNestedInputs",
+            dependencies,
+            |resp| match resp {
+                EvalResponse::LockNestedOk { flake_lock } => Ok(flake_lock),
+                other => Err(Box::new(other)),
+            },
+        )
+        .await
+    }
+
     pub async fn fetch_input_once(
         mut self,
         request: String,

@@ -370,7 +370,7 @@ fn source_flake_url(job: &FlakeJob, local_flake_path: Option<&str>) -> String {
     }
 }
 
-fn with_flake_dir(flake_ref: String, flake_dir: Option<&str>) -> String {
+pub(super) fn with_flake_dir(flake_ref: String, flake_dir: Option<&str>) -> String {
     match flake_dir {
         None => flake_ref,
         Some(dir) if flake_ref.contains('?') => format!("{flake_ref}&dir={dir}"),

@@ -199,6 +199,21 @@ impl DerivationResolver for WorkerPoolResolver {
             .await
     }
 
+    async fn compute_flake_lock(
+        &self,
+        eval_target: &FlakeEvalTarget,
+        updated_inputs: Vec<String>,
+        dependencies: &dyn EvalDependencies,
+    ) -> Result<String> {
+        self.pool
+            .compute_flake_lock(
+                &eval_target_to_flake_eval_target(eval_target),
+                updated_inputs,
+                &SourceDependencies(dependencies),
+            )
+            .await
+    }
+
     async fn list_flake_derivations(
         &self,
         eval_target: &FlakeEvalTarget,

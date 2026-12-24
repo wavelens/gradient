@@ -23,6 +23,7 @@ pub struct FakeDerivationResolver {
     features: Mutex<HashMap<String, (String, Vec<String>)>>,
     releases: Mutex<usize>,
     fingerprint: Option<String>,
+    flake_lock: Option<String>,
 }
 
 impl FakeDerivationResolver {
@@ -33,6 +34,13 @@ impl FakeDerivationResolver {
     pub fn with_fingerprint(self, fingerprint: impl Into<String>) -> Self {
         Self {
             fingerprint: Some(fingerprint.into()),
+            ..self
+        }
+    }
+
+    pub fn with_flake_lock(self, flake_lock: impl Into<String>) -> Self {
+        Self {
+            flake_lock: Some(flake_lock.into()),
             ..self
         }
     }
@@ -139,6 +147,17 @@ impl DerivationResolver for FakeDerivationResolver {
 
     async fn fingerprint(&self, _eval_target: &FlakeEvalTarget) -> Result<Option<String>> {
         Ok(self.fingerprint.clone())
+    }
+
+    async fn compute_flake_lock(
+        &self,
+        _eval_target: &FlakeEvalTarget,
+        _updated_inputs: Vec<String>,
+        _dependencies: &dyn EvalDependencies,
+    ) -> Result<String> {
+        self.flake_lock
+            .clone()
+            .ok_or_else(|| anyhow!("no fake flake.lock"))
     }
 
     async fn release_evaluators(&self) {

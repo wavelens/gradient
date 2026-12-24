@@ -43,6 +43,17 @@ pub(crate) const LOCKED_INPUT_FETCH_URLS_NIX_EXPRESSION: &str = r#"exported:
   builtins.concatStringsSep " "
     (map (node: builtins.flakeRefToString (fetchAttrs node)) (builtins.filter isFetched nodes))"#;
 
+pub(crate) const LOCKED_INPUT_REVISION_URLS_NIX_EXPRESSION: &str = r#"exported: inputNames:
+  let
+    lock = (builtins.fromJSON exported).lockFile;
+    rootInputs = lock.nodes.${lock.root}.inputs;
+    revisionUrl = name:
+      let locked = lock.nodes.${rootInputs.${name}}.locked;
+      in builtins.flakeRefToString (removeAttrs locked
+        ([ "lastModified" "revCount" ] ++ (if locked.type == "git" then [ ] else [ "ref" ])));
+  in
+  builtins.toJSON (map (name: [ name (revisionUrl name) ]) (builtins.fromJSON inputNames))"#;
+
 pub struct FlakeWalker<'a> {
     cache: EvalCache,
     locked: LockedFlake,
