@@ -16,6 +16,7 @@ use gradient_ci::CiContext;
 use gradient_ci::trigger::{InputUpdateOutcome, maybe_trigger_input_update};
 use gradient_entity::task_trigger as ept;
 use gradient_git_host::ParsedPushEvent;
+use gradient_types::git_host::repository_host;
 use gradient_types::triggers::{TriggerConfig, TriggerType};
 use gradient_types::*;
 use tracing::{info, warn};
@@ -187,12 +188,13 @@ fn input_source_matches_push(
     pushed_branch: &str,
     default_branch: Option<&str>,
 ) -> bool {
-    let Some(source) = repo_identity(source_repository) else {
+    let host_and_identity = |url: &str| repository_host(url).zip(repo_identity(url));
+    let Some(source) = host_and_identity(source_repository) else {
         return false;
     };
     let same_repository = event_repo_urls
         .iter()
-        .any(|url| repo_identity(url).is_some_and(|identity| identity == source));
+        .any(|url| host_and_identity(url).as_ref() == Some(&source));
     let followed_branch = source_branch.or(default_branch);
     same_repository && followed_branch == Some(pushed_branch)
 }
@@ -260,6 +262,17 @@ mod tests {
     fn a_push_to_another_repository_does_not_match() {
         assert!(!input_source_matches_push(
             "https://github.com/NixOS/nixpkgs",
+            Some("nixos-unstable"),
+            &fork_urls(),
+            "nixos-unstable",
+            Some("master"),
+        ));
+    }
+
+    #[test]
+    fn a_push_to_the_same_name_on_another_host_does_not_match() {
+        assert!(!input_source_matches_push(
+            "https://git.example.com/dennis/nixpkgs",
             Some("nixos-unstable"),
             &fork_urls(),
             "nixos-unstable",
