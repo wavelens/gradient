@@ -122,6 +122,14 @@ pub(crate) enum GitHostConnectionRefusal {
     )]
     RepositoryGrantProjectNotInTeam { project: String },
     #[error(
+        "This connection can only grant access for GitHub account {account}. Grants for repositories in {owner} can't happen."
+    )]
+    GrantOwnerNotAppAccount { account: String, owner: String },
+    #[error(
+        "Only project admins and the GitHub user who installed the App can approve this installation."
+    )]
+    NotInstallerOrProjectAdmin,
+    #[error(
         "This Gradient user has no linked GitHub account, so Gradient can't check push access to the repository. Connect a GitHub account under Settings > Profile > Connected Accounts, or ask the instance admin for a repository grant."
     )]
     GitHubAccountNotLinked,
@@ -148,6 +156,7 @@ impl Refusal for GitHostConnectionRefusal {
                 ..
             }
             | Self::GitHubAccountNotLinked
+            | Self::NotInstallerOrProjectAdmin
             | Self::CannotPushToRepository { .. } => RefusalStatus::Forbidden,
             Self::RepositoryNotInInstallation { .. } => RefusalStatus::UnprocessableEntity,
             Self::PushAccessCheckUnavailable { .. } => RefusalStatus::BadGateway,

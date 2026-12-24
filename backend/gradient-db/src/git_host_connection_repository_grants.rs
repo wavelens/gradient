@@ -27,6 +27,10 @@ pub struct GitRepositoryOwnerAndName {
 pub enum GitHostConnectionRepositoryGrantError {
     #[error("No connection to a Git host on the task")]
     NoConnection,
+    #[error(
+        "Approval is pending. Project admins can approve the installation of the GitHub App for this connection on the page for connections to Git hosts."
+    )]
+    InstallationNotApproved,
     #[error("The connection isn't available in the task's project.")]
     ConnectionOwnerDoesNotOwnTaskProject,
     #[error(
@@ -39,6 +43,10 @@ pub enum GitHostConnectionRepositoryGrantError {
     TaskRepositoryUrlOnOtherHostOrOwnerAndNameUnreadable(String),
     #[error("This connection has no grant for this repository in the task's project.")]
     RepositoryGrantMissingForTaskProject,
+    #[error(
+        "The user who created the grant for this repository has no push access on GitHub any more. A user with push access or an admin can grant the repository again."
+    )]
+    GrantCreatorNoPushAccess,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +61,9 @@ pub fn check_git_host_connection_task_repository_access_without_grants(
     repository: &str,
 ) -> Result<GitHostConnectionRepositoryGrantCheck, GitHostConnectionRepositoryGrantError> {
     use GitHostConnectionRepositoryGrantError::*;
+    if connection.pending_approval {
+        return Err(InstallationNotApproved);
+    }
     let needs_grant = match (connection.project, connection.owner_team) {
         (Some(owner), _) if owner == project.id => false,
         (Some(_), _) => return Err(ConnectionOwnerDoesNotOwnTaskProject),
@@ -90,7 +101,7 @@ pub fn check_git_host_connection_task_repository_access_with_grants(
     grants: &[MGitHostConnectionRepositoryGrant],
 ) -> Result<GitRepositoryOwnerAndName, GitHostConnectionRepositoryGrantError> {
     let GitHostConnectionRepositoryGrantCheck {
-        repository: GitRepositoryOwnerAndName { owner, name },
+        repository,
         needs_grant,
     } = check_git_host_connection_task_repository_access_without_grants(
         connection, project, repository,
@@ -98,16 +109,40 @@ pub fn check_git_host_connection_task_repository_access_with_grants(
     let granted = grants.iter().any(|grant| {
         grant.git_host_connection == connection.id
             && grant.project == project.id
-            && grant.repository_owner.eq_ignore_ascii_case(&owner)
-            && grant
-                .repository_name
-                .as_ref()
-                .is_none_or(|granted_name| granted_name.eq_ignore_ascii_case(&name))
+            && grant_covers_repository(grant, &repository)
     });
     if needs_grant && !granted {
         return Err(GitHostConnectionRepositoryGrantError::RepositoryGrantMissingForTaskProject);
     }
-    Ok(GitRepositoryOwnerAndName { owner, name })
+    Ok(repository)
+}
+
+pub fn grant_covers_repository(
+    grant: &MGitHostConnectionRepositoryGrant,
+    repository: &GitRepositoryOwnerAndName,
+) -> bool {
+    grant
+        .repository_owner
+        .eq_ignore_ascii_case(&repository.owner)
+        && grant
+            .repository_name
+            .as_ref()
+            .is_none_or(|granted_name| granted_name.eq_ignore_ascii_case(&repository.name))
+}
+
+pub fn find_write_grant_without_admin_or_auto(
+    connection: &MGitHostConnection,
+    repository: &GitRepositoryOwnerAndName,
+    project_grants: Vec<MGitHostConnectionRepositoryGrant>,
+) -> Option<MGitHostConnectionRepositoryGrant> {
+    let (from_write_access, from_other_source): (Vec<_>, Vec<_>) = project_grants
+        .into_iter()
+        .filter(|grant| grant_covers_repository(grant, repository))
+        .partition(|grant| grant.source == RepositoryGrantSource::WriteAccess);
+    from_write_access
+        .into_iter()
+        .next()
+        .filter(|_| connection.project.is_none() && from_other_source.is_empty())
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +150,7 @@ pub struct GitHostConnectionRepositoryAccessProof {
     connection: MGitHostConnection,
     task: TaskId,
     repository: GitRepositoryOwnerAndName,
+    user_write_access_grant: Option<MGitHostConnectionRepositoryGrant>,
 }
 
 impl GitHostConnectionRepositoryAccessProof {
@@ -128,6 +164,10 @@ impl GitHostConnectionRepositoryAccessProof {
 
     pub fn repository(&self) -> &GitRepositoryOwnerAndName {
         &self.repository
+    }
+
+    pub fn user_write_access_grant(&self) -> Option<&MGitHostConnectionRepositoryGrant> {
+        self.user_write_access_grant.as_ref()
     }
 }
 
@@ -172,6 +212,11 @@ pub async fn load_task_project_and_grants_and_check_given_git_host_connection_fo
             &grants,
         )
         .map(|repository| GitHostConnectionRepositoryAccessProof {
+            user_write_access_grant: find_write_grant_without_admin_or_auto(
+                &connection,
+                &repository,
+                grants,
+            ),
             connection,
             task: task.id,
             repository,
@@ -319,6 +364,16 @@ pub async fn take_over_as_admin_grant<C: ConnectionTrait>(
     let mut taken_over: AGitHostConnectionRepositoryGrant = grant.into();
     taken_over.source = Set(RepositoryGrantSource::Admin);
     taken_over.created_by = Set(Some(admin));
+    taken_over.update(db).await
+}
+
+pub async fn take_over_as_push_grant<C: ConnectionTrait>(
+    db: &C,
+    grant: MGitHostConnectionRepositoryGrant,
+    user: UserId,
+) -> Result<MGitHostConnectionRepositoryGrant, DbErr> {
+    let mut taken_over: AGitHostConnectionRepositoryGrant = grant.into();
+    taken_over.created_by = Set(Some(user));
     taken_over.update(db).await
 }
 

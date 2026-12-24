@@ -5,9 +5,9 @@
  */
 
 use super::git_credentials::HttpsGitCredential;
+use super::recheck_task_write_access;
 use crate::flake_lock::lock::GITHUB_HOST;
 use gradient_db::DbContext;
-use gradient_db::git_host_connection_repository_grants::load_task_git_host_connection_project_and_grants_and_check_repository_access;
 use gradient_types::{MTask, RepositoryUrl, SecretString};
 
 pub(super) async fn add_server_read_credential(
@@ -96,12 +96,7 @@ async fn load_task_installation_and_repository(
     task: &MTask,
 ) -> Option<(i64, String)> {
     task.git_host_connection.as_ref()?;
-    match load_task_git_host_connection_project_and_grants_and_check_repository_access(
-        &ctx.worker_db,
-        task,
-    )
-    .await
-    {
+    match recheck_task_write_access(ctx, task).await {
         Ok(Ok(proof)) => proof
             .connection()
             .github_installation_id

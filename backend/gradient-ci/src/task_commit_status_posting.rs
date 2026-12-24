@@ -18,13 +18,13 @@ use anyhow::{Context, Result, anyhow};
 use gradient_db::evaluations::latest_evaluation_status_of_tasks;
 use gradient_db::git_host_connection_repository_grants::{
     GitHostConnectionRepositoryAccessProof, GitHostConnectionRepositoryGrantError,
-    load_task_git_host_connection_project_and_grants_and_check_repository_access,
 };
 use gradient_db::lookup::by_id;
 use gradient_entity::task_commit_status_post_attempt as post_attempt;
 use gradient_git_host::reporter::{
     CiReport, CiReporter, CiStatus, CommitStatusId, GithubAppReporter,
 };
+use gradient_sources::recheck_task_write_access;
 use gradient_types::ids::TaskCommitStatusPostAttemptId;
 use gradient_types::input::redact_credentials;
 use gradient_types::*;
@@ -60,12 +60,9 @@ pub async fn load_task_git_host_connection(
     else {
         return Ok(None);
     };
-    match load_task_git_host_connection_project_and_grants_and_check_repository_access(
-        &ctx.db.worker_db,
-        &task,
-    )
-    .await
-    .context("check the git host connection of the task")?
+    match recheck_task_write_access(&ctx.db, &task)
+        .await
+        .context("check the git host connection of the task")?
     {
         Ok(allowed) => Ok(Some((task, allowed))),
         Err(GitHostConnectionRepositoryGrantError::NoConnection) => Ok(None),
@@ -121,12 +118,9 @@ pub(crate) async fn build_task_git_host_client(
     ctx: &CiContext,
     task: &MTask,
 ) -> Result<Result<Arc<dyn CiReporter>, GitHostConnectionRepositoryGrantError>> {
-    let allowed = load_task_git_host_connection_project_and_grants_and_check_repository_access(
-        &ctx.db.worker_db,
-        task,
-    )
-    .await
-    .context("check the git host connection of the task")?;
+    let allowed = recheck_task_write_access(&ctx.db, task)
+        .await
+        .context("check the git host connection of the task")?;
     match allowed {
         Ok(allowed) => Ok(Ok(build_git_host_reporter_refusing_other_repositories(
             ctx, &allowed,
@@ -352,25 +346,21 @@ pub async fn post_pending_test_commit_status_for_last_evaluation_and_record_atte
     ctx: &CiContext,
     task: &MTask,
 ) -> Result<post_attempt::Model> {
-    let allowed =
-        match load_task_git_host_connection_project_and_grants_and_check_repository_access(
-            &ctx.db.worker_db,
-            task,
-        )
+    let allowed = match recheck_task_write_access(&ctx.db, task)
         .await
         .context("check the git host connection of the task")?
-        {
-            Ok(allowed) => allowed,
-            Err(GitHostConnectionRepositoryGrantError::NoConnection) => {
-                return Err(CommitStatusTestSendError::NoConnection.into());
-            }
-            Err(refusal) => {
-                return Err(
-                    CommitStatusTestSendError::GitHostConnectionCannotActOnTaskRepository(refusal)
-                        .into(),
-                );
-            }
-        };
+    {
+        Ok(allowed) => allowed,
+        Err(GitHostConnectionRepositoryGrantError::NoConnection) => {
+            return Err(CommitStatusTestSendError::NoConnection.into());
+        }
+        Err(refusal) => {
+            return Err(
+                CommitStatusTestSendError::GitHostConnectionCannotActOnTaskRepository(refusal)
+                    .into(),
+            );
+        }
+    };
     let connection = allowed.connection();
     if !connection.reports_status {
         return Err(CommitStatusTestSendError::ConnectionCannotReportStatus {

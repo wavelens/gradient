@@ -11,8 +11,8 @@ use super::payloads::{
 use crate::audit::Audit;
 use crate::endpoints::git_host_connections::delete_connection_and_enable_task_polling;
 use crate::endpoints::git_host_connections::github_repository_grant::{
-    GITHUB_LOGIN_ISSUER, GitHubPushGrantInputs, RepositoryPushPermission,
-    create_repository_grant_from_github_push_access,
+    GitHubPushGrantInputs, RepositoryPushPermission,
+    create_repository_grant_from_github_push_access, find_user_by_github_id,
 };
 use crate::endpoints::tasks::triggers::replace_default_triggers;
 use crate::error::WebResult;
@@ -20,6 +20,7 @@ use crate::helpers::OptionExt;
 use crate::permissions::{Permission, mask_grants};
 use crate::resource::Resource;
 use anyhow::Context;
+use gradient_ci::github_app_connection::GithubAppConnectionInput;
 use gradient_ci::parse_owner_repo;
 use gradient_db::WebDb;
 use gradient_db::git_host_connection_repository_grants::filter_task_ids_by_git_host_connection_repository_grants;
@@ -71,15 +72,28 @@ pub(super) async fn handle_github_installation(
         return Ok(None);
     };
     let account_login = payload.installation.account.login.as_str();
+    let sender = payload.sender.and_then(|sender| sender.id);
+    let sender_is_known = match sender {
+        Some(sender) => find_user_by_github_id(db, sender).await?.is_some(),
+        None => false,
+    };
     let connection = crate::endpoints::git_host_connections::save_github_app_installation_and_link_tasks_when_new(
         db.inner(),
-        installation_id,
-        Some(account_login),
-        creator.id,
+        GithubAppConnectionInput {
+            installation_id,
+            account_login: Some(account_login),
+            installer_github_user_id: sender.and_then(|sender| i64::try_from(sender).ok()),
+            approved: sender_is_known,
+            creator: creator.id,
+        },
         Default::default(),
     )
     .await
     .inspect_err(|e| warn!(error = %e, installation_id, "Failed to save the connection to the Git host for the installation of the GitHub App."))?;
+    if connection.pending_approval {
+        info!(installation_id, connection = %connection.id, "Saved the GitHub App installation. There's no Gradient user linked to the GitHub account that installed the App. Approval is pending.");
+        return Ok(None);
+    }
     info!(installation_id, connection = %connection.id, account_login, "Stored a connection to the git host for the installation of the GitHub App.");
     Ok(Some(connection))
 }
@@ -160,13 +174,7 @@ pub(super) async fn link_installed_repositories(
     let Some(installer) = installer else {
         return Ok(());
     };
-    let Some(user) = gradient_db::user_identities::user_by_identity(
-        db,
-        GITHUB_LOGIN_ISSUER,
-        &installer.to_string(),
-    )
-    .await?
-    else {
+    let Some(user) = find_user_by_github_id(db, installer).await? else {
         return Ok(());
     };
     let installed: Vec<String> = repositories
@@ -218,20 +226,13 @@ pub(crate) fn repo_identity(url: &str) -> Option<String> {
     parse_owner_repo(url).map(|(owner, repo)| format!("{owner}/{repo}").to_ascii_lowercase())
 }
 
-/// A connection to a Git host that many tasks share can otherwise fan out to sibling tasks. An empty URL list can match every task.
 pub(super) fn event_repo_matches_task(event_repo_urls: &[String], task_repository: &str) -> bool {
-    let mut keys = event_repo_urls
-        .iter()
-        .filter_map(|u| repo_identity(u))
-        .peekable();
-    if keys.peek().is_none() {
-        return true;
-    }
-
-    match repo_identity(task_repository) {
-        Some(target) => keys.any(|k| k == target),
-        None => false,
-    }
+    repo_identity(task_repository).is_some_and(|target| {
+        event_repo_urls
+            .iter()
+            .filter_map(|url| repo_identity(url))
+            .any(|identity| identity == target)
+    })
 }
 
 pub(super) fn task_serves_repository(task_repository: &str, owner: &str, repo: &str) -> bool {
@@ -255,6 +256,10 @@ pub(super) async fn resolve_github_app_targets(
         );
         return Ok(Vec::new());
     };
+    if connection.pending_approval {
+        info!(installation_id, connection = %connection.id, "Ignored the event because the installation of the GitHub App still had no approval.");
+        return Ok(Vec::new());
+    }
     if !ip_allowed(
         client_ip,
         connection.allowed_ips.as_deref().unwrap_or_default(),
@@ -302,11 +307,13 @@ mod tests {
     }
 
     #[test]
-    fn event_repo_empty_urls_match_every_task() {
-        assert!(event_repo_matches_task(
-            &[],
-            "https://github.com/NuschtOS/search"
-        ));
+    fn an_event_without_a_readable_repository_address_matches_no_task() {
+        for event in [vec![], vec!["not-a-url".to_string()]] {
+            assert!(!event_repo_matches_task(
+                &event,
+                "https://github.com/NuschtOS/search"
+            ));
+        }
     }
 
     #[test]

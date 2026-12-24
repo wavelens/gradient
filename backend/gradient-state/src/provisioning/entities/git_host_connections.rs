@@ -210,6 +210,7 @@ impl<'a> StateApplicator<'a> {
                 active.auto_add_task_defaults = Set(auto_add_task_defaults);
                 active.created_by = Set(created_by_id);
                 active.managed = Set(true);
+                active.pending_approval = Set(false);
                 active.update(self.db).await?;
                 tracing::info!(%label, "Updated the managed connection to the Git host.");
             } else {
@@ -240,6 +241,8 @@ impl<'a> StateApplicator<'a> {
                     auto_add_project_id,
                     auto_add_task_defaults,
                     oauth2_sign_in: state_connection.oauth2_sign_in,
+                    pending_approval: false,
+                    installer_github_user_id: None,
                 }
                 .into_active_model()
                 .insert(self.db)

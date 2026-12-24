@@ -331,6 +331,7 @@ pub(crate) async fn summaries(
                 .github_installation_id
                 .is_some()
                 .then(|| connection.auto_add_task_defaults.clone()),
+            pending_approval: connection.pending_approval,
         });
     }
     Ok(out)

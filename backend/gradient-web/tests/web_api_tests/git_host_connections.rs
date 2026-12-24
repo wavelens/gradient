@@ -1477,42 +1477,121 @@ async fn view_members_see_connection_health_and_repository_fit_in_the_project_li
 }
 
 #[tokio::test]
-async fn a_github_app_installation_names_its_installation_id_in_the_list() {
+async fn the_list_names_the_github_account_only_with_a_grant_or_a_repository_of_the_account() {
     let s = create_test_database_with_project_membership_for_role(rows::view_role()).await;
-    insert_test_git_host_connection(
-        &s,
-        git_host_connection::Model {
-            id: GitHostConnectionId::now_v7(),
-            name: "github-acme".into(),
-            display_name: "GitHub".into(),
-            git_host_type: GitHostType::GitHub,
-            receives_events: true,
-            reports_status: true,
-            github_installation_id: Some(4242),
-            account_login: Some("acme".into()),
-            created_by: user_id(),
-            created_at: test_date(),
-            ..Default::default()
+    let connection =
+        insert_test_git_host_connection(&s, make_instance_github_app_connection()).await;
+    let listed_installation = async |query: &str| {
+        let res = s
+            .server
+            .get(&format!("{TEST_PROJECT_GIT_HOST_CONNECTIONS_PATH}{query}"))
+            .add_header("authorization", &s.auth)
+            .await;
+        res.assert_status_ok();
+        let entry = res.json::<Value>()["message"][0].clone();
+        assert_eq!(entry["github_installation_id"], 4242, "{entry}");
+        (entry["name"].clone(), entry["account_login"].clone())
+    };
+    let named = (json!("github-acme"), json!("acme"));
+    let unnamed = (json!("github-4242"), Value::Null);
+
+    assert_eq!(listed_installation("").await, unnamed);
+    assert_eq!(
+        listed_installation("?repository=https://github.com/other/app").await,
+        unnamed
+    );
+    assert_eq!(
+        listed_installation("?repository=https://github.com/acme/app").await,
+        named
+    );
+    gradient_db::git_host_connection_repository_grants::insert(
+        &s.db.connection(),
+        gradient_db::git_host_connection_repository_grants::NewGitHostConnectionRepositoryGrant {
+            connection: connection.id,
+            project: project_id(),
+            repository_owner: "acme",
+            repository_name: Some("app"),
+            source: Default::default(),
+            created_by: None,
         },
     )
-    .await;
-
-    let res = s
-        .server
-        .get(TEST_PROJECT_GIT_HOST_CONNECTIONS_PATH)
-        .add_header("authorization", &s.auth)
-        .await;
-
-    res.assert_status_ok();
-    let list = res.json::<Value>()["message"].clone();
-    let installation = list
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["name"] == "github-acme")
-        .unwrap_or_else(|| panic!("{list}"));
-    assert_eq!(installation["github_installation_id"], 4242);
+    .await
+    .unwrap();
+    assert_eq!(listed_installation("").await, named);
     s.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_waiting_installation_is_hidden_until_its_installer_or_a_project_admin_approves_it() {
+    for (role, installer_github_user_id, may_approve) in [
+        (rows::admin_role(), None, true),
+        (rows::view_role(), Some(4242), true),
+        (rows::write_role(), Some(1), false),
+        (rows::write_role(), None, false),
+    ] {
+        let is_admin = role.id == rows::admin_role().id;
+        let s = create_test_database_with_project_membership_for_role(role).await;
+        link_github_login_to_test_user(&s).await;
+        let connection = insert_test_git_host_connection(
+            &s,
+            git_host_connection::Model {
+                pending_approval: true,
+                installer_github_user_id,
+                ..make_instance_github_app_connection()
+            },
+        )
+        .await;
+        let get = async |path: &str| {
+            s.server
+                .get(path)
+                .add_header("authorization", &s.auth)
+                .await
+        };
+        let approve = async |installation_path: &str| {
+            s.server
+                .post(&format!(
+                    "/api/v1/projects/test-project/github-app-installations/{installation_path}"
+                ))
+                .add_header("authorization", &s.auth)
+                .await
+        };
+        const WAITING: &str = "/api/v1/projects/test-project/github-app-installations";
+
+        let usable = get(TEST_PROJECT_GIT_HOST_CONNECTIONS_PATH).await;
+        assert_eq!(usable.json::<Value>()["message"], json!([]));
+        let waiting = get(WAITING).await;
+        if is_admin {
+            let entry = waiting.json::<Value>()["message"][0].clone();
+            assert_eq!(entry["github_installation_id"], 4242, "{entry}");
+            assert_eq!(entry["account_login"], Value::Null, "{entry}");
+        } else {
+            waiting.assert_status_forbidden();
+        }
+
+        approve("77/approve").await.assert_status_not_found();
+        let as_installer = approve("4242/approve?require_installer=true").await;
+        assert_eq!(
+            as_installer.status_code().is_success(),
+            installer_github_user_id == Some(4242)
+        );
+        let first = approve("4242/approve").await;
+        if may_approve {
+            first.assert_status_ok();
+            approve("4242/approve").await.assert_status_ok();
+        } else {
+            first.assert_status_forbidden();
+        }
+        let stored =
+            s.db.find::<git_host_connection::Entity>(connection.id)
+                .await
+                .unwrap();
+        assert_eq!(stored.pending_approval, !may_approve);
+        if may_approve && is_admin {
+            let left = get(WAITING).await;
+            assert_eq!(left.json::<Value>()["message"], json!([]));
+        }
+        s.db.finish().await;
+    }
 }
 
 #[tokio::test]

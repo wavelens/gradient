@@ -10,6 +10,7 @@ use serde::Deserialize;
 pub(super) struct GitHubInstallationPayload {
     pub(super) action: String,
     pub(super) installation: GitHubInstallation,
+    pub(super) sender: Option<GitHubSender>,
 }
 
 #[derive(Deserialize)]
@@ -36,8 +37,8 @@ pub(super) struct GitHubInstallationRepositoriesPayload {
 }
 
 #[derive(Deserialize)]
-struct GitHubSender {
-    id: Option<u64>,
+pub(super) struct GitHubSender {
+    pub(super) id: Option<u64>,
 }
 
 impl GitHubInstallationRepositoriesPayload {

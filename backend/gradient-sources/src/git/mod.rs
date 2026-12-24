@@ -16,6 +16,7 @@ mod git_repository_limits;
 mod git_transport_registration;
 mod github_read_token;
 mod guarded_git_network_connections;
+mod recheck_write_grant_creator_push_access;
 mod remote;
 mod ssh;
 mod submodules;
@@ -51,6 +52,7 @@ pub(crate) use git_repository_limits::UnpackedRepositoryTotals;
 pub use git_transport_registration::initialize_libgit2_once;
 pub use github_read_token::add_worker_read_credential;
 pub use guarded_git_network_connections::set_default_git_http_client;
+pub use recheck_write_grant_creator_push_access::recheck_task_write_access;
 pub use remote::BranchHead;
 
 pub fn is_valid_branch_name(name: &str) -> bool {

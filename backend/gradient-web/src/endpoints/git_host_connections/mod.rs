@@ -7,6 +7,7 @@
 //! Secrets and access tokens stay encrypted at rest. Responses show only has_secret and has_access_token.
 
 pub mod admin;
+pub mod github_app_installation_approval;
 pub(crate) mod github_repository_grant;
 pub mod project;
 pub mod project_gitea_oauth2_connection;
@@ -33,10 +34,11 @@ use anyhow::Context;
 pub use gradient_api_types::{
     CreateGitHostConnectionRequest, GitHostConnectionResponse, GitHostConnectionSummary,
     GitHostConnectionTaskResponse, GitHostConnectionTestResponse, IncomingWebhookDeliveryResponse,
-    PatchGitHostConnectionRequest, RepositoryFit,
+    PatchGitHostConnectionRequest, PendingInstallation, RepositoryFit,
 };
 use gradient_ci::CiContext;
 use gradient_ci::actions::{encrypt_secret_with_file, new_webhook_secret};
+use gradient_ci::github_app_connection::GithubAppConnectionInput;
 use gradient_db::git_host_connections::{self as connections, GitHostConnectionOwnerByDatabaseId};
 use gradient_db::lookup::{by_id, lock_for_admin_change};
 use gradient_git_host::repository_fit::GitHostConnectionAddress;
@@ -153,21 +155,17 @@ pub(crate) async fn insert_and_link_fitting_tasks(
 
 pub(crate) async fn save_github_app_installation_and_link_tasks_when_new(
     db: &sea_orm::DatabaseConnection,
-    installation_id: i64,
-    account_login: Option<&str>,
-    creator: UserId,
+    installation: GithubAppConnectionInput<'_>,
     auto_add_settings: AutoAddSettingsChange,
 ) -> WebResult<MGitHostConnection> {
     let txn = db.begin().await?;
     let saved =
         gradient_ci::github_app_connection::upsert_github_app_installation_git_host_connection(
             &txn,
-            installation_id,
-            account_login,
-            creator,
+            installation,
         )
         .await?;
-    if saved.inserted {
+    if saved.newly_approved {
         link_fitting_tasks_without_connection(&txn, &saved.connection).await?;
     }
     let connection = auto_add_settings
@@ -400,9 +398,13 @@ async fn create_github_app_connection(
     let scans_repositories = auto_add_settings.scans_repositories();
     let connection = save_github_app_installation_and_link_tasks_when_new(
         ci.db.web_db.inner(),
-        installation_id,
-        Some(&account),
-        reader.user.id,
+        GithubAppConnectionInput {
+            installation_id,
+            account_login: Some(&account),
+            installer_github_user_id: None,
+            approved: true,
+            creator: reader.user.id,
+        },
         auto_add_settings,
     )
     .await?;
@@ -474,6 +476,8 @@ pub(crate) async fn create(
         reports_status: body.reports_status,
         github_installation_id: None,
         account_login: None,
+        installer_github_user_id: None,
+        pending_approval: false,
         created_by: user,
         created_at: gradient_types::now(),
         managed: false,

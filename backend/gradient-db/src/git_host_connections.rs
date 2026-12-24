@@ -9,8 +9,8 @@ use gradient_entity::task_commit_status_post_attempt as post_attempt;
 use gradient_types::*;
 use sea_orm::sea_query::{Condition, Expr, ExprTrait, Query};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
+    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +74,7 @@ pub async fn list_git_host_connections_available_to_project<C: ConnectionTrait>(
     }
     EGitHostConnection::find()
         .filter(available)
+        .filter(CGitHostConnection::PendingApproval.eq(false))
         .order_by_asc(CGitHostConnection::Name)
         .all(db)
         .await
@@ -124,6 +125,29 @@ pub async fn by_github_installation_id<C: ConnectionTrait>(
         .filter(CGitHostConnection::GithubInstallationId.eq(installation_id))
         .one(db)
         .await
+}
+
+const PENDING_INSTALLATION_LIST_LIMIT: u64 = 100;
+
+pub async fn pending_approval_of_github_app<C: ConnectionTrait>(
+    db: &C,
+) -> Result<Vec<MGitHostConnection>, DbErr> {
+    EGitHostConnection::find()
+        .filter(CGitHostConnection::PendingApproval.eq(true))
+        .filter(CGitHostConnection::GithubInstallationId.is_not_null())
+        .order_by_desc(CGitHostConnection::CreatedAt)
+        .limit(PENDING_INSTALLATION_LIST_LIMIT)
+        .all(db)
+        .await
+}
+
+pub async fn approve_waiting_installation_connection<C: ConnectionTrait>(
+    db: &C,
+    connection: MGitHostConnection,
+) -> Result<MGitHostConnection, DbErr> {
+    let mut approved = connection.into_active_model();
+    approved.pending_approval = Set(false);
+    approved.update(db).await
 }
 
 pub async fn write_all_columns_of_git_host_connection<C: ConnectionTrait>(

@@ -102,6 +102,8 @@ pub struct Model {
     #[sea_orm(column_type = "JsonBinary")]
     pub auto_add_task_defaults: AutoAddedTaskDefaults,
     pub oauth2_sign_in: bool,
+    pub pending_approval: bool,
+    pub installer_github_user_id: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -159,6 +161,8 @@ impl std::fmt::Debug for Model {
             .field("last_refused_signature_at", &self.last_refused_signature_at)
             .field("auto_add_project_id", &self.auto_add_project_id)
             .field("auto_add_task_defaults", &self.auto_add_task_defaults)
+            .field("pending_approval", &self.pending_approval)
+            .field("installer_github_user_id", &self.installer_github_user_id)
             .finish()
     }
 }

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::github_repository_grant::owner_is_installation_account;
 use super::{
     GitHostConnectionRefusal, audit_log_owner_of_git_host_connection,
     link_fitting_tasks_with_repository_grant, load_of_owner,
@@ -187,6 +188,16 @@ pub(crate) async fn create(
     validate_repository_owner_length_and_url_path_segment(&body.repository_owner)?;
     if let Some(name) = &body.repository_name {
         validate_repository_name(name)?;
+    }
+    if let Some(account) = &connection.account_login
+        && connection.github_installation_id.is_some()
+        && !owner_is_installation_account(&connection, &body.repository_owner)
+    {
+        return Err(GitHostConnectionRefusal::GrantOwnerNotAppAccount {
+            account: account.clone(),
+            owner: body.repository_owner.clone(),
+        }
+        .into());
     }
     let project = gradient_db::projects::by_name(db, &body.project).await?;
     let project = match owner {

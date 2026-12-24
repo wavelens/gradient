@@ -1954,7 +1954,7 @@ async fn send_installation_created_event(server: &TestServer, secret: &str) {
     let body = serde_json::to_vec(&json!({
         "action": "created",
         "installation": { "id": 9999, "account": { "login": "gh-org" } },
-        "sender": { "login": "some-user" },
+        "sender": { "id": 4242, "login": "some-user" },
     }))
     .unwrap();
     let signature = format!(
@@ -2267,6 +2267,29 @@ async fn a_new_github_app_installation_leaves_a_task_of_declarative_state_alone(
     let task = db.find::<task::Entity>(task_id()).await.unwrap();
     assert_eq!(task.git_host_connection, None);
     assert!(!task.report_status);
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn an_installation_waits_for_approval_until_its_installer_has_a_gradient_account() {
+    let secret = "github-webhook-secret";
+    let (db, server) = database_and_github_app_server_with_task(false, secret).await;
+    let pending_and_installer = async || {
+        db.rows::<git_host_connection::Entity>()
+            .await
+            .iter()
+            .map(|row| (row.pending_approval, row.installer_github_user_id))
+            .collect::<Vec<_>>()
+    };
+
+    send_installation_created_event(&server, secret).await;
+    assert_eq!(pending_and_installer().await, [(true, Some(4242))]);
+
+    gradient_db::user_identities::insert(&db.connection(), user_id(), "https://github.com", "4242")
+        .await
+        .unwrap();
+    send_installation_created_event(&server, secret).await;
+    assert_eq!(pending_and_installer().await, [(false, Some(4242))]);
     db.finish().await;
 }
 

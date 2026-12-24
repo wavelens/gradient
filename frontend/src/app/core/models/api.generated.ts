@@ -1696,6 +1696,7 @@ export interface GitHostConnectionSummary {
   repository_fit?: RepositoryFit | null;
   auto_add_project?: string | null;
   auto_add_task_defaults?: AutoAddedTaskDefaults | null;
+  pending_approval?: boolean;
 }
 
 export interface GitHostConnectionTaskResponse {
@@ -2534,6 +2535,12 @@ export interface PendingForkCommit {
   author: string;
   commit: string;
   commit_message?: string | null;
+  created_at: string;
+}
+
+export interface PendingInstallation {
+  github_installation_id: number;
+  account_login?: string | null;
   created_at: string;
 }
 

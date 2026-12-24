@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::github_app_installation_approval::is_installer_github_user;
 use super::github_repository_grant::{
     is_instance_owned_github_app_connection, owner_is_installation_account, user_has_github_login,
 };
@@ -28,12 +29,15 @@ use gradient_core::ServerState;
 use gradient_db::git_host_connection_repository_grants::{
     check_git_host_connection_task_repository_access_with_grants,
     check_git_host_connection_task_repository_access_without_grants, of_connection_and_project,
+    of_project,
 };
 use gradient_db::git_host_connections::{
     GitHostConnectionOwnerByDatabaseId as Owner, list_git_host_connections_available_to_project,
 };
+use gradient_db::user_identities::linked_github_user_id;
 use gradient_types::*;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(crate) async fn available_summaries(
@@ -81,7 +85,62 @@ pub(crate) async fn available_summaries(
             connection,
         });
     }
-    super::summaries(db, reader, options, rows).await
+    let hidden = hidden_account_connection_ids(db, reader, options, project, &rows).await?;
+    let mut summaries = super::summaries(db, reader, options, rows).await?;
+    for summary in &mut summaries {
+        if hidden.contains(&summary.id) {
+            remove_github_account_fields(summary);
+        }
+    }
+    Ok(summaries)
+}
+
+async fn hidden_account_connection_ids(
+    db: &impl sea_orm::ConnectionTrait,
+    reader: &GitHostConnectionReaderScope<'_>,
+    options: &SummaryOptions<'_>,
+    project: &MProject,
+    rows: &[ConnectionToSummarize],
+) -> WebResult<HashSet<GitHostConnectionId>> {
+    let mut hidden: HashSet<GitHostConnectionId> = rows
+        .iter()
+        .map(|row| &row.connection)
+        .filter(|connection| is_instance_owned_github_app_connection(connection))
+        .map(|connection| connection.id)
+        .collect();
+    if hidden.is_empty() || reader.user.superuser {
+        return Ok(HashSet::new());
+    }
+    for grant in of_project(db, project.id).await? {
+        hidden.remove(&grant.git_host_connection);
+    }
+    let github_user_id = linked_github_user_id(db, reader.user.id).await?;
+    let requested_owner = options
+        .repository
+        .and_then(parse_owner_repo)
+        .map(|(owner, _)| owner);
+    for ConnectionToSummarize { connection, .. } in rows {
+        let requested = requested_owner
+            .as_deref()
+            .is_some_and(|owner| owner_is_installation_account(connection, owner));
+        if requested || is_installer_github_user(connection, github_user_id) {
+            hidden.remove(&connection.id);
+        }
+    }
+    Ok(hidden)
+}
+
+fn remove_github_account_fields(summary: &mut GitHostConnectionSummary) {
+    if !summary.managed
+        && let Some(installation_id) = summary.github_installation_id
+    {
+        summary.name = format!("github-{installation_id}");
+    }
+    summary.account_login = None;
+    summary.refused_signature_count = 0;
+    summary.last_refused_signature_at = None;
+    summary.auto_add_project = None;
+    summary.auto_add_task_defaults = None;
 }
 
 #[derive(Deserialize, Debug, utoipa::IntoParams)]

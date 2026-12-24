@@ -34,6 +34,19 @@ pub async fn of_user<C: ConnectionTrait>(
         .await
 }
 
+pub const GITHUB_LOGIN_ISSUER: &str = "https://github.com";
+
+pub async fn linked_github_user_id<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+) -> Result<Option<u64>, DbErr> {
+    Ok(of_user(db, user)
+        .await?
+        .iter()
+        .find(|identity| identity.issuer.trim_end_matches('/') == GITHUB_LOGIN_ISSUER)
+        .and_then(|identity| identity.subject.parse().ok()))
+}
+
 pub async fn insert<C: ConnectionTrait>(
     db: &C,
     user: UserId,

@@ -210,6 +210,12 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                     git_host_connections::project::test_project_git_host_connection
                 ))
                 .routes(routes!(
+                    git_host_connections::github_app_installation_approval::list_installations_awaiting_approval
+                ))
+                .routes(routes!(
+                    git_host_connections::github_app_installation_approval::approve_installation
+                ))
+                .routes(routes!(
                     git_host_connections::project_gitea_oauth2_connection::redirect_signed_in_browser_to_git_host_for_project_oauth_approval
                 ))
                 .routes(routes!(

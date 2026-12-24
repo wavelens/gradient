@@ -13,15 +13,15 @@ use gradient_db::git_host_connection_repository_grants::{
     GitHostConnectionRepositoryGrantCheck, GitRepositoryOwnerAndName,
     NewGitHostConnectionRepositoryGrant,
     check_git_host_connection_task_repository_access_with_grants,
-    check_git_host_connection_task_repository_access_without_grants, of_connection_and_project,
+    check_git_host_connection_task_repository_access_without_grants,
+    find_write_grant_without_admin_or_auto, of_connection_and_project, take_over_as_push_grant,
 };
+use gradient_db::user_identities::{GITHUB_LOGIN_ISSUER, linked_github_user_id};
 use gradient_git_host::github_app::UserPushAccess;
 use gradient_types::events::audit::Action;
 use gradient_types::*;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use sea_orm::{TransactionSession, TransactionTrait};
-
-pub(crate) const GITHUB_LOGIN_ISSUER: &str = "https://github.com";
 
 pub(crate) trait RepositoryPushPermission {
     async fn user_can_push(
@@ -78,6 +78,24 @@ pub(crate) struct GitHubPushGrantInputs<'a, P: RepositoryPushPermission> {
     pub(crate) user: UserId,
 }
 
+impl<P: RepositoryPushPermission> GitHubPushGrantInputs<'_, P> {
+    async fn can_push(
+        &self,
+        installation_id: i64,
+        github_user_id: u64,
+        repository: &GitRepositoryOwnerAndName,
+    ) -> anyhow::Result<UserPushAccess> {
+        self.github
+            .user_can_push(
+                installation_id,
+                github_user_id,
+                &repository.owner,
+                &repository.name,
+            )
+            .await
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum RepositoryGrantCreationOutcome {
     GrantExists,
@@ -114,23 +132,23 @@ pub(crate) fn repo_owner_has_github_app_installation(
     })
 }
 
-pub(crate) fn is_github_login(identity: &MUserIdentity) -> bool {
-    identity.issuer.trim_end_matches('/') == GITHUB_LOGIN_ISSUER
-}
-
-pub(crate) fn github_user_id_from_logins(identities: &[MUserIdentity]) -> Option<u64> {
-    identities
-        .iter()
-        .find(|identity| is_github_login(identity))
-        .and_then(|identity| identity.subject.parse().ok())
+pub(crate) async fn find_user_by_github_id(
+    db: &impl sea_orm::ConnectionTrait,
+    github_user_id: u64,
+) -> Result<Option<MUser>, sea_orm::DbErr> {
+    gradient_db::user_identities::user_by_identity(
+        db,
+        GITHUB_LOGIN_ISSUER,
+        &github_user_id.to_string(),
+    )
+    .await
 }
 
 pub(crate) async fn user_has_github_login(
     db: &impl sea_orm::ConnectionTrait,
     user: UserId,
 ) -> WebResult<bool> {
-    let identities = gradient_db::user_identities::of_user(db, user).await?;
-    Ok(github_user_id_from_logins(&identities).is_some())
+    Ok(linked_github_user_id(db, user).await?.is_some())
 }
 
 pub(crate) fn linked_account_can_grant(
@@ -181,20 +199,24 @@ pub(crate) async fn create_repository_grant_from_github_push_access(
     )
     .is_ok()
     {
+        let grant_of_other_user =
+            find_write_grant_without_admin_or_auto(connection, &owner_and_name, grants)
+                .filter(|grant| grant.created_by != Some(inputs.user));
+        if let Some(grant) = grant_of_other_user
+            && let Some(github_user_id) = linked_github_user_id(db, inputs.user).await?
+            && let Ok(UserPushAccess::CanPush) = inputs
+                .can_push(installation_id, github_user_id, &owner_and_name)
+                .await
+        {
+            take_over_as_push_grant(db, grant, inputs.user).await?;
+        }
         return Ok(GrantExists);
     }
-    let identities = gradient_db::user_identities::of_user(db, inputs.user).await?;
-    let Some(github_user_id) = github_user_id_from_logins(&identities) else {
+    let Some(github_user_id) = linked_github_user_id(db, inputs.user).await? else {
         return Ok(NoLinkedGithubAccount);
     };
     match inputs
-        .github
-        .user_can_push(
-            installation_id,
-            github_user_id,
-            &owner_and_name.owner,
-            &owner_and_name.name,
-        )
+        .can_push(installation_id, github_user_id, &owner_and_name)
         .await
     {
         Err(error) => return Ok(GitHubRequestFailed(error)),
@@ -391,6 +413,54 @@ mod tests {
         assert!(matches!(again, RepositoryGrantCreationOutcome::GrantExists));
         assert_eq!(github.asked().len(), 1);
         assert_eq!(test_db.rows::<EGrant>().await.len(), 1);
+        test_db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_user_who_can_push_takes_over_the_write_access_grant_of_another_user() {
+        let test_db = TestDatabase::create().await;
+        let db = test_db.connection();
+        let (project, connection) = insert_acme_github_app_connection(&db, true).await;
+        let (grant, _) = create_grant_and_link_tasks(
+            &db.begin().await.unwrap(),
+            &connection,
+            &project,
+            NewGitHostConnectionRepositoryGrant {
+                connection: connection.id,
+                project: project.id,
+                repository_owner: "acme",
+                repository_name: Some("infra"),
+                source: RepositoryGrantSource::WriteAccess,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        gradient_db::rows::insert::<EGrant, _>(&db, grant)
+            .await
+            .unwrap();
+
+        for (answer, creator) in [
+            (UserPushAccess::NoPushAccess, None),
+            (UserPushAccess::CanPush, Some(user_id())),
+        ] {
+            let github = RecordingPushPermission::answering(Some(answer));
+            let outcome =
+                create_grant_from_fake_push(&db, &github, &connection, &project, REPOSITORY).await;
+            assert!(matches!(
+                outcome,
+                RepositoryGrantCreationOutcome::GrantExists
+            ));
+            assert_eq!(github.asked().len(), 1);
+            let grants = test_db.rows::<EGrant>().await;
+            assert_eq!(
+                grants
+                    .iter()
+                    .map(|grant| (grant.source, grant.created_by))
+                    .collect::<Vec<_>>(),
+                [(RepositoryGrantSource::WriteAccess, creator)]
+            );
+        }
         test_db.finish().await;
     }
 

@@ -36,28 +36,51 @@ async fn free_instance_name<C: ConnectionTrait>(
     })
 }
 
+pub struct GithubAppConnectionInput<'a> {
+    pub installation_id: i64,
+    pub account_login: Option<&'a str>,
+    pub installer_github_user_id: Option<i64>,
+    pub approved: bool,
+    pub creator: UserId,
+}
+
 pub struct SavedGitHubAppInstallationConnection {
     pub connection: MGitHostConnection,
-    pub inserted: bool,
+    pub newly_approved: bool,
 }
 
 pub async fn upsert_github_app_installation_git_host_connection<C: ConnectionTrait>(
     txn: &C,
-    installation_id: i64,
-    account_login: Option<&str>,
-    creator: UserId,
+    input: GithubAppConnectionInput<'_>,
 ) -> Result<SavedGitHubAppInstallationConnection, DbErr> {
+    let GithubAppConnectionInput {
+        installation_id,
+        account_login,
+        installer_github_user_id,
+        approved,
+        creator,
+    } = input;
     let existing = git_host_connections::by_github_installation_id(txn, installation_id).await?;
-    let inserted = existing.is_none();
+    let newly_approved = approved
+        && existing
+            .as_ref()
+            .is_none_or(|existing| existing.pending_approval);
     let connection = match existing {
-        Some(existing) => match account_login {
-            Some(login) if existing.account_login.as_deref() != Some(login) => {
-                let mut active = existing.into_active_model();
-                active.account_login = ActiveValue::Set(Some(login.to_owned()));
-                active.update(txn).await?
+        Some(mut existing) => {
+            if newly_approved {
+                existing =
+                    git_host_connections::approve_waiting_installation_connection(txn, existing)
+                        .await?;
             }
-            _ => existing,
-        },
+            match account_login {
+                Some(login) if existing.account_login.as_deref() != Some(login) => {
+                    let mut active = existing.into_active_model();
+                    active.account_login = ActiveValue::Set(Some(login.to_owned()));
+                    active.update(txn).await?
+                }
+                _ => existing,
+            }
+        }
         None => {
             MGitHostConnection {
                 id: GitHostConnectionId::now_v7(),
@@ -70,6 +93,8 @@ pub async fn upsert_github_app_installation_git_host_connection<C: ConnectionTra
                 reports_status: true,
                 github_installation_id: Some(installation_id),
                 account_login: account_login.map(str::to_owned),
+                pending_approval: !approved,
+                installer_github_user_id,
                 created_by: creator,
                 created_at: chrono::Utc::now().naive_utc(),
                 ..Default::default()
@@ -81,7 +106,7 @@ pub async fn upsert_github_app_installation_git_host_connection<C: ConnectionTra
     };
     Ok(SavedGitHubAppInstallationConnection {
         connection,
-        inserted,
+        newly_approved,
     })
 }
 
@@ -104,6 +129,16 @@ mod tests {
         }
     }
 
+    fn acme_installation() -> GithubAppConnectionInput<'static> {
+        GithubAppConnectionInput {
+            installation_id: 42,
+            account_login: Some("Acme-Corp"),
+            installer_github_user_id: None,
+            approved: true,
+            creator: UserId::now_v7(),
+        }
+    }
+
     #[test]
     fn the_name_follows_the_account_login_or_the_installation_id() {
         assert_eq!(
@@ -121,15 +156,11 @@ mod tests {
             .append_query_results([vec![existing.clone()]])
             .into_connection();
 
-        let connection = upsert_github_app_installation_git_host_connection(
-            &db,
-            42,
-            Some("Acme-Corp"),
-            UserId::now_v7(),
-        )
-        .await
-        .unwrap();
-        assert!(!connection.inserted);
+        let connection =
+            upsert_github_app_installation_git_host_connection(&db, acme_installation())
+                .await
+                .unwrap();
+        assert!(!connection.newly_approved);
         assert_eq!(connection.connection.id, existing.id);
     }
 
@@ -141,15 +172,11 @@ mod tests {
             .append_query_results([vec![instance_row("github-42", Some(42))]])
             .into_connection();
 
-        let connection = upsert_github_app_installation_git_host_connection(
-            &db,
-            42,
-            Some("Acme-Corp"),
-            UserId::now_v7(),
-        )
-        .await
-        .unwrap();
-        assert!(connection.inserted);
+        let connection =
+            upsert_github_app_installation_git_host_connection(&db, acme_installation())
+                .await
+                .unwrap();
+        assert!(connection.newly_approved);
         assert_eq!(connection.connection.name, "github-42");
     }
 }

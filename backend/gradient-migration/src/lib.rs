@@ -78,6 +78,7 @@ mod m20270316_000000_git_hosts_add_token_refresh_and_webhook_test_times;
 mod m20270317_000000_git_hosts_add_automatic_start_count;
 mod m20270318_000000_git_hosts_add_base_branch_and_drop_open_pr_state;
 mod m20270319_000000_git_hosts_add_git_credential_hosts_to_project;
+mod m20270320_000000_git_hosts_add_pending_approval_and_installer_github_user_id;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -243,6 +244,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270317_000000_git_hosts_add_automatic_start_count::Migration),
             Box::new(m20270318_000000_git_hosts_add_base_branch_and_drop_open_pr_state::Migration),
             Box::new(m20270319_000000_git_hosts_add_git_credential_hosts_to_project::Migration),
+            Box::new(m20270320_000000_git_hosts_add_pending_approval_and_installer_github_user_id::Migration),
         ]
     }
 }

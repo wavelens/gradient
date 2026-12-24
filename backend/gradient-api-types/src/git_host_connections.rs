@@ -187,6 +187,16 @@ pub struct GitHostConnectionSummary {
     pub repository_fit: Option<RepositoryFit>,
     pub auto_add_project: Option<String>,
     pub auto_add_task_defaults: Option<AutoAddedTaskDefaults>,
+    #[serde(default)]
+    #[schema(required = false, default = false)]
+    pub pending_approval: bool,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, utoipa::ToSchema)]
+pub struct PendingInstallation {
+    pub github_installation_id: i64,
+    pub account_login: Option<String>,
+    pub created_at: chrono::NaiveDateTime,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
