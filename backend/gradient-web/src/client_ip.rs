@@ -45,25 +45,24 @@ pub fn resolve_client_ip(headers: &HeaderMap, peer: IpAddr, trusted_proxies: &[I
         return peer;
     }
 
-    let parsed: Vec<IpAddr> = headers
+    let entries: Vec<Option<IpAddr>> = headers
         .get_all("x-forwarded-for")
         .iter()
-        .filter_map(|line| line.to_str().ok())
-        .flat_map(|line| line.split(','))
-        .filter_map(|s| s.trim().parse().ok())
-        .map(|ip: IpAddr| ip.to_canonical())
+        .flat_map(|line| line.to_str().unwrap_or_default().split(','))
+        .map(|entry| entry.trim().parse().ok().map(normalize))
         .collect();
 
-    if parsed.is_empty() {
-        return peer;
-    }
-
-    for ip in parsed.iter().rev() {
-        if !in_any(*ip, trusted_proxies) {
-            return *ip;
+    let mut nearest_known = peer;
+    for entry in entries.into_iter().rev() {
+        let Some(ip) = entry else {
+            break;
+        };
+        nearest_known = ip;
+        if !in_any(ip, trusted_proxies) {
+            break;
         }
     }
-    parsed[0]
+    nearest_known
 }
 
 fn in_any(ip: IpAddr, nets: &[IpNet]) -> bool {
@@ -150,12 +149,29 @@ mod tests {
     }
 
     #[test]
-    fn malformed_xff_entries_are_skipped() {
+    fn entries_left_of_a_malformed_entry_are_not_used() {
+        let trusted = nets(&["127.0.0.1/32", "10.0.0.0/8"]);
+        for (header, expected) in [
+            ("garbage, 192.0.2.5", "192.0.2.5"),
+            ("192.0.2.5, garbage", "127.0.0.1"),
+            ("192.0.2.5, garbage, 10.0.0.5", "10.0.0.5"),
+        ] {
+            assert_eq!(
+                resolve_client_ip(&headers_with_xff(header), ip("127.0.0.1"), &trusted),
+                ip(expected),
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_not_text_ends_the_search() {
         let trusted = nets(&["127.0.0.1/32"]);
-        let h = headers_with_xff("garbage, 10.0.0.5");
+        let mut h = headers_with_xff("192.0.2.5");
+        h.append("x-forwarded-for", HeaderValue::from_bytes(b"\xff").unwrap());
         assert_eq!(
             resolve_client_ip(&h, ip("127.0.0.1"), &trusted),
-            ip("10.0.0.5")
+            ip("127.0.0.1")
         );
     }
 
