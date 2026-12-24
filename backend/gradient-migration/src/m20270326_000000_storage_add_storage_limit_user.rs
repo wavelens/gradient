@@ -32,26 +32,37 @@ CREATE OR REPLACE FUNCTION public.reassign_storage_limit_user() RETURNS trigger
     AS $$
 BEGIN
     UPDATE public.cached_path stored
-    SET storage_limit_user = (
-        SELECT coalesce(producer.uploaded_by_user, cache.created_by, project.created_by)
-        FROM public.store_path_content_producer producer
-        LEFT JOIN public.cache cache ON cache.id = producer.cache
-        LEFT JOIN public.project project ON project.id = producer.uploading_member_project_id
-        WHERE producer.cached_path = stored.id
-          AND producer.kind IN (1, 2)
-          AND EXISTS (
-              SELECT 1 FROM public.cached_path_signature kept
-              WHERE kept.cached_path = stored.id
-                AND (kept.cache = producer.cache
-                     OR EXISTS (SELECT 1 FROM public.project_cache subscribed
-                                WHERE subscribed.project = producer.uploading_member_project_id
-                                  AND subscribed.cache = kept.cache)))
-        ORDER BY producer.created_at, producer.id
-        LIMIT 1)
-    WHERE stored.id IN (SELECT cached_path FROM deleted_rows)
-      AND stored.storage_limit_user IS NOT NULL
-      AND EXISTS (SELECT 1 FROM public.cached_path_signature kept
-                  WHERE kept.cached_path = stored.id);
+    SET storage_limit_user = remaining.account
+    FROM (
+        SELECT charged.id, coalesce(
+            (SELECT coalesce(producer.uploaded_by_user, cache.created_by, project.created_by)
+             FROM public.store_path_content_producer producer
+             LEFT JOIN public.cache cache ON cache.id = producer.cache
+             LEFT JOIN public.project project ON project.id = producer.uploading_member_project_id
+             WHERE producer.cached_path = charged.id
+               AND producer.kind IN (1, 2)
+               AND EXISTS (
+                   SELECT 1 FROM public.cached_path_signature kept
+                   WHERE kept.cached_path = charged.id
+                     AND (kept.cache = producer.cache
+                          OR EXISTS (SELECT 1 FROM public.project_cache subscribed
+                                     WHERE subscribed.project = producer.uploading_member_project_id
+                                       AND subscribed.cache = kept.cache)))
+             ORDER BY producer.created_at, producer.id
+             LIMIT 1),
+            (SELECT cache.created_by
+             FROM public.cached_path_signature kept
+             JOIN public.cache cache ON cache.id = kept.cache
+             WHERE kept.cached_path = charged.id
+               AND cache.created_by = charged.storage_limit_user
+             LIMIT 1)) AS account
+        FROM public.cached_path charged
+        WHERE charged.id IN (SELECT cached_path FROM deleted_rows)
+          AND charged.storage_limit_user IS NOT NULL
+          AND EXISTS (SELECT 1 FROM public.cached_path_signature kept
+                      WHERE kept.cached_path = charged.id)) remaining
+    WHERE remaining.id = stored.id
+      AND stored.storage_limit_user IS DISTINCT FROM remaining.account;
     RETURN NULL;
 END $$;
 

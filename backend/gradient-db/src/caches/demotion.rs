@@ -372,6 +372,15 @@ pub async fn end_all_upstream_holds(
     }
 }
 
+crate::sql! {
+    LOCK_CACHE_UPLOADED_FILES = "SELECT 1 FROM cached_path cp \
+         WHERE cp.storage_limit_user IS NOT NULL \
+           AND cp.id IN (SELECT held.cached_path FROM cached_path_signature held WHERE held.cache = $1) \
+         ORDER BY cp.hash, cp.id FOR NO KEY UPDATE",
+        params = [CacheId],
+        tier = Sweep;
+}
+
 pub async fn delete_cache_releasing_upstream_holds(
     ctx: &crate::DbContext,
     cache: gradient_entity::cache::Model,
@@ -389,6 +398,8 @@ pub async fn delete_cache_releasing_upstream_holds(
     }
 
     let txn = ctx.worker_db.begin().await?;
+    txn.execute_raw(LOCK_CACHE_UPLOADED_FILES.bind([cache.id.into()]))
+        .await?;
     let mut transitions = Vec::new();
     for row in &upstreams {
         transitions.extend(end_cache_hold(&txn, row.id, None).await?);

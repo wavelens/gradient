@@ -224,6 +224,25 @@ async fn deleted_file_counts_for_other_cache_owner() {
         (size_of_x, size),
         "after the deletion: X counts until its file is deleted"
     );
+
+    let own = CacheId::now_v7();
+    case.sql(&format!(
+        "INSERT INTO cache SELECT (jsonb_populate_record(cache, jsonb_build_object( \
+             'id', '{own}', 'name', 'own', 'created_by', '{}'))).* \
+         FROM cache WHERE id = '{c1}'; \
+         INSERT INTO cached_path_signature SELECT (jsonb_populate_record(kept, \
+             jsonb_build_object('id', uuidv7(), 'cache', '{own}'))).* \
+         FROM cached_path_signature kept WHERE cache = '{c2}'; \
+         DELETE FROM cached_path_signature WHERE cache = '{c2}'",
+        second.id
+    ))
+    .await;
+
+    assert_eq!(
+        used().await,
+        (size_of_x, size),
+        "another cache of the same user still holds the file without an upload into it"
+    );
     case.finish().await;
 }
 
