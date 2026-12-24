@@ -261,6 +261,7 @@ async fn removals_wait_while_a_running_server_has_another_state_file() {
             storage_identity: "s3:bucket".into(),
             secrets_fingerprint: "fingerprint".into(),
             state_file_hash: server.state_file_hash,
+            shared_database_settings: Default::default(),
         }
     };
     let shutdown = Shutdown::new();

@@ -208,7 +208,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server_instance::{ServerInstanceRow, register_server_instance};
+    use crate::server_instance::{
+        ServerInstanceRow, SharedServerSettings, register_server_instance,
+    };
     use gradient_entity::ids::WorkerConnectionId;
     use gradient_entity::server_instance::Model as MServerInstance;
     use gradient_entity::worker_connection::{
@@ -226,6 +228,7 @@ mod tests {
             storage_identity: storage.into(),
             secrets_fingerprint: "fingerprint".into(),
             state_file_hash: None,
+            shared_database_settings: SharedServerSettings::default(),
         }
     }
 
@@ -271,6 +274,7 @@ mod tests {
                 storage_identity: "local:dead".into(),
                 secrets_fingerprint: "fingerprint".into(),
                 state_file_hash: None,
+                shared_database_settings: None,
             },
         )
         .await
@@ -369,6 +373,7 @@ mod tests {
                 storage_identity: "local:other".into(),
                 secrets_fingerprint: "fingerprint".into(),
                 state_file_hash: None,
+                shared_database_settings: None,
             },
         )
         .await
@@ -479,6 +484,7 @@ mod tests {
                 storage_identity: "local:dead".into(),
                 secrets_fingerprint: "fingerprint".into(),
                 state_file_hash: None,
+                shared_database_settings: None,
             },
         )
         .await
@@ -524,6 +530,7 @@ mod tests {
                 storage_identity: "local:dead".into(),
                 secrets_fingerprint: "fingerprint".into(),
                 state_file_hash: None,
+                shared_database_settings: None,
             },
         )
         .await

@@ -27,7 +27,8 @@ pub use state_root::{
 };
 
 use gradient_db::server_instance::{
-    LockedServerInstance, ServerInstanceRow, register_server_instance, store_or_verify_key_hash,
+    LockedServerInstance, ServerInstanceRow, SharedServerSettings,
+    load_differing_settings_and_hosts, register_server_instance, store_or_verify_key_hash,
     wait_for_previous_release_to_stop,
 };
 use gradient_db::{
@@ -488,6 +489,7 @@ pub async fn init_state(
         .map(gradient_state::state_hash_without_local_worker)
         .transpose()
         .map_err(|e| InitError::StateLoad(e.to_string()))?;
+    let shared_settings = SharedServerSettings::from_effective_options(&config.effective_options);
     let server_instance = register_server_instance(
         &db,
         ServerInstanceRow {
@@ -496,11 +498,23 @@ pub async fn init_state(
             version: env!("CARGO_PKG_VERSION").to_owned(),
             secrets_fingerprint,
             state_file_hash: state_file_hash.clone(),
+            shared_database_settings: shared_settings.clone(),
         },
         &shutdown,
     )
     .await
     .map_err(InitError::InstanceRegistrationFailed)?;
+    let other_settings =
+        load_differing_settings_and_hosts(&db, server_instance.id(), &shared_settings)
+            .await
+            .map_err(|e| InitError::Database(e.into()))?;
+    for (host, settings) in &other_settings {
+        tracing::warn!(
+            other_host = %host,
+            settings = %settings.join(", "),
+            "Server instances on the same database operate with different settings on shared data. The latest startup or cleanup can override the values. Use the same values on each server instance."
+        );
+    }
     if let Some(old_key_file) = &cli.secrets.old_crypt_file {
         reencrypt_secrets_with_current_key(&db, old_key_file, &cli.secrets.crypt_file)
             .await
@@ -537,7 +551,15 @@ pub async fn init_state(
     .await
     .map_err(|e| InitError::StateLoad(e.to_string()))?;
 
-    if let Some(max) = cli.eval.keep_evaluations_max() {
+    let other_max_keep = other_settings
+        .iter()
+        .flat_map(|(_, settings)| settings)
+        .any(|setting| setting == SharedServerSettings::EVAL_MAX_KEEP);
+    if other_max_keep {
+        tracing::warn!(
+            "The number of evaluations that a task keeps did not drop to the maximum. Another running server instance has a different maximum value."
+        );
+    } else if let Some(max) = cli.eval.keep_evaluations_max() {
         let capped = ETask::update_many()
             .col_expr(CTask::KeepEvaluations, Expr::value(max))
             .filter(CTask::KeepEvaluations.gt(max))
@@ -664,6 +686,7 @@ mod tests {
                 storage_identity,
                 secrets_fingerprint: "fingerprint".into(),
                 state_file_hash: None,
+                shared_database_settings: None,
             }
             .into_active_model()
             .insert(db)

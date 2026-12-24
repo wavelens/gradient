@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -17,6 +18,7 @@ use gradient_entity::server_instance::{
     Column as CServerInstance, Entity as EServerInstance, Model as MServerInstance,
 };
 use gradient_types::ServerInstanceId;
+use gradient_types::cli::EffectiveConfigOption;
 use gradient_util::shutdown::Shutdown;
 use sea_orm::sea_query::Expr;
 use sea_orm::sqlx::{AssertSqlSafe, PgConnection, query_scalar, raw_sql};
@@ -24,6 +26,7 @@ use sea_orm::{
     ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr,
     EntityTrait, QueryFilter, Select,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{error, info};
 
@@ -72,6 +75,47 @@ pub struct ServerInstanceRow {
     pub storage_identity: String,
     pub secrets_fingerprint: String,
     pub state_file_hash: Option<String>,
+    pub shared_database_settings: SharedServerSettings,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedServerSettings(BTreeMap<String, String>);
+
+impl SharedServerSettings {
+    pub const EVAL_MAX_KEEP: &'static str = "eval-max-keep";
+
+    const FLAGS: [&'static str; 12] = [
+        Self::EVAL_MAX_KEEP,
+        "trust-isolate-projects",
+        "trust-restrict-listings",
+        "trust-require-active-evaluator",
+        "gc-nar-ttl-hours",
+        "gc-nar-upload-grace-hours",
+        "gc-orphan-derivation-hours",
+        "metrics-retention-raw-days",
+        "metrics-retention-minute-days",
+        "metrics-retention-rollup-days",
+        "cache-max-storage-gb",
+        "cache-max-user-storage-gb",
+    ];
+
+    pub fn from_effective_options(options: &[EffectiveConfigOption]) -> Self {
+        Self(
+            options
+                .iter()
+                .filter(|option| Self::FLAGS.contains(&option.flag.as_str()))
+                .filter_map(|option| Some((option.flag.clone(), option.value.clone()?)))
+                .collect(),
+        )
+    }
+
+    fn differing_flags(&self, other: &Self) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|(flag, value)| other.0.get(*flag).is_some_and(|other| other != *value))
+            .map(|(flag, _)| flag.clone())
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -142,6 +186,7 @@ pub async fn register_server_instance(
             storage_identity: row.storage_identity,
             secrets_fingerprint: row.secrets_fingerprint,
             state_file_hash: row.state_file_hash,
+            shared_database_settings: Some(serde_json::to_value(row.shared_database_settings)?),
         },
     )
     .await
@@ -253,6 +298,22 @@ pub async fn find_other_running_servers<C: ConnectionTrait>(
         .filter(CServerInstance::Id.ne(this_server))
         .all(db)
         .await
+}
+
+pub async fn load_differing_settings_and_hosts<C: ConnectionTrait>(
+    db: &C,
+    this_server: ServerInstanceId,
+    settings: &SharedServerSettings,
+) -> Result<Vec<(String, Vec<String>)>, DbErr> {
+    Ok(find_other_running_servers(db, this_server)
+        .await?
+        .into_iter()
+        .filter_map(|other| {
+            let other_settings = serde_json::from_value(other.shared_database_settings?).ok()?;
+            let differing = settings.differing_flags(&other_settings);
+            (!differing.is_empty()).then_some((other.host_name, differing))
+        })
+        .collect())
 }
 
 async fn check_other_server_identity(
@@ -391,6 +452,76 @@ mod tests {
         .exec_without_returning(db)
         .await
         .expect("the sample is written");
+    }
+
+    fn settings(values: [(&str, &str); 2]) -> SharedServerSettings {
+        SharedServerSettings(
+            values
+                .map(|(flag, value)| (flag.to_owned(), value.to_owned()))
+                .into(),
+        )
+    }
+
+    #[test]
+    fn each_shared_setting_is_a_visible_server_option() {
+        for flag in SharedServerSettings::FLAGS {
+            assert!(
+                gradient_types::Cli::options()
+                    .iter()
+                    .any(|option| option.flag == flag && !option.secret),
+                "{flag}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_server_with_other_settings_is_named_with_the_settings() {
+        let db = shape().into_database().await;
+        let conn = db.connection();
+        let shutdown = Shutdown::new();
+        let row = |host: &str, shared_database_settings| ServerInstanceRow {
+            host_name: host.into(),
+            version: "test".into(),
+            storage_identity: "s3:bucket".into(),
+            secrets_fingerprint: "fingerprint".into(),
+            state_file_hash: None,
+            shared_database_settings,
+        };
+        let on_a = settings([("eval-max-keep", "10"), ("gc-nar-ttl-hours", "336")]);
+        let on_b = settings([("eval-max-keep", "30"), ("gc-nar-ttl-hours", "336")]);
+        let a = register_server_instance(&conn, row("a", on_a.clone()), &shutdown)
+            .await
+            .expect("a starts");
+        let b = register_server_instance(&conn, row("b", on_b.clone()), &shutdown)
+            .await
+            .expect("b starts");
+
+        assert_eq!(
+            load_differing_settings_and_hosts(&conn, b.id(), &on_b)
+                .await
+                .expect("the settings are compared"),
+            vec![("a".to_owned(), vec!["eval-max-keep".to_owned()])]
+        );
+        assert_eq!(
+            load_differing_settings_and_hosts(&conn, b.id(), &on_a)
+                .await
+                .expect("the settings are compared"),
+            vec![]
+        );
+
+        a.release_lock_and_close_connection()
+            .await
+            .expect("a stops");
+        assert_eq!(
+            load_differing_settings_and_hosts(&conn, b.id(), &on_b)
+                .await
+                .expect("the settings are compared"),
+            vec![],
+            "a stopped server doesn't count"
+        );
+        shutdown.cancel();
+        drop((a, b));
+        db.finish().await;
     }
 
     #[tokio::test]

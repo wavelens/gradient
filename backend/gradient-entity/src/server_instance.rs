@@ -23,6 +23,8 @@ pub struct Model {
     pub storage_identity: String,
     pub secrets_fingerprint: String,
     pub state_file_hash: Option<String>,
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub shared_database_settings: Option<Json>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

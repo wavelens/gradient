@@ -383,6 +383,7 @@ pub(crate) mod tests {
             storage_identity: "local:test".into(),
             secrets_fingerprint: "test".into(),
             state_file_hash: None,
+            shared_database_settings: None,
         }
     }
 
@@ -711,6 +712,7 @@ pub(crate) mod tests {
                 storage_identity: "local:test".into(),
                 secrets_fingerprint: "test".into(),
                 state_file_hash: None,
+                shared_database_settings: None,
             },
         )
         .await
