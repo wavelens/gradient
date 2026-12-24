@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-mod admit;
+pub(crate) mod admit;
 pub mod api_keys;
 pub(crate) mod binary_cache_browser_redirect;
 pub mod build_log;

@@ -103,7 +103,8 @@ fn create_local_store(base_path: &std::path::Path) -> Result<Arc<dyn ObjectStore
     std::fs::create_dir_all(base_path)
         .with_context(|| format!("create NAR storage directory: {}", base_path.display()))?;
     let store = object_store::local::LocalFileSystem::new_with_prefix(base_path)
-        .context("create local NAR storage")?;
+        .context("create local NAR storage")?
+        .with_fsync(true);
     Ok(Arc::new(TimedStore::new(Arc::new(store), &STATS, &GAUGES)))
 }
 
@@ -547,6 +548,14 @@ impl NarStore {
         self.put_object(self.object_path(hash), data).await
     }
 
+    pub async fn has_object_of_size(&self, hash: &str, size: u64) -> Result<bool> {
+        if self.host_store_and_path_for_key(hash).is_some() {
+            return self.exists(hash).await;
+        }
+        let stored = self.head_object(&self.object_path(hash)).await?;
+        Ok(stored.is_some_and(|object| object.size == size))
+    }
+
     pub async fn exists(&self, hash: &str) -> Result<bool> {
         if let Some((host, path)) = self.host_store_and_path_for_key(hash) {
             return host.store_path_has_gc_root_and_is_valid(&path).await;
@@ -579,14 +588,16 @@ impl NarStore {
         hash: &str,
         reader: R,
     ) -> Result<()> {
-        self.put_reader_at(self.object_path(hash), reader).await
+        self.put_reader_at(self.object_path(hash), reader).await?;
+        self.hot.invalidate(hash);
+        Ok(())
     }
 
-    async fn put_reader_at<R: AsyncRead + Unpin + Send>(
+    pub(crate) async fn put_reader_at<R: AsyncRead + Unpin + Send>(
         &self,
         object: Path,
         mut reader: R,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         const PART_SIZE: usize = 8 * 1024 * 1024;
         const MAX_INFLIGHT_PARTS: usize = 2;
         const READ_CHUNK: usize = 256 * 1024;
@@ -598,16 +609,25 @@ impl NarStore {
             .await
             .context("initiate multipart upload")?;
         let mut upload = WriteMultipart::new_with_chunk_size(multipart, PART_SIZE);
+        let mut written = 0;
         let mut buf = vec![0u8; READ_CHUNK];
         loop {
-            let n = reader
+            let read = reader
                 .read(&mut buf)
                 .await
-                .context("read the object while streaming to storage")?;
+                .context("read the object while streaming to storage");
+            let n = match read {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = upload.abort().await;
+                    return Err(e);
+                }
+            };
             if n == 0 {
                 break;
             }
             upload.write(&buf[..n]);
+            written += n as u64;
             bounded(
                 upload.wait_for_capacity(MAX_INFLIGHT_PARTS),
                 WRITE_STALL_TIMEOUT,
@@ -621,7 +641,7 @@ impl NarStore {
             "finish multipart upload",
         )
         .await?;
-        Ok(())
+        Ok(written)
     }
 
     pub async fn get(&self, hash: &str) -> Result<Option<Vec<u8>>> {
@@ -765,10 +785,10 @@ impl NarStore {
         &self,
         hash: &str,
         reader: R,
-    ) -> Result<ServerWrittenTemporaryNarKey> {
+    ) -> Result<(ServerWrittenTemporaryNarKey, u64)> {
         let upload = self.temporary_upload_object_path_for_store_path_hash(hash);
-        self.put_reader_at(upload.clone(), reader).await?;
-        Ok(ServerWrittenTemporaryNarKey(upload))
+        let size = self.put_reader_at(upload.clone(), reader).await?;
+        Ok((ServerWrittenTemporaryNarKey(upload), size))
     }
 
     async fn move_client_upload_to_server_temporary_key(

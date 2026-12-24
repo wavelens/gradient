@@ -61,19 +61,20 @@ where
     let key = input
         .verified
         .object_storage_key_for_store_path_hash_and_compressed_file_sha256(sp.hash());
-    put_nar_idempotent_reader(nar_storage, &key, reader).await?;
+    put_nar_idempotent_reader(nar_storage, &key, input.verified.file_size(), reader).await?;
     graph.commit_nar(input.to_commit(producer)).await
 }
 
 pub async fn put_nar_idempotent_reader<R>(
     nar_storage: &NarStore,
     key: &str,
+    file_size: u64,
     reader: R,
 ) -> anyhow::Result<bool>
 where
     R: AsyncRead + Unpin + Send,
 {
-    if nar_storage.exists(key).await? {
+    if nar_storage.has_object_of_size(key, file_size).await? {
         return Ok(false);
     }
 
@@ -175,7 +176,7 @@ mod tests {
         store.put(&key, b"OLD".to_vec()).await.unwrap();
 
         assert!(
-            !put_nar_idempotent_reader(&store, &key, &b"NEW"[..])
+            !put_nar_idempotent_reader(&store, &key, 3, &b"NEW"[..])
                 .await
                 .unwrap()
         );
@@ -188,7 +189,7 @@ mod tests {
         let key = key_of(b"NEW");
 
         assert!(
-            put_nar_idempotent_reader(&store, &key, &b"NEW"[..])
+            put_nar_idempotent_reader(&store, &key, 3, &b"NEW"[..])
                 .await
                 .unwrap()
         );
@@ -204,7 +205,7 @@ mod tests {
 
         let second = key_of(b"NEW");
         assert!(
-            put_nar_idempotent_reader(&store, &second, &b"NEW"[..])
+            put_nar_idempotent_reader(&store, &second, 3, &b"NEW"[..])
                 .await
                 .unwrap()
         );

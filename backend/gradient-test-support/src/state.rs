@@ -183,6 +183,7 @@ impl TestState {
                 cache_query_tasks: Arc::new(tokio::sync::Semaphore::new(64)),
                 nar_downloads: Arc::new(tokio::sync::Semaphore::new(16)),
                 file_downloads: Arc::new(tokio::sync::Semaphore::new(16)),
+                upload_request_bodies: Arc::new(tokio::sync::Semaphore::new(16)),
                 upload_admission: gradient_storage::admission::UploadAdmission::new(
                     gradient_storage::admission::Limits {
                         concurrency: 16,

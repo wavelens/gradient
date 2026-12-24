@@ -199,6 +199,8 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Cache admins get at most one mail per day about subscription requests of the same user. A user can have 20 open requests.
 - Each server handles at most 64 file downloads and file listings from stored paths at a time. Further requests wait 30 seconds and then get `503` with `Retry-After`.
 - Stored paths with a file path longer than 4096 bytes have no file listing and no single file downloads.
+- Servers accept at most 64 concurrent uploads over HTTP. Additional uploads wait 30 seconds and then receive `503` with `Retry-After`. Uploads end with an error after 60 seconds without data, or with an average speed below 16 KiB/s after the first minute.
+- NARs uploaded over HTTP can have an unpacked size of at most 128 times `services.gradient.nar.maxUploadSize`, 64 GiB by default.
 
 ### Signed Paths
 

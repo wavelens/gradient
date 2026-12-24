@@ -56,6 +56,7 @@ pub struct InstanceMemory {
     pub cache_query_tasks: Arc<Semaphore>,
     pub nar_downloads: Arc<Semaphore>,
     pub file_downloads: Arc<Semaphore>,
+    pub upload_request_bodies: Arc<Semaphore>,
     pub upload_admission: Arc<gradient_storage::admission::UploadAdmission>,
     pub upload_capacity: Arc<gradient_db::caches::upload_capacity::UploadCapacity>,
     pub verified_drv_cache: Arc<VerifiedDerivationCache>,

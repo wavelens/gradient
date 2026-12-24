@@ -48,8 +48,6 @@ pub(crate) enum BuildRequestRefusal {
     BlobSizeMismatch { name: String },
     #[error("hash mismatch for {name}")]
     BlobHashMismatch { name: String },
-    #[error("Failed to read nar: {reason}")]
-    UnreadableNar { reason: String },
     #[error("missing `nar` field")]
     MissingNarField,
     #[error("empty `nar` field")]
@@ -117,7 +115,6 @@ impl Refusal for BuildRequestRefusal {
             | Self::UnreadableFieldBytes { .. }
             | Self::BlobSizeMismatch { .. }
             | Self::BlobHashMismatch { .. }
-            | Self::UnreadableNar { .. }
             | Self::MissingNarField
             | Self::EmptyNarField
             | Self::InvalidUploadId

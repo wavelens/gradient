@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::error::{WebError, WebResult};
 
-pub(super) async fn admit(
+pub(crate) async fn admit(
     config: &RuntimeConfig,
     upload_admission: &Arc<UploadAdmission>,
     size: u64,

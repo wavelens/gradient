@@ -27,7 +27,7 @@ fn mock_database_and_auth_header_for_signed_in_cache_admin() -> (MockDatabase, S
 }
 
 fn count_staged_upload_files(base_dir: &std::path::Path) -> usize {
-    ["nar-upload-partial", "upload-chunks"]
+    ["nar-uploads", "upload-chunks"]
         .iter()
         .flat_map(|dir| list_regular_files(&base_dir.join(dir)))
         .count()

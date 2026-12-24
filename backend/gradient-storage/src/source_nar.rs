@@ -4,80 +4,97 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::digest::Sha256AndByteCountReaderWithClaimedSizeLimit;
+use crate::{
+    ClientClaimedNarUploadHashesAndSizes, NarStore,
+    ServerComputedNarAndCompressedFileHashesAndSizes, ServerWrittenTemporaryNarKey,
+};
 use anyhow::{Context, Result};
-use futures::StreamExt as _;
+use async_compression::Level;
+use async_compression::tokio::bufread::ZstdEncoder;
+use futures::TryStreamExt as _;
 use harmonia_file_nar::NarByteStream;
 use harmonia_store_content_address::{ContentAddress, make_store_path_from_ca};
 use harmonia_store_path::{StoreDir, StorePathName};
 use harmonia_utils_hash::{Algorithm, Hash, HashFormat as _, Sha256};
 use std::path::Path;
+use tokio::io::{AsyncRead, BufReader};
+
+const READ_BUFFER_BYTES: usize = 256 * 1024;
 
 pub struct SourceNar {
     pub store_path: String,
     pub store_hash: String,
-    pub nar_bytes: Vec<u8>,
-    pub nar_size: u64,
-    pub nar_hash_sri: String,
-    pub nar_hash_nix32: String,
-    pub compressed_bytes: Vec<u8>,
-    pub file_size: u64,
-    pub file_hash_sri: String,
+    pub temporary: ServerWrittenTemporaryNarKey,
+    pub verified: ServerComputedNarAndCompressedFileHashesAndSizes,
 }
 
-async fn nar_bytes_from_dir(staging_dir: &Path) -> Result<Vec<u8>> {
-    let mut stream = NarByteStream::new(staging_dir.to_path_buf());
-    let mut nar_bytes: Vec<u8> = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("serialise the NAR")?;
-        nar_bytes.extend_from_slice(&chunk);
-    }
-
-    Ok(nar_bytes)
+pub fn directory_nar_reader(directory: &Path) -> impl AsyncRead + Send + Unpin + 'static {
+    let nar = NarByteStream::new(directory.to_path_buf()).map_err(std::io::Error::other);
+    tokio_util::io::StreamReader::new(Box::pin(nar))
 }
 
-pub async fn materialise_source_nar(staging_dir: &Path) -> Result<SourceNar> {
-    source_nar_from_bytes(nar_bytes_from_dir(staging_dir).await?).await
-}
-
-pub async fn source_nar_from_bytes(nar_bytes: Vec<u8>) -> Result<SourceNar> {
-    let nar_size = nar_bytes.len() as u64;
-    let raw_hash = Sha256::digest(&nar_bytes);
-
-    let nix32_str = format!("{:#}", raw_hash.as_base32());
-    let nar_hash_nix32 = format!("sha256:{nix32_str}");
-    let nar_hash_sri = raw_hash.as_sri().to_string();
-
-    let store_dir = StoreDir::default();
+fn source_store_path(nar_hash: &Sha256) -> Result<(String, String)> {
     let name: StorePathName = "source"
         .parse()
         .expect("'source' is a valid store path name");
-    let hash_for_ca = Hash::new(Algorithm::SHA256, raw_hash.digest_bytes());
-    let ca = ContentAddress::NixArchive(hash_for_ca);
-    let store_path_obj = make_store_path_from_ca(&store_dir, name, ca);
-
-    let store_hash = store_path_obj.hash().to_string();
+    let address = ContentAddress::NixArchive(Hash::new(Algorithm::SHA256, nar_hash.digest_bytes()));
+    let store_hash = make_store_path_from_ca(&StoreDir::default(), name, address)
+        .hash()
+        .to_string();
     let store_path =
         gradient_types::StorePath::parse_stored(&format!("{store_hash}-source"))?.full();
+    Ok((store_path, store_hash))
+}
 
-    let compressed_bytes = zstd::encode_all(
-        std::io::Cursor::new(&nar_bytes),
-        gradient_wire::constants::NAR_ZSTD_LEVEL,
-    )
-    .context("zstd-compress source NAR")?;
-    let file_size = compressed_bytes.len() as u64;
-    let file_hash_sri = Sha256::digest(&compressed_bytes).as_sri().to_string();
-
-    Ok(SourceNar {
-        store_path,
-        store_hash,
-        nar_bytes,
-        nar_size,
-        nar_hash_sri,
-        nar_hash_nix32,
-        compressed_bytes,
-        file_size,
-        file_hash_sri,
-    })
+impl NarStore {
+    pub async fn store_source_nar<R: AsyncRead + Unpin + Send>(&self, nar: R) -> Result<SourceNar> {
+        let uncompressed = Sha256AndByteCountReaderWithClaimedSizeLimit::new(nar, u64::MAX);
+        let encoder = ZstdEncoder::with_quality(
+            BufReader::with_capacity(READ_BUFFER_BYTES, uncompressed),
+            Level::Precise(gradient_wire::constants::NAR_ZSTD_LEVEL),
+        );
+        let mut compressed = Sha256AndByteCountReaderWithClaimedSizeLimit::new(encoder, u64::MAX);
+        let (temporary, _) = self
+            .stream_reader_to_temporary_upload("source", &mut compressed)
+            .await?;
+        let checked = async {
+            let (encoder, file_hash, file_size) = compressed.into_reader_sha256_and_count()?;
+            let (_, nar_hash, nar_size) = encoder
+                .into_inner()
+                .into_inner()
+                .into_reader_sha256_and_count()?;
+            let (store_path, store_hash) = source_store_path(&nar_hash)?;
+            let verified = self
+                .read_uploaded_nar_at_temporary_key_and_check_client_hash_and_sizes(
+                    &temporary,
+                    &ClientClaimedNarUploadHashesAndSizes {
+                        file_hash: &file_hash.as_sri().to_string(),
+                        file_size,
+                        nar_hash: &nar_hash.as_sri().to_string(),
+                        nar_size,
+                        claimed_store_path_references: &[],
+                        uploaded_nar_with_stated_content_address_to_check: None,
+                    },
+                )
+                .await
+                .context("verify source NAR")?;
+            Ok((store_path, store_hash, verified))
+        }
+        .await;
+        match checked {
+            Ok((store_path, store_hash, verified)) => Ok(SourceNar {
+                store_path,
+                store_hash,
+                temporary,
+                verified,
+            }),
+            Err(e) => {
+                let _ = self.delete_temporary_nar_upload(temporary.as_str()).await;
+                Err(e)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -85,6 +102,7 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+    use tokio::io::AsyncReadExt as _;
 
     fn make_staging_dir() -> TempDir {
         let dir = TempDir::new().expect("tempdir");
@@ -94,61 +112,65 @@ mod tests {
         dir
     }
 
-    #[tokio::test]
-    async fn deterministic_store_path() {
-        let dir = make_staging_dir();
-        let a = materialise_source_nar(dir.path())
+    async fn nar_of(directory: &TempDir) -> Vec<u8> {
+        let mut nar = Vec::new();
+        directory_nar_reader(directory.path())
+            .read_to_end(&mut nar)
             .await
-            .expect("first call");
-        let b = materialise_source_nar(dir.path())
-            .await
-            .expect("second call");
-        assert_eq!(a.store_path, b.store_path);
-        assert_eq!(a.nar_hash_nix32, b.nar_hash_nix32);
+            .unwrap();
+        nar
     }
 
     #[tokio::test]
-    async fn from_bytes_matches_dir() {
-        let dir = make_staging_dir();
-        let from_dir = materialise_source_nar(dir.path()).await.unwrap();
-        let from_bytes = source_nar_from_bytes(from_dir.nar_bytes.clone())
+    async fn a_directory_and_its_nar_give_the_same_store_path_and_hashes() {
+        let (dir, storage) = (make_staging_dir(), TempDir::new().unwrap());
+        let store = NarStore::local(storage.path()).unwrap();
+        let from_dir = store
+            .store_source_nar(directory_nar_reader(dir.path()))
+            .await
+            .unwrap();
+        let from_bytes = store
+            .store_source_nar(nar_of(&dir).await.as_slice())
             .await
             .unwrap();
         assert_eq!(from_dir.store_path, from_bytes.store_path);
         assert_eq!(from_dir.store_hash, from_bytes.store_hash);
-        assert_eq!(from_dir.nar_hash_nix32, from_bytes.nar_hash_nix32);
-        assert_eq!(from_dir.nar_hash_sri, from_bytes.nar_hash_sri);
-        assert_eq!(from_dir.nar_size, from_bytes.nar_size);
+        assert_eq!(from_dir.verified, from_bytes.verified);
+
+        let name = from_dir.store_path.strip_prefix("/nix/store/").unwrap();
+        assert_eq!(name, format!("{}-source", from_dir.store_hash));
+        assert_eq!(from_dir.store_hash.len(), 32);
     }
 
     #[tokio::test]
-    async fn compressed_bytes_round_trip_to_nar() {
-        let dir = make_staging_dir();
-        let nar = materialise_source_nar(dir.path()).await.unwrap();
+    async fn the_temporary_object_holds_the_compressed_nar() {
+        let (dir, storage) = (make_staging_dir(), TempDir::new().unwrap());
+        let store = NarStore::local(storage.path()).unwrap();
+        let nar = nar_of(&dir).await;
+        let stored = store.store_source_nar(nar.as_slice()).await.unwrap();
 
-        assert_ne!(
-            nar.compressed_bytes, nar.nar_bytes,
-            "stored bytes must be compressed, not the raw NAR"
+        let compressed = fs::read(storage.path().join(stored.temporary.as_str())).unwrap();
+        assert_eq!(zstd::decode_all(compressed.as_slice()).unwrap(), nar);
+        assert_eq!(stored.verified.file_size(), compressed.len() as u64);
+        assert_eq!(stored.verified.nar_size(), nar.len() as u64);
+        assert_eq!(
+            stored.verified.nar_hash(),
+            gradient_util::nix_hash::normalize_nar_hash(&crate::file_hash_sri(&nar))
         );
-        let decompressed = zstd::decode_all(std::io::Cursor::new(&nar.compressed_bytes)).unwrap();
-        assert_eq!(decompressed, nar.nar_bytes);
-
-        assert_eq!(nar.file_size, nar.compressed_bytes.len() as u64);
-        let expected_file_hash = Sha256::digest(&nar.compressed_bytes).as_sri().to_string();
-        assert_eq!(nar.file_hash_sri, expected_file_hash);
     }
 
     #[tokio::test]
-    async fn store_path_shape() {
-        let dir = make_staging_dir();
-        let result = materialise_source_nar(dir.path())
-            .await
-            .expect("materialise");
-        assert!(result.store_path.starts_with("/nix/store/"));
-        let base = result.store_path.strip_prefix("/nix/store/").unwrap();
-        let (hash_part, name_part) = base.split_once('-').expect("store path has dash");
-        assert_eq!(hash_part.len(), 32, "hash portion must be 32 chars");
-        assert_eq!(name_part, "source");
-        assert_eq!(result.store_hash.len(), 32);
+    async fn a_source_that_ends_with_an_error_leaves_no_object() {
+        let storage = TempDir::new().unwrap();
+        let store = NarStore::local(storage.path()).unwrap();
+        let broken = tokio_util::io::StreamReader::new(futures::stream::iter([
+            Ok(bytes::Bytes::from_static(b"nar")),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ]));
+        assert!(store.store_source_nar(broken).await.is_err());
+        let left = fs::read_dir(storage.path().join("nar-uploads"))
+            .map(|entries| entries.count())
+            .unwrap_or_default();
+        assert_eq!(left, 0);
     }
 }

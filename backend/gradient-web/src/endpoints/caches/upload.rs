@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::admit::{admit, admit_nar};
+use super::admit::admit_nar;
 use super::refusal::{
     CacheRefusal, ensure_cache_enabled, refuse_upload_when_nar_size_exceeds_free_storage,
 };
@@ -11,22 +11,25 @@ use crate::api_spec::{Binary, CachePath};
 use crate::audit::Audit;
 use crate::authorization::RateLimitBucketOwner;
 use crate::endpoints::ChunkReceived;
-use crate::endpoints::upload_chunk::{delete_upload_after_finalize, write_chunk_at_offset};
+use crate::endpoints::upload_chunk::{delete_stored_chunks, write_chunk_at_offset};
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::ok_json;
 use crate::scope::{CacheScope, RequiresOrApiKey, UserOrApiKey, can};
+use crate::upload_body::{UploadBody, into_async_read, upload_error_to_http};
 use anyhow::Context;
 use axum::Extension;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Multipart, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 pub use gradient_api_types::NarinfoPart;
 use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_db::caches::capacity::admission_bytes;
-use gradient_db::chunked_upload_queries::{ChunkedUploadKey, UploadKind, find_chunked_upload};
+use gradient_db::chunked_upload_queries::{
+    ChunkedUploadKey, UploadKind, delete_chunked_upload_if_try_id_matches, find_chunked_upload,
+};
 use gradient_db::upload_reference_check::{
     UploadDestination, first_unreadable_reference_for_uploader,
 };
@@ -34,7 +37,7 @@ use gradient_entity::store_path_content_producer::CacheUploadChannel;
 use gradient_graph::Graph;
 use gradient_proto::import::{ImportInput, StoredContentProducer};
 use gradient_storage::admission::HeldPermit;
-use gradient_storage::{PartialStore, ServerWrittenTemporaryNarKey};
+use gradient_storage::{NarStore, ServerWrittenTemporaryNarKey};
 use gradient_types::checked_uploader_stated_store_path_metadata::CheckedUploadedStorePathReferencesDeriverAndContentAddress;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
@@ -43,6 +46,8 @@ use gradient_types::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
+
+const UNPACKED_SIZE_FACTOR: u64 = 128;
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct StoredNar {
@@ -79,34 +84,20 @@ pub async fn nars_upload(
     credential: Option<Extension<RateLimitBucketOwner>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
-    headers: HeaderMap,
-    mut multipart: Multipart,
+    UploadBody {
+        content: multipart, ..
+    }: UploadBody<Multipart>,
 ) -> WebResult<impl IntoResponse> {
     let cache = ensure_cache_enabled(cache)?;
-    let max = u64::try_from(state.config.nar.max_upload_size.get()).unwrap_or(u64::MAX);
-    let declared = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-        .unwrap_or(max);
-    let permit = admit(
-        &state.config,
-        &state.memory.upload_admission,
-        declared.min(max),
+    let max = max_upload_size(&state.config);
+    let (upload, temporary) = read_nar_upload(
+        &state.cache_mapper(cache.id),
+        &state.nar_storage,
+        multipart,
+        max,
     )
     .await?;
-    let upload_store = upload_partial_store(&state.config)?;
-    let stage_key = format!("{}/oneshot-{}", cache.id, uuid::Uuid::now_v7());
-
-    let result = async {
-        let upload = read_multipart_form_stage_nar_to_temp_file_and_check_size(
-            &state.cache_mapper(cache.id),
-            &upload_store,
-            &stage_key,
-            &mut multipart,
-            max,
-        )
-        .await?;
-        drop(permit);
+    let accepted = async {
         refuse_upload_when_nar_size_exceeds_free_storage(
             &state,
             &cache,
@@ -116,34 +107,30 @@ pub async fn nars_upload(
         .await?;
         upload
             .refuse_upload_when_reference_missing(&state, cache.id)
-            .await?;
-        let temporary = state
-            .nar_storage
-            .stream_reader_to_temporary_upload(
-                &upload.stored_hash,
-                upload_store.open_read(&stage_key).await?,
-            )
             .await
-            .context("copy the staged NAR to a temporary storage object")?;
-        let outcome = verify_admit_import_sign_and_publish_staged_nar(
-            &state.db(),
-            admit_nar(
-                &state.config,
-                &state.memory.upload_admission,
-                &upload.stored_hash,
-                upload.file_size,
-            ),
-            &state.graph,
-            build_rest_upload_producer_record(cache.id, &user, credential),
-            temporary,
-            &upload,
-        )
-        .await?;
-        WebResult::Ok((upload, outcome))
     }
     .await;
-    let _ = upload_store.discard(&stage_key).await;
-    let (upload, NarStoreOutcome { created, signed }) = result?;
+    if let Err(e) = accepted {
+        let _ = state
+            .nar_storage
+            .delete_temporary_nar_upload(temporary.as_str())
+            .await;
+        return Err(e);
+    }
+    let NarStoreOutcome { created, signed } = admit_verify_import_sign_and_publish_staged_nar(
+        &state.db(),
+        admit_nar(
+            &state.config,
+            &state.memory.upload_admission,
+            &upload.stored_hash,
+            upload.file_size,
+        ),
+        &state.graph,
+        build_rest_upload_producer_record(cache.id, &user, credential),
+        temporary,
+        &upload,
+    )
+    .await?;
 
     audit.write(Action::CacheNarUpload, EventOwner::cache(cache.id), json!({ "cache_id": cache.id.to_string(), "cache_name": cache.name, "store_path": upload.client_path, "created": created, }))
     .await;
@@ -158,55 +145,74 @@ pub async fn nars_upload(
     ))
 }
 
-async fn read_multipart_form_stage_nar_to_temp_file_and_check_size(
+async fn read_nar_upload(
     mapper: &StorePathMapper,
-    upload_store: &PartialStore,
-    stage_key: &str,
-    multipart: &mut Multipart,
+    nar_storage: &NarStore,
+    mut multipart: Multipart,
     max: u64,
-) -> WebResult<MappedUpload> {
-    let mut narinfo: Option<NarinfoPart> = None;
-    let mut staged_size: Option<u64> = None;
-
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| CacheRefusal::MultipartFieldUnreadable(e.to_string()))?
-    {
-        let name = field.name().map(str::to_owned);
-        match name.as_deref() {
-            Some("narinfo") => {
-                let text = field
-                    .text()
-                    .await
-                    .map_err(|e| CacheRefusal::MultipartFieldUnreadable(e.to_string()))?;
-                let parsed: NarinfoPart =
-                    serde_json::from_str(&text).map_err(|e| CacheRefusal::InvalidNarinfoJson {
-                        reason: e.to_string(),
+) -> WebResult<(MappedUpload, ServerWrittenTemporaryNarKey)> {
+    let mut temporary = None;
+    let upload = async {
+        let mut narinfo: Option<NarinfoPart> = None;
+        let mut staged_size = None;
+        while let Some(field) = multipart
+            .next_field()
+            .await
+            .map_err(upload_error_to_http(CacheRefusal::MultipartFieldUnreadable))?
+        {
+            match field.name() {
+                Some("narinfo") => {
+                    let text = field
+                        .text()
+                        .await
+                        .map_err(upload_error_to_http(CacheRefusal::MultipartFieldUnreadable))?;
+                    let parsed = serde_json::from_str(&text).map_err(|e| {
+                        CacheRefusal::InvalidNarinfoJson {
+                            reason: e.to_string(),
+                        }
                     })?;
-                narinfo = Some(parsed);
+                    narinfo = Some(parsed);
+                }
+                Some("nar") if temporary.is_none() => {
+                    let (key, size) = nar_storage
+                        .stream_reader_to_temporary_upload("oneshot", into_async_read(field))
+                        .await
+                        .context("write the uploaded NAR to a temporary storage object")?;
+                    temporary = Some(key);
+                    staged_size = Some(size);
+                }
+                _ => {}
             }
-            Some("nar") => {
-                staged_size = Some(stage_nar_field(upload_store, stage_key, field, max).await?);
-            }
-            _ => {}
         }
-    }
 
-    let narinfo = narinfo.ok_or(CacheRefusal::MissingPart("narinfo"))?;
-    let upload = MappedUpload::new(narinfo, mapper)?;
-    let staged_size = staged_size.ok_or(CacheRefusal::MissingPart("nar"))?;
-    if staged_size != upload.file_size {
-        return Err(CacheRefusal::UploadedNarSizeMismatch {
-            declared: upload.narinfo.file_size,
-            got: staged_size,
+        let narinfo = narinfo.ok_or(CacheRefusal::MissingPart("narinfo"))?;
+        let upload = MappedUpload::new(narinfo, mapper, max)?;
+        let staged_size = staged_size.ok_or(CacheRefusal::MissingPart("nar"))?;
+        if staged_size != upload.file_size {
+            return Err(CacheRefusal::UploadedNarSizeMismatch {
+                declared: upload.narinfo.file_size,
+                got: staged_size,
+            }
+            .into());
         }
-        .into());
+        WebResult::Ok(upload)
     }
-    Ok(upload)
+    .await;
+    match (upload, temporary) {
+        (Ok(upload), Some(temporary)) => Ok((upload, temporary)),
+        (Ok(_), None) => Err(CacheRefusal::MissingPart("nar").into()),
+        (Err(e), temporary) => {
+            if let Some(temporary) = temporary {
+                let _ = nar_storage
+                    .delete_temporary_nar_upload(temporary.as_str())
+                    .await;
+            }
+            Err(e)
+        }
+    }
 }
 
-async fn verify_admit_import_sign_and_publish_staged_nar(
+async fn admit_verify_import_sign_and_publish_staged_nar(
     db: &DbContext,
     admission: impl Future<Output = WebResult<HeldPermit>>,
     graph: &Graph,
@@ -215,9 +221,12 @@ async fn verify_admit_import_sign_and_publish_staged_nar(
     upload: &MappedUpload,
 ) -> WebResult<NarStoreOutcome> {
     let nar_storage = &db.storage.nar_storage;
-    let placed = verify_temporary_upload_wait_for_admission_and_move_to_variant_storage_key(
-        db, admission, &temporary, upload,
-    )
+    let placed = async {
+        let claim = admission.await?;
+        let verified =
+            verify_temporary_upload_and_move_to_variant_storage_key(db, &temporary, upload).await?;
+        WebResult::Ok((verified, claim))
+    }
     .await;
     if placed.is_err() {
         let _ = nar_storage
@@ -258,15 +267,11 @@ async fn verify_admit_import_sign_and_publish_staged_nar(
     })
 }
 
-async fn verify_temporary_upload_wait_for_admission_and_move_to_variant_storage_key(
+async fn verify_temporary_upload_and_move_to_variant_storage_key(
     db: &DbContext,
-    admission: impl Future<Output = WebResult<HeldPermit>>,
-    temporary: &gradient_storage::ServerWrittenTemporaryNarKey,
+    temporary: &ServerWrittenTemporaryNarKey,
     upload: &MappedUpload,
-) -> WebResult<(
-    gradient_storage::ServerComputedNarAndCompressedFileHashesAndSizes,
-    HeldPermit,
-)> {
+) -> WebResult<gradient_storage::ServerComputedNarAndCompressedFileHashesAndSizes> {
     let nar_storage = &db.storage.nar_storage;
     let narinfo = &upload.narinfo;
     let verified = nar_storage
@@ -291,10 +296,12 @@ async fn verify_temporary_upload_wait_for_admission_and_move_to_variant_storage_
             reason: e.to_string(),
         })?;
 
-    let claim = admission.await?;
     let key = verified
         .object_storage_key_for_store_path_hash_and_compressed_file_sha256(&upload.stored_hash);
-    if nar_storage.exists(&key).await? {
+    if nar_storage
+        .has_object_of_size(&key, verified.file_size())
+        .await?
+    {
         nar_storage
             .delete_temporary_nar_upload(temporary.as_str())
             .await?;
@@ -303,7 +310,11 @@ async fn verify_temporary_upload_wait_for_admission_and_move_to_variant_storage_
             .move_verified_upload_to_final_storage_key(&upload.stored_hash, temporary, &verified)
             .await?;
     }
-    Ok((verified, claim))
+    Ok(verified)
+}
+
+fn max_upload_size(config: &RuntimeConfig) -> u64 {
+    u64::try_from(config.nar.max_upload_size.get()).unwrap_or(u64::MAX)
 }
 
 struct MappedUpload {
@@ -317,11 +328,21 @@ struct MappedUpload {
 }
 
 impl MappedUpload {
-    fn new(mut narinfo: NarinfoPart, mapper: &StorePathMapper) -> WebResult<Self> {
+    fn new(
+        mut narinfo: NarinfoPart,
+        mapper: &StorePathMapper,
+        max_file_size: u64,
+    ) -> WebResult<Self> {
         let file_size =
             u64::try_from(narinfo.file_size).map_err(|_| CacheRefusal::NegativeNarInfoSize)?;
-        if narinfo.nar_size < 0 {
-            return Err(CacheRefusal::NegativeNarInfoSize.into());
+        let nar_size =
+            u64::try_from(narinfo.nar_size).map_err(|_| CacheRefusal::NegativeNarInfoSize)?;
+        if file_size > max_file_size {
+            return Err(CacheRefusal::NarTooLarge { max: max_file_size }.into());
+        }
+        let max_nar_size = max_file_size.saturating_mul(UNPACKED_SIZE_FACTOR);
+        if nar_size > max_nar_size {
+            return Err(CacheRefusal::DeclaredNarTooLarge { max: max_nar_size }.into());
         }
         let original = OriginalStorePath::parse(&narinfo.store_path)
             .map_err(|_| CacheRefusal::InvalidStoreHash)?;
@@ -416,35 +437,6 @@ fn build_rest_upload_producer_record(
     }
 }
 
-fn upload_partial_store(config: &RuntimeConfig) -> WebResult<PartialStore> {
-    Ok(PartialStore::new(config.server.nar_upload_partial_dir())?)
-}
-
-async fn stage_nar_field(
-    store: &PartialStore,
-    key: &str,
-    mut field: axum::extract::multipart::Field<'_>,
-    max: u64,
-) -> WebResult<u64> {
-    let token = "oneshot";
-    let mut offset = 0u64;
-    while let Some(chunk) = field
-        .chunk()
-        .await
-        .map_err(|e| CacheRefusal::MultipartFieldUnreadable(e.to_string()))?
-    {
-        if offset + chunk.len() as u64 > max {
-            return Err(CacheRefusal::NarTooLarge { max }.into());
-        }
-        store
-            .append(key, token, offset, &chunk)
-            .await
-            .context("stage NAR")?;
-        offset += chunk.len() as u64;
-    }
-    Ok(offset)
-}
-
 fn parse_upload_path_to_store_hash(segment: &str, mapper: &StorePathMapper) -> WebResult<String> {
     let original_hash = StoreHash::parse(segment)
         .or_else(|_| OriginalStorePath::parse(segment).map(|path| path.hash().clone()))
@@ -472,7 +464,10 @@ pub async fn nar_chunk(
     }: CacheScope<RequiresOrApiKey<can::WriteStore>>,
     state: State<Arc<ServerState>>,
     Query(NarChunkQuery { offset }): Query<NarChunkQuery>,
-    body: Bytes,
+    UploadBody {
+        content: body,
+        stated_size,
+    }: UploadBody<Body>,
 ) -> WebResult<impl IntoResponse> {
     let cache = ensure_cache_enabled(cache)?;
     if offset == 0 {
@@ -483,18 +478,11 @@ pub async fn nar_chunk(
         &state.cache_mapper(cache.id),
     )?;
 
-    let max = u64::try_from(state.config.nar.max_upload_size.get()).unwrap_or(u64::MAX);
-    offset
-        .checked_add(body.len() as u64)
-        .filter(|end| *end <= max)
-        .ok_or(CacheRefusal::NarTooLarge { max })?;
+    let max = max_upload_size(&state.config);
+    if offset.saturating_add(stated_size.unwrap_or_default()) > max {
+        return Err(CacheRefusal::NarTooLarge { max }.into());
+    }
 
-    let permit = admit(
-        &state.config,
-        &state.memory.upload_admission,
-        body.len() as u64,
-    )
-    .await?;
     let received = write_chunk_at_offset(
         &state.web_db,
         &state.nar_storage,
@@ -505,9 +493,9 @@ pub async fn nar_chunk(
         },
         offset,
         body,
+        max,
     )
     .await?;
-    drop(permit);
 
     Ok((StatusCode::OK, ok_json(ChunkReceived { received })))
 }
@@ -538,7 +526,7 @@ pub async fn nar_finalize(
     let cache = ensure_cache_enabled(cache)?;
     let mapper = state.cache_mapper(cache.id);
     let store_hash = parse_upload_path_to_store_hash(&params.param::<String>("hash")?, &mapper)?;
-    let upload = MappedUpload::new(narinfo, &mapper)?;
+    let upload = MappedUpload::new(narinfo, &mapper, max_upload_size(&state.config))?;
     if store_hash != upload.stored_hash {
         return Err(CacheRefusal::UrlPathStoreHashNarInfoStorePathHashMismatch.into());
     }
@@ -558,17 +546,26 @@ pub async fn nar_finalize(
         owner: cache.id.into_inner(),
         name: &store_hash,
     };
-    let staged = find_chunked_upload(&state.web_db, key).await?;
-    let staged = match staged {
+    let size_mismatch = |staged| CacheRefusal::StagedNarSizeMismatch {
+        declared: upload.narinfo.file_size,
+        staged,
+    };
+    let staged = match find_chunked_upload(&state.web_db, key).await? {
         Some(staged) if staged.received_bytes == upload.file_size => staged,
         other => {
-            return Err(CacheRefusal::StagedNarSizeMismatch {
-                declared: upload.narinfo.file_size,
-                staged: other.map_or(0, |staged| staged.received_bytes),
-            }
-            .into());
+            return Err(size_mismatch(other.map_or(0, |staged| staged.received_bytes)).into());
         }
     };
+    let permit = admit_nar(
+        &state.config,
+        &state.memory.upload_admission,
+        &upload.stored_hash,
+        upload.file_size,
+    )
+    .await?;
+    if !delete_chunked_upload_if_try_id_matches(&state.web_db, key, staged.upload_try_id).await? {
+        return Err(size_mismatch(0).into());
+    }
     let copied = state
         .nar_storage
         .stream_reader_to_temporary_upload(
@@ -578,18 +575,12 @@ pub async fn nar_finalize(
                 .stream_chunks(staged.upload_try_id, staged.chunk_ids),
         )
         .await;
-    delete_upload_after_finalize(&state.web_db, &state.nar_storage, key, staged.upload_try_id)
-        .await;
-    let temporary = copied.context("copy the staged NAR to a temporary storage object")?;
+    delete_stored_chunks(&state.nar_storage, staged.upload_try_id).await;
+    let (temporary, _) = copied.context("copy the staged NAR to a temporary storage object")?;
 
-    let NarStoreOutcome { created, signed } = verify_admit_import_sign_and_publish_staged_nar(
+    let NarStoreOutcome { created, signed } = admit_verify_import_sign_and_publish_staged_nar(
         &state.db(),
-        admit_nar(
-            &state.config,
-            &state.memory.upload_admission,
-            &upload.stored_hash,
-            upload.file_size,
-        ),
+        std::future::ready(Ok(permit)),
         &state.graph,
         build_rest_upload_producer_record(cache.id, &user, credential),
         temporary,
@@ -618,6 +609,8 @@ mod tests {
     };
     use gradient_types::{CacheId, StorePathMapper};
     use std::sync::Arc;
+
+    const MAX_FILE_SIZE: u64 = 1 << 20;
 
     fn part(store_path: String, references: Vec<String>) -> NarinfoPart {
         NarinfoPart {
@@ -695,6 +688,7 @@ mod tests {
             .stream_reader_to_temporary_upload(&upload.stored_hash, compressed)
             .await
             .unwrap()
+            .0
     }
 
     #[tokio::test]
@@ -705,11 +699,12 @@ mod tests {
         let upload = MappedUpload::new(
             narinfo_part_for_bytes_with_matching_hashes(&compressed, b"nar Y"),
             &rotated(),
+            MAX_FILE_SIZE,
         )
         .unwrap();
         let temporary = store_temp_nar(&state, &upload, &compressed).await;
 
-        let refused = super::verify_admit_import_sign_and_publish_staged_nar(
+        let refused = super::admit_verify_import_sign_and_publish_staged_nar(
             &state.db(),
             super::admit_nar(
                 &state.config,
@@ -748,15 +743,16 @@ mod tests {
         let upload = MappedUpload::new(
             narinfo_part_for_bytes_with_matching_hashes(&compressed, nar),
             &rotated(),
+            MAX_FILE_SIZE,
         )
         .unwrap();
         let upload_try_id = uuid::Uuid::now_v7();
-        let chunk = state
+        let (chunk, _) = state
             .nar_storage
-            .write_upload_chunk(upload_try_id, compressed.clone().into())
+            .write_upload_chunk(upload_try_id, compressed.as_slice())
             .await
             .unwrap();
-        let temporary = state
+        let (temporary, _) = state
             .nar_storage
             .stream_reader_to_temporary_upload(
                 &upload.stored_hash,
@@ -768,7 +764,7 @@ mod tests {
         let write_replacement_chunk_then_wait_for_admission_future = async {
             state
                 .nar_storage
-                .write_upload_chunk(uuid::Uuid::now_v7(), replacement.clone().into())
+                .write_upload_chunk(uuid::Uuid::now_v7(), replacement.as_slice())
                 .await
                 .unwrap();
             for staged in
@@ -784,7 +780,7 @@ mod tests {
             )
             .await
         };
-        super::verify_admit_import_sign_and_publish_staged_nar(
+        super::admit_verify_import_sign_and_publish_staged_nar(
             &state.db(),
             write_replacement_chunk_then_wait_for_admission_future,
             &state.graph,
@@ -846,9 +842,10 @@ mod tests {
                 ..narinfo_part_for_bytes_with_matching_hashes(&compressed, nar)
             },
             mapper,
+            MAX_FILE_SIZE,
         )?;
         let temporary = store_temp_nar(&state, &upload, &compressed).await;
-        super::verify_admit_import_sign_and_publish_staged_nar(
+        super::admit_verify_import_sign_and_publish_staged_nar(
             &state.db(),
             super::admit_nar(
                 &state.config,
@@ -993,7 +990,7 @@ mod tests {
                 deriver,
                 ..narinfo_part_for_bytes_with_matching_hashes(&compressed, nar.as_bytes())
             };
-            let outcome = match MappedUpload::new(narinfo, &identity()) {
+            let outcome = match MappedUpload::new(narinfo, &identity(), MAX_FILE_SIZE) {
                 Err(error) => Err(error),
                 Ok(upload) => {
                     run_staged_rest_nar_upload(
@@ -1119,7 +1116,7 @@ mod tests {
             )
         };
 
-        let stored = MappedUpload::new(uploaded, &rotated()).unwrap();
+        let stored = MappedUpload::new(uploaded, &rotated(), MAX_FILE_SIZE).unwrap();
 
         assert_eq!(stored.narinfo.store_path, format!("/nix/store/{s}-hello"));
         assert_eq!(
@@ -1140,33 +1137,46 @@ mod tests {
     #[test]
     fn an_uploaded_narinfo_with_a_short_hash_is_refused() {
         let o = EXAMPLE_ORIGINAL_HASH;
-        assert!(MappedUpload::new(part("abc-hello".into(), Vec::new()), &rotated()).is_err());
+        assert!(
+            MappedUpload::new(
+                part("abc-hello".into(), Vec::new()),
+                &rotated(),
+                MAX_FILE_SIZE
+            )
+            .is_err()
+        );
         assert!(
             MappedUpload::new(
                 part(format!("{o}-hello"), vec!["abc-bash".into()]),
-                &rotated()
+                &rotated(),
+                MAX_FILE_SIZE
             )
             .is_err()
         );
     }
 
     #[test]
-    fn a_negative_declared_size_is_refused() {
+    fn negative_and_too_large_declared_sizes_are_refused() {
         let path = format!("/nix/store/{EXAMPLE_ORIGINAL_HASH}-hello");
-        for (file_size, nar_size) in [(-1, 5), (5, -1)] {
+        let max = MAX_FILE_SIZE as i64;
+        let accepted = |file_size, nar_size| {
             let narinfo = NarinfoPart {
                 file_size,
                 nar_size,
                 ..part(path.clone(), Vec::new())
             };
-            assert!(MappedUpload::new(narinfo, &rotated()).is_err());
+            MappedUpload::new(narinfo, &rotated(), MAX_FILE_SIZE).is_ok()
+        };
+        assert!(accepted(max, 128 * max));
+        for (file_size, nar_size) in [(-1, 5), (5, -1), (max + 1, 5), (5, 128 * max + 1)] {
+            assert!(!accepted(file_size, nar_size), "{file_size} {nar_size}");
         }
     }
 
     #[test]
     fn a_finalize_url_must_name_the_narinfo_store_path() {
         let path = format!("/nix/store/{EXAMPLE_ORIGINAL_HASH}-hello");
-        let upload = MappedUpload::new(part(path, Vec::new()), &rotated()).unwrap();
+        let upload = MappedUpload::new(part(path, Vec::new()), &rotated(), MAX_FILE_SIZE).unwrap();
 
         for segment in [
             EXAMPLE_ORIGINAL_HASH.to_owned(),

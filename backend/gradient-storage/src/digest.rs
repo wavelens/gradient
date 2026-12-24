@@ -240,12 +240,31 @@ async fn verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(
     verify_zstd_nar_stream_sha256_and_sizes_against_claims(compressed, &claimed).await
 }
 
-struct Sha256AndByteCountReaderWithClaimedSizeLimit<R> {
+pub(crate) struct Sha256AndByteCountReaderWithClaimedSizeLimit<R> {
     inner: R,
     hash: Context,
     len: u64,
     limit: u64,
     storage_read_failed: bool,
+}
+
+impl<R> Sha256AndByteCountReaderWithClaimedSizeLimit<R> {
+    pub(crate) fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            hash: Context::new(Algorithm::SHA256),
+            len: 0,
+            limit,
+            storage_read_failed: false,
+        }
+    }
+
+    pub(crate) fn into_reader_sha256_and_count(self) -> Result<(R, Sha256, u64), VerifyError> {
+        let digest = Sha256::try_from(self.hash.finish()).map_err(|_| {
+            VerifyError::Store(anyhow::anyhow!("sha256 finalize produced non-sha256"))
+        })?;
+        Ok((self.inner, digest, self.len))
+    }
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for Sha256AndByteCountReaderWithClaimedSizeLimit<R> {
@@ -694,13 +713,7 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
     )?;
 
     let mut decoder = nar_reader_from_zstd(BufReader::new(
-        Sha256AndByteCountReaderWithClaimedSizeLimit {
-            inner: compressed,
-            hash: Context::new(Algorithm::SHA256),
-            len: 0,
-            limit: claimed.file_size,
-            storage_read_failed: false,
-        },
+        Sha256AndByteCountReaderWithClaimedSizeLimit::new(compressed, claimed.file_size),
     ));
     let mut buf = vec![0u8; 256 * 1024];
     loop {

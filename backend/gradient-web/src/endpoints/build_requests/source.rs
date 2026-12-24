@@ -5,32 +5,37 @@
  */
 
 use super::caller::BuildCaller;
-use super::dispatch::{BuildRequestOptions, DispatchResponse, finalize_build_request};
+use super::dispatch::{
+    BuildRequestOptions, DispatchResponse, check_build_request_before_archive,
+    finalize_build_request,
+};
 use super::refusal::BuildRequestRefusal;
 use crate::access::{Caller, ProjectAccess, load_project};
 use crate::api_spec::Binary;
 use crate::authorization::MaybeApiKey;
 use crate::endpoints::ChunkReceived;
-use crate::endpoints::upload_chunk::{delete_upload_after_finalize, write_chunk_at_offset};
+use crate::endpoints::caches::admit::admit;
+use crate::endpoints::upload_chunk::{delete_stored_chunks, write_chunk_at_offset};
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Path, Query};
 use crate::helpers::ok_json;
 use crate::permissions::Permission;
-use anyhow::Context;
+use crate::upload_body::{UploadBody, into_async_read, upload_error_to_http};
 use axum::Extension;
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Multipart, State};
 pub use gradient_api_types::SourceFinalize;
 use gradient_core::ServerState;
 use gradient_db::chunked_upload_queries::{
-    ChunkedUploadKey, UploadKind, find_chunked_upload, sum_received_bytes,
+    ChunkedUploadKey, UploadKind, delete_chunked_upload_if_try_id_matches, find_chunked_upload,
+    sum_received_bytes,
 };
-use gradient_storage::source_nar::source_nar_from_bytes;
+use gradient_storage::NarStore;
 use gradient_types::BaseResponse;
 use serde::Deserialize;
 use std::sync::Arc;
-use tokio::io::AsyncReadExt as _;
+use uuid::Uuid;
 
 #[derive(utoipa::ToSchema)]
 pub struct SourceUploadForm {
@@ -61,10 +66,13 @@ pub async fn post_source(
     caller: BuildCaller,
     Extension(api_key): Extension<MaybeApiKey>,
     Query(query): Query<SourceQuery>,
-    mut multipart: Multipart,
+    UploadBody {
+        content: multipart, ..
+    }: UploadBody<Multipart>,
 ) -> WebResult<Json<BaseResponse<DispatchResponse>>> {
+    let db = state.db();
     let project = load_project(
-        &state.0.db(),
+        &db,
         Caller::User(&caller.user),
         api_key.as_ref(),
         query.project,
@@ -75,58 +83,75 @@ pub async fn post_source(
     )
     .await?;
 
-    let mut nar_bytes: Option<Vec<u8>> = None;
-    let mut target: Option<String> = None;
+    let upload_try_id = Uuid::now_v7();
+    let response = async {
+        let (nar_chunk, nar_size, target) =
+            read_source_upload(&state.nar_storage, upload_try_id, multipart).await?;
+        let options = check_build_request_before_archive(
+            &db,
+            &project,
+            &caller,
+            BuildRequestOptions {
+                target,
+                input_overrides: Vec::new(),
+                run: None,
+                source: None,
+                session: None,
+            },
+        )
+        .await?;
+        let permit = admit(&state.config, &state.memory.upload_admission, nar_size).await?;
+        finalize_build_request(
+            &db,
+            &state.graph,
+            &project,
+            &caller,
+            options,
+            state
+                .nar_storage
+                .stream_chunks(upload_try_id, vec![nar_chunk]),
+            permit,
+        )
+        .await
+    }
+    .await;
+    delete_stored_chunks(&state.nar_storage, upload_try_id).await;
 
+    Ok(ok_json(response?))
+}
+
+async fn read_source_upload(
+    nar_storage: &NarStore,
+    upload_try_id: Uuid,
+    mut multipart: Multipart,
+) -> WebResult<(Uuid, u64, Option<String>)> {
+    let mut nar = None;
+    let mut target = None;
     while let Some(field) =
         multipart
             .next_field()
             .await
-            .map_err(|e| BuildRequestRefusal::InvalidMultipartPayload {
-                reason: e.to_string(),
-            })?
+            .map_err(upload_error_to_http(|reason| {
+                BuildRequestRefusal::InvalidMultipartPayload { reason }
+            }))?
     {
         match field.name() {
             Some("nar") => {
-                let data = field
-                    .bytes()
-                    .await
-                    .map_err(|e| BuildRequestRefusal::UnreadableNar {
-                        reason: e.to_string(),
-                    })?;
-                nar_bytes = Some(data.to_vec());
+                nar = Some(
+                    nar_storage
+                        .write_upload_chunk(upload_try_id, into_async_read(field))
+                        .await?,
+                );
             }
             Some("target") => target = field.text().await.ok(),
             _ => {}
         }
     }
-
-    let nar_bytes = nar_bytes.ok_or(BuildRequestRefusal::MissingNarField)?;
-    if nar_bytes.is_empty() {
+    let (chunk, size) = nar.ok_or(BuildRequestRefusal::MissingNarField)?;
+    if size == 0 {
         return Err(BuildRequestRefusal::EmptyNarField.into());
     }
-
-    let nar = source_nar_from_bytes(nar_bytes)
-        .await
-        .context("read source NAR")?;
-
-    let response = finalize_build_request(
-        &state.db(),
-        &state.graph,
-        &project,
-        &caller,
-        &nar,
-        BuildRequestOptions {
-            target,
-            input_overrides: Vec::new(),
-            run: None,
-            source: None,
-            session: None,
-        },
-    )
-    .await?;
-
-    Ok(ok_json(response))
+    Ok((chunk, size, target))
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -168,13 +193,16 @@ pub async fn source_chunk(
     Extension(api_key): Extension<MaybeApiKey>,
     Path(upload): Path<String>,
     Query(SourceChunkQuery { offset, project }): Query<SourceChunkQuery>,
-    body: Bytes,
+    UploadBody {
+        content: body,
+        stated_size,
+    }: UploadBody<Body>,
 ) -> WebResult<Json<BaseResponse<ChunkReceived>>> {
     require_safe_upload_id(&upload)?;
 
     let max = u64::try_from(state.config.http.max_source_upload_size.get()).unwrap_or(u64::MAX);
-    let end = offset.saturating_add(body.len() as u64);
-    if end > max {
+    let stated_end = offset.saturating_add(stated_size.unwrap_or_default());
+    if stated_end > max {
         return Err(BuildRequestRefusal::SourceUploadTooLarge { max }.into());
     }
 
@@ -195,11 +223,19 @@ pub async fn source_chunk(
         .await?
         .map_or(0, |staged| staged.received_bytes);
     let staged_by_owner = sum_received_bytes(&state.web_db, UploadKind::Source, key.owner).await?;
-    if staged_by_owner.saturating_sub(staged).saturating_add(end) > max {
+    let max_end = max.saturating_sub(staged_by_owner.saturating_sub(staged));
+    if stated_end > max_end {
         return Err(BuildRequestRefusal::StagedSourceUploadsTooLarge { max }.into());
     }
-    let received =
-        write_chunk_at_offset(&state.web_db, &state.nar_storage, key, offset, body).await?;
+    let received = write_chunk_at_offset(
+        &state.web_db,
+        &state.nar_storage,
+        key,
+        offset,
+        body,
+        max_end,
+    )
+    .await?;
 
     Ok(ok_json(ChunkReceived { received }))
 }
@@ -225,8 +261,9 @@ pub async fn source_finalize(
 ) -> WebResult<Json<BaseResponse<DispatchResponse>>> {
     require_safe_upload_id(&upload)?;
 
+    let db = state.db();
     let project = load_project(
-        &state.0.db(),
+        &db,
         Caller::User(&caller.user),
         api_key.as_ref(),
         query.project,
@@ -238,29 +275,15 @@ pub async fn source_finalize(
     .await?;
 
     let key = source_upload_key(&caller, &upload);
-    let staged = find_chunked_upload(&state.web_db, key).await?.ok_or(
-        BuildRequestRefusal::NoStagedSourceUpload {
-            reason: "no chunks arrived for this upload".into(),
-        },
-    )?;
+    let not_staged = || BuildRequestRefusal::NoStagedSourceUpload {
+        reason: "no chunks arrived for this upload".into(),
+    };
+    let staged = find_chunked_upload(&state.web_db, key)
+        .await?
+        .ok_or_else(not_staged)?;
     if staged.received_bytes == 0 {
-        delete_upload_after_finalize(&state.web_db, &state.nar_storage, key, staged.upload_try_id)
-            .await;
         return Err(BuildRequestRefusal::EmptySourceUpload.into());
     }
-    let mut nar_bytes = Vec::new();
-    state
-        .nar_storage
-        .stream_chunks(staged.upload_try_id, staged.chunk_ids)
-        .read_to_end(&mut nar_bytes)
-        .await
-        .map_err(|e| BuildRequestRefusal::NoStagedSourceUpload {
-            reason: e.to_string(),
-        })?;
-
-    let nar = source_nar_from_bytes(nar_bytes)
-        .await
-        .context("read source NAR")?;
 
     let input_overrides = body
         .input_overrides
@@ -268,12 +291,10 @@ pub async fn source_finalize(
         .map(|o| (o.input_name, o.url))
         .collect();
 
-    let response = finalize_build_request(
-        &state.db(),
-        &state.graph,
+    let options = check_build_request_before_archive(
+        &db,
         &project,
         &caller,
-        &nar,
         BuildRequestOptions {
             target: body.target,
             input_overrides,
@@ -283,11 +304,31 @@ pub async fn source_finalize(
         },
     )
     .await?;
+    let permit = admit(
+        &state.config,
+        &state.memory.upload_admission,
+        staged.received_bytes,
+    )
+    .await?;
+    if !delete_chunked_upload_if_try_id_matches(&state.web_db, key, staged.upload_try_id).await? {
+        return Err(not_staged().into());
+    }
 
-    delete_upload_after_finalize(&state.web_db, &state.nar_storage, key, staged.upload_try_id)
-        .await;
+    let response = finalize_build_request(
+        &db,
+        &state.graph,
+        &project,
+        &caller,
+        options,
+        state
+            .nar_storage
+            .stream_chunks(staged.upload_try_id, staged.chunk_ids),
+        permit,
+    )
+    .await;
+    delete_stored_chunks(&state.nar_storage, staged.upload_try_id).await;
 
-    Ok(ok_json(response))
+    Ok(ok_json(response?))
 }
 
 #[cfg(test)]

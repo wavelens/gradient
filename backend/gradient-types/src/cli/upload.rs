@@ -17,6 +17,8 @@ pub struct UploadArgs {
     /// a dedicated pool of 128 slots. Uploads count against this limit until their objects reach
     /// storage. Other uploads then wait for free capacity. A single `nix copy` can take at most
     /// half of these slots, with a minimum of one.
+    /// REST uploads count against this limit only during the check and the import. The transfer
+    /// from the client has a separate limit of 64 uploads.
     #[arg(default_value = "8")]
     pub concurrency: NonZeroUsize,
 

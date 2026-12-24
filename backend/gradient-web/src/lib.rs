@@ -32,6 +32,7 @@ mod routes;
 pub mod scim;
 pub mod scope;
 mod store_paths;
+mod upload_body;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRef, MatchedPath};

@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use axum_test::TestServer;
+use axum_test::multipart::{MultipartForm, Part};
+use axum_test::{TestResponse, TestServer};
 use gradient_entity::{cache_user, session, user};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::rows;
@@ -135,27 +136,40 @@ fn example_nar_and_zstd_bytes() -> (Vec<u8>, Vec<u8>) {
     (nar, compressed)
 }
 
-async fn finalize_nar_upload_on_server(
-    setup: &CacheTestSetup,
-    server: usize,
-    nar: &[u8],
-    compressed: &[u8],
-) {
-    let narinfo = serde_json::json!({
+fn narinfo_of(nar: &[u8], compressed: &[u8]) -> serde_json::Value {
+    serde_json::json!({
         "store_path": format!("/nix/store/{UPLOADED_STORE_PATH_HASH}-chunked"),
         "file_hash": gradient_storage::file_hash_sri(compressed),
         "file_size": compressed.len(),
         "nar_size": nar.len(),
         "nar_hash": format!("sha256:{}", hex::encode(sha2::Sha256::digest(nar))),
         "references": [],
-    });
+    })
+}
+
+async fn send_finalize_request(
+    setup: &CacheTestSetup,
+    server: usize,
+    nar: &[u8],
+    compressed: &[u8],
+) -> TestResponse {
     setup.servers[server]
         .post(&format!(
             "{}/{UPLOADED_STORE_PATH_HASH}/finalize",
             nar_upload_path(setup)
         ))
         .add_header("authorization", setup.authorization.clone())
-        .json(&narinfo)
+        .json(&narinfo_of(nar, compressed))
+        .await
+}
+
+async fn finalize_nar_upload_on_server(
+    setup: &CacheTestSetup,
+    server: usize,
+    nar: &[u8],
+    compressed: &[u8],
+) {
+    send_finalize_request(setup, server, nar, compressed)
         .await
         .assert_status(StatusCode::CREATED);
 }
@@ -167,16 +181,20 @@ async fn count_chunked_uploads(setup: &CacheTestSetup) -> usize {
         .len()
 }
 
+fn files_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|entry| match entry.path() {
+            path if path.is_dir() => files_below(&path),
+            path => vec![path],
+        })
+        .collect()
+}
+
 fn count_chunk_files(dir: &std::path::Path) -> usize {
-    std::fs::read_dir(dir).map_or(0, |entries| {
-        entries
-            .flatten()
-            .map(|entry| match entry.path() {
-                path if path.is_dir() => count_chunk_files(&path),
-                _ => 1,
-            })
-            .sum()
-    })
+    files_below(dir).len()
 }
 
 async fn stop_servers_drop_database(setup: CacheTestSetup) {
@@ -276,5 +294,55 @@ async fn upload_with_ten_thousand_chunks_accepts_no_further_chunk() {
         .bytes(b"more".to_vec().into())
         .await
         .assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn upload_in_one_request_replaces_a_stored_object_that_was_cut_off() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (nar, compressed) = example_nar_and_zstd_bytes();
+    let upload = async || {
+        setup.servers[0]
+            .post(&nar_upload_path(&setup))
+            .add_header("authorization", setup.authorization.clone())
+            .multipart(
+                MultipartForm::new()
+                    .add_part("nar", Part::bytes(compressed.clone()))
+                    .add_part(
+                        "narinfo",
+                        Part::text(narinfo_of(&nar, &compressed).to_string()),
+                    ),
+            )
+            .await
+            .assert_status(StatusCode::CREATED);
+    };
+
+    upload().await;
+    let stored = files_below(setup.nar_dir.path());
+    let [object] = stored.as_slice() else {
+        panic!("one stored object, found {stored:?}");
+    };
+    std::fs::write(object, &compressed[..3]).unwrap();
+    upload().await;
+
+    assert_eq!(files_below(setup.nar_dir.path()), stored);
+    assert_eq!(std::fs::read(object).unwrap(), compressed);
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn only_one_of_two_parallel_finalize_requests_reads_the_upload() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (nar, compressed) = example_nar_and_zstd_bytes();
+    send_nar_chunk(&setup, 0, 0, &compressed).await;
+
+    let (first, second) = tokio::join!(
+        send_finalize_request(&setup, 0, &nar, &compressed),
+        send_finalize_request(&setup, 1, &nar, &compressed),
+    );
+    let mut statuses = [first.status_code(), second.status_code()];
+    statuses.sort();
+
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::BAD_REQUEST]);
     stop_servers_drop_database(setup).await;
 }

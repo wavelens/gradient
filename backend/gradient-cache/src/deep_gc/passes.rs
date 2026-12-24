@@ -788,8 +788,8 @@ mod tests {
             uuid::Uuid::now_v7(),
         );
         for (name, upload_try_id) in [("stale", stale), ("fresh", fresh)] {
-            let chunk = nar
-                .write_upload_chunk(upload_try_id, b"nar".to_vec().into())
+            let (chunk, _) = nar
+                .write_upload_chunk(upload_try_id, &b"nar"[..])
                 .await
                 .unwrap();
             let key = ChunkedUploadKey {
@@ -808,10 +808,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let orphan_chunk = nar
-            .write_upload_chunk(orphan, b"nar".to_vec().into())
-            .await
-            .unwrap();
+        let (orphan_chunk, _) = nar.write_upload_chunk(orphan, &b"nar"[..]).await.unwrap();
         std::fs::File::options()
             .write(true)
             .open(

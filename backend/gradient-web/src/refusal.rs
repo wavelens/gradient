@@ -101,6 +101,14 @@ pub enum SharedRefusal {
     },
     #[error("An upload can have at most {max} chunks. Send larger chunks.")]
     TooManyUploadChunks { max: usize },
+    #[error(
+        "The upload sent no data for 60 seconds or was slower than 16 KiB per second. Try again."
+    )]
+    UploadTooSlow,
+    #[error("The connection ended before the upload was complete. Try again.")]
+    UploadIncomplete,
+    #[error("The request body is larger than the limit of this endpoint.")]
+    RequestBodyTooLarge,
     #[error("API key not allowed from this source IP")]
     SourceIpNotAllowed,
     #[error("invalid allowed_ips entry '{entry}': {reason}")]
@@ -159,9 +167,13 @@ impl Refusal for SharedRefusal {
             | Self::EmptyField(_)
             | Self::UnavailableStorePath { .. }
             | Self::InvalidAllowedIp { .. }
+            | Self::UploadTooSlow
+            | Self::UploadIncomplete
             | Self::RepositoryStateFetchFailed { .. } => RefusalStatus::BadRequest,
             Self::LastAdmin(_) | Self::WorkerManagedByState => RefusalStatus::Conflict,
-            Self::TooManyUploadChunks { .. } => RefusalStatus::PayloadTooLarge,
+            Self::TooManyUploadChunks { .. } | Self::RequestBodyTooLarge => {
+                RefusalStatus::PayloadTooLarge
+            }
             Self::InvalidToken | Self::AuthorizationRequired => RefusalStatus::Unauthorized,
         }
     }

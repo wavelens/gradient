@@ -6,6 +6,7 @@
 
 use crate::names::NameError;
 use crate::resource::Resource;
+use crate::upload_body::http_error_from_source;
 use anyhow::Error as AnyhowError;
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
@@ -212,7 +213,7 @@ pub(crate) fn convert_anyhow_error_to_web_error_with_check_violation_conflict(
         });
     match conflict_message {
         Some(message) => WebError::Conflict(ErrorCode::CONFLICT, message),
-        None => WebError::Internal(err),
+        None => http_error_from_source(err.as_ref()).unwrap_or(WebError::Internal(err)),
     }
 }
 

@@ -615,7 +615,7 @@
     "flag": "upload-concurrency",
     "env": "GRADIENT_UPLOAD_CONCURRENCY",
     "type": "NonZeroUsize",
-    "description": "The number of uploads over 1 MiB (NAR and eval cache segments) that run at the same time.\nAll workers, REST clients and SSH `nix copy` clients share this limit. Smaller uploads have\na dedicated pool of 128 slots. Uploads count against this limit until their objects reach\nstorage. Other uploads then wait for free capacity. A single `nix copy` can take at most\nhalf of these slots, with a minimum of one.",
+    "description": "The number of uploads over 1 MiB (NAR and eval cache segments) that run at the same time.\nAll workers, REST clients and SSH `nix copy` clients share this limit. Smaller uploads have\na dedicated pool of 128 slots. Uploads count against this limit until their objects reach\nstorage. Other uploads then wait for free capacity. A single `nix copy` can take at most\nhalf of these slots, with a minimum of one.\nREST uploads count against this limit only during the check and the import. The transfer\nfrom the client has a separate limit of 64 uploads.",
     "default": "8",
     "values": []
   },

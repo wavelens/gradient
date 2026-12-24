@@ -4,11 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::nar::{NarStore, bounded, single_write_budget};
+use crate::nar::NarStore;
 use anyhow::{Context, Result, anyhow};
-use bytes::Bytes;
+
 use futures::{StreamExt as _, TryStreamExt as _};
-use object_store::{ObjectStoreExt as _, PutPayload, path::Path};
+use object_store::path::Path;
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 use tokio::io::AsyncRead;
@@ -28,17 +28,16 @@ impl NarStore {
         ))
     }
 
-    pub async fn write_upload_chunk(&self, upload_try_id: Uuid, data: Bytes) -> Result<Uuid> {
+    pub async fn write_upload_chunk<R: AsyncRead + Unpin + Send>(
+        &self,
+        upload_try_id: Uuid,
+        data: R,
+    ) -> Result<(Uuid, u64)> {
         let chunk_id = Uuid::now_v7();
-        let path = self.upload_chunk_path(upload_try_id, chunk_id);
-        let budget = single_write_budget(data.len());
-        bounded(
-            self.inner().put(&path, PutPayload::from(data)),
-            budget,
-            "Failed to write upload chunk",
-        )
-        .await?;
-        Ok(chunk_id)
+        let size = self
+            .put_reader_at(self.upload_chunk_path(upload_try_id, chunk_id), data)
+            .await?;
+        Ok((chunk_id, size))
     }
 
     pub fn stream_chunks(
@@ -115,12 +114,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = NarStore::local(dir.path()).unwrap();
         let upload_try_id = Uuid::now_v7();
-        let first = store
-            .write_upload_chunk(upload_try_id, Bytes::from_static(b"hello "))
+        let (first, _) = store
+            .write_upload_chunk(upload_try_id, &b"hello "[..])
             .await
             .unwrap();
-        let second = store
-            .write_upload_chunk(upload_try_id, Bytes::from_static(b"world"))
+        let (second, _) = store
+            .write_upload_chunk(upload_try_id, &b"world"[..])
             .await
             .unwrap();
 
@@ -148,12 +147,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = NarStore::local(dir.path()).unwrap();
         let (live, abandoned) = (Uuid::now_v7(), Uuid::now_v7());
-        let kept = store
-            .write_upload_chunk(live, Bytes::from_static(b"kept"))
-            .await
-            .unwrap();
+        let (kept, _) = store.write_upload_chunk(live, &b"kept"[..]).await.unwrap();
         store
-            .write_upload_chunk(abandoned, Bytes::from_static(b"gone"))
+            .write_upload_chunk(abandoned, &b"gone"[..])
             .await
             .unwrap();
 

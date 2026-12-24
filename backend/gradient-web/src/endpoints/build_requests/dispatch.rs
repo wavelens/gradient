@@ -9,6 +9,7 @@ use super::refusal::BuildRequestRefusal;
 use super::types::ManifestEntry;
 use crate::access::has_permission;
 use crate::authorization::{MaybeApiKey, Principal};
+use crate::endpoints::caches::admit::admit;
 use crate::endpoints::tasks::flake_inputs::reject_unavailable_store_override;
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Path};
@@ -35,7 +36,8 @@ use gradient_entity::store_path_content_producer::CacheUploadChannel;
 use gradient_graph::Graph;
 use gradient_proto::import::{NarCommit, NarCommitContent, StoredContentProducer};
 use gradient_storage::NarStore;
-use gradient_storage::source_nar::{SourceNar, materialise_source_nar};
+use gradient_storage::admission::HeldPermit;
+use gradient_storage::source_nar::{SourceNar, directory_nar_reader};
 use gradient_types::RuntimeConfig;
 use gradient_types::ids::{
     CommitId, EvaluationFlakeInputOverrideId, EvaluationId, UploadSessionId,
@@ -53,6 +55,7 @@ use sea_orm::{ConnectionTrait, EntityTrait, QuerySelect, TransactionTrait};
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::fs;
+use tokio::io::AsyncRead;
 
 pub(super) const COMMIT_HASH_BYTES: usize = 20;
 
@@ -108,20 +111,6 @@ pub async fn post_dispatch(
     let manifest: Vec<ManifestEntry> = serde_json::from_value(session.manifest.clone())
         .context("corrupt session.manifest JSON")?;
 
-    let staging = TempDir::new().context("create staging dir")?;
-
-    materialise_staging(
-        &state.nar_storage,
-        &session.project.into_inner(),
-        &manifest,
-        staging.path(),
-    )
-    .await?;
-
-    let nar = materialise_source_nar(staging.path())
-        .await
-        .context("materialise source NAR")?;
-
     let input_overrides = body
         .input_overrides
         .into_iter()
@@ -131,12 +120,11 @@ pub async fn post_dispatch(
     let project = by_id::<EProject, _>(&state.web_db, session.project)
         .await?
         .ok_or_else(|| WebError::data_inconsistency(Resource::Project))?;
-    let response = finalize_build_request(
-        &state.db(),
-        &state.graph,
+    let db = state.db();
+    let options = check_build_request_before_archive(
+        &db,
         &project,
         &caller,
-        &nar,
         BuildRequestOptions {
             target: body.target,
             input_overrides,
@@ -144,6 +132,31 @@ pub async fn post_dispatch(
             source: body.source,
             session: Some(session),
         },
+    )
+    .await?;
+
+    let source_size = manifest
+        .iter()
+        .map(|entry| u64::try_from(entry.size).unwrap_or_default())
+        .sum();
+    let permit = admit(&state.config, &state.memory.upload_admission, source_size).await?;
+    let staging = TempDir::new().context("create staging dir")?;
+    materialise_staging(
+        &state.nar_storage,
+        &project.id.into_inner(),
+        &manifest,
+        staging.path(),
+    )
+    .await?;
+
+    let response = finalize_build_request(
+        &db,
+        &state.graph,
+        &project,
+        &caller,
+        options,
+        directory_nar_reader(staging.path()),
+        permit,
     )
     .await?;
 
@@ -177,14 +190,20 @@ pub(crate) fn parent_job(
     principal.and_then(|Extension(principal)| principal.job().map(|job| job.job))
 }
 
-pub(super) async fn finalize_build_request(
+pub(super) struct AcceptedBuildRequestOptions {
+    target: Option<String>,
+    input_overrides: Vec<(String, String)>,
+    run: Option<RunOptions>,
+    base: Option<(String, Vec<u8>)>,
+    session: Option<MUploadSession>,
+}
+
+pub(super) async fn check_build_request_before_archive(
     db: &DbContext,
-    graph: &Arc<Graph>,
     project: &MProject,
     caller: &BuildCaller,
-    nar: &SourceNar,
     options: BuildRequestOptions,
-) -> WebResult<DispatchResponse> {
+) -> WebResult<AcceptedBuildRequestOptions> {
     caller.check_flake_input_replacements(&options.input_overrides)?;
     reject_unavailable_store_override(
         db,
@@ -197,46 +216,71 @@ pub(super) async fn finalize_build_request(
     .await?;
     let base = options.source.map(parse_base_commit).transpose()?;
     refuse_when_caches_full(&db.web_db, &db.config, project.id).await?;
+    Ok(AcceptedBuildRequestOptions {
+        target: options.target,
+        input_overrides: options.input_overrides,
+        run: options.run,
+        base,
+        session: options.session,
+    })
+}
+
+async fn store_verified_source_archive(
+    db: &DbContext,
+    project: &MProject,
+    caller: &BuildCaller,
+    nar: &SourceNar,
+) -> WebResult<StorePath> {
     if !upload_fits_storage_limit(
         &db.web_db,
         caller.user.id,
         db.config.cache.max_user_storage_gb,
-        nar.compressed_bytes.len() as u64,
+        nar.verified.file_size(),
     )
     .await?
     {
         return Err(BuildRequestRefusal::UploadStorageLimitReachedForUser.into());
     }
-
     let mapper = db.project_mapper(project.id).await?;
     let stored = stored_source_path(&mapper, &nar.store_path)?;
-    let verified = gradient_storage::verify_zstd_nar_stream_sha256_and_sizes_against_claims(
-        nar.compressed_bytes.as_slice(),
-        &gradient_storage::ClientClaimedNarUploadHashesAndSizes {
-            file_hash: &nar.file_hash_sri,
-            file_size: nar.file_size,
-            nar_hash: &nar.nar_hash_sri,
-            nar_size: nar.nar_size,
-            claimed_store_path_references: &[],
-            uploaded_nar_with_stated_content_address_to_check: None,
-        },
-    )
-    .await
-    .context("verify source NAR")?;
     db.storage
         .nar_storage
-        .put(
-            &verified
-                .object_storage_key_for_store_path_hash_and_compressed_file_sha256(stored.hash()),
-            nar.compressed_bytes.clone(),
-        )
+        .move_verified_upload_to_final_storage_key(stored.hash(), &nar.temporary, &nar.verified)
         .await
         .context("store source NAR")?;
+    Ok(stored)
+}
+
+pub(super) async fn finalize_build_request<R: AsyncRead + Send + Unpin>(
+    db: &DbContext,
+    graph: &Arc<Graph>,
+    project: &MProject,
+    caller: &BuildCaller,
+    options: AcceptedBuildRequestOptions,
+    source: R,
+    permit: HeldPermit,
+) -> WebResult<DispatchResponse> {
+    let nar_storage = &db.storage.nar_storage;
+    let nar = nar_storage
+        .store_source_nar(source)
+        .await
+        .context("compress and store the source NAR")?;
+    let stored = match store_verified_source_archive(db, project, caller, &nar).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            let _ = nar_storage
+                .delete_temporary_nar_upload(nar.temporary.as_str())
+                .await;
+            return Err(e);
+        }
+    };
 
     graph
         .commit_nar(NarCommit {
             store_path: stored.base(),
-            content: NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(verified),
+            content: NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(
+                nar.verified,
+            ),
             references: Vec::new(),
             deriver: None,
             ca: None,
@@ -249,6 +293,7 @@ pub(super) async fn finalize_build_request(
         })
         .await
         .context("record source NAR")?;
+    drop(permit);
 
     let tx = db.web_db.inner().begin().await?;
     let response = queue_build_request(
@@ -263,7 +308,7 @@ pub(super) async fn finalize_build_request(
             target: options.target,
             input_overrides: options.input_overrides,
             run_options: options.run,
-            base,
+            base: options.base,
         },
     )
     .await?;

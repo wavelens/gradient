@@ -15,6 +15,7 @@ use crate::helpers::ok_json;
 use crate::lookup::require;
 use crate::permissions::Permission;
 use crate::resource::Resource;
+use crate::upload_body::{UploadBody, upload_error_to_http};
 use anyhow::Context;
 use axum::Extension;
 use axum::Json;
@@ -53,7 +54,10 @@ pub async fn post_blobs(
     caller: BuildCaller,
     Extension(api_key): Extension<MaybeApiKey>,
     Path(session_id): Path<UploadSessionId>,
-    mut multipart: Multipart,
+    UploadBody {
+        content: mut multipart,
+        ..
+    }: UploadBody<Multipart>,
 ) -> WebResult<Json<BaseResponse<BlobsResponse>>> {
     let session = require::<EUploadSession>(&state.web_db, session_id).await?;
 
@@ -89,9 +93,9 @@ pub async fn post_blobs(
         multipart
             .next_field()
             .await
-            .map_err(|e| BuildRequestRefusal::InvalidMultipartPayload {
-                reason: e.to_string(),
-            })?
+            .map_err(upload_error_to_http(|reason| {
+                BuildRequestRefusal::InvalidMultipartPayload { reason }
+            }))?
     {
         let blob = verified_blob(field, &missing, &manifest).await?;
         let name = blob.name.clone();
@@ -128,12 +132,9 @@ async fn verified_blob(
         return Err(BuildRequestRefusal::BlobNotExpected { name }.into());
     }
 
-    let data = field
-        .bytes()
-        .await
-        .map_err(|e| BuildRequestRefusal::UnreadableFieldBytes {
-            reason: e.to_string(),
-        })?;
+    let data = field.bytes().await.map_err(upload_error_to_http(|reason| {
+        BuildRequestRefusal::UnreadableFieldBytes { reason }
+    }))?;
 
     let size = i64::try_from(data.len()).unwrap_or(i64::MAX);
     if manifest
