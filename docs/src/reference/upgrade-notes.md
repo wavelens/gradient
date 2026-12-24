@@ -279,7 +279,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 
 ### Webhooks and Task Actions
 
-- Calls to webhooks, task actions and commit statuses now have their own 16 workers. At most four calls at the same time are possible for each project. The health list of the board has a new entry `external-delivery`.
+- Calls to webhooks, task actions, commit statuses and comments on pull requests now have their own 16 workers. At most four calls at the same time are possible for each project. The health list of the board has a new entry `external-delivery`.
 
 ### Diagnostic Reports
 

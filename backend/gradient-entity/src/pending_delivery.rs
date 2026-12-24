@@ -48,6 +48,10 @@ pub enum PendingDeliveryKind {
     CommitStatusCheckDelivery = 9,
     #[sea_orm(num_value = 10)]
     ChannelAdvance = 10,
+    #[sea_orm(num_value = 11)]
+    PullRequestSummaryDelivery = 11,
+    #[sea_orm(num_value = 12)]
+    SourceCommentReactionDelivery = 12,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,9 +63,11 @@ pub enum DeliveryLocation {
 impl PendingDeliveryKind {
     pub fn delivery_location(self) -> DeliveryLocation {
         match self {
-            Self::ActionDelivery | Self::WebhookDelivery | Self::CommitStatusCheckDelivery => {
-                DeliveryLocation::ExternalDelivery
-            }
+            Self::ActionDelivery
+            | Self::WebhookDelivery
+            | Self::CommitStatusCheckDelivery
+            | Self::PullRequestSummaryDelivery
+            | Self::SourceCommentReactionDelivery => DeliveryLocation::ExternalDelivery,
             Self::LogFinalize
             | Self::Event
             | Self::TriggerFire

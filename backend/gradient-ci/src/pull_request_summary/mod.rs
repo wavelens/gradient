@@ -12,6 +12,9 @@ use crate::context::CiContext;
 use crate::task_commit_status_posting::reporter_for_task;
 use crate::{ActionError, parse_owner_repo};
 use anyhow::{Context, Result};
+use gradient_db::deliveries::pending::{
+    NewPendingDelivery, PendingDeliveryKind, enqueue_or_increment_revision_many,
+};
 use gradient_db::evaluations::branch::newest_on_branch;
 use gradient_db::lookup::by_id;
 use gradient_db::pull_request_summaries;
@@ -19,7 +22,6 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_git_host::reporter::CiReporter;
 use gradient_types::branch_key;
 use gradient_types::*;
-use tracing::warn;
 
 const fn summarized(status: EvaluationStatus) -> bool {
     matches!(
@@ -36,22 +38,25 @@ pub async fn enable_pull_request_summary(
     pr_number: u64,
 ) -> Result<bool> {
     let db = &ctx.db.worker_db;
-    let repository = by_id::<ETask, _>(db, task)
-        .await?
-        .and_then(|t| parse_owner_repo(&t.repository));
-    if !repository.is_some_and(|(o, r)| same_repository(&format!("{o}/{r}"), owner, repo)) {
+    let Some(row) = by_id::<ETask, _>(db, task).await? else {
+        return Ok(false);
+    };
+    if !parse_owner_repo(&row.repository)
+        .is_some_and(|(o, r)| same_repository(&format!("{o}/{r}"), owner, repo))
+    {
         return Ok(false);
     }
 
     pull_request_summaries::enable(db, task, pr_number)
         .await
         .context("enable the pull request summary")?;
-    if let Some(evaluation) =
-        newest_on_branch(db, task, &branch_key::pull_request(pr_number)).await?
-        && summarized(evaluation.status)
-    {
-        publish(ctx, task, pr_number, &evaluation).await?;
-    }
+    enqueue_or_increment_revision_many(
+        db,
+        PendingDeliveryKind::PullRequestSummaryDelivery,
+        vec![new_pr_summary_delivery(row.project, task, pr_number)],
+    )
+    .await
+    .context("queue the pull request summary")?;
 
     Ok(true)
 }
@@ -60,29 +65,27 @@ fn same_repository(task_path: &str, owner: &str, repo: &str) -> bool {
     task_path.eq_ignore_ascii_case(&format!("{owner}/{repo}"))
 }
 
-pub async fn update_pull_request_summary_on_terminal(
+pub fn new_pr_summary_delivery(
+    project: ProjectId,
+    task: TaskId,
+    pr_number: u64,
+) -> NewPendingDelivery {
+    NewPendingDelivery {
+        key: format!("{task}:{}", branch_key::pull_request(pr_number)),
+        payload: serde_json::json!({ "task": task, "pr_number": pr_number }),
+        event_owner_id: Some(project.into_inner()),
+    }
+}
+
+pub async fn sync_pull_request_summary(
     ctx: &CiContext,
     task: TaskId,
-    evaluation: &MEvaluation,
-    status: EvaluationStatus,
-) {
-    if !summarized(status) {
-        return;
-    }
-    let Some(pr_number) = branch_key::pull_request_number(&evaluation.branch) else {
-        return;
-    };
-
-    let newest = newest_on_branch(&ctx.db.worker_db, task, &evaluation.branch).await;
-    let published = match newest {
-        Ok(Some(newest)) if newest.id == evaluation.id => {
-            publish(ctx, task, pr_number, evaluation).await
-        }
-        Ok(_) => Ok(()),
-        Err(e) => Err(e.into()),
-    };
-    if let Err(e) = published {
-        warn!(error = %e, evaluation_id = %evaluation.id, "updating the pull request summary");
+    pr_number: u64,
+) -> Result<()> {
+    let branch = branch_key::pull_request(pr_number);
+    match newest_on_branch(&ctx.db.worker_db, task, &branch).await? {
+        Some(newest) if summarized(newest.status) => publish(ctx, task, pr_number, &newest).await,
+        _ => Ok(()),
     }
 }
 

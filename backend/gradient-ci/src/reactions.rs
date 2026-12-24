@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use anyhow::Result;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
 use tracing::warn;
@@ -12,43 +13,38 @@ use crate::context::CiContext;
 use crate::task_commit_status_posting::reporter_for_task;
 use crate::{ReactionKind, ReactionTarget};
 
+pub fn started_by_pr_comment(evaluation: &MEvaluation) -> bool {
+    evaluation
+        .source_comment
+        .as_ref()
+        .is_some_and(|comment| comment.get("comment_id").is_some())
+}
+
 pub async fn react_to_source_comment_on_terminal(
     ctx: &CiContext,
     task_id: TaskId,
     evaluation: &MEvaluation,
-    status: EvaluationStatus,
-) {
-    let kind = match status {
+) -> Result<()> {
+    let kind = match evaluation.status {
         EvaluationStatus::Completed => ReactionKind::ThumbsUp,
         EvaluationStatus::Failed | EvaluationStatus::Aborted => ReactionKind::ThumbsDown,
-        _ => return,
+        _ => return Ok(()),
     };
-    let Some(raw) = evaluation.source_comment.as_ref() else {
-        return;
-    };
-    // PR-triggered evaluations are stamping `source_comment` without a `comment_id`. No comment is
-    // there to react to, and the skip must stay silent.
-    if raw.get("comment_id").is_none() {
-        return;
-    }
-    let Some(target) = parse_source_comment(raw) else {
+    let Some(target) = evaluation
+        .source_comment
+        .as_ref()
+        .and_then(parse_source_comment)
+    else {
         warn!(
             evaluation_id = %evaluation.id,
             "evaluation.source_comment present but malformed; skipping reaction"
         );
-        return;
+        return Ok(());
     };
-    let reporter = match reporter_for_task(ctx, task_id).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return,
-        Err(e) => {
-            warn!(error = %e, %task_id, "resolving reporter for terminal-status reaction");
-            return;
-        }
+    let Some(reporter) = reporter_for_task(ctx, task_id).await? else {
+        return Ok(());
     };
-    if let Err(e) = reporter.add_reaction(&target, kind).await {
-        warn!(error = %e, %task_id, ?kind, "/gradient terminal reaction post failed");
-    }
+    reporter.add_reaction(&target, kind).await
 }
 
 fn parse_source_comment(value: &serde_json::Value) -> Option<ReactionTarget> {

@@ -51,14 +51,14 @@ crate::sql! {
 
     CLAIM_DUE_EXTERNAL_DELIVERIES = "WITH running AS MATERIALIZED ( \
              SELECT event_owner_id, count(*) AS deliveries FROM pending_delivery \
-             WHERE delivered_at IS NULL AND failed_at IS NULL AND kind IN (3, 5, 9) \
+             WHERE delivered_at IS NULL AND failed_at IS NULL AND kind IN (3, 5, 9, 11, 12) \
                AND claimed_by IS NOT NULL AND next_attempt_at > (now() AT TIME ZONE 'UTC') \
              GROUP BY event_owner_id), \
          due AS MATERIALIZED ( \
              SELECT d.id, COALESCE(r.deliveries, 0) + row_number() OVER ( \
                  PARTITION BY COALESCE(d.event_owner_id, d.id) ORDER BY d.next_attempt_at, d.id) AS place \
              FROM pending_delivery d LEFT JOIN running r ON r.event_owner_id = d.event_owner_id \
-             WHERE d.delivered_at IS NULL AND d.failed_at IS NULL AND d.kind IN (3, 5, 9) \
+             WHERE d.delivered_at IS NULL AND d.failed_at IS NULL AND d.kind IN (3, 5, 9, 11, 12) \
                AND d.next_attempt_at <= (now() AT TIME ZONE 'UTC')), \
          picked AS MATERIALIZED ( \
              SELECT p.id FROM pending_delivery p JOIN due ON due.id = p.id \
@@ -723,6 +723,56 @@ mod tests {
         assert_eq!((keys_of(&first, slow), keys_of(&first, other)), (limit, 1));
         assert!(while_running.is_empty());
         assert_eq!(keys_of(&after_one_ended, slow), 1);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn failed_deliveries_that_wait_for_a_retry_block_neither_their_owner_nor_others() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        let failing = uuid::Uuid::now_v7();
+        let other = uuid::Uuid::now_v7();
+        let rows = |owner: uuid::Uuid, count: usize| -> Vec<NewPendingDelivery> {
+            (0..count)
+                .map(|n| NewPendingDelivery {
+                    key: format!("{owner}:{n}"),
+                    payload: serde_json::json!({}),
+                    event_owner_id: Some(owner),
+                })
+                .collect()
+        };
+        enqueue_many(
+            &conn,
+            PendingDeliveryKind::WebhookDelivery,
+            rows(failing, 10),
+        )
+        .await
+        .expect("the deliveries enter the queue");
+        let limit = usize::try_from(MAX_CONCURRENT_OUTSIDE_CALLS).expect("small limit");
+        let mut attempted = HashSet::new();
+
+        for expected in [limit, limit, 2] {
+            let claimed = claim_due_rows_or_panic(&conn).await;
+            assert_eq!(claimed.len(), expected);
+            attempted.extend(claimed.iter().map(|row| row.id));
+            let failed: Vec<_> = claimed
+                .into_iter()
+                .map(|row| (row, Outcome::Retry("502".into())))
+                .collect();
+            mark(&conn, &failed)
+                .await
+                .expect("mark() recorded the retries");
+        }
+        enqueue_many(&conn, PendingDeliveryKind::ActionDelivery, rows(other, 1))
+            .await
+            .expect("the delivery enters the queue");
+
+        assert_eq!(attempted.len(), 10, "each delivery had its first attempt");
+        let claimed = claim_due_rows_or_panic(&conn).await;
+        assert_eq!(
+            claimed.iter().map(|row| &row.key).collect::<Vec<_>>(),
+            [&format!("{other}:0")]
+        );
         db.finish().await;
     }
 

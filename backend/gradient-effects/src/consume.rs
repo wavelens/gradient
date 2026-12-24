@@ -9,8 +9,8 @@
 use anyhow::{Context, Result, anyhow};
 use gradient_ci::CiContext;
 use gradient_ci::actions::{active_actions_for_task, execute_action, matching_actions};
-use gradient_ci::pull_request_summary::update_pull_request_summary_on_terminal;
-use gradient_ci::reactions::react_to_source_comment_on_terminal;
+use gradient_ci::pull_request_summary::{new_pr_summary_delivery, sync_pull_request_summary};
+use gradient_ci::reactions::{react_to_source_comment_on_terminal, started_by_pr_comment};
 use gradient_ci::reporting::{CommitStatusCheckWithIds, check_context_kind_for_event};
 use gradient_ci::task_commit_status_posting::{
     load_task_git_host_connection,
@@ -23,6 +23,7 @@ use gradient_db::deliveries::pending::{
 };
 use gradient_db::deliveries::trigger_fire::TriggerFire;
 use gradient_db::eval_cache::DecodedCompactionJob;
+use gradient_db::pull_request_summaries;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::events::{Envelope, Event, EventOwner, evaluation};
 use gradient_types::ids::{BuildAttemptId, PendingDeliveryId, TaskActionId, WebhookId};
@@ -75,9 +76,7 @@ pub fn split_claimed_rows_into_delivery_jobs(
 }
 
 fn is_database_only_event(row: &PendingDelivery) -> bool {
-    row.kind == PendingDeliveryKind::Event
-        && decode_event_from_delivery_payload(row)
-            .is_ok_and(|event| !matches!(event, Event::EvaluationReported(_)))
+    row.kind == PendingDeliveryKind::Event && decode_event_from_delivery_payload(row).is_ok()
 }
 
 pub async fn consume_delivery_job_with_row_outcomes(
@@ -144,7 +143,9 @@ fn receiver_id(row: &PendingDelivery) -> Option<uuid::Uuid> {
     let name = match row.kind {
         PendingDeliveryKind::WebhookDelivery => "webhook",
         PendingDeliveryKind::ActionDelivery => "action",
-        PendingDeliveryKind::CommitStatusCheckDelivery => "task",
+        PendingDeliveryKind::CommitStatusCheckDelivery
+        | PendingDeliveryKind::PullRequestSummaryDelivery
+        | PendingDeliveryKind::SourceCommentReactionDelivery => "task",
         _ => return None,
     };
     uuid_field(row, name).ok()
@@ -169,6 +170,10 @@ async fn consume(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
         }
         PendingDeliveryKind::CommitStatusCheckDelivery => post_commit_status(ctx, row).await,
         PendingDeliveryKind::ChannelAdvance => deliver_channel_advance(ctx, row).await,
+        PendingDeliveryKind::PullRequestSummaryDelivery
+        | PendingDeliveryKind::SourceCommentReactionDelivery => {
+            deliver_pull_request(ctx, row).await
+        }
     }
 }
 
@@ -405,19 +410,15 @@ async fn enrich_events_plan_enqueue_and_run_reactions(
     let mut subscribers = EventSubscriberCache::default();
     let mut plan = Vec::new();
     for (parent, envelope) in &envelopes {
-        let deliveries = subscribers
+        let mut deliveries = subscribers
             .compute_event_deliveries_using_subscriber_cache(&ci, envelope, *parent)
             .await?;
+        if let Event::EvaluationReported(reported) = &envelope.event {
+            deliveries.extend(plan_pr_deliveries(&ci, reported).await?);
+        }
         plan.push((*parent, deliveries));
     }
-    insert_planned_deliveries_into_pending_delivery(&ci, plan).await?;
-
-    for (_, envelope) in &envelopes {
-        if let Event::EvaluationReported(reported) = &envelope.event {
-            react_on_terminal(ctx, reported).await;
-        }
-    }
-    Ok(())
+    insert_planned_deliveries_into_pending_delivery(&ci, plan).await
 }
 
 /// Follow-up deliveries get saved and the event is marked as delivered in one transaction. Repeated events find no pending rows and plan nothing.
@@ -470,7 +471,8 @@ async fn insert_planned_delivery_rows_by_kind(
     }
     for (kind, rows) in by_kind {
         match kind {
-            PendingDeliveryKind::CommitStatusCheckDelivery => {
+            PendingDeliveryKind::CommitStatusCheckDelivery
+            | PendingDeliveryKind::PullRequestSummaryDelivery => {
                 enqueue_or_increment_revision_many(txn, kind, rows).await
             }
             _ => enqueue_many(txn, kind, rows).await,
@@ -577,27 +579,76 @@ async fn deliver_webhook(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> 
     answer
 }
 
-async fn react_on_terminal(ctx: &EffectsCtx, reported: &evaluation::Reported) {
-    if reported.created {
-        return;
-    }
-    let (Some(task), Ok(status)) = (
+async fn plan_pr_deliveries(
+    ci: &CiContext,
+    reported: &evaluation::Reported,
+) -> Result<Vec<(PendingDeliveryKind, NewPendingDelivery)>> {
+    let (false, Some(project), Some(task), Ok(status)) = (
+        reported.created,
+        reported.project,
         reported.task,
         EvaluationStatus::try_from(i32::from(reported.status)),
     ) else {
-        return;
+        return Ok(Vec::new());
     };
-    match EEvaluation::find_by_id(reported.evaluation_id)
-        .one(&ctx.db().worker_db)
+    if !status.is_terminal() {
+        return Ok(Vec::new());
+    }
+    let db = &ci.db.worker_db;
+    let Some(evaluation) = EEvaluation::find_by_id(reported.evaluation_id)
+        .one(db)
         .await
+        .context("look up the evaluation of an event")?
+    else {
+        return Ok(Vec::new());
+    };
+
+    let mut deliveries = Vec::new();
+    if let Some(pr_number) = branch_key::pull_request_number(&evaluation.branch)
+        && pull_request_summaries::of_pull_request(db, task, pr_number)
+            .await
+            .context("look up the pull request summary")?
+            .is_some()
     {
-        Ok(Some(evaluation)) => {
-            let ci = ctx.ci();
-            react_to_source_comment_on_terminal(&ci, task, &evaluation, status).await;
-            update_pull_request_summary_on_terminal(&ci, task, &evaluation, status).await;
-        }
-        Ok(None) => {}
-        Err(e) => warn!(error = %e, "looking up the evaluation of a terminal reaction"),
+        deliveries.push((
+            PendingDeliveryKind::PullRequestSummaryDelivery,
+            new_pr_summary_delivery(project, task, pr_number),
+        ));
+    }
+    if started_by_pr_comment(&evaluation) {
+        deliveries.push((
+            PendingDeliveryKind::SourceCommentReactionDelivery,
+            NewPendingDelivery {
+                key: evaluation.id.to_string(),
+                payload: serde_json::json!({ "task": task, "evaluation": evaluation.id }),
+                event_owner_id: Some(project.into_inner()),
+            },
+        ));
+    }
+    Ok(deliveries)
+}
+
+async fn deliver_pull_request(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
+    let ci = ctx.ci();
+    let task = TaskId::new(uuid_field(row, "task")?);
+    if row.kind == PendingDeliveryKind::PullRequestSummaryDelivery {
+        let pr_number = field(row, "pr_number")?
+            .as_u64()
+            .ok_or_else(|| anyhow!("pending delivery payload pr_number is not a number"))?;
+        return sync_pull_request_summary(&ci, task, pr_number)
+            .await
+            .context("update the pull request summary");
+    }
+    let evaluation = EvaluationId::new(uuid_field(row, "evaluation")?);
+    match EEvaluation::find_by_id(evaluation)
+        .one(&ci.db.worker_db)
+        .await
+        .context("look up the evaluation of a reaction")?
+    {
+        Some(evaluation) => react_to_source_comment_on_terminal(&ci, task, &evaluation)
+            .await
+            .context("add a reaction to the pull request comment"),
+        None => Ok(()),
     }
 }
 
@@ -801,10 +852,13 @@ mod tests {
                 action.clone(),
             ]),
             vec![
-                ConsumedDeliveryWork::SinglePendingDelivery(evaluation_report),
                 ConsumedDeliveryWork::SinglePendingDelivery(undecodable),
                 ConsumedDeliveryWork::SinglePendingDelivery(action),
-                ConsumedDeliveryWork::DatabaseOnlyEventExpansionBatch(vec![first, second]),
+                ConsumedDeliveryWork::DatabaseOnlyEventExpansionBatch(vec![
+                    first,
+                    evaluation_report,
+                    second
+                ]),
             ]
         );
     }
@@ -922,6 +976,75 @@ mod tests {
         );
 
         drop((ctx, state));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_ended_pull_request_evaluation_queues_its_comment_calls_for_the_external_workers() {
+        use gradient_entity::pending_delivery::DeliveryLocation;
+
+        let evaluation_id = EvaluationId::now_v7();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation_id)
+            .evaluation_status(EvaluationStatus::Completed)
+            .evaluation_option(|evaluation| {
+                evaluation.branch = branch_key::pull_request(7);
+                evaluation.source_comment = Some(serde_json::json!({
+                    "owner": "acme", "repo": "widgets", "pr_number": 7, "comment_id": 5,
+                }));
+            })
+            .into_database()
+            .await;
+        let conn = db.connection();
+        let task = db.task_of(evaluation_id).await;
+        let project = db.project_of(evaluation_id).await;
+        let state = gradient_test_support::state::TestState::new()
+            .worker_db(db.connection())
+            .build();
+        let reported = evaluation::Reported {
+            evaluation_id,
+            status: i16::try_from(i32::from(EvaluationStatus::Completed)).unwrap(),
+            task: Some(task),
+            project: Some(project),
+            ..Default::default()
+        };
+
+        let without_summary = plan_pr_deliveries(&state.ci(), &reported).await.unwrap();
+        pull_request_summaries::enable(&conn, task, 7)
+            .await
+            .expect("the summary is on");
+        let planned = plan_pr_deliveries(&state.ci(), &reported).await.unwrap();
+        let running = plan_pr_deliveries(
+            &state.ci(),
+            &evaluation::Reported {
+                status: i16::try_from(i32::from(EvaluationStatus::Building)).unwrap(),
+                ..reported
+            },
+        )
+        .await
+        .unwrap();
+
+        let kinds = |rows: &[(PendingDeliveryKind, NewPendingDelivery)]| {
+            rows.iter().map(|(kind, _)| *kind).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(&without_summary),
+            [PendingDeliveryKind::SourceCommentReactionDelivery]
+        );
+        assert_eq!(
+            kinds(&planned),
+            [
+                PendingDeliveryKind::PullRequestSummaryDelivery,
+                PendingDeliveryKind::SourceCommentReactionDelivery
+            ]
+        );
+        assert!(planned.iter().all(|(kind, row)| {
+            kind.delivery_location() == DeliveryLocation::ExternalDelivery
+                && row.event_owner_id == Some(project.into_inner())
+        }));
+        assert!(running.is_empty());
+
+        drop(state);
         db.finish().await;
     }
 
