@@ -12,9 +12,9 @@ use gradient_types::consts::{
 use gradient_types::permissions::PermissionMask;
 use gradient_types::*;
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub async fn project_permission_mask<C: ConnectionTrait>(
     db: &C,
@@ -350,34 +350,45 @@ async fn cache_roles_with_permission<C: ConnectionTrait>(
     permission: PermissionMask,
 ) -> Result<Vec<RoleId>, DbErr> {
     Ok(ECacheRole::find()
+        .filter(Expr::col(CCacheRole::Permission).bit_and(permission).ne(0))
         .all(db)
         .await?
         .into_iter()
-        .filter(|role| role.permission & permission != 0)
         .map(|role| role.id)
         .collect())
 }
 
-pub async fn list_active_users_with_cache_permission<C: ConnectionTrait>(
+pub async fn load_active_users_for_caches<C: ConnectionTrait>(
     db: &C,
-    cache: CacheId,
+    caches: &[CacheId],
     permission: PermissionMask,
-) -> Result<Vec<MUser>, DbErr> {
-    let users: Vec<UserId> = ECacheAccess::find()
-        .filter(CCacheAccess::Cache.eq(cache))
+) -> Result<HashMap<CacheId, Vec<MUser>>, DbErr> {
+    if caches.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let access = ECacheAccess::find()
+        .filter(CCacheAccess::Cache.is_in(caches.iter().copied()))
         .filter(CCacheAccess::Role.is_in(cache_roles_with_permission(db, permission).await?))
         .all(db)
-        .await?
-        .into_iter()
-        .map(|row| row.user)
-        .collect();
-    let mut holders: Vec<MUser> = EUser::find()
-        .filter(CUser::Id.is_in(users))
+        .await?;
+    let holds: HashSet<(CacheId, UserId)> =
+        access.iter().map(|row| (row.cache, row.user)).collect();
+    let users = EUser::find()
+        .filter(CUser::Id.is_in(holds.iter().map(|(_, user)| *user)))
         .filter(CUser::Active.eq(true))
+        .order_by_asc(CUser::Username)
         .all(db)
         .await?;
-    holders.sort_by(|a, b| a.username.cmp(&b.username));
-    Ok(holders)
+    let mut users_by_cache: HashMap<CacheId, Vec<MUser>> = HashMap::new();
+    for cache in caches {
+        let holders = users
+            .iter()
+            .filter(|user| holds.contains(&(*cache, user.id)))
+            .cloned()
+            .collect();
+        users_by_cache.insert(*cache, holders);
+    }
+    Ok(users_by_cache)
 }
 
 pub async fn list_cache_ids_where_user_has_permission<C: ConnectionTrait>(

@@ -32,12 +32,12 @@ pub async fn requests_of_project<C: ConnectionTrait>(
         .await
 }
 
-pub async fn project_requests_of_team<C: ConnectionTrait>(
+pub async fn project_requests_of_teams<C: ConnectionTrait>(
     db: &C,
-    team: TeamId,
+    teams: &[TeamId],
 ) -> Result<Vec<MTeamProjectRequest>, DbErr> {
     ETeamProjectRequest::find()
-        .filter(CTeamProjectRequest::Team.eq(team))
+        .filter(CTeamProjectRequest::Team.is_in(teams.iter().copied()))
         .all(db)
         .await
 }
@@ -89,12 +89,12 @@ pub async fn requests_of_cache<C: ConnectionTrait>(
         .await
 }
 
-pub async fn cache_requests_of_team<C: ConnectionTrait>(
+pub async fn cache_requests_of_teams<C: ConnectionTrait>(
     db: &C,
-    team: TeamId,
+    teams: &[TeamId],
 ) -> Result<Vec<MTeamCacheRequest>, DbErr> {
     ETeamCacheRequest::find()
-        .filter(CTeamCacheRequest::Team.eq(team))
+        .filter(CTeamCacheRequest::Team.is_in(teams.iter().copied()))
         .all(db)
         .await
 }

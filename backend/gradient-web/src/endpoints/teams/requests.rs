@@ -195,21 +195,12 @@ pub(crate) async fn build_team_request_items_for_team_ids(
     db: &WebDb,
     teams: &[TeamId],
 ) -> WebResult<Vec<(TeamId, TeamRequestItem)>> {
-    let mut items = Vec::new();
-    for team in teams {
-        items.extend(
-            team_request_items(db, *team)
-                .await?
-                .into_iter()
-                .map(|item| (*team, item)),
-        );
+    if teams.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(items)
-}
-
-async fn team_request_items(db: &WebDb, team: TeamId) -> WebResult<Vec<TeamRequestItem>> {
-    let project_requests = gradient_db::teams::requests::project_requests_of_team(db, team).await?;
-    let cache_requests = gradient_db::teams::requests::cache_requests_of_team(db, team).await?;
+    let project_requests =
+        gradient_db::teams::requests::project_requests_of_teams(db, teams).await?;
+    let cache_requests = gradient_db::teams::requests::cache_requests_of_teams(db, teams).await?;
 
     let projects = by_ids::<EProject, _>(
         db,
@@ -239,31 +230,35 @@ async fn team_request_items(db: &WebDb, team: TeamId) -> WebResult<Vec<TeamReque
         .collect();
     let requester = |id: Option<UserId>| id.and_then(|id| requesters.get(&id).cloned());
 
-    let mut items: Vec<TeamRequestItem> = project_requests
+    let mut items: Vec<(TeamId, TeamRequestItem)> = project_requests
         .iter()
         .filter_map(|r| {
             let project = projects.get(&r.project)?;
             let role = r.role.and_then(|role| project_roles.get(&role).cloned());
-            Some(
+            Some((
+                r.team,
                 team_request_item_from_project_access_request_row_project_role_and_user_name(
                     r,
                     project,
                     role,
                     requester(r.requested_by),
                 ),
-            )
+            ))
         })
         .chain(cache_requests.iter().filter_map(|r| {
             let cache = caches.get(&r.cache)?;
-            Some(team_request_item_from_cache_access_request(
-                r,
-                cache,
-                cache_roles.get(&r.role).cloned(),
-                requester(r.requested_by),
+            Some((
+                r.team,
+                team_request_item_from_cache_access_request(
+                    r,
+                    cache,
+                    cache_roles.get(&r.role).cloned(),
+                    requester(r.requested_by),
+                ),
             ))
         }))
         .collect();
-    items.sort_by_key(|item| std::cmp::Reverse(item.created_at));
+    items.sort_by_key(|(_, item)| std::cmp::Reverse(item.created_at));
 
     Ok(items)
 }

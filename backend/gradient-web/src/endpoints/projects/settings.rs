@@ -27,7 +27,7 @@ use gradient_notify::{SubscriptionEvent, SubscriptionMail};
 use gradient_scheduler::Scheduler;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
-use gradient_types::permissions::CachePermission;
+use gradient_types::permissions::{CachePermission, cache_mask_grants};
 use gradient_types::*;
 use sea_orm::IntoActiveModel;
 use serde::{Deserialize, Serialize};
@@ -54,18 +54,19 @@ pub struct SubscribableCache {
     pub approvers: Vec<String>,
 }
 
-pub(crate) async fn subscription_approvers(db: &WebDb, cache: CacheId) -> WebResult<Vec<String>> {
-    Ok(
-        gradient_db::access::list_active_users_with_cache_permission(
-            db,
-            cache,
-            CachePermission::ManageCacheSubscriptions.bit(),
-        )
-        .await?
-        .into_iter()
-        .map(|user| user.username)
-        .collect(),
+async fn subscription_approvers(
+    db: &WebDb,
+    caches: &[CacheId],
+) -> WebResult<HashMap<CacheId, Vec<String>>> {
+    Ok(gradient_db::access::load_active_users_for_caches(
+        db,
+        caches,
+        CachePermission::ManageCacheSubscriptions.bit(),
     )
+    .await?
+    .into_iter()
+    .map(|(cache, users)| (cache, users.into_iter().map(|user| user.username).collect()))
+    .collect())
 }
 
 #[utoipa::path(
@@ -171,6 +172,8 @@ pub(crate) async fn cache_subscription_items(
             })
         })
         .collect();
+    let pending_caches: Vec<CacheId> = pending.iter().map(|request| request.cache).collect();
+    let mut approvers = subscription_approvers(db, &pending_caches).await?;
     for request in pending {
         let Some(cache) = caches.get(&request.cache) else {
             continue;
@@ -184,7 +187,7 @@ pub(crate) async fn cache_subscription_items(
             mode: request.mode,
             status: SubscriptionStatus::Pending,
             managed: false,
-            approvers: subscription_approvers(db, cache.id).await?,
+            approvers: approvers.remove(&cache.id).unwrap_or_default(),
         });
     }
 
@@ -591,32 +594,41 @@ pub async fn get_subscribable_caches(
     )
     .await?;
 
-    let mut items = Vec::with_capacity(caches.len());
-    for cache in caches {
-        let needs_approval = !(user.superuser
-            || has_cache_permission(
-                &db.web_db,
-                user.id,
-                cache.id,
-                CachePermission::ManageCacheSubscriptions,
-                api_key.as_ref(),
-            )
-            .await?);
-        let owner = cache.owner_team.and_then(|team| teams.get(&team));
-        items.push(SubscribableCache {
-            approvers: if needs_approval {
-                subscription_approvers(&db.web_db, cache.id).await?
-            } else {
-                Vec::new()
-            },
-            name: cache.name,
-            display_name: cache.display_name,
-            owner_team: owner.map(|t| t.name.clone()),
-            owner_team_display_name: owner.map(|t| t.display_name.clone()),
-            public: cache.public,
-            needs_approval,
-        });
-    }
+    let needing_approval: Vec<CacheId> = if user.superuser {
+        Vec::new()
+    } else {
+        let masks =
+            gradient_db::access::load_cache_permission_masks_for_user(&db.web_db, user.id).await?;
+        caches
+            .iter()
+            .map(|cache| cache.id)
+            .filter(|cache| {
+                let held = masks.get(cache).copied().unwrap_or(0);
+                let usable = api_key
+                    .as_ref()
+                    .map_or(held, |key| held & key.cache_mask(*cache));
+                !cache_mask_grants(usable, CachePermission::ManageCacheSubscriptions)
+            })
+            .collect()
+    };
+    let mut approvers = subscription_approvers(&db.web_db, &needing_approval).await?;
+
+    let items = caches
+        .into_iter()
+        .map(|cache| {
+            let owner = cache.owner_team.and_then(|team| teams.get(&team));
+            let cache_approvers = approvers.remove(&cache.id);
+            SubscribableCache {
+                name: cache.name,
+                display_name: cache.display_name,
+                owner_team: owner.map(|t| t.name.clone()),
+                owner_team_display_name: owner.map(|t| t.display_name.clone()),
+                public: cache.public,
+                needs_approval: cache_approvers.is_some(),
+                approvers: cache_approvers.unwrap_or_default(),
+            }
+        })
+        .collect();
 
     Ok(ok_json(items))
 }

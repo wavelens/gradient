@@ -139,6 +139,22 @@ pub async fn worker_of_team<C: ConnectionTrait>(
         .await
 }
 
+pub async fn count_active_workers<C: ConnectionTrait>(
+    db: &C,
+    teams: &[TeamId],
+) -> Result<HashMap<TeamId, usize>, DbErr> {
+    let mut counts = HashMap::new();
+    for worker in ETeamWorker::find()
+        .filter(CTeamWorker::Team.is_in(teams.iter().copied()))
+        .filter(CTeamWorker::Active.eq(true))
+        .all(db)
+        .await?
+    {
+        *counts.entry(worker.team).or_default() += 1;
+    }
+    Ok(counts)
+}
+
 pub async fn workers_of<C: ConnectionTrait>(
     db: &C,
     team: TeamId,

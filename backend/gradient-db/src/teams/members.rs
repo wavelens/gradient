@@ -19,8 +19,18 @@ pub async fn sync_group_memberships<C: ConnectionTrait>(
     user: UserId,
     groups: &[String],
 ) -> Result<(), DbErr> {
+    let current = ETeamUser::find()
+        .filter(CTeamUser::User.eq(user))
+        .all(db)
+        .await?;
+    let present: HashSet<TeamId> = current.iter().map(|membership| membership.team).collect();
     let oidc_teams = ETeam::find()
         .filter(CTeam::OidcGroup.is_not_null())
+        .filter(
+            CTeam::OidcGroup
+                .is_in(groups)
+                .or(CTeam::Id.is_in(present.iter().copied())),
+        )
         .all(db)
         .await?;
     let wanted: HashSet<TeamId> = oidc_teams
@@ -33,12 +43,6 @@ pub async fn sync_group_memberships<C: ConnectionTrait>(
         .map(|team| team.id)
         .collect();
     let synced: HashSet<TeamId> = oidc_teams.iter().map(|team| team.id).collect();
-
-    let current = ETeamUser::find()
-        .filter(CTeamUser::User.eq(user))
-        .all(db)
-        .await?;
-    let present: HashSet<TeamId> = current.iter().map(|membership| membership.team).collect();
 
     for membership in current {
         if membership.source == TeamMemberSource::SignInGroupSync
@@ -432,12 +436,12 @@ mod tests {
             ..Default::default()
         };
         let db = mock_db()
-            .append_query_results([Vec::<MTeam>::new()])
             .append_query_results([vec![membership(
                 scim_only.id,
                 user,
                 TeamMemberSource::ScimGroup,
             )]])
+            .append_query_results([Vec::<MTeam>::new()])
             .into_connection();
 
         sync_group_memberships(&db, user, &[]).await.expect("sync");
@@ -456,8 +460,8 @@ mod tests {
             ..team("eng")
         };
         let db = mock_db()
-            .append_query_results([vec![both.clone()]])
             .append_query_results([vec![membership(both.id, user, TeamMemberSource::ScimGroup)]])
+            .append_query_results([vec![both.clone()]])
             .into_connection();
 
         sync_group_memberships(&db, user, &[]).await.expect("sync");
@@ -473,11 +477,11 @@ mod tests {
         let user = UserId::now_v7();
         let (joined, left, manual) = (team("eng"), team("ops"), team("sales"));
         let db = mock_db()
-            .append_query_results([vec![joined.clone(), left.clone(), manual.clone()]])
             .append_query_results([vec![
                 membership(left.id, user, TeamMemberSource::SignInGroupSync),
                 membership(manual.id, user, TeamMemberSource::Api),
             ]])
+            .append_query_results([vec![joined.clone(), left.clone(), manual.clone()]])
             .append_exec_results([MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 1,

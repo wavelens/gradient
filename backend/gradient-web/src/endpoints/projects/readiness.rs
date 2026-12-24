@@ -23,15 +23,6 @@ use gradient_types::permissions::Permission;
 use gradient_types::*;
 use std::collections::{HashMap, HashSet};
 
-async fn active_worker_counts(db: &WebDb, teams: &[TeamId]) -> WebResult<HashMap<TeamId, usize>> {
-    let mut counts = HashMap::new();
-    for team in teams {
-        let workers = gradient_db::teams::workers::workers_of(db, *team).await?;
-        counts.insert(*team, workers.iter().filter(|w| w.active).count());
-    }
-    Ok(counts)
-}
-
 async fn worker_readiness(
     db: &WebDb,
     project: ProjectId,
@@ -60,7 +51,7 @@ async fn worker_readiness(
         .collect();
     let mut teams: HashMap<TeamId, MTeam> = by_ids::<ETeam, _>(db, &team_ids).await?;
     teams.extend(caller_teams.iter().map(|t| (t.id, t.clone())));
-    let counts = active_worker_counts(db, &team_ids).await?;
+    let counts = gradient_db::teams::workers::count_active_workers(db, &team_ids).await?;
     let entry = |team: TeamId| {
         teams.get(&team).map(|t| TeamReadinessEntry {
             name: t.name.clone(),
