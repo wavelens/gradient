@@ -28,7 +28,7 @@ flowchart LR
 | Switch | Holds | Covers | When off |
 |---|---|---|---|
 | **Receives events** | Webhook secret, allowed source IPs | Evaluations on push, merge request and release. `/gradient` comment commands | GitLab events never reach Gradient |
-| **Reports status** | Base URL, access token | Commit statuses. Reactions to `/gradient` comments. Writer check of merge request authors. [Flake update](flake-updates.md) merge requests | No status on commits. `/gradient` comments ignored. All merge request authors count as non-writers |
+| **Reports status** | Base URL, access token | Commit statuses. [Flake update](flake-updates.md) merge requests | No status on commits. `/gradient` comments, approvals and the writer check of merge request authors still work with an access token |
 
 | Owner | Created in | Used by |
 |---|---|---|
@@ -36,7 +36,9 @@ flowchart LR
 | Team | Team settings, tab **Git host connections** (team admins) | Task in a team project with a repository grant |
 | Instance | **Administration -> Git host connections** (instance admins) | Tasks with a grant for their own repository |
 
+- Without an access token, Gradient can't answer `/gradient` comments. All authors then count as non-writers.
 - Both switches sit under **Advanced** in the connection dialog. **Reports status** is available only with an access token and is on by default with one.
+- The Git author name and public email address of the access token's account appear on every commit in a merge request from Gradient. Set [`pullRequests.commitName` and `pullRequests.commitEmail`](../reference/configuration.md) to keep that address private.
 - Pull requests need **Reports status** on the connection. A task can skip commit status with **Report commit status** off on the **Repository** page.
 - A new project connection can link project tasks on the same host that still have no connection.
 - Team connections and instance connections need a [repository grant](../concepts/projects-and-tasks.md#repository-grants) for each project and repository. Team admins can grant team connections. Superusers can grant instance connections.
@@ -74,7 +76,7 @@ Steps from Connection to Commit Status map to one section each on the **Reposito
 |---|---|
 | **Connection** | Choose another fitting connection. If no connection matches, use **New connection** |
 | **Incoming Events** | **Install webhook** for tokens with the Maintainer role. **Add trigger** for the recommended push and merge request triggers. |
-| **Commit Status** | Turn **Report commit status** on or off. **Test the status report** can post a `pending` status to the latest evaluated commit. |
+| **Commit Status** | Turn **Report commit status** on or off. **Test the status report** can post a `success` status to the latest evaluated commit. |
 
 A Developer token needs a manual webhook. Use **Open webhook settings** to open **Settings -> Webhooks** in the GitLab project. Add a webhook with these values.
 

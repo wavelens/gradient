@@ -55,6 +55,14 @@ Click **Install on GitHub** in the **GitHub App** section. Select the account th
 - All installations appear under the App with their account, last event and task count.
 - Deletions of a GitHub installation remove the connection.
 
+#### Approval of an Installation
+
+New installations wait for approval when GitHub doesn't return the user to Gradient, or when the GitHub account that installed the App doesn't belong to that Gradient user. Pending installations don't start evaluations and don't post statuses.
+
+- Project admins can approve installations in the **GitHub App installations waiting for approval** list under **Project settings -> Git host connections**. Only superusers and the user who installed the App see account names in that list.
+- Approval doesn't grant access to a repository. Each project still needs a [repository grant](../concepts/projects-and-tasks.md#repository-grants). Grants from push access end when the users who created them lose push access to that repository.
+- Installations declared in `services.gradient.state` need no approval.
+
 The **Connect repository** page, the **Repository** page, and the overview page for a task show **Install on GitHub** when the App installation doesn't match the repository. Any user who can create tasks can use the button on the first two pages. Only a user who can edit the task can see the button on that overview page.
 
 All three pages open GitHub in the same tab. GitHub can then redirect the browser to `/github-app/installed`. That page can return to the page with the button and wait for the new installation. Instance admins who haven't opened **Connect repository** reach **Git host connections**. Instance admins of a server without a GitHub App can get **Set up GitHub App** at **Connect repository**.
@@ -75,7 +83,7 @@ Repository URLs for SSH over port 443, such as `ssh://git@ssh.github.com:443/acm
     |---|---|
     | **Connection** | Choose another installation. Use **Install on GitHub** if no installation matches. |
     | **Incoming Events** | **Add trigger** for the push and pull request triggers |
-    | **Commit Status** | Turn **Report commit status** on or off. **Test the status report** can post a `pending` status to the head commit of the last evaluation. |
+    | **Commit Status** | Turn **Report commit status** on or off. **Test the status report** can post a `success` status to the head commit of the last evaluation. |
 
     The **Triggers** page and the last step of **Connect repository** also offer the same triggers.
 
@@ -139,7 +147,7 @@ Merge queue entries count as a push to the target branch of the queue. A **Push 
 1. Add the status check `gradient/<task>: Evaluation` to the required checks of the target branch.
 2. Enable **Require merge queue** on the same branch ruleset.
 
-GitHub can merge an entry after a passed check, or drop the entry after a failed one.
+GitHub can merge an entry after a passed check, or drop the entry after a failed one. Gradient can cancel the evaluation of a dropped entry.
 
 ### Add New Repositories Automatically
 
@@ -164,7 +172,7 @@ An installation can create a task for each new flake repository. A push to a new
 - **Tasks**: The task name is the repository name. Wildcards, commit status and triggers come from the task settings of the connection below. The connection creator is the task creator and the creator of the repository grant for that task. The source of the repository grant is `Added for new repository`.
 - **First Evaluation**: The push or pull request that created the task. Gradient can evaluate repositories from a scan or repositories newly added to the installation only after the first push or pull request.
 - **Opt-out**: **Deactivate** on an added task can exclude the repository from CI. Gradient can add a removed task again on the next push or scan.
-- Existing tasks take precedence. Gradient cannot add a task in any project or any connection for a repository with an existing task on the instance.
+- Existing tasks take precedence. Gradient cannot add a task for a repository that already has a task in a project with access to the connection. Tasks in projects without a repository grant do not count.
 - **Private Repositories**: Gradient can read `flake.nix` only on repositories that the installation can access. Repositories outside the installation get no tasks. Added tasks use the project's HTTPS credentials for `github.com` to fetch `https://github.com/<owner>/<repo>`. Gradient can use the read token from the installation for task repositories when no project credentials exist. See [Read Requests to github.com](#read-requests-to-githubcom) for details. SSH keys of a project don't apply to `https` URLs.
 
 #### Task Settings for Added Tasks
@@ -226,7 +234,7 @@ A wildcard, commit status settings and triggers for added tasks belong to each c
 
 Anonymous read requests to GitHub have a limit of 60 per hour per IP address. Tokens let Gradient authenticate repository polling, commit checks, and flake.lock input updates. Gradient can pick the first available source.
 
-1. HTTPS credentials for `github.com` in the project.
+1. HTTPS credentials for `github.com` in the project. Gradient can send the credentials for the repositories of tasks. Gradient can also send them for all other repositories when `github.com` is in **Hosts for Git Credentials**.
 2. A read token from the installation of the GitHub App for the task. This token can read only the contents of the task repository. The token is valid for 1 hour. Set up a connection and a repository grant on the task.
 3. Server-wide GitHub token from `services.gradient.github.accessTokenFile`. Only the server can use this token for its own requests. Workers don't receive it.
 4. No token.

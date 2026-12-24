@@ -52,10 +52,11 @@ services.gradient.state = {
 | `description` | null or string | `null` | Free-text description of the project. |
 | `display_name` | string | `name` | Name shown for the project in the UI. |
 | `enable_nix_channels` | bool | `false` | Set to `true` to enable Nix channels for the project. Use `false` to keep current behavior and ignore the channel list. |
+| `git_credential_hosts` | null or list of string | `null` | These hosts, e.g. `github.com` and `git.example.com:8443`, can receive the SSH keys and HTTPS credentials of the project. Repositories of the project's tasks always work without an entry. Gradient can only fetch submodules, flake inputs and build requests from other hosts without credentials. `null` stands for the hosts in `git_https_credentials`. |
 | `git_https_credentials` | list of submodule | `[ ]` | Credentials for cloning Git repositories over HTTPS. One entry per host. State apply operations delete a credential that is no longer in this list at the next apply. The REST API does not allow creating, changing or deleting credentials for projects managed by declarative state. |
 | `git_https_credentials.*.host` | string | - | A bare hostname with an optional port (for example `github.com` or `git.example.com:8443`). URLs, usernames, paths and IPv6 addresses are invalid. |
 | `git_https_credentials.*.password_file` | string | - | File with a password or access token. Passwords stay encrypted on the server. |
-| `git_https_credentials.*.username` | string | - | The username on the host. Forges that authenticate with a token accept any non-empty name in many cases. Examples include `x-access-token` on GitHub and `oauth2` on GitLab. |
+| `git_https_credentials.*.username` | string | - | The username on the host. Git hosts that authenticate with a token accept any non-empty name in many cases. Examples include `x-access-token` on GitHub and `oauth2` on GitLab. |
 | `allow_exec_in_build_requests` | bool | `false` | Build requests from `gradient build` and `gradient run` start exec jobs that match them. Instance and worker switches still apply. These exec jobs get project secrets and project SSH keys. The exception is a build request from an exec job of a pull request from a fork without maintainer approval. |
 | `hide_build_requests` | bool | `false` | Set to `true` to keep the project's automatic `build-request` task out of task listings in the web UI. |
 | `id` | null or string | `null` | UUID of the project. Declared values allow a rename of the existing project on a name change. Missing values lead to removal of the old project and creation of a new project on the server. Values that conflict with an existing project of the same name meet rejection from the server. |
@@ -281,6 +282,6 @@ Trigger rules, cron syntax and pull request commands are in [Triggers](../concep
 | `send_matrix_message` | Required | `homeserver`, `room_id`, `access_token_file` |
 | `send_slack_message` | Required | `webhook_url_file` |
 | `open_pr` | Empty | `generator`, `granularity`, `verify_gate`, `branch_pattern`, `title_template`, `body_template`, `update_existing`, see [Update Flake Inputs](../guides/flake-updates.md). `generator` is `flake_lock` (default) or `exec_tree` for the `gradient/tree.patch` output of an exec job |
-| `start_evaluation` | Required | `task`: a task of the same project, evaluated at its head commit |
+| `start_evaluation` | Required | `task`: a task of the same project, evaluated at the head commit of its default trigger's branch |
 
 Event names live in the [events reference](events.md).
