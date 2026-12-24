@@ -28,6 +28,8 @@ pub enum Rejection {
     NoProjectAuthorization,
     #[error("Push not allowed on a read-only cache session")]
     PushOnCacheSession,
+    #[error("the message has too many paths or a text that is too long")]
+    PayloadTooLarge,
     #[error("only CacheQuery and NarRequest are allowed on a cache session")]
     NotAllowedOnCacheSession,
     #[error("no connection token stored; register the worker again")]
@@ -64,6 +66,7 @@ impl Rejection {
             | Self::NoStoredToken
             | Self::LinkDisabled
             | Self::UpstreamNotAllowed => 403,
+            Self::PayloadTooLarge => 413,
             Self::NoCacheSubscribed => 495,
             Self::AlreadyConnected => 496,
             Self::SchedulerUnavailable | Self::UpstreamUnreadable | Self::AllowanceUnknown => 503,

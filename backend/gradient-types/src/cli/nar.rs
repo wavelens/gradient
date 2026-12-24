@@ -50,7 +50,7 @@ pub struct NarArgs {
     pub max_concurrent_serves: NonZeroUsize,
 
     /// NAR downloads from storage that can run at once across all connections, keeping the
-    /// storage near its best total throughput.
+    /// storage near its best total throughput. Sessions of cache clients can use at most half.
     #[arg(default_value = "64")]
     pub max_concurrent_downloads: NonZeroUsize,
 

@@ -557,7 +557,11 @@ pub async fn init_state(
             pending_credentials: Default::default(),
             upstream_query,
             cache_query_tasks: Arc::new(tokio::sync::Semaphore::new(cache_query_tasks)),
+            cache_client_query_permits: Arc::new(tokio::sync::Semaphore::new(
+                cache_query_tasks.div_ceil(2),
+            )),
             nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads)),
+            cache_nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads.div_ceil(2))),
             file_downloads: Arc::new(tokio::sync::Semaphore::new(64)),
             upload_request_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
             upload_admission: gradient_storage::admission::UploadAdmission::new(upload_limits),

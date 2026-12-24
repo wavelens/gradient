@@ -215,8 +215,10 @@ A read-only session for one cache is available through the `/cache/{cache}/proto
 | Private cache | The upgrade request needs the header `Authorization: GRAD<key>` |
 | Handshake | The client sends `InitConnection`. The server answers with `InitAck` and no peers, without a challenge |
 | Allowed | Requests permitted here are `CacheQuery` in `Normal` or `Pull` mode, and `NarRequest`. Everything else gets a `403` rejection |
-| Limits | Each IP can hold `proto.anonymousCache.maxConnectionsPerIp` (32) anonymous connections. All sessions also count toward `proto.maxConnections` (256). Anonymous sessions also count toward `http.anonymousWebsocketMaxConnectionsPerIp` (256) per address. Anonymous sessions on IPv6 count per /64 network. Each message is limited by `SAFE_INFLIGHT_MESSAGE_SIZE` (2 MiB), which fits a `CacheQuery` with 1000 paths |
-| Idle | The server closes the session after 120 s without a NAR transfer |
+| Limits | Each address can hold `proto.anonymousCache.maxConnectionsPerIp` (32) anonymous connections. All sessions together can use at most half of `proto.maxConnections` (256), of `nar.maxConcurrentDownloads` and of the parallel database queries. Workers always keep the other half. One message can name at most 1000 paths of 512 bytes and ids of 256 bytes. A larger message gets a `413` rejection and ends the session. Anonymous sessions also count toward `http.anonymousWebsocketMaxConnectionsPerIp` (256) per address. Anonymous sessions on IPv6 count per /64 network. Each message is limited by `SAFE_INFLIGHT_MESSAGE_SIZE` (2 MiB), which fits a `CacheQuery` with 1000 paths |
+| Missing paths | The server answers each path outside the cache with `NarUnavailable` |
+| Idle | The server closes the session after 120 s without a NAR transfer or an accepted message |
+| Duration | The server reads no new message after 1 h and closes the session at the end of the active downloads |
 
 ## Implementation
 

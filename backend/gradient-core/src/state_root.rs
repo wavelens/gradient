@@ -54,7 +54,11 @@ pub struct InstanceMemory {
     pub pending_credentials: PendingCredentialsStore,
     pub upstream_query: Arc<UpstreamQueryLimits>,
     pub cache_query_tasks: Arc<Semaphore>,
+    /// Sessions of cache clients get at most half of the download and query limits. Workers always
+    /// keep the other half.
+    pub cache_client_query_permits: Arc<Semaphore>,
     pub nar_downloads: Arc<Semaphore>,
+    pub cache_nar_downloads: Arc<Semaphore>,
     pub file_downloads: Arc<Semaphore>,
     pub upload_request_bodies: Arc<Semaphore>,
     pub upload_admission: Arc<gradient_storage::admission::UploadAdmission>,

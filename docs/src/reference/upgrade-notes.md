@@ -235,6 +235,10 @@ ORDER BY cache.name, stored.package;
 - The server unit now needs the mount of `baseDir`. The server can't start before that mount.
 - The server won't start if both `storage.backend = "nix-store"` and `trust.isolateProjects = true` are active at the same time. All projects share the host's Nix store. Use the `"file"` or `"s3"` backend together with `trust.isolateProjects` instead.
 
+### Cache Client Connections
+
+- Sessions from cache clients on `/cache/{cache}/proto` can use at most half of `proto.maxConnections` and `nar.maxConcurrentDownloads`. Workers always keep the other half. All IPv6 addresses in one /64 network share the `proto.anonymousCache.maxConnectionsPerIp` limit. Sessions end after one hour.
+
 ### SSH Connection Limits
 
 - Connections that haven't logged in close after 60 seconds on the SSH server. Pre-login connections have a limit of 1024 on the SSH server. One client network (one IPv4 address or one IPv6 /64) can open at most 64 of them.

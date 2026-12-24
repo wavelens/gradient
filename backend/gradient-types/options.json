@@ -542,7 +542,7 @@
     "flag": "proto-max-connections",
     "env": "GRADIENT_PROTO_MAX_CONNECTIONS",
     "type": "NonZeroUsize",
-    "description": "Maximum simultaneous `/proto` WebSocket connections.",
+    "description": "Maximum number of concurrent WebSocket connections for `/proto`. Sessions of cache clients on\n`/cache/{cache}/proto` also count toward this limit and can use at most half. Workers get\nthe other half.",
     "default": "256",
     "values": []
   },
@@ -595,7 +595,7 @@
     "flag": "proto-anonymous-cache-max-connections-per-ip",
     "env": "GRADIENT_PROTO_ANONYMOUS_CACHE_MAX_CONNECTIONS_PER_IP",
     "type": "NonZeroUsize",
-    "description": "Maximum simultaneous anonymous `/cache/proto` connections per client IP.",
+    "description": "Maximum simultaneous anonymous connections to `/cache/{cache}/proto` from one client address.\nAll IPv6 addresses of one /64 network count as one address.",
     "default": "32",
     "values": []
   },
@@ -725,7 +725,7 @@
     "flag": "nar-max-concurrent-downloads",
     "env": "GRADIENT_NAR_MAX_CONCURRENT_DOWNLOADS",
     "type": "NonZeroUsize",
-    "description": "NAR downloads from storage that can run at once across all connections, keeping the\nstorage near its best total throughput.",
+    "description": "NAR downloads from storage that can run at once across all connections, keeping the\nstorage near its best total throughput. Sessions of cache clients can use at most half.",
     "default": "64",
     "values": []
   },

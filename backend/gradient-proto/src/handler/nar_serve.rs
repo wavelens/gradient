@@ -35,8 +35,7 @@ use super::SessionHandles;
 use super::socket::ProtoWriter;
 
 pub(super) struct ServeSlot {
-    _connection: OwnedSemaphorePermit,
-    _server: OwnedSemaphorePermit,
+    _permits: Vec<OwnedSemaphorePermit>,
     gauges: &'static Gauges,
 }
 
@@ -49,30 +48,27 @@ impl Drop for Waiting {
 }
 
 impl ServeSlot {
-    pub(super) async fn acquire(
-        connection: Arc<Semaphore>,
-        server: Arc<Semaphore>,
-    ) -> Option<Self> {
-        Self::acquire_with(connection, server, &GAUGES).await
+    pub(super) async fn acquire<const N: usize>(limits: [Arc<Semaphore>; N]) -> Option<Self> {
+        Self::acquire_with(limits, &GAUGES).await
     }
 
     /// The connection's own permit comes first. A connection queueing many paths must not hold
     /// server-wide permits while it waits for its own.
-    pub(super) async fn acquire_with(
-        connection: Arc<Semaphore>,
-        server: Arc<Semaphore>,
+    pub(super) async fn acquire_with<const N: usize>(
+        limits: [Arc<Semaphore>; N],
         gauges: &'static Gauges,
     ) -> Option<Self> {
         gauges.serves_waiting.inc();
         let waiting = Waiting(gauges);
-        let connection = connection.acquire_owned().await.ok()?;
-        let server = server.acquire_owned().await.ok()?;
+        let mut permits = Vec::with_capacity(N);
+        for limit in limits {
+            permits.push(limit.acquire_owned().await.ok()?);
+        }
         drop(waiting);
         gauges.serves_active.inc();
 
         Some(Self {
-            _connection: connection,
-            _server: server,
+            _permits: permits,
             gauges,
         })
     }
@@ -1555,7 +1551,7 @@ mod serve_slot_tests {
         server: &Arc<Semaphore>,
         g: &'static Gauges,
     ) -> Option<ServeSlot> {
-        ServeSlot::acquire_with(Arc::clone(connection), Arc::clone(server), g).await
+        ServeSlot::acquire_with([Arc::clone(connection), Arc::clone(server)], g).await
     }
 
     #[tokio::test]

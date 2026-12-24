@@ -1619,7 +1619,7 @@ impl<'a> InboundContext<'a> {
             let reader = reader.clone();
             shutdown.spawn(async move {
                 let server = Arc::clone(&handles.nar_downloads);
-                let Some(_slot) = ServeSlot::acquire(permit, server).await else {
+                let Some(_slot) = ServeSlot::acquire([permit, server]).await else {
                     return;
                 };
 
@@ -1669,7 +1669,7 @@ impl<'a> InboundContext<'a> {
         let shutdown = handles.db.shutdown.clone();
         shutdown.spawn(async move {
             let server = Arc::clone(&handles.nar_downloads);
-            let Some(_slot) = ServeSlot::acquire(permit, server).await else {
+            let Some(_slot) = ServeSlot::acquire([permit, server]).await else {
                 return;
             };
             match serve_nar_batch_request(&handles, &writer, &mapper, reader, &job_id, &paths).await
@@ -1705,7 +1705,7 @@ impl<'a> InboundContext<'a> {
         let shutdown = handles.db.shutdown.clone();
         shutdown.spawn(async move {
             let server = Arc::clone(&handles.nar_downloads);
-            let Some(_slot) = ServeSlot::acquire(permit, server).await else {
+            let Some(_slot) = ServeSlot::acquire([permit, server]).await else {
                 return;
             };
 

@@ -119,7 +119,7 @@ pub async fn pull_through_upstream_caches<C: ConnectionTrait>(
 pub async fn gradient_proto_upstream_caches_for_project<C: ConnectionTrait>(
     db: &C,
     project_id: ProjectId,
-) -> Result<Vec<GradientProtoUpstream>> {
+) -> Result<Vec<GradientProtoUpstream>, DbErr> {
     let project_cache_rows = EProjectCache::find()
         .filter(
             sea_orm::Condition::all()
@@ -281,7 +281,7 @@ pub async fn upstream_endpoints_for_project<C: ConnectionTrait>(
     db: &C,
     project_id: ProjectId,
     window_minutes: i64,
-) -> Result<Vec<UpstreamEndpoint>> {
+) -> Result<Vec<UpstreamEndpoint>, DbErr> {
     // `window_minutes` is baked into the text instead of bound.
     // The exemplar above is then the shape the plan gate is checking.
     let rows = db
@@ -676,7 +676,7 @@ crate::sql_fn! {
 pub async fn upstream_urls_for_projects<C: ConnectionTrait>(
     db: &C,
     project_list: &str,
-) -> Result<std::collections::HashSet<String>> {
+) -> Result<std::collections::HashSet<String>, DbErr> {
     Ok(db
         .query_all_raw(
             UPSTREAM_URLS_FOR_PROJECTS.bind_built(upstream_urls_for_projects_sql(project_list), []),

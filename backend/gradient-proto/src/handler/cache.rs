@@ -68,13 +68,11 @@ impl PullMetadata {
                 .all(db)
                 .await
         })
-        .await
-        .unwrap_or_default();
+        .await?;
 
         let cache_ids: Vec<CacheId> = signature_rows.iter().map(|r| r.cache).collect();
         let cache_names: HashMap<CacheId, String> = by_ids::<ECache, _>(db, &cache_ids)
-            .await
-            .unwrap_or_default()
+            .await?
             .into_iter()
             .map(|(id, cache)| (id, cache.name))
             .collect();
@@ -246,13 +244,13 @@ async fn extend_with_upstream_results(
     mapper: &StorePathMapper,
     uncached_pairs: &[(String, String)],
     result: &mut Vec<gradient_wire::types::CachedPath>,
-) {
+) -> Result<(), DbErr> {
     let endpoints = load_upstream_cache_endpoints(handles, project_id, |e| {
         allowed.allow(e.public_key.as_deref())
     })
-    .await;
+    .await?;
     if endpoints.is_empty() {
-        return;
+        return Ok(());
     }
 
     let requested_store_paths_by_hash = requested_store_paths_by_hash(uncached_pairs);
@@ -266,6 +264,7 @@ async fn extend_with_upstream_results(
     result.extend(batch.found.into_iter().map(|(hash, found)| {
         restore_requested_path(&requested_store_paths_by_hash, &hash, found.path)
     }));
+    Ok(())
 }
 
 const UPSTREAM_WINDOW_MINUTES: i64 = 60;
@@ -274,20 +273,14 @@ async fn load_upstream_cache_endpoints(
     handles: &SessionHandles,
     project_id: ProjectId,
     keep: impl Fn(&gradient_db::caches::upstream::UpstreamEndpoint) -> bool,
-) -> Vec<gradient_db::caches::upstream::UpstreamEndpoint> {
-    match gradient_db::caches::upstream::upstream_endpoints_for_project(
+) -> Result<Vec<gradient_db::caches::upstream::UpstreamEndpoint>, DbErr> {
+    let endpoints = gradient_db::caches::upstream::upstream_endpoints_for_project(
         &handles.cache_db,
         project_id,
         UPSTREAM_WINDOW_MINUTES,
     )
-    .await
-    {
-        Ok(endpoints) => endpoints.into_iter().filter(keep).collect(),
-        Err(e) => {
-            warn!(%project_id, error = %e, "CacheQuery upstream lookup failed");
-            Vec::new()
-        }
-    }
+    .await?;
+    Ok(endpoints.into_iter().filter(keep).collect())
 }
 
 fn requested_store_paths_by_hash(uncached_pairs: &[(String, String)]) -> HashMap<&str, &str> {
@@ -397,28 +390,15 @@ async fn pull_upstream_nar_urls(
     mapper: &StorePathMapper,
     uncached_pairs: &[(String, String)],
     result: &mut Vec<gradient_wire::types::CachedPath>,
-) {
+) -> Result<(), DbErr> {
     let hashes: Vec<String> = uncached_pairs.iter().map(|(h, _)| h.clone()).collect();
-    let held = match gradient_db::caches::upstream::held_outputs_for_store_hashes(
-        &handles.cache_db,
-        &hashes,
-    )
-    .await
-    {
-        Ok(held) => held,
-        Err(e) => {
-            warn!(error = %e, "Lookup of never-copy hold for CacheQuery failed");
-            return;
-        }
-    };
+    let held =
+        gradient_db::caches::upstream::held_outputs_for_store_hashes(&handles.cache_db, &hashes)
+            .await?;
     let held = if handles.db.config.trust.isolate_projects {
-        match end_unused_upstream_holds(handles, project_id, held).await {
-            Ok(held) => held,
-            Err(e) => {
-                warn!(%project_id, error = %e, "failed to end the hold of an upstream cache that the project does not use");
-                return;
-            }
-        }
+        end_unused_upstream_holds(handles, project_id, held)
+            .await
+            .map_err(|e| DbErr::Custom(format!("{e:#}")))?
     } else {
         held
     };
@@ -433,22 +413,15 @@ async fn pull_upstream_nar_urls(
     let upstream_cache_ids: Vec<CacheUpstreamId> =
         held_hashes_by_upstream.keys().copied().collect();
     let mut allowed_never_copy_endpoints: HashMap<CacheUpstreamId, _> =
-        match gradient_db::caches::upstream::upstream_endpoints_by_ids(
+        gradient_db::caches::upstream::upstream_endpoints_by_ids(
             &handles.cache_db,
             &upstream_cache_ids,
         )
-        .await
-        {
-            Ok(endpoints) => endpoints
-                .into_iter()
-                .filter(|e| e.never_copy_to_cache && allowed.allow(e.public_key.as_deref()))
-                .map(|e| (e.id, e))
-                .collect(),
-            Err(e) => {
-                warn!(error = %e, "CacheQuery upstream lookup failed");
-                return;
-            }
-        };
+        .await?
+        .into_iter()
+        .filter(|e| e.never_copy_to_cache && allowed.allow(e.public_key.as_deref()))
+        .map(|e| (e.id, e))
+        .collect();
 
     let requested_store_paths_by_hash = requested_store_paths_by_hash(uncached_pairs);
     for (upstream, held_hashes) in held_hashes_by_upstream {
@@ -484,6 +457,7 @@ async fn pull_upstream_nar_urls(
             warn!(%upstream, error = %e, "failed to end the hold of a missing never-copy output");
         }
     }
+    Ok(())
 }
 
 fn probe_answer_to_narinfo(
@@ -516,7 +490,7 @@ async fn extend_with_upstream_cache_hits(
     uncached_pairs: &[(String, String)],
     mode: gradient_wire::types::QueryMode,
     result: &mut Vec<gradient_wire::types::CachedPath>,
-) {
+) -> Result<(), DbErr> {
     use gradient_wire::types::QueryMode;
 
     let requested_non_derivation_paths: Vec<(String, String)> = uncached_pairs
@@ -525,7 +499,7 @@ async fn extend_with_upstream_cache_hits(
         .cloned()
         .collect();
     if requested_non_derivation_paths.is_empty() {
-        return;
+        return Ok(());
     }
 
     match mode {
@@ -551,7 +525,7 @@ async fn extend_with_upstream_cache_hits(
             )
             .await
         }
-        QueryMode::Normal => {}
+        QueryMode::Normal => Ok(()),
     }
 }
 
@@ -562,13 +536,13 @@ async fn probe_never_copy_upstream(
     mapper: &StorePathMapper,
     requested_non_derivation_paths: &[(String, String)],
     result: &mut [gradient_wire::types::CachedPath],
-) {
+) -> Result<(), DbErr> {
     let endpoints = load_upstream_cache_endpoints(handles, project_id, |e| {
         e.never_copy_to_cache && allowed.allow(e.public_key.as_deref())
     })
-    .await;
+    .await?;
     if endpoints.is_empty() {
-        return;
+        return Ok(());
     }
 
     let batch = probe_upstreams_and_record_metrics(
@@ -585,7 +559,7 @@ async fn probe_never_copy_upstream(
             .filter_map(|(hash, found)| probe_answer_to_narinfo(hash, found))
             .collect();
     if upstream_never_copy_paths.is_empty() {
-        return;
+        return Ok(());
     }
 
     let never_copy_store_hashes: HashSet<String> =
@@ -598,7 +572,7 @@ async fn probe_never_copy_upstream(
             Ok(held) => held.into_iter().collect(),
             Err(e) => {
                 warn!(%project_id, error = %e, "failed to record never-copy upstream outputs");
-                return;
+                return Ok(());
             }
         };
     let requested_store_paths_by_hash =
@@ -612,6 +586,7 @@ async fn probe_never_copy_upstream(
             entry.cached = true;
         }
     }
+    Ok(())
 }
 
 async fn extend_with_gradient_proto_results(
@@ -620,22 +595,15 @@ async fn extend_with_gradient_proto_results(
     mapper: &StorePathMapper,
     uncached_pairs: &[(String, String)],
     result: &mut Vec<gradient_wire::types::CachedPath>,
-) {
+) -> Result<(), DbErr> {
     let upstream_caches =
-        match gradient_db::caches::upstream::gradient_proto_upstream_caches_for_project(
+        gradient_db::caches::upstream::gradient_proto_upstream_caches_for_project(
             &handles.cache_db,
             project_id,
         )
-        .await
-        {
-            Ok(u) => u,
-            Err(e) => {
-                warn!(%project_id, error = %e, "gradient_proto upstream lookup failed");
-                return;
-            }
-        };
+        .await?;
     if upstream_caches.is_empty() {
-        return;
+        return Ok(());
     }
 
     let already: HashSet<String> = result.iter().map(|c| c.path.clone()).collect();
@@ -645,7 +613,7 @@ async fn extend_with_gradient_proto_results(
         .filter_map(|(_, p)| StorePath::parse_stored(p).ok())
         .collect();
     if want.is_empty() {
-        return;
+        return Ok(());
     }
 
     for up in upstream_caches {
@@ -667,6 +635,8 @@ async fn extend_with_gradient_proto_results(
             }
         }
     }
+
+    Ok(())
 }
 
 async fn query(
@@ -801,7 +771,7 @@ async fn query(
                 mode,
                 &mut result,
             )
-            .await;
+            .await?;
         }
         return Ok(result);
     }
@@ -815,7 +785,7 @@ async fn query(
             &uncached_pairs,
             &mut result,
         )
-        .await;
+        .await?;
         if allowed.allow(None) && !unapproved_fork_evaluation {
             extend_with_gradient_proto_results(
                 handles,
@@ -824,26 +794,11 @@ async fn query(
                 &uncached_pairs,
                 &mut result,
             )
-            .await;
+            .await?;
         }
     }
 
     Ok(result)
-}
-
-async fn content_variants_served_by_cache(
-    db: &CacheDb,
-    cache_id: CacheId,
-    hashes: &[String],
-) -> ContentVariantByStoreHash {
-    gradient_db::store_path_content_variant_reader_choice::get_content_variants_served_by_binary_cache_for_store_path_hashes(
-        db, cache_id, hashes,
-    )
-    .await
-    .unwrap_or_else(|e| {
-        warn!(%cache_id, error = %e, "cache-scoped query content variant lookup failed");
-        HashMap::new()
-    })
 }
 
 pub(super) async fn query_for_cache(
@@ -851,11 +806,11 @@ pub(super) async fn query_for_cache(
     cache_id: CacheId,
     paths: &[String],
     mode: gradient_wire::types::QueryMode,
-) -> Vec<gradient_wire::types::CachedPath> {
+) -> Result<Vec<gradient_wire::types::CachedPath>, DbErr> {
     use gradient_wire::types::QueryMode;
 
     if matches!(mode, QueryMode::Push) {
-        return vec![];
+        return Ok(vec![]);
     }
 
     let parsed = parse_stored_paths(paths);
@@ -865,35 +820,41 @@ pub(super) async fn query_for_cache(
         .collect();
 
     if hash_path_pairs.is_empty() {
-        return vec![];
+        return Ok(vec![]);
     }
 
     let hashes: Vec<String> = hash_path_pairs
         .iter()
         .map(|(h, _)| (*h).to_owned())
         .collect();
-    let served = content_variants_served_by_cache(&handles.cache_db, cache_id, &hashes).await;
+    let served = gradient_db::store_path_content_variant_reader_choice::get_content_variants_served_by_binary_cache_for_store_path_hashes(
+        &handles.cache_db,
+        cache_id,
+        &hashes,
+    )
+    .await?;
 
     let meta = match mode {
-        QueryMode::Pull => PullMetadata::load(
-            &handles.cache_db,
-            &handles.db.config,
-            &cached_path_ids(&served),
-            &[cache_id],
-        )
-        .await
-        .unwrap_or_default(),
+        QueryMode::Pull => {
+            PullMetadata::load(
+                &handles.cache_db,
+                &handles.db.config,
+                &cached_path_ids(&served),
+                &[cache_id],
+            )
+            .await?
+        }
         _ => PullMetadata::default(),
     };
 
-    cached_paths_in_request_order(
+    Ok(cached_paths_in_request_order(
         handles,
         &hash_path_pairs,
         |hash| served.get(hash),
         &meta,
         mode,
     )
-    .await
+    .await)
 }
 
 fn cached_path_ids(rows: &ContentVariantByStoreHash) -> Vec<CachedPathId> {
@@ -1005,12 +966,6 @@ async fn cached_paths_in_request_order<'a>(
         }
     }
     result
-}
-
-pub(super) async fn path_in_cache(db: &CacheDb, cache_id: CacheId, path: &StorePath) -> bool {
-    !content_variants_served_by_cache(db, cache_id, &[path.hash().to_owned()])
-        .await
-        .is_empty()
 }
 
 fn parse_stored_paths(paths: &[String]) -> Vec<(StorePath, &str)> {
@@ -1959,7 +1914,8 @@ mod tests {
                 std::slice::from_ref(&shared),
                 QueryMode::Pull,
             )
-            .await;
+            .await
+            .unwrap();
             served.push(answer.first().and_then(|entry| entry.nar_hash.clone()));
         }
         assert!(
@@ -2075,7 +2031,8 @@ mod tests {
             std::slice::from_ref(&shared),
             QueryMode::Pull,
         )
-        .await;
+        .await
+        .unwrap();
 
         for answer in [&pulled_by_project_b, &pulled_from_cache_two] {
             let signatures = answer
@@ -2101,7 +2058,8 @@ mod tests {
             std::slice::from_ref(&shared),
             QueryMode::Pull,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             pulled_after_key_rotation[0].signatures, pulled_from_cache_two[0].signatures,
             "The answer keeps the signature of the previous key until the path is signed again"
@@ -2357,6 +2315,7 @@ mod tests {
                 QueryMode::Push
             )
             .await
+            .unwrap()
             .is_empty()
         );
     }
@@ -2373,6 +2332,7 @@ mod tests {
                 QueryMode::Normal
             )
             .await
+            .unwrap()
             .is_empty()
         );
     }

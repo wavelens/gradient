@@ -601,7 +601,8 @@ pub fn create_router_with_scheduler(
         900,
     )?));
 
-    let cache_per_ip = Arc::new(PerIpLimiter::new(
+    let cache_connection_limits = Arc::new(endpoints::caches::proto::ProtoConnectionLimits::new(
+        Arc::clone(&proto_limiter),
         state
             .config
             .proto
@@ -615,8 +616,7 @@ pub fn create_router_with_scheduler(
             authorization::authorize_optional,
         ))
         .route_layer(GovernorLayer::new(nar_cache_limit()?))
-        .layer(axum::Extension(cache_per_ip))
-        .layer(axum::Extension(Arc::clone(&proto_limiter)))
+        .layer(axum::Extension(cache_connection_limits))
         .layer(axum::Extension(Arc::clone(&sessions)));
 
     let (channel_routes, _) = routes::channel_routes().split_for_parts();

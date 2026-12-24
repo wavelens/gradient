@@ -181,7 +181,9 @@ impl TestState {
                     32, 128,
                 )),
                 cache_query_tasks: Arc::new(tokio::sync::Semaphore::new(64)),
+                cache_client_query_permits: Arc::new(tokio::sync::Semaphore::new(32)),
                 nar_downloads: Arc::new(tokio::sync::Semaphore::new(16)),
+                cache_nar_downloads: Arc::new(tokio::sync::Semaphore::new(8)),
                 file_downloads: Arc::new(tokio::sync::Semaphore::new(16)),
                 upload_request_bodies: Arc::new(tokio::sync::Semaphore::new(16)),
                 upload_admission: gradient_storage::admission::UploadAdmission::new(

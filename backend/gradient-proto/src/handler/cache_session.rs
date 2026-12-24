@@ -4,25 +4,31 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gradient_db::metrics::cache_traffic::minute_bucket;
-use gradient_db::store_path_content_variant_reader_choice::StorePathContentVariantReader;
+use gradient_db::store_path_content_variant_reader_choice::{
+    StorePathContentVariantReader,
+    get_content_variants_served_by_binary_cache_for_store_path_hashes,
+};
 use gradient_types::ids::CacheId;
 use gradient_types::{StorePath, StorePathMapper};
+use sea_orm::DbErr;
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use gradient_wire::Rejection;
 use gradient_wire::messages::{
-    CACHE_QUERY_BUDGET, ClientMessage, GradientCapabilities, ServerMessage,
+    CACHE_QUERY_BUDGET, CACHE_QUERY_MAX_PATHS, ClientMessage, GradientCapabilities, ServerMessage,
 };
 use gradient_wire::session::frame::ProtoReader;
 use gradient_wire::session::handshake as handshake_fsm;
+use gradient_wire::types::QueryMode;
 
 use super::SessionHandles;
-use super::cache::{path_in_cache, query_for_cache};
+use super::cache::query_for_cache;
 use super::inbound::CACHE_REPLY_SEND_RESERVE;
 use super::nar_serve::{ServeSlot, serve_nar_request};
 use super::socket::{
@@ -31,10 +37,42 @@ use super::socket::{
 use super::store_paths::{inbound_or_refuse, outbound_message};
 
 const CACHE_SESSION_IDLE_TIMEOUT_SECS: u64 = 120;
+const NO_NEW_MESSAGE_DURATION: Duration = Duration::from_secs(60 * 60);
+const MAX_STORE_PATH_BYTES: usize = 512;
+const MAX_ID_BYTES: usize = 256;
+
+#[derive(Debug, PartialEq, Eq)]
+enum MessageOutcome {
+    Accepted,
+    Refused,
+    SessionEnded,
+}
+
+fn query_within_limits(msg: &ClientMessage) -> bool {
+    let ids_and_paths_fit = |ids: &[&String], paths: &[String]| {
+        ids.iter().all(|id| id.len() <= MAX_ID_BYTES)
+            && paths.len() <= CACHE_QUERY_MAX_PATHS
+            && paths.iter().all(|path| path.len() <= MAX_STORE_PATH_BYTES)
+    };
+    match msg {
+        ClientMessage::CacheQuery {
+            job_id,
+            query_id,
+            paths,
+            nar_sizes,
+            ..
+        } => {
+            ids_and_paths_fit(&[job_id, query_id], paths)
+                && nar_sizes.len() <= CACHE_QUERY_MAX_PATHS
+        }
+        ClientMessage::NarRequest { job_id, paths } => ids_and_paths_fit(&[job_id], paths),
+        _ => true,
+    }
+}
 
 fn rejection_for(msg: &ClientMessage) -> Option<Rejection> {
-    use gradient_wire::types::QueryMode;
     match msg {
+        _ if !query_within_limits(msg) => Some(Rejection::PayloadTooLarge),
         ClientMessage::CacheQuery { mode, .. } => match mode {
             QueryMode::Push => Some(Rejection::PushOnCacheSession),
             QueryMode::Normal | QueryMode::Pull => None,
@@ -68,7 +106,11 @@ struct CacheSession {
 
 impl CacheSession {
     fn new(handles: SessionHandles, writer: ProtoWriter, cache_id: CacheId) -> Self {
-        let max_serves = handles.db.config.nar.max_concurrent_serves.get();
+        let nar = &handles.db.config.nar;
+        let max_serves = nar
+            .max_concurrent_serves
+            .get()
+            .min(nar.max_concurrent_downloads.get().div_ceil(8));
         let mapper = handles.db.cache_mapper(cache_id);
         Self {
             handles,
@@ -84,81 +126,138 @@ impl CacheSession {
         self.nar_serve_semaphore.available_permits() == self.max_serves
     }
 
-    async fn serve(&self, msg: ClientMessage) -> bool {
+    async fn send(&self, msg: ServerMessage) -> bool {
+        send_server_msg(&self.writer, &outbound_message(msg, &self.mapper))
+            .await
+            .is_ok()
+    }
+
+    async fn within_query_limits<T>(
+        &self,
+        deadline: tokio::time::Instant,
+        work: impl Future<Output = Result<T, DbErr>>,
+    ) -> Result<T, &'static str> {
+        let limited = async {
+            let share = &self.handles.cache_client_query_permits;
+            let _share = share.acquire().await.ok()?;
+            let _server = self.handles.cache_query_tasks.acquire().await.ok()?;
+            Some(work.await)
+        };
+        match tokio::time::timeout_at(deadline, limited).await {
+            Ok(Some(Ok(answer))) => Ok(answer),
+            Ok(Some(Err(error))) => {
+                warn!(cache_id = %self.cache_id, %error, "query of a cache client failed");
+                Err("cache query failed")
+            }
+            Ok(None) | Err(_) => {
+                warn!(
+                    cache_id = %self.cache_id,
+                    budget_secs = CACHE_QUERY_BUDGET.as_secs(),
+                    "query of a cache client exceeded the server budget"
+                );
+                Err("cache query exceeded server budget")
+            }
+        }
+    }
+
+    async fn serve(&self, msg: ClientMessage) -> MessageOutcome {
         let cache_id = self.cache_id;
         if let Some(rejection) = rejection_for(&msg) {
-            warn!(%cache_id, variant = msg.variant_name(), "rejecting message on cache session");
-            return send_server_msg(&self.writer, &ServerMessage::from(rejection))
-                .await
-                .is_ok();
+            warn!(%cache_id, variant = msg.variant_name(), %rejection, "rejecting message on cache session");
+            let sent = send_server_msg(&self.writer, &ServerMessage::from(rejection)).await;
+            return match (sent, rejection) {
+                (Err(_), _) | (_, Rejection::PayloadTooLarge) => MessageOutcome::SessionEnded,
+                (Ok(()), _) => MessageOutcome::Refused,
+            };
         }
         let Some(msg) = inbound_or_refuse(&self.writer, &self.mapper, msg).await else {
-            return true;
+            return MessageOutcome::Refused;
         };
 
-        match msg {
+        let connected = match msg {
             ClientMessage::CacheQuery {
                 query_id,
                 paths,
                 mode,
                 ..
-            } => {
-                let total_deadline = tokio::time::Instant::now() + CACHE_QUERY_BUDGET;
-                let work_deadline = total_deadline
-                    .checked_sub(CACHE_REPLY_SEND_RESERVE)
-                    .unwrap_or(total_deadline);
-                let reply = match tokio::time::timeout_at(work_deadline, async {
-                    let _permit = Arc::clone(&self.handles.cache_query_tasks)
-                        .acquire_owned()
-                        .await
-                        .ok()?;
-                    Some(query_for_cache(&self.handles, cache_id, &paths, mode).await)
-                })
-                .await
-                {
-                    Ok(Some(cached)) => ServerMessage::CacheStatus { query_id, cached },
-                    _ => {
-                        warn!(
-                            %cache_id,
-                            %query_id,
-                            budget_secs = CACHE_QUERY_BUDGET.as_secs(),
-                            "CacheQuery exceeded the server budget on the cache session. Reply with CacheError."
-                        );
-                        ServerMessage::CacheError {
-                            query_id,
-                            message: "cache query exceeded server budget".to_owned(),
-                        }
-                    }
-                };
-                matches!(
-                    tokio::time::timeout_at(
-                        total_deadline,
-                        send_server_msg(&self.writer, &outbound_message(reply, &self.mapper)),
-                    )
-                    .await,
-                    Ok(Ok(()))
-                )
-            }
+            } => self.answer_query(query_id, &paths, mode).await,
             ClientMessage::NarRequest { job_id, paths } => self.serve_nars(job_id, paths).await,
-            _ => true,
+            _ => return MessageOutcome::Refused,
+        };
+        if connected {
+            MessageOutcome::Accepted
+        } else {
+            MessageOutcome::SessionEnded
         }
+    }
+
+    async fn answer_query(&self, query_id: String, paths: &[String], mode: QueryMode) -> bool {
+        let total_deadline = tokio::time::Instant::now() + CACHE_QUERY_BUDGET;
+        let work_deadline = total_deadline
+            .checked_sub(CACHE_REPLY_SEND_RESERVE)
+            .unwrap_or(total_deadline);
+        let query = query_for_cache(&self.handles, self.cache_id, paths, mode);
+        let reply = match self.within_query_limits(work_deadline, query).await {
+            Ok(cached) => ServerMessage::CacheStatus { query_id, cached },
+            Err(message) => ServerMessage::CacheError {
+                query_id,
+                message: message.to_owned(),
+            },
+        };
+        tokio::time::timeout_at(total_deadline, self.send(reply))
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn served_store_paths(&self, paths: &[String]) -> Result<HashSet<String>, &'static str> {
+        let hashes: Vec<(String, &String)> = paths
+            .iter()
+            .filter_map(|path| Some((StorePath::parse_stored(path).ok()?.hash().to_owned(), path)))
+            .collect();
+        let asked: Vec<String> = hashes.iter().map(|(hash, _)| hash.clone()).collect();
+        let served = self
+            .within_query_limits(
+                tokio::time::Instant::now() + CACHE_QUERY_BUDGET,
+                get_content_variants_served_by_binary_cache_for_store_path_hashes(
+                    &self.handles.cache_db,
+                    self.cache_id,
+                    &asked,
+                ),
+            )
+            .await?;
+
+        Ok(hashes
+            .into_iter()
+            .filter(|(hash, _)| served.contains_key(hash))
+            .map(|(_, path)| path.clone())
+            .collect())
     }
 
     async fn serve_nars(&self, job_id: String, paths: Vec<String>) -> bool {
         let cache_id = self.cache_id;
+        let served = self.served_store_paths(&paths).await;
         for store_path in paths {
-            let in_cache = match StorePath::parse_stored(&store_path) {
-                Ok(path) => path_in_cache(&self.handles.cache_db, cache_id, &path).await,
-                Err(_) => false,
+            let refusal = match &served {
+                Ok(served) if served.contains(&store_path) => None,
+                Ok(_) => Some("not in this cache"),
+                Err(reason) => Some(*reason),
             };
-            if !in_cache {
-                debug!(%cache_id, %store_path, "skipping path not in this cache");
+            if let Some(reason) = refusal {
+                let unavailable = ServerMessage::NarUnavailable {
+                    job_id: job_id.clone(),
+                    store_path,
+                    reason: reason.to_owned(),
+                };
+                if !self.send(unavailable).await {
+                    return false;
+                }
                 continue;
             }
-            let Some(slot) = ServeSlot::acquire(
+            let Some(slot) = ServeSlot::acquire([
                 Arc::clone(&self.nar_serve_semaphore),
+                Arc::clone(&self.handles.cache_nar_downloads),
                 Arc::clone(&self.handles.nar_downloads),
-            )
+            ])
             .await
             else {
                 warn!("nar serve semaphore closed");
@@ -241,7 +340,7 @@ pub async fn handle_cache_socket(
     );
     let session = CacheSession::new(handles, writer, cache_id);
     let idle = Duration::from_secs(CACHE_SESSION_IDLE_TIMEOUT_SECS);
-    run_cache_session_client_message_loop(&session, reader, idle).await;
+    run_cache_session_client_message_loop(&session, reader, idle, NO_NEW_MESSAGE_DURATION).await;
 
     info!(%cache_id, "cache websocket session closed");
 }
@@ -250,9 +349,11 @@ async fn run_cache_session_client_message_loop(
     session: &CacheSession,
     mut reader: ProtoReader,
     idle: Duration,
+    accept_messages_for: Duration,
 ) {
     let cache_id = session.cache_id;
     let cancel = session.handles.db.shutdown.token();
+    let last_message_instant = tokio::time::Instant::now() + accept_messages_for;
 
     // Silent clients disconnect at the idle bound after the last message, but only when no NAR
     // download is in progress. Active downloads extend the deadline, so clients that receive a
@@ -260,33 +361,49 @@ async fn run_cache_session_client_message_loop(
     let mut cache_session_silence_end_instant = tokio::time::Instant::now() + idle;
     loop {
         let msg = tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = session.writer.wait_for_writer_task_end() => break,
+            _ = cancel.cancelled() => return,
+            _ = session.writer.wait_for_writer_task_end() => return,
+            _ = tokio::time::sleep_until(last_message_instant) => break,
             _ = tokio::time::sleep_until(cache_session_silence_end_instant) => {
                 if session.serving_nothing() {
                     debug!(%cache_id, "cache websocket idle timeout; closing");
-                    break;
+                    return;
                 }
                 cache_session_silence_end_instant = tokio::time::Instant::now() + idle;
                 continue;
             }
             m = recv_client_msg(&mut reader) => match m {
                 Some(m) => m,
-                None => break,
+                None => return,
             },
         };
 
-        if !session.serve(msg).await {
-            break;
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = session.writer.wait_for_writer_task_end() => return,
+            outcome = session.serve(msg) => outcome,
+        };
+        match outcome {
+            MessageOutcome::Accepted => {
+                cache_session_silence_end_instant = tokio::time::Instant::now() + idle;
+            }
+            MessageOutcome::Refused => {}
+            MessageOutcome::SessionEnded => return,
         }
-        cache_session_silence_end_instant = tokio::time::Instant::now() + idle;
+    }
+
+    debug!(%cache_id, "cache websocket session reached its longest duration; closing after the running downloads");
+    let running = u32::try_from(session.max_serves).unwrap_or(u32::MAX);
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = session.writer.wait_for_writer_task_end() => {}
+        _ = session.nar_serve_semaphore.acquire_many(running) => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_wire::types::QueryMode;
 
     fn cache_query(mode: QueryMode) -> ClientMessage {
         ClientMessage::CacheQuery {
@@ -377,13 +494,19 @@ mod tests {
         };
         let asked = format!("/nix/store/{EXAMPLE_ORIGINAL_HASH}-hello");
 
-        assert!(session.serve(query("q1", asked.clone())).await);
+        assert_eq!(
+            session.serve(query("q1", asked.clone())).await,
+            MessageOutcome::Accepted
+        );
         let ServerMessage::CacheStatus { cached, .. } = decode(sent.try_recv().unwrap()) else {
             panic!("a CacheStatus")
         };
         assert_eq!(cached[0].path, asked);
 
-        assert!(session.serve(query("q2", "abc-hello".into())).await);
+        assert_eq!(
+            session.serve(query("q2", "abc-hello".into())).await,
+            MessageOutcome::Accepted
+        );
         assert!(matches!(
             decode(sent.try_recv().unwrap()),
             ServerMessage::CacheStatus { query_id, cached } if query_id == "q2" && cached.is_empty()
@@ -423,7 +546,8 @@ mod tests {
             .await
             .unwrap();
         let idle = Duration::from_millis(TEST_SESSION_IDLE_TIMEOUT_MILLIS);
-        let session_loop = run_cache_session_client_message_loop(&session, reader, idle);
+        let session_loop =
+            run_cache_session_client_message_loop(&session, reader, idle, NO_NEW_MESSAGE_DURATION);
         tokio::pin!(session_loop);
 
         assert!(
@@ -449,8 +573,12 @@ mod tests {
         let (writer, writer_task_queue) = ProtoWriter::spy(Duration::from_secs(5));
         let session = CacheSession::new(handles, writer, CacheId::nil());
         drop(writer_task_queue);
-        let session_loop =
-            run_cache_session_client_message_loop(&session, reader, Duration::from_secs(60));
+        let session_loop = run_cache_session_client_message_loop(
+            &session,
+            reader,
+            Duration::from_secs(60),
+            NO_NEW_MESSAGE_DURATION,
+        );
 
         assert!(
             tokio::time::timeout(Duration::from_secs(5), session_loop)
@@ -468,11 +596,190 @@ mod tests {
             .await
             .unwrap();
         let idle = Duration::from_millis(TEST_SESSION_IDLE_TIMEOUT_MILLIS);
-        let session_loop = run_cache_session_client_message_loop(&session, reader, idle);
+        let session_loop =
+            run_cache_session_client_message_loop(&session, reader, idle, NO_NEW_MESSAGE_DURATION);
 
         assert!(
             tokio::time::timeout(idle * 5, session_loop).await.is_err(),
             "Downloads that run longer than the idle bound don't end the session."
+        );
+    }
+
+    fn decode(bytes: bytes::Bytes) -> ServerMessage {
+        gradient_wire::codec::from_bytes(bytes, *gradient_wire::PROTO_VERSIONS.end())
+            .expect("a server message")
+    }
+
+    fn nar_request(job_id: &str, paths: Vec<String>) -> ClientMessage {
+        ClientMessage::NarRequest {
+            job_id: job_id.into(),
+            paths,
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_over_the_limits_end_the_session() {
+        let state = gradient_test_support::state::TestState::new().build();
+        let (writer, mut sent) = ProtoWriter::spy(Duration::from_secs(5));
+        let session = CacheSession::new(SessionHandles::from_state(&state), writer, CacheId::nil());
+
+        for msg in [
+            nar_request("job", vec!["a".into(); CACHE_QUERY_MAX_PATHS + 1]),
+            nar_request("job", vec!["a".repeat(MAX_STORE_PATH_BYTES + 1)]),
+            nar_request(&"j".repeat(MAX_ID_BYTES + 1), vec![]),
+        ] {
+            assert_eq!(session.serve(msg).await, MessageOutcome::SessionEnded);
+            assert!(matches!(
+                decode(sent.try_recv().unwrap()),
+                ServerMessage::Reject { code: 413, .. }
+            ));
+        }
+        assert!(query_within_limits(&nar_request(
+            &"j".repeat(MAX_ID_BYTES),
+            vec!["a".repeat(MAX_STORE_PATH_BYTES); CACHE_QUERY_MAX_PATHS],
+        )));
+    }
+
+    #[tokio::test]
+    async fn database_errors_are_not_reported_as_missing_paths() {
+        let path = format!("/nix/store/{}-hello", "a".repeat(32));
+        let failing = gradient_fixtures::mock::mock_db()
+            .append_query_errors([
+                DbErr::Custom("broken".into()),
+                DbErr::Custom("broken".into()),
+            ])
+            .into_connection();
+        let state = gradient_test_support::state::TestState::new()
+            .cache_db(failing)
+            .build();
+        let (writer, mut sent) = ProtoWriter::spy(Duration::from_secs(5));
+        let session = CacheSession::new(SessionHandles::from_state(&state), writer, CacheId::nil());
+
+        let mut query = cache_query(QueryMode::Normal);
+        let ClientMessage::CacheQuery { paths, .. } = &mut query else {
+            unreachable!()
+        };
+        paths.push(path.clone());
+        assert_eq!(session.serve(query).await, MessageOutcome::Accepted);
+        assert!(matches!(
+            decode(sent.try_recv().unwrap()),
+            ServerMessage::CacheError { .. }
+        ));
+
+        let request = nar_request("job", vec![path.clone()]);
+        assert_eq!(session.serve(request).await, MessageOutcome::Accepted);
+        assert!(matches!(
+            decode(sent.try_recv().unwrap()),
+            ServerMessage::NarUnavailable { store_path, .. } if store_path == path
+        ));
+    }
+
+    #[tokio::test]
+    async fn paths_missing_from_the_cache_are_answered_with_one_query() {
+        let empty = Vec::<gradient_entity::cached_path::Model>::new();
+        let state = gradient_test_support::state::TestState::new()
+            .cache_db(
+                gradient_fixtures::mock::mock_db()
+                    .append_query_results([empty])
+                    .into_connection(),
+            )
+            .build();
+        let (writer, mut sent) = ProtoWriter::spy(Duration::from_secs(5));
+        let session = CacheSession::new(SessionHandles::from_state(&state), writer, CacheId::nil());
+        let paths: Vec<String> = ["a", "b", "c"]
+            .map(|c| format!("/nix/store/{}-hello", c.repeat(32)))
+            .into();
+
+        let outcome = session.serve(nar_request("job", paths.clone())).await;
+
+        assert_eq!(outcome, MessageOutcome::Accepted);
+        for path in paths {
+            assert!(matches!(
+                decode(sent.try_recv().unwrap()),
+                ServerMessage::NarUnavailable { store_path, .. } if store_path == path
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_clients_leave_half_of_the_query_permits_to_workers() {
+        let state = gradient_test_support::state::TestState::new().build();
+        let handles = SessionHandles::from_state(&state);
+        let share = handles.cache_client_query_permits.available_permits();
+        let all = handles.cache_query_tasks.available_permits();
+        let _taken = handles
+            .cache_client_query_permits
+            .acquire_many(u32::try_from(share).unwrap())
+            .await
+            .unwrap();
+        let (writer, _sent) = ProtoWriter::spy(Duration::from_secs(5));
+        let session = CacheSession::new(handles.clone(), writer, CacheId::nil());
+
+        let answer = session
+            .within_query_limits(
+                tokio::time::Instant::now() + Duration::from_millis(50),
+                async { Ok(()) },
+            )
+            .await;
+
+        assert_eq!(answer, Err("cache query exceeded server budget"));
+        assert_eq!(handles.cache_query_tasks.available_permits(), all);
+        assert_eq!(share, all / 2);
+    }
+
+    #[tokio::test]
+    async fn refused_messages_do_not_keep_the_session_open() {
+        use futures::SinkExt;
+        let (session, reader, mut client) = open_loopback_cache_session().await;
+        let idle = Duration::from_millis(TEST_SESSION_IDLE_TIMEOUT_MILLIS);
+        let refused = gradient_wire::codec::to_bytes(
+            &ClientMessage::Draining,
+            *gradient_wire::PROTO_VERSIONS.end(),
+        )
+        .unwrap();
+        let send_refused_messages = async {
+            loop {
+                let frame = tokio_tungstenite::tungstenite::Message::Binary(refused.clone().into());
+                if client.send(frame).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(idle / 10).await;
+            }
+        };
+        let session_loop =
+            run_cache_session_client_message_loop(&session, reader, idle, Duration::from_secs(60));
+
+        tokio::select! {
+            () = send_refused_messages => unreachable!(),
+            ended = tokio::time::timeout(idle * 10, session_loop) => assert!(ended.is_ok()),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_ends_after_its_longest_duration_and_the_running_downloads() {
+        let (session, reader, _client) = open_loopback_cache_session().await;
+        let download = Arc::clone(&session.nar_serve_semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let session_loop = run_cache_session_client_message_loop(
+            &session,
+            reader,
+            Duration::from_secs(60),
+            Duration::from_millis(50),
+        );
+        tokio::pin!(session_loop);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut session_loop)
+                .await
+                .is_err()
+        );
+        drop(download);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), session_loop)
+                .await
+                .is_ok()
         );
     }
 }

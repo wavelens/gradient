@@ -17715,7 +17715,7 @@ paths:
       tags:
       - nix-cache
       summary: Cache proto WebSocket
-      description: 'Read-only, cache-scoped WebSocket with the `/proto` wire format. Accepts only `CacheQuery` (Normal and Pull) and `NarRequest`. Public caches allow anonymous sessions (`GRADIENT_PROTO_ANONYMOUS_CACHE_ENABLE`), capped per IP by `GRADIENT_PROTO_ANONYMOUS_CACHE_MAX_CONNECTIONS_PER_IP`. Anonymous sessions also count toward the general anonymous WebSocket limit per address (``GRADIENT_HTTP_ANONYMOUS_WEBSOCKET_MAX_CONNECTIONS_PER_IP``, IPv6 grouped by /64). Private caches need `Authorization: Bearer GRAD<key>`.'
+      description: 'Read-only, cache-scoped WebSocket with the `/proto` wire format. Accepts only `CacheQuery` (Normal and Pull) and `NarRequest`. Public caches allow anonymous sessions (`GRADIENT_PROTO_ANONYMOUS_CACHE_ENABLE`), capped per address (IPv6 grouped by /64) by `GRADIENT_PROTO_ANONYMOUS_CACHE_MAX_CONNECTIONS_PER_IP`. All sessions on this route can use at most half of `GRADIENT_PROTO_MAX_CONNECTIONS`. Anonymous sessions also count toward the general anonymous WebSocket limit per address (``GRADIENT_HTTP_ANONYMOUS_WEBSOCKET_MAX_CONNECTIONS_PER_IP``, IPv6 grouped by /64). Private caches need `Authorization: Bearer GRAD<key>`.'
       operationId: cacheProtoWebSocket
       parameters:
       - name: cache

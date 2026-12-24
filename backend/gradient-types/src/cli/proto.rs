@@ -30,7 +30,9 @@ pub struct ProtoArgs {
     #[arg(default_value = "false")]
     pub allow_worker_urls_on_private_networks: bool,
 
-    /// Maximum simultaneous `/proto` WebSocket connections.
+    /// Maximum number of concurrent WebSocket connections for `/proto`. Sessions of cache clients on
+    /// `/cache/{cache}/proto` also count toward this limit and can use at most half. Workers get
+    /// the other half.
     #[arg(default_value = "256")]
     pub max_connections: NonZeroUsize,
 
@@ -60,7 +62,8 @@ pub struct ProtoArgs {
     #[arg(default_value = "true")]
     pub anonymous_cache_enable: bool,
 
-    /// Maximum simultaneous anonymous `/cache/proto` connections per client IP.
+    /// Maximum simultaneous anonymous connections to `/cache/{cache}/proto` from one client address.
+    /// All IPv6 addresses of one /64 network count as one address.
     #[arg(default_value = "32")]
     pub anonymous_cache_max_connections_per_ip: NonZeroUsize,
 }
