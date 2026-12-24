@@ -8258,8 +8258,13 @@ paths:
         - `check_run` - the "Approve and Run" action clears a fork-PR approval gate.
         - `issue_comment` - `/gradient run` / `/gradient approve` / `/gradient summary` / `/gradient abort` maintainer commands.
         - `pull_request_review` - a maintainer's approving review clears a fork-PR approval gate.
-        - `installation` / `installation_repositories` - Create or update the connection to the Git host for the installation's instance. Delete that connection after installation removal.
+        - `installation` / `installation_repositories` - Create or update the connection to the Git host for the installation's instance. Delete that connection after installation removal. Suspension of the installation turns the connection off.
         - `ping` - always returns 200.
+
+        **Canceled evaluations:**
+        - A closed `pull_request` cancels its unfinished evaluations.
+        - A `merge_group` that left the merge queue without a merge cancels its evaluation.
+        - A dismissed `pull_request_review` cancels the evaluation that the review approved.
 
         This endpoint is unauthenticated (verified via HMAC signature).
       operationId: githubAppWebhook
@@ -14001,7 +14006,7 @@ paths:
       - tasks
       summary: Open a pull request from a patch
       description: |-
-        Apply a unified diff to the starting commit. Use the task's connection to the Git host to create or update a pull request. The task needs an active `open_pr` action. Exec jobs use the job's evaluation commit as the start commit and can show the pull request on the job. Other callers pass `commit`. Segments in the specified `branch` use `/` as separator. All segments stay non-empty. All segments contain only letters, digits, `.`, `_` and `-`. Segments never start with `.`, never contain `..` and never end with `.lock`. Names for omitted `branch` live under `gradient/`. Git rules for branch names apply to the specified `base`. Callers that omit `branch` get a branch name from the changed paths, so the same path can update one pull request. A patch can add and change files but cannot delete files.
+        Apply a unified diff to the starting commit. Use the task's connection to the Git host to create or update a pull request. The task needs an active `open_pr` action. Exec jobs use the job's evaluation commit as the start commit and can show the pull request on the job. Other callers pass `commit`. Segments in the specified `branch` use `/` as separator. All segments stay non-empty. All segments contain only letters, digits, `.`, `_` and `-`. Segments never start with `.`, never contain `..` and never end with `.lock`. Names for omitted `branch` live under `gradient/`. Git rules for branch names apply to the specified `base`. Callers that omit `branch` get a branch name from the changed paths, so the same path can update one pull request. A patch can add and change files but cannot delete files. Changes merge into the latest commit of the base branch. A patch that changes the same lines as a newer commit fails with status 409.
 
         **Access:** Members with the `triggerEvaluation` permission, or the job token of an exec job of the task.
       operationId: openTaskPullRequest
