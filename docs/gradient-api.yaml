@@ -6025,7 +6025,7 @@ paths:
       tags:
       - caches
       summary: Approve a subscription request
-      description: Convert pending requests into actual subscriptions. Requeue evaluations with no cache. Subscriptions take the mode from the project request. The optional body `mode` can lower access, for example from read-write to read-only. The body cannot grant more access. Provide `manageCacheSubscriptions`. The endpoint can also work with caches from the server configuration.
+      description: Convert pending requests into actual subscriptions. Requeue evaluations with no cache. Subscriptions take the mode from the project request. The optional body `mode` can lower access, for example from read-write to read-only. The body cannot grant more access. Provide `manageCacheSubscriptions`. The endpoint can also work with caches from the server configuration. The answer is `403` when the person who sent the request is inactive or has no `manageSubscriptions` permission on the project any more.
       operationId: approveCacheSubscriptionRequest
       parameters:
       - name: cache

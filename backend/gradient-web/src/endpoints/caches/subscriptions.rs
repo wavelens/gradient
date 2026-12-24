@@ -10,10 +10,12 @@ use crate::access::{
 };
 use crate::api_spec::CachePath;
 use crate::audit::Audit;
+use crate::endpoints::invites::check_active_sender_permissions;
 use crate::endpoints::projects::settings::mode_label;
 use crate::endpoints::projects::workers::reauth_project_workers;
 use crate::error::{WebError, WebResult};
 use crate::helpers::ok_json;
+use crate::permissions::Permission;
 use crate::resource::Resource;
 use crate::scope::{CacheScope, Readable, Requires, can};
 use axum::extract::State;
@@ -245,7 +247,7 @@ async fn notify_project_admins(
     operation_id = "approveCacheSubscriptionRequest",
     tag = "caches",
     summary = "Approve a subscription request",
-    description = "Convert pending requests into actual subscriptions. Requeue evaluations with no cache. Subscriptions take the mode from the project request. The optional body `mode` can lower access, for example from read-write to read-only. The body cannot grant more access. Provide `manageCacheSubscriptions`. The endpoint can also work with caches from the server configuration.",
+    description = "Convert pending requests into actual subscriptions. Requeue evaluations with no cache. Subscriptions take the mode from the project request. The optional body `mode` can lower access, for example from read-write to read-only. The body cannot grant more access. Provide `manageCacheSubscriptions`. The endpoint can also work with caches from the server configuration. The answer is `403` when the person who sent the request is inactive or has no `manageSubscriptions` permission on the project any more.",
     params(CachePath, ("project" = String, Path)),
     request_body = Option<ApproveSubscriptionRequest>,
     responses((status = OK, description = "Subscription approved", body = String, content_type = "application/json"), WebError)
@@ -275,6 +277,13 @@ pub async fn post_approve_subscription_request(
     };
 
     let tx = state.web_db.inner().begin().await?;
+    check_active_sender_permissions(
+        &tx,
+        project.id,
+        Some(request.requested_by),
+        Permission::ManageSubscriptions.bit(),
+    )
+    .await?;
     if !gradient_db::rows::delete_was_present::<ECacheSubscriptionRequest, _>(&tx, request).await? {
         return Err(WebError::not_found(Resource::SubscriptionRequest));
     }

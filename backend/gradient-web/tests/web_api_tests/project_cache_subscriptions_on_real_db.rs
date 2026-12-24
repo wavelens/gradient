@@ -112,7 +112,7 @@ async fn request_subscription(instance: &Instance, mode: CacheSubscriptionMode) 
             project: rows::project().id,
             cache: rows::cache().id,
             mode,
-            requested_by: instance.carol.id,
+            requested_by: rows::user().id,
             created_at: gradient_types::now(),
         },
     )
@@ -140,6 +140,33 @@ async fn a_cache_admin_approves_a_request_on_a_configured_cache_with_a_lower_mod
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].mode, CacheSubscriptionMode::ReadOnly);
     assert!(!rows[0].managed);
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_request_of_a_person_without_project_access_cannot_be_approved() {
+    let instance = instance_with_project_admin_and_cache_from_server_configuration(true).await;
+    insert(
+        &instance.db,
+        cache_subscription_request::Model {
+            id: CacheSubscriptionRequestId::now_v7(),
+            project: rows::project().id,
+            cache: rows::cache().id,
+            mode: CacheSubscriptionMode::ReadOnly,
+            requested_by: instance.carol.id,
+            created_at: gradient_types::now(),
+        },
+    )
+    .await;
+
+    instance
+        .server
+        .post("/api/v1/caches/test-cache/subscription-requests/test-project")
+        .add_header("authorization", instance.auth.clone())
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+
+    assert!(subscriptions(&instance).await.is_empty());
     instance.db.finish().await;
 }
 

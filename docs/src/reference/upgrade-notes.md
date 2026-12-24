@@ -374,6 +374,7 @@ ORDER BY cache.name, stored.package;
 
 - Direct roles and team roles now add up. Members with both have the permissions of both roles.
 - Invitations stay valid only while the sender can still invite with that role. Gradient checks the sender again on acceptance.
+- Approval of a cache subscription request can fail with `403`. The requester must be active and must still have the `manageSubscriptions` permission. Any other member with that permission can cancel the request and send a new one.
 - Only a team Admin can enable access for team members or team workers inside an existing grant.
 - Deactivation of an account deletes its sessions, API keys and SSH keys. A changed password in the state file deletes them too. A later activation can't restore them.
 - Project keys, cache keys and project SSH keys now store the user who created them. `GET /projects/{project}/access/keys-and-workers` and `GET /caches/{cache}/access/keys` can list them after a person leaves. Older keys have no creator.

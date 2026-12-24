@@ -310,8 +310,17 @@ pub(crate) async fn check_sender_permissions(
     if project.managed {
         return Err(SharedRefusal::StateManaged(Change::Modify, Resource::Project).into());
     }
+    check_active_sender_permissions(db, project.id, sender, required).await
+}
+
+pub(crate) async fn check_active_sender_permissions(
+    db: &impl ConnectionTrait,
+    project: ProjectId,
+    sender: Option<UserId>,
+    required: PermissionMask,
+) -> WebResult<()> {
     let sender = find_active_sender(db, sender).await?;
-    let held = gradient_db::access::project_permission_mask(db, project.id, sender.id)
+    let held = gradient_db::access::project_permission_mask(db, project, sender.id)
         .await?
         .unwrap_or(0);
     if required & !held != 0 {
