@@ -69,6 +69,7 @@ The sections for each release cover only the work that admins do after an upgrad
 - **Interrupted evaluations:** Evaluations with a fetched source now continue after a server restart. Earlier versions left them in the status Fetching.
 - **Attributes from `continue.json`:** Evaluations of attributes from `gradient/continue.json` now fail when `build.maxAttempts` attempts fail or 10 workers get lost. Earlier versions retried without limit.
 - **Missing workers:** The server can abort an evaluation after a 300-second wait with no matching worker. These waits begin when no matching worker is present, not from the last status change of the evaluation. Evaluations that wait for an import build follow the same rule.
+- **Early builds:** The server can now take back a build from a worker that waits for an input upload. This happens within one minute after that input failed or after an abort of the evaluation.
 - **Removed project access:** Workers that lose access to a project immediately return pending and running jobs of that project. A cluster with such a worker can restart on other workers.
 - **Targets without a match:** Evaluations can show a warning for a named target the flake no longer has. An evaluation without any match can only fail.
 - **Excluded attributes:** Evaluations now skip attributes that a wildcard excludes with `!path`. An error in an excluded attribute can no longer fail the evaluation. The exclusion of an attribute set now also covers the derivations inside that set.
@@ -579,6 +580,7 @@ Changes that give code or people access to project secrets need the new project 
 - Tasks with a trigger that updates flake inputs now also start normal evaluation for each new commit. Changes to a task's settings for evaluation start an evaluation immediately, even with only push triggers.
 - Triggers with `releases_only` fire only on a published release and always evaluate the commit of its tag.
 - Cron triggers fire at most every 10 seconds. The API can accept at most 50 triggers per task, at most 100 Nix channels per project and at most 50 unfinished evaluations of chosen commits per task.
+- Cron and post request triggers can retry a failed repository check up to five times. A failed check used to drop the evaluation.
 - `start_evaluation` actions stop after 10 consecutive evaluations. These actions skip paused tasks and use the branch of the default trigger for the target task. The API rejects cycles between tasks and `build.*` events for these actions.
 - Pushes to a flake input count only when the host of the repository matches too.
 - Full paths with no match produce a warning when other paths match. Evaluations fail if full paths match nothing and no other path matched. Wildcards with no match produce a warning and evaluation can finish without a build.
