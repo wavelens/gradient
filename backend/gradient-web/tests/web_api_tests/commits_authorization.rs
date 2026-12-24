@@ -13,7 +13,9 @@ use gradient_entity::ids::*;
 use gradient_fixtures::ids::commit_id;
 use gradient_fixtures::mock::mock_db;
 use gradient_fixtures::rows::{eval_at, project, project_member, public_project, task, user};
-use gradient_test_support::web::{make_test_server, signed_in, signed_in_as};
+use gradient_test_support::web::{
+    make_test_server, mock_db_and_auth_header_for_api_key_owned_by_user, signed_in, signed_in_as,
+};
 use gradient_types::consts::BASE_ROLE_VIEW_ID;
 use serde_json::Value;
 use uuid::Uuid;
@@ -180,4 +182,37 @@ async fn commit_without_evaluation_returns_404() {
     res.assert_status_not_found();
     let body: Value = res.json();
     assert_eq!(body["error"], true);
+}
+
+#[tokio::test]
+async fn a_key_limited_to_another_project_cannot_read_the_commit() {
+    let (db, auth) = mock_db_and_auth_header_for_api_key_owned_by_user(
+        user(),
+        gradient_types::permissions::Permission::ViewProject.bit(),
+        Some(other_project_id()),
+    );
+    let db = db
+        .append_query_results([vec![commit_row()]])
+        .append_query_results([vec![eval_at(eval_id(), 0)]])
+        .append_query_results([vec![task()]])
+        .append_query_results([vec![project()]])
+        .append_query_results([Vec::<gradient_entity::project_access::Model>::new()]);
+    let connection = db.into_connection();
+    let server = make_test_server(connection.clone());
+
+    server
+        .get(&commit_url())
+        .add_header("authorization", auth)
+        .await
+        .assert_status_not_found();
+
+    let statements = gradient_fixtures::mock::raw_statements(connection.into_transaction_log());
+    let read = statements
+        .iter()
+        .find(|statement| statement.sql.contains("project_access"))
+        .unwrap();
+    assert!(
+        !format!("{read:?}").contains(&project().id.to_string()),
+        "{read:?}"
+    );
 }

@@ -12,13 +12,29 @@ use super::api_key::ApiKeyContext;
 
 const CACHE_KEY_ROUTES: &[&str] = &["/caches", "/user/keys/permissions"];
 const CACHE_KEY_PREFIXES: &[&str] = &["/caches/{cache}", "/cache/{cache}"];
-const ALL_PROJECTS_ROUTE_PREFIXES: &[&str] = &[
-    "/dashboard",
-    "/search",
-    "/board",
-    "/metrics/catalog",
-    "/metrics/query",
-    "/metrics/events",
+const ALLOWED_PROJECT_ROUTE_PREFIXES: &[&str] = &[
+    "/admin",
+    "/build-requests",
+    "/builds",
+    "/cache",
+    "/caches",
+    "/commits",
+    "/evals",
+    "/events/catalog",
+    "/exec",
+    "/gradient-ci",
+    "/metrics/tasks",
+    "/notices",
+    "/projects",
+    "/tasks",
+    "/teams",
+    "/user/keys",
+    "/user/search",
+    "/user/stars/caches",
+    "/user/stars/projects",
+    "/user/stars/tasks",
+    "/user/whats-new",
+    "/users",
 ];
 
 /// Routes that carry this marker accept API keys for a project or a cache. These keys have no user. All other routes reject them.
@@ -35,13 +51,13 @@ fn is_under(route: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+fn is_under_any(route: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| is_under(route, prefix))
+}
+
 pub(crate) fn api_key_cache_scope_allows_route(matched_path: &str) -> Result<(), AccessRefusal> {
     let route = api_route(matched_path);
-    if CACHE_KEY_PREFIXES
-        .iter()
-        .any(|prefix| is_under(route, prefix))
-        || CACHE_KEY_ROUTES.contains(&route)
-    {
+    if is_under_any(route, CACHE_KEY_PREFIXES) || CACHE_KEY_ROUTES.contains(&route) {
         Ok(())
     } else {
         Err(AccessRefusal::CacheOnlyKeyOnProject)
@@ -52,13 +68,10 @@ pub(crate) fn reject_api_key_for_route_reading_all_projects(
     matched_path: &str,
 ) -> Result<(), AccessRefusal> {
     let route = api_route(matched_path);
-    if ALL_PROJECTS_ROUTE_PREFIXES
-        .iter()
-        .any(|prefix| is_under(route, prefix))
-    {
-        Err(AccessRefusal::KeyLimitedToProjectsOnAllProjectsEndpoint)
-    } else {
+    if route == "/user" || is_under_any(route, ALLOWED_PROJECT_ROUTE_PREFIXES) {
         Ok(())
+    } else {
+        Err(AccessRefusal::KeyLimitedToProjectsOnAllProjectsEndpoint)
     }
 }
 
@@ -142,6 +155,9 @@ mod tests {
             "/api/v1/metrics/catalog",
             "/api/v1/metrics/query",
             "/api/v1/metrics/events",
+            "/api/v1/user/access",
+            "/api/v1/user/stars",
+            "/api/v1/a-route-added-later",
         ] {
             assert!(
                 matches!(
@@ -160,8 +176,11 @@ mod tests {
             "/api/v1/projects/{project}",
             "/api/v1/metrics/tasks/{project}/{task}/evaluations",
             "/api/v1/tasks/{project}/{task}/live",
+            "/api/v1/commits/{commit}",
+            "/api/v1/user",
             "/api/v1/user/search",
-            "/api/v1/boards",
+            "/api/v1/user/stars/projects/{project}",
+            "/cache/{cache}/proto",
         ] {
             assert!(
                 reject_api_key_for_route_reading_all_projects(path).is_ok(),

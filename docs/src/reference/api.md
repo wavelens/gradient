@@ -34,7 +34,7 @@ Responses use the envelope `{ "error": false, "message": <payload> }`. Set `erro
 - User keys act as their user. Their permissions intersect with the user's role in each project.
 - Project keys and cache keys have no user. Their permissions are exactly the permissions on the key.
 - A project key can access the project and the caches linked to the project. A key can only have `readStore` on a linked cache, if the project can read that cache. A key can only have `writeStore` on a linked cache, if the project can write to that cache. A cache key can access only that cache.
-- A key without a user can use the project page, evaluations, build jobs, logs and cache uploads. The key can also read channels, badges, file downloads and cache sessions. Other endpoints return `403`.
+- A key without a user can use only the project page, evaluations, build jobs, logs, cache uploads and the cache WebSocket. Other endpoints return `403`.
 - A member with `manageProjectApiAndLoginKeys` can manage project keys. A member with `manageCacheKeys` can manage cache keys.
 - Evaluations that use a project key record that key in `started_by_key`.
 - A project key can use the gRPC store of its project with exactly the permissions on the key. Build requests over that store record the key, not a user. Cache keys cannot use the gRPC store.
@@ -42,7 +42,7 @@ Responses use the envelope `{ "error": false, "message": <payload> }`. Set `erro
 ### Key Permissions
 
 - Each key acts with its own permission set. These permissions intersect with the owner's role in each project.
-- Keys limited to listed projects return `404` for all other projects.
+- Keys limited to a list of projects return `404` for all other projects. Endpoints for all projects of the owner return `403` for these keys. Examples are `/search`, `/user/access` and `/user/stars`.
 - Keys with only cache entries can operate on listed caches only.
 - The `allowed_ips` field can limit a key to a list of CIDR blocks. Requests from other sources receive `403 forbidden_source_ip`.
 - The server reads `X-Forwarded-For` only from proxies listed in `http.trustedProxies`.

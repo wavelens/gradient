@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::authorization::MaybeUser;
+use crate::authorization::{ApiKeyContext, MaybeApiKey, MaybeUser};
 use crate::error::{WebError, WebResult};
 use crate::extractors::Path;
 use crate::lookup::require;
@@ -31,6 +31,7 @@ use std::sync::Arc;
 pub async fn get_commit(
     state: State<Arc<ServerState>>,
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
+    Extension(MaybeApiKey(api_key)): Extension<MaybeApiKey>,
     Path(commit_id): Path<CommitId>,
 ) -> WebResult<Json<BaseResponse<gradient_api_types::Commit>>> {
     let commit = require::<ECommit>(&state.web_db, commit_id).await?;
@@ -62,7 +63,14 @@ pub async fn get_commit(
     let accessible = if any_public {
         true
     } else if let Some(user) = &maybe_user {
-        gradient_db::projects::access_of_user_in(&state.web_db, user.id, project_id_vec)
+        let visible = api_key
+            .as_ref()
+            .and_then(ApiKeyContext::visible_project_ids);
+        let projects = project_id_vec
+            .into_iter()
+            .filter(|id| visible.as_ref().is_none_or(|visible| visible.contains(id)))
+            .collect();
+        gradient_db::projects::access_of_user_in(&state.web_db, user.id, projects)
             .await?
             .is_some()
     } else {

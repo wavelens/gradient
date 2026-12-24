@@ -655,79 +655,60 @@ async fn a_project_key_keeps_no_task_access_outside_its_project() {
     instance.db.finish().await;
 }
 
-#[tokio::test]
-async fn a_project_key_reads_channels_badges_downloads_and_cache_sessions_of_its_project() {
-    use base64::Engine as _;
-
-    let instance = instance_with_project_key().await;
-    let read_store = CachePermission::ViewCache.bit() | CachePermission::ReadStore.bit();
-    instance
-        .db
-        .execute(&format!(
-            "UPDATE api_key_project_cache_permission SET permission = {read_store} WHERE cache IS NOT NULL"
-        ))
-        .await;
-    let raw_key = instance
-        .secret
-        .strip_prefix("Bearer ")
-        .expect("a bearer header")
-        .to_owned();
-    let basic = format!(
-        "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(format!("gradient:{raw_key}"))
-    );
-
-    instance
-        .server
-        .get(&format!(
-            "/api/v1/tasks/test-project/test-task/badge?token={raw_key}"
-        ))
+async fn cache_websocket_status(instance: &Instance, cache: &str, auth: &str) -> StatusCode {
+    let state = TestState::new().web_db(instance.db.connection()).build();
+    let router = gradient_web::create_router(state).expect("router");
+    TestServer::builder()
+        .http_transport()
+        .build(router)
+        .get(&format!("/cache/{cache}/proto"))
+        .add_header("authorization", auth)
+        .add_header("connection", "upgrade")
+        .add_header("upgrade", "websocket")
+        .add_header("sec-websocket-version", "13")
+        .add_header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
         .await
-        .assert_status_ok();
+        .status_code()
+}
 
-    let download = get(
-        &instance,
-        "/tasks/test-project/test-task/entry-point-downloads?eval=hello&filename=out",
-        &instance.secret,
-    )
-    .await;
-    assert_eq!(download.json::<Value>()["message"], "Evaluation not found");
-
-    let channel = instance
-        .server
-        .get("/channel/test-project/test-task")
-        .add_header("authorization", basic.clone())
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cache_websocket_accepts_keys_of_every_owner_for_their_cache_only() {
+    let instance = instance_with_project_key().await;
+    let cache = rows::cache();
+    let read = CachePermission::ViewCache.bit() | CachePermission::ReadStore.bit();
+    let mut keys = vec![instance.secret.clone()];
+    for (name, owner) in [
+        ("cache-key", (None, Some(cache.id))),
+        ("user-key", (Some(rows::user().id), None)),
+    ] {
+        let key = insert(
+            &instance.db,
+            api::Model {
+                id: ApiId::now_v7(),
+                owned_by: owner.0,
+                owned_by_project: None,
+                cache_id: owner.1,
+                name: name.into(),
+                key: hash_api_key(name),
+                ..instance.key.clone()
+            },
+        )
         .await;
-    let refusal = "This task does not publish a Nix channel";
-    assert!(channel.text().contains(refusal), "{}", channel.text());
-    let other_channel = instance
-        .server
-        .get("/channel/other-project/test-task")
-        .add_header("authorization", basic)
-        .await;
-    other_channel.assert_status_not_found();
-    assert!(!other_channel.text().contains(refusal));
+        insert_target(&instance.db, key.id, (None, Some(cache.id)), read).await;
+        keys.push(format!("Bearer GRAD{name}"));
+    }
 
-    let session = |cache: &str| {
-        instance
-            .server
-            .get(&format!("/cache/{cache}/proto"))
-            .add_header("authorization", instance.secret.clone())
-            .add_header("connection", "upgrade")
-            .add_header("upgrade", "websocket")
-            .add_header("sec-websocket-version", "13")
-            .add_header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-    };
-    let own = session(&rows::cache().name).await.status_code();
-    assert!(
-        ![
-            StatusCode::UNAUTHORIZED,
-            StatusCode::FORBIDDEN,
-            StatusCode::NOT_FOUND
-        ]
-        .contains(&own),
-        "{own}"
-    );
-    session("other-cache").await.assert_status_not_found();
+    for key in &keys {
+        assert_eq!(
+            cache_websocket_status(&instance, &cache.name, key).await,
+            StatusCode::SWITCHING_PROTOCOLS,
+            "{key}"
+        );
+        let other = cache_websocket_status(&instance, "other-cache", key).await;
+        assert!(
+            [StatusCode::NOT_FOUND, StatusCode::FORBIDDEN].contains(&other),
+            "{key} got {other}"
+        );
+    }
     instance.db.finish().await;
 }

@@ -26,6 +26,8 @@ The client secret belongs in a file on the server.
 
 The provider must send the `email_verified` claim with the value `true` for each user. Accounts from SCIM need this claim on first sign-in.
 
+The username of a new account is the value of the `preferred_username` claim, or of the `sub` claim when absent. Valid usernames have 2 to 128 characters and can use ASCII letters, digits, `@`, `.`, `_` and `-`. Both ends require a letter or a digit. Other values fail sign-in.
+
 ## 2. Enable OIDC
 
 ```nix
