@@ -952,6 +952,10 @@ mod tests {
 
     impl TestDatabaseWithOneProjectBuiltContentVariantAndLocalNarStorage {
         async fn new(stored_text: &[u8]) -> Self {
+            Self::with_project_isolation(stored_text, true).await
+        }
+
+        async fn with_project_isolation(stored_text: &[u8], isolated: bool) -> Self {
             use gradient_fixtures::shape::shape;
             use gradient_fixtures::store_path_content_variants::{BUILD_A, BUILD_B};
             use gradient_test_support::cache_fixture::zstd_compressed_nar_of_bytes;
@@ -967,6 +971,7 @@ mod tests {
                 .evaluation(other)
                 .derivation(BUILD_B)
                 .job()
+                .projects_isolated(isolated)
                 .into_database()
                 .await;
             let nar_storage_dir =
@@ -1043,12 +1048,6 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_other_project_paths_when_isolated() {
-        let stored =
-            TestDatabaseWithOneProjectBuiltContentVariantAndLocalNarStorage::new(DEP_ATERM).await;
-        stored
-            .db
-            .execute("UPDATE cached_path SET server_computed_store_path = true")
-            .await;
         let root = DEP_PATH.trim().to_owned();
         let mut using_root_as_source = drv(&[]);
         using_root_as_source.input_sources = vec![root.clone()];
@@ -1058,24 +1057,34 @@ mod tests {
             .collect();
 
         let mut accepted = Vec::new();
-        for (project, isolated) in [
-            (stored.trusting, true),
-            (stored.other, true),
-            (stored.other, false),
-        ] {
-            let session = stored.open_ssh_session(project, isolated).await;
-            let source = VerifiedProjectDrvSource { session: &session };
-            accepted.push((
-                closure(&source, std::slice::from_ref(&root)).await.is_ok(),
-                source
-                    .reject_unstored_input_sources(&requested)
-                    .await
-                    .is_ok(),
-            ));
+        for isolated in [true, false] {
+            let stored =
+                TestDatabaseWithOneProjectBuiltContentVariantAndLocalNarStorage::with_project_isolation(
+                    DEP_ATERM, isolated,
+                )
+                .await;
+            stored
+                .db
+                .execute("UPDATE cached_path SET server_computed_store_path = true")
+                .await;
+            for project in [stored.trusting, stored.other] {
+                let session = stored.open_ssh_session(project, isolated).await;
+                let source = VerifiedProjectDrvSource { session: &session };
+                accepted.push((
+                    closure(&source, std::slice::from_ref(&root)).await.is_ok(),
+                    source
+                        .reject_unstored_input_sources(&requested)
+                        .await
+                        .is_ok(),
+                ));
+            }
+            stored.db.finish().await;
         }
-        stored.db.finish().await;
 
-        assert_eq!(accepted, [(true, true), (false, false), (true, true)]);
+        assert_eq!(
+            accepted,
+            [(true, true), (false, false), (true, true), (true, true)]
+        );
     }
 
     #[tokio::test]

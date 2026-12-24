@@ -385,6 +385,7 @@ mod tests {
         );
         let db = fixture
             .evaluation(untrusted_evaluation)
+            .projects_isolated(true)
             .into_database()
             .await;
         let project = db.project_of(evaluation).await;

@@ -86,6 +86,7 @@ pub struct Shape {
     pub(super) team_worker_rows: Vec<team_worker::Model>,
     pub(super) team_project_rows: Vec<team_project::Model>,
     pub(super) project_nix_channel_rows: Vec<project_nix_channel::Model>,
+    isolate_projects: bool,
     task_of: Vec<usize>,
     evaluation: Option<usize>,
     derivation: Option<usize>,
@@ -686,9 +687,14 @@ impl Shape {
     }
 
     pub async fn into_database(self) -> TestDatabase {
-        let db = TestDatabase::create().await;
+        let db = TestDatabase::create_with_project_isolation(self.isolate_projects).await;
         self.insert_into(&db.connection()).await;
         db
+    }
+
+    pub fn projects_isolated(mut self, isolated: bool) -> Self {
+        self.isolate_projects = isolated;
+        self
     }
 
     pub async fn insert_into(mut self, db: &DatabaseConnection) {

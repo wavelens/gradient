@@ -47,7 +47,14 @@ pub struct TestDatabase {
 
 impl TestDatabase {
     pub async fn create() -> Self {
-        Self::create_on(PgConnectOptions::new()).await
+        Self::create_with_project_isolation(false).await
+    }
+
+    pub(crate) async fn create_with_project_isolation(isolate_projects: bool) -> Self {
+        Self::create_on(
+            PgConnectOptions::new().options([("gradient.isolate_projects", isolate_projects)]),
+        )
+        .await
     }
 
     pub async fn create_on(server: PgConnectOptions) -> Self {

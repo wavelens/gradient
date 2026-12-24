@@ -60,7 +60,7 @@ use gradient_db::cache_paths::project_read_caches;
 use gradient_db::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader, StorePathInputClosureHashes,
 };
-use gradient_wire::session::frame::SendError;
+use gradient_db::upload_reference_check::project_allowed_hashes;
 
 #[derive(Clone)]
 pub(crate) struct ActiveJob {
@@ -357,12 +357,16 @@ impl ActiveJobs {
     pub(crate) fn store_path_content_variant_reader_for_job(
         &self,
         job_id: &str,
+        isolate_projects: bool,
     ) -> Option<StorePathContentVariantReader> {
         let pending = self
             .0
             .lock()
             .get(job_id)
             .map(|active| match &active.pending {
+                PendingJob::Build(build) if isolate_projects => {
+                    StorePathContentVariantReader::Project(build.project_id)
+                }
                 PendingJob::Build(build) => StorePathContentVariantReader::SharedBuild(
                     build.derivation_build,
                     active.input_closure_set.clone(),
@@ -394,8 +398,9 @@ impl ActiveJobs {
     fn job_nar_read_target(
         &self,
         job_id: &str,
+        isolate_projects: bool,
     ) -> Option<(StorePathContentVariantReader, Option<ProjectId>)> {
-        let reader = self.store_path_content_variant_reader_for_job(job_id)?;
+        let reader = self.store_path_content_variant_reader_for_job(job_id, isolate_projects)?;
         Some((reader, self.session_project(job_id)))
     }
 
@@ -1811,7 +1816,10 @@ impl<'a> InboundContext<'a> {
         mapper: StorePathMapper,
     ) {
         trace!(peer_id = %self.peer_id, %job_id, count = paths.len(), "NarRequest");
-        let Some((reader, project)) = self.active.job_nar_read_target(&job_id) else {
+        let Some((reader, project)) = self
+            .active
+            .job_nar_read_target(&job_id, self.handles.db.config.trust.isolate_projects)
+        else {
             return;
         };
         let shutdown = self.handles.db.shutdown.clone();
@@ -1860,7 +1868,10 @@ impl<'a> InboundContext<'a> {
         mapper: StorePathMapper,
     ) {
         trace!(peer_id = %self.peer_id, %job_id, count = paths.len(), "NarBatchRequest");
-        let Some((reader, project)) = self.active.job_nar_read_target(&job_id) else {
+        let Some((reader, project)) = self
+            .active
+            .job_nar_read_target(&job_id, self.handles.db.config.trust.isolate_projects)
+        else {
             let empty = ServerMessage::NarBatch {
                 job_id,
                 nars: Vec::new(),
@@ -1901,7 +1912,10 @@ impl<'a> InboundContext<'a> {
         mapper: StorePathMapper,
     ) {
         trace!(peer_id = %self.peer_id, %job_id, %store_path, received_bytes, "NarRequestResume");
-        let Some((reader, project)) = self.active.job_nar_read_target(&job_id) else {
+        let Some((reader, project)) = self
+            .active
+            .job_nar_read_target(&job_id, self.handles.db.config.trust.isolate_projects)
+        else {
             return;
         };
         let handles = self.handles.clone();
@@ -2096,8 +2110,10 @@ impl RpcContext {
         let job_id = msg.job_id().unwrap_or_default();
         let (Some(project_id), Some(content_variant_reader)) = (
             self.active.session_project(job_id),
-            self.active
-                .store_path_content_variant_reader_for_job(job_id),
+            self.active.store_path_content_variant_reader_for_job(
+                job_id,
+                self.handles.db.config.trust.isolate_projects,
+            ),
         ) else {
             self.refuse_or_close(
                 &msg,
@@ -2267,7 +2283,22 @@ impl RpcContext {
         let lookup = async {
             match self.scheduler.active_or_held_job(&job_id).await {
                 Some(job) if job.prunes_walk() => {
-                    match self.handles.graph.known_derivations(hashes).await {
+                    let known = async {
+                        let hashes = if self.handles.db.config.trust.isolate_projects {
+                            project_allowed_hashes(
+                                &self.handles.db.worker_db,
+                                job.project_id(),
+                                hashes,
+                            )
+                            .await?
+                            .into_iter()
+                            .collect()
+                        } else {
+                            hashes
+                        };
+                        self.handles.graph.known_derivations(hashes).await
+                    };
+                    match known.await {
                         Ok(known) => known,
                         Err(e) => {
                             warn!(peer_id = %self.peer_id, %job_id, error = %e, "QueryKnownDerivations degraded; pruning nothing");
@@ -2511,7 +2542,7 @@ pub(in crate::handler) mod fixture {
             cache_full_refusal: false,
         };
         let input_closure_set_for_job_id = |active: &ActiveJobs, job_id: &str| match active
-            .store_path_content_variant_reader_for_job(job_id)
+            .store_path_content_variant_reader_for_job(job_id, false)
         {
             Some(StorePathContentVariantReader::SharedBuild(_, set)) => Some(set),
             _ => None,
@@ -2549,6 +2580,32 @@ pub(in crate::handler) mod fixture {
     }
 
     #[test]
+    fn isolated_build_job_reads_as_the_project_it_runs_for() {
+        let pending = pending_build(DerivationBuildId::now_v7());
+        let project = pending.project_id();
+        let active = ActiveJobs::from(HashMap::from([(
+            JOB.to_owned(),
+            ActiveJob {
+                assignment_id: DispatchedJobId::now_v7(),
+                pending,
+                cluster: None,
+                input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
+            },
+        )]));
+
+        assert!(matches!(
+            active.store_path_content_variant_reader_for_job(JOB, true),
+            Some(StorePathContentVariantReader::Project(reader)) if reader == project
+        ));
+        assert!(matches!(
+            active.store_path_content_variant_reader_for_job(JOB, false),
+            Some(StorePathContentVariantReader::SharedBuild(..))
+        ));
+    }
+
+    #[test]
     fn replacing_allowed_hash_set_does_not_share_storage_with_previous_set_and_keeps_other_job_set()
     {
         let job = || ActiveJob {
@@ -2564,7 +2621,7 @@ pub(in crate::handler) mod fixture {
             ("other".to_owned(), job()),
         ]));
         let allowed_hash_set_for_job_id =
-            |job_id: &str| match active.store_path_content_variant_reader_for_job(job_id) {
+            |job_id: &str| match active.store_path_content_variant_reader_for_job(job_id, false) {
                 Some(StorePathContentVariantReader::EvaluationJob(_, _, set)) => set,
                 reader => panic!("{reader:?}"),
             };
@@ -3600,11 +3657,13 @@ mod assignment_response_tests {
         let state = test_state(empty_db());
         let (mut session, _sent, _admitted) = TestSession::new(&state).await;
         let (ctx, _uploads) = session.split();
-        let cached_allowed_hash_set_for_job_id =
-            || match ctx.active.store_path_content_variant_reader_for_job(JOB) {
-                Some(StorePathContentVariantReader::EvaluationJob(_, _, set)) => set,
-                reader => panic!("{reader:?}"),
-            };
+        let cached_allowed_hash_set_for_job_id = || match ctx
+            .active
+            .store_path_content_variant_reader_for_job(JOB, false)
+        {
+            Some(StorePathContentVariantReader::EvaluationJob(_, _, set)) => set,
+            reader => panic!("{reader:?}"),
+        };
         let import_outcomes_for_worker = [
             ImportOutcome::Completed {
                 realisations: Vec::new(),

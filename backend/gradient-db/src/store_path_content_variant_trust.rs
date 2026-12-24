@@ -553,20 +553,17 @@ pub(crate) fn project_isolation_enabled_sql() -> String {
     )
 }
 
-fn all_projects_trust_content_variant_sql(variant: &str) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM cached_path trust_name_proves_content \
-          WHERE trust_name_proves_content.id = {variant} \
-            AND (trust_name_proves_content.package LIKE '%.drv' OR trust_name_proves_content.ca IS NOT NULL) \
-            AND (NOT {isolated} OR trust_name_proves_content.server_computed_store_path))",
-        isolated = project_isolation_enabled_sql(),
-    )
+pub(crate) fn project_isolation_disabled_sql() -> String {
+    format!("NOT {}", project_isolation_enabled_sql())
 }
 
-fn project_trusts_signed_public_cache_on_shared_instance_sql(variant: &str) -> String {
+fn all_projects_trust_content_variant_sql(variant: &str) -> String {
     format!(
-        "(NOT {isolated} AND {public})",
-        isolated = project_isolation_enabled_sql(),
+        "({not_isolated} AND (EXISTS (SELECT 1 FROM cached_path trust_name_proves_content \
+          WHERE trust_name_proves_content.id = {variant} \
+            AND (trust_name_proves_content.package LIKE '%.drv' OR trust_name_proves_content.ca IS NOT NULL)) \
+          OR {public}))",
+        not_isolated = project_isolation_disabled_sql(),
         public = active_public_cache_signature_sql(variant),
     )
 }
@@ -619,9 +616,8 @@ fn build_sql_test_for_project_trusts_content_variant_with_read_cache_row_conditi
     read_cache_rows_counted_for_content_variant_trust_sql_condition: Option<&str>,
 ) -> String {
     format!(
-        "({project_copy} OR {all_projects_trust} OR {signed_public})",
+        "({project_copy} OR {all_projects_trust})",
         all_projects_trust = all_projects_trust_content_variant_sql(variant),
-        signed_public = project_trusts_signed_public_cache_on_shared_instance_sql(variant),
         project_copy = project_trusts_content_variant_copy_sql(
             variant,
             project,
@@ -676,7 +672,8 @@ pub fn content_variant_is_readable_by_project_sql(
     signing_cache: &str,
 ) -> String {
     format!(
-        "({worker} OR {trusted})",
+        "(({worker} AND {not_isolated}) OR {trusted})",
+        not_isolated = project_isolation_disabled_sql(),
         worker = has_producer_kind(
             variant,
             StoredContentVariantProducerKind::BuiltInDispatchedBuildJob
@@ -2155,21 +2152,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn drv_file_of_other_project_is_trusted_under_project_isolation_only_after_the_server_computed_its_store_path()
+    async fn drv_file_and_content_addressed_path_of_other_project_stay_with_it_under_project_isolation()
      {
-        let drv = |server_computed_store_path| OtherProjectCopy {
-            package: "liburing-2.9.drv",
-            server_computed_store_path,
-            ..PLAIN_OUTPUT
-        };
-        assert!(
-            !main_project_trusts_other_project_copy(true, drv(false)).await,
-            "Under project isolation an unchecked .drv file stays bound to its producer."
-        );
-        assert!(
-            main_project_trusts_other_project_copy(true, drv(true)).await,
-            "Under project isolation a .drv file whose store path the server computed is trusted by every project."
-        );
+        for copy in [
+            OtherProjectCopy {
+                package: "liburing-2.9.drv",
+                server_computed_store_path: true,
+                ..PLAIN_OUTPUT
+            },
+            OtherProjectCopy {
+                ca: Some("fixed:r:sha256:1b8m03r63zqhnjf7l5wnldhh7c134ap5vpj0850ymkq1iyzicy5s"),
+                server_computed_store_path: true,
+                ..PLAIN_OUTPUT
+            },
+        ] {
+            assert!(
+                !main_project_trusts_other_project_copy(true, copy).await,
+                "A checked store path proves the content, not the right to read it."
+            );
+        }
     }
 
     #[tokio::test]
@@ -2296,6 +2297,21 @@ pub(crate) mod tests {
         "66666666666666666666666666666666";
     const TEMPORARY_STORE_PATH_HASH_FOR_SECOND_VARIANT_BEFORE_RENAME_TO_DEPENDENCY_HASH: &str =
         "77777777777777777777777777777777";
+
+    pub(crate) async fn isolated_projects_transaction(
+        connection: &sea_orm::DatabaseConnection,
+    ) -> sea_orm::DatabaseTransaction {
+        let transaction = sea_orm::TransactionTrait::begin(connection)
+            .await
+            .expect("a transaction");
+        transaction
+            .execute_unprepared(&format!(
+                "SELECT set_config('{ISOLATE_PROJECTS_SETTING_NAME}', 'true', true)"
+            ))
+            .await
+            .expect("the isolation setting");
+        transaction
+    }
 
     pub(crate) struct StorePathContentVariantTrustTestFixture {
         pub(crate) db: TestDatabase,
@@ -3294,6 +3310,29 @@ pub(crate) mod tests {
             expected_dependency_output_and_reference_rows(),
             "The server signed the outputs of the stored dependencies and their references. The server put both into the ReadWrite cache of the waiting project."
         );
+    }
+
+    #[tokio::test]
+    async fn isolated_projects_get_no_signature_for_dependency_outputs_of_other_projects() {
+        let fixture =
+            setup_stored_dependency_variant_with_live_parent_build_job_and_read_write_signing_cache(
+                true,
+                |shape, _| shape,
+            )
+            .await;
+        let connection = fixture.db.connection();
+        let transaction = isolated_projects_transaction(&connection).await;
+        let to_sign =
+            load_stored_content_variants_and_reference_closure_to_sign_for_publishing_dependency_outputs_into_project_caches(
+                &transaction,
+                &[fixture.parent],
+            )
+            .await
+            .expect("Query the variants that the server can sign.");
+        transaction.rollback().await.expect("a rollback");
+        fixture.db.finish().await;
+
+        assert!(to_sign.is_empty());
     }
 
     #[tokio::test]

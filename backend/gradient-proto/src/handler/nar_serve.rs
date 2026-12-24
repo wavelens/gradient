@@ -689,7 +689,7 @@ mod serve_nar_tests {
             },
         )]));
         let reader = active
-            .store_path_content_variant_reader_for_job("j1")
+            .store_path_content_variant_reader_for_job("j1", false)
             .expect("the build job is active");
         let store_path = format!("/nix/store/{SHARED}-shared");
 
@@ -990,7 +990,7 @@ mod serve_nar_tests {
             &["j1"],
         );
         let content_variant_reader_for_job_j1 = running_jobs_by_job_id
-            .store_path_content_variant_reader_for_job("j1")
+            .store_path_content_variant_reader_for_job("j1", false)
             .expect("the build job is active");
         let requested_store_path_hashes = [
             TEST_DIRECT_INPUT_UNSIGNED_STORE_PATH_HASH,
@@ -1122,7 +1122,7 @@ mod serve_nar_tests {
             },
         )]));
         let reader = running_jobs_by_job_id
-            .store_path_content_variant_reader_for_job("j1")
+            .store_path_content_variant_reader_for_job("j1", false)
             .expect("the exec job is active");
 
         let dependency_nar =
@@ -1158,7 +1158,7 @@ mod serve_nar_tests {
         );
         let content_variant_reader_for_active_job_id = |job_id: &str| {
             running_jobs_by_job_id
-                .store_path_content_variant_reader_for_job(job_id)
+                .store_path_content_variant_reader_for_job(job_id, false)
                 .expect("the build job is active")
         };
 
@@ -1216,7 +1216,7 @@ mod serve_nar_tests {
             &["j1"],
         );
         let content_variant_reader_for_job_j1 = running_jobs_by_job_id
-            .store_path_content_variant_reader_for_job("j1")
+            .store_path_content_variant_reader_for_job("j1", false)
             .expect("the build job is active");
 
         let store_paths_served_in_first_path_info_query =

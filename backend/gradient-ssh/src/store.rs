@@ -1091,6 +1091,7 @@ mod tests {
             .evaluation(building)
             .into_cache(cache)
             .cached_path(drv_hash, drv_package)
+            .projects_isolated(true)
             .into_database()
             .await;
         db.connection()

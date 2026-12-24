@@ -22,7 +22,6 @@ use gradient_entity::{
     derivation_output,
 };
 use gradient_fixtures::shape::{Shape, shape};
-use gradient_graph::read_derivation_from_trusted_nar::load_verified_trusted_derivation_record;
 use gradient_graph::{NarCommit, StoredContentProducer};
 use gradient_pool::session_port::SessionSignal;
 use gradient_test_support::cache_fixture::zstd_compressed_nar_of_bytes;
@@ -3594,7 +3593,7 @@ async fn evaluation_failure_aborts_worker_and_closes_dispatch_after_confirmation
 #[tokio::test]
 async fn evaluation_fails_and_records_nothing_when_derivation_only_has_untrusted_content_variant() {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
-    let case = SchedulerCase::start(shape().evalq(e1).evalq(e2)).await;
+    let case = SchedulerCase::start(shape().evalq(e1).evalq(e2).projects_isolated(true)).await;
     let k1 = connect_worker_one_assign_evaluation_job_move_evaluation_to_evaluating_derivations_and_return_evaluation_job_key(&case, e1).await;
     let other_project = case.db.project_of(e2).await;
     let a = case
@@ -5171,19 +5170,6 @@ async fn test_project_p_reports_top_derivation_after_project_q_input_derivation_
         .await
         .expect("Evaluation results undergo processing.");
     let project_p_id = case.db.project_of(project_p_evaluation_id).await;
-    assert!(
-        load_verified_trusted_derivation_record(
-            &case.scheduler.db.worker_db,
-            &case.ctx.storage.nar_storage,
-            Arc::clone(&case.scheduler.db.store_path_mapping),
-            project_p_id,
-            &uploaded_input_derivation_reported_by_project_q_worker.drv_path,
-        )
-        .await
-        .expect("A trusted lookup can run on files for input derivations.")
-        .is_none(),
-        "Before 2: Project P does not trust any stored variant of an input derivation file."
-    );
     delete_nar_object_for_derivation_file(
         &case,
         &input_derivation_file_from_reported_facts.text,

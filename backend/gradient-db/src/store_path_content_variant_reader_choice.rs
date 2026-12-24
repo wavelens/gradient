@@ -16,8 +16,8 @@ use crate::graph::predicates::{
 };
 use crate::sql::Query;
 use crate::store_path_content_variant_trust::{
-    active_public_cache_signature_sql, project_trusts_content_variant_exists_sql,
-    query_input_closure_store_path_hashes_for_build,
+    active_public_cache_signature_sql, project_isolation_disabled_sql,
+    project_trusts_content_variant_exists_sql, query_input_closure_store_path_hashes_for_build,
     query_input_closure_store_path_hashes_for_evaluation,
     shared_build_input_closure_store_path_hashes_sql, variant_rank,
 };
@@ -159,7 +159,8 @@ fn build_best_cached_path_row_query_for_allowed_or_trusted_store_path_hash(
     trusted_variant_sql(
         hash,
         &format!(
-            "({CHOSEN}.hash = ANY({allowed_closure_store_path_hashes}) OR {trusted})",
+            "(({CHOSEN}.hash = ANY({allowed_closure_store_path_hashes}) AND {not_isolated}) OR {trusted})",
+            not_isolated = project_isolation_disabled_sql(),
             trusted = project_trusts_content_variant_exists_sql(&format!("{CHOSEN}.id"), project),
         ),
     )
@@ -298,7 +299,9 @@ CROSS JOIN LATERAL ({choice}) chosen"#,
         &trusted_variant_sql(
             "wanted.hash",
             &format!(
-                "({CHOSEN}.hash = ANY($3::text[]) OR {public} OR ({stored_by_fork} AND {trusted}))",
+                "((({CHOSEN}.hash = ANY($3::text[]) OR {public}) AND {not_isolated}) \
+                  OR (({CHOSEN}.hash = ANY($3::text[]) OR {public} OR {stored_by_fork}) AND {trusted}))",
+                not_isolated = project_isolation_disabled_sql(),
                 public = active_public_cache_signature_sql(&format!("{CHOSEN}.id")),
                 stored_by_fork =
                     unapproved_fork_store_path_condition("wanted.hash", "$2::uuid", "$4::uuid"),
@@ -1135,7 +1138,7 @@ mod tests {
 
     use crate::store_path_content_variant_trust::tests::{
         DEPENDENCY_OUTPUT_REFERENCE_STORE_PATH_HASH, DEPENDENCY_OUTPUT_STORE_PATH_HASH,
-        StorePathContentVariantTrustTestFixture,
+        StorePathContentVariantTrustTestFixture, isolated_projects_transaction,
         setup_stored_dependency_variant_with_live_parent_build_job_and_read_write_signing_cache,
     };
     use gradient_fixtures::shape::Shape;
@@ -1308,6 +1311,49 @@ mod tests {
             ParentBuildStorePathThreeReaderAnswers::all_three_readers_return_stored_copy_for_package("dependency"),
             "A worker can use the copy that the worker built directly, even with a keyed ReadWrite cache on the project that can receive signed copies. The build does not wait for a signature."
         );
+    }
+
+    #[tokio::test]
+    async fn isolated_project_build_reads_no_stored_copy_of_another_project() {
+        let fixture =
+            setup_stored_dependency_variant_with_live_parent_build_job_and_read_write_signing_cache(
+                false,
+                |shape, _| shape,
+            )
+            .await;
+        let shared_build = DerivationBuildId::new(
+            fixture
+                .db
+                .texts(&format!(
+                    "SELECT id::text FROM derivation_build WHERE derivation = '{}'",
+                    fixture.parent
+                ))
+                .await[0]
+                .parse()
+                .expect("a uuid"),
+        );
+        let hash = DEPENDENCY_OUTPUT_STORE_PATH_HASH.to_owned();
+        let connection = fixture.db.connection();
+        let transaction = isolated_projects_transaction(&connection).await;
+        let single =
+            fetch_stored_copy_usable_as_build_input_of_shared_build_for_each_store_path_hash(
+                &transaction,
+                shared_build,
+                &StorePathInputClosureHashes::default(),
+                std::slice::from_ref(&hash),
+            )
+            .await
+            .expect("The selection ran.");
+        let batch = fetch_best_stored_build_input_copies_for_shared_build_store_path_hashes(
+            &transaction,
+            &[(shared_build, hash)],
+        )
+        .await
+        .expect("The selection ran.");
+        transaction.rollback().await.expect("a rollback");
+        fixture.db.finish().await;
+
+        assert!(single.is_empty() && batch.is_empty());
     }
 
     #[tokio::test]
@@ -2413,7 +2459,23 @@ mod tests {
                 .expect("The selection ran."),
             ),
         );
+        let transaction = isolated_projects_transaction(&conn).await;
+        let isolated_evaluation_store_path_hashes = sorted_store_path_hashes(
+            get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache(
+                &transaction,
+                StorePathContentVariantReader::EvaluationJob(
+                    importing_evaluation_project_id,
+                    evaluation_id_that_imports_derivation_output,
+                    StorePathInputClosureHashes::default(),
+                ),
+                &hashes,
+            )
+            .await
+            .expect("The selection ran."),
+        );
+        transaction.rollback().await.expect("a rollback");
         db.finish().await;
+        assert!(isolated_evaluation_store_path_hashes.is_empty());
         assert_eq!(
             evaluation_job_and_project_reader_sorted_store_path_hashes,
             (
@@ -2477,10 +2539,15 @@ mod tests {
             public.clone(),
             flake_source.clone(),
         ];
-        let readable = async || {
+        let readable = async |isolate_projects: bool| {
+            let transaction = if isolate_projects {
+                isolated_projects_transaction(&conn).await
+            } else {
+                sea_orm::TransactionTrait::begin(&conn).await.unwrap()
+            };
             let mut hashes: Vec<String> =
                 get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache(
-                    &conn,
+                    &transaction,
                     StorePathContentVariantReader::UnapprovedForkEvaluation(
                         project,
                         evaluation,
@@ -2497,15 +2564,23 @@ mod tests {
         };
 
         db.execute("UPDATE cache SET public = false").await;
-        let with_private_cache = readable().await;
+        let with_private_cache = readable(false).await;
         db.execute("UPDATE cache SET public = true").await;
-        let with_public_cache = readable().await;
+        let with_public_cache = readable(false).await;
+        let isolated_with_own_public_cache = readable(true).await;
+        db.execute("DELETE FROM project_cache").await;
+        let isolated_with_other_public_cache = readable(true).await;
         db.finish().await;
 
         assert_eq!(
             with_private_cache,
             [stored_by_fork.clone(), flake_source.clone()]
         );
+        assert_eq!(
+            isolated_with_other_public_cache,
+            [stored_by_fork.clone(), flake_source.clone()]
+        );
+        assert_eq!(isolated_with_own_public_cache, with_public_cache);
         assert_eq!(with_public_cache, [stored_by_fork, public, flake_source]);
     }
 

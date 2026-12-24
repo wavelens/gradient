@@ -472,7 +472,9 @@ pub fn stored_copy_in_input_closure_or_trusted_by_every_project_with_build_job_o
     store_path_hash_in_input_closure_sql_condition: &str,
 ) -> String {
     format!(
-        "({store_path_hash_in_input_closure_sql_condition} OR NOT EXISTS (SELECT 1 {jobs} AND NOT {trusted}))",
+        "(({store_path_hash_in_input_closure_sql_condition} AND {not_isolated}) \
+          OR NOT EXISTS (SELECT 1 {jobs} AND NOT {trusted}))",
+        not_isolated = crate::store_path_content_variant_trust::project_isolation_disabled_sql(),
         jobs =
             not_aborted_build_jobs_with_unfinished_or_finished_evaluation_sql_for_derivation_build_inputs(
                 shared_build

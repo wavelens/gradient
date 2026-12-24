@@ -893,20 +893,40 @@ pub(super) async fn query_local_cache_entries_for_builds(
         .iter()
         .map(|request| parse_stored_paths(&request.paths))
         .collect();
-    let wanted: Vec<(DerivationBuildId, String)> = requests
-        .iter()
-        .zip(&parsed)
-        .flat_map(|(request, paths)| {
-            paths
+    let mut trusted = HashMap::new();
+    if handles.db.config.trust.isolate_projects {
+        for (request, paths) in requests.iter().zip(&parsed) {
+            let hashes: Vec<String> = paths
                 .iter()
-                .map(|(stored, _)| (request.derivation_build, stored.hash().to_owned()))
-        })
-        .collect();
-    let trusted = gradient_db::store_path_content_variant_reader_choice::fetch_best_stored_build_input_copies_for_shared_build_store_path_hashes(
-        &handles.cache_db,
-        &wanted,
-    )
-    .await?;
+                .map(|(stored, _)| stored.hash().to_owned())
+                .collect();
+            trusted.extend(
+                gradient_db::store_path_content_variant_reader_choice::highest_ranked_trusted_content_variant_by_store_path_hash_for_project(
+                    &handles.cache_db,
+                    request.project,
+                    &hashes,
+                )
+                .await?
+                .into_iter()
+                .map(|(hash, row)| ((request.derivation_build, hash), row)),
+            );
+        }
+    } else {
+        let wanted: Vec<(DerivationBuildId, String)> = requests
+            .iter()
+            .zip(&parsed)
+            .flat_map(|(request, paths)| {
+                paths
+                    .iter()
+                    .map(|(stored, _)| (request.derivation_build, stored.hash().to_owned()))
+            })
+            .collect();
+        trusted = gradient_db::store_path_content_variant_reader_choice::fetch_best_stored_build_input_copies_for_shared_build_store_path_hashes(
+            &handles.cache_db,
+            &wanted,
+        )
+        .await?;
+    }
     if trusted.is_empty() {
         return Ok(HashMap::new());
     }
