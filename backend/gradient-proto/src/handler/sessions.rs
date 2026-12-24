@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use gradient_scheduler::Scheduler;
+use gradient_types::ids::WorkerConnectionId;
 use gradient_scheduler::actor::CALL_TIMEOUT;
 use gradient_util::shutdown::Shutdown;
 use gradient_util::supervision::{ChildCtx, ChildSpec};
@@ -118,7 +119,7 @@ pub struct SessionsArgs {
 
 pub struct SessionsState {
     scheduler: Arc<Scheduler>,
-    live: HashMap<ActorId, (String, ActorRef<SessionMsg>)>,
+    live: HashMap<ActorId, (String, Option<WorkerConnectionId>, ActorRef<SessionMsg>)>,
     core_watch: JoinHandle<()>,
 }
 
@@ -162,7 +163,9 @@ impl Actor for Sessions {
                 let result =
                     match Actor::spawn_linked(None, SessionActor, *args, myself.get_cell()).await {
                         Ok((actor, join)) => {
-                            st.live.insert(actor.get_id(), (peer_id, actor.clone()));
+                            let connection = st.scheduler.worker_connection_id(&peer_id);
+                            st.live
+                                .insert(actor.get_id(), (peer_id, connection, actor.clone()));
                             Ok((actor, join))
                         }
                         Err(e) => Err(e.to_string()),
@@ -183,7 +186,7 @@ impl Actor for Sessions {
                     sessions = st.live.len(),
                     "scheduler core republished; re-registering sessions"
                 );
-                for (_, actor) in st.live.values() {
+                for (_, _, actor) in st.live.values() {
                     let _ = actor.send_message(SessionMsg::Reattach);
                 }
             }
@@ -206,11 +209,13 @@ impl Actor for Sessions {
             SupervisionEvent::ActorTerminated(cell, _, _) => (cell, false),
             _ => return Ok(()),
         };
-        if let Some((peer_id, _)) = st.live.remove(&cell.get_id())
+        if let Some((peer_id, connection, _)) = st.live.remove(&cell.get_id())
             && failed
             && !st.live.values().any(|(other, _)| *other == peer_id)
         {
-            st.scheduler.unregister_worker(&peer_id).await;
+            st.scheduler
+                .unregister_worker_if_current(&peer_id, connection)
+                .await;
         }
 
         Ok(())

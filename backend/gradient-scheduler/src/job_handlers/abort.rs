@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gradient_db::status::{
     BuildRefusal, EvaluationAbortReasonWithUserIdAndReplacementId, EvaluationAborter,
-    EvaluationWarning, mark_evaluation_aborted,
+    EvaluationWarning, abort_waiting_evaluation_if_unchanged, mark_evaluation_aborted,
 };
 use gradient_entity::evaluation::AbortReason;
 use gradient_entity::evaluation::EvaluationStatus;
@@ -228,9 +228,13 @@ impl Scheduler {
         let abort = EvaluationAbortReasonWithUserIdAndReplacementId::because(
             AbortReason::NoConnectedWorkerCanBuildRequiredSystems,
         );
-        let marked = mark_evaluation_aborted(&self.db, unbuildable.evaluation, abort).await;
-        if !aborted(evaluation_id, marked) {
-            return;
+        match abort_waiting_evaluation_if_unchanged(&self.db, unbuildable.evaluation, abort).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(e) => {
+                warn!(error = %e, %evaluation_id, "failed to mark the evaluation aborted");
+                return;
+            }
         }
 
         info!(%evaluation_id, unmet = ?unbuildable.unmet, "aborting evaluation: no connected worker provides its systems");

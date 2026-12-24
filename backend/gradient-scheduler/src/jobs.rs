@@ -2453,6 +2453,15 @@ impl JobTracker {
             .is_some_and(|a| a.worker == worker_id && a.assignment_id == assignment_id)
     }
 
+    pub fn can_send_assignment(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        assignment_id: DispatchedJobId,
+    ) -> bool {
+        self.owns_dispatch(worker_id, job_id, assignment_id) && !self.is_aborting(job_id)
+    }
+
     pub fn count_eval_result(
         &mut self,
         worker_id: &str,

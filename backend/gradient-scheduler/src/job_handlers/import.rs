@@ -19,8 +19,9 @@ use tracing::{debug, warn};
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
-use crate::buildability::{BuildWorkerCaps, BuildabilityChecker};
+use crate::buildability::BuildabilityChecker;
 use crate::import_waits::{ImportAnswer, ImportWait, ImportedBuild};
+use crate::waiting_state::{EvalTasks, project_worker_caps};
 
 pub(crate) const NO_ENTRY_POINT: &str = "no entry point recorded for the import";
 const BUILD_LOOKUP_INTERNAL_ERROR: &str = "the server can't read the state of the import build";
@@ -69,7 +70,7 @@ impl Scheduler {
             request_id: request_id.clone(),
             evaluation,
             builds: builds.into_iter().map(|(build, _)| build).collect(),
-            since: gradient_types::now(),
+            unbuildable_since: None,
         };
         let answers = self.import_waits.register_and_settle(wait, &statuses).await;
         if answers.is_empty() {
@@ -199,79 +200,42 @@ impl Scheduler {
         shared_builds: &[MDerivationBuild],
         evaluations: &[MEvaluation],
     ) -> Result<Vec<ImportAnswer>> {
-        let before = gradient_types::now()
-            - chrono::Duration::seconds(crate::unbuildable::UNBUILDABLE_GRACE_SECS);
-        let overdue: HashSet<DerivationBuildId> = self
-            .import_waits
-            .overdue_builds(before)
-            .await
-            .into_iter()
-            .collect();
-        let candidates: Vec<MDerivationBuild> = shared_builds
+        let pending: Vec<MDerivationBuild> = shared_builds
             .iter()
-            .filter(|b| overdue.contains(&b.id))
+            .filter(|b| BuildStatus::PENDING.contains(&b.status))
             .cloned()
             .collect();
-        if candidates.is_empty() {
+        if pending.is_empty() {
             return Ok(Vec::new());
         }
 
-        let worker_caps: Vec<BuildWorkerCaps> = self
-            .board_workers()
-            .await?
-            .iter()
-            .map(BuildWorkerCaps::from)
-            .collect();
-        let checker = BuildabilityChecker::load(&self.db.worker_db, &candidates).await?;
-        let unbuildable: HashMap<DerivationBuildId, String> = checker
-            .unbuildable_imports(&candidates, &worker_caps)
-            .into_iter()
-            .map(|(build, unmet)| (build, unbuildable_reason(&unmet)))
-            .collect();
-        if unbuildable.is_empty() {
-            return Ok(Vec::new());
+        let workers = self.all_connected_workers().await?;
+        let tasks = EvalTasks::load(&self.db.worker_db, evaluations).await?;
+        let checker = BuildabilityChecker::load(&self.db.worker_db, &pending).await?;
+        let mut reasons_by_project: HashMap<
+            Option<ProjectId>,
+            HashMap<DerivationBuildId, String>,
+        > = HashMap::new();
+        let mut unbuildable_reasons = HashMap::new();
+        for evaluation in evaluations {
+            if tasks.wait_for_workers(evaluation) {
+                continue;
+            }
+            let project = tasks.project_of(evaluation);
+            let reasons = reasons_by_project.entry(project).or_insert_with(|| {
+                checker
+                    .unbuildable_imports(&pending, &project_worker_caps(&workers, project))
+                    .into_iter()
+                    .map(|(build, unmet)| (build, unbuildable_reason(&unmet)))
+                    .collect()
+            });
+            unbuildable_reasons.insert(evaluation.id, reasons.clone());
         }
 
-        let waiting_for_workers = self.evaluations_waiting_for_workers(evaluations).await?;
         Ok(self
             .import_waits
-            .answer_unbuildable(&unbuildable, &waiting_for_workers, before)
+            .answer_unbuildable(&unbuildable_reasons, gradient_types::now())
             .await)
-    }
-
-    async fn evaluations_waiting_for_workers(
-        &self,
-        evaluations: &[MEvaluation],
-    ) -> Result<HashSet<EvaluationId>> {
-        let tasks: Vec<TaskId> = evaluations
-            .iter()
-            .filter_map(|e| e.task)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        if tasks.is_empty() {
-            return Ok(HashSet::new());
-        }
-
-        let db = &self.db.worker_db;
-        let waiting: HashSet<TaskId> = gradient_db::fetch_in_chunks(&tasks, |chunk| async move {
-            ETask::find()
-                .filter(CTask::Id.is_in(chunk))
-                .filter(CTask::WaitForWorkers.eq(true))
-                .all(db)
-                .await
-        })
-        .await
-        .context("read the tasks waiting for workers")?
-        .into_iter()
-        .map(|t| t.id)
-        .collect();
-
-        Ok(evaluations
-            .iter()
-            .filter(|e| e.task.is_some_and(|t| waiting.contains(&t)))
-            .map(|e| e.id)
-            .collect())
     }
 
     async fn refresh_import_lift(&self) -> Result<()> {

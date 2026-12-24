@@ -19,7 +19,7 @@ use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_scheduler::jobs::AssignmentMessage;
 use gradient_scheduler::{ConnectionFacts, Scheduler};
 use gradient_storage::admission::UploadAdmission;
-use gradient_types::ids::{DispatchedJobId, ProjectId};
+use gradient_types::ids::{ProjectId, WorkerConnectionId};
 use gradient_types::{RuntimeConfig, SecretString};
 use gradient_util::shutdown::Shutdown;
 use gradient_util::sync::Mutex;
@@ -162,7 +162,8 @@ pub struct SessionState {
     authorized_peers: HashSet<ProjectId>,
     proof: HandshakeProof,
     failed_authorization_rechecks: u32,
-    registration: CoreRegistration,
+    connection: ConnectionFacts,
+    worker_connection_id: Option<WorkerConnectionId>,
     uploads: UploadSession,
     nar_serve_semaphore: Arc<Semaphore>,
     worker_store_path_bloom_filter_chunk_collector: WorkerStorePathBloomFilterChunkCollector,
@@ -233,17 +234,7 @@ impl Actor for SessionActor {
                 return Err(ActorProcessingErr::from(e.to_string()));
             }
         };
-        let registration = CoreRegistration {
-            peer_id: peer_id.clone(),
-            scheduler: Arc::clone(&scheduler),
-            capabilities: capabilities.clone(),
-            authorized_peers: authorized_peers.clone(),
-            port,
-            connection,
-            assignment_sender: assignment_sender.clone(),
-            core: Mutex::new(registered_core),
-            last_seen: Arc::new(ArcSwap::new(registered.last_seen)),
-        };
+        let worker_connection_id = scheduler.worker_connection_id(&peer_id);
         let authorization_recheck_task =
             spawn_authorization_rechecks(&handles.db.shutdown, &myself);
         let upload_sweep_loop_task =
@@ -313,7 +304,8 @@ impl Actor for SessionActor {
             authorized_peers,
             proof,
             failed_authorization_rechecks: 0,
-            registration,
+            connection,
+            worker_connection_id,
             uploads,
             nar_serve_semaphore: Arc::new(Semaphore::new(max_serves)),
             worker_store_path_bloom_filter_chunk_collector: Default::default(),
@@ -677,8 +669,9 @@ impl Actor for SessionActor {
             abandon_transfer(&st.handles.db, granted).await;
         }
         st.job_events.finish().await;
-        st.scheduler.guest_channels.close_worker(&st.peer_id);
-        st.scheduler.unregister_worker(&st.peer_id).await;
+        st.scheduler
+            .unregister_worker_if_current(&st.peer_id, st.worker_connection_id)
+            .await;
         info!(peer_id = %st.peer_id, "WebSocket connection closed");
         Ok(())
     }

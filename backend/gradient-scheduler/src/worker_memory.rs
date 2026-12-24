@@ -27,7 +27,7 @@ pub(crate) struct WorkerReports {
     pub capabilities: Option<WorkerCapabilities>,
     pub metrics: Option<WorkerMetrics>,
     pub authorization: Option<WorkerProjectAccessAndCapabilities>,
-    pub parallel_job_limits: HashMap<JobKind, u32>,
+    pub job_limits: HashMap<JobKind, u32>,
 }
 
 #[derive(Debug, Default, Clone)]

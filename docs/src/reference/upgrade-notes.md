@@ -45,6 +45,7 @@ The sections for each release cover only the work that admins do after an upgrad
 - New servers wait at startup as long as workers of the previous release still send metric samples. The wait can last up to 4 times `metrics.workerSampleIntervalSecs`, 60 seconds by default. New samples during that time can cause startup to fail with an error.
 - All server instances need the same `services.gradient.state`. Server instances don't delete entries while other running server instances use different state files. Refer to [Same State File](../guides/multiple-server-instances.md#4-same-state-file).
 - The entry for the local worker in the state file moved from `state.workers.local` to `state.local_worker`. Set overrides such as `services.gradient.state.local_worker.enable_exec = true` there.
+- Exec jobs and imports count workers from all server instances. These jobs used to count only workers of the instance that ran the check.
 - Draining can affect every server instance on the database. The database can keep the flag across restarts. Draining can remain on until superusers choose **Disable Draining**.
 
 ### Worker Settings Check
@@ -67,6 +68,7 @@ The sections for each release cover only the work that admins do after an upgrad
 - **Retried evaluations:** Evaluations can start again after an outage of a Git host, the network or a worker. Earlier versions marked those evaluations as failed. `build.maxAttempts` can limit the attempts.
 - **Interrupted evaluations:** Evaluations with a fetched source now continue after a server restart. Earlier versions left them in the status Fetching.
 - **Attributes from `continue.json`:** Evaluations of attributes from `gradient/continue.json` now fail when `build.maxAttempts` attempts fail or 10 workers get lost. Earlier versions retried without limit.
+- **Missing workers:** The server can abort an evaluation after a 300-second wait with no matching worker. These waits begin when no matching worker is present, not from the last status change of the evaluation. Evaluations that wait for an import build follow the same rule.
 - **Removed project access:** Workers that lose access to a project immediately return pending and running jobs of that project. A cluster with such a worker can restart on other workers.
 - **Targets without a match:** Evaluations can show a warning for a named target the flake no longer has. An evaluation without any match can only fail.
 - **Excluded attributes:** Evaluations now skip attributes that a wildcard excludes with `!path`. An error in an excluded attribute can no longer fail the evaluation. The exclusion of an attribute set now also covers the derivations inside that set.

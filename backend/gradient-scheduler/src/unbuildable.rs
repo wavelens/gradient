@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::BTreeSet;
+
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
 
@@ -14,6 +16,23 @@ pub(crate) const UNBUILDABLE_GRACE_SECS: i64 = 300;
 pub(crate) struct Unbuildable {
     pub evaluation: MEvaluation,
     pub unmet: Vec<UnmetRequirement>,
+}
+
+pub(crate) fn unmet_requirements_changed(
+    current: Option<&WaitingReason>,
+    new: Option<&WaitingReason>,
+) -> bool {
+    unmet_systems(current) != unmet_systems(new)
+}
+
+fn unmet_systems(reason: Option<&WaitingReason>) -> BTreeSet<(&str, &[String])> {
+    match reason {
+        Some(WaitingReason::Workers { unmet, .. }) => unmet
+            .iter()
+            .map(|u| (u.architecture.as_str(), u.required_features.as_slice()))
+            .collect(),
+        _ => BTreeSet::new(),
+    }
 }
 
 pub(crate) fn unbuildable(
@@ -109,6 +128,19 @@ mod tests {
             unbuildable(&eval, Some(&before), Some(&after), false, now),
             None
         );
+    }
+
+    #[test]
+    fn the_grace_starts_again_only_when_other_systems_are_unmet() {
+        let one = workers(vec![unmet("aarch64-linux", &[], 2)]);
+        let fewer_builds = workers(vec![unmet("aarch64-linux", &[], 1)]);
+        let other = workers(vec![unmet("aarch64-darwin", &[], 1)]);
+        let graph_stuck = WaitingReason::graph_stuck(3);
+
+        assert!(!unmet_requirements_changed(Some(&one), Some(&fewer_builds)));
+        assert!(unmet_requirements_changed(Some(&one), Some(&other)));
+        assert!(unmet_requirements_changed(Some(&graph_stuck), Some(&one)));
+        assert!(!unmet_requirements_changed(Some(&graph_stuck), None));
     }
 
     #[test]

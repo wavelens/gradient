@@ -154,7 +154,7 @@ impl WaitingRefreshWarningRecord {
 
 use crate::assessment_memo::AssessmentMemo;
 use crate::buildability::{BuildWorkerCaps, BuildabilityChecker};
-use crate::unbuildable::{Unbuildable, unbuildable};
+use crate::unbuildable::{Unbuildable, unbuildable, unmet_requirements_changed};
 use gradient_db::evaluations::counters::EvalCounters;
 
 pub(crate) struct WaitingRefresh<'a> {
@@ -598,13 +598,13 @@ struct WaitingRefreshPassSharedInputs<'a> {
 }
 
 #[derive(Default)]
-struct EvalTasks {
+pub(crate) struct EvalTasks {
     projects: HashMap<TaskId, ProjectId>,
     waiting_for_workers: HashSet<TaskId>,
 }
 
 impl EvalTasks {
-    async fn load(db: &WorkerDb, evals: &[MEvaluation]) -> Result<Self> {
+    pub(crate) async fn load(db: &WorkerDb, evals: &[MEvaluation]) -> Result<Self> {
         let ids: HashSet<TaskId> = evals.iter().filter_map(|e| e.task).collect();
         if ids.is_empty() {
             return Ok(Self::default());
@@ -631,11 +631,11 @@ impl EvalTasks {
         })
     }
 
-    fn project_of(&self, eval: &MEvaluation) -> Option<ProjectId> {
+    pub(crate) fn project_of(&self, eval: &MEvaluation) -> Option<ProjectId> {
         eval.task.and_then(|t| self.projects.get(&t).copied())
     }
 
-    fn wait_for_workers(&self, eval: &MEvaluation) -> bool {
+    pub(crate) fn wait_for_workers(&self, eval: &MEvaluation) -> bool {
         eval.task
             .is_some_and(|t| self.waiting_for_workers.contains(&t))
     }
@@ -1228,7 +1228,10 @@ fn eligible_for(worker: &WorkerInfo, project: Option<ProjectId>) -> bool {
     }
 }
 
-fn project_worker_caps(workers: &[WorkerInfo], project: Option<ProjectId>) -> Vec<BuildWorkerCaps> {
+pub(crate) fn project_worker_caps(
+    workers: &[WorkerInfo],
+    project: Option<ProjectId>,
+) -> Vec<BuildWorkerCaps> {
     workers
         .iter()
         .filter(|w| eligible_for(w, project))
@@ -1326,11 +1329,18 @@ pub(crate) async fn persist_waiting_reason(
         return;
     }
 
-    let res = EEvaluation::update_many()
-        .col_expr(
-            CEvaluation::WaitingReason,
-            sea_orm::sea_query::Expr::value(new_value),
-        )
+    let mut update = EEvaluation::update_many().col_expr(
+        CEvaluation::WaitingReason,
+        sea_orm::sea_query::Expr::value(new_value),
+    );
+    let current = current.as_ref().and_then(WaitingReason::from_json);
+    if unmet_requirements_changed(current.as_ref(), new_reason) {
+        update = update.col_expr(
+            CEvaluation::UpdatedAt,
+            sea_orm::sea_query::Expr::value(gradient_types::now()),
+        );
+    }
+    let res = update
         .filter(CEvaluation::Id.eq(evaluation_id))
         .exec(db)
         .await;

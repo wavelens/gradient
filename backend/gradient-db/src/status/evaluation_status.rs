@@ -175,6 +175,26 @@ pub async fn mark_evaluation_aborted(
     .await
 }
 
+pub async fn abort_waiting_evaluation_if_unchanged(
+    ctx: &DbContext,
+    evaluation: MEvaluation,
+    abort: EvaluationAbortReasonWithUserIdAndReplacementId,
+) -> Result<Option<MEvaluation>, DbErr> {
+    let waiting_reason = evaluation.waiting_reason.clone();
+    Box::pin(update_evaluation_status_only_if_changed(
+        ctx,
+        &evaluation,
+        EvaluationStatus::Aborted,
+        |update| {
+            abort
+                .columns(update)
+                .filter(CEvaluation::Status.eq(EvaluationStatus::Waiting))
+                .filter(CEvaluation::WaitingReason.eq(waiting_reason))
+        },
+    ))
+    .await
+}
+
 async fn update_status_with(
     ctx: &DbContext,
     evaluation: MEvaluation,

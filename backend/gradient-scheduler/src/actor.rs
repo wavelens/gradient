@@ -465,10 +465,11 @@ pub enum SchedulerMsg {
         assignment_id: DispatchedJobId,
         reply: RpcReplyPort<bool>,
     },
-    OwnsDispatches {
+    CanSendAssignment {
         worker: String,
-        assignments: Vec<(String, DispatchedJobId)>,
-        reply: RpcReplyPort<Vec<bool>>,
+        job_id: String,
+        assignment_id: DispatchedJobId,
+        reply: RpcReplyPort<bool>,
     },
     CountEvalResult {
         worker: String,
@@ -709,7 +710,7 @@ impl SchedulerMsg {
             }
             Self::ActiveExecAttempt { .. } => "ActiveExecAttempt",
             Self::OwnsDispatch { .. } => "OwnsDispatch",
-            Self::OwnsDispatches { .. } => "OwnsDispatches",
+            Self::CanSendAssignment { .. } => "CanSendAssignment",
             Self::CountEvalResult { .. } => "CountEvalResult",
             Self::ReceivedFewerResultsThanSent { .. } => "ReceivedFewerResultsThanSent",
             Self::PendingJob { .. } => "PendingJob",
@@ -3136,16 +3137,17 @@ impl CoreActor {
             } => {
                 let _ = reply.send(core.tracker.owns_dispatch(&worker, &job_id, assignment_id));
             }
-            SchedulerMsg::OwnsDispatches {
+            SchedulerMsg::CanSendAssignment {
                 worker,
-                assignments,
+                job_id,
+                assignment_id,
                 reply,
             } => {
-                let owned = assignments
-                    .iter()
-                    .map(|(job_id, id)| core.tracker.owns_dispatch(&worker, job_id, *id))
-                    .collect();
-                let _ = reply.send(owned);
+                let _ = reply.send(core.tracker.can_send_assignment(
+                    &worker,
+                    &job_id,
+                    assignment_id,
+                ));
             }
             SchedulerMsg::CountEvalResult {
                 worker,

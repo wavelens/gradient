@@ -12,6 +12,8 @@ use gradient_types::*;
 use gradient_util::sync::Mutex;
 use gradient_wire::types::ImportOutcome;
 
+use crate::unbuildable::UNBUILDABLE_GRACE_SECS;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedBuild {
     pub derivation: DerivationId,
@@ -27,7 +29,7 @@ pub struct ImportWait {
     pub request_id: String,
     pub evaluation: EvaluationId,
     pub builds: Vec<ImportedBuild>,
-    pub since: chrono::NaiveDateTime,
+    pub unbuildable_since: Option<chrono::NaiveDateTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,16 +87,6 @@ impl Waits {
             .collect()
     }
 
-    pub fn overdue_builds(&self, before: chrono::NaiveDateTime) -> Vec<DerivationBuildId> {
-        self.waits
-            .iter()
-            .filter(|w| w.since <= before)
-            .flat_map(|w| w.builds.iter().map(|b| b.derivation_build))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect()
-    }
-
     pub fn settle(
         &mut self,
         statuses: &HashMap<DerivationBuildId, BuildStatus>,
@@ -104,34 +96,41 @@ impl Waits {
 
     pub fn answer_unbuildable(
         &mut self,
-        unbuildable: &HashMap<DerivationBuildId, String>,
-        waiting_for_workers: &HashSet<EvaluationId>,
-        before: chrono::NaiveDateTime,
+        unbuildable_reasons: &HashMap<EvaluationId, HashMap<DerivationBuildId, String>>,
+        now: chrono::NaiveDateTime,
     ) -> Vec<ImportAnswer> {
         self.take_answered(|wait| {
-            if wait.since > before || waiting_for_workers.contains(&wait.evaluation) {
+            let unbuildable = unbuildable_reasons
+                .get(&wait.evaluation)
+                .and_then(|reasons| {
+                    wait.builds
+                        .iter()
+                        .find_map(|build| Some((build, reasons.get(&build.derivation_build)?)))
+                });
+            let Some((build, reason)) = unbuildable else {
+                wait.unbuildable_since = None;
+                return None;
+            };
+            let since = *wait.unbuildable_since.get_or_insert(now);
+            if (now - since).num_seconds() < UNBUILDABLE_GRACE_SECS {
                 return None;
             }
 
-            wait.builds.iter().find_map(|build| {
-                unbuildable
-                    .get(&build.derivation_build)
-                    .map(|reason| ImportOutcome::Failed {
-                        drv_path: build.drv_path.clone(),
-                        build_id: build.build_id.to_string(),
-                        status: reason.clone(),
-                    })
+            Some(ImportOutcome::Failed {
+                drv_path: build.drv_path.clone(),
+                build_id: build.build_id.to_string(),
+                status: reason.clone(),
             })
         })
     }
 
     fn take_answered(
         &mut self,
-        decide: impl Fn(&ImportWait) -> Option<ImportOutcome>,
+        mut decide: impl FnMut(&mut ImportWait) -> Option<ImportOutcome>,
     ) -> Vec<ImportAnswer> {
         let (answered, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waits)
             .into_iter()
-            .map(|wait| (decide(&wait), wait))
+            .map(|mut wait| (decide(&mut wait), wait))
             .partition(|(outcome, _)| outcome.is_some());
         self.waits = waiting.into_iter().map(|(_, wait)| wait).collect();
 
@@ -186,10 +185,6 @@ impl ImportWaits {
         Some((waits.waited_builds(), waits.waiting_evaluations()))
     }
 
-    pub async fn overdue_builds(&self, before: chrono::NaiveDateTime) -> Vec<DerivationBuildId> {
-        self.0.lock().overdue_builds(before)
-    }
-
     pub async fn drop_finished_and_settle(
         &self,
         finished: &HashSet<EvaluationId>,
@@ -202,13 +197,10 @@ impl ImportWaits {
 
     pub async fn answer_unbuildable(
         &self,
-        unbuildable: &HashMap<DerivationBuildId, String>,
-        waiting_for_workers: &HashSet<EvaluationId>,
-        before: chrono::NaiveDateTime,
+        unbuildable_reasons: &HashMap<EvaluationId, HashMap<DerivationBuildId, String>>,
+        now: chrono::NaiveDateTime,
     ) -> Vec<ImportAnswer> {
-        self.0
-            .lock()
-            .answer_unbuildable(unbuildable, waiting_for_workers, before)
+        self.0.lock().answer_unbuildable(unbuildable_reasons, now)
     }
 
     pub async fn drop_evaluations(&self, evaluations: &HashSet<EvaluationId>) -> usize {
@@ -274,7 +266,7 @@ mod tests {
             request_id: "r1".into(),
             evaluation,
             builds,
-            since: gradient_types::now(),
+            unbuildable_since: None,
         }
     }
 
@@ -360,34 +352,35 @@ mod tests {
     }
 
     #[test]
-    fn an_overdue_import_no_worker_can_build_fails_with_the_reason() {
+    fn an_import_unbuildable_for_the_whole_grace_fails_with_the_reason() {
         let (a, b) = (imported("a.drv"), imported("b.drv"));
-        let (patient, impatient) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let (stuck, other) = (EvaluationId::now_v7(), EvaluationId::now_v7());
         let mut waits = Waits::default();
-        let fresh = ImportWait {
-            request_id: "r2".into(),
-            ..wait(impatient, vec![b.clone()])
-        };
-        let old = |evaluation| ImportWait {
-            since: fresh.since - chrono::Duration::minutes(10),
-            ..wait(evaluation, vec![a.clone(), b.clone()])
-        };
-        waits.register(old(patient));
-        waits.register(old(impatient));
-        waits.register(fresh.clone());
+        waits.register(wait(stuck, vec![a.clone(), b.clone()]));
+        waits.register(wait(other, vec![a, b.clone()]));
 
         let reason = "no connected worker provides aarch64-darwin".to_owned();
-        let answers = waits.answer_unbuildable(
-            &HashMap::from([(b.derivation_build, reason.clone())]),
-            &HashSet::from([patient]),
-            fresh.since - chrono::Duration::minutes(5),
+        let unbuildable = HashMap::from([(
+            stuck,
+            HashMap::from([(b.derivation_build, reason.clone())]),
+        )]);
+        let start = gradient_types::now();
+        let at = |seconds| start + chrono::Duration::seconds(seconds);
+
+        assert!(waits.answer_unbuildable(&unbuildable, at(0)).is_empty());
+        assert!(waits.answer_unbuildable(&unbuildable, at(299)).is_empty());
+        assert!(
+            waits
+                .answer_unbuildable(&HashMap::new(), at(300))
+                .is_empty()
+        );
+        assert!(
+            waits.answer_unbuildable(&unbuildable, at(301)).is_empty(),
+            "a worker that was back in between starts the grace again"
         );
 
-        assert_eq!(
-            answers.len(),
-            1,
-            "a task waiting for workers keeps waiting, a fresh wait too"
-        );
+        let answers = waits.answer_unbuildable(&unbuildable, at(601));
+        assert_eq!(answers.len(), 1);
         assert_eq!(
             answers[0].outcome,
             ImportOutcome::Failed {
@@ -396,6 +389,6 @@ mod tests {
                 status: reason,
             }
         );
-        assert_eq!(waits.waiting_evaluations().len(), 2);
+        assert_eq!(waits.waiting_evaluations(), vec![other]);
     }
 }

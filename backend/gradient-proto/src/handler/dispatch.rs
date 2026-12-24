@@ -155,6 +155,20 @@ async fn send_claimed_assignments(
             }
             continue;
         }
+        if matches!(assignment.assignment_kind, DispatchAction::ClaimAndAssign) {
+            let assignment_id = assignment.assignment_id();
+            let (scheduler, peer_id) = (&session.scheduler, &session.peer_id);
+            if !scheduler
+                .can_send_assignment(peer_id, &job_id, assignment_id)
+                .await
+            {
+                info!(%peer_id, %job_id, "A user aborted the job, or the worker lost access to the project, before the server sent it.");
+                scheduler
+                    .close_unsent_assignment(peer_id, &job_id, assignment_id)
+                    .await;
+                continue;
+            }
+        }
         let drv_probe_words = match &assignment.pending {
             PendingJob::Build(build) => build_probe_words
                 .remove(&build.derivation_build)

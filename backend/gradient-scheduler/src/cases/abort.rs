@@ -1476,6 +1476,40 @@ async fn a16_a_waiting_evaluation_with_unmet_systems_is_aborted_unless_the_task_
 }
 
 #[tokio::test]
+async fn a_waiting_evaluation_gets_the_whole_grace_after_its_systems_become_unmet() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(
+        shape()
+            .one(e1, A, A_OUT)
+            .system(ARM)
+            .evaluation_status(EvaluationStatus::Waiting)
+            .waiting_reason(WaitingReason::graph_stuck(1).to_json()),
+    )
+    .await;
+    case.connect(W1, w_all()).await;
+    case.backdate_evaluation(e1, ago(3600)).await;
+
+    case.refresh_waiting_state().await;
+    case.refresh_waiting_state().await;
+    let evaluation = case.evaluation(e1).await;
+    assert_eq!(evaluation.status, EvaluationStatus::Waiting);
+    assert!(
+        matches!(
+            evaluation.waiting_reason.as_ref().and_then(WaitingReason::from_json),
+            Some(WaitingReason::Workers { unmet, .. }) if unmet.len() == 1
+        ),
+        "{:?}",
+        evaluation.waiting_reason
+    );
+
+    case.backdate_evaluation(e1, ago(301)).await;
+    case.refresh_waiting_state().await;
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Aborted);
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a17_aborting_a_waiting_evaluation_clears_its_waiting_reason() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(

@@ -77,34 +77,43 @@ impl Scheduler {
         Ok(())
     }
 
-    async fn other_instance_worker_states(&self, local: &[WorkerInfo]) -> Vec<WorkerLoadAndJobs> {
+    async fn load_other_instance_worker_states(
+        &self,
+        local: &[WorkerInfo],
+    ) -> anyhow::Result<Vec<WorkerLoadAndJobs>> {
         let local: HashSet<&str> = local.iter().map(|w| w.id.as_str()).collect();
-        match load_other_instance_connection_states(&self.db.worker_db, self.db.server_instance_id)
+        let states = load_other_instance_connection_states(
+            &self.db.worker_db,
+            self.db.server_instance_id,
+        )
+        .await?;
+        Ok(states
+            .into_iter()
+            .filter_map(
+                |state| match serde_json::from_value::<WorkerLoadAndJobs>(state) {
+                    Ok(state) => Some(state),
+                    Err(e) => {
+                        warn!(error = %e, "Skipped a worker state of another server instance that this server version can't read.");
+                        None
+                    }
+                },
+            )
+            .filter(|state| !local.contains(state.worker.id.as_str()))
+            .collect())
+    }
+
+    async fn other_instance_worker_states(&self, local: &[WorkerInfo]) -> Vec<WorkerLoadAndJobs> {
+        self.load_other_instance_worker_states(local)
             .await
-        {
-            Ok(states) => states
-                .into_iter()
-                .filter_map(
-                    |state| match serde_json::from_value::<WorkerLoadAndJobs>(state) {
-                        Ok(state) => Some(state),
-                        Err(e) => {
-                            warn!(error = %e, "Skipped a worker state of another server instance that this server version can't read.");
-                            None
-                        }
-                    },
-                )
-                .filter(|state| !local.contains(state.worker.id.as_str()))
-                .collect(),
-            Err(e) => {
+            .unwrap_or_else(|e| {
                 warn!(error = %e, "Failed to load the workers of the other server instances. The fleet views show only the workers of this instance.");
                 Vec::new()
-            }
-        }
+            })
     }
 
     pub async fn all_connected_workers(&self) -> anyhow::Result<Vec<WorkerInfo>> {
         let mut workers = self.board_workers().await?;
-        let others = self.other_instance_worker_states(&workers).await;
+        let others = self.load_other_instance_worker_states(&workers).await?;
         workers.extend(others.into_iter().map(|state| state.worker));
         Ok(workers)
     }

@@ -22,6 +22,7 @@ use gradient_graph::{
     BatchClaimResult, BuildClaim, BuildClaimResult, Graph, OrphanCause, Transition,
 };
 use gradient_types::*;
+use gradient_wire::types::BuildFailureKind;
 use gradient_util::telemetry::{MinuteStats, metric};
 
 use crate::Scheduler;
@@ -629,6 +630,34 @@ impl Scheduler {
             .collect();
         self.requeue_unaccepted_assignments(worker_id, claimed)
             .await;
+    }
+
+    pub async fn close_unsent_assignment(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        assignment_id: DispatchedJobId,
+    ) {
+        if self.owns_dispatch(worker_id, job_id, assignment_id).await {
+            let kind = BuildFailureKind::Aborted;
+            if let Err(e) = self
+                .handle_job_failed(worker_id, job_id, ABORTED_BUILD_REASON, kind, &[], None)
+                .await
+            {
+                warn!(error = %e, %worker_id, %job_id, "Failed to end a job that was aborted before the server sent it to the worker.");
+            }
+            return;
+        }
+
+        crate::build::close_dispatch_rows_and_requeue_jobs(
+            &self.db,
+            &self.graph,
+            &[assignment_id],
+            &HashMap::new(),
+            OrphanCause::AssignmentNotAccepted,
+        )
+        .await;
+        self.build_kick.kick();
     }
 
     pub async fn requeue_unaccepted_assignments(&self, worker_id: &str, job_ids: Vec<String>) {

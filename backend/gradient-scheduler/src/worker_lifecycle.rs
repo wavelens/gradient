@@ -311,7 +311,7 @@ impl Scheduler {
         if let Some(metrics) = reports.metrics {
             self.update_worker_metrics(worker_id, metrics).await;
         }
-        for (kind, limit) in reports.parallel_job_limits {
+        for (kind, limit) in reports.job_limits {
             self.update_job_limit(worker_id, kind, limit).await;
         }
 
@@ -463,7 +463,7 @@ impl Scheduler {
 
     pub async fn update_job_limit(&self, worker_id: &str, kind: JobKind, limit: u32) {
         self.workers.update(worker_id, |r| {
-            r.parallel_job_limits.insert(kind.clone(), limit);
+            r.job_limits.insert(kind.clone(), limit);
         });
         let _ = self
             .cast(SchedulerMsg::UpdateJobLimit {
@@ -528,7 +528,24 @@ impl Scheduler {
             .await;
     }
 
+    pub fn worker_connection_id(&self, worker_id: &str) -> Option<WorkerConnectionId> {
+        self.worker_connection_ids.lock().get(worker_id).copied()
+    }
+
+    pub async fn unregister_worker_if_current(
+        &self,
+        worker_id: &str,
+        connection: Option<WorkerConnectionId>,
+    ) {
+        if self.worker_connection_id(worker_id) != connection {
+            debug!(%worker_id, ?connection, "ended session is no longer the connection of the worker");
+            return;
+        }
+        self.unregister_worker(worker_id).await;
+    }
+
     pub async fn unregister_worker(&self, worker_id: &str) {
+        self.guest_channels.close_worker(worker_id);
         let grace = self.reclaim_grace_of(worker_id);
         let connection = self.worker_connection_ids.lock().remove(worker_id);
         let unapplied_reports = self

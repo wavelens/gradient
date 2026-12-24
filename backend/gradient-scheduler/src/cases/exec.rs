@@ -149,6 +149,24 @@ async fn a_queued_exec_job_reaches_a_matching_exec_worker() {
 }
 
 #[tokio::test]
+async fn a_queued_exec_job_counts_the_exec_workers_of_other_instances() {
+    let case = with_queued_job(EvaluationId::now_v7(), spec()).await;
+    let second = case.second_instance().await;
+    second.connect(W2, w_exec(inventory())).await;
+    second
+        .scheduler
+        .publish_changed_worker_states()
+        .await
+        .expect("the second instance writes its worker state");
+
+    case.assign_exec_jobs().await;
+
+    assert_eq!(the_job(&case).await.waiting_reason, None);
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn queued_exec_job_program_closure_inputs_probe_words_sizes_flake_source_zero_no_probe_words()
 {
     let e1 = EvaluationId::now_v7();

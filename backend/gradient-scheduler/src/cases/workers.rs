@@ -2872,6 +2872,105 @@ async fn an_evaluation_abort_reaches_its_eval_job_on_a_worker_of_another_instanc
 }
 
 #[tokio::test]
+async fn a_reattached_worker_keeps_the_job_limits_it_sent_before_the_core_respawn() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    case.limit_above_used_returns_none(W1, JobKind::Build).await;
+
+    case.respawn_core().await;
+    case.reattach(W1, &[]).await;
+    case.admit_startable_moves().await;
+    case.resync_startable_set().await;
+    case.wait_for_scheduler().await;
+    let claimed = case.claim_waiting_assignments(W1).await;
+
+    assert_eq!(
+        claimed.iter().map(|a| a.job_id()).collect::<Vec<_>>(),
+        vec![case.key(A).await]
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn the_late_end_of_an_evicted_session_keeps_the_new_connection_of_its_worker() {
+    let case = SchedulerCase::start(shape()).await;
+    case.connect_reclaiming(W1, w_all()).await;
+    let evicted = case.scheduler.worker_connection_id(W1);
+    assert!(evicted.is_some());
+    case.disconnect(W1).await;
+    case.connect_reclaiming(W1, w_all()).await;
+    let current = case.scheduler.worker_connection_id(W1);
+
+    case.scheduler
+        .unregister_worker_if_current(W1, evicted)
+        .await;
+    assert!(case.scheduler.is_worker_connected(W1).await);
+    assert_eq!(case.scheduler.worker_connection_id(W1), current);
+
+    case.scheduler
+        .unregister_worker_if_current(W1, current)
+        .await;
+    assert!(!case.scheduler.is_worker_connected(W1).await);
+    case.finish().await;
+}
+
+async fn claimed_but_not_sent(case: &SchedulerCase) -> (String, DispatchedJobId) {
+    case.connect(W1, w_all()).await;
+    let a = case.key(A).await;
+    case.admit_startable_moves().await;
+    let a1 = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets build:A")
+        .assignment_id();
+    assert!(case.scheduler.can_send_assignment(W1, &a, a1).await);
+    (a, a1)
+}
+
+#[tokio::test]
+async fn a_job_taken_from_the_worker_during_its_claim_is_requeued_instead_of_sent() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    let a = case.key(A).await;
+    case.admit_startable_moves().await;
+    case.scheduler
+        .update_job_limit(W1, JobKind::Build, 1)
+        .await;
+    case.wait_for_scheduler().await;
+    let picked = case.drain_picked_assignments(W1);
+    let a1 = picked.first().expect("W1 is picked").assignment_id();
+    case.replace_authorization(W1, ProjectAccess::no_project_access(), w_all().caps)
+        .await;
+    let claimed = case.claim_picked_assignments(W1, picked).await;
+    assert_eq!(claimed.len(), 1, "the claim does not check the access");
+
+    assert!(!case.scheduler.can_send_assignment(W1, &a, a1).await);
+    case.scheduler.close_unsent_assignment(W1, &a, a1).await;
+
+    assert!(case.open_assignment(&a).await.is_none());
+    assert_eq!(case.sb(A).await.status, BuildStatus::Queued);
+    drain_signals(&case, &[W1]);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_job_aborted_after_its_claim_is_closed_instead_of_sent() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().one(e1, A, A_OUT)).await;
+    let (a, a1) = claimed_but_not_sent(&case).await;
+    case.abort_evaluation(e1).await;
+
+    assert!(!case.scheduler.can_send_assignment(W1, &a, a1).await);
+    case.scheduler.close_unsent_assignment(W1, &a, a1).await;
+
+    assert!(case.open_assignment(&a).await.is_none());
+    assert_eq!(case.active(&a).await, None);
+    assert_eq!(case.sb(A).await.status, BuildStatus::Aborted);
+    drain_signals(&case, &[W1]);
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn fleet_views_count_the_workers_and_running_jobs_of_both_instances() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     let second = case.second_instance().await;
