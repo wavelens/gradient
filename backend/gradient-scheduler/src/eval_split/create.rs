@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -37,21 +37,29 @@ pub const MAX_SPLIT_MEMBERS: usize = 4;
 pub const SPLIT_RETRY_BUDGET: i32 = 2;
 
 #[derive(Clone, Debug, Default)]
-pub struct SplitDecisions(Arc<Mutex<HashSet<EvaluationId>>>);
+pub struct SplitDecisions(Arc<Mutex<HashMap<EvaluationId, Option<ClusterJobId>>>>);
 
 impl SplitDecisions {
     pub fn has_final_split_decision(&self, evaluation: EvaluationId) -> bool {
-        self.0.lock().contains(&evaluation)
+        self.0.lock().contains_key(&evaluation)
     }
 
-    pub fn record_final_split_decision(&self, evaluation: EvaluationId) {
-        self.0.lock().insert(evaluation);
+    pub fn record_final_split_decision(
+        &self,
+        evaluation: EvaluationId,
+        created: Option<ClusterJobId>,
+    ) {
+        self.0.lock().insert(evaluation, created);
+    }
+
+    pub fn owned_clusters(&self) -> HashSet<ClusterJobId> {
+        self.0.lock().values().copied().flatten().collect()
     }
 
     pub fn keep_only(&self, queued: &HashSet<EvaluationId>) {
         self.0
             .lock()
-            .retain(|evaluation| queued.contains(evaluation));
+            .retain(|evaluation, _| queued.contains(evaluation));
     }
 }
 
@@ -81,12 +89,12 @@ impl Scheduler {
 
         let Some(task) = evaluation.task else {
             self.split_decisions
-                .record_final_split_decision(evaluation.id);
+                .record_final_split_decision(evaluation.id, None);
             return Ok(None);
         };
         if !opted_in(&self.db.worker_db, task).await? {
             self.split_decisions
-                .record_final_split_decision(evaluation.id);
+                .record_final_split_decision(evaluation.id, None);
             return Ok(None);
         }
 
@@ -101,7 +109,7 @@ impl Scheduler {
         let members = split_members(&costs, seats);
         if members < 2 {
             self.split_decisions
-                .record_final_split_decision(evaluation.id);
+                .record_final_split_decision(evaluation.id, None);
             info!(
                 evaluation_id = %evaluation.id,
                 seats,
@@ -121,7 +129,7 @@ impl Scheduler {
         )
         .await?;
         self.split_decisions
-            .record_final_split_decision(evaluation.id);
+            .record_final_split_decision(evaluation.id, created);
         if let Some(cluster) = created {
             info!(
                 evaluation_id = %evaluation.id,

@@ -61,6 +61,9 @@ impl Scheduler {
         slots: &[Slot],
         scores: &ScoreLookup,
     ) -> Option<Placement> {
+        if !self.split_decisions.owned_clusters().contains(&cluster.id) {
+            return None;
+        }
         match shrink(cluster, fillable_seats(cluster, slots, scores))? {
             Shrink::Dissolve => {
                 self.dissolve_split(cluster.id).await;
@@ -88,9 +91,13 @@ impl Scheduler {
         cluster: ClusterJobId,
         members: Vec<ClusterMemberId>,
     ) -> Option<PendingCluster> {
-        if let Err(e) = drop_split_companions(&self.db.worker_db, cluster, &members).await {
-            warn!(%cluster, error = %e, "dropping split companions without seats failed");
-            return None;
+        match drop_split_companions(&self.db.worker_db, cluster, &members).await {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                warn!(%cluster, error = %e, "dropping split companions without seats failed");
+                return None;
+            }
         }
 
         info!(%cluster, dropped = members.len(), "split cluster shrunk to its free seats");

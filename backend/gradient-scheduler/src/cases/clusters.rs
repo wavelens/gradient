@@ -1177,6 +1177,9 @@ async fn k29_startup_recovery_closes_an_unstarted_attempt_as_prepare_failed() {
 async fn k30_a_split_cluster_shrinks_to_the_free_seats() {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    case.scheduler
+        .split_decisions
+        .record_final_split_decision(e1, Some(c));
     case.connect(W1, w_network_eval()).await;
     case.connect(W2, w_eval()).await;
     case.assign_queued_evals().await;
@@ -1208,9 +1211,31 @@ async fn k30_a_split_cluster_shrinks_to_the_free_seats() {
 }
 
 #[tokio::test]
+async fn an_instance_without_seats_keeps_the_split_of_another_instance() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let second = case.second_instance().await;
+    second.connect(W1, w_eval()).await;
+    second.assign_queued_evals().await;
+    second
+        .limit_above_used_returns_none(W1, JobKind::Flake)
+        .await;
+
+    second.plan_clusters().await;
+
+    assert_eq!(split_indexes(&case, c).await, vec![0, 1, 2]);
+    assert!(second.waiting_cluster(c).await.is_some());
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn k31_a_split_cluster_with_one_free_seat_dissolves_at_once() {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    case.scheduler
+        .split_decisions
+        .record_final_split_decision(e1, Some(c));
     case.connect(W1, w_eval()).await;
     case.assign_queued_evals().await;
     case.limit_above_used_returns_none(W1, JobKind::Flake).await;
@@ -1342,6 +1367,9 @@ async fn k33_a_resolve_retried_after_its_write_committed_still_requeues_the_clus
 async fn k34_a_split_cluster_retried_after_its_place_deadline_is_not_dissolved() {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    case.scheduler
+        .split_decisions
+        .record_final_split_decision(e1, Some(c));
     case.connect(W1, w_network_eval()).await;
     case.connect(W2, w_eval()).await;
     case.assign_queued_evals().await;
@@ -1401,6 +1429,9 @@ async fn k35_rejected_member_report_aborts_every_member_job_and_ends_cluster_job
  {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    case.scheduler
+        .split_decisions
+        .record_final_split_decision(e1, Some(c));
     case.connect(W1, w_network_eval()).await;
     case.connect(W2, w_eval()).await;
     case.assign_queued_evals().await;

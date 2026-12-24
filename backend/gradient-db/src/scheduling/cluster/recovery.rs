@@ -26,7 +26,7 @@ use gradient_entity::worker_connection::{
 };
 use sea_orm::sea_query::{Expr, LockType, Query};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, DeleteMany, EntityTrait, ExprTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, ExprTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
@@ -103,60 +103,91 @@ pub async fn finish_cluster_job<C: ConnectionTrait>(
     Ok(res.rows_affected == 1)
 }
 
-fn dissolvable() -> DeleteMany<EClusterJob> {
-    let open_attempt = Query::select()
-        .expr(Expr::val(1))
-        .from(EClusterAttempt)
-        .and_where(
-            Expr::col((EClusterAttempt, CClusterAttempt::ClusterJob))
-                .equals((EClusterJob, CClusterJob::Id)),
-        )
-        .and_where(Expr::col((EClusterAttempt, CClusterAttempt::FinishedAt)).is_null())
-        .to_owned();
-
-    EClusterJob::delete_many()
-        .filter(CClusterJob::Status.eq(ClusterJobStatus::Queued))
-        .filter(CClusterJob::DissolveAfter.is_not_null())
-        .filter(Expr::exists(open_attempt).not())
-}
-
-pub async fn dissolve_unplaced_clusters<C: ConnectionTrait>(
-    db: &C,
-) -> Result<Vec<ClusterJobId>, DbErr> {
-    let dissolved = dissolvable()
-        .filter(CClusterJob::DissolveAfter.lt(gradient_types::now()))
-        .exec_with_returning(db)
-        .await?;
-
-    Ok(dissolved.into_iter().map(|c| c.id).collect())
-}
-
-pub async fn dissolve_split_cluster<C: ConnectionTrait>(
-    db: &C,
+/// Lock the row for the cluster job first. Any claims that are open at that moment become visible in
+/// the next statement.
+async fn lock_cluster_job_row(
+    txn: &DatabaseTransaction,
     cluster: ClusterJobId,
 ) -> Result<bool, DbErr> {
-    let res = dissolvable()
-        .filter(CClusterJob::Id.eq(cluster))
-        .exec(db)
+    let queued_split = EClusterJob::find_by_id(cluster)
+        .select_only()
+        .column(CClusterJob::Id)
+        .filter(CClusterJob::Status.eq(ClusterJobStatus::Queued))
+        .filter(CClusterJob::DissolveAfter.is_not_null())
+        .lock(LockType::Update)
+        .into_tuple::<ClusterJobId>()
+        .one(txn)
+        .await?;
+    if queued_split.is_none() {
+        return Ok(false);
+    }
+    let open_attempts = EClusterAttempt::find()
+        .filter(CClusterAttempt::ClusterJob.eq(cluster))
+        .filter(CClusterAttempt::FinishedAt.is_null())
+        .count(txn)
         .await?;
 
-    Ok(res.rows_affected == 1)
+    Ok(open_attempts == 0)
 }
 
-pub async fn drop_split_companions<C: ConnectionTrait>(
+pub async fn dissolve_unplaced_clusters<C>(db: &C) -> Result<Vec<ClusterJobId>, DbErr>
+where
+    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    let due: Vec<ClusterJobId> = EClusterJob::find()
+        .select_only()
+        .column(CClusterJob::Id)
+        .filter(CClusterJob::Status.eq(ClusterJobStatus::Queued))
+        .filter(CClusterJob::DissolveAfter.lt(gradient_types::now()))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let mut dissolved = Vec::new();
+    for cluster in due {
+        if dissolve_split_cluster(db, cluster).await? {
+            dissolved.push(cluster);
+        }
+    }
+
+    Ok(dissolved)
+}
+
+pub async fn dissolve_split_cluster<C>(db: &C, cluster: ClusterJobId) -> Result<bool, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    let txn = db.begin().await?;
+    let deletable = lock_cluster_job_row(&txn, cluster).await?;
+    if deletable {
+        EClusterJob::delete_by_id(cluster).exec(&txn).await?;
+    }
+    txn.commit().await?;
+
+    Ok(deletable)
+}
+
+pub async fn drop_split_companions<C>(
     db: &C,
     cluster: ClusterJobId,
     members: &[ClusterMemberId],
-) -> Result<u64, DbErr> {
-    let res = EClusterMember::delete_many()
-        .filter(CClusterMember::ClusterJob.eq(cluster))
-        .filter(CClusterMember::Id.is_in(members.iter().copied()))
-        .filter(CClusterMember::Primary.eq(false))
-        .filter(CClusterMember::EvalIndex.is_not_null())
-        .exec(db)
-        .await?;
+) -> Result<bool, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    let txn = db.begin().await?;
+    let changeable = lock_cluster_job_row(&txn, cluster).await?;
+    if changeable {
+        EClusterMember::delete_many()
+            .filter(CClusterMember::ClusterJob.eq(cluster))
+            .filter(CClusterMember::Id.is_in(members.iter().copied()))
+            .filter(CClusterMember::Primary.eq(false))
+            .filter(CClusterMember::EvalIndex.is_not_null())
+            .exec(&txn)
+            .await?;
+    }
+    txn.commit().await?;
 
-    Ok(res.rows_affected)
+    Ok(changeable)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -671,6 +702,46 @@ mod tests {
     use gradient_entity::ids::ClusterAttemptId;
     use gradient_fixtures::shape::shape;
     use gradient_types::EvaluationId;
+    use sea_orm::IntoActiveModel;
+
+    #[tokio::test]
+    async fn a_split_claimed_during_the_delete_stays() {
+        let cluster = ClusterJobId::now_v7();
+        let now = gradient_types::now();
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .cluster(cluster, false, 2, ClusterJobStatus::Queued, 0, now)
+            .cluster_option(cluster, |c| c.dissolve_after = Some(now))
+            .into_database()
+            .await;
+        let conn = db.connection();
+        let claim = conn.begin().await.expect("begin");
+        gradient_entity::cluster_attempt::Entity::insert(
+            gradient_entity::cluster_attempt::Model {
+                id: ClusterAttemptId::now_v7(),
+                cluster_job: cluster,
+                created_at: now,
+                ..Default::default()
+            }
+            .into_active_model(),
+        )
+        .exec_without_returning(&claim)
+        .await
+        .expect("the claim opens an attempt");
+
+        let (dissolved, committed) = tokio::join!(dissolve_split_cluster(&conn, cluster), async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            claim.commit().await
+        });
+
+        committed.expect("commit");
+        let left = db.rows::<EClusterJob>().await.len();
+        let dropped = drop_split_companions(&conn, cluster, &[]).await;
+        db.finish().await;
+        assert!(!dissolved.expect("dissolve"));
+        assert!(!dropped.expect("drop"));
+        assert_eq!(left, 1);
+    }
 
     #[tokio::test]
     async fn finish_moves_only_live_clusters_and_dissolve_removes_only_queued_unplaced_clusters_past_deadline_without_open_attempt()
