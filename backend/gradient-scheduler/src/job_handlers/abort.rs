@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gradient_db::lookup::by_id;
 use gradient_db::status::{
     BuildRefusal, EvaluationAbortReasonWithUserIdAndReplacementId, EvaluationAborter,
     EvaluationWarning, abort_waiting_evaluation_if_unchanged, mark_evaluation_aborted,
@@ -33,6 +34,13 @@ fn aborted(evaluation_id: EvaluationId, marked: Result<MEvaluation, sea_orm::DbE
 }
 
 impl Scheduler {
+    pub(crate) async fn spawn_and_wait<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        self.db.shutdown.spawn(work).await?
+    }
+
     /// The abort button must not wait on the graph writer's queue. Only the shared builds the
     /// database abort moved are stopped. Shared builds still wanted by another evaluation keep
     /// running.
@@ -42,28 +50,51 @@ impl Scheduler {
         aborted_by: Option<EvaluationAborter>,
     ) {
         let evaluation_id = evaluation.id;
-        let abort = EvaluationAbortReasonWithUserIdAndReplacementId::by_user(aborted_by);
-        let marked = mark_evaluation_aborted(&self.db, evaluation, abort).await;
-        if !aborted(evaluation_id, marked) {
-            return;
-        }
-
-        self.log_aborted_jobs(evaluation_id, Vec::new()).await;
-
         let scheduler = Arc::clone(self);
-        self.db.shutdown.spawn(async move {
-            let shared_builds = scheduler
-                .abort_evaluation_shared_builds(evaluation_id, true)
-                .await;
-            if !shared_builds.is_empty() {
-                let job_ids = shared_builds
-                    .into_iter()
-                    .map(crate::jobs::build_job_key)
-                    .collect();
-                scheduler.cancel_jobs(evaluation_id, job_ids).await;
+        let abort = self.spawn_and_wait(async move {
+            let abort = EvaluationAbortReasonWithUserIdAndReplacementId::by_user(aborted_by);
+            let marked = mark_evaluation_aborted(&scheduler.db, evaluation, abort).await;
+            if !aborted(evaluation_id, marked) {
+                return Ok(());
             }
-            scheduler.refresh_pre_warm().await;
+
+            scheduler.log_aborted_jobs(evaluation_id, Vec::new()).await;
+            let shutdown = scheduler.db.shutdown.clone();
+            shutdown.spawn(async move {
+                let shared_builds = scheduler
+                    .abort_evaluation_shared_builds(evaluation_id, true)
+                    .await;
+                if !shared_builds.is_empty() {
+                    let job_ids = shared_builds
+                        .into_iter()
+                        .map(crate::jobs::build_job_key)
+                        .collect();
+                    scheduler.cancel_jobs(evaluation_id, job_ids).await;
+                }
+                scheduler.refresh_pre_warm().await;
+            });
+            Ok(())
         });
+        if let Err(e) = abort.await {
+            warn!(error = %e, %evaluation_id, "The abort of an evaluation stopped before it ended.");
+        }
+    }
+
+    pub async fn force_abort_evaluation(
+        self: &Arc<Self>,
+        evaluation: MEvaluation,
+        aborted_by: Option<EvaluationAborter>,
+    ) -> anyhow::Result<()> {
+        let scheduler = Arc::clone(self);
+        self.spawn_and_wait(async move {
+            let evaluation_id = evaluation.id;
+            scheduler.abort_evaluation(evaluation, aborted_by).await;
+            scheduler
+                .force_abort_evaluation_exec_jobs(evaluation_id)
+                .await;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn abort_and_delete_evaluations(
@@ -72,30 +103,27 @@ impl Scheduler {
         aborted_by: Option<EvaluationAborter>,
     ) -> anyhow::Result<()> {
         let scheduler = Arc::clone(self);
-        self.db
-            .shutdown
-            .spawn(async move {
-                let evaluations =
-                    gradient_db::evaluations::with_ids(&scheduler.db.worker_db, &ids).await?;
-                for evaluation in evaluations {
-                    if !evaluation.status.is_active() {
-                        continue;
-                    }
-                    let id = evaluation.id;
-                    let abort =
-                        EvaluationAbortReasonWithUserIdAndReplacementId::by_user(aborted_by);
-                    mark_evaluation_aborted(&scheduler.db, evaluation, abort).await?;
-                    scheduler.stop_aborted_evaluation(id, true).await;
-                    scheduler.force_abort_evaluation_exec_jobs(id).await;
+        self.spawn_and_wait(async move {
+            let evaluations =
+                gradient_db::evaluations::with_ids(&scheduler.db.worker_db, &ids).await?;
+            for evaluation in evaluations {
+                if !evaluation.status.is_active() {
+                    continue;
                 }
-                scheduler
-                    .graph
-                    .gc(GcRequest::Evaluations { ids })
-                    .await
-                    .map_err(|failure| failure.error)?;
-                Ok(())
-            })
-            .await?
+                let id = evaluation.id;
+                let abort = EvaluationAbortReasonWithUserIdAndReplacementId::by_user(aborted_by);
+                mark_evaluation_aborted(&scheduler.db, evaluation, abort).await?;
+                scheduler.stop_aborted_evaluation(id, true).await;
+                scheduler.force_abort_evaluation_exec_jobs(id).await;
+            }
+            scheduler
+                .graph
+                .gc(GcRequest::Evaluations { ids })
+                .await
+                .map_err(|failure| failure.error)?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn stop_aborted_evaluation(&self, evaluation: EvaluationId, hard_abort: bool) {
@@ -149,18 +177,22 @@ impl Scheduler {
         evaluation: EvaluationId,
         abort: Transition,
     ) -> anyhow::Result<Result<(), BuildRefusal>> {
-        let report = self.graph.transition(abort).await?;
-        if let Some(refusal) = report.refusal {
-            return Ok(Err(refusal));
-        }
+        let scheduler = self.clone();
+        self.spawn_and_wait(async move {
+            let report = scheduler.graph.transition(abort).await?;
+            if let Some(refusal) = report.refusal {
+                return Ok(Err(refusal));
+            }
 
-        let job_ids = report
-            .aborted_shared_builds
-            .into_iter()
-            .map(crate::jobs::build_job_key)
-            .collect();
-        self.cancel_jobs(evaluation, job_ids).await;
-        Ok(Ok(()))
+            let job_ids = report
+                .aborted_shared_builds
+                .into_iter()
+                .map(crate::jobs::build_job_key)
+                .collect();
+            scheduler.cancel_jobs(evaluation, job_ids).await;
+            Ok(Ok(()))
+        })
+        .await
     }
 
     pub async fn stop_job(
@@ -248,6 +280,18 @@ impl Scheduler {
             .abort_evaluation_shared_builds(evaluation_id, true)
             .await;
         self.log_aborted_jobs(evaluation_id, shared_builds).await;
+    }
+
+    pub(crate) async fn abort_evaluation_if_failed(&self, evaluation: EvaluationId) {
+        match by_id::<EEvaluation, _>(&self.db.worker_db, evaluation).await {
+            Ok(Some(row)) if row.status == EvaluationStatus::Failed => {
+                self.abort_failed_evaluation(evaluation).await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(error = %e, evaluation_id = %evaluation, "Loading the evaluation failed after the job assignment failed. Builds of the failed evaluation can still run.");
+            }
+        }
     }
 
     pub(crate) async fn abort_failed_evaluation(&self, evaluation: EvaluationId) {

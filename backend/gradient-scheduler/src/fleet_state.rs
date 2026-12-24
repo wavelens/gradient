@@ -82,11 +82,9 @@ impl Scheduler {
         local: &[WorkerInfo],
     ) -> anyhow::Result<Vec<WorkerLoadAndJobs>> {
         let local: HashSet<&str> = local.iter().map(|w| w.id.as_str()).collect();
-        let states = load_other_instance_connection_states(
-            &self.db.worker_db,
-            self.db.server_instance_id,
-        )
-        .await?;
+        let states =
+            load_other_instance_connection_states(&self.db.worker_db, self.db.server_instance_id)
+                .await?;
         Ok(states
             .into_iter()
             .filter_map(

@@ -150,9 +150,12 @@ async fn a_queued_exec_job_reaches_a_matching_exec_worker() {
 
 #[tokio::test]
 async fn a_queued_exec_job_counts_the_exec_workers_of_other_instances() {
-    let case = with_queued_job(EvaluationId::now_v7(), spec()).await;
+    let e1 = EvaluationId::now_v7();
+    let case = with_queued_job(e1, spec()).await;
     let second = case.second_instance().await;
-    second.connect(W2, w_exec(inventory())).await;
+    second
+        .connect_for_projects(W2, w_exec(inventory()), &[case.db.project_of(e1).await])
+        .await;
     second
         .scheduler
         .publish_changed_worker_states()
@@ -581,6 +584,21 @@ async fn an_abort_in_a_finishing_phase_stops_the_job_at_the_phase_end() {
         aborts(&case.signals(W1), &key),
         "after 3: the worker was told to abort {key}"
     );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_abort_whose_caller_leaves_still_reaches_the_worker() {
+    let case = with_queued_job(EvaluationId::now_v7(), spec()).await;
+    let (key, _) = dispatched(&case).await;
+    let id = the_job(&case).await.id;
+    let abort = case.scheduler.abort_exec_job(id, true);
+    let left = tokio::time::timeout(std::time::Duration::ZERO, abort).await;
+    assert!(left.is_err(), "the caller leaves before the abort ends");
+    case.settled().await;
+
+    assert_eq!(the_job(&case).await.status, ExecJobStatus::Aborted);
+    assert!(aborts(&case.signals(W1), &key));
     case.finish().await;
 }
 

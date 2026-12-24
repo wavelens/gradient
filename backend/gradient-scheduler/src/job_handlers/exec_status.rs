@@ -181,31 +181,38 @@ impl Scheduler {
     }
 
     pub async fn abort_exec_job(&self, job: ExecJobId, force: bool) -> Result<bool> {
-        let Some(row): Option<MExecJob> = EExecJob::find_by_id(job).one(&self.db.worker_db).await?
-        else {
-            return Ok(false);
-        };
-        let report = self
-            .graph
-            .transition(Transition::AbortExecJob {
-                exec_job: job,
-                force,
-            })
-            .await?;
-        self.stop_exec_jobs(&report.deferred_abort_exec_jobs)
-            .await?;
-        if report.aborted_exec_jobs.is_empty() {
-            return Ok(!report.deferred_abort_exec_jobs.is_empty());
-        }
+        let scheduler = self.clone();
+        self.spawn_and_wait(async move {
+            let Some(row): Option<MExecJob> = EExecJob::find_by_id(job)
+                .one(&scheduler.db.worker_db)
+                .await?
+            else {
+                return Ok(false);
+            };
+            let report = scheduler
+                .graph
+                .transition(Transition::AbortExecJob {
+                    exec_job: job,
+                    force,
+                })
+                .await?;
+            scheduler
+                .stop_exec_jobs(&report.deferred_abort_exec_jobs)
+                .await?;
+            if report.aborted_exec_jobs.is_empty() {
+                return Ok(!report.deferred_abort_exec_jobs.is_empty());
+            }
 
-        let keys = report
-            .aborted_exec_jobs
-            .iter()
-            .copied()
-            .map(exec_job_key)
-            .collect();
-        self.cancel_jobs(row.evaluation, keys).await;
-        Ok(true)
+            let keys = report
+                .aborted_exec_jobs
+                .iter()
+                .copied()
+                .map(exec_job_key)
+                .collect();
+            scheduler.cancel_jobs(row.evaluation, keys).await;
+            Ok(true)
+        })
+        .await
     }
 
     pub async fn run_exec_job(&self, job: ExecJobId) -> Result<Result<(), RunRefusal>> {

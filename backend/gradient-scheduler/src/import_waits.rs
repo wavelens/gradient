@@ -360,10 +360,8 @@ mod tests {
         waits.register(wait(other, vec![a, b.clone()]));
 
         let reason = "no connected worker provides aarch64-darwin".to_owned();
-        let unbuildable = HashMap::from([(
-            stuck,
-            HashMap::from([(b.derivation_build, reason.clone())]),
-        )]);
+        let unbuildable =
+            HashMap::from([(stuck, HashMap::from([(b.derivation_build, reason.clone())]))]);
         let start = gradient_types::now();
         let at = |seconds| start + chrono::Duration::seconds(seconds);
 

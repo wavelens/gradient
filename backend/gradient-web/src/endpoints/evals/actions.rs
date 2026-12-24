@@ -61,10 +61,9 @@ pub async fn post_evaluation(
     match body.method {
         EvaluationAction::Abort => scheduler.abort_evaluation(ctx.evaluation, aborter).await,
         EvaluationAction::ForceAbort => {
-            scheduler.abort_evaluation(ctx.evaluation, aborter).await;
             scheduler
-                .force_abort_evaluation_exec_jobs(evaluation_id)
-                .await;
+                .force_abort_evaluation(ctx.evaluation, aborter)
+                .await?
         }
     }
 

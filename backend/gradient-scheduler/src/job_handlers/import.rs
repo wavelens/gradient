@@ -212,10 +212,8 @@ impl Scheduler {
         let workers = self.all_connected_workers().await?;
         let tasks = EvalTasks::load(&self.db.worker_db, evaluations).await?;
         let checker = BuildabilityChecker::load(&self.db.worker_db, &pending).await?;
-        let mut reasons_by_project: HashMap<
-            Option<ProjectId>,
-            HashMap<DerivationBuildId, String>,
-        > = HashMap::new();
+        let mut reasons_by_project: HashMap<Option<ProjectId>, HashMap<DerivationBuildId, String>> =
+            HashMap::new();
         let mut unbuildable_reasons = HashMap::new();
         for evaluation in evaluations {
             if tasks.wait_for_workers(evaluation) {

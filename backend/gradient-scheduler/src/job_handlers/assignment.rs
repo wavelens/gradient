@@ -22,8 +22,8 @@ use gradient_graph::{
     BatchClaimResult, BuildClaim, BuildClaimResult, Graph, OrphanCause, Transition,
 };
 use gradient_types::*;
-use gradient_wire::types::BuildFailureKind;
 use gradient_util::telemetry::{MinuteStats, metric};
+use gradient_wire::types::BuildFailureKind;
 
 use crate::Scheduler;
 use crate::actor::{
@@ -32,6 +32,7 @@ use crate::actor::{
 };
 use crate::jobs::{Assignment, AssignmentRecord, DispatchAction, PendingJob};
 use crate::pending_job_input_store_paths::stored_store_path_to_bloom_filter_probe_words;
+use crate::{ReportedTimeline, failed_job_outcome};
 
 #[derive(Default)]
 struct MissingInputRows {
@@ -646,6 +647,11 @@ impl Scheduler {
             {
                 warn!(error = %e, %worker_id, %job_id, "Failed to end a job that was aborted before the server sent it to the worker.");
             }
+            self.enqueue_job_timeline(
+                assignment_id,
+                failed_job_outcome(kind),
+                ReportedTimeline::received(Vec::new(), 0),
+            );
             return;
         }
 
@@ -711,6 +717,10 @@ impl Scheduler {
         match (reason, &a.pending, exec_attempt) {
             (UnclaimedReason::ClaimLost, crate::jobs::PendingJob::Build(b), _) => {
                 self.db.memory.startable_set.enter([b.derivation]);
+            }
+            (UnclaimedReason::ClaimLost, crate::jobs::PendingJob::Eval(_), _) => {
+                self.abort_evaluation_if_failed(a.pending.evaluation_id())
+                    .await;
             }
             (UnclaimedReason::ClaimFailed, _, Some(attempt)) => {
                 self.end_rejected_exec_attempt_as_lost(worker_id, a.job_id(), attempt)

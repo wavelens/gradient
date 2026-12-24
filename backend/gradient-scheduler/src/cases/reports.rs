@@ -5044,6 +5044,46 @@ async fn lost_batch_and_unconfirmed_evaluation_job_abort_queues_no_build() {
 }
 
 #[tokio::test]
+async fn lost_batch_and_disconnected_evaluation_worker_leaves_no_build_queued() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let k1 = connect_worker_one_assign_evaluation_job_move_evaluation_to_evaluating_derivations_and_return_evaluation_job_key(&case, e1).await;
+    let dep = store_derivation_as_evaluation_worker_content_variant_and_return_reported_derivation(
+        &case,
+        e1,
+        DEP_DRV_FILE_BYTES_WITHOUT_INPUTS,
+        REAL_DEP_DERIVATION_FILE_PATH,
+    )
+    .await;
+    case.scheduler
+        .handle_eval_result(&k1, vec![dep.clone()], Vec::new(), Vec::new())
+        .await
+        .expect("Graph writers save the first batch while they run.");
+    case.kill_graph_writer_actor().await;
+    case.scheduler
+        .handle_eval_result(&k1, vec![dep], Vec::new(), Vec::new())
+        .await
+        .expect_err("The graph writer is down. The second batch cannot reach disk.");
+    case.start_graph_writer_after_kill().await;
+    let queued = async || {
+        derivation_build::Entity::find()
+            .filter(derivation_build::Column::Status.eq(BuildStatus::Queued))
+            .count(&case.db.connection())
+            .await
+            .expect("the queued builds are counted")
+    };
+    assert_eq!(queued().await, 1, "builds queued before the disconnect");
+
+    case.disconnect(W1).await;
+    case.connect(W2, w_all()).await;
+    case.job_limit(W2, JobKind::Flake, 1).await;
+    case.settled().await;
+
+    assert_eq!(queued().await, 0, "builds queued after the refused claim");
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn second_report_that_omits_dependency_does_not_read_its_deleted_derivation_file() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1)).await;

@@ -2933,9 +2933,7 @@ async fn a_job_taken_from_the_worker_during_its_claim_is_requeued_instead_of_sen
     case.connect(W1, w_all()).await;
     let a = case.key(A).await;
     case.admit_startable_moves().await;
-    case.scheduler
-        .update_job_limit(W1, JobKind::Build, 1)
-        .await;
+    case.scheduler.update_job_limit(W1, JobKind::Build, 1).await;
     case.wait_for_scheduler().await;
     let picked = case.drain_picked_assignments(W1);
     let a1 = picked.first().expect("W1 is picked").assignment_id();
@@ -2963,6 +2961,7 @@ async fn a_job_aborted_after_its_claim_is_closed_instead_of_sent() {
     assert!(!case.scheduler.can_send_assignment(W1, &a, a1).await);
     case.scheduler.close_unsent_assignment(W1, &a, a1).await;
 
+    case.scheduler.write_queued_job_timelines().await;
     assert!(case.open_assignment(&a).await.is_none());
     assert_eq!(case.active(&a).await, None);
     assert_eq!(case.sb(A).await.status, BuildStatus::Aborted);
