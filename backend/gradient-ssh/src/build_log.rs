@@ -172,23 +172,26 @@ impl BuildLogs {
             activity
         });
 
-        let appended = match activity
-            .tail
-            .appended(
-                &handles.db.web_db,
-                handles.db.storage.log_storage.as_ref(),
-                attempt,
-            )
-            .await
-        {
-            Ok(appended) => appended,
-            Err(e) => {
-                tracing::warn!(%build, error = %e, "build log could not be read");
-                String::new()
+        loop {
+            match activity
+                .tail
+                .appended(
+                    &handles.db.web_db,
+                    handles.db.storage.log_storage.as_ref(),
+                    attempt,
+                )
+                .await
+            {
+                Ok(Some(appended)) => {
+                    activity.read(attempt, &appended).into_iter().for_each(log);
+                }
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    tracing::warn!(%build, error = %e, "build log could not be read");
+                    return Ok(());
+                }
             }
-        };
-
-        activity.read(attempt, &appended).into_iter().for_each(log);
+        }
     }
 }
 

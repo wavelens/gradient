@@ -5,10 +5,11 @@
  */
 
 use crate::access::ProjectItemLocation;
+use crate::authorization::MaybeUser;
 use crate::permissions::{
     Permission, PermissionMask, mask_grants, server_wide_mask, superuser_permission_for_http_method,
 };
-use axum::http::Method;
+use axum::http::{Extensions, Method};
 pub use gradient_db::api_keys::ApiKeyTargetMasks;
 use gradient_db::exec_jobs::tokens::ResolvedJobToken;
 use gradient_types::ids::CacheId;
@@ -171,6 +172,16 @@ pub enum RateLimitBucketOwner {
     User(UserId),
     ApiKey(ApiId),
     Job(ExecJobId),
+}
+
+impl RateLimitBucketOwner {
+    pub fn from_request_extensions(extensions: &Extensions) -> Option<Self> {
+        extensions
+            .get::<MUser>()
+            .or_else(|| extensions.get::<MaybeUser>()?.0.as_ref())
+            .map(|user| Self::User(user.id))
+            .or_else(|| extensions.get::<Self>().copied())
+    }
 }
 
 #[derive(Debug, Clone)]

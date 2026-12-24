@@ -155,6 +155,9 @@ async fn send_evaluation_request_with_job_token_for_parent_exec_job(
         "" => (0..5).fold(db, |db, _| {
             db.append_query_results([Vec::<BTreeMap<String, Value>>::new()])
         }),
+        "builds" => (0..2).fold(db, |db, _| {
+            db.append_query_results([Vec::<BTreeMap<String, Value>>::new()])
+        }),
         _ => db.append_query_results([Vec::<BTreeMap<String, Value>>::new()]),
     };
     let server = make_test_server(db.into_connection());

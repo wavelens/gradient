@@ -23,21 +23,19 @@ use gradient_util::debounce::Debounce;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
-use tokio::sync::OwnedSemaphorePermit;
 use url::{Origin, Url};
 use uuid::Uuid;
 
-use super::api_key::{ApiKeyContext, MaybeApiKey};
+use super::api_key::ApiKeyContext;
 use super::jwt::{bearer_token, decode_jwt, extract_bearer_or_cookie, session_cookie_token};
 use super::middleware::MaybeUser;
 use crate::client_ip::ClientIp;
 use crate::error::{WebError, WebResult};
 use crate::ip_allowlist::is_allowed as ip_allowed;
+use crate::open_connection_limits::ConnectionSlot;
 use crate::refusal::{Refusal, RefusalStatus};
 use gradient_util::net::rate_limit_key_for_client_ip;
 use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
-
-pub(crate) type AnonymousWebSocketOpenLimitByIpAddress = OpenSlotLimitPerKey<IpAddr>;
 
 pub type WebsocketCredentialRecheckClosure = Arc<
     dyn Fn(Option<MUser>, Option<ApiKeyContext>) -> BoxFuture<'static, WebResult<()>> + Send + Sync,
@@ -52,7 +50,7 @@ pub struct WebSocketCredentialRecheckDependencies {
 }
 
 pub struct WebSocketUpgradeCredentialRecheckRequestExtractor {
-    credential: OpenWebSocketCallerRecheckInputs,
+    credential: StreamingResponseCredentialRecheckRequestExtractor,
     #[expect(
         clippy::disallowed_types,
         reason = "this extractor can check the Origin first and take the upgrade only then"
@@ -60,13 +58,13 @@ pub struct WebSocketUpgradeCredentialRecheckRequestExtractor {
     upgrade: Result<axum::extract::ws::WebSocketUpgrade, WebSocketUpgradeRejection>,
 }
 
-struct OpenWebSocketCallerRecheckInputs {
+pub struct StreamingResponseCredentialRecheckRequestExtractor {
     dependencies: WebSocketCredentialRecheckDependencies,
     token: Option<String>,
     client_ip: IpAddr,
     audit_events: EventRx,
     caller_user_id: Option<UserId>,
-    anonymous_caller_websocket_slot_permit: Option<OwnedSemaphorePermit>,
+    connection_slot: Option<ConnectionSlot>,
 }
 
 /// WebSocket connections stay open only while callers hold access rights. Guards recheck credentials and the access rules of the handler every minute and after every audit event for access changes. A refusal ends the stream. Checks that fail with a database error repeat for 2 minutes.
@@ -75,7 +73,7 @@ pub struct WebSocketAuthorizationRecheck {
     caller_user_id: Option<UserId>,
     credential_and_handler_access_check:
         AlreadyOpenConnectionCredentialAndHandlerAccessRecheckInputs,
-    anonymous_caller_websocket_slot_permit: Option<OwnedSemaphorePermit>,
+    connection_slot: Option<ConnectionSlot>,
 }
 
 struct AlreadyOpenConnectionCredentialAndHandlerAccessRecheckInputs {
@@ -114,8 +112,8 @@ impl WebSocketUpgradeCredentialRecheckRequestExtractor {
     }
 }
 
-impl OpenWebSocketCallerRecheckInputs {
-    fn watch_caller_access_with_recheck<F, Fut>(
+impl StreamingResponseCredentialRecheckRequestExtractor {
+    pub fn watch_caller_access_with_recheck<F, Fut>(
         self,
         superuser_permission_check_http_method: Method,
         recheck: F,
@@ -135,7 +133,7 @@ impl OpenWebSocketCallerRecheckInputs {
                     recheck: Arc::new(move |user, api_key| Box::pin(recheck(user, api_key))),
                     superuser_permission_check_http_method,
                 },
-            anonymous_caller_websocket_slot_permit: self.anonymous_caller_websocket_slot_permit,
+            connection_slot: self.connection_slot,
         }
     }
 }
@@ -178,19 +176,19 @@ impl WebSocketAuthorizationRecheck {
         F: Fn(Option<MUser>, Option<ApiKeyContext>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = WebResult<()>> + Send + 'static,
     {
-        OpenWebSocketCallerRecheckInputs {
+        StreamingResponseCredentialRecheckRequestExtractor {
             audit_events: dependencies.events.subscribe(),
             dependencies,
             token: Some(token),
             client_ip,
             caller_user_id,
-            anonymous_caller_websocket_slot_permit: None,
+            connection_slot: None,
         }
         .watch_caller_access_with_recheck(superuser_permission_check_http_method, recheck)
     }
 
     pub async fn wait_until_access_lost(self) -> AccessCloseReason {
-        let _anonymous_caller_websocket_slot_permit = self.anonymous_caller_websocket_slot_permit;
+        let _connection_slot = self.connection_slot;
         let credential_access_recheck_inputs = &self.credential_and_handler_access_check;
         wait_until_access_check_fails(self.audit_events, self.caller_user_id, move || {
             credential_access_recheck_inputs.is_credential_and_access_still_allowed()
@@ -264,10 +262,6 @@ where
     type Rejection = WebError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let ClientIp(client_ip) = *parts
-            .extensions
-            .get::<ClientIp>()
-            .ok_or_else(|| anyhow::anyhow!("client IP missing on a websocket route"))?;
         let own_origin = parts
             .extensions
             .get::<ServeUrlOrigin>()
@@ -278,46 +272,47 @@ where
         ) {
             return Err(ForeignOriginCookieWebsocketUpgradeRefusal::ForeignOrigin.into());
         }
-        let dependencies = WebSocketCredentialRecheckDependencies::from_ref(state);
         #[expect(
             clippy::disallowed_types,
             reason = "The upgrade can only happen after the Origin check above."
         )]
         let upgrade = axum::extract::ws::WebSocketUpgrade::from_request_parts(parts, state).await;
+        Ok(Self {
+            credential: StreamingResponseCredentialRecheckRequestExtractor::from_request_parts(
+                parts, state,
+            )
+            .await?,
+            upgrade,
+        })
+    }
+}
+
+impl<S> FromRequestParts<S> for StreamingResponseCredentialRecheckRequestExtractor
+where
+    S: Send + Sync,
+    WebSocketCredentialRecheckDependencies: FromRef<S>,
+{
+    type Rejection = WebError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let ClientIp(client_ip) = *parts
+            .extensions
+            .get::<ClientIp>()
+            .ok_or_else(|| anyhow::anyhow!("client IP missing on a streaming route"))?;
+        let dependencies = WebSocketCredentialRecheckDependencies::from_ref(state);
         let caller_user_id = parts
             .extensions
             .get::<MUser>()
             .or_else(|| parts.extensions.get::<MaybeUser>()?.0.as_ref())
             .map(|user| user.id);
-        let has_api_key = parts
-            .extensions
-            .get::<MaybeApiKey>()
-            .is_some_and(|api_key| api_key.0.is_some());
-        let anonymous_caller_websocket_slot_permit = if caller_user_id.is_none() && !has_api_key {
-            let limit = parts
-                .extensions
-                .get::<Arc<AnonymousWebSocketOpenLimitByIpAddress>>()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("open anonymous websocket limit missing on a websocket route")
-                })?;
-            Some(
-                limit
-                    .try_acquire_open_slot_for_key(rate_limit_key_for_client_ip(client_ip))
-                    .ok_or(AnonymousWebsocketConnectionLimitReachedRefusal::ClientAddressAtAnonymousWebSocketLimit)?,
-            )
-        } else {
-            None
-        };
+        let connection_slot = ConnectionSlot::from_request_parts(parts, state).await?;
         Ok(Self {
-            credential: OpenWebSocketCallerRecheckInputs {
-                audit_events: dependencies.events.subscribe(),
-                token: extract_bearer_or_cookie(&parts.headers).map(str::to_owned),
-                client_ip,
-                dependencies,
-                caller_user_id,
-                anonymous_caller_websocket_slot_permit,
-            },
-            upgrade,
+            audit_events: dependencies.events.subscribe(),
+            token: extract_bearer_or_cookie(&parts.headers).map(str::to_owned),
+            client_ip,
+            dependencies,
+            caller_user_id,
+            connection_slot: Some(connection_slot),
         })
     }
 }
@@ -333,20 +328,6 @@ pub enum ForeignOriginCookieWebsocketUpgradeRefusal {
 impl Refusal for ForeignOriginCookieWebsocketUpgradeRefusal {
     fn status(&self) -> RefusalStatus {
         RefusalStatus::Forbidden
-    }
-}
-
-#[derive(Clone, Copy, Debug, thiserror::Error)]
-pub enum AnonymousWebsocketConnectionLimitReachedRefusal {
-    #[error(
-        "Too many live connections from this network address. Close the pages with live updates or sign in, then try again."
-    )]
-    ClientAddressAtAnonymousWebSocketLimit,
-}
-
-impl Refusal for AnonymousWebsocketConnectionLimitReachedRefusal {
-    fn status(&self) -> RefusalStatus {
-        RefusalStatus::TooManyRequests
     }
 }
 
@@ -393,7 +374,11 @@ pub(super) fn is_session_cookie_request_without_bearer_token_from_other_site_ori
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authorization::MaybeApiKey;
+    use crate::endpoints::log_stream::chunks_until_access_lost;
+    use crate::open_connection_limits::OpenConnectionLimits;
     use axum::http::header::{AUTHORIZATION, COOKIE};
+    use futures::StreamExt as _;
     use gradient_entity::api;
     use gradient_fixtures::mock::mock_db;
     use gradient_test_support::state::TestState;
@@ -416,17 +401,17 @@ mod tests {
         db: MockDatabase,
         token: Option<String>,
         caller_user_id: Option<UserId>,
-    ) -> (EventBus, OpenWebSocketCallerRecheckInputs) {
+    ) -> (EventBus, StreamingResponseCredentialRecheckRequestExtractor) {
         let state = TestState::new().web_db(db.into_connection()).build();
         let dependencies = WebSocketCredentialRecheckDependencies::from_ref(&state);
         let events = dependencies.events.clone();
-        let credential = OpenWebSocketCallerRecheckInputs {
+        let credential = StreamingResponseCredentialRecheckRequestExtractor {
             audit_events: events.subscribe(),
             dependencies,
             token,
             client_ip: IpAddr::from([127, 0, 0, 1]),
             caller_user_id,
-            anonymous_caller_websocket_slot_permit: None,
+            connection_slot: None,
         };
         (events, credential)
     }
@@ -483,6 +468,26 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), guard.wait_until_access_lost())
             .await
             .expect("the stream ends once the key no longer decodes");
+    }
+
+    #[tokio::test]
+    async fn log_stream_ends_with_error_after_caller_loses_access() {
+        let key_owner = UserId::now_v7();
+        let db = mock_db().append_query_results([Vec::<api::Model>::new()]);
+        let (events, credential) = credential(db, api_key_token(), Some(key_owner));
+        let guard =
+            credential.watch_caller_access_with_recheck(Method::POST, |_, _| async { Ok(()) });
+        let log = futures::stream::iter([Ok("one line\n".to_owned())])
+            .chain(futures::stream::pending::<Result<String, axum::Error>>());
+        let mut stream = Box::pin(chunks_until_access_lost(log, guard));
+
+        assert_eq!(stream.next().await.unwrap().unwrap(), "one line\n");
+        events.publish(audited(Action::ApiKeyRevoke, key_owner));
+        let rest: Vec<_> = tokio::time::timeout(Duration::from_secs(5), stream.collect())
+            .await
+            .expect("the stream ends once the key no longer decodes");
+        assert_eq!(rest.len(), 1);
+        assert!(rest[0].is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -559,7 +564,7 @@ mod tests {
         let mut request = axum::http::Request::builder()
             .extension(ClientIp(IpAddr::from([127, 0, 0, 1])))
             .extension(ServeUrlOrigin::parse("https://ci.example.com").unwrap())
-            .extension(Arc::new(AnonymousWebSocketOpenLimitByIpAddress::new(1)));
+            .extension(Arc::new(OpenConnectionLimits::new(1, 1, 10)));
         request = match signed_in_user {
             Some(user) => request.extension(user),
             None => request.extension(MaybeUser(None)),
@@ -640,7 +645,7 @@ mod tests {
     }
 
     async fn run_websocket_upgrade_extractor_with_client_ip_user_and_api_key(
-        limit: &Arc<AnonymousWebSocketOpenLimitByIpAddress>,
+        limit: &Arc<OpenConnectionLimits>,
         client_ip: &str,
         signed_in_user: Option<MUser>,
         api_key: Option<ApiKeyContext>,
@@ -666,7 +671,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_anonymous_websocket_upgrades_accepted_third_refused_with_429() {
-        let limit = Arc::new(AnonymousWebSocketOpenLimitByIpAddress::new(2));
+        let limit = Arc::new(OpenConnectionLimits::new(1, 2, 10));
         let mut open = Vec::new();
         for _ in 0..2 {
             open.push(
@@ -693,7 +698,7 @@ mod tests {
 
     #[tokio::test]
     async fn anonymous_upgrade_from_same_address_is_accepted_after_guard_drop_frees_slot() {
-        let limit = Arc::new(AnonymousWebSocketOpenLimitByIpAddress::new(1));
+        let limit = Arc::new(OpenConnectionLimits::new(1, 1, 10));
         let open = run_websocket_upgrade_extractor_with_client_ip_user_and_api_key(
             &limit,
             "192.0.2.1",
@@ -724,8 +729,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_in_user_and_api_key_caller_upgrade_when_anonymous_connection_cap_is_reached() {
-        let limit = Arc::new(AnonymousWebSocketOpenLimitByIpAddress::new(1));
+    async fn signed_in_user_has_own_limit_beside_the_limit_of_the_address() {
+        let limit = Arc::new(OpenConnectionLimits::new(1, 1, 10));
         let _anonymous = run_websocket_upgrade_extractor_with_client_ip_user_and_api_key(
             &limit,
             "192.0.2.1",
@@ -734,44 +739,30 @@ mod tests {
         )
         .await
         .expect("upgrade under the cap");
-        let api_key = ApiKeyContext {
-            all_projects_mask: 0,
-            all_caches_mask: 0,
-            targets: Default::default(),
-            allowed_ips: Vec::new(),
-            api_key_id: None,
-            project_or_cache_key_id: None,
-            job_binding: None,
-        };
-        let mut open = Vec::new();
-        for _ in 0..2 {
-            open.push(
-                run_websocket_upgrade_extractor_with_client_ip_user_and_api_key(
-                    &limit,
-                    "192.0.2.1",
-                    Some(gradient_fixtures::rows::user()),
-                    None,
-                )
-                .await
-                .expect("a signed-in caller is not counted"),
-            );
-            open.push(
-                run_websocket_upgrade_extractor_with_client_ip_user_and_api_key(
-                    &limit,
-                    "192.0.2.1",
-                    None,
-                    Some(api_key.clone()),
-                )
-                .await
-                .expect("an API key caller is not counted"),
-            );
-        }
+        let user = gradient_fixtures::rows::user();
+        let _signed_in = run_websocket_upgrade_extractor_with_client_ip_user_and_api_key(
+            &limit,
+            "192.0.2.1",
+            Some(user.clone()),
+            None,
+        )
+        .await
+        .expect("a signed-in caller has an own limit");
+        assert_refused_with_too_many_requests(
+            run_websocket_upgrade_extractor_with_client_ip_user_and_api_key(
+                &limit,
+                "192.0.2.2",
+                Some(user),
+                None,
+            )
+            .await,
+        );
     }
 
     #[tokio::test]
     async fn anonymous_websocket_limits_are_separate_for_ipv4_addresses_and_shared_for_addresses_in_one_ipv6_64_subnet()
      {
-        let limit = Arc::new(AnonymousWebSocketOpenLimitByIpAddress::new(1));
+        let limit = Arc::new(OpenConnectionLimits::new(1, 1, 10));
         let mut open = Vec::new();
         for client_ip in ["192.0.2.1", "192.0.2.2", "2001:db8:0:1::1"] {
             open.push(

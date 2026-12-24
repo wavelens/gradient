@@ -5,12 +5,16 @@
  */
 
 use crate::access::{Caller, ProjectItemAccessRequirement};
-use crate::authorization::{MaybeApiKey, MaybeUser};
+use crate::authorization::{
+    MaybeApiKey, MaybeUser, StreamingResponseCredentialRecheckRequestExtractor,
+};
+use crate::endpoints::log_stream::{chunks_until_access_lost, keepalive_chunks};
 use crate::error::WebError;
 use crate::extractors::Path;
 use async_stream::stream;
 use axum::Extension;
 use axum::extract::State;
+use axum::http::Method;
 use axum_streams::StreamBodyAs;
 use gradient_core::ServerState;
 use gradient_db::WebDb;
@@ -78,24 +82,22 @@ async fn read_new_lines(
     shared_build: DerivationBuildId,
     followed: &mut Followed,
     finished: bool,
-) -> anyhow::Result<Vec<String>> {
-    let mut lines =
-        match gradient_db::scheduling::build_attempt::latest_attempt_id(db, shared_build).await? {
-            Some(attempt) => {
-                let appended = followed
-                    .tail
-                    .appended(db, log_storage.as_ref(), attempt)
-                    .await?;
-                followed.lines.push(&appended)
-            }
-            None => Vec::new(),
-        };
-    if finished {
-        lines.extend(followed.lines.finish());
+) -> anyhow::Result<Option<Vec<String>>> {
+    if let Some(attempt) =
+        gradient_db::scheduling::build_attempt::latest_attempt_id(db, shared_build).await?
+        && let Some(appended) = followed
+            .tail
+            .appended(db, log_storage.as_ref(), attempt)
+            .await?
+    {
+        return Ok(Some(followed.lines.push(&appended)));
+    }
+    if finished && !followed.done {
         followed.done = true;
+        return Ok(Some(followed.lines.finish().into_iter().collect()));
     }
 
-    Ok(lines)
+    Ok(None)
 }
 
 #[utoipa::path(
@@ -104,7 +106,7 @@ async fn read_new_lines(
     operation_id = "streamEvaluationLogs",
     tag = "evals",
     summary = "Stream evaluation logs",
-    description = "Open a streaming NDJSON response: replay the stored logs of all builds\nfirst, then follow the derivations still building. A derivation-name\nprefix opens each line. Keep the stream open until the evaluation itself\nhas reached Completed, Failed or Aborted, not merely until no build is\npending, so an evaluation without builds yet still has its stream.\nEvaluation-level messages are not part of this stream. Fetch them from\n`GET /evals/{evaluation}/messages`.\n\nChunks hold no more than 256 KiB each, split at a line end. Empty strings\narrive as keepalives at stream start and after 15 seconds without output.\nIgnore them.\n\nServers that can't read the log or the database abort the response instead of\nending it. Connect again to get the log from the start.",
+    description = "Open a streaming NDJSON response: replay the stored logs of all builds\nfirst, then follow the derivations still building. A derivation-name\nprefix opens each line. Keep the stream open until the evaluation itself\nhas reached Completed, Failed or Aborted, not merely until no build is\npending, so an evaluation without builds yet still has its stream.\nEvaluation-level messages are not part of this stream. Fetch them from\n`GET /evals/{evaluation}/messages`.\n\nChunks hold no more than 256 KiB each, split at a line end. Empty strings\narrive as keepalives at stream start and after 15 seconds without output.\nIgnore them.\n\nServers that can't read the log or the database abort the response instead of\nending it. Connect again to get the log from the start. The response also\naborts when callers lose access to the log.",
     params(("evaluation" = EvaluationId, Path)),
     responses((status = OK, description = "NDJSON log stream", body = String, content_type = "application/x-ndjson"), WebError)
 )]
@@ -112,6 +114,7 @@ pub async fn post_evaluation_builds(
     state: State<Arc<ServerState>>,
     Extension(MaybeUser(maybe_user)): Extension<MaybeUser>,
     Extension(api_key): Extension<MaybeApiKey>,
+    credentials: StreamingResponseCredentialRecheckRequestExtractor,
     Path(evaluation_id): Path<EvaluationId>,
 ) -> Result<StreamBodyAs<'static>, WebError> {
     let ctx = EvalAccessContext::load(
@@ -124,6 +127,22 @@ pub async fn post_evaluation_builds(
     .await?;
 
     let evaluation = ctx.evaluation;
+    let db = state.web_db.clone();
+    let access =
+        credentials.watch_caller_access_with_recheck(Method::POST, move |user, api_key| {
+            let db = db.clone();
+            async move {
+                EvalAccessContext::load(
+                    &db,
+                    evaluation_id,
+                    Caller::from_user_and_api_key(&user, api_key.as_ref()),
+                    api_key.as_ref(),
+                    ProjectItemAccessRequirement::ProjectMemberOnlyViewProject,
+                )
+                .await
+                .map(drop)
+            }
+        });
 
     let stream = stream! {
         let mut followed: HashMap<DerivationBuildId, Followed> = HashMap::new();
@@ -162,13 +181,16 @@ pub async fn post_evaluation_builds(
                     entry.done = false;
                 }
 
-                match read_new_lines(&state.web_db, &state.log_storage, shared_build.id, entry, finished).await {
-                    Ok(lines) if lines.is_empty() => {}
-                    Ok(lines) => yield Ok(lines.join("\n") + "\n"),
-                    Err(e) => {
-                        warn!(shared_build_id = %shared_build.id, error = %e, "log stream for evaluation failed to read the build log");
-                        yield Err(axum::Error::new(e));
-                        break 'poll_evaluation_builds;
+                loop {
+                    match read_new_lines(&state.web_db, &state.log_storage, shared_build.id, entry, finished).await {
+                        Ok(None) => break,
+                        Ok(Some(lines)) if lines.is_empty() => {}
+                        Ok(Some(lines)) => yield Ok(lines.join("\n") + "\n"),
+                        Err(e) => {
+                            warn!(shared_build_id = %shared_build.id, error = %e, "log stream for evaluation failed to read the build log");
+                            yield Err(axum::Error::new(e));
+                            break 'poll_evaluation_builds;
+                        }
                     }
                 }
             }
@@ -192,9 +214,9 @@ pub async fn post_evaluation_builds(
         }
     };
 
-    Ok(StreamBodyAs::json_nl_with_errors(
-        crate::endpoints::log_stream::keepalive_chunks(stream),
-    ))
+    Ok(StreamBodyAs::json_nl_with_errors(keepalive_chunks(
+        chunks_until_access_lost(stream, access),
+    )))
 }
 
 #[cfg(test)]
@@ -250,10 +272,12 @@ mod tests {
 
         let first_lines = read_new_lines(&db, &log_storage, shared_build, &mut followed, false)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("lines of the first attempt");
         let retry_lines = read_new_lines(&db, &log_storage, shared_build, &mut followed, false)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("lines of the retry");
 
         assert_eq!(first_lines.len(), 1);
         assert!(first_lines[0].ends_with("a long first attempt"));

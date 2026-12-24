@@ -293,7 +293,7 @@ fn with_requests_of_key(db: MockDatabase, key: &api::Model, requests: usize) -> 
 }
 
 #[tokio::test]
-async fn api_keys_of_one_user_do_not_share_a_budget() {
+async fn all_api_keys_of_one_user_share_one_budget() {
     let busy_raw = "a".repeat(64);
     let other_raw = "b".repeat(64);
     let busy = api_key_of_the_same_user(&busy_raw);
@@ -311,5 +311,5 @@ async fn api_keys_of_one_user_do_not_share_a_budget() {
         assert_eq!(get_user(&busy_raw).await.status_code(), 200, "request {i}");
     }
     assert_eq!(get_user(&busy_raw).await.status_code(), 429);
-    assert_eq!(get_user(&other_raw).await.status_code(), 200);
+    assert_eq!(get_user(&other_raw).await.status_code(), 429);
 }

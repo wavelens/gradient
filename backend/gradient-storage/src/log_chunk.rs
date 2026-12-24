@@ -107,13 +107,6 @@ async fn read_chunk_texts(
     Ok(texts)
 }
 
-pub struct ChunkSpan {
-    pub index: u32,
-    pub byte_start: u64,
-    pub byte_len: u32,
-    pub line_count: u32,
-}
-
 pub async fn read_chunk_text(
     storage: &dyn LogStorage,
     log_key: BuildAttemptId,
@@ -127,32 +120,6 @@ pub async fn read_chunk_text(
         }
         Err(e) => Err(e),
     }
-}
-
-pub async fn read_chunks_from(
-    storage: &dyn LogStorage,
-    log_key: BuildAttemptId,
-    chunks: &[ChunkSpan],
-    offset: u64,
-) -> Result<(String, u64)> {
-    let unread: Vec<&ChunkSpan> = chunks
-        .iter()
-        .filter(|chunk| chunk.byte_start + u64::from(chunk.byte_len) > offset)
-        .collect();
-    let indexes: Vec<(u32, u32)> = unread
-        .iter()
-        .map(|chunk| (chunk.index, chunk.line_count))
-        .collect();
-    let texts = read_chunk_texts(storage, log_key, &indexes).await?;
-    let mut text = String::new();
-    let mut end = offset;
-    for (chunk, chunk_text) in unread.into_iter().zip(texts) {
-        let skip = usize::try_from(offset.saturating_sub(chunk.byte_start)).unwrap_or(usize::MAX);
-        text.push_str(chunk_text.get(skip..).unwrap_or_default());
-        end = chunk.byte_start + u64::from(chunk.byte_len);
-    }
-
-    Ok((text, end))
 }
 
 pub fn compress_chunks(chunks: Vec<LogChunkDesc>) -> Result<Vec<(StoredChunkDesc, Vec<u8>)>> {
@@ -261,43 +228,5 @@ line two
                 .to_vec()
             ),
         );
-    }
-
-    #[tokio::test]
-    async fn read_chunks_from_reads_only_what_follows_the_offset() {
-        use crate::log::{FileLogStorage, LogStorage};
-        use gradient_types::ids::BuildAttemptId;
-        let dir = tempfile::tempdir().unwrap();
-        let storage = FileLogStorage::new(dir.path()).await.unwrap();
-        let id = BuildAttemptId::now_v7();
-        let mut chunks = Vec::new();
-        let mut byte_start = 0;
-        for (index, text) in (0u32..).zip(["first\n", "second\n"]) {
-            let raw = zstd::stream::encode_all(text.as_bytes(), 1).unwrap();
-            storage.write_chunk(id, index, &raw).await.unwrap();
-            chunks.push(super::ChunkSpan {
-                index,
-                byte_start,
-                byte_len: u32::try_from(text.len()).expect("short text"),
-                line_count: 1,
-            });
-
-            byte_start += text.len() as u64;
-        }
-
-        let cases = [
-            (0, "first\nsecond\n"),
-            (3, "st\nsecond\n"),
-            (6, "second\n"),
-            (13, ""),
-        ];
-
-        for (offset, expected) in cases {
-            let (text, end) = super::read_chunks_from(&storage, id, &chunks, offset)
-                .await
-                .unwrap();
-
-            assert_eq!((text.as_str(), end), (expected, 13), "offset {offset}");
-        }
     }
 }

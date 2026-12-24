@@ -20,9 +20,11 @@ pub mod extractors;
 pub mod helpers;
 pub mod invite_policy;
 pub mod ip_allowlist;
+mod live_log_readers;
 pub mod lookup;
 pub mod metrics_scope;
 pub mod names;
+mod open_connection_limits;
 pub mod otlp;
 pub(crate) mod password_hashing_and_wrong_sign_in_attempts;
 pub mod permissions;
@@ -164,8 +166,8 @@ impl KeyExtractor for RateLimitBucketOwnerOrClientIpKey {
     type Key = RateLimitCallerKey;
 
     fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, GovernorError> {
-        match req.extensions().get::<RateLimitBucketOwner>() {
-            Some(owner) => Ok(RateLimitCallerKey::Caller(*owner)),
+        match RateLimitBucketOwner::from_request_extensions(req.extensions()) {
+            Some(owner) => Ok(RateLimitCallerKey::Caller(owner)),
             None => self.client_ip.extract(req).map(RateLimitCallerKey::Ip),
         }
     }
@@ -684,13 +686,10 @@ pub fn create_router_with_scheduler(
         ))
         .layer(axum::Extension(server_public_url_origin))
         .layer(axum::Extension(Arc::new(
-            authorization::AnonymousWebSocketOpenLimitByIpAddress::new(
-                state
-                    .config
-                    .http
-                    .anonymous_websocket_max_connections_per_ip
-                    .get(),
-            ),
+            open_connection_limits::OpenConnectionLimits::from_config(&state.config.http),
+        )))
+        .layer(axum::Extension(Arc::new(
+            live_log_readers::LiveLogReaders::default(),
         )))
         .layer(CatchPanicLayer::custom(|_: Box<dyn Any + Send>| {
             WebError::Internal(anyhow::anyhow!("request handler panicked")).into_response()

@@ -51,14 +51,26 @@ pub struct HttpArgs {
     /// without an account or API key. WebSocket connections and streams of build logs both count
     /// toward this limit. IPv6 addresses use the /64 network for this limit. The connection limit
     /// can put a ceiling on the number of database queries one address can cause. WebSocket
-    /// connections repeat an access check once per minute. Streams of build logs poll the build
-    /// twice per second. Browser tabs open at most two WebSocket connections and one stream of
+    /// connections repeat an access check once per minute. Browser tabs open at most two WebSocket connections and one stream of
     /// build logs. Extra connections get a 429 response. That response lasts until open
     /// connections from the address drop below the limit. Add the proxy entry to
     /// {option}`services.gradient.http.trustedProxies` for a reverse proxy setup. All visitors
     /// share the proxy address without that entry.
     #[arg(default_value = "256")]
     pub anonymous_websocket_max_connections_per_ip: NonZeroUsize,
+
+    /// Maximum number of live connections that all visitors without an account can open at the
+    /// same time on one server instance. Connections of signed-in users stay alive even when
+    /// visitors reach this limit.
+    #[arg(default_value = "4096")]
+    pub anonymous_total_connection_limit: NonZeroUsize,
+
+    /// The maximum number of live connections one account can open at the same time. WebSocket
+    /// connections and build log streams count toward this total. All sessions and API keys of one
+    /// user share one total. Project API keys, cache API keys and exec jobs each have an
+    /// individual count. Connections over the limit receive a 429 response.
+    #[arg(default_value = "1024")]
+    pub max_open_connections_per_account: NonZeroUsize,
 }
 
 #[derive(Debug, thiserror::Error)]

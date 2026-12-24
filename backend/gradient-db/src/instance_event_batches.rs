@@ -463,6 +463,7 @@ pub(crate) mod tests {
         "gradient-web/src/endpoints/board_cache.rs",
         "gradient-web/src/endpoints/events.rs",
         "gradient-web/src/endpoints/live.rs",
+        "gradient-web/src/live_log_readers.rs",
     ];
 
     pub(crate) async fn read_distinct_instance_ids<C: ConnectionTrait>(

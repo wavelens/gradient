@@ -513,8 +513,28 @@
     "flag": "http-anonymous-websocket-max-connections-per-ip",
     "env": "GRADIENT_HTTP_ANONYMOUS_WEBSOCKET_MAX_CONNECTIONS_PER_IP",
     "type": "NonZeroUsize",
-    "description": "The maximum number of simultaneously open connections from one client IP for a visitor\nwithout an account or API key. WebSocket connections and streams of build logs both count\ntoward this limit. IPv6 addresses use the /64 network for this limit. The connection limit\ncan put a ceiling on the number of database queries one address can cause. WebSocket\nconnections repeat an access check once per minute. Streams of build logs poll the build\ntwice per second. Browser tabs open at most two WebSocket connections and one stream of\nbuild logs. Extra connections get a 429 response. That response lasts until open\nconnections from the address drop below the limit. Add the proxy entry to\n{option}`services.gradient.http.trustedProxies` for a reverse proxy setup. All visitors\nshare the proxy address without that entry.",
+    "description": "The maximum number of simultaneously open connections from one client IP for a visitor\nwithout an account or API key. WebSocket connections and streams of build logs both count\ntoward this limit. IPv6 addresses use the /64 network for this limit. The connection limit\ncan put a ceiling on the number of database queries one address can cause. WebSocket\nconnections repeat an access check once per minute. Browser tabs open at most two WebSocket connections and one stream of\nbuild logs. Extra connections get a 429 response. That response lasts until open\nconnections from the address drop below the limit. Add the proxy entry to\n{option}`services.gradient.http.trustedProxies` for a reverse proxy setup. All visitors\nshare the proxy address without that entry.",
     "default": "256",
+    "values": []
+  },
+  {
+    "group": "http",
+    "field": "anonymous_total_connection_limit",
+    "flag": "http-anonymous-total-connection-limit",
+    "env": "GRADIENT_HTTP_ANONYMOUS_TOTAL_CONNECTION_LIMIT",
+    "type": "NonZeroUsize",
+    "description": "Maximum number of live connections that all visitors without an account can open at the\nsame time on one server instance. Connections of signed-in users stay alive even when\nvisitors reach this limit.",
+    "default": "4096",
+    "values": []
+  },
+  {
+    "group": "http",
+    "field": "max_open_connections_per_account",
+    "flag": "http-max-open-connections-per-account",
+    "env": "GRADIENT_HTTP_MAX_OPEN_CONNECTIONS_PER_ACCOUNT",
+    "type": "NonZeroUsize",
+    "description": "The maximum number of live connections one account can open at the same time. WebSocket\nconnections and build log streams count toward this total. All sessions and API keys of one\nuser share one total. Project API keys, cache API keys and exec jobs each have an\nindividual count. Connections over the limit receive a 429 response.",
+    "default": "1024",
     "values": []
   },
   {

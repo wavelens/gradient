@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::error::WebResult;
+use crate::authorization::WebSocketAuthorizationRecheck;
 use async_stream::stream;
 use axum::body::Body;
 use futures::stream::BoxStream;
@@ -44,6 +44,36 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("The caller no longer has access to this log.")]
+struct LogAccessEnded;
+
+pub fn chunks_until_access_lost<S>(
+    log: S,
+    access: WebSocketAuthorizationRecheck,
+) -> impl Stream<Item = Result<String, axum::Error>>
+where
+    S: Stream<Item = Result<String, axum::Error>>,
+{
+    stream! {
+        let access_lost = access.wait_until_access_lost();
+        pin_mut!(log, access_lost);
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = &mut access_lost => Some(Err(axum::Error::new(LogAccessEnded))),
+                chunk = log.next() => chunk,
+            };
+            let Some(chunk) = chunk else { break };
+            let ended = chunk.is_err();
+            yield chunk;
+            if ended {
+                break;
+            }
+        }
+    }
+}
+
 pub fn split_chunk(chunk: String) -> Vec<String> {
     if chunk.len() <= MAX_CHUNK_BYTES {
         return vec![chunk];
@@ -66,7 +96,7 @@ pub fn split_chunk(chunk: String) -> Vec<String> {
     pieces
 }
 
-fn char_boundary_at_or_below(text: &str, mut at: usize) -> usize {
+pub(crate) fn char_boundary_at_or_below(text: &str, mut at: usize) -> usize {
     while !text.is_char_boundary(at) {
         at -= 1;
     }

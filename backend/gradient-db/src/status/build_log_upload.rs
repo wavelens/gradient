@@ -555,6 +555,19 @@ mod tests {
         }
     }
 
+    async fn all_appended(
+        tail: &mut LogTail,
+        db: &DatabaseConnection,
+        logs: &S3LogStorage,
+        attempt: BuildAttemptId,
+    ) -> String {
+        let mut text = String::new();
+        while let Some(next) = tail.appended(db, logs, attempt).await.unwrap() {
+            text.push_str(&next);
+        }
+        text
+    }
+
     async fn running_attempt() -> (gradient_fixtures::database::TestDatabase, BuildAttemptId) {
         let db = gradient_fixtures::shape::shape()
             .derivation(LOGGED)
@@ -580,15 +593,9 @@ mod tests {
                 &["first line\n", "second line\n", "third"],
             )
             .await;
-        let during_build = tail
-            .appended(&db.connection(), &reading.logs, attempt)
-            .await
-            .unwrap();
+        let during_build = all_appended(&mut tail, &db.connection(), &reading.logs, attempt).await;
         writing.finish(&db.connection(), attempt).await;
-        let after_build = tail
-            .appended(&db.connection(), &reading.logs, attempt)
-            .await
-            .unwrap();
+        let after_build = all_appended(&mut tail, &db.connection(), &reading.logs, attempt).await;
 
         assert_eq!(
             (
@@ -630,14 +637,20 @@ mod tests {
             )
             .await;
         let mut tail_on_restarted = LogTail::default();
-        let first_poll = tail_on_restarted
-            .appended(&db.connection(), &restarted.logs, attempt)
-            .await
-            .unwrap();
-        let second_poll = tail_on_restarted
-            .appended(&db.connection(), &restarted.logs, attempt)
-            .await
-            .unwrap();
+        let first_poll = all_appended(
+            &mut tail_on_restarted,
+            &db.connection(),
+            &restarted.logs,
+            attempt,
+        )
+        .await;
+        let second_poll = all_appended(
+            &mut tail_on_restarted,
+            &db.connection(),
+            &restarted.logs,
+            attempt,
+        )
+        .await;
         let read_on_restarted = restarted.logs.read(attempt).await.unwrap();
         other.finish(&db.connection(), attempt).await;
         restarted.finish(&db.connection(), attempt).await;

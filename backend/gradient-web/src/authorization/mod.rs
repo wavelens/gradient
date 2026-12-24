@@ -48,10 +48,8 @@ pub use self::provider_flow::{
 };
 pub use self::scim::{ScimBearerTokenSha256Digest, authorize_scim};
 pub use self::websocket_credential_recheck::{
-    AccessCheckedWebSocketUpgrade, ServeUrlOrigin, WebSocketAuthorizationRecheck,
+    AccessCheckedWebSocketUpgrade, ServeUrlOrigin,
+    StreamingResponseCredentialRecheckRequestExtractor, WebSocketAuthorizationRecheck,
     WebSocketCredentialRecheckDependencies, WebSocketUpgradeCredentialRecheckRequestExtractor,
     WebsocketCredentialRecheckClosure,
-};
-pub(crate) use self::websocket_credential_recheck::{
-    AnonymousWebSocketOpenLimitByIpAddress, AnonymousWebsocketConnectionLimitReachedRefusal,
 };
