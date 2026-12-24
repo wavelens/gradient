@@ -24,7 +24,9 @@ fn active_or_changed_builds_sql() -> String {
 crate::sql_fn! {
     ACTIVE_OR_CHANGED_BUILDS = active_or_changed_builds_sql,
         params = [EvaluationId, Now],
-        tier = Bulk;
+        tier = Bulk,
+        budget = crate::sql::Budget::bulk().buffers(600_000)
+            .because("One status read per build is enough for the live log of an evaluation. One evaluation can contain 100,000 builds.");
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, FromQueryResult)]

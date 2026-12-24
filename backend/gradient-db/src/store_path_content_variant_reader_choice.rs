@@ -252,7 +252,9 @@ crate::sql_fn! {
             ),
         ),
     ),
-        params = [CachedPathHashes(64), SharedBuildId, CachedPathHashes(64)];
+        params = [CachedPathHashes(64), SharedBuildId, CachedPathHashes(64)],
+        budget = crate::sql::Budget::hot().buffers(6_000).amplification(500)
+            .because("Queries compare up to 64 store paths against every stored copy of each path. A path can have one copy per project.");
 
     BEST_BUILD_INPUT_STORED_COPY_BY_SHARED_BUILD_PATH_HASH_IN_CLOSURE_QUERY = || format!(
         r#"WITH wanted AS MATERIALIZED (

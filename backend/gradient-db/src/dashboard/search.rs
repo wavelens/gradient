@@ -29,7 +29,7 @@ crate::sql! {
         WHERE c.hash BETWEEN decode($2, 'hex') AND decode($3, 'hex') AND ", project_readable!("$4"), " \
         ORDER BY c.hash, t.id, e.created_at DESC) latest ORDER BY created_at DESC LIMIT 5"),
         params = [UserId, CommitPrefixLow, CommitPrefixHigh, Bool(true)],
-        tier = Hot;
+        tier = Bulk;
 
     SEARCH_NAMES = concat!("SELECT kind, project, project_display_name, name, display_name, starred FROM ( \
         SELECT matched.*, row_number() OVER (PARTITION BY kind ORDER BY starred DESC, match_rank, name COLLATE \"C\") AS rank FROM ( \

@@ -179,6 +179,7 @@ impl Case {
             .take_inbox()
             .expect("a fresh channel has an inbox");
         let mut config = (*ctx.config).clone();
+        config.exec.max_jobs = 10_000;
         configure(&mut config);
         let ctx = DbContext {
             config: Arc::new(config),
