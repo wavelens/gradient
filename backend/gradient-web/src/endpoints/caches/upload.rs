@@ -4,9 +4,7 @@
  */
 
 use super::admit::admit_nar;
-use super::refusal::{
-    CacheRefusal, ensure_cache_enabled, refuse_upload_when_nar_size_exceeds_free_storage,
-};
+use super::refusal::{CacheRefusal, ensure_cache_enabled, try_reserve_upload_bytes};
 use crate::api_spec::{Binary, CachePath};
 use crate::audit::Audit;
 use crate::authorization::RateLimitBucketOwner;
@@ -98,7 +96,7 @@ pub async fn nars_upload(
     )
     .await?;
     let accepted = async {
-        refuse_upload_when_nar_size_exceeds_free_storage(
+        let reservation = try_reserve_upload_bytes(
             &state,
             &cache,
             &user,
@@ -107,16 +105,20 @@ pub async fn nars_upload(
         .await?;
         upload
             .refuse_upload_when_reference_missing(&state, cache.id)
-            .await
+            .await?;
+        WebResult::Ok(reservation)
     }
     .await;
-    if let Err(e) = accepted {
-        let _ = state
-            .nar_storage
-            .delete_temporary_nar_upload(temporary.as_str())
-            .await;
-        return Err(e);
-    }
+    let reservation = match accepted {
+        Ok(reservation) => reservation,
+        Err(e) => {
+            let _ = state
+                .nar_storage
+                .delete_temporary_nar_upload(temporary.as_str())
+                .await;
+            return Err(e);
+        }
+    };
     let NarStoreOutcome { created, signed } = admit_verify_import_sign_and_publish_staged_nar(
         &state.db(),
         admit_nar(
@@ -131,6 +133,7 @@ pub async fn nars_upload(
         &upload,
     )
     .await?;
+    reservation.mark_stored();
 
     audit.write(Action::CacheNarUpload, EventOwner::cache(cache.id), json!({ "cache_id": cache.id.to_string(), "cache_name": cache.name, "store_path": upload.client_path, "created": created, }))
     .await;
@@ -471,7 +474,7 @@ pub async fn nar_chunk(
 ) -> WebResult<impl IntoResponse> {
     let cache = ensure_cache_enabled(cache)?;
     if offset == 0 {
-        refuse_upload_when_nar_size_exceeds_free_storage(&state, &cache, &user, 0).await?;
+        drop(try_reserve_upload_bytes(&state, &cache, &user, 0).await?);
     }
     let store_hash = parse_upload_path_to_store_hash(
         &params.param::<String>("hash")?,
@@ -530,7 +533,7 @@ pub async fn nar_finalize(
     if store_hash != upload.stored_hash {
         return Err(CacheRefusal::UrlPathStoreHashNarInfoStorePathHashMismatch.into());
     }
-    refuse_upload_when_nar_size_exceeds_free_storage(
+    let reservation = try_reserve_upload_bytes(
         &state,
         &cache,
         &user,
@@ -587,6 +590,7 @@ pub async fn nar_finalize(
         &upload,
     )
     .await?;
+    reservation.mark_stored();
 
     audit.write(Action::CacheNarUpload, EventOwner::cache(cache.id), json!({ "cache_id": cache.id.to_string(), "cache_name": cache.name, "store_path": upload.client_path, "created": created, "chunked": true, }))
     .await;

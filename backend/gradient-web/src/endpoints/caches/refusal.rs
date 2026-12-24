@@ -9,10 +9,8 @@ use crate::permissions::CachePermission;
 use crate::refusal::{Refusal, RefusalStatus};
 use crate::scope::UserOrApiKey;
 use gradient_core::ServerState;
-use gradient_db::caches::capacity::{
-    UPLOAD_STORAGE_LIMIT_ERROR, read_cache_free_bytes_snapshot_and_instance_from_database,
-    upload_fits_storage_limit,
-};
+use gradient_db::caches::capacity::UPLOAD_STORAGE_LIMIT_ERROR;
+use gradient_db::caches::upload_capacity::{StorageLimits, UploadRefusalReason, UploadReservation};
 use gradient_types::MCache;
 use gradient_util::upstream_cache_credential::UpstreamCacheCredentialError;
 
@@ -153,35 +151,42 @@ pub(crate) enum CacheRefusal {
     },
 }
 
-pub(crate) async fn refuse_upload_when_nar_size_exceeds_free_storage(
+pub(crate) async fn try_reserve_upload_bytes(
     state: &ServerState,
     cache: &MCache,
     uploader: &UserOrApiKey,
     declared: u64,
-) -> WebResult<()> {
-    let db = &state.web_db;
-    let limits = &state.config.cache;
+) -> WebResult<UploadReservation> {
     let user = match uploader {
         UserOrApiKey::User(user) => user.id,
         UserOrApiKey::ApiKey(_) => cache.created_by,
     };
-    if !upload_fits_storage_limit(db, user, limits.max_user_storage_gb, declared).await? {
-        return Err(CacheRefusal::UploadStorageLimitReachedForUser.into());
-    }
-    let mut snapshot =
-        read_cache_free_bytes_snapshot_and_instance_from_database(db, cache, limits.max_storage_gb)
-            .await?;
-    state
-        .wake
-        .start_cleanup_if_storage_low(snapshot.instance_free(), limits.max_storage_gb);
-    if !snapshot.try_reserve_upload_bytes_in_instance_and_cache_with_headroom(declared) {
-        return Err(CacheRefusal::CacheStorageLimitReachedForUpload {
-            cache: cache.name.clone(),
+    let limits = StorageLimits {
+        instance_gb: state.config.cache.max_storage_gb,
+        user_gb: state.config.cache.max_user_storage_gb,
+    };
+    let reserved = state
+        .memory
+        .upload_capacity
+        .reserve_upload(
+            &state.web_db,
+            &state.wake,
+            limits,
+            std::slice::from_ref(cache),
+            user,
             declared,
+        )
+        .await?;
+    reserved.map_err(|reason| {
+        match reason {
+            UploadRefusalReason::UserLimitReached => CacheRefusal::UploadStorageLimitReachedForUser,
+            UploadRefusalReason::CachesFull(_) => CacheRefusal::CacheStorageLimitReachedForUpload {
+                cache: cache.name.clone(),
+                declared,
+            },
         }
-        .into());
-    }
-    Ok(())
+        .into()
+    })
 }
 
 impl Refusal for CacheRefusal {

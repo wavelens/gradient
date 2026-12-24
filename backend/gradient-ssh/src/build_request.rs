@@ -9,6 +9,7 @@ use crate::session::{Session, SessionIdentity};
 use gradient_core::state_root::MAX_OPEN_REQUESTS_PER_CALLER;
 use gradient_db::Hold;
 use gradient_db::build_request_task::{acquire_task_lock, ensure_build_request_task};
+use gradient_db::caches::upload_capacity::StorageLimits;
 use gradient_db::upload_reference_check::project_allowed_hashes;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_graph::derivation_closure_input_addressed_output_verification::{
@@ -493,8 +494,12 @@ async fn admit(session: &Session) -> anyhow::Result<OwnedSemaphorePermit> {
         .reserve_project_upload(
             &handles.db.web_db,
             &handles.db.wake,
+            StorageLimits {
+                instance_gb: handles.db.config.cache.max_storage_gb,
+                user_gb: 0,
+            },
             session.project.id,
-            handles.db.config.cache.max_storage_gb,
+            session.project.created_by,
             0,
         )
         .await?;

@@ -87,7 +87,7 @@ async fn direct_nar_upload_by_cache_admin_is_signed_without_project_subscription
     );
     let cache_name = format!("cache-{}", cache.into_inner().simple());
 
-    let upload = async |nar: &[u8]| {
+    let upload_to = async |server: &TestServer, nar: &[u8]| {
         let compressed = zstd::encode_all(nar, 3).expect("the NAR compresses");
         let narinfo = serde_json::json!({
             "store_path": format!("/nix/store/{UPLOADED_STORE_PATH_HASH}-direct"),
@@ -107,6 +107,7 @@ async fn direct_nar_upload_by_cache_admin_is_signed_without_project_subscription
             )
             .await
     };
+    let upload = async |nar: &[u8]| upload_to(&server, nar).await;
     let first = upload(b"nar of a direct upload").await;
     first.assert_status(StatusCode::CREATED);
     assert_eq!(
@@ -170,7 +171,11 @@ async fn direct_nar_upload_by_cache_admin_is_signed_without_project_subscription
 
     db.execute("UPDATE cached_path SET file_size = 1024::bigint * 1024 * 1024")
         .await;
-    let over_the_user_limit = upload(other_content).await;
+    let restarted_server = TestState::new()
+        .web_db(db.connection())
+        .config(|config| config.cache.max_user_storage_gb = 1)
+        .server();
+    let over_the_user_limit = upload_to(&restarted_server, other_content).await;
     over_the_user_limit.assert_status(StatusCode::CONFLICT);
     assert_eq!(
         over_the_user_limit.json::<serde_json::Value>()["message"],

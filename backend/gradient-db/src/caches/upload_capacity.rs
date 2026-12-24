@@ -6,21 +6,41 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use gradient_types::ids::{CacheId, ProjectId};
+use gradient_types::MCache;
+use gradient_types::ids::{CacheId, ProjectId, UserId};
 use sea_orm::ConnectionTrait;
 
 use crate::Wakeups;
 
 use super::capacity::{
-    FreeStorageBytesSnapshot, build_upload_refusal_message_for_full_caches,
-    read_project_writable_caches_free_bytes,
+    FREE_BYTES_SNAPSHOT_MAX_AGE, STORAGE_HEADROOM_BYTES, UPLOAD_STORAGE_LIMIT_ERROR,
+    build_upload_refusal_message_for_full_caches, instance_used_bytes, limit_to_bytes,
+    project_writable_caches, sum_file_sizes_for_cache, sum_user_file_bytes,
 };
+
+const FREE_BYTES_MIN_AGE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy)]
+pub struct StorageLimits {
+    pub instance_gb: u32,
+    pub user_gb: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UploadRefusalReason {
+    #[error("{UPLOAD_STORAGE_LIMIT_ERROR}")]
+    UserLimitReached,
+    #[error("{0}")]
+    CachesFull(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LimitTarget {
     Instance,
     Cache(CacheId),
+    User(UserId),
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -29,46 +49,40 @@ struct UploadBytes {
     stored: i64,
 }
 
-#[derive(Debug, Default, Clone)]
-struct UploadBytesByLimit(HashMap<LimitTarget, UploadBytes>);
+type UploadBytesByLimit = HashMap<LimitTarget, UploadBytes>;
 
-impl UploadBytesByLimit {
-    fn of(&self, target: LimitTarget) -> UploadBytes {
-        self.0.get(&target).copied().unwrap_or_default()
-    }
-
-    fn update(&mut self, targets: &[LimitTarget], change: impl Fn(&mut UploadBytes)) {
-        for target in targets {
-            change(self.0.entry(*target).or_default());
-        }
-    }
+#[derive(Debug, Clone, Copy)]
+struct StorageUsageSnapshot {
+    read_at: Instant,
+    bytes: i64,
+    stored_uploads_before: i64,
 }
 
-impl FreeStorageBytesSnapshot {
-    fn limit_targets(&self) -> Vec<LimitTarget> {
-        std::iter::once(LimitTarget::Instance)
-            .chain(self.caches.iter().map(|cache| LimitTarget::Cache(cache.id)))
-            .collect()
-    }
-
-    fn with_free_bytes_changed_by(mut self, change: impl Fn(LimitTarget) -> i64) -> Self {
-        self.instance_free = self
-            .instance_free
-            .saturating_add(change(LimitTarget::Instance));
-        for cache in &mut self.caches {
-            cache.free = cache
-                .free
-                .saturating_add(change(LimitTarget::Cache(cache.id)));
-        }
-        self
-    }
+#[derive(Debug, Clone, Copy)]
+struct CheckedLimit {
+    target: LimitTarget,
+    limit: i64,
+    required: i64,
 }
 
-type ProjectSnapshot = Arc<tokio::sync::Mutex<Option<FreeStorageBytesSnapshot>>>;
+impl CheckedLimit {
+    fn has_room(&self, usage: StorageUsageSnapshot, uploads: &UploadBytesByLimit) -> bool {
+        let UploadBytes { unfinished, stored } =
+            uploads.get(&self.target).copied().unwrap_or_default();
+        let since_read = unfinished
+            .saturating_add(stored)
+            .saturating_sub(usage.stored_uploads_before);
+        let free = self
+            .limit
+            .saturating_sub(usage.bytes)
+            .saturating_sub(since_read);
+        free >= self.required
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct UploadCapacity {
-    snapshots: Mutex<HashMap<ProjectId, ProjectSnapshot>>,
+    usage: Mutex<HashMap<LimitTarget, Arc<tokio::sync::Mutex<Option<StorageUsageSnapshot>>>>>,
     upload_bytes: Arc<Mutex<UploadBytesByLimit>>,
 }
 
@@ -89,12 +103,14 @@ impl UploadReservation {
 
 impl Drop for UploadReservation {
     fn drop(&mut self) {
-        lock(&self.upload_bytes).update(&self.targets, |bytes| {
+        let mut uploads = lock(&self.upload_bytes);
+        for target in &self.targets {
+            let bytes = uploads.entry(*target).or_default();
             bytes.unfinished -= self.declared;
             if self.is_stored {
                 bytes.stored = bytes.stored.saturating_add(self.declared);
             }
-        });
+        }
     }
 }
 
@@ -103,55 +119,130 @@ impl UploadCapacity {
         &self,
         db: &C,
         wake: &Wakeups,
+        limits: StorageLimits,
         project: ProjectId,
-        instance_limit_gb: u32,
+        user: UserId,
         declared: u64,
-    ) -> Result<Result<UploadReservation, String>, sea_orm::DbErr> {
-        let snapshot = Arc::clone(lock(&self.snapshots).entry(project).or_default());
-        let mut snapshot = snapshot.lock().await;
-        let free = match snapshot.take().filter(FreeStorageBytesSnapshot::is_recent) {
-            Some(recent) => recent,
-            None => {
-                let before = lock(&self.upload_bytes).clone();
-                let read =
-                    read_project_writable_caches_free_bytes(db, project, instance_limit_gb).await?;
-                wake.start_cleanup_if_storage_low(read.instance_free, instance_limit_gb);
-                read.with_free_bytes_changed_by(|target| before.of(target).stored)
-            }
+    ) -> Result<Result<UploadReservation, UploadRefusalReason>, sea_orm::DbErr> {
+        let caches = project_writable_caches(db, project).await?;
+        self.reserve_upload(db, wake, limits, &caches, user, declared)
+            .await
+    }
+
+    pub async fn reserve_upload<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        wake: &Wakeups,
+        limits: StorageLimits,
+        caches: &[MCache],
+        user: UserId,
+        declared: u64,
+    ) -> Result<Result<UploadReservation, UploadRefusalReason>, sea_orm::DbErr> {
+        let caches_full = || {
+            let names: Vec<String> = caches.iter().map(|cache| cache.name.clone()).collect();
+            UploadRefusalReason::CachesFull(build_upload_refusal_message_for_full_caches(
+                &names, declared,
+            ))
         };
-        let free = snapshot.insert(free);
-        Ok(self.reserve_from(free, declared).ok_or_else(|| {
-            build_upload_refusal_message_for_full_caches(&free.cache_names(), declared)
+        let Some((bytes, with_headroom)) = i64::try_from(declared)
+            .ok()
+            .and_then(|bytes| Some((bytes, bytes.checked_add(STORAGE_HEADROOM_BYTES)?)))
+        else {
+            return Ok(Err(caches_full()));
+        };
+
+        let user_target = LimitTarget::User(user);
+        let user_usage = self
+            .read_usage(db, user_target, i64::from(limits.user_gb), bytes.max(1))
+            .await?;
+        let instance_gb = i64::from(limits.instance_gb);
+        let instance_usage = self
+            .read_usage(db, LimitTarget::Instance, instance_gb, with_headroom)
+            .await?;
+        if let Some((checked, usage)) = instance_usage {
+            wake.start_cleanup_if_storage_low(
+                checked.limit.saturating_sub(usage.bytes),
+                limits.instance_gb,
+            );
+        }
+        let mut cache_usages = Vec::with_capacity(caches.len());
+        for cache in caches {
+            let target = LimitTarget::Cache(cache.id);
+            let limit_gb = i64::from(cache.max_storage_gb);
+            cache_usages.push(self.read_usage(db, target, limit_gb, with_headroom).await?);
+        }
+
+        let mut uploads = lock(&self.upload_bytes);
+        let has_room = |usage: &Option<(CheckedLimit, StorageUsageSnapshot)>| {
+            usage.is_none_or(|(checked, usage)| checked.has_room(usage, &uploads))
+        };
+        if !has_room(&user_usage) {
+            return Ok(Err(UploadRefusalReason::UserLimitReached));
+        }
+        let any_cache_has_room = caches.is_empty() || cache_usages.iter().any(has_room);
+        if !has_room(&instance_usage) || !any_cache_has_room {
+            return Ok(Err(caches_full()));
+        }
+
+        let targets: Vec<LimitTarget> = [user_target, LimitTarget::Instance]
+            .into_iter()
+            .chain(caches.iter().map(|cache| LimitTarget::Cache(cache.id)))
+            .collect();
+        for target in &targets {
+            let reserved = uploads.entry(*target).or_default();
+            reserved.unfinished = reserved.unfinished.saturating_add(bytes);
+        }
+        Ok(Ok(UploadReservation {
+            upload_bytes: Arc::clone(&self.upload_bytes),
+            targets,
+            declared: bytes,
+            is_stored: false,
         }))
     }
 
-    fn reserve_from(
+    async fn read_usage<C: ConnectionTrait>(
         &self,
-        free: &FreeStorageBytesSnapshot,
-        declared: u64,
-    ) -> Option<UploadReservation> {
-        let declared = i64::try_from(declared).ok()?;
-        let mut upload_bytes = lock(&self.upload_bytes);
-        let has_room = free
-            .clone()
-            .with_free_bytes_changed_by(|target| {
-                let UploadBytes { unfinished, stored } = upload_bytes.of(target);
-                -unfinished.saturating_add(stored)
-            })
-            .has_room_for(declared);
-        if !has_room {
-            return None;
+        db: &C,
+        target: LimitTarget,
+        limit_gb: i64,
+        required: i64,
+    ) -> Result<Option<(CheckedLimit, StorageUsageSnapshot)>, sea_orm::DbErr> {
+        let Some(limit) = limit_to_bytes(limit_gb) else {
+            return Ok(None);
+        };
+        let checked = CheckedLimit {
+            target,
+            limit,
+            required,
+        };
+        let last_read = Arc::clone(lock(&self.usage).entry(target).or_default());
+        let mut last_read = last_read.lock().await;
+        if let Some(usage) = *last_read {
+            let max_age = if checked.has_room(usage, &lock(&self.upload_bytes)) {
+                FREE_BYTES_SNAPSHOT_MAX_AGE
+            } else {
+                FREE_BYTES_MIN_AGE
+            };
+            if usage.read_at.elapsed() < max_age {
+                return Ok(Some((checked, usage)));
+            }
         }
-        let targets = free.limit_targets();
-        upload_bytes.update(&targets, |bytes| {
-            bytes.unfinished = bytes.unfinished.saturating_add(declared);
+
+        let read_at = Instant::now();
+        let stored_uploads_before = lock(&self.upload_bytes)
+            .get(&target)
+            .map_or(0, |uploads| uploads.stored);
+        let bytes = match target {
+            LimitTarget::Instance => instance_used_bytes(db).await?,
+            LimitTarget::Cache(cache) => sum_file_sizes_for_cache(db, cache).await?,
+            LimitTarget::User(user) => sum_user_file_bytes(db, user).await?,
+        };
+        let usage = last_read.insert(StorageUsageSnapshot {
+            read_at,
+            bytes,
+            stored_uploads_before,
         });
-        Some(UploadReservation {
-            upload_bytes: Arc::clone(&self.upload_bytes),
-            targets,
-            declared,
-            is_stored: false,
-        })
+        Ok(Some((checked, *usage)))
     }
 }
 
@@ -161,105 +252,148 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
-    use super::super::capacity::CacheFreeBytes;
     use super::*;
+    use gradient_fixtures::database::TestDatabase;
+    use gradient_fixtures::rows;
+    use sea_orm::DatabaseConnection;
 
     const MIB: u64 = 1024 * 1024;
+    const NO_LIMITS: StorageLimits = StorageLimits {
+        instance_gb: 0,
+        user_gb: 0,
+    };
 
-    fn free_bytes_in_cache(id: CacheId, free: u64) -> FreeStorageBytesSnapshot {
-        FreeStorageBytesSnapshot {
-            taken_at: Instant::now(),
-            instance_free: i64::MAX,
-            caches: vec![CacheFreeBytes {
-                id,
-                name: "c".to_owned(),
-                free: free as i64,
-            }],
+    fn one_gb_cache() -> MCache {
+        MCache {
+            max_storage_gb: 1,
+            ..rows::cache_with_id(CacheId::now_v7(), "c", rows::user().id)
         }
     }
 
-    #[test]
-    fn uploads_of_two_projects_share_the_limit_of_one_cache() {
-        let capacity = UploadCapacity::default();
-        let cache = CacheId::now_v7();
-        let (one, other) = (
-            free_bytes_in_cache(cache, 100 * MIB),
-            free_bytes_in_cache(cache, 100 * MIB),
+    struct Uploads {
+        db: DatabaseConnection,
+        wake: Wakeups,
+        capacity: UploadCapacity,
+    }
+
+    impl Uploads {
+        fn new(db: DatabaseConnection) -> Self {
+            Self {
+                db,
+                wake: Wakeups::default(),
+                capacity: UploadCapacity::default(),
+            }
+        }
+
+        async fn reserve(
+            &self,
+            limits: StorageLimits,
+            caches: &[MCache],
+            bytes: u64,
+        ) -> Result<UploadReservation, UploadRefusalReason> {
+            let user = rows::user().id;
+            self.capacity
+                .reserve_upload(&self.db, &self.wake, limits, caches, user, bytes)
+                .await
+                .unwrap()
+        }
+
+        async fn change_usage(
+            &self,
+            target: LimitTarget,
+            change: impl FnOnce(&mut StorageUsageSnapshot),
+        ) -> StorageUsageSnapshot {
+            let usage = Arc::clone(&lock(&self.capacity.usage)[&target]);
+            let mut usage = usage.lock().await;
+            let usage = usage.as_mut().unwrap();
+            change(usage);
+            *usage
+        }
+    }
+
+    #[tokio::test]
+    async fn unfinished_uploads_share_the_limit_of_one_cache() {
+        let db = TestDatabase::create().await;
+        let uploads = Uploads::new(db.connection());
+        let (cache, elsewhere) = (one_gb_cache(), one_gb_cache());
+
+        let first = uploads.reserve(NO_LIMITS, std::slice::from_ref(&cache), 600 * MIB);
+        let first = first.await.unwrap();
+        assert!(matches!(
+            uploads
+                .reserve(NO_LIMITS, std::slice::from_ref(&cache), 600 * MIB)
+                .await,
+            Err(UploadRefusalReason::CachesFull(_))
+        ));
+        let both = [cache.clone(), elsewhere];
+        assert!(uploads.reserve(NO_LIMITS, &both, 600 * MIB).await.is_ok());
+
+        drop(first);
+        assert!(
+            uploads
+                .reserve(NO_LIMITS, &[cache], 600 * MIB)
+                .await
+                .is_ok()
         );
-        let _first = capacity.reserve_from(&one, 60 * MIB).unwrap();
-        assert!(capacity.reserve_from(&other, 60 * MIB).is_none());
-        let elsewhere = free_bytes_in_cache(CacheId::now_v7(), 100 * MIB);
-        assert!(capacity.reserve_from(&elsewhere, 60 * MIB).is_some());
+        db.finish().await;
     }
 
-    #[test]
-    fn only_a_stored_upload_keeps_its_bytes_reserved() {
-        let capacity = UploadCapacity::default();
-        let free = free_bytes_in_cache(CacheId::now_v7(), 100 * MIB);
-        drop(capacity.reserve_from(&free, 60 * MIB).unwrap());
-        capacity
-            .reserve_from(&free, 60 * MIB)
-            .unwrap()
-            .mark_stored();
-        assert!(capacity.reserve_from(&free, 60 * MIB).is_none());
+    #[tokio::test]
+    async fn uploads_of_one_user_share_the_limit_per_user() {
+        let db = TestDatabase::create().await;
+        let uploads = Uploads::new(db.connection());
+        let limits = StorageLimits {
+            instance_gb: 0,
+            user_gb: 1,
+        };
+
+        let _first = uploads.reserve(limits, &[], 600 * MIB).await.unwrap();
+        assert_eq!(
+            uploads.reserve(limits, &[], 600 * MIB).await.unwrap_err(),
+            UploadRefusalReason::UserLimitReached
+        );
+        db.finish().await;
     }
 
-    #[test]
-    fn an_impossible_size_is_refused_without_any_limit() {
-        let capacity = UploadCapacity::default();
-        let free = free_bytes_in_cache(CacheId::now_v7(), i64::MAX as u64);
-        assert!(capacity.reserve_from(&free, u64::MAX).is_none());
-        assert!(capacity.reserve_from(&free, i64::MAX as u64).is_none());
-        assert!(capacity.reserve_from(&free, 60 * MIB).is_some());
+    #[tokio::test]
+    async fn an_impossible_size_is_refused_without_any_limit() {
+        let uploads = Uploads::new(gradient_fixtures::mock::mock_db().into_connection());
+        for impossible in [u64::MAX, i64::MAX as u64] {
+            assert!(uploads.reserve(NO_LIMITS, &[], impossible).await.is_err());
+        }
+        assert!(uploads.reserve(NO_LIMITS, &[], 60 * MIB).await.is_ok());
     }
 
     #[tokio::test]
     async fn a_stored_upload_is_counted_once_after_the_next_database_read() {
-        use crate::rows::insert;
-        use gradient_entity::ids::ProjectCacheId;
-        use gradient_entity::project_cache::CacheSubscriptionMode;
-        use gradient_entity::{cache, project, project_cache, user};
-        use gradient_fixtures::rows;
+        let db = TestDatabase::create().await;
+        let uploads = Uploads::new(db.connection());
+        let caches = [one_gb_cache()];
+        let target = LimitTarget::Cache(caches[0].id);
+        let expired = |max_age: Duration| {
+            Instant::now()
+                .checked_sub(max_age + Duration::from_secs(1))
+                .unwrap()
+        };
 
-        let db = gradient_fixtures::database::TestDatabase::create().await;
-        let connection = db.connection();
-        insert::<user::Entity, _>(&connection, rows::user())
-            .await
-            .unwrap();
-        let cache = insert::<cache::Entity, _>(
-            &connection,
-            cache::Model {
-                max_storage_gb: 1,
-                ..rows::cache_with_id(CacheId::now_v7(), "c", rows::user().id)
-            },
-        )
-        .await
-        .unwrap();
-        let project = insert::<project::Entity, _>(&connection, rows::project())
-            .await
-            .unwrap()
-            .id;
-        insert::<project_cache::Entity, _>(
-            &connection,
-            rows::project_cache_link(
-                ProjectCacheId::now_v7(),
-                project,
-                cache.id,
-                CacheSubscriptionMode::ReadWrite,
-            ),
-        )
-        .await
-        .unwrap();
-        let capacity = UploadCapacity::default();
-        let wake = Wakeups::default();
-        let reserve = || capacity.reserve_project_upload(&connection, &wake, project, 0, 600 * MIB);
+        let first = uploads.reserve(NO_LIMITS, &caches, 600 * MIB).await;
+        first.unwrap().mark_stored();
+        assert!(
+            uploads
+                .reserve(NO_LIMITS, &caches, 600 * MIB)
+                .await
+                .is_err()
+        );
 
-        reserve().await.unwrap().unwrap().mark_stored();
-        assert!(reserve().await.unwrap().is_err());
-        lock(&capacity.snapshots).clear();
-        assert!(reserve().await.unwrap().is_ok());
+        let read_at = expired(FREE_BYTES_MIN_AGE);
+        uploads
+            .change_usage(target, |usage| usage.read_at = read_at)
+            .await;
+        assert!(uploads.reserve(NO_LIMITS, &caches, 100 * MIB).await.is_ok());
+        assert_eq!(uploads.change_usage(target, |_| ()).await.read_at, read_at);
+
+        assert!(uploads.reserve(NO_LIMITS, &caches, 600 * MIB).await.is_ok());
+        assert!(uploads.change_usage(target, |_| ()).await.read_at > read_at);
         db.finish().await;
     }
 }

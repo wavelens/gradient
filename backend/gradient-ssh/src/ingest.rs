@@ -8,10 +8,8 @@ use crate::session::Session;
 use crate::store_paths::StoredPathInfo;
 use async_compression::Level;
 use async_compression::tokio::write::ZstdEncoder;
-use gradient_db::caches::capacity::{
-    UPLOAD_STORAGE_LIMIT_ERROR, estimate_stored_bytes, upload_fits_storage_limit,
-};
-use gradient_db::caches::upload_capacity::UploadReservation;
+use gradient_db::caches::capacity::estimate_stored_bytes;
+use gradient_db::caches::upload_capacity::{StorageLimits, UploadReservation};
 use gradient_db::upload_reference_check::{
     UploadDestination, first_unreadable_reference_for_uploader,
 };
@@ -84,27 +82,20 @@ pub async fn stage(
         .owner
         .user_id()
         .unwrap_or(session.project.created_by);
-    anyhow::ensure!(
-        upload_fits_storage_limit(
-            &handles.db.web_db,
-            user,
-            handles.db.config.cache.max_user_storage_gb,
-            stored_bytes,
-        )
-        .await?,
-        UPLOAD_STORAGE_LIMIT_ERROR
-    );
     let reservation = handles
         .upload_capacity
         .reserve_project_upload(
             &handles.db.web_db,
             &handles.db.wake,
+            StorageLimits {
+                instance_gb: handles.db.config.cache.max_storage_gb,
+                user_gb: handles.db.config.cache.max_user_storage_gb,
+            },
             session.project.id,
-            handles.db.config.cache.max_storage_gb,
+            user,
             stored_bytes,
         )
-        .await?
-        .map_err(anyhow::Error::msg)?;
+        .await??;
 
     let announced = info.nar_hash.as_sri().to_string();
     let dir = handles.db.config.server.nar_upload_partial_dir();

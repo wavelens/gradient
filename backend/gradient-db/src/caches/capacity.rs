@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 pub const STORAGE_HEADROOM_BYTES: i64 = 10 * 1024 * 1024;
 const ASSUMED_COMPRESSION_FACTOR: u64 = 3;
-const FREE_BYTES_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(60);
+pub(super) const FREE_BYTES_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(60);
 pub const UPLOAD_STORAGE_LIMIT_ERROR: &str = "Your uploads reached the storage limit per user, and this upload does not fit. Delete stored paths from your caches first. Deleted paths count until the next clean-up, up to a day after the upload.";
 
 /// Postgres is widening `SUM(int8)` to `NUMERIC`.
@@ -46,7 +46,7 @@ pub(crate) fn min_free_bytes(limit_gb: u32) -> i64 {
         .map_or(i64::MIN, |limit| limit / 100 * MIN_FREE_STORAGE_PERCENT)
 }
 
-fn limit_to_bytes(max_storage_gb: i64) -> Option<i64> {
+pub(super) fn limit_to_bytes(max_storage_gb: i64) -> Option<i64> {
     if max_storage_gb <= 0 {
         None
     } else {
@@ -153,24 +153,19 @@ pub async fn project_writable_caches<C: ConnectionTrait>(
 
 #[derive(Debug, Clone)]
 pub struct FreeStorageBytesSnapshot {
-    pub(super) taken_at: Instant,
-    pub(super) instance_free: i64,
-    pub(super) caches: Vec<CacheFreeBytes>,
+    taken_at: Instant,
+    instance_free: i64,
+    caches: Vec<CacheFreeBytes>,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct CacheFreeBytes {
-    pub(super) id: CacheId,
-    pub(super) name: String,
-    pub(super) free: i64,
+struct CacheFreeBytes {
+    name: String,
+    free: i64,
 }
 
 impl FreeStorageBytesSnapshot {
-    pub fn instance_free(&self) -> i64 {
-        self.instance_free
-    }
-
-    pub(super) fn has_room_for(&self, declared: i64) -> bool {
+    fn has_room_for(&self, declared: i64) -> bool {
         declared
             .checked_add(STORAGE_HEADROOM_BYTES)
             .is_some_and(|required| {
@@ -180,7 +175,7 @@ impl FreeStorageBytesSnapshot {
             })
     }
 
-    pub(super) fn is_recent(&self) -> bool {
+    fn is_recent(&self) -> bool {
         self.taken_at.elapsed() < FREE_BYTES_SNAPSHOT_MAX_AGE
     }
 
@@ -199,7 +194,7 @@ impl FreeStorageBytesSnapshot {
         true
     }
 
-    pub(super) fn cache_names(&self) -> Vec<String> {
+    fn cache_names(&self) -> Vec<String> {
         self.caches.iter().map(|cache| cache.name.clone()).collect()
     }
 }
@@ -244,7 +239,6 @@ async fn read_free_bytes_snapshot_of_caches<C: ConnectionTrait>(
     for cache in caches {
         free.push(CacheFreeBytes {
             free: cache_free_bytes(db, &cache).await?,
-            id: cache.id,
             name: cache.name,
         });
     }
@@ -255,21 +249,13 @@ async fn read_free_bytes_snapshot_of_caches<C: ConnectionTrait>(
     })
 }
 
-pub async fn read_project_writable_caches_free_bytes<C: ConnectionTrait>(
+async fn read_project_writable_caches_free_bytes<C: ConnectionTrait>(
     db: &C,
     project: ProjectId,
     instance_limit_gb: u32,
 ) -> Result<FreeStorageBytesSnapshot, sea_orm::DbErr> {
     let caches = project_writable_caches(db, project).await?;
     read_free_bytes_snapshot_of_caches(db, caches, instance_limit_gb).await
-}
-
-pub async fn read_cache_free_bytes_snapshot_and_instance_from_database<C: ConnectionTrait>(
-    db: &C,
-    cache: &MCache,
-    instance_limit_gb: u32,
-) -> Result<FreeStorageBytesSnapshot, sea_orm::DbErr> {
-    read_free_bytes_snapshot_of_caches(db, vec![cache.clone()], instance_limit_gb).await
 }
 
 #[derive(Default)]
@@ -381,22 +367,10 @@ mod tests {
             taken_at,
             instance_free: instance_free as i64,
             caches: vec![CacheFreeBytes {
-                id: CacheId::now_v7(),
                 name: "c".to_owned(),
                 free: cache_free as i64,
             }],
         }
-    }
-
-    #[test]
-    fn instance_limit_applies_to_project_without_writable_cache() {
-        let mut snapshot = FreeStorageBytesSnapshot {
-            taken_at: Instant::now(),
-            instance_free: 50 * MIB as i64,
-            caches: Vec::new(),
-        };
-        assert!(!snapshot.try_reserve_upload_bytes_in_instance_and_cache_with_headroom(45 * MIB));
-        assert!(snapshot.try_reserve_upload_bytes_in_instance_and_cache_with_headroom(40 * MIB));
     }
 
     #[test]
