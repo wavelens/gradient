@@ -8638,6 +8638,8 @@ paths:
         Returns time-bucketed points for a metric from `metric_rollup`, masked to
         the caller's scope (superuser = all projects, member = own + public projects,
         anonymous = public projects). Unknown metrics or out-of-scope projects return 404.
+
+        `from` and `to` are RFC 3339 timestamps. The default for `to` is the current time. The default for `from` is 2000 buckets before `to`. A longer range or an unreadable timestamp can return 400.
       operationId: getMetricsQuery
       parameters:
       - name: metric
@@ -17609,7 +17611,7 @@ paths:
       tags:
       - user
       summary: Get current Gradient Wrapped
-      description: Return Gradient Wrapped while public. Gradient Wrapped is the yearly summary for this instance. The publication window is December 1 of the ending year to January 10 (UTC). Use `opened` to show whether the caller already opened the recap. Return `null` outside this window, with server option `yearly_recap_enabled` off, or before creation of the summary. Names of private projects, their tasks and builds and the name of the busiest worker are empty with `yearly_recap_public_projects_only`.
+      description: Return Gradient Wrapped while public. Gradient Wrapped is the yearly summary for this instance. The publication window is December 1 of the ending year to January 10 (UTC). Use `opened` to show whether the caller already opened the recap. Return `null` outside this window, with server option `yearly_recap_enabled` off, or before creation of the summary. Names of projects the caller cannot view become empty, along with those tasks and builds. `yearly_recap_public_projects_only` makes all private project names and the busiest worker's name empty.
       operationId: getCurrentYearRecap
       responses:
         '200':
@@ -22410,6 +22412,8 @@ components:
         deps_total:
           type: integer
           format: int64
+        deps_counted:
+          type: boolean
         failed_dependency_name:
           type:
           - string

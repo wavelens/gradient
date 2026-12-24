@@ -1226,6 +1226,7 @@ export interface EntryPointSummary {
   build_started_at?: string | null;
   deps: BuildStatusCounts;
   deps_total: number;
+  deps_counted?: boolean;
   failed_dependency_name?: string | null;
   failed_dependency_build_job_id?: BuildJobId | null;
   prioritized: boolean;
