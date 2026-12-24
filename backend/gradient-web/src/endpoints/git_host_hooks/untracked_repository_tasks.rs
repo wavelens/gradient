@@ -20,9 +20,11 @@ use gradient_api_types::MakeTaskRequest;
 use gradient_core::FlakeNixAnswerCache;
 use gradient_db::DbContext;
 use gradient_db::git_host_connection_repository_grants::{
-    GitHostConnectionRepositoryGrantCheck, NewGitHostConnectionRepositoryGrant,
+    GitHostConnectionRepositoryGrantCheck, GitRepositoryOwnerAndName,
+    NewGitHostConnectionRepositoryGrant,
     check_git_host_connection_task_repository_access_with_grants,
-    check_git_host_connection_task_repository_access_without_grants,
+    check_git_host_connection_task_repository_access_without_grants, grant_covers_repository,
+    of_connection,
 };
 use gradient_db::git_host_connections::list_connections_with_auto_add_project;
 use gradient_db::lookup::{by_id, lock_for_admin_change};
@@ -32,8 +34,8 @@ use gradient_types::input::vec_to_hex;
 use gradient_types::*;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::supervision::{Pass, PassError};
-use sea_orm::{DatabaseTransaction, TransactionTrait};
-use std::collections::HashMap;
+use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, TransactionTrait};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -271,7 +273,7 @@ impl Pass for CreateUntrackedRepositoryTasks {
 async fn create_tasks_for_auto_add_connections(
     db: &DbContext,
     github: &(impl RepositoryHasFlakeFile + InstallationRepositories),
-) -> Result<(), sea_orm::DbErr> {
+) -> Result<(), DbErr> {
     for connection in list_connections_with_auto_add_project(&db.web_db).await? {
         let Some(installation_id) = connection.github_installation_id else {
             continue;
@@ -313,6 +315,33 @@ async fn try_add_tasks_for_repositories(
     }
 }
 
+async fn has_allowed_repository_task(
+    db: &impl ConnectionTrait,
+    connection: &MGitHostConnection,
+    url: &str,
+) -> Result<bool, DbErr> {
+    let tasks: Vec<MTask> = tasks_tracking_repository(db, url)
+        .await?
+        .into_iter()
+        .filter(|task| repository_url_key(&task.repository) == repository_url_key(url))
+        .collect();
+    let Some((owner, name)) = parse_owner_repo(url).filter(|_| !tasks.is_empty()) else {
+        return Ok(false);
+    };
+    let repository = GitRepositoryOwnerAndName { owner, name };
+    let allowed_projects: HashSet<ProjectId> = of_connection(db, connection.id)
+        .await?
+        .into_iter()
+        .filter(|grant| grant_covers_repository(grant, &repository))
+        .map(|grant| grant.project)
+        .chain(connection.project)
+        .chain(connection.auto_add_project_id)
+        .collect();
+    Ok(tasks
+        .iter()
+        .any(|task| allowed_projects.contains(&task.project)))
+}
+
 pub(super) async fn create_task_in_auto_add_project(
     db: &DbContext,
     flake: &impl RepositoryHasFlakeFile,
@@ -323,10 +352,7 @@ pub(super) async fn create_task_in_auto_add_project(
         return Ok(TaskCreationOutcome::NoProjectForNewTasks);
     };
     let url = repository.url();
-    if !tasks_tracking_repository(&db.web_db, &url)
-        .await?
-        .is_empty()
-    {
+    if has_allowed_repository_task(&db.web_db, connection, &url).await? {
         return Ok(TaskCreationOutcome::AlreadyTracked);
     }
     if !flake
@@ -368,7 +394,7 @@ async fn insert_task_if_repository_untracked(
     let Some(project) = by_id::<EProject, _>(tx, project).await? else {
         return Ok(TaskCreationOutcome::NoProjectForNewTasks);
     };
-    if !tasks_tracking_repository(tx, url).await?.is_empty() {
+    if has_allowed_repository_task(tx, &connection, url).await? {
         return Ok(TaskCreationOutcome::AlreadyTracked);
     }
     let user = by_id::<EUser, _>(tx, connection.created_by)
@@ -576,6 +602,26 @@ mod tests {
         .unwrap();
     }
 
+    async fn grant_infra_to(
+        db: &DatabaseConnection,
+        connection: &MGitHostConnection,
+        project: &MProject,
+    ) {
+        gradient_db::git_host_connection_repository_grants::insert(
+            db,
+            NewGitHostConnectionRepositoryGrant {
+                connection: connection.id,
+                project: project.id,
+                repository_owner: "acme",
+                repository_name: Some("infra"),
+                source: RepositoryGrantSource::Admin,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn a_new_flake_repository_gets_one_task_with_the_default_settings_of_the_connection() {
         let test_db = TestDatabase::create().await;
@@ -647,6 +693,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_tasks_of_projects_with_access_to_the_repository_stop_a_new_task() {
+        let test_db = TestDatabase::create().await;
+        let db = test_db.connection();
+        let (project, connection) = insert_acme_auto_add_connection(&db, true).await;
+        let url = "https://github.com/acme/infra";
+        let stranger = gradient_db::rows::insert::<EProject, _>(
+            &db,
+            MProject {
+                id: ProjectId::now_v7(),
+                name: "stranger".into(),
+                ..rows::project()
+            },
+        )
+        .await
+        .unwrap();
+        insert_task_for(&db, stranger.id, url).await;
+        insert_task_for(&db, project.id, "https://git.example.com/acme/infra").await;
+
+        assert!(
+            !has_allowed_repository_task(&db, &connection, url)
+                .await
+                .unwrap()
+        );
+
+        grant_infra_to(&db, &connection, &stranger).await;
+        assert!(
+            has_allowed_repository_task(&db, &connection, url)
+                .await
+                .unwrap()
+        );
+        test_db.finish().await;
+    }
+
+    #[tokio::test]
     async fn changed_defaults_of_the_connection_shape_the_added_task() {
         let test_db = TestDatabase::create().await;
         let db = test_db.connection();
@@ -696,7 +776,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_task_in_any_project_blocks_auto_adding() {
+    async fn a_task_in_a_project_with_a_grant_blocks_auto_adding() {
         let test_db = TestDatabase::create().await;
         let db = test_db.connection();
         let (_, connection) = insert_acme_auto_add_connection(&db, true).await;
@@ -707,6 +787,7 @@ mod tests {
         .await
         .unwrap();
         insert_task_for(&db, other.id, "https://github.com/acme/infra.git").await;
+        grant_infra_to(&db, &connection, &other).await;
         let state = state_of(&db);
         let github = FixedFlakeFileAnswerRecorder::answering(true);
 
