@@ -167,6 +167,7 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
             FleetPass::EvalCompletionWatchdog,
             EvalCompletionWatchdog {
                 scheduler: Arc::clone(scheduler),
+                failed_repair_count: tokio::sync::Mutex::default(),
             },
         ),
         once_per_period(

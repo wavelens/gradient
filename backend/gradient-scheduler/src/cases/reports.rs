@@ -3941,6 +3941,47 @@ async fn r23_the_completion_watchdog_drives_an_evaluation_whose_eval_row_closed_
 }
 
 #[tokio::test]
+async fn the_completion_watchdog_fails_an_evaluation_whose_completion_always_fails() {
+    use sea_orm::ConnectionTrait as _;
+
+    let e1 = EvaluationId::now_v7();
+    let seed = shape()
+        .evalq(e1)
+        .evaluation_status(EvaluationStatus::EvaluatingDerivation)
+        .updated_at(ago(901))
+        .eval_assignment()
+        .closed(DispatchedJobOutcome::Completed, ago(901));
+    let case = SchedulerCase::start(seed).await;
+    case.backdate_evaluation(e1, ago(901)).await;
+    let refuse_building = format!(
+        "CREATE FUNCTION refuse_building() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           RAISE EXCEPTION 'injected' USING ERRCODE = '22P02'; END $$; \
+         CREATE TRIGGER refuse_building BEFORE UPDATE ON evaluation \
+           FOR EACH ROW WHEN (NEW.status = {}) EXECUTE FUNCTION refuse_building()",
+        i32::from(EvaluationStatus::Building)
+    );
+    case.scheduler
+        .db
+        .worker_db
+        .execute_unprepared(&refuse_building)
+        .await
+        .expect("the trigger is created");
+    let mut failed_repair_count = Default::default();
+
+    let mut statuses = Vec::new();
+    for _ in 1..=5 {
+        case.eval_completion_watchdog_with(&mut failed_repair_count)
+            .await;
+        statuses.push(case.evaluation(e1).await.status);
+    }
+
+    let mut expected = vec![EvaluationStatus::EvaluatingDerivation; 4];
+    expected.push(EvaluationStatus::Failed);
+    assert_eq!(statuses, expected);
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn the_completion_watchdog_fails_an_ssh_evaluation_whose_server_stopped() {
     let e1 = EvaluationId::now_v7();
     let seed = shape()

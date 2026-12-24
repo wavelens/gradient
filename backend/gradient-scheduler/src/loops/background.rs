@@ -6,6 +6,7 @@
 
 use gradient_types::events::worker;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -532,6 +533,8 @@ pub(super) enum EvalRepair {
     RequeueAbandonedDispatch,
 }
 
+const MAX_FAILED_REPAIR_TRIES_PER_EVALUATION: u32 = 5;
+
 fn plan_eval_repairs(lost: &[LostCompletion]) -> Vec<(EvaluationId, EvalRepair)> {
     lost.iter()
         .map(|l| {
@@ -547,6 +550,7 @@ fn plan_eval_repairs(lost: &[LostCompletion]) -> Vec<(EvaluationId, EvalRepair)>
 
 pub(crate) struct EvalCompletionWatchdog {
     pub(crate) scheduler: Arc<Scheduler>,
+    pub(crate) failed_repair_count: tokio::sync::Mutex<HashMap<EvaluationId, u32>>,
 }
 
 impl Pass for EvalCompletionWatchdog {
@@ -558,7 +562,7 @@ impl Pass for EvalCompletionWatchdog {
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        eval_completion_watchdog_pass(&self.scheduler)
+        eval_completion_watchdog_pass(&self.scheduler, &mut *self.failed_repair_count.lock().await)
             .await
             .map_err(Into::into)
     }
@@ -588,63 +592,17 @@ async fn fail_ssh_evaluations_without_process(scheduler: &Scheduler) -> anyhow::
     Ok(())
 }
 
-async fn stop_aborted_evaluation_jobs(scheduler: &Scheduler) -> anyhow::Result<()> {
-    let unstopped =
-        gradient_db::evaluations::watchdog::find_aborted_evaluations_with_unstopped_jobs(
-            &scheduler.db.worker_db,
-            ABORTED_JOB_STOP_GRACE_SECS,
-        )
-        .await?;
-    for aborted in unstopped {
-        scheduler
-            .stop_aborted_evaluation(aborted.evaluation, !aborted.superseded)
-            .await;
-    }
-    Ok(())
-}
-
-async fn retry_unsaved_continuations(scheduler: &Scheduler) -> anyhow::Result<()> {
-    let unsaved = gradient_db::exec_jobs::continuations::list_unsaved_after_grace(
-        &scheduler.db.worker_db,
-        FINISHED_CONTINUATION_RESAVE_GRACE_SECS,
-    )
-    .await?;
-    for continuation in unsaved {
-        let exec_job = continuation.exec_job;
-        let attempts = continuation.evaluation_save_attempts;
-        let outcome = if attempts >= MAX_COMPLETION_SAVE_ATTEMPTS {
-            ContinuationOutcome::Failed {
-                error: "The server could not save the result of this evaluation.".to_owned(),
-            }
-        } else {
-            ContinuationOutcome::Done
-        };
-        warn!(
-            %exec_job,
-            attempts,
-            ?outcome,
-            "The result of the evaluation requested with continue.json was not saved in time."
-        );
-        let ended = scheduler
-            .graph
-            .transition(Transition::ContinuationEnded { exec_job, outcome })
-            .await;
-        if let Err(e) = ended {
-            warn!(error = format!("{e:#}"), %exec_job, "lost-completion repair failed");
-        }
-    }
-    Ok(())
-}
-
-pub(crate) async fn eval_completion_watchdog_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
-    stop_aborted_evaluation_jobs(scheduler).await?;
-    retry_unsaved_continuations(scheduler).await?;
+pub(crate) async fn eval_completion_watchdog_pass(
+    scheduler: &Scheduler,
+    failed_repair_count: &mut HashMap<EvaluationId, u32>,
+) -> anyhow::Result<()> {
     fail_ssh_evaluations_without_process(scheduler).await?;
     let lost = gradient_db::evaluations::watchdog::lost_eval_completions(
         &scheduler.db.worker_db,
         LOST_COMPLETION_GRACE_SECS,
     )
     .await?;
+    failed_repair_count.retain(|id, _| lost.iter().any(|row| row.evaluation == *id));
     if lost.is_empty() {
         debug!("eval completion watchdog clean");
         return Ok(());
@@ -689,7 +647,12 @@ pub(crate) async fn eval_completion_watchdog_pass(scheduler: &Scheduler) -> anyh
         match repaired_one {
             Ok(()) => repaired += 1,
             Err(e) => {
-                warn!(error = %e, evaluation_id = %evaluation, "lost-completion repair failed")
+                warn!(error = %e, evaluation_id = %evaluation, "lost-completion repair failed");
+                let tries = failed_repair_count.entry(evaluation).or_default();
+                *tries += 1;
+                if *tries >= MAX_FAILED_REPAIR_TRIES_PER_EVALUATION {
+                    fail_evaluation_after_failed_repairs(scheduler, evaluation, *tries, &e).await;
+                }
             }
         }
     }
@@ -698,6 +661,28 @@ pub(crate) async fn eval_completion_watchdog_pass(scheduler: &Scheduler) -> anyh
         scheduler.build_kick.kick();
     }
     Ok(())
+}
+
+async fn fail_evaluation_after_failed_repairs(
+    scheduler: &Scheduler,
+    evaluation: EvaluationId,
+    tries: u32,
+    error: &anyhow::Error,
+) {
+    let failed = scheduler
+        .graph
+        .transition(Transition::EvalFailed {
+            evaluation,
+            error: format!(
+                "The server failed to complete this evaluation after {tries} attempts: {error:#}"
+            ),
+            kind: BuildFailureKind::Permanent,
+            missing_paths: Vec::new(),
+        })
+        .await;
+    if let Err(e) = failed {
+        warn!(error = %e, evaluation_id = %evaluation, "failing an evaluation after failed repairs failed");
+    }
 }
 
 pub(crate) struct OrphanedDispatchRequeue {

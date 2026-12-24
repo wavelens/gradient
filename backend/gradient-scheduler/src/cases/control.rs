@@ -213,7 +213,15 @@ impl SchedulerCase {
     }
 
     pub async fn eval_completion_watchdog(&self) {
-        crate::loops::eval_completion_watchdog_pass(&self.scheduler)
+        self.eval_completion_watchdog_with(&mut Default::default())
+            .await;
+    }
+
+    pub async fn eval_completion_watchdog_with(
+        &self,
+        failed_repair_count: &mut std::collections::HashMap<EvaluationId, u32>,
+    ) {
+        crate::loops::eval_completion_watchdog_pass(&self.scheduler, failed_repair_count)
             .await
             .expect("the completion watchdog runs");
     }
