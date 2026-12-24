@@ -8,8 +8,7 @@ use anyhow::{Context, Result};
 use axum::Extension;
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::header::AUTHORIZATION;
-use axum::http::header::SET_COOKIE;
+use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -190,6 +189,7 @@ pub async fn move_token_query_parameter_into_authorization_header(
     let token = axum::extract::Query::<TokenQueryParameter>::try_from_uri(req.uri())
         .ok()
         .and_then(|query| query.0.token);
+    let has_token_in_url = token.is_some();
     if let Some(token) = token {
         if req.headers().contains_key(AUTHORIZATION) {
             return Err(Denial::CredentialInHeaderAndQueryParameter.into());
@@ -201,7 +201,18 @@ pub async fn move_token_query_parameter_into_authorization_header(
             .map_err(|_| Denial::MalformedAuthorizationHeader)?;
         req.headers_mut().insert(AUTHORIZATION, value);
     }
-    Ok(next.run(req).await)
+    let mut response = next.run(req).await;
+    if has_token_in_url
+        && let Some(disposition) = response.headers_mut().get_mut(CONTENT_DISPOSITION)
+        && let Some(filename) = disposition
+            .to_str()
+            .ok()
+            .and_then(|value| value.strip_prefix("inline"))
+        && let Ok(attachment) = HeaderValue::from_str(&format!("attachment{filename}"))
+    {
+        *disposition = attachment;
+    }
+    Ok(response)
 }
 
 fn token_decode_status_to_web_error(status: StatusCode) -> WebError {
@@ -582,4 +593,41 @@ pub async fn update_last_login(db: &WebDb, user: MUser) -> Result<MUser> {
     gradient_db::users::stamp_last_login(db, user, gradient_types::now())
         .await
         .context("update user last login")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    async fn disposition_of(uri: &str) -> String {
+        let app = axum::Router::new()
+            .route(
+                "/file",
+                axum::routing::get(|| async {
+                    crate::endpoints::build_product_headers("report.html", "html")
+                }),
+            )
+            .layer(axum::middleware::from_fn(
+                move_token_query_parameter_into_authorization_header,
+            ));
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        response.headers()[CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn html_requested_with_a_token_in_the_url_is_downloaded() {
+        assert_eq!(
+            disposition_of("/file").await,
+            "inline; filename=\"report.html\""
+        );
+        assert_eq!(
+            disposition_of("/file?token=GRADabc").await,
+            "attachment; filename=\"report.html\""
+        );
+    }
 }

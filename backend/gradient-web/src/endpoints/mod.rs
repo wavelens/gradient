@@ -102,12 +102,15 @@ pub fn build_product_headers(
     filename: &str,
     subtype: &str,
 ) -> [(axum::http::HeaderName, String); 4] {
-    let disposition = if subtype == "html" {
-        "inline".to_string()
+    let display = if subtype == "html" {
+        "inline"
     } else {
-        format!("attachment; filename=\"{}\"", attachment_name(filename))
+        "attachment"
     };
-    hardened(content_type_for_filename(filename), disposition)
+    hardened(
+        content_type_for_filename(filename),
+        format!("{display}; filename=\"{}\"", attachment_name(filename)),
+    )
 }
 
 pub fn archive_headers(archive_name: &str) -> [(axum::http::HeaderName, String); 4] {
@@ -297,7 +300,10 @@ mod tests {
                 .unwrap_or_default()
         };
         assert_eq!(by_name(axum::http::header::CONTENT_TYPE), "text/html");
-        assert_eq!(by_name(axum::http::header::CONTENT_DISPOSITION), "inline");
+        assert_eq!(
+            by_name(axum::http::header::CONTENT_DISPOSITION),
+            "inline; filename=\"report.html\""
+        );
         let policy = by_name(axum::http::header::CONTENT_SECURITY_POLICY);
         let sandbox: Vec<_> = policy
             .split(';')
