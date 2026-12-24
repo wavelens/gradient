@@ -21,6 +21,7 @@ use gradient_db::git_host_connection_repository_grants::{
 };
 use gradient_db::lookup::by_id;
 use gradient_entity::*;
+use gradient_types::input::validate_email;
 use gradient_types::triggers::{TriggerConfig, TriggerConfigError, TriggerType};
 use gradient_types::*;
 use sea_orm::{
@@ -783,6 +784,17 @@ pub(crate) fn build_action_config(
                     a.name, owner.task
                 )
                 .into());
+            }
+            for recipient in recipients
+                .iter()
+                .filter(|r| !r.starts_with("team:") && validate_email(r).is_err())
+            {
+                tracing::warn!(
+                    task = %owner.task,
+                    action = %a.name,
+                    recipient,
+                    "A recipient of this mail action is not a valid email address and gets no mail"
+                );
             }
             ActionConfig::SendMail {
                 recipients,

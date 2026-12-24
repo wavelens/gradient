@@ -26,25 +26,49 @@ pub(crate) async fn execute_send_mail(
         .await?
         .ok_or_else(|| anyhow!("task {task} of a send_mail action no longer exists"))?
         .project;
-    let recipients =
-        gradient_db::teams::mail::resolve_mail_recipients(&ctx.db.worker_db, project, recipients)
-            .await?;
-    if recipients.is_empty() {
-        return Err(anyhow!("send_mail action has no recipients"));
+    let recipients = gradient_db::teams::mail::resolve_mail_recipients(
+        &ctx.db.worker_db,
+        project,
+        recipients,
+        ctx.db
+            .config
+            .email
+            .as_ref()
+            .map(|email| email.unregistered_recipient_domains.as_slice())
+            .unwrap_or_default(),
+    )
+    .await?;
+    let refused = recipients.refused.join(", ");
+    if recipients.allowed.is_empty() {
+        return Err(if refused.is_empty() {
+            anyhow!("send_mail action has no recipients")
+        } else {
+            anyhow!(
+                "None of the recipients of this mail action can receive mail: {refused}. Use a team, a verified email address of an account on this server, or a domain that an administrator approved."
+            )
+        });
     }
 
     let summary = EventSummary::resolve(ctx, event, envelope).await?;
     let r = ctx
         .email
         .send_action_mail(
-            &recipients,
+            &recipients.allowed,
             &summary.subject(subject_template),
             &summary.mail_body(),
             Some(&delivery.to_string()),
         )
         .await?;
+    let response_body = if refused.is_empty() {
+        r.server_response
+    } else {
+        format!(
+            "{}\nNo mail went to these recipients that are not allowed: {refused}",
+            r.server_response
+        )
+    };
     Ok(ExecutorOk {
         status_code: Some(r.status_code),
-        response_body: Some(r.server_response),
+        response_body: Some(response_body),
     })
 }

@@ -55,6 +55,21 @@ pub async fn by_email<C: ConnectionTrait>(db: &C, email: &str) -> Result<Option<
 
 pub use self::by_email as by_email_ignoring_case;
 
+pub(crate) async fn active_with_confirmed_email<C: ConnectionTrait>(
+    db: &C,
+    emails: &[String],
+) -> Result<Vec<MUser>, DbErr> {
+    EUser::find()
+        .filter(
+            Expr::expr(Func::lower(Expr::col((EUser::default(), CUser::Email))))
+                .is_in(emails.iter().map(|email| email.to_lowercase())),
+        )
+        .filter(CUser::EmailVerified.eq(true))
+        .filter(CUser::Active.eq(true))
+        .all(db)
+        .await
+}
+
 pub async fn by_email_verification_token<C: ConnectionTrait>(
     db: &C,
     token: &str,

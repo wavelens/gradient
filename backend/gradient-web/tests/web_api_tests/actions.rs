@@ -12,8 +12,8 @@
 use axum_test::TestServer;
 use gradient_entity::git_host_connection_repository_grant::RepositoryGrantSource;
 use gradient_entity::{
-    evaluation, git_host_connection, git_host_connection_repository_grant, ids::*, task_action,
-    task_action_delivery, team,
+    audit_log, evaluation, git_host_connection, git_host_connection_repository_grant, ids::*,
+    task_action, task_action_delivery, team, user,
 };
 use gradient_fixtures::ids::{project_id, task_id, user_id};
 use gradient_fixtures::mock::mock_db;
@@ -50,6 +50,20 @@ fn send_mail_action_row() -> task_action::Model {
         created_at: test_date(),
         updated_at: test_date(),
         ..Default::default()
+    }
+}
+
+fn ops_account() -> user::Model {
+    user::Model {
+        email: "ops@example.com".into(),
+        ..Default::default()
+    }
+}
+
+fn one_updated_row() -> sea_orm::MockExecResult {
+    sea_orm::MockExecResult {
+        last_insert_id: 0,
+        rows_affected: 1,
     }
 }
 
@@ -142,6 +156,7 @@ async fn create_send_mail_returns_201_when_smtp_enabled() {
     let token = make_token(session_id);
 
     let db = with_task_edit(with_auth(mock_db(), session_id))
+        .append_query_results([vec![ops_account()]])
         .append_query_results([Vec::<task_action::Model>::new()])
         .append_query_results([vec![send_mail_action_row()]]);
 
@@ -165,6 +180,65 @@ async fn create_send_mail_returns_201_when_smtp_enabled() {
     assert_eq!(body["message"]["action"]["action_type"], "send_mail");
     assert_eq!(body["message"]["action"]["name"], "ops-mail");
     assert!(body["message"]["token"].is_null());
+}
+
+async fn create_mail_action_with_config(config: Value) -> (axum::http::StatusCode, String) {
+    let session_id = SessionId::now_v7();
+    let db = with_task_edit(with_auth(mock_db(), session_id))
+        .append_query_results([Vec::<user::Model>::new()]);
+
+    let res = make_test_server(db.into_connection())
+        .post(BASE_URL)
+        .add_header(
+            "authorization",
+            format!("Bearer {}", make_token(session_id)),
+        )
+        .json(&json!({
+            "name": "ops-mail",
+            "config": config,
+            "events": ["build.completed"],
+        }))
+        .await;
+    let body: Value = res.json();
+    (
+        res.status_code(),
+        body["message"].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn a_mail_action_is_refused_for_strangers_bad_addresses_and_oversized_settings() {
+    let many: Vec<String> = (0..51).map(|n| format!("ops{n}@example.com")).collect();
+    for (config, reason) in [
+        (
+            json!({ "type": "send_mail", "recipients": ["stranger@example.net"] }),
+            "stranger@example.net",
+        ),
+        (
+            json!({ "type": "send_mail", "recipients": ["not an address"] }),
+            "valid email address",
+        ),
+        (
+            json!({ "type": "send_mail", "recipients": many }),
+            "at most 50 recipients",
+        ),
+        (
+            json!({
+                "type": "send_mail",
+                "recipients": ["ops@example.com"],
+                "subject_template": "x".repeat(201),
+            }),
+            "at most 200 characters",
+        ),
+    ] {
+        let (status, message) = create_mail_action_with_config(config).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "{message}"
+        );
+        assert!(message.contains(reason), "{message}");
+    }
 }
 
 #[tokio::test]
@@ -712,12 +786,16 @@ async fn test_fire_links_to_the_latest_evaluation_on_the_frontend() {
 
     let web_db = with_task_edit(with_auth(mock_db(), session_id))
         .append_query_results([vec![send_mail_action_row()]])
+        .append_exec_results([one_updated_row()])
+        .append_query_results([Vec::<audit_log::Model>::new()])
         .append_query_results([vec![evaluation::Model {
             id: evaluation_id,
             task: Some(task_id()),
             ..Default::default()
         }]]);
-    let worker_db = mock_db().append_query_results([vec![task()]]);
+    let worker_db = mock_db()
+        .append_query_results([vec![task()]])
+        .append_query_results([vec![ops_account()]]);
     let email = Arc::new(InMemoryEmailSender::new());
 
     let server = TestState::new()
@@ -748,6 +826,32 @@ async fn test_fire_links_to_the_latest_evaluation_on_the_frontend() {
     );
 }
 
+#[tokio::test]
+async fn a_second_test_within_five_seconds_is_refused() {
+    let session_id = SessionId::now_v7();
+    let web_db = with_task_edit(with_auth(mock_db(), session_id))
+        .append_query_results([vec![send_mail_action_row()]])
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 0,
+        }]);
+    let email = Arc::new(InMemoryEmailSender::new());
+
+    let res = TestState::new()
+        .web_db(web_db.into_connection())
+        .email(email.clone())
+        .server()
+        .post(&format!("{}/{}/test", BASE_URL, action_id()))
+        .add_header(
+            "authorization",
+            format!("Bearer {}", make_token(session_id)),
+        )
+        .await;
+
+    res.assert_status(axum::http::StatusCode::TOO_MANY_REQUESTS);
+    assert!(email.sent().is_empty());
+}
+
 async fn test_fire_web_request(url: &str) -> Value {
     let session_id = SessionId::now_v7();
     let token = make_token(session_id);
@@ -757,6 +861,8 @@ async fn test_fire_web_request(url: &str) -> Value {
     };
     let web_db = with_task_edit(with_auth(mock_db(), session_id))
         .append_query_results([vec![action]])
+        .append_exec_results([one_updated_row()])
+        .append_query_results([Vec::<audit_log::Model>::new()])
         .append_query_results([Vec::<evaluation::Model>::new()]);
 
     let server = TestState::new()

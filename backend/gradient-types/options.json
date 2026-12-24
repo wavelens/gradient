@@ -1455,6 +1455,16 @@
     "values": []
   },
   {
+    "group": "email",
+    "field": "unregistered_recipient_domains",
+    "flag": "email-unregistered-recipient-domains",
+    "env": "GRADIENT_EMAIL_UNREGISTERED_RECIPIENT_DOMAINS",
+    "type": "Vec<String>",
+    "description": "Email domains where a mail action can send mail, even when the address doesn't belong to any account on this server. Each entry is an exact-match domain such as `example.com`. By default, mail action recipients are only teams and confirmed email addresses of active accounts.",
+    "default": null,
+    "values": []
+  },
+  {
     "group": "s3",
     "field": "bucket",
     "flag": "s3-bucket",

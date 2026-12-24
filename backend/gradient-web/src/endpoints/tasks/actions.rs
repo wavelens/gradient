@@ -34,7 +34,7 @@ use gradient_types::actions::{ActionConfig, ActionType, is_matrix_room_id};
 use gradient_types::events::audit::Action;
 use gradient_types::events::{EventOwner, names};
 use gradient_types::ids::PendingDeliveryId;
-use gradient_types::input::load_secret_bytes;
+use gradient_types::input::{load_secret_bytes, validate_email};
 use gradient_types::*;
 use gradient_util::http_base_url::urls_differ_in_scheme_host_or_port;
 use gradient_util::http_validation::{
@@ -43,8 +43,13 @@ use gradient_util::http_validation::{
 use sea_orm::ActiveValue::Set;
 use serde::Deserialize;
 use std::sync::Arc;
+use std::time::Duration;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
+
+pub(super) const MIN_ACTION_TEST_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_MAIL_RECIPIENTS: usize = 50;
+const MAX_SUBJECT_TEMPLATE_CHARS: usize = 200;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
@@ -64,10 +69,67 @@ fn encrypt_secret(config: &RuntimeConfig, plain: &str) -> WebResult<String> {
         .map_err(Into::into)
 }
 
-async fn validate_mail_teams(db: &WebDb, project: ProjectId, cfg: &ActionConfig) -> WebResult<()> {
-    let ActionConfig::SendMail { recipients, .. } = cfg else {
+async fn validate_mail_settings(
+    state: &ServerState,
+    project: ProjectId,
+    cfg: &ActionConfig,
+) -> WebResult<()> {
+    let ActionConfig::SendMail {
+        recipients,
+        subject_template,
+    } = cfg
+    else {
         return Ok(());
     };
+    if recipients.is_empty() {
+        return Err(TaskRefusal::NoMailRecipients.into());
+    }
+    if recipients.len() > MAX_MAIL_RECIPIENTS {
+        return Err(TaskRefusal::TooManyMailRecipients {
+            maximum: MAX_MAIL_RECIPIENTS,
+        }
+        .into());
+    }
+    if subject_template
+        .as_ref()
+        .is_some_and(|subject| subject.chars().count() > MAX_SUBJECT_TEMPLATE_CHARS)
+    {
+        return Err(TaskRefusal::SubjectTemplateTooLong {
+            maximum: MAX_SUBJECT_TEMPLATE_CHARS,
+        }
+        .into());
+    }
+
+    let db = &state.web_db;
+    let addresses: Vec<String> = recipients
+        .iter()
+        .filter(|recipient| !recipient.starts_with("team:"))
+        .cloned()
+        .collect();
+    if let Some(recipient) = addresses.iter().find(|a| validate_email(a).is_err()) {
+        return Err(TaskRefusal::InvalidMailRecipient {
+            recipient: recipient.clone(),
+        }
+        .into());
+    }
+    let blocked = gradient_db::teams::mail::blocked_mail_recipients(
+        db,
+        &addresses,
+        state
+            .config
+            .email
+            .as_ref()
+            .map(|email| email.unregistered_recipient_domains.as_slice())
+            .unwrap_or_default(),
+    )
+    .await?;
+    if !blocked.is_empty() {
+        return Err(TaskRefusal::UnconfirmedRecipientOutsideDomains {
+            addresses: blocked.join(", "),
+        }
+        .into());
+    }
+
     for name in recipients.iter().filter_map(|r| r.strip_prefix("team:")) {
         if !gradient_db::teams::mail::team_reaches_project_users(db, project, name).await? {
             return Err(TaskRefusal::TeamWithoutProjectAccess {
@@ -258,7 +320,7 @@ pub async fn create_action(
         &body.config,
         state.user_supplied_url_http_client.allowlist(),
     )?;
-    validate_mail_teams(&state.web_db, project.id, &body.config).await?;
+    validate_mail_settings(&state, project.id, &body.config).await?;
     validate_start_target(&state.web_db, &proj, &body.config).await?;
     if matches!(
         body.config,
@@ -273,12 +335,6 @@ pub async fn create_action(
             secret_field: at.secret_field().unwrap_or_default().to_string(),
         }
         .into());
-    }
-
-    if let ActionConfig::SendMail { recipients, .. } = &body.config
-        && recipients.is_empty()
-    {
-        return Err(TaskRefusal::NoMailRecipients.into());
     }
 
     validate_open_pr_git_host_connection(
@@ -395,14 +451,8 @@ pub async fn update_action(
         }
 
         validate_destination(new_cfg, state.user_supplied_url_http_client.allowlist())?;
-        validate_mail_teams(&state.web_db, project.id, new_cfg).await?;
+        validate_mail_settings(&state, project.id, new_cfg).await?;
         validate_start_target(&state.web_db, &proj, new_cfg).await?;
-        match new_cfg {
-            ActionConfig::SendMail { recipients, .. } if recipients.is_empty() => {
-                return Err(TaskRefusal::NoMailRecipients.into());
-            }
-            _ => {}
-        }
     }
 
     if let Some(ref evs) = body.events {
@@ -562,6 +612,7 @@ pub async fn test_action(
         task: proj, params, ..
     }: TaskScope<Requires<can::ManageActions>>,
     state: State<Arc<ServerState>>,
+    audit: Audit,
 ) -> WebResult<Json<BaseResponse<serde_json::Value>>> {
     let ci = state.ci();
     let id: TaskActionId = params.param("id")?;
@@ -572,6 +623,18 @@ pub async fn test_action(
         .await?
         .or_not_found(Resource::Action)?;
 
+    if !gradient_db::actions::record_test_action_fired_if_due(
+        &state.web_db,
+        action.id,
+        gradient_types::now(),
+        MIN_ACTION_TEST_INTERVAL,
+    )
+    .await?
+    {
+        return Err(TaskRefusal::TestTooSoon.into());
+    }
+
+    record_action_updated_event(&audit, proj.project, &action, "test", true.into()).await;
     let action_type = action.action_type;
 
     // Git hosts reject pull requests for the placeholder owner, repository, and commit that synthetic tests use. The open_pr action can only check connectivity.

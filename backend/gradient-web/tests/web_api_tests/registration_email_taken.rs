@@ -23,6 +23,7 @@ fn email_config(require_verification: bool) -> EmailConfig {
         from_name: "Gradient".into(),
         enable_tls: false,
         require_verification,
+        unregistered_recipient_domains: Vec::new(),
     }
 }
 

@@ -6,22 +6,62 @@
 
 use gradient_types::*;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use std::collections::HashSet;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ResolvedRecipients {
+    pub allowed: Vec<String>,
+    pub refused: Vec<String>,
+}
 
 pub async fn resolve_mail_recipients<C: ConnectionTrait>(
     db: &C,
     project: ProjectId,
     recipients: &[String],
-) -> Result<Vec<String>, DbErr> {
-    let mut resolved = Vec::new();
-    for recipient in recipients {
-        match recipient.strip_prefix("team:") {
-            Some(name) => resolved.extend(team_emails(db, project, name).await?),
-            None => resolved.push(recipient.clone()),
-        }
+    allowed_domains: &[String],
+) -> Result<ResolvedRecipients, DbErr> {
+    let (teams, addresses): (Vec<String>, Vec<String>) = recipients
+        .iter()
+        .cloned()
+        .partition(|recipient| recipient.starts_with("team:"));
+    let refused = blocked_mail_recipients(db, &addresses, allowed_domains).await?;
+
+    let mut allowed = addresses;
+    allowed.retain(|address| !refused.contains(address));
+    for name in teams.iter().filter_map(|team| team.strip_prefix("team:")) {
+        allowed.extend(team_emails(db, project, name).await?);
     }
-    resolved.sort();
-    resolved.dedup();
-    Ok(resolved)
+    allowed.sort();
+    allowed.dedup();
+    Ok(ResolvedRecipients { allowed, refused })
+}
+
+pub async fn blocked_mail_recipients<C: ConnectionTrait>(
+    db: &C,
+    addresses: &[String],
+    allowed_domains: &[String],
+) -> Result<Vec<String>, DbErr> {
+    let mut blocked = addresses.to_vec();
+    blocked.retain(|address| !is_in_domains(address, allowed_domains));
+    if blocked.is_empty() {
+        return Ok(blocked);
+    }
+    let confirmed: HashSet<String> = crate::users::active_with_confirmed_email(db, &blocked)
+        .await?
+        .into_iter()
+        .map(|user| user.email.to_lowercase())
+        .collect();
+    blocked.retain(|address| !confirmed.contains(&address.to_lowercase()));
+    Ok(blocked)
+}
+
+fn is_in_domains(address: &str, domains: &[String]) -> bool {
+    gradient_types::input::validate_email(address).is_ok()
+        && address.rsplit_once('@').is_some_and(|(_, domain)| {
+            domains
+                .iter()
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(domain))
+        })
 }
 
 pub async fn team_reaches_project_users<C: ConnectionTrait>(
@@ -98,6 +138,10 @@ mod tests {
         );
         let member = UserId::now_v7();
         let db = mock_db()
+            .append_query_results([vec![MUser {
+                email: "Ops@example.com".into(),
+                ..Default::default()
+            }]])
             .append_query_results([vec![granted.clone()]])
             .append_query_results([vec![MTeamProject {
                 team: granted.id,
@@ -127,17 +171,28 @@ mod tests {
                 "team:eng".into(),
                 "ops@example.com".into(),
                 "team:gone".into(),
+                "stranger@example.net".into(),
+                "release@lists.example.org".into(),
+                "stranger@sub.lists.example.org".into(),
             ],
+            &["Lists.example.org".into()],
         )
         .await
         .expect("resolve");
 
         assert_eq!(
             recipients,
-            vec![
-                "alice@example.com".to_string(),
-                "ops@example.com".to_string()
-            ]
+            ResolvedRecipients {
+                allowed: vec![
+                    "alice@example.com".into(),
+                    "ops@example.com".into(),
+                    "release@lists.example.org".into(),
+                ],
+                refused: vec![
+                    "stranger@example.net".into(),
+                    "stranger@sub.lists.example.org".into(),
+                ],
+            }
         );
     }
 }

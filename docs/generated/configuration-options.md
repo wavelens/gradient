@@ -73,6 +73,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `email.smtp.port` | port | `587` | `GRADIENT_EMAIL_SMTP_PORT` | SMTP server port. |
 | `email.smtp.useTls` | bool | `true` | `GRADIENT_EMAIL_SMTP_USE_TLS` | Option to require TLS for SMTP. Port 465 connections start with TLS. Other ports switch to TLS with `STARTTLS` and don't send a login without TLS. Without this option, the server can use TLS when TLS is available on the mail server. |
 | `email.smtp.username` | string | - | `GRADIENT_EMAIL_SMTP_USERNAME` | SMTP user name. |
+| `email.unregisteredRecipientDomains` | list of string | `[ ]` | `GRADIENT_EMAIL_UNREGISTERED_RECIPIENT_DOMAINS` | Email domains where a mail action can send mail, even when the address doesn't belong to any account on this server. Each entry is an exact-match domain such as `example.com`. By default, mail action recipients are only teams and confirmed email addresses of active accounts. |
 
 ## `eval`
 

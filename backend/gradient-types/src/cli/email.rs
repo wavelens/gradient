@@ -32,4 +32,7 @@ pub struct EmailArgs {
     /// Sender display name.
     #[arg(default_value = "Gradient")]
     pub from_name: String,
+    /// Email domains where a mail action can send mail, even when the address doesn't belong to any account on this server. Each entry is an exact-match domain such as `example.com`. By default, mail action recipients are only teams and confirmed email addresses of active accounts.
+    #[arg(value_delimiter = ',')]
+    pub unregistered_recipient_domains: Vec<String>,
 }

@@ -39,6 +39,7 @@ pub struct EmailConfig {
     pub from_name: String,
     pub enable_tls: bool,
     pub require_verification: bool,
+    pub unregistered_recipient_domains: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +198,7 @@ impl Cli {
             from_name: self.email.from_name.clone(),
             enable_tls: self.email.smtp_use_tls,
             require_verification: self.email.require_verification,
+            unregistered_recipient_domains: self.email.unregistered_recipient_domains.clone(),
         }))
     }
 

@@ -6,17 +6,38 @@
 
 use chrono::NaiveDateTime;
 use gradient_types::*;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
     Order, QueryFilter, QueryOrder, QuerySelect,
 };
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 pub async fn of_task<C: ConnectionTrait>(db: &C, task: TaskId) -> Result<Vec<MTaskAction>, DbErr> {
     ETaskAction::find()
         .filter(CTaskAction::Task.eq(task))
         .all(db)
         .await
+}
+
+pub async fn record_test_action_fired_if_due<C: ConnectionTrait>(
+    db: &C,
+    action: TaskActionId,
+    now: NaiveDateTime,
+    minimum_interval: Duration,
+) -> Result<bool, DbErr> {
+    let updated = ETaskAction::update_many()
+        .col_expr(CTaskAction::LastFiredAt, Expr::value(now))
+        .filter(CTaskAction::Id.eq(action))
+        .filter(
+            Condition::any()
+                .add(CTaskAction::LastFiredAt.is_null())
+                .add(CTaskAction::LastFiredAt.lte(now - minimum_interval)),
+        )
+        .exec(db)
+        .await?;
+    Ok(updated.rows_affected == 1)
 }
 
 pub async fn active_flake_lock_update_actions<C: ConnectionTrait>(

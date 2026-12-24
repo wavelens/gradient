@@ -601,6 +601,7 @@ mod tests {
             from_name: "Gradient".into(),
             enable_tls: true,
             require_verification: false,
+            unregistered_recipient_domains: Vec::new(),
         }))
         .await
         .unwrap();

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::actions::MIN_ACTION_TEST_INTERVAL;
 use crate::error::ErrorCode;
 use crate::refusal::{Refusal, RefusalStatus};
 
@@ -80,6 +81,18 @@ pub(crate) enum TaskRefusal {
     },
     #[error("send_mail requires at least one recipient")]
     NoMailRecipients,
+    #[error("'{recipient}' isn't a valid email address")]
+    InvalidMailRecipient { recipient: String },
+    #[error(
+        "This server doesn't allow email to these recipients: {addresses}. Use a team, a confirmed email address for an account on this server, or a domain that an administrator allowed."
+    )]
+    UnconfirmedRecipientOutsideDomains { addresses: String },
+    #[error("a mail action can have at most {maximum} recipients")]
+    TooManyMailRecipients { maximum: usize },
+    #[error("the subject template can have at most {maximum} characters")]
+    SubjectTemplateTooLong { maximum: usize },
+    #[error("This action was active less than {} seconds ago. Try again later.", MIN_ACTION_TEST_INTERVAL.as_secs())]
+    TestTooSoon,
     #[error("action with this name already exists")]
     ActionNameTaken,
     #[error("action_type cannot be changed")]
@@ -186,6 +199,10 @@ impl Refusal for TaskRefusal {
             | Self::EvaluationActionHasNoBuildEvents
             | Self::MissingSecret { .. }
             | Self::NoMailRecipients
+            | Self::InvalidMailRecipient { .. }
+            | Self::UnconfirmedRecipientOutsideDomains { .. }
+            | Self::TooManyMailRecipients { .. }
+            | Self::SubjectTemplateTooLong { .. }
             | Self::ActionTypeChange
             | Self::CustomEventsNotAllowed
             | Self::TokenRegenerationNotSupported
@@ -193,6 +210,7 @@ impl Refusal for TaskRefusal {
             | Self::ProvisionSecretMissing
             | Self::OAuthConnectionBaseUrlMissingOrDifferent(_)
             | Self::ProvisionUnsupported(_) => RefusalStatus::UnprocessableEntity,
+            Self::TestTooSoon => RefusalStatus::TooManyRequests,
             Self::ProvisionRefused { .. } => RefusalStatus::BadGateway,
         }
     }
