@@ -25,6 +25,7 @@ const AUDIT_ACTIONS_ON_OWN_ACCOUNT_THAT_CHANGE_ACCESS: &[Action] = &[
     Action::ApiKeyRegenerateSecret,
     Action::ApiKeyDelete,
     Action::SessionRevoke,
+    Action::SshKeyDelete,
 ];
 
 const AUDIT_ACTIONS_THAT_CHANGE_SHARED_RESOURCE_ACCESS: &[Action] = &[
@@ -203,6 +204,20 @@ mod tests {
         assert!(timeout(Duration::from_millis(50), &mut wait).await.is_err());
 
         bus.publish(api_key_revoked_by(caller));
+        assert!(timeout(Duration::from_secs(5), &mut wait).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn deleting_the_own_ssh_key_triggers_the_access_check() {
+        let bus = EventBus::default();
+        let caller = UserId::now_v7();
+        let wait = wait_until_access_check_fails(bus.subscribe(), Some(caller), refused);
+        tokio::pin!(wait);
+
+        bus.publish(Audited {
+            action: Action::SshKeyDelete,
+            ..api_key_revoked_by(caller)
+        });
         assert!(timeout(Duration::from_secs(5), &mut wait).await.is_ok());
     }
 
