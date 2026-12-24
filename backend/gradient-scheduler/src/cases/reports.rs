@@ -4244,6 +4244,72 @@ async fn r60_the_waiting_phase_is_stored_with_the_job_timeline() {
     case.finish().await;
 }
 
+async fn complete_build_after_test_sql(sql: &str) -> (SchedulerCase, String, DispatchedJobId) {
+    use sea_orm::ConnectionTrait as _;
+
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    let a = case.key(A).await;
+    let a1 = claim(&case, W1).await;
+    case.report_building(W1, &a).await;
+    case.commit_nar(output_nar(A, A_OUT)).await;
+    case.db
+        .connection()
+        .execute_unprepared(sql)
+        .await
+        .expect("the trigger is installed");
+    case.complete(W1, &a, a1, vec![span(JobPhase::Build, 0, 900)], 1_000)
+        .await;
+    case.wait_for_timelines().await;
+    (case, a, a1)
+}
+
+#[tokio::test]
+async fn a_timeline_with_refused_phases_still_stores_the_elapsed_time_of_its_job() {
+    let (case, a, a1) = complete_build_after_test_sql(
+        "CREATE FUNCTION refuse_phases() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused'; END $$; \
+         CREATE TRIGGER refuse_phases BEFORE INSERT ON dispatched_job_phase \
+         FOR EACH ROW EXECUTE FUNCTION refuse_phases();",
+    )
+    .await;
+
+    assert_eq!(
+        elapsed(&case, &a).await,
+        vec![(a1, Some(DispatchedJobOutcome::Completed), Some(1_000))]
+    );
+    assert!(case.phases(a1).await.is_empty(), "phases of {a}");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_timeline_that_failed_once_is_written_by_a_later_attempt() {
+    use sea_orm::ConnectionTrait as _;
+
+    let (case, a, a1) = complete_build_after_test_sql(
+        "CREATE FUNCTION refuse_elapsed() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused'; END $$; \
+         CREATE TRIGGER refuse_elapsed BEFORE UPDATE OF worker_elapsed_ms ON dispatched_job \
+         FOR EACH ROW EXECUTE FUNCTION refuse_elapsed();",
+    )
+    .await;
+    assert!(case.phases(a1).await.is_empty(), "phases while refused");
+    case.db
+        .connection()
+        .execute_unprepared("DROP TRIGGER refuse_elapsed ON dispatched_job;")
+        .await
+        .expect("the trigger is removed");
+
+    case.settled().await;
+
+    assert_eq!(
+        elapsed(&case, &a).await,
+        vec![(a1, Some(DispatchedJobOutcome::Completed), Some(1_000))]
+    );
+    assert_eq!(case.phases(a1).await.len(), 1, "phases of {a}");
+    case.finish().await;
+}
+
 async fn retry_after(case: &SchedulerCase, secs: f64) {
     tokio::time::sleep(Duration::from_secs_f64(secs)).await;
     case.requeue_transient_retries().await;

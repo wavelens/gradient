@@ -38,7 +38,7 @@ const FINISHED_CONTINUATION_RESAVE_GRACE_SECS: i64 = 600;
 
 const MAX_COMPLETION_SAVE_ATTEMPTS: i16 = 3;
 
-const MAX_LOST_COMPLETION_REPAIRS_PER_PASS: usize = 3;
+const MAX_LOST_COMPLETION_REPAIRS_PER_PASS: usize = 100;
 
 const DEAD_INSTANCE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -758,10 +758,11 @@ pub(crate) async fn orphaned_dispatch_pass(scheduler: &Scheduler) -> anyhow::Res
         gradient_graph::OrphanCause::WorkerLost,
     )
     .await;
-    for lost in repairs
-        .into_iter()
-        .take(MAX_LOST_COMPLETION_REPAIRS_PER_PASS)
-    {
+    let mut repaired_builds = 0;
+    for lost in repairs {
+        if repaired_builds == MAX_LOST_COMPLETION_REPAIRS_PER_PASS {
+            break;
+        }
         let repaired = scheduler
             .send_transition_and_fetch_substitute_log(Transition::ReapplyClosedDispatchReport {
                 shared_build: lost.shared_build,
@@ -769,8 +770,11 @@ pub(crate) async fn orphaned_dispatch_pass(scheduler: &Scheduler) -> anyhow::Res
                 outcome: lost.outcome,
             })
             .await;
-        if let Err(e) = repaired {
-            warn!(error = %e, shared_build = %lost.shared_build, outcome = ?lost.outcome, "lost build completion repair failed");
+        match repaired {
+            Ok(_) => repaired_builds += 1,
+            Err(e) => {
+                warn!(error = %e, shared_build = %lost.shared_build, outcome = ?lost.outcome, "lost build completion repair failed");
+            }
         }
     }
     scheduler.build_kick.kick();

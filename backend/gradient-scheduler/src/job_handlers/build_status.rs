@@ -28,6 +28,8 @@ use crate::cluster::{Failure, MemberReport};
 use crate::exec_secrets::SecretResolutionError;
 use crate::jobs::{PendingBuildJob, PendingEvalJob, PendingJob};
 
+const MAX_BUILD_PRODUCTS_PER_REPORT: usize = 1_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DispatchedJobCompletion {
     pub dispatched_job: DispatchedJobId,
@@ -126,7 +128,7 @@ impl Scheduler {
         let metrics = self
             .request_limited_build_metrics(worker_id, job_id, metrics, build.job.build.build_cores)
             .await?;
-        remove_build_products_with_control_chars(job_id, &mut outputs);
+        remove_unstorable_build_products(job_id, &mut outputs);
         let uncommitted_input_paths: Vec<String> = outputs
             .iter()
             .map(|output| output.store_path.clone())
@@ -605,9 +607,11 @@ fn continuation_outcome(failure: &Failure) -> ContinuationOutcome {
     }
 }
 
-fn remove_build_products_with_control_chars(job_id: &str, outputs: &mut [BuildOutput]) {
+fn remove_unstorable_build_products(job_id: &str, outputs: &mut [BuildOutput]) {
     let is_storable = |text: &str| !text.contains(char::is_control);
     let mut removed = 0;
+    let mut free = MAX_BUILD_PRODUCTS_PER_REPORT;
+    let mut over_limit = 0;
     for output in outputs {
         let reported = output.products.len();
         output.products.retain(|product| {
@@ -620,7 +624,14 @@ fn remove_build_products_with_control_chars(job_id: &str, outputs: &mut [BuildOu
             .into_iter()
             .all(|text| is_storable(text))
         });
-        removed += reported - output.products.len();
+        let storable = output.products.len();
+        removed += reported - storable;
+        output.products.truncate(free);
+        free -= output.products.len();
+        over_limit += storable - output.products.len();
+    }
+    if over_limit > 0 {
+        warn!(%job_id, over_limit, limit = MAX_BUILD_PRODUCTS_PER_REPORT, "Build products in the build report exceed the limit. The server discarded the rest.");
     }
     if removed > 0 {
         warn!(%job_id, removed, "Discarded build products with control characters in their text. The database cannot store them.");
@@ -650,8 +661,38 @@ mod build_product_tests {
             nar_hash: None,
         }];
 
-        remove_build_products_with_control_chars("build:a", &mut outputs);
+        remove_unstorable_build_products("build:a", &mut outputs);
 
         assert_eq!(outputs[0].products, vec![product("manual.pdf")]);
+    }
+
+    #[test]
+    fn products_over_the_limit_of_one_report_are_removed() {
+        let output = |name: &str, products: usize| BuildOutput {
+            products: (0..products)
+                .map(|i| BuildProduct {
+                    file_type: "file".into(),
+                    subtype: "doc".into(),
+                    name: format!("{name}-{i}"),
+                    path: "/nix/store/a/file".into(),
+                    size: None,
+                })
+                .collect(),
+            name: name.into(),
+            store_path: "/nix/store/a".into(),
+            hash: String::new(),
+            nar_size: None,
+            nar_hash: None,
+        };
+        let mut outputs = vec![
+            output("out", MAX_BUILD_PRODUCTS_PER_REPORT - 1),
+            output("doc", 5),
+            output("man", 5),
+        ];
+
+        remove_unstorable_build_products("build:a", &mut outputs);
+
+        let kept: Vec<usize> = outputs.iter().map(|o| o.products.len()).collect();
+        assert_eq!(kept, [MAX_BUILD_PRODUCTS_PER_REPORT - 1, 1, 0]);
     }
 }

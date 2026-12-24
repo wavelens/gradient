@@ -5,28 +5,39 @@
  */
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{NaiveDateTime, SubsecRound};
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{EntityTrait, IntoActiveModel};
+use sea_orm::{DbErr, EntityTrait, IntoActiveModel};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
 
-use gradient_db::WorkerDb;
 use gradient_db::derivation_dependencies::fill_build_metric_row_after_upload;
 use gradient_db::scheduling::assignment_record::shared_build_of_key;
 use gradient_db::scheduling::job_timeline::{QueuedJobTimeline, write_finished_timelines};
+use gradient_db::{WorkerDb, is_retryable_connection_failure};
 use gradient_entity::dispatched_job::{
     DispatchedJobKind, DispatchedJobOutcome, Model as MDispatchedJob,
 };
 use gradient_entity::dispatched_job_phase::Model as MDispatchedJobPhase;
 use gradient_entity::ids::{DispatchedJobId, DispatchedJobPhaseId};
 use gradient_types::*;
+use gradient_util::shutdown::Shutdown;
 use gradient_wire::types::{BuildFailureKind, JobPhase, JobPhaseSpan};
 
 use crate::Scheduler;
 
 const MAX_TIMELINES_PER_TRANSACTION: usize = 256;
+const WRITE_RETRY_WAITS: [Duration; 7] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EvalPhaseTotals {
@@ -147,6 +158,7 @@ impl Scheduler {
             self.db.shutdown.spawn(write_queued_timelines(
                 Arc::clone(&writer.receiver),
                 self.db.worker_db.clone(),
+                self.db.shutdown.clone(),
             ));
         }
     }
@@ -155,6 +167,7 @@ impl Scheduler {
         write_queued_timelines(
             Arc::clone(&self.timeline_batch_writer.receiver),
             self.db.worker_db.clone(),
+            self.db.shutdown.clone(),
         )
         .await;
     }
@@ -164,6 +177,7 @@ impl Scheduler {
 async fn write_queued_timelines(
     receiver: Arc<Mutex<mpsc::UnboundedReceiver<QueuedJobTimeline>>>,
     db: WorkerDb,
+    shutdown: Shutdown,
 ) {
     let mut receiver = receiver.lock().await;
     let mut unwritten = receiver.len();
@@ -175,17 +189,88 @@ async fn write_queued_timelines(
             return;
         }
         unwritten -= batch.len();
-        match write_finished_timelines(&db, &batch).await {
-            Ok(closed) => {
-                for row in &closed {
-                    record_closed_job_timeline(&db, row, &batch).await;
-                }
+        let failed = write_job_timelines(&db, batch).await;
+        if !failed.is_empty() {
+            shutdown.spawn(retry_job_timeline_writes(
+                db.clone(),
+                shutdown.clone(),
+                failed,
+            ));
+        }
+    }
+}
+
+async fn retry_job_timeline_writes(
+    db: WorkerDb,
+    shutdown: Shutdown,
+    mut unwritten: Vec<QueuedJobTimeline>,
+) {
+    for wait in WRITE_RETRY_WAITS {
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = shutdown.cancelled() => {}
+        }
+        unwritten = write_job_timelines(&db, unwritten).await;
+        if unwritten.is_empty() {
+            return;
+        }
+        if shutdown.is_cancelled() {
+            break;
+        }
+    }
+    warn!(
+        timelines = unwritten.len(),
+        "Discard job timelines after the last failed attempt."
+    );
+}
+
+async fn write_job_timelines(
+    db: &WorkerDb,
+    batch: Vec<QueuedJobTimeline>,
+) -> Vec<QueuedJobTimeline> {
+    let Err(e) = write_finished_timelines_and_metrics(db, &batch).await else {
+        return Vec::new();
+    };
+    let error = anyhow::Error::new(e);
+    if is_retryable_connection_failure(&error) {
+        warn!(timelines = batch.len(), %error, "Job timeline write failed. The server retries later.");
+        return batch;
+    }
+
+    warn!(timelines = batch.len(), %error, "The write of the batch of job timelines failed. Each timeline has its own transaction now.");
+    let mut unwritten = Vec::new();
+    for timeline in batch {
+        let Err(error) =
+            write_finished_timelines_and_metrics(db, std::slice::from_ref(&timeline)).await
+        else {
+            continue;
+        };
+        let without_phases = QueuedJobTimeline {
+            phases: Vec::new(),
+            ..timeline.clone()
+        };
+        match write_finished_timelines_and_metrics(db, &[without_phases]).await {
+            Ok(()) => {
+                warn!(dispatch = %timeline.dispatched_job, %error, "Writing the phases of the job timeline failed. The server then closed the job without phases.");
             }
-            Err(e) => {
-                warn!(timelines = batch.len(), error = %e, "Failed to write a batch of job timelines. Discard the batch.");
+            Err(error) => {
+                warn!(dispatch = %timeline.dispatched_job, %error, "Job timeline write failed. The server retries later.");
+                unwritten.push(timeline);
             }
         }
     }
+    unwritten
+}
+
+async fn write_finished_timelines_and_metrics(
+    db: &WorkerDb,
+    timelines: &[QueuedJobTimeline],
+) -> Result<(), DbErr> {
+    let closed = write_finished_timelines(db, timelines).await?;
+    for row in &closed {
+        record_closed_job_timeline(db, row, timelines).await;
+    }
+    Ok(())
 }
 
 async fn record_closed_job_timeline(
