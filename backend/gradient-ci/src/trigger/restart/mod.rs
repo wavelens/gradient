@@ -39,7 +39,8 @@ pub async fn trigger_evaluation_retry<C>(
 where
     C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
 {
-    if !prev_eval.concurrent {
+    let runs_beside_others = prev_eval.concurrent && prev_eval.kind != EvaluationKind::InputUpdate;
+    if !runs_beside_others {
         ensure_no_active_evaluation(db, task.id, &prev_eval.branch).await?;
     }
 
@@ -79,7 +80,8 @@ where
             true => EvaluationKind::InputUpdate,
             false => EvaluationKind::Retry,
         },
-        concurrent: prev_eval.concurrent || retry_walks_after_input_update,
+        concurrent: runs_beside_others || retry_walks_after_input_update,
+        parent_exec_job: prev_eval.parent_exec_job,
         previous: Some(prev_eval.id),
         created_at: now,
         updated_at: now,

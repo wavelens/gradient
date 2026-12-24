@@ -1142,6 +1142,48 @@ async fn retry_and_drv_recovery_keep_the_generated_flake_and_its_channel_pins() 
 }
 
 #[tokio::test]
+async fn two_build_requests_of_one_task_can_be_retried_at_the_same_time() {
+    use gradient_fixtures::shape::shape;
+
+    let first = EvaluationId::now_v7();
+    let second = EvaluationId::now_v7();
+    let db = shape()
+        .evaluation(first)
+        .evaluation_status(EvaluationStatus::Failed)
+        .evaluation_option(|e| (e.concurrent, e.building_started_at) = (true, None))
+        .evaluation(second)
+        .same_task_as(first)
+        .evaluation_status(EvaluationStatus::Failed)
+        .evaluation_option(|e| (e.concurrent, e.building_started_at) = (true, None))
+        .into_database()
+        .await;
+    let conn = db.connection();
+    let task = db
+        .find::<gradient_entity::task::Entity>(db.task_of(first).await)
+        .await
+        .expect("the task");
+
+    for previous in [first, second] {
+        let previous = db
+            .find::<evaluation::Entity>(previous)
+            .await
+            .expect("the previous evaluation");
+        let retry = trigger_evaluation_retry(
+            &conn,
+            &task,
+            &previous,
+            gradient_fixtures::rows::user().id,
+            EvaluationId::now_v7(),
+        )
+        .await
+        .expect("the retry is created");
+        assert!(retry.concurrent);
+        assert_eq!(retry.status, EvaluationStatus::Queued);
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn drv_recovery_skips_aborted_report() {
     use gradient_fixtures::shape::shape;
 
