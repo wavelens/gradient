@@ -999,6 +999,7 @@ export interface DeliveryListItem {
   error_message?: string | null;
   duration_ms: number;
   delivered_at: string;
+  can_resend?: boolean;
 }
 
 export interface DeliveryListItem_TaskActionDeliveryId {
@@ -1009,6 +1010,7 @@ export interface DeliveryListItem_TaskActionDeliveryId {
   error_message?: string | null;
   duration_ms: number;
   delivered_at: string;
+  can_resend?: boolean;
 }
 
 export interface DeliveryListItem_WebhookDeliveryId {
@@ -1019,6 +1021,7 @@ export interface DeliveryListItem_WebhookDeliveryId {
   error_message?: string | null;
   duration_ms: number;
   delivered_at: string;
+  can_resend?: boolean;
 }
 
 export type DeliveryResult = "queued" | "skipped" | "no_matching_task" | "ignored" | "refused";
@@ -3234,6 +3237,7 @@ export interface TaskCommitStatusPostAttempt {
   response_status?: number | null;
   error_message?: string | null;
   delivered_at: string;
+  can_resend?: boolean;
 }
 
 export type TaskCommitStatusPostAttemptId = string;

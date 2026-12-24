@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ChangeDetectionStrategy, Component, input } from '@angular/core';
-import { BadgeComponent, type BadgeSeverity } from '@gradient/ui/ui';
+import { ChangeDetectionStrategy, Component, input, output } from '@angular/core';
+import { BadgeComponent, ButtonComponent, type BadgeSeverity } from '@gradient/ui/ui';
 import { RelativeTimePipe, ServerTimestampToLocalDateTimePipe } from '@shared/text';
 
 export interface StepHistoryLine {
@@ -14,12 +14,13 @@ export interface StepHistoryLine {
   severity: BadgeSeverity;
   text: string;
   at: string;
+  canResend?: boolean;
 }
 
 @Component({
   selector: 'app-step-history-list',
   standalone: true,
-  imports: [BadgeComponent, RelativeTimePipe, ServerTimestampToLocalDateTimePipe],
+  imports: [BadgeComponent, ButtonComponent, RelativeTimePipe, ServerTimestampToLocalDateTimePipe],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <ul>
@@ -28,6 +29,10 @@ export interface StepHistoryLine {
           <gr-badge [severity]="line.severity">{{ line.label }}</gr-badge>
           <span class="history-text">{{ line.text }}</span>
           <span class="text-secondary history-time" [title]="line.at | serverDate">{{ line.at | relativeTime }}</span>
+          @if (line.canResend) {
+            <button grButton size="small" label="Send again" severity="secondary" [loading]="resendingId() === line.id"
+              [disabled]="resendingId() !== null" (click)="resend.emit(line.id)"></button>
+          }
         </li>
       }
     </ul>
@@ -44,4 +49,6 @@ export interface StepHistoryLine {
 })
 export class StepHistoryListComponent {
   lines = input.required<StepHistoryLine[]>();
+  resendingId = input<string | null>(null);
+  resend = output<string>();
 }

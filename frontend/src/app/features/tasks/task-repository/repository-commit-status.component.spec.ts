@@ -129,4 +129,30 @@ describe('RepositoryCommitStatusComponent', () => {
     expect(history).toHaveLength(1);
     expect(history[0].textContent).toContain('Failed with HTTP 500');
   });
+
+  it('sends the newest and an earlier failed status again', () => {
+    const resendFailedCommitStatus = vi.fn(() => of(null));
+    const { el, fixture, notify } = render(
+      {
+        report_status: true,
+        chain: { ...linked, commit_status: { state: 'failing', detail: 'HTTP 500', at: '2026-05-23T10:00:00' } },
+        status_posts: [
+          { ...post('2026-05-23T10:00:00', false), can_resend: true },
+          { ...post('2026-05-22T10:00:00', false), can_resend: true },
+          post('2026-05-21T10:00:00', false),
+        ],
+      },
+      { resendFailedCommitStatus },
+    );
+    const buttons = () => Array.from(el.querySelectorAll('button')).filter((b) => b.textContent?.includes('Send again'));
+    expect(buttons()).toHaveLength(2);
+    buttons()[0].click();
+    fixture.detectChanges();
+    buttons()[1].click();
+    expect(resendFailedCommitStatus.mock.calls).toEqual([
+      ['acme', 'app', '2026-05-23T10:00:00'],
+      ['acme', 'app', '2026-05-22T10:00:00'],
+    ]);
+    expect(notify.success).toHaveBeenCalledTimes(2);
+  });
 });

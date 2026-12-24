@@ -7,6 +7,7 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { Observable, Subject, of, throwError } from 'rxjs';
 import { ApiError } from '@core/services/api.service';
+import { NotifyService } from '@core/services/notify.service';
 import {
   OutgoingWebhookDeliveryListDialog,
   RecordedOutgoingDelivery,
@@ -31,13 +32,17 @@ function render(
 ) {
   const loadDeliveryPage = vi.fn(page);
   const loadDeliveryDetail = vi.fn(detail);
-  TestBed.configureTestingModule({ imports: [OutgoingWebhookDeliveryListDialog] });
+  const notify = { success: vi.fn(), failure: vi.fn() };
+  TestBed.configureTestingModule({
+    imports: [OutgoingWebhookDeliveryListDialog],
+    providers: [{ provide: NotifyService, useValue: notify }],
+  });
   const fixture: ComponentFixture<OutgoingWebhookDeliveryListDialog> = TestBed.createComponent(OutgoingWebhookDeliveryListDialog);
   fixture.componentRef.setInput('webhookOrTaskActionDisplayName', 'ci');
   fixture.componentRef.setInput('loadDeliveryPage', loadDeliveryPage);
   fixture.componentRef.setInput('loadDeliveryDetail', loadDeliveryDetail);
   fixture.detectChanges();
-  return { fixture, loadDeliveryPage, loadDeliveryDetail };
+  return { fixture, loadDeliveryPage, loadDeliveryDetail, notify };
 }
 
 const rows = () => Array.from(document.querySelectorAll<HTMLButtonElement>('.gr-dialog .delivery'));
@@ -117,6 +122,28 @@ describe('OutgoingWebhookDeliveryListDialog', () => {
     expect(footerButton('Next').disabled).toBe(true);
     footerButton('Previous').click();
     expect(loadDeliveryPage).toHaveBeenLastCalledWith(51, 0);
+  });
+
+  it('sends a failed delivery again and reloads the list, only if the reader may do that', () => {
+    const { fixture, loadDeliveryPage, notify } = render(
+      () => of([failed]),
+      (id) => of({ ...failed, id, can_resend: true, request_body: '{}', response_body: null }),
+    );
+    const sendAgain = () =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>('.gr-dialog .detail button')).find((b) => b.textContent?.includes('Send again'));
+    rows()[0].click();
+    fixture.detectChanges();
+    expect(sendAgain()).toBeUndefined();
+
+    const resend = vi.fn(() => of(null));
+    fixture.componentRef.setInput('resendFailedDelivery', resend);
+    fixture.detectChanges();
+    sendAgain()!.click();
+    fixture.detectChanges();
+    expect(resend).toHaveBeenCalledWith('d1');
+    expect(notify.success).toHaveBeenCalled();
+    expect(loadDeliveryPage).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('.gr-dialog .detail')).toBeNull();
   });
 
   it('offers no next page when exactly 50 deliveries exist', () => {

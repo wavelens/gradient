@@ -42,9 +42,13 @@ const EARLIER_POSTS_SHOWN = 4;
             @if (step().at; as at) {
               <span class="text-secondary" [title]="at | serverDate">{{ at | relativeTime }}</span>
             }
+            @if (resendableAttempt(); as post) {
+              <button grButton size="small" label="Send again" severity="secondary" [loading]="resendingId() === post.id"
+                [disabled]="resendingId() !== null" (click)="resendCommitStatus(post.id)" data-testid="resend-status-report"></button>
+            }
           </p>
           @if (earlierPosts().length > 0) {
-            <app-step-history-list [lines]="earlierPosts()" />
+            <app-step-history-list [lines]="earlierPosts()" [resendingId]="resendingId()" (resend)="resendCommitStatus($event)" />
           }
         }
       }
@@ -71,19 +75,26 @@ export class RepositoryCommitStatusComponent {
   reportStatus = linkedSignal(() => this.state().report_status);
   savingReportStatus = signal(false);
   testingStatusReport = signal(false);
+  resendingId = signal<string | null>(null);
 
   step = computed(() => this.state().chain.commit_status);
   applies = computed(() => this.state().chain.connection.state === 'ok' && !!this.state().git_host_connection?.reports_status);
   testIsPrimary = computed(() => this.hasPrimaryAction() && this.step().action?.type === 'test_status_report');
+  private isStatusLineNewestAttempt = computed(() => this.state().status_posts[0]?.delivered_at === this.step().at);
+  resendableAttempt = computed(() => {
+    const newest = this.state().status_posts[0];
+    return this.isStatusLineNewestAttempt() && newest?.can_resend ? newest : null;
+  });
   earlierPosts = computed<StepHistoryLine[]>(() => {
     const posts = this.state().status_posts;
-    const earlier = posts[0]?.delivered_at === this.step().at ? posts.slice(1) : posts;
+    const earlier = this.isStatusLineNewestAttempt() ? posts.slice(1) : posts;
     return earlier.slice(0, EARLIER_POSTS_SHOWN).map((post) => ({
       id: post.id,
       label: eventNameToReadableText(post.event),
       severity: post.success ? 'success' : 'danger',
       text: statusPostSummary(post),
       at: post.delivered_at,
+      canResend: post.can_resend,
     }));
   });
 
@@ -100,6 +111,23 @@ export class RepositoryCommitStatusComponent {
         this.savingReportStatus.set(false);
         this.reportStatus.set(this.state().report_status);
         this.notify.failure('Failed to save commit status setting for task', error);
+      },
+    });
+  }
+
+  resendCommitStatus(id: string): void {
+    if (this.resendingId()) return;
+    this.resendingId.set(id);
+    this.tasks.resendFailedCommitStatus(this.project(), this.task(), id).subscribe({
+      next: () => {
+        this.resendingId.set(null);
+        this.notify.success('Commit status queued');
+        this.changed.emit();
+      },
+      error: (error: unknown) => {
+        this.resendingId.set(null);
+        this.notify.failure('Failed to send the commit status again', error);
+        this.changed.emit();
       },
     });
   }

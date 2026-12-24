@@ -38,6 +38,10 @@
                 @if (detail.error_message) {
                   <p class="error">{{ detail.error_message }}</p>
                 }
+                @if (resendFailedDelivery() && detail.can_resend) {
+                  <button grButton type="button" size="small" label="Send again" icon="send" severity="secondary"
+                    [loading]="resendingId() === d.id" [disabled]="resendingId() !== null" (click)="resendDelivery(d.id)"></button>
+                }
                 <details><summary>Request body</summary><pre>{{ formatBodyAsIndentedJsonIfJson(detail.request_body) }}</pre></details>
                 @if (detail.response_body) {
                   <details><summary>Response body</summary><pre>{{ formatBodyAsIndentedJsonIfJson(detail.response_body) }}</pre></details>

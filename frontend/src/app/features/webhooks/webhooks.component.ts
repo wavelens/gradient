@@ -142,6 +142,7 @@ export class WebhooksComponent implements OnInit {
       name: hook.name,
       page: (limit: number, offset: number) => this.service.deliveries(this.scope, hook.id, limit, offset),
       detail: (deliveryId: string) => this.service.delivery(this.scope, hook.id, deliveryId),
+      resend: (deliveryId: string) => this.service.resendDelivery(this.scope, hook.id, deliveryId),
     };
   });
 

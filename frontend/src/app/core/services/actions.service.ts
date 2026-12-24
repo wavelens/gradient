@@ -61,4 +61,8 @@ export class ActionsService {
   getDelivery(project: string, proj: string, actionId: string, deliveryId: string): Observable<DeliveryDetail_TaskActionDeliveryId> {
     return this.api.get<DeliveryDetail_TaskActionDeliveryId>(apiPath`${this.base(project, proj)}/${actionId}/deliveries/${deliveryId}`);
   }
+
+  resendDelivery(project: string, proj: string, actionId: string, deliveryId: string): Observable<null> {
+    return this.api.post<null>(`${this.base(project, proj)}/${actionId}/deliveries/${deliveryId}/resend`);
+  }
 }

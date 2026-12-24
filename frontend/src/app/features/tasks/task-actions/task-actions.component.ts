@@ -124,6 +124,9 @@ export class TaskActionsComponent implements OnInit {
       name: this.actions().find((action) => action.id === actionId)?.name ?? '',
       page: (limit: number, offset: number) => this.actionsService.listDeliveries(this.projectName, this.taskName, actionId, limit, offset),
       detail: (deliveryId: string) => this.actionsService.getDelivery(this.projectName, this.taskName, actionId, deliveryId),
+      resend: this.accessSvc.shouldDisableInput(this.triggerAccess())
+        ? null
+        : (deliveryId: string) => this.actionsService.resendDelivery(this.projectName, this.taskName, actionId, deliveryId),
     };
   });
 

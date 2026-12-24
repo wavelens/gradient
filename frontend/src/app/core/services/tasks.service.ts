@@ -152,6 +152,10 @@ export class TasksService {
     return this.api.patch<TaskRepositoryResponse>(apiPath`tasks/${project}/${task}/repository`, body);
   }
 
+  resendFailedCommitStatus(project: string, task: string, id: string): Observable<null> {
+    return this.api.post<null>(`tasks/${project}/${task}/repository/status-posts/${id}/resend`);
+  }
+
   postPendingTestCommitStatus(project: string, task: string): Observable<TaskCommitStatusPostAttempt> {
     return this.api.post<TaskCommitStatusPostAttempt>(apiPath`tasks/${project}/${task}/repository/status-test`);
   }
