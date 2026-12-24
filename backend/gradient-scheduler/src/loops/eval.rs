@@ -587,6 +587,43 @@ impl EvalAssignMaps {
                 });
         }
 
+        let fork_pr_pin_evaluations: Vec<(EvaluationId, ProjectId)> = evals
+            .iter()
+            .filter(|eval| {
+                !eval.allows_project_credentials_and_privileged_actions
+                    && !locked_channel_pins.contains_key(&eval.id)
+            })
+            .filter_map(|eval| Some((eval.id, *projects.get(&eval.task?)?)))
+            .filter(|(_, project)| nix_channels.contains_key(project))
+            .collect();
+        let pin_project_ids: Vec<ProjectId> = fork_pr_pin_evaluations
+            .iter()
+            .map(|(_, project)| *project)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let newest_pins = gradient_db::evaluation_channel_pins::list_newest_pins_for_projects(
+            db,
+            &pin_project_ids,
+        )
+        .await?;
+        for (evaluation, project) in fork_pr_pin_evaluations {
+            let mut channels = nix_channels[&project].clone();
+            for channel in &mut channels {
+                channel.pin = newest_pins
+                    .iter()
+                    .find(|pin| {
+                        pin.project == project && pin.name == channel.name && pin.url == channel.url
+                    })
+                    .map(|pin| NixChannelPin {
+                        locked_url: pin.locked_url.clone(),
+                        nar_hash: pin.nar_hash.clone(),
+                        last_modified: pin.last_modified,
+                    });
+            }
+            locked_channel_pins.insert(evaluation, channels);
+        }
+
         Ok(Self {
             commits,
             sidecars,
@@ -1021,9 +1058,16 @@ mod eval_source_tests {
         use sea_orm::{ActiveModelTrait, Set};
 
         let (enabled, disabled) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let unapproved = EvaluationId::now_v7();
         let db = gradient_fixtures::shape::shape()
             .evaluation(enabled)
             .evaluation(disabled)
+            .evaluation(unapproved)
+            .same_task_as(enabled)
+            .evaluation_option(|e| {
+                e.concurrent = true;
+                e.allows_project_credentials_and_privileged_actions = false;
+            })
             .into_database()
             .await;
         let conn = db.connection();
@@ -1072,7 +1116,7 @@ mod eval_source_tests {
         .await
         .expect("the channel pin is written");
         let mut evaluations = Vec::new();
-        for id in [enabled, disabled] {
+        for id in [enabled, disabled, unapproved] {
             evaluations.push(
                 db.find::<evaluation::Entity>(id)
                     .await
@@ -1095,7 +1139,10 @@ mod eval_source_tests {
         );
         assert_eq!(
             maps.locked_channel_pins,
-            HashMap::from([(enabled, vec![channel(Some(pin))])])
+            HashMap::from([
+                (enabled, vec![channel(Some(pin.clone()))]),
+                (unapproved, vec![channel(Some(pin))]),
+            ])
         );
         db.finish().await;
     }

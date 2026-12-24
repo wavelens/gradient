@@ -151,6 +151,41 @@ async fn an_unpinned_nix_channel_of_the_job_is_fetched_with_pure_eval_off() {
 }
 
 #[tokio::test]
+async fn an_unpinned_nix_channel_of_an_unapproved_fork_is_refused() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).mark_not_allowed_project_credentials()).await;
+    enable_project_nix_channel(&case, e1).await;
+    evaluating(&case, W1, e1).await;
+    case.connect(W2, w_network_secrets().slots(2)).await;
+    case.job_limit(W2, JobKind::Build, 2).await;
+
+    case.input_request(
+        W1,
+        &eval_key(e1),
+        "r1",
+        &unpinned_tarball_request(NIX_CHANNEL_URL),
+    )
+    .await;
+    let answers = case.signals(W1);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SessionSignal::InputResult {
+                request_id,
+                outcome: InputOutcome::Failed { .. },
+                ..
+            }] if request_id == "r1"
+        ),
+        "after 1: W1 gets a refusal, got {answers:?}"
+    );
+    assert_eq!(fetches_of(&case, &[W2]), vec![], "after 1: no fetch");
+    assert_eq!(case.input_waits(), 0, "after 1: no wait opened");
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn unlocked_tarballs_outside_the_unpinned_nix_channels_of_the_job_keep_pure_eval_on() {
     use gradient_entity::evaluation_channel_pin;
 

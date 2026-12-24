@@ -131,6 +131,7 @@ A trigger for a Nix channel can start an evaluation of an unchanged commit on a 
 
 - Evaluations record the exact tarball for every channel, with the locked URL, NAR hash and last modified time.
 - Retries of an evaluation reuse that pin. New evaluations re-resolve every channel.
+- Unapproved fork pull requests reuse the newest pins of the project's other evaluations. Such evaluations fail if the project has no pin for a channel yet.
 - Channel servers such as channels.nixos.org respond with redirects and immutable link headers. Locks use that immutable URL in place of the moving channel URL.
 
 ## Limits

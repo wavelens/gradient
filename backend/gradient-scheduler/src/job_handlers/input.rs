@@ -172,6 +172,12 @@ impl Scheduler {
             .unpinned_tarball_url
             .as_deref()
             .is_some_and(|url| has_unpinned_channel_url(&job.job, url));
+        if needs_pure_eval_off && !allowed {
+            let message = "An unapproved fork pull request can't resolve a Nix channel without a pin. Start an evaluation of the task's own branch first, then restart this evaluation.".to_owned();
+            self.answer_inputs(vec![waiter], InputOutcome::Failed { message })
+                .await;
+            return Ok(());
+        }
         let fetch_key = match needs_pure_eval_off {
             true => format!("pure-eval-off/{fetch_key}"),
             false => fetch_key,
