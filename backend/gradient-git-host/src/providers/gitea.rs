@@ -66,7 +66,7 @@ impl GitHostProvider for GiteaProvider {
             "pull_request" => WebhookEventKind::PullRequest,
             "release" => WebhookEventKind::Release,
             "issue_comment" | "pull_request_comment" => WebhookEventKind::Comment,
-            "pull_request_review" => WebhookEventKind::Review,
+            "pull_request_review" | "pull_request_approved" => WebhookEventKind::Review,
             other => WebhookEventKind::Unknown(other.to_string()),
         }
     }
@@ -105,5 +105,13 @@ mod tests {
             p.classify_event("pull_request_comment"),
             WebhookEventKind::Comment
         ));
+    }
+
+    #[test]
+    fn classifies_both_names_of_an_approving_review_as_review() {
+        let p = GiteaProvider::new(GitHostType::Gitea);
+        for event in ["pull_request_approved", "pull_request_review"] {
+            assert!(matches!(p.classify_event(event), WebhookEventKind::Review));
+        }
     }
 }
