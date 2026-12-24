@@ -13574,6 +13574,18 @@ paths:
         required: false
         schema:
           type: string
+          enum:
+          - active
+          - terminal
+          - Queued
+          - EvaluatingFlake
+          - EvaluatingDerivation
+          - Building
+          - Waiting
+          - Completed
+          - Failed
+          - Aborted
+          - Fetching
       - name: attr
         in: query
         required: false

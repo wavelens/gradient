@@ -67,6 +67,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
+use utoipa::openapi::schema::{Object, ObjectBuilder, Type};
 
 #[derive(Deserialize, Default, utoipa::ToSchema)]
 pub struct EvaluateRequest {
@@ -650,6 +651,7 @@ pub struct EvaluationsQuery {
     pub limit: Option<u64>,
     pub before: Option<EvaluationId>,
     pub commit: Option<String>,
+    #[param(schema_with = status_query_schema)]
     pub status: Option<String>,
     pub attr: Option<String>,
     pub evaluation_ids: Option<String>,
@@ -726,6 +728,19 @@ fn parse_attr_filter(attr: &str) -> WebResult<&str> {
     }
 
     Ok(attr)
+}
+
+fn status_query_schema() -> Object {
+    let names = EvaluationStatus::iter().map(|status| format!("{status:?}"));
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .enum_values(Some(
+            ["active", "terminal"]
+                .map(str::to_owned)
+                .into_iter()
+                .chain(names),
+        ))
+        .build()
 }
 
 fn parse_status_filter(raw: &str) -> WebResult<Vec<EvaluationStatus>> {
