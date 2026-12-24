@@ -337,7 +337,7 @@ impl SchedulerCase {
         let rows = self.claim_due_trigger_fires().await;
         let fired = rows.len();
         for row in rows {
-            let outcome = match self.fire_payload(&row.payload).await {
+            let outcome = match self.fire_payload(&row.payload, row.attempts).await {
                 Ok(()) => Outcome::Delivered,
                 Err(e) => Outcome::Retry(format!("{e:#}")),
             };
@@ -350,16 +350,20 @@ impl SchedulerCase {
     }
 
     pub async fn deliver_trigger_fire_again(&self, row: &pending_delivery::Model) {
-        self.fire_payload(&row.payload)
+        self.fire_payload(&row.payload, row.attempts)
             .await
             .expect("the firing applies");
         self.settled().await;
     }
 
-    async fn fire_payload(&self, payload: &serde_json::Value) -> anyhow::Result<()> {
+    async fn fire_payload(
+        &self,
+        payload: &serde_json::Value,
+        failed_tries: i32,
+    ) -> anyhow::Result<()> {
         let fire: TriggerFire =
             serde_json::from_value(payload.clone()).expect("a trigger fire payload");
-        crate::trigger_firing::fire(&self.scheduler, &fire).await
+        crate::trigger_firing::fire(&self.scheduler, &fire, failed_tries).await
     }
 
     async fn claim_due_trigger_fires(&self) -> Vec<pending::PendingDelivery> {

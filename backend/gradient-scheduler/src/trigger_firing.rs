@@ -13,6 +13,7 @@ use gradient_types::TaskTriggerId;
 use gradient_types::triggers::next_poll_time_with_jitter;
 
 pub(crate) const HEAD_RESOLVE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const MAX_CHECK_ATTEMPTS: i32 = 5;
 const SKIPPED_EVALUATION_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(crate) fn polling_due(
@@ -112,7 +113,11 @@ pub(crate) async fn fire_once(db: &DbContext) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn fire(scheduler: &Scheduler, fire: &TriggerFire) -> anyhow::Result<()> {
+pub async fn fire(
+    scheduler: &Scheduler,
+    fire: &TriggerFire,
+    failed_tries: i32,
+) -> anyhow::Result<()> {
     let Some((trig, task, cfg)) = load_pending_firing(&scheduler.db.worker_db, fire).await? else {
         return Ok(());
     };
@@ -139,6 +144,15 @@ pub async fn fire(scheduler: &Scheduler, fire: &TriggerFire) -> anyhow::Result<(
     .await
     {
         warn!(error = %e, task = %task.name, "Failed to record the repository fetch result");
+    }
+    if let Err(failure) = &resolved
+        && retries_failed_check(&cfg)
+        && failed_tries < MAX_CHECK_ATTEMPTS
+    {
+        anyhow::bail!(
+            "The repository check of the trigger failed: {}",
+            failure.reason
+        );
     }
     let rate_limit_reset_at = match (&resolved, &cfg) {
         (
@@ -486,6 +500,13 @@ pub(crate) async fn apply_to_task(
         }
     }
     outcome.ok()
+}
+
+fn retries_failed_check(cfg: &TriggerConfig) -> bool {
+    matches!(
+        cfg,
+        TriggerConfig::Time { .. } | TriggerConfig::PostRequest { .. }
+    )
 }
 
 fn trigger_config_honors_skip_marker(cfg: &TriggerConfig) -> bool {

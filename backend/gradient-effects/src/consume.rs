@@ -662,7 +662,7 @@ async fn fire_trigger(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
     let fire: TriggerFire =
         serde_json::from_value(row.payload.clone()).context("decode a stored trigger fire")?;
 
-    gradient_scheduler::trigger_firing::fire(ctx.scheduler(), &fire).await
+    gradient_scheduler::trigger_firing::fire(ctx.scheduler(), &fire, row.attempts).await
 }
 
 async fn deliver_action(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {

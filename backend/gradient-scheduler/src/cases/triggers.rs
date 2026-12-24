@@ -1775,6 +1775,41 @@ async fn t29_second_poll_to_docs_only_head_outside_include_path_creates_no_evalu
 }
 
 #[tokio::test]
+async fn a_failed_repository_check_of_a_cron_trigger_is_retried_until_the_last_attempt() {
+    let (e0, t1) = (EvaluationId::now_v7(), TaskTriggerId::now_v7());
+    let case = SchedulerCase::start(
+        shape()
+            .evaluation(e0)
+            .evaluation_status(EvaluationStatus::Completed)
+            .repository("/nonexistent/repository")
+            .trigger(
+                t1,
+                TriggerType::Time,
+                serde_json::json!({ "cron": "0 * * * * *", "branch": "main" }),
+                true,
+                None,
+            ),
+    )
+    .await;
+    case.fire_once().await;
+    assert_eq!(case.deliver_trigger_fires().await, 1);
+    assert_eq!(case.trigger(t1).await.last_fired_at, None);
+
+    case.scheduler
+        .db
+        .worker_db
+        .execute_unprepared(&format!(
+            "UPDATE pending_delivery SET attempts = {}, next_attempt_at = created_at",
+            crate::trigger_firing::MAX_CHECK_ATTEMPTS
+        ))
+        .await
+        .expect("the last attempt is due");
+    assert_eq!(case.deliver_trigger_fires().await, 1);
+    assert!(case.trigger(t1).await.last_fired_at.is_some());
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn t30_a_post_request_while_a_firing_is_in_flight_creates_another_firing_at_the_newer_commit()
 {
     let (e0, t1) = (EvaluationId::now_v7(), TaskTriggerId::now_v7());
@@ -1825,7 +1860,7 @@ async fn t30_a_post_request_while_a_firing_is_in_flight_creates_another_firing_a
     let [in_flight] = claimed.as_slice() else {
         panic!("after 1: a single claimed firing, got {claimed:?}");
     };
-    crate::trigger_firing::fire(&case.scheduler, &fire)
+    crate::trigger_firing::fire(&case.scheduler, &fire, 0)
         .await
         .expect("the firing applies");
     let c2 = repo.commit("c2");
