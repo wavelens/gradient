@@ -317,6 +317,7 @@ struct SharedProbeOutcome {
     latency_ms: f64,
     kind: SampleKind,
     hit: Option<(CachedPath, String)>,
+    request_sent: bool,
 }
 
 struct InFlightSlotGuard {
@@ -383,6 +384,7 @@ async fn fetch_and_verify_upstream_narinfo(
                 latency_ms: permit_wait.elapsed().as_secs_f64() * 1000.0,
                 kind: SampleKind::Error,
                 hit: None,
+                request_sent: false,
             };
         }
     };
@@ -416,28 +418,33 @@ async fn fetch_and_verify_upstream_narinfo(
                     latency_ms,
                     kind: SampleKind::Hit,
                     hit: Some((path, body)),
+                    request_sent: true,
                 },
                 None => SharedProbeOutcome {
                     latency_ms,
                     kind: SampleKind::Miss,
                     hit: None,
+                    request_sent: true,
                 },
             },
             None => SharedProbeOutcome {
                 latency_ms,
                 kind: SampleKind::Error,
                 hit: None,
+                request_sent: true,
             },
         },
         Some(r) if sample_kind_from_status(r.status()) == SampleKind::Miss => SharedProbeOutcome {
             latency_ms,
             kind: SampleKind::Miss,
             hit: None,
+            request_sent: true,
         },
         Some(_) | None => SharedProbeOutcome {
             latency_ms,
             kind: SampleKind::Error,
             hit: None,
+            request_sent: true,
         },
     };
     breakers().record(ep.id, outcome.kind, started);
@@ -458,7 +465,7 @@ async fn probe_one(
     }
 
     let key = (ep.id, hash.to_owned());
-    let (outcome, answer_is_shared) = loop {
+    let (outcome, sent_request) = loop {
         let action = {
             let mut in_flight = upstream_query_limits.in_flight.lock();
             if let Some(existing) = in_flight.get(&key) {
@@ -488,13 +495,14 @@ async fn probe_one(
                     upstream_query_limits.in_flight.lock().remove(&k);
                 }
                 let _ = tx.send(Some(outcome.clone()));
-                break (outcome, false);
+                let sent_request = outcome.request_sent;
+                break (outcome, sent_request);
             }
             StartOrWait::Wait(mut rx) => {
                 if let Ok(guard) = rx.wait_for(Option::is_some).await
                     && let Some(outcome) = guard.as_ref().cloned()
                 {
-                    break (outcome, true);
+                    break (outcome, false);
                 }
             }
         }
@@ -510,19 +518,14 @@ async fn probe_one(
                         path,
                         narinfo,
                     }),
-                    answer_is_shared,
+                    sent_request,
                 ),
-                Err(_) => (outcome.latency_ms, SampleKind::Miss, None, answer_is_shared),
+                Err(_) => (outcome.latency_ms, SampleKind::Miss, None, sent_request),
             },
-            _ => (outcome.latency_ms, SampleKind::Miss, None, answer_is_shared),
+            _ => (outcome.latency_ms, SampleKind::Miss, None, sent_request),
         },
-        SampleKind::Miss => (outcome.latency_ms, SampleKind::Miss, None, answer_is_shared),
-        SampleKind::Error => (
-            outcome.latency_ms,
-            SampleKind::Error,
-            None,
-            answer_is_shared,
-        ),
+        SampleKind::Miss => (outcome.latency_ms, SampleKind::Miss, None, sent_request),
+        SampleKind::Error => (outcome.latency_ms, SampleKind::Error, None, sent_request),
     }
 }
 
@@ -795,9 +798,9 @@ pub async fn lookup_upstream_narinfo(
                 let (upstream_query_limits, mapper, hash, path) =
                     (&upstream_query_limits, &mapper, &hash, &store_path);
                 async move {
-                    let (latency, kind, hit, answer_is_shared) =
+                    let (latency, kind, hit, sent_request) =
                         probe_one(http, upstream_query_limits, ep, mapper, hash, path).await;
-                    (ep, latency, kind, hit, answer_is_shared)
+                    (ep, latency, kind, hit, sent_request)
                 }
             })
             .collect();
@@ -805,11 +808,11 @@ pub async fn lookup_upstream_narinfo(
         let mut results = Vec::new();
         let mut have_hit = false;
         let mut have_never_copy_hit = false;
-        while let Some((ep, latency, kind, hit, answer_is_shared)) = futs.next().await {
+        while let Some((ep, latency, kind, hit, sent_request)) = futs.next().await {
             if ep.never_copy_to_cache {
                 remaining_never_copy = remaining_never_copy.saturating_sub(1);
             }
-            if !answer_is_shared {
+            if sent_request {
                 samples.push(ProbeSample {
                     upstream: ep.id,
                     latency_ms: latency,
@@ -843,7 +846,7 @@ pub async fn lookup_upstream_narinfo(
     }
 
     for ep in endpoints.iter() {
-        let (latency, kind, hit, answer_is_shared) = probe_one(
+        let (latency, kind, hit, sent_request) = probe_one(
             http,
             &upstream_query_limits,
             ep,
@@ -852,7 +855,7 @@ pub async fn lookup_upstream_narinfo(
             &store_path,
         )
         .await;
-        if !answer_is_shared {
+        if sent_request {
             samples.push(ProbeSample {
                 upstream: ep.id,
                 latency_ms: latency,
@@ -2388,6 +2391,23 @@ mod tests {
             &limits.lookup_semaphore(&mass),
             &limits.lookup_semaphore(&mass)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_that_got_no_permit_stays_unanswered_without_a_sample() {
+        let upstream = endpoint();
+
+        let result = lookup_upstream_narinfo(
+            &crate::upstream::http_client_for_user_supplied_urls_allowing_loopback(),
+            Arc::new(vec![upstream.clone()]),
+            Arc::new(UpstreamQueryLimits::new(0, 0)),
+            identity_store_path_mapper(),
+            StorePath::from_hash_and_name_without_validation(SIGNED_HASH, "hello"),
+        )
+        .await;
+
+        assert_eq!(result.unanswered, vec![upstream.id]);
+        assert!(result.samples.is_empty());
     }
 
     #[test]

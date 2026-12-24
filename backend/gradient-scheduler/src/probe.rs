@@ -36,6 +36,7 @@ pub(crate) const PROBE_BATCH: usize = 256;
 pub(crate) const PROBE_IN_FLIGHT: usize = 4;
 
 const PROBE_SWEEP: Duration = Duration::from_secs(60);
+const PROBE_SWEEP_BUSY_MAX: Duration = Duration::from_secs(600);
 const PROBE_DESCENT: Duration = Duration::from_secs(60);
 pub(crate) const PROBE_RETRY_BASE_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
@@ -88,32 +89,35 @@ impl UpstreamProbe {
         let started = Instant::now();
         let mut requested: Vec<DerivationId> =
             drain_requests(&self.inbox).await.into_iter().collect();
-        requested.extend(self.unprobed_build_ids.lock().await.drain());
-        requested.extend(
-            self.unanswered_build_ids
-                .lock()
-                .await
-                .take_retry_ready(Instant::now()),
-        );
-        if requested.is_empty() && sweep_due(&self.swept).await {
-            requested = all_unanswered_need_ids(&self.db).await?;
+        {
+            let mut unprobed = self.unprobed_build_ids.lock().await;
+            unprobed.extend(requested);
+            unprobed.extend(
+                self.unanswered_build_ids
+                    .lock()
+                    .await
+                    .take_retry_ready(Instant::now()),
+            );
+            requested = unprobed.iter().copied().collect();
+        }
+        let sweep_interval = if requested.is_empty() {
+            PROBE_SWEEP
+        } else {
+            PROBE_SWEEP_BUSY_MAX
+        };
+        if sweep_due(&self.swept, sweep_interval).await {
+            requested.extend(all_unanswered_need_ids(&self.db).await?);
         }
         requested.sort_unstable();
         requested.dedup();
 
-        let mut queue = BuildQueue {
-            failed_writes: self.failed_writes.lock().await.clone(),
-            ..Default::default()
-        };
-        match wanted_uncached(&self.db, &requested).await {
-            Ok(roots) => queue.push_roots(roots),
-            Err(e) => {
-                self.unprobed_build_ids.lock().await.extend(requested);
-                return Err(e);
-            }
-        }
+        let mut queue = BuildQueue::default();
+        let roots = wanted_uncached(&self.db, &requested).await?;
+        *self.unprobed_build_ids.lock().await = roots.iter().copied().collect();
+        queue.push_roots(roots);
 
         let mut in_flight = FuturesUnordered::new();
+        let mut unprobed_after_errors = Vec::new();
         let mut first_error = None;
         loop {
             while first_error.is_none()
@@ -125,9 +129,15 @@ impl UpstreamProbe {
                     break;
                 }
                 match load_unprobed_dependency_pairs(&self.db, &chunk).await {
-                    Ok(pairs) => queue.push_dependencies(pairs),
+                    Ok(pairs) => {
+                        self.unprobed_build_ids
+                            .lock()
+                            .await
+                            .extend(pairs.iter().map(|(_, dependency)| *dependency));
+                        queue.push_dependencies(pairs);
+                    }
                     Err(e) => {
-                        self.unprobed_build_ids.lock().await.extend(chunk);
+                        unprobed_after_errors.extend(chunk);
                         first_error = Some(e);
                         break;
                     }
@@ -144,6 +154,10 @@ impl UpstreamProbe {
             match result {
                 Ok(result) => {
                     queue.record_hits(result.all_hit);
+                    let mut unprobed = self.unprobed_build_ids.lock().await;
+                    for build in &chunk {
+                        unprobed.remove(build);
+                    }
                     self.unanswered_build_ids
                         .lock()
                         .await
@@ -163,16 +177,14 @@ impl UpstreamProbe {
                     }
                 }
                 Err(e) => {
-                    self.unprobed_build_ids.lock().await.extend(chunk);
+                    unprobed_after_errors.extend(chunk);
                     first_error.get_or_insert(e);
                 }
             }
         }
 
-        self.unprobed_build_ids
-            .lock()
-            .await
-            .extend(queue.take_unasked_builds());
+        unprobed_after_errors.extend(queue.take_unasked_builds());
+        *self.unprobed_build_ids.lock().await = unprobed_after_errors.into_iter().collect();
         first_error.map_or(Ok(()), Err)
     }
 
@@ -485,9 +497,9 @@ async fn drain_requests(inbox: &Inbox) -> HashSet<DerivationId> {
     requested
 }
 
-async fn sweep_due(swept: &Mutex<Instant>) -> bool {
+async fn sweep_due(swept: &Mutex<Instant>, interval: Duration) -> bool {
     let mut last = swept.lock().await;
-    if last.elapsed() < PROBE_SWEEP {
+    if last.elapsed() < interval {
         return false;
     }
     *last = Instant::now();
@@ -1014,6 +1026,9 @@ mod tests {
     #[tokio::test]
     async fn the_sweep_runs_at_most_once_an_interval() {
         let swept = Mutex::new(Instant::now());
-        assert!(!sweep_due(&swept).await, "a fresh mark is not due");
+        assert!(
+            !sweep_due(&swept, PROBE_SWEEP).await,
+            "a fresh mark is not due"
+        );
     }
 }
