@@ -18,7 +18,8 @@ use axum::http::Method;
 use axum_streams::StreamBodyAs;
 use gradient_core::ServerState;
 use gradient_db::WebDb;
-use gradient_db::lookup::{by_id, by_ids};
+use gradient_db::evaluations::streamed_builds::{LogStreamBuild, load_active_or_changed_builds};
+use gradient_db::lookup::by_id;
 use gradient_db::status::log_tail::LogTail;
 use gradient_entity::build::BuildStatus;
 use gradient_storage::LogStorage;
@@ -30,34 +31,19 @@ use tracing::{error, warn};
 
 use super::EvalAccessContext;
 
-async fn eval_shared_build_jobs(
-    db: &WebDb,
-    evaluation: EvaluationId,
-) -> Result<Vec<(MDerivationBuild, String)>, WebError> {
-    let jobs = gradient_db::build_jobs::of_evaluation(db, evaluation).await?;
+const CHANGED_BUILD_LOOKBACK: chrono::Duration = chrono::Duration::minutes(1);
 
-    let shared_build_ids: Vec<DerivationBuildId> =
-        jobs.iter().map(|j| j.derivation_build).collect();
-    let shared_builds: HashMap<DerivationBuildId, MDerivationBuild> =
-        by_ids::<EDerivationBuild, _>(db, &shared_build_ids).await?;
+fn is_finished(status: BuildStatus) -> bool {
+    !matches!(
+        status,
+        BuildStatus::Created | BuildStatus::Queued | BuildStatus::Building
+    )
+}
 
-    let drv_ids: Vec<DerivationId> = jobs.iter().map(|j| j.derivation).collect();
-    let names: HashMap<DerivationId, String> = by_ids::<EDerivation, _>(db, &drv_ids)
-        .await?
-        .into_iter()
-        .map(|(id, d)| (id, d.name))
-        .collect();
-
-    let mut out = Vec::with_capacity(jobs.len());
-    for job in jobs {
-        let Some(shared_build) = shared_builds.get(&job.derivation_build).cloned() else {
-            continue;
-        };
-        let name = names.get(&job.derivation).cloned().unwrap_or_default();
-        out.push((shared_build, name));
-    }
-
-    Ok(out)
+fn needs_log_read(build: &LogStreamBuild, first_read: bool, followed: bool) -> bool {
+    first_read
+        || build.status == BuildStatus::Building
+        || (is_finished(build.status) && (followed || build.finished_after_job))
 }
 
 struct Followed {
@@ -146,11 +132,20 @@ pub async fn post_evaluation_builds(
 
     let stream = stream! {
         let mut followed: HashMap<DerivationBuildId, Followed> = HashMap::new();
-        let mut first = true;
+        let mut changed_since = None;
 
         'poll_evaluation_builds: loop {
-            let current = match eval_shared_build_jobs(&state.web_db, evaluation.id).await {
-                Ok(jobs) => jobs,
+            let polled_at = gradient_types::now();
+            let evaluating = match by_id::<EEvaluation, _>(&state.web_db, evaluation.id).await {
+                Ok(current) => current.is_some_and(|e| e.status.is_active()),
+                Err(e) => {
+                    error!(error = %e, "Failed to query evaluation status");
+                    yield Err(axum::Error::new(e));
+                    break;
+                }
+            };
+            let builds = match load_active_or_changed_builds(&state.web_db, evaluation.id, changed_since).await {
+                Ok(builds) => builds,
                 Err(e) => {
                     error!(error = %e, "Failed to query builds");
                     yield Err(axum::Error::new(e));
@@ -158,22 +153,16 @@ pub async fn post_evaluation_builds(
                 }
             };
 
-            let mut any_pending = false;
-            for (shared_build, name) in current {
-                let building = shared_build.status == BuildStatus::Building;
-                let finished = !matches!(
-                    shared_build.status,
-                    BuildStatus::Created | BuildStatus::Queued | BuildStatus::Building
-                );
-                any_pending |= matches!(shared_build.status, BuildStatus::Queued | BuildStatus::Building);
-                let known = followed.contains_key(&shared_build.id);
-                if !(first || building || (known && finished)) {
+            let any_building = builds.iter().any(|b| b.status == BuildStatus::Building);
+            for build in builds {
+                let finished = is_finished(build.status);
+                if !needs_log_read(&build, changed_since.is_none(), followed.contains_key(&build.id)) {
                     continue;
                 }
 
                 let entry = followed
-                    .entry(shared_build.id)
-                    .or_insert_with(|| Followed::new(name));
+                    .entry(build.id)
+                    .or_insert_with(|| Followed::new(build.name));
                 if entry.done {
                     if finished {
                         continue;
@@ -181,33 +170,20 @@ pub async fn post_evaluation_builds(
                     entry.done = false;
                 }
 
-                loop {
-                    match read_new_lines(&state.web_db, &state.log_storage, shared_build.id, entry, finished).await {
-                        Ok(None) => break,
-                        Ok(Some(lines)) if lines.is_empty() => {}
-                        Ok(Some(lines)) => yield Ok(lines.join("\n") + "\n"),
-                        Err(e) => {
-                            warn!(shared_build_id = %shared_build.id, error = %e, "log stream for evaluation failed to read the build log");
-                            yield Err(axum::Error::new(e));
-                            break 'poll_evaluation_builds;
-                        }
+                match read_new_lines(&state.web_db, &state.log_storage, build.id, entry, finished).await {
+                    Ok(lines) if lines.is_empty() => {}
+                    Ok(lines) => yield Ok(lines.join("\n") + "\n"),
+                    Err(e) => {
+                        warn!(shared_build_id = %build.id, error = %e, "log stream for evaluation failed to read the build log");
+                        yield Err(axum::Error::new(e));
+                        break 'poll_evaluation_builds;
                     }
                 }
             }
-            first = false;
+            changed_since = Some(polled_at - CHANGED_BUILD_LOOKBACK);
 
-            // The stream must stay open until the evaluation itself has finished. At the start it
-            // is still evaluating and is carrying no build_job yet.
-            if !any_pending {
-                match by_id::<EEvaluation, _>(&state.web_db, evaluation.id).await {
-                    Ok(Some(e)) if e.status.is_active() => {}
-                    Ok(_) => break,
-                    Err(e) => {
-                        error!(error = %e, "Failed to query evaluation status");
-                        yield Err(axum::Error::new(e));
-                        break;
-                    }
-                }
+            if !evaluating && !any_building {
+                break;
             }
 
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
@@ -232,6 +208,25 @@ mod tests {
             derivation_build: shared_build,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_build_that_starts_and_finishes_between_two_reads_is_read() {
+        let build = |status, finished_after_job| LogStreamBuild {
+            id: DerivationBuildId::now_v7(),
+            status,
+            name: "app".into(),
+            finished_after_job,
+        };
+
+        let short = build(BuildStatus::FailedPermanent, true);
+        let reused = build(BuildStatus::Completed, false);
+        let waiting = build(BuildStatus::Queued, true);
+        assert!(needs_log_read(&short, false, false));
+        assert!(needs_log_read(&reused, false, true));
+        assert!(needs_log_read(&reused, true, false));
+        assert!(!needs_log_read(&reused, false, false));
+        assert!(!needs_log_read(&waiting, false, true));
     }
 
     #[tokio::test]

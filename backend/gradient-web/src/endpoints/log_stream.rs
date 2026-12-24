@@ -83,10 +83,8 @@ pub fn split_chunk(chunk: String) -> Vec<String> {
     let mut pieces = Vec::new();
     let mut rest = chunk.as_str();
     while rest.len() > MAX_CHUNK_BYTES {
-        let cut = rest[..MAX_CHUNK_BYTES]
-            .rfind('\n')
-            .map(|at| at + 1)
-            .unwrap_or_else(|| char_boundary_at_or_below(rest, MAX_CHUNK_BYTES));
+        let limit = char_boundary_at_or_below(rest, MAX_CHUNK_BYTES);
+        let cut = rest[..limit].rfind('\n').map_or(limit, |at| at + 1);
         pieces.push(rest[..cut].to_owned());
         rest = &rest[cut..];
     }
@@ -183,6 +181,16 @@ mod tests {
         let pieces = split_chunk(chunk.clone());
 
         assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces.concat(), chunk);
+    }
+
+    #[test]
+    fn a_character_across_the_cap_stays_whole() {
+        let chunk = format!("line\n{}", "\u{FFFD}".repeat(MAX_CHUNK_BYTES));
+
+        let pieces = split_chunk(chunk.clone());
+
+        assert!(pieces.iter().all(|p| p.len() <= MAX_CHUNK_BYTES));
         assert_eq!(pieces.concat(), chunk);
     }
 

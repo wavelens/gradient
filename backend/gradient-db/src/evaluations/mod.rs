@@ -17,6 +17,7 @@ pub mod imports;
 pub mod messages;
 pub mod newest_finished_build;
 pub mod requested_commit_evaluations;
+pub mod streamed_builds;
 pub mod watchdog;
 
 pub use current_evaluation::{
