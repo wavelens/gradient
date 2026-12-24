@@ -200,9 +200,14 @@ impl From<AnyhowError> for WebError {
 pub(crate) fn convert_anyhow_error_to_web_error_with_check_violation_conflict(
     err: AnyhowError,
 ) -> WebError {
-    let conflict_message = err
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<DbErr>())
+    let db_err = err.chain().find_map(|cause| cause.downcast_ref::<DbErr>());
+    if db_err.is_some_and(null_character_violation) {
+        return WebError::BadRequest(
+            ErrorCode::INPUT_VALIDATION,
+            "Text in the request can't contain null characters (`\\u0000`).".into(),
+        );
+    }
+    let conflict_message = db_err
         .and_then(check_violation)
         .and_then(|db_err| match db_err.constraint() {
             None => Some(db_err.message().to_owned()),
@@ -221,34 +226,29 @@ pub(crate) fn convert_anyhow_error_to_web_error_with_check_violation_conflict(
     }
 }
 
-fn check_violation(err: &DbErr) -> Option<&dyn sqlx::error::DatabaseError> {
-    let sqlx_err = match err {
+fn sqlx_database_error(err: &DbErr) -> Option<&dyn sqlx::error::DatabaseError> {
+    match err {
         DbErr::Query(RuntimeErr::SqlxError(e)) | DbErr::Exec(RuntimeErr::SqlxError(e)) => {
-            e.as_ref()
-        }
-        _ => return None,
-    };
-    match sqlx_err {
-        sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23514") => {
-            Some(db_err.as_ref())
+            e.as_database_error()
         }
         _ => None,
     }
 }
 
+fn check_violation(err: &DbErr) -> Option<&dyn sqlx::error::DatabaseError> {
+    sqlx_database_error(err).filter(|db_err| db_err.code().as_deref() == Some("23514"))
+}
+
+fn null_character_violation(err: &DbErr) -> bool {
+    sqlx_database_error(err)
+        .and_then(|db_err| db_err.code())
+        .is_some_and(|code| matches!(code.as_ref(), "22021" | "22P05"))
+}
+
 pub(crate) fn unique_violation(err: &DbErr) -> Option<&str> {
-    let sqlx_err = match err {
-        DbErr::Query(RuntimeErr::SqlxError(e)) | DbErr::Exec(RuntimeErr::SqlxError(e)) => {
-            e.as_ref()
-        }
-        _ => return None,
-    };
-    match sqlx_err {
-        sqlx::Error::Database(db_err) if db_err.is_unique_violation() => {
-            Some(db_err.constraint().unwrap_or_default())
-        }
-        _ => None,
-    }
+    sqlx_database_error(err)
+        .filter(|db_err| db_err.is_unique_violation())
+        .map(|db_err| db_err.constraint().unwrap_or_default())
 }
 
 pub(crate) fn is_unique_violation(err: &DbErr) -> bool {
@@ -673,6 +673,25 @@ mod tests {
             ),
         );
         assert_eq!(mapped.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn null_characters_in_text_and_json_become_400() {
+        use gradient_entity::server_instance::{Column, Entity};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        for filter in [
+            Column::HostName.eq("a\0b"),
+            Column::SharedDatabaseSettings.eq(serde_json::json!({ "name": "a\0b" })),
+        ] {
+            let error = Entity::find()
+                .filter(filter)
+                .one(&db.connection())
+                .await
+                .expect_err("PostgreSQL refuses null characters");
+            assert_eq!(WebError::from(error).status(), StatusCode::BAD_REQUEST);
+        }
+        db.finish().await;
     }
 
     #[test]
