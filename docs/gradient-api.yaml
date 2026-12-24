@@ -1912,7 +1912,7 @@ paths:
       tags:
       - auth
       summary: Resend verification email
-      description: The endpoint can create a new verification token and send a new email for accounts that don't have a confirmed email address. `username` is the account username or email address. The response is the same for a missing account and for an already confirmed address. The endpoint can only serve requests, when email verification is on.
+      description: Send a new verification email if the account exists and its email address is not verified yet. The answer is the same for every username. Only available when email verification is enabled.
       operationId: resendVerification
       requestBody:
         content:

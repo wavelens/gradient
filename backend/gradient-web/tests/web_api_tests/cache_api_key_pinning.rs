@@ -130,7 +130,7 @@ async fn cache_pinned_key_rejected_on_other_cache() {
         .add_header("authorization", format!("Bearer GRAD{}", raw))
         .await;
 
-    res.assert_status(axum::http::StatusCode::FORBIDDEN);
+    res.assert_status(axum::http::StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

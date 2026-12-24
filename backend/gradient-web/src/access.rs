@@ -33,8 +33,6 @@ pub(crate) enum AccessRefusal {
         "This API key can access only the listed projects or caches. This endpoint can show data for all projects. The key does not work here."
     )]
     KeyLimitedToProjectsOnAllProjectsEndpoint,
-    #[error("This API key has no permission on this cache.")]
-    NotPermittedOnCache,
     #[error(
         "This API key is for a project or cache, not a user. The key can access only endpoints for its own project or cache."
     )]
@@ -81,7 +79,6 @@ impl Refusal for AccessRefusal {
             }
             Self::CacheOnlyKeyOnProject
             | Self::KeyLimitedToProjectsOnAllProjectsEndpoint
-            | Self::NotPermittedOnCache
             | Self::KeyHasNoUser => Vec::new(),
         }
     }
@@ -364,7 +361,7 @@ pub async fn load_cache(
         .or_not_found(label)?;
 
     if api_key.is_some_and(|key| key.only_cache_permissions() && key.cache_mask(cache.id) == 0) {
-        return Err(AccessRefusal::NotPermittedOnCache.into());
+        return Err(WebError::not_found(label));
     }
 
     match access {

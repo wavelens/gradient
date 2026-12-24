@@ -5,7 +5,6 @@
  */
 
 use crate::error::{ErrorCode, WebResult};
-use crate::permissions::CachePermission;
 use crate::refusal::{Refusal, RefusalStatus};
 use crate::scope::UserOrApiKey;
 use gradient_core::ServerState;
@@ -26,8 +25,6 @@ pub(crate) fn ensure_cache_enabled(cache: MCache) -> WebResult<MCache> {
 pub(crate) enum CacheRefusal {
     #[error("Authentication required to access this cache")]
     AuthenticationRequired,
-    #[error("Downloads from this cache need the \"{}\" permission.", CachePermission::ReadStore.permission_label())]
-    ReadCachePermissionRequired,
     #[error("Signature not yet computed")]
     SignaturePending,
     #[error("{0} not recorded")]
@@ -192,9 +189,7 @@ pub(crate) async fn try_reserve_upload_bytes(
 impl Refusal for CacheRefusal {
     fn status(&self) -> RefusalStatus {
         match self {
-            Self::AuthenticationRequired | Self::ReadCachePermissionRequired => {
-                RefusalStatus::Unauthorized
-            }
+            Self::AuthenticationRequired => RefusalStatus::Unauthorized,
             Self::AnonymousAccessDisabled
             | Self::CacheLimitReached
             | Self::MaximumUpstreamCacheCountReached => RefusalStatus::Forbidden,
@@ -259,13 +254,6 @@ impl Refusal for CacheRefusal {
             | Self::NegativeNarInfoSize => ErrorCode::INPUT_VALIDATION,
             Self::CacheLimitReached => ErrorCode::CACHE_LIMIT_REACHED,
             other => other.status().default_code(),
-        }
-    }
-
-    fn missing_permission_wire_names(&self) -> Vec<&'static str> {
-        match self {
-            Self::ReadCachePermissionRequired => vec![CachePermission::ReadStore.as_wire_name()],
-            _ => Vec::new(),
         }
     }
 }

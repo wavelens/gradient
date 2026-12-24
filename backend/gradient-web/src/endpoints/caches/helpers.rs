@@ -98,7 +98,7 @@ async fn require_cache_auth(
     if can_read_store(db, caller, cache.id, api_key).await? {
         return Ok(cache);
     }
-    Err(CacheRefusal::ReadCachePermissionRequired.into())
+    Err(WebError::not_found(Resource::Cache))
 }
 
 pub(super) async fn content_variant_served_by_cache(

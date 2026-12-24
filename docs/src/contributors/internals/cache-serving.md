@@ -133,4 +133,5 @@ sequenceDiagram
 |---|---|
 | Unknown key | `404` only, never a different `4xx` code. Substituters and debuginfod clients treat any other code as a hard error and skip to the next source |
 | Disabled cache | `400` |
-| Private cache without credentials | `401` |
+| Private cache without valid credentials | `401`, the same answer as for a missing cache |
+| Valid credentials without the `readStore` permission | `404`, the same answer as for a missing cache |

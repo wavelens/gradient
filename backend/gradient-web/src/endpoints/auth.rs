@@ -831,45 +831,47 @@ pub async fn post_resend_verification(
         return Err(AuthRefusal::EmailVerificationDisabled.into());
     }
 
-    let unverified_user =
-        gradient_db::users::find_user_for_password_login(&state.web_db, &body.username)
-            .await?
-            .filter(|user| !user.email_verified || user.pending_email.is_some());
-
-    if let Some(user) = unverified_user {
-        let verification_token = generate_token();
-        let user = gradient_db::users::set_email_verification_token(
-            &state.web_db,
-            user,
-            verification_token.clone(),
-            gradient_types::now() + chrono::Duration::hours(24),
-        )
-        .await?;
-
-        let shutdown = state.shutdown.clone();
-        let State(state) = state;
-        shutdown.spawn(async move {
-            if let Err(e) = state
-                .email
-                .send_verification_email(
-                    user.pending_email.as_ref().unwrap_or(&user.email),
-                    &user.name,
-                    &frontend_page_urls::email_verification_page_url(
-                        &state.config.server.frontend_url,
-                        &verification_token,
-                    ),
-                )
-                .await
-            {
-                tracing::warn!(error = %e, "Failed to send verification email");
-            }
-        });
-    }
-
+    let server = Arc::clone(&state);
+    state.shutdown.spawn(async move {
+        if let Err(e) = mail_verification_link(&server, &body.username).await {
+            tracing::warn!(error = %e, "Failed to send the verification email");
+        }
+    });
     Ok(ok_json(
         "If the account is still pending verification, a new verification email can arrive shortly."
             .to_string(),
     ))
+}
+
+async fn mail_verification_link(state: &ServerState, login_name: &str) -> anyhow::Result<()> {
+    let account = gradient_db::users::find_user_for_password_login(&state.web_db, login_name)
+        .await?
+        .filter(|user| !user.email_verified || user.pending_email.is_some());
+    let Some(user) = account else {
+        return Ok(());
+    };
+    let verification_token = generate_token();
+    let verification_expires = gradient_types::now() + chrono::Duration::hours(24);
+
+    gradient_db::users::set_email_verification_token(
+        &state.web_db,
+        user.clone(),
+        verification_token.clone(),
+        verification_expires,
+    )
+    .await?;
+
+    state
+        .email
+        .send_verification_email(
+            user.pending_email.as_ref().unwrap_or(&user.email),
+            &user.name,
+            &frontend_page_urls::email_verification_page_url(
+                &state.config.server.frontend_url,
+                &verification_token,
+            ),
+        )
+        .await
 }
 
 const CLI_DEVICE_LIFETIME_MINUTES: i64 = 10;

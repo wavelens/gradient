@@ -391,8 +391,7 @@ async fn api_key_with_no_project_or_cache_pin_and_read_store_pulls_from_two_priv
 }
 
 #[tokio::test]
-async fn api_key_without_cache_permissions_is_refused_download_from_private_cache_with_401_and_missing_read_store()
- {
+async fn api_key_without_cache_permissions_is_refused_download_from_private_cache_with_404() {
     let raw = "i".repeat(64);
     let db = with_key(
         mock_db().append_query_results([vec![private_cache()]]),
@@ -403,9 +402,7 @@ async fn api_key_without_cache_permissions_is_refused_download_from_private_cach
         .get("/cache/test-cache/nix-cache-info")
         .add_header("authorization", basic(&format!("GRAD{raw}")))
         .await;
-    res.assert_status(StatusCode::UNAUTHORIZED);
-    let body: serde_json::Value = res.json();
-    assert_eq!(body["missing_permissions"], json!(["readStore"]), "{body}");
+    res.assert_status(StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -421,7 +418,7 @@ async fn unpinned_api_key_with_read_store_permission_is_refused_private_cache_do
     .append_query_results([Vec::<gradient_entity::cache_user::Model>::new()]);
     assert_eq!(
         pull_status(db, &format!("GRAD{raw}")).await,
-        StatusCode::UNAUTHORIZED
+        StatusCode::NOT_FOUND
     );
 }
 
@@ -471,8 +468,7 @@ async fn session_token_pulls_from_a_member_cache() {
 }
 
 #[tokio::test]
-async fn api_key_without_read_cache_permission_is_refused_download_from_cache_with_401_and_missing_read_store()
- {
+async fn api_key_without_read_cache_permission_is_refused_download_from_cache_with_404() {
     let raw = "s".repeat(64);
     let key = api_key_with_one_cache_permission_row(
         &raw,
@@ -489,9 +485,7 @@ async fn api_key_without_read_cache_permission_is_refused_download_from_cache_wi
         .get("/cache/test-cache/nix-cache-info")
         .add_header("authorization", basic(&format!("GRAD{raw}")))
         .await;
-    res.assert_status(StatusCode::UNAUTHORIZED);
-    let body: serde_json::Value = res.json();
-    assert_eq!(body["missing_permissions"], json!(["readStore"]), "{body}");
+    res.assert_status(StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -613,8 +607,7 @@ async fn a_badge_opened_as_a_page_runs_in_a_sandbox() {
 }
 
 #[tokio::test]
-async fn anonymous_request_for_private_project_badge_or_entry_point_download_returns_unauthorized()
-{
+async fn anonymous_request_for_private_project_badge_or_entry_point_download_returns_not_found() {
     for path in [
         "/api/v1/tasks/test-project/nightly/badge",
         "/api/v1/tasks/test-project/nightly/entry-point-downloads?eval=hello&filename=out",
@@ -622,8 +615,12 @@ async fn anonymous_request_for_private_project_badge_or_entry_point_download_ret
         let db = mock_db()
             .append_query_results([vec![gradient_fixtures::rows::project()]])
             .append_query_results([vec![gradient_fixtures::rows::task()]]);
-        let res = make_test_server(db.into_connection()).get(path).await;
-        res.assert_status(StatusCode::UNAUTHORIZED);
+        let private = make_test_server(db.into_connection()).get(path).await;
+        private.assert_status(StatusCode::NOT_FOUND);
+        let db = mock_db().append_query_results([Vec::<gradient_entity::project::Model>::new()]);
+        let missing = make_test_server(db.into_connection()).get(path).await;
+        missing.assert_status(StatusCode::NOT_FOUND);
+        assert_eq!(private.text(), missing.text());
     }
 }
 

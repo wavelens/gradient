@@ -22,7 +22,6 @@ use crate::access::{
 use crate::authorization::{ApiKeyContext, MaybeApiKey, MaybeUser};
 use crate::error::WebError;
 use crate::helpers::OptionExt;
-use crate::refusal::SharedRefusal;
 use crate::resource::Resource;
 use gradient_core::ServerState;
 use gradient_types::*;
@@ -130,10 +129,6 @@ async fn check_badge_project_access(
     resolved_user: &Option<MUser>,
     api_key: Option<&ApiKeyContext>,
 ) -> Result<(), WebError> {
-    let caller = Caller::from_user_and_api_key(resolved_user, api_key);
-    if !project.public && matches!(caller, Caller::Anon) {
-        return Err(SharedRefusal::AuthorizationRequired.into());
-    }
     can_access_project_resource(
         db,
         caller,

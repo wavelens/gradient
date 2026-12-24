@@ -409,6 +409,10 @@ Changes that give code or people access to project secrets need the new project 
 - The new option [`trust.restrictListings`](configuration.md) can hide the names of users, teams and private projects from people who don't have a shared team or project. The option is off by default. Enable the option when strangers can sign up.
 - The user search and the access lists leave out deactivated accounts. Superusers still find them in the user search.
 - The connection test of a worker answers `404` for workers that the project cannot use.
+- Private projects and caches now answer `404` to callers without access, the same answer as for a missing name. The badge and entry point download routes answered `401` before for requests without credentials.
+- The Nix cache routes answered `401` before for valid credentials without the `readStore` permission. Requests without valid credentials still get `401`.
+- The route for a new verification email now gives the same answer for every username.
+- The server no longer names the registered projects to a connecting worker before the worker proves a token. Workers from before this release still receive the project IDs. Update all workers to stop this.
 
 ### Flake Inputs on Workers
 

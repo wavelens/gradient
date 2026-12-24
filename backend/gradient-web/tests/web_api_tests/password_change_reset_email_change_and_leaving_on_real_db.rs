@@ -393,6 +393,43 @@ async fn sending_the_current_address_cancels_an_unconfirmed_change() {
 }
 
 #[tokio::test]
+async fn a_new_verification_email_is_answered_alike_for_every_username() {
+    for (verified, name, expected_mails) in [(false, "", 1), (true, "", 0), (false, "nobody", 0)] {
+        let s = setup(
+            true,
+            user::Model {
+                email_verified: verified,
+                ..alice()
+            },
+        )
+        .await;
+        let username = if name.is_empty() {
+            alice().username
+        } else {
+            name.into()
+        };
+        let res = s
+            .server
+            .post("/api/v1/auth/resend-verification")
+            .json(&json!({ "username": username }))
+            .await;
+        res.assert_status_ok();
+        let body: Value = res.json();
+        assert_eq!(
+            body["message"],
+            "The server sends a verification email if the account exists and needs one"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            s.mails.sent().len(),
+            expected_mails,
+            "{username} {verified}"
+        );
+        s.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn a_member_can_leave_but_the_last_admin_cannot() {
     let setup = setup(false, account_with_password()).await;
     let conn = setup.db.connection();

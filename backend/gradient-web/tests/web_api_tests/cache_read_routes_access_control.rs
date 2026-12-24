@@ -130,8 +130,7 @@ async fn test_request_without_credentials_for_disabled_private_cache_gets_401_au
 }
 
 #[tokio::test]
-async fn signed_in_user_without_read_store_permission_gets_unauthorized_for_disabled_private_cache()
-{
+async fn signed_in_user_without_read_store_permission_gets_not_found_for_disabled_private_cache() {
     let (db, authorization) =
         signed_in(mock_db().append_query_results([vec![inactive_private_cache_row()]]));
     let db = db
@@ -143,9 +142,9 @@ async fn signed_in_user_without_read_store_permission_gets_unauthorized_for_disa
         Some(&authorization),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["missing_permissions"], json!(["readStore"]), "{body}");
+    assert_eq!(body["message"], "Cache not found", "{body}");
 }
 
 #[tokio::test]

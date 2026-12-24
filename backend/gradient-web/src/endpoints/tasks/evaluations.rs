@@ -27,7 +27,6 @@ use crate::error::{WebError, WebResult};
 use crate::extractors::{Path, Query};
 use crate::helpers::{CreatedEntityResponse, OptionExt, ok_json};
 use crate::lookup::require;
-use crate::refusal::SharedRefusal;
 use crate::resource::Resource;
 use crate::scope::{Readable, Requires, RequiresOrJobToken, TaskScope, WorkCaller, can};
 use crate::store_paths::original_text;
@@ -1125,18 +1124,9 @@ pub async fn get_entry_point_download(
     Path((project, task)): Path<(String, String)>,
     Query(params): Query<EntryPointDownloadQuery>,
 ) -> Result<Response, WebError> {
-    let caller = Caller::from_user_and_api_key(&maybe_user, api_key.as_ref());
-    let is_anonymous = matches!(caller, Caller::Anon);
-    let found = get_any_task_by_name(&state.db(), project, task)
+    let (project, task) = get_any_task_by_name(&state.db(), project, task)
         .await?
-        .filter(|(project, _)| project.public || maybe_user.is_some() || api_key.0.is_some());
-    let Some((project, task)) = found else {
-        return Err(if maybe_user.is_none() && api_key.0.is_none() {
-            SharedRefusal::AuthorizationRequired.into()
-        } else {
-            WebError::not_found(Resource::Task)
-        });
-    };
+        .or_not_found(Resource::Task)?;
     can_access_project_resource(
         &state.web_db,
         caller,
