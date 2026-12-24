@@ -8,7 +8,9 @@ use crate::session::Session;
 use crate::store_paths::StoredPathInfo;
 use async_compression::Level;
 use async_compression::tokio::write::ZstdEncoder;
-use gradient_db::caches::capacity::{UPLOAD_STORAGE_LIMIT_ERROR, upload_fits_storage_limit};
+use gradient_db::caches::capacity::{
+    UPLOAD_STORAGE_LIMIT_ERROR, estimate_stored_bytes, upload_fits_storage_limit,
+};
 use gradient_db::caches::upload_capacity::UploadReservation;
 use gradient_db::upload_reference_check::{
     UploadDestination, first_unreadable_reference_for_uploader,
@@ -27,12 +29,16 @@ use gradient_storage::{
 use gradient_types::events::cache::NarSigned;
 use gradient_types::permissions::Permission;
 use gradient_types::*;
+use gradient_util::upload_progress::{UPLOAD_PLACE_WAIT, UploadProgress};
 use harmonia_store_path_info::NarHash;
 use harmonia_utils_hash::{Algorithm, Context, HashFormat as _, Sha256};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::{timeout, timeout_at};
+
+const UPLOAD_BUSY_ERROR: &str = "upload capacity exhausted, retry later";
 
 pub enum Pending {
     Known(MCachedPath),
@@ -45,8 +51,6 @@ pub struct Staged {
     permit: HeldPermit,
     reservation: UploadReservation,
 }
-
-pub(crate) const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub async fn import(
     session: &Session,
@@ -71,24 +75,11 @@ pub async fn stage(
     if let Some(known) =
         find_verified_cached_path_with_existing_nar_for_upload(session, info).await?
     {
-        return check_uploaded_nar_matches_stored_path(reader, info, known).await;
+        return check_uploaded_nar_matches_stored_path(session, reader, info, known).await;
     }
 
     let handles = &session.handles;
-    let claim = claim_path(
-        &handles.db.config,
-        &handles.upload_admission,
-        info.path.hash(),
-        info.nar_size,
-    )
-    .await?;
-    // Another upload of this path can commit it during this upload's wait for its turn.
-    if let Some(known) =
-        find_verified_cached_path_with_existing_nar_for_upload(session, info).await?
-    {
-        drop(claim);
-        return check_uploaded_nar_matches_stored_path(reader, info, known).await;
-    }
+    let stored_bytes = estimate_stored_bytes(handles.db.config.nar_store_kind, info.nar_size);
     let user = session
         .owner
         .user_id()
@@ -98,7 +89,7 @@ pub async fn stage(
             &handles.db.web_db,
             user,
             handles.db.config.cache.max_user_storage_gb,
-            info.nar_size,
+            stored_bytes,
         )
         .await?,
         UPLOAD_STORAGE_LIMIT_ERROR
@@ -110,7 +101,7 @@ pub async fn stage(
             &handles.db.wake,
             session.project.id,
             handles.db.config.cache.max_storage_gb,
-            info.nar_size,
+            stored_bytes,
         )
         .await?
         .map_err(anyhow::Error::msg)?;
@@ -120,7 +111,7 @@ pub async fn stage(
     tokio::fs::create_dir_all(&dir).await?;
     let file = tempfile::NamedTempFile::new_in(&dir)?;
     let (nar_hash, nar_size, file_hash, file_size) =
-        compress_into(reader, file.path(), info.nar_size).await?;
+        compress_into(session, reader, file.path(), info.nar_size).await?;
     anyhow::ensure!(
         nar_size == info.nar_size,
         "NAR size of {} does not match",
@@ -131,6 +122,20 @@ pub async fn stage(
         "NAR hash of {} does not match",
         info.original
     );
+
+    let claim = claim_path(
+        &handles.db.config,
+        &handles.upload_admission,
+        info.path.hash(),
+        info.nar_size,
+    )
+    .await?;
+    // Another upload of this path can commit it during this upload's wait for its turn.
+    if let Some(known) =
+        find_verified_cached_path_with_existing_nar_for_upload(session, info).await?
+    {
+        return Ok(Pending::Known(known));
+    }
 
     let store_path_text_from_ssh_client = info.original.to_string();
     let verified = verify_zstd_nar_stream_sha256_and_sizes_against_claims(
@@ -270,12 +275,13 @@ async fn find_verified_cached_path_with_existing_nar_for_upload(
 }
 
 async fn check_uploaded_nar_matches_stored_path(
+    session: &Session,
     reader: impl AsyncRead + Unpin + Send,
     info: &StoredPathInfo,
     known: MCachedPath,
 ) -> anyhow::Result<Pending> {
     let (nar_hash, nar_size) =
-        read_nar_stream_and_return_hash_and_size_without_storing(reader, info.nar_size).await?;
+        read_upload_in_slot(session, reader, info.nar_size, tokio::io::sink()).await?;
     anyhow::ensure!(
         nar_size == info.nar_size && nar_hash == info.nar_hash,
         "NAR hash of {} does not match",
@@ -294,52 +300,57 @@ async fn claim_path(
     admission
         .admit("ssh", ObjectKey::Nar(hash.to_owned()), size, wait)
         .await
-        .ok_or_else(|| anyhow::anyhow!("upload capacity exhausted, retry later"))
+        .ok_or_else(|| anyhow::anyhow!(UPLOAD_BUSY_ERROR))
 }
 
-async fn read_nar_chunk_with_timeout(
-    reader: &mut (impl AsyncRead + Unpin),
-    buf: &mut [u8],
-) -> anyhow::Result<usize> {
-    let read = tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, reader.read(buf)).await;
-    let read = read.map_err(|_| {
-        anyhow::anyhow!(
-            "the client sent no data of the NAR for {} s",
-            UPLOAD_IDLE_TIMEOUT.as_secs()
-        )
-    })?;
-    Ok(read?)
-}
-
-async fn compress_into(
+pub(crate) async fn read_upload_in_slot(
+    session: &Session,
     mut reader: impl AsyncRead + Unpin + Send,
-    path: &Path,
     announced: u64,
-) -> anyhow::Result<(NarHash, u64, String, u64)> {
-    let mut encoder = ZstdEncoder::with_quality(
-        tokio::fs::File::create(path).await?,
-        Level::Precise(gradient_wire::constants::NAR_ZSTD_LEVEL),
-    );
+    mut copy: impl AsyncWrite + Unpin + Send,
+) -> anyhow::Result<(NarHash, u64)> {
+    let places = Arc::clone(&session.handles.upload_places);
+    let _place = timeout(UPLOAD_PLACE_WAIT, places.acquire_owned())
+        .await
+        .map_err(|_| anyhow::anyhow!(UPLOAD_BUSY_ERROR))??;
+    let mut progress = UploadProgress::start();
     let mut raw = Context::new(Algorithm::SHA256);
     let mut nar_size = 0_u64;
     let mut buf = vec![0_u8; 1 << 16];
     loop {
-        let n = read_nar_chunk_with_timeout(&mut reader, &mut buf).await?;
+        let n = timeout_at(progress.deadline_of_next_read(), reader.read(&mut buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("the upload is too slow"))??;
         if n == 0 {
             break;
         }
 
+        progress.add_received(n);
         nar_size += n as u64;
         anyhow::ensure!(nar_size <= announced, "NAR is longer than announced");
         raw.update(&buf[..n]);
-        encoder.write_all(&buf[..n]).await?;
+        copy.write_all(&buf[..n]).await?;
     }
+    copy.shutdown().await?;
+    Ok((NarHash::try_from(raw.finish())?, nar_size))
+}
 
-    encoder.shutdown().await?;
+async fn compress_into(
+    session: &Session,
+    reader: impl AsyncRead + Unpin + Send,
+    path: &Path,
+    announced: u64,
+) -> anyhow::Result<(NarHash, u64, String, u64)> {
+    let encoder = ZstdEncoder::with_quality(
+        tokio::fs::File::create(path).await?,
+        Level::Precise(gradient_wire::constants::NAR_ZSTD_LEVEL),
+    );
+    let (nar_hash, nar_size) = read_upload_in_slot(session, reader, announced, encoder).await?;
 
     let mut compressed = tokio::fs::File::open(path).await?;
     let mut file = Context::new(Algorithm::SHA256);
     let mut file_size = 0_u64;
+    let mut buf = vec![0_u8; 1 << 16];
     loop {
         let n = compressed.read(&mut buf).await?;
         if n == 0 {
@@ -351,31 +362,11 @@ async fn compress_into(
     }
 
     Ok((
-        NarHash::try_from(raw.finish())?,
+        nar_hash,
         nar_size,
         Sha256::try_from(file.finish())?.as_sri().to_string(),
         file_size,
     ))
-}
-
-pub(crate) async fn read_nar_stream_and_return_hash_and_size_without_storing(
-    mut reader: impl AsyncRead + Unpin + Send,
-    announced: u64,
-) -> anyhow::Result<(NarHash, u64)> {
-    let mut raw = Context::new(Algorithm::SHA256);
-    let mut nar_size = 0_u64;
-    let mut buf = vec![0_u8; 1 << 16];
-    loop {
-        let n = read_nar_chunk_with_timeout(&mut reader, &mut buf).await?;
-        if n == 0 {
-            break;
-        }
-
-        nar_size += n as u64;
-        anyhow::ensure!(nar_size <= announced, "NAR is longer than announced");
-        raw.update(&buf[..n]);
-    }
-    Ok((NarHash::try_from(raw.finish())?, nar_size))
 }
 
 #[cfg(test)]
@@ -459,10 +450,10 @@ mod tests {
             ..gradient_fixtures::rows::cache()
         };
         let free = gradient_db::caches::capacity::STORAGE_HEADROOM_BYTES
-            + i64::try_from(info(NAR).nar_size).unwrap()
+            + i64::try_from(info(NAR).nar_size / 3).unwrap()
             - 1;
         let db = mock_db()
-            .append_query_results([Vec::<MCachedPath>::new(), Vec::new()])
+            .append_query_results([Vec::<MCachedPath>::new()])
             .append_query_results([vec![gradient_fixtures::rows::project_cache_link(
                 gradient_types::ids::ProjectCacheId::now_v7(),
                 gradient_fixtures::rows::project().id,
@@ -488,9 +479,29 @@ mod tests {
         let log = db.into_transaction_log();
         assert_eq!(
             log.len(),
-            5,
-            "Two cached path lookups and the storage limit checks only: {log:?}"
+            4,
+            "One cached path lookup and the storage limit checks only: {log:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_upload_ends_and_never_holds_an_admission() {
+        let db = mock_database_with_no_project_cache_subscriptions()
+            .append_query_results([Vec::<MCachedPath>::new()])
+            .into_connection();
+        let session = session(db, mask_from(&[Permission::TriggerEvaluation])).await;
+        let places = session.handles.upload_places.available_permits();
+        let (mut sender, reader) = tokio::io::duplex(64);
+        sender.write_all(&NAR[..1]).await.unwrap();
+
+        let e = stage(&session, &info(NAR), reader)
+            .await
+            .err()
+            .expect("the client sends nothing more");
+
+        assert!(e.to_string().contains("too slow"), "{e}");
+        assert_eq!(session.handles.upload_places.available_permits(), places);
+        assert_eq!(session.handles.upload_admission.stats().granted_total, 0);
     }
 
     #[tokio::test]
@@ -508,23 +519,6 @@ mod tests {
         assert!(e.to_string().contains("NAR hash"), "{e}");
         let log = format!("{:?}", db.into_transaction_log());
         assert!(!log.contains("INSERT"), "{log}");
-    }
-
-    #[tokio::test]
-    async fn silent_client_loses_its_upload_slot() {
-        let db = mock_database_with_no_project_cache_subscriptions()
-            .append_query_results([Vec::<MCachedPath>::new(), Vec::new()])
-            .into_connection();
-        let session = session(db, mask_from(&[Permission::TriggerEvaluation])).await;
-        let (_client, silent) = tokio::io::duplex(1);
-        tokio::time::pause();
-
-        let e = import(&session, &info(NAR), silent)
-            .await
-            .expect_err("no bytes arrive");
-
-        assert!(e.to_string().contains("sent no data"), "{e}");
-        assert_eq!(session.handles.upload_admission.stats().in_flight, 0);
     }
 
     #[tokio::test]
@@ -577,8 +571,9 @@ mod tests {
             ..Default::default()
         };
         let db = mock_db()
-            .append_query_results([vec![existing.clone()], vec![existing]])
+            .append_query_results([vec![existing.clone()]])
             .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
+            .append_query_results([vec![existing]])
             .into_connection();
         let session = session(db.clone(), mask_from(&[Permission::TriggerEvaluation])).await;
         let mut upload = NAR;
@@ -611,8 +606,9 @@ mod tests {
             ..Default::default()
         };
         let db = mock_db()
-            .append_query_results([vec![existing.clone()], vec![existing]])
+            .append_query_results([vec![existing.clone()]])
             .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
+            .append_query_results([vec![existing]])
             .into_connection();
         let session = session(db.clone(), mask_from(&[Permission::TriggerEvaluation])).await;
         let forged = vec![b'?'; NAR.len()];
@@ -625,8 +621,8 @@ mod tests {
         let log = db.into_transaction_log();
         assert_eq!(
             log.len(),
-            3,
-            "No signature. Only a check of the storage limit and two reads: {log:?}"
+            2,
+            "No signature. Only a check of the storage limit and one read: {log:?}"
         );
     }
 
@@ -641,8 +637,9 @@ mod tests {
             ..Default::default()
         };
         let db = mock_db()
-            .append_query_results([vec![existing.clone()], vec![existing]])
+            .append_query_results([vec![existing.clone()]])
             .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
+            .append_query_results([vec![existing]])
             .append_query_results([
                 Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new(),
             ])
@@ -688,7 +685,9 @@ mod tests {
             ..Default::default()
         };
         let db = mock_db()
-            .append_query_results([Vec::new(), vec![stored_by_holder]])
+            .append_query_results([Vec::<MCachedPath>::new()])
+            .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
+            .append_query_results([vec![stored_by_holder]])
             .into_connection();
         let session = session(db, mask_from(&[Permission::TriggerEvaluation])).await;
         let info = info(NAR);

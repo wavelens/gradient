@@ -9,6 +9,7 @@ use std::hash::Hash;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+#[derive(Debug)]
 pub struct OpenSlotLimitPerKey<K> {
     pub semaphores: Mutex<HashMap<K, Weak<Semaphore>>>,
     max_open_slots_per_key: usize,

@@ -14,8 +14,11 @@ use gradient_scheduler::Scheduler;
 use gradient_storage::admission::UploadAdmission;
 use gradient_types::permissions::{Permission, PermissionMask, mask_grants};
 use gradient_types::*;
+use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use gradient_util::shutdown::CancellationToken;
+use std::collections::HashSet;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 #[derive(Clone)]
 pub struct SshHandles {
@@ -24,6 +27,8 @@ pub struct SshHandles {
     pub upload_admission: Arc<UploadAdmission>,
     pub upload_capacity: Arc<UploadCapacity>,
     pub cache_traffic: Arc<CacheTraffic>,
+    pub upload_places: Arc<Semaphore>,
+    pub ssh_build_admission: Arc<OpenSlotLimitPerKey<uuid::Uuid>>,
     pub scheduler: Arc<Scheduler>,
 }
 
@@ -35,6 +40,8 @@ impl SshHandles {
             upload_admission: Arc::clone(&state.memory.upload_admission),
             upload_capacity: Arc::clone(&state.memory.upload_capacity),
             cache_traffic: Arc::clone(&state.memory.cache_traffic),
+            upload_places: Arc::clone(&state.memory.upload_request_bodies),
+            ssh_build_admission: Arc::clone(&state.memory.ssh_build_admission),
             scheduler,
         }
     }
@@ -172,10 +179,45 @@ impl Session {
             && access.permissions == self.permissions
             && self
                 .readable_cache_ids_or_closed_error()
-                .is_ok_and(|readable| readable == access.caches)
+                .is_ok_and(|readable| cache_set(readable) == cache_set(&access.caches))
     }
 
     pub fn may(&self, permission: Permission) -> bool {
         mask_grants(self.permissions, permission)
+    }
+}
+
+fn cache_set(caches: &[CacheId]) -> HashSet<CacheId> {
+    caches.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_order_of_readable_caches_does_not_change_the_access() {
+        let [first, second] = [(); 2].map(|_| CacheId::now_v7());
+        let session = Session::open(
+            SshHandles::for_tests(&gradient_test_support::state::TestState::new().build()),
+            gradient_fixtures::rows::user(),
+            gradient_fixtures::rows::project(),
+            0,
+            vec![first, second],
+            true,
+        )
+        .await
+        .unwrap();
+        let same_access = |caches| {
+            session.still_matches_access(&ProjectAccess {
+                owner: gradient_fixtures::rows::user().into(),
+                project: gradient_fixtures::rows::project(),
+                permissions: 0,
+                caches,
+            })
+        };
+
+        assert!(same_access(vec![second, first]));
+        assert!(!same_access(vec![first]));
     }
 }

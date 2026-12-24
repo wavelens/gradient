@@ -33,6 +33,7 @@ use gradient_types::{
 use gradient_util::debounce::Debounce;
 use gradient_util::latest::Latest;
 use gradient_util::member_sums::MemberSums;
+use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use gradient_util::shutdown::Shutdown;
 
 use crate::ServerExtensions;
@@ -63,6 +64,7 @@ pub struct InstanceMemory {
     pub upload_request_bodies: Arc<Semaphore>,
     pub upload_admission: Arc<gradient_storage::admission::UploadAdmission>,
     pub upload_capacity: Arc<gradient_db::caches::upload_capacity::UploadCapacity>,
+    pub ssh_build_admission: Arc<OpenSlotLimitPerKey<Uuid>>,
     pub verified_drv_cache: Arc<VerifiedDerivationCache>,
 }
 
@@ -92,6 +94,8 @@ pub struct AppState {
 }
 
 pub type ServerState = AppState;
+
+pub const MAX_OPEN_REQUESTS_PER_CALLER: usize = 256;
 
 pub const LAST_USED_STAMP_INTERVAL: Duration = Duration::from_secs(60);
 

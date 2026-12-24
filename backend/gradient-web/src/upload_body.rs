@@ -12,16 +12,12 @@ use axum::extract::multipart::MultipartError;
 use axum::extract::{FromRequest, Request};
 use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use gradient_core::ServerState;
+use gradient_util::upload_progress::{UPLOAD_PLACE_WAIT, UploadProgress};
 use std::error::Error;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::io::AsyncBufRead;
 use tokio::sync::Semaphore;
-use tokio::time::{Instant, timeout, timeout_at};
-
-const UPLOAD_PLACE_WAIT: Duration = Duration::from_secs(30);
-const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const MIN_UPLOAD_SPEED_AFTER_FIRST_MINUTE: u64 = 16 * 1024;
+use tokio::time::{timeout, timeout_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 enum UploadBodyEndReason {
@@ -72,14 +68,10 @@ fn limit_upload_stream(
             .await
             .map_err(|_| axum::Error::new(UploadBodyEndReason::NoFreePlace))?
             .map_err(axum::Error::new)?;
-        let started = Instant::now();
         Ok::<_, axum::Error>(futures::stream::try_unfold(
-            (body, place, 0),
-            move |(mut body, place, received)| async move {
-                let allowed = Duration::from_secs(received / MIN_UPLOAD_SPEED_AFTER_FIRST_MINUTE);
-                let slowest = started + UPLOAD_IDLE_TIMEOUT + allowed;
-                let deadline = slowest.min(Instant::now() + UPLOAD_IDLE_TIMEOUT);
-                let next = timeout_at(deadline, body.next())
+            (body, place, UploadProgress::start()),
+            |(mut body, place, mut progress)| async move {
+                let next = timeout_at(progress.deadline_of_next_read(), body.next())
                     .await
                     .map_err(|_| axum::Error::new(UploadBodyEndReason::TooSlow))?
                     .transpose()
@@ -88,8 +80,8 @@ fn limit_upload_stream(
                         None => axum::Error::new(UploadBodyEndReason::Incomplete),
                     })?;
                 Ok(next.map(|bytes| {
-                    let received = received + bytes.len() as u64;
-                    (bytes, (body, place, received))
+                    progress.add_received(bytes.len());
+                    (bytes, (body, place, progress))
                 }))
             },
         ))
@@ -141,7 +133,9 @@ pub(crate) fn upload_error_to_http<R: Into<WebError>>(
 mod tests {
     use super::*;
     use crate::error::WebError;
+    use std::time::Duration;
     use tokio::io::AsyncReadExt as _;
+    use tokio::time::Instant;
 
     async fn read_all(
         body: impl Stream<Item = Result<Bytes, axum::Error>> + Send + Unpin + 'static,

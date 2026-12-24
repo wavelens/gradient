@@ -16,6 +16,7 @@ use gradient_fixtures::mock::empty_db;
 use gradient_notify::EmailSender;
 use gradient_storage::{LogStorage, NarStore};
 use gradient_types::{Cli, RuntimeConfig, SecretString};
+use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
 
@@ -193,6 +194,9 @@ impl TestState {
                     },
                 ),
                 upload_capacity: Default::default(),
+                ssh_build_admission: Arc::new(OpenSlotLimitPerKey::new(
+                    gradient_core::state_root::MAX_OPEN_REQUESTS_PER_CALLER,
+                )),
                 verified_drv_cache: Default::default(),
             },
         })

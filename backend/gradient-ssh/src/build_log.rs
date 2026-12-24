@@ -7,6 +7,7 @@
 use crate::build_request::drv_name;
 use crate::build_wait::settles_the_request;
 use crate::session::Session;
+use gradient_db::scheduling::build_attempt::latest_attempts;
 use gradient_db::status::log_tail::LogTail;
 use gradient_entity::build::BuildStatus;
 use gradient_types::*;
@@ -121,11 +122,18 @@ impl BuildLogs {
         session: &Session,
         log: &(impl Fn(LogMessage) + Send + Sync),
     ) -> anyhow::Result<()> {
+        let builds = builds(session, &self.open).await?;
+        let with_log: Vec<DerivationBuildId> = builds
+            .iter()
+            .filter(|b| b.status == BuildStatus::Building || settles_the_request(b.status))
+            .map(|b| b.id)
+            .collect();
+        let attempts = latest_attempts(&session.handles.db.web_db, &with_log).await?;
         let mut open = Vec::new();
-        for build in builds(session, &self.open).await? {
+        for build in builds {
             let settled = settles_the_request(build.status);
-            if build.status == BuildStatus::Building || settled {
-                self.read(session, build.id, log).await?;
+            if let Some(attempt) = attempts.get(&build.id) {
+                self.read(session, build.id, attempt.id, log).await;
             }
 
             if !settled {
@@ -139,6 +147,10 @@ impl BuildLogs {
         Ok(())
     }
 
+    pub fn any_open(&self, builds: &[DerivationBuildId]) -> bool {
+        self.open.iter().any(|open| builds.contains(open))
+    }
+
     pub fn finish(self, log: &(impl Fn(LogMessage) + Send + Sync)) {
         for activity in self.activities.into_values() {
             activity.stop().into_iter().for_each(log);
@@ -149,16 +161,10 @@ impl BuildLogs {
         &mut self,
         session: &Session,
         build: DerivationBuildId,
+        attempt: BuildAttemptId,
         log: &(impl Fn(LogMessage) + Send + Sync),
-    ) -> anyhow::Result<()> {
+    ) {
         let handles = &session.handles;
-        let Some(attempt) =
-            gradient_db::scheduling::build_attempt::latest_attempt_id(&handles.db.web_db, build)
-                .await?
-        else {
-            return Ok(());
-        };
-
         let drv_path = self.drv_paths.get(&build).map_or("", String::as_str);
         let activity = self.activities.entry(build).or_insert_with(|| {
             let (activity, start) = BuildActivity::start(drv_path);
@@ -183,7 +189,6 @@ impl BuildLogs {
         };
 
         activity.read(attempt, &appended).into_iter().for_each(log);
-        Ok(())
     }
 }
 

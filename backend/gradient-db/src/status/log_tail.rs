@@ -19,6 +19,7 @@ use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder
 pub struct LogTail {
     attempt: Option<BuildAttemptId>,
     offset: u64,
+    last_chunk_index: i32,
     last_compared_chunk: Option<(i32, bool)>,
 }
 
@@ -36,30 +37,28 @@ impl LogTail {
             };
         }
 
-        let unread = Entity::find()
+        let offset = self.offset;
+        let unread = Expr::col(Column::ByteStart)
+            .add(Expr::col(Column::ByteLen))
+            .gt(offset as i64);
+        let mut chunks = Entity::find()
             .filter(Column::BuildAttempt.eq(attempt))
-            .filter(
-                Expr::col(Column::ByteStart)
-                    .add(Expr::col(Column::ByteLen))
-                    .gt(self.offset as i64),
-            )
+            .filter(unread.or(Column::ChunkIndex.gte(self.last_chunk_index)))
             .order_by_asc(Column::ChunkIndex)
             .all(db)
             .await?;
-        let spans: Vec<ChunkSpan> = unread.iter().map(span).collect();
-        let (mut text, end) = read_chunks_from(logs, attempt, &spans, self.offset).await?;
+        let spans: Vec<ChunkSpan> = chunks
+            .iter()
+            .filter(|chunk| chunk.byte_start as u64 + chunk.byte_len as u64 > offset)
+            .map(span)
+            .collect();
+        let (mut text, end) = read_chunks_from(logs, attempt, &spans, offset).await?;
         self.offset = end;
 
-        let last = match unread.into_iter().last() {
-            Some(last) => Some(last),
-            None => {
-                Entity::find()
-                    .filter(Column::BuildAttempt.eq(attempt))
-                    .order_by_desc(Column::ChunkIndex)
-                    .one(db)
-                    .await?
-            }
-        };
+        let last = chunks.pop();
+        if let Some(last) = &last {
+            self.last_chunk_index = last.chunk_index;
+        }
         let local_from = last.as_ref().map_or(0, |last| last.byte_start as u64);
         let Some(local) = logs.read_inline_from(attempt, local_from).await? else {
             return Ok(text);

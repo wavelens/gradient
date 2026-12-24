@@ -45,6 +45,7 @@ use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_validation::{
     InvalidAdminAllowListEntryError, UserUrlDestinationAllowlist,
 };
+use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use gradient_util::shutdown::Shutdown;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
@@ -566,6 +567,9 @@ pub async fn init_state(
             upload_request_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
             upload_admission: gradient_storage::admission::UploadAdmission::new(upload_limits),
             upload_capacity: Default::default(),
+            ssh_build_admission: Arc::new(OpenSlotLimitPerKey::new(
+                state_root::MAX_OPEN_REQUESTS_PER_CALLER,
+            )),
             verified_drv_cache: Default::default(),
         },
     });

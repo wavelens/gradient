@@ -4,9 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::ingest::{
-    Pending, commit, read_nar_stream_and_return_hash_and_size_without_storing, stage,
-};
+use crate::ingest::{Pending, commit, read_upload_in_slot, stage};
 use crate::read_log::read_log;
 use crate::session::Session;
 use crate::store_paths::{StoredPathInfo, original, stored, stored_hash};
@@ -245,7 +243,7 @@ impl CacheStore {
     ) -> DaemonResult<Option<(StoredPathInfo, Pending)>> {
         let info = self.stored_info(info)?;
         if self.served_stored(info.path.hash()).await?.is_some() {
-            read_nar_stream_and_return_hash_and_size_without_storing(reader, info.nar_size)
+            read_upload_in_slot(&self.session, reader, info.nar_size, tokio::io::sink())
                 .await
                 .map_err(err)?;
             return Ok(None);

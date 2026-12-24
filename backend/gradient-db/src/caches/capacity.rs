@@ -278,14 +278,13 @@ pub struct FreeBytesForUploads {
 }
 
 impl FreeBytesForUploads {
-    pub async fn admit_upload_to_project_writable_caches<C: ConnectionTrait>(
+    async fn fresh_free_bytes<C: ConnectionTrait>(
         &mut self,
         db: &C,
         wake: &Wakeups,
         project: ProjectId,
         instance_limit_gb: u32,
-        declared: u64,
-    ) -> Result<Option<String>, sea_orm::DbErr> {
+    ) -> Result<&mut FreeStorageBytesSnapshot, sea_orm::DbErr> {
         let fresh = self
             .snapshot
             .take()
@@ -299,7 +298,33 @@ impl FreeBytesForUploads {
                 read
             }
         };
-        let snapshot = self.snapshot.insert(snapshot);
+        Ok(self.snapshot.insert(snapshot))
+    }
+
+    pub async fn is_upload_blocked<C: ConnectionTrait>(
+        &mut self,
+        db: &C,
+        wake: &Wakeups,
+        project: ProjectId,
+        instance_limit_gb: u32,
+    ) -> Result<bool, sea_orm::DbErr> {
+        let snapshot = self
+            .fresh_free_bytes(db, wake, project, instance_limit_gb)
+            .await?;
+        Ok(!snapshot.has_room_for(0))
+    }
+
+    pub async fn admit_upload_to_project_writable_caches<C: ConnectionTrait>(
+        &mut self,
+        db: &C,
+        wake: &Wakeups,
+        project: ProjectId,
+        instance_limit_gb: u32,
+        declared: u64,
+    ) -> Result<Option<String>, sea_orm::DbErr> {
+        let snapshot = self
+            .fresh_free_bytes(db, wake, project, instance_limit_gb)
+            .await?;
         if snapshot.try_reserve_upload_bytes_in_instance_and_cache_with_headroom(declared) {
             return Ok(None);
         }
@@ -412,6 +437,18 @@ mod tests {
         assert!(
             instance_bound.try_reserve_upload_bytes_in_instance_and_cache_with_headroom(40 * MIB)
         );
+    }
+
+    #[test]
+    fn the_instance_limit_also_holds_without_a_writable_cache() {
+        let mut snapshot = FreeStorageBytesSnapshot {
+            taken_at: Instant::now(),
+            instance_free: (50 * MIB) as i64,
+            caches: Vec::new(),
+        };
+        assert!(!snapshot.try_reserve_upload_bytes_in_instance_and_cache_with_headroom(45 * MIB));
+        assert!(snapshot.try_reserve_upload_bytes_in_instance_and_cache_with_headroom(40 * MIB));
+        assert!(!snapshot.has_room_for(1));
     }
 
     #[tokio::test]

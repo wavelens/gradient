@@ -29,4 +29,5 @@ pub mod supervision;
 pub mod sync;
 pub mod telemetry;
 pub mod trace_file;
+pub mod upload_progress;
 pub mod upstream_cache_credential;

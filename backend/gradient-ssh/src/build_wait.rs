@@ -106,13 +106,15 @@ pub async fn wait(
 ) -> anyhow::Result<BuildOutcome> {
     let handles = &session.handles;
     let derivations = closure_derivations(session, &started.closure).await?;
-    let jobs: Vec<MBuildJob> = EBuildJob::find()
-        .filter(CBuildJob::Evaluation.eq(started.evaluation))
-        .all(&handles.db.web_db)
-        .await?
-        .into_iter()
-        .filter(|j| derivations.contains_key(&j.derivation))
-        .collect();
+    let ids: Vec<DerivationId> = derivations.keys().copied().collect();
+    let jobs: Vec<MBuildJob> = gradient_db::fetch_in_chunks(&ids, |chunk| async {
+        EBuildJob::find()
+            .filter(CBuildJob::Evaluation.eq(started.evaluation))
+            .filter(CBuildJob::Derivation.is_in(chunk))
+            .all(&handles.db.web_db)
+            .await
+    })
+    .await?;
     let build_of: HashMap<String, DerivationBuildId> = jobs
         .iter()
         .filter_map(|j| {
@@ -140,9 +142,9 @@ pub async fn wait(
             log(LogMessage::message(line));
         }
 
-        let done = EvaluationStatus::TERMINAL.contains(&evaluation.status)
-            || settled(session, &requested).await?;
         logs.follow(session, &log).await?;
+        let done = EvaluationStatus::TERMINAL.contains(&evaluation.status)
+            || (!logs.any_open(&requested) && settled(session, &requested).await?);
         if done {
             break evaluation;
         }
@@ -165,7 +167,7 @@ pub async fn wait(
     Ok(BuildOutcome { results })
 }
 
-async fn closure_derivations(
+pub(crate) async fn closure_derivations(
     session: &Session,
     closure: &[String],
 ) -> anyhow::Result<HashMap<DerivationId, MDerivation>> {
