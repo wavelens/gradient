@@ -108,6 +108,7 @@ mod m20270406_000000_isolated_projects_create_worker_project;
 mod m20270407_000000_add_exec_job_attempt_to_build_log_chunk;
 mod m20270407_000001_dispatched_job_add_keep_vm_running_send_requested_at;
 mod m20270407_000002_server_instance_add_shared_database_settings;
+mod m20270407_000003_cluster_job_add_creator_server_instance;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -308,6 +309,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270407_000000_add_exec_job_attempt_to_build_log_chunk::Migration),
             Box::new(m20270407_000001_dispatched_job_add_keep_vm_running_send_requested_at::Migration),
             Box::new(m20270407_000002_server_instance_add_shared_database_settings::Migration),
+            Box::new(m20270407_000003_cluster_job_add_creator_server_instance::Migration),
         ]
     }
 }

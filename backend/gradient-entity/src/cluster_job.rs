@@ -9,7 +9,7 @@ use num_enum::{IntoPrimitive, TryFromPrimitive};
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::ClusterJobId;
+use crate::ids::{ClusterJobId, ServerInstanceId};
 
 #[repr(i16)]
 #[derive(
@@ -55,6 +55,7 @@ pub struct Model {
     pub updated_at: NaiveDateTime,
     pub dissolve_after: Option<NaiveDateTime>,
     pub attempts_outside_budget: i32,
+    pub creator_server_instance: Option<ServerInstanceId>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

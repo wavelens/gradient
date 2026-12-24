@@ -7,16 +7,18 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
+use gradient_db::server_instance::{ServerInstanceRow, register_server_instance};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::cluster_attempt::ClusterAttemptOutcome;
 use gradient_entity::cluster_job::ClusterJobStatus;
 use gradient_entity::dispatched_job::{DispatchedJobKind, DispatchedJobOutcome};
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::{ClusterAttemptId, ClusterJobId, EvaluationId};
+use gradient_entity::ids::{ClusterAttemptId, ClusterJobId, EvaluationId, ServerInstanceId};
 use gradient_entity::{cluster_job, cluster_member, eval_split};
 use gradient_fixtures::shape::shape;
 use gradient_pool::session_port::SessionSignal;
+use gradient_util::shutdown::Shutdown;
 use gradient_wire::types::{
     BuildFailureKind, ClusterPeer, DiscoveredDerivation, JobKind, SPLIT_COMPANION_ROLE,
     SPLIT_PRIMARY_ROLE,
@@ -1177,9 +1179,7 @@ async fn k29_startup_recovery_closes_an_unstarted_attempt_as_prepare_failed() {
 async fn k30_a_split_cluster_shrinks_to_the_free_seats() {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
-    case.scheduler
-        .split_decisions
-        .record_final_split_decision(e1, Some(c));
+    set_split_creator(&case, case.scheduler.db.server_instance_id).await;
     case.connect(W1, w_network_eval()).await;
     case.connect(W2, w_eval()).await;
     case.assign_queued_evals().await;
@@ -1211,9 +1211,25 @@ async fn k30_a_split_cluster_shrinks_to_the_free_seats() {
 }
 
 #[tokio::test]
-async fn an_instance_without_seats_keeps_the_split_of_another_instance() {
+async fn an_instance_without_seats_keeps_the_split_of_another_running_instance() {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let shutdown = Shutdown::new();
+    let creator = register_server_instance(
+        &case.db.connection(),
+        ServerInstanceRow {
+            host_name: "creator".into(),
+            version: "test".into(),
+            storage_identity: "s3:bucket".into(),
+            secrets_fingerprint: "fingerprint".into(),
+            state_file_hash: None,
+            shared_database_settings: Default::default(),
+        },
+        &shutdown,
+    )
+    .await
+    .expect("the creator of the split starts");
+    set_split_creator(&case, creator.id()).await;
     let second = case.second_instance().await;
     second.connect(W1, w_eval()).await;
     second.assign_queued_evals().await;
@@ -1225,6 +1241,14 @@ async fn an_instance_without_seats_keeps_the_split_of_another_instance() {
 
     assert_eq!(split_indexes(&case, c).await, vec![0, 1, 2]);
     assert!(second.waiting_cluster(c).await.is_some());
+
+    creator
+        .release_lock_and_close_connection()
+        .await
+        .expect("the creator of the split stops");
+    second.plan_clusters().await;
+
+    assert!(split_indexes(&case, c).await.is_empty());
     second.finish().await;
     case.finish().await;
 }
@@ -1233,9 +1257,7 @@ async fn an_instance_without_seats_keeps_the_split_of_another_instance() {
 async fn k31_a_split_cluster_with_one_free_seat_dissolves_at_once() {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
-    case.scheduler
-        .split_decisions
-        .record_final_split_decision(e1, Some(c));
+    set_split_creator(&case, case.scheduler.db.server_instance_id).await;
     case.connect(W1, w_eval()).await;
     case.assign_queued_evals().await;
     case.limit_above_used_returns_none(W1, JobKind::Flake).await;
@@ -1367,9 +1389,6 @@ async fn k33_a_resolve_retried_after_its_write_committed_still_requeues_the_clus
 async fn k34_a_split_cluster_retried_after_its_place_deadline_is_not_dissolved() {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
-    case.scheduler
-        .split_decisions
-        .record_final_split_decision(e1, Some(c));
     case.connect(W1, w_network_eval()).await;
     case.connect(W2, w_eval()).await;
     case.assign_queued_evals().await;
@@ -1429,9 +1448,6 @@ async fn k35_rejected_member_report_aborts_every_member_job_and_ends_cluster_job
  {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
-    case.scheduler
-        .split_decisions
-        .record_final_split_decision(e1, Some(c));
     case.connect(W1, w_network_eval()).await;
     case.connect(W2, w_eval()).await;
     case.assign_queued_evals().await;
@@ -1595,6 +1611,14 @@ fn split_of_three(
         .cluster_option(cluster, |c| {
             c.dissolve_after = Some(gradient_types::now() + chrono::TimeDelta::seconds(30));
         })
+}
+
+async fn set_split_creator(case: &SchedulerCase, creator: ServerInstanceId) {
+    case.db
+        .execute(&format!(
+            "UPDATE cluster_job SET creator_server_instance = '{creator}'"
+        ))
+        .await;
 }
 
 async fn split_indexes(case: &SchedulerCase, cluster: ClusterJobId) -> Vec<i16> {

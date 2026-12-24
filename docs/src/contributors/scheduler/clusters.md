@@ -112,6 +112,7 @@ When a member reports `JobCompleted` or `JobFailed`, its job can be released. Th
 - Reports that arrive while the attempt is being settled follow the decided verdict.
 - Members with an open attempt count as tracked. The `closed-worker-job-requeuer` pass and the evaluation watchdog leave their rows to the attempt verdict.
 - `cluster_job.retry_budget` can hold the count of automatic retries after the first start. A requeue needs `attempts - attempts_outside_budget <= retry_budget`. This budget is separate from the per-evaluation assignment budget. A user retry of a build disregard it.
+- `cluster_job.creator_server_instance` can hold the server instance that split the evaluation. Other running instances leave the size of that split unchanged. Any instance can shrink or dissolve the split after the end of its creator.
 - Members lost with their worker, or reaped after an unconfirmed abort, report into the same verdict.
 
 ## Aging Reservations

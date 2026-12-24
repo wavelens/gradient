@@ -6,6 +6,7 @@
 
 use super::membership::{abort_dead_queued_clusters, dead_member_of_cluster};
 use crate::scheduling::assignment_record::abandon_open_returning_keys;
+use crate::server_instance::find_other_running_servers;
 use gradient_entity::cluster_attempt::{
     ClusterAttemptOutcome, Column as CClusterAttempt, Entity as EClusterAttempt,
 };
@@ -150,6 +151,27 @@ where
     }
 
     Ok(dissolved)
+}
+
+pub async fn can_shrink_or_dissolve_split_cluster<C: ConnectionTrait>(
+    db: &C,
+    cluster: ClusterJobId,
+    this_server: ServerInstanceId,
+) -> Result<bool, DbErr> {
+    let creator = EClusterJob::find_by_id(cluster)
+        .select_only()
+        .column(CClusterJob::CreatorServerInstance)
+        .into_tuple::<Option<ServerInstanceId>>()
+        .one(db)
+        .await?;
+    match creator {
+        None => Ok(false),
+        Some(None) => Ok(true),
+        Some(Some(creator)) => Ok(!find_other_running_servers(db, this_server)
+            .await?
+            .iter()
+            .any(|server| server.id == creator)),
+    }
 }
 
 pub async fn dissolve_split_cluster<C>(db: &C, cluster: ClusterJobId) -> Result<bool, DbErr>

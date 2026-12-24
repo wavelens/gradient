@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -18,7 +18,9 @@ use gradient_entity::dispatched_job::{
     Column as CDispatchedJob, DispatchedJobKind, Entity as EDispatchedJob,
 };
 use gradient_entity::eval_split::{Entity as EEvalSplit, Model as MEvalSplit};
-use gradient_types::ids::{ClusterJobId, ClusterMemberId, DispatchedJobId, EvaluationId, TaskId};
+use gradient_types::ids::{
+    ClusterJobId, ClusterMemberId, DispatchedJobId, EvaluationId, ServerInstanceId, TaskId,
+};
 use gradient_types::{CTask, ETask, MEvaluation};
 use gradient_util::sync::Mutex;
 use gradient_wire::types::{SPLIT_COMPANION_ROLE, SPLIT_PRIMARY_ROLE};
@@ -37,29 +39,21 @@ pub const MAX_SPLIT_MEMBERS: usize = 4;
 pub const SPLIT_RETRY_BUDGET: i32 = 2;
 
 #[derive(Clone, Debug, Default)]
-pub struct SplitDecisions(Arc<Mutex<HashMap<EvaluationId, Option<ClusterJobId>>>>);
+pub struct SplitDecisions(Arc<Mutex<HashSet<EvaluationId>>>);
 
 impl SplitDecisions {
     pub fn has_final_split_decision(&self, evaluation: EvaluationId) -> bool {
-        self.0.lock().contains_key(&evaluation)
+        self.0.lock().contains(&evaluation)
     }
 
-    pub fn record_final_split_decision(
-        &self,
-        evaluation: EvaluationId,
-        created: Option<ClusterJobId>,
-    ) {
-        self.0.lock().insert(evaluation, created);
-    }
-
-    pub fn owned_clusters(&self) -> HashSet<ClusterJobId> {
-        self.0.lock().values().copied().flatten().collect()
+    pub fn record_final_split_decision(&self, evaluation: EvaluationId) {
+        self.0.lock().insert(evaluation);
     }
 
     pub fn keep_only(&self, queued: &HashSet<EvaluationId>) {
         self.0
             .lock()
-            .retain(|evaluation, _| queued.contains(evaluation));
+            .retain(|evaluation| queued.contains(evaluation));
     }
 }
 
@@ -89,12 +83,12 @@ impl Scheduler {
 
         let Some(task) = evaluation.task else {
             self.split_decisions
-                .record_final_split_decision(evaluation.id, None);
+                .record_final_split_decision(evaluation.id);
             return Ok(None);
         };
         if !opted_in(&self.db.worker_db, task).await? {
             self.split_decisions
-                .record_final_split_decision(evaluation.id, None);
+                .record_final_split_decision(evaluation.id);
             return Ok(None);
         }
 
@@ -109,7 +103,7 @@ impl Scheduler {
         let members = split_members(&costs, seats);
         if members < 2 {
             self.split_decisions
-                .record_final_split_decision(evaluation.id, None);
+                .record_final_split_decision(evaluation.id);
             info!(
                 evaluation_id = %evaluation.id,
                 seats,
@@ -123,13 +117,14 @@ impl Scheduler {
 
         let created = create_split(
             &self.db.worker_db,
+            self.db.server_instance_id,
             evaluation.id,
             members,
             min_free_ram_mb(&costs),
         )
         .await?;
         self.split_decisions
-            .record_final_split_decision(evaluation.id, created);
+            .record_final_split_decision(evaluation.id);
         if let Some(cluster) = created {
             info!(
                 evaluation_id = %evaluation.id,
@@ -170,6 +165,7 @@ fn min_free_ram_mb(costs: &TaskEvalCosts) -> Option<i32> {
 
 pub async fn create_split<C>(
     db: &C,
+    creator: ServerInstanceId,
     evaluation: EvaluationId,
     members: usize,
     min_free_ram_mb: Option<i32>,
@@ -183,7 +179,7 @@ where
         return Ok(None);
     }
 
-    let cluster = cluster_row();
+    let cluster = cluster_row(creator);
     let id = cluster.id;
     EClusterJob::insert(cluster.into_active_model())
         .exec_without_returning(&txn)
@@ -218,7 +214,7 @@ async fn is_dispatched(txn: &DatabaseTransaction, evaluation: EvaluationId) -> R
     Ok(open.is_some())
 }
 
-fn cluster_row() -> MClusterJob {
+fn cluster_row(creator: ServerInstanceId) -> MClusterJob {
     let now = gradient_types::now();
     let dissolve_after = chrono::TimeDelta::from_std(SPLIT_PLACE_TIMEOUT)
         .ok()
@@ -231,6 +227,7 @@ fn cluster_row() -> MClusterJob {
         created_at: now,
         updated_at: now,
         dissolve_after,
+        creator_server_instance: Some(creator),
         ..Default::default()
     }
 }
@@ -377,9 +374,15 @@ mod tests {
             .append_query_results([vec![open]])
             .into_connection();
 
-        let created = create_split(&db, EvaluationId::now_v7(), 3, Some(1024))
-            .await
-            .expect("decision");
+        let created = create_split(
+            &db,
+            ServerInstanceId::now_v7(),
+            EvaluationId::now_v7(),
+            3,
+            Some(1024),
+        )
+        .await
+        .expect("decision");
 
         assert_eq!(created, None);
         let statements = all_statements(db.into_transaction_log());
@@ -400,9 +403,15 @@ mod tests {
             .append_exec_results([exec(1), exec(3), exec(1)])
             .into_connection();
 
-        let created = create_split(&db, EvaluationId::now_v7(), 3, Some(1024))
-            .await
-            .expect("decision");
+        let created = create_split(
+            &db,
+            ServerInstanceId::now_v7(),
+            EvaluationId::now_v7(),
+            3,
+            Some(1024),
+        )
+        .await
+        .expect("decision");
 
         assert!(created.is_some());
         let statements = all_statements(db.into_transaction_log());

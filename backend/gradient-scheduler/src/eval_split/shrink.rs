@@ -6,7 +6,9 @@
 
 use std::cmp::Reverse;
 
-use gradient_db::scheduling::cluster::{dissolve_split_cluster, drop_split_companions};
+use gradient_db::scheduling::cluster::{
+    can_shrink_or_dissolve_split_cluster, dissolve_split_cluster, drop_split_companions,
+};
 use gradient_types::ids::{ClusterJobId, ClusterMemberId};
 use tracing::{info, warn};
 
@@ -61,10 +63,21 @@ impl Scheduler {
         slots: &[Slot],
         scores: &ScoreLookup,
     ) -> Option<Placement> {
-        if !self.split_decisions.owned_clusters().contains(&cluster.id) {
+        let change = shrink(cluster, fillable_seats(cluster, slots, scores))?;
+        let allowed = can_shrink_or_dissolve_split_cluster(
+            &self.db.worker_db,
+            cluster.id,
+            self.db.server_instance_id,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            warn!(cluster = %cluster.id, error = %e, "Reading the server instance that created the split cluster failed. The cluster size did not change.");
+            false
+        });
+        if !allowed {
             return None;
         }
-        match shrink(cluster, fillable_seats(cluster, slots, scores))? {
+        match change {
             Shrink::Dissolve => {
                 self.dissolve_split(cluster.id).await;
                 None

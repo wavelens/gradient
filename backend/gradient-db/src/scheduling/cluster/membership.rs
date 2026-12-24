@@ -16,7 +16,7 @@ use gradient_entity::derivation_build::Entity as EDerivationBuild;
 use gradient_entity::evaluation::{Entity as EEvaluation, EvaluationStatus};
 use gradient_entity::exec_job::{Entity as EExecJob, ExecJobStatus};
 use gradient_entity::ids::{
-    ClusterJobId, ClusterMemberId, DerivationBuildId, EvaluationId, ExecJobId,
+    ClusterJobId, ClusterMemberId, DerivationBuildId, EvaluationId, ExecJobId, ServerInstanceId,
 };
 use gradient_types::{CDerivationBuild, CEvaluation, CExecJob};
 use sea_orm::sea_query::{Cond, Expr, Query, SelectStatement};
@@ -46,6 +46,7 @@ crate::sql! {
     MEMBERSHIP = r#"
 SELECT m.id AS member_id, m.cluster_job, m.evaluation, m.derivation_build, m.exec_job, m.role,
        m."primary", m.pin, m.eval_index, m.min_free_ram_mb, c.dissolve_after,
+       c.creator_server_instance,
        c.status, c.same_zone, c.attempts, c.attempts_outside_budget, c.retry_budget,
        c.created_at, c.updated_at,
        (SELECT count(*) FROM cluster_member s WHERE s.cluster_job = m.cluster_job) AS member_count
@@ -76,6 +77,7 @@ struct MemberRow {
     eval_index: Option<i16>,
     min_free_ram_mb: Option<i32>,
     dissolve_after: Option<NaiveDateTime>,
+    creator_server_instance: Option<ServerInstanceId>,
     status: ClusterJobStatus,
     same_zone: bool,
     attempts: i32,
@@ -99,6 +101,7 @@ impl From<MemberRow> for MemberOf {
                 updated_at: r.updated_at,
                 dissolve_after: r.dissolve_after,
                 attempts_outside_budget: r.attempts_outside_budget,
+                creator_server_instance: r.creator_server_instance,
             },
             member: MClusterMember {
                 id: r.member_id,

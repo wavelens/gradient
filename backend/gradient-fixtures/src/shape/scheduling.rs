@@ -537,6 +537,7 @@ impl Shape {
             updated_at: created_at,
             dissolve_after: None,
             attempts_outside_budget: 0,
+            creator_server_instance: None,
         });
         self
     }
