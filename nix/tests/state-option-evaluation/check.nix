@@ -236,4 +236,9 @@ assert !(defaultSystemConfig.systemd.services.gradient-server.environment ? NIX_
 assert !lib.elem "gradient" defaultSystemConfig.nix.settings.trusted-users;
 assert lib.elem "nix-daemon.socket"
   (evaluateGradientSystemConfig { storage.backend = "nix-store"; }).systemd.services.gradient-server.after;
+assert lib.hasInfix "limit_conn gradient_conn_limit 2048;"
+  defaultSystemConfig.services.nginx.virtualHosts."gradient.example.org".extraConfig;
+assert !lib.hasInfix "gradient_conn_limit" (evaluateGradientSystemConfig {
+  reverseProxy.nginx.maxConnectionsPerAddress = null;
+}).services.nginx.virtualHosts."gradient.example.org".extraConfig;
 pkgs.runCommand "state-option-evaluation-check" { } "touch $out"

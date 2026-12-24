@@ -177,6 +177,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Database statements of web requests end after 60 seconds. The deletion of a project, cache, task or user has no time limit.
 - Signed-in users and API keys can hold up to 1024 live connections per account. The new option is `http.maxOpenConnectionsPerAccount`. All visitors without an account can hold up to 4096 together (`http.anonymousTotalConnectionLimit`).
 - All API keys of one user share the request limit of that user.
+- The NixOS module lets nginx hold 16384 connections per worker process instead of 512. A single client address can open 2048 requests and live connections at once (`reverseProxy.nginx.maxConnectionsPerAddress`). Requests over the limit receive a `429`. Raise the limit if another proxy forwards requests to nginx or many users share one address.
 - Live streams, terminals, gRPC store calls and SSH sessions stay open during short database outages. Access checks repeat for two minutes. After that, connections close. WebSocket clients receive close code `1013` instead of `1008`.
 - Events `cache.nar.fetched` and `cache.narinfo.served` no longer appear in the event stream. Download counts remain in the cache statistics.
 

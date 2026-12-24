@@ -79,6 +79,8 @@
     }
   '';
 
+  nginxWorkerConnections = 16384;
+
   # Rate limiting and the audit log use X-Forwarded-For from this proxy. Replace the value from the client in nginx. Don't append to it.
   serverLocation = extraConfig: {
     proxyPass = "http://${cfg.listenAddr}:${toString cfg.port}";
@@ -285,6 +287,16 @@ in {
               {option}`services.gradient.useTls` enabled in that case for `https://` URLs and
               `Secure` session cookies. Has no effect with {option}`services.gradient.useTls`
               disabled.
+            '';
+          };
+
+          maxConnectionsPerAddress = lib.mkOption {
+            type = lib.types.nullOr lib.types.ints.positive;
+            default = 2048;
+            description = ''
+              Maximum number of requests and live connections one client address can have open at the
+              same time. nginx answers requests over the limit with 429. All users behind one NAT
+              address or one load balancer share this limit. Set it to `null` to turn the limit off.
             '';
           };
         };
@@ -706,6 +718,10 @@ in {
           '';
         };
 
+        nginx = lib.mkIf cfg.reverseProxy.nginx.enable {
+          serviceConfig.LimitNOFILE = lib.mkDefault (2 * nginxWorkerConnections);
+        };
+
         gradient-local-worker-token = lib.mkIf localWorker {
           description = "Gradient local worker credentials";
           requiredBy = [ "gradient-worker.service" ];
@@ -878,6 +894,10 @@ in {
             "~${hashedAssetPathPattern}" "${hashedAssetCacheControl}";
           }
         '';
+        eventsConfig = lib.mkDefault "worker_connections ${toString nginxWorkerConnections};";
+        commonHttpConfig = lib.mkIf (cfg.reverseProxy.nginx.maxConnectionsPerAddress != null) ''
+          limit_conn_zone $binary_remote_addr zone=gradient_conn_limit:10m;
+        '';
         virtualHosts."${cfg.domain}" = {
           inherit (cfg.reverseProxy.nginx) useACMEHost;
           enableACME = lib.mkDefault (cfg.useTls && cfg.reverseProxy.nginx.manageTls);
@@ -889,6 +909,10 @@ in {
               "real_ip_header X-Forwarded-For;"
               "real_ip_recursive on;"
             ])
+            ++ lib.optionals (cfg.reverseProxy.nginx.maxConnectionsPerAddress != null) [
+              "limit_conn gradient_conn_limit ${toString cfg.reverseProxy.nginx.maxConnectionsPerAddress};"
+              "limit_conn_status 429;"
+            ]
             ++ lib.mapAttrsToList (name: value: "add_header ${name} \"${value}\" always;") securityHeaders
             ++ lib.optionals cfg.frontend.enable [
               "add_header Content-Security-Policy $gradient_content_security_policy;"
