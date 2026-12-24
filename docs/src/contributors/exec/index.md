@@ -143,7 +143,7 @@ Jobs with the fewest qualifying workers go first. Assign each node to a qualifyi
 - `run_again::requeue` can clear the flag on every node. The next settle pass can queue those nodes once builds finish.
 - Waiting rows carry the wait reason `manual_start` in the job JSON.
 - Status changes emit `exec_job.queued`, `started`, `phase`, `completed`, `failed` or `aborted`, see [Events and Webhooks](../../reference/events.md).
-- Logs share the build log storage per attempt ID. The deep GC can keep the log of every exec attempt.
+- Logs share storage for build logs and a `build_log_chunk` table per attempt ID. All server instances can read the logs from there. Logs can lag up to 30 seconds behind while exec jobs run. Deep GC can retain logs for all exec attempts.
 
 The single-job rules above don't apply to multi-node jobs. `exec_verdict` can decide one fate for all nodes. A single `ExecClusterSettled` graph transition can assign that fate.
 
@@ -176,6 +176,7 @@ The single-job rules above don't apply to multi-node jobs. `exec_verdict` can de
 | `GuestShutdown` during the program | The worker sent `JobUpdateKind::AbortRequested`. `abort_exec_job` ended the job `Aborted` |
 
 - A switch set after dispatch makes the server send it again through `ProgramStarted`.
+- Workers on another server instance get the switch through `dispatched_job.keep_vm_running_send_requested_at`.
 - The worker stores the switch in `guests/<id>/keep-vm-running`. A reattach after a restart reads it from there.
 - A new attempt clears `program_exit_code`. A finished job clears `keep_vm_running`.
 - The worker waits up to 30 s for the abort after `AbortRequested`. A guest lost during that wait never ends the attempt as `Lost`.

@@ -99,6 +99,12 @@ Every server instance needs the same `services.gradient.state`. A shared NixOS m
 - Hosts can have their own local worker. That worker isn't part of shared state. Hosts with local workers need a different value for `networking.hostName`.
 - The local worker of a removed host stays in team `server`. An admin of that team can delete it with `DELETE /teams/server/workers/{worker_id}`.
 
+### Same Settings
+
+- Settings that act on the shared database need the same value on every host: `eval.maxKeep`, `trust.*`, `gc.*`, `metrics.retention*`, `cache.maxStorageGb` and `cache.maxUserStorageGb`.
+- The server can compare these settings to other running server instances at startup. Log warnings list the settings that have different values on other hosts.
+- The server can lower the number of evaluations kept in a task to `eval.maxKeep` at startup. The server can skip this step with a different `eval.maxKeep` in another running server instance.
+
 ## 5. First Start
 
 - Stop every server instance of the previous release first. Then start the new release on all hosts.
@@ -127,7 +133,10 @@ The remaining server instances take over afterwards.
 
 - [Draining](../ui/administration.md) applies to all server instances. Restarts don't reset it.
 - Rate limits and per-IP connection limits have separate counts for each server instance. Two server instances allow twice as many requests as one.
-- Build logs reach the database every 10 to 30 seconds. Other server instances can show a live build log up to 30 seconds late. A killed server instance can lose the last 30 seconds of log of its running builds.
+- Build logs and logs of [exec jobs](../exec/index.md) reach the database every 10 to 30 seconds. Live logs on other server instances can appear with a delay of up to 30 seconds. A killed server instance can lose the last 30 seconds of logs for builds and exec jobs in progress.
+- Open the terminals, SSH sessions and port forwards of an exec job on the server instance with the worker connection for that job. Other server instances reject these. Find the host name of the correct server instance in the error message.
+- A multi-node exec job must have all workers on the same server instance. Jobs wait when matching workers connect to different server instances. The wait reason can show this cause. Jobs without the **Wait for workers** option fail after 5 minutes.
+- Each server instance can reserve cache storage only for its own uploads. Parallel uploads through different server instances can exceed the storage limit by the size of those uploads.
 
 ## Verify Deployment
 
