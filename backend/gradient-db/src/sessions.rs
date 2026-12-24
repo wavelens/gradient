@@ -46,21 +46,6 @@ pub fn active_sessions_of_user(
         .order_by_asc(CSession::Id)
 }
 
-pub async fn usable_browser_session_ip_addresses_of_user<C: ConnectionTrait>(
-    db: &C,
-    user: UserId,
-    now: NaiveDateTime,
-) -> Result<Vec<String>, DbErr> {
-    Ok(usable_sessions_at(now)
-        .filter(CSession::UserId.eq(user))
-        .all(db)
-        .await?
-        .into_iter()
-        .filter(|session| !session.is_cli_device_sign_in_session)
-        .filter_map(|session| session.ip)
-        .collect())
-}
-
 pub async fn revoke<C: ConnectionTrait>(
     db: &C,
     session: MSession,

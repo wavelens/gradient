@@ -10,14 +10,15 @@ use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::helpers::ok_json;
 use crate::password_hashing_and_wrong_sign_in_attempts::{
-    WrongPasswordAttemptCountsAndLastAttemptTimesByUserId,
-    acquire_password_hashing_slot_with_five_second_timeout,
+    PasswordAttemptLimit, acquire_password_hashing_slot_with_five_second_timeout,
     compute_argon2_hash_for_new_password_on_blocking_pool_with_limited_semaphore_permit,
     password_matches_account_hash_or_dummy_hash,
 };
 use crate::refusal::{Change, Refusal, RefusalStatus, SharedRefusal};
 use crate::resource::Resource;
 use axum::extract::State;
+use axum::http::header::SET_COOKIE;
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 pub use gradient_api_types::{
     ChangeUserPasswordRequest, PasswordResetRequest, ResetPasswordRequest,
@@ -67,21 +68,13 @@ fn hash_reset_token(token: &str) -> String {
 }
 
 pub(super) async fn verify_current_password(
-    state: &ServerState,
-    wrong_password_counts_by_account: &WrongPasswordAttemptCountsAndLastAttemptTimesByUserId,
-    audit: &Audit,
+    password_attempt_limit: &PasswordAttemptLimit,
     user: &MUser,
     provided: Option<String>,
 ) -> WebResult<()> {
     let provided = provided.ok_or(PasswordRefusal::ConfirmationRequired)?;
     let password_hashing_slot = acquire_password_hashing_slot_with_five_second_timeout().await?;
-    let recorded_password_attempt = wrong_password_counts_by_account
-        .record_password_attempt_or_refuse_with_429_when_wait_is_due_unless_client_network_has_same_account_live_session(
-            &state.web_db,
-            user.id,
-            audit.info().ip.as_deref(),
-        )
-        .await?;
+    let recorded_password_attempt = password_attempt_limit.record_sign_in_attempt(user.id)?;
     if !password_matches_account_hash_or_dummy_hash(
         password_hashing_slot,
         provided,
@@ -91,8 +84,8 @@ pub(super) async fn verify_current_password(
     {
         return Err(PasswordRefusal::ConfirmationInvalid.into());
     }
-    wrong_password_counts_by_account
-        .remove_wrong_sign_in_attempts_through_recorded_attempt(user.id, recorded_password_attempt);
+    password_attempt_limit
+        .remove_wrong_sign_in_attempts_through_recorded_attempt(recorded_password_attempt);
     Ok(())
 }
 
@@ -138,9 +131,7 @@ async fn send_password_changed_mail(state: &ServerState, user: &MUser) {
 )]
 pub(crate) async fn put_user_password(
     state: State<Arc<ServerState>>,
-    Extension(wrong_password_counts_by_account): Extension<
-        Arc<WrongPasswordAttemptCountsAndLastAttemptTimesByUserId>,
-    >,
+    password_attempt_limit: PasswordAttemptLimit,
     audit: Audit,
     Extension(user): Extension<MUser>,
     Extension(session): Extension<MSession>,
@@ -155,14 +146,7 @@ pub(crate) async fn put_user_password(
     if let Err(e) = validate_password(&body.new_password) {
         return Err(WebError::invalid_password(e.to_string()));
     }
-    verify_current_password(
-        &state,
-        &wrong_password_counts_by_account,
-        &audit,
-        &user,
-        Some(body.current_password),
-    )
-    .await?;
+    verify_current_password(&password_attempt_limit, &user, Some(body.current_password)).await?;
     let password_hash =
         compute_argon2_hash_for_new_password_on_blocking_pool_with_limited_semaphore_permit(
             body.new_password,
@@ -268,9 +252,10 @@ async fn mail_reset_link(state: &ServerState, loginname: &str) -> anyhow::Result
 )]
 pub(crate) async fn post_password_reset(
     state: State<Arc<ServerState>>,
+    password_attempt_limit: PasswordAttemptLimit,
     audit: Audit,
     JsonBody(body): JsonBody<ResetPasswordRequest>,
-) -> WebResult<Json<BaseResponse<String>>> {
+) -> WebResult<Response> {
     if !state.login_methods().password_login() {
         return Err(WebError::oauth_required());
     }
@@ -308,5 +293,10 @@ pub(crate) async fn post_password_reset(
         )
         .await;
     send_password_changed_mail(&state, &user).await;
-    Ok(ok_json("Password changed".to_string()))
+    let sign_in_cookie = password_attempt_limit.sign_in_cookie(&state, user.id)?;
+    Ok((
+        [(SET_COOKIE, sign_in_cookie)],
+        ok_json("Password changed".to_string()),
+    )
+        .into_response())
 }

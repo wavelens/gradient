@@ -353,6 +353,7 @@ pub fn api_spec() -> Result<Spec, SpecError> {
         .merge(routes::required_signin_action_api_routes())
         .merge(routes::router_of_routes_accepting_token_query_credential())
         .merge(routes::auth_sensitive())
+        .merge(routes::provider_callback_routes())
         .merge(routes::cli_device_poll_routes())
         .merge(routes::username_availability_api())
         .merge(routes::webhook_routes())

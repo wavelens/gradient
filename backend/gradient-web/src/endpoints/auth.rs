@@ -32,8 +32,7 @@ use gradient_types::events::audit::Action;
 
 use crate::client_ip::ClientIp;
 use crate::password_hashing_and_wrong_sign_in_attempts::{
-    WrongPasswordAttemptCountsAndLastAttemptTimesByUserId,
-    acquire_password_hashing_slot_with_five_second_timeout,
+    PasswordAttemptLimit, acquire_password_hashing_slot_with_five_second_timeout,
     compute_argon2_hash_for_new_password_on_blocking_pool_with_limited_semaphore_permit,
     password_matches_account_hash_or_dummy_hash,
 };
@@ -292,9 +291,7 @@ async fn send_registration_attempt_email_to_existing_account_owner(
 )]
 pub(crate) async fn post_basic_login(
     state: State<Arc<ServerState>>,
-    Extension(wrong_password_counts_by_account): Extension<
-        Arc<WrongPasswordAttemptCountsAndLastAttemptTimesByUserId>,
-    >,
+    password_attempt_limit: PasswordAttemptLimit,
     audit: Audit,
     JsonBody(body): JsonBody<MakeLoginRequest>,
 ) -> WebResult<Response> {
@@ -305,21 +302,12 @@ pub(crate) async fn post_basic_login(
     let user =
         gradient_db::users::find_user_for_password_login(&state.web_db, &body.loginname).await?;
     let password_hashing_slot = acquire_password_hashing_slot_with_five_second_timeout().await?;
-    let recorded_password_attempt = if let Some(user) =
-        user.as_ref().filter(|user| user.password.is_some())
-    {
-        Some(
-                wrong_password_counts_by_account
-                    .record_password_attempt_or_refuse_with_429_when_wait_is_due_unless_client_network_has_same_account_live_session(
-                        &state.web_db,
-                        user.id,
-                        audit.info().ip.as_deref(),
-                    )
-                    .await?,
-            )
-    } else {
-        None
-    };
+    let recorded_password_attempt =
+        if let Some(user) = user.as_ref().filter(|user| user.password.is_some()) {
+            Some(password_attempt_limit.record_sign_in_attempt(user.id)?)
+        } else {
+            None
+        };
 
     let password_matches = password_matches_account_hash_or_dummy_hash(
         password_hashing_slot,
@@ -331,11 +319,9 @@ pub(crate) async fn post_basic_login(
     let user = match user {
         Some(user) if password_matches => {
             if let Some(recorded_password_attempt) = recorded_password_attempt {
-                wrong_password_counts_by_account
-                    .remove_wrong_sign_in_attempts_through_recorded_attempt(
-                        user.id,
-                        recorded_password_attempt,
-                    );
+                password_attempt_limit.remove_wrong_sign_in_attempts_through_recorded_attempt(
+                    recorded_password_attempt,
+                );
             }
             user
         }
@@ -413,10 +399,15 @@ pub(crate) async fn post_basic_login(
         message: token,
     };
     let mut response = Json(res).into_response();
-    response.headers_mut().insert(
-        axum::http::header::SET_COOKIE,
-        HeaderValue::from_str(&cookie).context("bad cookie")?,
-    );
+    for cookie in [
+        cookie,
+        password_attempt_limit.sign_in_cookie(&state, user_id)?,
+    ] {
+        response.headers_mut().append(
+            axum::http::header::SET_COOKIE,
+            HeaderValue::from_str(&cookie).context("bad cookie")?,
+        );
+    }
     Ok(response)
 }
 

@@ -655,10 +655,16 @@ pub(crate) fn auth_sensitive() -> OpenApiRouter<Arc<ServerState>> {
                 auth::post_oauth_authorize
             ))
             .routes(routes!(auth::get_oidc_login))
-            .routes(routes!(auth::get_oidc_callback))
             .routes(routes!(login_providers::get_provider_login))
-            .routes(routes!(login_providers::get_provider_callback))
             .routes(routes!(auth::post_cli_device_start)),
+    ))
+}
+
+pub(crate) fn provider_callback_routes() -> OpenApiRouter<Arc<ServerState>> {
+    unsecured(enveloped(
+        OpenApiRouter::new()
+            .routes(routes!(auth::get_oidc_callback))
+            .routes(routes!(login_providers::get_provider_callback)),
     ))
 }
 

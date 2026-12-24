@@ -360,7 +360,7 @@ pub fn create_router_with_scheduler(
     let rate_limit =
         |refill, burst| rate_limit(&key, refill, burst, &rate_limiter_cleanup_functions);
     let wrong_password_counts_by_account = Arc::new(
-        password_hashing_and_wrong_sign_in_attempts::WrongPasswordAttemptCountsAndLastAttemptTimesByUserId::default(),
+        password_hashing_and_wrong_sign_in_attempts::WrongPasswordAttemptCountsAndLastAttemptTimesByCounterKey::default(),
     );
     rate_limiter_cleanup_functions
         .add_minute_cleanup_closure(endpoints::caches::remove_unused_client_networks);
@@ -460,6 +460,10 @@ pub fn create_router_with_scheduler(
             &wrong_password_counts_by_account,
         )));
 
+    let (provider_callback_routes, _) = routes::provider_callback_routes().split_for_parts();
+    let provider_callback_routes = provider_callback_routes
+        .route_layer(GovernorLayer::new(rate_limit(Duration::from_secs(1), 30)?));
+
     let (cli_device_poll_routes, _) = routes::cli_device_poll_routes().split_for_parts();
     let cli_device_poll_routes = cli_device_poll_routes
         .route_layer(GovernorLayer::new(rate_limit(Duration::from_secs(1), 10)?));
@@ -488,6 +492,7 @@ pub fn create_router_with_scheduler(
         .merge(required_signin_action_api_routes)
         .merge(token_query_api)
         .merge(auth_sensitive)
+        .merge(provider_callback_routes)
         .merge(cli_device_poll_routes)
         .merge(username_availability_api)
         .merge(open_api);

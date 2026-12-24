@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::password::{send_credentials_changed_mail, verify_current_password};
-use crate::password_hashing_and_wrong_sign_in_attempts::WrongPasswordAttemptCountsAndLastAttemptTimesByUserId;
+use crate::password_hashing_and_wrong_sign_in_attempts::PasswordAttemptLimit;
 pub use gradient_api_types::{
     ApiKeyCachePermission, ApiKeyInfo, ApiKeyPermissionsResponse, ApiKeyRequest, AuditLogEntry,
     ConnectedLoginProvider, CreateApiKeyRequest, DeleteUserRequest, GetUserSettingsResponse,
@@ -282,9 +282,7 @@ pub async fn put_seen_version(
 )]
 pub(crate) async fn delete(
     state: State<Arc<ServerState>>,
-    Extension(wrong_password_counts_by_account): Extension<
-        Arc<WrongPasswordAttemptCountsAndLastAttemptTimesByUserId>,
-    >,
+    password_attempt_limit: PasswordAttemptLimit,
     audit: Audit,
     Extension(user): Extension<MUser>,
     JsonBody(body): JsonBody<DeleteUserRequest>,
@@ -293,14 +291,7 @@ pub(crate) async fn delete(
         return Err(SharedRefusal::StateManaged(Change::Delete, Resource::User).into());
     }
     if user.password.is_some() {
-        verify_current_password(
-            &state,
-            &wrong_password_counts_by_account,
-            &audit,
-            &user,
-            body.password.clone(),
-        )
-        .await?;
+        verify_current_password(&password_attempt_limit, &user, body.password.clone()).await?;
     } else {
         let confirm = body
             .confirm_username
@@ -728,9 +719,7 @@ pub async fn get_settings(
 )]
 pub(crate) async fn patch_settings(
     state: State<Arc<ServerState>>,
-    Extension(wrong_password_counts_by_account): Extension<
-        Arc<WrongPasswordAttemptCountsAndLastAttemptTimesByUserId>,
-    >,
+    password_attempt_limit: PasswordAttemptLimit,
     audit: Audit,
     Extension(user): Extension<MUser>,
     JsonBody(body): JsonBody<PatchUserSettingsRequest>,
@@ -802,14 +791,8 @@ pub(crate) async fn patch_settings(
             auser.email = Set(email);
         } else {
             if user.password.is_some() {
-                verify_current_password(
-                    &state,
-                    &wrong_password_counts_by_account,
-                    &audit,
-                    &user,
-                    body.current_password,
-                )
-                .await?;
+                verify_current_password(&password_attempt_limit, &user, body.current_password)
+                    .await?;
             }
             gradient_db::users::clear_email_tokens(&mut auser);
             if requires_verification {

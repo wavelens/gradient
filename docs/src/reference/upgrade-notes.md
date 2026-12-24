@@ -342,6 +342,11 @@ ORDER BY cache.name, stored.package;
 - The sign-in page has a link for a forgotten password on servers with a configured mail server. The mailed link works once and for one hour. All sessions of the user end after the change. API keys and SSH keys stay valid.
 - A new email address of an account with a password needs `current_password` in `PATCH /user/settings`. Older clients receive status 403 without that field.
 - Servers with `email.requireVerification` keep the old address in use until the user opens the link in the email to the new address. The old address receives a notice about the change.
+- Five wrong password attempts from one network against one account begin a wait. A network is an IPv4 address or an IPv6 /64. Wrong attempts from other networks no longer delay the account owner.
+- 200 wrong attempts on one account from all networks together start the same wait for every network.
+- Password sign-in can set a signed cookie `password_sign_in_browser` for one year. Browsers with this cookie skip both waits for the account. Wrong attempts from the browser itself still count and 5 trigger a wait.
+- An open browser session on the same network no longer removes the wait.
+- Returns from an external sign-in provider have their own rate limit of 30 requests per network and one more per second.
 
 ### Takeover of Entities Created by Users
 

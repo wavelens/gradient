@@ -20,6 +20,8 @@ use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+const MAX_USER_AGENT_CHARS: usize = 512;
+
 #[derive(Debug, Clone, Default)]
 pub struct RequestInfo {
     pub ip: Option<String>,
@@ -37,7 +39,7 @@ impl RequestInfo {
         let user_agent = headers
             .get(axum::http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+            .map(|text| text.chars().take(MAX_USER_AGENT_CHARS).collect());
         Self { ip, user_agent }
     }
 }

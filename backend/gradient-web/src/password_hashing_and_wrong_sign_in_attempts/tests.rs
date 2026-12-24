@@ -6,14 +6,19 @@
 
 use super::*;
 
+fn counters_of_one_network() -> Vec<AttemptCounterKey> {
+    limit_for_network("192.0.2.1", None).counters(UserId::now_v7())
+}
+
 fn build_wrong_sign_in_attempts_map_for_user_at(
-    user_id_under_test: UserId,
+    counters: &[AttemptCounterKey],
     wrong_password_attempt_count: u32,
     now: Instant,
-) -> WrongPasswordAttemptCountsAndLastAttemptTimesByUserId {
-    let map = WrongPasswordAttemptCountsAndLastAttemptTimesByUserId::default();
+) -> WrongPasswordAttemptCountsAndLastAttemptTimesByCounterKey {
+    let map = WrongPasswordAttemptCountsAndLastAttemptTimesByCounterKey::default();
     for _ in 0..wrong_password_attempt_count {
-        map.record_wrong_password_attempt(user_id_under_test, || now);
+        map.lock_sign_in_attempt_records()
+            .record_password_attempt(counters, now);
     }
     map
 }
@@ -86,40 +91,39 @@ async fn password_verification_runs_on_blocking_pool_without_stopping_single_thr
 
 #[test]
 fn test_wait_seconds_after_wrong_password_attempts_increases_and_is_capped_at_fifteen_minutes() {
-    assert_eq!(wait_seconds_after_wrong_password_attempts(0), 0);
-    assert_eq!(wait_seconds_after_wrong_password_attempts(4), 0);
-    assert_eq!(wait_seconds_after_wrong_password_attempts(5), 1);
-    assert_eq!(wait_seconds_after_wrong_password_attempts(6), 2);
-    assert_eq!(wait_seconds_after_wrong_password_attempts(10), 32);
-    assert_eq!(wait_seconds_after_wrong_password_attempts(14), 512);
-    assert_eq!(wait_seconds_after_wrong_password_attempts(15), 900);
-    assert_eq!(wait_seconds_after_wrong_password_attempts(u32::MAX), 900);
+    assert_eq!(wait_seconds_after_wrong_password_attempts(0, 5), 0);
+    assert_eq!(wait_seconds_after_wrong_password_attempts(4, 5), 0);
+    assert_eq!(wait_seconds_after_wrong_password_attempts(5, 5), 1);
+    assert_eq!(wait_seconds_after_wrong_password_attempts(6, 5), 2);
+    assert_eq!(wait_seconds_after_wrong_password_attempts(10, 5), 32);
+    assert_eq!(wait_seconds_after_wrong_password_attempts(14, 5), 512);
+    assert_eq!(wait_seconds_after_wrong_password_attempts(15, 5), 900);
+    assert_eq!(wait_seconds_after_wrong_password_attempts(u32::MAX, 5), 900);
 }
 
 #[test]
 fn test_remaining_wait_before_password_retry_allowed_after_six_wrong_attempts_counts_down_from_last_attempt_and_ends_after_two_seconds()
  {
     let injected_time_start = Instant::now();
-    let user_id_under_test = UserId::new(uuid::Uuid::now_v7());
-    let map =
-        build_wrong_sign_in_attempts_map_for_user_at(user_id_under_test, 6, injected_time_start);
+    let counters = &counters_of_one_network();
+    let map = build_wrong_sign_in_attempts_map_for_user_at(counters, 6, injected_time_start);
 
     assert_eq!(
-        map.check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start),
+        map.check_wait_and_record_password_attempt(counters, || injected_time_start),
         Err(Duration::from_secs(2))
     );
     assert_eq!(
-        map.check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start
+        map.check_wait_and_record_password_attempt(counters, || injected_time_start
             + Duration::from_millis(1500)),
         Err(Duration::from_millis(500))
     );
     assert!(
-        map.check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start
+        map.check_wait_and_record_password_attempt(counters, || injected_time_start
             + Duration::from_secs(2))
             .is_ok()
     );
     assert!(
-        map.check_wait_and_record_password_attempt(UserId::new(uuid::Uuid::now_v7()), || {
+        map.check_wait_and_record_password_attempt(&counters_of_one_network(), || {
             injected_time_start
         })
         .is_ok()
@@ -127,8 +131,8 @@ fn test_remaining_wait_before_password_retry_allowed_after_six_wrong_attempts_co
 }
 
 fn run_threads_calling_check_wait_and_record_password_attempt_and_count_allowed(
-    map: &WrongPasswordAttemptCountsAndLastAttemptTimesByUserId,
-    user_id_under_test: UserId,
+    map: &WrongPasswordAttemptCountsAndLastAttemptTimesByCounterKey,
+    counters: &[AttemptCounterKey],
     now: Instant,
     concurrent_attempt_thread_count: usize,
 ) -> usize {
@@ -138,7 +142,7 @@ fn run_threads_calling_check_wait_and_record_password_attempt_and_count_allowed(
             .map(|_| {
                 scope.spawn(|| {
                     reservation_start_barrier.wait();
-                    map.check_wait_and_record_password_attempt(user_id_under_test, || now)
+                    map.check_wait_and_record_password_attempt(counters, || now)
                         .is_ok()
                 })
             })
@@ -156,13 +160,13 @@ fn run_threads_calling_check_wait_and_record_password_attempt_and_count_allowed(
 #[test]
 fn test_parallel_password_attempt_reservations_allow_exactly_five_and_wait_for_rest() {
     let injected_time_start = Instant::now();
-    let user_id_under_test = UserId::new(uuid::Uuid::now_v7());
-    let map = WrongPasswordAttemptCountsAndLastAttemptTimesByUserId::default();
+    let counters = &counters_of_one_network();
+    let map = WrongPasswordAttemptCountsAndLastAttemptTimesByCounterKey::default();
 
     assert_eq!(
         run_threads_calling_check_wait_and_record_password_attempt_and_count_allowed(
             &map,
-            user_id_under_test,
+            counters,
             injected_time_start,
             16
         ),
@@ -174,14 +178,13 @@ fn test_parallel_password_attempt_reservations_allow_exactly_five_and_wait_for_r
 fn exactly_one_parallel_password_attempt_reservation_is_allowed_after_wait_ended_with_more_than_five_earlier_wrong_attempts()
  {
     let injected_time_start = Instant::now();
-    let user_id_under_test = UserId::new(uuid::Uuid::now_v7());
-    let map =
-        build_wrong_sign_in_attempts_map_for_user_at(user_id_under_test, 7, injected_time_start);
+    let counters = &counters_of_one_network();
+    let map = build_wrong_sign_in_attempts_map_for_user_at(counters, 7, injected_time_start);
 
     assert_eq!(
         run_threads_calling_check_wait_and_record_password_attempt_and_count_allowed(
             &map,
-            user_id_under_test,
+            counters,
             injected_time_start + Duration::from_secs(4),
             16
         ),
@@ -192,26 +195,25 @@ fn exactly_one_parallel_password_attempt_reservation_is_allowed_after_wait_ended
 #[test]
 fn clearing_attempts_after_correct_password_allows_next_reservation_without_wait() {
     let injected_time_start = Instant::now();
-    let user_id_under_test = UserId::new(uuid::Uuid::now_v7());
-    let map = WrongPasswordAttemptCountsAndLastAttemptTimesByUserId::default();
-    let five_attempts_before_correct_password: Vec<_> = (0..5)
+    let counters = &counters_of_one_network();
+    let map = WrongPasswordAttemptCountsAndLastAttemptTimesByCounterKey::default();
+    let mut five_attempts_before_correct_password: Vec<_> = (0..5)
         .map(|_| {
-            map.check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start)
+            map.check_wait_and_record_password_attempt(counters, || injected_time_start)
                 .unwrap()
         })
         .collect();
     assert_eq!(
-        map.check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start),
+        map.check_wait_and_record_password_attempt(counters, || injected_time_start),
         Err(Duration::from_secs(1))
     );
 
     map.remove_wrong_sign_in_attempts_through_recorded_attempt(
-        user_id_under_test,
-        five_attempts_before_correct_password[4],
+        five_attempts_before_correct_password.remove(4),
     );
 
     assert!(
-        map.check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start)
+        map.check_wait_and_record_password_attempt(counters, || injected_time_start)
             .is_ok()
     );
 }
@@ -219,35 +221,32 @@ fn clearing_attempts_after_correct_password_allows_next_reservation_without_wait
 #[test]
 fn correct_password_for_one_request_does_not_clear_attempts_from_other_requests() {
     let injected_time_start = Instant::now();
-    let user_id_under_test = UserId::new(uuid::Uuid::now_v7());
-    let map = WrongPasswordAttemptCountsAndLastAttemptTimesByUserId::default();
+    let counters = &counters_of_one_network();
+    let map = WrongPasswordAttemptCountsAndLastAttemptTimesByCounterKey::default();
     let correct_password_request_attempt = map
-        .check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start)
+        .check_wait_and_record_password_attempt(counters, || injected_time_start)
         .unwrap();
     for attempt_delay_milliseconds in 1..=2 {
         assert!(
-            map.check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start
+            map.check_wait_and_record_password_attempt(counters, || injected_time_start
                 + Duration::from_millis(attempt_delay_milliseconds))
                 .is_ok()
         );
     }
 
-    map.remove_wrong_sign_in_attempts_through_recorded_attempt(
-        user_id_under_test,
-        correct_password_request_attempt,
-    );
+    map.remove_wrong_sign_in_attempts_through_recorded_attempt(correct_password_request_attempt);
 
     let time_after_other_request_attempts = injected_time_start + Duration::from_millis(3);
     for _ in 0..3 {
         assert!(
-            map.check_wait_and_record_password_attempt(user_id_under_test, || {
+            map.check_wait_and_record_password_attempt(counters, || {
                 time_after_other_request_attempts
             })
             .is_ok()
         );
     }
     assert_eq!(
-        map.check_wait_and_record_password_attempt(user_id_under_test, || {
+        map.check_wait_and_record_password_attempt(counters, || {
             time_after_other_request_attempts
         }),
         Err(Duration::from_secs(1))
@@ -255,18 +254,18 @@ fn correct_password_for_one_request_does_not_clear_attempts_from_other_requests(
 }
 
 fn assert_exactly_two_more_attempts_pass_before_wait(
-    map: &WrongPasswordAttemptCountsAndLastAttemptTimesByUserId,
-    user_id_under_test: UserId,
+    map: &WrongPasswordAttemptCountsAndLastAttemptTimesByCounterKey,
+    counters: &[AttemptCounterKey],
     now: Instant,
 ) {
     for _ in 0..2 {
         assert!(
-            map.check_wait_and_record_password_attempt(user_id_under_test, || now)
+            map.check_wait_and_record_password_attempt(counters, || now)
                 .is_ok()
         );
     }
     assert_eq!(
-        map.check_wait_and_record_password_attempt(user_id_under_test, || now),
+        map.check_wait_and_record_password_attempt(counters, || now),
         Err(Duration::from_secs(1))
     );
 }
@@ -275,63 +274,46 @@ fn assert_exactly_two_more_attempts_pass_before_wait(
 fn parallel_owner_logins_with_attacker_wrong_attempts_keep_only_three_wrong_attempts_in_wait_count()
 {
     let injected_time_start = Instant::now();
-    let user_id_under_test = UserId::new(uuid::Uuid::now_v7());
-    let map = WrongPasswordAttemptCountsAndLastAttemptTimesByUserId::default();
+    let counters = &counters_of_one_network();
+    let map = WrongPasswordAttemptCountsAndLastAttemptTimesByCounterKey::default();
     let owner_request_b = map
-        .check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start)
+        .check_wait_and_record_password_attempt(counters, || injected_time_start)
         .unwrap();
     let owner_request_a = map
-        .check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start)
+        .check_wait_and_record_password_attempt(counters, || injected_time_start)
         .unwrap();
     for _ in 0..3 {
-        map.check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start)
+        map.check_wait_and_record_password_attempt(counters, || injected_time_start)
             .unwrap();
     }
 
-    map.remove_wrong_sign_in_attempts_through_recorded_attempt(user_id_under_test, owner_request_b);
-    map.remove_wrong_sign_in_attempts_through_recorded_attempt(user_id_under_test, owner_request_a);
+    map.remove_wrong_sign_in_attempts_through_recorded_attempt(owner_request_b);
+    map.remove_wrong_sign_in_attempts_through_recorded_attempt(owner_request_a);
 
-    assert_exactly_two_more_attempts_pass_before_wait(
-        &map,
-        user_id_under_test,
-        injected_time_start,
-    );
+    assert_exactly_two_more_attempts_pass_before_wait(&map, counters, injected_time_start);
 }
 
 #[test]
 fn older_correct_password_does_not_clear_attempts_recorded_after_it() {
     let injected_time_start = Instant::now();
-    let user_id_under_test = UserId::new(uuid::Uuid::now_v7());
-    let map =
-        build_wrong_sign_in_attempts_map_for_user_at(user_id_under_test, 2, injected_time_start);
+    let counters = &counters_of_one_network();
+    let map = build_wrong_sign_in_attempts_map_for_user_at(counters, 2, injected_time_start);
     let older_owner_request_a = map
-        .check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start)
+        .check_wait_and_record_password_attempt(counters, || injected_time_start)
         .unwrap();
     let newer_owner_request_b = map
-        .check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start)
+        .check_wait_and_record_password_attempt(counters, || injected_time_start)
         .unwrap();
-    map.remove_wrong_sign_in_attempts_through_recorded_attempt(
-        user_id_under_test,
-        newer_owner_request_b,
-    );
+    map.remove_wrong_sign_in_attempts_through_recorded_attempt(newer_owner_request_b);
     let time_of_attacker_attempts = injected_time_start + Duration::from_millis(1);
     for _ in 0..3 {
-        map.check_wait_and_record_password_attempt(user_id_under_test, || {
-            time_of_attacker_attempts
-        })
-        .unwrap();
+        map.check_wait_and_record_password_attempt(counters, || time_of_attacker_attempts)
+            .unwrap();
     }
 
-    map.remove_wrong_sign_in_attempts_through_recorded_attempt(
-        user_id_under_test,
-        older_owner_request_a,
-    );
+    map.remove_wrong_sign_in_attempts_through_recorded_attempt(older_owner_request_a);
 
-    assert_exactly_two_more_attempts_pass_before_wait(
-        &map,
-        user_id_under_test,
-        time_of_attacker_attempts,
-    );
+    assert_exactly_two_more_attempts_pass_before_wait(&map, counters, time_of_attacker_attempts);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -375,23 +357,22 @@ async fn dropping_password_verification_future_holds_argon2_semaphore_permit_unt
 #[test]
 fn correct_password_clears_wrong_password_attempts_so_no_wait_remains() {
     let injected_time_start = Instant::now();
-    let user_id_under_test = UserId::new(uuid::Uuid::now_v7());
-    let map =
-        build_wrong_sign_in_attempts_map_for_user_at(user_id_under_test, 20, injected_time_start);
+    let counters = &counters_of_one_network();
+    let map = build_wrong_sign_in_attempts_map_for_user_at(counters, 20, injected_time_start);
     assert_eq!(
-        map.check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start),
+        map.check_wait_and_record_password_attempt(counters, || injected_time_start),
         Err(Duration::from_secs(900))
     );
 
-    let attempt_recorded_without_wait_check_for_live_session_same_account =
-        map.record_wrong_password_attempt(user_id_under_test, || injected_time_start);
+    let attempt_recorded_without_wait_check_for_live_session_same_account = map
+        .lock_sign_in_attempt_records()
+        .record_password_attempt(counters, injected_time_start);
     map.remove_wrong_sign_in_attempts_through_recorded_attempt(
-        user_id_under_test,
         attempt_recorded_without_wait_check_for_live_session_same_account,
     );
 
     assert!(
-        map.check_wait_and_record_password_attempt(user_id_under_test, || injected_time_start)
+        map.check_wait_and_record_password_attempt(counters, || injected_time_start)
             .is_ok()
     );
 }
@@ -399,9 +380,8 @@ fn correct_password_clears_wrong_password_attempts_so_no_wait_remains() {
 #[test]
 fn removes_wrong_attempt_entries_older_than_24_hours_and_keeps_newer_ones_with_injected_instant() {
     let injected_time_start = Instant::now();
-    let user_id_under_test = UserId::new(uuid::Uuid::now_v7());
-    let map =
-        build_wrong_sign_in_attempts_map_for_user_at(user_id_under_test, 6, injected_time_start);
+    let counters = &counters_of_one_network();
+    let map = build_wrong_sign_in_attempts_map_for_user_at(counters, 6, injected_time_start);
     let day = Duration::from_millis(WRONG_PASSWORD_ENTRY_MAX_AGE_MILLISECONDS);
 
     map.remove_wrong_attempt_entries_older_than_24_hours(
@@ -409,44 +389,79 @@ fn removes_wrong_attempt_entries_older_than_24_hours_and_keeps_newer_ones_with_i
     );
     assert_eq!(
         map.lock_sign_in_attempt_records()
-            .wrong_password_attempt_records_by_user_id
+            .wrong_attempt_records_by_key
             .len(),
-        1
+        2
     );
 
     map.remove_wrong_attempt_entries_older_than_24_hours(injected_time_start + day);
     assert!(
         map.lock_sign_in_attempt_records()
-            .wrong_password_attempt_records_by_user_id
+            .wrong_attempt_records_by_key
             .is_empty()
     );
 }
 
-#[test]
-fn client_network_matches_live_session_in_same_ipv4_address_or_ipv6_64_network_and_rejects_other_and_unparsable_stored_ip_strings()
- {
-    let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+fn limit_for_network(network: &str, browser: Option<(UserId, Uuid)>) -> PasswordAttemptLimit {
+    PasswordAttemptLimit {
+        counts: Arc::default(),
+        client_network: network.parse().unwrap(),
+        sign_in_cookie_claims: browser.map(|(user_id, browser_id)| SignInCookieClaims {
+            user_id,
+            browser_id,
+            exp: 0,
+        }),
+    }
+}
 
-    assert!(client_network_matches_live_session_network(
-        ip("2001:db8:1:2::99"),
-        ["not an address", "2001:db8:1:2:aaaa::1"]
-    ));
-    assert!(client_network_matches_live_session_network(
-        ip("::ffff:192.0.2.7"),
-        ["192.0.2.7"]
-    ));
-    assert!(!client_network_matches_live_session_network(
-        ip("2001:db8:1:3::99"),
-        ["2001:db8:1:2::1"]
-    ));
-    assert!(!client_network_matches_live_session_network(
-        ip("192.0.2.8"),
-        ["192.0.2.7", "not an address"]
-    ));
-    assert!(!client_network_matches_live_session_network(
-        ip("192.0.2.7"),
-        []
-    ));
+#[test]
+fn wrong_attempts_from_one_network_delay_neither_other_networks_nor_a_browser_that_signed_in_before()
+ {
+    let now = Instant::now();
+    let account = UserId::now_v7();
+    let map = WrongPasswordAttemptCountsAndLastAttemptTimesByCounterKey::default();
+    let attempt = |limit: PasswordAttemptLimit| {
+        map.check_wait_and_record_password_attempt(&limit.counters(account), || now)
+    };
+    for _ in 0..5 {
+        attempt(limit_for_network("192.0.2.1", None)).unwrap();
+    }
+
+    assert!(attempt(limit_for_network("192.0.2.1", None)).is_err());
+    assert!(
+        attempt(limit_for_network(
+            "192.0.2.1",
+            Some((UserId::now_v7(), Uuid::now_v7()))
+        ))
+        .is_err()
+    );
+    assert!(attempt(limit_for_network("192.0.2.2", None)).is_ok());
+
+    let browser = Some((account, Uuid::now_v7()));
+    for _ in 0..5 {
+        assert!(attempt(limit_for_network("192.0.2.1", browser)).is_ok());
+    }
+    assert!(attempt(limit_for_network("192.0.2.3", browser)).is_err());
+}
+
+#[test]
+fn many_wrong_attempts_from_all_networks_delay_every_browser_except_one_that_signed_in_before() {
+    let now = Instant::now();
+    let account = UserId::now_v7();
+    let map = WrongPasswordAttemptCountsAndLastAttemptTimesByCounterKey::default();
+    let attempt = |limit: PasswordAttemptLimit| {
+        map.check_wait_and_record_password_attempt(&limit.counters(account), || now)
+    };
+    for i in 0..200 {
+        attempt(limit_for_network(&format!("192.0.2.{i}"), None)).unwrap();
+    }
+
+    assert_eq!(
+        attempt(limit_for_network("198.51.100.1", None)),
+        Err(Duration::from_secs(1))
+    );
+    let browser = Some((account, Uuid::now_v7()));
+    assert!(attempt(limit_for_network("198.51.100.1", browser)).is_ok());
 }
 
 static PASSWORD_HASHING_SEMAPHORE_ALL_SLOTS_TEST_MUTEX: tokio::sync::Mutex<()> =
