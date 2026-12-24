@@ -298,6 +298,8 @@
                       @if (ep.build_status === 'DependencyFailed') {
                         @let blocker = ep.failed_dependency_name ? shortenHexRuns(ep.failed_dependency_name) : 'a failed dependency';
                         <span class="pkg-blocked">Blocked by @if (ep.failed_dependency_build_job_id) {<a class="pkg-blocker" [routerLink]="packageEvaluationLogLink(sel, ep)">{{ blocker }}</a>} @else {<span>{{ blocker }}</span>}</span>
+                      } @else if (ep.deps_counted === false) {
+                        <span class="pkg-deps">Counting dependencies</span>
                       } @else {
                         <gr-segmented-bar class="pkg-bar" [counts]="depTally.counts" />
                         <span class="pkg-deps" [title]="buildCountTitle(depTally)">@for (piece of getBuildCountTextPieces(depTally); track piece.tone) { <span class="tally-piece tally-{{ piece.tone }}">@if (!$first) {· }{{ piece.text }}</span>}</span>

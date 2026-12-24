@@ -525,7 +525,7 @@ fn entry_point(attr: &str, status: &str) -> Value {
             "aborted": 0, "building": 0, "completed": 0, "dependency_failed": 0,
             "failed": 0, "queued": 0, "substituted": 0
         },
-        "deps_total": 0, "has_artefacts": false, "ifd": false, "outputs": {},
+        "deps_total": 0, "deps_counted": true, "has_artefacts": false, "ifd": false, "outputs": {},
         "prioritized": false
     })
 }

@@ -364,6 +364,8 @@ pub struct EntryPointSummary {
     pub build_started_at: Option<chrono::NaiveDateTime>,
     pub deps: BuildStatusCounts,
     pub deps_total: i64,
+    #[serde(default = "default_true")]
+    pub deps_counted: bool,
     pub failed_dependency_name: Option<String>,
     pub failed_dependency_build_job_id: Option<BuildJobId>,
     pub prioritized: bool,

@@ -449,7 +449,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   }
 
   private entryPointSignature(eps: EntryPointSummary[]): string {
-    return eps.map(e => `${e.id}:${e.build_status}:${e.prioritized}:${e.build_time_ms}:${e.has_artefacts}:${JSON.stringify(e.deps)}`).join('|');
+    return eps.map(e => `${e.id}:${e.build_status}:${e.prioritized}:${e.build_time_ms}:${e.has_artefacts}:${e.deps_counted}:${JSON.stringify(e.deps)}`).join('|');
   }
 
   private loadEntryPoints(evaluationId?: string, reloadRowCount = TaskDetailComponent.ENTRY_POINTS_PAGE): void {

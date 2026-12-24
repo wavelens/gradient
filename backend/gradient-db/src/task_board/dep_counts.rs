@@ -121,6 +121,10 @@ where
         load_entry_point_dep_counts(db, &stored_ids).await?
     };
 
+    for ep in stored.iter().filter(|ep| ep.dep_counts_version.is_some()) {
+        out.entry(ep.id).or_default();
+    }
+
     if walked.is_empty() {
         return Ok(out);
     }
@@ -133,6 +137,9 @@ where
     let walked_ids: Vec<EntryPointId> = walked.iter().map(|ep| ep.id).collect();
     store_entry_point_dep_counts(db, version, now, &walked_ids, &computed).await?;
     out.extend(computed);
+    for id in walked_ids {
+        out.entry(id).or_default();
+    }
 
     Ok(out)
 }
@@ -429,6 +436,18 @@ mod tests {
         let (root, leaf) = (entry("root").await, entry("leaf").await);
         let status_of = |counts: &DepCounts, status| counts[&root].get(&status).copied();
 
+        let claimed_before_first_count = {
+            let model = db.rows::<EEvaluation>().await.remove(0);
+            let uncounted = db.entry_points(evaluation).await;
+            age_stamps(&db, 0).await;
+            let counts = cached_entry_point_dep_counts(&db.connection(), &model, &uncounted)
+                .await
+                .unwrap();
+            db.execute("UPDATE entry_point SET dep_counts_computed_at = NULL")
+                .await;
+            counts
+        };
+
         let computed = counts(&db, evaluation).await;
         let stored_rows = db.rows::<EEntryPointDepCount>().await.len();
         let stamped = db
@@ -479,7 +498,11 @@ mod tests {
             ),
             (Some(1), Some(1))
         );
-        assert!(!computed.contains_key(&leaf), "a leaf has no counts");
+        assert!(computed[&leaf].is_empty(), "a leaf has no dependencies");
+        assert!(
+            claimed_before_first_count.is_empty(),
+            "a first count claimed by another reader is unknown, not zero"
+        );
         assert_eq!(stored_rows, 2);
         assert!(stamped, "a leaf is stamped without rows");
         assert_eq!(

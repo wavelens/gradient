@@ -857,7 +857,7 @@ pub async fn get_task_entry_points(
     let entry_points = if entry_points.is_empty() {
         Vec::new()
     } else {
-        EntryPointRelatedData::load(&db.web_db, &evaluation, &entry_points)
+        EntryPointRelatedData::load(&db, &evaluation, &entry_points)
             .await?
             .build_summaries(&db.project_mapper(task.project).await?, &entry_points)
     };
@@ -902,11 +902,11 @@ fn output_paths_by_derivation(
 
 impl EntryPointRelatedData {
     async fn load(
-        web_db: &WebDb,
+        context: &DbContext,
         evaluation: &MEvaluation,
         entry_points: &[MEntryPoint],
     ) -> WebResult<Self> {
-        let db = web_db;
+        let db = &context.web_db;
         let eval_id = evaluation.id;
         let drv_ids: Vec<DerivationId> = entry_points.iter().map(|ep| ep.derivation).collect();
 
@@ -1010,12 +1010,22 @@ impl EntryPointRelatedData {
                 .collect()
         };
 
-        let raw = gradient_db::task_board::dep_counts::cached_entry_point_dep_counts(
-            db,
-            evaluation,
-            entry_points,
-        )
-        .await?;
+        let raw = {
+            let (db, evaluation, entry_points) =
+                (db.clone(), evaluation.clone(), entry_points.to_vec());
+            context
+                .shutdown
+                .spawn(async move {
+                    gradient_db::task_board::dep_counts::cached_entry_point_dep_counts(
+                        &db,
+                        &evaluation,
+                        &entry_points,
+                    )
+                    .await
+                })
+                .await
+                .map_err(anyhow::Error::from)??
+        };
         let mut deps = HashMap::new();
         let mut deps_total = HashMap::new();
         for (ep, per_status) in raw {
@@ -1086,6 +1096,7 @@ impl EntryPointRelatedData {
                 build_started_at: attempt.and_then(|a| a.build_started_at),
                 deps: self.deps.get(&ep.id).copied().unwrap_or_default(),
                 deps_total: self.deps_total.get(&ep.id).copied().unwrap_or(0),
+                deps_counted: self.deps.contains_key(&ep.id),
                 failed_dependency_name: failed_dependency.map(|dep| dep.name.clone()),
                 failed_dependency_build_job_id: failed_dependency
                     .and_then(|dep| self.build_jobs.get(&dep.derivation).copied()),

@@ -51,6 +51,7 @@ function epSummary(id: string, attr = `packages."x86_64-linux".${id}`): EntryPoi
     build_time_ms: null,
     deps: zeroCounts(),
     deps_total: 0,
+    deps_counted: true,
     prioritized: false,
     ifd: false,
     created_at: '2026-01-01T00:00:00',
