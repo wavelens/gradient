@@ -355,9 +355,14 @@ ORDER BY cache.name, stored.package;
 - Cache subscriptions have a new `public` field. Caches have a new `public_caches_using_login` field.
 - Sign-ins with an unconfirmed email address now get the code `email_not_verified`.
 - Requests for a new verification email get the same response for every account.
-- `GET /metrics/query` can return at most 2000 buckets per request. A longer range or an unreadable `from` or `to` now leads to a 400. Requests without `from` cover the 2000 buckets before `to`.
-- Requests for `nar/upstream/...` accept only the query `hash=<store hash>`. Other queries lead to a 400.
-- WebSocket messages from clients have a 64 KiB limit. Messages in the job terminal have a 1 MiB limit.
+- JSON bodies that contain unknown fields now return `400`. Error messages can name these fields. Earlier versions ignored them. Check scripts for fields that earlier releases removed.
+- Calls to abort an evaluation that already finished now return `409`. `force_abort` still works for aborted evaluations.
+- The `GET /builds/{build}/log/lines` endpoint can return up to 10000 lines. Request the next range to get more lines.
+- Links to `entry-point-downloads` with an API key in `?token=` now download HTML files. Browsers no longer display them. Links with a download token of a build still open in the browser.
+- Build requests return `400` for uploaded sources that have a top-level `.git` entry. Incomplete Nix archives get the same response.
+- Clients can resend the finalize request for a chunked upload after a server error. Uploaded chunks stay on the server.
+- `GET /metrics/query` requests without `from` now cover the last 30 days. Earlier versions returned all stored points. Unreadable times in `from` or `to` get `400`.
+- Times in the API description now use the `date-time-local` format, because responses contain UTC times without an offset. Request bodies declare `additionalProperties: false`. Regenerate clients from the new description.
 
 ### Sign-In Cookies and Links in Mails
 
