@@ -9,7 +9,9 @@ mod entry_points;
 use super::TriggerError;
 use super::flake_snapshot::copy_evaluation_input_overrides;
 use super::input_update::copy_settings_to_retry;
-use super::new_evaluation::{copy_channel_pins, ensure_no_active_evaluation, link_to_previous};
+use super::new_evaluation::{
+    active_evaluation_conflict, copy_channel_pins, ensure_no_active_evaluation, link_to_previous,
+};
 use gradient_db::status::count_evaluation_errors;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus, RunOptions};
@@ -37,7 +39,9 @@ pub async fn trigger_evaluation_retry<C>(
 where
     C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
 {
-    ensure_no_active_evaluation(db, task.id, &prev_eval.branch).await?;
+    if !prev_eval.concurrent {
+        ensure_no_active_evaluation(db, task.id, &prev_eval.branch).await?;
+    }
 
     let retry_must_walk_again = !previous_evaluation_entry_points_are_complete(prev_eval)
         || count_evaluation_errors(db, prev_eval.id).await? > 0;
@@ -75,7 +79,7 @@ where
             true => EvaluationKind::InputUpdate,
             false => EvaluationKind::Retry,
         },
-        concurrent: retry_walks_after_input_update,
+        concurrent: prev_eval.concurrent || retry_walks_after_input_update,
         previous: Some(prev_eval.id),
         created_at: now,
         updated_at: now,
@@ -102,7 +106,10 @@ where
     .into_active_model();
 
     let txn = db.begin().await?;
-    let new_eval = aevaluation.insert(&txn).await?;
+    let new_eval = aevaluation
+        .insert(&txn)
+        .await
+        .map_err(active_evaluation_conflict)?;
     link_to_previous(&txn, &new_eval).await?;
     copy_channel_pins(&txn, prev_eval.id, new_eval_id).await?;
     if retry_walks_after_input_update {

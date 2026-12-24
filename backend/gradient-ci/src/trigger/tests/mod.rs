@@ -354,6 +354,39 @@ async fn restart_with_all_cached_inserts_completed_eval() {
 }
 
 #[tokio::test]
+async fn a_retry_of_a_concurrent_evaluation_stays_concurrent() {
+    let task = make_task();
+    let prev_eval = evaluation::Model {
+        concurrent: true,
+        building_started_at: Some(gradient_types::now()),
+        ..make_eval(EvaluationId::now_v7(), EvaluationStatus::Failed)
+    };
+    let db = mock_db()
+        .append_query_results([no_evaluation_errors()])
+        .append_query_results([Vec::<gradient_entity::entry_point::Model>::new()])
+        .append_query_errors([sea_orm::DbErr::Custom("stop at the insert".into())])
+        .into_connection();
+
+    let result = trigger_evaluation_retry(
+        &db,
+        &task,
+        &prev_eval,
+        UserId::now_v7(),
+        EvaluationId::now_v7(),
+    )
+    .await;
+
+    assert!(matches!(result, Err(TriggerError::Db(_))), "{result:?}");
+    assert_eq!(
+        find_evaluation_insert_value_for_column(
+            &raw_statements(db.into_transaction_log()),
+            "concurrent"
+        ),
+        sea_orm::Value::Bool(Some(true))
+    );
+}
+
+#[tokio::test]
 async fn restart_with_one_failed_inserts_a_manual_retry_eval_and_inherits_the_names() {
     let task = make_task();
     let prev_eval_id = EvaluationId::now_v7();

@@ -272,7 +272,7 @@ async fn compute_new_evaluation_initial_status_and_waiting_reason<C: ConnectionT
 
 const ONE_ACTIVE_PER_BRANCH: &str = "uq_evaluation_one_active_per_branch";
 
-fn active_evaluation_conflict(err: DbErr) -> TriggerError {
+pub(super) fn active_evaluation_conflict(err: DbErr) -> TriggerError {
     if violates_one_active_per_branch(&err) {
         TriggerError::AlreadyInProgress
     } else {
