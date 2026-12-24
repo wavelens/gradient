@@ -752,6 +752,11 @@ async fn start_background_services(
             gradient_db::metrics::rollup::Rollup::new(state.db()),
         )),
         ChildSpec::pass(OncePerPeriodPass::new(
+            FleetPass::PastCountRecalculation,
+            state.db(),
+            gradient_db::metrics::rollup_backfill::PastCountRecalculation::new(state.db()),
+        )),
+        ChildSpec::pass(OncePerPeriodPass::new(
             FleetPass::CacheUsageRecount,
             state.db(),
             gradient_db::caches::usage::CacheUsageRecount::new(state.db()),

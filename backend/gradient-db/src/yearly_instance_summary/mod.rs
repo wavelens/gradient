@@ -15,15 +15,19 @@ use gradient_types::YearlyInstanceRecapSnapshotId;
 use gradient_util::supervision::{Pass, PassError};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, Set};
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::DbContext;
+use crate::metrics::rollup::all_rollups_aggregated_through;
+use crate::metrics::rollup_backfill::is_old_statistics_recalculated;
 
 pub use yearly_build_resource_record_upsert::upsert_yearly_build_resource_record_if_build_beats_longest_time_or_peak_ram_or_cpu;
 pub use yearly_recap_statistics::{
     YearlyRecapStatistics, compute_year_recap_statistics_from_metric_rollups_and_records,
     load_current_public_project_ids,
 };
+
+const CURRENT_CALCULATION_VERSION: i16 = 2;
 
 pub fn recap_year_revealed_on_utc_date(today: NaiveDate) -> Option<i32> {
     match (today.month(), today.day()) {
@@ -55,10 +59,7 @@ pub async fn load_recap_snapshot_for_year<C: ConnectionTrait>(
         .await
 }
 
-pub async fn create_yearly_instance_recap_snapshot_for_active_year_if_reveal_window_open_and_feature_enabled_and_missing(
-    ctx: &DbContext,
-    today: NaiveDate,
-) -> Result<bool, DbErr> {
+pub async fn store_yearly_recap_snapshot(ctx: &DbContext, today: NaiveDate) -> Result<bool, DbErr> {
     if !ctx.config.server.yearly_recap_enabled {
         return Ok(false);
     }
@@ -66,11 +67,22 @@ pub async fn create_yearly_instance_recap_snapshot_for_active_year_if_reveal_win
         return Ok(false);
     };
     let db = &ctx.worker_db;
-    if load_recap_snapshot_for_year(db, year).await?.is_some() {
+    if load_recap_snapshot_for_year(db, year)
+        .await?
+        .is_some_and(|stored| stored.calculation_version >= CURRENT_CALCULATION_VERSION)
+    {
+        return Ok(false);
+    }
+    let Some((_, period_end)) = recap_period_start_and_end_timestamps_for_year(year) else {
+        return Ok(false);
+    };
+    if !is_old_statistics_recalculated(db).await?
+        || !all_rollups_aggregated_through(db, period_end).await?
+    {
+        debug!(year, "the recap waits for the statistics of its year");
         return Ok(false);
     }
 
-    crate::metrics::rollup::run_rollup(ctx).await;
     let (statistics, data_since) =
         compute_year_recap_statistics_from_metric_rollups_and_records(db, year).await?;
     let statistics = serde_json::to_value(&statistics).map_err(|error| {
@@ -84,19 +96,24 @@ pub async fn create_yearly_instance_recap_snapshot_for_active_year_if_reveal_win
         created_at: Set(gradient_types::now()),
         data_since: Set(data_since),
         statistics: Set(statistics),
+        calculation_version: Set(CURRENT_CALCULATION_VERSION),
     };
-    let inserted = yearly_instance_recap_snapshot::Entity::insert(snapshot)
+    let written = yearly_instance_recap_snapshot::Entity::insert(snapshot)
         .on_conflict(
             OnConflict::column(yearly_instance_recap_snapshot::Column::Year)
-                .do_nothing()
+                .update_columns([
+                    yearly_instance_recap_snapshot::Column::DataSince,
+                    yearly_instance_recap_snapshot::Column::Statistics,
+                    yearly_instance_recap_snapshot::Column::CalculationVersion,
+                ])
                 .to_owned(),
         )
         .exec_without_returning(db)
         .await?;
-    if inserted > 0 {
+    if written > 0 {
         info!(year, "Created yearly recap snapshot");
     }
-    Ok(inserted > 0)
+    Ok(written > 0)
 }
 
 pub struct YearlyInstanceRecapSnapshotCreationJob {
@@ -119,11 +136,7 @@ impl Pass for YearlyInstanceRecapSnapshotCreationJob {
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        create_yearly_instance_recap_snapshot_for_active_year_if_reveal_window_open_and_feature_enabled_and_missing(
-            &self.ctx,
-            gradient_types::now().date(),
-        )
-        .await?;
+        store_yearly_recap_snapshot(&self.ctx, gradient_types::now().date()).await?;
         Ok(())
     }
 }
@@ -204,25 +217,69 @@ mod tests {
         );
     }
 
+    async fn finish_statistics(ctx: &DbContext) {
+        let now = gradient_types::now();
+        crate::metrics::rollup_backfill::recalculate_past_rollups(ctx, now)
+            .await
+            .expect("the recalculation runs");
+        crate::metrics::rollup::run_rollup(ctx, now)
+            .await
+            .expect("the rollup runs");
+    }
+
+    #[tokio::test]
+    async fn a_recap_of_an_older_calculation_is_replaced_once_after_the_statistics_are_repaired() {
+        let db = TestDatabase::create().await;
+        let (ctx, _) = crate::test_ctx::ctx(db.connection()).await;
+        let today = naive_date_from_year_month_day(2026, 12, 24);
+        let created_at = today.and_time(NaiveTime::MIN);
+        db.execute(&format!(
+            "INSERT INTO yearly_instance_recap_snapshot (id, year, created_at, data_since, statistics) \
+             VALUES (uuidv7(), 2026, '{created_at}', '2026-02-01', '{{\"totals\":{{\"builds\":5}}}}')"
+        ))
+        .await;
+        let builds = || async {
+            let stored = db.rows::<yearly_instance_recap_snapshot::Entity>().await;
+            let statistics: YearlyRecapStatistics =
+                serde_json::from_value(stored[0].statistics.clone()).expect("statistics parse");
+            assert_eq!(stored[0].created_at, created_at);
+            statistics.totals.builds
+        };
+
+        let before_repair = store_yearly_recap_snapshot(&ctx, today)
+            .await
+            .expect("the pass runs");
+        assert_eq!((before_repair, builds().await), (false, 5));
+
+        finish_statistics(&ctx).await;
+        let mut written = Vec::new();
+        for _ in 0..2 {
+            written.push(
+                store_yearly_recap_snapshot(&ctx, today)
+                    .await
+                    .expect("the pass runs"),
+            );
+        }
+
+        assert_eq!((written, builds().await), (vec![true, false], 0));
+        crate::test_ctx::settle(ctx).await;
+        db.finish().await;
+    }
+
     #[tokio::test]
     async fn create_snapshot_twice_in_reveal_window_keeps_first_snapshot_and_creates_no_second_row()
     {
         let db = TestDatabase::create().await;
         let (ctx, _) = crate::test_ctx::ctx(db.connection()).await;
+        finish_statistics(&ctx).await;
 
-        let first = create_yearly_instance_recap_snapshot_for_active_year_if_reveal_window_open_and_feature_enabled_and_missing(
-            &ctx,
-            naive_date_from_year_month_day(2026, 12, 1),
-        )
-        .await
-        .expect("the snapshot pass runs");
+        let first = store_yearly_recap_snapshot(&ctx, naive_date_from_year_month_day(2026, 12, 1))
+            .await
+            .expect("the snapshot pass runs");
         let stored = db.rows::<yearly_instance_recap_snapshot::Entity>().await;
-        let again = create_yearly_instance_recap_snapshot_for_active_year_if_reveal_window_open_and_feature_enabled_and_missing(
-            &ctx,
-            naive_date_from_year_month_day(2027, 1, 10),
-        )
-        .await
-        .expect("the snapshot pass runs again");
+        let again = store_yearly_recap_snapshot(&ctx, naive_date_from_year_month_day(2027, 1, 10))
+            .await
+            .expect("the snapshot pass runs again");
 
         assert!(first);
         assert!(!again);
@@ -249,6 +306,7 @@ mod tests {
     async fn snapshot_not_created_outside_reveal_window_or_when_feature_disabled() {
         let db = TestDatabase::create().await;
         let (ctx, _) = crate::test_ctx::ctx(db.connection()).await;
+        finish_statistics(&ctx).await;
         let disabled = test_db_context_with_yearly_recap_disabled(&ctx);
 
         for (ctx, today) in [
@@ -256,11 +314,9 @@ mod tests {
             (&ctx, naive_date_from_year_month_day(2027, 1, 11)),
             (&disabled, naive_date_from_year_month_day(2026, 12, 1)),
         ] {
-            let created = create_yearly_instance_recap_snapshot_for_active_year_if_reveal_window_open_and_feature_enabled_and_missing(
-                ctx, today,
-            )
-            .await
-            .expect("the snapshot pass runs");
+            let created = store_yearly_recap_snapshot(ctx, today)
+                .await
+                .expect("the snapshot pass runs");
             assert!(!created, "{today}");
         }
 

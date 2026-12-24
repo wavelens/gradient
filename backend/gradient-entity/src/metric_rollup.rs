@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use chrono::NaiveDateTime;
+use chrono::{DurationRound, NaiveDateTime, NaiveTime, TimeDelta, Weekday};
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,26 @@ impl RollupGranularity {
             Self::Hour => "hour",
             Self::Day => "day",
             Self::Week => "week",
+        }
+    }
+
+    pub fn bucket_length(self) -> TimeDelta {
+        match self {
+            Self::Minute => TimeDelta::minutes(1),
+            Self::Hour => TimeDelta::hours(1),
+            Self::Day => TimeDelta::days(1),
+            Self::Week => TimeDelta::weeks(1),
+        }
+    }
+
+    pub fn bucket_start(self, at: NaiveDateTime) -> NaiveDateTime {
+        match self {
+            Self::Week => at
+                .date()
+                .week(Weekday::Mon)
+                .first_day()
+                .and_time(NaiveTime::MIN),
+            _ => at.duration_trunc(self.bucket_length()).unwrap_or(at),
         }
     }
 

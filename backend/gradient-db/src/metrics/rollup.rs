@@ -4,26 +4,32 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashMap;
 use std::time::Duration;
 
+use anyhow::bail;
+use chrono::{NaiveDateTime, TimeDelta};
 use gradient_entity::dispatched_job::DispatchedJobKind;
 use gradient_entity::exec_job::ExecJobStatus;
+use gradient_entity::metric_aggregation_end_time;
 use gradient_entity::metric_rollup::RollupGranularity;
+use gradient_types::MetricsArgs;
 use gradient_util::supervision::{Pass, PassError};
 use gradient_util::telemetry::metric;
 use gradient_wire::types::JobPhase;
-use sea_orm::{ConnectionTrait, Iterable};
-use tracing::{debug, warn};
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{ConnectionTrait, DbErr, EntityTrait, Iterable, Set};
+use tracing::debug;
 
 use crate::DbContext;
 
-struct BuildCount {
-    name: &'static str,
+pub(super) struct BuildCount {
+    pub(super) name: &'static str,
     time_col: &'static str,
     filter: String,
 }
 
-fn build_counts() -> Vec<BuildCount> {
+pub(super) fn build_counts() -> Vec<BuildCount> {
     use gradient_entity::build::BuildStatus;
     vec![
         BuildCount {
@@ -65,26 +71,12 @@ fn build_counts() -> Vec<BuildCount> {
     ]
 }
 
-struct BuildDuration {
-    name: &'static str,
-    start_col: &'static str,
-    end_col: &'static str,
-    filter: &'static str,
-}
-
-const BUILD_DURATIONS: &[BuildDuration] = &[BuildDuration {
-    name: metric::DEPS_WAIT_MS,
-    start_col: "queued_at",
-    end_col: "ready_at",
-    filter: "TRUE",
-}];
-
-struct EvalCount {
-    name: &'static str,
+pub(super) struct EvalCount {
+    pub(super) name: &'static str,
     filter: String,
 }
 
-fn eval_counts() -> Vec<EvalCount> {
+pub(super) fn eval_counts() -> Vec<EvalCount> {
     use gradient_entity::evaluation::EvaluationStatus;
     vec![
         EvalCount {
@@ -104,17 +96,32 @@ fn eval_counts() -> Vec<EvalCount> {
     ]
 }
 
-const CASCADES: &[(RollupGranularity, RollupGranularity, &str)] = &[
+const CASCADES: [(RollupGranularity, RollupGranularity, TimeDelta); 3] = [
     (
         RollupGranularity::Hour,
         RollupGranularity::Minute,
-        "3 hours",
+        TimeDelta::hours(3),
     ),
-    (RollupGranularity::Day, RollupGranularity::Hour, "2 days"),
-    (RollupGranularity::Week, RollupGranularity::Day, "2 weeks"),
+    (
+        RollupGranularity::Day,
+        RollupGranularity::Hour,
+        TimeDelta::days(2),
+    ),
+    (
+        RollupGranularity::Week,
+        RollupGranularity::Day,
+        TimeDelta::weeks(2),
+    ),
 ];
 
-const MINUTE_WINDOW: &str = "15 minutes";
+pub(super) const MINUTE_WINDOW: TimeDelta = TimeDelta::minutes(15);
+const MAX_SOURCE_ROWS_PER_RUN: TimeDelta = TimeDelta::days(1);
+const SHARED_BUILD_USE_WINDOW: &str = "interval '15 minutes'";
+
+pub(super) const PHASE_DURATIONS: &str = "phase.*.ms";
+
+const INSERT_ROLLUP_ROWS: &str = "INSERT INTO metric_rollup \
+    (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram)";
 
 const COUNT_COLUMNS: &[&str] = &["scope", "count"];
 
@@ -122,24 +129,48 @@ const COUNT_AND_SUM_COLUMNS: &[&str] = &["scope", "count", "sum"];
 
 const STATISTICS_COLUMNS: &[&str] = &["scope", "count", "sum", "min", "max", "sum_sq"];
 
-fn on_conflict_update_changed(columns: &[&str]) -> String {
-    let list = |prefix: &str| {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SourceRange {
+    pub(super) start: NaiveDateTime,
+    pub(super) end: Option<NaiveDateTime>,
+}
+
+impl SourceRange {
+    pub(super) fn timestamp_range_condition(&self, column: &str) -> String {
+        let end = self
+            .end
+            .map(|end| format!(" AND {column} < '{end}'::timestamp"))
+            .unwrap_or_default();
+        format!("{column} >= '{}'::timestamp{end}", self.start)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConflictRule {
+    Overwrite,
+    KeepHigher,
+}
+
+fn on_conflict_update_changed(columns: &[&str], rule: ConflictRule) -> String {
+    let new_value = |column: &str| match rule {
+        ConflictRule::KeepHigher if column != "scope" => {
+            format!("GREATEST(metric_rollup.{column}, EXCLUDED.{column})")
+        }
+        _ => format!("EXCLUDED.{column}"),
+    };
+    let list = |value: &dyn Fn(&str) -> String| {
         columns
             .iter()
-            .map(|column| format!("{prefix}.{column}"))
+            .map(|column| value(column))
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let set = columns
-        .iter()
-        .map(|column| format!("{column} = EXCLUDED.{column}"))
-        .collect::<Vec<_>>()
-        .join(", ");
     format!(
         "ON CONFLICT (metric, granularity, bucket_start, scope_hash) DO UPDATE SET {set} \
-         WHERE ({current}) IS DISTINCT FROM ({excluded})",
-        current = list("metric_rollup"),
-        excluded = list("EXCLUDED"),
+         WHERE ({current}) IS DISTINCT FROM ({new})",
+        set = list(&|column| format!("{column} = {}", new_value(column))),
+        current = list(&|column| format!("metric_rollup.{column}")),
+        new = list(&new_value),
     )
 }
 
@@ -180,10 +211,12 @@ fn max_counted_worker_sample_gap_secs(sample_interval_secs: u64) -> u64 {
     sample_interval_secs.saturating_mul(3).max(120)
 }
 
-fn build_recent_exec_job_status_count_rollup_sql(m: &ExecJobStatusCountMetric) -> String {
+fn build_recent_exec_job_status_count_rollup_sql(
+    m: &ExecJobStatusCountMetric,
+    range: &SourceRange,
+) -> String {
     format!(
-        "INSERT INTO metric_rollup \
-         (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
+        "{INSERT_ROLLUP_ROWS} \
          SELECT uuidv7(), '{name}', {minute}, date_trunc('minute', j.finished_at), \
                 jsonb_build_object('project', t.project::text), \
                 hashtextextended(t.project::text, 0), \
@@ -191,22 +224,21 @@ fn build_recent_exec_job_status_count_rollup_sql(m: &ExecJobStatusCountMetric) -
          FROM exec_job j \
          JOIN evaluation e ON e.id = j.evaluation \
          JOIN task t ON t.id = e.task \
-         WHERE j.finished_at >= date_trunc('minute', (now() AT TIME ZONE 'UTC') - interval '{window}') \
+         WHERE {finished_in_range} \
            AND j.status = {status} \
          GROUP BY date_trunc('minute', j.finished_at), t.project \
          {upsert}",
-        upsert = on_conflict_update_changed(COUNT_COLUMNS),
+        upsert = on_conflict_update_changed(COUNT_COLUMNS, ConflictRule::Overwrite),
         name = m.name,
         minute = i16::from(RollupGranularity::Minute),
-        window = MINUTE_WINDOW,
+        finished_in_range = range.timestamp_range_condition("j.finished_at"),
         status = crate::sql::status::exec(m.status),
     )
 }
 
-fn build_builds_created_per_task_rollup_sql() -> String {
+fn build_builds_created_per_task_rollup_sql(range: &SourceRange) -> String {
     format!(
-        "INSERT INTO metric_rollup \
-         (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
+        "{INSERT_ROLLUP_ROWS} \
          SELECT uuidv7(), '{name}', {minute}, date_trunc('minute', b.created_at), \
                 jsonb_build_object('project', pr.project::text, 'task', pr.id::text), \
                 hashtextextended(pr.id::text, 0), \
@@ -215,20 +247,29 @@ fn build_builds_created_per_task_rollup_sql() -> String {
          JOIN derivation_build b ON b.id = bj.derivation_build \
          JOIN evaluation ev ON ev.id = bj.evaluation \
          JOIN task pr ON pr.id = ev.task \
-         WHERE b.created_at >= date_trunc('minute', (now() AT TIME ZONE 'UTC') - interval '{window}') \
+         WHERE {created_in_range} \
+           AND bj.created_at < b.created_at + {SHARED_BUILD_USE_WINDOW} \
          GROUP BY date_trunc('minute', b.created_at), pr.id \
          {upsert}",
-        upsert = on_conflict_update_changed(COUNT_COLUMNS),
+        upsert = on_conflict_update_changed(COUNT_COLUMNS, ConflictRule::Overwrite),
         name = metric::BUILDS_CREATED_PER_TASK,
         minute = i16::from(RollupGranularity::Minute),
-        window = MINUTE_WINDOW,
+        created_in_range = range.timestamp_range_condition("b.created_at"),
     )
 }
 
-fn build_worker_time_metric_rollup_sql(m: &WorkerTimeRollupMetric, max_gap_secs: u64) -> String {
+fn build_worker_time_metric_rollup_sql(
+    m: &WorkerTimeRollupMetric,
+    range: &SourceRange,
+    max_gap_secs: u64,
+) -> String {
+    let max_gap = TimeDelta::seconds(i64::from(u32::try_from(max_gap_secs).unwrap_or(u32::MAX)));
+    let with_previous_sample = SourceRange {
+        start: range.start - max_gap,
+        end: range.end,
+    };
     format!(
-        "INSERT INTO metric_rollup \
-         (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
+        "{INSERT_ROLLUP_ROWS} \
          SELECT uuidv7(), '{name}', {minute}, date_trunc('minute', s.at), \
                 jsonb_build_object('worker', s.worker_id), hashtextextended(s.worker_id, 0), \
                 count(*)::bigint, sum(s.ms), 0, 0, 0, NULL \
@@ -236,19 +277,19 @@ fn build_worker_time_metric_rollup_sql(m: &WorkerTimeRollupMetric, max_gap_secs:
            SELECT ws.worker_id, ws.at, ws.assigned_jobs, ws.cpu_usage_pct, ws.max_concurrent_builds, \
                   extract(epoch from (ws.at - lag(ws.at) OVER (PARTITION BY ws.worker_id ORDER BY ws.at))) * 1000 AS ms \
            FROM worker_sample ws \
-           WHERE ws.at >= date_trunc('minute', (now() AT TIME ZONE 'UTC') - interval '{window}') \
-                          - interval '{max_gap_secs} seconds' \
+           WHERE {read_samples} \
          ) s \
-         WHERE s.at >= date_trunc('minute', (now() AT TIME ZONE 'UTC') - interval '{window}') \
+         WHERE {counted_samples} \
            AND s.ms IS NOT NULL AND s.ms <= {max_gap_ms} \
            AND ({condition}) \
          GROUP BY date_trunc('minute', s.at), s.worker_id \
          {upsert}",
-        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS),
+        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS, ConflictRule::Overwrite),
         name = m.name,
         minute = i16::from(RollupGranularity::Minute),
-        window = MINUTE_WINDOW,
-        max_gap_ms = max_gap_secs.saturating_mul(1000),
+        read_samples = with_previous_sample.timestamp_range_condition("ws.at"),
+        counted_samples = range.timestamp_range_condition("s.at"),
+        max_gap_ms = max_gap.num_milliseconds(),
         condition = m.time_counts_toward_metric_condition,
     )
 }
@@ -272,85 +313,60 @@ const CACHE_TRAFFIC: &[CacheTrafficMetric] = &[
     },
 ];
 
-fn cache_traffic_sql(m: &CacheTrafficMetric) -> String {
+fn cache_traffic_sql(m: &CacheTrafficMetric, range: &SourceRange) -> String {
     let CacheTrafficMetric { name, bytes, nars } = m;
     format!(
-        "INSERT INTO metric_rollup \
-    (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
+        "{INSERT_ROLLUP_ROWS} \
     SELECT uuidv7(), '{name}', {minute}, cm.bucket_time, \
            jsonb_build_object('cache', cm.cache::text), hashtextextended(cm.cache::text, 0), \
            sum(cm.{nars})::bigint, sum(cm.{bytes}), \
            min(cm.{bytes}), max(cm.{bytes}), sum(power(cm.{bytes}, 2)), NULL \
     FROM cache_metric cm \
-    WHERE cm.bucket_time >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
+    WHERE {in_range} \
       AND cm.{nars} > 0 \
     GROUP BY cm.bucket_time, cm.cache \
     {upsert}",
-        upsert = on_conflict_update_changed(STATISTICS_COLUMNS),
+        upsert = on_conflict_update_changed(STATISTICS_COLUMNS, ConflictRule::Overwrite),
+        in_range = range.timestamp_range_condition("cm.bucket_time"),
         minute = i16::from(RollupGranularity::Minute)
     )
 }
 
-fn cache_storage_sql() -> String {
+pub(super) fn cache_storage_sql(range: &SourceRange, rule: ConflictRule) -> String {
     format!(
-        "INSERT INTO metric_rollup \
-    (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
-    SELECT uuidv7(), 'cache.bytes_added', {minute}, date_trunc('minute', cps.created_at), \
+        "{INSERT_ROLLUP_ROWS} \
+    SELECT uuidv7(), '{name}', {minute}, date_trunc('minute', cps.created_at), \
            jsonb_build_object('cache', cps.cache::text), hashtextextended(cps.cache::text, 0), \
            count(*)::bigint, sum(coalesce(cp.file_size, cp.nar_size)), 0, 0, 0, NULL \
     FROM cached_path_signature cps JOIN cached_path cp ON cp.id = cps.cached_path \
-    WHERE cps.created_at >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
+    WHERE {signed_in_range} \
     GROUP BY date_trunc('minute', cps.created_at), cps.cache \
     {upsert}",
-        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS),
+        name = metric::CACHE_BYTES_ADDED,
+        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS, rule),
+        signed_in_range = range.timestamp_range_condition("cps.created_at"),
         minute = i16::from(RollupGranularity::Minute)
     )
 }
 
-fn upstream_latency_sql() -> String {
-    format!(
-        "INSERT INTO metric_rollup \
-    (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
-    SELECT uuidv7(), 'upstream.latency_ms', {minute}, um.bucket_time, \
-           jsonb_build_object('upstream_url', um.upstream_url), hashtextextended(um.upstream_url, 0), \
-           sum(um.request_count)::bigint, sum(um.latency_ms_sum), 0, 0, 0, NULL \
-    FROM upstream_metric um \
-    WHERE um.bucket_time >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
-    GROUP BY um.bucket_time, um.upstream_url \
-    {upsert}",
-        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS),
-        minute = i16::from(RollupGranularity::Minute)
-    )
-}
+const UPSTREAM_METRICS: &[(&str, &str)] = &[
+    (metric::UPSTREAM_LATENCY_MS, "latency_ms_sum"),
+    (metric::UPSTREAM_NARINFO_HITS, "narinfo_hits"),
+    (metric::UPSTREAM_NARINFO_MISSES, "narinfo_misses"),
+];
 
-fn upstream_hits_sql() -> String {
+fn upstream_metric_sql(name: &str, summed_column: &str, range: &SourceRange) -> String {
     format!(
-        "INSERT INTO metric_rollup \
-    (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
-    SELECT uuidv7(), 'upstream.narinfo_hits', {minute}, um.bucket_time, \
+        "{INSERT_ROLLUP_ROWS} \
+    SELECT uuidv7(), '{name}', {minute}, um.bucket_time, \
            jsonb_build_object('upstream_url', um.upstream_url), hashtextextended(um.upstream_url, 0), \
-           sum(um.request_count)::bigint, sum(um.narinfo_hits), 0, 0, 0, NULL \
+           sum(um.request_count)::bigint, sum(um.{summed_column}), 0, 0, 0, NULL \
     FROM upstream_metric um \
-    WHERE um.bucket_time >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
+    WHERE {in_range} \
     GROUP BY um.bucket_time, um.upstream_url \
     {upsert}",
-        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS),
-        minute = i16::from(RollupGranularity::Minute)
-    )
-}
-
-fn upstream_misses_sql() -> String {
-    format!(
-        "INSERT INTO metric_rollup \
-    (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
-    SELECT uuidv7(), 'upstream.narinfo_misses', {minute}, um.bucket_time, \
-           jsonb_build_object('upstream_url', um.upstream_url), hashtextextended(um.upstream_url, 0), \
-           sum(um.request_count)::bigint, sum(um.narinfo_misses), 0, 0, 0, NULL \
-    FROM upstream_metric um \
-    WHERE um.bucket_time >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
-    GROUP BY um.bucket_time, um.upstream_url \
-    {upsert}",
-        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS),
+        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS, ConflictRule::Overwrite),
+        in_range = range.timestamp_range_condition("um.bucket_time"),
         minute = i16::from(RollupGranularity::Minute)
     )
 }
@@ -376,107 +392,234 @@ impl Pass for Rollup {
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        run_rollup(&self.ctx).await;
+        run_rollup(&self.ctx, gradient_types::now()).await?;
         Ok(())
     }
 }
 
-pub(crate) async fn run_rollup(ctx: &DbContext) {
-    let db = &ctx.worker_db;
+pub(super) struct MetricStatement {
+    pub(super) metric: &'static str,
+    pub(super) range: SourceRange,
+    pub(super) sql: String,
+}
+
+fn build_minute_aggregate_statements(
+    range_of: impl Fn(&'static str) -> SourceRange,
+    max_gap_secs: u64,
+) -> Vec<MetricStatement> {
+    let statement = |metric: &'static str, sql: &dyn Fn(&SourceRange) -> String| {
+        let range = range_of(metric);
+        MetricStatement {
+            metric,
+            range,
+            sql: sql(&range),
+        }
+    };
+    let overwrite = ConflictRule::Overwrite;
+    let mut statements = Vec::new();
     for m in build_counts() {
-        if let Err(e) = db.execute_unprepared(&build_count_sql(&m)).await {
-            warn!(metric = m.name, error = %e, "rollup build-count failed");
-        }
+        statements.push(statement(m.name, &|range| {
+            build_count_sql(&m, range, overwrite)
+        }));
     }
-
-    if let Err(e) = db
-        .execute_unprepared(&build_builds_created_per_task_rollup_sql())
-        .await
-    {
-        warn!(metric = metric::BUILDS_CREATED_PER_TASK, error = %e, "rollup build-count failed");
-    }
-
+    statements.push(statement(
+        metric::BUILDS_CREATED_PER_TASK,
+        &build_builds_created_per_task_rollup_sql,
+    ));
     for m in FINISHED_EXEC_JOB_ROLLUP_METRICS {
-        if let Err(e) = db
-            .execute_unprepared(&build_recent_exec_job_status_count_rollup_sql(m))
-            .await
-        {
-            warn!(metric = m.name, error = %e, "rollup exec-count failed");
-        }
+        statements.push(statement(m.name, &|range| {
+            build_recent_exec_job_status_count_rollup_sql(m, range)
+        }));
     }
-
-    let max_gap_secs = max_counted_worker_sample_gap_secs(
-        ctx.config.metrics_args.worker_sample_interval_secs.get(),
-    );
     for m in WORKER_TIME_ROLLUP_METRICS {
-        if let Err(e) = db
-            .execute_unprepared(&build_worker_time_metric_rollup_sql(m, max_gap_secs))
-            .await
-        {
-            warn!(metric = m.name, error = %e, "rollup worker-time failed");
-        }
+        statements.push(statement(m.name, &|range| {
+            build_worker_time_metric_rollup_sql(m, range, max_gap_secs)
+        }));
     }
-
-    for m in BUILD_DURATIONS {
-        if let Err(e) = db.execute_unprepared(&build_duration_sql(m)).await {
-            warn!(metric = m.name, error = %e, "rollup build-duration failed");
-        }
-    }
-
-    if let Err(e) = db.execute_unprepared(&build_duration_attempt_sql()).await {
-        warn!(metric = metric::BUILDS_DURATION_MS, error = %e, "rollup build-duration failed");
-    }
-
-    if let Err(e) = db.execute_unprepared(&dispatch_wait_sql()).await {
-        warn!(metric = metric::DISPATCH_WAIT_MS, error = %e, "rollup dispatch-wait failed");
-    }
-
-    if let Err(e) = db.execute_unprepared(&phase_duration_sql()).await {
-        warn!(metric = "phase.*.ms", error = %e, "rollup phase-duration failed");
-    }
-
+    statements.push(statement(metric::DEPS_WAIT_MS, &|range| {
+        dependency_wait_sql(range, None)
+    }));
+    statements.push(statement(metric::BUILDS_DURATION_MS, &|range| {
+        build_duration_attempt_sql(range, None)
+    }));
+    statements.push(statement(metric::DISPATCH_WAIT_MS, &dispatch_wait_sql));
+    statements.push(statement(PHASE_DURATIONS, &phase_duration_sql));
     for m in eval_counts() {
-        if let Err(e) = db.execute_unprepared(&eval_count_sql(&m)).await {
-            warn!(metric = m.name, error = %e, "rollup eval-count failed");
-        }
+        statements.push(statement(m.name, &|range| {
+            eval_count_sql(&m, range, overwrite)
+        }));
     }
-
     for m in CACHE_TRAFFIC {
-        if let Err(e) = db.execute_unprepared(&cache_traffic_sql(m)).await {
-            warn!(metric = m.name, error = %e, "rollup cache-traffic failed");
+        statements.push(statement(m.name, &|range| cache_traffic_sql(m, range)));
+    }
+    statements.push(statement(metric::CACHE_BYTES_ADDED, &|range| {
+        cache_storage_sql(range, overwrite)
+    }));
+    for (name, summed_column) in UPSTREAM_METRICS {
+        statements.push(statement(name, &|range| {
+            upstream_metric_sql(name, summed_column, range)
+        }));
+    }
+    statements
+}
+
+fn first_minute_to_read(
+    aggregated_before: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+    metrics: &MetricsArgs,
+) -> NaiveDateTime {
+    let minute = RollupGranularity::Minute;
+    let start = aggregated_before.map_or(now, |at| at.min(now)) - MINUTE_WINDOW;
+    [metrics.retention_raw_days, metrics.retention_minute_days]
+        .into_iter()
+        .filter_map(|days| first_bucket_with_all_sources(minute, now, days))
+        .fold(minute.bucket_start(start), NaiveDateTime::max)
+}
+
+pub(super) fn first_bucket_with_all_sources(
+    target: RollupGranularity,
+    now: NaiveDateTime,
+    source_retention_days: u32,
+) -> Option<NaiveDateTime> {
+    (source_retention_days > 0).then(|| {
+        let oldest_source = now - TimeDelta::days(i64::from(source_retention_days));
+        target.bucket_start(oldest_source) + target.bucket_length()
+    })
+}
+
+fn first_rebuild_bucket(
+    target: RollupGranularity,
+    window: TimeDelta,
+    first_written_minute: NaiveDateTime,
+    now: NaiveDateTime,
+    source_retention_days: u32,
+) -> NaiveDateTime {
+    let start = target.bucket_start(first_written_minute.min(now - window));
+    first_bucket_with_all_sources(target, now, source_retention_days)
+        .map_or(start, |complete| start.max(complete))
+}
+
+pub(super) async fn load_aggregated_before<C: ConnectionTrait>(
+    db: &C,
+) -> Result<HashMap<String, NaiveDateTime>, DbErr> {
+    Ok(metric_aggregation_end_time::Entity::find()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| (row.statement, row.aggregated_before))
+        .collect())
+}
+
+pub(super) async fn write_aggregated_before<C: ConnectionTrait>(
+    db: &C,
+    finished: impl IntoIterator<Item = (&'static str, NaiveDateTime)>,
+) -> Result<(), DbErr> {
+    use metric_aggregation_end_time::{ActiveModel, Column, Entity};
+
+    let rows: Vec<_> = finished
+        .into_iter()
+        .map(|(statement, aggregated_before)| ActiveModel {
+            statement: Set(statement.to_owned()),
+            aggregated_before: Set(aggregated_before),
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    Entity::insert_many(rows)
+        .on_conflict(
+            OnConflict::column(Column::Statement)
+                .update_column(Column::AggregatedBefore)
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn all_rollups_aggregated_through<C: ConnectionTrait>(
+    db: &C,
+    until: NaiveDateTime,
+) -> Result<bool, DbErr> {
+    let aggregated_before = load_aggregated_before(db).await?;
+    let unused_range = SourceRange {
+        start: until,
+        end: None,
+    };
+    Ok(build_minute_aggregate_statements(|_| unused_range, 0)
+        .iter()
+        .all(|s| {
+            aggregated_before
+                .get(s.metric)
+                .is_some_and(|at| *at >= until)
+        }))
+}
+
+pub(crate) async fn run_rollup(ctx: &DbContext, now: NaiveDateTime) -> anyhow::Result<()> {
+    let db = &ctx.worker_db;
+    let metrics = &ctx.config.metrics_args;
+    let now = RollupGranularity::Minute.bucket_start(now);
+    let aggregated_before = load_aggregated_before(db).await?;
+    let range_of = |name: &'static str| {
+        let start = first_minute_to_read(aggregated_before.get(name).copied(), now, metrics);
+        let end = start + MAX_SOURCE_ROWS_PER_RUN;
+        SourceRange {
+            start,
+            end: (end < now).then_some(end),
         }
-    }
+    };
+    let max_gap_secs =
+        max_counted_worker_sample_gap_secs(metrics.worker_sample_interval_secs.get());
 
-    if let Err(e) = db.execute_unprepared(&cache_storage_sql()).await {
-        warn!(error = %e, "rollup cache-storage failed");
-    }
-
-    for (sql, label) in [
-        (upstream_latency_sql(), metric::UPSTREAM_LATENCY_MS),
-        (upstream_hits_sql(), metric::UPSTREAM_NARINFO_HITS),
-        (upstream_misses_sql(), metric::UPSTREAM_NARINFO_MISSES),
-    ] {
-        if let Err(e) = db.execute_unprepared(&sql).await {
-            warn!(metric = label, error = %e, "rollup upstream metric failed");
+    let mut finished = Vec::new();
+    let mut failures = Vec::new();
+    let mut first_written_minute = now;
+    for statement in build_minute_aggregate_statements(range_of, max_gap_secs) {
+        match db.execute_unprepared(&statement.sql).await {
+            Ok(_) => {
+                first_written_minute = first_written_minute.min(statement.range.start);
+                finished.push((statement.metric, statement.range.end.unwrap_or(now)));
+            }
+            Err(e) => failures.push(format!("{}: {e}", statement.metric)),
         }
     }
 
     for (target, source, window) in CASCADES {
+        let source_retention_days = match source {
+            RollupGranularity::Minute => metrics.retention_minute_days,
+            RollupGranularity::Hour => metrics.retention_rollup_days,
+            RollupGranularity::Day | RollupGranularity::Week => 0,
+        };
+        let range = SourceRange {
+            start: first_rebuild_bucket(
+                target,
+                window,
+                first_written_minute,
+                now,
+                source_retention_days,
+            ),
+            end: None,
+        };
         if let Err(e) = db
-            .execute_unprepared(&cascade_sql(*target, *source, window))
+            .execute_unprepared(&cascade_sql(target, source, &range))
             .await
         {
-            warn!(target = target.trunc_unit(), error = %e, "rollup cascade failed");
+            finished.clear();
+            failures.push(format!("{}: {e}", target.trunc_unit()));
         }
     }
+    write_aggregated_before(db, finished).await?;
 
+    if !failures.is_empty() {
+        bail!("Some rollup statements failed: {}", failures.join("; "));
+    }
     debug!("rollup pass complete");
+    Ok(())
 }
 
-fn build_count_sql(m: &BuildCount) -> String {
+pub(super) fn build_count_sql(m: &BuildCount, range: &SourceRange, rule: ConflictRule) -> String {
     format!(
-        "INSERT INTO metric_rollup \
-         (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
+        "{INSERT_ROLLUP_ROWS} \
          SELECT uuidv7(), '{name}', 0, date_trunc('minute', b.{col}), \
                 jsonb_build_object('project', pr.project::text), \
                 hashtextextended(pr.project::text, 0), \
@@ -485,99 +628,115 @@ fn build_count_sql(m: &BuildCount) -> String {
          JOIN derivation_build b ON b.id = bj.derivation_build \
          JOIN evaluation ev ON ev.id = bj.evaluation \
          JOIN task pr ON pr.id = ev.task \
-         WHERE b.{col} IS NOT NULL \
-           AND b.{col} >= (now() AT TIME ZONE 'UTC') - interval '{window}' \
+         WHERE {in_range} \
+           AND bj.created_at < b.{col} + {SHARED_BUILD_USE_WINDOW} \
            AND ({filter}) \
          GROUP BY date_trunc('minute', b.{col}), pr.project \
          {upsert}",
-        upsert = on_conflict_update_changed(COUNT_COLUMNS),
+        upsert = on_conflict_update_changed(COUNT_COLUMNS, rule),
         name = m.name,
         col = m.time_col,
-        window = MINUTE_WINDOW,
+        in_range = range.timestamp_range_condition(&format!("b.{}", m.time_col)),
         filter = m.filter,
     )
 }
 
-fn build_duration_sql(m: &BuildDuration) -> String {
-    let ms = format!(
-        "extract(epoch from (b.{} - b.{})) * 1000",
-        m.end_col, m.start_col
-    );
+fn once_per_build_and_project_duration_sql(
+    name: &str,
+    source: &str,
+    start: &str,
+    end: &str,
+    condition: &str,
+    project_cutoff: Option<&str>,
+) -> String {
+    let cutoff = project_cutoff
+        .map(|cutoffs| {
+            format!("JOIN ({cutoffs}) c ON c.project = pr.project AND {end} >= c.cutoff")
+        })
+        .unwrap_or_default();
     format!(
-        "INSERT INTO metric_rollup \
-         (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
-         SELECT uuidv7(), '{name}', 0, date_trunc('minute', b.{end}), \
-                jsonb_build_object('project', pr.project::text), \
-                hashtextextended(pr.project::text, 0), \
-                count(*)::bigint, sum({ms}), min({ms}), max({ms}), sum(power({ms}, 2)), NULL \
-         FROM build_job bj \
-         JOIN derivation_build b ON b.id = bj.derivation_build \
-         JOIN evaluation ev ON ev.id = bj.evaluation \
-         JOIN task pr ON pr.id = ev.task \
-         WHERE b.{end} IS NOT NULL AND b.{start} IS NOT NULL \
-           AND b.{end} >= (now() AT TIME ZONE 'UTC') - interval '{window}' \
-           AND ({filter}) \
-         GROUP BY date_trunc('minute', b.{end}), pr.project \
+        "{INSERT_ROLLUP_ROWS} \
+         SELECT uuidv7(), '{name}', {minute}, d.bucket_start, \
+                jsonb_build_object('project', d.project::text), \
+                hashtextextended(d.project::text, 0), \
+                count(*)::bigint, sum(d.ms), min(d.ms), max(d.ms), sum(power(d.ms, 2)), NULL \
+         FROM ( \
+           SELECT DISTINCT pr.project, b.id, date_trunc('minute', {end}) AS bucket_start, \
+                  extract(epoch from ({end} - {start})) * 1000 AS ms \
+           FROM {source} \
+           JOIN build_job bj ON bj.derivation_build = b.id \
+           JOIN evaluation ev ON ev.id = bj.evaluation \
+           JOIN task pr ON pr.id = ev.task \
+           {cutoff} \
+           WHERE {start} IS NOT NULL \
+             AND bj.created_at < {end} + {SHARED_BUILD_USE_WINDOW} \
+             AND {condition} \
+         ) d \
+         GROUP BY d.bucket_start, d.project \
          {upsert}",
-        upsert = on_conflict_update_changed(STATISTICS_COLUMNS),
-        name = m.name,
-        end = m.end_col,
-        start = m.start_col,
-        window = MINUTE_WINDOW,
-        filter = m.filter,
-        ms = ms,
+        upsert = on_conflict_update_changed(STATISTICS_COLUMNS, ConflictRule::Overwrite),
+        minute = i16::from(RollupGranularity::Minute),
     )
 }
 
-fn build_duration_attempt_sql() -> String {
-    let ms = "extract(epoch from (ba.build_finished_at - ba.build_started_at)) * 1000";
-    format!(
-        "INSERT INTO metric_rollup \
-         (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
-         SELECT uuidv7(), 'builds.duration_ms', 0, date_trunc('minute', ba.build_finished_at), \
-                jsonb_build_object('project', pr.project::text), \
-                hashtextextended(pr.project::text, 0), \
-                count(*)::bigint, sum({ms}), min({ms}), max({ms}), sum(power({ms}, 2)), NULL \
-         FROM build_attempt ba \
-         JOIN derivation_build b ON b.id = ba.derivation_build AND b.status = {completed} \
-         JOIN build_job bj ON bj.derivation_build = b.id \
-         JOIN evaluation ev ON ev.id = bj.evaluation \
-         JOIN task pr ON pr.id = ev.task \
-         WHERE ba.build_finished_at >= (now() AT TIME ZONE 'UTC') - interval '{window}' \
-           AND ba.build_started_at IS NOT NULL \
-           AND NOT EXISTS ( \
-             SELECT 1 FROM build_attempt later \
-             WHERE later.derivation_build = ba.derivation_build \
-               AND (later.created_at > ba.created_at \
-                    OR (later.created_at = ba.created_at AND later.id > ba.id))) \
-         GROUP BY date_trunc('minute', ba.build_finished_at), pr.project \
-         {upsert}",
-        upsert = on_conflict_update_changed(STATISTICS_COLUMNS),
-        ms = ms,
-        window = MINUTE_WINDOW,
+pub(super) fn dependency_wait_sql(range: &SourceRange, project_cutoff: Option<&str>) -> String {
+    once_per_build_and_project_duration_sql(
+        metric::DEPS_WAIT_MS,
+        "derivation_build b",
+        "b.queued_at",
+        "b.ready_at",
+        &range.timestamp_range_condition("b.ready_at"),
+        project_cutoff,
+    )
+}
+
+pub(super) fn build_duration_attempt_sql(
+    range: &SourceRange,
+    project_cutoff: Option<&str>,
+) -> String {
+    let source = format!(
+        "build_attempt ba \
+         JOIN derivation_build b ON b.id = ba.derivation_build AND b.status = {completed}",
         completed = crate::sql::status::build(gradient_entity::build::BuildStatus::Completed),
+    );
+    let condition = format!(
+        "{in_range} \
+         AND NOT EXISTS ( \
+           SELECT 1 FROM build_attempt later \
+           WHERE later.derivation_build = ba.derivation_build \
+             AND (later.created_at > ba.created_at \
+                  OR (later.created_at = ba.created_at AND later.id > ba.id)))",
+        in_range = range.timestamp_range_condition("ba.build_finished_at"),
+    );
+    once_per_build_and_project_duration_sql(
+        metric::BUILDS_DURATION_MS,
+        &source,
+        "ba.build_started_at",
+        "ba.build_finished_at",
+        &condition,
+        project_cutoff,
     )
 }
 
-fn dispatch_wait_sql() -> String {
+pub(super) fn dispatch_wait_sql(range: &SourceRange) -> String {
     let ms = "extract(epoch from (dj.dispatched_at - dj.ready_at)) * 1000";
     format!(
-        "INSERT INTO metric_rollup \
-         (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
-         SELECT uuidv7(), 'dispatch.wait_ms', {minute}, date_trunc('minute', dj.dispatched_at), \
+        "{INSERT_ROLLUP_ROWS} \
+         SELECT uuidv7(), '{name}', {minute}, date_trunc('minute', dj.dispatched_at), \
                 jsonb_build_object('project', dj.project::text), \
                 hashtextextended(dj.project::text, 0), \
                 count(*)::bigint, sum({ms}), min({ms}), max({ms}), sum(power({ms}, 2)), NULL \
          FROM dispatched_job dj \
          WHERE dj.kind = {build} \
            AND dj.ready_at IS NOT NULL \
-           AND dj.dispatched_at >= (now() AT TIME ZONE 'UTC') - interval '{window}' \
+           AND {in_range} \
          GROUP BY date_trunc('minute', dj.dispatched_at), dj.project \
          {upsert}",
-        upsert = on_conflict_update_changed(STATISTICS_COLUMNS),
+        name = metric::DISPATCH_WAIT_MS,
+        upsert = on_conflict_update_changed(STATISTICS_COLUMNS, ConflictRule::Overwrite),
         minute = i16::from(RollupGranularity::Minute),
         build = i16::from(DispatchedJobKind::Build),
-        window = MINUTE_WINDOW,
+        in_range = range.timestamp_range_condition("dj.dispatched_at"),
     )
 }
 
@@ -589,7 +748,7 @@ fn dispatched_job_kind_series_segment(kind: DispatchedJobKind) -> &'static str {
     }
 }
 
-fn phase_duration_sql() -> String {
+pub(super) fn phase_duration_sql(range: &SourceRange) -> String {
     let last = JobPhase::ALL.iter().map(|p| p.as_i16()).max().unwrap_or(0);
     let names = (0..=last)
         .map(|v| format!("'{}'", JobPhase::name_of(v)))
@@ -606,8 +765,7 @@ fn phase_duration_sql() -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "INSERT INTO metric_rollup \
-         (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
+        "{INSERT_ROLLUP_ROWS} \
          SELECT uuidv7(), s.metric, {minute}, s.bucket_start, \
                 jsonb_build_object('project', s.project::text), \
                 hashtextextended(s.project::text, 0), \
@@ -620,37 +778,35 @@ fn phase_duration_sql() -> String {
                   (p.end_ms - p.start_ms)::double precision AS ms \
            FROM dispatched_job_phase p \
            JOIN dispatched_job dj ON dj.id = p.dispatched_job \
-           WHERE p.created_at >= (now() AT TIME ZONE 'UTC') - interval '{window}' \
+           WHERE {in_range} \
              AND p.phase BETWEEN 0 AND {last} \
          ) s \
          GROUP BY s.metric, s.bucket_start, s.project \
          {upsert}",
-        upsert = on_conflict_update_changed(STATISTICS_COLUMNS),
+        upsert = on_conflict_update_changed(STATISTICS_COLUMNS, ConflictRule::Overwrite),
         minute = i16::from(RollupGranularity::Minute),
-        window = MINUTE_WINDOW,
+        in_range = range.timestamp_range_condition("p.created_at"),
         kinds = kinds,
         names = names,
         last = last,
     )
 }
 
-fn eval_count_sql(m: &EvalCount) -> String {
+pub(super) fn eval_count_sql(m: &EvalCount, range: &SourceRange, rule: ConflictRule) -> String {
     format!(
-        "INSERT INTO metric_rollup \
-         (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
+        "{INSERT_ROLLUP_ROWS} \
          SELECT uuidv7(), '{name}', 0, date_trunc('minute', e.finished_at), \
                 jsonb_build_object('project', p.project::text), \
                 hashtextextended(p.project::text, 0), \
                 count(*)::bigint, 0, 0, 0, 0, NULL \
          FROM evaluation e JOIN task p ON p.id = e.task \
-         WHERE e.finished_at IS NOT NULL \
-           AND e.finished_at >= (now() AT TIME ZONE 'UTC') - interval '{window}' \
+         WHERE {finished_in_range} \
            AND ({filter}) \
          GROUP BY date_trunc('minute', e.finished_at), p.project \
          {upsert}",
-        upsert = on_conflict_update_changed(COUNT_COLUMNS),
+        upsert = on_conflict_update_changed(COUNT_COLUMNS, rule),
         name = m.name,
-        window = MINUTE_WINDOW,
+        finished_in_range = range.timestamp_range_condition("e.finished_at"),
         filter = m.filter,
     )
 }
@@ -658,28 +814,189 @@ fn eval_count_sql(m: &EvalCount) -> String {
 /// The grouping key must be exactly the unique index
 /// `(metric, granularity, bucket_start, scope_hash)`.
 /// Grouping by `scope` too would make Postgres reject the whole upsert (#571).
-fn cascade_sql(target: RollupGranularity, source: RollupGranularity, window: &str) -> String {
+pub(super) fn cascade_sql(
+    target: RollupGranularity,
+    source: RollupGranularity,
+    range: &SourceRange,
+) -> String {
     let unit = target.trunc_unit();
     let target = i16::from(target);
     let source = i16::from(source);
     format!(
-        "INSERT INTO metric_rollup \
-         (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
+        "{INSERT_ROLLUP_ROWS} \
          SELECT uuidv7(), metric, {target}, date_trunc('{unit}', bucket_start), \
                 (array_agg(scope ORDER BY bucket_start DESC))[1], scope_hash, \
                 sum(count)::bigint, sum(sum), min(min), max(max), sum(sum_sq), NULL \
          FROM metric_rollup \
          WHERE granularity = {source} \
-           AND bucket_start >= date_trunc('{unit}', (now() AT TIME ZONE 'UTC') - interval '{window}') \
+           AND {in_range} \
          GROUP BY metric, scope_hash, date_trunc('{unit}', bucket_start) \
          {upsert}",
-        upsert = on_conflict_update_changed(STATISTICS_COLUMNS),
+        upsert = on_conflict_update_changed(STATISTICS_COLUMNS, ConflictRule::Overwrite),
+        in_range = range.timestamp_range_condition("bucket_start"),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_fixtures::database::TestDatabase;
+
+    fn last_quarter_hour() -> SourceRange {
+        SourceRange {
+            start: RollupGranularity::Minute.bucket_start(gradient_types::now() - MINUTE_WINDOW),
+            end: None,
+        }
+    }
+
+    async fn minute_rows(db: &TestDatabase, metric: &str) -> Vec<(NaiveDateTime, i64, f64)> {
+        let mut rows: Vec<_> = db
+            .rows::<gradient_entity::metric_rollup::Entity>()
+            .await
+            .into_iter()
+            .filter(|row| row.metric == metric && row.granularity == RollupGranularity::Minute)
+            .map(|row| (row.bucket_start, row.count, row.sum))
+            .collect();
+        rows.sort_by_key(|row| row.0);
+        rows
+    }
+
+    #[tokio::test]
+    async fn every_run_counts_the_first_minute_of_its_window_from_its_first_second() {
+        use gradient_types::EvaluationId;
+
+        let now =
+            RollupGranularity::Minute.bucket_start(gradient_types::now()) + TimeDelta::seconds(40);
+        let first_minute = RollupGranularity::Minute.bucket_start(now - MINUTE_WINDOW);
+        let mut seed = gradient_fixtures::shape::shape().evaluation(EvaluationId::now_v7());
+        for seconds in [5, 50] {
+            seed = seed.eval_assignment().assignment_option(move |a| {
+                a.kind = DispatchedJobKind::Build;
+                a.job_id = Some(a.id.to_string());
+                a.dispatched_at = first_minute + TimeDelta::seconds(seconds);
+                a.ready_at = Some(first_minute);
+            });
+        }
+        let db = seed.into_database().await;
+        let (ctx, _) = crate::test_ctx::ctx(db.connection()).await;
+
+        run_rollup(&ctx, now).await.expect("the rollup runs");
+
+        assert_eq!(
+            minute_rows(&db, metric::DISPATCH_WAIT_MS).await,
+            [(first_minute, 2, 55_000.0)]
+        );
+        crate::test_ctx::settle(ctx).await;
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_run_after_a_pause_fills_the_gap_day_by_day_up_to_the_coarser_rows() {
+        use gradient_types::EvaluationId;
+
+        let now = RollupGranularity::Minute.bucket_start(gradient_types::now());
+        let missed = now - TimeDelta::hours(30);
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .eval_assignment()
+            .assignment_option(move |a| {
+                a.kind = DispatchedJobKind::Build;
+                a.job_id = Some(a.id.to_string());
+                a.dispatched_at = missed;
+                a.ready_at = Some(missed - TimeDelta::seconds(1));
+            })
+            .into_database()
+            .await;
+        let (ctx, _) = crate::test_ctx::ctx(db.connection()).await;
+        let last_finished = now - TimeDelta::days(3);
+        write_aggregated_before(&ctx.worker_db, [(metric::DISPATCH_WAIT_MS, last_finished)])
+            .await
+            .expect("the progress is written");
+
+        let mut finished = Vec::new();
+        for _ in 0..4 {
+            run_rollup(&ctx, now).await.expect("the rollup runs");
+            finished.push(
+                load_aggregated_before(&ctx.worker_db)
+                    .await
+                    .expect("the progress is read")[metric::DISPATCH_WAIT_MS],
+            );
+        }
+
+        let window = MINUTE_WINDOW;
+        assert_eq!(
+            finished,
+            [
+                last_finished + TimeDelta::days(1) - window,
+                last_finished + TimeDelta::days(2) - window * 2,
+                last_finished + TimeDelta::days(3) - window * 3,
+                now,
+            ]
+        );
+        let mut rows: Vec<_> = db
+            .rows::<gradient_entity::metric_rollup::Entity>()
+            .await
+            .into_iter()
+            .map(|row| (row.granularity as i16, row.bucket_start, row.count))
+            .collect();
+        rows.sort();
+        let expected = [
+            RollupGranularity::Minute,
+            RollupGranularity::Hour,
+            RollupGranularity::Day,
+            RollupGranularity::Week,
+        ]
+        .map(|granularity| (granularity as i16, granularity.bucket_start(missed), 1));
+        assert_eq!(rows, expected);
+        assert!(
+            all_rollups_aggregated_through(&ctx.worker_db, now)
+                .await
+                .expect("the progress is read")
+        );
+        crate::test_ctx::settle(ctx).await;
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_statement_fails_the_run_and_keeps_its_own_start() {
+        let db = TestDatabase::create().await;
+        let (ctx, _) = crate::test_ctx::ctx(db.connection()).await;
+        db.execute("ALTER TABLE upstream_metric RENAME TO upstream_metric_moved")
+            .await;
+
+        let error = run_rollup(&ctx, gradient_types::now())
+            .await
+            .expect_err("three statements fail")
+            .to_string();
+
+        assert!(error.contains(metric::UPSTREAM_LATENCY_MS), "{error}");
+        let finished = load_aggregated_before(&ctx.worker_db)
+            .await
+            .expect("the progress is read");
+        assert!(!finished.contains_key(metric::UPSTREAM_LATENCY_MS));
+        assert!(finished.contains_key(metric::BUILDS_CREATED));
+        crate::test_ctx::settle(ctx).await;
+        db.finish().await;
+    }
+
+    #[test]
+    fn a_rebuilt_bucket_never_starts_before_the_oldest_complete_source_rows() {
+        let at = |text: &str| text.parse::<NaiveDateTime>().expect("a timestamp");
+        let now = at("2026-12-24T12:30:00");
+        let day = |written: &str, retention| {
+            first_rebuild_bucket(
+                RollupGranularity::Day,
+                TimeDelta::days(2),
+                at(written),
+                now,
+                retention,
+            )
+        };
+        assert_eq!(day("2026-12-24T12:15:00", 400), at("2026-12-22T00:00:00"));
+        assert_eq!(day("2026-12-10T12:15:00", 400), at("2026-12-10T00:00:00"));
+        assert_eq!(day("2026-12-10T12:15:00", 7), at("2026-12-18T00:00:00"));
+        assert_eq!(day("2026-12-10T12:15:00", 0), at("2026-12-10T00:00:00"));
+    }
 
     #[tokio::test]
     async fn test_build_count_counts_each_shared_build_once_for_multiple_evaluations() {
@@ -707,7 +1024,11 @@ mod tests {
             .expect("builds created is counted");
 
         db.connection()
-            .execute_unprepared(&build_count_sql(&created))
+            .execute_unprepared(&build_count_sql(
+                &created,
+                &last_quarter_hour(),
+                ConflictRule::Overwrite,
+            ))
             .await
             .expect("the build count rollup runs");
 
@@ -770,9 +1091,12 @@ mod tests {
         }
 
         for m in FINISHED_EXEC_JOB_ROLLUP_METRICS {
-            conn.execute_unprepared(&build_recent_exec_job_status_count_rollup_sql(m))
-                .await
-                .expect("the exec count rollup runs");
+            conn.execute_unprepared(&build_recent_exec_job_status_count_rollup_sql(
+                m,
+                &last_quarter_hour(),
+            ))
+            .await
+            .expect("the exec count rollup runs");
         }
 
         let mut counts: Vec<_> = db
@@ -826,9 +1150,13 @@ mod tests {
         }
 
         for m in WORKER_TIME_ROLLUP_METRICS {
-            conn.execute_unprepared(&build_worker_time_metric_rollup_sql(m, 120))
-                .await
-                .expect("the worker time rollup runs");
+            conn.execute_unprepared(&build_worker_time_metric_rollup_sql(
+                m,
+                &last_quarter_hour(),
+                120,
+            ))
+            .await
+            .expect("the worker time rollup runs");
         }
 
         let rows: Vec<_> = db
@@ -883,7 +1211,7 @@ mod tests {
         .await
         .expect("the phases move into the rollup window");
 
-        conn.execute_unprepared(&phase_duration_sql())
+        conn.execute_unprepared(&phase_duration_sql(&last_quarter_hour()))
             .await
             .expect("the phase duration rollup runs");
 
@@ -930,7 +1258,7 @@ mod tests {
             .await;
 
         db.connection()
-            .execute_unprepared(&dispatch_wait_sql())
+            .execute_unprepared(&dispatch_wait_sql(&last_quarter_hour()))
             .await
             .expect("the dispatch wait rollup runs");
 
@@ -950,7 +1278,6 @@ mod tests {
     #[tokio::test]
     async fn rollup_cascade_rebuilds_coarser_buckets_and_refreshes_newest_scope_on_rerun() {
         use gradient_entity::metric_rollup;
-        use gradient_fixtures::database::TestDatabase;
 
         let db = TestDatabase::create().await;
         let conn = db.connection();
@@ -973,7 +1300,11 @@ mod tests {
         let cascade = cascade_sql(
             RollupGranularity::Hour,
             RollupGranularity::Minute,
-            "3 hours",
+            &SourceRange {
+                start: RollupGranularity::Hour
+                    .bucket_start(gradient_types::now() - TimeDelta::hours(3)),
+                end: None,
+            },
         );
         let hours = || async {
             db.rows::<metric_rollup::Entity>()
@@ -1038,6 +1369,11 @@ mod tests {
             .evaluation(other)
             .derivation(DONE)
             .job()
+            .evaluation(EvaluationId::now_v7())
+            .same_task_as(mine)
+            .evaluation_status(gradient_entity::evaluation::EvaluationStatus::Completed)
+            .derivation(DONE)
+            .job()
             .into_database()
             .await;
         let place = |id: BuildAttemptId, minutes_ago: i64, seconds: Option<i64>| {
@@ -1065,16 +1401,18 @@ mod tests {
         let conn = db.connection();
         let run_all = || async {
             for m in build_counts() {
-                conn.execute_unprepared(&build_count_sql(&m))
-                    .await
-                    .expect("the build count runs");
+                conn.execute_unprepared(&build_count_sql(
+                    &m,
+                    &last_quarter_hour(),
+                    ConflictRule::Overwrite,
+                ))
+                .await
+                .expect("the build count runs");
             }
-            for m in BUILD_DURATIONS {
-                conn.execute_unprepared(&build_duration_sql(m))
-                    .await
-                    .expect("the build duration runs");
-            }
-            conn.execute_unprepared(&build_duration_attempt_sql())
+            conn.execute_unprepared(&dependency_wait_sql(&last_quarter_hour(), None))
+                .await
+                .expect("the dependency wait runs");
+            conn.execute_unprepared(&build_duration_attempt_sql(&last_quarter_hour(), None))
                 .await
                 .expect("the attempt duration runs");
         };
@@ -1142,7 +1480,7 @@ mod tests {
             .await;
 
         db.connection()
-            .execute_unprepared(&phase_duration_sql())
+            .execute_unprepared(&phase_duration_sql(&last_quarter_hour()))
             .await
             .expect("the phase duration rollup runs");
 

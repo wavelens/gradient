@@ -320,6 +320,13 @@ ORDER BY cache.name, stored.package;
 - Forms for connections to Git hosts keep a path in **Host URL** (for example, `https://example.com/forgejo`).
 - GitHub forms no longer include a field for the GitHub Enterprise address.
 
+### Stored Statistics
+
+- The server re-aggregates stored statistics for the past 400 days in the background after the upgrade. Previous releases skipped builds and evaluations that finished more than 2 minutes after creation. Chart numbers can increase.
+- Statistics per minute expire after 30 days. Set `metrics.retention.minuteDays` to keep them longer, or to `0` to keep them forever. Statistics per hour still expire after `metrics.retention.rollupDays`.
+- Daily and weekly statistics for deleted projects, caches, workers, and upstream caches expire after `metrics.retention.rollupDays`. Previously they stayed around forever.
+- Gradient recalculates the existing annual summary (Gradient Wrapped) after the statistics repair if that summary comes from an old calculation version.
+
 ### REST API
 
 - **Deletion of an account:** Users who created objects that still exist, such as projects and caches, receive status 409 with a list of those objects. Earlier versions responded with status 500. Delete or transfer the objects in the list first.

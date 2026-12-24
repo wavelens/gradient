@@ -187,8 +187,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `metrics.otlp.serviceName` | string | `"gradient"` | `GRADIENT_METRICS_OTLP_SERVICE_NAME` | The service name that OTLP metrics and traces report. |
 | `metrics.otlp.tracesEndpoint` | null or string | `null` | `GRADIENT_METRICS_OTLP_TRACES_ENDPOINT` | OTLP collector endpoint to push traces to. Set it to `null` to disable trace export. |
 | `metrics.otlp.tracesSampleRatio` | float | `1.0` | `GRADIENT_METRICS_OTLP_TRACES_SAMPLE_RATIO` | Ratio of traces to export, from `0.0` (none) to `1.0` (all). |
+| `metrics.retention.minuteDays` | unsigned int | `30` | `GRADIENT_METRICS_RETENTION_MINUTE_DAYS` | Days to keep per-minute rollups. Set it to `0` to keep them forever. |
 | `metrics.retention.rawDays` | unsigned int | `14` | `GRADIENT_METRICS_RETENTION_RAW_DAYS` | Days to keep raw phase and worker samples and the per-minute cache and upstream traffic counters. Set it to `0` to keep them forever. |
-| `metrics.retention.rollupDays` | unsigned int | `400` | `GRADIENT_METRICS_RETENTION_ROLLUP_DAYS` | Days to keep minute and hour rollups. Day and week rollups stay forever. Set it to `0` to keep every rollup forever. |
+| `metrics.retention.rollupDays` | unsigned int | `400` | `GRADIENT_METRICS_RETENTION_ROLLUP_DAYS` | Number of days to retain hourly rollups. Daily and weekly rollups stay forever while the corresponding project, cache, worker, or upstream cache is present. Otherwise, those rollups expire after this number of days. Set `0` to keep everything forever. |
 | `metrics.rollupIntervalSecs` | positive int | `60` | `GRADIENT_METRICS_ROLLUP_INTERVAL_SECS` | Seconds between metric rollup passes. |
 | `metrics.tokenFile` | null or path not in the Nix store | `null` | `GRADIENT_METRICS_TOKEN_FILE` | File containing the bearer token required to scrape `GET /metrics`. Set it to `null` to disable the endpoint. |
 | `metrics.workerSampleIntervalSecs` | positive int | `15` | `GRADIENT_METRICS_WORKER_SAMPLE_INTERVAL_SECS` | Seconds between worker metric samples. |

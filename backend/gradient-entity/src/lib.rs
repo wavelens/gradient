@@ -137,6 +137,7 @@ pub mod exec_job_output;
 pub mod exec_job_phase;
 pub mod exec_job_pull_request;
 pub mod exec_job_token;
+pub mod metric_aggregation_end_time;
 pub mod metric_rollup;
 pub mod nar_awaiting_store_path;
 pub mod phase_event;

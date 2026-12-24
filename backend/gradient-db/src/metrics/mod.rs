@@ -11,6 +11,7 @@ pub mod observations;
 pub mod projects_trusting_worker_credentials;
 pub mod resource_usage;
 pub mod rollup;
+pub mod rollup_backfill;
 pub mod series;
 pub mod worker_load;
 pub mod worker_samples;

@@ -55,6 +55,7 @@ pub enum FleetPass {
     DebugIndex = 18,
     EvalCacheSweep = 19,
     CreateUntrackedRepositoryTasks = 20,
+    PastCountRecalculation = 21,
 }
 
 impl FleetPass {

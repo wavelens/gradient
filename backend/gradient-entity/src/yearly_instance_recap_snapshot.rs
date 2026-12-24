@@ -20,6 +20,7 @@ pub struct Model {
     pub created_at: NaiveDateTime,
     pub data_since: NaiveDate,
     pub statistics: Json,
+    pub calculation_version: i16,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -1181,11 +1181,21 @@
   },
   {
     "group": "metrics",
+    "field": "retention_minute_days",
+    "flag": "metrics-retention-minute-days",
+    "env": "GRADIENT_METRICS_RETENTION_MINUTE_DAYS",
+    "type": "u32",
+    "description": "Days to keep per-minute rollups. Set it to `0` to keep them forever.",
+    "default": "30",
+    "values": []
+  },
+  {
+    "group": "metrics",
     "field": "retention_rollup_days",
     "flag": "metrics-retention-rollup-days",
     "env": "GRADIENT_METRICS_RETENTION_ROLLUP_DAYS",
     "type": "u32",
-    "description": "Days to keep minute and hour rollups. Day and week rollups stay forever. Set it to `0`\nto keep every rollup forever.",
+    "description": "Number of days to retain hourly rollups. Daily and weekly rollups stay forever while the\ncorresponding project, cache, worker, or upstream cache is present. Otherwise, those rollups\nexpire after this number of days. Set `0` to keep everything forever.",
     "default": "400",
     "values": []
   },

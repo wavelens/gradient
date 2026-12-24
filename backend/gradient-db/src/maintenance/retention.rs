@@ -21,6 +21,7 @@ use crate::caches::upstream_narinfo::NARINFO_CACHE_LIFETIME;
 use crate::cli_device_authorizations::{
     CLEAR_EXPIRED_CLI_DEVICE_AUTHORIZATION_TOKENS, clear_expired_cli_device_authorization_tokens,
 };
+use crate::metrics::rollup_backfill::is_old_statistics_recalculated;
 use crate::sql::Query;
 
 const RETENTION_INTERVAL_SECS: u64 = 3600;
@@ -108,6 +109,25 @@ crate::sql! {
         params = [Now, Int(PRUNE_BATCH)],
         tier = Sweep;
 
+    PRUNE_ROLLUP_MISSING_REFERENCE = "DELETE FROM metric_rollup WHERE id IN \
+        (SELECT r.id FROM metric_rollup r \
+         WHERE r.granularity IN (2, 3) AND r.bucket_start < $1 AND ( \
+           (r.scope->>'project' IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM project p WHERE p.id::text = r.scope->>'project')) \
+           OR (r.scope->>'task' IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM task t WHERE t.id::text = r.scope->>'task')) \
+           OR (r.scope->>'cache' IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM cache c WHERE c.id::text = r.scope->>'cache')) \
+           OR (r.scope->>'upstream_url' IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM cache_upstream u WHERE u.url = r.scope->>'upstream_url')) \
+           OR (r.scope->>'worker' IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM worker_registration w WHERE w.worker_id = r.scope->>'worker') \
+             AND NOT EXISTS (SELECT 1 FROM team_worker w WHERE w.worker_id = r.scope->>'worker') \
+             AND NOT EXISTS (SELECT 1 FROM worker_connection w WHERE w.worker_id = r.scope->>'worker'))) \
+         LIMIT $2)",
+        params = [Now, Int(PRUNE_BATCH)],
+        tier = Sweep;
+
     PRUNE_STALE_UPSTREAM_NARINFO_ANSWERS_SQL = "DELETE FROM upstream_narinfo \
         WHERE (upstream, store_hash) IN \
         (SELECT upstream, store_hash FROM upstream_narinfo WHERE checked_at < $1 LIMIT $2)",
@@ -128,13 +148,12 @@ fn prune_cluster_job_sql() -> String {
     )
 }
 
-fn prune_metric_rollup_sql() -> String {
+fn prune_metric_rollup_sql(granularity: RollupGranularity) -> String {
     format!(
         "DELETE FROM metric_rollup WHERE id IN \
          (SELECT id FROM metric_rollup \
-          WHERE granularity IN ({minute}, {hour}) AND bucket_start < $1 LIMIT $2)",
-        minute = i16::from(RollupGranularity::Minute),
-        hour = i16::from(RollupGranularity::Hour),
+          WHERE granularity = {} AND bucket_start < $1 LIMIT $2)",
+        i16::from(granularity),
     )
 }
 
@@ -143,7 +162,11 @@ crate::sql_fn! {
         params = [Now, Int(PRUNE_BATCH)],
         tier = Sweep;
 
-    PRUNE_METRIC_ROLLUP = prune_metric_rollup_sql,
+    PRUNE_MINUTE_ROLLUP = || prune_metric_rollup_sql(RollupGranularity::Minute),
+        params = [Now, Int(PRUNE_BATCH)],
+        tier = Sweep;
+
+    PRUNE_HOUR_ROLLUP = || prune_metric_rollup_sql(RollupGranularity::Hour),
         params = [Now, Int(PRUNE_BATCH)],
         tier = Sweep;
 }
@@ -170,7 +193,9 @@ static HISTORIES: &[&Query] = &[
     &PRUNE_CLUSTER_JOB,
 ];
 
-static ROLLUPS: &[&Query] = &[&PRUNE_METRIC_ROLLUP];
+static MINUTE_ROLLUPS: &[&Query] = &[&PRUNE_MINUTE_ROLLUP];
+
+static ROLLUPS: &[&Query] = &[&PRUNE_HOUR_ROLLUP, &PRUNE_ROLLUP_MISSING_REFERENCE];
 
 pub struct Retention {
     ctx: DbContext,
@@ -198,9 +223,18 @@ impl Pass for Retention {
 
 async fn run_retention(ctx: &DbContext, now: NaiveDateTime) {
     let metrics = &ctx.config.metrics_args;
+    let recalculated = is_old_statistics_recalculated(&ctx.worker_db)
+        .await
+        .unwrap_or(false);
+    let minute_days = if recalculated {
+        metrics.retention_minute_days
+    } else {
+        metrics.retention_rollup_days
+    };
     let groups = [
         (metrics.retention_raw_days, RAW_METRICS),
         (ctx.config.server.retention_days, HISTORIES),
+        (minute_days, MINUTE_ROLLUPS),
         (metrics.retention_rollup_days, ROLLUPS),
     ];
 
@@ -291,7 +325,10 @@ mod tests {
     #[tokio::test]
     async fn each_history_is_pruned_past_its_own_setting() {
         let db = mock_db()
-            .append_exec_results(affected(&[0; 18]))
+            .append_query_results([
+                Vec::<gradient_entity::metric_aggregation_end_time::Model>::new(),
+            ])
+            .append_exec_results(affected(&[0; 20]))
             .into_connection();
         let (ctx, pool) = crate::test_ctx::ctx(db).await;
         let now = gradient_types::now();
@@ -492,6 +529,77 @@ mod tests {
         expected_connections.sort();
         assert_eq!(kept_jobs, expected_jobs);
         assert_eq!(kept_connections, expected_connections);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn minute_rows_expire_before_hour_rows_and_day_rows_only_without_their_project() {
+        use gradient_entity::metric_rollup::Entity as MetricRollup;
+        use gradient_types::EvaluationId;
+
+        let evaluation = EvaluationId::now_v7();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .into_database()
+            .await;
+        let existing = db.project_of(evaluation).await.to_string();
+        let deleted = gradient_types::ProjectId::now_v7().to_string();
+        for (granularity, days_ago, project) in [
+            (0, 40, &existing),
+            (0, 20, &existing),
+            (1, 40, &existing),
+            (1, 500, &existing),
+            (2, 500, &existing),
+            (2, 500, &deleted),
+            (3, 500, &deleted),
+            (2, 40, &deleted),
+        ] {
+            db.execute(&format!(
+                "INSERT INTO metric_rollup (id, metric, granularity, bucket_start, scope, \
+                 scope_hash, count, sum, min, max, sum_sq) VALUES (uuidv7(), 'builds.created', \
+                 {granularity}, (now() AT TIME ZONE 'UTC') - interval '{days_ago} days', \
+                 jsonb_build_object('project', '{project}'), {days_ago}, 1, 0, 0, 0, 0)"
+            ))
+            .await;
+        }
+        let (ctx, _) = crate::test_ctx::ctx(db.connection()).await;
+        let now = gradient_types::now();
+        let kept = || async {
+            let mut kept: Vec<_> = db
+                .rows::<MetricRollup>()
+                .await
+                .into_iter()
+                .map(|row| (row.granularity as i16, row.scope_hash))
+                .collect();
+            kept.sort();
+            kept
+        };
+
+        run_retention(&ctx, now).await;
+        let before_recalculation = kept().await;
+        crate::metrics::rollup_backfill::recalculate_past_rollups(&ctx, now)
+            .await
+            .expect("the recalculation runs");
+        run_retention(&ctx, now).await;
+        let after_recalculation: Vec<_> = kept().await;
+
+        assert_eq!(
+            before_recalculation,
+            [(0, 20), (0, 40), (1, 40), (2, 40), (2, 500)]
+        );
+        assert!(
+            !after_recalculation.contains(&(0, 40)),
+            "{after_recalculation:?}"
+        );
+        assert!(
+            after_recalculation.contains(&(0, 20)),
+            "{after_recalculation:?}"
+        );
+        assert!(
+            after_recalculation.contains(&(1, 40)),
+            "{after_recalculation:?}"
+        );
+        crate::test_ctx::settle(ctx).await;
         db.finish().await;
     }
 

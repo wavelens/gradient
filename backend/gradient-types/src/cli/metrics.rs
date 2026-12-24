@@ -26,8 +26,13 @@ pub struct MetricsArgs {
     #[arg(default_value_t = 14)]
     pub retention_raw_days: u32,
 
-    /// Days to keep minute and hour rollups. Day and week rollups stay forever. Set it to `0`
-    /// to keep every rollup forever.
+    /// Days to keep per-minute rollups. Set it to `0` to keep them forever.
+    #[arg(default_value_t = 30)]
+    pub retention_minute_days: u32,
+
+    /// Number of days to retain hourly rollups. Daily and weekly rollups stay forever while the
+    /// corresponding project, cache, worker, or upstream cache is present. Otherwise, those rollups
+    /// expire after this number of days. Set `0` to keep everything forever.
     #[arg(default_value_t = 400)]
     pub retention_rollup_days: u32,
 
