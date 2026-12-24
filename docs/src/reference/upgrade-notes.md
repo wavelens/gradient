@@ -290,6 +290,65 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - One user can generate one report at a time. One server can generate two. Further requests get status `429`.
 - API keys need the `viewProject` permission for the project, even for a public project.
 
+### Logins in Repository URLs
+
+- Repository URLs in the API can no longer contain a username with a password or a token. Save such logins as HTTPS credentials of the project.
+- A database migration moves login details out of the repository URLs of tasks and into the HTTPS credentials of the project. Pages, exports, logs and webhooks show URLs without login details.
+- Fetches that use HTTPS credentials need a worker with the `secrets` capability. Evaluations of such tasks wait for such a worker.
+- Repository URLs in the state file still accept logins and trigger a warning. Move the logins to `git_https_credentials` before the next release.
+- Checks of the state file now cover the full repository URL. URLs with a wrong port or an unknown scheme stop the server at startup. `ssh://` URLs are valid.
+
+### Hosts for Git Credentials
+
+- Gradient can only send project SSH keys and HTTPS credentials to the repositories of the project's tasks and to hosts in the new `git_credential_hosts` setting. This setting is **Hosts for Git Credentials** in the project settings.
+- Database migrations populate the lists of existing projects with the hosts in use. Check each project's list after the upgrade and remove unknown hosts.
+- Projects in the state file use the hosts of `git_https_credentials` by default. Private submodules and flake inputs over SSH on other hosts need an entry in `git_credential_hosts`.
+- Workers from earlier releases don't enforce the list for submodules. Upgrade all workers.
+
+### GitHub App Installations
+
+- New installations of the GitHub App can wait for approval by a project admin. Existing installations stay active. See [Approval of an Installation](../guides/github.md#approval-of-an-installation).
+- New Apps created through UI setup request permission `contents: write`. The `open_pr` actions need this permission. Existing Apps need a manual change in **Permissions & events** of the GitHub App settings. Each installation owner must then accept the new permission.
+- Repository grants through GitHub push access now end when creators lose push access, disconnect their GitHub account, or no longer have a Gradient account. Another user with push access can select the connection on the task's **Repository** page to restore the grant.
+- Tasks in projects without a repository grant no longer prevent automatic tasks for new repositories. A repository can get a second task in the project of the installation.
+
+### Evaluations of Pull Requests
+
+- Fork pull requests only start without approval if the author and the user who pushed the commits both have push access to the repository.
+- Pull request events no longer start tasks whose repository is the fork. Only tasks of the target repository start.
+- Closed pull requests cancel unfinished evaluations and lose pending approvals. Dismissed reviews and removal from the merge queue each cancel their evaluations.
+- Pull request triggers with an empty `actions` list no longer start evaluations for closed or merged pull requests.
+- Comment commands such as `/gradient run` and approvals no longer need **Reports status** on the connection. An access token on the connection is enough.
+- Exec jobs of a fork pull request without approval can't start evaluations and can't open pull requests with their job token.
+
+### Pull Requests From Gradient
+
+- Changes now merge into the newest commit of the base branch. Gradient opens no pull request on a conflict.
+- Pull requests for `flake.lock` now target the branch that the task follows.
+- The API can return status 409 for a second active `open_pr` action for `flake.lock` on a task. Tasks that already have more than one active action use only the oldest active action.
+- `gradient pr open` can mask secret values in the title, text, branch and patch within a job. The server doesn't accept masked branch names.
+
+### Triggers and Evaluations
+
+- Tasks with a trigger that updates flake inputs now also start normal evaluation for each new commit. Changes to a task's settings for evaluation start an evaluation immediately, even with only push triggers.
+- Triggers with `releases_only` fire only on a published release and always evaluate the commit of its tag.
+- Cron triggers fire at most every 10 seconds. The API can accept at most 50 triggers per task, at most 100 Nix channels per project and at most 50 unfinished evaluations of chosen commits per task.
+- `start_evaluation` actions stop after 10 consecutive evaluations. These actions skip paused tasks and use the branch of the default trigger for the target task. The API rejects cycles between tasks and `build.*` events for these actions.
+- Pushes to a flake input count only when the host of the repository matches too.
+- Evaluations now show a warning for each wildcard with no match. Full attribute paths with no match also show a warning. Evaluations with no matches at all fail.
+- Repositories whose HEAD points to no branch fail the check for new commits. Set a branch in the trigger.
+- Badges, task status and links to the latest download now follow only full evaluations of a branch. Pull requests, selected commits and selected attributes no longer change them.
+- Deletion of a task or project now cancels its unfinished evaluations first.
+- Failed evaluations post at most 50 separate commit statuses for failed attributes. The status of the evaluation names the total.
+
+### Webhooks and Mail Actions
+
+- Webhook secrets need at least 16 characters. Shorter values fail validation in the API. An empty secret file stops the server from starting.
+- Gradient can answer webhooks with status 500 when the server can't process the event. Admins can then resend the delivery on the Git host.
+- The webhook log of a shared connection shows only deliveries for repositories of projects that the user can view. Superusers and admins of the owning team see all deliveries.
+- Gradient retries failed deliveries of outgoing webhooks and notifications for 24 hours. The delivery history has a **Send again** button.
+- Mail actions send only to confirmed addresses of active accounts, to teams and to domains in `email.unregisteredRecipientDomains`. Other addresses get no mail after the upgrade. Set the option together with the upgrade. One action can have at most 50 recipients.
+
 ## 2.1
 
 ### Storage Backlog Limit
