@@ -610,8 +610,17 @@ pub async fn delete_cache(
 )]
 pub async fn post_cache_active(
     CacheScope { cache, db, .. }: CacheScope<Requires<can::ManageCacheSettings>>,
+    audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
+    let owner = EventOwner::cache(cache.id);
     gradient_db::caches::set_active(&db.web_db, cache, true).await?;
+    audit
+        .write(
+            Action::CacheUpdate,
+            owner,
+            serde_json::json!({ "fields": ["active"], "active": true }),
+        )
+        .await;
 
     Ok(ok_json("Cache enabled".to_string()))
 }
@@ -628,8 +637,17 @@ pub async fn post_cache_active(
 )]
 pub async fn delete_cache_active(
     CacheScope { cache, db, .. }: CacheScope<Requires<can::ManageCacheSettings>>,
+    audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
+    let owner = EventOwner::cache(cache.id);
     gradient_db::caches::set_active(&db.web_db, cache, false).await?;
+    audit
+        .write(
+            Action::CacheUpdate,
+            owner,
+            serde_json::json!({ "fields": ["active"], "active": false }),
+        )
+        .await;
 
     Ok(ok_json("Cache disabled".to_string()))
 }
@@ -646,8 +664,17 @@ pub async fn delete_cache_active(
 )]
 pub async fn post_cache_public(
     CacheScope { cache, db, .. }: CacheScope<RequiresUnmanaged<can::ManageCacheSettings>>,
+    audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
+    let owner = EventOwner::cache(cache.id);
     gradient_db::caches::set_public(&db.web_db, cache, true).await?;
+    audit
+        .write(
+            Action::CacheUpdate,
+            owner,
+            serde_json::json!({ "fields": ["public"], "public": true }),
+        )
+        .await;
 
     Ok(ok_json("Cache is now public".to_string()))
 }
@@ -664,8 +691,17 @@ pub async fn post_cache_public(
 )]
 pub async fn delete_cache_public(
     CacheScope { cache, db, .. }: CacheScope<RequiresUnmanaged<can::ManageCacheSettings>>,
+    audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
+    let owner = EventOwner::cache(cache.id);
     gradient_db::caches::set_public(&db.web_db, cache, false).await?;
+    audit
+        .write(
+            Action::CacheUpdate,
+            owner,
+            serde_json::json!({ "fields": ["public"], "public": false }),
+        )
+        .await;
 
     Ok(ok_json("Cache is now private".to_string()))
 }

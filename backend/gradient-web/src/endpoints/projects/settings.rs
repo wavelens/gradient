@@ -80,8 +80,17 @@ pub(crate) async fn subscription_approvers(db: &WebDb, cache: CacheId) -> WebRes
 )]
 pub async fn post_project_public(
     ProjectScope { project, db, .. }: ProjectScope<RequiresUnmanaged<can::ManageProjectSettings>>,
+    audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
+    let owner = EventOwner::project(project.id);
     gradient_db::projects::set_public(&db.web_db, project, true).await?;
+    audit
+        .write(
+            Action::ProjectUpdate,
+            owner,
+            serde_json::json!({ "fields": ["public"], "public": true }),
+        )
+        .await;
 
     Ok(ok_json("Project is now public".to_string()))
 }
@@ -98,8 +107,17 @@ pub async fn post_project_public(
 )]
 pub async fn delete_project_public(
     ProjectScope { project, db, .. }: ProjectScope<RequiresUnmanaged<can::ManageProjectSettings>>,
+    audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
+    let owner = EventOwner::project(project.id);
     gradient_db::projects::set_public(&db.web_db, project, false).await?;
+    audit
+        .write(
+            Action::ProjectUpdate,
+            owner,
+            serde_json::json!({ "fields": ["public"], "public": false }),
+        )
+        .await;
 
     Ok(ok_json("Project is now private".to_string()))
 }
