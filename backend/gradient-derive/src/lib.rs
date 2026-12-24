@@ -549,7 +549,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
                 #encode
             }
 
-            fn decode(#decode_input: &mut #codec::bytes::Bytes, #decode_version: u16) -> ::core::result::Result<Self, #codec::DecodeError> {
+            fn decode(#decode_input: &mut #codec::MessageInput, #decode_version: u16) -> ::core::result::Result<Self, #codec::DecodeError> {
                 #decode
             }
 

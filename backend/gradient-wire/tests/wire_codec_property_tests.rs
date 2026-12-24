@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 
 use bytes::Bytes;
-use gradient_wire::codec::{Proto, from_bytes, to_bytes};
+use gradient_wire::codec::{MessageInput, Proto, from_bytes, to_bytes};
 use gradient_wire::guest::{AgentToWorker, GUEST_PROTO_VERSIONS, WorkerToAgent};
 use gradient_wire::messages::{ClientMessage, PROTO_VERSIONS, ServerMessage};
 use proptest::prelude::*;
@@ -25,7 +25,7 @@ fn check_message_roundtrip_at_protocol_version<T: Proto>(
     frame: &[u8],
     version: u16,
 ) -> TestCaseResult {
-    let mut input = Bytes::copy_from_slice(frame);
+    let mut input = MessageInput::from(Bytes::copy_from_slice(frame));
     let Ok(decoded) = T::decode(&mut input, version) else {
         return Ok(());
     };

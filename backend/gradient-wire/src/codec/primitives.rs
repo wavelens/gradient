@@ -11,7 +11,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 use gradient_secret::{SecretBytes, SecretString};
 
 use super::{
-    DecodeError, EncodeError, Proto, get_u8, get_varint, max, put_varint, take, varint_len,
+    DecodeError, EncodeError, MessageInput, Proto, get_u8, get_varint, max, put_varint, take,
+    varint_len,
 };
 
 macro_rules! unsigned {
@@ -22,7 +23,7 @@ macro_rules! unsigned {
                 Ok(())
             }
 
-            fn decode(input: &mut Bytes, _: u16) -> Result<Self, DecodeError> {
+            fn decode(input: &mut MessageInput, _: u16) -> Result<Self, DecodeError> {
                 <$ty>::try_from(get_varint(input)?)
                     .map_err(|_| DecodeError::OutOfRange(stringify!($ty)))
             }
@@ -46,7 +47,7 @@ impl Proto for u8 {
         Ok(())
     }
 
-    fn decode(input: &mut Bytes, _: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, _: u16) -> Result<Self, DecodeError> {
         get_u8(input)
     }
 
@@ -63,7 +64,7 @@ impl Proto for u8 {
         Ok(())
     }
 
-    fn decode_vec(input: &mut Bytes, count: u64, _: u16) -> Result<Vec<Self>, DecodeError> {
+    fn decode_vec(input: &mut MessageInput, count: u64, _: u16) -> Result<Vec<Self>, DecodeError> {
         Ok(take(input, count)?.to_vec())
     }
 
@@ -78,7 +79,7 @@ impl Proto for i64 {
         Ok(())
     }
 
-    fn decode(input: &mut Bytes, _: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, _: u16) -> Result<Self, DecodeError> {
         let raw = get_varint(input)?;
         Ok((raw >> 1) as i64 ^ -((raw & 1) as i64))
     }
@@ -93,7 +94,7 @@ impl Proto for i32 {
         i64::from(*self).encode(version, out)
     }
 
-    fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError> {
         i32::try_from(i64::decode(input, version)?).map_err(|_| DecodeError::OutOfRange("i32"))
     }
 
@@ -108,7 +109,7 @@ impl Proto for f32 {
         Ok(())
     }
 
-    fn decode(input: &mut Bytes, _: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, _: u16) -> Result<Self, DecodeError> {
         let raw = take(input, 4)?;
         Ok(f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
     }
@@ -124,7 +125,7 @@ impl Proto for bool {
         Ok(())
     }
 
-    fn decode(input: &mut Bytes, _: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, _: u16) -> Result<Self, DecodeError> {
         match get_u8(input)? {
             0 => Ok(false),
             1 => Ok(true),
@@ -148,7 +149,7 @@ impl Proto for String {
         Ok(())
     }
 
-    fn decode(input: &mut Bytes, _: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, _: u16) -> Result<Self, DecodeError> {
         let len = get_varint(input)?;
         String::from_utf8(take(input, len)?.to_vec()).map_err(|_| DecodeError::InvalidUtf8)
     }
@@ -169,7 +170,7 @@ impl Proto for Bytes {
         Ok(())
     }
 
-    fn decode(input: &mut Bytes, _: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, _: u16) -> Result<Self, DecodeError> {
         let len = get_varint(input)?;
         take(input, len)
     }
@@ -186,7 +187,7 @@ impl Proto for SecretBytes {
         Ok(())
     }
 
-    fn decode(input: &mut Bytes, _: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, _: u16) -> Result<Self, DecodeError> {
         let len = get_varint(input)?;
         Ok(SecretBytes::from(take(input, len)?.as_ref()))
     }
@@ -203,7 +204,7 @@ impl Proto for SecretString {
         Ok(())
     }
 
-    fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError> {
         SecretString::from_utf8(SecretBytes::decode(input, version)?)
             .ok_or(DecodeError::InvalidUtf8)
     }
@@ -218,7 +219,7 @@ impl Proto for Ipv4Addr {
         u32::from(*self).encode(version, out)
     }
 
-    fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError> {
         u32::decode(input, version).map(Ipv4Addr::from)
     }
 
@@ -233,7 +234,7 @@ impl Proto for uuid::Uuid {
         Ok(())
     }
 
-    fn decode(input: &mut Bytes, _: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, _: u16) -> Result<Self, DecodeError> {
         uuid::Uuid::from_slice(&take(input, 16)?).map_err(|_| DecodeError::OutOfRange("uuid"))
     }
 
@@ -258,7 +259,7 @@ impl<T: Proto> Proto for Option<T> {
         Ok(())
     }
 
-    fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError> {
         match get_u8(input)? {
             0 => Ok(None),
             1 => T::decode(input, version).map(Some),
@@ -289,9 +290,9 @@ impl<T: Proto> Proto for Vec<T> {
         T::encode_slice(self, version, out)
     }
 
-    fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError> {
         let count = get_varint(input)?;
-        if count > input.len() as u64 {
+        if count > input.unread.len() as u64 {
             return Err(DecodeError::Truncated);
         }
 
@@ -323,7 +324,7 @@ impl<T: Proto> Proto for Box<T> {
         (**self).encode(version, out)
     }
 
-    fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError> {
         T::decode(input, version).map(Box::new)
     }
 
@@ -345,7 +346,7 @@ impl<A: Proto, B: Proto> Proto for (A, B) {
         self.1.encode(version, out)
     }
 
-    fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError> {
         Ok((A::decode(input, version)?, B::decode(input, version)?))
     }
 
@@ -370,7 +371,7 @@ impl<K: Proto + Ord, V: Proto> Proto for BTreeMap<K, V> {
         })
     }
 
-    fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError> {
         Vec::<(K, V)>::decode(input, version).map(BTreeMap::from_iter)
     }
 
@@ -383,7 +384,7 @@ impl<K: Proto + Ord, V: Proto> Proto for BTreeMap<K, V> {
 mod tests {
     use bytes::Bytes;
 
-    use crate::codec::{DecodeError, from_bytes, to_bytes};
+    use crate::codec::{DecodeError, MAX_DECODED_LIST_BYTES, from_bytes, to_bytes};
 
     #[test]
     fn a_decoded_byte_field_points_into_the_frame() {
@@ -407,6 +408,28 @@ mod tests {
         assert_eq!(
             from_bytes::<Vec<u8>>(frame.slice(..frame.len() - 1), 27),
             Err(DecodeError::Truncated)
+        );
+    }
+
+    #[test]
+    fn lists_that_need_too_much_memory_together_are_refused() {
+        let largest_count = MAX_DECODED_LIST_BYTES / size_of::<String>();
+        let largest = vec![String::new(); largest_count];
+        let frame = to_bytes(&largest, 27).expect("encodes");
+        assert_eq!(from_bytes::<Vec<String>>(frame, 27), Ok(largest));
+
+        let above = vec![String::new(); largest_count + 1];
+        let frame = to_bytes(&above, 27).expect("encodes");
+        assert_eq!(
+            from_bytes::<Vec<String>>(frame, 27),
+            Err(DecodeError::TooLarge)
+        );
+
+        let nested = vec![vec![String::new(); largest_count / 4]; 4];
+        let frame = to_bytes(&nested, 27).expect("encodes");
+        assert_eq!(
+            from_bytes::<Vec<Vec<String>>>(frame, 27),
+            Err(DecodeError::TooLarge)
         );
     }
 

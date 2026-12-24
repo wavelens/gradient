@@ -6,10 +6,10 @@
 
 use std::str::FromStr;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{DecodeError, EncodeError, Proto};
+use crate::codec::{DecodeError, EncodeError, MessageInput, Proto};
 
 pub const PORT_RANGES_SINCE: u16 = 58;
 
@@ -97,7 +97,7 @@ impl Proto for PortRanges {
         }
     }
 
-    fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError> {
         if version >= PORT_RANGES_SINCE {
             return Vec::decode(input, version).map(Self);
         }

@@ -392,7 +392,7 @@ impl Proto for UrlWithSecretQuery {
     }
 
     fn decode(
-        input: &mut crate::codec::bytes::Bytes,
+        input: &mut crate::codec::MessageInput,
         version: u16,
     ) -> Result<Self, crate::codec::DecodeError> {
         String::decode(input, version).map(Self)

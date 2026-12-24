@@ -11,6 +11,8 @@ pub use bytes;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 pub use gradient_derive::Proto;
 
+pub const MAX_DECODED_LIST_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EncodeError {
     #[error("{variant} exists since protocol {since}, the peer speaks {version}")]
@@ -33,6 +35,8 @@ pub enum DecodeError {
     Truncated,
     #[error("{0} bytes left after the message")]
     TrailingBytes(usize),
+    #[error("the lists of the message need more than {MAX_DECODED_LIST_BYTES} bytes of memory")]
+    TooLarge,
     #[error("varint longer than 64 bits")]
     VarintOverflow,
     #[error("value out of range for {0}")]
@@ -49,12 +53,41 @@ pub enum DecodeError {
     },
 }
 
+pub struct MessageInput {
+    unread: Bytes,
+    remaining_decoded_list_bytes: usize,
+}
+
+impl From<Bytes> for MessageInput {
+    fn from(unread: Bytes) -> Self {
+        Self {
+            unread,
+            remaining_decoded_list_bytes: MAX_DECODED_LIST_BYTES,
+        }
+    }
+}
+
+impl MessageInput {
+    fn reserve_vec_memory<T>(&mut self, count: u64) -> Result<Vec<T>, DecodeError> {
+        const { assert!(size_of::<T>() > 0) };
+        let count = usize::try_from(count).map_err(|_| DecodeError::TooLarge)?;
+        self.remaining_decoded_list_bytes = count
+            .checked_mul(size_of::<T>())
+            .and_then(|needed| self.remaining_decoded_list_bytes.checked_sub(needed))
+            .ok_or(DecodeError::TooLarge)?;
+        let mut list = Vec::new();
+        list.try_reserve_exact(count)
+            .map_err(|_| DecodeError::TooLarge)?;
+        Ok(list)
+    }
+}
+
 pub trait Proto: Sized {
     const OLDEST: u16 = 0;
     const NEWEST: u16 = 0;
 
     fn encode(&self, version: u16, out: &mut BytesMut) -> Result<(), EncodeError>;
-    fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError>;
+    fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError>;
     fn describe(version: u16, out: &mut String);
 
     fn encoded_size(&self, version: u16) -> Result<usize, EncodeError> {
@@ -67,8 +100,16 @@ pub trait Proto: Sized {
         items.iter().try_for_each(|item| item.encode(version, out))
     }
 
-    fn decode_vec(input: &mut Bytes, count: u64, version: u16) -> Result<Vec<Self>, DecodeError> {
-        (0..count).map(|_| Self::decode(input, version)).collect()
+    fn decode_vec(
+        input: &mut MessageInput,
+        count: u64,
+        version: u16,
+    ) -> Result<Vec<Self>, DecodeError> {
+        let mut items = input.reserve_vec_memory(count)?;
+        for _ in 0..count {
+            items.push(Self::decode(input, version)?);
+        }
+        Ok(items)
     }
 
     fn encoded_size_slice(items: &[Self], version: u16) -> Result<usize, EncodeError> {
@@ -82,10 +123,11 @@ pub fn to_bytes<T: Proto>(value: &T, version: u16) -> Result<Bytes, EncodeError>
     Ok(out.freeze())
 }
 
-pub fn from_bytes<T: Proto>(mut input: Bytes, version: u16) -> Result<T, DecodeError> {
+pub fn from_bytes<T: Proto>(input: Bytes, version: u16) -> Result<T, DecodeError> {
+    let mut input = MessageInput::from(input);
     let value = T::decode(&mut input, version)?;
-    if !input.is_empty() {
-        return Err(DecodeError::TrailingBytes(input.len()));
+    if !input.unread.is_empty() {
+        return Err(DecodeError::TrailingBytes(input.unread.len()));
     }
 
     Ok(value)
@@ -131,15 +173,15 @@ pub const fn varint_len(value: u64) -> usize {
     (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
 }
 
-pub fn get_u8(input: &mut Bytes) -> Result<u8, DecodeError> {
-    if !input.has_remaining() {
+pub fn get_u8(input: &mut MessageInput) -> Result<u8, DecodeError> {
+    if !input.unread.has_remaining() {
         return Err(DecodeError::Truncated);
     }
 
-    Ok(input.get_u8())
+    Ok(input.unread.get_u8())
 }
 
-pub fn get_varint(input: &mut Bytes) -> Result<u64, DecodeError> {
+pub fn get_varint(input: &mut MessageInput) -> Result<u64, DecodeError> {
     let mut value = 0u64;
     for shift in (0..64).step_by(7) {
         let byte = get_u8(input)?;
@@ -156,13 +198,13 @@ pub fn get_varint(input: &mut Bytes) -> Result<u64, DecodeError> {
     Err(DecodeError::VarintOverflow)
 }
 
-pub fn take(input: &mut Bytes, len: u64) -> Result<Bytes, DecodeError> {
+pub fn take(input: &mut MessageInput, len: u64) -> Result<Bytes, DecodeError> {
     let len = usize::try_from(len).map_err(|_| DecodeError::Truncated)?;
-    if input.len() < len {
+    if input.unread.len() < len {
         return Err(DecodeError::Truncated);
     }
 
-    Ok(input.split_to(len))
+    Ok(input.unread.split_to(len))
 }
 
 macro_rules! impl_proto_for_shared_struct {
@@ -187,7 +229,7 @@ macro_rules! impl_proto_for_shared_struct {
             }
 
             fn decode(
-                input: &mut $crate::codec::bytes::Bytes,
+                input: &mut $crate::codec::MessageInput,
                 version: u16,
             ) -> Result<Self, $crate::codec::DecodeError> {
                 Ok(Self {

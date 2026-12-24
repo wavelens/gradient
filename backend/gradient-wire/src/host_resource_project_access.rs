@@ -7,12 +7,12 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
-use crate::codec::{DecodeError, EncodeError, Proto};
+use crate::codec::{DecodeError, EncodeError, MessageInput, Proto};
 
 const WORKER_RESOURCE_ALL_PROJECTS_KEYWORD: &str = "all";
 
@@ -61,7 +61,7 @@ impl Proto for WorkerResourceProjectAccess {
         self.project_access_to_proto().encode(version, out)
     }
 
-    fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError> {
+    fn decode(input: &mut MessageInput, version: u16) -> Result<Self, DecodeError> {
         Ok(
             match ProjectAccessAsOptionalProjectUuidHalves::decode(input, version)? {
                 None => Self::EveryProject,
