@@ -470,6 +470,10 @@ impl WorkerPool {
         job_id: &str,
         usage_phases: Vec<ResourceUsageSegment>,
     ) {
+        let usage_phases = match self.metrics_for(worker_id) {
+            Some(metrics) => metrics.cap_phase_cpu_use(&usage_phases),
+            None => usage_phases,
+        };
         if let Some(slot) = self.workers.get_mut(worker_id) {
             slot.shared_mut().assigned_jobs.update_job(job_id, |job| {
                 if job.runs_build {

@@ -1867,6 +1867,7 @@ impl JobTracker {
             .any(|(other, access, caps)| {
                 other != worker_id
                     && visible_to(job, access, Some(caps))
+                    && worker_has_memory_for_job(job, caps)
                     && !self.worker_rejected_job(other, job_id, now)
             })
     }
@@ -3245,6 +3246,13 @@ impl JobTracker {
             .map(|j| j.rescore_count())
             .unwrap_or(0)
     }
+}
+
+fn worker_has_memory_for_job(job: &PendingJob, caps: &WorkerCaps) -> bool {
+    caps.metrics.as_ref().is_none_or(|metrics| {
+        let need = job.ram_need_at(metrics.full_cores(), false).reserved_mb(0);
+        metrics.ram_total_mb == 0 || need <= metrics.ram_total_mb
+    })
 }
 
 #[cfg(test)]
@@ -6750,6 +6758,38 @@ mod tests {
             take_build(&mut tracker, "w1", None, &[], &InstanceContext::default()).as_deref(),
             Some("build:a")
         );
+    }
+
+    #[test]
+    fn build_with_one_worker_memory_returns_to_rejecting_worker() {
+        let with_ram = |ram_total_mb| {
+            let mut caps = build_caps(&["x86_64-linux"], &[]);
+            caps.metrics = Some(gradient_pool::score::WorkerMetricsView {
+                cpu_count: REFERENCE_CORES,
+                ram_total_mb,
+                ..Default::default()
+            });
+            caps
+        };
+        let mut tracker = JobTracker::new();
+        tracker.replace_connected_workers(vec![
+            (
+                "large".into(),
+                ProjectAccess::AllProjects,
+                with_ram(256_000),
+            ),
+            ("small".into(), ProjectAccess::AllProjects, with_ram(32_000)),
+        ]);
+        let mut job = build_with_large_inputs();
+        let PendingJob::Build(build) = &mut job else {
+            unreachable!()
+        };
+        build.estimate = gradient_pool::estimate::BuildEstimate::fixed(Some(100_000), None, 1);
+        tracker.add_pending("build:a".into(), job);
+        let now = Instant::now();
+        tracker.record_rejection("large", "build:a", now);
+
+        assert!(tracker.rejected_job_ids("large", now).is_empty());
     }
 
     #[test]

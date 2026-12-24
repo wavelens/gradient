@@ -71,7 +71,7 @@ fn candidate_phase_overlap(
     Some(phase_overlap_check(
         worker.running_build_phases,
         duration_ms,
-        &build_estimate.usage_phases,
+        &metrics.cap_phase_cpu_use(&build_estimate.usage_phases),
         expected_cpu,
         expected_ram,
         WorkerCapacity {

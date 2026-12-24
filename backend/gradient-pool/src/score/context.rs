@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use gradient_wire::types::BuildSpecKind;
+use gradient_wire::types::{BuildSpecKind, ResourceUsageSegment};
 
 use crate::estimate::BuildEstimate;
 use crate::score::weights::{CHAIN_FULL_POINTS_SECONDS, CHAIN_STEP_SHARE};
@@ -310,6 +310,20 @@ impl WorkerMetricsView {
             cores if self.cpu_count > 0 => cores.min(self.cpu_count),
             cores => cores,
         }
+    }
+
+    pub fn cap_phase_cpu_use(&self, phases: &[ResourceUsageSegment]) -> Vec<ResourceUsageSegment> {
+        let limit = match self.cpu_count {
+            0 => u32::MAX,
+            _ => self.full_cores().saturating_mul(1000),
+        };
+        phases
+            .iter()
+            .map(|phase| ResourceUsageSegment {
+                avg_millicores: phase.avg_millicores.min(limit),
+                ..*phase
+            })
+            .collect()
     }
 
     pub fn ram_fit(&self, needed_mb: u64) -> RamFit {
