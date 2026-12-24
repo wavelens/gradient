@@ -202,7 +202,7 @@ in {
             RestrictSUIDSGID = true;
             SystemCallArchitectures = "native";
             SystemCallErrorNumber = "EPERM";
-            SystemCallFilter = [ "@system-service" "@sandbox" "mincore" ];
+            SystemCallFilter = [ "@system-service" "@sandbox" "mincore" "~umask" ];
           };
         };
 
