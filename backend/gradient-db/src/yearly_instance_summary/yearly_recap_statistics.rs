@@ -145,9 +145,13 @@ pub struct HardestWorkingWorkerMachineTime {
 }
 
 impl RecapProject {
-    fn clear_id_and_names_when_not_public(&mut self, public_project_ids: &HashSet<ProjectId>) {
-        self.public = self.id.is_some_and(|id| public_project_ids.contains(&id));
-        if !self.public {
+    fn set_public_and_clear_if_not_visible(
+        &mut self,
+        visible: &HashSet<ProjectId>,
+        public: &HashSet<ProjectId>,
+    ) {
+        self.public = self.id.is_some_and(|id| public.contains(&id));
+        if !self.id.is_some_and(|id| visible.contains(&id)) {
             *self = Self::default();
         }
     }
@@ -164,31 +168,35 @@ impl YearlyRecapStatistics {
             .collect()
     }
 
-    pub fn remove_private_names_when_recap_is_limited_to_public_projects(
+    pub fn clear_id_and_names_for_hidden_projects(
         &mut self,
-        public_project_ids: &HashSet<ProjectId>,
+        visible: &HashSet<ProjectId>,
+        public: &HashSet<ProjectId>,
     ) {
         if let Some(most_built) = &mut self.most_built_project {
             most_built
                 .project
-                .clear_id_and_names_when_not_public(public_project_ids);
+                .set_public_and_clear_if_not_visible(visible, public);
         }
         if let Some(busiest) = &mut self.busiest_task {
             busiest
                 .project
-                .clear_id_and_names_when_not_public(public_project_ids);
-            if !busiest.project.public {
+                .set_public_and_clear_if_not_visible(visible, public);
+            if busiest.project.id.is_none() {
                 busiest.task = None;
             }
         }
         for record in &mut self.records {
             if let Some(project) = &mut record.project {
-                project.clear_id_and_names_when_not_public(public_project_ids);
+                project.set_public_and_clear_if_not_visible(visible, public);
             }
-            if !record.project.as_ref().is_some_and(|p| p.public) {
+            if record.project.as_ref().is_none_or(|p| p.id.is_none()) {
                 record.derivation_name = None;
             }
         }
+    }
+
+    pub fn remove_hardest_working_name(&mut self) {
         if let Some(worker) = &mut self.workers.hardest_working {
             worker.name = None;
         }
@@ -635,8 +643,8 @@ mod tests {
 
         assert_eq!(statistics.referenced_project_ids().len(), 3);
         let public_project_ids = public.id.into_iter().collect();
-        statistics
-            .remove_private_names_when_recap_is_limited_to_public_projects(&public_project_ids);
+        statistics.clear_id_and_names_for_hidden_projects(&public_project_ids, &public_project_ids);
+        statistics.remove_hardest_working_name();
 
         let most_built = statistics.most_built_project.expect("kept");
         assert_eq!(most_built.project, RecapProject::default());
@@ -656,6 +664,32 @@ mod tests {
             statistics.workers.hardest_working.and_then(|w| w.name),
             None
         );
+    }
+
+    #[test]
+    fn a_private_project_keeps_its_name_only_for_a_reader_who_can_see_it() {
+        let private = build_recap_project_with_public_or_private_visibility(false);
+        let record = || {
+            recap_build_record_with_optional_project_and_derivation_name(
+                Some(private.clone()),
+                "app",
+            )
+        };
+        let statistics = |visible: HashSet<ProjectId>| {
+            let mut statistics = YearlyRecapStatistics {
+                records: vec![record()],
+                ..Default::default()
+            };
+            statistics.clear_id_and_names_for_hidden_projects(&visible, &HashSet::new());
+            statistics.records.remove(0)
+        };
+
+        let for_member = statistics(private.id.into_iter().collect());
+        assert_eq!(for_member.project, Some(private.clone()));
+        assert_eq!(for_member.derivation_name.as_deref(), Some("app"));
+        let for_stranger = statistics(HashSet::new());
+        assert_eq!(for_stranger.project, Some(RecapProject::default()));
+        assert_eq!(for_stranger.derivation_name, None);
     }
 
     #[test]
