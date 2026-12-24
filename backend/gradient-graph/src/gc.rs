@@ -95,9 +95,25 @@ gradient_db::sql_fn! {
         params = [CachedPathHashes(64), Now],
         tier = Sweep;
 
+    GC_DELETE_STALE_CLAIMS = delete_unused_claims_sql,
+        params = [CachedPathHashes(64), Now],
+        tier = Sweep;
+
     SELECT_CACHED_PATH_IDS_WITHOUT_CACHE_SIGNATURE_BEFORE_CUTOFF = select_uncached_file_ids_sql,
         params = [CachedPathHashes(64), Now, Now],
         tier = Sweep;
+}
+
+fn delete_unused_claims_sql() -> String {
+    let checked_claims = "s.store_path_hash = ANY($1::text[])";
+    format!(
+        "WITH RECURSIVE {keep_claims} \
+         DELETE FROM cached_path_signature s \
+         WHERE {checked_claims} AND {unused} \
+           AND s.id NOT IN (SELECT id FROM referenced_cache_claims)",
+        keep_claims = gradient_db::maintenance::gc::keep_claim_cte_bodies(checked_claims, "$2"),
+        unused = gradient_db::maintenance::gc::unused_claim("s", "$2"),
+    )
 }
 
 fn select_uncached_file_ids_sql() -> String {
@@ -108,13 +124,6 @@ fn select_uncached_file_ids_sql() -> String {
 }
 
 gradient_db::sql! {
-    GC_DELETE_STALE_CLAIMS = "DELETE FROM cached_path_signature s USING cached_path cp \
-             WHERE s.cached_path = cp.id AND cp.hash = ANY($1::text[]) \
-               AND s.pinned_at IS NULL \
-               AND coalesce(s.last_fetched_at, s.created_at) < $2",
-        params = [CachedPathHashes(64), Now],
-        tier = Sweep;
-
     SELECT_OBJECT_STORAGE_KEYS_WITHOUT_CACHED_PATH_OR_ACTIVE_BUILD_OR_DERIVATION_REFERENCES = r#"
     SELECT h.key AS key
     FROM unnest($1::text[]) AS h(key)

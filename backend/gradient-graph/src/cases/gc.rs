@@ -27,8 +27,8 @@ use sea_orm::{ConnectionTrait, EntityTrait, IntoActiveModel};
 
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, Case, D, F, F_OUT, N, N_OUT, O, O_OUT, O2, O2_OUT, SOURCE, X,
-    X_OUT, Y, Y_OUT, as_set, chain, chain_done, diamond, drv, nar, narinfo, t0, with_attr,
-    with_output, with_references,
+    X_OUT, Y, Y_OUT, as_set, chain, chain_done, commit_of, diamond, drv, nar, narinfo, t0,
+    with_attr, with_output, with_references,
 };
 use crate::messages::{GcReport, GcRequest, NarCommit, StoredContentProducer};
 
@@ -1004,6 +1004,65 @@ async fn c14_garbage_collection_deletes_unused_claim_row_raises_only_that_cache_
         "after 1: C2 didn't lose the claim row, so B in C2 can keep its mark"
     );
     case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn used_claim_keeps_every_path_it_references_in_the_same_cache() {
+    let (e1, c1, c2) = (EvaluationId::now_v7(), CacheId::now_v7(), CacheId::now_v7());
+    let case = Case::start(
+        chain(e1)
+            .into_cache(c1)
+            .keyed(Case::key())
+            .into_cache(c2)
+            .keyed(Case::key()),
+    )
+    .await;
+    case.commit_nar(nar(SOURCE, "source")).await;
+    case.commit_nar(commit_of(Y_OUT, "y", &[(SOURCE, "source")]))
+        .await;
+    case.commit_nar(commit_of(X_OUT, "x", &[(Y_OUT, "y")]))
+        .await;
+    case.sql("DELETE FROM cached_path_signature").await;
+    for hash in [X_OUT, Y_OUT, SOURCE] {
+        case.insert_cache_claim(hash, c1, None, None).await;
+        case.insert_cache_claim(hash, c2, None, None).await;
+    }
+    let collect = async || {
+        case.gc(GcRequest::UnusedCacheClaims {
+            hashes: [X_OUT, Y_OUT, SOURCE].map(str::to_owned).to_vec(),
+            unused_since: t0() + Duration::hours(1),
+            deletable_before: t0() + Duration::hours(1),
+            scanned_at: t0(),
+        })
+        .await
+        .deleted_claim_row_count
+    };
+
+    case.sql(&format!(
+        "UPDATE cached_path_signature SET pinned_at = now() \
+         WHERE cache = '{c1}' AND store_path_hash = '{X_OUT}'"
+    ))
+    .await;
+    assert_eq!(collect().await, 3, "only the claims of C2 are deleted");
+    for hash in [X_OUT, Y_OUT, SOURCE] {
+        assert!(case.signature(hash, c1).await.is_some(), "pinned X: {hash}");
+        assert!(case.signature(hash, c2).await.is_none(), "C2: {hash}");
+    }
+
+    case.sql(&format!(
+        "UPDATE cached_path_signature SET pinned_at = NULL; \
+         UPDATE cached_path_signature SET last_fetched_at = '{}' \
+         WHERE store_path_hash = '{Y_OUT}'",
+        t0() + Duration::hours(2)
+    ))
+    .await;
+    assert_eq!(collect().await, 1, "a read of Y keeps SOURCE, not X");
+    assert!(case.signature(SOURCE, c1).await.is_some());
+
+    case.sql("UPDATE cached_path_signature SET last_fetched_at = NULL")
+        .await;
+    assert_eq!(collect().await, 2, "nothing is used any more");
     case.finish().await;
 }
 

@@ -109,40 +109,76 @@ pub fn cached_path_delete_condition(unused_since: &str, deletable_before: &str) 
     )
 }
 
+pub fn unused_claim(claim: &str, unused_since: &str) -> String {
+    format!(
+        "({claim}.pinned_at IS NULL AND coalesce({claim}.last_fetched_at, {claim}.created_at) < {unused_since})"
+    )
+}
+
+pub fn keep_claim_cte_bodies(checked_claims: &str, unused_since: &str) -> String {
+    format!(
+        "unused_claims_and_claims_above(id, cache, hash, unused) AS (
+             SELECT s.id, s.cache, s.store_path_hash, true FROM cached_path_signature s
+             WHERE {checked_claims} AND {unused}
+             UNION
+             SELECT s.id, s.cache, s.store_path_hash, {unused} FROM unused_claims_and_claims_above below
+             JOIN store_path_reference r ON r.referenced = below.hash
+             JOIN cached_path_signature s ON s.cache = below.cache AND s.store_path_hash = r.referrer
+             WHERE below.unused),
+         referenced_cache_claims(id, cache, hash) AS (
+             SELECT id, cache, hash FROM unused_claims_and_claims_above WHERE NOT unused
+             UNION
+             SELECT below.id, below.cache, below.hash FROM referenced_cache_claims above
+             JOIN store_path_reference r ON r.referrer = above.hash
+             JOIN unused_claims_and_claims_above below ON below.cache = above.cache AND below.hash = r.referenced)",
+        unused = unused_claim("s", unused_since),
+    )
+}
+
 fn scan_deletable_path_hashes_sql() -> String {
     format!(
         "WITH RECURSIVE
          cached_paths_with_unused_cache_claims_and_hash_not_derivation_file_or_input_source
          AS MATERIALIZED (
-             SELECT cp.hash FROM cached_path cp
-             WHERE (EXISTS (SELECT 1 FROM cached_path_signature s
-                            WHERE s.cached_path = cp.id
-                              AND s.pinned_at IS NULL
-                              AND coalesce(s.last_fetched_at, s.created_at) < $1)
-                    OR ({unclaimed}))
-               AND NOT EXISTS (SELECT 1 FROM derivation d WHERE d.hash = cp.hash)
-               AND NOT EXISTS (SELECT 1 FROM derivation_input_source s WHERE s.hash = cp.hash)),
+             SELECT * FROM (
+                 SELECT cp.id, cp.hash, ({unclaimed}) AS unclaimed FROM cached_path cp
+                 WHERE NOT EXISTS (SELECT 1 FROM derivation d WHERE d.hash = cp.hash)
+                   AND NOT EXISTS (SELECT 1 FROM derivation_input_source s WHERE s.hash = cp.hash)) cp
+             WHERE cp.unclaimed OR EXISTS (SELECT 1 FROM cached_path_signature s
+                                           WHERE s.cached_path = cp.id AND {unused})),
          non_root_derivations_producing_cached_path_hash AS MATERIALIZED (
              SELECT DISTINCT o.derivation FROM derivation_output o
              WHERE o.hash IN (
                  SELECT hash
                  FROM cached_paths_with_unused_cache_claims_and_hash_not_derivation_file_or_input_source)
                AND NOT {output_root}),
-         {reachability}
-         SELECT c.hash
-         FROM cached_paths_with_unused_cache_claims_and_hash_not_derivation_file_or_input_source c
-         WHERE NOT EXISTS (
-             SELECT 1 FROM derivation_output o
-             WHERE o.hash = c.hash AND {output_root})
-           AND NOT EXISTS (
-             SELECT 1 FROM derivation_output o
-             JOIN reachable_non_root_derivations r ON r.derivation = o.derivation
-             WHERE o.hash = c.hash)",
+         {reachability},
+         unreachable_cached_paths AS MATERIALIZED (
+             SELECT c.id, c.hash, c.unclaimed
+             FROM cached_paths_with_unused_cache_claims_and_hash_not_derivation_file_or_input_source c
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM derivation_output o
+                 WHERE o.hash = c.hash AND {output_root})
+               AND NOT EXISTS (
+                 SELECT 1 FROM derivation_output o
+                 JOIN reachable_non_root_derivations r ON r.derivation = o.derivation
+                 WHERE o.hash = c.hash)),
+         {keep_claims}
+         SELECT c.hash FROM unreachable_cached_paths c
+         WHERE c.unclaimed OR c.id IN (
+             SELECT s.cached_path FROM cached_path_signature s
+             WHERE s.cached_path IN (SELECT id FROM unreachable_cached_paths) AND {unused}
+               AND s.id NOT IN (SELECT id FROM referenced_cache_claims))",
         unclaimed = cached_path_delete_condition("$1", "$2"),
+        unused = unused_claim("s", "$1"),
         output_root = derivation_is_garbage_collection_root_predicate("o.derivation"),
         reachability = build_gc_root_reachability_cte_bodies(
             "reachable_non_root_derivations",
             "SELECT derivation FROM non_root_derivations_producing_cached_path_hash"
+        ),
+        keep_claims = keep_claim_cte_bodies(
+            "s.cached_path IN (SELECT id FROM unreachable_cached_paths)",
+            "$1"
         ),
     )
 }
@@ -253,13 +289,12 @@ pub async fn finished_evaluations_of_task_created_before<C: ConnectionTrait>(
         .await
         .context("query finished evaluations of task")?;
 
-    let statuses: Vec<_> = finished.iter().map(|e| e.status).collect();
-    let newest_completed = first_completed_index(&statuses);
+    let newest_first: Vec<EvaluationStatus> = finished.iter().map(|e| e.status).collect();
     Ok(finished
         .into_iter()
         .enumerate()
-        .filter(|(position, evaluation)| {
-            *position != 0 && Some(*position) != newest_completed && evaluation.created_at < before
+        .filter(|(index, evaluation)| {
+            evaluation.created_at < before && !must_keep_evaluation(&newest_first, *index)
         })
         .map(|(_, evaluation)| evaluation)
         .collect())
@@ -399,10 +434,11 @@ pub async fn settle_after_delete(
     Ok((adopted.pairs.len(), changes))
 }
 
-fn first_completed_index(newest_first: &[EvaluationStatus]) -> Option<usize> {
-    newest_first
+fn must_keep_evaluation(newest_first: &[EvaluationStatus], index: usize) -> bool {
+    let newest_completed = newest_first
         .iter()
-        .position(|status| *status == EvaluationStatus::Completed)
+        .position(|status| *status == EvaluationStatus::Completed);
+    index == 0 || Some(index) == newest_completed
 }
 
 fn evaluations_to_gc(newest_first: &[EvaluationStatus], keep: usize) -> Vec<usize> {
@@ -414,7 +450,6 @@ fn evaluations_to_gc(newest_first: &[EvaluationStatus], keep: usize) -> Vec<usiz
         return Vec::new();
     }
 
-    let newest_completed = first_completed_index(newest_first);
     let (aborted, rest): (Vec<usize>, Vec<usize>) = terminal
         .into_iter()
         .rev()
@@ -423,8 +458,7 @@ fn evaluations_to_gc(newest_first: &[EvaluationStatus], keep: usize) -> Vec<usiz
         .into_iter()
         .chain(rest)
         .take(excess)
-        // Keep the newest evaluation of a task and its newest completed evaluation past `keep`. A pointer to the last evaluation of the task can remain valid. Successful results remain visible.
-        .filter(|&i| i != 0 && Some(i) != newest_completed)
+        .filter(|&i| !must_keep_evaluation(newest_first, i))
         .collect();
 
     delete.sort_unstable();
@@ -758,6 +792,20 @@ mod tests {
             .await
             .expect("the evaluations read");
         assert_eq!(ids(before_older), vec![oldest]);
+
+        db.execute(&format!(
+            "UPDATE evaluation SET status = {} WHERE id = '{newest}'",
+            sea_orm::ActiveEnum::to_value(&Failed)
+        ))
+        .await;
+        let after_failure = finished_evaluations_of_task_created_before(&conn, task, day(10))
+            .await
+            .expect("the evaluations read");
+        assert_eq!(
+            ids(after_failure),
+            vec![oldest],
+            "the last successful evaluation stays although a failed one is newer"
+        );
         db.finish().await;
     }
 
@@ -793,13 +841,19 @@ mod tests {
              live(hash) AS ( \
                  SELECT o.hash FROM derivation_output o JOIN reachable t ON t.derivation = o.derivation \
                  UNION SELECT d.hash FROM derivation d \
-                 UNION SELECT s.hash FROM derivation_input_source s) \
+                 UNION SELECT s.hash FROM derivation_input_source s), \
+             kept_claim(cache, hash) AS ( \
+                 SELECT s.cache, s.store_path_hash FROM cached_path_signature s \
+                 WHERE s.pinned_at IS NOT NULL OR coalesce(s.last_fetched_at, s.created_at) >= $1 \
+                 UNION SELECT s.cache, s.store_path_hash FROM kept_claim k \
+                 JOIN store_path_reference sr ON sr.referrer = k.hash \
+                 JOIN cached_path_signature s ON s.cache = k.cache AND s.store_path_hash = sr.referenced) \
              SELECT cp.hash FROM cached_path cp \
              WHERE NOT EXISTS (SELECT 1 FROM live l WHERE l.hash = cp.hash) \
                AND (EXISTS (SELECT 1 FROM cached_path_signature s \
                             WHERE s.cached_path = cp.id \
-                              AND s.pinned_at IS NULL \
-                              AND coalesce(s.last_fetched_at, s.created_at) < $1) \
+                              AND NOT EXISTS (SELECT 1 FROM kept_claim k \
+                                              WHERE k.cache = s.cache AND k.hash = s.store_path_hash)) \
                     OR (cp.created_at < $1 \
                         AND NOT EXISTS (SELECT 1 FROM cached_path_signature s \
                                         WHERE s.cached_path = cp.id)))",
