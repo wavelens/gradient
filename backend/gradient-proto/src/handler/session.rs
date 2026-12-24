@@ -241,6 +241,9 @@ impl ProtoSession<Authenticated> {
                 },
         } = self;
 
+        if proof.dialed_session().is_none() || !scheduler.is_worker_connected(&peer_id).await {
+            sessions.stop_worker_sessions(&peer_id).await;
+        }
         if scheduler.is_worker_connected(&peer_id).await {
             warn!(%peer_id, "duplicate connection rejected (worker already connected)");
             socket.send_reject(Rejection::AlreadyConnected).await;

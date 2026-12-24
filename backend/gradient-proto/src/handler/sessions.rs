@@ -26,6 +26,7 @@ pub enum SessionsMsg {
         Box<SessionArgs>,
         RpcReplyPort<Result<AttachedSession, String>>,
     ),
+    GetRunningSessions(String, RpcReplyPort<Vec<ActorRef<SessionMsg>>>),
     Reattach,
 }
 
@@ -77,6 +78,33 @@ impl SessionsHandle {
             Ok(CallResult::Timeout) => Err("sessions supervisor timed out".into()),
             Ok(CallResult::SenderError) => Err("sessions supervisor dropped the reply".into()),
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub async fn stop_worker_sessions(&self, worker_id: &str) {
+        let Some(actor) = self.actor.load_full() else {
+            return;
+        };
+        let running = actor
+            .call(
+                |reply| SessionsMsg::GetRunningSessions(worker_id.to_owned(), reply),
+                Some(CALL_TIMEOUT),
+            )
+            .await;
+        let Ok(CallResult::Success(running)) = running else {
+            return;
+        };
+        for session in running {
+            warn!(%worker_id, "A worker logged in with the ID of a worker still connected. The server ended the old session. Many messages like this one point to two machines with the same worker ID.");
+            if let Err(error) = session
+                .stop_and_wait(
+                    Some("the worker logged in again".into()),
+                    Some(CALL_TIMEOUT),
+                )
+                .await
+            {
+                warn!(%worker_id, %error, "The old session of the worker did not end in time.");
+            }
         }
     }
 }
@@ -141,6 +169,15 @@ impl Actor for Sessions {
                     };
                 let _ = reply.send(result);
             }
+            SessionsMsg::GetRunningSessions(worker_id, reply) => {
+                let running = st
+                    .live
+                    .values()
+                    .filter(|(peer_id, _)| *peer_id == worker_id)
+                    .map(|(_, actor)| actor.clone())
+                    .collect();
+                let _ = reply.send(running);
+            }
             SessionsMsg::Reattach => {
                 info!(
                     sessions = st.live.len(),
@@ -171,6 +208,7 @@ impl Actor for Sessions {
         };
         if let Some((peer_id, _)) = st.live.remove(&cell.get_id())
             && failed
+            && !st.live.values().any(|(other, _)| *other == peer_id)
         {
             st.scheduler.unregister_worker(&peer_id).await;
         }
@@ -191,5 +229,68 @@ impl Actor for Sessions {
             .await;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use gradient_entity::worker_connection;
+    use gradient_fixtures::mock::{exec_ok, mock_db};
+    use gradient_test_support::prelude::*;
+    use gradient_wire::types::GradientCapabilities;
+    use ractor::ActorStatus;
+
+    use super::super::SessionHandles;
+    use super::super::session_actor::tests::connected_pair;
+    use super::super::session_authorization::HandshakeProof;
+    use super::super::socket::ProtoSocket;
+    use super::*;
+
+    #[tokio::test]
+    async fn stopping_the_sessions_of_a_worker_lets_it_attach_again() {
+        let db = mock_db()
+            .append_exec_results((0..8).map(|_| exec_ok()))
+            .append_query_results((0..2).map(|_| vec![worker_connection::Model::default()]))
+            .into_connection();
+        let state = test_state(db);
+        let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
+        scheduler.spawn_core(None).await.unwrap();
+        let args = SessionsArgs {
+            scheduler: Arc::clone(&scheduler),
+            shutdown: state.shutdown.clone(),
+        };
+        let (actor, _) = Actor::spawn(None, Sessions, args).await.unwrap();
+        let sessions = SessionsHandle {
+            actor: ArcSwapOption::from_pointee(actor),
+        };
+        let session_of_w1 = |socket: ProtoSocket| SessionArgs {
+            peer_id: "w1".into(),
+            handles: SessionHandles::from_state(&state),
+            scheduler: Arc::clone(&scheduler),
+            socket,
+            advertised_capabilities: GradientCapabilities::default(),
+            capabilities: GradientCapabilities::default(),
+            authorized_peers: HashSet::new(),
+            proof: HandshakeProof::WorkerDialed {
+                proven_peer_token_hashes: Vec::new(),
+            },
+        };
+        let (old_socket, _old_client) = connected_pair().await;
+        let (new_socket, _new_client) = connected_pair().await;
+        let (old, _) = sessions.attach(session_of_w1(old_socket)).await.unwrap();
+
+        sessions.stop_worker_sessions("w2").await;
+        assert_eq!(old.get_status(), ActorStatus::Running);
+        assert!(scheduler.is_worker_connected("w1").await);
+
+        sessions.stop_worker_sessions("w1").await;
+        assert_eq!(old.get_status(), ActorStatus::Stopped);
+        assert!(!scheduler.is_worker_connected("w1").await);
+
+        let (new, _) = sessions.attach(session_of_w1(new_socket)).await.unwrap();
+        assert!(scheduler.is_worker_connected("w1").await);
+        assert_eq!(new.get_status(), ActorStatus::Running);
     }
 }

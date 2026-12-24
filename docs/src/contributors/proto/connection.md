@@ -131,7 +131,8 @@ A **peer** is anything registering a worker, such as a project, a cache or a pro
 - A cache subscription by a project is a reason for a reauth of the project's workers.
 - The worker can send `ReauthRequest` when its peers file changed.
 - Both end in `AuthUpdate` and reauth can never revoke granted peers.
-- A single connection per worker ID. The server can reject a second connection with `496`.
+- One connection per worker ID. A new login with a valid token can end the old session.
+- The server can reject a login with `496` if the old session doesn't close within 30 seconds, or if the server itself dialed a worker that's already connected.
 - The server can drop a connection silent for `proto.workerHeartbeatTimeoutSecs` (120 s).
 - The worker can drop a connection with data unacknowledged for 120 s and reconnect.
 - The worker can abandon a connect after 10 s and a handshake after 15 s without an answer.
