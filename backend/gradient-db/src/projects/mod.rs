@@ -111,13 +111,24 @@ pub async fn load_project_allowed_hosts_and_repos<C: ConnectionTrait>(
         .one(db)
         .await?
         .unwrap_or_default();
-    let mut repositories: Vec<String> = ETask::find()
+    let mut tasks = ETask::find()
         .filter(CTask::Project.eq(project))
         .all(db)
-        .await?
+        .await?;
+    tasks.retain(|task| !is_build_request_task(task));
+    let task_ids: Vec<TaskId> = tasks.iter().map(|task| task.id).collect();
+    let overrides = crate::fetch_in_chunks(&task_ids, |chunk| async move {
+        ETaskFlakeInputOverride::find()
+            .filter(CTaskFlakeInputOverride::Task.is_in(chunk))
+            .all(db)
+            .await
+    })
+    .await?;
+    let mut repositories: Vec<String> = tasks
         .iter()
-        .filter(|task| !is_build_request_task(task))
-        .filter_map(|task| repository_url_key(&task.repository))
+        .map(|task| task.repository.as_str())
+        .chain(overrides.iter().filter_map(|row| row.url.as_deref()))
+        .filter_map(repository_url_key)
         .collect();
     repositories.sort();
     repositories.dedup();

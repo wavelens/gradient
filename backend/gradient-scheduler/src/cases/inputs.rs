@@ -7,12 +7,12 @@
 use std::time::Duration;
 
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::{EvaluationId, ProjectId};
+use gradient_entity::ids::{EvaluationId, FlakeInputOverrideId, ProjectId};
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_pool::session_port::SessionSignal;
-use gradient_types::{AProject, InputError};
+use gradient_types::{AProject, ETask, InputError, MTaskFlakeInputOverride};
 use gradient_wire::types::{InputOutcome, JobKind};
-use sea_orm::{ActiveModelTrait, Set};
+use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 
 use super::{
     A, A_OUT, CaseShapes, Profile, SchedulerCase, eval_key, output_nar, w_all, w_network_eval,
@@ -1760,6 +1760,50 @@ async fn https_input_from_an_unlisted_host_is_fetched_without_credentials_and_na
     );
     case.check("step 2").await;
 
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn ssh_input_of_a_flake_input_override_is_fetched_from_an_unlisted_host() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let project = case.db.project_of(e1).await;
+    evaluating(&case, W1, e1).await;
+    allow_git_credentials_for_hosts(&case, project, &["other.invalid"]).await;
+    let task = ETask::find()
+        .one(&case.db.connection())
+        .await
+        .unwrap()
+        .unwrap();
+    gradient_db::flake_input_overrides::insert(
+        &case.db.connection(),
+        MTaskFlakeInputOverride {
+            id: FlakeInputOverrideId::now_v7(),
+            task: task.id,
+            input_name: "lib".into(),
+            url: Some("git+ssh://git@example.invalid/input?ref=main".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
+
+    case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
+        .await;
+
+    let answers = case.signals(W1);
+    assert!(
+        !answers.iter().any(|answer| matches!(
+            answer,
+            SessionSignal::InputResult {
+                outcome: InputOutcome::Failed { message },
+                ..
+            } if message.contains("git_credential_hosts")
+        )),
+        "{answers:?}"
+    );
     case.finish().await;
 }
 
