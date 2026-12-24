@@ -8641,7 +8641,7 @@ paths:
         the caller's scope (superuser = all projects, member = own + public projects,
         anonymous = public projects). Unknown metrics or out-of-scope projects return 404.
 
-        The points start 30 days before `to` or before now when `from` is absent.
+        `from` and `to` are RFC 3339 timestamps. The default for `to` is the current time. The default for `from` is 2000 buckets before `to`. A longer range or an unreadable timestamp can return 400.
       operationId: getMetricsQuery
       parameters:
       - name: metric
@@ -16532,7 +16532,6 @@ paths:
         This request requires re-authentication. Users with password authentication enter their current
         password in `password`. Users without a password enter
         their username as-is in `confirm_username`. Managed users (created in the NixOS configuration) answer `403`.
-        Requests fail with `409` while projects, caches, tasks, task actions, webhooks, or connections to Git hosts that the user created still exist.
       operationId: deleteUser
       requestBody:
         content:

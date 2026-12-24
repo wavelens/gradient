@@ -14,7 +14,6 @@ pub struct LostCompletion {
     pub evaluation: EvaluationId,
     pub status: EvaluationStatus,
     pub outcome: DispatchedJobOutcome,
-    pub fetching: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, FromQueryResult)]
@@ -105,7 +104,6 @@ pub async fn lost_eval_completions<C: ConnectionTrait>(
                 evaluation: EvaluationId::new(evaluation),
                 status,
                 outcome,
-                fetching: r.try_get("", "fetching").ok()?,
             })
         })
         .collect())
@@ -205,12 +203,6 @@ mod tests {
                 evaluation: fetching_abandoned,
                 status: EvaluationStatus::Fetching,
                 outcome: DispatchedJobOutcome::Abandoned,
-                fetching: true,
-            },
-            LostCompletion {
-                evaluation: fetching_completed,
-                outcome: DispatchedJobOutcome::Completed,
-                fetching: true,
             },
             LostCompletion {
                 evaluation: fetching_completed,
@@ -221,13 +213,11 @@ mod tests {
                 evaluation: evaluating_abandoned,
                 status: EvaluationStatus::EvaluatingFlake,
                 outcome: DispatchedJobOutcome::Abandoned,
-                fetching: false,
             },
             LostCompletion {
                 evaluation: evaluating_failed,
                 status: EvaluationStatus::EvaluatingDerivation,
                 outcome: DispatchedJobOutcome::Failed,
-                fetching: false,
             },
         ];
         expected.sort_by_key(|l| l.evaluation);

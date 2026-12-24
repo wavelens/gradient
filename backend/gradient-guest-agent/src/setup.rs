@@ -193,6 +193,7 @@ fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 async fn mount_shares(mounts: &[GuestMount]) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + INTERFACE_WAIT;
     for mount in mounts {
         tokio::fs::create_dir_all(&mount.path).await?;
         let mut args = vec!["-t", "virtiofs"];
@@ -200,7 +201,12 @@ async fn mount_shares(mounts: &[GuestMount]) -> Result<()> {
             args.extend(["-o", "ro"]);
         }
         args.extend([mount.tag.as_str(), mount.path.as_str()]);
-        run_command("mount", &args).await?;
+        while let Err(error) = run_command("mount", &args).await {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(error);
+            }
+            tokio::time::sleep(INTERFACE_POLL).await;
+        }
     }
     Ok(())
 }

@@ -83,7 +83,9 @@ crate::sql_fn! {
 
     SIGNED_PATH_STATS = || nar_stats_sql(&format!("cps.cache = $1 AND {FETCHABLE_PATH_SQL}")),
         params = [CacheId],
-        tier = Bulk;
+        tier = Bulk,
+        budget = crate::sql::Budget::bulk().seq_scan_allowed()
+            .because("The query must read every signature row for that cache to compute the sum. One cache can have most rows of the table. A sequential scan can be the cheapest plan in that case.");
 }
 
 const MAX_DEPENDENT_DERIVATIONS_VISITED: usize = 5_000;

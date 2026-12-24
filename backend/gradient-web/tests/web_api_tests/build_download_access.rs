@@ -105,6 +105,14 @@ fn no_outputs(db: MockDatabase) -> MockDatabase {
 }
 
 fn download_token(derivation: DerivationId, evaluation: EvaluationId) -> String {
+    download_token_with_superuser_rights(derivation, evaluation, false)
+}
+
+fn download_token_with_superuser_rights(
+    derivation: DerivationId,
+    evaluation: EvaluationId,
+    can_use_superuser: bool,
+) -> String {
     let now = Utc::now();
     let claims = serde_json::json!({
         "iat": now.timestamp(),
@@ -112,6 +120,7 @@ fn download_token(derivation: DerivationId, evaluation: EvaluationId) -> String 
         "derivation": derivation,
         "evaluation": evaluation,
         "user_id": user_id(),
+        "can_use_superuser": can_use_superuser,
     });
     encode(
         &Header::default(),
@@ -203,6 +212,39 @@ async fn a_token_stops_working_when_its_creator_leaves_the_project_or_is_deactiv
 
         res.assert_status_not_found();
         assert_eq!(message(&res), "Build not found");
+    }
+}
+
+#[tokio::test]
+async fn a_token_uses_superuser_rights_only_when_its_creator_could_use_them() {
+    let superuser = || gradient_entity::user::Model {
+        superuser: true,
+        ..user()
+    };
+    let without_rights = with_private_build(mock_db().append_query_results([vec![superuser()]]))
+        .append_query_results([Vec::<gradient_entity::project_user::Model>::new()])
+        .append_query_results([Vec::<
+            std::collections::BTreeMap<&'static str, sea_orm::Value>,
+        >::new()]);
+    let with_rights = no_outputs(with_private_build(
+        mock_db().append_query_results([vec![superuser()]]),
+    ));
+    for (db, can_use_superuser, expected) in [
+        (without_rights, false, "Build not found"),
+        (with_rights, true, "File not found"),
+    ] {
+        let server = make_test_server(db.into_connection());
+
+        let res = server
+            .get(&download_url(Some(&download_token_with_superuser_rights(
+                derivation_id(),
+                eval_id(),
+                can_use_superuser,
+            ))))
+            .await;
+
+        res.assert_status_not_found();
+        assert_eq!(message(&res), expected);
     }
 }
 

@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use chrono::NaiveDateTime;
 use gradient_entity::cluster_job::{ClusterJobStatus, Model as MClusterJob};
 use gradient_entity::cluster_member::Model as MClusterMember;
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
 use gradient_entity::ids::{ClusterJobId, ClusterMemberId};
 use gradient_types::exec::{ExecDefaults, ExecSpec, exec_image_attr};
@@ -363,6 +364,12 @@ fn created_jobs(
     };
     match (spec, waits_for) {
         (Err(message), _) | (Ok(_), Err(message)) => vec![failed_job(job, &message)],
+        (Ok(spec), Ok(_)) if spec.image.is_some() && job.image_derivation.is_none() => {
+            vec![failed_job(
+                job,
+                "the container image of this job is not part of the evaluation",
+            )]
+        }
         (Ok(spec), Ok(waits_for)) => {
             let node = MExecJob {
                 requirement: serde_json::to_value(

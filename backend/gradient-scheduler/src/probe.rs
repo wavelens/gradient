@@ -111,7 +111,10 @@ impl UpstreamProbe {
         requested.sort_unstable();
         requested.dedup();
 
-        let mut queue = BuildQueue::default();
+        let mut queue = BuildQueue {
+            failed_writes: self.failed_writes.lock().await.clone(),
+            ..Default::default()
+        };
         let roots = wanted_uncached(&self.db, &requested).await?;
         *self.unprobed_build_ids.lock().await = roots.iter().copied().collect();
         queue.push_roots(roots);
@@ -154,17 +157,16 @@ impl UpstreamProbe {
             match result {
                 Ok(result) => {
                     queue.record_hits(result.all_hit);
-                    let mut unprobed = self.unprobed_build_ids.lock().await;
-                    for build in &chunk {
-                        unprobed.remove(build);
-                    }
                     self.unanswered_build_ids
                         .lock()
                         .await
                         .schedule_retry(result.unanswered, Instant::now());
                     match result.unwritten_builds {
                         Some((builds, error)) => {
-                            if let Err(e) = self.on_write_failed(builds, &error).await {
+                            if let Err(e) = self
+                                .on_write_failed(builds, &error, &mut unprobed_after_errors)
+                                .await
+                            {
                                 first_error.get_or_insert(e);
                             }
                         }
@@ -174,6 +176,10 @@ impl UpstreamProbe {
                                 failed_writes.remove(build);
                             });
                         }
+                    }
+                    let mut unprobed = self.unprobed_build_ids.lock().await;
+                    for build in &chunk {
+                        unprobed.remove(build);
                     }
                 }
                 Err(e) => {
@@ -271,6 +277,7 @@ impl UpstreamProbe {
         &self,
         builds: Vec<DerivationId>,
         error: &anyhow::Error,
+        unprobed_after_errors: &mut Vec<DerivationId>,
     ) -> Result<()> {
         let [build] = builds[..] else {
             warn!(
@@ -282,7 +289,7 @@ impl UpstreamProbe {
             for build in &builds {
                 failed_writes.entry(*build).or_default().max_chunk_builds = builds.len() / 2;
             }
-            self.unprobed_build_ids.lock().await.extend(builds);
+            unprobed_after_errors.extend(builds);
             return Ok(());
         };
 
@@ -314,7 +321,7 @@ impl UpstreamProbe {
             "Failed to save the outputs of a build found in an upstream cache too many times. A worker builds them instead."
         );
         if let Err(e) = self.graph.upstream_probed(vec![build]).await {
-            self.unprobed_build_ids.lock().await.insert(build);
+            unprobed_after_errors.push(build);
             return Err(e.context("mark a build as not found in the upstream caches"));
         }
         self.failed_writes.lock().await.remove(&build);

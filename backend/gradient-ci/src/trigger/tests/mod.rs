@@ -382,6 +382,7 @@ async fn a_retry_of_a_concurrent_evaluation_stays_concurrent() {
         &prev_eval,
         UserId::now_v7(),
         EvaluationId::now_v7(),
+        &Default::default(),
     )
     .await;
 
@@ -1194,6 +1195,7 @@ async fn two_build_requests_of_one_task_can_be_retried_at_the_same_time() {
             &previous,
             gradient_fixtures::rows::user().id,
             EvaluationId::now_v7(),
+            &Default::default(),
         )
         .await
         .expect("the retry is created");

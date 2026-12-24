@@ -639,7 +639,10 @@ impl Scheduler {
         job_id: &str,
         assignment_id: DispatchedJobId,
     ) {
-        if self.owns_dispatch(worker_id, job_id, assignment_id).await {
+        if matches!(
+            self.owns_dispatch(worker_id, job_id, assignment_id).await,
+            Ok(true)
+        ) {
             let kind = BuildFailureKind::Aborted;
             if let Err(e) = self
                 .handle_job_failed(worker_id, job_id, ABORTED_BUILD_REASON, kind, &[], None)

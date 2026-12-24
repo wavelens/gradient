@@ -395,6 +395,52 @@ pub async fn cache_query_with_timeout(
     Ok(answers.into_iter().flatten().collect())
 }
 
+async fn query_cache_split_if_too_large(
+    job_id: &str,
+    writer: &ReconnectingWriter,
+    cache_waiters: &CacheWaiters,
+    paths: Vec<String>,
+    nar_sizes: Vec<Option<u64>>,
+    mode: QueryMode,
+    external: bool,
+) -> Result<Vec<CachedPath>> {
+    let mut unanswered = vec![(paths, nar_sizes)];
+    let mut cached = Vec::new();
+    while let Some((paths, sizes)) = unanswered.pop() {
+        let half = paths.len() / 2;
+        let answer = cache_query_chunk(
+            job_id,
+            writer,
+            cache_waiters,
+            paths.clone(),
+            sizes.clone(),
+            mode,
+            external,
+        )
+        .await?;
+        match answer {
+            Ok(entries) => cached.extend(entries),
+            Err(error) if error.answer_too_large && half > 0 => {
+                let (first_paths, second_paths) = paths.split_at(half);
+                let (first_sizes, second_sizes) = sizes.split_at(half.min(sizes.len()));
+                unanswered.push((second_paths.to_vec(), second_sizes.to_vec()));
+                unanswered.push((first_paths.to_vec(), first_sizes.to_vec()));
+            }
+            Err(error) if error.answer_too_large => {
+                anyhow::bail!("CacheQuery for {paths:?} failed: {}", error.message)
+            }
+            // A server-side `CacheError` is indeterminate, not "absent". Prefetch must retry it as
+            // an outage instead of a terminal `InputsUnavailable`.
+            Err(error) => {
+                return Err(anyhow::Error::new(crate::connection::Unresponsive)
+                    .context(format!("CacheQuery failed server-side: {}", error.message)));
+            }
+        }
+    }
+
+    Ok(cached)
+}
+
 fn keep_requested_cache_answers(
     requested: &HashSet<String>,
     mut answers: Vec<CachedPath>,
@@ -432,11 +478,7 @@ async fn cache_query_chunk(
         external,
     };
     match request_across_sessions(writer, request, &mut rx, Some(CACHE_QUERY_TIMEOUT)).await {
-        Ok(Ok(Ok(cached))) => Ok(keep_requested_cache_answers(&requested, cached)),
-        // A server-side `CacheError` is indeterminate, not "absent". Prefetch must retry it as an
-        // outage instead of a terminal `InputsUnavailable`.
-        Ok(Ok(Err(message))) => Err(anyhow::Error::new(crate::connection::Unresponsive)
-            .context(format!("CacheQuery failed server-side: {message}"))),
+        Ok(Ok(answer)) => Ok(answer.map(|cached| keep_requested_cache_answers(&requested, cached))),
         Ok(Err(_)) => Err(anyhow::anyhow!(
             "cache waiter dropped - the job ended or the query was superseded"
         )),

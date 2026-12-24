@@ -170,13 +170,16 @@ pub async fn post_evaluation_builds(
                     entry.done = false;
                 }
 
-                match read_new_lines(&state.web_db, &state.log_storage, build.id, entry, finished).await {
-                    Ok(lines) if lines.is_empty() => {}
-                    Ok(lines) => yield Ok(lines.join("\n") + "\n"),
-                    Err(e) => {
-                        warn!(shared_build_id = %build.id, error = %e, "log stream for evaluation failed to read the build log");
-                        yield Err(axum::Error::new(e));
-                        break 'poll_evaluation_builds;
+                loop {
+                    match read_new_lines(&state.web_db, &state.log_storage, build.id, entry, finished).await {
+                        Ok(None) => break,
+                        Ok(Some(lines)) if lines.is_empty() => {}
+                        Ok(Some(lines)) => yield Ok(lines.join("\n") + "\n"),
+                        Err(e) => {
+                            warn!(shared_build_id = %build.id, error = %e, "log stream for evaluation failed to read the build log");
+                            yield Err(axum::Error::new(e));
+                            break 'poll_evaluation_builds;
+                        }
                     }
                 }
             }

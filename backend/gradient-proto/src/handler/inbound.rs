@@ -50,17 +50,16 @@ use super::job_events::{JobEvent, JobEvents};
 use super::log_lane::{LogLane, LogTarget};
 use super::nar_serve::{NarStreamResume, ServeSlot, serve_nar_batch_request, serve_nar_request};
 use super::refusal::{refusal, refuse, refuse_waiting_requests};
-use super::session_actor::SessionMsg;
+use super::session_actor::{CoreRegistration, SessionMsg};
 use super::socket::{ProtoWriter, SendJobError, send_error, send_server_msg};
-use super::store_paths::{
-    inbound_message, inbound_or_refuse, outbound_message, project_mapper, unmapped_project,
-};
+use super::store_paths::{inbound_message, outbound_message, project_mapper, unmapped_project};
 use super::upload::{UploadSession, UploadedStorePathDeriverChoice};
 use gradient_db::cache_paths::project_read_caches;
 use gradient_db::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader, StorePathInputClosureHashes,
 };
 use gradient_db::upload_reference_check::project_allowed_hashes;
+use gradient_wire::session::frame::SendError;
 
 #[derive(Clone)]
 pub(crate) struct ActiveJob {

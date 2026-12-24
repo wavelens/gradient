@@ -148,7 +148,7 @@ async fn send_evaluation_request_with_job_token_for_parent_exec_job(
     let db = append_resolved_job_token_without_project_credentials(mock_db());
     let db = db
         .append_query_results([vec![evaluation_row.clone()]])
-        .append_query_results([vec![evaluation_row]])
+        .append_query_results([vec![evaluation_row.clone()]])
         .append_query_results([vec![task()]])
         .append_query_results([vec![project()]]);
     let db = match route {
@@ -156,9 +156,6 @@ async fn send_evaluation_request_with_job_token_for_parent_exec_job(
             .append_query_results([vec![evaluation_row]])
             .append_query_results([Vec::<BTreeMap<String, Value>>::new()]),
         "" => (0..5).fold(db, |db, _| {
-            db.append_query_results([Vec::<BTreeMap<String, Value>>::new()])
-        }),
-        "builds" => (0..2).fold(db, |db, _| {
             db.append_query_results([Vec::<BTreeMap<String, Value>>::new()])
         }),
         _ => db.append_query_results([Vec::<BTreeMap<String, Value>>::new()]),

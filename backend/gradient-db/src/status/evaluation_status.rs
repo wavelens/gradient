@@ -185,6 +185,7 @@ pub async fn abort_waiting_evaluation_if_unchanged(
         ctx,
         &evaluation,
         EvaluationStatus::Aborted,
+        None,
         |update| {
             abort
                 .columns(update)

@@ -85,6 +85,8 @@ The sections for each release cover only the work that admins do after an upgrad
 - **Retry after evaluation errors:** Retries of an evaluation with an error message evaluate the flake again. Previous versions showed such retries as completed even though attribute evaluation failed. Retries keep the input overrides of the original evaluation, not the current ones of the task.
 - **Local evaluations:** Invocations of `gradient eval` no longer write `flake.lock`. Run `nix flake lock` first for inputs without a pinned revision.
 - **Worker startup errors:** Workers fail to start when the token files are unreadable or the listener address is already in use. Earlier versions logged a warning and continued.
+- **Worker logs in again:** New logins with valid tokens now end old sessions that use the same worker ID. Previous versions rejected the login with `496` until the old connection timed out. Two machines with the same ID now disconnect each other. Assign a unique worker ID to each machine.
+- **Logs of multi-node jobs after a server restart:** Logs over 8 MiB no longer abort multi-node jobs while jobs wait for other nodes. The server can discard them and log the discarded byte count.
 - **Limits per evaluation:** One evaluation can create at most 500 exec jobs. Exec apps take at most 50 `dependsOn` patterns and 256 KiB of configuration. Apps that exceed a limit fail with the limit name in the message. Options `exec.maxJobs`, `exec.maxDependsOnPatterns`, `exec.maxSpecBytes` set the limits.
 - **Secrets during a database outage:** Jobs go back to the queue when the server cannot read their secrets from the database. Earlier versions marked these jobs as failed.
 - **Run again after lost workers:** Only the current run can now count toward the limit of 10 consecutive worker losses. Attempts before **Run again** don't count.
@@ -343,7 +345,6 @@ ORDER BY cache.name, stored.package;
 
 ### REST API
 
-- **Deletion of an account:** Users who created objects that still exist, such as projects and caches, receive status 409 with a list of those objects. Earlier versions responded with status 500. Delete or transfer the objects in the list first.
 - The exec log endpoint has a new `limit` parameter and a new `next_offset` field. Clients can load long logs in parts with both.
 - Log searches stop after 10000 hits. `total_matches` can still count all hits.
 - The evaluation list of a task has a new `evaluation_ids` filter.
@@ -355,13 +356,15 @@ ORDER BY cache.name, stored.package;
 - Cache subscriptions have a new `public` field. Caches have a new `public_caches_using_login` field.
 - Sign-ins with an unconfirmed email address now get the code `email_not_verified`.
 - Requests for a new verification email get the same response for every account.
+- `GET /metrics/query` can return at most 2000 buckets per request. A longer range or an unreadable `from` or `to` now leads to a 400. Requests without `from` cover the 2000 buckets before `to`.
+- Requests for `nar/upstream/...` accept only the query `hash=<store hash>`. Other queries lead to a 400.
+- WebSocket messages from clients have a 64 KiB limit. Messages in the job terminal have a 1 MiB limit.
 - JSON bodies that contain unknown fields now return `400`. Error messages can name these fields. Earlier versions ignored them. Check scripts for fields that earlier releases removed.
 - Calls to abort an evaluation that already finished now return `409`. `force_abort` still works for aborted evaluations.
 - The `GET /builds/{build}/log/lines` endpoint can return up to 10000 lines. Request the next range to get more lines.
 - Links to `entry-point-downloads` with an API key in `?token=` now download HTML files. Browsers no longer display them. Links with a download token of a build still open in the browser.
 - Build requests return `400` for uploaded sources that have a top-level `.git` entry. Incomplete Nix archives get the same response.
 - Clients can resend the finalize request for a chunked upload after a server error. Uploaded chunks stay on the server.
-- `GET /metrics/query` requests without `from` now cover the last 30 days. Earlier versions returned all stored points. Unreadable times in `from` or `to` get `400`.
 - Times in the API description now use the `date-time-local` format, because responses contain UTC times without an offset. Request bodies declare `additionalProperties: false`. Regenerate clients from the new description.
 
 ### Sign-In Cookies and Links in Mails

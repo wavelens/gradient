@@ -64,6 +64,7 @@ fn events_keep_the_field_names_outside_clients_read() {
     );
     assert_event_has_expected_fields(
         worker::JobDispatched {
+            job_key: "build:1".into(),
             project: ProjectId::now_v7(),
             worker_id: "worker".into(),
             kind: 1,
@@ -99,6 +100,7 @@ fn events_keep_the_field_names_outside_clients_read() {
         cache::NarSigned {
             cache: CacheId::now_v7(),
             hash: "hash".into(),
+            dispatched_job: None,
         },
         "cache.nar.signed",
         &["cache", "hash"],

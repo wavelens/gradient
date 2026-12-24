@@ -16,7 +16,10 @@ use gradient_db::maintenance::recovery::{FreeLockSince, end_dead_instances};
 use gradient_db::planner_statistics::analyze_outdated_tables;
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_graph::{ConsistencyCheckErrors, Graph, RequeueScope, Transition};
+use gradient_entity::exec_job_attempt::AttemptEndReason;
+use gradient_graph::{
+    ConsistencyCheckErrors, ContinuationOutcome, Graph, RequeueScope, Transition,
+};
 
 use gradient_types::{EvaluationId, RuntimeConfig};
 use gradient_util::supervision::{Pass, PassError};
@@ -595,10 +598,60 @@ async fn fail_ssh_evaluations_without_process(scheduler: &Scheduler) -> anyhow::
     Ok(())
 }
 
+async fn stop_aborted_evaluation_jobs(scheduler: &Scheduler) -> anyhow::Result<()> {
+    let unstopped =
+        gradient_db::evaluations::watchdog::find_aborted_evaluations_with_unstopped_jobs(
+            &scheduler.db.worker_db,
+            ABORTED_JOB_STOP_GRACE_SECS,
+        )
+        .await?;
+    for aborted in unstopped {
+        scheduler
+            .stop_aborted_evaluation(aborted.evaluation, !aborted.superseded)
+            .await;
+    }
+    Ok(())
+}
+
+async fn retry_unsaved_continuations(scheduler: &Scheduler) -> anyhow::Result<()> {
+    let unsaved = gradient_db::exec_jobs::continuations::list_unsaved_after_grace(
+        &scheduler.db.worker_db,
+        FINISHED_CONTINUATION_RESAVE_GRACE_SECS,
+    )
+    .await?;
+    for continuation in unsaved {
+        let exec_job = continuation.exec_job;
+        let attempts = continuation.evaluation_save_attempts;
+        let outcome = if attempts >= MAX_COMPLETION_SAVE_ATTEMPTS {
+            ContinuationOutcome::Failed {
+                error: "The server could not save the result of this evaluation.".to_owned(),
+            }
+        } else {
+            ContinuationOutcome::Done
+        };
+        warn!(
+            %exec_job,
+            attempts,
+            ?outcome,
+            "The result of the evaluation requested with continue.json was not saved in time."
+        );
+        let ended = scheduler
+            .graph
+            .transition(Transition::ContinuationEnded { exec_job, outcome })
+            .await;
+        if let Err(e) = ended {
+            warn!(error = format!("{e:#}"), %exec_job, "lost-completion repair failed");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn eval_completion_watchdog_pass(
     scheduler: &Scheduler,
     failed_repair_count: &mut HashMap<EvaluationId, u32>,
 ) -> anyhow::Result<()> {
+    stop_aborted_evaluation_jobs(scheduler).await?;
+    retry_unsaved_continuations(scheduler).await?;
     fail_ssh_evaluations_without_process(scheduler).await?;
     let lost = gradient_db::evaluations::watchdog::lost_eval_completions(
         &scheduler.db.worker_db,
@@ -779,10 +832,11 @@ pub(crate) async fn orphaned_dispatch_pass(scheduler: &Scheduler) -> anyhow::Res
             warn!(error = %e, exec_job = %stale.exec_job, outcome = ?stale.outcome, "exec job end repair failed");
         }
     }
-    for lost in repairs
-        .into_iter()
-        .take(MAX_LOST_COMPLETION_REPAIRS_PER_PASS)
-    {
+    let mut repaired_builds = 0;
+    for lost in repairs {
+        if repaired_builds == MAX_LOST_COMPLETION_REPAIRS_PER_PASS {
+            break;
+        }
         let repaired = scheduler
             .send_transition_and_fetch_substitute_log(Transition::ReapplyClosedDispatchReport {
                 shared_build: lost.shared_build,
@@ -810,7 +864,6 @@ mod tests {
             evaluation: EvaluationId::now_v7(),
             status,
             outcome,
-            fetching: false,
         }
     }
 

@@ -19,7 +19,7 @@ use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_scheduler::jobs::AssignmentMessage;
 use gradient_scheduler::{ConnectionFacts, Scheduler};
 use gradient_storage::admission::UploadAdmission;
-use gradient_types::ids::{ProjectId, WorkerConnectionId};
+use gradient_types::ids::{DispatchedJobId, ProjectId, WorkerConnectionId};
 use gradient_types::{RuntimeConfig, SecretString};
 use gradient_util::shutdown::Shutdown;
 use gradient_util::sync::Mutex;
@@ -158,11 +158,11 @@ pub struct SessionState {
     scheduler: Arc<Scheduler>,
     writer: ProtoWriter,
     advertised_capabilities: GradientCapabilities,
-    capabilities: GradientCapabilities,
-    authorized_peers: HashSet<ProjectId>,
     proof: HandshakeProof,
     failed_authorization_rechecks: u32,
-    connection: ConnectionFacts,
+    last_accepted_reauth_at: Option<Instant>,
+    last_auth_response_at: Option<Instant>,
+    registration: CoreRegistration,
     worker_connection_id: Option<WorkerConnectionId>,
     uploads: UploadSession,
     nar_serve_semaphore: Arc<Semaphore>,
@@ -234,7 +234,18 @@ impl Actor for SessionActor {
                 return Err(ActorProcessingErr::from(e.to_string()));
             }
         };
-        let worker_connection_id = scheduler.worker_connection_id(&peer_id);
+        let registration = CoreRegistration {
+            peer_id: peer_id.clone(),
+            scheduler: Arc::clone(&scheduler),
+            capabilities: capabilities.clone(),
+            authorized_peers: authorized_peers.clone(),
+            port,
+            connection,
+            assignment_sender: assignment_sender.clone(),
+            core: Mutex::new(registered_core),
+            last_seen: Arc::new(ArcSwap::new(registered.last_seen)),
+        };
+        let worker_connection_id = scheduler.current_worker_connection_id(&peer_id);
         let authorization_recheck_task =
             spawn_authorization_rechecks(&handles.db.shutdown, &myself);
         let upload_sweep_loop_task =
@@ -300,11 +311,11 @@ impl Actor for SessionActor {
             scheduler,
             writer,
             advertised_capabilities,
-            capabilities,
-            authorized_peers,
             proof,
             failed_authorization_rechecks: 0,
-            connection,
+            last_accepted_reauth_at: None,
+            last_auth_response_at: None,
+            registration,
             worker_connection_id,
             uploads,
             nar_serve_semaphore: Arc::new(Semaphore::new(max_serves)),
@@ -978,10 +989,10 @@ async fn apply_session_authorization(
                     capabilities.clone(),
                 )
                 .await;
-            let projects_changed = projects != st.authorized_peers;
+            let projects_changed = projects != st.registration.authorized_peers;
             let authorized_peers = projects.iter().map(ToString::to_string).collect();
-            st.authorized_peers = projects;
-            st.capabilities = capabilities;
+            st.registration.authorized_peers = projects;
+            st.registration.capabilities = capabilities;
             if rule == AuthUpdateRule::OnlyWhenProjectsChange && !projects_changed {
                 return true;
             }

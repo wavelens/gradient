@@ -7,7 +7,6 @@
 use anyhow::{Context, Result};
 use gradient_db::DbContext;
 use gradient_db::exec_jobs::{continuations, create};
-use gradient_db::graph::repair::{RepairScope, repair_build_graph};
 use gradient_db::scheduling::assignment_record::{
     CONTINUE_KEY_PREFIX, EvaluationAttemptCounts, eval_attempts,
 };
@@ -64,7 +63,6 @@ async fn done(ctx: &DbContext, exec_job: ExecJobId) -> Result<()> {
         return Ok(());
     };
 
-    repair_build_graph(ctx, RepairScope::Eval(evaluation)).await?;
     create::for_evaluation(&ctx.worker_db, evaluation, &ctx.config.exec).await?;
     check_evaluation_done(ctx, evaluation).await?;
     Ok(())

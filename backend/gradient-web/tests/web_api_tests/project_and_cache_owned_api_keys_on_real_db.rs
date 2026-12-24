@@ -206,38 +206,6 @@ async fn get(instance: &Instance, path: &str, auth: &str) -> axum_test::TestResp
 }
 
 #[tokio::test]
-async fn an_account_with_created_objects_is_kept_and_the_answer_lists_the_objects() {
-    let instance = instance_with_project_key().await;
-    instance
-        .db
-        .execute("UPDATE \"user\" SET password = NULL WHERE username = 'viewer'")
-        .await;
-    instance
-        .db
-        .execute("UPDATE task SET created_by = (SELECT id FROM \"user\" WHERE username = 'viewer')")
-        .await;
-    let delete = || {
-        instance
-            .server
-            .delete("/api/v1/user")
-            .add_header("authorization", instance.viewer.clone())
-            .json(&json!({ "confirm_username": "viewer" }))
-    };
-
-    let refused = delete().await;
-    refused.assert_status(StatusCode::CONFLICT);
-    let message = refused.json::<Value>()["message"].to_string();
-    assert!(message.contains("task test-task"), "{message}");
-
-    instance
-        .db
-        .execute("UPDATE task SET created_by = (SELECT id FROM \"user\" WHERE username <> 'viewer' LIMIT 1)")
-        .await;
-    delete().await.assert_status_ok();
-    instance.db.finish().await;
-}
-
-#[tokio::test]
 async fn a_project_key_reaches_the_task_evaluation_of_its_project() {
     let instance = instance_with_project_key().await;
 

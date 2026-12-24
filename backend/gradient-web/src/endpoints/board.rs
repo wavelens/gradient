@@ -2059,6 +2059,7 @@ mod tests {
         let visitor = MetricsScope::Projects(CallerProjectAccess::visitor_of(ids.clone()));
         let started = Envelope::now(
             worker::JobDispatched {
+                job_key: "build:1".into(),
                 project,
                 worker_id: "rack-7".into(),
                 kind: 1,

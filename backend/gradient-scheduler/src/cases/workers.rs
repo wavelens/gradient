@@ -2895,17 +2895,17 @@ async fn a_reattached_worker_keeps_the_job_limits_it_sent_before_the_core_respaw
 async fn the_late_end_of_an_evicted_session_keeps_the_new_connection_of_its_worker() {
     let case = SchedulerCase::start(shape()).await;
     case.connect_reclaiming(W1, w_all()).await;
-    let evicted = case.scheduler.worker_connection_id(W1);
+    let evicted = case.scheduler.current_worker_connection_id(W1);
     assert!(evicted.is_some());
     case.disconnect(W1).await;
     case.connect_reclaiming(W1, w_all()).await;
-    let current = case.scheduler.worker_connection_id(W1);
+    let current = case.scheduler.current_worker_connection_id(W1);
 
     case.scheduler
         .unregister_worker_if_current(W1, evicted)
         .await;
     assert!(case.scheduler.is_worker_connected(W1).await);
-    assert_eq!(case.scheduler.worker_connection_id(W1), current);
+    assert_eq!(case.scheduler.current_worker_connection_id(W1), current);
 
     case.scheduler
         .unregister_worker_if_current(W1, current)

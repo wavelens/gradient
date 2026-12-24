@@ -3023,6 +3023,34 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "SELECT gen_random_uuid(), id, 3, 1 FROM entry_point LIMIT 1 "
         "ON CONFLICT (entry_point, status) DO NOTHING;"
     )
+    sql(
+        "INSERT INTO team_user (id, team, \"user\", role) "
+        "SELECT gen_random_uuid(), t.id, u.id, 0 FROM team t CROSS JOIN \"user\" u;"
+    )
+    sql(
+        "INSERT INTO removed_store_paths (cache, store_path_hash) "
+        "SELECT c.id, substr(md5(n::text), 1, 32) FROM cache c CROSS JOIN generate_series(1, 64) n;"
+    )
+    sql(
+        "INSERT INTO unapproved_fork_store_paths (project, store_path_hash, evaluation) "
+        "SELECT t.project, substr(md5(ev.id::text), 1, 32), ev.id "
+        "FROM evaluation ev JOIN task t ON t.id = ev.task;"
+    )
+    sql(
+        "INSERT INTO channel_update "
+        "(id, task, evaluation, commit_hash, advanced_at, evaluation_created_at, has_default_nix) "
+        "SELECT gen_random_uuid(), task, id, '\\x00', created_at, created_at, false "
+        "FROM evaluation WHERE task IS NOT NULL LIMIT 1;"
+    )
+    sql(
+        "INSERT INTO webhook (id, scope, project, name, url, secret, created_by, created_at, updated_at) "
+        "SELECT gen_random_uuid(), 0, id, 'gate', 'https://example.com', 'gate', created_by, NOW(), NOW() "
+        "FROM project LIMIT 1;"
+    )
+    sql(
+        "INSERT INTO reserved_name (kind, name, reserved_until, former_members) "
+        "VALUES (0, 'gate-old-name', NOW() + interval '1 day', '{}');"
+    )
 
     print(server.succeed(
         "${pkgs.gradient.gate}/bin/gradient-sql-gate "

@@ -14,7 +14,7 @@ use gradient_entity::dispatched_job::{
 };
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
-use gradient_entity::exec_job_continuation::{Column as CExecJobContinuation, ContinuationStatus};
+use gradient_entity::exec_job_continuation::ContinuationStatus;
 use gradient_entity::fleet_settings::{Column as CFleetSettings, Entity as EFleetSettings};
 use gradient_entity::ids::{
     DerivationBuildId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId, ServerInstanceId,
@@ -150,7 +150,6 @@ pub enum ClaimGate {
     },
     ClusterEval {
         evaluation: EvaluationId,
-        exec_job: ExecJobId,
     },
     Continue {
         exec_job: ExecJobId,
@@ -1089,7 +1088,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claim_accepted_before_evaluating() {
+    async fn claim_accepted_only_while_queued() {
         let mut claimed = Vec::new();
         for status in [
             EvaluationStatus::Queued,
@@ -1111,10 +1110,7 @@ mod tests {
             db.finish().await;
         }
 
-        assert_eq!(
-            claimed,
-            [EvaluationStatus::Queued, EvaluationStatus::Fetching]
-        );
+        assert_eq!(claimed, [EvaluationStatus::Queued]);
     }
 
     #[tokio::test]

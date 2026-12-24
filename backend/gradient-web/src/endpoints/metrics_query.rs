@@ -9,7 +9,7 @@ use crate::error::{WebError, WebResult};
 use crate::extractors::Query;
 use crate::helpers::ok_json;
 use crate::metrics_scope::MetricsScope;
-use crate::refusal::SharedRefusal;
+use crate::refusal::{Refusal, RefusalStatus};
 use crate::resource::Resource;
 use axum::extract::State;
 use axum::{Extension, Json};
@@ -21,8 +21,6 @@ use gradient_util::telemetry::metric;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
-
-const DEFAULT_DAYS: i64 = 30;
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct MetricMeta {
@@ -169,7 +167,7 @@ impl From<gradient_db::metrics::series::BucketStats> for MetricPoint {
     operation_id = "getMetricsQuery",
     tag = "board",
     summary = "Query a metric time-series",
-    description = "Returns time-bucketed points for a metric from `metric_rollup`, masked to\nthe caller's scope (superuser = all projects, member = own + public projects,\nanonymous = public projects). Unknown metrics or out-of-scope projects return 404.\n\nThe points start 30 days before `to` or before now when `from` is absent.",
+    description = "Returns time-bucketed points for a metric from `metric_rollup`, masked to\nthe caller's scope (superuser = all projects, member = own + public projects,\nanonymous = public projects). Unknown metrics or out-of-scope projects return 404.\n\n`from` and `to` are RFC 3339 timestamps. The default for `to` is the current time. The default for `from` is 2000 buckets before `to`. A longer range or an unreadable timestamp can return 400.",
     params(MetricQueryParams),
     responses((status = OK, description = "Time-series points", body = Vec<MetricPoint>), WebError)
 )]
@@ -182,17 +180,12 @@ pub async fn get_metrics_query(
         return Err(WebError::not_found(Resource::Metric));
     }
 
-    let (from, to) = parse_time_range(&params, gradient_types::now())?;
     let gran = RollupGranularity::from_query_param(params.granularity.as_deref());
     let (from, to) = resolve_time_range(params.from.as_deref(), params.to.as_deref(), gran, now())?;
-    let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
-
-    let project_filter: Option<Vec<String>> = match (&scope, params.project) {
-        (MetricsScope::All, Some(o)) => Some(vec![o.to_string()]),
-        (MetricsScope::All, None) => None,
-        (MetricsScope::Projects(projects), Some(o)) => {
-            let o = o.to_string();
-            if !projects.contains(&o) {
+    let project_list = match params.project {
+        Some(project) => {
+            let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
+            if !scope.allows(&project) {
                 return Err(WebError::not_found(Resource::Metric));
             }
             Some(format!("'{project}'"))
@@ -208,13 +201,14 @@ pub async fn get_metrics_query(
     if project_list.as_deref() == Some("") {
         return Ok(ok_json(vec![]));
     }
+
     let rows = gradient_db::metrics::series::of_projects(
         &state.web_db,
         &params.metric,
         gran,
         project_list.as_deref(),
         Some(from),
-        to,
+        Some(to),
     )
     .await?;
 
@@ -223,78 +217,75 @@ pub async fn get_metrics_query(
     Ok(ok_json(points))
 }
 
-fn parse_time_range(
-    params: &MetricQueryParams,
+fn resolve_time_range(
+    from: Option<&str>,
+    to: Option<&str>,
+    granularity: RollupGranularity,
     now: NaiveDateTime,
-) -> Result<(NaiveDateTime, Option<NaiveDateTime>), SharedRefusal> {
-    let to = parse_ts("to", params.to.as_deref())?;
-    let from = parse_ts("from", params.from.as_deref())?
-        .or_else(|| {
-            to.unwrap_or(now)
-                .checked_sub_signed(chrono::Duration::days(DEFAULT_DAYS))
-        })
-        .ok_or(SharedRefusal::InvalidTimeQueryParameter("to"))?;
+) -> Result<(NaiveDateTime, NaiveDateTime), MetricsQueryRefusal> {
+    let to = to.map(|to| parse_ts("to", to)).transpose()?.unwrap_or(now);
+    let earliest = to
+        .checked_sub_signed(granularity.bucket_length() * MAX_QUERY_BUCKETS)
+        .ok_or(MetricsQueryRefusal::InvalidTime { parameter: "to" })?;
+    let from = from
+        .map(|from| parse_ts("from", from))
+        .transpose()?
+        .unwrap_or(earliest);
+    if from < earliest {
+        return Err(MetricsQueryRefusal::RangeTooLong);
+    }
     Ok((from, to))
 }
 
-fn parse_ts(
-    parameter: &'static str,
-    text: Option<&str>,
-) -> Result<Option<NaiveDateTime>, SharedRefusal> {
-    let Some(text) = text else {
-        return Ok(None);
-    };
-    chrono::DateTime::parse_from_rfc3339(text)
-        .map(|time| time.naive_utc())
-        .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S"))
-        .map(Some)
-        .map_err(|_| SharedRefusal::InvalidTimeQueryParameter(parameter))
+fn parse_ts(parameter: &'static str, value: &str) -> Result<NaiveDateTime, MetricsQueryRefusal> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|at| at.naive_utc())
+        .or_else(|_| NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S"))
+        .map_err(|_| MetricsQueryRefusal::InvalidTime { parameter })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn time(text: &str) -> NaiveDateTime {
-        text.parse().unwrap()
-    }
-
-    fn range(
-        from: Option<&str>,
-        to: Option<&str>,
-    ) -> Option<(NaiveDateTime, Option<NaiveDateTime>)> {
-        let params = MetricQueryParams {
-            metric: metric::BUILDS_CREATED.into(),
-            granularity: None,
-            from: from.map(str::to_owned),
-            to: to.map(str::to_owned),
-            project: None,
-        };
-        parse_time_range(&params, time("2026-03-31T00:00:00")).ok()
+    fn at(value: &str) -> NaiveDateTime {
+        parse_ts("to", value).expect("valid time")
     }
 
     #[test]
-    fn a_query_without_a_start_covers_thirty_days() {
-        assert_eq!(range(None, None), Some((time("2026-03-01T00:00:00"), None)));
-        let to = time("2026-01-31T00:00:00");
+    fn missing_times_give_the_longest_allowed_range_until_now() {
+        let now = at("2026-03-01T12:00:00Z");
+        let (from, to) = resolve_time_range(None, None, RollupGranularity::Hour, now).unwrap();
+        assert_eq!(to, now);
+        assert_eq!(to - from, chrono::TimeDelta::hours(2000));
+    }
+
+    #[test]
+    fn unreadable_times_and_too_long_ranges_are_refused() {
+        let now = at("2026-03-01T12:00:00Z");
+        let range = |from, to, granularity| resolve_time_range(from, to, granularity, now);
+        for (from, to, parameter) in [
+            (Some("yesterday"), None, "from"),
+            (None, Some("1767225600"), "to"),
+        ] {
+            assert_eq!(
+                range(from, to, RollupGranularity::Day),
+                Err(MetricsQueryRefusal::InvalidTime { parameter })
+            );
+        }
+        let start = Some("2026-01-01T00:00:00Z");
         assert_eq!(
-            range(None, Some("2026-01-31T01:00:00+01:00")),
-            Some((time("2026-01-01T00:00:00"), Some(to)))
+            range(start, None, RollupGranularity::Minute),
+            Err(MetricsQueryRefusal::RangeTooLong)
         );
+        assert!(range(start, None, RollupGranularity::Hour).is_ok());
         assert_eq!(
-            range(Some("2020-01-01T00:00:00"), None),
-            Some((time("2020-01-01T00:00:00"), None))
+            range(
+                None,
+                Some("-262143-01-01T00:00:00"),
+                RollupGranularity::Hour
+            ),
+            Err(MetricsQueryRefusal::InvalidTime { parameter: "to" })
         );
-    }
-
-    #[test]
-    fn an_unreadable_time_is_refused() {
-        assert_eq!(range(Some("yesterday"), None), None);
-        assert_eq!(range(None, Some("")), None);
-    }
-
-    #[test]
-    fn a_date_far_in_the_past_does_not_overflow() {
-        assert_eq!(range(None, Some("-262143-01-01T00:00:00")), None);
     }
 }

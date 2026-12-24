@@ -43,6 +43,8 @@ pub struct DownloadClaims {
     pub derivation: DerivationId,
     pub evaluation: EvaluationId,
     pub user_id: UserId,
+    #[serde(default)]
+    pub can_use_superuser: bool,
     pub api_key_id: Option<ApiId>,
 }
 
@@ -419,7 +421,7 @@ pub fn encode_download_token(
     jwt_secret: &SecretString,
     derivation: DerivationId,
     evaluation: EvaluationId,
-    user_id: UserId,
+    user: &MUser,
     api_key_id: Option<ApiId>,
 ) -> Result<String, StatusCode> {
     let now = Utc::now();
@@ -430,7 +432,8 @@ pub fn encode_download_token(
         exp,
         derivation,
         evaluation,
-        user_id,
+        user_id: user.id,
+        can_use_superuser: user.superuser,
         api_key_id,
     };
 

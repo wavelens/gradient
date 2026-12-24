@@ -163,7 +163,7 @@ impl Actor for Sessions {
                 let result =
                     match Actor::spawn_linked(None, SessionActor, *args, myself.get_cell()).await {
                         Ok((actor, join)) => {
-                            let connection = st.scheduler.worker_connection_id(&peer_id);
+                            let connection = st.scheduler.current_worker_connection_id(&peer_id);
                             st.live
                                 .insert(actor.get_id(), (peer_id, connection, actor.clone()));
                             Ok((actor, join))
@@ -176,8 +176,8 @@ impl Actor for Sessions {
                 let running = st
                     .live
                     .values()
-                    .filter(|(peer_id, _)| *peer_id == worker_id)
-                    .map(|(_, actor)| actor.clone())
+                    .filter(|(peer_id, _, _)| *peer_id == worker_id)
+                    .map(|(_, _, actor)| actor.clone())
                     .collect();
                 let _ = reply.send(running);
             }
@@ -211,7 +211,6 @@ impl Actor for Sessions {
         };
         if let Some((peer_id, connection, _)) = st.live.remove(&cell.get_id())
             && failed
-            && !st.live.values().any(|(other, _)| *other == peer_id)
         {
             st.scheduler
                 .unregister_worker_if_current(&peer_id, connection)

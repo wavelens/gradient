@@ -92,7 +92,6 @@ pub mod unapproved_fork_store_paths;
 pub mod upload_reference_check;
 pub mod upload_sessions;
 pub mod user_identities;
-pub mod user_references;
 pub mod users;
 pub mod webhooks;
 pub mod worker_connection;

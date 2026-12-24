@@ -20,7 +20,7 @@ use crate::resource::Resource;
 use crate::store_paths::original_text;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use gradient_core::ServerState;
@@ -318,7 +318,7 @@ pub async fn get_build_download_token(
         &state.jwt_secret,
         ctx.build_job.derivation,
         ctx.build_job.evaluation,
-        user.id,
+        &user,
         api_key.as_ref().and_then(|key| key.api_key_id),
     )
     .map_err(|_| WebError::failed_to_generate_token())?;
@@ -334,7 +334,7 @@ async fn load_build_from_token(
 ) -> WebResult<(BuildAccessContext, MUser, Option<ApiKeyContext>)> {
     let refused = || WebError::not_found(Resource::Build);
     let claims = decode_download_token(jwt_secret, token).ok_or_else(refused)?;
-    let user = by_id::<EUser, _>(db, claims.user_id)
+    let mut user = by_id::<EUser, _>(db, claims.user_id)
         .await?
         .filter(|user| user.active)
         .ok_or_else(refused)?;
@@ -349,6 +349,10 @@ async fn load_build_from_token(
         }
         None => None,
     };
+    user.superuser &= claims.can_use_superuser
+        && api_key
+            .as_ref()
+            .is_none_or(|key| key.may_use_owner_superuser_rights_for_method(&Method::GET));
 
     let ctx = BuildAccessContext::load(
         db,
