@@ -185,6 +185,7 @@ fn gradient_proto_upstream_cache_create_request_json_body(url: &str) -> serde_js
         "type": "gradient_proto",
         "url": url,
         "remote_cache": "prod",
+        "public_key": "prod:key",
         "display_name": "remote",
     })
 }

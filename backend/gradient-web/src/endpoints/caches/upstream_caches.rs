@@ -143,7 +143,7 @@ fn validate_http(
 > {
     let url = validate_upstream_cache_url(url)?;
     if public_key.trim().is_empty() {
-        return Err(CacheRefusal::HttpPublicKeyRequired.into());
+        return Err(CacheRefusal::PublicKeyRequired.into());
     }
     let payload = credential
         .map(validate_upstream_credential_request_and_return_scheme_and_plain_text_to_encrypt)
@@ -178,6 +178,7 @@ fn validate_https_and_encrypt_upstream_cache_credential(
 fn validate_gradient_proto(
     url: &str,
     remote_cache: &str,
+    public_key: &str,
     api_key: Option<&str>,
 ) -> Result<ValidatedHttpBaseUrl, WebError> {
     let validated = validate_upstream_cache_url(url)?;
@@ -186,6 +187,9 @@ fn validate_gradient_proto(
         return Err(CacheRefusal::ApiKeyOverCleartext.into());
     }
     validate_remote_cache_name(remote_cache)?;
+    if public_key.trim().is_empty() {
+        return Err(CacheRefusal::PublicKeyRequired.into());
+    }
     Ok(validated)
 }
 
@@ -308,7 +312,7 @@ pub async fn get_upstream_caches(
     operation_id = "addUpstreamCache",
     tag = "caches",
     summary = "Add upstream cache",
-    description = "Adds an upstream cache. Three types are supported, selected by the `type` discriminator:\n\n- **internal** - another Gradient-managed cache (referenced by name). Supports ReadOnly / ReadWrite / WriteOnly modes.\n- **gradient_proto** - a remote Gradient cache accessed via the binary WebSocket protocol (`/cache/{cache}/proto`). Supports optional `api_key` (stored encrypted at rest; write-only - never returned by the API) and pull mode.\n- **http** - an arbitrary Nix binary cache URL. Always ReadOnly. Supports an optional `credential` (`basic` with `user` and `password`, or `bearer` with `token`) over https:// only. The credential is stored encrypted at rest and is write-only: the API returns only `credential_scheme`. The URL can't contain a username, password or query. Workers never fetch from an upstream cache with a credential. Such an upstream cache serves only this cache's pull-through, build logs and the Test route. Paths of the http upstream cache never enter this cache when `never_copy_to_cache` is true. Workers download them from the upstream cache every time. Such an upstream cache can't have credentials.\n\nCallers need `manageUpstreamCaches` for this cache. Callers also need `writeStore` for the upstream cache in ReadWrite mode or WriteOnly mode to link an internal upstream cache. Callers need `readStore` for the upstream cache in ReadOnly mode or ReadWrite mode unless the upstream cache is public.",
+    description = "Adds an upstream cache. Three types are supported, selected by the `type` discriminator:\n\n- **internal** - another Gradient-managed cache (referenced by name). Supports ReadOnly / ReadWrite / WriteOnly modes.\n- **gradient_proto** - a remote Gradient cache accessed via the binary WebSocket protocol (`/cache/{cache}/proto`). Needs the `public_key` of that cache. Gradient ignores paths without a valid signature from this key. Supports optional `api_key` (stored encrypted at rest; write-only - never returned by the API) and pull mode.\n- **http** - an arbitrary Nix binary cache URL. Always ReadOnly. Supports an optional `credential` (`basic` with `user` and `password`, or `bearer` with `token`) over https:// only. The credential is stored encrypted at rest and is write-only: the API returns only `credential_scheme`. The URL can't contain a username, password or query. Workers never fetch from an upstream cache with a credential. Such an upstream cache serves only this cache's pull-through, build logs and the Test route. Paths of the http upstream cache never enter this cache when `never_copy_to_cache` is true. Workers download them from the upstream cache every time. Such an upstream cache can't have credentials.\n\nCallers need `manageUpstreamCaches` for this cache. Callers also need `writeStore` for the upstream cache in ReadWrite mode or WriteOnly mode to link an internal upstream cache. Callers need `readStore` for the upstream cache in ReadOnly mode or ReadWrite mode unless the upstream cache is public.",
     params(CachePath),
     request_body = AddUpstreamRequest,
     responses((status = OK, description = "Upstream added - returns the new upstream UUID", body = CacheUpstreamId), WebError)
@@ -398,11 +402,12 @@ pub async fn put_cache_upstream(
         AddUpstreamRequest::GradientProto {
             url,
             remote_cache,
+            public_key,
             display_name,
             mode,
             api_key: key,
         } => {
-            let url = validate_gradient_proto(&url, &remote_cache, key.as_deref())?;
+            let url = validate_gradient_proto(&url, &remote_cache, &public_key, key.as_deref())?;
             check_upstream_cache_destination_allowed_and_host_has_usable_address(
                 &url,
                 db.user_supplied_url_http_client.allowlist(),
@@ -423,6 +428,7 @@ pub async fn put_cache_upstream(
                 kind: CacheUpstreamKind::GradientProto,
                 url: Some(url.to_string()),
                 remote_cache_name: Some(remote_cache.trim().to_string()),
+                public_key: Some(public_key.trim().to_string()),
                 credential_scheme: encrypted_credential
                     .as_ref()
                     .map(|_| UpstreamCredentialScheme::Bearer),
@@ -449,7 +455,7 @@ pub async fn put_cache_upstream(
     operation_id = "patchUpstreamCache",
     tag = "caches",
     summary = "Update upstream cache",
-    description = "Update an upstream entry.\n\nFor a `http` upstream cache, the mode is always `ReadOnly`. The request can update `url`, `public_key`, `http1_only`, `never_copy_to_cache` and `credential`. `credential` takes `basic` (`user`, `password`) or `bearer` (`token`) to set or replace stored credentials, or `none` to remove them. Credentials need a `https://` URL. Requests that move the URL to another scheme, host or port while credentials are stored need the credentials again in the same request, or their removal.\n\nFor a `gradient_proto` upstream cache, the request can update `url`, `remote_cache`, `mode` and `credential`. Use `bearer` (`token`) to set the API key. Use `none` to remove it. The same `https://` and host rules apply.\n\nFor an internal upstream cache, only `mode` and `display_name` apply.\n\nSet `never_copy_to_cache` only on a `http` upstream cache with no credentials. Requests that turn this flag on for another upstream cache type get an error. Requests that add credentials while the flag is on also get an error. The paths this upstream cache kept for the graph are released when the flag goes off and Gradient can build or copy them again.\n\n`active` toggles any upstream cache. An inactive upstream cache stays stored. Queries no longer reach it. Requests that set `active` to true trigger a new check of the stored URL. URLs with a username, password or query return an error.\n\nState-managed caches accept only `active`. The next server start restores the declared value.\n\nCallers need `manageUpstreamCaches` on this cache. Callers that link an internal upstream cache also need `writeStore` on that cache in `ReadWrite` or `WriteOnly` mode. They need `readStore` on that cache in `ReadOnly` or `ReadWrite` mode unless the cache is public.",
+    description = "Update an upstream entry.\n\nFor a `http` upstream cache, the mode is always `ReadOnly`. The request can update `url`, `public_key`, `http1_only`, `never_copy_to_cache` and `credential`. `credential` takes `basic` (`user`, `password`) or `bearer` (`token`) to set or replace stored credentials, or `none` to remove them. Credentials need a `https://` URL. Requests that move the URL to another scheme, host or port while credentials are stored need the credentials again in the same request, or their removal.\n\nFor a `gradient_proto` upstream cache, the request can update `url`, `remote_cache`, `public_key`, `mode` and `credential`. Use `bearer` (`token`) to set the API key. Use `none` to remove it. The same `https://` and host rules apply.\n\nFor an internal upstream cache, only `mode` and `display_name` apply.\n\nSet `never_copy_to_cache` only on a `http` upstream cache with no credentials. Requests that turn this flag on for another upstream cache type get an error. Requests that add credentials while the flag is on also get an error. The paths this upstream cache kept for the graph are released when the flag goes off and Gradient can build or copy them again.\n\n`active` toggles any upstream cache. An inactive upstream cache stays stored. Queries no longer reach it. Requests that set `active` to true trigger a new check of the stored URL. URLs with a username, password or query return an error.\n\nState-managed caches accept only `active`. The next server start restores the declared value.\n\nCallers need `manageUpstreamCaches` on this cache. Callers that link an internal upstream cache also need `writeStore` on that cache in `ReadWrite` or `WriteOnly` mode. They need `readStore` on that cache in `ReadOnly` or `ReadWrite` mode unless the cache is public.",
     params(CachePath, ("id" = CacheUpstreamId, Path)),
     request_body = PatchUpstreamRequest,
     responses((status = OK, description = "Updated", body = String, content_type = "application/json"), WebError)
@@ -575,11 +581,11 @@ pub async fn patch_cache_upstream(
         if is_gradient_proto && let Some(name) = body.remote_cache.as_deref() {
             row.remote_cache_name = Set(Some(validate_remote_cache_name(name)?.to_string()));
         }
-        if is_http && let Some(key) = body.public_key {
+        if let Some(key) = body.public_key {
             if key.trim().is_empty() {
-                return Err(CacheRefusal::HttpPublicKeyRequired.into());
+                return Err(CacheRefusal::PublicKeyRequired.into());
             }
-            row.public_key = Set(Some(key));
+            row.public_key = Set(Some(key.trim().to_string()));
         }
         if is_http && let Some(http1_only) = body.http1_only {
             row.http1_only = Set(http1_only);
@@ -852,7 +858,7 @@ mod tests {
             validate_http("https://empty.example/", "cache-1:abc", None)
                 .unwrap()
                 .0,
-            validate_gradient_proto("https://empty.example/", "prod", None).unwrap(),
+            validate_gradient_proto("https://empty.example/", "prod", "prod:key", None).unwrap(),
         ] {
             let refusal =
                 check_upstream_cache_destination_allowed_and_host_has_usable_address(&url, &empty)
@@ -868,26 +874,38 @@ mod tests {
 
     #[test]
     fn validate_gradient_proto_requires_url_and_remote_cache() {
-        assert!(validate_gradient_proto("", "prod", None).is_err());
-        assert!(validate_gradient_proto("https://x", "", None).is_err());
-        assert!(validate_gradient_proto("ftp://x", "prod", None).is_err());
-        assert!(validate_gradient_proto("https://remote.example", "prod", None).is_ok());
+        assert!(validate_gradient_proto("", "prod", "prod:key", None).is_err());
+        assert!(validate_gradient_proto("https://x", "", "prod:key", None).is_err());
+        assert!(validate_gradient_proto("https://x", "prod", " ", None).is_err());
+        assert!(validate_gradient_proto("ftp://x", "prod", "prod:key", None).is_err());
+        assert!(
+            validate_gradient_proto("https://remote.example", "prod", "prod:key", None).is_ok()
+        );
     }
 
     #[test]
     fn validate_gradient_proto_requires_https_when_api_key_present() {
-        assert!(validate_gradient_proto("http://remote.example", "prod", Some("secret")).is_err());
-        assert!(validate_gradient_proto("https://remote.example", "prod", Some("secret")).is_ok());
-        assert!(validate_gradient_proto("http://remote.example", "prod", None).is_ok());
-        assert!(validate_gradient_proto("http://remote.example", "prod", Some("   ")).is_ok());
+        assert!(
+            validate_gradient_proto("http://remote.example", "prod", "prod:key", Some("secret"))
+                .is_err()
+        );
+        assert!(
+            validate_gradient_proto("https://remote.example", "prod", "prod:key", Some("secret"))
+                .is_ok()
+        );
+        assert!(validate_gradient_proto("http://remote.example", "prod", "prod:key", None).is_ok());
+        assert!(
+            validate_gradient_proto("http://remote.example", "prod", "prod:key", Some("   "))
+                .is_ok()
+        );
     }
 
     #[test]
     fn validate_gradient_proto_rejects_unsafe_remote_cache() {
-        assert!(validate_gradient_proto("https://x", "a/b", None).is_err());
-        assert!(validate_gradient_proto("https://x", "..", None).is_err());
-        assert!(validate_gradient_proto("https://x", "x?y=1", None).is_err());
-        assert!(validate_gradient_proto("https://x", "has space", None).is_err());
-        assert!(validate_gradient_proto("https://x", "prod-1.cache_2", None).is_ok());
+        assert!(validate_gradient_proto("https://x", "a/b", "prod:key", None).is_err());
+        assert!(validate_gradient_proto("https://x", "..", "prod:key", None).is_err());
+        assert!(validate_gradient_proto("https://x", "x?y=1", "prod:key", None).is_err());
+        assert!(validate_gradient_proto("https://x", "has space", "prod:key", None).is_err());
+        assert!(validate_gradient_proto("https://x", "prod-1.cache_2", "prod:key", None).is_ok());
     }
 }

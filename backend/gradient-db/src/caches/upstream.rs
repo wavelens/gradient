@@ -95,6 +95,7 @@ impl UpstreamAccum {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GradientProtoUpstream {
+    pub id: CacheUpstreamId,
     pub url: ValidatedHttpBaseUrl,
     pub remote_cache: String,
     pub public_key: Option<String>,
@@ -149,6 +150,7 @@ pub async fn gradient_proto_upstream_caches_for_project<C: ConnectionTrait>(
         .into_iter()
         .filter_map(|r| {
             Some(GradientProtoUpstream {
+                id: r.id,
                 url: parse_stored_upstream_cache_url(r.id, r.url.as_deref()?)?,
                 remote_cache: r.remote_cache_name?,
                 public_key: r.public_key,

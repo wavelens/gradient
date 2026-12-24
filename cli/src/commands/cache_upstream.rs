@@ -102,7 +102,7 @@ pub enum CacheUpstreamCommands {
         #[arg(add = ArgValueCompleter::new(completion::complete_caches))]
         cache: String,
     },
-    /// Add an upstream cache. Use `--internal-cache-name` for caches on this server. Use `--url` and `--public-key` for Nix binary caches. Use `--url` and `--remote-cache-name` for caches on another Gradient server.
+    /// Add an upstream cache. Use `--internal-cache-name` for caches on this server. Use `--url` and `--public-key` for Nix binary caches. Use `--url`, `--public-key` and `--remote-cache-name` for caches on another Gradient server.
     #[command(add = UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES)]
     Add {
         /// Cache name
@@ -117,17 +117,17 @@ pub enum CacheUpstreamCommands {
         /// URL of the upstream cache
         #[arg(long)]
         url: Option<String>,
-        /// Public signing key for a Nix binary cache (example: `cache.nixos.org-1:...`)
-        #[arg(long, requires = "url", conflicts_with_all = ["remote_cache_name", "api_key"])]
+        /// Public signing key of the upstream cache (example: `cache.nixos.org-1:...`)
+        #[arg(long, requires = "url")]
         public_key: Option<String>,
         /// Communicate with the upstream cache over HTTP/1.1 only.
-        #[arg(long, requires = "public_key")]
+        #[arg(long, requires = "public_key", conflicts_with = "remote_cache_name")]
         http1_only: bool,
         /// Don't copy paths from this upstream cache to the Gradient cache. Workers download from the upstream cache every time. Pair this flag with --public-key. Authentication flags don't work with this flag.
-        #[arg(long, requires = "public_key", conflicts_with_all = ["basic_auth_user", "basic_auth_password_file", "bearer_token_file"])]
+        #[arg(long, requires = "public_key", conflicts_with_all = ["remote_cache_name", "basic_auth_user", "basic_auth_password_file", "bearer_token_file"])]
         never_copy_to_cache: bool,
         /// Name of the cache on a different Gradient server
-        #[arg(long, requires = "url", conflicts_with_all = ["basic_auth_user", "basic_auth_password_file", "bearer_token_file"])]
+        #[arg(long, requires_all = ["url", "public_key"], conflicts_with_all = ["basic_auth_user", "basic_auth_password_file", "bearer_token_file"])]
         remote_cache_name: Option<String>,
         /// API key for another Gradient server
         #[arg(long, requires = "remote_cache_name")]
@@ -158,7 +158,7 @@ pub enum CacheUpstreamCommands {
         /// Name of the cache on the other Gradient server
         #[arg(long)]
         remote_cache_name: Option<String>,
-        /// Public signing key for a Nix binary cache (example: `cache.nixos.org-1:...`)
+        /// Public signing key of the upstream cache (example: `cache.nixos.org-1:...`)
         #[arg(long)]
         public_key: Option<String>,
         /// Communicate with the upstream cache over HTTP/1.1 only.
@@ -277,16 +277,17 @@ pub async fn handle(cmd: CacheUpstreamCommands, out: Output) {
                     public_key,
                     url: required(url, "--url"),
                 },
-                (None, None, Some(remote_cache)) => AddUpstreamRequest::GradientProto {
+                (None, Some(public_key), Some(remote_cache)) => AddUpstreamRequest::GradientProto {
                     api_key,
                     display_name: required(display_name, "--display-name"),
                     mode: cache_access_mode,
+                    public_key,
                     remote_cache,
                     url: required(url, "--url"),
                 },
                 _ => out.err(
                     ExitKind::Usage,
-                    "Specify exactly one of --internal-cache-name, --public-key, or --remote-cache-name.",
+                    "Specify --internal-cache-name or --public-key. Add --remote-cache-name for a cache on another Gradient server.",
                 ),
             };
             match caches.add_upstream_cache(&cache, body).await {

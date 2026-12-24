@@ -130,6 +130,45 @@ async fn gradient_cache_upstream_add_rejects_both_internal_and_remote_cache_name
 }
 
 #[tokio::test]
+async fn cache_upstream_add_for_another_gradient_server_needs_and_sends_the_public_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v1/caches/prod/upstream-caches"))
+        .and(body_json(serde_json::json!({
+            "type": "gradient_proto",
+            "url": "https://other.example",
+            "remote_cache": "theirs",
+            "public_key": "theirs:abc=",
+            "display_name": "Other",
+        })))
+        .respond_with(ok(serde_json::json!(
+            "11111111-1111-4111-8111-111111111111"
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = temp_home_with_gradient_config_token_and_project_for_mock_server(&server);
+    let without_key = [
+        "cache",
+        "upstream",
+        "add",
+        "prod",
+        "--display-name",
+        "Other",
+        "--url",
+        "https://other.example",
+        "--remote-cache-name",
+        "theirs",
+    ];
+    let with_key = [&without_key[..], &["--public-key", "theirs:abc="]].concat();
+
+    run_gradient_binary_with_json_in_home(&home, &without_key).failure();
+    run_gradient_binary_with_json_in_home(&home, &[&with_key[..], &["--http1-only"]].concat())
+        .failure();
+    run_gradient_binary_with_json_in_home(&home, &with_key).success();
+}
+
+#[tokio::test]
 async fn cache_upstream_add_never_copy_to_cache_conflicts_with_internal_cache_name() {
     let server = MockServer::start().await;
     let home = temp_home_with_gradient_config_token_and_project_for_mock_server(&server);

@@ -180,6 +180,9 @@
           <gr-form-field label="Remote Cache Name" for="edit-gp-remote-cache" [invalid]="!!editErrors().remote_cache" [error]="editErrors().remote_cache ?? ''">
             <input grInput id="edit-gp-remote-cache" [(ngModel)]="editForm.remote_cache" placeholder="my-cache" (keyup.enter)="saveUpstream()" />
           </gr-form-field>
+          <gr-form-field label="Public Key" for="edit-gp-pubkey" [invalid]="!!editErrors().public_key" [error]="editErrors().public_key ?? ''">
+            <input grInput id="edit-gp-pubkey" [(ngModel)]="editForm.public_key" (keyup.enter)="saveUpstream()" />
+          </gr-form-field>
           <gr-form-field
             label="API Key"
             [hint]="urlStartsWithPlainHttp(editForm.url) ? credentialNeedsHttps : apiKeySentToOtherServerStoredEncryptedAndNeverShownAgainHint"
@@ -271,6 +274,9 @@
       </gr-form-field>
       <gr-form-field label="Remote Cache Name" for="up-gp-remote-cache" [invalid]="!!addErrors().remote_cache" [error]="addErrors().remote_cache ?? ''">
         <input grInput id="up-gp-remote-cache" [(ngModel)]="upstreamForm.remote_cache" placeholder="my-cache" (keyup.enter)="addUpstream()" />
+      </gr-form-field>
+      <gr-form-field label="Public Key" for="up-gp-pubkey" [invalid]="!!addErrors().public_key" [error]="addErrors().public_key ?? ''">
+        <input grInput id="up-gp-pubkey" [(ngModel)]="upstreamForm.public_key" placeholder="gradient.example.com-my-cache:..." (keyup.enter)="addUpstream()" />
       </gr-form-field>
       <gr-form-field label="API Key" for="up-gp-api-key">
         <span slot="label" class="text-secondary">(optional)</span>

@@ -235,6 +235,7 @@ pub enum AddUpstreamRequest {
     GradientProto {
         url: String,
         remote_cache: String,
+        public_key: String,
         display_name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         mode: Option<CacheSubscriptionMode>,

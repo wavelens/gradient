@@ -63,7 +63,7 @@ const protoUpstream = {
   mode: 'ReadWrite' as const,
   kind: 'gradientproto',
   url: 'https://gradient.example.com',
-  public_key: null,
+  public_key: 'remote.example.org-main:abc=',
   remote_cache: 'main',
 };
 
@@ -410,25 +410,30 @@ describe('UpstreamCachesComponent - field checks', () => {
   const admin: AccessState = { managed: false, canEdit: true, canTrigger: true };
   const fieldText = (id: string) => document.querySelector(`#${id}`)!.closest('gr-form-field')!.textContent ?? '';
 
-  it('edits server URL, remote cache and mode of a Gradient Proto upstream instead of a public key', () => {
+  it('edits server URL, remote cache, public key and mode of a Gradient Proto upstream', () => {
     const updateUpstream = vi.fn().mockReturnValue(of('ok'));
     const fixture = setup(admin, [protoUpstream], updateUpstream);
     const component = fixture.componentInstance;
     expect(fixture.nativeElement.textContent).toContain('Gradient Proto');
     component.openEditDialog(protoUpstream);
     fixture.detectChanges();
-    expect(document.querySelector('#edit-pubkey')).toBeNull();
+    expect(document.querySelector<HTMLInputElement>('#edit-gp-pubkey')).not.toBeNull();
     expect(document.querySelector('#edit-mode')).not.toBeNull();
     expect(document.querySelector('#edit-gp-url')).not.toBeNull();
     expect(component.editForm).toMatchObject({ url: 'https://gradient.example.com', remote_cache: 'main' });
     component.editForm.mode = 'ReadOnly';
     component.editForm.remote_cache = 'other';
+    component.editForm.public_key = ' ';
+    component.saveUpstream();
+    expect(updateUpstream).not.toHaveBeenCalled();
+    component.editForm.public_key = 'remote.example.org-other:abc=';
     component.saveUpstream();
     expect(updateUpstream).toHaveBeenCalledWith('demo', 'u3', {
       display_name: 'Remote',
       mode: 'ReadOnly',
       url: 'https://gradient.example.com',
       remote_cache: 'other',
+      public_key: 'remote.example.org-other:abc=',
     });
   });
 

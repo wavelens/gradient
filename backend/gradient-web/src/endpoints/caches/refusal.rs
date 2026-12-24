@@ -52,8 +52,8 @@ pub(crate) enum CacheRefusal {
     UpstreamCacheUrlInvalid(String),
     #[error("Use only files under `nar/` for upstream NAR paths.")]
     InvalidNarFilePath,
-    #[error("Public key is required for an Http binary cache.")]
-    HttpPublicKeyRequired,
+    #[error("A public key is required for this upstream cache.")]
+    PublicKeyRequired,
     #[error(
         "An API key requires an https:// upstream URL so the key is not transmitted in cleartext."
     )]
@@ -213,7 +213,7 @@ impl Refusal for CacheRefusal {
             | Self::UpstreamUrlRequired
             | Self::UpstreamCacheUrlInvalid(_)
             | Self::InvalidNarFilePath
-            | Self::HttpPublicKeyRequired
+            | Self::PublicKeyRequired
             | Self::ApiKeyOverCleartext
             | Self::UpstreamCacheUrlContainsCredentials
             | Self::CacheUrlContainsQueryString

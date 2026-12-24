@@ -95,6 +95,7 @@ export type AddUpstreamRequest = {
 } | {
   url: string;
   remote_cache: string;
+  public_key: string;
   display_name: string;
   mode?: CacheSubscriptionMode | null;
   api_key?: string | null;

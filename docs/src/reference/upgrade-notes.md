@@ -135,6 +135,7 @@ The sections for each release cover only the work that admins do after an upgrad
 - Upstream caches have a new API field `never_copy_to_cache`. API clients read this field on each listed upstream cache.
 - Gradient can keep each upstream narinfo response for 1 hour. New paths in an upstream cache can stay undetected for up to 1 hour.
 - Upstream caches with credentials cannot use `never_copy_to_cache`.
+- A Gradient Proto upstream cache now needs the public key of the cache on the other server. Gradient skips existing Gradient Proto upstream caches until an admin adds the key in the edit form. Copy the key from the Settings page of the other cache.
 - The cache can return `503` with the `Retry-After` header when the path does not exist and an upstream cache sent no response. The earlier reply was `404`. Nix clients keep that reply as missing.
 - Delete upstream caches that are offline for good. Nix clients without `fallback` fail on missing paths otherwise.
 - Requests that two Gradient caches already forwarded are no longer forwarded to further upstream caches. Chains of more than three Gradient caches need a direct upstream entry for the last cache.

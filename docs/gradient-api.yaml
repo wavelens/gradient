@@ -6168,7 +6168,7 @@ paths:
         Adds an upstream cache. Three types are supported, selected by the `type` discriminator:
 
         - **internal** - another Gradient-managed cache (referenced by name). Supports ReadOnly / ReadWrite / WriteOnly modes.
-        - **gradient_proto** - a remote Gradient cache accessed via the binary WebSocket protocol (`/cache/{cache}/proto`). Supports optional `api_key` (stored encrypted at rest; write-only - never returned by the API) and pull mode.
+        - **gradient_proto** - a remote Gradient cache accessed via the binary WebSocket protocol (`/cache/{cache}/proto`). Needs the `public_key` of that cache. Gradient ignores paths without a valid signature from this key. Supports optional `api_key` (stored encrypted at rest; write-only - never returned by the API) and pull mode.
         - **http** - an arbitrary Nix binary cache URL. Always ReadOnly. Supports an optional `credential` (`basic` with `user` and `password`, or `bearer` with `token`) over https:// only. The credential is stored encrypted at rest and is write-only: the API returns only `credential_scheme`. The URL can't contain a username, password or query. Workers never fetch from an upstream cache with a credential. Such an upstream cache serves only this cache's pull-through, build logs and the Test route. Paths of the http upstream cache never enter this cache when `never_copy_to_cache` is true. Workers download them from the upstream cache every time. Such an upstream cache can't have credentials.
 
         Callers need `manageUpstreamCaches` for this cache. Callers also need `writeStore` for the upstream cache in ReadWrite mode or WriteOnly mode to link an internal upstream cache. Callers need `readStore` for the upstream cache in ReadOnly mode or ReadWrite mode unless the upstream cache is public.
@@ -6287,7 +6287,7 @@ paths:
 
         For a `http` upstream cache, the mode is always `ReadOnly`. The request can update `url`, `public_key`, `http1_only`, `never_copy_to_cache` and `credential`. `credential` takes `basic` (`user`, `password`) or `bearer` (`token`) to set or replace stored credentials, or `none` to remove them. Credentials need a `https://` URL. Requests that move the URL to another scheme, host or port while credentials are stored need the credentials again in the same request, or their removal.
 
-        For a `gradient_proto` upstream cache, the request can update `url`, `remote_cache`, `mode` and `credential`. Use `bearer` (`token`) to set the API key. Use `none` to remove it. The same `https://` and host rules apply.
+        For a `gradient_proto` upstream cache, the request can update `url`, `remote_cache`, `public_key`, `mode` and `credential`. Use `bearer` (`token`) to set the API key. Use `none` to remove it. The same `https://` and host rules apply.
 
         For an internal upstream cache, only `mode` and `display_name` apply.
 
@@ -18784,12 +18784,15 @@ components:
         required:
         - url
         - remote_cache
+        - public_key
         - display_name
         - type
         properties:
           url:
             type: string
           remote_cache:
+            type: string
+          public_key:
             type: string
           display_name:
             type: string

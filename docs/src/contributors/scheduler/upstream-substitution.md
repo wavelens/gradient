@@ -139,7 +139,7 @@ HTTP upstream caches with `cache_upstream.never_copy_to_cache` keep their paths 
 The `(name, store_path)` pairs have to travel inside the `BuildSpec`. The worker never opens the `.drv` file (`gradient-worker/src/executor/substitute.rs`).
 
 1. Skip outputs the Gradient cache already stored.
-2. Identify each remaining output by `CacheQuery { external: true }`. One path per query. The server can respond from a [stored narinfo answer](#stored-narinfo-answers) that is less than one hour old. The server can query the `Http` upstream cache first, then the `GradientProto` upstream cache, for every other output.
+2. Identify each remaining output by `CacheQuery { external: true }`. One path per query. The server can respond from a [stored narinfo answer](#stored-narinfo-answers) that is less than one hour old. The server can query the `Http` upstream cache first, then all `GradientProto` upstream caches in parallel, for every other output. Answers of both kinds need a valid signature from the configured public key.
 3. Download with the redirect-following client. A body length other than the declared `file_size` can still pass, but only, if the decompressed bytes match `nar_hash`. Every other body means a missing output.
 4. Detect compression from the magic bytes, with the URL extension as fallback.
 5. Check the NAR against `nar_hash`, then push the bytes like any other output.

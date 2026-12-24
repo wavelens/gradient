@@ -330,6 +330,7 @@ export class UpstreamCachesComponent implements OnInit {
           display_name: required(form.display_name, attempted, DISPLAY_NAME_REQUIRED),
           url: urlError(form.url, attempted),
           remote_cache: required(form.remote_cache, attempted, 'Enter the cache name on the other server.'),
+          public_key: publicKeyError(form.public_key, attempted),
         };
       case 'http':
         return {
@@ -354,6 +355,7 @@ export class UpstreamCachesComponent implements OnInit {
         ...errors,
         url: urlError(form.url, attempted),
         remote_cache: required(form.remote_cache, attempted, 'Enter the cache name on the other server.'),
+        public_key: publicKeyError(form.public_key, attempted),
         ...(form.credentialChoice === 'bearer'
           ? {
               credentialChoice: urlStartsWithPlainHttp(form.url) ? CREDENTIAL_NEEDS_HTTPS : null,
@@ -513,6 +515,7 @@ export class UpstreamCachesComponent implements OnInit {
     if (upstream.kind === 'gradientproto') {
       data.url = this.editForm.url.trim();
       data.remote_cache = this.editForm.remote_cache.trim();
+      data.public_key = this.editForm.public_key.trim();
     }
     if (upstream.kind !== 'internal') {
       const credential = buildCredentialRequestBody(this.editForm);
@@ -552,6 +555,7 @@ export class UpstreamCachesComponent implements OnInit {
         obs = this.cachesService.addGradientProtoUpstream(this.cacheName, {
           url: this.upstreamForm.url,
           remote_cache: this.upstreamForm.remote_cache,
+          public_key: this.upstreamForm.public_key.trim(),
           display_name: this.upstreamForm.display_name,
           mode: this.upstreamForm.mode,
           api_key: this.upstreamForm.api_key || undefined,
@@ -606,11 +610,13 @@ export class UpstreamCachesComponent implements OnInit {
     const detected = this.detectedGradientCache();
     if (!detected?.url) return;
     const displayName = this.upstreamForm.display_name;
+    const publicKey = this.upstreamForm.public_key;
     clearUpstreamCacheCredentialSecretFields(this.upstreamForm);
     this.switchUpstreamType('gradient_proto');
     this.upstreamForm.url = detected.url;
     this.upstreamForm.remote_cache = detected.remote_cache ?? '';
     this.upstreamForm.display_name = displayName;
+    this.upstreamForm.public_key = publicKey;
   }
 
   testUpstream(upstream: UpstreamCacheItem): void {

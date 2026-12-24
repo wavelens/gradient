@@ -56,7 +56,9 @@ Use **Deactivate** to disable an upstream cache while keeping the entry. Use **A
 
 The add form can check the URL of a new HTTP upstream cache. The URL field for a Gradient cache can show **Switch to Gradient Proto** and accept the server URL and remote cache name.
 
-The edit form for a Gradient Proto upstream cache can change the server URL, remote cache name, API key and mode.
+The edit form for a Gradient Proto upstream cache can change the server URL, remote cache name, public key, API key and mode.
+
+A Gradient Proto upstream cache needs the public key of the cache on the other server. Gradient ignores paths without a valid signature from that key. Workers download files through the public address of the other cache. A private cache on another server can provide download links only with S3 storage on that server.
 
 Some HTTP upstream caches break HTTP/2 transfers. Enable **HTTP/1.1 only** in the add or edit form for such an upstream cache. Declared caches take the value from `http1_only`. These upstream caches show an **HTTP/1.1** badge.
 

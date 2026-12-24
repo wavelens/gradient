@@ -591,17 +591,19 @@ async fn probe_never_copy_upstream(
 
 async fn extend_with_gradient_proto_results(
     handles: &SessionHandles,
+    allowed: AllowedUpstreams<'_>,
     project_id: ProjectId,
     mapper: &StorePathMapper,
     uncached_pairs: &[(String, String)],
     result: &mut Vec<gradient_wire::types::CachedPath>,
 ) -> Result<(), DbErr> {
-    let upstream_caches =
+    let mut upstream_caches =
         gradient_db::caches::upstream::gradient_proto_upstream_caches_for_project(
             &handles.cache_db,
             project_id,
         )
         .await?;
+    upstream_caches.retain(|upstream| allowed.allow(upstream.public_key.as_deref()));
     if upstream_caches.is_empty() {
         return Ok(());
     }
@@ -616,25 +618,39 @@ async fn extend_with_gradient_proto_results(
         return Ok(());
     }
 
-    for up in upstream_caches {
-        let api_key = up.encrypted_credential.as_deref().and_then(|enc| {
-            gradient_sources::decrypt_secret(&handles.db.config.secrets.crypt_file, enc).ok()
-        });
-        let found = super::cache_consumer::pull_paths(
-            &up.url,
-            &up.remote_cache,
+    let want = &want;
+    let answers = futures::future::join_all(upstream_caches.iter().map(|up| async move {
+        let api_key = match up.encrypted_credential.as_deref() {
+            Some(encrypted) => {
+                let crypt_file = &handles.db.config.secrets.crypt_file;
+                match gradient_sources::decrypt_secret(crypt_file, encrypted) {
+                    Ok(key) => Some(key),
+                    Err(error) => {
+                        warn!(upstream = %up.id, %error, "Skip the upstream cache. The stored API key can't be decrypted.");
+                        return vec![];
+                    }
+                }
+            }
+            None => None,
+        };
+        super::cache_consumer::pull_paths(
+            up,
             api_key.as_ref().map(SecretString::expose),
             handles.db.user_supplied_url_http_client.allowlist(),
             mapper,
-            &want,
+            want,
         )
-        .await;
-        for cp in found {
-            if !result.iter().any(|r| r.path == cp.path) {
-                result.push(cp);
-            }
-        }
-    }
+        .await
+    }))
+    .await;
+
+    let mut found = already;
+    result.extend(
+        answers
+            .into_iter()
+            .flatten()
+            .filter(|cp| found.insert(cp.path.clone())),
+    );
 
     Ok(())
 }
@@ -786,9 +802,10 @@ async fn query(
             &mut result,
         )
         .await?;
-        if allowed.allow(None) && !unapproved_fork_evaluation {
+        if !unapproved_fork_evaluation {
             extend_with_gradient_proto_results(
                 handles,
+                allowed,
                 project_id,
                 &mapper,
                 &uncached_pairs,
