@@ -7570,7 +7570,9 @@ paths:
         With anonymisation, tokens take the place of names. Tokens differ per
         report. IDs and Nix store hashes stay unchanged, so two reports of one
         evaluation still match. Build logs use the same tokens. Names under 3
-        characters remain in the logs.
+        characters remain in the logs. Reports for
+        users who aren't members of the project always replace person names,
+        worker names, addresses and secret names with tokens.
 
         A log keeps its last 2 MiB. The total size of all logs is at most 32 MiB.
         One user can create one report at a time and one server two. Requests

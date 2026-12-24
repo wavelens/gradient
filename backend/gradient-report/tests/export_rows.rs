@@ -14,7 +14,8 @@ use gradient_entity::phase_event::PhaseSubjectKind;
 use gradient_entity::{
     api, cached_path, cli_device_authorization, cluster_member, dispatched_job, exec_job,
     exec_job_attempt, exec_job_phase, exec_job_token, git_host_connection, phase_event, project,
-    session, task, worker_connection, worker_sample,
+    project_user, role, session, task, team, team_project, team_user, user, worker_connection,
+    worker_sample,
 };
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::ids::user_id;
@@ -981,6 +982,81 @@ async fn only_a_superuser_exports_data_of_other_projects() {
     db.finish().await;
 }
 
+async fn add_project_member_and_team_member(db: &TestDatabase) {
+    let conn = db.connection();
+    let project = db.rows::<project::Entity>().await[0].id;
+    let [member, team_member] = [UserId::now_v7(), UserId::now_v7()];
+    for (id, username) in [
+        (member, "project-colleague"),
+        (team_member, "team-colleague"),
+    ] {
+        user::Model {
+            id,
+            username: username.into(),
+            name: username.into(),
+            email: format!("{username}@example.com"),
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .expect("user");
+    }
+    let role = role::Model {
+        id: RoleId::now_v7(),
+        name: "Reader".into(),
+        ..Default::default()
+    };
+    role.clone()
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .expect("role");
+    project_user::Model {
+        id: ProjectUserId::now_v7(),
+        project,
+        user: member,
+        role: role.id,
+    }
+    .into_active_model()
+    .insert(&conn)
+    .await
+    .expect("project member");
+    let team = TeamId::now_v7();
+    team::Model {
+        id: team,
+        name: "platform".into(),
+        display_name: "Platform".into(),
+        ..Default::default()
+    }
+    .into_active_model()
+    .insert(&conn)
+    .await
+    .expect("team");
+    team_user::Model {
+        id: TeamUserId::now_v7(),
+        team,
+        user: team_member,
+        ..Default::default()
+    }
+    .into_active_model()
+    .insert(&conn)
+    .await
+    .expect("team member");
+    team_project::Model {
+        id: TeamProjectId::now_v7(),
+        team,
+        project,
+        role: Some(role.id),
+        includes_users: true,
+        ..Default::default()
+    }
+    .into_active_model()
+    .insert(&conn)
+    .await
+    .expect("team access");
+}
+
 async fn report_of(
     db: &TestDatabase,
     evaluation: EvaluationId,
@@ -993,9 +1069,15 @@ async fn report_of(
         .await
         .expect("logs");
     let attempt = db.attempts(&drv('a', "a")).await[0].id;
-    gradient_storage::LogStorage::append(&logs, attempt, "error on own-worker of ops@acme.example")
-        .await
-        .expect("log");
+    gradient_storage::LogStorage::append(
+        &logs,
+        attempt,
+        "error on own-worker of ops@acme.example\n\
+         \x1b[1;34mown-worker\x1b[0m built /home/project-colleague and /home/team-colleague\n\
+         GET https://bucket.example/a?X-Amz-Signature=signed",
+    )
+    .await
+    .expect("log");
     let config =
         gradient_types::RuntimeConfig::from_cli(&gradient_types::Cli::default()).expect("config");
     let mapper = gradient_types::StorePathMapper::for_cache(
@@ -1035,6 +1117,7 @@ fn text_of(conn: &rusqlite::Connection, sql: &str) -> Option<String> {
 #[tokio::test]
 async fn a_generated_report_holds_worker_rows_logs_and_a_matching_manifest() {
     let SeededInstance { db, evaluation, .. } = seed_two_projects().await;
+    add_project_member_and_team_member(&db).await;
     let (_dir, report) = report_of(&db, evaluation, false, true).await;
 
     let rows = |table: &str| {
@@ -1048,9 +1131,12 @@ async fn a_generated_report_holds_worker_rows_logs_and_a_matching_manifest() {
     assert_eq!(rows("message_timing"), Some("0".into()));
     let log = text_of(&report, "SELECT log FROM build_log").expect("log");
     assert!(
-        log.starts_with("error on worker-") && !log.contains("acme"),
+        log.starts_with("error on worker-") && log.contains("https://bucket.example/a"),
         "{log}"
     );
+    for hidden in ["acme", "own-worker", "colleague", "signed", "\x1b"] {
+        assert!(!log.contains(hidden), "{hidden}: {log}");
+    }
     let filter = text_of(
         &report,
         "SELECT filter FROM report_manifest WHERE \"table\" = 'dispatched_job'",

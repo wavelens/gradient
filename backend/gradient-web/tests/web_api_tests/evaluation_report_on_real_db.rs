@@ -104,10 +104,19 @@ async fn instance(superuser: bool, public: bool) -> Instance {
 }
 
 async fn exported_workers(instance: &Instance) -> BTreeSet<String> {
+    exported_values(instance, true, "SELECT worker_id FROM worker_registration").await
+}
+
+async fn exported_values(
+    instance: &Instance,
+    include_instance: bool,
+    query: &str,
+) -> BTreeSet<String> {
     let response = instance
         .server
         .get(&instance.report_url)
         .add_query_param("anonymize_identities", false)
+        .add_query_param("include_instance", include_instance)
         .add_header("authorization", &instance.session)
         .await;
     response.assert_status(StatusCode::OK);
@@ -115,12 +124,12 @@ async fn exported_workers(instance: &Instance) -> BTreeSet<String> {
     std::fs::write(file.path(), response.as_bytes()).expect("write report");
     let report = rusqlite::Connection::open(file.path()).expect("open report");
     report
-        .prepare("SELECT worker_id FROM worker_registration")
+        .prepare(query)
         .expect("query")
         .query_map([], |row| row.get(0))
         .expect("rows")
         .collect::<Result<_, _>>()
-        .expect("worker ids")
+        .expect("values")
 }
 
 #[tokio::test]
@@ -135,6 +144,23 @@ async fn project_member_report_has_only_own_workers_superuser_report_has_all_wor
         ["foreign".to_owned(), "own".to_owned()].into()
     );
     superuser.db.finish().await;
+}
+
+#[tokio::test]
+async fn report_of_a_public_project_hides_names_from_visitors_only() {
+    let instance = instance(false, true).await;
+    let query = "SELECT author_name FROM \"commit\"";
+    assert_eq!(
+        exported_values(&instance, false, query).await,
+        ["Test User".to_owned()].into()
+    );
+    instance.db.execute("DELETE FROM project_user").await;
+    let hidden = exported_values(&instance, false, query).await;
+    assert!(
+        hidden.len() == 1 && hidden.iter().all(|name| name.starts_with("user-")),
+        "{hidden:?}"
+    );
+    instance.db.finish().await;
 }
 
 #[tokio::test]

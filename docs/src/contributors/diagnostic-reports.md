@@ -28,7 +28,9 @@ flowchart LR
 - A fresh salt per report. Tokens from two reports never match. The salt is never written.
 - IDs, timestamps and store hashes stay unchanged. Two reports of one instance can be matched through them.
 - Free text such as build logs, commit messages and error texts is rewritten after the export of all tables. All names are known at that point.
-- Known names include members, workers and tasks that only appear in logs. Names shorter than three characters stay in free text.
+- Known names include project members, members of teams that can access the project and workers or tasks that appear only in logs. Names shorter than 3 characters stay in free text.
+- Logs lose color codes.
+- Reports for users outside the project always replace the names of people and workers, addresses and secret names, also with `anonymize_identities=false`.
 - URLs lose user names, passwords, queries and fragments.
 - Nix store **hashes always stay**. They are one-way and let a maintainer check a path against a public cache.
 

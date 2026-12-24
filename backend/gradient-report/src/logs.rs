@@ -9,6 +9,7 @@
 
 use anyhow::{Context as _, Result};
 use gradient_entity::ids::BuildAttemptId;
+use gradient_sources::strip_ansi_escape_sequences;
 use gradient_storage::LogStorage;
 use rusqlite::Connection;
 use sea_orm::ConnectionTrait;
@@ -91,6 +92,7 @@ pub async fn fetch_failed_logs(logs: &dyn LogStorage, attempts: &FailedAttempts)
                     continue;
                 }
             };
+            let text = strip_ansi_escape_sequences(&text);
             let kept = last_n_bytes(&text, MAX_REPORT_LOG_BYTES);
             if kept.is_empty() {
                 continue;

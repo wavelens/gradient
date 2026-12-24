@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use aho_corasick::AhoCorasick;
 use anyhow::{Context as _, Result};
 use gradient_util::http_base_url::{
-    remove_user_password_from_urls,
+    remove_user_name_and_password_from_urls_in_error_text, remove_user_password_from_urls,
     upstream_cache_url_for_display_without_username_password_query_and_fragment,
 };
 use sha2::{Digest as _, Sha256};
@@ -264,7 +264,7 @@ enum SpanReplacement {
 
 impl TokenReplacer {
     pub fn text(&self, text: &str) -> String {
-        let text = remove_user_password_from_urls(text);
+        let text = remove_user_name_and_password_from_urls_in_error_text(text);
         if !self.anonymize_packages && !self.anonymize_identities {
             return text;
         }
@@ -601,7 +601,7 @@ pub(crate) mod tests {
         assert_eq!(r.url("https://u:p w@h/x?token=y"), "https://h/x");
         assert_eq!(
             rewritten(r, "git clone https://bot:pw@h.example/a?x=1"),
-            "git clone https://h.example/a?x=1"
+            "git clone https://h.example/a"
         );
     }
 

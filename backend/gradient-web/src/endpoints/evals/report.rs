@@ -7,7 +7,7 @@
 //! A report request reads the logs of every failed build. The request needs a login even where
 //! anonymous viewing is on.
 
-use crate::access::{Caller, ProjectItemAccessRequirement};
+use crate::access::{Caller, ProjectItemAccessRequirement, can_view_project_people};
 use crate::api_spec::Binary;
 use crate::extractors::{Path, Query};
 use anyhow::Context;
@@ -67,7 +67,7 @@ pub(crate) fn report_requires_manage_workers(opts: &ReportOptions) -> bool {
     operation_id = "getEvaluationReport",
     tag = "evals",
     summary = "Download an evaluation diagnostic report",
-    description = "Exports the evaluation, the workers and caches that explain it and the\nlogs of its failed builds as a SQLite database for a bug report. Open it\nwith any SQLite client or with the `gradient-report` inspector.\n\nThe export has the direct dependencies of the evaluation's derivations\nand the paths of their outputs. `blocking_deps` and `missing_runtime_deps`\ncan be calculated again from the file alone.\n\nEven public projects require a login, because the report can read the logs\nof every failed build. The evaluation needs `ViewProject`. API keys need\n`ViewProject` for the project too, even when the project is public.\n\n`include_instance` also requires `ManageWorkers`. Members get the workers\nand upstream caches of their own project and signatures only of its caches\nand of caches that they can read. Data of the whole server is only for\nsuperusers: all registered workers, statistics for all upstream caches,\ntimings of graph messages and the scheduler's worker comparison. The table\n`report_manifest` lists the scope and the left out parts of each table.\n\nWith anonymisation, tokens take the place of names. Tokens differ per\nreport. IDs and Nix store hashes stay unchanged, so two reports of one\nevaluation still match. Build logs use the same tokens. Names under 3\ncharacters remain in the logs.\n\nA log keeps its last 2 MiB. The total size of all logs is at most 32 MiB.\nOne user can create one report at a time and one server two. Requests\nabove that limit return `429`.\n\nThe defaults below apply to omitted parameters. The web dialog always\nsends every option.",
+    description = "Exports the evaluation, the workers and caches that explain it and the\nlogs of its failed builds as a SQLite database for a bug report. Open it\nwith any SQLite client or with the `gradient-report` inspector.\n\nThe export has the direct dependencies of the evaluation's derivations\nand the paths of their outputs. `blocking_deps` and `missing_runtime_deps`\ncan be calculated again from the file alone.\n\nEven public projects require a login, because the report can read the logs\nof every failed build. The evaluation needs `ViewProject`. API keys need\n`ViewProject` for the project too, even when the project is public.\n\n`include_instance` also requires `ManageWorkers`. Members get the workers\nand upstream caches of their own project and signatures only of its caches\nand of caches that they can read. Data of the whole server is only for\nsuperusers: all registered workers, statistics for all upstream caches,\ntimings of graph messages and the scheduler's worker comparison. The table\n`report_manifest` lists the scope and the left out parts of each table.\n\nWith anonymisation, tokens take the place of names. Tokens differ per\nreport. IDs and Nix store hashes stay unchanged, so two reports of one\nevaluation still match. Build logs use the same tokens. Names under 3\ncharacters remain in the logs. Reports for\nusers who aren't members of the project always replace person names,\nworker names, addresses and secret names with tokens.\n\nA log keeps its last 2 MiB. The total size of all logs is at most 32 MiB.\nOne user can create one report at a time and one server two. Requests\nabove that limit return `429`.\n\nThe defaults below apply to omitted parameters. The web dialog always\nsends every option.",
     params(("evaluation" = EvaluationId, Path), ReportQuery),
     responses((status = OK, description = "SQLite report", body = Binary, content_type = "application/vnd.sqlite3"), WebError)
 )]
@@ -81,10 +81,11 @@ pub async fn get_evaluation_report(
 ) -> WebResult<Response> {
     let (user_id, superuser) = (user.id, user.superuser);
     let maybe_user = Some(user);
+    let caller = Caller::from_user_and_api_key(&maybe_user, api_key.as_ref());
     let ctx = EvalAccessContext::load(
         &state.web_db,
         evaluation_id,
-        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
+        caller,
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
@@ -95,7 +96,9 @@ pub async fn get_evaluation_report(
     {
         return Err(WebError::not_found(Resource::Evaluation));
     }
-    let opts = query.options();
+    let mut opts = query.options();
+    opts.anonymize_identities |=
+        !can_view_project_people(&state.web_db, caller, api_key.as_ref(), ctx.project_id).await?;
 
     if report_requires_manage_workers(&opts) {
         let allowed = crate::access::has_permission(
