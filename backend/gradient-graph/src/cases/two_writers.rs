@@ -784,6 +784,10 @@ async fn record_and_probe_every_layer(case: &Case, evaluation: EvaluationId) {
 
 async fn shared_builds_by_hash(case: &Case) -> BTreeMap<String, derivation_build::Model> {
     let connection = case.db.connection();
+    let builds = derivation_build::Entity::find()
+        .all(&connection)
+        .await
+        .expect("the shared builds read");
     let hashes: HashMap<DerivationId, String> = derivation::Entity::find()
         .all(&connection)
         .await
@@ -791,10 +795,7 @@ async fn shared_builds_by_hash(case: &Case) -> BTreeMap<String, derivation_build
         .into_iter()
         .map(|derivation| (derivation.id, derivation.hash))
         .collect();
-    derivation_build::Entity::find()
-        .all(&connection)
-        .await
-        .expect("the shared builds read")
+    builds
         .into_iter()
         .map(|build| (hashes[&build.derivation].clone(), build))
         .collect()
