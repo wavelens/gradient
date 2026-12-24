@@ -107,14 +107,11 @@ async fn authenticate_channel_task(
     let Some((user, decoded)) = credentials else {
         return Err(ChannelDownloadRefusal::AuthenticationRequired.into());
     };
-    let caller = Caller::from_user_and_api_key(&user, decoded.api_key_context());
-    if matches!(caller, Caller::Anon) {
-        return Err(ChannelDownloadRefusal::AuthenticationRequired.into());
-    }
+    let api_key = decoded.api_key_context();
     load_task(
         db,
-        caller,
-        decoded.api_key_context(),
+        Caller::from_user_and_api_key(&user, api_key),
+        api_key,
         project,
         task,
         TaskAccess::Readable,

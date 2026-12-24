@@ -6,6 +6,7 @@
 
 use axum::http::StatusCode;
 use axum_test::TestServer;
+use base64::Engine;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::{
@@ -365,6 +366,62 @@ async fn a_project_key_reaches_only_its_project_and_linked_caches() {
     get(&instance, "/caches/other-cache", &instance.secret)
         .await
         .assert_status_not_found();
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_project_key_reads_badges_downloads_and_channels_of_its_project_only() {
+    let instance = instance_with_project_key().await;
+    instance
+        .db
+        .execute("UPDATE public.task SET kind = 1, channel_branch = 'main'")
+        .await;
+    let key = instance.secret.trim_start_matches("Bearer ");
+    let basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("gradient:{key}"))
+    );
+
+    instance
+        .server
+        .get(&format!(
+            "/api/v1/tasks/test-project/test-task/badge?token={key}"
+        ))
+        .await
+        .assert_status_ok();
+    let download = instance
+        .server
+        .get(&format!(
+            "/api/v1/tasks/test-project/test-task/entry-point-downloads?eval=a&filename=b&token={key}"
+        ))
+        .await;
+    download.assert_status_not_found();
+    assert!(
+        download.text().contains("Evaluation"),
+        "{}",
+        download.text()
+    );
+    let channel = instance
+        .server
+        .get("/channel/test-project/test-task")
+        .add_header("authorization", basic.clone())
+        .await;
+    assert!(channel.text().contains("Channel updates don't exist yet"));
+
+    instance
+        .server
+        .get(&format!(
+            "/api/v1/tasks/other-project/test-task/badge?token={key}"
+        ))
+        .await
+        .assert_status_not_found();
+    let other_channel = instance
+        .server
+        .get("/channel/other-project/test-task")
+        .add_header("authorization", basic)
+        .await;
+    other_channel.assert_status_not_found();
+    assert!(!other_channel.text().contains("Channel updates"));
     instance.db.finish().await;
 }
 

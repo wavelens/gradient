@@ -34,7 +34,7 @@ Responses use the envelope `{ "error": false, "message": <payload> }`. Set `erro
 - User keys act as their user. Their permissions intersect with the user's role in each project.
 - Project keys and cache keys have no user. Their permissions are exactly the permissions on the key.
 - A project key can access the project and the caches linked to the project. A key can only have `readStore` on a linked cache, if the project can read that cache. A key can only have `writeStore` on a linked cache, if the project can write to that cache. A cache key can access only that cache.
-- A key without a user can use only the project page, evaluations, build jobs, logs, cache uploads and the cache WebSocket. Other endpoints return `403`.
+- Keys without a user can only use project pages, evaluations, build jobs, logs and status badges. They can also use entry point downloads, channels, cache uploads and the cache WebSocket. Other endpoints return `403`.
 - A member with `manageProjectApiAndLoginKeys` can manage project keys. A member with `manageCacheKeys` can manage cache keys.
 - Evaluations that use a project key record that key in `started_by_key`.
 - A project key can use the gRPC store of its project with exactly the permissions on the key. Build requests over that store record the key, not a user. Cache keys cannot use the gRPC store.

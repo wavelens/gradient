@@ -396,6 +396,7 @@ Changes that give code or people access to project secrets need the new project 
 - Pull requests can't write to their base branch or the default branch of the repository. The same rule applies to `branch_pattern` of `open_pr` actions.
 - Job tokens can only read from the gRPC store. Uploads and builds over `grpc://` with a job token fail. `gradient build` in a job still works.
 - An API key of a project can read the private caches that the project can read. Downloads need no separate cache permission on the key.
+- An API key of a project can read the channels, status badges and entry point downloads of that project. These routes rejected such keys before.
 
 ### Public Projects and Caches
 
