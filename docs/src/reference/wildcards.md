@@ -65,9 +65,9 @@ A path begins with one of these roots: `checks`, `packages`, `formatter`, `legac
 
 ## Wildcards Without a Match
 
-- Wildcards with no matches produce a warning at evaluation time.
-- Exact paths with no match get the same warning.
-- Evaluations with no matches at all fail.
+- Wildcards with no match produce a warning and evaluation can finish without a build.
+- Full paths with no match produce a warning when other paths match.
+- Evaluations fail if full paths match nothing and no other path matched.
 
 ## Rejected Wildcards
 

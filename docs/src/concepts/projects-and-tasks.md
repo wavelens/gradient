@@ -95,7 +95,7 @@ Grants don't have a UI page yet. Superusers and team admins manage grants throug
 
 - **SSH Key**: Both SSH forms use the project SSH key for authentication. Add that key as a deploy key on the Git host.
 - **HTTPS Login**: HTTPS URLs use the saved HTTPS credentials of the project for that host. Evaluation, flake inputs and workers all use them. Declare them in [`git_https_credentials`](../reference/state.md#projectsname) of the declarative state project, or save them through the API.
-- **Hosts for Git Credentials**: The repositories of a project's tasks and the hosts in `git_credential_hosts` get the project's SSH key and HTTPS credentials. This setting is **Hosts for Git Credentials** in the project settings. Submodules and flake inputs on other hosts get no credentials.
+- **Hosts for Git Credentials**: The repositories of a project's tasks and the hosts in `git_credential_hosts` get the project's SSH key and HTTPS credentials. A repository in a task's flake input override is a repository of that task. This setting is **Hosts for Git Credentials** in the project settings. Submodules and flake inputs on other hosts get no credentials.
 - **Logins in URLs**: Repository URLs can't hold a username with a password or a token. Save them as HTTPS credentials of the project.
 - **Port**: A port number alone can follow the host in an `ssh://` URL. A path directly after `host:` can appear in the SCP-like form alone, without `ssh://`.
 - **Local Files**: `file://` URLs don't work.

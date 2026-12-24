@@ -223,7 +223,7 @@
         default = null;
         example = [ "github.com" "git.example.com:8443" ];
         description = ''
-          These are the hosts where Gradient can use project SSH keys and stored HTTPS credentials (for example, `github.com` or `git.example.com:8443`). Gradient can always use the project SSH keys and stored HTTPS credentials for all repositories of project tasks. Gradient can fetch submodules, flake inputs and build requests from other hosts without credentials. `null` stands for the hosts in `git_https_credentials`.
+          These are the hosts where Gradient can use project SSH keys and stored HTTPS credentials (for example, `github.com` or `git.example.com:8443`). Gradient can always use the project SSH keys and stored HTTPS credentials for all repositories of project tasks. A repository in a task's flake input override is a repository of that task. Gradient can fetch submodules, flake inputs and build requests from other hosts without credentials. `null` stands for the hosts in `git_https_credentials`.
         '';
       };
 

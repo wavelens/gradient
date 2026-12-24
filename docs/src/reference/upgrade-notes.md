@@ -300,7 +300,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 
 ### Hosts for Git Credentials
 
-- Gradient can only send project SSH keys and HTTPS credentials to the repositories of the project's tasks and to hosts in the new `git_credential_hosts` setting. This setting is **Hosts for Git Credentials** in the project settings.
+- Gradient can only send project SSH keys and HTTPS credentials to the repositories of the project's tasks and to hosts in the new `git_credential_hosts` setting. This setting is **Hosts for Git Credentials** in the project settings. A repository in a task's flake input override is a repository of that task.
 - Database migrations populate the lists of existing projects with the hosts in use. Check each project's list after the upgrade and remove unknown hosts.
 - Projects in the state file use the hosts of `git_https_credentials` by default. Private submodules and flake inputs over SSH on other hosts need an entry in `git_credential_hosts`.
 - Workers from earlier releases don't enforce the list for submodules. Upgrade all workers.
@@ -335,7 +335,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Cron triggers fire at most every 10 seconds. The API can accept at most 50 triggers per task, at most 100 Nix channels per project and at most 50 unfinished evaluations of chosen commits per task.
 - `start_evaluation` actions stop after 10 consecutive evaluations. These actions skip paused tasks and use the branch of the default trigger for the target task. The API rejects cycles between tasks and `build.*` events for these actions.
 - Pushes to a flake input count only when the host of the repository matches too.
-- Evaluations now show a warning for each wildcard with no match. Full attribute paths with no match also show a warning. Evaluations with no matches at all fail.
+- Full paths with no match produce a warning when other paths match. Evaluations fail if full paths match nothing and no other path matched. Wildcards with no match produce a warning and evaluation can finish without a build.
 - Repositories whose HEAD points to no branch fail the check for new commits. Set a branch in the trigger.
 - Badges, task status and links to the latest download now follow only full evaluations of a branch. Pull requests, selected commits and selected attributes no longer change them.
 - Deletion of a task or project now cancels its unfinished evaluations first.
