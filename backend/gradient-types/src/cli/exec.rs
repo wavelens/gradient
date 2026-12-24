@@ -15,7 +15,8 @@ pub struct ExecArgs {
     #[arg(default_value = "true")]
     pub enable: bool,
 
-    /// Maximum total bytes that output from one exec job can occupy on the server. The server can
-    /// reject output uploads above this limit. Use `null` for no limit.
-    pub max_output_bytes_per_job: Option<u64>,
+    /// Maximum total bytes that the outputs of one exec job can occupy on the server. The server
+    /// can reject uploads that go over this limit. Set it to `0` for no limit.
+    #[arg(default_value = "53687091200")]
+    pub max_output_bytes_per_job: u64,
 }

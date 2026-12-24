@@ -91,7 +91,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
 | `exec.enable` | bool | `true` | `GRADIENT_EXEC_ENABLE` | Whether to enable exec jobs. When disabled, exec entry points fail with a message instead of starting a job. |
-| `exec.maxOutputBytesPerJob` | null or (unsigned int) | `null` | `GRADIENT_EXEC_MAX_OUTPUT_BYTES_PER_JOB` | Maximum total bytes that output from one exec job can occupy on the server. The server can reject output uploads above this limit. Use `null` for no limit. |
+| `exec.maxOutputBytesPerJob` | unsigned int | `53687091200` | `GRADIENT_EXEC_MAX_OUTPUT_BYTES_PER_JOB` | Maximum total bytes that the outputs of one exec job can occupy on the server. The server can reject uploads that go over this limit. Set it to `0` for no limit. |
 
 ## `frontend`
 

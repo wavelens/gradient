@@ -679,10 +679,8 @@ impl InboundContext<'_> {
         in_flight_output_bytes: &InFlightOutputBytes,
     ) -> Result<Option<OutputByteReservation>, UploadOutcome> {
         let db = &self.handles.db;
-        let (Some(cap), Some(exec_job)) = (
-            db.config.exec.max_output_bytes_per_job,
-            exec_job_of_key(job_id),
-        ) else {
+        let cap = db.config.exec.max_output_bytes_per_job;
+        let Some(exec_job) = exec_job_of_key(job_id).filter(|_| cap > 0) else {
             return Ok(None);
         };
         // Read in-flight bytes before the database total. Uploads that finish during the gap appear in both counts instead of zero counts.
@@ -1490,7 +1488,7 @@ mod tests {
     ) -> Option<ServerMessage> {
         let state = gradient_test_support::state::TestState::new()
             .worker_db(mock_database_with_exec_output_byte_sum(900))
-            .config(|config| config.exec.max_output_bytes_per_job = Some(1000))
+            .config(|config| config.exec.max_output_bytes_per_job = 1000)
             .build();
         let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
         let (key, job) = running_exec_job(&session);
@@ -1540,7 +1538,7 @@ mod tests {
                     }))
                     .into_connection(),
             )
-            .config(|config| config.exec.max_output_bytes_per_job = Some(1000))
+            .config(|config| config.exec.max_output_bytes_per_job = 1000)
             .build();
         let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
         let (key, job) = running_exec_job(&session);
@@ -1609,7 +1607,10 @@ mod tests {
 
     #[tokio::test]
     async fn upload_with_size_near_u64_max_does_not_wrap_passthrough_chunk_limit() {
-        let state = test_state(empty_db());
+        let state = gradient_test_support::state::TestState::new()
+            .worker_db(empty_db())
+            .config(|config| config.exec.max_output_bytes_per_job = 0)
+            .build();
         let (mut session, mut sent, mut admitted) = TestSession::new(&state).await;
         let (key, job) = running_exec_job(&session);
         let (mut ctx, uploads) = session.split();
@@ -1642,7 +1643,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_partly_received_exec_output_starts_again_at_zero() {
-        let state = test_state(empty_db());
+        let state = gradient_test_support::state::TestState::new()
+            .worker_db(empty_db())
+            .config(|config| config.exec.max_output_bytes_per_job = 0)
+            .build();
         let (mut session, mut sent, mut admitted) = TestSession::new(&state).await;
         let (key, job) = running_exec_job(&session);
         let (mut ctx, uploads) = session.split();
