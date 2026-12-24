@@ -174,14 +174,15 @@ pub async fn write_live_state_to_worker_row<C: ConnectionTrait>(
 pub async fn load_other_instance_connection_states<C: ConnectionTrait>(
     db: &C,
     server_instance: ServerInstanceId,
-) -> Result<Vec<JsonValue>, DbErr> {
+) -> Result<Vec<(ServerInstanceId, JsonValue)>, DbErr> {
     EWorkerConnection::find()
         .select_only()
+        .column(CWorkerConnection::ServerInstance)
         .column(CWorkerConnection::LiveState)
         .filter(CWorkerConnection::DisconnectedAt.is_null())
         .filter(CWorkerConnection::ServerInstance.ne(server_instance))
         .filter(CWorkerConnection::LiveState.is_not_null())
-        .into_tuple::<JsonValue>()
+        .into_tuple::<(ServerInstanceId, JsonValue)>()
         .all(db)
         .await
 }

@@ -108,7 +108,9 @@ export function unmetParts(unmet: ExecUnmet): string[] {
     ...unmet.devices.map(deviceLabel),
     ...(unmet.guest ? guestSizeParts(unmet.guest) : []),
     ...unmet.mounts.map((mount) => `mount ${mount}`),
-    ...(unmet.nodes > 1 ? [`${unmet.nodes} workers in one zone`] : []),
+    ...(unmet.nodes > 1
+      ? [`${unmet.nodes} workers ${unmet.zone_workers_across_servers ? 'connected to the same server instance' : 'in one zone'}`]
+      : []),
     ...(unmet.custom_image ? ['a worker that allows custom images'] : []),
     ...(unmet.secrets ?? []).map((name) => `worker secret ${name}`),
     ...(unmet.network ? ['a worker that allows network'] : []),

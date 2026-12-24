@@ -227,6 +227,7 @@ pub fn exec_unmet(
         ssh: none(&|fit, req| fit.ssh(req.ssh)),
         ports: unmet_items(&fits, |req| req.ports.clone(), |fit, &port| fit.port(port)),
         unapproved_fork_vm_missing: false,
+        zone_workers_across_servers: false,
     }
 }
 

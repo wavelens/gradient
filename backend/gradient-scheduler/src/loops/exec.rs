@@ -61,7 +61,7 @@ pub(crate) async fn assign_exec_jobs(scheduler: &Scheduler) -> anyhow::Result<()
     let rows = dispatch::queued_untracked(&scheduler.db.worker_db).await?;
     let keys: Vec<String> = rows.iter().map(|row| exec_job_key(row.job.id)).collect();
     let untracked: HashSet<String> = scheduler.untracked(keys).await.into_iter().collect();
-    let workers = scheduler.all_connected_workers().await?;
+    let workers_by_instance = scheduler.workers_by_instance().await?;
     let api_url = scheduler.db.config.server.serve_url.clone();
     let program_outputs = DerivationPathAndOutputPathsByDerivationId::load(
         &scheduler.db.worker_db,
@@ -97,8 +97,9 @@ pub(crate) async fn assign_exec_jobs(scheduler: &Scheduler) -> anyhow::Result<()
         else {
             continue;
         };
-        let project_workers: Vec<WorkerInfo> = workers
+        let project_workers: Vec<WorkerInfo> = workers_by_instance
             .iter()
+            .flatten()
             .filter(|w| serves_project(w, row.project))
             .cloned()
             .collect();
@@ -116,8 +117,17 @@ pub(crate) async fn assign_exec_jobs(scheduler: &Scheduler) -> anyhow::Result<()
             continue;
         }
 
-        let caps: Vec<WorkerCaps> = project_workers.iter().map(caps_of).collect();
-        let reason = exec_waiting_reason(&pending, &caps);
+        let caps_by_instance: Vec<Vec<WorkerCaps>> = workers_by_instance
+            .iter()
+            .map(|workers| {
+                workers
+                    .iter()
+                    .filter(|w| serves_project(w, row.project))
+                    .map(caps_of)
+                    .collect()
+            })
+            .collect();
+        let reason = exec_waiting_reason(&pending, &caps_by_instance);
         if let Some(message) = scheduler.unplaceable_exec_jobs.overdue(
             row.job.id,
             unplaceable_job_message(

@@ -72,6 +72,8 @@ pub struct ExecUnmet {
     pub ports: Vec<u16>,
     #[serde(default)]
     pub unapproved_fork_vm_missing: bool,
+    #[serde(default)]
+    pub zone_workers_across_servers: bool,
 }
 
 impl ExecUnmet {
@@ -117,6 +119,9 @@ impl std::fmt::Display for ExecUnmet {
         parts.extend(ports.iter().map(|port| format!("port:{port}")));
         if self.unapproved_fork_vm_missing {
             parts.push("vm-for-unapproved-fork".to_owned());
+        }
+        if self.zone_workers_across_servers {
+            parts.push("same-server-instance".to_owned());
         }
         f.write_str(&parts.join(","))
     }

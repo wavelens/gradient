@@ -1528,6 +1528,7 @@ export interface ExecUnmet {
   ssh?: boolean;
   ports?: number[];
   unapproved_fork_vm_missing?: boolean;
+  zone_workers_across_servers?: boolean;
 }
 
 export interface ExecUsageChartPoint {

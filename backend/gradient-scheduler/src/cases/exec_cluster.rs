@@ -574,6 +574,38 @@ async fn a_terminal_names_the_server_that_holds_the_worker() {
 }
 
 #[tokio::test]
+async fn nodes_spread_over_two_servers_wait_with_the_cause() {
+    let (case, _) = with_queued_cluster(pair_spec(1, false)).await;
+    let second = case.second_instance().await;
+    case.connect(W1, w_exec(pair_inventory()).zone(ZONE)).await;
+    let project = case
+        .db
+        .project_of(node_rows(&case).await[0].evaluation)
+        .await;
+    second
+        .connect_for_projects(W2, w_exec(pair_inventory()).zone(ZONE), &[project])
+        .await;
+    second
+        .scheduler
+        .publish_changed_worker_states()
+        .await
+        .expect("the second instance writes its worker state");
+
+    case.assign_exec_jobs().await;
+
+    let reason = node_rows(&case).await[0]
+        .waiting_reason
+        .clone()
+        .expect("the job waits");
+    assert_eq!(
+        reason["unmet"]["zone_workers_across_servers"], true,
+        "{reason}"
+    );
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn an_unknown_node_is_refused_with_its_index() {
     let (case, _) = with_queued_cluster(pair_spec(1, false)).await;
     connect_pair(&case).await;

@@ -91,7 +91,12 @@ fn unmet_parts(unmet: &ExecUnmet) -> Vec<String> {
     parts.extend(guest_parts(&unmet.guest));
     parts.extend(unmet.mounts.iter().map(|mount| format!("mount {mount}")));
     if unmet.nodes > 1 {
-        parts.push(format!("{} workers in one zone", unmet.nodes));
+        let place = if unmet.zone_workers_across_servers {
+            "connected to the same server instance"
+        } else {
+            "in one zone"
+        };
+        parts.push(format!("{} workers {place}", unmet.nodes));
     }
     if unmet.custom_image {
         parts.push("a worker that allows custom images".to_owned());

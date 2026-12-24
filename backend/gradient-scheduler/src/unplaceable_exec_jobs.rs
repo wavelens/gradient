@@ -84,6 +84,10 @@ fn missing_workers(reason: &WaitingReason) -> Option<String> {
             capability: EvalCapability::Exec,
             ..
         } => Some("No connected worker runs exec jobs".to_owned()),
+        WaitingReason::ExecWorkers { unmet, .. } if unmet.zone_workers_across_servers => Some(
+            "Enough workers match, but they connect to different server instances. All workers of a multi-node job need a connection to the same server instance"
+                .to_owned(),
+        ),
         WaitingReason::ExecWorkers { unmet, .. } if !unmet.is_empty() => {
             let mut without_names = unmet.clone();
             without_names.secrets.clear();

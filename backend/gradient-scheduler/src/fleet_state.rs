@@ -6,13 +6,14 @@
 
 //! Other server instances read this state for their fleet views. It can lag behind by up to one write period.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gradient_db::worker_connection::{
     load_other_instance_connection_states, write_live_state_to_worker_row,
 };
+use gradient_entity::ids::ServerInstanceId;
 use gradient_pool::WorkerInfo;
 use gradient_util::supervision::{Pass, PassError};
 use serde::{Deserialize, Serialize};
@@ -80,7 +81,7 @@ impl Scheduler {
     async fn load_other_instance_worker_states(
         &self,
         local: &[WorkerInfo],
-    ) -> anyhow::Result<Vec<WorkerLoadAndJobs>> {
+    ) -> anyhow::Result<Vec<(ServerInstanceId, WorkerLoadAndJobs)>> {
         let local: HashSet<&str> = local.iter().map(|w| w.id.as_str()).collect();
         let states =
             load_other_instance_connection_states(&self.db.worker_db, self.db.server_instance_id)
@@ -88,15 +89,15 @@ impl Scheduler {
         Ok(states
             .into_iter()
             .filter_map(
-                |state| match serde_json::from_value::<WorkerLoadAndJobs>(state) {
-                    Ok(state) => Some(state),
+                |(server, state)| match serde_json::from_value::<WorkerLoadAndJobs>(state) {
+                    Ok(state) => Some((server, state)),
                     Err(e) => {
                         warn!(error = %e, "Skipped a worker state of another server instance that this server version can't read.");
                         None
                     }
                 },
             )
-            .filter(|state| !local.contains(state.worker.id.as_str()))
+            .filter(|(_, state)| !local.contains(state.worker.id.as_str()))
             .collect())
     }
 
@@ -107,13 +108,22 @@ impl Scheduler {
                 warn!(error = %e, "Failed to load the workers of the other server instances. The fleet views show only the workers of this instance.");
                 Vec::new()
             })
+            .into_iter()
+            .map(|(_, state)| state)
+            .collect()
     }
 
     pub async fn all_connected_workers(&self) -> anyhow::Result<Vec<WorkerInfo>> {
-        let mut workers = self.board_workers().await?;
-        let others = self.load_other_instance_worker_states(&workers).await?;
-        workers.extend(others.into_iter().map(|state| state.worker));
-        Ok(workers)
+        Ok(self.workers_by_instance().await?.concat())
+    }
+
+    pub(crate) async fn workers_by_instance(&self) -> anyhow::Result<Vec<Vec<WorkerInfo>>> {
+        let local = self.board_workers().await?;
+        let mut others: BTreeMap<ServerInstanceId, Vec<WorkerInfo>> = BTreeMap::new();
+        for (server, state) in self.load_other_instance_worker_states(&local).await? {
+            others.entry(server).or_default().push(state.worker);
+        }
+        Ok(std::iter::once(local).chain(others.into_values()).collect())
     }
 
     pub async fn all_instances_workers_and_active_jobs(

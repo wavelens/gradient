@@ -229,6 +229,59 @@ impl BuildabilityChecker {
 
 pub(crate) fn exec_waiting_reason(
     job: &PendingExecJob,
+    workers_by_instance: &[Vec<WorkerCaps>],
+) -> Option<WaitingReason> {
+    let workers = workers_by_instance.concat();
+    let reason = waiting_reason_on_workers(job, &workers);
+    if job.spec.nodes <= 1 || !reason.as_ref().is_none_or(waits_for_free_devices) {
+        return reason;
+    }
+
+    let mut busy_instance = None;
+    for workers in workers_by_instance {
+        match waiting_reason_on_workers(job, workers) {
+            None => return None,
+            Some(reason) if waits_for_free_devices(&reason) => busy_instance = Some(reason),
+            Some(_) => {}
+        }
+    }
+    busy_instance.or_else(|| {
+        Some(WaitingReason::ExecWorkers {
+            unmet: ExecUnmet {
+                nodes: job.spec.nodes,
+                zone_workers_across_servers: true,
+                ..ExecUnmet::default()
+            },
+            connected_workers: clamp_to_u32(workers.len()),
+            matching_workers: matching_exec_workers(job, &workers),
+        })
+    })
+}
+
+fn waits_for_free_devices(reason: &WaitingReason) -> bool {
+    matches!(reason, WaitingReason::ExecWorkers { unmet, .. } if unmet.is_empty())
+}
+
+fn fits_without_trust(job: &PendingExecJob, worker: &WorkerCaps, devices: DeviceCount) -> bool {
+    job.requirement_for(worker)
+        .is_some_and(|requirement| worker.fits_exec(&requirement, devices, job.project_id))
+}
+
+fn matching_exec_workers(job: &PendingExecJob, workers: &[WorkerCaps]) -> u32 {
+    clamp_to_u32(
+        workers
+            .iter()
+            .filter(|worker| {
+                runs_exec_jobs(worker)
+                    && job.worker_trust_allows(worker)
+                    && fits_without_trust(job, worker, DeviceCount::Total)
+            })
+            .count(),
+    )
+}
+
+fn waiting_reason_on_workers(
+    job: &PendingExecJob,
     workers: &[WorkerCaps],
 ) -> Option<WaitingReason> {
     let exec_workers: Vec<&WorkerCaps> = workers.iter().filter(|w| runs_exec_jobs(w)).collect();
@@ -239,12 +292,8 @@ pub(crate) fn exec_waiting_reason(
         ));
     }
 
-    let fits_without_trust = |worker: &WorkerCaps, devices: DeviceCount| {
-        job.requirement_for(worker)
-            .is_some_and(|requirement| worker.fits_exec(&requirement, devices, job.project_id))
-    };
     let fits = |worker: &WorkerCaps, devices: DeviceCount| {
-        job.worker_trust_allows(worker) && fits_without_trust(worker, devices)
+        job.worker_trust_allows(worker) && fits_without_trust(job, worker, devices)
     };
     let nodes = job.spec.nodes.max(1);
     let one_zone_fits =
@@ -260,7 +309,7 @@ pub(crate) fn exec_waiting_reason(
     let mut unmet = exec_unmet(&job.architecture, &candidates, job.project_id);
     unmet.unapproved_fork_vm_missing = exec_workers
         .iter()
-        .any(|worker| fits_without_trust(worker, DeviceCount::Total))
+        .any(|worker| fits_without_trust(job, worker, DeviceCount::Total))
         && !exec_workers
             .iter()
             .any(|worker| fits(worker, DeviceCount::Total));
@@ -270,12 +319,7 @@ pub(crate) fn exec_waiting_reason(
     Some(WaitingReason::ExecWorkers {
         unmet,
         connected_workers: clamp_to_u32(workers.len()),
-        matching_workers: clamp_to_u32(
-            exec_workers
-                .iter()
-                .filter(|w| fits(w, DeviceCount::Total))
-                .count(),
-        ),
+        matching_workers: matching_exec_workers(job, workers),
     })
 }
 
@@ -296,7 +340,6 @@ fn runs_exec_jobs(worker: &WorkerCaps) -> bool {
 mod tests {
     use super::*;
     use gradient_types::exec::{DeviceRequest, ExecSpec, GuestCapacity, GuestSize, ResourceAmount};
-    use gradient_types::waiting_reason::ExecUnmet;
 
     fn job_on(spec: ExecSpec, architecture: &str) -> PendingExecJob {
         PendingExecJob {
@@ -627,7 +670,7 @@ mod tests {
     #[test]
     fn a_job_without_any_exec_worker_waits_for_exec() {
         use crate::test_jobs::build_only_caps;
-        let reason = exec_waiting_reason(
+        let reason = waiting_reason_on_workers(
             &job_on(ExecSpec::default(), "x86_64-linux"),
             &[build_only_caps()],
         );
@@ -653,7 +696,7 @@ mod tests {
             unmet,
             connected_workers,
             matching_workers,
-        }) = exec_waiting_reason(&job_on(spec, "x86_64-linux"), &[eight_gpu_exec_caps()])
+        }) = waiting_reason_on_workers(&job_on(spec, "x86_64-linux"), &[eight_gpu_exec_caps()])
         else {
             panic!("exec wait")
         };
@@ -684,7 +727,7 @@ mod tests {
             unmet,
             matching_workers,
             ..
-        }) = exec_waiting_reason(&job_on(spec, "x86_64-linux"), &[no_custom_images])
+        }) = waiting_reason_on_workers(&job_on(spec, "x86_64-linux"), &[no_custom_images])
         else {
             panic!("exec wait")
         };
@@ -698,7 +741,7 @@ mod tests {
         let mut job = job_on(ExecSpec::default(), "x86_64-linux");
         job.secrets.worker = vec!["lab-key".to_owned()];
         let Some(WaitingReason::ExecWorkers { unmet, .. }) =
-            exec_waiting_reason(&job, &[eight_gpu_exec_caps()])
+            waiting_reason_on_workers(&job, &[eight_gpu_exec_caps()])
         else {
             panic!("exec wait")
         };
@@ -720,7 +763,7 @@ mod tests {
             unmet,
             matching_workers,
             ..
-        }) = exec_waiting_reason(
+        }) = waiting_reason_on_workers(
             &job_on(spec, "x86_64-linux"),
             &[exec_caps(
                 no_ssh,
@@ -745,7 +788,7 @@ mod tests {
             ssh: true,
             ..Default::default()
         };
-        let Some(WaitingReason::ExecWorkers { unmet, .. }) = exec_waiting_reason(
+        let Some(WaitingReason::ExecWorkers { unmet, .. }) = waiting_reason_on_workers(
             &job_on(ExecSpec::default(), "x86_64-linux"),
             &[exec_caps(no_ssh, ssh_by_default)],
         ) else {
@@ -776,7 +819,7 @@ mod tests {
             unmet,
             matching_workers,
             ..
-        }) = exec_waiting_reason(&unapproved, &[on_host])
+        }) = waiting_reason_on_workers(&unapproved, &[on_host])
         else {
             panic!("exec wait")
         };
@@ -802,7 +845,7 @@ mod tests {
             unmet,
             matching_workers,
             ..
-        }) = exec_waiting_reason(&job_on(spec, "aarch64-linux"), &[eight_gpu_exec_caps()])
+        }) = waiting_reason_on_workers(&job_on(spec, "aarch64-linux"), &[eight_gpu_exec_caps()])
         else {
             panic!("exec wait")
         };
@@ -830,7 +873,7 @@ mod tests {
             unmet,
             matching_workers,
             ..
-        }) = exec_waiting_reason(
+        }) = waiting_reason_on_workers(
             &job_on(spec, "x86_64-linux"),
             &[eight_gpu_exec_caps_with_free(0)],
         )
@@ -860,7 +903,7 @@ mod tests {
             ..ExecSpec::default()
         };
         let Some(WaitingReason::ExecWorkers { unmet, .. }) =
-            exec_waiting_reason(&job_on(spec, "x86_64-linux"), &[worker])
+            waiting_reason_on_workers(&job_on(spec, "x86_64-linux"), &[worker])
         else {
             panic!("exec wait")
         };
@@ -896,10 +939,43 @@ mod tests {
             unmet,
             matching_workers,
             ..
-        }) = exec_waiting_reason(&job_on(spec, "x86_64-linux"), &workers)
+        }) = waiting_reason_on_workers(&job_on(spec, "x86_64-linux"), &workers)
         else {
             panic!("exec wait")
         };
         assert_eq!((unmet.nodes, matching_workers), (3, 3));
+    }
+
+    #[test]
+    fn nodes_wait_for_enough_workers_on_one_server() {
+        let spec = ExecSpec {
+            nodes: 2,
+            ..ExecSpec::default()
+        };
+        let job = job_on(spec, "x86_64-linux");
+        let worker = || exec_caps_in_zone("a");
+
+        let Some(WaitingReason::ExecWorkers {
+            unmet,
+            connected_workers,
+            matching_workers,
+        }) = exec_waiting_reason(&job, &[vec![worker()], vec![worker()]])
+        else {
+            panic!("exec wait")
+        };
+        assert_eq!(
+            unmet,
+            ExecUnmet {
+                nodes: 2,
+                zone_workers_across_servers: true,
+                ..ExecUnmet::default()
+            }
+        );
+        assert_eq!((connected_workers, matching_workers), (2, 2));
+
+        assert_eq!(
+            exec_waiting_reason(&job, &[vec![worker()], vec![worker(), worker()]]),
+            None
+        );
     }
 }
