@@ -444,6 +444,13 @@ impl HostError {
         }
     }
 
+    pub(crate) fn pull_request_may_exist(&self) -> bool {
+        matches!(
+            self.status(),
+            Some(StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY)
+        )
+    }
+
     pub(crate) fn body_start(&self) -> &str {
         match &self.failure {
             Failure::Status { body_start, .. } => body_start,

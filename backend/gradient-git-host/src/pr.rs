@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::client::HostClient;
+use crate::client::{HostClient, HostError};
 use anyhow::Result;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -102,6 +102,114 @@ mod ident_tests {
     fn gradient_bot_strips_scheme_port_and_path() {
         let id = CommitIdent::gradient_bot("https://git.example.com:3000/sub");
         assert_eq!(id.email, "gradient@users.noreply.git.example.com");
+    }
+}
+
+#[cfg(test)]
+mod create_refused_tests {
+    use super::{PrRef, Result, gitea, github, gitlab};
+    use crate::client::{HostClient, http_client_allow_loopback};
+    use wiremock::http::Method;
+    use wiremock::matchers::{any, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const HOSTS: [&str; 3] = ["github", "gitea", "gitlab"];
+
+    async fn open_or_update_pr(host: &str, server: &MockServer) -> Result<PrRef> {
+        let http = http_client_allow_loopback();
+        let url = server.uri().parse().expect("base url");
+        let (owner, repo, head, base) = ("acme", "infra", "gradient/update", "main");
+        match host {
+            "github" => {
+                let client = HostClient::github(http, url, "tok");
+                github::open_or_update_pr(&client, owner, repo, head, base, "title", "body").await
+            }
+            "gitea" => {
+                let client = HostClient::gitea(http, url, "tok");
+                gitea::open_or_update_pr(&client, owner, repo, head, base, "title", "body").await
+            }
+            _ => {
+                let client = HostClient::gitlab(http, url, "tok");
+                gitlab::open_or_update_pr(&client, owner, repo, head, base, "title", "body").await
+            }
+        }
+    }
+
+    async fn server_that_refuses_create(status: u16) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn concurrent_create_conflict_updates_pr() {
+        for host in HOSTS {
+            for status in [409, 422] {
+                let server = server_that_refuses_create(status).await;
+                Mock::given(method("GET"))
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                            "number": 7,
+                            "iid": 7,
+                            "source_project_id": 1,
+                            "target_project_id": 1,
+                            "head": {
+                                "ref": "gradient/update",
+                                "repo": { "full_name": "acme/infra" },
+                            },
+                        }])),
+                    )
+                    .mount(&server)
+                    .await;
+                Mock::given(any())
+                    .respond_with(ResponseTemplate::new(200))
+                    .mount(&server)
+                    .await;
+
+                let updated = open_or_update_pr(host, &server)
+                    .await
+                    .unwrap_or_else(|e| panic!("{host} {status}: {e:#}"));
+
+                assert_eq!(updated.number, 7, "{host} {status}");
+                let requests = server.received_requests().await.expect("recorded requests");
+                let edited = requests.last().expect("edit request");
+                assert!(
+                    matches!(edited.method, Method::PATCH | Method::PUT),
+                    "{host} {status}"
+                );
+                assert!(edited.url.path().ends_with("/7"), "{host} {status}");
+                let body: serde_json::Value = edited.body_json().expect("json body");
+                assert_eq!(body["title"], "title", "{host} {status}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_error_when_pr_missing() {
+        for host in HOSTS {
+            let server = server_that_refuses_create(422).await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+
+            let error = open_or_update_pr(host, &server)
+                .await
+                .expect_err("create refused");
+
+            let status = error
+                .downcast_ref::<crate::client::HostError>()
+                .and_then(crate::client::HostError::status);
+            assert_eq!(status.map(|s| s.as_u16()), Some(422), "{host}");
+        }
     }
 }
 
@@ -246,31 +354,43 @@ pub(crate) mod github {
         body: &str,
     ) -> Result<super::PrRef> {
         let gh = client.with_user_agent("gradient");
-        if let Some(open) = find_open_pr_for_branch(client, owner, repo, head).await? {
-            gh.patch(
-                &format!("/repos/{owner}/{repo}/pulls/{}", open.number),
-                &UpdatePullReq { title, body },
-            )
-            .await?;
-            return Ok(open);
-        }
+        let open = match find_open_pr_for_branch(client, owner, repo, head).await? {
+            Some(open) => open,
+            None => {
+                let created: Result<PullObject, HostError> = gh
+                    .post_json(
+                        &format!("/repos/{owner}/{repo}/pulls"),
+                        &CreatePullReq {
+                            title,
+                            head,
+                            base,
+                            body,
+                        },
+                    )
+                    .await;
+                match created {
+                    Ok(created) => {
+                        return Ok(super::PrRef {
+                            number: created.number,
+                            url: created.html_url,
+                        });
+                    }
+                    Err(e) if e.pull_request_may_exist() => {
+                        find_open_pr_for_branch(client, owner, repo, head)
+                            .await?
+                            .ok_or(e)?
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        gh.patch(
+            &format!("/repos/{owner}/{repo}/pulls/{}", open.number),
+            &UpdatePullReq { title, body },
+        )
+        .await?;
 
-        let created: PullObject = gh
-            .post_json(
-                &format!("/repos/{owner}/{repo}/pulls"),
-                &CreatePullReq {
-                    title,
-                    head,
-                    base,
-                    body,
-                },
-            )
-            .await?;
-
-        Ok(super::PrRef {
-            number: created.number,
-            url: created.html_url,
-        })
+        Ok(open)
     }
 
     pub async fn default_branch(client: &HostClient, owner: &str, repo: &str) -> Result<String> {
@@ -573,32 +693,44 @@ pub(crate) mod gitea {
         title: &str,
         body: &str,
     ) -> Result<super::PrRef> {
-        if let Some(open) = find_open_pr_for_branch(client, owner, repo, head).await? {
-            client
-                .patch(
-                    &format!("/repos/{owner}/{repo}/pulls/{}", open.number),
-                    &EditPull { title, body },
-                )
-                .await?;
-            return Ok(open);
-        }
-
-        let created: Pull = client
-            .post_json(
-                &format!("/repos/{owner}/{repo}/pulls"),
-                &CreatePull {
-                    head,
-                    base,
-                    title,
-                    body,
-                },
+        let open = match find_open_pr_for_branch(client, owner, repo, head).await? {
+            Some(open) => open,
+            None => {
+                let created: Result<Pull, HostError> = client
+                    .post_json(
+                        &format!("/repos/{owner}/{repo}/pulls"),
+                        &CreatePull {
+                            head,
+                            base,
+                            title,
+                            body,
+                        },
+                    )
+                    .await;
+                match created {
+                    Ok(created) => {
+                        return Ok(super::PrRef {
+                            number: created.number,
+                            url: created.html_url,
+                        });
+                    }
+                    Err(e) if e.pull_request_may_exist() => {
+                        find_open_pr_for_branch(client, owner, repo, head)
+                            .await?
+                            .ok_or(e)?
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        client
+            .patch(
+                &format!("/repos/{owner}/{repo}/pulls/{}", open.number),
+                &EditPull { title, body },
             )
             .await?;
 
-        Ok(super::PrRef {
-            number: created.number,
-            url: created.html_url,
-        })
+        Ok(open)
     }
 
     pub async fn default_branch(client: &HostClient, owner: &str, repo: &str) -> Result<String> {
@@ -760,35 +892,47 @@ pub(crate) mod gitlab {
         body: &str,
     ) -> Result<super::PrRef> {
         let project = project_path(owner, repo);
-        if let Some(open) = find_open_pr_for_branch(client, owner, repo, head).await? {
-            client
-                .put(
-                    &format!("{project}/merge_requests/{}", open.number),
-                    &EditMr {
-                        title,
-                        description: body,
-                    },
-                )
-                .await?;
-            return Ok(open);
-        }
-
-        let created: Mr = client
-            .post_json(
-                &format!("{project}/merge_requests"),
-                &CreateMr {
-                    source_branch: head,
-                    target_branch: base,
+        let open = match find_open_pr_for_branch(client, owner, repo, head).await? {
+            Some(open) => open,
+            None => {
+                let created: Result<Mr, HostError> = client
+                    .post_json(
+                        &format!("{project}/merge_requests"),
+                        &CreateMr {
+                            source_branch: head,
+                            target_branch: base,
+                            title,
+                            description: body,
+                        },
+                    )
+                    .await;
+                match created {
+                    Ok(created) => {
+                        return Ok(super::PrRef {
+                            number: created.iid,
+                            url: created.web_url,
+                        });
+                    }
+                    Err(e) if e.pull_request_may_exist() => {
+                        find_open_pr_for_branch(client, owner, repo, head)
+                            .await?
+                            .ok_or(e)?
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        client
+            .put(
+                &format!("{project}/merge_requests/{}", open.number),
+                &EditMr {
                     title,
                     description: body,
                 },
             )
             .await?;
 
-        Ok(super::PrRef {
-            number: created.iid,
-            url: created.web_url,
-        })
+        Ok(open)
     }
 
     pub async fn default_branch(client: &HostClient, owner: &str, repo: &str) -> Result<String> {
