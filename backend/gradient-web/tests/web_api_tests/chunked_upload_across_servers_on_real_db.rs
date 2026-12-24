@@ -331,6 +331,41 @@ async fn upload_in_one_request_replaces_a_stored_object_that_was_cut_off() {
 }
 
 #[tokio::test]
+async fn a_finalize_request_that_fails_on_the_server_can_be_repeated() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (nar, compressed) = example_nar_and_zstd_bytes();
+    send_nar_chunk(&setup, 0, 0, &compressed).await;
+    let temporary_uploads = setup.nar_dir.path().join("nar-uploads");
+    std::fs::write(&temporary_uploads, b"no directory").unwrap();
+
+    let failed = send_finalize_request(&setup, 0, &nar, &compressed).await;
+    std::fs::remove_file(&temporary_uploads).unwrap();
+
+    assert_eq!(failed.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    finalize_nar_upload_on_server(&setup, 1, &nar, &compressed).await;
+    assert_eq!(count_chunked_uploads(&setup).await, 0);
+    assert_eq!(
+        count_chunk_files(&setup.nar_dir.path().join("upload-chunks")),
+        0
+    );
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn a_finalize_request_with_refused_content_deletes_the_upload() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (_, compressed) = example_nar_and_zstd_bytes();
+    send_nar_chunk(&setup, 0, 0, &compressed).await;
+
+    send_finalize_request(&setup, 0, b"other content", &compressed)
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+
+    assert_eq!(count_chunked_uploads(&setup).await, 0);
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
 async fn only_one_of_two_parallel_finalize_requests_reads_the_upload() {
     let setup = start_three_servers_with_cache_admin().await;
     let (nar, compressed) = example_nar_and_zstd_bytes();

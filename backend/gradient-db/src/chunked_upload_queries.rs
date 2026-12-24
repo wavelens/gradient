@@ -76,6 +76,14 @@ crate::sql! {
            AND name = $3::text AND upload_try_id = $4::uuid",
         params = [Int(1), NewUuid, Text("upload"), NewUuid];
 
+    REINSERT_UPLOAD_AFTER_FAILED_FINALIZE =
+        "INSERT INTO chunked_uploads \
+             (kind, owner, name, upload_try_id, received_bytes, chunk_ids, updated_at) \
+         VALUES ($1::int2, $2::uuid, $3::text, $4::uuid, $5::int8, $6::uuid[], \
+             now() AT TIME ZONE 'UTC') \
+         ON CONFLICT (kind, owner, name) DO NOTHING",
+        params = [Int(1), NewUuid, Text("upload"), NewUuid, Int(1), NewUuids(4)];
+
     DELETE_STALE_UPLOADS =
         "DELETE FROM chunked_uploads \
          WHERE updated_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => $1::int8) \
@@ -181,6 +189,26 @@ pub async fn delete_chunked_upload_if_try_id_matches<C: ConnectionTrait>(
             owner,
             name,
             upload_try_id.into(),
+        ]))
+        .await?
+        .rows_affected()
+        > 0)
+}
+
+pub async fn reinsert_upload_after_failed_finalize<C: ConnectionTrait>(
+    db: &C,
+    key: ChunkedUploadKey<'_>,
+    upload: &ChunkedUploadRow,
+) -> Result<bool, DbErr> {
+    let [kind, owner, name] = key.values();
+    Ok(db
+        .execute_raw(REINSERT_UPLOAD_AFTER_FAILED_FINALIZE.bind([
+            kind,
+            owner,
+            name,
+            upload.upload_try_id.into(),
+            signed(upload.received_bytes).into(),
+            upload.chunk_ids.clone().into(),
         ]))
         .await?
         .rows_affected()

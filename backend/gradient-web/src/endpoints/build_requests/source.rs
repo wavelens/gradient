@@ -14,7 +14,9 @@ use crate::api_spec::Binary;
 use crate::authorization::MaybeApiKey;
 use crate::endpoints::ChunkReceived;
 use crate::endpoints::caches::admit::admit;
-use crate::endpoints::upload_chunk::{delete_stored_chunks, write_chunk_at_offset};
+use crate::endpoints::upload_chunk::{
+    delete_chunks_or_restore_upload, delete_stored_chunks, spawn_detached, write_chunk_at_offset,
+};
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Path, Query};
 use crate::helpers::ok_json;
@@ -312,25 +314,32 @@ pub async fn source_finalize(
         staged.received_bytes,
     )
     .await?;
-    if !delete_chunked_upload_if_try_id_matches(&state.web_db, key, staged.upload_try_id).await? {
-        return Err(not_staged().into());
-    }
+    let response = spawn_detached(&state.shutdown.clone(), async move {
+        let key = source_upload_key(&sender, &upload);
+        if !delete_chunked_upload_if_try_id_matches(&state.web_db, key, staged.upload_try_id)
+            .await?
+        {
+            return Err(not_staged().into());
+        }
+        let response = finalize_build_request(
+            &db,
+            &state.graph,
+            &project,
+            &sender,
+            options,
+            state
+                .nar_storage
+                .stream_chunks(staged.upload_try_id, staged.chunk_ids.clone()),
+            permit,
+        )
+        .await;
+        delete_chunks_or_restore_upload(&state.web_db, &state.nar_storage, key, &staged, &response)
+            .await;
+        response
+    })
+    .await?;
 
-    let response = finalize_build_request(
-        &db,
-        &state.graph,
-        &project,
-        &sender,
-        options,
-        state
-            .nar_storage
-            .stream_chunks(staged.upload_try_id, staged.chunk_ids),
-        permit,
-    )
-    .await;
-    delete_stored_chunks(&state.nar_storage, staged.upload_try_id).await;
-
-    Ok(ok_json(response?))
+    Ok(ok_json(response))
 }
 
 #[cfg(test)]

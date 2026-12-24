@@ -9,7 +9,9 @@ use crate::api_spec::{Binary, CachePath};
 use crate::audit::Audit;
 use crate::authorization::RateLimitBucketOwner;
 use crate::endpoints::ChunkReceived;
-use crate::endpoints::upload_chunk::{delete_stored_chunks, write_chunk_at_offset};
+use crate::endpoints::upload_chunk::{
+    delete_chunks_or_restore_upload, spawn_detached, write_chunk_at_offset,
+};
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::ok_json;
@@ -564,43 +566,56 @@ pub async fn nar_finalize(
         upload.file_size,
     )
     .await?;
-    if !delete_chunked_upload_if_try_id_matches(&state.web_db, key, staged.upload_try_id).await? {
-        return Err(size_mismatch(0).into());
-    }
-    let copied = state
-        .nar_storage
-        .stream_reader_to_temporary_upload(
-            &upload.stored_hash,
-            state
+    let already_taken = size_mismatch(0);
+    let stored = spawn_detached(&state.shutdown.clone(), async move {
+        let key = ChunkedUploadKey {
+            kind: UploadKind::Nar,
+            owner: cache.id.into_inner(),
+            name: &upload.stored_hash,
+        };
+        if !delete_chunked_upload_if_try_id_matches(&state.web_db, key, staged.upload_try_id)
+            .await?
+        {
+            return Err(already_taken.into());
+        }
+        let outcome = async {
+            let (temporary, _) = state
                 .nar_storage
-                .stream_chunks(staged.upload_try_id, staged.chunk_ids),
-        )
+                .stream_reader_to_temporary_upload(
+                    &upload.stored_hash,
+                    state
+                        .nar_storage
+                        .stream_chunks(staged.upload_try_id, staged.chunk_ids.clone()),
+                )
+                .await
+                .context("copy the staged NAR to a temporary storage object")?;
+            admit_verify_import_sign_and_publish_staged_nar(
+                &state.db(),
+                std::future::ready(Ok(permit)),
+                &state.graph,
+                build_rest_upload_producer_record(cache.id, &user, credential),
+                temporary,
+                &upload,
+            )
+            .await
+        }
         .await;
-    delete_stored_chunks(&state.nar_storage, staged.upload_try_id).await;
-    let (temporary, _) = copied.context("copy the staged NAR to a temporary storage object")?;
+        delete_chunks_or_restore_upload(&state.web_db, &state.nar_storage, key, &staged, &outcome)
+            .await;
+        let NarStoreOutcome { created, signed } = outcome?;
+        reservation.mark_stored();
 
-    let NarStoreOutcome { created, signed } = admit_verify_import_sign_and_publish_staged_nar(
-        &state.db(),
-        std::future::ready(Ok(permit)),
-        &state.graph,
-        build_rest_upload_producer_record(cache.id, &user, credential),
-        temporary,
-        &upload,
-    )
-    .await?;
-    reservation.mark_stored();
-
-    audit.write(Action::CacheNarUpload, EventOwner::cache(cache.id), json!({ "cache_id": cache.id.to_string(), "cache_name": cache.name, "store_path": upload.client_path, "created": created, "chunked": true, }))
-    .await;
-
-    Ok((
-        StatusCode::CREATED,
-        ok_json(StoredNar {
+        audit.write(Action::CacheNarUpload, EventOwner::cache(cache.id), json!({ "cache_id": cache.id.to_string(), "cache_name": cache.name, "store_path": upload.client_path, "created": created, "chunked": true, }))
+            .await;
+        Ok(StoredNar {
             store_path: upload.client_path,
             created,
             signed,
-        }),
-    ))
+        })
+    })
+    .await?;
+
+    Ok((StatusCode::CREATED, ok_json(stored)))
 }
 
 #[cfg(test)]

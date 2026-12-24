@@ -4,15 +4,17 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::error::WebResult;
+use crate::error::{WebError, WebResult};
 use crate::refusal::SharedRefusal;
 use crate::upload_body::into_async_read;
 use anyhow::Context as _;
 use axum::body::Body;
 use gradient_db::chunked_upload_queries::{
-    ChunkedUploadKey, append_chunk_at_offset, find_chunked_upload, insert_or_reset_upload,
+    ChunkedUploadKey, ChunkedUploadRow, append_chunk_at_offset, find_chunked_upload,
+    insert_or_reset_upload, reinsert_upload_after_failed_finalize,
 };
 use gradient_storage::NarStore;
+use gradient_util::shutdown::Shutdown;
 use http_body_util::{BodyExt as _, Limited};
 use sea_orm::ConnectionTrait;
 use tokio::io::AsyncBufReadExt as _;
@@ -84,10 +86,39 @@ pub(crate) async fn delete_stored_chunks(nar_storage: &NarStore, upload_try_id: 
     }
 }
 
+pub(crate) async fn delete_chunks_or_restore_upload<C: ConnectionTrait, T>(
+    db: &C,
+    nar_storage: &NarStore,
+    key: ChunkedUploadKey<'_>,
+    upload: &ChunkedUploadRow,
+    result: &WebResult<T>,
+) {
+    let can_repeat = !matches!(result, Ok(_) | Err(WebError::BadRequest(..)));
+    let is_restored = can_repeat
+        && reinsert_upload_after_failed_finalize(db, key, upload)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "Cannot restore the record of an upload after its finalize request failed. The client has to upload the file again.");
+                false
+            });
+    if !is_restored {
+        delete_stored_chunks(nar_storage, upload.upload_try_id).await;
+    }
+}
+
+pub(crate) async fn spawn_detached<T: Send + 'static>(
+    shutdown: &Shutdown,
+    work: impl Future<Output = WebResult<T>> + Send + 'static,
+) -> WebResult<T> {
+    shutdown
+        .spawn(work)
+        .await
+        .context("The request task ended before it returned a result")?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::WebError;
     use axum::body::Bytes;
     use gradient_db::chunked_upload_queries::UploadKind;
 
