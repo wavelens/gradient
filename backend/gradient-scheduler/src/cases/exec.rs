@@ -6,7 +6,7 @@
 
 use gradient_db::exec_jobs::run_again::RunRefusal;
 use gradient_entity::build::BuildStatus;
-use gradient_entity::dispatched_job::{self, DispatchedJobKind};
+use gradient_entity::dispatched_job::{self, DispatchedJobKind, DispatchedJobOutcome};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::{self, ExecJobStatus};
 use gradient_entity::exec_job_attempt;
@@ -411,6 +411,31 @@ async fn an_exec_job_whose_row_closed_without_a_requeue_is_requeued_after_the_gr
         "after 2: the job"
     );
     case.finish().await;
+}
+
+#[tokio::test]
+async fn an_exec_job_with_an_unsaved_end_report_ends_after_the_grace() {
+    for (outcome, expected) in [
+        (DispatchedJobOutcome::Completed, ExecJobStatus::Completed),
+        (DispatchedJobOutcome::Failed, ExecJobStatus::Failed),
+    ] {
+        let case = with_queued_job(EvaluationId::now_v7(), spec()).await;
+        let (_, assignment) = dispatched(&case).await;
+        case.db
+            .execute(&format!(
+                "UPDATE dispatched_job SET outcome = {}, \
+                 finished_at = (now() AT TIME ZONE 'UTC') - interval '901 seconds' \
+                 WHERE id = '{assignment}'",
+                i16::from(outcome)
+            ))
+            .await;
+        case.respawn_core().await;
+
+        case.run_orphaned_dispatch_pass().await;
+
+        assert_eq!(the_job(&case).await.status, expected, "{outcome:?}");
+        case.finish().await;
+    }
 }
 
 #[tokio::test]

@@ -3918,7 +3918,7 @@ async fn r23_the_completion_watchdog_drives_an_evaluation_whose_eval_row_closed_
     }
     let expected = [
         EvaluationStatus::Building,
-        EvaluationStatus::Fetching,
+        EvaluationStatus::Waiting,
         EvaluationStatus::Waiting,
         EvaluationStatus::Failed,
     ];

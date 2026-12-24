@@ -358,13 +358,21 @@ pub async fn open_of_job<C: ConnectionTrait>(
         .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromQueryResult)]
+pub struct StaleOpenAttempt {
+    pub attempt: ExecJobAttemptId,
+    pub exec_job: ExecJobId,
+    pub outcome: DispatchedJobOutcome,
+}
+
 fn find_jobs_with_stale_open_attempts_sql(grace_secs: i64) -> String {
     format!(
-        "SELECT a.exec_job AS exec_job \
+        "SELECT a.id AS attempt, a.exec_job AS exec_job, dj.outcome AS outcome \
          FROM exec_job_attempt a \
          JOIN dispatched_job dj ON dj.id = a.assignment_id \
          WHERE a.ended_at IS NULL \
-           AND dj.outcome = {abandoned} \
+           AND (dj.outcome = {abandoned} OR (dj.outcome IS NOT NULL AND NOT EXISTS \
+                (SELECT 1 FROM cluster_member m WHERE m.exec_job = a.exec_job))) \
            AND dj.finished_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs})",
         abandoned = i16::from(DispatchedJobOutcome::Abandoned),
     )
@@ -379,18 +387,13 @@ crate::sql_fn! {
 pub async fn find_jobs_with_stale_open_attempts<C: ConnectionTrait>(
     db: &C,
     grace_secs: i64,
-) -> Result<Vec<ExecJobId>, DbErr> {
-    let rows = db
-        .query_all_raw(
-            FIND_JOBS_WITH_STALE_OPEN_ATTEMPTS
-                .bind_built(find_jobs_with_stale_open_attempts_sql(grace_secs), []),
-        )
-        .await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|r| r.try_get::<uuid::Uuid>("", "exec_job").ok())
-        .map(ExecJobId::new)
-        .collect())
+) -> Result<Vec<StaleOpenAttempt>, DbErr> {
+    StaleOpenAttempt::find_by_statement(
+        FIND_JOBS_WITH_STALE_OPEN_ATTEMPTS
+            .bind_built(find_jobs_with_stale_open_attempts_sql(grace_secs), []),
+    )
+    .all(db)
+    .await
 }
 
 pub async fn set_guest_address<C: ConnectionTrait>(

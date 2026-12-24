@@ -13,6 +13,7 @@ use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
 pub struct LostCompletion {
     pub evaluation: EvaluationId,
     pub outcome: DispatchedJobOutcome,
+    pub fetching: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, FromQueryResult)]
@@ -27,22 +28,21 @@ pub struct UnstoppedAbortedEvaluation {
 /// lost.
 fn lost_eval_completions_sql(grace_secs: i64) -> String {
     format!(
-        "SELECT ev.id AS evaluation, dj.outcome AS outcome \
+        "SELECT ev.id AS evaluation, dj.outcome AS outcome, \
+         ev.status = {fetching} AS fetching \
          FROM evaluation ev \
          JOIN LATERAL ( \
            SELECT outcome, finished_at FROM dispatched_job \
            WHERE evaluation_id = ev.id AND kind = {eval_kind} \
            ORDER BY dispatched_at DESC LIMIT 1 \
          ) dj ON TRUE \
-         WHERE (ev.status IN ({evaluating}) \
-                OR (ev.status = {fetching} AND dj.outcome = {abandoned})) \
+         WHERE (ev.status IN ({evaluating}) OR ev.status = {fetching}) \
            AND dj.finished_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs}) \
            AND dj.outcome IS NOT NULL \
            AND ev.updated_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs})",
         eval_kind = i16::from(DispatchedJobKind::Eval),
         evaluating = crate::sql::status::eval_in(&EvaluationStatus::EVALUATING),
         fetching = i32::from(EvaluationStatus::Fetching),
-        abandoned = i16::from(DispatchedJobOutcome::Abandoned),
     )
 }
 
@@ -103,6 +103,7 @@ pub async fn lost_eval_completions<C: ConnectionTrait>(
             Some(LostCompletion {
                 evaluation: EvaluationId::new(evaluation),
                 outcome,
+                fetching: r.try_get("", "fetching").ok()?,
             })
         })
         .collect())
@@ -141,8 +142,7 @@ mod tests {
     use gradient_fixtures::shape::shape;
 
     #[tokio::test]
-    async fn an_abandoned_dispatch_counts_while_fetching_and_a_finished_dispatch_only_while_evaluating()
-     {
+    async fn a_closed_dispatch_counts_while_fetching_and_while_evaluating() {
         let long_ago = gradient_types::now() - chrono::Duration::hours(1);
         let ids: Vec<EvaluationId> = (0..4).map(|_| EvaluationId::now_v7()).collect();
         let [
@@ -202,14 +202,22 @@ mod tests {
             LostCompletion {
                 evaluation: fetching_abandoned,
                 outcome: DispatchedJobOutcome::Abandoned,
+                fetching: true,
+            },
+            LostCompletion {
+                evaluation: fetching_completed,
+                outcome: DispatchedJobOutcome::Completed,
+                fetching: true,
             },
             LostCompletion {
                 evaluation: evaluating_abandoned,
                 outcome: DispatchedJobOutcome::Abandoned,
+                fetching: false,
             },
             LostCompletion {
                 evaluation: evaluating_failed,
                 outcome: DispatchedJobOutcome::Failed,
+                fetching: false,
             },
         ];
         expected.sort_by_key(|l| l.evaluation);

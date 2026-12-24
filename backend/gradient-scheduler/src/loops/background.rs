@@ -15,9 +15,8 @@ use gradient_db::evaluations::watchdog::LostCompletion;
 use gradient_db::maintenance::recovery::{FreeLockSince, end_dead_instances};
 use gradient_db::planner_statistics::analyze_outdated_tables;
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
-use gradient_graph::{
-    ConsistencyCheckErrors, ContinuationOutcome, Graph, RequeueScope, Transition,
-};
+use gradient_entity::exec_job_attempt::AttemptEndReason;
+use gradient_graph::{ConsistencyCheckErrors, Graph, RequeueScope, Transition};
 
 use gradient_types::{EvaluationId, RuntimeConfig};
 use gradient_util::supervision::{Pass, PassError};
@@ -539,6 +538,9 @@ fn plan_eval_repairs(lost: &[LostCompletion]) -> Vec<(EvaluationId, EvalRepair)>
     lost.iter()
         .map(|l| {
             let repair = match l.outcome {
+                DispatchedJobOutcome::Completed if l.fetching => {
+                    EvalRepair::RequeueAbandonedDispatch
+                }
                 DispatchedJobOutcome::Completed => EvalRepair::Complete,
                 DispatchedJobOutcome::Failed => EvalRepair::Fail,
                 DispatchedJobOutcome::Abandoned => EvalRepair::RequeueAbandonedDispatch,
@@ -704,6 +706,9 @@ impl Pass for OrphanedDispatchRequeue {
     }
 }
 
+const EXEC_JOB_REPORT_NOT_SAVED: &str = "The worker reported the job as failed, \
+    but the server did not store the reason.";
+
 pub(crate) async fn orphaned_dispatch_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
     let db = &scheduler.db.worker_db;
     let lost_builds = gradient_db::scheduling::build_watchdog::lost_build_completions(
@@ -727,13 +732,20 @@ pub(crate) async fn orphaned_dispatch_pass(scheduler: &Scheduler) -> anyhow::Res
         grace_secs = LOST_COMPLETION_GRACE_SECS,
         "jobs left running behind a closed dispatch - re-driving the lost transition"
     );
+    let (abandoned_exec_jobs, ended_exec_jobs): (Vec<_>, Vec<_>) = exec_jobs
+        .into_iter()
+        .partition(|stale| stale.outcome == DispatchedJobOutcome::Abandoned);
     let (abandoned, repairs): (Vec<_>, Vec<_>) = lost_builds
         .into_iter()
         .partition(|lost| lost.outcome == DispatchedJobOutcome::Abandoned);
     let keys: Vec<String> = abandoned
         .into_iter()
         .map(|lost| crate::jobs::build_job_key(lost.shared_build))
-        .chain(exec_jobs.into_iter().map(crate::exec_job::exec_job_key))
+        .chain(
+            abandoned_exec_jobs
+                .into_iter()
+                .map(|stale| crate::exec_job::exec_job_key(stale.exec_job)),
+        )
         .collect();
     crate::build::requeue_closed_keys(
         &scheduler.db,
@@ -743,11 +755,30 @@ pub(crate) async fn orphaned_dispatch_pass(scheduler: &Scheduler) -> anyhow::Res
         gradient_graph::OrphanCause::WorkerLost,
     )
     .await;
-    let mut repaired_builds = 0;
-    for lost in repairs {
-        if repaired_builds == MAX_LOST_COMPLETION_REPAIRS_PER_PASS {
-            break;
+    for stale in ended_exec_jobs {
+        let (reason, message) = match stale.outcome {
+            DispatchedJobOutcome::Completed => (AttemptEndReason::Completed, None),
+            _ => (
+                AttemptEndReason::Failed,
+                Some(EXEC_JOB_REPORT_NOT_SAVED.to_owned()),
+            ),
+        };
+        let ended = scheduler
+            .graph
+            .transition(Transition::ExecAttemptEnded {
+                attempt: stale.attempt,
+                reason,
+                message,
+            })
+            .await;
+        if let Err(e) = ended {
+            warn!(error = %e, exec_job = %stale.exec_job, outcome = ?stale.outcome, "exec job end repair failed");
         }
+    }
+    for lost in repairs
+        .into_iter()
+        .take(MAX_LOST_COMPLETION_REPAIRS_PER_PASS)
+    {
         let repaired = scheduler
             .send_transition_and_fetch_substitute_log(Transition::ReapplyClosedDispatchReport {
                 shared_build: lost.shared_build,
@@ -774,6 +805,7 @@ mod tests {
         LostCompletion {
             evaluation: EvaluationId::now_v7(),
             outcome,
+            fetching: false,
         }
     }
 
@@ -783,6 +815,10 @@ mod tests {
             lost(DispatchedJobOutcome::Completed),
             lost(DispatchedJobOutcome::Failed),
             lost(DispatchedJobOutcome::Abandoned),
+            LostCompletion {
+                fetching: true,
+                ..lost(DispatchedJobOutcome::Completed)
+            },
         ];
 
         assert_eq!(
@@ -791,6 +827,7 @@ mod tests {
                 (rows[0].evaluation, EvalRepair::Complete),
                 (rows[1].evaluation, EvalRepair::Fail),
                 (rows[2].evaluation, EvalRepair::RequeueAbandonedDispatch),
+                (rows[3].evaluation, EvalRepair::RequeueAbandonedDispatch),
             ]
         );
     }
