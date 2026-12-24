@@ -55,6 +55,10 @@ enum UserRefusal {
         "Cannot modify profile of an OIDC user. Your profile is managed by your identity provider."
     )]
     ModifyOidcUserProfile,
+    #[error(
+        "This account can't be deleted because it created these objects: {objects}. Delete them first."
+    )]
+    UserHasCreatedObjects { objects: String },
     #[error("Invalid version '{version}'.")]
     InvalidVersion { version: String },
 }
@@ -65,6 +69,7 @@ impl Refusal for UserRefusal {
             Self::UsernameConfirmationRequired
             | Self::UsernameConfirmationMismatch
             | Self::ModifyOidcUserProfile => RefusalStatus::Forbidden,
+            Self::UserHasCreatedObjects { .. } => RefusalStatus::Conflict,
             Self::InvalidVersion { .. } => RefusalStatus::BadRequest,
         }
     }
@@ -281,7 +286,7 @@ pub async fn put_seen_version(
     operation_id = "deleteUser",
     tag = "user",
     summary = "Delete current user",
-    description = "Completely delete the authenticated user and all related data.\nThis request requires re-authentication. Users with password authentication enter their current\npassword in `password`. Users without a password enter\ntheir username as-is in `confirm_username`. Managed users (created in the NixOS configuration) answer `403`.",
+    description = "Completely delete the authenticated user and all related data.\nThis request requires re-authentication. Users with password authentication enter their current\npassword in `password`. Users without a password enter\ntheir username as-is in `confirm_username`. Managed users (created in the NixOS configuration) answer `403`.\nRequests fail with `409` while projects, caches, tasks, task actions, webhooks, or connections to Git hosts that the user created still exist.",
     request_body = DeleteUserRequest,
     responses((status = OK, description = "User deleted", body = String, content_type = "application/json"), WebError)
 )]
@@ -307,7 +312,21 @@ pub(crate) async fn delete(
         }
     }
 
-    gradient_db::rows::delete_with_cascade::<EUser>(state.web_db.inner(), user).await?;
+    let created =
+        gradient_db::user_references::blocking_created_by_references(&state.web_db, user.id)
+            .await?;
+    if !created.is_empty() {
+        return Err(UserRefusal::UserHasCreatedObjects {
+            objects: created
+                .iter()
+                .map(|object| format!("{} {}", object.kind, object.name))
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
+        .into());
+    }
+
+    gradient_db::rows::delete::<EUser, _>(&state.web_db, user).await?;
 
     audit
         .write(Action::UserDelete, EventOwner::default(), None)
