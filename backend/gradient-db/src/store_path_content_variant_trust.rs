@@ -404,17 +404,18 @@ pub async fn insert_unsigned_signature_placeholders_for_queued_pushed_trusted_co
 ) -> u64 {
     let mut inserted = 0;
     for project in queued.list_projects_with_queued_store_path_hashes() {
-        let hashes: Vec<String> = queued
-            .take_queued_store_path_hashes(project)
-            .into_iter()
-            .collect();
+        let mut taken = queued.take_queued_store_path_hashes(project);
+        let hashes: Vec<String> = taken.hashes().into_iter().collect();
         for chunk in hashes.chunks(SIGNATURE_PATH_BATCH) {
             match insert_unsigned_signature_placeholders_for_trusted_content_variants(
                 db, project, chunk,
             )
             .await
             {
-                Ok(rows) => inserted += rows,
+                Ok(rows) => {
+                    inserted += rows;
+                    taken.remove_written_hashes(chunk);
+                }
                 Err(error) => tracing::warn!(
                     %project,
                     %error,
@@ -2719,6 +2720,36 @@ pub(crate) mod tests {
             ),
             (1, 1, 1, 1, Vec::new())
         );
+    }
+
+    #[tokio::test]
+    async fn pushed_hashes_of_a_failed_insert_stay_queued_for_a_limited_number_of_tries() {
+        use gradient_fixtures::mock::mock_db;
+
+        let hash = "a".repeat(32);
+        let queued = crate::AlreadyStoredPushCacheQueryStorePathHashesByProject::default();
+        let project = ProjectId::now_v7();
+        queued.enqueue_store_path_hashes_for_project(
+            &tokio::sync::Notify::new(),
+            project,
+            [hash.clone()],
+        );
+
+        let mut passes_with_queued_hash = 0;
+        while !queued
+            .list_projects_with_queued_store_path_hashes()
+            .is_empty()
+        {
+            let db = mock_db()
+                .append_exec_errors([DbErr::Custom("statement timeout".into())])
+                .into_connection();
+            insert_unsigned_signature_placeholders_for_queued_pushed_trusted_content_variants_by_project(
+                &db, &queued,
+            )
+            .await;
+            passes_with_queued_hash += 1;
+        }
+        assert_eq!(passes_with_queued_hash, 5);
     }
 
     #[tokio::test]

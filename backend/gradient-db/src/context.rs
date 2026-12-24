@@ -425,9 +425,11 @@ impl DependencyOutputPublishRequests {
     }
 }
 
+const MAX_QUEUED_STORE_HASH_WRITE_TRIES: u32 = 5;
+
 #[derive(Clone, Debug, Default)]
 pub struct AlreadyStoredPushCacheQueryStorePathHashesByProject(
-    Arc<Mutex<HashMap<ProjectId, HashSet<String>>>>,
+    Arc<Mutex<HashMap<ProjectId, HashMap<String, u32>>>>,
 );
 
 impl AlreadyStoredPushCacheQueryStorePathHashesByProject {
@@ -441,7 +443,12 @@ impl AlreadyStoredPushCacheQueryStorePathHashesByProject {
         if hashes.peek().is_none() {
             return;
         }
-        lock(&self.0).entry(project).or_default().extend(hashes);
+        let mut queued = lock(&self.0);
+        let tries_by_hash = queued.entry(project).or_default();
+        for hash in hashes {
+            tries_by_hash.entry(hash).or_insert(0);
+        }
+        drop(queued);
         wake.notify_one();
     }
 
@@ -449,8 +456,54 @@ impl AlreadyStoredPushCacheQueryStorePathHashesByProject {
         lock(&self.0).keys().copied().collect()
     }
 
-    pub fn take_queued_store_path_hashes(&self, project: ProjectId) -> HashSet<String> {
-        lock(&self.0).remove(&project).unwrap_or_default()
+    pub fn take_queued_store_path_hashes(&self, project: ProjectId) -> TakenPushHashesGuard {
+        TakenPushHashesGuard {
+            queue: self.clone(),
+            project,
+            tries_by_hash: lock(&self.0).remove(&project).unwrap_or_default(),
+        }
+    }
+}
+
+#[must_use]
+#[derive(Debug)]
+pub struct TakenPushHashesGuard {
+    queue: AlreadyStoredPushCacheQueryStorePathHashesByProject,
+    project: ProjectId,
+    tries_by_hash: HashMap<String, u32>,
+}
+
+impl TakenPushHashesGuard {
+    pub fn hashes(&self) -> HashSet<String> {
+        self.tries_by_hash.keys().cloned().collect()
+    }
+
+    pub(crate) fn remove_written_hashes(&mut self, written: &[String]) {
+        for hash in written {
+            self.tries_by_hash.remove(hash);
+        }
+    }
+}
+
+impl Drop for TakenPushHashesGuard {
+    fn drop(&mut self) {
+        let (retried, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut self.tries_by_hash)
+            .into_iter()
+            .map(|(hash, tries)| (hash, tries + 1))
+            .partition(|(_, tries)| *tries < MAX_QUEUED_STORE_HASH_WRITE_TRIES);
+        if !dropped.is_empty() {
+            tracing::warn!(
+                project = %self.project,
+                count = dropped.len(),
+                "Dropped pushed store paths after repeated errors. A later push of these paths can add them to the cache again."
+            );
+        }
+        if !retried.is_empty() {
+            lock(&self.queue.0)
+                .entry(self.project)
+                .or_default()
+                .extend(retried);
+        }
     }
 }
 
@@ -1013,7 +1066,7 @@ mod tests {
         assert_eq!(
             (
                 empty_push_listed,
-                taken,
+                taken.hashes(),
                 queued.list_projects_with_queued_store_path_hashes()
             ),
             (

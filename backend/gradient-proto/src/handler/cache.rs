@@ -1780,7 +1780,7 @@ mod tests {
                 && hold.1 == Some(never_copy),
             "{hold:?}"
         );
-        assert!(placeholders.is_empty(), "{placeholders:?}");
+        assert!(placeholders.hashes().is_empty(), "{placeholders:?}");
     }
 
     #[tokio::test]
@@ -1995,7 +1995,8 @@ mod tests {
                     .memory
                     .db
                     .store_path_hashes_awaiting_unsigned_signature_placeholder
-                    .take_queued_store_path_hashes(readers.project_b),
+                    .take_queued_store_path_hashes(readers.project_b)
+                    .hashes(),
             ),
             (vec![true], HashSet::from([SHARED.to_owned()]))
         );
