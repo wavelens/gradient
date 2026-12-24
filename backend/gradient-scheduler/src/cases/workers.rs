@@ -923,6 +923,27 @@ async fn w39_a_zero_heartbeat_timeout_disables_the_liveness_pass() {
 }
 
 #[tokio::test]
+async fn reattached_worker_gets_queued_job_after_restart_without_resending_limit() {
+    let case = SchedulerCase::start(shape().two(EvaluationId::now_v7())).await;
+    case.connect(W1, w_all()).await;
+    assert!(
+        case.job_limit(W1, JobKind::Build, 1).await.is_empty(),
+        "after 1: no build is queued yet"
+    );
+
+    case.respawn_core().await;
+    case.reattach(W1, &[]).await;
+    case.admit_startable_moves().await;
+
+    assert_eq!(
+        case.next_assignment(W1).await.job_id(),
+        case.key(A).await,
+        "after 2: W1 gets build:A with the limit it sent before the restart"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn w15_reattached_jobs_are_active_again_after_a_core_respawn() {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = SchedulerCase::start(

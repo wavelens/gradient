@@ -314,6 +314,9 @@ impl Scheduler {
         if let Some(metrics) = reports.metrics {
             self.update_worker_metrics(worker_id, metrics).await;
         }
+        for (kind, limit) in reports.parallel_job_limits {
+            self.update_job_limit(worker_id, kind, limit).await;
+        }
 
         Ok(registered)
     }
@@ -459,6 +462,9 @@ impl Scheduler {
     }
 
     pub async fn update_job_limit(&self, worker_id: &str, kind: JobKind, limit: u32) {
+        self.workers.update(worker_id, |r| {
+            r.parallel_job_limits.insert(kind.clone(), limit);
+        });
         let _ = self
             .cast(SchedulerMsg::UpdateJobLimit {
                 worker: worker_id.to_owned(),

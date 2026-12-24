@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use gradient_pool::ProjectAccess;
 use gradient_util::sync::Mutex;
-use gradient_wire::types::GradientCapabilities;
+use gradient_wire::types::{GradientCapabilities, JobKind};
 
 use crate::actor::{WorkerCapabilities, WorkerMetrics};
 
@@ -27,6 +27,7 @@ pub(crate) struct WorkerReports {
     pub capabilities: Option<WorkerCapabilities>,
     pub metrics: Option<WorkerMetrics>,
     pub authorization: Option<WorkerProjectAccessAndCapabilities>,
+    pub parallel_job_limits: HashMap<JobKind, u32>,
 }
 
 #[derive(Debug, Default, Clone)]
