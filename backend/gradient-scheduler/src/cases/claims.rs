@@ -950,6 +950,7 @@ async fn c15_a_claim_past_its_budget_is_counted_and_requeued_once() {
     let path = package_path('a', 0);
     let job_key = case.key(&path).await;
 
+    case.scheduler.update_job_limit(W1, JobKind::Build, 0).await;
     case.graph_writer_down().await;
     let stats = case.scheduler.minute_stats;
     let before = count_of(stats, metric::ABANDONED_DISPATCH_CLAIMS, "error");
@@ -983,7 +984,8 @@ async fn c15_a_claim_past_its_budget_is_counted_and_requeued_once() {
         enqueues + 1,
         "the admission replaces the pending copies of the moved builds once"
     );
-    let reclaimed = case.claim_waiting_assignments(W1).await;
+    let picked = picked_build_assignments(&case, W1, 3).await;
+    let reclaimed = case.claim_picked_assignments(W1, picked).await;
     assert_eq!(reclaimed.len(), 3, "the next fill claims each build once");
     assert_eq!(
         reclaimed.iter().filter(|a| a.job_id() == job_key).count(),
