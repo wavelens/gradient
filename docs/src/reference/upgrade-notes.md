@@ -244,6 +244,10 @@ ORDER BY cache.name, stored.package;
 
 - Connections that haven't logged in close after 60 seconds on the SSH server. Pre-login connections have a limit of 1024 on the SSH server. One client network (one IPv4 address or one IPv6 /64) can open at most 64 of them.
 - One SSH connection can have at most 256 open channels.
+- Uploads over SSH share the 64 upload places of a server with uploads over HTTP. An upload can wait up to 30 seconds for a place. The server can end an upload after 60 seconds without data. An average speed below 16 KiB/s can also end the upload.
+- One user or one project key can have up to 256 unfinished build requests over SSH per server.
+- The server can refuse new build requests over SSH if all writable caches of the project or the instance storage are full.
+- A second build request can restart only the failed builds that it needs. Failed builds from other requests in the same evaluation stay failed.
 
 ### Declared Users, Members and Workers
 

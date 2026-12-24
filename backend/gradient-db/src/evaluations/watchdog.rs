@@ -5,7 +5,7 @@
  */
 
 use gradient_entity::dispatched_job::{DispatchedJobKind, DispatchedJobOutcome};
-use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_types::EvaluationId;
 use sea_orm::{ConnectionTrait, DbErr};
 
@@ -40,8 +40,23 @@ fn lost_eval_completions_sql(grace_secs: i64) -> String {
     )
 }
 
+fn ssh_evaluations_without_process_sql(grace_secs: i64) -> String {
+    format!(
+        "SELECT ev.id AS evaluation FROM evaluation ev \
+         WHERE ev.kind = {ssh} AND ev.status = {evaluating} \
+           AND ev.updated_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs}) \
+           AND NOT EXISTS (SELECT 1 FROM evaluation_hold h WHERE h.evaluation = ev.id)",
+        ssh = i32::from(EvaluationKind::Ssh),
+        evaluating = i32::from(EvaluationStatus::EvaluatingDerivation),
+    )
+}
+
 crate::sql_fn! {
     LOST_EVAL_COMPLETIONS = || lost_eval_completions_sql(900),
+        params = [],
+        tier = Sweep;
+
+    SSH_EVALUATIONS_WITHOUT_PROCESS = || ssh_evaluations_without_process_sql(900),
         params = [],
         tier = Sweep;
 }
@@ -68,6 +83,22 @@ pub async fn lost_eval_completions<C: ConnectionTrait>(
             })
         })
         .collect())
+}
+
+pub async fn find_ssh_evaluations_without_process<C: ConnectionTrait>(
+    db: &C,
+    grace_secs: i64,
+) -> Result<Vec<EvaluationId>, DbErr> {
+    let query = SSH_EVALUATIONS_WITHOUT_PROCESS
+        .bind_built(ssh_evaluations_without_process_sql(grace_secs), []);
+    db.query_all_raw(query)
+        .await?
+        .into_iter()
+        .map(|row| {
+            row.try_get::<uuid::Uuid>("", "evaluation")
+                .map(EvaluationId::new)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -149,5 +180,66 @@ mod tests {
         ];
         expected.sort_by_key(|l| l.evaluation);
         assert_eq!(lost, expected);
+    }
+
+    #[tokio::test]
+    async fn only_an_old_ssh_evaluation_without_a_hold_has_no_process() {
+        let long_ago = gradient_types::now() - chrono::Duration::hours(1);
+        let [stopped, held, recent, building, other_kind] =
+            std::array::from_fn(|_| EvaluationId::now_v7());
+        let db = [
+            (
+                stopped,
+                EvaluationKind::Ssh,
+                EvaluationStatus::EvaluatingDerivation,
+                long_ago,
+            ),
+            (
+                held,
+                EvaluationKind::Ssh,
+                EvaluationStatus::EvaluatingDerivation,
+                long_ago,
+            ),
+            (
+                recent,
+                EvaluationKind::Ssh,
+                EvaluationStatus::EvaluatingDerivation,
+                gradient_types::now(),
+            ),
+            (
+                building,
+                EvaluationKind::Ssh,
+                EvaluationStatus::Building,
+                long_ago,
+            ),
+            (
+                other_kind,
+                EvaluationKind::Normal,
+                EvaluationStatus::EvaluatingDerivation,
+                long_ago,
+            ),
+        ]
+        .into_iter()
+        .fold(shape(), |shape, (evaluation, kind, status, updated_at)| {
+            shape
+                .evaluation(evaluation)
+                .evaluation_kind(kind)
+                .evaluation_status(status)
+                .updated_at(updated_at)
+        })
+        .into_database()
+        .await;
+        db.execute(&format!(
+            "INSERT INTO evaluation_hold (evaluation, server_instance, created_at) \
+             VALUES ('{held}', '{held}', now() AT TIME ZONE 'UTC')"
+        ))
+        .await;
+
+        let found = find_ssh_evaluations_without_process(&db.connection(), 900)
+            .await
+            .expect("the query runs");
+
+        db.finish().await;
+        assert_eq!(found, [stopped]);
     }
 }

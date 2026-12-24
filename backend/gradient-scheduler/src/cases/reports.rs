@@ -3941,6 +3941,30 @@ async fn r23_the_completion_watchdog_drives_an_evaluation_whose_eval_row_closed_
 }
 
 #[tokio::test]
+async fn the_completion_watchdog_fails_an_ssh_evaluation_whose_server_stopped() {
+    let e1 = EvaluationId::now_v7();
+    let seed = shape()
+        .evaluation(e1)
+        .evaluation_kind(gradient_entity::evaluation::EvaluationKind::Ssh)
+        .evaluation_status(EvaluationStatus::EvaluatingDerivation);
+    let case = SchedulerCase::start(seed).await;
+
+    case.eval_completion_watchdog().await;
+    let before = case.evaluation(e1).await.status;
+    case.backdate_evaluation(e1, ago(901)).await;
+    case.eval_completion_watchdog().await;
+
+    assert_eq!(
+        [before, case.evaluation(e1).await.status],
+        [
+            EvaluationStatus::EvaluatingDerivation,
+            EvaluationStatus::Failed
+        ]
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn r24_orphaned_dispatch_pass_requeues_closed_dispatch_and_reattached_worker_building_builds()
 {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());

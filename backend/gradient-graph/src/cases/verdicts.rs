@@ -1216,3 +1216,42 @@ async fn v18_a_build_completed_before_the_stream_end_repair_gets_no_verdict_befo
     case.zero_drift("step 1").await;
     case.finish().await;
 }
+
+#[tokio::test]
+async fn saved_build_request_restarts_only_the_requested_failed_builds() {
+    let e1 = EvaluationId::now_v7();
+    let failed = |shape: gradient_fixtures::shape::Shape, derivation, name, output| {
+        shape
+            .derivation(derivation)
+            .inputs_recorded()
+            .entry_point(name)
+            .job()
+            .probed()
+            .drv_cached()
+            .output(output)
+            .build_status(BuildStatus::FailedPermanent)
+            .attempt(
+                AttemptOutcome::Failed,
+                Some(AttemptFailureReason::BuilderCrash),
+            )
+    };
+    let case = Case::start(failed(
+        failed(shape().evaluation(e1), A, "pkg.a", A_OUT),
+        F,
+        "pkg.f",
+        F_OUT,
+    ))
+    .await;
+
+    case.transition(Transition::BuildRequestDerivationsSaved {
+        evaluation: e1,
+        requested: vec![case.db.derivation(F).await.id],
+    })
+    .await;
+
+    assert_eq!(
+        [case.status(A).await, case.status(F).await],
+        [BuildStatus::FailedPermanent, BuildStatus::Queued]
+    );
+    case.finish().await;
+}

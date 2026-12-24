@@ -551,7 +551,32 @@ impl Pass for EvalCompletionWatchdog {
     }
 }
 
+async fn fail_ssh_evaluations_without_process(scheduler: &Scheduler) -> anyhow::Result<()> {
+    let stopped = gradient_db::evaluations::watchdog::find_ssh_evaluations_without_process(
+        &scheduler.db.worker_db,
+        LOST_COMPLETION_GRACE_SECS,
+    )
+    .await?;
+    for evaluation in stopped {
+        let failed = scheduler
+            .graph
+            .transition(Transition::EvalFailed {
+                evaluation,
+                error: "The server stopped before it added all builds for this request to build over SSH. Start the build again."
+                    .to_owned(),
+                kind: BuildFailureKind::Permanent,
+                missing_paths: Vec::new(),
+            })
+            .await;
+        if let Err(e) = failed {
+            warn!(error = %e, evaluation_id = %evaluation, "lost-completion repair failed");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn eval_completion_watchdog_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
+    fail_ssh_evaluations_without_process(scheduler).await?;
     let lost = gradient_db::evaluations::watchdog::lost_eval_completions(
         &scheduler.db.worker_db,
         LOST_COMPLETION_GRACE_SECS,

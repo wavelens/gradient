@@ -11,7 +11,7 @@ use gradient_db::evaluations::failed_attributes::failed_attributes;
 use gradient_db::{
     DbContext,
     get_or_insert::{StoredRowWithInsertStatus, insert_row_or_return_stored_row_on_conflict},
-    graph::can_start::unpromote_ungated,
+    graph::{can_start::unpromote_ungated, repair::RepairScope},
     scheduling::build_attempt::{
         abort_running_attempts, finish_latest_attempt, worker_loss_streaks,
     },
@@ -46,7 +46,18 @@ use crate::{continuation, exec};
 pub(crate) async fn apply(ctx: &DbContext, transition: Transition) -> Result<TransitionReport> {
     match transition {
         Transition::EvalStreamCompleted { evaluation } => {
-            eval_stream_completed(ctx, evaluation).await?;
+            repair_and_settle_evaluation(ctx, RepairScope::Eval(evaluation)).await?;
+            Ok(TransitionReport::default())
+        }
+        Transition::BuildRequestDerivationsSaved {
+            evaluation,
+            requested,
+        } => {
+            let scope = RepairScope::RestartRequested {
+                evaluation,
+                requested,
+            };
+            repair_and_settle_evaluation(ctx, scope).await?;
             Ok(TransitionReport::default())
         }
         Transition::EvalFailed {
@@ -340,14 +351,11 @@ async fn load_evaluation_build(
         .map(|row| (eval, row)))
 }
 
-#[tracing::instrument(level = "debug", skip_all, fields(eval_id = %evaluation_id))]
-async fn eval_stream_completed(ctx: &DbContext, evaluation_id: EvaluationId) -> Result<()> {
-    gradient_db::graph::repair::repair_build_graph(
-        ctx,
-        gradient_db::graph::repair::RepairScope::Eval(evaluation_id),
-    )
-    .await?;
-    settle_evaluation_after_repair(ctx, evaluation_id).await
+#[tracing::instrument(level = "debug", skip_all, fields(eval_id = %scope.evaluation()))]
+async fn repair_and_settle_evaluation(ctx: &DbContext, scope: RepairScope) -> Result<()> {
+    let evaluation = scope.evaluation();
+    gradient_db::graph::repair::repair_build_graph(ctx, scope).await?;
+    settle_evaluation_after_repair(ctx, evaluation).await
 }
 
 pub(crate) async fn settle_evaluation_after_repair(

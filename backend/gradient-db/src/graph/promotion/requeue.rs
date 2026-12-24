@@ -138,7 +138,7 @@ crate::sql_fn! {
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn requeue_failed_closure<C>(
     db: &C,
-    scope: RepairScope,
+    scope: &RepairScope,
     max_attempts: u32,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
@@ -154,6 +154,13 @@ where
             vec![evaluation, i64::from(max_attempts).into()],
         ),
         RepairScope::Retry(_) => (&REQUEUE_FAILED_CLOSURE_ALL, vec![evaluation]),
+        RepairScope::RestartRequested { requested, .. } => {
+            let requested: Vec<uuid::Uuid> = requested.iter().map(|d| d.into_inner()).collect();
+            (
+                &RESET_FAILED_IN_CLOSURE_SQL,
+                vec![evaluation, requested.into()],
+            )
+        }
     };
     let walk = crate::graph::walks::begin_walk(db, query).await?;
     let rows = walk.query_all_raw(query.bind(values)).await?;
@@ -216,6 +223,19 @@ fn requeue_failed_closure_fresh_sql() -> String {
     format!(
         "{},\n    {}\n{}",
         eval_closure_cte(),
+        kept_failed_cte_body(),
+        requeue_closure_update(SKIP_KEPT, FORGET_STALE_UPSTREAM_MISS, "0"),
+    )
+}
+
+fn reset_failed_in_closure_sql() -> String {
+    format!(
+        "WITH RECURSIVE {},\n    {}\n{}",
+        dependency_closure_cte_body(
+            "closure",
+            "SELECT unnest($2::uuid[])",
+            ClosureDirection::Dependencies,
+        ),
         kept_failed_cte_body(),
         requeue_closure_update(SKIP_KEPT, FORGET_STALE_UPSTREAM_MISS, "0"),
     )
@@ -383,6 +403,14 @@ crate::sql_fn! {
         budget = crate::sql::Budget::walk().buffers(900_000)
             .because("the same whole-closure walk PROMOTE_CLOSURE_QUERY pays for, taken only \
                       while the closure holds a failed shared build"),
+        flags = [Walk],
+        status_write = StatusWrite::build(BuildStatus::REQUEUE);
+
+    RESET_FAILED_IN_CLOSURE_SQL = reset_failed_in_closure_sql,
+        params = [EvaluationId, DerivationIds(64)],
+        tier = Walk,
+        budget = crate::sql::Budget::walk().buffers(900_000)
+            .because("the walk of REQUEUE_FAILED_CLOSURE_FRESH, started at the requested builds"),
         flags = [Walk],
         status_write = StatusWrite::build(BuildStatus::REQUEUE);
 

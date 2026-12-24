@@ -212,6 +212,10 @@ pub enum Transition {
     EvalStreamCompleted {
         evaluation: EvaluationId,
     },
+    BuildRequestDerivationsSaved {
+        evaluation: EvaluationId,
+        requested: Vec<DerivationId>,
+    },
     EvalFailed {
         evaluation: EvaluationId,
         error: String,

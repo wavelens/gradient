@@ -4,11 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::build_wait::{BuildOutcome, wait};
+use crate::build_wait::{BuildOutcome, closure_derivations, wait};
 use crate::session::{Session, SessionIdentity};
+use gradient_core::state_root::MAX_OPEN_REQUESTS_PER_CALLER;
 use gradient_db::Hold;
 use gradient_db::build_request_task::{acquire_task_lock, ensure_build_request_task};
-use gradient_db::lookup::by_id;
 use gradient_db::upload_reference_check::project_allowed_hashes;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_graph::derivation_closure_input_addressed_output_verification::{
@@ -26,12 +26,14 @@ use gradient_types::permissions::Permission;
 use gradient_types::*;
 use gradient_wire::types::DerivationOutput;
 use harmonia_protocol::log::LogMessage;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
     QueryOrder, Select, TransactionTrait,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use tokio::sync::OwnedSemaphorePermit;
 
 pub const BUILD_LOG_MESSAGE_BUFFER_SIZE_PER_SSH_CLIENT: usize = 4096;
 const RECORD_BATCH_SIZE: usize = 50;
@@ -373,8 +375,19 @@ async fn add(
         ..
     } = target;
     let mut added = add_batches(session, task, evaluation, closure, drv_paths).await;
-    if matches!(added, Ok(Added::Yes)) && ended(session, evaluation).await? {
-        added = Ok(Added::EvaluationEnded);
+    let mut requested = Vec::new();
+    if matches!(added, Ok(Added::Yes)) {
+        added = match closure_derivations(session, drv_paths).await {
+            Ok(found) => {
+                requested = found.into_keys().collect();
+                match set_updated_at_if_not_ended(session, evaluation).await {
+                    Ok(true) => Ok(Added::Yes),
+                    Ok(false) => Ok(Added::EvaluationEnded),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        };
     }
     drop(hold);
 
@@ -382,18 +395,26 @@ async fn add(
         session
             .handles
             .graph
-            .transition(Transition::EvalStreamCompleted { evaluation })
+            .transition(Transition::BuildRequestDerivationsSaved {
+                evaluation,
+                requested,
+            })
             .await?;
     }
     added
 }
 
-async fn ended(session: &Session, evaluation: EvaluationId) -> anyhow::Result<bool> {
-    Ok(
-        by_id::<EEvaluation, _>(&session.handles.db.web_db, evaluation)
-            .await?
-            .is_none_or(|e| EvaluationStatus::TERMINAL.contains(&e.status)),
-    )
+async fn set_updated_at_if_not_ended(
+    session: &Session,
+    evaluation: EvaluationId,
+) -> anyhow::Result<bool> {
+    let updated = EEvaluation::update_many()
+        .col_expr(CEvaluation::UpdatedAt, Expr::value(now()))
+        .filter(CEvaluation::Id.eq(evaluation))
+        .filter(CEvaluation::Status.is_not_in(EvaluationStatus::TERMINAL))
+        .exec(&session.handles.db.web_db)
+        .await?;
+    Ok(updated.rows_affected > 0)
 }
 
 async fn add_batches(
@@ -456,11 +477,42 @@ fn entry_point_name_for_requested_closure_entry(requested: &HashSet<&str>, path:
     base.strip_suffix(".drv").unwrap_or(base).to_owned()
 }
 
+async fn admit(session: &Session) -> anyhow::Result<OwnedSemaphorePermit> {
+    let handles = &session.handles;
+    let Some(open_request) = handles
+        .ssh_build_admission
+        .try_acquire_open_slot_for_key(session.owner.identity().uuid())
+    else {
+        anyhow::bail!(
+            "{} already has {MAX_OPEN_REQUESTS_PER_CALLER} open build requests. Start this build again after one of them has ended.",
+            session.owner.author_name()
+        );
+    };
+    let blocked = session
+        .upload_storage
+        .lock()
+        .await
+        .is_upload_blocked(
+            &handles.db.web_db,
+            &handles.db.wake,
+            session.project.id,
+            handles.db.config.cache.max_storage_gb,
+        )
+        .await?;
+    anyhow::ensure!(
+        !blocked,
+        "Project {} has no free storage for a new build. Delete stored paths first, or raise the storage limit of its caches or of the instance.",
+        session.project.name
+    );
+    Ok(open_request)
+}
+
 pub async fn run(
     session: &Session,
     drv_paths: &[String],
     log: impl Fn(LogMessage) + Send + Sync,
 ) -> anyhow::Result<BuildOutcome> {
+    let _open_request = admit(session).await?;
     let started = start(session, drv_paths).await?;
     log(LogMessage::message(format!(
         "Gradient evaluation {}",
@@ -1521,5 +1573,48 @@ mod tests {
     #[test]
     fn drv_names_drop_the_hash_and_suffix() {
         assert_eq!(drv_name(&path("hello-2.12")), "hello-2.12");
+    }
+
+    #[tokio::test]
+    async fn too_many_open_build_requests_of_one_caller_are_refused() {
+        let session = session(empty_db()).await;
+        let caller = session.owner.identity().uuid();
+        let _open: Vec<_> = (0..MAX_OPEN_REQUESTS_PER_CALLER)
+            .map(|_| {
+                session
+                    .handles
+                    .ssh_build_admission
+                    .try_acquire_open_slot_for_key(caller)
+                    .expect("a free slot")
+            })
+            .collect();
+
+        let e = admit(&session).await.expect_err("no free slot");
+        assert!(e.to_string().contains("open build requests"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_build_request_is_refused_while_all_caches_are_full() {
+        let full = gradient_entity::cache::Model {
+            max_storage_gb: 1,
+            ..gradient_fixtures::rows::cache()
+        };
+        let db = mock_db()
+            .append_query_results([vec![gradient_fixtures::rows::project_cache_link(
+                gradient_types::ids::ProjectCacheId::now_v7(),
+                gradient_fixtures::rows::project().id,
+                full.id,
+                gradient_entity::project_cache::CacheSubscriptionMode::ReadWrite,
+            )]])
+            .append_query_results([vec![full]])
+            .append_query_results([[std::collections::BTreeMap::from([(
+                "total".to_owned(),
+                sea_orm::Value::BigInt(Some(1024 * 1024 * 1024)),
+            )])]])
+            .into_connection();
+        let session = session(db).await;
+
+        let e = admit(&session).await.expect_err("no free storage");
+        assert!(e.to_string().contains("no free storage"), "{e}");
     }
 }

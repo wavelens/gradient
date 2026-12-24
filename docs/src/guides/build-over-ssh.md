@@ -94,6 +94,8 @@ nix.gradient-ssh = {
 - All build requests from a user or project key share one evaluation in the project's **Build Requests** task. Multiple SSH connections use the same evaluation.
 - New requests add their entry points to the evaluation already running for that user or key.
 - Once the evaluation has finished, further requests start a new one.
+- New requests restart only the failed builds they need. Failed builds from earlier requests in the same evaluation stay failed.
+- The server can refuse a build request if project storage is full or the user or key already reached 256 unfinished requests.
 - Builds continue after a disconnect. Evaluations finish together with their last build.
 - The Nix output lists missing systems as long as no connected worker can build them.
 - Aborting an evaluation fails every unfinished build with an error, e.g. after [5 minutes without a matching worker](../concepts/evaluations-and-builds.md).

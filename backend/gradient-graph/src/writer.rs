@@ -28,7 +28,7 @@ use gradient_db::store_path_content_variant_trust::request_unsigned_signature_ba
 use gradient_db::{DbContext, StepIsolation};
 use gradient_entity::StorePath;
 use gradient_types::ids::{CacheId, WorkerConnectionId};
-use gradient_types::{DerivationBuildId, DerivationId, EvaluationId};
+use gradient_types::{DerivationBuildId, DerivationId};
 use gradient_util::supervision::SupervisorHealth;
 use gradient_util::telemetry::{STATS, metric};
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
@@ -274,7 +274,7 @@ enum QueuedMaintenanceWork {
     Demote(Demotion, Reply<DemoteReport>),
     Gc(GcRequest, Reply<GcReport>),
     RepairBuildGraphChunk {
-        evaluation: EvaluationId,
+        scope: RepairScope,
         step: RepairStep,
         failure_count: u32,
         earlier_repair_report: RepairReport,
@@ -503,17 +503,25 @@ fn handle_graph_message(
                 }
             }
             GraphMsg::Transition(Transition::EvalStreamCompleted { evaluation }, reply) => {
-                queue_maintenance_work(
+                queue_repair_after_builds_were_saved(
                     &myself,
                     st,
-                    QueuedMaintenanceWork::RepairBuildGraphChunk {
-                        evaluation,
-                        step: RepairStep::RequeueFailedClosureBuilds,
-                        failure_count: 0,
-                        earlier_repair_report: RepairReport::default(),
-                        reply,
-                    },
+                    RepairScope::Eval(evaluation),
+                    reply,
                 );
+            }
+            GraphMsg::Transition(
+                Transition::BuildRequestDerivationsSaved {
+                    evaluation,
+                    requested,
+                },
+                reply,
+            ) => {
+                let scope = RepairScope::RestartRequested {
+                    evaluation,
+                    requested,
+                };
+                queue_repair_after_builds_were_saved(&myself, st, scope, reply);
             }
             GraphMsg::Transition(
                 t @ (Transition::EvalFailed { .. }
@@ -567,6 +575,25 @@ fn handle_graph_message(
         Ok(())
     }
     .boxed()
+}
+
+fn queue_repair_after_builds_were_saved(
+    myself: &ActorRef<GraphMsg>,
+    st: &mut GraphState,
+    scope: RepairScope,
+    reply: Reply<TransitionReport>,
+) {
+    queue_maintenance_work(
+        myself,
+        st,
+        QueuedMaintenanceWork::RepairBuildGraphChunk {
+            scope,
+            step: RepairStep::RequeueFailedClosureBuilds,
+            failure_count: 0,
+            earlier_repair_report: RepairReport::default(),
+            reply,
+        },
+    );
 }
 
 fn queue_maintenance_work(
@@ -636,34 +663,27 @@ async fn run_next_maintenance_work(st: &mut GraphState) {
             let _ = reply.send(collect_garbage(st, request).await);
         }
         QueuedMaintenanceWork::RepairBuildGraphChunk {
-            evaluation,
+            scope,
             step,
             failure_count,
             earlier_repair_report,
             reply,
         } => {
-            run_repair_step(
-                st,
-                evaluation,
-                step,
-                failure_count,
-                earlier_repair_report,
-                reply,
-            )
-            .await;
+            run_repair_step(st, scope, step, failure_count, earlier_repair_report, reply).await;
         }
     }
 }
 
 async fn run_repair_step(
     st: &mut GraphState,
-    evaluation: EvaluationId,
+    scope: RepairScope,
     step: RepairStep,
     failure_count: u32,
     earlier_repair_report: RepairReport,
     reply: Reply<TransitionReport>,
 ) {
-    let (current, earlier) = (&step, &earlier_repair_report);
+    let evaluation = scope.evaluation();
+    let (current, earlier, repaired) = (&step, &earlier_repair_report, &scope);
     let result = transact(
         &st.ctx,
         GraphWriterTransactionLimits::for_maintenance_unit("repair_build_graph_chunk"),
@@ -673,13 +693,7 @@ async fn run_repair_step(
                 anyhow::bail!("injected repair step failure");
             }
             let mut report = earlier.clone();
-            let next = next_repair_step(
-                &scoped,
-                RepairScope::Eval(evaluation),
-                current.clone(),
-                &mut report,
-            )
-            .await?;
+            let next = next_repair_step(&scoped, repaired, current.clone(), &mut report).await?;
             if next.is_none() {
                 transition::settle_evaluation_after_repair(&scoped, evaluation).await?;
             }
@@ -692,14 +706,14 @@ async fn run_repair_step(
         Ok((Some(next), report)) => st
             .maintenance_work_waiting_behind_foreground_messages
             .push_back(QueuedMaintenanceWork::RepairBuildGraphChunk {
-                evaluation,
+                scope,
                 step: next,
                 failure_count,
                 earlier_repair_report: report,
                 reply,
             }),
         Ok((None, report)) => {
-            log_repair_progress(RepairScope::Eval(evaluation), &report);
+            log_repair_progress(&scope, &report);
             let _ = reply.send(Ok(TransitionReport::default()));
         }
         Err(e) if failure_count < MAX_REPAIR_STEP_RETRIES => {
@@ -710,7 +724,7 @@ async fn run_repair_step(
             );
             st.maintenance_work_waiting_behind_foreground_messages
                 .push_back(QueuedMaintenanceWork::RepairBuildGraphChunk {
-                    evaluation,
+                    scope,
                     step,
                     failure_count: failure_count + 1,
                     earlier_repair_report,
@@ -723,13 +737,20 @@ async fn run_repair_step(
                 error = format!("{e:#}"),
                 "The repair step failed too many times after the evaluation stream ended. The graph writer can run the whole repair in one transaction instead."
             );
+            let retry_in_one_transaction = match scope {
+                RepairScope::RestartRequested {
+                    evaluation,
+                    requested,
+                } => Transition::BuildRequestDerivationsSaved {
+                    evaluation,
+                    requested,
+                },
+                scope => Transition::EvalStreamCompleted {
+                    evaluation: scope.evaluation(),
+                },
+            };
             let _ = reply.send(
-                apply_transition(
-                    &st.ctx,
-                    st.health.as_deref(),
-                    Transition::EvalStreamCompleted { evaluation },
-                )
-                .await,
+                apply_transition(&st.ctx, st.health.as_deref(), retry_in_one_transaction).await,
             );
         }
     }
@@ -2273,7 +2294,8 @@ mod tests {
         let paths: Vec<String> = (0..3)
             .map(|i| format!("/nix/store/{i:0>32}-deadlock-{i}.drv"))
             .collect();
-        let mut fixture = gradient_fixtures::shape::shape().evaluation(EvaluationId::now_v7());
+        let mut fixture =
+            gradient_fixtures::shape::shape().evaluation(gradient_types::EvaluationId::now_v7());
         for path in &paths {
             fixture = fixture
                 .derivation(path)

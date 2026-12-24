@@ -13,17 +13,22 @@ use gradient_types::{DerivationId, EvaluationId};
 use sea_orm::DbErr;
 use tracing::debug;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RepairScope {
     Eval(EvaluationId),
     Unstick(EvaluationId),
     Retry(EvaluationId),
+    RestartRequested {
+        evaluation: EvaluationId,
+        requested: Vec<DerivationId>,
+    },
 }
 
 impl RepairScope {
     pub fn evaluation(&self) -> EvaluationId {
         match self {
             RepairScope::Eval(id) | RepairScope::Unstick(id) | RepairScope::Retry(id) => *id,
+            RepairScope::RestartRequested { evaluation, .. } => *evaluation,
         }
     }
 }
@@ -71,13 +76,13 @@ pub async fn repair_build_graph(
 
     let mut step = Some(RepairStep::RequeueFailedClosureBuilds);
     while let Some(current) = step {
-        step = next_repair_step(ctx, scope, current, &mut report).await?;
+        step = next_repair_step(ctx, &scope, current, &mut report).await?;
     }
-    log_repair_progress(scope, &report);
+    log_repair_progress(&scope, &report);
     Ok(report)
 }
 
-pub fn log_repair_progress(scope: RepairScope, report: &RepairReport) {
+pub fn log_repair_progress(scope: &RepairScope, report: &RepairReport) {
     if !report.is_noop() {
         debug!(
             ?scope,
@@ -93,7 +98,7 @@ pub fn log_repair_progress(scope: RepairScope, report: &RepairReport) {
 
 pub async fn next_repair_step(
     ctx: &DbContext,
-    scope: RepairScope,
+    scope: &RepairScope,
     step: RepairStep,
     report: &mut RepairReport,
 ) -> Result<Option<RepairStep>, DbErr> {
