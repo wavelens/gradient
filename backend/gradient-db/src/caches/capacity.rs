@@ -14,6 +14,7 @@ use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelec
 use std::time::{Duration, Instant};
 
 pub const STORAGE_HEADROOM_BYTES: i64 = 10 * 1024 * 1024;
+const ASSUMED_COMPRESSION_FACTOR: u64 = 3;
 const FREE_BYTES_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(60);
 pub const UPLOAD_STORAGE_LIMIT_ERROR: &str = "Your uploads reached the storage limit per user, and this upload does not fit. Delete stored paths from your caches first. Deleted paths count until the next clean-up, up to a day after the upload.";
 
@@ -31,6 +32,10 @@ pub fn admission_bytes(kind: NarStoreKind, declared_file_size: u64, nar_size: u6
         NarStoreKind::NixStore => nar_size,
         NarStoreKind::File | NarStoreKind::S3 => declared_file_size,
     }
+}
+
+pub fn estimate_stored_bytes(kind: NarStoreKind, nar_size: u64) -> u64 {
+    admission_bytes(kind, nar_size / ASSUMED_COMPRESSION_FACTOR, nar_size)
 }
 
 const BYTES_PER_GB: i64 = 1024 * 1024 * 1024;
@@ -621,6 +626,8 @@ mod tests {
         assert_eq!(admission_bytes(NarStoreKind::NixStore, 10, 1000), 1000);
         assert_eq!(admission_bytes(NarStoreKind::File, 10, 1000), 10);
         assert_eq!(admission_bytes(NarStoreKind::S3, 10, 1000), 10);
+        assert_eq!(estimate_stored_bytes(NarStoreKind::NixStore, 900), 900);
+        assert_eq!(estimate_stored_bytes(NarStoreKind::S3, 900), 300);
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use gradient_db::cache_paths::project_write_caches;
 use gradient_db::caches::capacity::FreeBytesForUploads;
 use gradient_db::eval_cache::{EvalCacheStoreRowKey, record_segment};
-use gradient_db::exec_jobs::{continuations, outputs};
+use gradient_db::exec_jobs::{attempts, continuations, outputs};
 use gradient_db::store_path_content_variant_trust::{
     ProvenWorkerCredentialIds, find_worker_credentials_for_project_job,
 };
@@ -89,16 +89,23 @@ impl CommittedUpload {
 /// recorded it, and a second upload of the path is waiting instead of overwriting the object.
 #[tracing::instrument(name = "upload_commit", level = "debug", skip_all)]
 pub(super) async fn run(c: Commit) {
-    let placed = map_upload_metadata_to_stored_form_and_place_upload(
-        &c.handles.db,
-        c.project,
-        &c.key,
-        &c.object,
-        c.transfer,
-        &c.metadata,
-        c.server_granted_upload_size_bytes,
-    )
-    .await;
+    let object = c.object.to_upload_object();
+    let open = ensure_upload_attempt_open(&c.handles.db.worker_db, &object, c.dispatched_job).await;
+    let placed = match open {
+        Ok(()) => {
+            map_upload_metadata_to_stored_form_and_place_upload(
+                &c.handles.db,
+                c.project,
+                &c.key,
+                &c.object,
+                c.transfer,
+                &c.metadata,
+                c.server_granted_upload_size_bytes,
+            )
+            .await
+        }
+        Err(outcome) => Err(outcome),
+    };
     let outcome = match placed {
         Ok((stated, placement)) => {
             let mut permit = c.permit;
@@ -113,7 +120,7 @@ pub(super) async fn run(c: Commit) {
             let outcome = record(
                 &c.handles,
                 c.segment_cache,
-                &c.object.to_upload_object(),
+                &object,
                 &c.metadata,
                 stated.as_ref(),
                 placement,
@@ -168,7 +175,9 @@ async fn map_upload_metadata_to_stored_form_and_place_upload(
             .map_err(|e| rejected(unmapped_project(&e)))?;
         let (stated, client_original_store_path) =
             check_nar_upload_metadata_and_map_to_stored_form(&mapper, object, sent)?;
-        ensure_nar_fits_free_storage(db, project, sent).await?;
+        if matches!(sent, UploadMetadata::Nar(meta) if meta.nar_size > server_granted_upload_size_bytes) {
+            ensure_nar_fits_free_storage(db, project, sent).await?;
+        }
         let placement = place(
             db,
             key,
@@ -398,6 +407,11 @@ async fn record(
     placement: UploadPlacementResult,
     worker: &NarUploadWorkerSession<'_>,
 ) -> UploadOutcome {
+    if let Err(outcome) =
+        ensure_upload_attempt_open(&handles.db.worker_db, object, worker.dispatched_job).await
+    {
+        return outcome;
+    }
     match (object, metadata, placement, segment_cache) {
         (
             UploadObject::Nar { store_path },
@@ -674,6 +688,26 @@ async fn place_eval_cache(
 fn exec_job_id(job: &str) -> Result<ExecJobId, UploadOutcome> {
     job.parse()
         .map_err(|_| rejected(format!("malformed exec job id {job}")))
+}
+
+async fn ensure_upload_attempt_open(
+    db: &WorkerDb,
+    object: &UploadObject,
+    uploader: Option<DispatchedJobId>,
+) -> Result<(), UploadOutcome> {
+    let UploadObject::ExecOutput { job, .. } = object else {
+        return Ok(());
+    };
+    let open = attempts::open_of_job(db, exec_job_id(job)?)
+        .await
+        .map_err(|e| retry(format!("loading the open attempt of exec job {job}: {e}")))?;
+    if open.is_some_and(|attempt| Some(attempt.assignment_id) == uploader) {
+        Ok(())
+    } else {
+        Err(rejected(format!(
+            "The attempt of exec job {job} that made this output has ended."
+        )))
+    }
 }
 
 async fn place_exec_output(
@@ -1792,7 +1826,7 @@ mod tests {
             peer_id: "w1".into(),
             request_id: 1,
             project: ProjectId::nil(),
-            dispatched_job: None,
+            dispatched_job: Some(DispatchedJobId::nil()),
             fork_evaluation_id: None,
             active: ActiveJobs::default(),
             job_id: "build:1".into(),
@@ -1830,10 +1864,47 @@ mod tests {
         }
     }
 
+    fn open_attempt() -> [Vec<gradient_types::MExecJobAttempt>; 1] {
+        [vec![gradient_types::MExecJobAttempt {
+            assignment_id: DispatchedJobId::nil(),
+            ..Default::default()
+        }]]
+    }
+
+    #[tokio::test]
+    async fn an_output_of_an_ended_attempt_is_refused_and_not_stored() {
+        let mut newer = open_attempt();
+        newer[0][0].assignment_id = DispatchedJobId::now_v7();
+        for attempts in [[Vec::new()], newer] {
+            let state = test_state(mock_db().append_query_results(attempts).into_connection());
+            let job = ExecJobId::now_v7();
+
+            let outcome = commit_exec_output(&state, job, &[7u8; 64], 64).await;
+
+            let UploadOutcome::Rejected { reason } = outcome else {
+                panic!("expected a rejection, got {outcome:?}")
+            };
+            assert!(reason.contains("has ended"), "{reason}");
+            assert!(
+                state
+                    .nar_storage
+                    .get_exec_output(job.into_inner(), "model/w.bin", 64)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "nothing is adopted"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn commit_rejects_exec_job_output_file_staged_length_larger_than_granted_size_and_stores_nothing()
      {
-        let state = test_state(empty_db());
+        let state = test_state(
+            mock_db()
+                .append_query_results(open_attempt())
+                .into_connection(),
+        );
         let job = ExecJobId::now_v7();
         let body = [7u8; 64];
 
@@ -1859,6 +1930,8 @@ mod tests {
         let state = test_state(
             mock_db()
                 .append_exec_results([gradient_fixtures::mock::exec_ok()])
+                .append_query_results(open_attempt())
+                .append_query_results(open_attempt())
                 .into_connection(),
         );
         let job = ExecJobId::now_v7();

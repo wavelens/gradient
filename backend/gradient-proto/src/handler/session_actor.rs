@@ -609,11 +609,7 @@ impl Actor for SessionActor {
         st.upload_sweep_loop_task.abort();
         st.dispatch_task.abort();
         for granted in st.uploads.table.drain_granted() {
-            let db = st.handles.db.clone();
-            st.handles
-                .db
-                .shutdown
-                .spawn(async move { abandon_transfer(&db, granted).await });
+            abandon_transfer(&st.handles.db, granted).await;
         }
         st.job_events.finish().await;
         st.scheduler.guest_channels.close_worker(&st.peer_id);

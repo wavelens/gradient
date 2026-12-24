@@ -86,6 +86,17 @@ pub async fn one<C: ConnectionTrait>(
         .await
 }
 
+pub async fn delete_by_path<C: ConnectionTrait>(
+    db: &C,
+    job: ExecJobId,
+    path: &str,
+) -> Result<(), DbErr> {
+    EExecJobOutput::delete_by_id((job, path.to_owned()))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 pub async fn jobs_of_evaluations<C: ConnectionTrait>(
     db: &C,
     evaluations: &[EvaluationId],

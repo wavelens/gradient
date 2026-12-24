@@ -79,6 +79,21 @@ impl AdmissionCore {
         self.queues.iter().map(|(s, q)| (*s, q.len())).collect()
     }
 
+    pub fn contains_request(&self, session: SessionId, id: u64) -> bool {
+        let key = (session, id);
+        self.granted.contains_key(&key)
+            || self.budget_returned.contains_key(&key)
+            || self
+                .queues
+                .get(&session)
+                .is_some_and(|queue| queue.iter().any(|r| r.id == id))
+            || self
+                .followers
+                .values()
+                .flatten()
+                .any(|r| r.session == session && r.id == id)
+    }
+
     pub fn enqueue(&mut self, request: Request) -> Vec<Request> {
         self.push_back(request);
         self.pump()
@@ -343,6 +358,23 @@ mod tests {
 
     fn core(concurrency: usize, bytes: u64) -> AdmissionCore {
         AdmissionCore::new(Limits { concurrency, bytes })
+    }
+
+    #[test]
+    fn a_request_is_known_until_its_upload_ended() {
+        let mut c = core(1, 10 * GIB);
+        c.enqueue(req(1, 1, "a", 1));
+        c.enqueue(req(1, 2, "b", 1));
+        c.enqueue(req(2, 1, "a", 1));
+        assert!(c.contains_request(1, 1) && c.contains_request(1, 2) && c.contains_request(2, 1));
+        assert!(!c.contains_request(2, 2));
+
+        c.release_budget(1, 1);
+        assert!(c.contains_request(1, 1), "the upload is not recorded yet");
+        c.release(1, 1);
+        assert!(!c.contains_request(1, 1));
+        c.cancel(2, 1);
+        assert!(!c.contains_request(2, 1));
     }
 
     #[test]

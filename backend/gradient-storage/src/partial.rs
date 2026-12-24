@@ -10,8 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
-use harmonia_utils_hash::{Algorithm, Context as HashContext, Sha256};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 static CLAIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -24,7 +23,6 @@ pub struct PartialStore {
 pub struct StagedFile {
     pub path: PathBuf,
     pub len: u64,
-    pub sha256: [u8; 32],
     pub bytes: Option<Bytes>,
 }
 
@@ -32,8 +30,6 @@ pub struct PartialWriter {
     file: tokio::fs::File,
     path: PathBuf,
     len: u64,
-    hasher: HashContext,
-    pending_prefix: u64,
     resumed: bool,
     retained: Option<BytesMut>,
     retain_up_to: u64,
@@ -60,13 +56,11 @@ impl PartialWriter {
             );
         }
 
-        self.hash_prefix().await?;
         self.file
             .write_all(data)
             .await
             .context("write partial chunk")?;
         self.file.flush().await.context("flush partial chunk")?;
-        self.hasher.update(data);
         if let Some(buf) = self.retained.as_mut() {
             if self.len + data.len() as u64 > self.retain_up_to {
                 self.retained = None;
@@ -80,50 +74,21 @@ impl PartialWriter {
     }
 
     pub async fn finish(mut self) -> Result<StagedFile> {
-        self.hash_prefix().await?;
         self.file.flush().await.context("flush partial")?;
         self.file
             .sync_data()
             .await
             .context("Sync partial data to disk")?;
-        let digest = Sha256::try_from(self.hasher.finish())
-            .map_err(|_| anyhow::anyhow!("sha256 finalize produced a non-sha256 digest"))?;
         Ok(StagedFile {
             path: self.path,
             len: self.len,
-            sha256: *digest.digest_bytes(),
             bytes: self.retained.map(BytesMut::freeze),
         })
     }
 
-    async fn hash_prefix(&mut self) -> Result<()> {
-        if self.pending_prefix == 0 {
-            return Ok(());
-        }
-
-        self.file
-            .seek(SeekFrom::Start(0))
-            .await
-            .context("seek partial start")?;
-        let mut buf = vec![0u8; 1 << 20];
-        loop {
-            let n = self
-                .file
-                .read(&mut buf)
-                .await
-                .context("rehash partial prefix")?;
-            if n == 0 {
-                break;
-            }
-            self.hasher.update(&buf[..n]);
-        }
-
-        self.file
-            .seek(SeekFrom::End(0))
-            .await
-            .context("seek partial end")?;
-        self.pending_prefix = 0;
-        Ok(())
+    pub async fn discard(self) -> Result<()> {
+        remove_if_present(&self.path).await?;
+        remove_if_present(&self.path.with_extension("token")).await
     }
 }
 
@@ -215,8 +180,6 @@ impl PartialStore {
             file,
             path,
             len: resume_from,
-            hasher: HashContext::new(Algorithm::SHA256),
-            pending_prefix: resume_from,
             resumed: resume_from > 0,
             retained: (resume_from == 0 && retain_up_to > 0).then(BytesMut::new),
             retain_up_to,
@@ -490,22 +453,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writer_hashes_what_it_writes_and_finish_reports_it() {
+    async fn writer_writes_chunks_and_finish_reports_the_file() {
         let (_d, s) = store();
         let mut w = s.open_writer("peer/job/hash", "tok", 0, 0).await.unwrap();
         w.append(0, b"hello ").await.unwrap();
         w.append(6, b"world").await.unwrap();
         let staged = w.finish().await.unwrap();
         assert_eq!(staged.len, 11);
-        assert_eq!(
-            &staged.sha256,
-            Sha256::digest(b"hello world").digest_bytes()
-        );
         assert_eq!(tokio::fs::read(&staged.path).await.unwrap(), b"hello world");
     }
 
     #[tokio::test]
-    async fn resuming_rehashes_the_existing_prefix() {
+    async fn resuming_appends_to_the_received_bytes() {
         let (_d, s) = store();
         let mut w = s.open_writer("k", "tok", 0, 0).await.unwrap();
         w.append(0, b"hello ").await.unwrap();
@@ -515,14 +474,11 @@ mod tests {
         let mut w = s.open_writer("k", "tok", received, 0).await.unwrap();
         w.append(6, b"world").await.unwrap();
         let staged = w.finish().await.unwrap();
-        assert_eq!(
-            &staged.sha256,
-            Sha256::digest(b"hello world").digest_bytes()
-        );
+        assert_eq!(tokio::fs::read(&staged.path).await.unwrap(), b"hello world");
     }
 
     #[tokio::test]
-    async fn a_resume_with_no_new_bytes_still_reports_the_prefix_hash() {
+    async fn a_resume_with_no_new_bytes_keeps_the_received_bytes() {
         let (_d, s) = store();
         let mut w = s.open_writer("k", "tok", 0, 0).await.unwrap();
         w.append(0, b"hello world").await.unwrap();
@@ -537,10 +493,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(staged.len, 11);
-        assert_eq!(
-            &staged.sha256,
-            Sha256::digest(b"hello world").digest_bytes()
-        );
+        assert_eq!(tokio::fs::read(&staged.path).await.unwrap(), b"hello world");
     }
 
     #[tokio::test]

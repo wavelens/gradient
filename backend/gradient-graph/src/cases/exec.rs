@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use gradient_db::exec_jobs::continuations;
+use gradient_db::exec_jobs::{continuations, outputs};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
 use gradient_entity::exec_job_attempt::AttemptEndReason;
@@ -16,7 +16,7 @@ use gradient_entity::{
 };
 use gradient_fixtures::shape::shape;
 use gradient_types::exec::{ExecSpec, exec_image_attr};
-use gradient_wire::types::{BuildFailureKind, DiscoveredDerivation};
+use gradient_wire::types::{BuildFailureKind, DiscoveredDerivation, TREE_PATCH_OUTPUT};
 
 use super::{A, A_OUT, B, B_OUT, Case, drv, nar, with_attr, with_output, with_references};
 use crate::messages::{
@@ -1078,6 +1078,30 @@ async fn a_dispatched_attempt_gets_one_token_and_its_end_revokes_it() {
         vec![("h1".to_owned(), true), ("h2".to_owned(), true)],
         "after 3: every token is revoked"
     );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_new_attempt_starts_without_the_tree_patch_of_the_last_one() {
+    let (case, e1) = queued_case(with_retries(1)).await;
+    let exec_job = job(&case, e1).await.id;
+    let first = assign(&case, e1, 1, 5).await;
+    for path in [TREE_PATCH_OUTPUT, "model.bin"] {
+        outputs::upsert(&case.db.connection(), exec_job, path, 3, "")
+            .await
+            .expect("the output is recorded");
+    }
+
+    end_attempt(&case, first, AttemptEndReason::Lost).await;
+    assign(&case, e1, 2, 5).await;
+
+    let paths: Vec<String> = outputs::of_job(&case.db.connection(), exec_job)
+        .await
+        .expect("the outputs load")
+        .into_iter()
+        .map(|output| output.path)
+        .collect();
+    assert_eq!(paths, vec!["model.bin".to_owned()]);
     case.finish().await;
 }
 

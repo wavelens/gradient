@@ -177,13 +177,18 @@ pub struct AdmissionSession {
 }
 
 impl AdmissionSession {
-    pub fn request(&self, id: u64, object: ObjectKey, size: u64, priority: bool) {
+    pub fn request(&self, id: u64, object: ObjectKey, size: u64, priority: bool) -> bool {
         let session = self.id;
-        self.admission
-            .enqueued_at
-            .lock()
-            .insert((session, id), Instant::now());
+        let mut accepted = false;
         self.admission.apply(|core| {
+            if core.contains_request(session, id) {
+                return Vec::new();
+            }
+            accepted = true;
+            self.admission
+                .enqueued_at
+                .lock()
+                .insert((session, id), Instant::now());
             core.enqueue(Request {
                 session,
                 id,
@@ -192,6 +197,7 @@ impl AdmissionSession {
                 priority,
             })
         });
+        accepted
     }
 
     pub fn cancel(&self, id: u64) {

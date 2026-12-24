@@ -10,7 +10,9 @@ use anyhow::Result;
 use chrono::NaiveDateTime;
 use gradient_db::DbContext;
 use gradient_db::exec_jobs::run_again::{self, RunRefusal};
-use gradient_db::exec_jobs::{attempts, continuations, nodes, phases, reads, settle, tokens};
+use gradient_db::exec_jobs::{
+    attempts, continuations, nodes, outputs, phases, reads, settle, tokens,
+};
 use gradient_db::status::{check_evaluation_done, reopen_evaluation_for_exec_job};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
@@ -18,6 +20,7 @@ use gradient_entity::exec_job_attempt::AttemptEndReason;
 use gradient_types::events::exec_job::Reported;
 use gradient_types::ids::{DispatchedJobId, EvaluationId, ExecJobAttemptId, ExecJobId};
 use gradient_types::{EEvaluation, MExecJob, MExecJobAttempt};
+use gradient_wire::types::TREE_PATCH_OUTPUT;
 use sea_orm::EntityTrait;
 use tracing::info;
 
@@ -118,6 +121,7 @@ pub(crate) async fn assigned(ctx: &DbContext, assignment: Assignment) -> Result<
     }
 
     continuations::forget_recorded(&ctx.worker_db, assignment.exec_job).await?;
+    outputs::delete_by_path(&ctx.worker_db, assignment.exec_job, TREE_PATCH_OUTPUT).await?;
     tokens::insert(
         &ctx.worker_db,
         assignment.attempt,
