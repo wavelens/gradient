@@ -28,6 +28,7 @@ use crate::cluster::Membership;
 use crate::exec_secrets::{SecretResolutionError, resolve_secret_names, secret_refusal};
 use crate::jobs::{ExecAssignment, PendingExecJob, PendingJob, exec_job_key};
 use crate::pending_job_input_store_paths::build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping;
+use crate::unplaceable_exec_jobs::unplaceable_job_message;
 use gradient_entity::store_path_mapping::StorePathMapper;
 
 pub(crate) struct ExecDispatch {
@@ -60,7 +61,7 @@ pub(crate) async fn assign_exec_jobs(scheduler: &Scheduler) -> anyhow::Result<()
     let rows = dispatch::queued_untracked(&scheduler.db.worker_db).await?;
     let keys: Vec<String> = rows.iter().map(|row| exec_job_key(row.job.id)).collect();
     let untracked: HashSet<String> = scheduler.untracked(keys).await.into_iter().collect();
-    let workers = scheduler.board_workers().await?;
+    let workers = scheduler.all_connected_workers().await?;
     let api_url = scheduler.db.config.server.serve_url.clone();
     let program_outputs = DerivationPathAndOutputPathsByDerivationId::load(
         &scheduler.db.worker_db,
@@ -104,12 +105,13 @@ pub(crate) async fn assign_exec_jobs(scheduler: &Scheduler) -> anyhow::Result<()
         let requirement = pending
             .spec
             .requirement_on(&pending.architecture, &ExecDefaults::default());
-        if let Some(refusal) = secret_refusal(
+        let secret_refusal = secret_refusal(
             &requirement,
             &pending.secrets,
             &project_workers,
             row.project,
-        ) {
+        );
+        if let Some(refusal @ SecretResolutionError::TwoSources { .. }) = &secret_refusal {
             fail_queued_job(scheduler, &row, &key, tracked, refusal.to_string()).await?;
             continue;
         }
@@ -118,8 +120,11 @@ pub(crate) async fn assign_exec_jobs(scheduler: &Scheduler) -> anyhow::Result<()
         let reason = exec_waiting_reason(&pending, &caps);
         if let Some(message) = scheduler.unplaceable_exec_jobs.overdue(
             row.job.id,
-            reason.as_ref(),
-            row.wait_for_workers,
+            unplaceable_job_message(
+                secret_refusal.as_ref(),
+                reason.as_ref(),
+                row.wait_for_workers,
+            ),
             now,
         ) {
             fail_queued_job(scheduler, &row, &key, tracked, message).await?;
@@ -154,6 +159,7 @@ pub(crate) fn caps_of(worker: &WorkerInfo) -> WorkerCaps {
         system_features: worker.system_features.clone(),
         capabilities: worker.capabilities.clone(),
         exec: worker.exec.clone(),
+        zone: worker.zone.clone(),
         ..WorkerCaps::default()
     }
 }
@@ -299,6 +305,10 @@ async fn queued_job(
         Ok(names) => {
             pending.secrets = names;
             Ok(Some(pending))
+        }
+        Err(SecretResolutionError::Database(error)) => {
+            warn!(%error, %key, "secret names of an exec job not read; the next pass reads them again");
+            Ok(None)
         }
         Err(refusal) => {
             fail_queued_job(scheduler, row, key, false, refusal.to_string()).await?;

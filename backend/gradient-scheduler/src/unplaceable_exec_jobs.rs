@@ -11,6 +11,7 @@ use chrono::NaiveDateTime;
 use gradient_types::{EvalCapability, ExecJobId, WaitingReason};
 use gradient_util::sync::Mutex;
 
+use crate::exec_secrets::SecretResolutionError;
 use crate::unbuildable::UNBUILDABLE_GRACE_SECS;
 
 #[derive(Debug, Default, Clone)]
@@ -26,12 +27,11 @@ impl UnplaceableExecJobs {
     pub(crate) fn overdue(
         &self,
         job: ExecJobId,
-        reason: Option<&WaitingReason>,
-        waits: bool,
+        missing: Option<String>,
         now: NaiveDateTime,
     ) -> Option<String> {
         let mut jobs = self.0.lock();
-        let Some(missing) = reason.and_then(missing_workers) else {
+        let Some(missing) = missing else {
             jobs.remove(&job);
             return None;
         };
@@ -46,12 +46,7 @@ impl UnplaceableExecJobs {
             };
         }
 
-        (!waits && (now - entry.since).num_seconds() >= UNBUILDABLE_GRACE_SECS).then(|| {
-            format!(
-                "{}. Enable waiting for workers on the task to wait instead.",
-                entry.missing
-            )
-        })
+        ((now - entry.since).num_seconds() >= UNBUILDABLE_GRACE_SECS).then(|| entry.missing.clone())
     }
 
     pub(crate) fn retain(&self, queued: &HashSet<ExecJobId>) {
@@ -64,6 +59,23 @@ impl UnplaceableExecJobs {
             entry.since -= by;
         }
     }
+}
+
+pub(crate) fn unplaceable_job_message(
+    secret_refusal: Option<&SecretResolutionError>,
+    reason: Option<&WaitingReason>,
+    waits_for_workers: bool,
+) -> Option<String> {
+    if waits_for_workers {
+        return None;
+    }
+    if let Some(refusal) = secret_refusal {
+        return Some(refusal.to_string());
+    }
+    let missing = missing_workers(reason?)?;
+    Some(format!(
+        "{missing}. Enable waiting for workers on the task to wait instead."
+    ))
 }
 
 fn missing_workers(reason: &WaitingReason) -> Option<String> {
@@ -124,9 +136,16 @@ mod tests {
     fn a_job_no_worker_can_run_is_overdue_after_the_grace() {
         let jobs = UnplaceableExecJobs::default();
         let job = ExecJobId::now_v7();
-        assert_eq!(jobs.overdue(job, Some(&ssh()), false, after(0)), None);
         assert_eq!(
-            jobs.overdue(job, Some(&ssh()), false, after(UNBUILDABLE_GRACE_SECS)),
+            jobs.overdue(
+                job,
+                unplaceable_job_message(None, Some(&ssh()), false),
+                after(0)
+            ),
+            None
+        );
+        assert_eq!(
+            jobs.overdue(job, unplaceable_job_message(None, Some(&ssh()), false), after(UNBUILDABLE_GRACE_SECS)),
             Some(
                 "No connected worker offers ssh. Enable waiting for workers on the task to wait instead."
                     .to_owned()
@@ -153,9 +172,17 @@ mod tests {
     fn a_task_waiting_for_workers_keeps_the_job() {
         let jobs = UnplaceableExecJobs::default();
         let job = ExecJobId::now_v7();
-        jobs.overdue(job, Some(&ssh()), true, after(0));
+        jobs.overdue(
+            job,
+            unplaceable_job_message(None, Some(&ssh()), true),
+            after(0),
+        );
         assert_eq!(
-            jobs.overdue(job, Some(&ssh()), true, after(UNBUILDABLE_GRACE_SECS * 10)),
+            jobs.overdue(
+                job,
+                unplaceable_job_message(None, Some(&ssh()), true),
+                after(UNBUILDABLE_GRACE_SECS * 10)
+            ),
             None
         );
     }
@@ -165,9 +192,17 @@ mod tests {
         let jobs = UnplaceableExecJobs::default();
         let job = ExecJobId::now_v7();
         let busy = waiting(ExecUnmet::default(), 1);
-        jobs.overdue(job, Some(&busy), false, after(0));
+        jobs.overdue(
+            job,
+            unplaceable_job_message(None, Some(&busy), false),
+            after(0),
+        );
         assert_eq!(
-            jobs.overdue(job, Some(&busy), false, after(UNBUILDABLE_GRACE_SECS * 10)),
+            jobs.overdue(
+                job,
+                unplaceable_job_message(None, Some(&busy), false),
+                after(UNBUILDABLE_GRACE_SECS * 10)
+            ),
             None
         );
     }
@@ -177,15 +212,27 @@ mod tests {
         let jobs = UnplaceableExecJobs::default();
         let job = ExecJobId::now_v7();
         let no_exec_worker = WaitingReason::eval_workers(EvalCapability::Exec, 0);
-        jobs.overdue(job, Some(&no_exec_worker), false, after(0));
+        jobs.overdue(
+            job,
+            unplaceable_job_message(None, Some(&no_exec_worker), false),
+            after(0),
+        );
         assert_eq!(
-            jobs.overdue(job, Some(&ssh()), false, after(UNBUILDABLE_GRACE_SECS)),
+            jobs.overdue(
+                job,
+                unplaceable_job_message(None, Some(&ssh()), false),
+                after(UNBUILDABLE_GRACE_SECS)
+            ),
             None,
             "the missing permission changed"
         );
-        jobs.overdue(job, None, false, after(UNBUILDABLE_GRACE_SECS + 1));
+        jobs.overdue(job, None, after(UNBUILDABLE_GRACE_SECS + 1));
         assert_eq!(
-            jobs.overdue(job, Some(&ssh()), false, after(UNBUILDABLE_GRACE_SECS * 2)),
+            jobs.overdue(
+                job,
+                unplaceable_job_message(None, Some(&ssh()), false),
+                after(UNBUILDABLE_GRACE_SECS * 2)
+            ),
             None,
             "a worker fitted in between"
         );
@@ -196,10 +243,18 @@ mod tests {
         let jobs = UnplaceableExecJobs::default();
         let job = ExecJobId::now_v7();
         let apart = waiting(ExecUnmet::default(), 0);
-        jobs.overdue(job, Some(&apart), false, after(0));
+        jobs.overdue(
+            job,
+            unplaceable_job_message(None, Some(&apart), false),
+            after(0),
+        );
         assert!(
-            jobs.overdue(job, Some(&apart), false, after(UNBUILDABLE_GRACE_SECS))
-                .is_some()
+            jobs.overdue(
+                job,
+                unplaceable_job_message(None, Some(&apart), false),
+                after(UNBUILDABLE_GRACE_SECS)
+            )
+            .is_some()
         );
     }
 }
