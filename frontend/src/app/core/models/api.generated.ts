@@ -3496,6 +3496,7 @@ export interface TeamDemand {
   network: number;
   secrets: number;
   eval: number;
+  exec?: number;
 }
 
 export interface TeamGrantEntry {

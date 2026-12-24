@@ -47,7 +47,8 @@ async fn admin_reads_demand() {
             status: EvaluationStatus::Waiting,
             waiting_reason: Some(WaitingReason::eval_workers(EvalCapability::Eval, 0).to_json()),
             ..Default::default()
-        }]]);
+        }]])
+        .append_query_results([Vec::<gradient_entity::exec_job::Model>::new()]);
     let server = make_test_server(db.into_connection());
 
     let res = server
@@ -60,5 +61,23 @@ async fn admin_reads_demand() {
     assert_eq!(body["message"]["eval"], 1);
     assert_eq!(body["message"]["network"], 0);
     assert_eq!(body["message"]["secrets"], 0);
+    assert_eq!(body["message"]["exec"], 0);
     assert_eq!(body["message"]["builds"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn missing_worker_capabilities_unknown_project_404() {
+    let (db, auth) = signed_in();
+    let db = db
+        .append_query_results([vec![team()]])
+        .append_query_results([vec![team_member(TeamRole::Admin)]])
+        .append_query_results([Vec::<gradient_entity::project::Model>::new()]);
+    let server = make_test_server(db.into_connection());
+
+    let res = server
+        .get(&format!("{DEMAND_URL}?projects=renamed"))
+        .add_header("authorization", auth)
+        .await;
+
+    res.assert_status(StatusCode::NOT_FOUND);
 }

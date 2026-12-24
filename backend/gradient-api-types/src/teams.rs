@@ -85,6 +85,8 @@ pub struct TeamDemand {
     pub network: u32,
     pub secrets: u32,
     pub eval: u32,
+    #[serde(default)]
+    pub exec: u32,
 }
 
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]

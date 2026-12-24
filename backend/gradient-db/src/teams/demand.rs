@@ -7,6 +7,7 @@
 use super::workers::projects_granted_with_workers;
 pub use gradient_api_types::TeamDemand;
 use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::exec_job::ExecJobStatus;
 use gradient_types::*;
 use sea_orm::sea_query::Query;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
@@ -33,12 +34,47 @@ pub async fn team_demand(
         .to_owned();
     let reasons = EEvaluation::find()
         .filter(CEvaluation::Status.eq(EvaluationStatus::Waiting))
-        .filter(CEvaluation::Task.in_subquery(tasks))
+        .filter(CEvaluation::Task.in_subquery(tasks.clone()))
         .all(db)
         .await?
         .into_iter()
         .filter_map(|e| e.waiting_reason.as_ref().and_then(WaitingReason::from_json));
-    Ok(aggregate(reasons))
+    let mut demand = aggregate(reasons);
+
+    let evaluations = Query::select()
+        .column(CEvaluation::Id)
+        .from(EEvaluation::default())
+        .and_where(CEvaluation::Task.in_subquery(tasks))
+        .to_owned();
+    let unplaceable_exec_jobs = EExecJob::find()
+        .filter(CExecJob::Status.eq(ExecJobStatus::Queued))
+        .filter(CExecJob::WaitingReason.is_not_null())
+        .filter(CExecJob::Evaluation.in_subquery(evaluations))
+        .all(db)
+        .await?
+        .into_iter()
+        .filter_map(|job| {
+            job.waiting_reason
+                .as_ref()
+                .and_then(WaitingReason::from_json)
+        })
+        .filter(no_connected_worker_can_run_exec_job)
+        .count();
+    demand.exec += u32::try_from(unplaceable_exec_jobs).unwrap_or(u32::MAX);
+    Ok(demand)
+}
+
+fn no_connected_worker_can_run_exec_job(reason: &WaitingReason) -> bool {
+    matches!(
+        reason,
+        WaitingReason::EvalWorkers {
+            capability: EvalCapability::Exec,
+            ..
+        } | WaitingReason::ExecWorkers {
+            matching_workers: 0,
+            ..
+        }
+    )
 }
 
 fn aggregate(reasons: impl IntoIterator<Item = WaitingReason>) -> TeamDemand {
@@ -59,7 +95,7 @@ fn aggregate(reasons: impl IntoIterator<Item = WaitingReason>) -> TeamDemand {
                 EvalCapability::Network => demand.network += 1,
                 EvalCapability::Secrets => demand.secrets += 1,
                 EvalCapability::Eval => demand.eval += 1,
-                EvalCapability::Exec => {}
+                EvalCapability::Exec => demand.exec += 1,
             },
             _ => {}
         }
@@ -98,6 +134,20 @@ mod tests {
         }
     }
 
+    fn exec_waiting(matching_workers: u32) -> MExecJob {
+        MExecJob {
+            waiting_reason: Some(
+                WaitingReason::ExecWorkers {
+                    unmet: ExecUnmet::default(),
+                    connected_workers: 1,
+                    matching_workers,
+                }
+                .to_json(),
+            ),
+            ..Default::default()
+        }
+    }
+
     fn unmet(architecture: &str, features: &[&str], build_count: u32) -> UnmetRequirement {
         UnmetRequirement {
             architecture: architecture.into(),
@@ -126,6 +176,7 @@ mod tests {
                     vec![],
                 )),
             ]])
+            .append_query_results([[exec_waiting(0), exec_waiting(1)]])
             .into_connection();
 
         let demand = team_demand(&db, TeamId::now_v7(), None)
@@ -152,6 +203,7 @@ mod tests {
                 waiting(WaitingReason::eval_workers(EvalCapability::Secrets, 1)),
                 waiting(WaitingReason::Draining),
             ]])
+            .append_query_results([[exec_waiting(0), exec_waiting(1)]])
             .into_connection();
 
         let demand = team_demand(&db, TeamId::now_v7(), None)
@@ -159,6 +211,7 @@ mod tests {
             .expect("demand");
 
         assert_eq!((demand.eval, demand.network, demand.secrets), (2, 1, 1));
+        assert_eq!(demand.exec, 1);
         assert!(demand.builds.is_empty());
     }
 

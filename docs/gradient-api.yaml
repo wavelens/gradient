@@ -16381,7 +16381,7 @@ paths:
       tags:
       - teams
       summary: Read missing worker capabilities
-      description: 'Needs Admin in the team. Sums the waiting evaluations of projects granting the team its workers that no connected worker eligible for the project can take: builds per system and features, plus fetch and evaluation gaps. `projects` takes comma-separated project names or IDs and limits the sum to those granting projects.'
+      description: 'Needs Admin in the team. Sums the waiting evaluations and queued exec jobs of projects granting the team its workers that no connected worker eligible for the project can take: builds per system and features, plus fetch, evaluation and exec job gaps. `projects` takes comma-separated project names or IDs and limits the sum to those granting projects. An unknown project name answers `404`.'
       operationId: getTeamWorkerDemand
       parameters:
       - name: team
@@ -29180,6 +29180,10 @@ components:
           format: int32
           minimum: 0
         eval:
+          type: integer
+          format: int32
+          minimum: 0
+        exec:
           type: integer
           format: int32
           minimum: 0
