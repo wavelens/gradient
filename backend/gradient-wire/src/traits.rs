@@ -171,6 +171,10 @@ pub enum AuthOutcome {
 pub trait PeerAuthority: Send + Sync {
     type Challenge: Send;
 
+    fn hide_registered_projects(&self) -> bool {
+        false
+    }
+
     async fn challenge(&self, claimed: &str) -> Result<(Self::Challenge, Vec<String>)>;
 
     async fn authorize(

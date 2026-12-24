@@ -7,8 +7,12 @@
 use anyhow::Context;
 use gradient_secret::SecretString;
 
+use crate::auth::ANY_PEER_ID;
 use crate::error::HandshakeError;
-use crate::messages::{ClientMessage, FailedPeer, GradientCapabilities, ServerMessage};
+use crate::messages::{
+    ClientMessage, FailedPeer, GradientCapabilities, MIN_WORKER_PROTO_VERSION_ALL_TOKENS,
+    ServerMessage,
+};
 use crate::rejection::Rejection;
 use crate::session::frame::{ProtoSocket, recv_server_msg, send_client_msg};
 use crate::traits::{
@@ -233,10 +237,17 @@ where
         Err(intent) => anyhow::bail!(HandshakeError::UnexpectedIntentDuringInit { intent }),
     };
 
-    let (challenge, challenge_peers) = authority
+    let (challenge, registered_peers) = authority
         .challenge(&greeted.peer_id)
         .await
         .context("challenge")?;
+    let challenge_peers = if authority.hide_registered_projects()
+        && agreed_version(socket) >= MIN_WORKER_PROTO_VERSION_ALL_TOKENS
+    {
+        vec![ANY_PEER_ID.to_owned()]
+    } else {
+        registered_peers
+    };
     socket
         .send_msg(&ServerMessage::AuthChallenge {
             peers: challenge_peers,
@@ -797,6 +808,50 @@ mod tests {
         let (_, answer) = tokio::join!(as_authority(&mut server, &NoPeerTestAuthority), worker);
         assert!(matches!(answer, ServerMessage::AuthChallenge { peers } if peers.is_empty()));
         assert_eq!(server.version(), Some(MIN_WORKER_PROTO_VERSION));
+    }
+
+    struct HidingAuthority;
+
+    #[async_trait::async_trait]
+    impl PeerAuthority for HidingAuthority {
+        type Challenge = ();
+
+        fn hide_registered_projects(&self) -> bool {
+            true
+        }
+
+        async fn challenge(&self, _: &str) -> anyhow::Result<((), Vec<String>)> {
+            Ok(((), vec!["private-project".into()]))
+        }
+
+        async fn authorize(
+            &self,
+            _: &str,
+            (): (),
+            _: &[(String, SecretString)],
+            _: GradientCapabilities,
+        ) -> anyhow::Result<AuthOutcome> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn only_workers_that_cannot_send_all_tokens_learn_who_registered_them() {
+        for (version, expected) in [
+            (MIN_WORKER_PROTO_VERSION_ALL_TOKENS, ANY_PEER_ID),
+            (MIN_WORKER_PROTO_VERSION_ALL_TOKENS - 1, "private-project"),
+        ] {
+            let (mut server, mut worker) = old_worker_dials_server(version).await;
+            let worker = async move {
+                worker.send(init_connection()).await;
+                worker.recv().await
+            };
+            let (_, answer) = tokio::join!(as_authority(&mut server, &HidingAuthority), worker);
+            let ServerMessage::AuthChallenge { peers } = answer else {
+                panic!("expected AuthChallenge");
+            };
+            assert_eq!(peers, [expected], "version {version}");
+        }
     }
 
     #[tokio::test]

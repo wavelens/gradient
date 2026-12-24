@@ -189,6 +189,10 @@ impl ServerAuthority {
 impl PeerAuthority for ServerAuthority {
     type Challenge = Vec<(String, String)>;
 
+    fn hide_registered_projects(&self) -> bool {
+        true
+    }
+
     async fn challenge(&self, claimed: &str) -> Result<(Vec<(String, String)>, Vec<String>)> {
         let _permit = WORKER_CHALLENGE_LOOKUP_SEMAPHORE.acquire().await?;
         let (_, registered_peers) = load_inbound_worker_challenge(&self.db, claimed).await?;

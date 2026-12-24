@@ -8,6 +8,8 @@ use gradient_secret::SecretString;
 
 use crate::messages::FailedPeer;
 
+pub const ANY_PEER_ID: &str = "*";
+
 /// Two storage formats are verifiable in constant time. PHC strings like `$argon2id$...` are what
 /// new registrations are writing. Lowercase hex SHA-256 is a legacy format that no new row is
 /// using.
@@ -34,7 +36,8 @@ pub fn validate_tokens(
     let mut failed = Vec::new();
 
     for (peer_id, token_hash) in registered_peers {
-        match auth_tokens.iter().find(|(pid, _)| pid == peer_id) {
+        let token_named = |name: &str| auth_tokens.iter().find(|(pid, _)| pid == name);
+        match token_named(peer_id).or_else(|| token_named(ANY_PEER_ID)) {
             Some((_, token)) => {
                 if verify_token(token.expose(), token_hash) {
                     authorized.push(peer_id.clone());
@@ -64,7 +67,7 @@ pub fn verify_dialer_tokens(
     !presented.is_empty()
         && presented.iter().all(|(peer, token)| {
             accepted.iter().any(|(accepted_peer, hash)| {
-                (accepted_peer == peer || accepted_peer == "*")
+                (accepted_peer == peer || accepted_peer == ANY_PEER_ID)
                     && verify_token(token.expose(), hash)
             })
         })
@@ -110,6 +113,28 @@ mod tests {
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].peer_id, "peer-a");
         assert!(failed[0].reason.contains("invalid token"));
+    }
+
+    #[test]
+    fn a_token_for_any_peer_is_used_only_for_peers_without_an_own_token() {
+        let token = |peer: &str, token: &str| (peer.to_string(), SecretString::from(token));
+        let registered = ["shared", "own", "own-but-wrong"].map(|peer| {
+            let stored = if peer == "own" {
+                "own-token"
+            } else {
+                "shared-token"
+            };
+            (peer.to_string(), sha256_hex(stored))
+        });
+        let auth = [
+            token(ANY_PEER_ID, "shared-token"),
+            token("own", "own-token"),
+            token("own-but-wrong", "other-token"),
+        ];
+        let (authorized, failed) = validate_tokens(&registered, &auth);
+        assert_eq!(authorized, vec!["shared", "own"]);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].peer_id, "own-but-wrong");
     }
 
     #[test]

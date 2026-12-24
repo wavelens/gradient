@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 use gradient_secret::SecretString;
-use gradient_wire::auth::verify_dialer_tokens;
+use gradient_wire::auth::{ANY_PEER_ID, verify_dialer_tokens};
 use gradient_wire::messages::GradientCapabilities;
 use gradient_wire::session::frame::HANDSHAKE_TIMEOUT;
 use gradient_wire::session::handshake::{HandshakeResult, as_dialed, as_peer};
@@ -22,11 +22,17 @@ pub fn resolve_tokens_for_challenge(
     peer_tokens: &[(String, SecretString)],
     challenged: &[String],
 ) -> Vec<(String, SecretString)> {
-    let wildcard_token = peer_tokens.iter().find(|(id, _)| id == "*").map(|(_, t)| t);
+    if challenged.iter().any(|id| id == ANY_PEER_ID) {
+        return peer_tokens.to_vec();
+    }
+    let wildcard_token = peer_tokens
+        .iter()
+        .find(|(id, _)| id == ANY_PEER_ID)
+        .map(|(_, t)| t);
 
     let mut result: Vec<(String, SecretString)> = peer_tokens
         .iter()
-        .filter(|(id, _)| id != "*" && challenged.contains(id))
+        .filter(|(id, _)| id != ANY_PEER_ID && challenged.contains(id))
         .cloned()
         .collect();
 
@@ -194,6 +200,16 @@ mod tests {
         .unwrap();
         let _ = sc.recv().await.unwrap();
         sc.send(response).await.unwrap();
+    }
+
+    #[test]
+    fn a_challenge_for_any_peer_is_answered_with_all_tokens() {
+        let tokens = [
+            ("project-a".to_owned(), SecretString::from("a")),
+            (ANY_PEER_ID.to_owned(), SecretString::from("shared")),
+        ];
+        let answer = resolve_tokens_for_challenge(&tokens, &[ANY_PEER_ID.to_owned()]);
+        assert_eq!(answer, tokens);
     }
 
     #[tokio::test]

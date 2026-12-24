@@ -32,8 +32,8 @@ Four steps make up the handshake:
 | Step | Message | Content |
 |---|---|---|
 | 1 | `InitConnection` | `capabilities`, the worker's persistent `id` |
-| 2 | `AuthChallenge` | Peers that registered this worker ID without `url` |
-| 3 | `AuthResponse` | A token for each challenged peer |
+| 2 | `AuthChallenge` | `*` as the only peer. Workers below protocol version 78 receive the peers that registered this worker ID without `url` |
+| 3 | `AuthResponse` | All tokens of the worker for `*`, otherwise a token for each challenged peer |
 | 4 | `InitAck` or `Reject` | Authorized peers, failed peers with reasons |
 
 Each worker stores its ID in `/var/lib/gradient-worker/worker-id`. The server can match reconnects by that ID, reject duplicates and label the worker in the UI and logs.
@@ -113,7 +113,8 @@ A **peer** is anything registering a worker, such as a project, a cache or a pro
 
 1. A peer registered the worker ID. The server generated a token for that pair.
 2. The peers file (`services.gradient.worker.peersFile`) is a list of `peer_id:token` lines.
-3. The server can challenge every registering peer on connect and check each token on its own.
+3. The challenge `*` asks the worker for all tokens in the peers file. The server names no project before the worker proved a token.
+4. The server can check only the tokens of peers that registered the worker ID, each on its own.
 
 | Peer | Granted Access |
 |---|---|
