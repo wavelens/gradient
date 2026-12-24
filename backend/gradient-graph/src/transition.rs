@@ -395,7 +395,8 @@ pub(crate) async fn settle_evaluation_after_repair(
         update_evaluation_status(ctx, eval, EvaluationStatus::Building).await?;
     }
 
-    gradient_db::exec_jobs::create::for_evaluation(&ctx.worker_db, evaluation_id).await?;
+    gradient_db::exec_jobs::create::for_evaluation(&ctx.worker_db, evaluation_id, &ctx.config.exec)
+        .await?;
     gradient_db::status::check_evaluation_done(ctx, evaluation_id).await?;
     Ok(())
 }

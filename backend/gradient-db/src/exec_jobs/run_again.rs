@@ -36,6 +36,8 @@ pub enum RunRefusal {
     ProgramGone,
     #[error("the exec spec could not be read")]
     UnreadableSpec,
+    #[error("The exec job failed before it started. Start a new evaluation.")]
+    CreationFailed,
 }
 
 #[derive(Debug, Clone, FromQueryResult)]
@@ -43,6 +45,7 @@ struct RunState {
     spec: serde_json::Value,
     finished: bool,
     built: bool,
+    created_startable: bool,
     waits_for_manual_start: bool,
     task_enabled: bool,
     build_request_task: bool,
@@ -64,7 +67,8 @@ static RUN_STATE_SQL: LazyLock<String> = LazyLock::new(|| {
               WHERE o.entry_point = r.entry_point AND c.status = {cluster_running}) AS finished, \
          EXISTS (SELECT 1 FROM exec_job o WHERE o.entry_point = r.entry_point \
               AND o.status = {created} AND o.waits_for_manual_start) AS waits_for_manual_start, \
-         {program_done} AND (r.image_derivation IS NULL OR {image_done}) AS built \
+         {program_done} AND (r.image_derivation IS NULL OR {image_done}) AS built, \
+         r.requirement->>'architecture' IS NOT NULL AS created_startable \
          FROM exec_job r JOIN evaluation ev ON ev.id = r.evaluation \
          JOIN task t ON t.id = ev.task JOIN project p ON p.id = t.project \
          WHERE r.id = $1",
@@ -169,6 +173,9 @@ fn next_run(state: &RunState, instance_enabled: bool) -> Result<Run, RunRefusal>
         return Err(RunRefusal::Open);
     }
     switches_on(state, instance_enabled)?;
+    if !state.created_startable {
+        return Err(RunRefusal::CreationFailed);
+    }
     if !state.built {
         return Err(RunRefusal::ProgramGone);
     }
@@ -208,6 +215,7 @@ mod tests {
             .unwrap(),
             finished: true,
             built: true,
+            created_startable: true,
             waits_for_manual_start: false,
             task_enabled: true,
             build_request_task: false,
@@ -284,6 +292,14 @@ mod tests {
             ..finished_job()
         };
         assert_eq!(next_run(&unbuilt, true), Err(RunRefusal::ProgramGone));
+        let refused_at_creation = RunState {
+            created_startable: false,
+            ..finished_job()
+        };
+        assert_eq!(
+            next_run(&refused_at_creation, true),
+            Err(RunRefusal::CreationFailed)
+        );
         let unreadable = RunState {
             spec: serde_json::json!({ "nodes": "two" }),
             ..finished_job()

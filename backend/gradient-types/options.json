@@ -1885,5 +1885,35 @@
     "description": "Maximum total bytes that the outputs of one exec job can occupy on the server. The server\ncan reject uploads that go over this limit. Set it to `0` for no limit.",
     "default": "53687091200",
     "values": []
+  },
+  {
+    "group": "exec",
+    "field": "max_jobs",
+    "flag": "exec-max-jobs",
+    "env": "GRADIENT_EXEC_MAX_JOBS",
+    "type": "u32",
+    "description": "Maximum number of exec jobs for one evaluation. Each node of an app is one job.\nEvaluations that require more fail every exec app.",
+    "default": "500",
+    "values": []
+  },
+  {
+    "group": "exec",
+    "field": "max_depends_on_patterns",
+    "flag": "exec-max-depends-on-patterns",
+    "env": "GRADIENT_EXEC_MAX_DEPENDS_ON_PATTERNS",
+    "type": "u32",
+    "description": "The maximum number of `dependsOn` patterns that one exec app can have. Apps with more\npatterns than this fail.",
+    "default": "50",
+    "values": []
+  },
+  {
+    "group": "exec",
+    "field": "max_spec_bytes",
+    "flag": "exec-max-spec-bytes",
+    "env": "GRADIENT_EXEC_MAX_SPEC_BYTES",
+    "type": "u64",
+    "description": "The maximum size of the exec settings of one app, in bytes, as JSON. Apps that have a\nlarger config fail.",
+    "default": "262144",
+    "values": []
   }
 ]

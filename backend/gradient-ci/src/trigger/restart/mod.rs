@@ -35,6 +35,7 @@ pub async fn trigger_evaluation_retry<C>(
     prev_eval: &MEvaluation,
     started_by: UserId,
     new_eval_id: EvaluationId,
+    exec: &ExecArgs,
 ) -> Result<MEvaluation, TriggerError>
 where
     C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
@@ -130,7 +131,7 @@ where
         .await?;
     }
     if has_exec_entry_points(&entry_points_from_previous_evaluation) {
-        gradient_db::exec_jobs::create::for_evaluation(&txn, new_eval_id).await?;
+        gradient_db::exec_jobs::create::for_evaluation(&txn, new_eval_id, exec).await?;
     }
     if initial_status == EvaluationStatus::Building {
         gradient_db::graph::reachability::inherit_names(&txn, prev_eval.id, new_eval_id).await?;

@@ -65,7 +65,7 @@ async fn seed_queued_cluster(case: &SchedulerCase, spec: &ExecSpec, cluster: Clu
         .execute(&format!(
             "INSERT INTO exec_job (id, evaluation, entry_point, program_derivation, requirement, \
              spec, retries_left, status, created_at, node_index) \
-             SELECT gen_random_uuid(), e.evaluation, e.id, e.derivation, '{{}}'::jsonb, e.exec, \
+             SELECT gen_random_uuid(), e.evaluation, e.id, e.derivation, jsonb_build_object('architecture', 'x86_64-linux'), e.exec, \
              {retries}, 0, now() AT TIME ZONE 'UTC', n \
              FROM entry_point e, generate_series(0, {last}) n WHERE e.exec IS NOT NULL"
         ))

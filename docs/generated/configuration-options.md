@@ -95,7 +95,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
 | `exec.enable` | bool | `true` | `GRADIENT_EXEC_ENABLE` | Whether to enable exec jobs. When disabled, exec entry points fail with a message instead of starting a job. |
+| `exec.maxDependsOnPatterns` | unsigned int | `50` | `GRADIENT_EXEC_MAX_DEPENDS_ON_PATTERNS` | The maximum number of `dependsOn` patterns that one exec app can have. Apps with more patterns than this fail. |
+| `exec.maxJobs` | unsigned int | `500` | `GRADIENT_EXEC_MAX_JOBS` | Maximum number of exec jobs for one evaluation. Each node of an app is one job. Evaluations that require more fail every exec app. |
 | `exec.maxOutputBytesPerJob` | unsigned int | `53687091200` | `GRADIENT_EXEC_MAX_OUTPUT_BYTES_PER_JOB` | Maximum total bytes that the outputs of one exec job can occupy on the server. The server can reject uploads that go over this limit. Set it to `0` for no limit. |
+| `exec.maxSpecBytes` | unsigned int | `262144` | `GRADIENT_EXEC_MAX_SPEC_BYTES` | The maximum size of the exec settings of one app, in bytes, as JSON. Apps that have a larger config fail. |
 
 ## `frontend`
 

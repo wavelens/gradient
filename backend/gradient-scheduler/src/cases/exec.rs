@@ -77,7 +77,7 @@ async fn seed_queued_job(case: &SchedulerCase, spec: &ExecSpec) {
         .execute(&format!(
             "INSERT INTO exec_job (id, evaluation, entry_point, program_derivation, requirement, \
              spec, retries_left, status, created_at) \
-             SELECT gen_random_uuid(), e.evaluation, e.id, e.derivation, '{{}}'::jsonb, e.exec, \
+             SELECT gen_random_uuid(), e.evaluation, e.id, e.derivation, jsonb_build_object('architecture', 'x86_64-linux'), e.exec, \
              {retries}, 0, now() AT TIME ZONE 'UTC' FROM entry_point e WHERE e.exec IS NOT NULL"
         ))
         .await;
@@ -1010,7 +1010,7 @@ async fn a_custom_image_or_finished_job_counts_nowhere() {
                 "INSERT INTO exec_job (id, evaluation, entry_point, program_derivation, \
                  image_derivation, requirement, spec, retries_left, status, created_at) \
                  SELECT gen_random_uuid(), e.evaluation, e.id, e.derivation, \
-                 CASE WHEN e.eval = '{ATTR}' THEN e.derivation END, '{{}}'::jsonb, e.exec, 0, \
+                 CASE WHEN e.eval = '{ATTR}' THEN e.derivation END, jsonb_build_object('architecture', 'x86_64-linux'), e.exec, 0, \
                  CASE WHEN e.eval = '{ATTR}' THEN 0 ELSE 3 END, now() AT TIME ZONE 'UTC' \
                  FROM entry_point e"
             ))

@@ -35,7 +35,8 @@ async fn done(ctx: &DbContext, exec_job: ExecJobId) -> Result<()> {
         return Ok(());
     };
 
-    create::for_evaluation(&ctx.worker_db, evaluation).await?;
+    repair_build_graph(ctx, RepairScope::Eval(evaluation)).await?;
+    create::for_evaluation(&ctx.worker_db, evaluation, &ctx.config.exec).await?;
     check_evaluation_done(ctx, evaluation).await?;
     Ok(())
 }

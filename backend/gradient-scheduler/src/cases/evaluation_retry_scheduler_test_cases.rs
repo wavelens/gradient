@@ -86,6 +86,7 @@ async fn retry_after_failed_walk_starts_queued_and_records_full_walk_entry_point
         &failed,
         gradient_fixtures::rows::user().id,
         EvaluationId::now_v7(),
+        &case.scheduler.db.config.exec,
     )
     .await
     .expect("the retry is created");
@@ -170,6 +171,7 @@ async fn waiting_refresh_before_repair_requeue_keeps_retry_building() {
         &failed,
         gradient_fixtures::rows::user().id,
         retry_evaluation_id,
+        &case.scheduler.db.config.exec,
     )
     .await
     .expect("the retry is created");

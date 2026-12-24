@@ -114,6 +114,7 @@ pub async fn post_evaluation_retry(
         &ctx.evaluation,
         user.id,
         retry_evaluation_id,
+        &state.config.exec,
     )
     .await
     .map_err(|e| match e {

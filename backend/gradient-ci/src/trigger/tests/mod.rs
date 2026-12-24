@@ -16,6 +16,14 @@ use gradient_fixtures::mock::{mock_db, raw_statements};
 use gradient_types::*;
 use sea_orm::MockExecResult;
 
+const EXEC_LIMITS: ExecArgs = ExecArgs {
+    enable: true,
+    max_output_bytes_per_job: 0,
+    max_jobs: 10,
+    max_depends_on_patterns: 10,
+    max_spec_bytes: 10_000,
+};
+
 #[tokio::test]
 async fn trigger_records_the_requested_walk_mode() {
     let task = make_task();
@@ -343,6 +351,7 @@ async fn restart_with_all_cached_inserts_completed_eval() {
         &prev_eval,
         UserId::now_v7(),
         EvaluationId::now_v7(),
+        &EXEC_LIMITS,
     )
     .await;
     assert!(result.is_ok(), "expected Ok, got: {:?}", result.err());
@@ -441,8 +450,15 @@ async fn restart_with_one_failed_inserts_a_manual_retry_eval_and_inherits_the_na
         }])
         .into_connection();
 
-    let result =
-        trigger_evaluation_retry(&db, &task, &prev_eval, retried_by, EvaluationId::now_v7()).await;
+    let result = trigger_evaluation_retry(
+        &db,
+        &task,
+        &prev_eval,
+        retried_by,
+        EvaluationId::now_v7(),
+        &EXEC_LIMITS,
+    )
+    .await;
     assert!(result.is_ok(), "expected Ok, got: {:?}", result.err());
     assert_eq!(result.unwrap().status, EvaluationStatus::Building);
     let log = raw_statements(db.into_transaction_log());
@@ -822,6 +838,7 @@ async fn a_retry_whose_channel_pin_copy_fails_leaves_no_retry_behind() {
         &previous_evaluation,
         gradient_fixtures::rows::user().id,
         EvaluationId::now_v7(),
+        &EXEC_LIMITS,
     )
     .await;
 
@@ -943,6 +960,7 @@ async fn retry_evaluation_after_walk_completed_takes_over_only_previous_evaluati
         &previous_evaluation,
         gradient_fixtures::rows::user().id,
         EvaluationId::now_v7(),
+        &EXEC_LIMITS,
     )
     .await
     .expect("the retry is created");
@@ -1008,6 +1026,7 @@ async fn a_retry_after_evaluation_errors_evaluates_again_and_keeps_the_input_upd
             &previous_evaluation,
             gradient_fixtures::rows::user().id,
             EvaluationId::now_v7(),
+            &EXEC_LIMITS,
         )
         .await
         .expect("the retry is created");
@@ -1100,6 +1119,7 @@ async fn retry_and_drv_recovery_keep_the_generated_flake_and_its_channel_pins() 
         &previous_evaluation,
         gradient_fixtures::rows::user().id,
         EvaluationId::now_v7(),
+        &EXEC_LIMITS,
     )
     .await
     .expect("the retry is created");

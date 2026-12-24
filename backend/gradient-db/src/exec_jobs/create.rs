@@ -4,18 +4,17 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use chrono::NaiveDateTime;
-use gradient_entity::cluster_job::{ClusterJobStatus, Entity as EClusterJob, Model as MClusterJob};
+use gradient_entity::cluster_job::{ClusterJobStatus, Model as MClusterJob};
 use gradient_entity::cluster_member::Model as MClusterMember;
-use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::exec_job::{self, ExecJobStatus};
+use gradient_entity::exec_job::ExecJobStatus;
 use gradient_entity::ids::{ClusterJobId, ClusterMemberId};
 use gradient_types::exec::{ExecDefaults, ExecSpec, exec_image_attr};
-use gradient_types::wildcard::Wildcard;
+use gradient_types::wildcard::OutputPathParts;
 use gradient_types::{
-    CExecJob, DerivationId, EExecJob, EntryPointId, EvaluationId, ExecJobId, MExecJob,
+    CExecJob, DerivationId, EExecJob, EntryPointId, EvaluationId, ExecArgs, ExecJobId, MExecJob,
 };
 use sea_orm::prelude::Uuid;
 use sea_orm::sea_query::OnConflict;
@@ -25,9 +24,12 @@ use sea_orm::{
 };
 use std::sync::LazyLock;
 
+use super::dependency_waits::{Dependencies, all_entry_waits, direct_dependencies};
+use crate::chunked::insert_in_chunks;
+
 const CLUSTER_RETRY_BUDGET: i32 = 3;
 const NODE_ROLE: &str = "node";
-const ROWS_PER_INSERT: usize = 1_000;
+const ROWS_PER_INSERT: usize = 1000;
 
 #[derive(Debug, FromQueryResult)]
 struct Candidate {
@@ -37,13 +39,15 @@ struct Candidate {
     exec: serde_json::Value,
     image_derivation: Option<DerivationId>,
     interactive_run: bool,
+    existing_jobs: i64,
 }
 
 static CANDIDATES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT e.id AS entry_point, e.derivation AS program_derivation, d.architecture, e.exec, \
          img.derivation AS image_derivation, \
-         COALESCE((ev.run_options->>'interactive')::boolean, false) AS interactive_run \
+         COALESCE((ev.run_options->>'interactive')::boolean, false) AS interactive_run, \
+         (SELECT count(*) FROM exec_job o WHERE o.evaluation = $1) AS existing_jobs \
          FROM entry_point e \
          JOIN derivation d ON d.id = e.derivation \
          JOIN evaluation ev ON ev.id = e.evaluation AND NOT ev.only_evaluate \
@@ -80,12 +84,16 @@ crate::sql! {
 
 const CYCLE_MESSAGE: &str = "dependsOn waits for an app that waits for this app";
 
-pub async fn for_evaluation<C>(db: &C, evaluation: EvaluationId) -> Result<Vec<MExecJob>, DbErr>
+pub async fn for_evaluation<C>(
+    db: &C,
+    evaluation: EvaluationId,
+    limits: &ExecArgs,
+) -> Result<Vec<MExecJob>, DbErr>
 where
     C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
 {
     let evaluation_id = Value::Uuid(Some(evaluation.into_inner()));
-    let candidates =
+    let mut candidates =
         Candidate::find_by_statement(EXEC_JOB_CANDIDATES.bind([evaluation_id.clone()]))
             .all(db)
             .await?;
@@ -94,8 +102,8 @@ where
     }
 
     let specs: Vec<_> = candidates
-        .iter()
-        .map(|candidate| serde_json::from_value::<ExecSpec>(candidate.exec.clone()))
+        .iter_mut()
+        .map(|candidate| read_spec(candidate, limits))
         .collect();
     let attributes = if candidates
         .iter()
@@ -108,10 +116,85 @@ where
     } else {
         Vec::new()
     };
-    let mut waits_for = waits_for_of_candidates(&candidates, &specs, &attributes);
+    let max_jobs = limits.max_jobs;
+    let jobs = tokio::task::spawn_blocking(move || {
+        jobs_of_candidates(evaluation, candidates, specs, &attributes, max_jobs)
+    })
+    .await
+    .map_err(|error| DbErr::Custom(error.to_string()))?;
 
+    let txn = db.begin().await?;
+    let mut created = Vec::with_capacity(jobs.len());
+    for rows in jobs.chunks(ROWS_PER_INSERT) {
+        let rows = rows.iter().cloned().map(IntoActiveModel::into_active_model);
+        let inserted = EExecJob::insert_many(rows)
+            .on_conflict(
+                OnConflict::columns([CExecJob::EntryPoint, CExecJob::NodeIndex])
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .exec_with_returning(&txn)
+            .await?;
+        created.extend(inserted);
+    }
+    insert_clusters(&txn, &created).await?;
+    txn.commit().await?;
+    Ok(created)
+}
+
+fn read_spec(candidate: &mut Candidate, limits: &ExecArgs) -> Result<ExecSpec, String> {
+    if let Some(message) = check_app_limits(&candidate.exec, limits) {
+        candidate.exec = serde_json::json!({});
+        return Err(message);
+    }
+    serde_json::from_value(candidate.exec.clone()).map_err(|error| {
+        tracing::warn!(entry_point = %candidate.entry_point, %error, "exec spec does not decode");
+        "the exec spec could not be read".to_owned()
+    })
+}
+
+fn check_app_limits(exec: &serde_json::Value, limits: &ExecArgs) -> Option<String> {
+    let (bytes, max) = (exec.to_string().len(), limits.max_spec_bytes);
+    if bytes as u64 > max {
+        return Some(format!(
+            "The exec settings for the app have {bytes} bytes, but the server can allow at most {max} bytes (exec.maxSpecBytes)"
+        ));
+    }
+    let patterns = exec["depends_on"].as_array().map_or(0, Vec::len);
+    let max = limits.max_depends_on_patterns;
+    (patterns as u64 > u64::from(max)).then(|| {
+        format!(
+            "The app has {patterns} dependsOn patterns. The server limit is {max} (exec.maxDependsOnPatterns)."
+        )
+    })
+}
+
+fn jobs_of_candidates(
+    evaluation: EvaluationId,
+    candidates: Vec<Candidate>,
+    mut specs: Vec<Result<ExecSpec, String>>,
+    attributes: &[Attribute],
+    max_jobs: u32,
+) -> Vec<MExecJob> {
+    let existing = candidates
+        .first()
+        .map_or(0, |candidate| candidate.existing_jobs.unsigned_abs());
+    let nodes = |spec: &Result<ExecSpec, String>| {
+        spec.as_ref().map_or(1, |spec| u64::from(spec.nodes.max(1)))
+    };
+    let jobs = existing + specs.iter().map(nodes).sum::<u64>();
+    if jobs > u64::from(max_jobs) {
+        let message = format!(
+            "This evaluation requested {jobs} exec jobs. Server limit: {max_jobs} per evaluation (exec.maxJobs)."
+        );
+        for spec in specs.iter_mut().filter(|spec| spec.is_ok()) {
+            *spec = Err(message.clone());
+        }
+    }
+
+    let mut waits_for = waits_for_of_candidates(&candidates, &specs, attributes);
     let waits_for_terminal = waits_for_terminal(&candidates);
-    let rows: Vec<exec_job::ActiveModel> = candidates
+    candidates
         .into_iter()
         .zip(specs)
         .flat_map(|(candidate, spec)| {
@@ -124,26 +207,7 @@ where
             true => with_terminal_start(job),
             false => job,
         })
-        .map(IntoActiveModel::into_active_model)
-        .collect();
-
-    let txn = db.begin().await?;
-    let mut created = Vec::with_capacity(rows.len());
-    for chunk in rows.chunks(ROWS_PER_INSERT) {
-        created.extend(
-            EExecJob::insert_many(chunk.to_vec())
-                .on_conflict(
-                    OnConflict::columns([CExecJob::EntryPoint, CExecJob::NodeIndex])
-                        .do_nothing()
-                        .to_owned(),
-                )
-                .exec_with_returning(&txn)
-                .await?,
-        );
-    }
-    insert_clusters(&txn, &created).await?;
-    txn.commit().await?;
-    Ok(created)
+        .collect()
 }
 
 fn waits_for_terminal(candidates: &[Candidate]) -> bool {
@@ -171,20 +235,15 @@ pub(crate) async fn insert_clusters<C: ConnectionTrait>(
     created: &[MExecJob],
 ) -> Result<(), DbErr> {
     let now = gradient_types::now();
-    for nodes in nodes_by_entry_point(created).values() {
-        let Some((cluster, members)) = cluster_rows(nodes, now) else {
-            continue;
-        };
-        EClusterJob::insert(cluster.into_active_model())
-            .exec(db)
-            .await?;
-        let members: Vec<_> = members
-            .into_iter()
-            .map(IntoActiveModel::into_active_model)
-            .collect();
-        crate::chunked::insert_in_chunks(db, members, ROWS_PER_INSERT, None).await?;
-    }
-    Ok(())
+    let (clusters, members): (Vec<_>, Vec<_>) = nodes_by_entry_point(created)
+        .values()
+        .filter_map(|nodes| cluster_rows(nodes, now))
+        .map(|(cluster, members)| (cluster.into_active_model(), members))
+        .unzip();
+    let members = members.into_iter().flatten();
+    let members = members.map(IntoActiveModel::into_active_model).collect();
+    insert_in_chunks(db, clusters, ROWS_PER_INSERT, None).await?;
+    insert_in_chunks(db, members, ROWS_PER_INSERT, None).await
 }
 
 fn nodes_by_entry_point(created: &[MExecJob]) -> BTreeMap<EntryPointId, Vec<MExecJob>> {
@@ -233,15 +292,13 @@ pub fn cluster_rows(
     Some((cluster, members))
 }
 
-type Dependencies = BTreeMap<EntryPointId, Vec<EntryPointId>>;
-
-fn uses_depends_on(candidate: &Candidate, spec: &Result<ExecSpec, serde_json::Error>) -> bool {
+fn uses_depends_on(candidate: &Candidate, spec: &Result<ExecSpec, String>) -> bool {
     !candidate.interactive_run && spec.as_ref().is_ok_and(|spec| !spec.depends_on.is_empty())
 }
 
 fn waits_for_of_candidates(
     candidates: &[Candidate],
-    specs: &[Result<ExecSpec, serde_json::Error>],
+    specs: &[Result<ExecSpec, String>],
     attributes: &[Attribute],
 ) -> BTreeMap<EntryPointId, Result<Vec<EntryPointId>, String>> {
     let mut direct: Dependencies = attributes
@@ -252,12 +309,16 @@ fn waits_for_of_candidates(
             (attribute.entry_point, waits_for.collect())
         })
         .collect();
+    let paths: Vec<_> = attributes
+        .iter()
+        .map(|attribute| (attribute.entry_point, OutputPathParts::new(&attribute.eval)))
+        .collect();
     let mut refused = BTreeMap::new();
     for (candidate, spec) in candidates.iter().zip(specs) {
         let (true, Ok(spec)) = (uses_depends_on(candidate, spec), spec) else {
             continue;
         };
-        match direct_dependencies(candidate.entry_point, &spec.depends_on, attributes) {
+        match direct_dependencies(candidate.entry_point, &spec.depends_on, &paths) {
             Ok(found) => {
                 direct.insert(candidate.entry_point, found);
             }
@@ -267,15 +328,16 @@ fn waits_for_of_candidates(
         }
     }
 
+    let mut all_waits = all_entry_waits(&direct);
     candidates
         .iter()
         .map(|candidate| {
             let start = candidate.entry_point;
             let waits_for = refused.remove(&start).map(Err).unwrap_or_else(|| {
-                let all = transitive_dependencies(start, &direct);
+                let all = all_waits.remove(&start).unwrap_or_default();
                 match all.contains(&start) {
                     true => Err(CYCLE_MESSAGE.to_owned()),
-                    false => Ok(all.into_iter().collect()),
+                    false => Ok(all),
                 }
             });
             (start, waits_for)
@@ -283,54 +345,10 @@ fn waits_for_of_candidates(
         .collect()
 }
 
-fn direct_dependencies(
-    app: EntryPointId,
-    depends_on: &[String],
-    attributes: &[Attribute],
-) -> Result<Vec<EntryPointId>, String> {
-    let matches_any = |pattern: &str| {
-        pattern.parse::<Wildcard>().is_ok_and(|wildcard| {
-            attributes
-                .iter()
-                .any(|a| a.entry_point != app && wildcard.matches(&a.eval))
-        })
-    };
-    if let Some(pattern) = depends_on
-        .iter()
-        .filter(|pattern| !pattern.starts_with('!'))
-        .find(|pattern| !matches_any(pattern))
-    {
-        return Err(format!(
-            "dependsOn pattern `{pattern}` matches no attribute of this evaluation"
-        ));
-    }
-    let wildcard = depends_on
-        .join(",")
-        .parse::<Wildcard>()
-        .map_err(|_| "the dependsOn patterns could not be read".to_owned())?;
-    Ok(attributes
-        .iter()
-        .filter(|attribute| attribute.entry_point != app)
-        .filter(|attribute| wildcard.matches(&attribute.eval))
-        .map(|attribute| attribute.entry_point)
-        .collect())
-}
-
-fn transitive_dependencies(start: EntryPointId, direct: &Dependencies) -> BTreeSet<EntryPointId> {
-    let mut next: Vec<EntryPointId> = direct.get(&start).cloned().unwrap_or_default();
-    let mut seen = BTreeSet::new();
-    while let Some(entry_point) = next.pop() {
-        if seen.insert(entry_point) {
-            next.extend(direct.get(&entry_point).into_iter().flatten());
-        }
-    }
-    seen
-}
-
 fn created_jobs(
     evaluation: EvaluationId,
     candidate: Candidate,
-    spec: Result<ExecSpec, serde_json::Error>,
+    spec: Result<ExecSpec, String>,
     waits_for: Result<Vec<EntryPointId>, String>,
 ) -> Vec<MExecJob> {
     let job = MExecJob {
@@ -339,18 +357,12 @@ fn created_jobs(
         entry_point: candidate.entry_point,
         program_derivation: candidate.program_derivation,
         image_derivation: candidate.image_derivation,
+        spec: candidate.exec,
         created_at: gradient_types::now(),
         ..Default::default()
     };
     match (spec, waits_for) {
-        (Ok(_), Err(message)) => vec![failed_job(job, candidate.exec, &message)],
-        (Ok(spec), Ok(_)) if spec.image.is_some() && job.image_derivation.is_none() => {
-            vec![failed_job(
-                job,
-                candidate.exec,
-                "the container image of this job is not part of the evaluation",
-            )]
-        }
+        (Err(message), _) | (Ok(_), Err(message)) => vec![failed_job(job, &message)],
         (Ok(spec), Ok(waits_for)) => {
             let node = MExecJob {
                 requirement: serde_json::to_value(
@@ -361,30 +373,16 @@ fn created_jobs(
                 status: ExecJobStatus::Created,
                 waits_for_manual_start: spec.manual_start,
                 waits_for_entry_points: waits_for.into_iter().map(Uuid::from).collect(),
-                spec: candidate.exec,
                 ..job
             };
             node_rows(node, spec.nodes)
-        }
-        (Err(error), _) => {
-            tracing::warn!(entry_point = %candidate.entry_point, %error, "exec spec does not decode");
-            vec![failed_job(
-                job,
-                candidate.exec,
-                "the exec spec could not be read",
-            )]
         }
     }
 }
 
 fn node_rows(node: MExecJob, nodes: u32) -> Vec<MExecJob> {
     let Ok(count) = i16::try_from(nodes.max(1)) else {
-        let spec = node.spec.clone();
-        return vec![failed_job(
-            node,
-            spec,
-            "an exec job has at most 32767 nodes",
-        )];
+        return vec![failed_job(node, "an exec job has at most 32767 nodes")];
     };
     (0..count)
         .map(|node_index| MExecJob {
@@ -399,12 +397,12 @@ fn node_rows(node: MExecJob, nodes: u32) -> Vec<MExecJob> {
         .collect()
 }
 
-fn failed_job(job: MExecJob, spec: serde_json::Value, message: &str) -> MExecJob {
+fn failed_job(job: MExecJob, message: &str) -> MExecJob {
     MExecJob {
         status: ExecJobStatus::Failed,
         message: Some(message.to_owned()),
         finished_at: Some(job.created_at),
-        spec,
+        requirement: serde_json::json!({}),
         ..job
     }
 }
@@ -412,6 +410,93 @@ fn failed_job(job: MExecJob, spec: serde_json::Value, message: &str) -> MExecJob
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    fn limits() -> ExecArgs {
+        ExecArgs {
+            enable: true,
+            max_output_bytes_per_job: 0,
+            max_jobs: 10,
+            max_depends_on_patterns: 3,
+            max_spec_bytes: 1000,
+        }
+    }
+
+    fn created(mut candidates: Vec<Candidate>) -> Vec<(ExecJobStatus, Option<String>)> {
+        let specs = candidates
+            .iter_mut()
+            .map(|candidate| read_spec(candidate, &limits()))
+            .collect();
+        let evaluation = EvaluationId::now_v7();
+        jobs_of_candidates(evaluation, candidates, specs, &[], limits().max_jobs)
+            .into_iter()
+            .map(|job| (job.status, job.message))
+            .collect()
+    }
+
+    #[test]
+    fn every_app_of_an_evaluation_with_too_many_jobs_fails_with_the_limit() {
+        let nodes = |nodes| {
+            let spec = ExecSpec {
+                nodes,
+                ..ExecSpec::default()
+            };
+            candidate(serde_json::to_value(spec).unwrap())
+        };
+        let message = |jobs: u32| {
+            Some(format!(
+                "This evaluation requested {jobs} exec jobs. Server limit: 10 per evaluation (exec.maxJobs)."
+            ))
+        };
+
+        assert_eq!(
+            created(vec![nodes(9), nodes(0)]),
+            vec![(ExecJobStatus::Created, None); 10]
+        );
+        assert_eq!(
+            created(vec![nodes(9), nodes(2)]),
+            vec![(ExecJobStatus::Failed, message(11)); 2]
+        );
+        assert_eq!(
+            created(vec![nodes(4000)]),
+            vec![(ExecJobStatus::Failed, message(4000))]
+        );
+        let added_by_a_continuation = Candidate {
+            existing_jobs: 10,
+            ..nodes(1)
+        };
+        assert_eq!(
+            created(vec![added_by_a_continuation]),
+            vec![(ExecJobStatus::Failed, message(11))]
+        );
+    }
+
+    #[test]
+    fn an_app_over_a_limit_of_its_settings_fails_alone() {
+        let spec = ExecSpec {
+            depends_on: vec!["checks.*.*".into(); 4],
+            ..ExecSpec::default()
+        };
+        let too_many_patterns = candidate(serde_json::to_value(spec).unwrap());
+        let mut exec = serde_json::to_value(ExecSpec::default()).unwrap();
+        exec["program"] = "a".repeat(1000).into();
+        let mut too_large = candidate(exec);
+
+        let small = candidate(serde_json::to_value(ExecSpec::default()).unwrap());
+        let jobs = created(vec![too_many_patterns, small]);
+        assert_eq!(
+            jobs,
+            vec![
+                (
+                    ExecJobStatus::Failed,
+                    Some("The app has 4 dependsOn patterns. The server limit is 3 (exec.maxDependsOnPatterns).".into())
+                ),
+                (ExecJobStatus::Created, None),
+            ]
+        );
+        assert!(read_spec(&mut too_large, &limits()).is_err());
+        assert_eq!(too_large.exec, serde_json::json!({}));
+    }
 
     fn candidate(exec: serde_json::Value) -> Candidate {
         Candidate {
@@ -421,14 +506,15 @@ mod tests {
             exec,
             image_derivation: None,
             interactive_run: false,
+            existing_jobs: 0,
         }
     }
 
     fn created_without_dependencies(
         evaluation: EvaluationId,
-        candidate: Candidate,
+        mut candidate: Candidate,
     ) -> Vec<MExecJob> {
-        let spec = serde_json::from_value(candidate.exec.clone());
+        let spec = read_spec(&mut candidate, &limits());
         created_jobs(evaluation, candidate, spec, Ok(Vec::new()))
     }
 
@@ -440,7 +526,7 @@ mod tests {
         }
     }
 
-    fn app(depends_on: &[&str]) -> (Candidate, Result<ExecSpec, serde_json::Error>) {
+    fn app(depends_on: &[&str]) -> (Candidate, Result<ExecSpec, String>) {
         let spec = ExecSpec {
             depends_on: depends_on.iter().map(|p| (*p).to_owned()).collect(),
             ..ExecSpec::default()
@@ -538,7 +624,8 @@ mod tests {
             interactive_run: true,
             ..candidate(deploy.exec.clone())
         };
-        let interactive_spec = serde_json::from_value(interactive.exec.clone());
+        let interactive_spec =
+            serde_json::from_value(interactive.exec.clone()).map_err(|_| String::new());
         let (deploy_id, interactive_id) = (deploy.entry_point, interactive.entry_point);
 
         let found = waits_for_of_candidates(

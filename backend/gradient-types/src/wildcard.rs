@@ -20,26 +20,25 @@ impl Wildcard {
         &self.patterns
     }
 
+    pub fn split(&self) -> SplitWildcard {
+        let (excluded, included): (Vec<_>, Vec<_>) = self
+            .patterns
+            .iter()
+            .partition(|pattern| pattern.starts_with('!'));
+        SplitWildcard {
+            included: included
+                .into_iter()
+                .map(|pattern| pattern_segments(pattern))
+                .collect(),
+            excluded: excluded
+                .into_iter()
+                .map(|pattern| unquote_segments(&pattern[1..]))
+                .collect(),
+        }
+    }
+
     pub fn matches(&self, attr: &str) -> bool {
-        if attr.is_empty() {
-            return false;
-        }
-
-        let path = unquote_segments(attr);
-        let mut included = false;
-
-        for pattern in &self.patterns {
-            match pattern.strip_prefix('!') {
-                Some(body) => {
-                    if unquote_segments(body) == path {
-                        return false;
-                    }
-                }
-                None => included = included || pattern_covers(pattern, &path),
-            }
-        }
-
-        included
+        self.split().matches(&OutputPathParts::new(attr))
     }
 
     pub fn missing_targets(&self, found: &[String], failed: &[String]) -> Vec<&str> {
@@ -64,6 +63,32 @@ impl Wildcard {
                     && !failed.iter().any(|path| target.starts_with(path))
             })
             .collect()
+    }
+}
+
+pub struct OutputPathParts(Vec<String>);
+
+impl OutputPathParts {
+    pub fn new(attr: &str) -> Self {
+        Self(if attr.is_empty() {
+            Vec::new()
+        } else {
+            unquote_segments(attr)
+        })
+    }
+}
+
+pub struct SplitWildcard {
+    included: Vec<Vec<Seg>>,
+    excluded: Vec<Vec<String>>,
+}
+
+impl SplitWildcard {
+    pub fn matches(&self, path: &OutputPathParts) -> bool {
+        let path = &path.0;
+        !path.is_empty()
+            && self.included.iter().any(|segs| segments_cover(segs, path))
+            && !self.excluded.contains(path)
     }
 }
 
@@ -128,8 +153,7 @@ fn pattern_segments(body: &str) -> Vec<Seg> {
     out
 }
 
-fn pattern_covers(pattern: &str, path: &[String]) -> bool {
-    let segs = pattern_segments(pattern);
+fn segments_cover(segs: &[Seg], path: &[String]) -> bool {
     let Some(last) = segs.last() else {
         return false;
     };
