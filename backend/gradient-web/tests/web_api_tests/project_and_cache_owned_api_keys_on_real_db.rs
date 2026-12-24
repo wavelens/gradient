@@ -721,6 +721,36 @@ async fn a_member_cannot_regenerate_or_change_addresses_of_a_project_key_holding
 }
 
 #[tokio::test]
+async fn rename_api_key_keeps_permissions_when_database_changed_during_request() {
+    let instance = instance_with_project_key().await;
+    instance
+        .db
+        .execute(
+            "CREATE FUNCTION refuse_write() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'permissions must stay'; END $$; \
+             CREATE TRIGGER keep_masks BEFORE UPDATE OF permission, cache_permission ON api \
+             FOR EACH ROW EXECUTE FUNCTION refuse_write(); \
+             CREATE TRIGGER keep_targets BEFORE INSERT OR UPDATE OR DELETE \
+             ON api_key_project_cache_permission \
+             FOR EACH ROW EXECUTE FUNCTION refuse_write()",
+        )
+        .await;
+
+    instance
+        .server
+        .patch(&format!(
+            "/api/v1/projects/test-project/api-keys/{}",
+            instance.key.id
+        ))
+        .json(&json!({ "name": "renamed" }))
+        .add_header("authorization", instance.admin.clone())
+        .await
+        .assert_status_ok();
+    assert_eq!(instance.db.rows::<EApi>().await[0].name, "renamed");
+    instance.db.finish().await;
+}
+
+#[tokio::test]
 async fn a_project_key_keeps_no_task_access_outside_its_project() {
     let instance = instance_with_project_key().await;
     insert(

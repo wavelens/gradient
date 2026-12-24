@@ -611,11 +611,11 @@ pub(crate) async fn update_api_key(
     let mut new_mask = previous_mask;
     let mut new_cache_mask = previous_cache_mask;
     let mut new_targets = previous_targets.clone();
-    if body.permissions.is_some()
+    let changes_permissions = body.permissions.is_some()
         || body.cache_permissions.is_some()
         || body.projects.is_some()
-        || body.caches.is_some()
-    {
+        || body.caches.is_some();
+    if changes_permissions {
         let names =
             ApiKeyProjectCacheNames::of(&db.web_db, std::iter::once(&previous_targets)).await?;
         let masks = check_key_permissions(
@@ -639,9 +639,9 @@ pub(crate) async fn update_api_key(
         new_mask = masks.all_projects;
         new_cache_mask = masks.all_caches;
         new_targets = masks.targets;
+        active.permission = Set(new_mask);
+        active.cache_permission = Set(new_cache_mask);
     }
-    active.permission = Set(new_mask);
-    active.cache_permission = Set(new_cache_mask);
     if let Some(canon) = allowed_ips {
         active.allowed_ips = Set(if canon.is_empty() { None } else { Some(canon) });
     }
@@ -650,7 +650,9 @@ pub(crate) async fn update_api_key(
     let updated = gradient_db::rows::update::<EApi, _>(&tx, active)
         .await
         .map_err(|e| WebError::from_db_err(e, Resource::ApiKeyName))?;
-    gradient_db::api_keys::replace_target_masks(&tx, api_id, &new_targets).await?;
+    if changes_permissions {
+        gradient_db::api_keys::replace_target_masks(&tx, api_id, &new_targets).await?;
+    }
     tx.commit().await?;
 
     audit.write(Action::ApiKeyUpdate, audit_owner(owner), serde_json::json!({ "api_key_id": api_id.to_string(), "previous_name": previous_name, "new_name": updated.name, "previous_permissions_mask": previous_mask, "new_permissions_mask": new_mask, "previous_cache_permissions_mask": previous_cache_mask, "new_cache_permissions_mask": new_cache_mask, "previous_targets": audit_target_masks(&previous_targets), "new_targets": audit_target_masks(&new_targets), }))
