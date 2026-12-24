@@ -18,6 +18,7 @@ use std::sync::Arc;
 struct Scope {
     evaluation: MEvaluation,
     task: TaskId,
+    task_name: String,
     project: ProjectId,
 }
 
@@ -29,6 +30,27 @@ pub async fn fill_event_fields_in_batch<C: ConnectionTrait>(
     let scopes =
         load_evaluation_scopes_for_ids(db, events.iter().filter_map(evaluation_id_from_event))
             .await?;
+
+    let projects_of_evaluation_events: HashSet<ProjectId> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::EvaluationReported(e) => scopes.get(&e.evaluation_id),
+            _ => None,
+        })
+        .map(|scope| scope.project)
+        .collect();
+    let project_names: HashMap<ProjectId, String> = if projects_of_evaluation_events.is_empty() {
+        HashMap::new()
+    } else {
+        EProject::find()
+            .filter(CProject::Id.is_in(projects_of_evaluation_events))
+            .all(db)
+            .await
+            .context("look up the projects of evaluation reports")?
+            .into_iter()
+            .map(|project| (project.id, project.name))
+            .collect()
+    };
 
     let mapped_projects: HashSet<ProjectId> = events
         .iter()
@@ -108,6 +130,8 @@ pub async fn fill_event_fields_in_batch<C: ConnectionTrait>(
                 let scope = scopes.get(&e.evaluation_id)?;
                 e.task = Some(scope.task);
                 e.project = Some(scope.project);
+                e.task_name = Some(scope.task_name.clone());
+                e.project_name = project_names.get(&scope.project).cloned();
                 e.repository = mappers
                     .get(&scope.project)
                     .map(|mapper| mapper.outbound_if_store_path(&scope.evaluation.repository));
@@ -158,25 +182,26 @@ async fn load_evaluation_scopes_for_ids<C: ConnectionTrait>(
     if task_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let projects: HashMap<TaskId, ProjectId> = ETask::find()
+    let tasks: HashMap<TaskId, MTask> = ETask::find()
         .filter(CTask::Id.is_in(task_ids))
         .all(db)
         .await
         .context("look up the tasks of events")?
         .into_iter()
-        .map(|task| (task.id, task.project))
+        .map(|task| (task.id, task))
         .collect();
     Ok(evaluations
         .into_iter()
         .filter_map(|evaluation| {
             let task = evaluation.task?;
-            let project = *projects.get(&task)?;
+            let MTask { project, name, .. } = tasks.get(&task)?;
             Some((
                 evaluation.id,
                 Scope {
                     evaluation,
                     task,
-                    project,
+                    task_name: name.clone(),
+                    project: *project,
                 },
             ))
         })
@@ -305,6 +330,47 @@ mod tests {
             panic!("the build is reported");
         };
         assert_eq!(reported.derivation_path, None);
+    }
+
+    #[tokio::test]
+    async fn an_evaluation_event_names_its_task_and_project() {
+        let project = MProject {
+            id: ProjectId::now_v7(),
+            name: "tools".into(),
+            ..Default::default()
+        };
+        let task = MTask {
+            id: TaskId::now_v7(),
+            project: project.id,
+            name: "nightly".into(),
+            ..Default::default()
+        };
+        let evaluation = MEvaluation {
+            id: EvaluationId::now_v7(),
+            task: Some(task.id),
+            ..Default::default()
+        };
+        let db = mock_db()
+            .append_query_results([vec![evaluation.clone()]])
+            .append_query_results([vec![task]])
+            .append_query_results([vec![project]])
+            .into_connection();
+        let event: Event = gradient_types::events::evaluation::Reported {
+            evaluation_id: evaluation.id,
+            ..Default::default()
+        }
+        .into();
+        let mapping: Arc<dyn StorePathMapping> = Arc::new(gradient_entity::IdentityMapping);
+
+        let Some(Event::EvaluationReported(reported)) = first_event_from_enriched_batch(
+            fill_event_fields_in_batch(&db, &mapping, vec![event])
+                .await
+                .unwrap(),
+        ) else {
+            panic!("the evaluation is reported");
+        };
+        assert_eq!(reported.task_name.as_deref(), Some("nightly"));
+        assert_eq!(reported.project_name.as_deref(), Some("tools"));
     }
 
     #[tokio::test]

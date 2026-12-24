@@ -262,6 +262,7 @@ async fn admit_verify_import_sign_and_publish_staged_nar(
         db.events.publish(NarSigned {
             cache,
             hash: upload.original_hash.clone(),
+            dispatched_job: None,
         });
     }
     Ok(NarStoreOutcome {

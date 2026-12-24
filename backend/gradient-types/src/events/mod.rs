@@ -299,6 +299,7 @@ mod tests {
             cache::NarSigned {
                 cache,
                 hash: "h".into(),
+                dispatched_job: None,
             }
             .into(),
             graph::NarCommitted {

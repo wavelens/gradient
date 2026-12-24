@@ -220,6 +220,7 @@ pub async fn commit(
         handles.db.events.publish(NarSigned {
             cache,
             hash: info.original.hash().to_string(),
+            dispatched_job: None,
         });
     }
 

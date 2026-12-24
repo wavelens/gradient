@@ -697,6 +697,7 @@ impl Scheduler {
 
     pub(crate) fn announce_assignment(&self, worker_id: &str, record: &AssignmentRecord) {
         self.db.events.publish(worker::JobDispatched {
+            job_key: record.job_id.clone(),
             project: record.project,
             worker_id: worker_id.to_owned(),
             kind: i16::from(record.kind),

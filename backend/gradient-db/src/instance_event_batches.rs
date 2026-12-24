@@ -563,6 +563,7 @@ pub(crate) mod tests {
         sender.events.publish(cache::NarSigned {
             cache: Default::default(),
             hash: "hash".into(),
+            dispatched_job: None,
         });
         sender
             .events

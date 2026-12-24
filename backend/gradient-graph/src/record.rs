@@ -24,9 +24,7 @@ use gradient_entity::evaluation_message::MessageLevel;
 use gradient_types::exec::{TaskExecSwitch, exec_image_attr, exec_refusal};
 use gradient_types::*;
 use gradient_wire::types::{DiscoveredDerivation, License, attr_eval_source};
-use sea_orm::{
-    ActiveEnum, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Value,
-};
+use sea_orm::{ActiveEnum, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Value};
 use tracing::{debug, error, warn};
 
 use crate::messages::{EvaluationBatchDerivation, RecordBatch, RecordReport, UpstreamHit};

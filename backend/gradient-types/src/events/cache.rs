@@ -5,7 +5,7 @@
  */
 
 use super::{firehose, names};
-use crate::ids::CacheId;
+use crate::ids::{CacheId, DispatchedJobId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -17,6 +17,8 @@ firehose!(Changed, names::CACHE_CHANGED);
 pub struct NarSigned {
     pub cache: CacheId,
     pub hash: String,
+    #[serde(default)]
+    pub dispatched_job: Option<DispatchedJobId>,
 }
 firehose!(
     NarSigned,

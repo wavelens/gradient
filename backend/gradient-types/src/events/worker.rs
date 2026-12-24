@@ -25,6 +25,8 @@ firehose!(Disconnected, names::WORKER_DISCONNECTED);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobDispatched {
+    #[serde(default)]
+    pub job_key: String,
     pub project: ProjectId,
     pub worker_id: String,
     pub kind: i16,

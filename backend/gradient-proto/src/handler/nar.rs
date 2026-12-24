@@ -78,7 +78,12 @@ pub(super) async fn mark_nar_stored(
     worker
         .scheduler
         .fetch_substitute_logs(std::mem::take(&mut committed.substitute_logs));
-    for event in signed_events(&db.store_path_mapping, &committed.signed, &path) {
+    for event in signed_events(
+        &db.store_path_mapping,
+        &committed.signed,
+        &path,
+        worker.dispatched_job,
+    ) {
         db.events.publish(event);
     }
 
@@ -153,7 +158,7 @@ async fn commit_unclaimed_rows_for_project(
     for (path, committed) in futures::future::join_all(commits).await {
         match committed {
             Ok(committed) => {
-                for event in signed_events(&db.store_path_mapping, &committed.signed, &path) {
+                for event in signed_events(&db.store_path_mapping, &committed.signed, &path, None) {
                     db.events.publish(event);
                 }
             }
@@ -169,6 +174,7 @@ fn signed_events(
     mapping: &Arc<dyn StorePathMapping>,
     caches: &[CacheId],
     path: &StorePath,
+    dispatched_job: Option<DispatchedJobId>,
 ) -> Vec<NarSigned> {
     caches
         .iter()
@@ -178,6 +184,7 @@ fn signed_events(
                 .outbound(path)
                 .hash()
                 .to_string(),
+            dispatched_job,
         })
         .collect()
 }
@@ -193,13 +200,15 @@ mod tests {
         let path = StorePath::parse_stored(&format!("/nix/store/{EXAMPLE_STORED_HASH}-hello"))
             .expect("a stored path");
         let caches = vec![CacheId::now_v7(), CacheId::now_v7()];
+        let job = DispatchedJobId::now_v7();
 
-        let events = signed_events(&mapping, &caches, &path);
+        let events = signed_events(&mapping, &caches, &path, Some(job));
 
         assert_eq!(events.len(), 2);
         for (event, cache) in events.iter().zip(&caches) {
             assert_eq!(event.cache, *cache);
             assert_eq!(event.hash, EXAMPLE_ORIGINAL_HASH);
+            assert_eq!(event.dispatched_job, Some(job));
         }
     }
 }

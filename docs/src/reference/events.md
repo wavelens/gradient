@@ -49,6 +49,8 @@ All three payloads use one JSON structure: websocket messages, webhook bodies, a
 
 Every `build.*` event with a per-evaluation `build_id` also includes `derivation_build`. That field identifies the shared build, and `worker.job_dispatched` names this same build as its `build_id`.
 
+The `evaluation.*` events for reported status changes include `task_name` and `project_name`. Events `worker.job_dispatched` include `job_key`, the key of the job in the queue. Events `cache.nar.signed` include `dispatched_job`, the id of the job that uploaded the path. The value is `null` for uploads by users.
+
 The `build.*`, `evaluation.*` and `exec_job.*` events include `status_name`, a snake_case status name, in addition to the numeric `status`. Example values include `completed`, `failed_permanent` and `running`.
 
 Events `build.*`, `evaluation.*`, and `exec_job.*` include `allows_project_credentials_and_privileged_actions`. The value is `false` for evaluations of pull requests from forks that maintainers have not approved. Such evaluations receive neither project secrets nor SSH keys. Events with the value `false` start no task actions, such as mails, chat messages or pull requests. Project webhooks still receive these events.
