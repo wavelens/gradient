@@ -1247,7 +1247,7 @@ pub(super) async fn evaluate_shard_with(
     )
     .await?;
     let FlakeDiscovery {
-        mut warnings,
+        warnings,
         errors,
         deferred,
     } = match streamed.listed {
@@ -1370,7 +1370,7 @@ async fn finish_evaluation(
     rest: Vec<DiscoveredDerivation>,
 ) -> Result<EvalOutcome> {
     let FlakeDiscovery {
-        mut warnings,
+        warnings,
         errors: mut failed,
         ..
     } = listed;
