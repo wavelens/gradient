@@ -199,7 +199,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Cache admins cannot delete a cache while projects without a role for them are subscribed. An admin of each project needs to unsubscribe first. Superusers can still delete the cache.
 - API keys of a superuser with `readSuperuser` list all caches of the instance.
 - Cache admins get at most one mail per day about subscription requests of the same user. A user can have 20 open requests.
-- Each server handles at most 64 file downloads and file listings from stored paths at a time. Further requests wait 30 seconds and then get `503` with `Retry-After`.
+- Servers handle up to 64 concurrent file downloads and file listings from stored paths. The limit is 16 per client network. A client network is one IPv4 address or one IPv6 /64 network. Additional requests wait 30 seconds, then receive `503` with `Retry-After`. All clients behind an untrusted reverse proxy count as one.
 - Stored paths with a file path longer than 4096 bytes have no file listing and no single file downloads.
 - Servers accept at most 64 concurrent uploads over HTTP. Additional uploads wait 30 seconds and then receive `503` with `Retry-After`. Uploads end with an error after 60 seconds without data, or with an average speed below 16 KiB/s after the first minute.
 - NARs uploaded over HTTP can have an unpacked size of at most 128 times `services.gradient.nar.maxUploadSize`, 64 GiB by default.
@@ -233,7 +233,7 @@ ORDER BY cache.name, stored.package;
 - The server now writes an id into the NAR storage (file `nars/storage-id`) and into the database. Cleanup deletes nothing when the ids differ or the file is missing. An unmounted volume or wrong storage settings can't empty the database.
 - The first cleanup after the upgrade needs at least one of the 100 newest stored files. The error in the server log names the file to write after a permanent loss of the stored files.
 - Copy `nars/storage-id` together with the other files to a new NAR storage.
-- `services.gradient.cache.maxUserStorageGb` can limit the storage that the uploads of one user take up. The default `0` sets no limit. Uploads with the key of a cache or project count for its creator. Build outputs of workers do not count.
+- `services.gradient.cache.maxUserStorageGb` can limit the storage that the uploads of one user take up. The default `0` sets no limit. Uploads with the key of a cache or project count for its creator. Build outputs of workers do not count. Another cache can still hold a file after its removal from the uploader's cache. The storage can then count for the oldest uploader among the remaining caches.
 - Uploads that no cache holds any more are removable after the upload grace time. A storage clean-up can start early below 10 % free storage under `cache.maxStorageGb`.
 - The server unit now needs the mount of `baseDir`. The server can't start before that mount.
 - The server won't start if both `storage.backend = "nix-store"` and `trust.isolateProjects = true` are active at the same time. All projects share the host's Nix store. Use the `"file"` or `"s3"` backend together with `trust.isolateProjects` instead.
@@ -1251,7 +1251,7 @@ The checks in [Uploads](#uploads) apply to uploads from all workers.
 
 - Builds now stop within 7 days, even without `timeout` or when the derivation has `timeout = 0`. Builds without build output stop after 7 days too. The `build.maxTimeoutSecs` and `build.maxSilentSecs` options set both limits. To disable a limit, set the option to `0`.
 - The server records at most 2000 phases per attempt of an exec job. Later phases of the attempt are ignored.
-- The log of one build attempt can hold 128 MiB. Later output is left out and the log ends with a note.
+- The log for one attempt of a build or exec job can hold up to 128 MiB. Later output is left out and the log ends with a note.
 - The outputs of one exec job have a total size limit of 50 GiB by default. Set `services.gradient.exec.maxOutputBytesPerJob` to another number of bytes, or to `0` for no limit. The value `null` is no longer valid.
 
 ### Build Estimates and Memory
