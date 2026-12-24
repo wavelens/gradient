@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use gradient_entity::build_log_chunk::{ActiveModel, Column, Entity, Model};
-use gradient_entity::ids::{BuildAttemptId, BuildLogChunkId, ExecJobAttemptId};
+use gradient_entity::ids::{BuildAttemptId, BuildLogChunkId};
 use gradient_storage::LogStorage;
 use gradient_storage::log::MAX_CONCURRENT_CHUNK_READS;
 use gradient_storage::log_chunk::{
@@ -20,10 +20,12 @@ use gradient_storage::log_chunk::{
 use gradient_storage::sgr::SgrState;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
-    QueryOrder, TransactionTrait,
+    ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder,
+    TransactionTrait,
 };
 use tokio::sync::{OwnedMutexGuard, Semaphore};
+
+use crate::build_log_chunks::LogAttempt;
 
 const STORE_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_STORE_INTERVAL: Duration = Duration::from_secs(30);
@@ -132,14 +134,16 @@ impl BuildLogChunkWriter {
         &self,
         db: &C,
         logs: &dyn LogStorage,
-        attempt: BuildAttemptId,
+        attempt: impl Into<LogAttempt>,
         text: &str,
     ) -> Result<()> {
-        let mut state = self.open.lock_write_state(attempt).await;
+        let attempt = attempt.into();
+        let log = attempt.log_storage_key();
+        let mut state = self.open.lock_write_state(log).await;
         let appended = self
             .append_locked(db, logs, attempt, &mut state, text)
             .await;
-        self.open.remove_attempt(attempt, state);
+        self.open.remove_attempt(log, state);
         appended
     }
 
@@ -149,11 +153,13 @@ impl BuildLogChunkWriter {
         &self,
         db: &C,
         logs: &dyn LogStorage,
-        attempt: BuildAttemptId,
+        attempt: impl Into<LogAttempt>,
     ) -> Result<()> {
-        let mut state = self.open.lock_write_state(attempt).await;
+        let attempt = attempt.into();
+        let log = attempt.log_storage_key();
+        let mut state = self.open.lock_write_state(log).await;
         let finished = self.finish_locked(db, logs, attempt, &mut state).await;
-        self.open.remove_attempt(attempt, state);
+        self.open.remove_attempt(log, state);
         finished
     }
 
@@ -163,12 +169,14 @@ impl BuildLogChunkWriter {
         &self,
         db: &C,
         logs: &dyn LogStorage,
-        attempt: BuildAttemptId,
+        attempt: impl Into<LogAttempt>,
         text: &str,
     ) -> Result<()> {
-        let mut state = self.open.lock_write_state(attempt).await;
+        let attempt = attempt.into();
+        let log = attempt.log_storage_key();
+        let mut state = self.open.lock_write_state(log).await;
         let appended = match state.as_mut() {
-            Some(open) => logs.append(attempt, text).await.map(|()| {
+            Some(open) => logs.append(log, text).await.map(|()| {
                 open.unstored += text.len() as u64;
             }),
             None => {
@@ -176,7 +184,7 @@ impl BuildLogChunkWriter {
                     .await
             }
         };
-        self.open.remove_attempt(attempt, state);
+        self.open.remove_attempt(log, state);
         appended
     }
 
@@ -186,16 +194,17 @@ impl BuildLogChunkWriter {
         &self,
         db: &C,
         logs: &dyn LogStorage,
-        attempt: BuildAttemptId,
+        attempt: LogAttempt,
         state: &mut Option<LogWriteState>,
         text: &str,
     ) -> Result<()> {
+        let log = attempt.log_storage_key();
         let open = match state {
             Some(open) => open,
             None => state.insert(open_write_state(db, logs, attempt).await?),
         };
         let text = text_within_log_limit(open.stored.byte_end + open.unstored, text);
-        logs.append(attempt, &text).await?;
+        logs.append(log, &text).await?;
         open.unstored += text.len() as u64;
         let full_chunk = open.unstored >= self.chunk_bytes as u64;
         let waited = open.unstored > 0 && open.stored_at.elapsed() >= open.next_store_wait;
@@ -208,7 +217,7 @@ impl BuildLogChunkWriter {
             (open.next_store_wait * 2).min(MAX_STORE_INTERVAL)
         };
         if !self.store(db, logs, attempt, open, false).await? {
-            logs.delete_inline_log(attempt).await?;
+            logs.delete_inline_log(log).await?;
             *state = None;
         }
         Ok(())
@@ -220,16 +229,17 @@ impl BuildLogChunkWriter {
         &self,
         db: &C,
         logs: &dyn LogStorage,
-        attempt: BuildAttemptId,
+        attempt: LogAttempt,
         state: &mut Option<LogWriteState>,
     ) -> Result<()> {
+        let log = attempt.log_storage_key();
         let open = match state {
             Some(open) => open,
-            None if logs.read_inline_from(attempt, 0).await?.is_none() => return Ok(()),
+            None if logs.read_inline_from(log, 0).await?.is_none() => return Ok(()),
             None => state.insert(open_write_state(db, logs, attempt).await?),
         };
         self.store(db, logs, attempt, open, true).await?;
-        logs.delete_inline_log(attempt).await?;
+        logs.delete_inline_log(log).await?;
         *state = None;
         Ok(())
     }
@@ -238,14 +248,15 @@ impl BuildLogChunkWriter {
         &self,
         db: &C,
         logs: &dyn LogStorage,
-        attempt: BuildAttemptId,
+        attempt: LogAttempt,
         open: &mut LogWriteState,
         everything: bool,
     ) -> Result<bool> {
+        let log = attempt.log_storage_key();
         let mut other_writer_added_chunks = false;
         for _ in 0..CHUNK_INDEX_RETRY_COUNT {
             let bytes = logs
-                .read_inline_from(attempt, open.local_stored)
+                .read_inline_from(log, open.local_stored)
                 .await?
                 .unwrap_or_default();
             let take = if everything || other_writer_added_chunks {
@@ -274,14 +285,14 @@ impl BuildLogChunkWriter {
                 return Ok(!other_writer_added_chunks);
             }
             open.stored = load_stored_log_end(db, logs, attempt).await?;
-            if log_starts_with_stored_chunks(logs, attempt, &open.stored).await? {
+            if log_starts_with_stored_chunks(logs, log, &open.stored).await? {
                 open.local_stored = open.stored.byte_end;
             } else {
                 other_writer_added_chunks = true;
             }
         }
         bail!(
-            "Another writer kept appending log chunks to attempt {attempt}. Gave up after {CHUNK_INDEX_RETRY_COUNT} attempts."
+            "Another writer kept appending log chunks to attempt {log}. Gave up after {CHUNK_INDEX_RETRY_COUNT} attempts."
         )
     }
 
@@ -291,7 +302,7 @@ impl BuildLogChunkWriter {
         &self,
         db: &C,
         logs: &dyn LogStorage,
-        attempt: BuildAttemptId,
+        attempt: LogAttempt,
         text: &str,
     ) -> Result<()> {
         for _ in 0..CHUNK_INDEX_RETRY_COUNT {
@@ -303,7 +314,8 @@ impl BuildLogChunkWriter {
             }
         }
         bail!(
-            "Another writer kept appending log chunks to attempt {attempt}. Gave up after {CHUNK_INDEX_RETRY_COUNT} attempts."
+            "Another writer kept appending log chunks to attempt {}. Gave up after {CHUNK_INDEX_RETRY_COUNT} attempts.",
+            attempt.log_storage_key()
         )
     }
 }
@@ -311,19 +323,20 @@ impl BuildLogChunkWriter {
 async fn open_write_state<C: ConnectionTrait>(
     db: &C,
     logs: &dyn LogStorage,
-    attempt: BuildAttemptId,
+    attempt: LogAttempt,
 ) -> Result<LogWriteState> {
+    let log = attempt.log_storage_key();
     let stored = load_stored_log_end(db, logs, attempt).await?;
-    let local_stored = if log_starts_with_stored_chunks(logs, attempt, &stored).await? {
+    let local_stored = if log_starts_with_stored_chunks(logs, log, &stored).await? {
         stored.byte_end
     } else {
-        logs.delete_inline_log(attempt).await?;
-        let stored_text = read_chunks(logs, attempt, stored.chunk_index as u32).await?;
-        logs.append(attempt, &stored_text).await?;
+        logs.delete_inline_log(log).await?;
+        let stored_text = read_chunks(logs, log, stored.chunk_index as u32).await?;
+        logs.append(log, &stored_text).await?;
         stored_text.len() as u64
     };
     let unstored = logs
-        .read_inline_from(attempt, local_stored)
+        .read_inline_from(log, local_stored)
         .await?
         .map_or(0, |bytes| bytes.len() as u64);
     Ok(LogWriteState {
@@ -346,23 +359,6 @@ async fn log_starts_with_stored_chunks(
     }
     let stored_text = read_chunks(logs, attempt, stored.chunk_index as u32).await?;
     Ok(stored_text.len() as u64 == stored.byte_end && local.starts_with(&stored_text))
-}
-
-pub async fn append_exec_log_with_limit_notice(
-    logs: &dyn LogStorage,
-    attempt: ExecJobAttemptId,
-    text: &str,
-) -> Result<()> {
-    let log = crate::exec_jobs::log_key(attempt);
-    let written = logs
-        .read_local_file(log, 0, 0)
-        .await?
-        .map_or(0, |file| file.total_bytes);
-    let text = text_within_log_limit(written, text);
-    if text.is_empty() {
-        return Ok(());
-    }
-    logs.append(log, &text).await
 }
 
 fn text_within_log_limit(written: u64, text: &str) -> Cow<'_, str> {
@@ -399,11 +395,12 @@ async fn insert_and_write_chunks<
 >(
     db: &C,
     logs: &dyn LogStorage,
-    attempt: BuildAttemptId,
+    attempt: LogAttempt,
     end: &mut StoredLogEnd,
     text: &str,
     chunk_bytes: usize,
 ) -> Result<bool> {
+    let log = attempt.log_storage_key();
     let chunks = compress_chunks(chunk_log_from(
         text,
         chunk_bytes,
@@ -411,13 +408,18 @@ async fn insert_and_write_chunks<
         end.line_end,
         end.sgr.clone(),
     ))?;
+    let (build_attempt, exec_job_attempt) = match attempt {
+        LogAttempt::BuildAttempt(attempt) => (Some(attempt), None),
+        LogAttempt::ExecJobAttempt(attempt) => (None, Some(attempt)),
+    };
     let rows: Vec<ActiveModel> = chunks
         .iter()
         .zip(end.chunk_index..)
         .map(|((desc, _), chunk_index)| {
             Model {
                 id: BuildLogChunkId::now_v7(),
-                build_attempt: attempt,
+                build_attempt,
+                exec_job_attempt,
                 chunk_index,
                 byte_start: desc.byte_start as i64,
                 byte_len: desc.byte_len as i32,
@@ -433,25 +435,21 @@ async fn insert_and_write_chunks<
     let _slot = LOG_UPLOAD_SLOTS.acquire().await?;
     let transaction = db.begin().await?;
     let inserted = Entity::insert_many(rows)
-        .on_conflict(
-            OnConflict::columns([Column::BuildAttempt, Column::ChunkIndex])
-                .do_nothing()
-                .to_owned(),
-        )
+        .on_conflict(OnConflict::new().do_nothing().to_owned())
         .exec_without_returning(&transaction)
         .await
-        .with_context(|| format!("insert the log chunk rows of attempt {attempt}"))?;
+        .with_context(|| format!("insert the log chunk rows of attempt {log}"))?;
     if inserted != count {
         transaction.rollback().await?;
         return Ok(false);
     }
     tokio::time::timeout(
         LOG_CHUNK_UPLOAD_TIMEOUT,
-        write_chunk_objects(logs, attempt, end.chunk_index as u32, &chunks),
+        write_chunk_objects(logs, log, end.chunk_index as u32, &chunks),
     )
     .await
     .with_context(|| {
-        format!("The object storage took too long to store new log chunks of attempt {attempt}.")
+        format!("The object storage took too long to store new log chunks of attempt {log}.")
     })??;
     transaction.commit().await?;
 
@@ -468,14 +466,15 @@ async fn insert_and_write_chunks<
 async fn load_stored_log_end<C: ConnectionTrait>(
     db: &C,
     logs: &dyn LogStorage,
-    attempt: BuildAttemptId,
+    attempt: LogAttempt,
 ) -> Result<StoredLogEnd> {
+    let log = attempt.log_storage_key();
     let last = Entity::find()
-        .filter(Column::BuildAttempt.eq(attempt))
+        .filter(attempt.build_log_chunk_condition())
         .order_by_desc(Column::ChunkIndex)
         .one(db)
         .await
-        .with_context(|| format!("read the log chunk rows of attempt {attempt}"))?;
+        .with_context(|| format!("read the log chunk rows of attempt {log}"))?;
     let mut end = StoredLogEnd {
         chunk_index: 0,
         byte_end: 0,
@@ -490,13 +489,7 @@ async fn load_stored_log_end<C: ConnectionTrait>(
     end.line_end = (last.line_start + i64::from(last.line_count)) as u64;
     end.sgr.apply_text(&last.color_prefix);
     end.sgr.apply_text(
-        &read_chunk_text(
-            logs,
-            attempt,
-            last.chunk_index as u32,
-            last.line_count as u32,
-        )
-        .await?,
+        &read_chunk_text(logs, log, last.chunk_index as u32, last.line_count as u32).await?,
     );
     Ok(end)
 }
@@ -504,10 +497,11 @@ async fn load_stored_log_end<C: ConnectionTrait>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status::log_tail::LogTail;
+    use crate::status::log_tail::{LogTail, read_attempt_log_range};
     use gradient_entity::build_attempt::AttemptOutcome;
+    use gradient_entity::ids::{DispatchedJobId, EvaluationId, ExecJobAttemptId, ExecJobId};
     use gradient_storage::{FileLogStorage, S3LogStorage};
-    use sea_orm::DatabaseConnection;
+    use sea_orm::{ActiveModelTrait, DatabaseConnection};
 
     const LOGGED: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-logged.drv";
 
@@ -538,7 +532,12 @@ mod tests {
             }
         }
 
-        async fn append(&self, db: &DatabaseConnection, attempt: BuildAttemptId, texts: &[&str]) {
+        async fn append(
+            &self,
+            db: &DatabaseConnection,
+            attempt: impl Into<LogAttempt> + Copy,
+            texts: &[&str],
+        ) {
             for text in texts {
                 self.writer
                     .append_and_store_chunks(db, &self.logs, attempt, text)
@@ -547,7 +546,7 @@ mod tests {
             }
         }
 
-        async fn finish(&self, db: &DatabaseConnection, attempt: BuildAttemptId) {
+        async fn finish(&self, db: &DatabaseConnection, attempt: impl Into<LogAttempt>) {
             self.writer
                 .finish_attempt_log(db, &self.logs, attempt)
                 .await
@@ -576,6 +575,59 @@ mod tests {
             .await;
         let [attempt] = db.attempts(LOGGED).await.try_into().expect("one attempt");
         (db, attempt.id)
+    }
+
+    async fn running_exec_attempt() -> (gradient_fixtures::database::TestDatabase, ExecJobAttemptId)
+    {
+        use gradient_entity::{dispatched_job, exec_job, exec_job_attempt, project};
+        let evaluation = EvaluationId::now_v7();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .derivation(LOGGED)
+            .entry_point("apps.x86_64-linux.logged")
+            .attempt(AttemptOutcome::Running, None)
+            .into_database()
+            .await;
+        let connection = db.connection();
+        let job = exec_job::Model {
+            id: ExecJobId::now_v7(),
+            evaluation,
+            entry_point: db.entry_points(evaluation).await[0].id,
+            program_derivation: db.id_of(LOGGED).await,
+            requirement: serde_json::json!({}),
+            spec: serde_json::json!({}),
+            ..Default::default()
+        };
+        let assignment = dispatched_job::Model {
+            id: DispatchedJobId::now_v7(),
+            kind: dispatched_job::DispatchedJobKind::Exec,
+            evaluation_id: evaluation,
+            project: db.rows::<project::Entity>().await[0].id,
+            job_id: Some(job.id.to_string()),
+            worker_id: "w".into(),
+            ..Default::default()
+        };
+        let attempt = exec_job_attempt::Model {
+            id: ExecJobAttemptId::now_v7(),
+            exec_job: job.id,
+            assignment_id: assignment.id,
+            worker: "w".into(),
+            number: 1,
+            ..Default::default()
+        };
+        let id = attempt.id;
+        job.into_active_model().insert(&connection).await.unwrap();
+        assignment
+            .into_active_model()
+            .insert(&connection)
+            .await
+            .unwrap();
+        attempt
+            .into_active_model()
+            .insert(&connection)
+            .await
+            .unwrap();
+        (db, id)
     }
 
     #[tokio::test]
@@ -611,6 +663,48 @@ mod tests {
                 String::new(),
             ),
         );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn exec_job_log_read_on_other_instance() {
+        let (db, attempt) = running_exec_attempt().await;
+        let shared = Arc::new(object_store::memory::InMemory::new());
+        let writing = Instance::start(&shared).await;
+        let reading = Instance::start(&shared).await;
+        let connection = db.connection();
+        let read = async |instance: &Instance, offset, max_bytes| {
+            read_attempt_log_range(&connection, &instance.logs, attempt, offset, max_bytes)
+                .await
+                .unwrap()
+                .map(|read| (String::from_utf8(read.bytes).unwrap(), read.total_bytes))
+        };
+
+        assert_eq!(read(&reading, 0, u64::MAX).await, None);
+        writing
+            .append(
+                &connection,
+                attempt,
+                &["first line\n", "second line\n", "third"],
+            )
+            .await;
+        assert_eq!(
+            read(&reading, 6, u64::MAX).await,
+            Some(("line\nsecond line\n".to_owned(), 23)),
+        );
+        assert_eq!(
+            read(&writing, 6, u64::MAX).await,
+            Some(("line\nsecond line\nthird".to_owned(), 28)),
+        );
+
+        writing.finish(&connection, attempt).await;
+        for instance in [&reading, &writing] {
+            assert_eq!(
+                read(instance, 18, 8).await,
+                Some(("line\nthi".to_owned(), 28)),
+            );
+            assert_eq!(read(instance, 40, 8).await, Some((String::new(), 28)));
+        }
         db.finish().await;
     }
 
@@ -782,42 +876,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exec_job_log_stops_at_limit_with_one_notice() {
-        let dir = tempfile::tempdir().unwrap();
-        let logs = gradient_storage::FileLogStorage::new(dir.path())
-            .await
-            .unwrap();
-        let attempt = ExecJobAttemptId::now_v7();
-        let log = crate::exec_jobs::log_key(attempt);
-        append_exec_log_with_limit_notice(&logs, attempt, "start")
-            .await
-            .unwrap();
-        assert_eq!(logs.read(log).await.unwrap(), "start");
-        std::fs::File::options()
-            .write(true)
-            .open(logs.log_path(log))
-            .unwrap()
-            .set_len(MAX_LOG_BYTES - 2)
-            .unwrap();
-
-        for text in ["abc", "more"] {
-            append_exec_log_with_limit_notice(&logs, attempt, text)
-                .await
-                .unwrap();
-        }
-
-        let end = logs
-            .read_inline_from(log, MAX_LOG_BYTES - 2)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8(end).unwrap(),
-            format!("ab{LOG_LIMIT_NOTICE}")
-        );
-    }
-
-    #[tokio::test]
     async fn a_long_log_is_read_in_parts_of_limited_size() {
         let (db, attempt) = running_attempt().await;
         let shared = Arc::new(object_store::memory::InMemory::new());
@@ -872,10 +930,16 @@ mod tests {
             "",
         );
 
-        let error =
-            insert_and_write_chunks(&db, &logs, BuildAttemptId::now_v7(), &mut end, "line\n", 16)
-                .await
-                .unwrap_err();
+        let error = insert_and_write_chunks(
+            &db,
+            &logs,
+            BuildAttemptId::now_v7().into(),
+            &mut end,
+            "line\n",
+            16,
+        )
+        .await
+        .unwrap_err();
 
         assert!(error.to_string().contains("took too long"), "{error:#}");
         assert_eq!(end.chunk_index, 0);

@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 use super::build_log_upload::BuildLogChunkWriter;
 use crate::DbContext;
+use crate::build_log_chunks::LogAttempt;
 use anyhow::{Context, Result};
 use gradient_entity::ids::BuildAttemptId;
 use gradient_types::*;
@@ -52,11 +53,12 @@ fn build_log_writer(ctx: &DbContext) -> BuildLogChunkWriter {
     )
 }
 
-pub async fn finalize_build_log(ctx: &DbContext, log_id: BuildAttemptId) -> Result<()> {
+pub async fn finalize_build_log(ctx: &DbContext, attempt: impl Into<LogAttempt>) -> Result<()> {
+    let attempt = attempt.into();
     build_log_writer(ctx)
-        .finish_attempt_log(&ctx.worker_db, ctx.storage.log_storage.as_ref(), log_id)
+        .finish_attempt_log(&ctx.worker_db, ctx.storage.log_storage.as_ref(), attempt)
         .await
-        .with_context(|| format!("chunk the build log of attempt {log_id}"))
+        .with_context(|| format!("chunk the log of attempt {}", attempt.log_storage_key()))
 }
 
 pub async fn append_to_log_chunks(
@@ -76,22 +78,35 @@ pub async fn append_to_log_chunks(
 }
 
 pub async fn store_and_delete_leftover_logs(ctx: &DbContext) -> Result<()> {
+    use gradient_entity::{build_attempt, exec_job_attempt};
+
     let local = ctx.storage.log_storage.list_local_attempt_ids().await?;
-    let mut build_attempts = Vec::with_capacity(local.len());
+    let mut attempts: Vec<LogAttempt> = Vec::with_capacity(local.len());
     for ids in local.chunks(1000) {
-        build_attempts.extend(
-            gradient_entity::build_attempt::Entity::find()
-                .select_only()
-                .column(gradient_entity::build_attempt::Column::Id)
-                .filter(gradient_entity::build_attempt::Column::Id.is_in(ids.iter().copied()))
-                .into_tuple::<BuildAttemptId>()
-                .all(&ctx.worker_db)
-                .await?,
-        );
+        let build_attempts = build_attempt::Entity::find()
+            .select_only()
+            .column(build_attempt::Column::Id)
+            .filter(build_attempt::Column::Id.is_in(ids.iter().copied()))
+            .into_tuple::<BuildAttemptId>()
+            .all(&ctx.worker_db)
+            .await?;
+        let exec_attempts = exec_job_attempt::Entity::find()
+            .select_only()
+            .column(exec_job_attempt::Column::Id)
+            .filter(exec_job_attempt::Column::Id.is_in(ids.iter().map(|id| id.into_inner())))
+            .into_tuple::<ExecJobAttemptId>()
+            .all(&ctx.worker_db)
+            .await?;
+        attempts.extend(build_attempts.into_iter().map(LogAttempt::from));
+        attempts.extend(exec_attempts.into_iter().map(LogAttempt::from));
     }
-    for attempt in build_attempts {
+    for attempt in attempts {
         if let Err(error) = finalize_build_log(ctx, attempt).await {
-            warn!(%attempt, error = format!("{error:#}"), "storing a leftover local build log failed");
+            warn!(
+                ?attempt,
+                error = format!("{error:#}"),
+                "storing a leftover local log failed"
+            );
         }
     }
     Ok(())

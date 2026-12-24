@@ -13,11 +13,10 @@ use crate::resource::Resource;
 use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_core::ServerState;
-use gradient_db::exec_jobs::log_key;
-use gradient_db::status::log_tail::complete_utf8;
+use gradient_db::status::log_tail::{complete_utf8, read_attempt_log_range};
 use gradient_storage::LogStorage;
-use gradient_types::ids::BuildAttemptId;
 use gradient_types::*;
+use sea_orm::ConnectionTrait;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -39,7 +38,7 @@ pub struct ExecJobLogQuery {
     operation_id = "getExecJobLog",
     tag = "exec-jobs",
     summary = "Get exec job log",
-    description = "Returns the program output of one attempt, the latest attempt unless `attempt` names its number. `node` picks the node of a multi-node job by its index, node 0 by default. `offset` is the number of bytes the caller already holds: the answer then carries only the bytes after it and `offset` in the answer says where `log` starts (0 when the requested offset is past the end or inside a character, so the caller replaces its copy). `limit` is the maximum number of bytes of `log` in one answer, without it the answer holds everything after the offset. `next_offset` is the `offset` for the next request and `total_bytes` is the full log size: the caller has everything when both are equal. Empty log before the first attempt. Answers 404 for an attempt number the node does not have and for a node index the job does not have.\n\n**Access:** Public projects, or members of the project.",
+    description = "Returns the program output of one attempt, the latest attempt unless `attempt` names its number. `node` picks the node of a multi-node job by its index, node 0 by default. `offset` is the number of bytes the caller already holds: the answer then carries only the bytes after it and `offset` in the answer says where `log` starts. Offsets past the end of a finished attempt return 0. Offsets that point inside a character do the same. A 0 return signals the caller to replace its own copy. An offset past the known end stays unchanged with an empty `log` during the attempt. Another server instance can hold a newer part of the log. `limit` is the maximum number of bytes of `log` in one answer, without it the answer holds everything after the offset. `next_offset` is the `offset` for the next request and `total_bytes` is the full log size: the caller has everything when both are equal. Empty log before the first attempt. Answers 404 for an attempt number the node does not have and for a node index the job does not have.\n\n**Access:** Public projects, or members of the project.",
     params(("job" = ExecJobId, Path), ExecJobLogQuery),
     responses((status = OK, description = "Exec job log", body = ExecJobLog), WebError)
 )]
@@ -71,8 +70,10 @@ pub async fn get_exec_job_log(
     let log = match attempt {
         Some(attempt) => {
             read_exec_log(
+                &state.web_db,
                 state.log_storage.as_ref(),
-                log_key(attempt.id),
+                attempt.id,
+                attempt.ended_at.is_none(),
                 query.offset.unwrap_or(0),
                 query.limit.unwrap_or(usize::MAX),
             )
@@ -91,18 +92,28 @@ const EMPTY_LOG: ExecJobLog = ExecJobLog {
 };
 
 async fn read_exec_log(
+    db: &impl ConnectionTrait,
     logs: &dyn LogStorage,
-    attempt: BuildAttemptId,
+    attempt: ExecJobAttemptId,
+    still_running: bool,
     offset: usize,
     limit: usize,
 ) -> anyhow::Result<ExecJobLog> {
     let max_bytes = limit.max(char::MAX_LEN_UTF8) as u64;
-    let from = |offset: usize| logs.read_local_file(attempt, offset as u64, max_bytes);
-    let Some(mut read) = from(offset).await? else {
+    let from = |offset: usize| read_attempt_log_range(db, logs, attempt, offset as u64, max_bytes);
+    let read = from(offset).await?;
+    let past_the_end = offset as u64 > read.as_ref().map_or(0, |read| read.total_bytes);
+    if past_the_end && still_running {
+        return Ok(ExecJobLog {
+            offset,
+            total_bytes: offset,
+            next_offset: offset,
+            ..EMPTY_LOG
+        });
+    }
+    let Some(mut read) = read else {
         return Ok(EMPTY_LOG);
     };
-
-    let past_the_end = offset as u64 > read.total_bytes;
     let inside_a_character = read.bytes.first().is_some_and(|byte| byte & 0xC0 == 0x80);
     let offset = if past_the_end || inside_a_character {
         0
@@ -134,21 +145,44 @@ async fn read_exec_log(
 #[cfg(test)]
 mod tests {
     use super::{EMPTY_LOG, read_exec_log};
+    use gradient_fixtures::shape::shape;
     use gradient_storage::{FileLogStorage, LogStorage};
-    use gradient_types::ids::BuildAttemptId;
+    use gradient_types::ids::ExecJobAttemptId;
 
-    async fn stored(text: &str) -> (tempfile::TempDir, FileLogStorage, BuildAttemptId) {
+    async fn stored(text: &str) -> (tempfile::TempDir, FileLogStorage, ExecJobAttemptId) {
         let dir = tempfile::tempdir().unwrap();
         let logs = FileLogStorage::new(dir.path()).await.unwrap();
-        let attempt = BuildAttemptId::new(uuid::Uuid::from_u128(7));
-        logs.append(attempt, text).await.unwrap();
+        let attempt = ExecJobAttemptId::now_v7();
+        logs.append(gradient_db::exec_jobs::log_key(attempt), text)
+            .await
+            .unwrap();
         (dir, logs, attempt)
     }
 
-    async fn read(text: &str, offset: usize, limit: usize) -> (usize, String, usize, usize) {
+    async fn read_at(
+        text: &str,
+        still_running: bool,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, String, usize, usize) {
         let (_dir, logs, attempt) = stored(text).await;
-        let read = read_exec_log(&logs, attempt, offset, limit).await.unwrap();
+        let db = shape().into_database().await;
+        let read = read_exec_log(
+            &db.connection(),
+            &logs,
+            attempt,
+            still_running,
+            offset,
+            limit,
+        )
+        .await
+        .unwrap();
+        db.finish().await;
         (read.offset, read.log, read.total_bytes, read.next_offset)
+    }
+
+    async fn read(text: &str, offset: usize, limit: usize) -> (usize, String, usize, usize) {
+        read_at(text, false, offset, limit).await
     }
 
     #[tokio::test]
@@ -168,6 +202,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_offset_beyond_the_known_end_of_a_running_attempt_stays() {
+        for text in ["abc", ""] {
+            assert_eq!(
+                read_at(text, true, 9, usize::MAX).await,
+                (9, String::new(), 9, 9)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn limit_cuts_the_answer_between_two_characters() {
         assert_eq!(read("abcdefgh", 0, 5).await, (0, "abcde".into(), 8, 5));
         assert_eq!(read("abcdefgh", 5, 5).await, (5, "fgh".into(), 8, 8));
@@ -177,8 +221,12 @@ mod tests {
     #[tokio::test]
     async fn an_attempt_without_output_has_an_empty_log() {
         let (_dir, logs, _) = stored("other").await;
-        let attempt = BuildAttemptId::new(uuid::Uuid::from_u128(8));
-        let read = read_exec_log(&logs, attempt, 3, 5).await.unwrap();
+        let attempt = ExecJobAttemptId::now_v7();
+        let db = shape().into_database().await;
+        let read = read_exec_log(&db.connection(), &logs, attempt, false, 3, 5)
+            .await
+            .unwrap();
+        db.finish().await;
         assert_eq!(
             (read.offset, read.log, read.total_bytes),
             (0, EMPTY_LOG.log, 0)

@@ -105,6 +105,7 @@ mod m20270404_000002_graph_add_save_tries_to_exec_job_continuation;
 mod m20270404_000003_create_first_key_hash;
 mod m20270405_000000_web_data_create_metric_aggregation_end_time;
 mod m20270406_000000_isolated_projects_create_worker_project;
+mod m20270407_000000_add_exec_job_attempt_to_build_log_chunk;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -302,6 +303,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270404_000003_create_first_key_hash::Migration),
             Box::new(m20270405_000000_web_data_create_metric_aggregation_end_time::Migration),
             Box::new(m20270406_000000_isolated_projects_create_worker_project::Migration),
+            Box::new(m20270407_000000_add_exec_job_attempt_to_build_log_chunk::Migration),
         ]
     }
 }

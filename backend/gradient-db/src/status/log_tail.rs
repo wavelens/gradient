@@ -8,9 +8,12 @@ use anyhow::Result;
 use gradient_entity::build_log_chunk::{Column, Entity, Model};
 use gradient_entity::ids::BuildAttemptId;
 use gradient_storage::LogStorage;
+use gradient_storage::log::LogRead;
 use gradient_storage::log_chunk::read_chunk_text;
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
+
+use crate::build_log_chunks::LogAttempt;
 
 /// The stored chunks are the log itself. The live reader can add bytes from the local file only
 /// after the end of the last stored chunk. The local file must hold the same bytes at the same
@@ -143,12 +146,67 @@ impl LogTail {
     }
 }
 
+pub async fn read_attempt_log_range(
+    db: &impl ConnectionTrait,
+    logs: &dyn LogStorage,
+    attempt: impl Into<LogAttempt>,
+    offset: u64,
+    max_bytes: u64,
+) -> Result<Option<LogRead>> {
+    let attempt = attempt.into();
+    let log = attempt.log_storage_key();
+    let Some(last) = last_chunk(db, attempt).await? else {
+        return logs.read_local_file(log, offset, max_bytes).await;
+    };
+    let stored_end = chunk_end(&last);
+    if let Some(local) = logs.read_local_file(log, offset, max_bytes).await?
+        && local.total_bytes >= stored_end
+    {
+        let last_text = stored_text(logs, log, &last).await?;
+        let same_text = logs
+            .read_local_file(log, last.byte_start as u64, last_text.len() as u64)
+            .await?
+            .is_some_and(|read| read.bytes == last_text.as_bytes());
+        if same_text {
+            return Ok(Some(local));
+        }
+    }
+
+    let end = Ord::min(offset.saturating_add(max_bytes), stored_end);
+    let chunks = Entity::find()
+        .filter(attempt.build_log_chunk_condition())
+        .filter(Column::ByteStart.lt(end as i64))
+        .filter(
+            Expr::col(Column::ByteStart)
+                .add(Expr::col(Column::ByteLen))
+                .gt(i64::try_from(offset).unwrap_or(i64::MAX)),
+        )
+        .order_by_asc(Column::ChunkIndex)
+        .all(db)
+        .await?;
+    let mut bytes = Vec::new();
+    for chunk in &chunks {
+        let text = stored_text(logs, log, chunk).await?;
+        let start = chunk.byte_start as u64;
+        let from = usize::try_from(offset.saturating_sub(start)).unwrap_or(usize::MAX);
+        let to = Ord::min(
+            text.len(),
+            usize::try_from(end - start).unwrap_or(usize::MAX),
+        );
+        bytes.extend_from_slice(text.as_bytes().get(from..to).unwrap_or_default());
+    }
+    Ok(Some(LogRead {
+        bytes,
+        total_bytes: stored_end,
+    }))
+}
+
 async fn last_chunk(
     db: &impl ConnectionTrait,
-    attempt: BuildAttemptId,
+    attempt: impl Into<LogAttempt>,
 ) -> Result<Option<Model>, DbErr> {
     Entity::find()
-        .filter(Column::BuildAttempt.eq(attempt))
+        .filter(attempt.into().build_log_chunk_condition())
         .order_by_desc(Column::ChunkIndex)
         .one(db)
         .await

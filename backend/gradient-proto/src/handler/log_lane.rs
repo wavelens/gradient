@@ -4,13 +4,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
-use gradient_db::status::build_log_upload::{
-    BuildLogChunkWriter, append_exec_log_with_limit_notice,
-};
+use gradient_db::build_log_chunks::LogAttempt;
+use gradient_db::status::build_log_upload::BuildLogChunkWriter;
 use gradient_db::{DbContext, WorkerDb};
 use gradient_storage::LogStorage;
 use gradient_types::ids::{BuildAttemptId, DerivationBuildId, ExecJobAttemptId};
@@ -42,7 +41,38 @@ pub(super) struct LogLane {
     tx: mpsc::Sender<Entry>,
 }
 
-type AttemptByBuild = Arc<gradient_util::sync::Mutex<HashMap<DerivationBuildId, BuildAttemptId>>>;
+#[derive(Default)]
+struct UnfinishedAttempts {
+    by_build: HashMap<DerivationBuildId, BuildAttemptId>,
+    exec: HashSet<ExecJobAttemptId>,
+}
+
+impl UnfinishedAttempts {
+    fn take(&mut self, logs: LogsToFinish) -> Vec<LogAttempt> {
+        match logs {
+            LogsToFinish::FinishTargetLog(LogTarget::Build(build)) => self
+                .by_build
+                .remove(&build)
+                .map(LogAttempt::from)
+                .into_iter()
+                .collect(),
+            LogsToFinish::FinishTargetLog(LogTarget::ExecAttempt(attempt)) => self
+                .exec
+                .take(&attempt)
+                .map(LogAttempt::from)
+                .into_iter()
+                .collect(),
+            LogsToFinish::SessionLogsFinished => self
+                .by_build
+                .drain()
+                .map(|(_, attempt)| attempt.into())
+                .chain(self.exec.drain().map(LogAttempt::from))
+                .collect(),
+        }
+    }
+}
+
+type SharedUnfinishedAttempts = Arc<gradient_util::sync::Mutex<UnfinishedAttempts>>;
 
 impl LogLane {
     #[cfg(test)]
@@ -91,28 +121,28 @@ impl LogLane {
             ctx.config.log.chunk_bytes.get(),
             ctx.memory.build_log_write_states.clone(),
         ));
-        let attempt_by_build = AttemptByBuild::default();
+        let unfinished_attempts = SharedUnfinishedAttempts::default();
         let (db, log_storage) = (ctx.worker_db.clone(), Arc::clone(&ctx.storage.log_storage));
         let append = {
-            let (db, log_storage, writer, attempt_by_build) = (
+            let (db, log_storage, writer, unfinished_attempts) = (
                 db.clone(),
                 Arc::clone(&log_storage),
                 Arc::clone(&writer),
-                Arc::clone(&attempt_by_build),
+                Arc::clone(&unfinished_attempts),
             );
             move |target, data: Vec<u8>| {
-                let (db, log_storage, writer, attempt_by_build) = (
+                let (db, log_storage, writer, unfinished_attempts) = (
                     db.clone(),
                     Arc::clone(&log_storage),
                     Arc::clone(&writer),
-                    Arc::clone(&attempt_by_build),
+                    Arc::clone(&unfinished_attempts),
                 );
                 async move {
                     append_to_storage(
                         &db,
                         log_storage.as_ref(),
                         &writer,
-                        &attempt_by_build,
+                        &unfinished_attempts,
                         target,
                         &data,
                     )
@@ -123,17 +153,7 @@ impl LogLane {
         Self::spawn_with_finish(&ctx.shutdown, append, move |logs| {
             let (db, log_storage, writer) =
                 (db.clone(), Arc::clone(&log_storage), Arc::clone(&writer));
-            let attempts: Vec<BuildAttemptId> = match logs {
-                LogsToFinish::FinishTargetLog(LogTarget::Build(build)) => {
-                    attempt_by_build.lock().remove(&build).into_iter().collect()
-                }
-                LogsToFinish::FinishTargetLog(LogTarget::ExecAttempt(_)) => Vec::new(),
-                LogsToFinish::SessionLogsFinished => attempt_by_build
-                    .lock()
-                    .drain()
-                    .map(|(_, attempt)| attempt)
-                    .collect(),
-            };
+            let attempts = unfinished_attempts.lock().take(logs);
             async move {
                 for attempt in attempts {
                     finish_attempt_log(&db, log_storage.as_ref(), &writer, attempt).await;
@@ -162,10 +182,11 @@ async fn finish_attempt_log(
     db: &WorkerDb,
     log_storage: &dyn LogStorage,
     writer: &BuildLogChunkWriter,
-    attempt: BuildAttemptId,
+    attempt: impl Into<LogAttempt>,
 ) {
+    let attempt = attempt.into();
     if let Err(e) = writer.finish_attempt_log(db, log_storage, attempt).await {
-        debug!(%attempt, error = format!("{e:#}"), "build log chunk store failed");
+        debug!(?attempt, error = format!("{e:#}"), "log chunk store failed");
     }
 }
 
@@ -173,14 +194,17 @@ async fn append_to_storage(
     db: &WorkerDb,
     log_storage: &dyn LogStorage,
     writer: &BuildLogChunkWriter,
-    attempt_by_build: &AttemptByBuild,
+    unfinished_attempts: &SharedUnfinishedAttempts,
     target: LogTarget,
     data: &[u8],
 ) {
     let text = String::from_utf8_lossy(data);
     let appended = match target {
         LogTarget::ExecAttempt(attempt) => {
-            append_exec_log_with_limit_notice(log_storage, attempt, &text).await
+            unfinished_attempts.lock().exec.insert(attempt);
+            writer
+                .append_and_store_chunks(db, log_storage, attempt, &text)
+                .await
         }
         LogTarget::Build(build) => {
             match gradient_db::scheduling::build_attempt::running_attempt_id(db, build)
@@ -188,7 +212,7 @@ async fn append_to_storage(
                 .unwrap_or(None)
             {
                 Some(attempt) => {
-                    let replaced = attempt_by_build.lock().insert(build, attempt);
+                    let replaced = unfinished_attempts.lock().by_build.insert(build, attempt);
                     if let Some(replaced) = replaced.filter(|replaced| *replaced != attempt) {
                         finish_attempt_log(db, log_storage, writer, replaced).await;
                     }
@@ -266,6 +290,28 @@ mod tests {
             vec![
                 LogsToFinish::FinishTargetLog(build),
                 LogsToFinish::SessionLogsFinished
+            ]
+        );
+    }
+
+    #[test]
+    fn exec_attempts_are_finished_at_their_job_end_or_the_session_end() {
+        let (ended, open) = (ExecJobAttemptId::now_v7(), ExecJobAttemptId::now_v7());
+        let build_attempt = BuildAttemptId::now_v7();
+        let mut unfinished = UnfinishedAttempts {
+            by_build: HashMap::from([(DerivationBuildId::now_v7(), build_attempt)]),
+            exec: HashSet::from([ended, open]),
+        };
+
+        assert_eq!(
+            unfinished.take(LogsToFinish::FinishTargetLog(LogTarget::ExecAttempt(ended))),
+            vec![LogAttempt::ExecJobAttempt(ended)]
+        );
+        assert_eq!(
+            unfinished.take(LogsToFinish::SessionLogsFinished),
+            vec![
+                LogAttempt::BuildAttempt(build_attempt),
+                LogAttempt::ExecJobAttempt(open)
             ]
         );
     }
