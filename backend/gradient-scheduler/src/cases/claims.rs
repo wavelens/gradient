@@ -34,9 +34,9 @@ use crate::jobs::{Assignment, AssignmentMessage, DispatchAction};
 use crate::pending_job_input_store_paths::PendingJobInputStorePath;
 use crate::test_jobs::{RESTRICTED_WORKER, TRUSTED_KEY, TrustedSubstitutionsOnly};
 use gradient_db::scheduling::dependency_graph_load::load_in_flight_evaluations;
-use gradient_types::{CDerivationBuild, EDerivationBuild};
-use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
+use gradient_db::status::build_change;
+use gradient_types::CDerivationBuild;
+use sea_orm::{ColumnTrait, ConnectionTrait, QueryFilter};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -3113,22 +3113,25 @@ async fn the_resync_withdraws_a_waiting_build_that_can_no_longer_start() {
         );
 
         let build = case.sb(derivation).await;
-        let store_status = async |status: BuildStatus| {
-            EDerivationBuild::update_many()
-                .col_expr(CDerivationBuild::Status, Expr::value(status))
+        let store_status = async |from: &'static [BuildStatus], to: BuildStatus| {
+            build_change(gradient_entity::transition::Transition { from, to })
                 .filter(CDerivationBuild::Id.eq(build.id))
                 .exec(&case.scheduler.db.worker_db)
                 .await
                 .expect("the status changes without a message to the scheduler");
         };
-        store_status(status).await;
+        store_status(&[BuildStatus::Created, BuildStatus::Building], status).await;
         crate::loops::withdraw_early_assignments(&case.scheduler)
             .await
             .expect("the check of the waiting builds succeeds");
 
         assert_eq!(case.last_abort_job(W1).await, Some(chain.a.clone()));
         assert_eq!(case.job_waits_for_input_commit(W1, &chain.a).await, None);
-        store_status(build.status).await;
+        store_status(
+            &[BuildStatus::Skipped, BuildStatus::DependencyFailed],
+            build.status,
+        )
+        .await;
         chain.case.finish().await;
     }
 }
