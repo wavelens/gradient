@@ -774,6 +774,7 @@ async fn patch_evaluates_only_for_changed_wildcard() {
         let session_id = SessionId::now_v7();
         let db = with_task_edit(with_auth(mock_db(), session_id))
             .append_query_results([vec![task()]])
+            .append_query_results([Vec::<task_trigger::Model>::new()])
             .into_connection();
 
         let res = make_test_server(db.clone())
