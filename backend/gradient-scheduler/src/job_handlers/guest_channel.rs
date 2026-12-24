@@ -7,6 +7,7 @@
 use std::fmt;
 
 use gradient_db::exec_jobs::{attempts, nodes};
+use gradient_db::worker_connection::connected_server_host;
 use gradient_entity::exec_job::ExecJobStatus;
 use gradient_pool::guest_channels::{GuestChannelEventReceiver, GuestChannelHandle};
 use gradient_types::MExecJob;
@@ -17,7 +18,7 @@ use gradient_wire::types::GuestChannelKind;
 use crate::Scheduler;
 use crate::jobs::exec_job_key;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestChannelRefusal {
     NotStarted,
     NotRunning,
@@ -26,6 +27,7 @@ pub enum GuestChannelRefusal {
     PortNotDeclared(u16),
     NoSuchNode(u32),
     WorkerOffline,
+    WorkerOnOtherServer(String),
 }
 
 impl fmt::Display for GuestChannelRefusal {
@@ -38,6 +40,10 @@ impl fmt::Display for GuestChannelRefusal {
             Self::PortNotDeclared(port) => write!(f, "port {port} is not in the job's ports"),
             Self::NoSuchNode(node) => write!(f, "no node {node} in this job"),
             Self::WorkerOffline => f.write_str("the job's worker is not connected"),
+            Self::WorkerOnOtherServer(host) => write!(
+                f,
+                "this job's worker is connected to a server instance on host {host}. Terminals, SSH sessions and port forwards for this job only work through that server instance"
+            ),
         }
     }
 }
@@ -136,7 +142,12 @@ impl Scheduler {
             return Ok(Err(GuestChannelRefusal::NotRunning));
         };
         let Some(port) = self.worker_port(&attempt.worker).await else {
-            return Ok(Err(GuestChannelRefusal::WorkerOffline));
+            let other_host =
+                connected_server_host(db, &attempt.worker, self.db.server_instance_id).await?;
+            return Ok(Err(other_host.map_or(
+                GuestChannelRefusal::WorkerOffline,
+                GuestChannelRefusal::WorkerOnOtherServer,
+            )));
         };
         let (handle, events) =
             self.guest_channels

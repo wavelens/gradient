@@ -6,6 +6,7 @@
 
 use chrono::NaiveDateTime;
 use gradient_entity::ids::{ServerInstanceId, WorkerConnectionId};
+use gradient_entity::server_instance::Entity as EServerInstance;
 use gradient_entity::worker_connection::{
     Column as CWorkerConnection, ConnectionCloseReason, Entity as EWorkerConnection,
     Model as MWorkerConnection,
@@ -122,6 +123,29 @@ pub async fn is_connection_closed<C: ConnectionTrait>(
         .count(db)
         .await?
         > 0)
+}
+
+pub async fn connected_server_host<C: ConnectionTrait>(
+    db: &C,
+    worker_id: &str,
+    this_server: ServerInstanceId,
+) -> Result<Option<String>, DbErr> {
+    let Some(server_instance) = EWorkerConnection::find()
+        .select_only()
+        .column(CWorkerConnection::ServerInstance)
+        .filter(CWorkerConnection::WorkerId.eq(worker_id))
+        .filter(CWorkerConnection::DisconnectedAt.is_null())
+        .filter(CWorkerConnection::ServerInstance.ne(this_server))
+        .into_tuple::<ServerInstanceId>()
+        .one(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(EServerInstance::find_by_id(server_instance)
+        .one(db)
+        .await?
+        .map(|server| server.host_name))
 }
 
 pub async fn write_live_state_to_worker_row<C: ConnectionTrait>(

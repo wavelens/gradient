@@ -548,6 +548,32 @@ async fn a_node_index_selects_that_nodes_attempt() {
 }
 
 #[tokio::test]
+async fn a_terminal_names_the_server_that_holds_the_worker() {
+    let (case, _) = with_queued_cluster(pair_spec(1, false)).await;
+    connect_pair(&case).await;
+    running_pair(&case).await;
+    let master = node_rows(&case).await[0].id;
+    let second = case.second_instance().await;
+    let open = async || {
+        second
+            .scheduler
+            .open_guest_channel(master, 0, attached_shell())
+            .await
+            .expect("the channel request runs")
+            .expect_err("the worker is not on this instance")
+    };
+
+    assert_eq!(open().await, GuestChannelRefusal::WorkerOffline);
+    case.write_stopped_instance_unlocked().await;
+    assert_eq!(
+        open().await,
+        GuestChannelRefusal::WorkerOnOtherServer("stopped".into())
+    );
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn an_unknown_node_is_refused_with_its_index() {
     let (case, _) = with_queued_cluster(pair_spec(1, false)).await;
     connect_pair(&case).await;
