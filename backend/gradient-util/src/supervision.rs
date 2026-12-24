@@ -330,6 +330,21 @@ impl RootState {
         *entry = (entry.0.saturating_add(1), now);
         delay
     }
+
+    fn respawn_after_failure(
+        &mut self,
+        myself: &ActorRef<RootMsg>,
+        name: &'static str,
+        reason: String,
+    ) {
+        let delay = self.backoff(name);
+        warn!(loop_name = name, %reason, restart_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX), "supervised loop died; restarting");
+        self.args.health.with(name, |h| {
+            h.restarts += 1;
+            h.last_error = Some(reason);
+        });
+        myself.send_after(delay, move || RootMsg::Respawn(name));
+    }
 }
 
 async fn spawn_child(
@@ -423,8 +438,10 @@ impl Actor for Root {
                 if state.args.cancel.is_cancelled() {
                     return Ok(());
                 }
-                if let Some(spec) = state.spec(name) {
-                    spawn_child(&myself, &spec, state).await?;
+                if let Some(spec) = state.spec(name)
+                    && let Err(error) = spawn_child(&myself, &spec, state).await
+                {
+                    state.respawn_after_failure(&myself, name, error.to_string());
                 }
             }
         }
@@ -450,13 +467,7 @@ impl Actor for Root {
         if state.args.cancel.is_cancelled() {
             return Ok(());
         }
-        let delay = state.backoff(name);
-        warn!(loop_name = name, %reason, restart_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX), "supervised loop died; restarting");
-        state.args.health.with(name, |h| {
-            h.restarts += 1;
-            h.last_error = Some(reason);
-        });
-        myself.send_after(delay, move || RootMsg::Respawn(name));
+        state.respawn_after_failure(&myself, name, reason);
         Ok(())
     }
 
@@ -973,6 +984,49 @@ mod tests {
             .unwrap();
         shutdown.cancel_and_drain(Duration::from_secs(5)).await;
         assert_eq!(*log.lock().unwrap(), vec!["first", "last"]);
+    }
+
+    #[tokio::test]
+    async fn a_child_that_cannot_start_again_is_retried_and_its_siblings_keep_running() {
+        let shutdown = Shutdown::new();
+        let sibling_calls = Arc::new(AtomicU32::new(0));
+        shutdown
+            .supervise_now(counting_pass(Arc::clone(&sibling_calls), None))
+            .await
+            .expect("supervise");
+        let starts = Arc::new(AtomicU32::new(0));
+        let running: Arc<Mutex<Option<ActorCell>>> = Arc::default();
+        let (counted, started) = (Arc::clone(&starts), Arc::clone(&running));
+        shutdown
+            .supervise_now(ChildSpec::Custom {
+                name: "refuses-second-start",
+                stop_last: false,
+                spawn: Arc::new(move |ctx: ChildCtx| {
+                    let (starts, running) = (Arc::clone(&counted), Arc::clone(&started));
+                    Box::pin(async move {
+                        if starts.fetch_add(1, Ordering::SeqCst) == 1 {
+                            return Err(SpawnErr::StartupFailed("refused".into()));
+                        }
+                        let recorder = Recorder("child", Arc::default());
+                        let (actor, _) =
+                            Actor::spawn_linked(None, recorder, (), ctx.parent).await?;
+                        *running.lock().unwrap() = Some(actor.get_cell());
+                        Ok(actor.get_cell())
+                    })
+                }),
+            })
+            .await
+            .expect("supervise");
+
+        running.lock().unwrap().take().expect("child").kill();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+
+        assert_eq!(starts.load(Ordering::SeqCst), 3);
+        assert!(running.lock().unwrap().is_some());
+        let before = sibling_calls.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(sibling_calls.load(Ordering::SeqCst) > before);
+        shutdown.cancel_and_drain(Duration::from_secs(2)).await;
     }
 
     struct SlowToStop;
