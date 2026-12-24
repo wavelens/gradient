@@ -40,8 +40,8 @@ mod status_tests {
         assert_eq!(EvaluationStatus::iter().count(), 9);
     }
 
-    /// `Fetching` must stay out of `EVALUATING`. Its completion is enqueuing the cached eval
-    /// follow-up, and re-driving it would promote a half-done eval.
+    /// Keep `Fetching` out of `EVALUATING`. A completed job in `Fetching` fetched only the source.
+    /// The evaluation returns to `Queued`.
     #[test]
     fn evaluating_is_the_pair_the_eval_stream_owns() {
         assert_eq!(

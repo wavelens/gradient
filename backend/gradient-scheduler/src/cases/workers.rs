@@ -588,8 +588,8 @@ async fn w08_a_lost_eval_worker_sends_the_evaluation_to_waiting_until_an_eval_wo
 #[tokio::test]
 async fn w09_ten_eval_dispatches_fail_the_evaluation_and_nine_wait_for_eval_workers() {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
-    let seed = closed_eval_rows(shape().evalq(e1), 4).evalq(e2);
-    let case = SchedulerCase::start(closed_eval_rows(seed, 3)).await;
+    let seed = closed_eval_rows(shape().evalq(e1), 7).evalq(e2);
+    let case = SchedulerCase::start(closed_eval_rows(seed, 6)).await;
     case.connect(W1, w_all().slots(2)).await;
     let (k1, k2) = (eval_key(e1), eval_key(e2));
 
@@ -651,7 +651,7 @@ async fn w09_ten_eval_dispatches_fail_the_evaluation_and_nine_wait_for_eval_work
         "after 3: waiting_reason(E2).kind == eval_workers, got {:?}",
         waiting.waiting_reason
     );
-    for (key, rows) in [(&k1, 10), (&k2, 9)] {
+    for (key, rows) in [(&k1, 13), (&k2, 12)] {
         let dispatched = case.assignments(key).await;
         assert_eq!(dispatched.len(), rows, "after 3: dj({key}) rows");
         assert!(

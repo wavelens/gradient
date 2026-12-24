@@ -48,6 +48,7 @@ use crate::pending_job_input_store_paths::PendingJobInputStorePath;
 
 const W1: &str = "w1";
 const W2: &str = "w2";
+const W3: &str = "w3";
 const SOURCE_HASH: &str = "1b9p07z77phvv2hf6gm9f28syp39f1ag";
 const SOURCE: &str = "/nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-source";
 
@@ -2934,9 +2935,10 @@ async fn r17_a_completed_fetch_job_enqueues_the_cached_follow_up_for_an_eval_wor
     );
     assert_eq!(
         case.evaluation(e1).await.status,
-        EvaluationStatus::Fetching,
+        EvaluationStatus::Queued,
         "after 4: evaluation(E1).status"
     );
+    case.assign_queued_evals().await;
     let follow_up = case.pending_job(&k).await;
     let Some(PendingJob::Eval(follow_up)) = follow_up else {
         panic!("after 4: pending(eval:E1) is an eval job, got {follow_up:?}");
@@ -2996,6 +2998,94 @@ async fn r17_a_completed_fetch_job_enqueues_the_cached_follow_up_for_an_eval_wor
 }
 
 #[tokio::test]
+async fn after_a_respawn_or_on_another_instance_a_fetched_evaluation_uses_its_stored_source() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = SchedulerCase::start(shape().evalq(e1).evalq(e2)).await;
+    let second = case.second_instance().await;
+    case.connect(W1, w_network_eval()).await;
+    case.connect(W2, w_eval()).await;
+    case.assign_queued_evals().await;
+    for evaluation in [e1, e2] {
+        let fetch = case
+            .request_job(W1, JobKind::Flake)
+            .await
+            .expect("W1 gets the fetch job");
+        let key = fetch.job_id().to_owned();
+        case.report_status(W1, &key, EvaluationStatus::Fetching)
+            .await;
+        case.report_flake_source(W1, &key, SOURCE).await;
+        case.complete(
+            W1,
+            &key,
+            fetch.assignment_id(),
+            vec![span(JobPhase::Fetch, 0, 900)],
+            900,
+        )
+        .await;
+        case.check(&format!("fetch of {evaluation}")).await;
+    }
+
+    case.respawn_core().await;
+    second.connect(W3, w_eval()).await;
+    second.assign_queued_evals().await;
+
+    for evaluation in [e1, e2] {
+        let job = second
+            .request_job(W3, JobKind::Flake)
+            .await
+            .expect("W3 gets the evaluation of the stored source");
+        let Job::Flake(flake) = &job.job else {
+            panic!("a flake job, got {:?}", job.job);
+        };
+        assert!(
+            matches!(&flake.source, FlakeSource::Cached { store_path, .. } if store_path == SOURCE),
+            "{evaluation}: the source is {:?}",
+            flake.source
+        );
+        assert!(!flake.steps.contains(&FlakeStep::FetchFlake));
+        second
+            .report_status(W3, job.job_id(), EvaluationStatus::EvaluatingFlake)
+            .await;
+        second
+            .complete(W3, job.job_id(), job.assignment_id(), Vec::new(), 0)
+            .await;
+    }
+
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_evaluation_that_already_ran_is_not_claimed_again_by_another_instance() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let second = case.second_instance().await;
+    let key = eval_key(e1);
+    case.connect(W1, w_all()).await;
+    second.connect(W2, w_all()).await;
+    case.assign_queued_evals().await;
+    second.assign_queued_evals().await;
+    let assignment = case
+        .request_job(W1, JobKind::Flake)
+        .await
+        .expect("W1 gets eval:E1")
+        .assignment_id();
+    case.report_status(W1, &key, EvaluationStatus::EvaluatingFlake)
+        .await;
+    let found = with_attr(with_output(drv(A, &[]), A_OUT), &attr_of(A));
+    case.report_eval_result(W1, &key, vec![found]).await;
+    case.complete(W1, &key, assignment, Vec::new(), 0).await;
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Building);
+
+    assert!(second.pending(&key).await, "I2 still has the old entry");
+    assert!(second.request_job(W2, JobKind::Flake).await.is_none());
+
+    assert_eq!(case.assignments(&key).await.len(), 1);
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn split_mode_eval_worker_claims_cached_follow_up_while_timeline_writer_paused() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1)).await;
@@ -3020,6 +3110,7 @@ async fn split_mode_eval_worker_claims_cached_follow_up_while_timeline_writer_pa
         vec![(a1, Some(DispatchedJobOutcome::Completed), None)],
         "after 2: the completion closes dj(eval:E1) before its timeline is written"
     );
+    case.assign_queued_evals().await;
 
     let a2 = case
         .request_job(W2, JobKind::Flake)
@@ -3898,6 +3989,7 @@ async fn r23_the_completion_watchdog_drives_an_evaluation_whose_eval_row_closed_
         .closed(DispatchedJobOutcome::Completed, ago(901))
         .startable(A, A_OUT)
         .evalq(e2)
+        .evaluation_option(|e| e.flake_source = Some(SOURCE.to_owned()))
         .evaluation_status(EvaluationStatus::Fetching)
         .updated_at(ago(901))
         .eval_assignment()
@@ -3918,7 +4010,7 @@ async fn r23_the_completion_watchdog_drives_an_evaluation_whose_eval_row_closed_
     }
     let expected = [
         EvaluationStatus::Building,
-        EvaluationStatus::Waiting,
+        EvaluationStatus::Queued,
         EvaluationStatus::Waiting,
         EvaluationStatus::Failed,
     ];

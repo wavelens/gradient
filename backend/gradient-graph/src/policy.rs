@@ -7,6 +7,11 @@
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_wire::types::{BuildFailureKind, BuildMetrics};
 
+/// A healthy evaluation is spending exactly one dispatch and each disconnect is costing another.
+/// An evaluation killing every worker it touches would be re-dispatched forever without this
+/// ceiling.
+pub const MAX_JOB_ASSIGN_ATTEMPTS: u64 = 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Substitution {
     pub cache_available: bool,

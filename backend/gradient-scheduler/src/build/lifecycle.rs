@@ -6,7 +6,8 @@
 
 use gradient_db::lookup::by_id;
 use gradient_db::scheduling::assignment_record::{
-    abandon_open_except_taken_over, eval_of_key, exec_job_of_key, shared_build_of_key,
+    abandon_open_except_taken_over, eval_attempts, eval_of_key, exec_job_of_continuation_key,
+    exec_job_of_key, shared_build_of_key,
 };
 use gradient_db::status::{
     EvaluationFailure, set_evaluation_waiting_without_open_dispatch,
@@ -14,17 +15,12 @@ use gradient_db::status::{
 };
 use gradient_db::{DbContext, WorkerDb};
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_graph::{Graph, Transition};
+use gradient_graph::policy::MAX_JOB_ASSIGN_ATTEMPTS;
+use gradient_graph::{ContinuationOutcome, Graph, Transition};
 use gradient_types::*;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tracing::{info, warn};
 
 use crate::jobs::PendingJob;
-
-/// A healthy evaluation is spending exactly one dispatch, and each disconnect is costing another.
-/// An evaluation killing every worker it touches would be re-dispatched forever without this
-/// ceiling.
-pub(crate) const MAX_EVAL_ASSIGN_ATTEMPTS: u64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OrphanedEval {
@@ -41,16 +37,9 @@ pub(crate) fn orphaned_eval_outcome(assignments: u64, budget: u64) -> OrphanedEv
 }
 
 async fn eval_assign_count(db: &WorkerDb, evaluation_id: EvaluationId) -> u64 {
-    use gradient_entity::dispatched_job::{
-        Column as CDispatchedJob, DispatchedJobKind, Entity as EDispatchedJob,
-    };
-    use sea_orm::PaginatorTrait;
-
-    EDispatchedJob::find()
-        .filter(CDispatchedJob::EvaluationId.eq(evaluation_id))
-        .filter(CDispatchedJob::Kind.eq(DispatchedJobKind::Eval))
-        .count(db)
+    eval_attempts(db, &crate::jobs::eval_job_key(evaluation_id, 0))
         .await
+        .map(|attempts| attempts.all)
         .unwrap_or_else(|e| {
             warn!(%evaluation_id, error = %e, "eval dispatch count failed; treating as first attempt");
             0
@@ -122,6 +111,21 @@ pub(crate) async fn requeue_closed_keys(
         crate::job_handlers::lose_open_attempt(db, graph, exec_job).await;
     }
 
+    for exec_job in keys
+        .iter()
+        .filter_map(|key| exec_job_of_continuation_key(key))
+    {
+        if let Err(e) = graph
+            .transition(Transition::ContinuationEnded {
+                exec_job,
+                outcome: ContinuationOutcome::WorkerLost,
+            })
+            .await
+        {
+            warn!(error = %e, %exec_job, "count of the lost continuation did not reach the graph writer");
+        }
+    }
+
     for evaluation_id in keys.iter().filter_map(|key| eval_of_key(key)) {
         match by_id::<EEvaluation, _>(&db.worker_db, evaluation_id).await {
             Ok(Some(eval))
@@ -133,7 +137,7 @@ pub(crate) async fn requeue_closed_keys(
                 ) =>
             {
                 let assignments = eval_assign_count(&db.worker_db, eval.id).await;
-                match orphaned_eval_outcome(assignments, MAX_EVAL_ASSIGN_ATTEMPTS) {
+                match orphaned_eval_outcome(assignments, MAX_JOB_ASSIGN_ATTEMPTS) {
                     OrphanedEval::Requeue => park_orphaned_eval(db, eval).await,
                     OrphanedEval::Exhausted => {
                         warn!(
@@ -213,15 +217,15 @@ pub(crate) async fn requeue_cluster_members(db: &DbContext, graph: &Graph, jobs:
 
 #[cfg(test)]
 mod orphaned_eval_tests {
-    use super::{MAX_EVAL_ASSIGN_ATTEMPTS, OrphanedEval, orphaned_eval_outcome};
+    use super::{MAX_JOB_ASSIGN_ATTEMPTS, OrphanedEval, orphaned_eval_outcome};
 
     #[test]
     fn an_eval_under_budget_is_requeued() {
-        for assignments in 1..MAX_EVAL_ASSIGN_ATTEMPTS {
+        for assignments in 1..MAX_JOB_ASSIGN_ATTEMPTS {
             assert_eq!(
-                orphaned_eval_outcome(assignments, MAX_EVAL_ASSIGN_ATTEMPTS),
+                orphaned_eval_outcome(assignments, MAX_JOB_ASSIGN_ATTEMPTS),
                 OrphanedEval::Requeue,
-                "dispatch {assignments} of {MAX_EVAL_ASSIGN_ATTEMPTS}"
+                "dispatch {assignments} of {MAX_JOB_ASSIGN_ATTEMPTS}"
             );
         }
     }
@@ -229,11 +233,11 @@ mod orphaned_eval_tests {
     #[test]
     fn an_eval_that_spends_its_budget_stops_being_requeued() {
         assert_eq!(
-            orphaned_eval_outcome(MAX_EVAL_ASSIGN_ATTEMPTS, MAX_EVAL_ASSIGN_ATTEMPTS),
+            orphaned_eval_outcome(MAX_JOB_ASSIGN_ATTEMPTS, MAX_JOB_ASSIGN_ATTEMPTS),
             OrphanedEval::Exhausted
         );
         assert_eq!(
-            orphaned_eval_outcome(MAX_EVAL_ASSIGN_ATTEMPTS + 20, MAX_EVAL_ASSIGN_ATTEMPTS),
+            orphaned_eval_outcome(MAX_JOB_ASSIGN_ATTEMPTS + 20, MAX_JOB_ASSIGN_ATTEMPTS),
             OrphanedEval::Exhausted
         );
     }

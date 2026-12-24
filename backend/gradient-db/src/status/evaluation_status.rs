@@ -95,12 +95,19 @@ pub async fn stamp_superseded_by_on_aborted_evaluations<C: ConnectionTrait>(
 }
 
 fn running_evaluations_with_job_may_finish_sql() -> String {
+    use crate::scheduling::assignment_record::{
+        eval_newest_dispatch_completed_sql, open_dispatch_live_worker_predicate,
+    };
+
+    let evaluation_id = r#""evaluation"."id""#;
     format!(
-        "SELECT evaluation.*, {can_finish} AS eval_job_can_finish FROM evaluation \
+        "SELECT evaluation.*, ({open} OR (evaluation.status NOT IN ({not_started}) \
+         AND {completed})) AS eval_job_can_finish FROM evaluation \
          WHERE evaluation.status IN ({running}) ORDER BY evaluation.id",
-        can_finish = crate::scheduling::assignment_record::eval_dispatch_open_or_completed_sql(
-            r#""evaluation"."id""#
-        ),
+        open = open_dispatch_live_worker_predicate(evaluation_id),
+        completed = eval_newest_dispatch_completed_sql(evaluation_id),
+        not_started =
+            crate::sql::status::eval_in(&[EvaluationStatus::Queued, EvaluationStatus::Waiting]),
         running = crate::sql::status::eval_in(&[
             EvaluationStatus::Queued,
             EvaluationStatus::Fetching,

@@ -12,6 +12,7 @@ use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LostCompletion {
     pub evaluation: EvaluationId,
+    pub status: EvaluationStatus,
     pub outcome: DispatchedJobOutcome,
     pub fetching: bool,
 }
@@ -28,15 +29,14 @@ pub struct UnstoppedAbortedEvaluation {
 /// lost.
 fn lost_eval_completions_sql(grace_secs: i64) -> String {
     format!(
-        "SELECT ev.id AS evaluation, dj.outcome AS outcome, \
-         ev.status = {fetching} AS fetching \
+        "SELECT ev.id AS evaluation, ev.status AS status, dj.outcome AS outcome \
          FROM evaluation ev \
          JOIN LATERAL ( \
            SELECT outcome, finished_at FROM dispatched_job \
            WHERE evaluation_id = ev.id AND kind = {eval_kind} \
            ORDER BY dispatched_at DESC LIMIT 1 \
          ) dj ON TRUE \
-         WHERE (ev.status IN ({evaluating}) OR ev.status = {fetching}) \
+         WHERE ev.status IN ({evaluating}, {fetching}) \
            AND dj.finished_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs}) \
            AND dj.outcome IS NOT NULL \
            AND ev.updated_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs})",
@@ -100,8 +100,10 @@ pub async fn lost_eval_completions<C: ConnectionTrait>(
             let evaluation = r.try_get::<uuid::Uuid>("", "evaluation").ok()?;
             let outcome =
                 DispatchedJobOutcome::try_from(r.try_get::<i16>("", "outcome").ok()?).ok()?;
+            let status = EvaluationStatus::try_from(r.try_get::<i32>("", "status").ok()?).ok()?;
             Some(LostCompletion {
                 evaluation: EvaluationId::new(evaluation),
+                status,
                 outcome,
                 fetching: r.try_get("", "fetching").ok()?,
             })
@@ -201,6 +203,7 @@ mod tests {
         let mut expected = vec![
             LostCompletion {
                 evaluation: fetching_abandoned,
+                status: EvaluationStatus::Fetching,
                 outcome: DispatchedJobOutcome::Abandoned,
                 fetching: true,
             },
@@ -210,12 +213,19 @@ mod tests {
                 fetching: true,
             },
             LostCompletion {
+                evaluation: fetching_completed,
+                status: EvaluationStatus::Fetching,
+                outcome: DispatchedJobOutcome::Completed,
+            },
+            LostCompletion {
                 evaluation: evaluating_abandoned,
+                status: EvaluationStatus::EvaluatingFlake,
                 outcome: DispatchedJobOutcome::Abandoned,
                 fetching: false,
             },
             LostCompletion {
                 evaluation: evaluating_failed,
+                status: EvaluationStatus::EvaluatingDerivation,
                 outcome: DispatchedJobOutcome::Failed,
                 fetching: false,
             },

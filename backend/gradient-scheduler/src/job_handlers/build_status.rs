@@ -13,7 +13,9 @@ use gradient_db::lookup::{by_id, by_ids};
 use tracing::{info, warn};
 
 use gradient_db::scheduling::assignment_record::finish_dispatched_job;
+use gradient_db::status::update_evaluation_status;
 use gradient_entity::build::BuildStatus;
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job_attempt::AttemptEndReason;
 use gradient_graph::{
     BuildCompleted, BuildStart, ContinuationOutcome, FailedBuildDispatchReport, QueuedBuildOutput,
@@ -316,46 +318,13 @@ impl Scheduler {
                     .await
             }
             PendingJob::Eval(j) => {
-                // A fetch-only job in split mode just archived the source. The cached eval
-                // follow-up is enqueued under the same `eval:{id}` key that the release above
-                // freed.
-                if crate::jobs::is_fetch_only(&j.job) {
-                    let store_path = by_id::<EEvaluation, _>(&self.db.worker_db, j.evaluation_id)
+                // The job of a reattached worker is rebuilt from the evaluation and names every step.
+                let only_fetched = crate::jobs::is_fetch_only(&j.job)
+                    || by_id::<EEvaluation, _>(&self.db.worker_db, j.evaluation_id)
                         .await?
-                        .and_then(|e| e.flake_source);
-                    return match store_path {
-                        Some(path) => {
-                            let follow_id = crate::jobs::eval_job_key(j.evaluation_id, 0);
-                            let mapper =
-                                self.resolve_project_store_path_mapping(j.project_id).await;
-                            let mut follow = j.cached_followup(path, mapper.as_ref());
-                            if let Some(task) = follow.task_id {
-                                follow.estimate = self
-                                    .scoring
-                                    .eval_history
-                                    .load()
-                                    .for_job(task, &follow.job.steps);
-                            }
-                            if let Err(e) = self.enqueue_eval_job(follow_id, follow).await {
-                                warn!(error = %e, evaluation_id = %j.evaluation_id, "enqueue_eval_job failed for cached follow-up");
-                            }
-                            info!(evaluation_id = %j.evaluation_id, "fetch complete; enqueued cached eval follow-up");
-                            Ok(())
-                        }
-                        None => {
-                            warn!(evaluation_id = %j.evaluation_id, "fetch-only job reported no flake_source; failing eval");
-                            self.graph
-                                .transition(Transition::EvalFailed {
-                                    evaluation: j.evaluation_id,
-                                    error: "fetch completed but no flake source was archived"
-                                        .into(),
-                                    kind: BuildFailureKind::Permanent,
-                                    missing_paths: Vec::new(),
-                                })
-                                .await
-                                .map(|_| ())
-                        }
-                    };
+                        .is_some_and(|e| e.status == EvaluationStatus::Fetching);
+                if only_fetched {
+                    return self.queue_fetched_evaluation(j.evaluation_id).await;
                 }
 
                 self.fold_eval_stats(j.evaluation_id, j.task_id).await;
@@ -583,6 +552,30 @@ impl Scheduler {
         settled
     }
 
+    pub(crate) async fn queue_fetched_evaluation(&self, evaluation: EvaluationId) -> Result<()> {
+        let Some(eval) = by_id::<EEvaluation, _>(&self.db.worker_db, evaluation).await? else {
+            return Ok(());
+        };
+        if eval.flake_source.is_none() {
+            warn!(evaluation_id = %evaluation, "fetch-only job reported no flake_source; failing eval");
+            return self
+                .graph
+                .transition(Transition::EvalFailed {
+                    evaluation,
+                    error: "fetch completed but no flake source was archived".into(),
+                    kind: BuildFailureKind::Permanent,
+                    missing_paths: Vec::new(),
+                })
+                .await
+                .map(|_| ());
+        }
+
+        update_evaluation_status(&self.db, eval, EvaluationStatus::Queued).await?;
+        self.db.wake.eval_assign.notify_one();
+        info!(evaluation_id = %evaluation, "The fetch completed. The evaluation went back into the queue so a worker can evaluate the saved source.");
+        Ok(())
+    }
+
     async fn end_continuation(
         &self,
         exec_job: ExecJobId,
@@ -598,9 +591,12 @@ impl Scheduler {
 
 fn continuation_outcome(failure: &Failure) -> ContinuationOutcome {
     match failure.kind {
-        BuildFailureKind::Transient
-        | BuildFailureKind::Canceled
-        | BuildFailureKind::InputsUnavailable => ContinuationOutcome::Retry,
+        BuildFailureKind::Canceled => ContinuationOutcome::WorkerLost,
+        BuildFailureKind::Transient | BuildFailureKind::InputsUnavailable => {
+            ContinuationOutcome::Retry {
+                error: failure.error.clone(),
+            }
+        }
         _ => ContinuationOutcome::Failed {
             error: failure.error.clone(),
         },

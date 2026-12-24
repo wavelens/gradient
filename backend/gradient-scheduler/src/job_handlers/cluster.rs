@@ -203,7 +203,10 @@ impl Scheduler {
                     let connection = *connections.get(&s.worker)?;
                     Some(ClaimMember {
                         dispatch_row: assignment_row(&s.record, &s.worker, connection, now),
-                        gate: ClaimGate::from(&s.record),
+                        gate: match ClaimGate::from(&s.record) {
+                            ClaimGate::Eval { evaluation } => ClaimGate::ClusterEval { evaluation },
+                            gate => gate,
+                        },
                         build_context: s.job.build_context_or_null(),
                     })
                 })

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use gradient_db::evaluations::failed_attributes::failed_attributes;
+use gradient_db::scheduling::assignment_record::{EVAL_KEY_PREFIX, eval_attempts};
 use gradient_db::{
     DbContext,
     get_or_insert::{StoredRowWithInsertStatus, insert_row_or_return_stored_row_on_conflict},
@@ -455,6 +456,15 @@ async fn eval_failed(
     kind: BuildFailureKind,
     missing_paths: &[String],
 ) -> Result<()> {
+    let status = EEvaluation::find_by_id(evaluation_id)
+        .one(&ctx.worker_db)
+        .await?
+        .map(|eval| eval.status);
+    if status == Some(EvaluationStatus::Building) {
+        info!(%evaluation_id, %error, "The evaluation stays Building. The server ignored the failure of the outdated evaluation job.");
+        return Ok(());
+    }
+
     if kind == BuildFailureKind::CorruptEvalCache
         && let Some(fingerprint) = missing_paths.first()
         && heal_corrupt_eval_cache(ctx, evaluation_id, fingerprint).await?
@@ -500,8 +510,9 @@ async fn requeue_retryable_eval(
     error: &str,
 ) -> Result<bool> {
     let db = &ctx.worker_db;
-    let attempts =
-        gradient_db::scheduling::assignment_record::eval_attempts(db, evaluation_id).await?;
+    let attempts = eval_attempts(db, &format!("{EVAL_KEY_PREFIX}{evaluation_id}"))
+        .await?
+        .without_lost_workers;
     if !crate::policy::retry_failed_eval(kind, attempts, ctx.config.build.max_attempts.get()) {
         return Ok(false);
     }

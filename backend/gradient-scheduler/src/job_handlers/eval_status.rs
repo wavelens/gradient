@@ -902,17 +902,25 @@ async fn write_fetch_result(
     flake_generated: bool,
     pins: Vec<AEvaluationChannelPin>,
 ) -> Result<(), sea_orm::DbErr> {
-    use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, Set, TransactionTrait};
+    use sea_orm::{ColumnTrait, QueryFilter, Set, TransactionTrait};
 
     let txn = db.begin().await?;
-    gradient_entity::evaluation::ActiveModel {
-        id: Set(evaluation_id),
-        flake_source: Set(Some(flake_source)),
-        flake_generated: Set(flake_generated),
-        ..Default::default()
+    let updated = EEvaluation::update_many()
+        .set(gradient_entity::evaluation::ActiveModel {
+            flake_source: Set(Some(flake_source)),
+            flake_generated: Set(flake_generated),
+            ..Default::default()
+        })
+        .filter(CEvaluation::Id.eq(evaluation_id))
+        .filter(CEvaluation::Status.is_not_in(EvaluationStatus::TERMINAL))
+        .filter(CEvaluation::Status.ne(EvaluationStatus::Building))
+        .exec(&txn)
+        .await?;
+    if updated.rows_affected == 0 {
+        warn!(%evaluation_id, "The evaluation ended before the fetch result arrived. The server discarded the result.");
+        return txn.rollback().await;
     }
-    .update(&txn)
-    .await?;
+
     EEvaluationChannelPin::delete_many()
         .filter(CEvaluationChannelPin::Evaluation.eq(evaluation_id))
         .exec(&txn)

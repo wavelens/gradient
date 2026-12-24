@@ -53,8 +53,7 @@ pub(crate) use build::{
 };
 #[cfg(test)]
 pub(crate) use eval::assign_queued_evals;
-pub(crate) use eval::pending_eval_jobs;
-pub(crate) use eval::project_id_for_eval;
+pub(crate) use eval::{evaluations_with_stored_source, pending_eval_jobs, project_id_for_eval};
 #[cfg(test)]
 pub(crate) use exec::assign_exec_jobs;
 pub(crate) use exec::{ProgramClosures, caps_of, pending_exec_job, serves_project};

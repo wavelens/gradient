@@ -65,6 +65,9 @@ The sections for each release cover only the work that admins do after an upgrad
 - **Guest disk space:** The default of `exec.guestDiskMb` can now follow the free disk space. Workers measure free space before the start of each guest, not only at worker startup.
 - **Nix build logs:** Worker hosts use this module to delete files in `/nix/var/log/nix/drvs` after 30 days. Separate copies of each log remain on the server.
 - **Retried evaluations:** Evaluations can start again after an outage of a Git host, the network or a worker. Earlier versions marked those evaluations as failed. `build.maxAttempts` can limit the attempts.
+- **Interrupted evaluations:** Evaluations with a fetched source now continue after a server restart. Earlier versions left them in the status Fetching.
+- **Attributes from `continue.json`:** Evaluations of attributes from `gradient/continue.json` now fail when `build.maxAttempts` attempts fail or 10 workers get lost. Earlier versions retried without limit.
+- **Removed project access:** Workers that lose access to a project immediately return pending and running jobs of that project. A cluster with such a worker can restart on other workers.
 - **Targets without a match:** Evaluations can show a warning for a named target the flake no longer has. An evaluation without any match can only fail.
 - **Excluded attributes:** Evaluations now skip attributes that a wildcard excludes with `!path`. An error in an excluded attribute can no longer fail the evaluation. The exclusion of an attribute set now also covers the derivations inside that set.
 - **Evaluation time limit:** An evaluation request can take up to one hour. Attributes that exceed the limit fail. Set the limit with `services.gradient.worker.eval.requestTimeout`. The value `0` disables the limit.

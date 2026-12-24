@@ -14,7 +14,7 @@ use gradient_entity::dispatched_job::{
 };
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
-use gradient_entity::exec_job_continuation::ContinuationStatus;
+use gradient_entity::exec_job_continuation::{Column as CExecJobContinuation, ContinuationStatus};
 use gradient_entity::fleet_settings::{Column as CFleetSettings, Entity as EFleetSettings};
 use gradient_entity::ids::{
     DerivationBuildId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId, ServerInstanceId,
@@ -34,7 +34,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
     ExprTrait, IntoActiveModel, Iterable, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const EVAL_KEY_PREFIX: &str = "eval:";
 pub const BUILD_KEY_PREFIX: &str = "build:";
@@ -80,17 +80,44 @@ pub fn no_open_assignment_predicate(job_key_sql: &str) -> String {
     )
 }
 
-pub fn eval_dispatch_open_or_completed_sql(evaluation_id_expr: &str) -> String {
-    let key = eval_job_key_sql(evaluation_id_expr);
+pub fn open_dispatch_live_worker_predicate(evaluation_id_expr: &str) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM dispatched_job WHERE dispatched_job.job_id = {key} \
-         AND dispatched_job.finished_at IS NULL AND {live}) \
-         OR EXISTS (SELECT 1 FROM (SELECT latest.outcome FROM dispatched_job latest \
-         WHERE latest.job_id = {key} ORDER BY latest.dispatched_at DESC LIMIT 1) last_dispatch \
-         WHERE last_dispatch.outcome = {completed}))",
+        "EXISTS (SELECT 1 FROM dispatched_job WHERE dispatched_job.job_id = {key} \
+         AND dispatched_job.finished_at IS NULL AND {live})",
+        key = eval_job_key_sql(evaluation_id_expr),
         live = job_is_live_sql(),
+    )
+}
+
+pub fn eval_newest_dispatch_completed_sql(evaluation_id_expr: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM (SELECT latest.outcome FROM dispatched_job latest \
+         WHERE latest.job_id = {key} ORDER BY latest.dispatched_at DESC LIMIT 1) last_dispatch \
+         WHERE last_dispatch.outcome = {completed})",
+        key = eval_job_key_sql(evaluation_id_expr),
         completed = i16::from(DispatchedJobOutcome::Completed),
     )
+}
+
+pub async fn evaluations_with_completed_job<C: ConnectionTrait>(
+    db: &C,
+    evaluations: &[EvaluationId],
+) -> Result<HashSet<EvaluationId>, DbErr> {
+    let ids = crate::fetch_in_chunks(evaluations, |chunk| async move {
+        gradient_entity::evaluation::Entity::find()
+            .select_only()
+            .column(CEvaluation::Id)
+            .filter(CEvaluation::Id.is_in(chunk))
+            .filter(Expr::cust(eval_newest_dispatch_completed_sql(
+                r#""evaluation"."id""#,
+            )))
+            .into_tuple::<EvaluationId>()
+            .all(db)
+            .await
+    })
+    .await?;
+
+    Ok(ids.into_iter().collect())
 }
 
 pub fn job_is_live_sql() -> &'static str {
@@ -121,8 +148,11 @@ pub enum ClaimGate {
     Eval {
         evaluation: EvaluationId,
     },
-    Continue {
+    ClusterEval {
         evaluation: EvaluationId,
+        exec_job: ExecJobId,
+    },
+    Continue {
         exec_job: ExecJobId,
     },
     Exec {
@@ -163,28 +193,26 @@ impl ClaimGate {
                 }
                 build
             }
-            ClaimGate::Eval { evaluation } => Query::select()
-                .expr(Expr::val(1))
-                .from(gradient_entity::evaluation::Entity)
-                .and_where(CEvaluation::Id.eq(evaluation))
-                .and_where(
-                    CEvaluation::Status
-                        .is_in([EvaluationStatus::Queued, EvaluationStatus::Fetching]),
-                )
+            ClaimGate::Eval { evaluation } => select_nonterminal_evaluation_by_id(evaluation)
+                .and_where(CEvaluation::Status.eq(EvaluationStatus::Queued))
                 .to_owned(),
-            ClaimGate::Continue {
-                evaluation,
-                exec_job,
-            } => select_nonterminal_evaluation_by_id(evaluation)
-                .and_where(Expr::exists(
-                    Query::select()
-                        .expr(Expr::val(1))
-                        .from(gradient_entity::exec_job_continuation::Entity)
-                        .and_where(CExecJobContinuation::ExecJob.eq(exec_job))
-                        .and_where(CExecJobContinuation::Status.eq(ContinuationStatus::Queued))
-                        .to_owned(),
-                ))
-                .to_owned(),
+            ClaimGate::ClusterEval { evaluation } => {
+                select_nonterminal_evaluation_by_id(evaluation)
+                    .and_where(CEvaluation::Status.ne(EvaluationStatus::Waiting))
+                    .to_owned()
+            }
+            ClaimGate::Continue { exec_job } => {
+                select_nonterminal_evaluation_by_id(evaluation_of_row)
+                    .and_where(Expr::exists(
+                        Query::select()
+                            .expr(Expr::val(1))
+                            .from(gradient_entity::exec_job_continuation::Entity)
+                            .and_where(CExecJobContinuation::ExecJob.eq(exec_job))
+                            .and_where(CExecJobContinuation::Status.eq(ContinuationStatus::Queued))
+                            .to_owned(),
+                    ))
+                    .to_owned()
+            }
             ClaimGate::Exec { exec_job } => Query::select()
                 .expr(Expr::val(1))
                 .from(gradient_entity::exec_job::Entity)
@@ -340,29 +368,43 @@ pub async fn find_next_dispatched_job_id_for_job_key_after<C: ConnectionTrait>(
         .await
 }
 
+/// `Completed` rows are not counted. The evaluation runs again after one only if the job just
+/// fetched the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvaluationAttemptCounts {
+    pub all: u64,
+    pub without_lost_workers: u64,
+}
+
 pub async fn eval_attempts<C: ConnectionTrait>(
     db: &C,
-    evaluation: EvaluationId,
-) -> Result<u64, DbErr> {
-    COUNT_EVAL_ATTEMPTS
-        .scalar::<_, _, i64>(db, [evaluation.into()], "attempts")
-        .await
-        .map(|attempts| attempts as u64)
+    job_key: &str,
+) -> Result<EvaluationAttemptCounts, DbErr> {
+    let row = db
+        .query_one_raw(COUNT_EVAL_ATTEMPTS.bind([job_key.into()]))
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound(job_key.to_owned()))?;
+    let count = |column| row.try_get::<i64>("", column).map(|count| count as u64);
+
+    Ok(EvaluationAttemptCounts {
+        all: count("all_attempts")?,
+        without_lost_workers: count("without_lost_workers")?,
+    })
 }
 
 fn count_eval_attempts_sql() -> String {
     format!(
-        "SELECT count(*) AS attempts FROM dispatched_job \
-         WHERE kind = {eval} AND job_id LIKE '{EVAL_KEY_PREFIX}%' AND evaluation_id = $1 \
-           AND (outcome IS NULL OR outcome <> {abandoned})",
-        eval = i16::from(DispatchedJobKind::Eval),
+        "SELECT count(*) AS all_attempts, \
+           count(*) FILTER (WHERE outcome IS DISTINCT FROM {abandoned}) AS without_lost_workers \
+         FROM dispatched_job WHERE job_id = $1 AND outcome IS DISTINCT FROM {completed}",
         abandoned = i16::from(DispatchedJobOutcome::Abandoned),
+        completed = i16::from(DispatchedJobOutcome::Completed),
     )
 }
 
 crate::sql_fn! {
     COUNT_EVAL_ATTEMPTS = count_eval_attempts_sql,
-        params = [EvaluationId];
+        params = [Text("eval:0")];
 }
 
 const LOST_DISPATCH_CLOSE_CHUNK: u64 = 1_000;
@@ -983,7 +1025,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claim_wins_only_for_unfinished_evaluation_or_queued_exec_job() {
+    async fn claim_wins_only_for_queued_evaluation_or_queued_exec_job() {
         let running = EvaluationId::now_v7();
         let ended: Vec<_> = [
             EvaluationStatus::Completed,
@@ -1590,5 +1632,36 @@ mod tests {
         expected.sort();
         assert_eq!(without_open, expected);
         assert!(!without_open.contains(&open.to_string()));
+    }
+
+    #[tokio::test]
+    async fn attempts_count_neither_companions_nor_the_completed_fetch_before_an_evaluation() {
+        let evaluation = EvaluationId::now_v7();
+        let key = format!("{EVAL_KEY_PREFIX}{evaluation}");
+        let long_ago = gradient_types::now() - chrono::Duration::hours(1);
+        let mut seed = shape().evaluation(evaluation);
+        for (job_id, outcome) in [
+            (key.clone(), DispatchedJobOutcome::Completed),
+            (key.clone(), DispatchedJobOutcome::Failed),
+            (key.clone(), DispatchedJobOutcome::Abandoned),
+            (format!("{key}:1"), DispatchedJobOutcome::Failed),
+        ] {
+            seed = seed
+                .eval_assignment()
+                .assignment_option(move |a| a.job_id = Some(job_id))
+                .closed(outcome, long_ago);
+        }
+        let db = seed.into_database().await;
+
+        let counts = eval_attempts(&db.connection(), &key).await;
+
+        db.finish().await;
+        assert_eq!(
+            counts.expect("the count runs"),
+            EvaluationAttemptCounts {
+                all: 2,
+                without_lost_workers: 1,
+            }
+        );
     }
 }

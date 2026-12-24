@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gradient_db::WorkerDb;
+use gradient_db::scheduling::assignment_record::evaluations_with_completed_job;
 use gradient_entity::dispatched_job::{
     Column as CDispatchedJob, DispatchedJobKind, Entity as EDispatchedJob,
 };
@@ -92,7 +93,8 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
         return Ok(());
     }
 
-    let membership = membership_after_splits(scheduler, &evals).await?;
+    let fetched = evaluations_with_stored_source(&scheduler.db.worker_db, &evals).await?;
+    let membership = membership_after_splits(scheduler, &evals, &fetched).await?;
     let routes: HashMap<EvaluationId, Vec<(u16, String, Route)>> = evals
         .iter()
         .map(|e| (e.id, membership.eval_routes(e.id)))
@@ -138,15 +140,23 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
                     &maps.project_ids_and_repository_hosts_with_https_git_credential,
                 )
             });
+        let stored_source = eval
+            .flake_source
+            .as_deref()
+            .filter(|_| single && fetched.contains(&eval.id));
         let split_fetch = single
+            && stored_source.is_none()
             && if fetch_needs_secrets {
                 has_idle_worker_without_secrets
             } else {
                 has_idle_worker_without_network
             };
-        let Some(pending) = assemble_eval_job(&eval, &maps, split_fetch, &eval_history) else {
+        let Some(mut pending) = assemble_eval_job(&eval, &maps, split_fetch, &eval_history) else {
             continue;
         };
+        if let Some(source) = stored_source {
+            pending = job_for_stored_source(&eval, pending, source, &maps, &eval_history);
+        }
 
         for (eval_index, job_id, route) in members {
             let pending = PendingEvalJob {
@@ -237,6 +247,44 @@ fn continuation_eval_job(
     })
 }
 
+pub(crate) async fn evaluations_with_stored_source(
+    db: &WorkerDb,
+    evals: &[MEvaluation],
+) -> Result<HashSet<EvaluationId>, sea_orm::DbErr> {
+    let ids: Vec<EvaluationId> = evals
+        .iter()
+        .filter(|e| {
+            e.flake_source.is_some()
+                && matches!(
+                    e.status,
+                    EvaluationStatus::Queued | EvaluationStatus::Waiting
+                )
+        })
+        .map(|e| e.id)
+        .collect();
+
+    evaluations_with_completed_job(db, &ids).await
+}
+
+fn job_for_stored_source(
+    eval: &MEvaluation,
+    pending: PendingEvalJob,
+    source: &str,
+    maps: &EvalAssignMaps,
+    eval_history: &EvalHistory,
+) -> PendingEvalJob {
+    let mapper = maps.project_store_path_mappers.get(&pending.project_id);
+    let mut follow = pending.cached_followup(source.to_owned(), mapper);
+    if let Some(task) = follow.task_id {
+        follow.estimate = eval_history.for_job(task, &follow.job.steps);
+    }
+    if let Some(started) = eval.fetch_started_at {
+        follow.queued_at = started;
+        follow.ready_at = started;
+    }
+    follow
+}
+
 fn member_job(job: &FlakeJob, eval_index: u16) -> FlakeJob {
     let mut job = job.clone();
     if eval_index > 0 {
@@ -262,6 +310,7 @@ fn open_eval_dispatch() -> SelectStatement {
 async fn membership_after_splits(
     scheduler: &Scheduler,
     evals: &[MEvaluation],
+    fetched: &HashSet<EvaluationId>,
 ) -> anyhow::Result<Membership> {
     let db = &scheduler.db.worker_db;
     let ids: Vec<EvaluationId> = evals.iter().map(|e| e.id).collect();
@@ -270,7 +319,10 @@ async fn membership_after_splits(
         .split_decisions
         .keep_only(&ids.iter().copied().collect());
     let mut created = false;
-    for eval in evals.iter().filter(|e| !membership.has_cluster(e.id)) {
+    for eval in evals
+        .iter()
+        .filter(|e| !membership.has_cluster(e.id) && !fetched.contains(&e.id))
+    {
         match scheduler.decide_split(eval).await {
             Ok(split) => created |= split.is_some(),
             Err(e) => warn!(evaluation_id = %eval.id, error = %e, "split decision failed"),

@@ -1570,3 +1570,37 @@ async fn a_finished_continuation_job_ends_the_continuation_not_the_stream() {
     );
     case.finish().await;
 }
+
+#[tokio::test]
+async fn a_continuation_that_fails_on_every_attempt_ends_at_the_attempt_limit() {
+    let e1 = EvaluationId::now_v7();
+    let case = with_queued_continuation(e1).await;
+    case.connect(W1, w_all()).await;
+    let limit = case.ctx.config.build.max_attempts.get();
+    for attempt in 1..=limit {
+        case.assign_queued_evals().await;
+        let assignment = case
+            .request_job(W1, JobKind::Flake)
+            .await
+            .unwrap_or_else(|| panic!("attempt {attempt} of {limit} is handed out"));
+        case.fail(
+            W1,
+            assignment.job_id(),
+            assignment.assignment_id(),
+            crate::cases::failure(BuildFailureKind::Transient),
+        )
+        .await;
+    }
+
+    let continuations = case.db.rows::<exec_job_continuation::Entity>().await;
+    assert_eq!(
+        continuations
+            .iter()
+            .map(|c| (c.status, c.message.is_some()))
+            .collect::<Vec<_>>(),
+        vec![(ContinuationStatus::Failed, true)],
+    );
+    case.assign_queued_evals().await;
+    assert!(case.request_job(W1, JobKind::Flake).await.is_none());
+    case.finish().await;
+}

@@ -611,10 +611,7 @@ impl From<&AssignmentRecord> for ClaimGate {
                 exec_job: exec.exec_job,
             },
             (None, None) => match exec_job_of_continuation_key(&rec.job_id) {
-                Some(exec_job) => ClaimGate::Continue {
-                    evaluation: rec.evaluation_id,
-                    exec_job,
-                },
+                Some(exec_job) => ClaimGate::Continue { exec_job },
                 None => ClaimGate::Eval {
                     evaluation: rec.evaluation_id,
                 },

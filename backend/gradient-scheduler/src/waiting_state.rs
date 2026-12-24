@@ -243,6 +243,10 @@ impl WaitingRefresh<'_> {
             )
             .await
             .context("list hosts with a stored Git credential")?;
+        let fetched_eval_ids =
+            crate::loops::evaluations_with_stored_source(&self.db.worker_db, &evals)
+                .await
+                .context("find evaluations with a stored source")?;
         let ids: Vec<EvaluationId> = evals.iter().map(|e| e.id).collect();
         let counters =
             gradient_db::evaluations::counters::in_flight_counters(&self.db.worker_db, &ids)
@@ -261,6 +265,7 @@ impl WaitingRefresh<'_> {
             project_ids_and_repository_hosts_with_https_git_credential,
             counters,
             unfinished_eval_ids,
+            fetched_eval_ids,
             now: gradient_types::now(),
             caps_by_project: HashMap::new(),
             has_writable_cache_by_project: HashMap::new(),
@@ -324,6 +329,11 @@ impl WaitingRefresh<'_> {
             .or_insert_with(|| project_worker_caps(workers, project))
             .as_slice();
         let eval_job_can_finish = pass.unfinished_eval_ids.contains(&eval.id);
+        let next_step = if pass.fetched_eval_ids.contains(&eval.id) {
+            EvaluationStatus::EvaluatingFlake
+        } else {
+            EvaluationStatus::Queued
+        };
         let fetch_needs_secrets = project.is_some_and(|project| {
             evaluation_fetch_needs_secrets_capability(
                 project,
@@ -345,7 +355,7 @@ impl WaitingRefresh<'_> {
                 project,
                 decide_pre_build_target(
                     eval.kind,
-                    EvaluationStatus::Queued,
+                    next_step,
                     fetch_needs_secrets,
                     project_workers,
                     eval_job_can_finish,
@@ -362,6 +372,7 @@ impl WaitingRefresh<'_> {
                         Some(decide_eval_recovery(
                             eval.kind,
                             capability,
+                            next_step,
                             fetch_needs_secrets,
                             project_workers,
                         ))
@@ -382,6 +393,7 @@ impl WaitingRefresh<'_> {
                         BuildPhase::Unnamed => Some(decide_eval_recovery(
                             eval.kind,
                             EvalCapability::Eval,
+                            next_step,
                             fetch_needs_secrets,
                             project_workers,
                         )),
@@ -392,7 +404,11 @@ impl WaitingRefresh<'_> {
                 | EvaluationStatus::EvaluatingFlake
                 | EvaluationStatus::EvaluatingDerivation => decide_pre_build_target(
                     eval.kind,
-                    eval.status,
+                    if eval.status == EvaluationStatus::Queued {
+                        next_step
+                    } else {
+                        eval.status
+                    },
                     fetch_needs_secrets,
                     project_workers,
                     eval_job_can_finish,
@@ -575,6 +591,7 @@ struct WaitingRefreshPassSharedInputs<'a> {
     project_ids_and_repository_hosts_with_https_git_credential: HashSet<(ProjectId, String)>,
     counters: HashMap<EvaluationId, EvalCounters>,
     unfinished_eval_ids: HashSet<EvaluationId>,
+    fetched_eval_ids: HashSet<EvaluationId>,
     now: chrono::NaiveDateTime,
     caps_by_project: HashMap<Option<ProjectId>, Vec<BuildWorkerCaps>>,
     has_writable_cache_by_project: HashMap<ProjectId, bool>,
@@ -1276,15 +1293,12 @@ fn decide_pre_build_target(
 fn decide_eval_recovery(
     kind: EvaluationKind,
     capability: EvalCapability,
+    next_step: EvaluationStatus,
     fetch_needs_secrets: bool,
     workers: ProjectWorkerCounts,
 ) -> (EvaluationStatus, Option<WaitingReason>) {
     let missing = std::iter::once(capability)
-        .chain(required_capabilities(
-            kind,
-            EvaluationStatus::Queued,
-            fetch_needs_secrets,
-        ))
+        .chain(required_capabilities(kind, next_step, fetch_needs_secrets))
         .find(|capability| !workers.provide(*capability));
     match missing {
         None => (EvaluationStatus::Queued, None),
@@ -1697,6 +1711,7 @@ pub(crate) mod tests {
         let (target, reason) = decide_eval_recovery(
             EvaluationKind::Normal,
             EvalCapability::Eval,
+            EvaluationStatus::Queued,
             false,
             counts(1, 1, 1),
         );
@@ -1706,6 +1721,7 @@ pub(crate) mod tests {
         let (target, reason) = decide_eval_recovery(
             EvaluationKind::Normal,
             EvalCapability::Network,
+            EvaluationStatus::Queued,
             false,
             counts(1, 1, 1),
         );
@@ -1718,6 +1734,7 @@ pub(crate) mod tests {
         let (target, reason) = decide_eval_recovery(
             EvaluationKind::Normal,
             EvalCapability::Network,
+            EvaluationStatus::Queued,
             false,
             counts(5, 0, 5),
         );

@@ -320,7 +320,7 @@ mod tests {
 
         ClaimMember {
             dispatch_row,
-            gate: ClaimGate::Eval { evaluation },
+            gate: ClaimGate::ClusterEval { evaluation },
             build_context: serde_json::Value::Null,
         }
     }

@@ -72,7 +72,8 @@ pub struct RecordBatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContinuationOutcome {
     Done,
-    Retry,
+    Retry { error: String },
+    WorkerLost,
     Failed { error: String },
 }
 

@@ -235,6 +235,7 @@ async fn q05_an_evaluation_only_worker_running_a_job_causes_no_split() {
         .await;
     case.check("step 2").await;
 
+    case.assign_queued_evals().await;
     let follow_up = case.request_job(W2, JobKind::Flake).await;
     assert_eq!(
         follow_up.map(|a| a.job_id().to_owned()),
@@ -347,6 +348,7 @@ async fn q08_a_fetch_step_needs_network_and_an_evaluation_step_needs_eval() {
         .await;
     case.check("step 3").await;
 
+    case.assign_queued_evals().await;
     let evaluation = case.request_job(W2, JobKind::Flake).await;
     assert_eq!(
         evaluation.as_ref().map(|j| j.job_id().to_owned()),

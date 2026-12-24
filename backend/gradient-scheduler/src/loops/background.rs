@@ -15,7 +15,7 @@ use gradient_db::evaluations::watchdog::LostCompletion;
 use gradient_db::maintenance::recovery::{FreeLockSince, end_dead_instances};
 use gradient_db::planner_statistics::analyze_outdated_tables;
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
-use gradient_entity::exec_job_attempt::AttemptEndReason;
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_graph::{ConsistencyCheckErrors, Graph, RequeueScope, Transition};
 
 use gradient_types::{EvaluationId, RuntimeConfig};
@@ -530,6 +530,7 @@ pub(super) enum EvalRepair {
     Complete,
     Fail,
     RequeueAbandonedDispatch,
+    RequeueStuckFetching,
 }
 
 const MAX_FAILED_REPAIR_TRIES_PER_EVALUATION: u32 = 5;
@@ -538,8 +539,8 @@ fn plan_eval_repairs(lost: &[LostCompletion]) -> Vec<(EvaluationId, EvalRepair)>
     lost.iter()
         .map(|l| {
             let repair = match l.outcome {
-                DispatchedJobOutcome::Completed if l.fetching => {
-                    EvalRepair::RequeueAbandonedDispatch
+                DispatchedJobOutcome::Completed if l.status == EvaluationStatus::Fetching => {
+                    EvalRepair::RequeueStuckFetching
                 }
                 DispatchedJobOutcome::Completed => EvalRepair::Complete,
                 DispatchedJobOutcome::Failed => EvalRepair::Fail,
@@ -621,6 +622,9 @@ pub(crate) async fn eval_completion_watchdog_pass(
 
         let repaired_one = match repair {
             EvalRepair::Complete => scheduler.complete_eval_stream(evaluation).await,
+            EvalRepair::RequeueStuckFetching => {
+                scheduler.queue_fetched_evaluation(evaluation).await
+            }
             EvalRepair::Fail => scheduler
                 .graph
                 .transition(Transition::EvalFailed {
@@ -801,9 +805,10 @@ pub(crate) async fn orphaned_dispatch_pass(scheduler: &Scheduler) -> anyhow::Res
 mod tests {
     use super::*;
 
-    fn lost(outcome: DispatchedJobOutcome) -> LostCompletion {
+    fn lost(status: EvaluationStatus, outcome: DispatchedJobOutcome) -> LostCompletion {
         LostCompletion {
             evaluation: EvaluationId::now_v7(),
+            status,
             outcome,
             fetching: false,
         }
@@ -812,13 +817,16 @@ mod tests {
     #[test]
     fn eval_repairs_map_each_outcome_to_the_lost_transition_and_requeue_abandoned_rows() {
         let rows = vec![
-            lost(DispatchedJobOutcome::Completed),
-            lost(DispatchedJobOutcome::Failed),
-            lost(DispatchedJobOutcome::Abandoned),
-            LostCompletion {
-                fetching: true,
-                ..lost(DispatchedJobOutcome::Completed)
-            },
+            lost(
+                EvaluationStatus::EvaluatingFlake,
+                DispatchedJobOutcome::Completed,
+            ),
+            lost(
+                EvaluationStatus::EvaluatingFlake,
+                DispatchedJobOutcome::Failed,
+            ),
+            lost(EvaluationStatus::Fetching, DispatchedJobOutcome::Abandoned),
+            lost(EvaluationStatus::Fetching, DispatchedJobOutcome::Completed),
         ];
 
         assert_eq!(
@@ -827,7 +835,7 @@ mod tests {
                 (rows[0].evaluation, EvalRepair::Complete),
                 (rows[1].evaluation, EvalRepair::Fail),
                 (rows[2].evaluation, EvalRepair::RequeueAbandonedDispatch),
-                (rows[3].evaluation, EvalRepair::RequeueAbandonedDispatch),
+                (rows[3].evaluation, EvalRepair::RequeueStuckFetching),
             ]
         );
     }

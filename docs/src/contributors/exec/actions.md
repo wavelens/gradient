@@ -135,7 +135,7 @@ Programs can upload `gradient/continue.json` to add entry points to the running 
 6. Batches of that job reach the graph as `RecordBatch { continuation: Some(job), .. }`.
 7. `apply_batch` can accept them while the evaluation is `Building` or `Waiting`. Existing entry points stay single through `ON CONFLICT (evaluation, eval) DO NOTHING`.
 8. `ContinuationEnded { Done }` can start the repair pass and exec jobs for new apps. The evaluation check can start once rows finish as `Done`.
-9. `ContinuationEnded { Failed { error } }` can add the evaluation message `continue.json: <error>`, then fail the evaluation. `Retry` can keep the row `Queued`.
+9. `ContinuationEnded { Failed { error } }` can add the evaluation message `continue.json: <error>`, then fail the evaluation. `Retry` can keep the row `Queued` until `build.maxAttempts` attempts fail. `WorkerLost` can keep the row `Queued` until 10 attempts end.
 10. The scheduler can map completion and failure reports of the eval job to `ContinuationEnded`.
 
 - Files hold at most 65536 bytes and list concrete paths only, without `*` or `?`. Duplicates drop out.
