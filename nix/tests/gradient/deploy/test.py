@@ -66,6 +66,7 @@ def deploy_log(node):
 
 def await_deploy(node, state="inactive"):
     node.wait_until_succeeds(
+        "! systemctl list-jobs --no-legend gradient-deploy.service | grep -q . && "
         "systemctl show gradient-deploy.service -p ActiveState --value | grep -Ex 'inactive|failed'"
     )
     log = deploy_log(node)
