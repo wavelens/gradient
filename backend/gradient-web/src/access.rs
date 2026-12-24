@@ -22,8 +22,8 @@ use gradient_types::{
     CProjectUser, EProjectUser, MCache, MEvaluation, MProject, MProjectUser, MTask, MTeam, MUser,
     TeamRole,
 };
-use sea_orm::Condition;
 use sea_orm::sea_query::Expr;
+use sea_orm::{Condition, ConnectionTrait};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AccessRefusal {
@@ -504,7 +504,7 @@ pub async fn check_secret_use_permission(
 }
 
 pub async fn load_membership_with_permissions(
-    db: &WebDb,
+    db: &impl ConnectionTrait,
     user_id: UserId,
     project_id: ProjectId,
     api_key: Option<&ApiKeyContext>,
@@ -535,7 +535,7 @@ pub fn key_limited_project_mask(
 }
 
 pub async fn caller_project_mask(
-    db: &WebDb,
+    db: &impl ConnectionTrait,
     caller: Caller<'_>,
     project_id: ProjectId,
     api_key: Option<&ApiKeyContext>,
@@ -645,7 +645,7 @@ pub async fn effective_cache_role_and_mask(
 }
 
 async fn cache_role_mask(
-    db: &WebDb,
+    db: &impl ConnectionTrait,
     user_id: UserId,
     cache_id: CacheId,
     api_key: Option<&ApiKeyContext>,
@@ -659,7 +659,7 @@ async fn cache_role_mask(
 
 /// An API key can reach a cache through the cache roles of its owner. The upper bound on that cache is the key's mask. All-cache permissions plus the optional entry for that cache make up this mask.
 async fn cache_member_role_and_permission_mask(
-    db: &WebDb,
+    db: &impl ConnectionTrait,
     user_id: UserId,
     cache_id: CacheId,
     api_key: Option<&ApiKeyContext>,
@@ -681,7 +681,7 @@ async fn cache_member_role_and_permission_mask(
 }
 
 pub async fn caller_cache_mask(
-    db: &WebDb,
+    db: &impl ConnectionTrait,
     caller: Caller<'_>,
     cache_id: CacheId,
     api_key: Option<&ApiKeyContext>,
@@ -713,7 +713,7 @@ pub(crate) async fn can_read_store(
 }
 
 pub async fn has_cache_permission(
-    db: &WebDb,
+    db: &impl ConnectionTrait,
     user_id: UserId,
     cache_id: CacheId,
     permission: CachePermission,
@@ -725,7 +725,7 @@ pub async fn has_cache_permission(
 }
 
 pub async fn load_caller_project_permissions_and_require_can_grant(
-    db: &WebDb,
+    db: &impl ConnectionTrait,
     caller: Caller<'_>,
     project_id: ProjectId,
     api_key: Option<&ApiKeyContext>,
@@ -739,7 +739,7 @@ pub async fn load_caller_project_permissions_and_require_can_grant(
 }
 
 pub async fn ensure_cache_permissions_are_subset_of_caller_permissions(
-    db: &WebDb,
+    db: &impl ConnectionTrait,
     caller: Caller<'_>,
     cache_id: CacheId,
     api_key: Option<&ApiKeyContext>,

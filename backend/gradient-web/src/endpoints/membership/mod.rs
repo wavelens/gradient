@@ -154,7 +154,11 @@ pub trait OwnerScope:
 
 pub trait ActingScope: OwnerScope {
     fn user(&self) -> &MUser;
-    async fn ensure_user_holds_all_permissions(&self, granted: PermissionMask) -> WebResult<()>;
+    async fn ensure_user_holds_all_permissions(
+        &self,
+        db: &impl ConnectionTrait,
+        granted: PermissionMask,
+    ) -> WebResult<()>;
 }
 
 impl<R: ProjectRule> OwnerScope for ProjectScope<R> {
@@ -190,9 +194,13 @@ impl<R: ProjectRule<User = MUser>> ActingScope for ProjectScope<R> {
         &self.user
     }
 
-    async fn ensure_user_holds_all_permissions(&self, granted: PermissionMask) -> WebResult<()> {
+    async fn ensure_user_holds_all_permissions(
+        &self,
+        db: &impl ConnectionTrait,
+        granted: PermissionMask,
+    ) -> WebResult<()> {
         load_caller_project_permissions_and_require_can_grant(
-            &self.db.web_db,
+            db,
             Caller::User(&self.user),
             self.project.id,
             self.api_key.as_ref(),
@@ -235,9 +243,13 @@ impl<R: CacheRule<User = MUser>> ActingScope for CacheScope<R> {
         &self.user
     }
 
-    async fn ensure_user_holds_all_permissions(&self, granted: PermissionMask) -> WebResult<()> {
+    async fn ensure_user_holds_all_permissions(
+        &self,
+        db: &impl ConnectionTrait,
+        granted: PermissionMask,
+    ) -> WebResult<()> {
         ensure_cache_permissions_are_subset_of_caller_permissions(
-            &self.db.web_db,
+            db,
             Caller::User(&self.user),
             self.cache.id,
             self.api_key.as_ref(),
@@ -302,6 +314,7 @@ pub trait Owner: Send + Sync + 'static {
     fn permission_names(mask: PermissionMask) -> Vec<&'static str>;
     fn available_permissions() -> Vec<PermissionEntry>;
     fn parse_permissions(wire: &[String]) -> WebResult<PermissionMask>;
+    async fn has_access(db: &WebDb, owner: Self::Id, user: UserId) -> WebResult<bool>;
     async fn role_granted_to_a_team(db: &impl ConnectionTrait, role: RoleId) -> WebResult<bool>;
     async fn lock_for_admin_change(db: &impl ConnectionTrait, owner: Self::Id) -> WebResult<()>;
     async fn ensure_member_removable(

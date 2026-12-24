@@ -24,8 +24,8 @@ use crate::resource::Resource;
 use anyhow::Context;
 use gradient_api_types::MakeTaskRequest;
 use gradient_core::CacheCreationLimit;
+use gradient_db::DbContext;
 use gradient_db::deliveries::trigger_fire::{TriggerFire, enqueue_trigger_fires};
-use gradient_db::{DbContext, WebDb};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_scheduler::Scheduler;
 use gradient_sources::generate_signing_key;
@@ -213,7 +213,7 @@ async fn ensure_writable_cache(
     caller: UserWithApiKey<'_>,
     project: &MProject,
 ) -> WebResult<Option<SubscribedCache>> {
-    let (cache, created_cache) = match find_oldest_manageable_cache(tx, &db.web_db, caller).await? {
+    let (cache, created_cache) = match find_oldest_manageable_cache(tx, caller).await? {
         Some(cache) => (cache, None),
         None => {
             match create_cache_for_caller(tx, &db.config, cache_creation_limit, caller).await? {
@@ -233,7 +233,6 @@ async fn ensure_writable_cache(
 
 async fn find_oldest_manageable_cache(
     tx: &DatabaseTransaction,
-    web_db: &WebDb,
     UserWithApiKey { user, api_key }: UserWithApiKey<'_>,
 ) -> WebResult<Option<MCache>> {
     let cache_ids = gradient_db::access::list_cache_ids_where_user_has_permission(
@@ -247,7 +246,7 @@ async fn find_oldest_manageable_cache(
     caches.sort_by_key(|cache| cache.created_at);
     for cache in caches {
         if has_cache_permission(
-            web_db,
+            tx,
             user.id,
             cache.id,
             CachePermission::ManageCacheSubscriptions,

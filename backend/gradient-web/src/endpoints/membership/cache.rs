@@ -230,6 +230,12 @@ impl Owner for CacheOwner {
             .collect()
     }
 
+    async fn has_access(db: &WebDb, cache: CacheId, user: UserId) -> WebResult<bool> {
+        Ok(gradient_db::access::cache_permission_mask(db, cache, user)
+            .await?
+            .is_some())
+    }
+
     async fn list_team_grants_with_members(
         db: &WebDb,
         owner: CacheId,

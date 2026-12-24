@@ -232,6 +232,10 @@ impl Owner for ProjectOwner {
             .collect()
     }
 
+    async fn has_access(db: &WebDb, project: ProjectId, user: UserId) -> WebResult<bool> {
+        Ok(gradient_db::access::reaches_project(db, project, user).await?)
+    }
+
     async fn list_team_grants_with_members(
         db: &WebDb,
         owner: ProjectId,

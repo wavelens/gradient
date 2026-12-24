@@ -130,10 +130,7 @@ async fn can_add_user_as_member_without_invitation<O: Owner>(
         return Ok(true);
     }
 
-    Ok(O::list_team_grants_with_members(db, scope.id())
-        .await?
-        .iter()
-        .any(|grant| grant.user == target.id))
+    O::has_access(db, scope.id(), target.id).await
 }
 
 pub async fn add<O: Owner>(
@@ -162,7 +159,7 @@ pub async fn add<O: Owner>(
 
     let role = find_role::<O::Roles>(&state.web_db, owner, &body.role).await?;
     scope
-        .ensure_user_holds_all_permissions(role.permission)
+        .ensure_user_holds_all_permissions(&state.web_db, role.permission)
         .await?;
 
     if body.add_as_member_immediately {
@@ -250,6 +247,7 @@ pub async fn change_role<O: Owner>(
     let role = find_role::<O::Roles>(&tx, owner, &body.role).await?;
     scope
         .ensure_user_holds_all_permissions(
+            &tx,
             load_permission_mask_by_role_id::<O::Roles>(&tx, previous_role_id).await?
                 | role.permission,
         )
@@ -290,6 +288,7 @@ pub async fn remove<O: Owner>(
     let member_role = <O::Members as MemberTable>::fields(&membership).role;
     scope
         .ensure_user_holds_all_permissions(
+            &tx,
             load_permission_mask_by_role_id::<O::Roles>(&tx, member_role).await?,
         )
         .await?;
