@@ -16,6 +16,7 @@ use super::response::{
 use crate::error::WebResult;
 use anyhow::Context;
 use gradient_ci::CiContext;
+use gradient_ci::trigger::TriggerError;
 use gradient_ci::{
     ApplyError, ApplyInput, ApplyOutcome, EvaluationCodeTrust, PathFilterBaseCommit,
     PathFilterCommitComparison, apply_trigger, parse_owner_repo,
@@ -643,8 +644,15 @@ pub(super) async fn record_trigger_apply_outcome(
             project_name,
             TaskEvaluationNotStartedReason::CommitMessage,
         ),
+        Err(ApplyError::Trigger(TriggerError::AlreadyInProgress)) => push_skipped(
+            outcome,
+            task,
+            project_name,
+            TaskEvaluationNotStartedReason::Concurrency,
+        ),
         Err(e) => {
             warn!(error = %e, task_id = %task.id, "apply_trigger failed in webhook fan-out");
+            outcome.evaluation_start_failed = true;
             push_skipped(
                 outcome,
                 task,

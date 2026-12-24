@@ -19,6 +19,7 @@ mod response;
 mod trigger_webhook;
 mod untracked_repository_tasks;
 
+use response::evaluation_start_error;
 pub use response::{
     IncomingWebhookResponse, QueuedEvaluation, SkippedTask, TaskEvaluationNotStartedReason,
     TriggerFiringQueuedResponse, WebhookTriggerOutcome,
@@ -452,11 +453,14 @@ async fn run_webhook_event(
     shutdown: &Shutdown,
     event: impl Future<Output = WebResult<IncomingWebhookResponse>> + Send + 'static,
 ) -> WebResult<Json<BaseResponse<IncomingWebhookResponse>>> {
-    shutdown
+    let response = shutdown
         .spawn(event)
         .await
-        .context("webhook event task failed")?
-        .map(ok_json)
+        .context("webhook event task failed")??;
+    if response.evaluation_start_failed {
+        return Err(evaluation_start_error());
+    }
+    Ok(ok_json(response))
 }
 
 #[utoipa::path(

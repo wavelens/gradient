@@ -149,6 +149,7 @@ async fn start_input_update(
         ),
         Err(e) => {
             warn!(error = %e, task_id = %task.id, "Start an update of the flake inputs for a push of flake inputs.");
+            outcome.evaluation_start_failed = true;
             push_skipped(
                 outcome,
                 task,

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::error::WebError;
 use gradient_types::MTask;
 use gradient_types::ids::*;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,8 @@ pub struct IncomingWebhookResponse {
     pub tasks_scanned: u32,
     pub queued: Vec<QueuedEvaluation>,
     pub skipped: Vec<SkippedTask>,
+    #[serde(skip)]
+    pub evaluation_start_failed: bool,
 }
 
 impl IncomingWebhookResponse {
@@ -25,6 +28,7 @@ impl IncomingWebhookResponse {
             tasks_scanned: outcome.tasks_scanned,
             queued: outcome.queued,
             skipped: outcome.skipped,
+            evaluation_start_failed: outcome.evaluation_start_failed,
         }
     }
 
@@ -124,11 +128,16 @@ impl SkippedTask {
     }
 }
 
+pub(super) fn evaluation_start_error() -> WebError {
+    anyhow::anyhow!("Database error while a webhook event started an evaluation").into()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WebhookTriggerOutcome {
     pub tasks_scanned: u32,
     pub queued: Vec<QueuedEvaluation>,
     pub skipped: Vec<SkippedTask>,
+    pub evaluation_start_failed: bool,
 }
 
 impl WebhookTriggerOutcome {
@@ -136,5 +145,6 @@ impl WebhookTriggerOutcome {
         self.tasks_scanned += other.tasks_scanned;
         self.queued.extend(other.queued);
         self.skipped.extend(other.skipped);
+        self.evaluation_start_failed |= other.evaluation_start_failed;
     }
 }

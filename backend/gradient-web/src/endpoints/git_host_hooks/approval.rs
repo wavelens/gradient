@@ -14,7 +14,9 @@ use super::fanout::{
 };
 use super::installation::resolve_github_app_targets;
 use super::payloads::GithubCheckRunRequestedAction;
-use super::response::{TaskEvaluationNotStartedReason, WebhookTriggerOutcome};
+use super::response::{
+    TaskEvaluationNotStartedReason, WebhookTriggerOutcome, evaluation_start_error,
+};
 use crate::error::WebResult;
 use gradient_ci::CiContext;
 use gradient_ci::parse_owner_repo;
@@ -223,6 +225,9 @@ pub(crate) async fn approve_approval_and_start_approved_commit_evaluation(
         &mut outcome,
     )
     .await;
+    if outcome.evaluation_start_failed {
+        return Err(evaluation_start_error());
+    }
     let Some(approved) = approved.filter(|_| !outcome.queued.is_empty()) else {
         info!(
             %approval,

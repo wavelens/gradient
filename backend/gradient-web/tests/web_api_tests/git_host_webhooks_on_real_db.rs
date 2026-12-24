@@ -334,35 +334,45 @@ async fn only_a_published_release_starts_an_evaluation_of_the_tagged_commit() {
 #[tokio::test]
 async fn a_database_error_refuses_the_event_with_status_500() {
     let secret = "webhook-secret-plaintext";
-    let s =
-        create_test_database_with_user_project_task_gitea_webhook_secret_push_trigger_and_http_server(
-            secret,
-            "https://gitea.example.com",
-            "https://gitea.example.com/test-org/repo",
-            ChangedFilePathFilter::default(),
-            Some(project_id()),
-        )
-        .await;
-    s.db.connection()
-        .execute_unprepared("ALTER TABLE task_trigger RENAME TO task_trigger_moved")
-        .await
-        .unwrap();
-
-    post_signed_gitea_push_webhook(
-        &s.server,
-        &format!("/api/v1/hooks/{}", s.connection.id),
-        secret,
-        GITEA_PUSH_WEBHOOK_JSON_BODY_FOR_MAIN_BRANCH.as_bytes(),
-    )
-    .await
-    .assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
-
-    let deliveries =
-        gradient_db::incoming_deliveries::of_connection(&s.db.connection(), s.connection.id, 50)
+    for table in ["task_trigger", "commit"] {
+        let s =
+            create_test_database_with_user_project_task_gitea_webhook_secret_push_trigger_and_http_server(
+                secret,
+                "https://gitea.example.com",
+                "https://gitea.example.com/test-org/repo",
+                ChangedFilePathFilter::default(),
+                Some(project_id()),
+            )
+            .await;
+        s.db.connection()
+            .execute_unprepared(&format!("ALTER TABLE {table} RENAME TO {table}_moved"))
             .await
             .unwrap();
-    assert_eq!(deliveries.len(), 1, "{deliveries:?}");
-    s.db.finish().await;
+
+        let response = post_signed_gitea_push_webhook(
+            &s.server,
+            &format!("/api/v1/hooks/{}", s.connection.id),
+            secret,
+            GITEA_PUSH_WEBHOOK_JSON_BODY_FOR_MAIN_BRANCH.as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            response.status_code(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "{table}"
+        );
+
+        let deliveries = gradient_db::incoming_deliveries::of_connection(
+            &s.db.connection(),
+            s.connection.id,
+            50,
+        )
+        .await
+        .unwrap();
+        assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+        assert_eq!(deliveries[0].status_code, 500, "{table}");
+        s.db.finish().await;
+    }
 }
 
 #[tokio::test]

@@ -117,7 +117,10 @@ fn entry(event: Option<&str>, result: &WebResult<IncomingWebhookResponse>) -> Mo
         },
         Ok(response) => Model {
             event: truncated_webhook_event_name(&response.event),
-            status_code: 200,
+            status_code: match response.evaluation_start_failed {
+                true => 500,
+                false => 200,
+            },
             result: outcome(response),
             skipped_tasks: SkippedTaskEntry::list_as_json(&response.skipped),
             repository: response.repository_urls.first().cloned(),
